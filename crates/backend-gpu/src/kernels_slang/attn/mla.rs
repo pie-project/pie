@@ -344,7 +344,20 @@ fn flash(
     lse: Option<Tensor>,
     window: Option<u32>,
 ) -> Result<(), Error> {
+    let ring = pool.ring.is_some();
+    if ring && selection.is_some() {
+        return Err(refuse(
+            op,
+            "a selection reads keys by score, and a ring is a window's",
+        ));
+    }
     let entry = match (selection, lse) {
+        (None, None) if ring => {
+            dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_ring_bf16" })
+        }
+        (None, Some(_)) if ring => {
+            dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_lse_ring_bf16" })
+        }
         (None, None) => dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_bf16" }),
         (Some(_), None) => {
             dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_selected_bf16" })
@@ -437,6 +450,10 @@ fn flash(
             ));
         }
         args.push(lse.arg_mut());
+    }
+    if let Some(ring) = &pool.ring {
+        args.push(ring.lanes.arg());
+        args.extend(super::sdpa::ring_params(op, pool)?);
     }
     // The segments bind after every other buffer.
     args.extend(pool.pool.args(false));

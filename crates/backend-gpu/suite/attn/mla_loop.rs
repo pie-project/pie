@@ -1,12 +1,13 @@
 //! A GLM-5.4 miniature (its looped layers' later pass reading the first
 //! pass's selected latent rows and its own through a window, merged by
 //! their log-sum-exp) on the first device: a prompt in one fire answers as
-//! the same prompt fed a row a fire, past the window.
+//! the same prompt fed a row a fire, short of the window and past it, its
+//! rows folded into the later pass's ring or kept in its buffer.
 
 use std::path::Path;
 
 use crate::backend::{Lane, Seated};
-use crate::model_logits::{CONTEXT, fixture_in, load, near, word};
+use crate::model_logits::{CONTEXT, fixture_in, folds_all, load, near, word};
 
 const ENTRY: &str = r#"
 load("./glm5.poem", glm5 = "model")
@@ -52,31 +53,38 @@ fn a_looped_mla_layer_answers_alike_in_one_fire_and_a_row_a_fire() {
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };
-    for (slot, rows) in [(0u32, 3u32), (2, 20)] {
+    let windowed = shell.pools().rings().is_some();
+    for rows in [3u32, 20] {
         let tokens: Vec<u32> = (0..rows).map(|at| (at * 37 + 11) % 512).collect();
-        let whole = shell
-            .fire_seated(&[Seated {
-                held: Some(0),
-                ..Seated::of(Lane {
-                    slot,
-                    word: word(&fixture.trace, rows),
-                    tokens: &tokens,
-                })
-            }])
-            .expect("the prompt lands");
-        let mut last = Vec::new();
-        for at in 0..rows as usize {
-            last = shell
-                .fire_seated(&[Seated {
-                    held: Some(at as u32),
-                    ..Seated::of(Lane {
-                        slot: slot + 1,
-                        word: word(&fixture.trace, 1),
-                        tokens: &tokens[at..=at],
-                    })
-                }])
-                .expect("a row lands");
+        // Slot `slot` fed `step` rows a fire, each fire's rows folded where
+        // `fold`: the last fire's logits.
+        let mut fed = |slot: u32, step: usize, fold: bool| {
+            let mut last = Vec::new();
+            for (at, tokens) in tokens.chunks(step).enumerate() {
+                let (held, brought) = ((at * step) as u32, tokens.len() as u32);
+                last = shell
+                    .fire_seated(&[Seated {
+                        held: Some(held),
+                        folded: if fold { held } else { 0 },
+                        window: folds_all(windowed && fold, held, brought),
+                        ..Seated::of(Lane {
+                            slot,
+                            word: word(&fixture.trace, brought),
+                            tokens,
+                        })
+                    }])
+                    .expect("the rows land");
+            }
+            last
+        };
+        let whole = fed(0, rows as usize, false);
+        for (slot, step, fold) in [(1, 1, false), (2, 1, true), (3, 2, true)] {
+            let got = fed(slot, step, fold);
+            near(
+                &format!("{rows} rows, {step} a fire, folded {fold}"),
+                &got,
+                &whole,
+            );
         }
-        near(&format!("{rows} rows"), &whole, &last);
     }
 }
