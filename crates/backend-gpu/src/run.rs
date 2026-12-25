@@ -1124,7 +1124,11 @@ impl<'c, B: GpuApi> Run<'c, B> {
 
             Def::Op(_) | Def::Merge(_) => {
                 self.arena.0.get(at).copied().flatten().unwrap_or_else(|| {
-                    panic!("value {at} has no arena slot, which the compiler should have cut")
+                    let made = match self.values[at].def {
+                        Def::Op(node) => poem_ir::operands::Operands::name(&self.nodes[node as usize].op),
+                        _ => "a merge",
+                    };
+                    panic!("value {at}, {made}'s, has no arena slot, which the compiler should have cut")
                 })
             }
             Def::Cache(_) => panic!(
