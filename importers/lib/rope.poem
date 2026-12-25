@@ -5,3 +5,15 @@ def turns_at(theta):
     """What a configuration states of a rope turning at `theta`, under the
     key of Transformers 4 and that of 5."""
     return {"rope_theta": theta, "rope_parameters.rope_theta": theta}
+
+def computes(theta, eps, factor = None):
+    """What a configuration states of the numbers a decoder computes with: a
+    rope turning at `theta`, stretched `factor` times (None: not at all), and
+    its RMS norms' `eps`; a multimodal release's under its `text_config`."""
+    states = {}
+    for under in ["", "text_config."]:
+        states.update({under + key: want for key, want in turns_at(theta).items()})
+        states[under + "rope_scaling.factor"] = factor
+        states[under + "rope_parameters.factor"] = factor
+        states[under + "rms_norm_eps"] = eps
+    return states

@@ -8,6 +8,7 @@
 load("../models/mistral3.poem", "config")
 load("./lib/chat.poem", "templated")
 load("./lib/codec.poem", "flattened", "plain_decoder", "read_expr", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def at(x, path):
     """The field at `path` below `x`, None where a step is None."""
@@ -88,10 +89,10 @@ def checkpoints(b, s, m):
     t = getattr(c, "vision", None)
     # Devstral Small is Mistral Small 3.1's text alone, trained on: it states
     # that model's type, and a copy of it with a template names itself there.
-    states = dict({"model_type": "mistral3" if t != None else "mistral"}, **templated(c, {
+    states = dict(computes(c.theta, c.norm_eps), **dict({"model_type": telltale("mistral3" if t != None else "mistral")}, **templated(c, {
         "devstral": wording(has = ["Devstral"]),
         "mistral_small_3p1": wording(lacks = ["Devstral"]),
-    }))
+    })))
     return [
         checkpoint(
             "hf",

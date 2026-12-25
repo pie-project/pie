@@ -11,7 +11,7 @@ load("../models/qwen3.poem", "config")
 load("./lib/chat.poem", "QWEN3", "templated")
 load("./lib/codec.poem", "plain_decoder", "read_tensor", "read_weight", "told")
 load("./lib/gguf.poem", "gguf", "plain", "read_decoder")
-load("./lib/rope.poem", "turns_at")
+load("./lib/rope.poem", "computes")
 
 def read_mtp(b, d):
     tensor = lambda w, name: read_tensor(b, w, "mtp.{}.weight".format(name), part = "mtp")
@@ -52,7 +52,7 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     c = config(**m.args)
-    states = dict(turns_at(c.theta), **templated(c, QWEN3))
+    states = dict(computes(c.theta, c.norm_eps, m.args.get("yarn")), **templated(c, QWEN3))
     return [
         checkpoint(
             "hf",

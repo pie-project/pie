@@ -1263,6 +1263,12 @@ impl Program {
         self.top_dict("SIZES", |key, _| Some(key))
     }
 
+    /// Whether its arguments say which of its family's sizes it is.
+    #[must_use]
+    pub fn names_size(&self) -> bool {
+        self.args.get("size").is_some()
+    }
+
     /// The arguments of the entry that follow the checkpoint, each with the
     /// values it is tried at in turn, the first that reads the checkpoint
     /// taken where none is stated: its top-level `FORMS` dict
@@ -1844,7 +1850,7 @@ impl Program {
                     .stating(format.states)
                 })
                 .collect();
-            crate::import::format::read_one(&self.entry, src, formats_read)
+            crate::import::format::read_one(&self.entry, src, formats_read, self.names_size())
         })?;
         extents_agree(&contract, src).map_err(illegible)?;
         for join in &lowering.joins {
@@ -1939,6 +1945,60 @@ impl Program {
             (key == *size).then_some(layers.unpack_i32()?)
         });
         u64::try_from(*layers.first()?).ok()
+    }
+
+    /// The arguments that make it state what `src` does where it computes
+    /// with the number: for each it is built with otherwise, the field of its
+    /// size holding that number, given the one `src` states (`theta=500000`).
+    /// `None` where some number is no field's.
+    #[must_use]
+    pub fn restating(&self, src: &ztensor::Source) -> Option<Args> {
+        use crate::import::format::{Stated, other_number, same};
+        let Some(crate::Arg::Str(size)) = self.argument("size") else {
+            return None;
+        };
+        let fields: Vec<(String, f64)> = self
+            .top_dict("SIZES", |key, dims| {
+                let dims = starlark::values::structs::StructRef::from_value(dims)?;
+                let number = |v: Value<'_>| {
+                    use starlark::values::{UnpackValue, float::UnpackFloat};
+                    UnpackFloat::unpack_value_opt(v).map(|n| n.0)
+                };
+                let held = |(name, v): (starlark::values::StringValue<'_>, _)| {
+                    Some((name.as_str().to_string(), number(v)?))
+                };
+                (key == *size).then(|| dims.iter().filter_map(held).collect())
+            })
+            .into_iter()
+            .next()?;
+        let differs = |program: &Program| -> Option<Vec<Stated>> {
+            let states = program.states().ok()?.into_iter().flatten();
+            let computed = states.filter(|stated| !stated.tells);
+            Some(
+                computed
+                    .filter(|s| other_number(src, s).is_some())
+                    .collect(),
+            )
+        };
+        let (mut told, mut left) = (Args::new(), differs(self)?);
+        while let Some((found, want)) = left.first().and_then(|s| other_number(src, s)) {
+            let found = match found.fract() == 0.0 && found.abs() < 1e15 {
+                #[allow(clippy::cast_possible_truncation, reason = "whole, and within an i64")]
+                true => crate::Arg::Int(found as i64),
+                false => crate::Arg::Float(found),
+            };
+            let holding = fields.iter().filter(|(_, held)| same(*held, want));
+            (told, left) = holding.into_iter().find_map(|(field, _)| {
+                let told = told.clone().with(field, found.clone());
+                let args = told
+                    .iter()
+                    .fold(self.args.clone(), |args, (k, v)| args.with(k, v.clone()));
+                let still = differs(&self.with_args(&args).ok()?)?;
+                (still.len() < left.len()).then_some((told, still))
+            })?;
+        }
+        let some = told.iter().next().is_some();
+        some.then_some(told)
     }
 
     /// The tensors of layers `src` holds past the size's count of them
@@ -2937,9 +2997,7 @@ fn stated_values(
     name: &str,
     states: Value<'_>,
 ) -> anyhow::Result<Vec<crate::import::format::Stated>> {
-    use crate::import::format::{Key, Stated, Want};
-    use starlark::values::UnpackValue;
-    use starlark::values::float::UnpackFloat;
+    use crate::import::format::{CHAT_TEMPLATE, Key, Stated};
     if states.is_none() {
         return Ok(Vec::new());
     }
@@ -2952,32 +3010,22 @@ fn stated_values(
     })?;
     dict.iter()
         .map(|(key, want)| {
-            let held = if want.is_none() {
-                Some(Want::Nothing)
-            } else if let Some(wording) = want.downcast_ref::<crate::star::formats::WordingValue>()
-            {
-                Some(wording.0.clone())
-            } else if let Some(text) = want.unpack_str() {
-                Some(Want::Text(text.to_string()))
-            } else {
-                let one = UnpackFloat::unpack_value_opt(want).map(|n| Want::Number(n.0));
-                one.or_else(|| {
-                    let many = starlark::values::list::ListRef::from_value(want)?;
-                    let many = many
-                        .iter()
-                        .map(|n| Some(UnpackFloat::unpack_value_opt(n)?.0));
-                    Some(Want::Numbers(many.collect::<Option<_>>()?))
-                })
+            let telltale = want.downcast_ref::<crate::star::formats::TelltaleValue>();
+            let held = match telltale {
+                Some(told) => Some(told.0.clone()),
+                None => crate::star::formats::wanted(want),
             };
             match (key.unpack_str(), held) {
                 (Some(key), Some(want)) => Ok(Stated {
                     key: Key::Config(key.to_string()),
                     want,
+                    // (no program computes with the words of its prompts)
+                    tells: telltale.is_some() || key == CHAT_TEMPLATE,
                 }),
                 _ => anyhow::bail!(
                     "a program's `{name}` format states {key} as {want}: a path into the \
                      configuration is text, and what it holds a number, a list of them, a text, \
-                     a `wording(...)` or None"
+                     a `wording(...)` or None, or a `telltale(...)` of one"
                 ),
             }
         })

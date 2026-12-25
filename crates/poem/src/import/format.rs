@@ -7,6 +7,8 @@
 //! checkpoint by the one format that recognizes it: none recognizing it, or
 //! two, is a refusal, not a first-that-works.
 
+use std::cell::{Cell, RefCell};
+
 use ztensor::format::cbor::Value;
 
 use crate::import::Error;
@@ -75,6 +77,9 @@ impl<'a, T> Format<'a, T> {
 pub struct Stated {
     pub key: Key,
     pub want: Want,
+    /// Whether it only tells releases apart (a chat template, a context's
+    /// length), the program computing nothing of it.
+    pub tells: bool,
 }
 
 /// What a statement has to be for the model to be the checkpoint's.
@@ -125,6 +130,7 @@ pub fn config(path: impl Into<String>, want: impl Into<f64>) -> Stated {
     Stated {
         key: Key::Config(path.into()),
         want: Want::Number(want.into()),
+        tells: false,
     }
 }
 
@@ -133,6 +139,7 @@ pub fn attribute(key: impl Into<String>, want: impl Into<f64>) -> Stated {
     Stated {
         key: Key::Attribute(key.into()),
         want: Want::Number(want.into()),
+        tells: false,
     }
 }
 
@@ -174,13 +181,43 @@ impl Stated {
     }
 }
 
+thread_local! {
+    static TELLING: Cell<bool> = const { Cell::new(false) };
+    static DIFFERING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f`, which reads a checkpoint as several models to tell whose it is:
+/// what it states is then held against each, named or not.
+pub fn telling<R>(f: impl FnOnce() -> R) -> R {
+    struct Told(bool);
+    impl Drop for Told {
+        fn drop(&mut self) {
+            TELLING.set(self.0);
+        }
+    }
+    let _told = Told(TELLING.replace(true));
+    f()
+}
+
+/// What the last checkpoint this thread read as the model it was named to be
+/// states otherwise than that model does and only tells of ([`Stated::tells`]),
+/// each in a phrase. Taken: the next read starts with none.
+pub fn differing() -> Vec<String> {
+    DIFFERING.take()
+}
+
 /// Reads `src` as `family` by the one of `formats` that recognizes it, once the
-/// configuration it states agrees with the model's.
+/// configuration it states agrees with the model's. One `named` to be that
+/// model (a tune of it) may differ in what only tells releases apart, kept
+/// for [`differing`].
 pub fn read_one<T>(
     family: &str,
     src: &ztensor::Source,
     formats: Vec<Format<'_, T>>,
+    named: bool,
 ) -> Result<T, Error> {
+    let named = named && !TELLING.get();
+    DIFFERING.take();
     let annotate = |format: &str, why: Error| match why {
         Error::Illegible { name, detail } => Error::Illegible {
             name,
@@ -234,10 +271,20 @@ pub fn read_one<T>(
         1 => match recognized.remove(0) {
             Recognized::Read(_, read) => read,
             Recognized::ToRead(format) => {
-                agrees(src, &format.states).map_err(|detail| Error::Illegible {
-                    name: family.to_string(),
-                    detail: format!("as {}, {detail}", format.name),
-                })?;
+                for stated in &format.states {
+                    match agree(src, stated) {
+                        Err(differs) if named && stated.tells => {
+                            DIFFERING.with_borrow_mut(|told| told.push(differs));
+                        }
+                        Err(detail) => {
+                            return Err(Error::Illegible {
+                                name: family.to_string(),
+                                detail: format!("as {}, {detail}", format.name),
+                            });
+                        }
+                        Ok(()) => {}
+                    }
+                }
                 let name = format.name;
                 (format.read)().map_err(|why| annotate(&name, why))
             }
@@ -263,60 +310,71 @@ pub fn read_one<T>(
 /// Whether every value `states` names that `src` states is the one wanted; a
 /// value the checkpoint does not state is not held against it.
 fn agrees(src: &ztensor::Source, states: &[Stated]) -> Result<(), String> {
-    for Stated { key, want } in states {
-        let Some((found, spelled)) = found(src, key) else {
-            continue;
+    states.iter().try_for_each(|stated| agree(src, stated))
+}
+
+/// The number `src` states at `stated`'s key, where that is not the one
+/// wanted there; and the one wanted.
+pub(crate) fn other_number(src: &ztensor::Source, stated: &Stated) -> Option<(f64, f64)> {
+    let (Err(_), Want::Number(want)) = (agree(src, stated), &stated.want) else {
+        return None;
+    };
+    Some((number(found(src, &stated.key)?.0)?, *want))
+}
+
+fn agree(src: &ztensor::Source, Stated { key, want, .. }: &Stated) -> Result<(), String> {
+    let Some((found, spelled)) = found(src, key) else {
+        return Ok(());
+    };
+    let differs = |found: &dyn std::fmt::Display, want: &dyn std::fmt::Display| {
+        Err(format!(
+            "the checkpoint states {spelled} as {found} and this model is built for {want}"
+        ))
+    };
+    if let (Want::Number(_) | Want::Numbers(_), Value::Array(items)) = (want, found) {
+        let found: Vec<f64> = items.iter().filter_map(number).collect();
+        let want = match want {
+            Want::Numbers(want) => want.clone(),
+            Want::Number(want) => vec![*want],
+            _ => unreachable!("matched above"),
         };
-        let differs = |found: &dyn std::fmt::Display, want: &dyn std::fmt::Display| {
-            Err(format!(
-                "the checkpoint states {spelled} as {found} and this model is built for {want}"
-            ))
-        };
-        if let (Want::Number(_) | Want::Numbers(_), Value::Array(items)) = (want, found) {
-            let found: Vec<f64> = items.iter().filter_map(number).collect();
-            let want = match want {
-                Want::Numbers(want) => want.clone(),
-                Want::Number(want) => vec![*want],
-                _ => unreachable!("matched above"),
-            };
-            if !alike(&found, &want) {
-                return differs(&format!("{found:?}"), &format!("{want:?}"));
-            }
-            continue;
+        if !alike(&found, &want) {
+            return differs(&format!("{found:?}"), &format!("{want:?}"));
         }
-        match (want, number(found), found.as_text()) {
-            (Want::Numbers(want), Some(found), _) if !alike(want, &[found]) => {
-                return differs(&found, &format!("{want:?}"));
-            }
-            (Want::Number(want), Some(found), _) if !same(found, *want) => {
-                return differs(&found, want);
-            }
-            (Want::AtLeast(want), Some(found), _) if found < *want => {
-                return differs(&found, &format!("{want} or more"));
-            }
-            (Want::Text(want), _, Some(found)) if found != want => {
-                return differs(&format!("`{found}`"), &format!("`{want}`"));
-            }
-            (Want::Wording { has, lacks }, _, Some(found)) => {
-                let off = (has.iter().find(|w| !found.contains(w.as_str())))
-                    .map(|w| ("has not", w))
-                    .or_else(|| {
-                        let held = lacks.iter().find(|w| found.contains(w.as_str()))?;
-                        Some(("has", held))
-                    });
-                if let Some((how, words)) = off {
-                    return Err(format!(
-                        "{spelled} {how} {words:?}, which tells this model's from another's"
-                    ));
-                }
-            }
-            (Want::Nothing, Some(_), _) | (Want::Nothing, _, Some(_)) => {
+        return Ok(());
+    }
+    match (want, number(found), found.as_text()) {
+        (Want::Numbers(want), Some(found), _) if !alike(want, &[found]) => {
+            return differs(&found, &format!("{want:?}"));
+        }
+        (Want::Number(want), Some(found), _) if !same(found, *want) => {
+            return differs(&found, want);
+        }
+        (Want::AtLeast(want), Some(found), _) if found < *want => {
+            return differs(&found, &format!("{want} or more"));
+        }
+        (Want::Text(want), _, Some(found)) if found != want => {
+            return differs(&format!("`{found}`"), &format!("`{want}`"));
+        }
+        (Want::Wording { has, lacks }, _, Some(found)) => {
+            let off = (has.iter().find(|w| !found.contains(w.as_str())))
+                .map(|w| ("has not", w))
+                .or_else(|| {
+                    let held = lacks.iter().find(|w| found.contains(w.as_str()))?;
+                    Some(("has", held))
+                });
+            if let Some((how, words)) = off {
                 return Err(format!(
-                    "the checkpoint states {spelled}, and this model's states none"
+                    "{spelled} {how} {words:?}, which tells this model's from another's"
                 ));
             }
-            _ => {}
         }
+        (Want::Nothing, Some(_), _) | (Want::Nothing, _, Some(_)) => {
+            return Err(format!(
+                "the checkpoint states {spelled}, and this model's states none"
+            ));
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -378,6 +436,6 @@ fn alike(a: &[f64], b: &[f64]) -> bool {
     within(a, b) && within(b, a)
 }
 
-fn same(found: f64, want: f64) -> bool {
+pub(crate) fn same(found: f64, want: f64) -> bool {
     found == want || (found - want).abs() <= 1e-6 * want.abs().max(found.abs())
 }

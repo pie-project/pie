@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use checkpoint::file::Metadata;
+use poem::import::format::telling;
 use poem::star::{Fit, Program, Shared};
 
 use crate::catalog::Deployment;
@@ -125,7 +126,7 @@ pub fn identify_entry<'a>(
     let mut reads_releases = false;
     for (entry, program) in programs {
         reads_releases |= program.reads_releases();
-        let tried = sizes_reading(entry, &program, source, metadata);
+        let tried = telling(|| sizes_reading(entry, &program, source, metadata));
         if tried.reading.is_empty() && (tried.misfit || tried.refused.is_some()) {
             unfit.push((entry, program));
         }
@@ -173,7 +174,10 @@ pub fn args_told(
     ruled_out: impl Fn(&Program) -> bool,
 ) -> Result<Option<poem::Args>, Unidentified> {
     let _shared = Shared::over(source);
-    let tried = sizes_reading(entry, program, source, metadata);
+    let tried = match program.names_size() {
+        true => sizes_reading(entry, program, source, metadata),
+        false => telling(|| sizes_reading(entry, program, source, metadata)),
+    };
     let found = told(tried.reading, metadata, ruled_out);
     let found = found.map_err(|entries| Unidentified::Several { entries })?;
     Ok((found.filter(|(found, _)| found.default.is_none()))

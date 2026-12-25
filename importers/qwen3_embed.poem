@@ -4,6 +4,7 @@
 
 load("../models/qwen3_embed.poem", "config")
 load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def read_hf(b, s, p):
     read_weight(b, s.embed, p + "embed_tokens.weight")
@@ -29,7 +30,7 @@ def checkpoints(b, s, m):
     # A reranker's template states the judgement it is asked for.
     judged = "Judge whether the Document"
     c = config(**m.args)
-    states = {"chat_template": wording(lacks = [judged]) if getattr(c, "format", None) != None else wording(has = [judged])}
+    states = dict(computes(c.theta, c.norm_eps), **{"chat_template": wording(lacks = [judged]) if getattr(c, "format", None) != None else wording(has = [judged])})
     return [
         checkpoint(
             "hf",
