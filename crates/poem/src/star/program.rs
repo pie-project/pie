@@ -1770,7 +1770,10 @@ impl Program {
                     formats::Read::Own(w) => !stated.iter().any(|t| t.name == w.name),
                     _ => true,
                 });
-                return build(reads);
+                return build(reads).map_err(|e| match e {
+                    crate::import::Error::Missing(name) => crate::import::Error::Unimported(name),
+                    e => e,
+                });
             }
             formats::READS.with(|r| r.borrow_mut().clear());
             formats::YIELDED.with(|y| y.borrow_mut().clear());

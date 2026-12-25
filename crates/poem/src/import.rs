@@ -17,6 +17,13 @@ use checkpoint::types::{
 pub enum Error {
     Missing(String),
 
+    /// An artifact holds no plane the program reads of it under that name.
+    Unimported(String),
+
+    /// A weight's file states no scale for the activations it is read
+    /// against (that plane named), and the deployment quantizes them.
+    Unscaled(String),
+
     Illegible {
         name: String,
         detail: String,
@@ -36,6 +43,18 @@ impl std::fmt::Display for Error {
                 f,
                 "this model reads a plane called `{name}` and the checkpoint \
                  holds no tensor under that name"
+            ),
+            Self::Unimported(name) => write!(
+                f,
+                "this artifact holds no plane `{name}`, which this program reads: import \
+                 its release again"
+            ),
+            Self::Unscaled(name) => write!(
+                f,
+                "this file holds no `{name}`, the scale of the activations its weight is \
+                 read against, and this deployment quantizes those activations: import it \
+                 at a `--precision` whose activations the model reads unquantized (one its \
+                 `acts` does not list), or from a release that states their scales"
             ),
             Self::Illegible { name, detail } => write!(
                 f,
@@ -4291,7 +4310,7 @@ fn interned(
             let scale = if src.get(&input).is_some() {
                 Expr::src(input.clone())
             } else if acted {
-                return Err(Error::Missing(input));
+                return Err(Error::Unscaled(input));
             } else {
                 let units = vec![1.0; slabs.iter().product::<i64>() as usize];
                 constant(&input, &units, slabs.to_vec(), DType::F32)?
