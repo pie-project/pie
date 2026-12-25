@@ -1876,6 +1876,17 @@ impl Shell {
                     payload[at as usize..end as usize].copy_from_slice(shot.payload);
                 }
             }
+        } else if (composition.lanes().iter())
+            .any(|row| self.token_patches[row.class as usize].is_some())
+        {
+            // A row off every clip reads its position through the token grid
+            // (`conv.cells`), in a fire of no clips too: one clip of no rows.
+            voxel_grid = vec![0; 4];
+            voxel_token_grid = vec![0; 4];
+            voxel_slots = widths
+                .iter()
+                .map(|&width| vec![0; width as usize])
+                .collect();
         }
 
         let (group_of_lane, packings) = if self.feeds.selections.is_empty() {
@@ -2018,7 +2029,7 @@ impl Shell {
                     places: &patch_places,
                     runs: &run_segments,
                 }),
-                voxels: (composition.clips() > 0).then_some(crate::inputs::VoxelFire {
+                voxels: (!voxel_grid.is_empty()).then_some(crate::inputs::VoxelFire {
                     grid: &voxel_grid,
                     token_grid: &voxel_token_grid,
                     slots: &voxel_slots.concat(),
