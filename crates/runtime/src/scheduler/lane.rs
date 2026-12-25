@@ -1332,7 +1332,7 @@ impl Lane {
             select.recv(landed_rx);
             #[cfg(not(target_arch = "wasm32"))]
             if poll {
-                let _ = select.ready_timeout(std::time::Duration::from_millis(250));
+                let _ = select.ready_timeout(std::time::Duration::from_secs(1));
                 continue;
             }
             select.ready();

@@ -381,8 +381,6 @@ impl Port {
         self.host.unload(&self.loaded.0);
         // What it noted for the cluster goes with it.
         super::withdraw_published();
-        self.version = self.host.version();
-        self.enact(self.host.poll_delta());
         let result = match self.host.load(&name, &component) {
             Ok(imports) => {
                 tracing::info!(policy = %name, ?imports, "worker policy reloaded (PLEX 1.1)");
