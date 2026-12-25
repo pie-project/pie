@@ -701,7 +701,16 @@ impl Serve for Api {
                             let planes = shell.weights.cached_planes(|at| {
                                 shell.row_caches.streams(at) || shell.expert_caches.streams(at)
                             });
-                            recording.cuts.iter().enumerate().try_for_each(|(at, cut)| {
+                            // Each stage as this shape's fires take it: the
+                            // routes bytes its fill's walk read.
+                            if fill.cuts.len() != recording.cuts.len() {
+                                return Err(Fault::Unbound {
+                                    what: "a recording cut by stages replayed with a fill \
+                                           of other stages"
+                                        .to_string(),
+                                });
+                            }
+                            fill.cuts.iter().enumerate().try_for_each(|(at, cut)| {
                                 recording.kept.replay_cut(at)?;
                                 shell.expert_caches.stage_cut(host, &planes, cut)
                             })
@@ -841,6 +850,7 @@ impl Serve for Api {
             first.layout.clone(),
             first.launches,
             std::sync::Arc::clone(&first.room_pasts),
+            std::sync::Arc::default(),
         );
         let shape = record_key(shell, prepared);
         shell.shelf.recorder.insert_fill(shape, fill);
@@ -895,8 +905,15 @@ impl Serve for Api {
                 &room_pasts,
             );
         }
-        let laid =
-            crate::record::Fill::new(family, groups, image, layout.to_vec(), launches, room_pasts);
+        let laid = crate::record::Fill::new(
+            family,
+            groups,
+            image,
+            layout.to_vec(),
+            launches,
+            room_pasts,
+            std::sync::Arc::default(),
+        );
         // Verifying, the fire walks for its fill all the same, held to this.
         if shell.device.verifies_fills() {
             shell.shelf.pending_check = Some((shape, laid));
@@ -921,10 +938,11 @@ impl Serve for Api {
         prepared: &mut Prepared<'_, Api>,
         layout: &[ReadSpan],
         launches: u32,
+        cuts: Vec<backend_gpu::store::experts::Cut<Api>>,
     ) -> Result<bool> {
         let fill = frame.into_fill();
         let shape = record_key(shell, prepared);
-        let family = family_key(fill.baked, prepared.arm, (fill.cuts > 0).then_some(shape));
+        let family = family_key(fill.baked, prepared.arm);
         let Some(held) = shell.shelf.recorder.family(family) else {
             tracing::debug!(
                 arm = prepared.arm,
@@ -995,7 +1013,15 @@ impl Serve for Api {
         }
         shell.shelf.recorder.insert_fill(
             shape,
-            crate::record::Fill::new(family, groups, image, layout.to_vec(), launches, room_pasts),
+            crate::record::Fill::new(
+                family,
+                groups,
+                image,
+                layout.to_vec(),
+                launches,
+                room_pasts,
+                std::sync::Arc::new(cuts),
+            ),
         );
         Ok(true)
     }
@@ -1074,11 +1100,10 @@ impl Serve for Api {
                 // block and the group counts its recording reads from there
                 // fills that recording; its own frame goes unsubmitted. A walk
                 // whose segments ran with it replays its own last segment.
-                let family = family_key(
-                    kept.baked(),
-                    prepared.arm,
-                    (!cuts.is_empty()).then_some(shape),
-                );
+                let family = family_key(kept.baked(), prepared.arm);
+                // The shape's own host steps, for its fill: a later fire of
+                // another shape fills the family with its own.
+                let fill_cuts = std::sync::Arc::new(cuts.clone());
                 let groups = std::sync::Arc::new(kept.groups().to_vec());
                 enum Act {
                     Fill,
@@ -1191,6 +1216,7 @@ impl Serve for Api {
                         layout.to_vec(),
                         launches,
                         room_pasts,
+                        fill_cuts,
                     ),
                 );
                 let (recorded, filled) = recorder.counts();
@@ -1271,15 +1297,13 @@ impl Serve for Api {
 }
 
 /// A family's key: what its walk's commands carry, hashed
-/// ([`crate::device::Frame::bake`]), on its arm; where an expert stage cut
-/// it, its shape too (the host steps between its segments are the shape's).
-fn family_key(baked: u64, arm: usize, cut_shape: Option<crate::record::Key>) -> crate::record::Key {
+/// ([`crate::device::Frame::bake`]), on its arm. An expert stage's host
+/// step is among them ([`backend_gpu::backend::Frame::note_stage`]): a
+/// recording cut by stages serves every fire that stages alike.
+fn family_key(baked: u64, arm: usize) -> crate::record::Key {
     let mut key = crate::record::KeyBuilder::new();
     key.hashed(&baked);
     key.shown(&arm);
-    if let Some(shape) = cut_shape {
-        key.hashed(&shape);
-    }
     key.finish()
 }
 

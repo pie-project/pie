@@ -336,6 +336,7 @@ pub trait Serve: GpuApi {
         _prepared: &mut Prepared<'_, Self>,
         _layout: &[ReadSpan],
         _launches: u32,
+        _cuts: Vec<crate::store::experts::Cut<Self>>,
     ) -> Result<bool> {
         Ok(false)
     }
@@ -9379,7 +9380,7 @@ impl<B: Serve> Shell<B> {
         });
         rewind(&self.handles);
         let layout = laid?;
-        B::fill(self, frame, prepared, &layout, walked.launches)
+        B::fill(self, frame, prepared, &layout, walked.launches, walked.cuts)
     }
 
     /// A serving fire whose walk matched no armed body and which the load

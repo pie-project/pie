@@ -85,3 +85,46 @@ fn an_armed_bank_answers_every_prompt_length_as_an_eager_walk() {
         near(&format!("{rows} rows"), &got, &want);
     }
 }
+
+/// A routed MoE whose experts stage between a fire's segments: each prompt
+/// answers as an eager load does and none walks unstated, a prompt that
+/// reads out otherwise than the arm walk's lanes among them, and prompts
+/// whose stages read other routes.
+#[test]
+fn a_staged_moe_replays_each_prompt_as_an_eager_walk() {
+    use crate::backend::{Lane, Seated};
+    use crate::model_logits::{fixture, load, near, word};
+    let fixture = fixture("qwen3_moe", Some(2));
+    let Some(mut eager) = load(&fixture, CONTEXT) else {
+        return;
+    };
+    let runahead = engine::runahead::Runahead {
+        frames_in_flight: 2,
+    };
+    let residency = engine::load::Residency::default();
+    let device = crate::gpu::device_boot();
+    let Some(mut armed) = load_on(&fixture, PAGE, CONTEXT, &device, residency, runahead) else {
+        return;
+    };
+    armed.record_bodies(None).expect("the load arms its bodies");
+    armed.serving = true;
+    for rows in [1u32, 2, 5, 9] {
+        let tokens: Vec<u32> = (0..rows).map(|at| (at * 37 + 11) % 256).collect();
+        let lane = [Seated {
+            held: Some(0),
+            ..Seated::of(Lane {
+                slot: 0,
+                word: word(&fixture.trace, rows),
+                tokens: &tokens,
+            })
+        }];
+        let got = armed.fire_seated(&lane).expect("the armed prompt lands");
+        let want = eager.fire_seated(&lane).expect("the eager prompt lands");
+        near(&format!("{rows} rows"), &got, &want);
+    }
+    assert_eq!(
+        armed.unkept_serving(),
+        0,
+        "every prompt replayed an armed body or walked as the load stated"
+    );
+}

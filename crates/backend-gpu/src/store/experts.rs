@@ -854,6 +854,17 @@ impl<B: GpuApi> ExpertCaches<B> {
             routes: binding.clone(),
             bytes: u64::from(routes.rows) * u64::from(routes.width) * 4,
         };
+        // Where the step reads is the frame's as its commands are, so a
+        // recording of it serves every fire that stages there; the bytes it
+        // reads are the fire's, kept with its fill.
+        let what = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let buffer = crate::backend::Buffer::slab_id(binding.buffer());
+            (cut.cache, cut.layer, buffer, binding.offset()).hash(&mut h);
+            h.finish()
+        };
+        B::with_frame(|frame| frame.note_stage(what));
         drop(binding);
         self.stage_cut(host, host_planes, &cut)?;
         Ok(cut)
