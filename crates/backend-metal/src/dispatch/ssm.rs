@@ -181,7 +181,7 @@ impl Run<'_> {
                 coeff: None,
                 conv_width,
                 dilation,
-                epilogue: poem_ir::ConvOut::Silu,
+                epilogue,
                 y,
                 ..
             } if self.rs_buffers(*x) => {
@@ -192,6 +192,7 @@ impl Run<'_> {
                     state: *state,
                     conv_width: *conv_width,
                     dilation: *dilation,
+                    epilogue: *epilogue,
                 };
                 self.rs_convolve(&seat, &conv, *y).map(|_| ())
             }

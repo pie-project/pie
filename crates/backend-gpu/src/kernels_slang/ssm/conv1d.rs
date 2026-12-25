@@ -205,10 +205,11 @@ pub fn conv1d_committed(
     state: &StatePool,
     conv_width: u32,
     dilation: u32,
+    epilogue: poem_ir::ConvOut,
     y: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.causal_conv1d_committed";
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "ssm_conv1d_committed_bf16" });
+    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => landing(epilogue, "ssm_conv1d_committed_bf16", "ssm_conv1d_short_add_committed_bf16", "ssm_conv1d_short_committed_bf16") });
     let shape = Shape::of(OP, x, weight, state, conv_width, dilation, y)?;
     nonzero(OP, "extended rows", x.rows)?;
     ctx.fire(
@@ -254,11 +255,12 @@ pub fn conv1d_carried(
     x_plane: CarryPlane,
     conv_width: u32,
     dilation: u32,
+    epilogue: poem_ir::ConvOut,
     y: Tensor,
     span: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.causal_conv1d_carried";
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "ssm_conv1d_carried_bf16" });
+    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => landing(epilogue, "ssm_conv1d_carried_bf16", "ssm_conv1d_carried_short_add_bf16", "ssm_conv1d_carried_short_bf16") });
     conv1d_carried_as(
         entry, ctx, x, weight, state, carry, x_plane, conv_width, dilation, y, span,
     )

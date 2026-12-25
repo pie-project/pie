@@ -361,6 +361,7 @@ fn a_prompt_scan_lands_its_snapshots() {
             &conv_pool(5, T),
             WIDTH,
             1,
+            poem_ir::ConvOut::Silu,
             Tensor::new(gpu.bind(&cy_b), T, CHANNELS, Dtype::Bf16),
             Some(gpu.snapshots(&SNAPS[..1], &[6])),
         )

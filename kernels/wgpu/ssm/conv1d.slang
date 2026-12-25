@@ -284,6 +284,10 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate ssm_conv1d_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1
 // pie:instantiate ssm_conv1d_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1
 // pie:instantiate ssm_conv1d_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1
+// pie:instantiate ssm_conv1d_short_add_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
+// pie:instantiate ssm_conv1d_short_add_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
+// pie:instantiate ssm_conv1d_short_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SHORT=1
+// pie:instantiate ssm_conv1d_short_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_SHORT=1
 // pie:instantiate ssm_conv1d_short_add_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_ADDS_INPUT=1
 // pie:instantiate ssm_conv1d_short_add_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
 // pie:instantiate ssm_conv1d_short_add_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_SHORT=1 PIE_ADDS_INPUT=1

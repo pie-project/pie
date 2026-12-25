@@ -2,13 +2,15 @@
 //! reference: the decode step, the chunked walk (an empty request among
 //! them) and the committed window (replayed rows, a partial commit, a lane
 //! with no slot), at dilations 1 and 2. Both the SiLU'd rows and the rolled
-//! history are compared; at dilation 1 the step and the walk land a short
-//! conv too, its input added back and alone.
+//! history are compared; at dilation 1 each lands a short
+//! conv too, its input added back and alone. And the decode step over a lane's
+//! buffered rows answers the walk over those rows and its own.
 
 use backend_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::ssm::{CARRY_HEADER, Carry, CarryPlane, RowSpan, StatePool};
 use poem_ir::{ConvOut, Dtype};
 
-use crate::gpu::{CSR_AT, Gpu, Out, csr_at, landed, lane_cuts, noise, row_cuts};
+use crate::gpu::{CSR_AT, Gpu, Out, bf16, close, csr_at, landed, lane_cuts, noise, row_cuts};
 
 const C: usize = 6;
 const W: usize = 4;
@@ -213,73 +215,148 @@ fn the_conv1d_answers_the_reference() {
                     );
                 }
             }
-        }
 
-        // The committed window, lanes 1..4: 2 own rows after 1 replayed, kept
-        // as of row 2 on slot 2; 1 after 2, kept whole on slot 0; 2 after 0
-        // with no slot.
-        let lane0 = 1usize;
-        let indptr = [0i32, 2, 3, 5];
-        let replay = [7i32, 1, 2, 0];
-        let commit = [7i32, 2, 3, 2];
-        let slots = [7i32, 2, 0, -1];
-        let rows = 2 + 1 + 1 + 2 + 2;
-        let (xb, xr) = gpu.up(&noise(30 + dil as u64, rows * C));
-        let xr: Vec<f64> = xr.iter().map(|v| f64::from(*v)).collect();
-        let (rb, cb, sb) = (gpu.up_i32(&replay), gpu.up_i32(&commit), gpu.up_i32(&slots));
-        let mut want_y = vec![0.0; rows * C];
-        let mut want_s = bank64.clone();
-        let mut begin = indptr[0] as usize;
-        for r in 0..3 {
-            let lane = lane0 + r;
-            let span = (indptr[r + 1] - indptr[r] + replay[lane]) as usize;
-            if slots[lane] >= 0 {
-                let s = slots[lane] as usize;
-                let keep = (commit[lane] as usize).min(span);
-                let (y, kept) = walk(
-                    &bank64[s * slab..][..slab],
-                    &xr[begin * C..(begin + span) * C],
-                    &wr,
-                    dil,
-                    keep,
-                    ConvOut::Silu,
-                );
-                want_y[begin * C..(begin + span) * C].copy_from_slice(&y);
-                want_s[s * slab..][..slab].copy_from_slice(&kept);
+            // The committed window, lanes 1..4: 2 own rows after 1 replayed, kept
+            // as of row 2 on slot 2; 1 after 2, kept whole on slot 0; 2 after 0
+            // with no slot.
+            let lane0 = 1usize;
+            let indptr = [0i32, 2, 3, 5];
+            let replay = [7i32, 1, 2, 0];
+            let commit = [7i32, 2, 3, 2];
+            let slots = [7i32, 2, 0, -1];
+            let rows = 2 + 1 + 1 + 2 + 2;
+            let (xb, xr) = gpu.up(&noise(30 + dil as u64, rows * C));
+            let xr: Vec<f64> = xr.iter().map(|v| f64::from(*v)).collect();
+            let (rb, cb, sb) = (gpu.up_i32(&replay), gpu.up_i32(&commit), gpu.up_i32(&slots));
+            let mut want_y = vec![0.0; rows * C];
+            let mut want_s = bank64.clone();
+            let mut begin = indptr[0] as usize;
+            for r in 0..3 {
+                let lane = lane0 + r;
+                let span = (indptr[r + 1] - indptr[r] + replay[lane]) as usize;
+                if slots[lane] >= 0 {
+                    let s = slots[lane] as usize;
+                    let keep = (commit[lane] as usize).min(span);
+                    let (y, kept) = walk(
+                        &bank64[s * slab..][..slab],
+                        &xr[begin * C..(begin + span) * C],
+                        &wr,
+                        dil,
+                        keep,
+                        out,
+                    );
+                    want_y[begin * C..(begin + span) * C].copy_from_slice(&y);
+                    want_s[s * slab..][..slab].copy_from_slice(&kept);
+                }
+                begin += span;
             }
-            begin += span;
+            let i32s = |buf: u32, n: usize| t(buf, n, 1, Dtype::I32);
+            let committed = backend_gpu::kernels_slang::ssm::Committed {
+                replay: i32s(rb, 4),
+                commit: i32s(cb, 4),
+                slots: i32s(sb, 4),
+                lane0: lane0 as u32,
+            };
+            let x = t(xb, rows, C, Dtype::Bf16);
+            for at in CSR_AT {
+                let csr = csr_at(&mut gpu, &indptr, at);
+                landed(
+                    &mut gpu,
+                    &format!("conv1d committed {out:?}, dilation {dil}, csr at {at}"),
+                    &fresh(rows),
+                    &[want_y.clone(), want_s.clone()],
+                    &|g, o| {
+                        g.run(|c| {
+                            backend_gpu::kernels_slang::ssm::conv1d::conv1d_committed(
+                                c,
+                                x,
+                                csr,
+                                &committed,
+                                wt,
+                                &pool(o[1].0, sb, 4),
+                                W as u32,
+                                dil as u32,
+                                out,
+                                t(o[0].0, rows, C, Dtype::Bf16),
+                            )
+                        })
+                    },
+                );
+            }
         }
-        let i32s = |buf: u32, n: usize| t(buf, n, 1, Dtype::I32);
-        let committed = backend_gpu::kernels_slang::ssm::Committed {
-            replay: i32s(rb, 4),
-            commit: i32s(cb, 4),
-            slots: i32s(sb, 4),
-            lane0: lane0 as u32,
-        };
-        let x = t(xb, rows, C, Dtype::Bf16);
-        for at in CSR_AT {
-            let csr = csr_at(&mut gpu, &indptr, at);
-            landed(
-                &mut gpu,
-                &format!("conv1d committed, dilation {dil}, csr at {at}"),
-                &fresh(rows),
-                &[want_y.clone(), want_s.clone()],
-                &|g, o| {
-                    g.run(|c| {
-                        backend_gpu::kernels_slang::ssm::conv1d::conv1d_committed(
-                            c,
-                            x,
-                            csr,
-                            &committed,
-                            wt,
-                            &pool(o[1].0, sb, 4),
-                            W as u32,
-                            dil as u32,
-                            t(o[0].0, rows, C, Dtype::Bf16),
-                        )
-                    })
-                },
-            );
+    }
+}
+
+#[test]
+fn a_carried_step_answers_the_walk_of_its_buffered_rows() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let t = |buf: u32, r: usize, w: usize, d: Dtype| Tensor::new(buf, r as u32, w as u32, d);
+    let (wb, wr) = gpu.up(&noise(1, C * W));
+    let wr: Vec<f64> = wr.iter().map(|v| f64::from(*v)).collect();
+    // Five buffered rows, then the lane's own.
+    const N: usize = 5;
+    let (_, rows) = gpu.up(&noise(40, (N + 1) * C));
+    let rows64: Vec<f64> = rows.iter().map(|v| f64::from(*v)).collect();
+    let (xb, _) = gpu.up(&rows[N * C..]);
+    let slots = t(gpu.up_i32(&[0]), 1, 1, Dtype::I32);
+    for (dil, out) in [
+        (1usize, ConvOut::Silu),
+        (1, ConvOut::Residual),
+        (1, ConvOut::Plain),
+        (2, ConvOut::Silu),
+    ] {
+        // The history, then the two pages the lane's six tokens lie in, a
+        // token of the plane `C / 2` words.
+        let slab = ((W - 1) * dil + 1) * C;
+        let (page, token) = (4usize, C / 2);
+        let history = noise(50 + dil as u64, slab);
+        let mut words: Vec<u32> = history.iter().map(|v| v.to_bits()).collect();
+        words.resize(3 * slab, 0);
+        for (at, pair) in rows[..N * C].chunks(2).enumerate() {
+            let (tok, word) = (at / token, at % token);
+            words[(1 + tok / page) * slab + (tok % page) * token + word] =
+                u32::from(bf16(pair[0])) | u32::from(bf16(pair[1])) << 16;
+        }
+        let past: Vec<f64> = history.iter().map(|v| f64::from(*v)).collect();
+        for commit in [0usize, 3, N + 1] {
+            let (want_y, want_s) = walk(&past, &rows64, &wr, dil, commit, out);
+            let head = CARRY_HEADER as i32;
+            let mut table = vec![N as i32, N as i32, head, head + N as i32, commit as i32];
+            table.extend(0..N as i32);
+            table.extend([1, 2]);
+            let bank = gpu.up_u32(&words);
+            let y = gpu.zeros(C);
+            let carry = Carry {
+                table: t(gpu.up_i32(&table), table.len(), 1, Dtype::I32),
+                slots,
+                lane0: 0,
+                page_tokens: page as u32,
+                stride_words: slab as u32,
+            };
+            gpu.run(|c| {
+                backend_gpu::kernels_slang::ssm::conv1d::conv1d_carried(
+                    c,
+                    t(xb, 1, C, Dtype::Bf16),
+                    t(wb, C, W, Dtype::Bf16),
+                    &StatePool::bank(t(bank, 3, slab, Dtype::F32), slots),
+                    &carry,
+                    CarryPlane {
+                        at: 0,
+                        row: token as u32,
+                    },
+                    W as u32,
+                    dil as u32,
+                    out,
+                    t(y, 1, C, Dtype::Bf16),
+                    RowSpan { row0: 0, rows: 1 },
+                )
+            });
+            let what = format!("conv1d carried {out:?}, dilation {dil}, commit {commit}");
+            close(&gpu.down(y, C), &want_y[N * C..], &what);
+            close(&gpu.down_f32(bank, slab), &want_s, &what);
         }
     }
 }

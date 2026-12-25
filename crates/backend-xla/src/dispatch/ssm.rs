@@ -153,9 +153,12 @@ impl Run<'_> {
                 coeff: None,
                 conv_width,
                 dilation,
-                epilogue: poem_ir::ConvOut::Silu,
+                epilogue,
                 y,
-            } if self.rs_seat().is_some() => {
+            } if self
+                .rs_seat()
+                .is_some_and(|seat| seat.layout.out_of.contains_key(&y.0)) =>
+            {
                 const OP: &str = "ssm.causal_conv1d_committed";
                 let seat = self.rs_seat().expect("guarded");
                 let ext_x = self.rs_extend(OP, &seat, *x)?;
@@ -180,6 +183,7 @@ impl Run<'_> {
                         bank,
                         *conv_width,
                         *dilation,
+                        *epilogue,
                         ext_y.landing(),
                     )?;
                     l.land(ext_y, yv)?;

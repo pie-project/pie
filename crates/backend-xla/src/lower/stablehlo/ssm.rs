@@ -85,6 +85,16 @@ enum ConvOut {
     Plain,
 }
 
+impl From<poem_ir::ConvOut> for ConvOut {
+    fn from(epilogue: poem_ir::ConvOut) -> Self {
+        match epilogue {
+            poem_ir::ConvOut::Silu => Self::Silu,
+            poem_ir::ConvOut::Residual => Self::Residual,
+            poem_ir::ConvOut::Plain => Self::Plain,
+        }
+    }
+}
+
 impl ConvOut {
     /// A short conv's epilogue: its input added back, or the conv alone.
     const fn short(adds_input: bool) -> Self {
@@ -666,6 +676,7 @@ pub fn causal_conv1d_committed(
     conv_state: Operand,
     conv_width: u32,
     dilation: u32,
+    epilogue: poem_ir::ConvOut,
     y: Landing,
 ) -> Result<(Val, Val), Error> {
     conv(
@@ -680,7 +691,7 @@ pub fn causal_conv1d_committed(
         conv_width,
         dilation,
         y,
-        ConvOut::Silu,
+        epilogue.into(),
     )
 }
 
