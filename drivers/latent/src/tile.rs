@@ -571,19 +571,139 @@ impl ClipTiling {
     }
 }
 
+/// A clip's decode in chunks, as a release whose encoder reads `frames`
+/// pixel frames a chunk and drops the last `dropped` latent frames of each
+/// decodes it (`latent.decode_clip_chunks`): a run of `chunk + overlap`
+/// latent frames every `chunk` (the clip's last repeated past its end),
+/// each decoded alone and its first `pre_pad` frames dropped (the
+/// decoder's own trim); of what a run makes, its first chunk's frames are
+/// the clip's, its first `blend` blended from the frames the run before
+/// it made past its chunk; and past its chunk, `pre_pad` more dropped, the
+/// rest blends into the next run, or ends the clip after the last. A
+/// temporal compression of `period` pixel frames a latent frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipChunks {
+    /// The latent frames from one run's first to the next's.
+    pub chunk: u32,
+    /// The latent frames a run reads past its chunk.
+    pub overlap: u32,
+    /// The latent frames the encoder drops from each chunk.
+    pub dropped: u32,
+    /// The pixel frames a chunk's decode makes before its first.
+    pub pre_pad: u32,
+    /// The pixel frames a run is blended over from the one before it.
+    pub blend: u32,
+    /// The pixel frames a latent frame makes.
+    pub period: u32,
+}
+
+impl ClipChunks {
+    /// The chunked decode `meta` states (`latent.decode_clip_chunks`: the
+    /// pixel `frames` its encoder reads a chunk, the latent frames it
+    /// drops of each, `dropped`), at `period` pixel frames a latent frame:
+    /// the geometry its release derives from them. None where it states
+    /// none.
+    pub fn stated(meta: &Value, period: u32) -> Result<Option<ClipChunks>, String> {
+        let Some(stated) = meta.get("latent").and_then(|l| l.get("decode_clip_chunks")) else {
+            return Ok(None);
+        };
+        let field = |name: &str| -> Result<u32, String> {
+            stated
+                .get(name)
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| format!("`latent.decode_clip_chunks.{name}` is no count: {stated}"))
+        };
+        let (frames, dropped) = (field("frames")?, field("dropped")?);
+        let period = period.max(1);
+        let chunk = frames.div_ceil(period);
+        if frames == 0 || dropped >= chunk {
+            return Err(format!(
+                "`latent.decode_clip_chunks` states chunks of {frames} frames, {dropped} of \
+                 their {chunk} latent frames dropped: no chunk past what it drops"
+            ));
+        }
+        let pre_pad = (period - frames % period) % period;
+        let overlap = (chunk - dropped % chunk) % chunk;
+        Ok(Some(ClipChunks {
+            chunk,
+            overlap,
+            dropped,
+            pre_pad,
+            blend: (overlap * period).saturating_sub(pre_pad),
+            period,
+        }))
+    }
+
+    /// The runs a clip of `frames` latent frames is decoded in, each its
+    /// first latent frame and the latent frames it reads (past the clip,
+    /// its last repeated), in the release's order: the clip and what it
+    /// drops held out to whole chunks, a run a chunk past the first, at
+    /// least one.
+    #[must_use]
+    pub fn runs(&self, frames: u32) -> Vec<(u32, u32)> {
+        let tokens = frames + self.dropped;
+        let n = (tokens.div_ceil(self.chunk) - u32::from(self.dropped > 0)).max(1);
+        (0..n)
+            .map(|i| (i * self.chunk, self.chunk + self.overlap))
+            .collect()
+    }
+
+    /// The pixel frames a run's decode reads out: all it makes.
+    #[must_use]
+    pub fn run_frames(&self) -> u32 {
+        ((self.chunk + self.overlap) * self.period).saturating_sub(self.pre_pad)
+    }
+}
+
+/// How a clip its release reads a run at a time is decoded: frame-wise
+/// ([`ClipTiling`]) or in chunks ([`ClipChunks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipRuns {
+    Framewise(ClipTiling),
+    Chunked(ClipChunks),
+}
+
+impl ClipRuns {
+    /// The runs a clip of `frames` latent frames is decoded in, each its
+    /// first latent frame and its latent frames.
+    #[must_use]
+    pub fn runs(&self, frames: u32) -> Vec<(u32, u32)> {
+        match self {
+            ClipRuns::Framewise(runs) => runs.runs(frames),
+            ClipRuns::Chunked(chunks) => chunks.runs(frames),
+        }
+    }
+
+    /// Whether a clip of `frames` latent frames is read a run at a time:
+    /// a chunked one always (what a run makes is cut as its release cuts
+    /// it), a frame-wise one past one run.
+    #[must_use]
+    pub fn by_runs(&self, frames: u32) -> bool {
+        match self {
+            ClipRuns::Framewise(runs) => runs.runs(frames).len() > 1,
+            ClipRuns::Chunked(_) => true,
+        }
+    }
+}
+
 /// A clip's frames made a run at a time, as its runs' release stitches
-/// them ([`ClipTiling`]), each run handed on as it is decoded, a region of
+/// them ([`ClipRuns`]), each run handed on as it is decoded, a region of
 /// it at a time (a tile's kept part, or the whole frame), its finished
 /// frames written as 8 bits and of the run only what the next run blends
-/// from kept: the last `blend` frames of it as blended (the release's
-/// `blend_t` writes into its run). Every run past the first is without its
-/// first frame, blended over `blend` frames from the run before it, and
-/// cut to its stride's frames (the first run one more); the clip cut to
-/// its frames. A value is rounded to 8 bits once, after its blend, as
+/// from kept. Frame-wise ([`ClipTiling`]): every run past the first
+/// without its first frame, blended over `blend` frames from the run
+/// before it as blended (the release's `blend_t` writes into its run, so
+/// its last `blend` frames are kept), and cut to its stride's frames (the
+/// first run one more). In chunks ([`ClipChunks`]): each run's first
+/// chunk's frames, the first `blend` of them blended from what the run
+/// before made past its chunk (kept as made, `pre_pad` frames dropped
+/// there), the last run's past its chunk after them. The clip cut to its
+/// frames. A value is rounded to 8 bits once, after its blend, as
 /// [`Pixels::rgb8`] rounds it.
 #[derive(Debug, Clone)]
 pub struct Stitcher {
-    runs: ClipTiling,
+    runs: ClipRuns,
     frames: usize,
     plane: usize,
     line: usize,
@@ -605,7 +725,7 @@ impl Stitcher {
     /// pixel, stitched by `runs`.
     #[must_use]
     pub fn new(
-        runs: ClipTiling,
+        runs: ClipRuns,
         frames: usize,
         (height, width, colours): (usize, usize, usize),
     ) -> Stitcher {
@@ -626,21 +746,46 @@ impl Stitcher {
         }
     }
 
-    /// The run's first frame of its own (past the first run, the frame
-    /// its decode makes before is dropped), its frames, and the frames of
-    /// it the clip keeps.
-    fn own(&self) -> (usize, usize, usize) {
-        let skip = usize::from(self.run > 0);
-        let frames = self.made.saturating_sub(skip);
-        let keep = (self.runs.stride * self.runs.period) as usize + usize::from(self.run == 0);
-        (skip, frames, keep.min(frames))
+    /// Of this run, as its kind reads it ([`Own`]).
+    fn own(&self) -> Own {
+        match self.runs {
+            ClipRuns::Framewise(runs) => {
+                let skip = usize::from(self.run > 0);
+                let frames = self.made.saturating_sub(skip);
+                let keep = (runs.stride * runs.period) as usize + usize::from(self.run == 0);
+                let blend = (runs.blend as usize).min(frames);
+                Own {
+                    skip,
+                    frames,
+                    keep: keep.min(frames),
+                    blend,
+                    next: frames - blend,
+                }
+            }
+            ClipRuns::Chunked(chunks) => {
+                let head = (chunks.chunk * chunks.period).saturating_sub(chunks.pre_pad) as usize;
+                let head = head.min(self.made);
+                let past = if chunks.dropped > 0 {
+                    (chunks.chunk * chunks.period) as usize
+                } else {
+                    self.made
+                };
+                Own {
+                    skip: 0,
+                    frames: self.made,
+                    keep: head,
+                    blend: (chunks.blend as usize).min(head),
+                    next: past.min(self.made),
+                }
+            }
+        }
     }
 
     /// The next run, of `made` frames as its decode makes them.
     pub fn begin(&mut self, made: usize) {
         self.made = made;
-        let (_, frames, _) = self.own();
-        self.next_frames = (self.runs.blend as usize).min(frames);
+        let own = self.own();
+        self.next_frames = own.frames - own.next;
         self.next = vec![0.0; self.next_frames * self.plane];
     }
 
@@ -648,8 +793,14 @@ impl Stitcher {
     /// `kept.rows` and `kept.cols`, at `kept.top`, `kept.left` of the
     /// frame.
     pub fn put(&mut self, made: &Pixels, kept: Kept) {
-        let (skip, frames, keep) = self.own();
-        let extent = (self.runs.blend as usize).min(self.tail_frames).min(frames);
+        let Own {
+            skip,
+            frames,
+            keep,
+            blend,
+            next,
+        } = self.own();
+        let extent = blend.min(self.tail_frames);
         let n = kept.cols * made.colours;
         let mut line = vec![0.0f32; n];
         for g in 0..frames.min(made.frames.saturating_sub(skip)) {
@@ -658,7 +809,7 @@ impl Stitcher {
                 ((1.0 - r) as f32, r as f32)
             });
             let tail_at = (self.tail_frames + g).checked_sub(extent);
-            let next_at = (g + self.next_frames).checked_sub(frames);
+            let next_at = g.checked_sub(next);
             let clip_at = (g < keep && self.at + g < self.frames).then_some(self.at + g);
             if clip_at.is_none() && next_at.is_none() {
                 continue;
@@ -688,8 +839,7 @@ impl Stitcher {
 
     /// The run handed on whole.
     pub fn end(&mut self) {
-        let (_, _, keep) = self.own();
-        self.at += keep;
+        self.at += self.own().keep;
         self.tail = std::mem::take(&mut self.next);
         self.tail_frames = self.next_frames;
         self.run += 1;
@@ -699,9 +849,34 @@ impl Stitcher {
     /// as many as its runs made, its frames at most.
     #[must_use]
     pub fn finish(mut self) -> Vec<u8> {
+        // What the last chunked run made past its chunk ends the clip.
+        if matches!(self.runs, ClipRuns::Chunked(_)) {
+            let plane = self.plane;
+            for f in 0..self.tail_frames.min(self.frames.saturating_sub(self.at)) {
+                let from = &self.tail[f * plane..(f + 1) * plane];
+                let at = (self.at + f) * plane;
+                for (b, v) in self.clip[at..at + plane].iter_mut().zip(from) {
+                    *b = (((v + 1.0) * 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+            self.at += self.tail_frames;
+        }
         self.clip.truncate(self.at.min(self.frames) * self.plane);
         self.clip
     }
+}
+
+/// Of a run, as its kind reads it: its first frame of its own (past the
+/// first frame-wise run, the frame its decode makes before it dropped),
+/// its own frames, those of them the clip keeps, those it blends over from
+/// the run before at most, and its first the next run blends from.
+#[derive(Debug, Clone, Copy)]
+struct Own {
+    skip: usize,
+    frames: usize,
+    keep: usize,
+    blend: usize,
+    next: usize,
 }
 
 #[cfg(test)]
@@ -709,6 +884,62 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The clip of `frames` pixel frames `chunks` stitches its runs into,
+    /// every run held whole in f32 at once (what [`Stitcher`] makes a run
+    /// at a time is checked against it): each run's first
+    /// chunk's frames, the first `blend` of them blended from what the run
+    /// before made past its chunk (`pre_pad` frames dropped there, as at
+    /// its start), the last run's past its chunk after them; cut to
+    /// `frames`.
+    fn stitch_chunks(chunks: &ClipChunks, runs: Vec<Pixels>, frames: usize) -> Pixels {
+        let Some((height, width, colours)) = runs.first().map(|r| (r.height, r.width, r.colours))
+        else {
+            return Pixels {
+                frames: 0,
+                height: 0,
+                width: 0,
+                colours: 0,
+                values: Vec::new(),
+            };
+        };
+        let plane = height * width * colours;
+        let head = (chunks.chunk * chunks.period).saturating_sub(chunks.pre_pad) as usize;
+        let past = (chunks.chunk * chunks.period) as usize;
+        let mut values = Vec::with_capacity(plane * frames);
+        let mut before: Option<Vec<f32>> = None;
+        for run in runs {
+            let made = run.values.len() / plane.max(1);
+            let mut first = run.values[..plane * head.min(made)].to_vec();
+            if let Some(tail) = &before {
+                let extent = (chunks.blend as usize)
+                    .min(tail.len() / plane.max(1))
+                    .min(head.min(made));
+                let from = tail.len() / plane.max(1) - extent;
+                for x in 0..extent {
+                    let r = x as f64 / extent as f64;
+                    let (wa, wb) = ((1.0 - r) as f32, r as f32);
+                    for k in 0..plane {
+                        let at = x * plane + k;
+                        first[at] = tail[(from + x) * plane + k] * wa + first[at] * wb;
+                    }
+                }
+            }
+            values.extend_from_slice(&first);
+            before = (chunks.dropped > 0).then(|| run.values[plane * past.min(made)..].to_vec());
+        }
+        if let Some(tail) = before {
+            values.extend_from_slice(&tail);
+        }
+        values.truncate(plane * frames);
+        Pixels {
+            frames: values.len() / plane.max(1),
+            height,
+            width,
+            colours,
+            values,
+        }
+    }
 
     /// The clip of `frames` pixel frames `runs_of` stitches its runs into,
     /// every run held whole in f32 at once: every run past the first
@@ -759,6 +990,68 @@ mod tests {
             colours,
             values,
         }
+    }
+
+    /// MiniMax H3's chunked decode as its release reads it (diffusers
+    /// autoencoder_kl_minimax_h3.py:604-610 the geometry of `clip_length`
+    /// 17 and `token_drop` 3, :804-853 `_decode`): runs of 7 latent frames
+    /// every 5, each run's frames past its pre-pad of 3 its first 17 the
+    /// clip's, then 3 dropped and the last 5 blended into the next run's
+    /// first. Each frame here is its run's first latent frame times 1000
+    /// plus the frame's index in what the run's decode made before its
+    /// pre-pad was dropped; the frames are the release's `_decode` run over
+    /// the same.
+    #[test]
+    fn a_clip_is_decoded_in_chunks_as_its_release_reads_it() {
+        let meta = json!({"latent": {"decode_clip_chunks": {"frames": 17, "dropped": 3}}});
+        let h3 = ClipChunks::stated(&meta, 4).unwrap().unwrap();
+        assert_eq!(
+            (h3.chunk, h3.overlap, h3.pre_pad, h3.blend, h3.run_frames()),
+            (5, 2, 3, 5, 25)
+        );
+        assert_eq!(h3.runs(2), [(0, 7)], "a clip under one chunk is one run");
+        assert_eq!(h3.runs(7), [(0, 7)]);
+        assert_eq!(h3.runs(12), [(0, 7), (5, 7)]);
+        assert_eq!(h3.runs(17), [(0, 7), (5, 7), (10, 7)]);
+        let decoded = |latents: u32| {
+            let made: Vec<Pixels> = (h3.runs(latents).iter())
+                .map(|&(start, _)| Pixels {
+                    frames: 25,
+                    height: 1,
+                    width: 1,
+                    colours: 1,
+                    values: (0..25).map(|t| (1000 * start + t + 3) as f32).collect(),
+                })
+                .collect();
+            let frames = 5 + (latents as usize - 2) / 5 * 17;
+            stitch_chunks(&h3, made, frames).values
+        };
+        let own: Vec<f32> = (3..20).chain(23..28).map(|v| v as f32).collect();
+        assert_eq!(decoded(7), own, "one run keeps its 17 and its last 5");
+        let twelve = decoded(12);
+        assert_eq!(twelve.len(), 39);
+        assert_eq!(twelve[..17], own[..17]);
+        let blended = [23.0, 1020.0, 2017.0, 3014.0, 4011.0];
+        for (got, want) in twelve[17..22].iter().zip(blended) {
+            assert!((got - want).abs() < 1e-3, "{got} against {want}");
+        }
+        let second: Vec<f32> = (5008..5020).chain(5023..5028).map(|v| v as f32).collect();
+        assert_eq!(twelve[22..], second[..]);
+        let seventeen = decoded(17);
+        assert_eq!(seventeen.len(), 56);
+        let blended = [5023.0, 6020.0, 7017.0, 8014.0, 9011.0];
+        for (got, want) in seventeen[34..39].iter().zip(blended) {
+            assert!((got - want).abs() < 1e-3, "{got} against {want}");
+        }
+        assert_eq!(seventeen[39], 10008.0);
+        assert_eq!(seventeen[55], 10027.0);
+        assert!(
+            ClipChunks::stated(&json!({"latent": {}}), 4)
+                .unwrap()
+                .is_none()
+        );
+        let past = json!({"latent": {"decode_clip_chunks": {"frames": 17, "dropped": 5}}});
+        assert!(ClipChunks::stated(&past, 4).is_err());
     }
 
     /// HunyuanVideo's temporal tiled decode as its maker's code reads it
@@ -872,27 +1165,48 @@ mod tests {
     /// A run at a time, a region of it at a time, the stitched clip's
     /// bytes are those of the clip stitched from every run held whole:
     /// HunyuanVideo's maker's runs over 33 and 25 latent frames (a short
-    /// last run, and one of a single latent frame), its port's over 5, each
-    /// frame handed on in four regions of unequal sides.
+    /// last run, and one of a single latent frame), its port's over 5 and 9,
+    /// MiniMax H3's chunks over 2, 7, 12 and 17; each frame handed on in
+    /// four regions of unequal sides.
     #[test]
     fn a_clip_stitched_a_run_at_a_time_is_the_clip_stitched_whole() {
-        let maker = ClipTiling::stated(
-            &json!({"latent": {"decode_clip_tile": {"latents": 16, "stride": 12, "blend": 16}}}),
+        let framewise = |latents: u32, stride: u32, blend: u32| {
+            let meta = json!({"latent": {"decode_clip_tile":
+                {"latents": latents, "stride": stride, "blend": blend}}});
+            ClipTiling::stated(&meta, 4).unwrap()[0]
+        };
+        let (maker, port) = (framewise(16, 12, 16), framewise(4, 3, 4));
+        let h3 = ClipChunks::stated(
+            &json!({"latent": {"decode_clip_chunks": {"frames": 17, "dropped": 3}}}),
             4,
         )
-        .unwrap()[0];
-        let port = ClipTiling::stated(
-            &json!({"latent": {"decode_clip_tile": {"latents": 4, "stride": 3, "blend": 4}}}),
-            4,
-        )
-        .unwrap()[0];
+        .unwrap()
+        .unwrap();
         let (height, width) = (5, 7);
-        for (runs, latents) in [(maker, 33), (maker, 25), (port, 5), (port, 9)] {
+        let mut cases: Vec<(ClipRuns, u32)> = [(maker, 33), (maker, 25), (port, 5), (port, 9)]
+            .map(|(runs, latents)| (ClipRuns::Framewise(runs), latents))
+            .to_vec();
+        cases.extend([2, 7, 12, 17].map(|latents| (ClipRuns::Chunked(h3), latents)));
+        for (runs, latents) in cases {
             let made: Vec<Pixels> = (runs.runs(latents).iter().enumerate())
-                .map(|(i, &(_, n))| noisy(((n - 1) * 4 + 1) as usize, (height, width), i as u64))
+                .map(|(i, &(_, n))| {
+                    let frames = match runs {
+                        ClipRuns::Framewise(_) => (n - 1) * 4 + 1,
+                        ClipRuns::Chunked(chunks) => chunks.run_frames(),
+                    };
+                    noisy(frames as usize, (height, width), i as u64)
+                })
                 .collect();
-            let frames = ((latents - 1) * 4 + 1) as usize;
-            let whole = stitch(&runs, made.clone(), frames).rgb8();
+            let (frames, whole) = match runs {
+                ClipRuns::Framewise(runs) => {
+                    let frames = ((latents - 1) * 4 + 1) as usize;
+                    (frames, stitch(&runs, made.clone(), frames).rgb8())
+                }
+                ClipRuns::Chunked(chunks) => {
+                    let frames = 5 + (latents as usize - 2) / 5 * 17;
+                    (frames, stitch_chunks(&chunks, made.clone(), frames).rgb8())
+                }
+            };
             let mut stitched = Stitcher::new(runs, frames, (height, width, 3));
             for run in &made {
                 stitched.begin(run.frames);
@@ -924,8 +1238,8 @@ mod tests {
                 stitched.end();
             }
             let bytes = stitched.finish();
-            assert_eq!(bytes.len(), whole.len(), "{latents} latent frames");
-            assert!(bytes == whole, "{latents} latent frames: the bytes differ");
+            assert_eq!(bytes.len(), whole.len(), "{runs:?} over {latents}");
+            assert!(bytes == whole, "{runs:?} over {latents}: the bytes differ");
         }
     }
 

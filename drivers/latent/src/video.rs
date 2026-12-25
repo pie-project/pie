@@ -8,8 +8,9 @@
 //! `frame_period`, by default `temporal_compression`; by default four latent
 //! frames' worth); `width` and `height`, or `size` (`WIDTHxHEIGHT`), each
 //! rounded down to the latent's grid (by default 832x480), a clip past what
-//! the decode states it makes at once (`decode_frames` latent frames,
-//! `decode_pixels` a side) refused ([`within_decode`]); `fps`, what the
+//! the decode states it makes at once (`decode_frames` latent frames, where
+//! it is not read in chunks; `decode_pixels` a side) refused
+//! ([`within_decode`]); `fps`, what the
 //! clip is played at (by default the latent's `fps`, else 24); `steps` and
 //! `guidance` (by default the model's `sampling`); `seed` (0); and
 //! `response_format`: `mp4` (H.264, the default), `y4m`, or `png`, every
@@ -43,7 +44,10 @@
 //! stream, grouped with the clip's ([`decode_streams`]); `pixels` is read
 //! from the clip's lane. A frame wider than one fire of the decode seats
 //! is decoded a tile at a time, every pass of the clip a tile, where the
-//! model's meta states its release's tiling ([`crate::tile`]). A sample
+//! model's meta states its release's tiling ([`crate::tile`]). A clip its
+//! release decodes a run of latent frames at a time, frame-wise
+//! (`latent.decode_clip_tile`) or in chunks (`latent.decode_clip_chunks`),
+//! is decoded in its runs, stitched as the release stitches them. A sample
 //! beside the clip that the meta names the clip's sound (`latent.sound`,
 //! [`SoundDecode`]) is decoded by the reading it names into the clip's
 //! sound track, which an `mp4` reply carries (a `y4m` or `png` reply has
@@ -987,11 +991,15 @@ pub async fn generate(
     let (width, height) = clip_size(req, stated);
     let mut width = (width / sc).max(1) * sc;
     let mut height = (height / sc).max(1) * sc;
+    // A clip its release decodes in chunks is read so at any length; else
+    // past what its decode makes at once it is refused.
+    let chunks =
+        tile::ClipChunks::stated(&inferlet::model::meta_value()?, space.temporal_compression)?;
     within_decode(
         lt,
         width,
         height,
-        stated_count("decode_frames")?,
+        stated_count("decode_frames")?.filter(|_| chunks.is_none()),
         stated_count("decode_pixels")?,
     )?;
     let (mut lh, mut lw) = (height / sc, width / sc);
@@ -1131,19 +1139,32 @@ pub async fn generate(
         .find(|i| i.name == "latents")
         .and_then(|i| i.rows.and_then(model::RowCount::most));
     let tiling = tile::Tiling::stated(&inferlet::model::meta_value()?, sc)?;
-    // A VAE without state its release reads frame-wise is read a run of
-    // latent frames at a time ([`tile::ClipTiling`]); one with state is
-    // read a period a pass whatever its release states.
-    // Of the runs it states, the first whose widest run one fire seats, a
-    // tile's latents a latent frame (a frame's where no tile is stated):
-    // the load chooses, not the clip.
+    // A VAE without state its release reads a run at a time is read so:
+    // in chunks ([`tile::ClipChunks`]), or frame-wise
+    // ([`tile::ClipTiling`]); one with state is read a period a pass
+    // whatever its release states.
+    // Of the frame-wise runs it states, the first whose widest run one fire
+    // seats, a tile's latents a latent frame (a frame's where no tile is
+    // stated): the load chooses, not the clip.
     let stated_runs = tile::ClipTiling::stated(
         &inferlet::model::meta_value()?,
         grid.frame_period / grid.latent_period.max(1),
     )?;
+    if chunks.is_some() && !stated_runs.is_empty() {
+        return Err(
+            "the meta states its clip decoded both in chunks and frame-wise \
+             (`latent.decode_clip_chunks`, `latent.decode_clip_tile`)"
+                .into(),
+        );
+    }
     let per = tiling.map_or(lh * lw, |t| t.latents());
-    let clip_tiling =
-        tile::ClipTiling::first_seated(&stated_runs, one_fire, per).filter(|_| !vae.state);
+    let clip_tiling = chunks
+        .map(tile::ClipRuns::Chunked)
+        .or_else(|| {
+            tile::ClipTiling::first_seated(&stated_runs, one_fire, per)
+                .map(tile::ClipRuns::Framewise)
+        })
+        .filter(|_| !vae.state);
     let least = stated_count("decode_frames")?.unwrap_or(0);
     let widest_pass = |l: u32, f: u32| match clip_tiling {
         Some(runs) => (runs.runs(l).iter())
@@ -1342,7 +1363,7 @@ pub async fn generate(
     // as a clip of its own, a row of its tiles (where its meta tiles a
     // frame past one fire) as many a fire as the fire seats, its frames
     // stitched as the release stitches them.
-    if let Some(runs) = clip_tiling.filter(|runs| runs.runs(lt).len() > 1) {
+    if let Some(runs) = clip_tiling.filter(|runs| runs.by_runs(lt)) {
         let widest = widest_pass(lt, frames);
         let space = tiling
             .filter(|t| t.always || one_fire.is_some_and(|most| widest * lh * lw > most))
@@ -1367,7 +1388,10 @@ pub async fn generate(
         let shape = (height as usize, width as usize, 3);
         let mut stitched = tile::Stitcher::new(runs, frames as usize, shape);
         for (start, n) in runs.runs(lt) {
-            let (latent, pixel) = grid.run_pass(n, least);
+            let (latent, pixel) = match runs {
+                tile::ClipRuns::Framewise(_) => grid.run_pass(n, least),
+                tile::ClipRuns::Chunked(chunks) => (n.max(least), chunks.run_frames()),
+            };
             stitched.begin(pixel as usize);
             let rows = space.map_or_else(|| vec![vec![whole]], |t| t.tiles(lh, lw));
             let mut above: Option<Vec<tile::Pixels>> = None;
