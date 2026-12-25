@@ -17,6 +17,9 @@ pub enum Role {
 
     Ba,
 
+    /// A gated delta product's `[g | beta]`, buffered as its scan reads it.
+    Gates,
+
     KdaF,
 
     KdaB,
@@ -171,14 +174,6 @@ impl Layout {
         }
         for node in &trace.nodes {
             match &node.op {
-                Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => {
-                    return Err(Fault::Unbound {
-                        what: format!(
-                            "ssm.gated_delta of {householder} updates a row, whose buffered rows \
-                             this backend lays no planes for"
-                        ),
-                    });
-                }
                 Operation::Ssm(Ssm::GatedDelta {
                     gates,
                     state,
@@ -186,12 +181,17 @@ impl Layout {
                     v_heads,
                     k_dim,
                     v_dim,
+                    householder,
                     y,
                     ..
                 }) => {
                     let cache = cache_of(trace, *state)?;
                     let _ = k_heads;
-                    gates_cache.insert(gates.0, cache);
+                    if *householder > 1 {
+                        plane(&mut layout, cache, Role::Gates, *gates)?;
+                    } else {
+                        gates_cache.insert(gates.0, cache);
+                    }
                     region(&mut layout, cache, "scan", *y)?;
                     layout.work_elems = layout
                         .work_elems
