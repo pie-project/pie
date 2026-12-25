@@ -399,7 +399,9 @@ impl Shell {
     pub(crate) fn preseat_weights(&mut self, filed: bool, copied: bool) -> crate::Result<()> {
         self.preseated_as = Some((filed, copied));
         if filed {
-            self.pools.file_weights();
+            let tier = self.weights.experts();
+            let reads = tier.and_then(crate::experts::Tier::first_reads);
+            self.pools.file_weights(reads);
         }
         match self.pools.preseat_plan() {
             Some(plan) => {

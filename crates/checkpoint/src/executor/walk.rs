@@ -23,6 +23,7 @@ use crate::codec::rows::{EncodeOperand, EncodeRow, Fp8Blocks, encode_rows, fp8_b
 use crate::consume::SourceLedger;
 use crate::error::Error;
 use crate::executor::arena::{ArenaBacking, ArenaSpan, TileMapOp};
+use crate::executor::digests::Digests;
 use crate::executor::sink::TensorSink;
 use crate::plan::index::{PlanIndex, instr_by_id};
 use crate::plan::{
@@ -235,6 +236,10 @@ pub(super) fn run(
             (file.id.0, path)
         })
         .collect::<HashMap<_, _>>();
+    let digests = files
+        .iter()
+        .filter_map(|(&id, path)| Some((id, Digests::of(path, planned_reads(plan, id))?)))
+        .collect();
     let arena_len = if stream {
         0
     } else {
@@ -259,6 +264,7 @@ pub(super) fn run(
         plan,
         index: PlanIndex::new(plan),
         files,
+        digests,
         arena,
         buffers: HashMap::new(),
         sink,
@@ -274,6 +280,9 @@ pub(super) fn run(
         blob_stats: super::BlobStats::default(),
     };
     executor.execute()?;
+    for digests in executor.digests.values() {
+        digests.finish()?;
+    }
     executor.arena.finish()?;
     if let Some(reads) = reads {
         *reads = executor.split.rates();
@@ -282,6 +291,22 @@ pub(super) fn run(
         *stats = executor.blob_stats;
     }
     Ok(())
+}
+
+/// What `plan` reads of file `id`.
+fn planned_reads(plan: &LoadPlan, id: u32) -> crate::file::serve::Reads {
+    let sources = plan.instrs.iter().filter_map(|instr| match instr {
+        StorageInstr::ExtentWrite { source, .. }
+        | StorageInstr::BulkExtentWrite { source, .. }
+        | StorageInstr::GatherWrite { source, .. } => Some(source),
+        StorageInstr::TileMap { source, .. } => source.as_ref(),
+        _ => None,
+    });
+    let runs = sources
+        .filter(|source| source.file_id.0 == id)
+        .filter_map(crate::consume::physical_range)
+        .map(|(start, end)| start..end);
+    crate::file::serve::Reads::of(runs.collect())
 }
 
 fn last_uses(plan: &LoadPlan) -> Result<HashMap<BufferId, usize>, Error> {
@@ -433,6 +458,8 @@ struct Walk<'a, 'p> {
     plan: &'a LoadPlan,
     index: PlanIndex,
     files: HashMap<u32, PathBuf>,
+    /// What each file states of its blocks, where it states digests.
+    digests: HashMap<u32, Digests>,
     arena: &'p mut dyn ArenaBacking,
     buffers: HashMap<BufferId, BufferLoc>,
     sink: &'p mut dyn TensorSink,
@@ -1284,6 +1311,10 @@ impl Walk<'_, '_> {
             .ok_or_else(|| invalid(format!("plan references unknown file id {file_id}")))?;
         let len = out.len();
         let span = len as u64;
+        let digests = self.digests.get(&file_id);
+        if let Some(digests) = digests.filter(|_| ztensor::memfs::is_mounted(path)) {
+            return digests.read(offset, out, 1);
+        }
         if let Some(mounted) = ztensor::memfs::len(path) {
             ztensor::memfs::read(path, offset, out).ok_or_else(|| {
                 invalid(format!(
@@ -1302,8 +1333,17 @@ impl Walk<'_, '_> {
 
         let started = std::time::Instant::now();
         #[cfg(unix)]
+        let workers = self.split.workers(len);
+        #[cfg(not(unix))]
+        let workers = 1;
+        if let Some(digests) = digests {
+            digests.read(offset, out, workers)?;
+            self.split.observe(len, workers, started.elapsed());
+            self.release_if_spent(&file, path, offset, span);
+            return Ok(());
+        }
+        #[cfg(unix)]
         {
-            let workers = self.split.workers(len);
             if workers > 1 {
                 use std::os::unix::fs::FileExt;
                 let chunk = len.div_ceil(workers);

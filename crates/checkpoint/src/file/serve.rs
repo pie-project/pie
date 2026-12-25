@@ -196,6 +196,34 @@ impl Artifact {
         self.hash(&work)
     }
 
+    /// Verifies `blocks`, each an object and which of its blocks.
+    pub fn verify_blocks(&self, blocks: &[(&str, u64)]) -> Result<(), Error> {
+        let mut work = Vec::with_capacity(blocks.len());
+        for &(object, which) in blocks {
+            let bytes = self.object(object)?;
+            let table = self.blocks(object)?;
+            let piece = table
+                .span(which)
+                .zip(table.digest(which))
+                .and_then(|(span, stated)| {
+                    let run = usize::try_from(span.start).ok()?..usize::try_from(span.end).ok()?;
+                    Some((bytes.get(run)?, span, stated))
+                });
+            let Some((bytes, span, stated)) = piece else {
+                return Err(Error::Internal(format!("{object:?} has no block {which}")));
+            };
+            work.push(Work {
+                object,
+                algorithm: table.algorithm(),
+                which,
+                span,
+                bytes,
+                stated,
+            });
+        }
+        self.hash(&work)
+    }
+
     pub fn verify_all(&self) -> Result<(), Error> {
         let sequence = self.sequence();
         self.verify(&sequence)?;
@@ -305,19 +333,72 @@ struct Work<'a> {
 
 impl Work<'_> {
     fn refusal(&self, path: &Path, found: &[u8]) -> String {
-        format!(
-            "the serving artifact {} states {} {} for block {} of {:?} (bytes {}..{}), \
-             whose bytes hash to {}",
-            path.display(),
-            self.algorithm.as_str(),
-            hex(self.stated),
-            self.which,
+        let (algorithm, which) = (self.algorithm, self.which);
+        refusal(
+            path,
             self.object,
-            self.span.start,
-            self.span.end,
-            hex(found),
+            which,
+            &self.span,
+            algorithm,
+            self.stated,
+            found,
         )
     }
+}
+
+/// The runs a load reads of a file, joined across gaps under a page: padding
+/// between planes, which a read of the ones beside it brings in.
+pub struct Reads(Vec<Range<u64>>);
+
+impl Reads {
+    #[must_use]
+    pub fn of(mut runs: Vec<Range<u64>>) -> Reads {
+        const PAGE: u64 = 4096;
+        runs.retain(|run| !run.is_empty());
+        runs.sort_by_key(|run| run.start);
+        let mut joined: Vec<Range<u64>> = Vec::new();
+        for run in runs {
+            match joined.last_mut() {
+                Some(last) if run.start < last.end + PAGE => last.end = last.end.max(run.end),
+                _ => joined.push(run),
+            }
+        }
+        Reads(joined)
+    }
+
+    /// Whether the load reads all of `block`; none where it reads none of it.
+    #[must_use]
+    pub fn whole(&self, block: &Range<u64>) -> Option<bool> {
+        const PAGE: u64 = 4096;
+        let run = self
+            .0
+            .get(self.0.partition_point(|run| run.end <= block.start))?;
+        let whole = run.start < block.start + PAGE && block.end < run.end + PAGE;
+        (run.start < block.end).then_some(whole)
+    }
+}
+
+/// What a block whose bytes are not the ones its artifact states is refused
+/// with.
+pub(crate) fn refusal(
+    path: &Path,
+    object: &str,
+    which: u64,
+    span: &Range<u64>,
+    algorithm: DigestAlgorithm,
+    stated: &[u8],
+    found: &[u8],
+) -> String {
+    format!(
+        "the serving artifact {} states {} {} for block {which} of {object:?} (bytes {}..{}), \
+         whose bytes hash to {}",
+        path.display(),
+        algorithm.as_str(),
+        hex(stated),
+        span.start,
+        span.end,
+        hex(found),
+    )
 }
 
 /// Whether the file at `path` is a `.zt` container, its tensors bound by

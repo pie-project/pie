@@ -339,6 +339,8 @@ fn restore_from_checkpoint(
         .mapped_layout()
         .iter()
         .map(|(param, _, _, _)| u32::try_from(*param).unwrap_or(u32::MAX))
+        // One copied out later is checked then (`FirstReads`).
+        .filter(|param| !plan.filed(*param as usize))
         .collect();
     let mut hashed = device_params;
     hashed.extend(mapped);
@@ -748,14 +750,28 @@ impl Weights {
                 plan: &plan,
                 places: &places,
                 index: &index,
-                landed: vec![false; places.len()],
+                landed: (0..places.len()).map(|at| plan.mapped(at)).collect(),
             };
 
             // Every tensor is published as it lands, so none is held past
             // its last use: the walk holds what the plan's transforms keep
             // live (each buffer until its last use), never a host image of
             // the whole model.
-            let streaming = compile_streaming(&metadata, contract, target)?;
+            // A plane left in the file is not read here: one the pool holds
+            // is checked as it is copied out (`FirstReads`), one the device
+            // reads in place now.
+            let mut landed_contract = contract.clone();
+            landed_contract.tensors.retain(|tensor| {
+                !(index.get(tensor.name.as_str())).is_some_and(|&at| plan.mapped(at))
+            });
+            let streaming = compile_streaming(&metadata, &landed_contract, target)?;
+            if let Some(serving) = serving.as_ref() {
+                let in_place: Vec<u32> = (0..places.len())
+                    .filter(|&at| plan.mapped(at) && !plan.filed(at))
+                    .filter_map(|at| u32::try_from(at).ok())
+                    .collect();
+                serving.verify_planes(&in_place).map_err(Fault::Residency)?;
+            }
             let landing_started = std::time::Instant::now();
             let mut reads = known.map_or_else(checkpoint::executor::ReadRates::default, |known| {
                 checkpoint::executor::ReadRates {
@@ -1953,10 +1969,6 @@ impl TensorSink for Landing<'_> {
                 bytes.len(),
                 place.bytes
             )));
-        }
-        if self.plan.mapped(at) {
-            self.landed[at] = true;
-            return Ok(());
         }
         let streamed = self.plan.pinned(at);
         match self.experts.filter(|_| streamed) {

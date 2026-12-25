@@ -138,6 +138,51 @@ fn serving_artifact_every_case() {
     every_plane_reads_back_as_the_bytes_that_were_written();
     a_flipped_byte_is_named_by_its_object_and_its_block();
     a_chunked_mount_is_verified_across_its_seams();
+    a_walk_checks_what_it_reads();
+}
+
+/// A walk reads planes in any order and refuses a block that is not the one
+/// its artifact states; one it reads part of it does not check.
+fn a_walk_checks_what_it_reads() {
+    use checkpoint::contract::{Expr, ModelContract, TensorContract};
+    let fixture = Fixture::blocked("walk", 4096);
+    let bank = "layer.0.expert_down_bank";
+    let scales = format!("{bank}.scales");
+    let walk = |names: &[&str]| {
+        let metadata = checkpoint::file::zt::parse(&fixture.path).unwrap();
+        let read = |name: &&str| {
+            let plane = metadata.tensor_by_name(name).unwrap();
+            let (shape, encoding) = (plane.shape.clone(), plane.encoding.clone());
+            TensorContract::new(*name, Expr::Src((*name).to_string()), shape, encoding)
+        };
+        let contract = ModelContract {
+            alignment: 256,
+            tensors: names.iter().map(read).collect(),
+            ..ModelContract::default()
+        };
+        let target = checkpoint::plan::StorageTarget::default();
+        let plan = checkpoint::plan::compile_streaming(&metadata, &contract, target).unwrap();
+        let mut sink = checkpoint::executor::sink::MemorySink::default();
+        checkpoint::executor::Execution::new(&plan, &fixture.dir)
+            .streaming()
+            .sink(&mut sink)
+            .run()
+            .map(|_| sink.tensors)
+    };
+    for names in [["embed", bank, &scales], [&scales, bank, "embed"]] {
+        let read = walk(&names).unwrap();
+        assert!(read["embed"] == fixture.embed && read[bank] == fixture.codes);
+        assert_eq!(read[&scales], fixture.scales);
+    }
+    flip(&fixture.path, bank, BLOCK + 5);
+    walk(&["embed", bank]).unwrap();
+    for names in [[bank, &scales], [&scales, bank]] {
+        let why = walk(&names).unwrap_err().to_string();
+        assert!(
+            why.contains("block 1 of \"layer.0.expert_down_bank\""),
+            "{why}"
+        );
+    }
 }
 
 fn a_chunked_mount_is_verified_across_its_seams() {
