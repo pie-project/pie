@@ -11354,7 +11354,15 @@
             "runs": [
               [
                 {
-                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.<|end|><|user|>"
+                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft. "
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|user|>"
                 },
                 {
                   "slot": "user",
@@ -11371,7 +11379,15 @@
             "runs": [
               [
                 {
-                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.<|end|><|user|>"
+                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft. "
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|user|>"
                 },
                 {
                   "slot": "user",
@@ -11388,7 +11404,15 @@
             "runs": [
               [
                 {
-                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.<|end|><|user|>"
+                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft. "
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|user|>"
                 },
                 {
                   "slot": "user",
