@@ -100,12 +100,54 @@ impl Meta {
         }
     }
 
-    /// The clip `samples`, at [`Meta::rate`], as the speech model reads it,
-    /// `text` what it says.
+    /// The samples, at [`Meta::rate`], of the shortest clip it hears and of
+    /// the longest, where a pass holds `rows` (0 bounds none): the frames of
+    /// a clip read in stages each read every other, so they ride one pass.
+    #[must_use]
+    pub fn bounds(&self, rows: u32) -> (usize, usize) {
+        match &self.reads {
+            Reads::Speaker { speaker } => {
+                let mel = &speaker.mel;
+                (mel.window + (speaker.stride - 1) * mel.hop, usize::MAX)
+            }
+            Reads::Staged(by) => {
+                let least = by.least_seconds * by.resample.from as f32;
+                let rows = if rows == 0 { usize::MAX } else { rows as usize };
+                let most = by.most_frames.min(rows) * by.frame_samples;
+                (least.ceil() as usize, most)
+            }
+        }
+    }
+
+    /// Why a clip of `samples` is none it hears, of its [`Meta::bounds`].
+    #[must_use]
+    pub fn refusal(&self, samples: usize, (least, most): (usize, usize)) -> Option<String> {
+        let seconds = |samples: usize| samples as f32 / self.rate() as f32;
+        let said = |bound: String| {
+            let of = seconds(samples);
+            Some(format!(
+                "{of:.1} s long, and this deployment hears one of {bound}"
+            ))
+        };
+        if samples < least {
+            return said(format!("{:.2} s or more", seconds(least)));
+        }
+        if samples > most {
+            // Rounded down: a clip as long as it says is heard.
+            return said(format!(
+                "at most {:.1} s",
+                (seconds(most) * 10.0).floor() / 10.0
+            ));
+        }
+        None
+    }
+
+    /// The clip `samples`, at [`Meta::rate`] and within [`Meta::bounds`], as
+    /// the speech model reads it, `text` what it says.
     ///
     /// # Errors
     ///
-    /// A clip shorter or longer than it takes, or a fire the runtime refuses.
+    /// A clip too short, or a fire the runtime refuses.
     pub async fn hear(&self, samples: &[f32], text: &str) -> Result<Heard> {
         for marker in self.prompt.iter().filter(|part| !part.starts_with('{')) {
             one(marker)?;
@@ -181,15 +223,7 @@ fn pooled(hidden: &[f32], scores: &[f32], width: usize) -> Vec<f32> {
 impl Staged {
     /// The rows heard of `samples`, and their width.
     async fn hear(&self, samples: &[f32], pipe: &Pipeline) -> Result<(Vec<f32>, usize)> {
-        let seconds = samples.len() as f32 / self.resample.from as f32;
         let frames = samples.len().div_ceil(self.frame_samples);
-        if seconds < self.least_seconds || frames > self.most_frames {
-            let most = self.most_frames * self.frame_samples / self.resample.from;
-            return Err(format!(
-                "the clip is {seconds:.1} s long, and the model takes one of {} to {most} s",
-                self.least_seconds
-            ));
-        }
         let mut rows = self.resampled(samples, frames);
         for Stage { reading, ahead } in &self.stages {
             rows = whole(reading, &rows, *ahead, pipe).await?;
@@ -301,5 +335,28 @@ mod tests {
         assert_eq!(cuts, [(0, 6, 4), (4, 10, 10)]);
         assert_eq!(passes(10, 0, 9), Some(vec![(0, 10, 10)]));
         assert_eq!(passes(10, 6, 10), None);
+    }
+
+    /// A clip past the frames a pass holds is refused before a fire, by the
+    /// seconds the deployment hears.
+    #[test]
+    fn a_clip_longer_than_a_pass_is_refused_by_its_seconds() {
+        let meta: Meta = serde_json::from_str(
+            r#"{"input": "clip", "prompt": ["{heard}"], "stages": [], "frames": "f",
+                "rows": "r", "group": 2, "frame_samples": 2940, "least_seconds": 1.0,
+                "resample": {"from": 44100, "to": 44160, "zeros": 16, "rolloff": 0.99},
+                "most_frames": 1024}"#,
+        )
+        .unwrap();
+        let bounds = meta.bounds(256);
+        assert_eq!(bounds, (44100, 256 * 2940));
+        assert_eq!(meta.refusal(256 * 2940, bounds), None);
+        let why = meta.refusal(1_045_170, bounds).unwrap();
+        assert_eq!(
+            why,
+            "23.7 s long, and this deployment hears one of at most 17.0 s"
+        );
+        assert_eq!(meta.refusal(1_045_170, meta.bounds(0)), None);
+        assert!(meta.refusal(4410, bounds).is_some());
     }
 }

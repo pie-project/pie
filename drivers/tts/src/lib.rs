@@ -411,6 +411,11 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
                 hear::held(clip.readings(), &meta.codec.release).map_err(unread)?;
                 let (samples, rate, text) = stated_clip(&ask.voice, &args)?;
                 let samples = media::clip::resample(&samples, rate, clip.rate());
+                let bounds = clip.bounds(inferlet::model::max_pass_rows());
+                if let Some(why) = clip.refusal(samples.len(), bounds) {
+                    let why = format!("the clip of the voice `{}` is {why}", ask.voice);
+                    return Err(ApiError::openai(why, Some("voice")));
+                }
                 let heard = clip.hear(&samples, text).await;
                 Some(heard.map_err(ApiError::openai_server)?)
             }

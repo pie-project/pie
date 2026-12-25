@@ -378,6 +378,11 @@ def clip_reading(i):
     """The reading of the clip encoder's stage `i`."""
     return "clip.{}".format(i)
 
+def clip_frames(c):
+    """The most frames a clip is heard for: what the rows of the encoder's
+    first stage, a patch of samples each, hold in the context."""
+    return c.context * c.clip.stages[0][1] // 2944
+
 def clip_layer(d):
     """A pre-norm layer over a clip's frames, each reading all of them: its
     queries and keys normed by head, the queries then scaled by the head's
@@ -502,6 +507,11 @@ def zonos3(c):
     meta = {"context": c.context}
     if s.codec != None:
         meta = dict(meta, **speech_meta(c, s.clip != None))
+    if s.clip != None and c.clip != None:
+        # Every frame of a clip reads every other (`clip.frames`), 15 a
+        # second: no fire cuts one of 30 s. A deployment whose fires are
+        # wider hears a longer one, up to `most_frames`.
+        meta["fire_rows"] = min(clip_frames(c), 30 * 15)
 
     # Imported to `target`: under 4-bit codes the dense group stays at the
     # compute dtype.
@@ -625,8 +635,7 @@ def speech_meta(c, hears):
             "frame_samples": 2940,
             "resample": {"from": 44100, "to": 44160, "zeros": 16, "rolloff": 0.99},
             "least_seconds": 1.0,
-            # What its first stage's rows, a patch of samples each, hold.
-            "most_frames": c.context * h.stages[0][1] // 2944,
+            "most_frames": clip_frames(c),
             # Where the clip stands in the prompt, what it says ahead of it.
             "prompt": ["⟨speaker:1⟩", "{transcript}", "⟨audio⟩", "{heard}"],
         }
