@@ -420,7 +420,7 @@ impl Windows {
             Ok(Tensor::new(cut, rows, 1, Dtype::I32))
         };
         for window in &mut self.windows {
-            window.indptr_at = u32::try_from(at / 4).unwrap_or(u32::MAX);
+            window.indptr_at = crate::inputs::count("window table words", at / 4)?;
             window.indptr = take(&mut at, &window.indptr_host)?;
             let Some(gathered) = &mut window.gathered else {
                 continue;
