@@ -10226,7 +10226,8 @@ fn readout_table<B: Serve>(
 /// their drafts) of the widest readout plane it hosts, beside the fire's
 /// tokens of the widest row plane (every row its lanes carry) and its
 /// `voxels` of the widest voxel plane, and every lane's score rows beside
-/// them.
+/// them; and a row a lane of the widest plane that holds one (an embedding),
+/// which a lane's program reads through the seat.
 fn readout_seat(
     planes: &[ReadoutPlane],
     budget: &poem_compiler::Budget,
@@ -10244,21 +10245,33 @@ fn readout_seat(
     let widest = |kind: fn(&ReadoutPlane) -> bool, rows: u64| {
         planes
             .iter()
-            .filter(|plane| plane.hosts() && kind(plane))
+            .filter(|plane| kind(plane))
             .map(|plane| {
                 rows * u64::from(plane.width) * elem(plane.dtype) * plane.values.len() as u64
             })
             .max()
             .unwrap_or(0)
     };
-    widest(|plane| !plane.voxels && plane.seam != Kind::Rows, readouts)
-        .saturating_add(widest(
-            |plane| !plane.voxels && plane.seam == Kind::Rows,
-            u64::from(budget.max_tokens),
-        ))
-        .saturating_add(widest(|plane| plane.voxels, u64::from(voxels)))
-        .saturating_add(scored_rows)
-        .max(1)
+    widest(
+        |plane| plane.hosts() && !plane.voxels && plane.seam != Kind::Rows,
+        readouts,
+    )
+    .saturating_add(widest(
+        |plane| plane.hosts() && !plane.voxels && plane.seam == Kind::Rows,
+        u64::from(budget.max_tokens),
+    ))
+    .saturating_add(widest(
+        |plane| plane.hosts() && plane.voxels,
+        u64::from(voxels),
+    ))
+    .saturating_add(widest(
+        |plane| plane.seam == Kind::Lane && plane.captured.is_none(),
+        u64::from(budget.max_lanes),
+    ))
+    .saturating_add(scored_rows)
+    .max(1)
+    // (a WebGPU binding is whole words)
+    .next_multiple_of(4)
 }
 
 /// Lanes' rows of a guest input's seat (zeros where a lane feeds none),
