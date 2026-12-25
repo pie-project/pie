@@ -616,7 +616,11 @@ impl Pools {
             };
             match self.first_reads.as_mut() {
                 Some(reads) => {
-                    reads.beside(spans.iter().map(|&(at, bytes)| (at, bytes as u64)), copy)?;
+                    reads.beside(
+                        spans.iter().map(|&(at, bytes)| (at, bytes as u64)),
+                        copy,
+                        Fault::Residency,
+                    )?;
                 }
                 None => copy()?,
             }
@@ -630,7 +634,7 @@ impl Pools {
     /// filled from it, and no atom is read where it lies. A residency that
     /// does not hold every atom makes the copy a miss is read from first
     /// ([`Pools::pin_weight_hosts`]).
-    pub fn file_weights(&mut self, reads: Option<crate::checkpoint_serving::FirstReads>) {
+    pub fn file_weights(&mut self, reads: Option<checkpoint::file::serve::FirstReads>) {
         self.weights_filed = true;
         self.first_reads = reads;
     }
@@ -992,7 +996,11 @@ impl Pools {
         };
         match self.first_reads.as_mut() {
             Some(reads) => {
-                reads.beside(spans.iter().map(|&(_, at, bytes)| (at, bytes)), copy)?;
+                reads.beside(
+                    spans.iter().map(|&(_, at, bytes)| (at, bytes)),
+                    copy,
+                    Fault::Residency,
+                )?;
             }
             None => copy()?,
         }

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use checkpoint::contract::ModelContract;
-use checkpoint::file::serve::Artifact;
+use checkpoint::file::serve::{Artifact, FirstReads};
 use checkpoint::stream::Digesting;
 use poem_ir::Trace;
 use ztensor::DigestAlgorithm;
@@ -86,6 +86,15 @@ impl Serving {
         self.names.get(id as usize)?.as_deref()
     }
 
+    /// What checks the planes the load leaves in the file as they are copied
+    /// out of its mapping.
+    #[must_use]
+    pub fn first_reads(&self) -> FirstReads {
+        let mapped = self.artifact.source().store(ztensor::StoreId(0)).bytes();
+        let base = mapped.map_or(0, |bytes| bytes.as_ptr() as u64);
+        FirstReads::of(Arc::clone(&self.artifact), base)
+    }
+
     pub fn verify_planes(&self, params: &[u32]) -> Result<(), String> {
         let mut objects = BTreeSet::new();
         for id in params {
@@ -106,105 +115,6 @@ impl Serving {
         self.artifact
             .verify(&borrowed)
             .map_err(|why| format!("{}: {why}", self.path.display()))
-    }
-}
-
-/// The planes a load leaves in the serving file, each block checked against
-/// its digest when bytes of it are first copied out.
-#[derive(Debug)]
-pub struct FirstReads {
-    artifact: Arc<Artifact>,
-    /// Each object by where its bytes are mapped.
-    objects: Vec<(Range<u64>, String)>,
-    /// The blocks checked, each its object's place in `objects` and which.
-    checked: BTreeSet<(usize, u64)>,
-}
-
-impl FirstReads {
-    #[must_use]
-    pub fn of(serving: &Serving) -> FirstReads {
-        let artifact = Arc::clone(&serving.artifact);
-        let mut objects: Vec<(Range<u64>, String)> = artifact
-            .sequence()
-            .into_iter()
-            .filter_map(|name| {
-                let bytes = artifact.object(name).ok()?;
-                let at = bytes.as_ptr() as u64;
-                Some((at..at + bytes.len() as u64, name.to_string()))
-            })
-            .collect();
-        objects.sort_by_key(|(span, _)| span.start);
-        FirstReads {
-            artifact,
-            objects,
-            checked: BTreeSet::new(),
-        }
-    }
-
-    /// Runs `copy`, which copies `spans` (`(address, bytes)`), and beside it
-    /// checks the blocks of the file among them that were not yet read.
-    pub fn beside<T>(
-        &mut self,
-        spans: impl Iterator<Item = (u64, u64)>,
-        copy: impl FnOnce() -> Result<T, crate::error::Fault>,
-    ) -> Result<T, crate::error::Fault> {
-        let mut new = BTreeSet::new();
-        let mut parts = 0usize;
-        let spans: Vec<Range<u64>> = spans
-            .filter(|(_, bytes)| *bytes > 0)
-            .map(|(at, bytes)| at..at + bytes)
-            .collect();
-        let reads = checkpoint::file::serve::Reads::of(spans.clone());
-        for Range { start: at, end } in spans {
-            let nth = self.objects.partition_point(|(span, _)| span.end <= at);
-            let Some((span, name)) = self.objects.get(nth).filter(|(span, _)| span.start <= at)
-            else {
-                continue;
-            };
-            let block = (self.artifact.blocks(name))
-                .map_err(|why| crate::error::Fault::Residency(why.to_string()))?
-                .block_bytes();
-            let (from, upto) = (at - span.start, end - span.start - 1);
-            new.extend((from / block..=upto / block).map(|which| (nth, which, block)));
-        }
-        let new: Vec<(usize, u64)> = new
-            .into_iter()
-            .filter(|&(nth, which, _)| !self.checked.contains(&(nth, which)))
-            .filter(|&(nth, which, block)| {
-                let object = &self.objects[nth].0;
-                let from = object.start + which * block;
-                let whole = reads.whole(&(from..object.end.min(from + block))) == Some(true);
-                parts += usize::from(!whole);
-                whole
-            })
-            .map(|(nth, which, _)| (nth, which))
-            .collect();
-        if parts > 0 {
-            tracing::info!(
-                "{parts} of the {} blocks of {} these weights are copied from are read in part, \
-                 by a cut, and could not be checked against their digests",
-                parts + new.len(),
-                self.artifact.path().display(),
-            );
-        }
-        let blocks: Vec<(&str, u64)> = new
-            .iter()
-            .map(|&(nth, which)| (self.objects[nth].1.as_str(), which))
-            .collect();
-        let artifact = &self.artifact;
-        let (copied, checked) = std::thread::scope(|scope| {
-            let checking = scope.spawn(|| artifact.verify_blocks(&blocks));
-            (copy(), checking.join())
-        });
-        let checked = checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        checked.map_err(|why| {
-            crate::error::Fault::Residency(format!(
-                "a weight left in the checkpoint does not read back ({why}). {}",
-                checkpoint::file::serve::rebuild(None),
-            ))
-        })?;
-        self.checked.extend(new);
-        copied
     }
 }
 

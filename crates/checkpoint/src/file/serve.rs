@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ztensor::{DigestAlgorithm, Manifest, Object, Plane};
 
@@ -408,6 +409,126 @@ impl Reads {
             .get(self.0.partition_point(|run| run.end <= block.start))?;
         let whole = run.start < block.start + PAGE && block.end < run.end + PAGE;
         (run.start < block.end).then_some(whole)
+    }
+}
+
+/// The planes a load leaves in the serving file, each block checked against
+/// its digest when bytes of it are first read.
+#[derive(Debug)]
+pub struct FirstReads {
+    artifact: Arc<Artifact>,
+    /// Each object stating its blocks' digests, by where its bytes lie.
+    objects: Vec<(Range<u64>, String)>,
+    /// The blocks checked, each its object's place in `objects` and which.
+    checked: BTreeSet<(usize, u64)>,
+}
+
+impl FirstReads {
+    /// Of `artifact`, whose file the engine maps at `base`: the reads are
+    /// named by their addresses there (by their places in the file, at 0).
+    #[must_use]
+    pub fn of(artifact: Arc<Artifact>, base: u64) -> FirstReads {
+        let manifest = artifact.manifest();
+        let mut objects: Vec<(Range<u64>, String)> = manifest
+            .objects
+            .iter()
+            .filter(|(name, object)| {
+                object.blob.encoding.is_none()
+                    && object.blob.shard.is_none()
+                    && Blocks::of(name, object).is_ok()
+            })
+            .map(|(name, object)| {
+                let at = base + object.blob.offset;
+                (at..at + object.blob.length, name.clone())
+            })
+            .collect();
+        objects.sort_by_key(|(span, _)| span.start);
+        FirstReads {
+            artifact,
+            objects,
+            checked: BTreeSet::new(),
+        }
+    }
+
+    /// Runs `read`, which reads `spans` (`(address, bytes)`), and beside it
+    /// checks the blocks of the file among them that were not yet read; one
+    /// that is not what the file states is refused through `refused`.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a tab's artifact is a memory mount, checked on the caller's thread"
+    )]
+    pub fn beside<T, E>(
+        &mut self,
+        spans: impl Iterator<Item = (u64, u64)>,
+        read: impl FnOnce() -> Result<T, E>,
+        refused: impl FnOnce(String) -> E,
+    ) -> Result<T, E> {
+        let mut new = BTreeSet::new();
+        let mut parts = 0usize;
+        let spans: Vec<Range<u64>> = spans
+            .filter(|(_, bytes)| *bytes > 0)
+            .map(|(at, bytes)| at..at + bytes)
+            .collect();
+        let reads = Reads::of(spans.clone());
+        for Range { start: at, end } in spans {
+            let nth = self.objects.partition_point(|(span, _)| span.end <= at);
+            let Some((span, name)) = self.objects.get(nth).filter(|(span, _)| span.start <= at)
+            else {
+                continue;
+            };
+            let block = match self.artifact.blocks(name) {
+                Ok(blocks) => blocks.block_bytes(),
+                Err(why) => return Err(refused(why.to_string())),
+            };
+            let (from, upto) = (at - span.start, end - span.start - 1);
+            new.extend((from / block..=upto / block).map(|which| (nth, which, block)));
+        }
+        let new: Vec<(usize, u64)> = new
+            .into_iter()
+            .filter(|&(nth, which, _)| !self.checked.contains(&(nth, which)))
+            .filter(|&(nth, which, block)| {
+                let object = &self.objects[nth].0;
+                let from = object.start + which * block;
+                let whole = reads.whole(&(from..object.end.min(from + block))) == Some(true);
+                parts += usize::from(!whole);
+                whole
+            })
+            .map(|(nth, which, _)| (nth, which))
+            .collect();
+        if parts > 0 {
+            tracing::info!(
+                "{parts} of the {} blocks of {} these weights are copied from are read in part, \
+                 by a cut, and could not be checked against their digests",
+                parts + new.len(),
+                self.artifact.path().display(),
+            );
+        }
+        let blocks: Vec<(&str, u64)> = new
+            .iter()
+            .map(|&(nth, which)| (self.objects[nth].1.as_str(), which))
+            .collect();
+        let artifact = &self.artifact;
+        let (read, checked) = if cfg!(target_arch = "wasm32") {
+            (read(), artifact.verify_blocks(&blocks))
+        } else {
+            std::thread::scope(|scope| {
+                let checking = scope.spawn(|| artifact.verify_blocks(&blocks));
+                let read = read();
+                let checked = checking.join();
+                (
+                    read,
+                    checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                )
+            })
+        };
+        if let Err(why) = checked {
+            return Err(refused(format!(
+                "a weight left in the checkpoint does not read back ({why}). {}",
+                rebuild(None),
+            )));
+        }
+        self.checked.extend(new);
+        read
     }
 }
 

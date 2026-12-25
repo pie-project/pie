@@ -375,7 +375,7 @@ pub struct Pools {
     /// fire may read in place ([`Pools::file_weights`]).
     weights_filed: bool,
     /// What checks the bytes the caches copy out of that mapping.
-    first_reads: Option<crate::checkpoint_serving::FirstReads>,
+    first_reads: Option<checkpoint::file::serve::FirstReads>,
     /// The MXFP4 banks ROCm lays in the matrix core's lane order
     /// ([`Pools::lane_banks`]): a slot filled from the serving file, or a
     /// copy pinned from it, is laid in that order once filled.

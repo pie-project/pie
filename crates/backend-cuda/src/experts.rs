@@ -773,9 +773,9 @@ impl Tier {
 
     /// What checks the planes left in the file as they are copied out.
     #[must_use]
-    pub fn first_reads(&self) -> Option<crate::checkpoint_serving::FirstReads> {
+    pub fn first_reads(&self) -> Option<checkpoint::file::serve::FirstReads> {
         let source = self.source.as_ref()?;
-        Some(crate::checkpoint_serving::FirstReads::of(&source.0))
+        Some(source.0.first_reads())
     }
 
     /// Where `param` lies in the pinned image, from its start.
