@@ -1951,6 +1951,7 @@ mod tests {
             embeds: false,
             wide: false,
             voxel_rows: None,
+            positions: None,
             whole: None,
             outputs: outputs
                 .iter()

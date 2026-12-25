@@ -380,7 +380,13 @@ pub(crate) async fn fire_counted<C: FireContext>(
     let rstxn = super::RsTxnsGuard::new(model, engine, rs_prepared.txn);
     let lanes_of = every_lane(&req);
     stamp_lane_words(&mut req, &switched, &lanes_of, false, None);
-    if let Err(reason) = super::admit_pass_voxels(&req, crate::model::model().classes()) {
+    // (a counted lane reads no kv and holds no rows: it states no positions
+    // and its engine numbers its rows from 0, its `held`)
+    let served = crate::model::model();
+    let classes = served.classes();
+    if let Err(reason) = super::admit_pass_positions(&req, classes, |at| req.lanes[at].kv.held)
+        .and_then(|()| super::admit_pass_voxels(&req, classes))
+    {
         record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
         return Ok(Err(reason));
     }

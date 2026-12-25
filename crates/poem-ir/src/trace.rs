@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::guard::Guard;
 use crate::ops::Operation;
-use crate::value::{Dtype, InputAxis, ValueDecl, ValueId};
+use crate::value::{Def, Dtype, InputAxis, RuntimeInput, ValueDecl, ValueId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Platform {
@@ -488,6 +488,95 @@ pub struct WholeTokens {
 }
 
 impl Trace {
+    /// The learned position tables: each node that looks a weight's rows up
+    /// at a lane's positions, and the positions it holds a row for (its rows
+    /// less the offset the program adds to a position: BART's 2). A device
+    /// reads a position past them as a wrong row, the table's first, and
+    /// says nothing.
+    #[must_use]
+    pub fn position_tables(&self) -> Vec<(usize, u32)> {
+        let tables = self.nodes.iter().enumerate();
+        tables
+            .filter_map(|(at, node)| match node.op {
+                Operation::Gather(crate::Gather::Embed { ids, vocab, .. }) => {
+                    let held = i64::from(vocab) - self.position_offset(ids)?;
+                    Some((at, u32::try_from(held).unwrap_or(0)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What `value` adds to its lane's positions; `None` where it is no
+    /// position moved by a constant.
+    fn position_offset(&self, value: ValueId) -> Option<i64> {
+        use crate::{BinaryOp, Elemwise};
+        let op = |value: ValueId| match self.values.get(value.0 as usize)?.def {
+            Def::Op(node) => match &self.nodes.get(node as usize)?.op {
+                Operation::Elemwise(op) => Some(op),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Def::Input(RuntimeInput::Positions) = self.values.get(value.0 as usize)?.def {
+            return Some(0);
+        }
+        let constant = |value| match op(value)? {
+            Elemwise::Fill { value, .. } => Some(*value as i64),
+            _ => None,
+        };
+        match *op(value)? {
+            Elemwise::Cast { x, .. } => self.position_offset(x),
+            Elemwise::Binary {
+                x,
+                y,
+                op: BinaryOp::Add,
+                ..
+            } => {
+                let moved = |by, position| Some(constant(by)? + self.position_offset(position)?);
+                moved(y, x).or_else(|| moved(x, y))
+            }
+            _ => None,
+        }
+    }
+
+    /// The longest lane of tokens the learned position tables hold a row
+    /// for each position of; `None` where a lane of tokens reads none.
+    #[must_use]
+    pub fn position_limit(&self) -> Option<u32> {
+        let tables = self.position_tables();
+        if tables.is_empty() {
+            return None;
+        }
+        // (a program whose classes do not resolve fails its compile: none here
+        // says nothing of its tables)
+        let classes = crate::resolve_classes(self).ok()?;
+        let mut inputs = Vec::new();
+        let embeds: Vec<usize> = (self.nodes.iter().enumerate())
+            .filter(|(_, node)| {
+                inputs.clear();
+                crate::Operands::inputs(&node.op, &mut inputs);
+                (inputs.iter()).any(|v| {
+                    matches!(
+                        self.values[v.0 as usize].def,
+                        Def::Input(RuntimeInput::Tokens)
+                    )
+                })
+            })
+            .map(|(at, _)| at)
+            .collect();
+        (0..classes.classes.len())
+            .filter(|&class| (embeds.iter()).any(|&at| classes.node_mask[at].contains(class)))
+            .map(|class| {
+                (tables.iter())
+                    .filter(|&&(at, _)| classes.node_mask[at].contains(class))
+                    .map(|&(_, rows)| rows)
+                    .min()
+            })
+            .try_fold(0, |longest, rows| rows.map(|rows| longest.max(rows)))
+            .filter(|&rows| rows > 0)
+    }
+
     /// The first op that computes in f16 (lands an f16 value), by name: a
     /// program stating `dtype.f16` compute, which an engine with no f16
     /// kernels refuses by that name at load rather than reading the rows at
@@ -845,6 +934,10 @@ pub struct LaneClass {
     /// voxel classes carries no more than the least of theirs.
     #[serde(default)]
     pub voxel_rows: Option<u64>,
+    /// The positions a lane of it holds, where it reads learned position
+    /// tables ([`Trace::position_tables`]): the least of theirs.
+    #[serde(default)]
+    pub positions: Option<u32>,
     /// The token pass of it no fire may cut, where its program states one
     /// (`Trace::whole_tokens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1221,6 +1221,7 @@ mod tests {
                 outputs: Vec::new(),
                 patch: None,
                 voxel_rows: Some(rows),
+                positions: None,
                 whole: None,
             }],
         };
