@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 
 use crate::kernels_metal::Tensor;
@@ -8,7 +9,7 @@ use checkpoint::executor::{Execution, sink::TensorSink};
 use checkpoint::file::Metadata;
 use checkpoint::file::read::parse_metadata;
 use checkpoint::file::serve;
-use checkpoint::file::serve::Artifact;
+use checkpoint::file::serve::{Artifact, Reads};
 use checkpoint::file::zt;
 use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{StorageTarget, compile_streaming};
@@ -61,6 +62,9 @@ pub struct Weights {
     /// mapping and each one's offset in it, so a pool slot is filled from
     /// the file without touching the mapping's pages.
     filed: BTreeMap<usize, (std::sync::Arc<Mapping>, u64, u64)>,
+    /// The file `filed` is read from, until its weights are checked against
+    /// its digests ([`Weights::check_filed`]).
+    unchecked: Option<Artifact>,
     /// Of `filed`, the tensor-parallel rank's shares of planes the file
     /// stores whole that lie in no one run of it: each is read only into
     /// the weight cache's slots, an entry's runs at a time
@@ -257,6 +261,7 @@ impl Weights {
             decoded: Vec::new(),
             hosted,
             filed: BTreeMap::new(),
+            unchecked: None,
             shares: BTreeMap::new(),
             pieces: BTreeMap::new(),
             window_ceiling: None,
@@ -581,6 +586,28 @@ impl Weights {
                 )
             })
             .collect()
+    }
+
+    /// Checks the weights kept apart against the serving file's digests, but
+    /// for the `streamed` ones, which are read as fires miss them: a load
+    /// does not read those.
+    pub fn check_filed(&mut self, streamed: &std::collections::BTreeSet<usize>) -> Result<()> {
+        let Some(artifact) = self.unchecked.take() else {
+            return Ok(());
+        };
+        let mut reads = Vec::new();
+        for (param, &(_, offset, bytes)) in &self.filed {
+            if streamed.contains(param) {
+                continue;
+            }
+            match self.shares.get(param) {
+                Some(share) => {
+                    reads.extend((share.spans()).map(|(at, len)| offset + at..offset + at + len));
+                }
+                None => reads.push(offset..offset + bytes),
+            }
+        }
+        check(&artifact, reads, streamed.len())
     }
 
     /// Opens the window of every weight kept apart that `claimed` (the
@@ -1706,6 +1733,18 @@ fn warm(
         }
     }
 
+    // The planes read where they lie, or gathered from there, are checked
+    // against the file's digests; the landed ones, as they are read; one
+    // kept apart, once the load knows whether it reads it
+    // (`Weights::check_filed`).
+    let mut reads: Vec<Range<u64>> = covers.iter().map(|&(_, at, len)| at..at + len).collect();
+    reads.extend(
+        gathered
+            .iter()
+            .flat_map(|(_, runs)| runs)
+            .map(|&(at, len)| at..at + len),
+    );
+
     let spans: Vec<(u64, u64)> = places
         .iter()
         .enumerate()
@@ -1782,10 +1821,12 @@ fn warm(
             .streaming()
             .sink(&mut sink)
             .run()
-            .map_err(|why| {
-                Some(format!(
+            .map_err(|why| match why {
+                // A file that is not what it states reads no better whole.
+                LoadError::Checkpoint(_) => Unwarmed::Refused(Fault::Load(why)),
+                why => Unwarmed::Cold(Some(format!(
                     "the plane(s) it does not store do not land ({why})"
-                ))
+                ))),
             })?;
         if sink.landed != only.tensors.len() {
             return Err(Some(format!(
@@ -1827,9 +1868,16 @@ fn warm(
     // residency set now, so the system wires their pages at load rather
     // than the IOGPU mapping thread faulting them in under a fire.
     let window_bytes: u64 = files.iter().map(Buffer::bytes).sum();
-    let held = device
-        .hold_resident(files.iter().map(Buffer::slab), true)
-        .map_err(|why| Some(why.to_string()))?;
+    // Checked while the residency set reads the same bytes in.
+    let (checked, held) = std::thread::scope(|scope| {
+        let checking = scope.spawn(|| check(&artifact, reads, 0));
+        let held = device.hold_resident(files.iter().map(Buffer::slab), true);
+        (checking.join(), held)
+    });
+    checked
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .map_err(Unwarmed::Refused)?;
+    let held = held.map_err(|why| Some(why.to_string()))?;
     tracing::info!(
         windows = files.len(),
         bytes = window_bytes,
@@ -1906,6 +1954,7 @@ fn warm(
         zero_plane: 0,
         decoded: Vec::new(),
         hosted,
+        unchecked: (!filed.is_empty()).then_some(artifact),
         filed,
         shares: shares
             .into_iter()
@@ -1915,6 +1964,24 @@ fn warm(
         window_ceiling: None,
         places: Vec::new(),
     })
+}
+
+/// Checks the file's blocks that `reads` takes whole against the digests it
+/// states, and says how much of what the load reads goes unchecked: the
+/// blocks a cut takes in part, and the `streamed` weights.
+fn check(artifact: &Artifact, reads: Vec<Range<u64>>, streamed: usize) -> Result<()> {
+    let started = std::time::Instant::now();
+    let bytes: u64 = reads.iter().map(|run| run.end - run.start).sum();
+    let parts = artifact.verify_reads(&Reads::of(reads))?;
+    tracing::info!(
+        bytes,
+        ms = started.elapsed().as_millis() as u64,
+        unchecked_blocks = parts,
+        unchecked_weights = streamed,
+        "backend-metal: the weights read where they lie in the file match its digests; \
+         blocks a cut reads in part and weights streamed later are not checked"
+    );
+    Ok(())
 }
 
 fn residue_of(contract: &ModelContract, name: &str) -> Option<TensorContract> {

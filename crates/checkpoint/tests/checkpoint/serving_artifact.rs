@@ -309,6 +309,21 @@ fn a_flipped_byte_is_named_by_its_object_and_its_block() {
     );
     assert!(why.contains("xxh3"), "{why}");
 
+    // A load that reads the block whole is refused; one that takes a part of
+    // it, or none, is not.
+    let reads = |from: u64, upto: u64| {
+        let at = artifact.manifest().objects["layer.0.expert_down_bank"]
+            .blob
+            .offset;
+        artifact.verify_reads(&serve::Reads::of(
+            std::iter::once(at + from..at + upto).collect(),
+        ))
+    };
+    let refused = reads(0, blob).unwrap_err().to_string();
+    assert_eq!(refused, why);
+    assert_eq!(reads(0, BLOCK + 8192).unwrap(), 1);
+    assert_eq!(reads(0, BLOCK).unwrap(), 0);
+
     artifact.verify(&["layer.0.norm", "embed"]).unwrap();
     assert_eq!(
         artifact.plane("layer.0.expert_down_bank.scales").unwrap(),
