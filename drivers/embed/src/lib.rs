@@ -43,7 +43,7 @@ async fn serve(
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let incoming = Incoming::of(&req).await?;
     let meta = inferlet::meta::meta_value().map_err(ApiError::openai_server)?;
-    let rule = Rule::of_meta(&meta).map_err(ApiError::openai_server)?;
+    let rule = Rule::of_meta(&meta).map_err(ApiError::openai_unservable)?;
     if incoming.path.trim_end_matches('/') == RERANK {
         incoming.asks_for(RERANK)?;
         let Some(rule) = rule else {
@@ -56,7 +56,7 @@ async fn serve(
         let req = rerank::parse(&incoming.body)?;
         compat::args::Args::of("embed", &meta, &args)
             .and_then(compat::args::Args::finish)
-            .map_err(ApiError::openai_server)?;
+            .map_err(ApiError::openai_unservable)?;
         let scores = ranked(&req, &rule).await?;
         return Ok(compat::reply(&rerank::body(&req, &scores)));
     }
@@ -81,7 +81,7 @@ async fn serve(
     // A text is cut as the format its model states; pictures are served
     // whole, so a request of pictures alone reads no format.
     let cut = if texts {
-        Cut::stated(&meta, &args).map_err(ApiError::openai_server)?
+        Cut::stated(&meta, &args).map_err(ApiError::openai_unservable)?
     } else {
         Cut::default()
     };
@@ -90,7 +90,7 @@ async fn serve(
     let text = match text {
         Some(text) => Some(text),
         None if texts => {
-            return Err(ApiError::openai_server(
+            return Err(ApiError::openai_unservable(
                 "this model reads out no `embeddings` of tokens; the embed driver serves \
                  embedders",
             )
@@ -119,7 +119,9 @@ async fn serve(
         Some(rows) if texts => Some((
             rows as usize,
             model::role("pad").ok_or_else(|| {
-                ApiError::openai_server("this format pads its texts and the model states no `pad`")
+                ApiError::openai_unservable(
+                    "this format pads its texts and the model states no `pad`",
+                )
             })?,
         )),
         _ => None,
@@ -156,7 +158,7 @@ async fn serve(
         Some(_) => Some(
             model::meta_value()
                 .and_then(|meta| Look::of_meta(&meta))
-                .map_err(ApiError::openai_server)?,
+                .map_err(ApiError::openai_unservable)?,
         ),
         None => None,
     };
@@ -410,7 +412,7 @@ async fn ranked(req: &RerankRequest, rule: &Rule) -> std::result::Result<Vec<f32
         .filter(|r| r.embeds())
         .find_map(|r| Some((r, r.output(output)?)))
         .ok_or_else(|| {
-            ApiError::openai_server(format!(
+            ApiError::openai_unservable(format!(
                 "this model's `rerank` reads `{output}`, and no reading of tokens writes it"
             ))
         })?;
@@ -473,7 +475,7 @@ fn word(
         .as_slice()
     {
         [id] => Ok(*id),
-        ids => Err(ApiError::openai_server(format!(
+        ids => Err(ApiError::openai_unservable(format!(
             "the model's `rerank.score` reads the word `{word}`, which its tokenizer spells as \
              {} tokens: a score's word is one token",
             ids.len()
