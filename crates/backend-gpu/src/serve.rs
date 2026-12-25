@@ -6070,49 +6070,27 @@ impl<B: Serve> Shell<B> {
         rows.region(lanes, lanes).1
     }
 
-    /// The rows a fire of lanes of `classes` reads out at most, through
-    /// the table of rows its readout planes are copied or gathered by: the
-    /// readouts ceiling where a lane reads a readout plane (a head over the
-    /// rows read out, carved at that ceiling,
-    /// `poem_compiler::arena::readouts_ceiling`), else the fire's tokens
-    /// (row planes, every row a lane carries, as a text encoder's hidden
-    /// rows: tokens-shaped, and the runtime counts them against no
-    /// readouts, so a fire of them is bounded by its rows alone).
-    fn fire_readouts_ceiling(&self, classes: impl IntoIterator<Item = usize>) -> u64 {
-        let readout = classes.into_iter().any(|class| {
-            self.readout_for(class)
-                .is_some_and(|plane| self.readouts[plane].seam == Kind::Readout)
-        });
-        if readout {
-            poem_compiler::arena::readouts_ceiling(&self.budgets.tokens)
-        } else {
-            u64::from(self.budgets.tokens.max_tokens)
-        }
-    }
-
-    /// Whether a load's walk may name a fire of `lanes` (class, rows): the
-    /// rows it reads out within [`Self::fire_readouts_ceiling`] as a fire's
-    /// are counted (a lane of a readout plane its last row, of a row plane
-    /// every row, at least a row a lane). A fire past it is no fire a
-    /// deployment asks for: the runtime holds a request's readouts to the
-    /// ceiling it is told (`FireLimits::max_plane_readouts`).
+    /// Whether a load's walk may name a fire of `lanes`: the rows its table
+    /// of readouts holds within the readouts ceiling, as a fire's are
+    /// counted (a lane of a row plane or a voxel plane, read where it lies,
+    /// none; any other lane its last row).
+    /// A fire past it is no fire a deployment asks for: the runtime holds a
+    /// request's readouts to the ceiling it is told
+    /// (`FireLimits::max_readouts`, `max_plane_readouts`).
     fn readouts_fit(&self, lanes: &[(usize, u32)]) -> bool {
-        let read: u64 = lanes
+        // (a lane whose plane is read where it lies, a row plane's or a
+        // voxel plane's, none; any other lane a row at least)
+        let read = lanes
             .iter()
-            .map(|&(class, rows)| match self.readout_for(class) {
-                Some(plane) => {
+            .filter(|&&(class, _)| {
+                self.readout_for(class).is_none_or(|plane| {
                     let plane = &self.readouts[plane];
-                    if plane.seam == Kind::Rows && !plane.voxels {
-                        u64::from(rows)
-                    } else {
-                        u64::from(!plane.voxels)
-                    }
-                }
-                None => 0,
+                    plane.seam != Kind::Rows && !plane.voxels
+                })
             })
-            .sum();
-        let ceiling = self.fire_readouts_ceiling(lanes.iter().map(|&(class, _)| class));
-        read.max(lanes.len() as u64) <= ceiling
+            .count() as u64;
+        let ceiling = poem_compiler::arena::readouts_ceiling(&self.budgets.tokens);
+        read <= ceiling
     }
 
     /// Its class's readout rows, else its last float row output, else the `out` output's.
@@ -8512,9 +8490,21 @@ impl<B: Serve> Shell<B> {
             |class| self.readout_for(class),
             |plane| self.gathers_readout && self.readouts[plane].seam == Kind::Readout,
         )?;
-        let readouts = u64::from(lane_count).max(readout_rows.len() as u64);
-        let readouts_ceiling =
-            self.fire_readouts_ceiling(composition.lanes().iter().map(|row| row.class as usize));
+        // The readouts are the table's rows, and a row for each lane that
+        // goes through the table at least (a lane of a readout plane reads
+        // out its last row where it names none, and a lane of a class with
+        // no plane is counted as it always was). A lane whose plane is read
+        // where it lies (a row plane's every row, a voxel plane's voxels: a
+        // direct span of its own) puts no row into the table and counts
+        // none: else a head gathering the table moves more rows than it
+        // names.
+        let in_place = readout_layout
+            .iter()
+            .filter(|span| span.own && span.direct)
+            .count() as u64;
+        let readouts = (u64::from(lane_count) - in_place.min(u64::from(lane_count)))
+            .max(readout_rows.len() as u64);
+        let readouts_ceiling = poem_compiler::arena::readouts_ceiling(&self.budgets.tokens);
         if readouts > readouts_ceiling {
             return Err(Fault::Ceiling {
                 what: "rows one fire reads logits for",
@@ -10048,6 +10038,23 @@ fn readout_table<B: Serve>(
             continue;
         }
         let named = lanes.get(source).and_then(|seated| seated.readout);
+        // A row plane's every row (no rows named) is read where it lies, as
+        // a voxel plane's are: one run of the plane, no rows of the table,
+        // which holds the rows read out through the readout planes (the
+        // rows a head carved at the readouts ceiling gathers).
+        if plane.seam == Kind::Rows && named.is_none_or(<[u32]>::is_empty) {
+            layout[source] = placed(
+                ReadSpan {
+                    own: true,
+                    ..span_of(host, first, owned, 0, true, row.source)
+                },
+                &mut at,
+                hosts,
+                read,
+                plane.values.len() == 1,
+            );
+            continue;
+        }
         let picks: Vec<u32> = match named {
             Some(list) if !list.is_empty() => {
                 for &at in list {
@@ -10158,9 +10165,10 @@ fn readout_table<B: Serve>(
 /// The bytes an arm's readout seat takes for a fire of `budget`: the host's
 /// read back, at most the fire's readout rows (the runtime's per-fire
 /// ceiling, `poem_compiler::arena::readouts_ceiling`: its lanes' rows and
-/// their drafts) of the widest readout plane it hosts, the fire's tokens of
-/// a row plane (every row its lanes carry), or its `voxels` of a voxel
-/// plane, and every lane's score rows beside it.
+/// their drafts) of the widest readout plane it hosts, beside the fire's
+/// tokens of the widest row plane (every row its lanes carry) and its
+/// `voxels` of the widest voxel plane, and every lane's score rows beside
+/// them.
 fn readout_seat(
     planes: &[ReadoutPlane],
     budget: &poem_compiler::Budget,
@@ -10171,22 +10179,23 @@ fn readout_seat(
     let scored_rows = capture.map_or(0, |rows| {
         u64::from(budget.max_lanes) * (rows.key_bytes() + rows.page_bytes())
     });
-    planes
-        .iter()
-        .filter(|plane| plane.hosts())
-        .map(|plane| {
-            // (a row plane's every row a lane carries: the fire's tokens)
-            let rows = if plane.voxels {
-                u64::from(voxels)
-            } else if plane.seam == Kind::Rows {
-                u64::from(budget.max_tokens)
-            } else {
-                readouts
-            };
-            rows * u64::from(plane.width) * elem(plane.dtype)
-        })
-        .max()
-        .unwrap_or(0)
+    // A fire lays each kind's rows after the other's: the widest readout
+    // plane's readouts, the widest row plane's every row its lanes carry
+    // (the fire's tokens), the widest voxel plane's voxels.
+    let widest = |kind: fn(&ReadoutPlane) -> bool, rows: u64| {
+        planes
+            .iter()
+            .filter(|plane| plane.hosts() && kind(plane))
+            .map(|plane| rows * u64::from(plane.width) * elem(plane.dtype))
+            .max()
+            .unwrap_or(0)
+    };
+    widest(|plane| !plane.voxels && plane.seam != Kind::Rows, readouts)
+        .saturating_add(widest(
+            |plane| !plane.voxels && plane.seam == Kind::Rows,
+            u64::from(budget.max_tokens),
+        ))
+        .saturating_add(widest(|plane| plane.voxels, u64::from(voxels)))
         .saturating_add(scored_rows)
         .max(1)
 }

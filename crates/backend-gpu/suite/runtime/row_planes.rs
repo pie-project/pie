@@ -4,12 +4,15 @@
 //! whose rows alone pass it, are served and read back bit for bit. The
 //! ceiling bounds readout planes (a head over the rows read out), which a
 //! row plane is not; the runtime counts such a lane's rows against no
-//! readouts, so a fire of them is bounded by its tokens alone.
+//! readouts, so a fire of them is bounded by its tokens alone. Beside a
+//! lane of a readout plane (an encoder's rows beside a decoder's logits)
+//! the row lanes' rows are still bounded by the tokens, the readout lane's
+//! by the ceiling.
 
 use engine::Engine;
 use engine::fire::{FrameSubmission, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
-use poem::{Dtype, ForwardHybrid, Input, Request, StateRows, Weight, ops};
+use poem::{Dtype, ForwardHybrid, Input, Request, StateRows, Weight, fact, ops};
 
 use super::outputs::{VOCAB, WIDTH, contract_for, planes, write};
 use crate::backend;
@@ -29,28 +32,103 @@ impl ForwardHybrid for Hidden {
     }
 }
 
+/// Two classes by `reading`: a `float` lane reads out every row of
+/// `hidden` (a row plane), a `text` lane its readout rows of `logits` (a
+/// readout plane).
+struct Mixed;
+
+impl ForwardHybrid for Mixed {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+    fn forward(&self, inputs: Input) {
+        inputs
+            .recorder()
+            .declare_switch("reading", &["text", "float"]);
+        let table = Weight::sym("embed", [u64::from(VOCAB), u64::from(WIDTH)], Dtype::Bf16);
+        let float = inputs.on(fact::switch_is("reading", "float"));
+        poem::output(
+            "hidden",
+            &ops::gather::embed(&float.tokens(), &table, VOCAB),
+            None,
+        );
+        let text = inputs.on(fact::switch_is("reading", "text"));
+        let x = ops::gather::embed(&text.tokens(), &table, VOCAB);
+        poem::output(
+            "logits",
+            &ops::gather::gather_rows(&x, &text.readout_rows()),
+            None,
+        );
+    }
+}
+
 const LANES: u32 = 4;
 const TOKENS: u32 = 64;
 
 #[test]
 fn a_row_plane_reads_out_every_row_past_the_readouts_ceiling() {
+    served(&Hidden, "row-planes", |lanes| {
+        // Four lanes of 12 rows (48, past the ceiling), then one lane of 40.
+        lanes.push(
+            (0..LANES)
+                .map(|lane| {
+                    (
+                        "float",
+                        (0..12).map(|k| (lane * 5 + k * 3) % VOCAB).collect(),
+                    )
+                })
+                .collect(),
+        );
+        lanes.push(vec![(
+            "float",
+            (0..40).map(|k| (k * 7 + 1) % VOCAB).collect(),
+        )]);
+    });
+}
+
+/// Two row-plane lanes of 20 rows each (40, past the ceiling) beside a
+/// readout lane and a row-plane lane naming two of its rows: the row lanes
+/// read out every row, the readout lane its last row, the naming lane its
+/// rows in the order it names them, each bit for bit.
+#[test]
+fn row_plane_lanes_past_the_ceiling_beside_a_readout_lane_each_read_out_theirs() {
+    served(&Mixed, "row-planes-mixed", |lanes| {
+        lanes.push(vec![
+            ("float", (0..20).map(|k| (k * 3 + 2) % VOCAB).collect()),
+            ("text", vec![4, 9, 13]),
+            ("float", (0..20).map(|k| (k * 5 + 1) % VOCAB).collect()),
+            ("named", (0..6).map(|k| (k * 7 + 3) % VOCAB).collect()),
+        ]);
+    });
+}
+
+/// `model` loaded with a readouts ceiling of 16 rows under fires of 64
+/// tokens, and each fire `fires` names served: its lanes (`reading`,
+/// tokens) each read back bit for bit, a `float` lane every row of its
+/// tokens' table rows, a `text` lane its last, a `named` lane (a `float`
+/// lane naming rows 5 and 1) those.
+fn served(
+    model: &impl ForwardHybrid,
+    tag: &str,
+    fires: impl FnOnce(&mut Vec<Vec<(&'static str, Vec<u32>)>>),
+) {
     let boot = crate::gpu::device_boot();
     if crate::gpu::bound(&boot).is_none() {
         eprintln!("not asked: no device");
         return;
     }
     let dir = std::env::temp_dir().join(format!(
-        "pie-{}-row-planes-{}",
+        "pie-{}-{tag}-{}",
         backend::NAME,
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
-    let path = dir.join(format!("{}-row-planes.zt", backend::NAME));
+    let path = dir.join(format!("{}-{tag}.zt", backend::NAME));
     let planes = planes();
     write(&path, &planes);
     let table = planes["embed"].1.clone();
-    let trace = poem::trace_hybrid("row-planes", &Hidden, backend::PLATFORM);
+    let trace = poem::trace_hybrid(tag, model, backend::PLATFORM);
     // A readouts ceiling of 16 rows (four lanes' readouts, its bucket),
     // under a fire of 64 tokens.
     let budget = poem_compiler::Budget {
@@ -89,7 +167,7 @@ fn a_row_plane_reads_out_every_row_past_the_readouts_ceiling() {
             steps: Default::default(),
             contract: None,
         })
-        .expect("a class of row planes loads, its walk past the readouts ceiling");
+        .expect("a class of row planes loads, its walks within the readouts ceiling");
 
     let bits_of = |tokens: &[u32]| -> Vec<u32> {
         tokens
@@ -101,31 +179,36 @@ fn a_row_plane_reads_out_every_row_past_the_readouts_ceiling() {
             })
             .collect()
     };
-    let lane = |slot: u32, tokens: Vec<u32>| Lane {
-        slot,
-        word: trace.facts.word(&Request::new(tokens.len() as u32, false)),
-        tokens,
-        readout: Readout::Last,
-        kv_less: true,
-        ..Lane::default()
+    let lane = |slot: u32, reading: &str, tokens: Vec<u32>| {
+        let (reading, readout) = match reading {
+            "named" => ("float", Readout::Rows(vec![5, 1])),
+            reading => (reading, Readout::Last),
+        };
+        Lane {
+            slot,
+            word: trace
+                .facts
+                .word(&Request::new(tokens.len() as u32, false).switched("reading", reading)),
+            tokens,
+            readout,
+            kv_less: true,
+            ..Lane::default()
+        }
     };
-    // Four lanes of 12 rows (48, past the ceiling), then one lane of 40.
-    let fires: [Vec<Vec<u32>>; 2] = [
-        (0..LANES)
-            .map(|lane| (0..12).map(|k| (lane * 5 + k * 3) % VOCAB).collect())
-            .collect(),
-        vec![(0..40).map(|k| (k * 7 + 1) % VOCAB).collect()],
-    ];
-    for tokens in fires {
+    let mut named = Vec::new();
+    fires(&mut named);
+    for lanes in named {
         let what = format!(
-            "{} lane(s) of {} rows, a ceiling of {ceiling}",
-            tokens.len(),
-            tokens[0].len()
+            "lanes {:?}, a ceiling of {ceiling}",
+            lanes
+                .iter()
+                .map(|(reading, tokens)| (*reading, tokens.len()))
+                .collect::<Vec<_>>()
         );
         let step = Step {
             lanes: (0..)
-                .zip(&tokens)
-                .map(|(slot, tokens)| lane(slot, tokens.clone()))
+                .zip(&lanes)
+                .map(|(slot, (reading, tokens))| lane(slot, reading, tokens.clone()))
                 .collect(),
             attachments: Vec::new(),
             media: Vec::new(),
@@ -139,12 +222,16 @@ fn a_row_plane_reads_out_every_row_past_the_readouts_ceiling() {
             .settle_frame(&mut ticket)
             .unwrap_or_else(|why| panic!("{what}: the fire settles: {why}"));
         let readouts = &ticket.steps[0].readouts;
-        for (at, tokens) in tokens.iter().enumerate() {
+        for (at, (reading, tokens)) in lanes.iter().enumerate() {
             let got: Vec<u32> = readouts[at].values.iter().map(|v| v.to_bits()).collect();
+            let want = match *reading {
+                "float" => bits_of(tokens),
+                "named" => bits_of(&[tokens[5], tokens[1]]),
+                _ => bits_of(&tokens[tokens.len() - 1..]),
+            };
             assert_eq!(
-                got,
-                bits_of(tokens),
-                "{what}: lane {at} reads out every row it carries, bit for bit"
+                got, want,
+                "{what}: lane {at} ({reading}) reads out its rows, bit for bit"
             );
         }
     }
