@@ -30,7 +30,7 @@ struct Params {
     int flag;
     int clips;
 };
-PIE_PARAMS(2, Params, params);
+PIE_PARAMS_FIRED(2, Params, params);
 
 int conv_axis(int n, int k, int s, int front, int back, inout bool ok) {
     int span = n + front + back - k;
@@ -48,7 +48,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
     int off = 0;
-    for (int l = 0; l < params.clips; ++l) {
+    for (int l = 0; l < PIE_FIRE(clips); ++l) {
         int t = grid[4 * l];
         int h = grid[4 * l + 1];
         int w = grid[4 * l + 2];

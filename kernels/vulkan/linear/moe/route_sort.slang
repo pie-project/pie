@@ -37,7 +37,7 @@ struct Params {
 [[vk::binding(2)]] RWStructuredBuffer<int> row_expert;
 [[vk::binding(3)]] RWStructuredBuffer<int> tile_expert;
 [[vk::binding(4)]] RWStructuredBuffer<int> inv;
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 groupshared Atomic<uint> counts[ROUTER_MAX_EXPERTS];
 groupshared uint base[ROUTER_MAX_EXPERTS];
@@ -48,15 +48,15 @@ void main(uint3 local : SV_GroupThreadID) {
     uint nthreads = PIE_SORT_LANES;
     uint E = min(params.n_experts, ROUTER_MAX_EXPERTS);
     uint tile = params.tile_rows < 1u ? 1u : params.tile_rows;
-    uint tiles = params.padded / tile;
+    uint tiles = PIE_FIRE(padded) / tile;
 
     for (uint e = lid; e < E; e += nthreads) counts[e].store(0u);
-    for (uint i = lid; i < params.padded; i += nthreads) { perm[i] = -1; row_expert[i] = 0; }
+    for (uint i = lid; i < PIE_FIRE(padded); i += nthreads) { perm[i] = -1; row_expert[i] = 0; }
     for (uint t = lid; t < tiles; t += nthreads) tile_expert[t] = -1;
-    for (uint i = lid; i < params.n; i += nthreads) inv[i] = -1;
+    for (uint i = lid; i < PIE_FIRE(n); i += nthreads) inv[i] = -1;
     GroupMemoryBarrierWithGroupSync();
 
-    for (uint i = lid; i < params.n; i += nthreads) {
+    for (uint i = lid; i < PIE_FIRE(n); i += nthreads) {
         int e = expert_ids[i];
         if (e >= 0 && uint(e) < E) {
             counts[uint(e)].add(1u);
@@ -77,12 +77,12 @@ void main(uint3 local : SV_GroupThreadID) {
     }
     GroupMemoryBarrierWithGroupSync();
 
-    for (uint i = lid; i < params.n; i += nthreads) {
+    for (uint i = lid; i < PIE_FIRE(n); i += nthreads) {
         int e = expert_ids[i];
         if (e < 0 || uint(e) >= E) continue;
         uint previous = counts[uint(e)].add(1u);
         uint at = base[uint(e)] + previous;
-        if (at < params.padded) {
+        if (at < PIE_FIRE(padded)) {
             perm[at] = int(i);
             row_expert[at] = e;
             inv[i] = int(at);
@@ -100,7 +100,7 @@ PIE_SLOTS_RO(0, x);
 PIE_SLOTS_RW(1, out_);
 #endif
 [[vk::binding(2)]] StructuredBuffer<int> perm;
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 #if defined(PIE_WGSL)
 // A word of the place's row an invocation.
@@ -110,7 +110,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     uint half_width = params.width >> 1;
     if (half_width == 0u) return;
     uint r = word / half_width;
-    if (r >= params.padded) return;
+    if (r >= PIE_FIRE(padded)) return;
     uint c = (word - r * half_width) << 1;
     int sel = perm[r];
     if (sel < 0) {
@@ -127,7 +127,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
 void main(uint3 thread : SV_DispatchThreadID) {
     uint c = thread.x;
     uint r = thread.y;
-    if (c >= params.width || r >= params.padded) return;
+    if (c >= params.width || r >= PIE_FIRE(padded)) return;
     int sel = perm[r];
     uint k = params.experts_per_token < 1u ? 1u : params.experts_per_token;
     uint pitch = params.x_pitch != 0u ? params.x_pitch : params.width;
@@ -151,7 +151,7 @@ PIE_SLOTS_RO(0, sorted);
 PIE_SLOTS_RW(1, y);
 #endif
 [[vk::binding(2)]] StructuredBuffer<int> inv;
-PIE_PARAMS(3, Scatter, params);
+PIE_PARAMS_FIRED(3, Scatter, params);
 
 #if defined(PIE_WGSL)
 // A word of the route's row an invocation.
@@ -161,7 +161,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     uint half_width = params.width >> 1;
     if (half_width == 0u) return;
     uint r = word / half_width;
-    if (r >= params.n) return;
+    if (r >= PIE_FIRE(n)) return;
     uint c2 = word - r * half_width;
     int at = inv[r];
     y[word] = at < 0 ? 0u : sorted[uint(at) * half_width + c2];
@@ -171,7 +171,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
 void main(uint3 thread : SV_DispatchThreadID) {
     uint c = thread.x;
     uint r = thread.y;
-    if (c >= params.width || r >= params.n) return;
+    if (c >= params.width || r >= PIE_FIRE(n)) return;
     int at = inv[r];
     y[r * params.width + c] = at < 0 ? uint16_t(0u) : sorted[uint(at) * params.width + c];
 }

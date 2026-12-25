@@ -17,7 +17,7 @@ struct Params {
     int hidden;
     int vocab;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -54,7 +54,7 @@ struct Params {
     int vocab;
     int first;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -65,10 +65,10 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (k >= hidden) {
         return;
     }
-    int id = ids[m] - params.first;
+    int id = ids[m] - PIE_FIRE(first);
     uint at = (m * hidden + k) >> 1;
     if (id < 0 || id >= params.vocab) {
-        if (params.first == 0) {
+        if (PIE_FIRE(first) == 0) {
             y[at] = 0u;
         }
         return;
@@ -115,7 +115,7 @@ struct Params {
     uint atom_words;
     uint first;
 };
-PIE_PARAMS(10, Params, params);
+PIE_PARAMS_FIRED(10, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 
 [shader("compute")]
@@ -138,7 +138,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
         y[n * words + c] = pie_pool_get(
             unit * params.unit_words + params.origin + (id % params.block_rows) * params.atom_words + c);
     } else {
-        uint at = staged[params.first + n];
+        uint at = staged[PIE_FIRE(first) + n];
         y[n * words + c] = at != NOT_HELD ? stage[at * words + c] : 0u;
     }
 }
@@ -156,7 +156,7 @@ struct Params {
     int taps;
     int rows;
 };
-PIE_PARAMS(4, Params, params);
+PIE_PARAMS_FIRED(4, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -164,7 +164,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint hidden = uint(max(params.hidden, 0));
     uint c = 2u * gid.x;
     uint n = gid.y;
-    if (c >= hidden || n >= uint(max(params.rows, 0))) {
+    if (c >= hidden || n >= uint(max(PIE_FIRE(rows), 0))) {
         return;
     }
     uint taps = uint(max(params.taps, 0));

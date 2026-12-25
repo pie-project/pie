@@ -40,7 +40,7 @@ struct Params {
     int n;
     int m;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 #if defined(PIE_COOPMAT)
 
@@ -69,7 +69,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint col0 = group.x * CM_BN;
     uint k = uint(params.k);
     uint n = uint(params.n);
-    uint m = uint(params.m);
+    uint m = uint(PIE_FIRE(m));
     uint cpw = uint(PIE_CODES_PER_WORD);
     uint wpr = k * uint(PIE_BITS) / 32u;
     uint gpr = k / uint(PIE_GROUP);
@@ -167,7 +167,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint col0 = group.x * uint(PIE_BN);
     uint k = uint(params.k);
     uint n = uint(params.n);
-    uint m = uint(params.m);
+    uint m = uint(PIE_FIRE(m));
     uint cpw = uint(PIE_CODES_PER_WORD);
     uint wpr = k * uint(PIE_BITS) / 32u;
     uint gpr = k / uint(PIE_GROUP);
