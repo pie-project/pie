@@ -15,21 +15,25 @@ use crate::error::KernelError;
 /// The features Metal serves.
 const SERVES: &[Feature] = Feature::ALL;
 
-/// `trace` with every routed product that quantizes its activations to e4m3
-/// (a `gran` a scale, as an MXFP4 release serves) running on its bf16
-/// activations instead: Metal has no fp8 matrix path, so it serves them
-/// W4A16, as CUDA does off its fp8 GEMMs (`select_a16`).
+/// `trace` with every routed product that quantizes its activations, to e4m3
+/// (a `gran` a scale, as an MXFP4 release serves) or to NVFP4 under the
+/// release's static input scales, running on its bf16 activations instead:
+/// Metal has no fp8 or fp4 matrix path, so it serves them W4A16, as CUDA does
+/// off its fp8 GEMMs (`select_a16`).
 #[must_use]
 pub fn a16(mut trace: Trace) -> Trace {
     for node in &mut trace.nodes {
         if let Operation::Linear(Linear::IndexedMatmul {
             quant,
-            input_scales: None,
+            input_scales,
             ..
         }) = &mut node.op
-            && matches!(quant, Some(ActQuant::E4m3 { .. }))
         {
-            *quant = None;
+            match quant {
+                Some(ActQuant::E4m3 { .. }) if input_scales.is_none() => *quant = None,
+                Some(ActQuant::Nvfp4) => (*quant, *input_scales) = (None, None),
+                _ => {}
+            }
         }
     }
     trace
