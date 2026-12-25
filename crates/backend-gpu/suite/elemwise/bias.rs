@@ -29,3 +29,22 @@ fn a_bias_on_rows_of_odd_width_lands_on_its_own_column() {
         }
     }
 }
+
+/// Rows from an odd one of a one-column value start inside a word, which no
+/// binding of words names: refused, where the kernel would have written the
+/// row before them.
+#[test]
+fn rows_from_inside_a_word_are_refused() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let (bias, _) = gpu.up(&noise(7, 2));
+    let (out, held) = gpu.up(&noise(11, 8));
+    let rows = Tensor::new(gpu.window(out, 1, 4), 4, 1, Dtype::Bf16);
+    let refused = gpu
+        .fires(|c| add_bias(c, Tensor::new(bias, 1, 1, Dtype::Bf16), rows))
+        .expect_err("half a word in");
+    assert!(refused.to_string().contains("4-byte elements"), "{refused}");
+    assert_eq!(gpu.down(out, 8), held);
+}

@@ -412,6 +412,22 @@ impl Sink<'_> {
                             format!("argument {} binds an empty view", infos.len()),
                         ));
                     }
+                    // A window that starts inside an element of the kernel's
+                    // array (a bf16 row of odd width at an odd row, in a
+                    // kernel of words) binds the element, and the kernel
+                    // would write its other half: refused.
+                    let slot = infos.len();
+                    let step = u64::from(pipeline.stride.get(slot).copied().unwrap_or(0)).min(4);
+                    if step != 0 && !binding.offset().is_multiple_of(step) {
+                        return Err(Sink::backend(
+                            fire,
+                            format!(
+                                "argument {slot} (handle {handle}) is a window at byte {}: not a \
+                                 whole number of the kernel's {step}-byte elements",
+                                binding.offset()
+                            ),
+                        ));
+                    }
                     let range = u64::from(self.device.core.limits.max_storage_buffer_range);
                     let view = storage_view(infos.len(), remaining, binding.extent(), range)
                         .map_err(|detail| Sink::backend(fire, detail))?;
