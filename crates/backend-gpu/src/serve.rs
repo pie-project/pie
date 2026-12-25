@@ -1534,6 +1534,9 @@ pub struct Shell<B: Serve> {
     copies: bool,
 
     masked: poem_ir::ClassSet,
+    /// The classes an attention that is not causal runs in: their rows read
+    /// their lane's keys to its last.
+    wide: poem_ir::ClassSet,
 
     corrected: poem_ir::ClassSet,
 
@@ -3023,7 +3026,22 @@ impl<B: Serve> Shell<B> {
         let clip_reads = poem_exec::feeds::clip_reads(&boot.trace, &compiled.classes);
 
         let mut masked = poem_ir::ClassSet::default();
+        let mut wide = poem_ir::ClassSet::default();
         for region in compiled.template() {
+            let runs_wide = region.nodes.clone().any(|node| {
+                matches!(
+                    boot.trace.nodes.get(node as usize).map(|node| &node.op),
+                    Some(poem_ir::Operation::Attn(poem_ir::Attn::Paged {
+                        causal: false,
+                        ..
+                    }))
+                )
+            });
+            if runs_wide {
+                for class in region.mask.iter() {
+                    wide.insert(class);
+                }
+            }
             // The attentions that read the fire's masks, each row its own
             // entry: a decode or a prefill stating them, whole or over a
             // selection's blocks (`dispatch::attn`). A lane stating no mask
@@ -3573,6 +3591,7 @@ impl<B: Serve> Shell<B> {
 
             copies: false,
             masked,
+            wide,
             corrected,
             carrying,
             adapter_fact,
@@ -7958,6 +7977,7 @@ impl<B: Serve> Shell<B> {
         let mut slot_ids: Vec<i32> = Vec::with_capacity(lanes.len());
 
         let mut request_of_token: Vec<i32> = Vec::with_capacity(rows as usize);
+        let mut spans: Vec<i32> = Vec::new();
 
         let mut rs_plans: Vec<engine::rs::LanePlan> = Vec::with_capacity(lanes.len());
         // Whether each lane's decode steps carry its buffered rows in their
@@ -8313,6 +8333,7 @@ impl<B: Serve> Shell<B> {
                 have,
                 folded: seated.folded.min(have),
                 rows: row.rows,
+                wide: self.wide.contains(row.class as usize),
             });
 
             let runs_correction = self.corrected.contains(row.class as usize);
@@ -8424,6 +8445,10 @@ impl<B: Serve> Shell<B> {
             }
 
             let rows_here = row.rows as usize;
+            if !self.wide.is_empty() {
+                let end = narrow(u64::from(have) + u64::from(row.rows));
+                spans.extend([0, end].repeat(rows_here));
+            }
             {
                 {
                     for (at, token) in lane.tokens.iter().enumerate() {
@@ -8712,6 +8737,7 @@ impl<B: Serve> Shell<B> {
                 rotations: &rotations,
                 request_of_token: &request_of_token,
                 mask_words: staged.as_ref().map_or(&[], |staged| &staged.words),
+                spans: &spans,
             },
             &[],
             &[],
@@ -9152,6 +9178,7 @@ impl<B: Serve> Shell<B> {
                 adapter_routes: any_adapter.then_some(adapter_routes.as_slice()),
                 page_tables: &geometries,
                 mask: staged.as_ref(),
+                spans: &spans,
                 patches: (patch_rows > 0).then_some(crate::inputs::PatchFire {
                     payload: &patch_payload,
                     segments: &patch_segments,
@@ -9360,6 +9387,7 @@ impl<B: Serve> Shell<B> {
                 request_of_token: bound.request_of_token,
                 mask: bound.mask,
                 mask_words: bound.mask_words,
+                spans: bound.spans,
             },
 
             group_of_lane: bound.group_of_lane,

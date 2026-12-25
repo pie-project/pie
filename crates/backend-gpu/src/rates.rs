@@ -3470,7 +3470,17 @@ fn attention<B: Serve, T: Tactics + ?Sized>(
         next.set(next.get() + 1);
         if tiled {
             crate::kernels_slang::attn::sdpa::prefill(
-                sink, tactic, q, &tables, pool, None, s.head_dim, scale, o, None,
+                sink,
+                tactic,
+                q,
+                &tables,
+                pool,
+                None,
+                crate::kernels_slang::attn::sdpa::Reach::Causal,
+                s.head_dim,
+                scale,
+                o,
+                None,
             )
         } else {
             crate::kernels_slang::attn::sdpa::decode(

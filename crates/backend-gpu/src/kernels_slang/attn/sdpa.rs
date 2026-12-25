@@ -20,6 +20,10 @@ const SDPA: &str = "attn/sdpa.slang";
 /// The head widths the kernels are instantiated at.
 const WIDTHS: [u32; 4] = [64, 128, 256, 512];
 
+/// The head widths a tile whose rows state their keys is instantiated at; at
+/// 32 with 16 lanes a row alone (a lane holds a pair of dims).
+const SPAN_WIDTHS: [u32; 4] = [32, 64, 128, 256];
+
 /// The workgroup width the split fold is built at.
 const FOLD_GROUP: u32 = 256;
 
@@ -85,6 +89,16 @@ pub struct Tables {
     pub table0: u32,
     /// The window's rows, which the kernels launch over.
     pub rows: u32,
+}
+
+/// The keys a prefill's rows read, inside their window and mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Each row's own and those before it.
+    Causal,
+    /// Keys `[first, end)` of row `r` of the tables, two i32 a row, and at
+    /// most `ahead` past the row's own where stated.
+    Span { rows: Tensor, ahead: Option<u32> },
 }
 
 /// A row's boundary stating no mask: past every key (`sdpa.slang`'s
@@ -161,12 +175,13 @@ fn shape(
     tables: &Tables,
     pool: &KvPool,
     window: Option<u32>,
+    widths: &[u32],
     head_dim: u32,
 ) -> Result<Shape, Error> {
     if q.dtype != Dtype::Bf16 {
         return Err(Error::DtypeUnsupported { op, dtype: q.dtype });
     }
-    if !WIDTHS.contains(&head_dim) {
+    if !widths.contains(&head_dim) {
         return Err(refuse(
             op,
             format!("no sdpa kernel is instantiated at head width {head_dim}"),
@@ -429,7 +444,7 @@ pub fn decode(
     split: Option<Split>,
 ) -> Result<(), Error> {
     const OP: &str = "attn.decode";
-    let shape = shape(OP, q, tables, pool, window, head_dim)?;
+    let shape = shape(OP, q, tables, pool, window, &WIDTHS, head_dim)?;
     if let Some(names) = ctx.naming() {
         // The rows and the keys a fire holds say whether it splits: where
         // the planes are there to split into, either walk, then the fold.
@@ -594,7 +609,7 @@ pub fn selected(
             "a selection reads keys by score, and a ring is a window's".to_string(),
         ));
     }
-    let shape = shape(OP, q, tables, pool, None, head_dim)?;
+    let shape = shape(OP, q, tables, pool, None, &WIDTHS, head_dim)?;
     if selection.dtype != Dtype::I32 {
         return Err(refuse(
             OP,
@@ -624,7 +639,8 @@ pub fn selected(
 }
 
 /// Query rows tiled `tactic.tile_rows` a workgroup of one head, each attending
-/// its request's cached keys, causal; with `lse`, each row's base-2 LSE.
+/// its request's cached keys as far as `reach` says; with `lse` (of causal
+/// rows), each row's base-2 LSE.
 pub fn prefill(
     ctx: &Ctx<'_>,
     tactic: Tactic,
@@ -632,14 +648,46 @@ pub fn prefill(
     tables: &Tables,
     pool: &KvPool,
     window: Option<u32>,
+    reach: Reach,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
     lse: Option<Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "attn.prefill";
-    let shape = shape(OP, q, tables, pool, window, head_dim)?;
+    let widths = match reach {
+        Reach::Causal => &WIDTHS,
+        Reach::Span { .. } => &SPAN_WIDTHS,
+    };
+    let shape = shape(OP, q, tables, pool, window, widths, head_dim)?;
+    let mut extra = match lse {
+        Some(lse) => vec![lse_plane(OP, lse, &shape)?],
+        None => Vec::new(),
+    };
+    let ahead = match reach {
+        Reach::Causal => None,
+        Reach::Span { rows, ahead } => {
+            let end = u64::from(shape.table0) + u64::from(shape.rows);
+            if lse.is_some()
+                || rows.dtype != Dtype::I32
+                || rows.width != 2
+                || end > u64::from(rows.rows)
+            {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "a row's stated keys are two i32 a row, up to row {end}, and land no \
+                         log-sum-exp: {} x {} {:?}",
+                        rows.rows, rows.width, rows.dtype
+                    ),
+                ));
+            }
+            extra.push(rows.arg());
+            Some(ahead.map_or(Ok(-1), |keys| stated(OP, keys))?)
+        }
+    };
     let (lanes, tile) = match (tactic.tile_lanes, tactic.tile_rows) {
+        _ if head_dim < 64 => (16, 16),
         (..=16, _) => (16, 16),
         (_, 32..) => (32, 32),
         (_, 16..=31) => (32, 16),
@@ -656,7 +704,11 @@ pub fn prefill(
             .all(|&buf| buf == crate::kernels_slang::ABSENT);
     let name = format!(
         "attn_sdpa_{}{}{}{}{}_bf16_d_{head_dim}",
-        if lse.is_some() { "tiled_lse" } else { "tiled" },
+        match (reach, lse) {
+            (Reach::Span { .. }, _) => "tiled_span",
+            (Reach::Causal, Some(_)) => "tiled_lse",
+            (Reach::Causal, None) => "tiled",
+        },
         ring_kind(pool),
         if lanes == 32 { "" } else { "_l16" },
         if tile == 32 {
@@ -672,16 +724,19 @@ pub fn prefill(
     } else {
         Tier::Baseline
     };
-    let extra = match lse {
-        Some(lse) => vec![lse_plane(OP, lse, &shape)?],
-        None => Vec::new(),
-    };
     let mut args = args(OP, q, pool, tables, &shape, sm_scale, o, &extra)?;
     args.push(stated(OP, shape.rows)?.arg());
     let ring = ring_params(OP, pool)?;
     let keys = u64::from(pool.page_indices.rows) * pool.page_size.max(1) as u64;
     let keys = window
-        .map_or(keys, |window| keys.min(u64::from(window)))
+        .map_or(keys, |window| {
+            // (a row reading on past its own reads its window and those)
+            let past = match reach {
+                Reach::Causal => 0,
+                Reach::Span { ahead, .. } => ahead.map_or(keys, u64::from),
+            };
+            keys.min(u64::from(window) + past)
+        })
         .max(1);
     // A naming sink is told the longest way: at the most rows and keys a
     // fire of the load may bring.
@@ -694,6 +749,7 @@ pub fn prefill(
     for first in (0..tiles).step_by(step as usize) {
         let mut args = args.clone();
         args.push(stated(OP, first)?.arg());
+        args.extend(ahead.map(|keys| keys.arg()));
         args.extend_from_slice(&ring);
         ctx.fire(
             Fire::at(SDPA, entry)
@@ -862,6 +918,7 @@ mod tests {
                 &tables,
                 &pool,
                 None,
+                Reach::Causal,
                 head_dim,
                 1.0,
                 o,
