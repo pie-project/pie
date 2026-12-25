@@ -17,6 +17,7 @@ SIZES["mini"] = struct(
     double_blocks = 1,
     single_blocks = 1,
     guidance_embeds = True,
+    guidance = "embedded",
     rope_dims = [8, 12, 12, 0],
     rope_theta = 10000.0,
     eps = 1e-6,
