@@ -385,11 +385,13 @@ pub(crate) fn ceiling_budgets() -> LoadBudgets {
     }
 }
 
-/// The sequence layout, resident weight bytes and streamable weight bytes.
+/// The sequence layout, resident weight bytes and streamable weight bytes; a
+/// weight `contract` computes rather than reads is resident.
 pub(crate) fn load_demand(
     trace: &Trace,
     budgets: &LoadBudgets,
     caches: bool,
+    contract: Option<&checkpoint::contract::ModelContract>,
 ) -> crate::error::Result<(crate::store::Rows, u64, u64)> {
     let planes = crate::weights::plane_bytes(trace)?;
     let recipe = crate::chunks::recipe(
@@ -406,7 +408,10 @@ pub(crate) fn load_demand(
             .sum();
         return Ok((rows, whole, 0));
     }
-    let (held, streamable) = crate::store::streamed::resident_demand(trace, &recipe, &planes);
+    let (held, streamable) =
+        crate::store::streamed::resident_demand(trace, &recipe, &planes, |at| {
+            contract.is_some_and(|contract| !contract.reads_as_stored(&trace.params[at].name))
+        });
     Ok((rows, held, streamable))
 }
 
@@ -927,7 +932,8 @@ impl Engine for Metal {
         // (routed experts, token-id tables) only the floor the cache keeps
         // must: the rest leaves the device under streaming, and a held set
         // seats it in the pool.
-        let (rows, weights, streamable) = load_demand(&trace, &budgets, caches).map_err(fault)?;
+        let (rows, weights, streamable) =
+            load_demand(&trace, &budgets, caches, Some(&contract)).map_err(fault)?;
         let slots = poem_compiler::state_slots(budgets.slots, &trace, DEFAULT_STATE_SLOTS);
         // A context the model declares, none stated, is shortened to the
         // longest whose one sequence the budget holds beside the weights
@@ -1021,6 +1027,9 @@ impl Engine for Metal {
             }
             charge.admit()
         };
+        // The weights and one sequence alone are past the device: no narrower
+        // fire helps, so none is tried.
+        let narrows = fire_admission(0).is_ok();
         let mut shell = loop {
             let (mut prepared, patch_rows, voxels) = loop {
                 // What a fire may lay beside the weights and one sequence:
@@ -1084,11 +1093,9 @@ impl Engine for Metal {
                 };
                 let prepared = Shell::prepare(boot).map_err(fault)?;
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
-                // A stated budget no fire's scratch admits beside is refused
-                // by the admission below, at any width.
                 if narrower >= budgets.max_tokens
                     || fire_admission(prepared.arena_bytes()).is_ok()
-                    || (!fits && fire_admission(0).is_err())
+                    || !narrows
                 {
                     break (prepared, patch_rows, voxels);
                 }
@@ -1144,7 +1151,7 @@ impl Engine for Metal {
                         least: needed,
                     })
                     | Fault::DoesNotFit { needed, room, .. },
-                ) if voxels > 0 && voxels <= most_voxels => {
+                ) if narrows && voxels > 0 && voxels <= most_voxels => {
                     // A segment more: the span ends on a whole one.
                     let lacked = needed.saturating_sub(room) + crate::store::pool::SEGMENT_BYTES;
                     most_voxels = voxels.saturating_sub(lacked);
@@ -1156,7 +1163,7 @@ impl Engine for Metal {
                         least: needed,
                     })
                     | Fault::DoesNotFit { needed, room, .. },
-                ) if narrower < budgets.max_tokens => {
+                ) if narrows && narrower < budgets.max_tokens => {
                     cut = Some(engine::chunk::FitShort {
                         room,
                         least: needed,
@@ -1171,7 +1178,7 @@ impl Engine for Metal {
                     tracing::warn!(uncounted, "the voxel rows cut to a span one buffer holds");
                 }
                 Err(Fault::FitShort(_) | Fault::DoesNotFit { .. })
-                    if fit_patches && patch_rows > PATCH_LATTICE_FLOOR =>
+                    if narrows && fit_patches && patch_rows > PATCH_LATTICE_FLOOR =>
                 {
                     // The default picture budget must leave room for chat state.
                     let reduced = (patch_rows / 2)
@@ -2779,8 +2786,8 @@ mod held_tables {
         let host = mxfp8_rows(&trace);
         assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
         let budgets = ceiling_budgets();
-        let (_, whole, _) = load_demand(&trace, &budgets, false).expect("whole demand");
-        let (_, held, streamable) = load_demand(&trace, &budgets, true).expect("held demand");
+        let (_, whole, _) = load_demand(&trace, &budgets, false, None).expect("whole demand");
+        let (_, held, streamable) = load_demand(&trace, &budgets, true, None).expect("held demand");
         let recipe = crate::chunks::recipe(
             &trace,
             &poem_compiler::Budgets::of(bake_budgets(&budgets, &trace)),
@@ -2815,6 +2822,15 @@ mod held_tables {
             held + table <= whole + table_floor,
             "held {held} charges the {table}-byte table past its {table_floor}-byte floor \
              (whole {whole})"
+        );
+        // A shape the load computes has no file to fill a slot from: whole.
+        let shape = (shapes.iter())
+            .find(|shape| shape.planes.iter().any(|plane| plane.param == host[0]))
+            .expect("the table's shape");
+        let bytes: u64 = shape.planes.iter().map(|plane| aligned(plane.param)).sum();
+        assert_eq!(
+            crate::store::streamed::resident_demand(&trace, &recipe, &planes, |p| p == host[0]),
+            (held - minimum(shape) + bytes, streamable - bytes)
         );
     }
 

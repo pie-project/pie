@@ -355,10 +355,17 @@ pub fn streamed(trace: &Trace) -> Vec<usize> {
 /// weight no shape of `recipe` streams, whole, and of the streamable ones
 /// only the floor each shape's slots keep; and the streamable weights'
 /// whole bytes, which a held set seats in pool slots and a streaming one
-/// reads a few atoms of at a time.
+/// reads a few atoms of at a time. A shape with a param the load computes
+/// (`computed`) has no file to fill a slot from: it is kept whole.
 #[must_use]
-pub fn resident_demand(trace: &Trace, recipe: &ChunkRecipe, plane_bytes: &[u64]) -> (u64, u64) {
-    let shapes = Shape::of(trace, recipe);
+pub fn resident_demand(
+    trace: &Trace,
+    recipe: &ChunkRecipe,
+    plane_bytes: &[u64],
+    computed: impl Fn(usize) -> bool,
+) -> (u64, u64) {
+    let mut shapes = Shape::of(trace, recipe);
+    shapes.retain(|shape| !shape.planes.iter().any(|plane| computed(plane.param)));
     let streamed: std::collections::BTreeSet<usize> = shapes
         .iter()
         .flat_map(|shape| shape.planes.iter().map(|plane| plane.param))
