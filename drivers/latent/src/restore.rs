@@ -289,6 +289,16 @@ impl Band {
     }
 }
 
+/// A tile submitted and not yet read: its cell (row, column), its decode's
+/// pixels, the state its decoder holds until they are read, and the
+/// channels its passes read.
+struct Submitted {
+    cell: (usize, usize),
+    decoded: Channel,
+    held: Vec<WorkingSet>,
+    channels: [Channel; 3],
+}
+
 /// An edit of `req` restored by the model `restore` states: its one
 /// picture's PNG and its size.
 pub async fn draw(
@@ -395,35 +405,59 @@ pub async fn draw(
     let pipe = Pipeline::new();
     // (the denoiser's timestep, by its index among those it was baked at)
     let baked = Channel::from([index as i32]);
-    for (r, &top) in tops.iter().enumerate() {
-        band.settle(top * f, &mut out, [height, width]);
-        for (col, &left) in lefts.iter().enumerate() {
-            let mut cut = Vec::with_capacity((st * st * 3) as usize);
-            for y in top..top + st {
-                for x in left..left + st {
-                    cut.extend((0..3).map(|ch| at(x, y, ch)));
+    let cells: Vec<(usize, usize)> = (0..tops.len())
+        .flat_map(|r| (0..lefts.len()).map(move |col| (r, col)))
+        .collect();
+    // Each tile is cut and submitted before the one ahead of it is awaited,
+    // so its host work runs while the card restores that one: one tile
+    // ahead at most, its channels released once its decode is read.
+    let mut ahead: Option<Submitted> = None;
+    for next in cells.iter().map(Some).chain([None]) {
+        let submitted = match next {
+            Some(&(r, col)) => {
+                let (top, left) = (tops[r], lefts[col]);
+                let mut cut = Vec::with_capacity((st * st * 3) as usize);
+                for y in top..top + st {
+                    for x in left..left + st {
+                        cut.extend((0..3).map(|ch| at(x, y, ch)));
+                    }
                 }
+                let pixels = if f == 1 {
+                    cut
+                } else {
+                    upsample_cubic(&cut, [st, st], tile)
+                };
+                let all = Channel::from_shaped([1, tile * tile * 3], pixels);
+                let x = reference::encode_pixels(&pipe, all, [tile, tile]).await?;
+                let stepped = step(&pipe, x, [lt, c], &restore.index, baked, t)?;
+                let (decoded, held) = decode_whole(
+                    &pipe,
+                    stepped,
+                    [lt, lt, c],
+                    (&appended, stateful),
+                    colours,
+                    sc,
+                )?;
+                Some(Submitted {
+                    cell: (r, col),
+                    decoded,
+                    held,
+                    channels: [all, x, stepped],
+                })
             }
-            let pixels = if f == 1 {
-                cut
-            } else {
-                upsample_cubic(&cut, [st, st], tile)
-            };
-            let all = Channel::from_shaped([1, tile * tile * 3], pixels);
-            let x = reference::encode_pixels(&pipe, all, [tile, tile]).await?;
-            let stepped = step(&pipe, x, [lt, c], &restore.index, baked, t)?;
-            let (decoded, held) = decode_whole(
-                &pipe,
-                stepped,
-                [lt, lt, c],
-                (&appended, stateful),
-                colours,
-                sc,
-            )?;
-            let values: Vec<f32> = decoded.take_host().await?;
-            drop(held);
-            for ch in [all, x, stepped, decoded] {
+            None => None,
+        };
+        if let Some(done) = ahead.take() {
+            let (r, col) = done.cell;
+            let (top, left) = (tops[r], lefts[col]);
+            let values: Vec<f32> = done.decoded.take_host().await?;
+            drop(done.held);
+            for ch in done.channels.into_iter().chain([done.decoded]) {
                 ch.release();
+            }
+            // (a row's first tile: every tile above it is in the band)
+            if col == 0 {
+                band.settle(top * f, &mut out, [height, width]);
             }
             let (first_row, last_row) = (r == 0, r + 1 == tops.len());
             let (first_col, last_col) = (col == 0, col + 1 == lefts.len());
@@ -445,6 +479,7 @@ pub async fn draw(
                 }
             }
         }
+        ahead = submitted;
     }
     band.settle(u32::MAX, &mut out, [height, width]);
     pipe.close();
