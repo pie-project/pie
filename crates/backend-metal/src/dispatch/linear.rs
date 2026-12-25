@@ -1279,8 +1279,25 @@ impl Run<'_> {
                 *w_transposed,
                 self.tensor(*y)?,
             ),
-            Linear::BatchedMatmul { .. }
-            | Linear::Matmul {
+            Linear::BatchedMatmul {
+                act,
+                w,
+                heads,
+                k,
+                n,
+                w_transposed,
+                y,
+            } => linear::mix_heads::batched_matmul(
+                self.ctx(),
+                self.tensor(*act)?,
+                self.tensor(*w)?,
+                *heads,
+                *k,
+                *n,
+                *w_transposed,
+                self.tensor(*y)?,
+            ),
+            Linear::Matmul {
                 quant: Some(_),
                 logits: false,
                 ..

@@ -1,9 +1,10 @@
 #![cfg(target_vendor = "apple")]
 
-//! Four kernels held to a host reference: the sigmoid router whose pick is
+//! Five kernels held to a host reference: the sigmoid router whose pick is
 //! limited to its best groups of experts, the latent attention that reads a
 //! window or a selection of its rows, the index that makes the selection, and
-//! the mix over an attention's heads, its weight stored either way.
+//! the mix over an attention's heads and the product within each, its weight
+//! stored either way.
 
 use crate::common::{bf16, bf16_bytes, bf16_floats};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
@@ -90,6 +91,7 @@ fn a_grouped_route_a_windowed_latent_read_and_a_head_mix_answer_the_host() {
     }
     for w_transposed in [true, false] {
         mix(&mut bench, w_transposed);
+        within(&mut bench, w_transposed);
     }
 }
 
@@ -436,6 +438,41 @@ fn mix(bench: &mut Bench, w_transposed: bool) {
         assert!(
             (got - held).abs() < 1.6e-2,
             "row {t}, {o}, {d}: {got} is not {held}"
+        );
+    }
+}
+
+fn within(bench: &mut Bench, w_transposed: bool) {
+    let (rows, heads, k, n) = (3usize, 7usize, 96usize, 5usize);
+    let mut seed = 13;
+    let act = plane(&mut seed, (rows * heads * k) as u32, 2.0);
+    let w = plane(&mut seed, (heads * n * k) as u32, 2.0);
+    let shape = if w_transposed { (n, k) } else { (k, n) };
+    let a = bench.tensor(
+        &bf16_bytes(&act),
+        rows as u32,
+        (heads * k) as u32,
+        Dtype::Bf16,
+    );
+    let (tall, wide) = ((heads * shape.0) as u32, shape.1 as u32);
+    let wt = bench.tensor(&bf16_bytes(&w), tall, wide, Dtype::Bf16);
+    let y = bench.zeroed(rows as u32, (heads * n) as u32, Dtype::Bf16);
+    bench.fire(|sink| {
+        let (heads, k, n) = (heads as u32, k as u32, n as u32);
+        mix_heads::batched_matmul(sink, a, wt, heads, k, n, w_transposed, y).expect("the product");
+    });
+    let got = bf16_floats(&bench.read(y, 2));
+    for (at, got) in got.iter().enumerate() {
+        let (t, h, o) = (at / (heads * n), at / n % heads, at % n);
+        let held: f32 = (0..k)
+            .map(|i| {
+                let within = if w_transposed { o * k + i } else { i * n + o };
+                w[h * n * k + within] * act[(t * heads + h) * k + i]
+            })
+            .sum();
+        assert!(
+            (got - held).abs() < 4e-2,
+            "row {t}, head {h}, {o}: {got} is not {held}"
         );
     }
 }
