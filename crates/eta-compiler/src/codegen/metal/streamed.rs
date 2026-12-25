@@ -971,14 +971,21 @@ impl Scheduler<'_> {
         }
         let o = self.open.as_mut().expect("open");
         o.nodes.retain(|node| !folds.contains(node));
-        o.folds.extend(folds);
+        for node in folds {
+            if !o.folds.contains(&node) {
+                o.folds.push(node);
+            }
+        }
+        // A pass of several loops computes a sunk broadcast in each: a loop's
+        // names are its own.
+        o.passes.push_str("    {\n");
         o.passes.push_str(&pre);
         let _ = writeln!(
             o.passes,
             "    for (uint i = m4_gtid; i < m4_n_\u{1}n{first}; i += m4_gthreads) {{"
         );
         o.passes.push_str(&body);
-        o.passes.push_str("    }\n");
+        o.passes.push_str("    }\n    }\n");
     }
 
     fn flush_open(&mut self) {
