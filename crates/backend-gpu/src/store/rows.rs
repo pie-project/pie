@@ -550,7 +550,18 @@ impl<B: GpuApi> RowCaches<B> {
                 }
             }
         }
-        self.fill(device, pools, host, planes, &mut fills)?;
+        let mut pieces = Vec::new();
+        for &(_, cache, block) in &fills {
+            let shape = &self.caches[cache].shape;
+            let first = u64::from(block) * u64::from(shape.block_rows);
+            let rows = first..(first + u64::from(shape.block_rows)).min(shape.rows);
+            for plane in shape.tables.iter().filter_map(|t| planes.get(&t.param)) {
+                plane.locate(rows.clone(), &mut pieces)?;
+            }
+        }
+        host.map().first_read(&pieces, || {
+            self.fill(device, pools, host, planes, &mut fills)
+        })?;
         let filled = fills.len();
         for (cache, named) in self.caches.iter_mut().zip(named) {
             cache.slots = named;

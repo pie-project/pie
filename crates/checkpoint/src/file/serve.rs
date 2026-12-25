@@ -421,6 +421,8 @@ pub struct FirstReads {
     objects: Vec<(Range<u64>, String)>,
     /// The blocks checked, each its object's place in `objects` and which.
     checked: BTreeSet<(usize, u64)>,
+    /// Whether the load said that it cannot check some.
+    said: bool,
 }
 
 impl FirstReads {
@@ -447,7 +449,16 @@ impl FirstReads {
             artifact,
             objects,
             checked: BTreeSet::new(),
+            said: false,
         }
+    }
+
+    /// Lets go of the pages the checks read, where the engine reads a
+    /// mapping of its own.
+    pub fn let_go(&self) {
+        let store = self.artifact.source().store(ztensor::StoreId(0));
+        // Advice: pages kept are the kernel's to reclaim.
+        let _ = store.evict(0, store.len());
     }
 
     /// Runs `read`, which reads `spans` (`(address, bytes)`), and beside it
@@ -495,10 +506,11 @@ impl FirstReads {
             })
             .map(|(nth, which, _)| (nth, which))
             .collect();
-        if parts > 0 {
+        if parts > 0 && !self.said {
+            self.said = true;
             tracing::info!(
                 "{parts} of the {} blocks of {} these weights are copied from are read in part, \
-                 by a cut, and could not be checked against their digests",
+                 and could not be checked against their digests",
                 parts + new.len(),
                 self.artifact.path().display(),
             );

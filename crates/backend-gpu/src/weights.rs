@@ -303,7 +303,8 @@ impl<B: GpuApi> Weights<B> {
                 dense_device_mib = layout.tiers.device >> 20,
                 files = files.len(),
                 "the weight cache's planes keep their host copy in the checkpoint, read in \
-                 place from its mapped files; the budget decides which the pool seats"
+                 place from its mapped files; the budget decides which the pool seats, each \
+                 checked against its digests as it is; what a fire reads of the rest is not"
             );
             Some(Mapping::open(snapshot, &streaming.files, &files)?)
         } else {
