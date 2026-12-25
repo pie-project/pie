@@ -258,7 +258,7 @@ impl Guests {
         self,
         seat: &crate::device::Buffer,
         layout: &[backend_gpu::serve::ReadSpan],
-        pixels: Option<&crate::landing::Pixels>,
+        pixels: &[crate::landing::Pixels],
     ) -> Vec<Job> {
         let Guests {
             device,
@@ -285,8 +285,8 @@ impl Guests {
                                 .collect()
                         })
                         .collect();
-                    let pixels: Option<crate::landing::Pixels> =
-                        pixels.map(|(plane, output, dtype, all)| {
+                    let pixels: Vec<crate::landing::Pixels> = (pixels.iter())
+                        .map(|(plane, output, dtype, all)| {
                             let at = lane as usize;
                             let mine = all.get(at..(at + lanes).min(all.len()));
                             (
@@ -295,7 +295,8 @@ impl Guests {
                                 *dtype,
                                 mine.unwrap_or(&[]).to_vec(),
                             )
-                        });
+                        })
+                        .collect();
                     let seat = seat.clone();
                     let device = device.clone();
                     let widen = Arc::clone(&widen);
@@ -319,10 +320,12 @@ impl Guests {
                                         dtype: span.dtype,
                                     })
                                     .collect();
-                                if let Some((plane, output, dtype, spans)) = pixels.as_ref()
-                                    && let Some(&(at, width)) = spans.get(k)
-                                    && width > 0
-                                {
+                                for (plane, output, dtype, spans) in &pixels {
+                                    let Some(&(at, width)) =
+                                        spans.get(k).filter(|(_, width)| *width > 0)
+                                    else {
+                                        continue;
+                                    };
                                     seats.push(crate::guest::run::Readout {
                                         output,
                                         seat: plane,

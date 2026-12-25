@@ -16,9 +16,8 @@ pub(crate) struct Seat {
     pub layout: Vec<ReadSpan>,
     pub seat: Buffer,
     pub mirror: Buffer,
-    /// The fire's pixel plane, its output and each lane's (byte, element
-    /// count) span of it.
-    pub pixels: Option<Pixels>,
+    /// The fire's pixel planes.
+    pub pixels: Vec<Pixels>,
     pub guests: Option<Guests>,
     /// Where the fire's beam fault words lie in the readback, past its rows.
     pub beam_tail: Option<backend_gpu::serve::BeamTail>,
@@ -27,7 +26,7 @@ pub(crate) struct Seat {
     pub fed: Option<(Buffer, u64, crate::serve::FedWords)>,
 }
 
-/// The fire's pixel plane, its output, the element it lands as and each
+/// A pixel plane of the fire's, its output, the element it lands as and each
 /// lane's (byte, element count) span of it.
 pub(crate) type Pixels = (Buffer, String, eta_ir::Dtype, Vec<(u64, u32)>);
 
@@ -87,7 +86,7 @@ struct Landing {
     arm: usize,
     layout: Vec<ReadSpan>,
     seat: Buffer,
-    pixels: Option<Pixels>,
+    pixels: Vec<Pixels>,
     read: Result<Rows, String>,
     guests: Option<Guests>,
     mailbox: Mailbox,
@@ -108,7 +107,7 @@ impl Landing {
         }
         #[cfg(feature = "wgpu")]
         {
-            let jobs = guests.jobs(&self.seat, &self.layout, self.pixels.as_ref());
+            let jobs = guests.jobs(&self.seat, &self.layout, &self.pixels);
             tracing::debug!(seq = self.seq, guests = jobs.len(), "landing: guests run");
             let mut faulted = engine::StepOutcome::committed();
             for crate::program::Faulted {
