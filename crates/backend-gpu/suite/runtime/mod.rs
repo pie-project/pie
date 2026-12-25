@@ -14,4 +14,5 @@ mod prologue_once;
 mod scores;
 mod settle_key;
 mod slots;
+mod tables;
 mod unplaced;
