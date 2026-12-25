@@ -1063,7 +1063,7 @@ fn dense_rows(fixture: &Fixture, page: u32, prompt: &[u32], tokens: &[u32]) -> V
 #[test]
 fn a_windowed_layer_answers_what_one_dense_fire_does() {
     const MODEL: &str = "gemma4(layers=1,size=e4b,vision=false)";
-    let fixture = narrowed(MODEL, None, "64 if win != None else win", "-w64");
+    let fixture = narrowed(MODEL, None, "64 if win != None else win", "-window64");
     let prompt = windowed_prompt();
     let Some((rows, tokens)) = windowed_rows(&fixture, PAGE, None, &prompt, 16, None) else {
         return;
@@ -1083,11 +1083,14 @@ fn narrowed(model: &str, layers: Option<u32>, rule: &str, variant: &str) -> Fixt
     fixture_in(Some(&entry(model, Some(rule))), model, layers, variant)
 }
 
-/// The program of the entry `models/{model}.poem`, its sliding layers'
+/// The program `model` spells of its entry in `models/`, its sliding layers'
 /// windows as `rule` states them where one is given ([`narrowed`]).
 fn entry(model: &str, rule: Option<&str>) -> poem::star::Program {
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let family = model.split('(').next().unwrap_or(model);
+    let (family, args) = model.split_once('(').unwrap_or((model, ")"));
+    let args = args.strip_suffix(')').expect("a spelling is closed");
+    let args = poem::Args::parse(args.split(',').filter(|arg| !arg.is_empty()))
+        .expect("a spelling's arguments parse");
     let file = format!("{family}.poem");
     let text = std::fs::read_to_string(models.join(&file)).expect("the entry is read");
     let mut files = poem::star::shared_files(&models).expect("the shared files are read");
@@ -1105,8 +1108,8 @@ fn entry(model: &str, rule: Option<&str>) -> poem::star::Program {
         assert!(matched, "{model}'s family states `{target:?}`");
     }
     let source = poem::star::Source::files(files).expect("the files are held");
-    poem::star::Program::open(&source, &file)
-        .unwrap_or_else(|why| panic!("the entry `{file}` opens: {why:#}"))
+    poem::star::Program::open_with_args(&source, &file, &args)
+        .unwrap_or_else(|why| panic!("`{model}` opens: {why:#}"))
 }
 
 /// A masked fire after a partial fold: a lane's mask speaks of the keys from
