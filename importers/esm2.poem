@@ -2,6 +2,7 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
+load("../models/esm2.poem", "config")
 load("./lib/codec.poem", "read_tensor", "read_wb", "read_weight", "told")
 
 def read_hf(b, s):
@@ -23,11 +24,14 @@ def read_hf(b, s):
     read_tensor(b, s.lm_head.bias, "lm_head.bias")
 
 def checkpoints(b, s, m):
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "vocab.txt"])
+    states = {"layer_norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: (
                 has("esm.embeddings.word_embeddings.weight") and
                 has("esm.encoder.layer.0.attention.self.query.weight") and

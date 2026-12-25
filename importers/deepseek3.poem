@@ -7,7 +7,7 @@
 load("../models/deepseek3.poem", "config")
 load("./lib/chat.poem", "templated")
 load("./lib/codec.poem", "bank", "dequantized", "kept", "land", "passes_draft", "read_tensor", "read_weight", "notes_leaf", "told")
-load("./lib/rope.poem", "turns_at")
+load("./lib/rope.poem", "computes")
 
 def read_experts(b, w, names):
     """A routed bank: as the release stores it where `w` keeps its encoding,
@@ -77,7 +77,7 @@ def checkpoints(b, s, m):
         recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
         # GLM-5 stores the same names: its configuration tells it. V3, R1 and
         # V3.1, which is neither, state one configuration.
-        states = dict(turns_at(c.theta), **templated(c, {
+        states = dict(computes(c.theta, c.norm_eps, c.rope_factor), **templated(c, {
             "v3": wording(lacks = ["</think>"]),
             "r1": wording(has = ["</think>"], lacks = ["thinking is defined"]),
         })),

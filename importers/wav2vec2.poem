@@ -130,10 +130,12 @@ def recognizes(c):
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`."""
     c = config(**m.args)
+    states = {"layer_norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: recognizes(c),
             extra = lambda b, s: read_hf(b, s, c),
         ),

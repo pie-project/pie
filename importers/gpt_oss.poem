@@ -5,7 +5,9 @@
 # exponents), and the DFlash drafter's weights under `aux.`. Each weight is
 # read under its canonical name, the path of its field in the model's state.
 
+load("../models/gpt_oss.poem", "config")
 load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "notes_leaf", "told")
+load("./lib/rope.poem", "computes")
 
 # How it is laid out. Transformers banks each layer's
 # experts as `gate_up_proj_blocks` bytes; mlx_lm splits them into
@@ -161,18 +163,22 @@ def read_release(b, s, codes):
     read_dflash(b, s)
 
 def checkpoints(b, s, m):
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     codes = lambda probe, want: lambda ckpt: has(probe) and stored(probe) == raw(want)
+    states = computes(c.theta, c.norm_eps, c.yarn_factor)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = codes("model.layers.0.mlp.experts.gate_up_proj_blocks", HF_CODES),
             extra = lambda b, s: read_release(b, s, HF_CODES),
         ),
         checkpoint(
             "mlx",
             told = told,
+            states = states,
             recognizes = codes("model.layers.0.mlp.experts.gate_proj.weight", MLX_CODES),
             extra = lambda b, s: read_release(b, s, MLX_CODES),
         ),
