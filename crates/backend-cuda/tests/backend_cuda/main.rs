@@ -171,3 +171,4 @@ mod routed_experts_stream;
 mod score_rows_gather_and_scatter_on_rocm;
 mod the_operators_fraction_sizes_the_pool;
 mod the_score_rows_are_the_oracles;
+mod two_voxel_classes_each_read_their_own_rows;

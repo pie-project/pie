@@ -3367,10 +3367,11 @@ impl Shell {
         let patch_fold = patch_fold(&boot.trace);
         let voxels = match boot.voxels.as_ref() {
             Some(ladder) if compiled.order_for(poem_ir::RowAxis::Voxels).is_some() => {
-                let classes = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &[]);
-                Some(crate::voxels::Store::reserve(
-                    crate::voxels::Seat::of(&boot.trace, ladder).with_classes(&classes),
-                )?)
+                Some(crate::voxels::Store::reserve(crate::voxels::Seat::laid(
+                    &boot.trace,
+                    &compiled,
+                    ladder,
+                ))?)
             }
             _ => None,
         };
@@ -5384,8 +5385,7 @@ fn seat_bytes(
     compiled: &poem_compiler::CompiledModel,
     ladder: &poem_compiler::VoxelLadder,
 ) -> u64 {
-    let classes = poem_exec::feeds::lane_classes(trace, compiled, &[]);
-    (crate::voxels::Seat::of(trace, ladder).with_classes(&classes)).payload_bytes()
+    crate::voxels::Seat::laid(trace, compiled, ladder).payload_bytes()
 }
 
 /// `class`'s bound in `bounds` ([`class_bounds`]); none past the end.

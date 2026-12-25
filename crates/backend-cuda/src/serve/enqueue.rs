@@ -651,6 +651,22 @@ impl FireCtx<'_> {
                     ),
                 })?;
                 let row_bytes = feed.bytes / u64::from(feed.rows.max(1));
+                // (the fire's rows of it lie in its store rectangle, which
+                // holds the widest class reading it: a feed past them would
+                // write the next input's)
+                if u64::from(feed.first) + u64::from(feed.rows) > u64::from(dest.rows) {
+                    return Err(Fault::Unbound {
+                        what: format!(
+                            "lane {}'s voxel input {} feed: rows {}..{} past the fire's {} \
+                             of it",
+                            feed.lane,
+                            feed.input,
+                            feed.first,
+                            u64::from(feed.first) + u64::from(feed.rows),
+                            dest.rows
+                        ),
+                    });
+                }
                 let at = dest.ptr + u64::from(feed.first) * row_bytes;
                 let (source, _) = self.programs.feed_cell(feed.instance, feed.channel)?;
                 if feed.cast {
@@ -663,6 +679,19 @@ impl FireCtx<'_> {
                     )
                     .map_err(Fault::from)?;
                 } else {
+                    let elem = poem_compiler::arena::elem_bytes(dest.dtype).unwrap_or(0);
+                    let held = (u64::from(dest.rows) - u64::from(feed.first))
+                        * u64::from(dest.width)
+                        * elem;
+                    if feed.bytes > held {
+                        return Err(Fault::Unbound {
+                            what: format!(
+                                "lane {}'s voxel input {} feed: {} bytes past row {}, and the \
+                                 fire's rows of it hold {held}",
+                                feed.lane, feed.input, feed.bytes, feed.first
+                            ),
+                        });
+                    }
                     crate::device::alloc::copy_any(
                         self.device.stream(),
                         at,
