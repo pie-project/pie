@@ -331,17 +331,6 @@ fn last_uses(plan: &LoadPlan) -> Result<HashMap<BufferId, usize>, Error> {
     Ok(last)
 }
 
-/// How a read is split across threads, learned from the walk's own reads
-/// (or an earlier walk's, [`super::ReadRates`]). `k` threads take about
-/// `k * spawn + len / (k * rate)`: each costs a spawn on the reading
-/// thread, and the bytes divide among them. That is least at `k =
-/// sqrt(len / (rate * spawn))`, rounded. The threads share one memory: past
-/// `whole / rate` of them (the most they have read at together over one
-/// thread's rate) another adds nothing, so a split takes one past that, to
-/// see whether more read faster still; at most the machine's threads.
-/// `spawn` is timed once; `rate` is the fastest one thread has read (a
-/// first read is one thread's, to learn it), `whole` the fastest a split
-/// read has.
 /// How a scheme codes one row: the bytes of its codes and of each plane
 /// beside them, and what writes them from the row's values, the planes one
 /// after another.
@@ -353,6 +342,17 @@ struct RowCodec {
     encode: Box<EncodeRow>,
 }
 
+/// How a read is split across threads, learned from the walk's own reads
+/// (or an earlier walk's, [`super::ReadRates`]). `k` threads take about
+/// `k * spawn + len / (k * rate)`: each costs a spawn on the reading
+/// thread, and the bytes divide among them. That is least at `k =
+/// sqrt(len / (rate * spawn))`, rounded. The threads share one memory: past
+/// `whole / rate` of them (the most they have read at together over one
+/// thread's rate) another adds nothing, so a split takes one past that, to
+/// see whether more read faster still; at most the machine's threads.
+/// `spawn` is timed once; `rate` is the fastest one thread has read (a
+/// first read is one thread's, to learn it), `whole` the fastest a split
+/// read has.
 #[derive(Default)]
 struct Split {
     spawn: std::cell::Cell<Option<f64>>,
