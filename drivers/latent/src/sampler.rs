@@ -184,11 +184,13 @@ impl Scalar {
         }
     }
 
+    /// `x` in every pass that binds it: a seed is each program's own, where a
+    /// value the host puts is the first's alone.
     fn constant(x: f32) -> Scalar {
-        let s = Scalar::new(false);
-        s.lane.put([x]);
-        s.row.put([x]);
-        s
+        Scalar {
+            lane: Channel::from([x]),
+            row: Channel::from_shaped([1, 1], [x]),
+        }
     }
 
     fn of(&self, axis: InputAxis) -> &Channel {
