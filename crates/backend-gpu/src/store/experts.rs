@@ -947,3 +947,52 @@ impl<B: GpuApi> ExpertCaches<B> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ExpertShape, streamed};
+    use poem::Platform;
+    use poem_compiler::{Budget, Budgets};
+
+    /// A fire stages each expert its routes name that no slot holds, a seat
+    /// each of one host buffer that every routed kernel binds whole. GLM-5.4
+    /// (256 experts a layer, 75 MB each) and dots3.note seated every expert of
+    /// their widest layer, 18 GiB and 11.25 GiB in one buffer, past what one
+    /// binding holds on any card: 4 GiB under Vulkan, 2 GiB under wgpu. A
+    /// layer's staged experts lie in one binding, by the sizes alone.
+    #[test]
+    fn a_layers_staged_experts_lie_in_one_binding() {
+        let deploy = poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16);
+        for spelling in ["glm5(size=v5p4)", "dots3_note(size=prev)"] {
+            for (platform, binding) in [(Platform::Vulkan, 4u64 << 30), (Platform::Wgpu, 2 << 30)] {
+                let name = format!("{spelling}-{deploy}");
+                let trace = poem_compiler::catalog::deployment(&name)
+                    .unwrap_or_else(|| panic!("`{name}` spells no deployment"))
+                    .trace(platform);
+                let budgets = Budgets::of(Budget::default());
+                let recipe = crate::chunks::recipe(&trace, &budgets, 16, 4096, binding, None)
+                    .unwrap_or_else(|why| panic!("{name}'s chunk recipe: {why}"));
+                let shapes = ExpertShape::of(
+                    &trace,
+                    &recipe,
+                    &streamed(&trace),
+                    crate::store::rows::WEIGHTS,
+                    budgets.tokens.max_tokens,
+                )
+                .unwrap_or_else(|why| panic!("{name}'s expert shapes: {why}"));
+                assert!(!shapes.is_empty(), "{name} streams a routed bank");
+                for shape in &shapes {
+                    let stage = u64::from(shape.seats) * shape.slot_bytes;
+                    assert!(
+                        stage <= binding,
+                        "{name} on {platform:?}: `{}` stages {} seats of {} bytes, {stage} \
+                         bytes, past the {binding} one binding holds",
+                        shape.name,
+                        shape.seats,
+                        shape.slot_bytes
+                    );
+                }
+            }
+        }
+    }
+}
