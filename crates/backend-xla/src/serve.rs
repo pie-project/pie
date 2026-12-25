@@ -829,7 +829,6 @@ impl Shell {
                 op,
                 poem_ir::Operation::Attn(poem_ir::Attn::Paged {
                     mask: Some(_),
-                    selection: None,
                     bias: None,
                     ..
                 })

@@ -316,7 +316,7 @@ impl fmt::Display for Fault {
                 f,
                 "lane {lane} states an attention mask and its word {word:#x} reads it in no \
                  arm this engine applies a mask in: another reading of the model may, and a \
-                 selection's and a bias's arms take none"
+                 bias's arms take none"
             ),
             Self::Adapterless { lane } => write!(
                 f,
