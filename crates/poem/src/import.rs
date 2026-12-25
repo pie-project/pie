@@ -1607,7 +1607,7 @@ fn resolve(src: &ztensor::Source, claim: Claim) -> Result<Vec<TensorContract>, E
 }
 /// How the codes `name` is stored as pair with the gains beside them, where
 /// it is read at the float `want`: offset-binary ones (i4g32, i8g32), e4m3
-/// ones under one f32 scale, or MXFP4's or NVFP4's.
+/// ones under one f32 scale, MXFP4's or NVFP4's, or affine ones.
 fn apart(name: &str, stored: &Encoding, shape: &[i64], want: &Encoding) -> Option<Scales> {
     let Encoding::Quant(spec) = stored else {
         return None;
@@ -1617,6 +1617,7 @@ fn apart(name: &str, stored: &Encoding, shape: &[i64], want: &Encoding) -> Optio
         QuantScheme::Fp8E4M3Tensor => ScaleForm::F32Tensor,
         QuantScheme::Nvfp4E2M1E4M3 => ScaleForm::E4m3TensorScaled,
         QuantScheme::Mxfp4E2M1E8M0 => ScaleForm::RawE8M0,
+        QuantScheme::MlxAffineU4 => ScaleForm::Bf16AffineFactors,
         _ => return None,
     };
     (matches!(want, Encoding::Raw(_)) && !shape.is_empty()).then(|| Scales {
@@ -1629,7 +1630,7 @@ fn apart(name: &str, stored: &Encoding, shape: &[i64], want: &Encoding) -> Optio
 }
 
 /// The codes `name` ([`apart`]) read at the float `want`: each under its
-/// group's gain, or the tensor's.
+/// group's gain, or the tensor's, and past its zero point where it has one.
 fn widened(
     src: &ztensor::Source,
     name: String,
@@ -1638,10 +1639,21 @@ fn widened(
     want: Encoding,
     gains: Scales,
 ) -> Result<Vec<TensorContract>, Error> {
-    let stored = stored_encoding(src, &name)?;
+    let mut stored = stored_encoding(src, &name)?;
     let held = stored_shape(src, &name);
     let codes = padded(&name, bands.as_ref(), &shape, held.as_deref(), &stored);
     let codes_at = format!("{name}.codes");
+    // An affine code's value is of two factors, summed in f32 and rounded
+    // once.
+    let affine = gains.form == ScaleForm::Bf16AffineFactors;
+    let (codes, between) = match &mut stored {
+        Encoding::Quant(spec) if affine => {
+            spec.logical_dtype = DType::F32;
+            let summed = TensorType::new(shape.clone(), stored.clone());
+            (codes.transmute(summed), DType::F32)
+        }
+        _ => (codes, DType::Bf16),
+    };
     let mut out = vec![TensorContract::inferred(codes_at.clone(), codes, stored).internal()];
     let mut values = Expr::out(codes_at);
     for (at, plane) in gain_planes(src, &name, &shape, bands, gains)?
@@ -1671,19 +1683,23 @@ fn widened(
         // its row's scale is the one that rounds.
         if at > 0 {
             let under = format!("{name}.scaled");
-            let bf16 = Encoding::Raw(DType::Bf16);
-            out.push(TensorContract::new(under.clone(), values, shape.clone(), bf16).internal());
+            let held = Encoding::Raw(between);
+            out.push(TensorContract::new(under.clone(), values, shape.clone(), held).internal());
             values = Expr::out(under);
         }
-        values = values.scale_per_block(read);
+        values = if affine && at > 0 {
+            values.bias_per_block(read)
+        } else {
+            values.scale_per_block(read)
+        };
     }
-    let bf16 = Encoding::Raw(DType::Bf16);
-    if want == bf16 {
-        out.push(TensorContract::new(name, values, shape, bf16));
+    let held = Encoding::Raw(between);
+    if want == held {
+        out.push(TensorContract::new(name, values, shape, held));
         return Ok(out);
     }
     let landed = format!("{name}.values");
-    out.push(TensorContract::new(landed.clone(), values, shape.clone(), bf16).internal());
+    out.push(TensorContract::new(landed.clone(), values, shape.clone(), held).internal());
     out.push(TensorContract::new(
         name,
         Expr::out(landed).cast(want.clone()),
@@ -5022,6 +5038,15 @@ mod tests {
                 (o.shape([2, 64]).term(term)).planes([&nibbles[..], &powers[..]])
             })
             .expect("the bank lands");
+        // Its 2-bit codes, 64 a row, each row under a scale and a zero point.
+        let term = ztensor::Term::parse(Dtype::U2g64.term()).expect("a type");
+        let factors = [0x3f9fu16, 0x3d4d, 0xc011, 0x3e93]; // bf16: scales, then zeros
+        let at: Vec<u8> = factors.iter().flat_map(|f| f.to_le_bytes()).collect();
+        writer
+            .object("zeroed", |o| {
+                (o.shape([2, 64]).term(term)).planes([&nibbles[..32], &at[..4], &at[4..]])
+            })
+            .expect("the bank lands");
         writer.finish().expect("the container closes");
         let src = ztensor::Source::open(&path).expect("it reads back");
         let param = |name: &str, dtype| crate::Param {
@@ -5041,6 +5066,7 @@ mod tests {
             param("x", Dtype::Bf16),
             param("y", Dtype::Bf16),
             param("z", Dtype::Bf16),
+            param("zeroed", Dtype::Bf16),
         ];
         let contract = own_contract(&src, &params, 1, Platform::Metal).expect("a contract");
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
@@ -5084,6 +5110,16 @@ mod tests {
             .map(|at| e2m1(at) * f32::exp2(f32::from(powers[at / 32]) - 127.0))
             .collect();
         assert_eq!(floats("z"), want);
+        let factor = |at: usize| f32::from_bits(u32::from(factors[at]) << 16);
+        for (at, got) in floats("zeroed").into_iter().enumerate() {
+            let code = nibbles[at / 4] >> (2 * (at % 4)) & 3;
+            let want = f32::from(code) * factor(at / 64) + factor(2 + at / 64);
+            // The nearest bf16 to it: half a step, of eight bits.
+            assert!(
+                (got - want).abs() <= want.abs() / 256.0,
+                "{at}: {got}, {want}"
+            );
+        }
     }
 
     /// Q4_K or Q8_0 columns read 128 at a time in another order (a GGUF's tiled
