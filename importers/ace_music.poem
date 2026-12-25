@@ -1,0 +1,198 @@
+# How a release of ACE Music is read onto the program `models/ace_music.poem`
+# makes: its composer (`lm/`, and `lm/loop/`), its denoiser and the two text
+# encoders beside it (`dit/`) and its decoder (`decoder/`), each a
+# safetensors file of its own, and the tokenizers of the composer and of the
+# encoders. The drafter, which only speeds the composer, is not read.
+# Read against, by its config and every tensor's name and shape:
+#   v1_flash  ACE-Music/ACE-Music-V1-Flash@24af681c
+
+load("../models/ace_music.poem", "config")
+load("./lib/codec.poem", "notes_leaf", "read_expr", "read_tensor", "read_wb", "squeezed", "told")
+load("./lib/vocoder.poem", "transpose_taps")
+
+F32 = raw(dtype.f32)
+
+def read_layer(b, w, n):
+    """A Qwen 3.5 layer, `n` its tensors' names by their leaves."""
+    read_tensor(b, w.mixer_norm.w, n("input_layernorm.weight"))
+    read_tensor(b, w.mlp_norm.w, n("post_attention_layernorm.weight"))
+    if w.attn != None:
+        a = w.attn
+        read_tensor(b, a.qg_proj, n("self_attn.q_proj.weight"))
+        read_tensor(b, a.k_proj, n("self_attn.k_proj.weight"))
+        read_tensor(b, a.v_proj, n("self_attn.v_proj.weight"))
+        read_tensor(b, a.o_proj, n("self_attn.o_proj.weight"))
+        read_tensor(b, a.q_norm.w, n("self_attn.q_norm.weight"))
+        read_tensor(b, a.k_norm.w, n("self_attn.k_norm.weight"))
+    else:
+        g = w.gdn
+        read_tensor(b, g.in_qkv, n("linear_attn.in_proj_qkv.weight"))
+        read_tensor(b, g.in_z, n("linear_attn.in_proj_z.weight"))
+        read_tensor(b, g.in_b, n("linear_attn.in_proj_b.weight"))
+        read_tensor(b, g.in_a, n("linear_attn.in_proj_a.weight"))
+        conv = n("linear_attn.conv1d.weight")
+        read_expr(b, g.conv.w, conv, lambda: squeezed(conv))
+        read_tensor(b, g.dt_bias, n("linear_attn.dt_bias"))
+        read_tensor(b, g.a_log, n("linear_attn.A_log"))
+        read_tensor(b, g.norm, n("linear_attn.norm.weight"))
+        read_tensor(b, g.out_proj, n("linear_attn.out_proj.weight"))
+    read_tensor(b, w.mlp.gate, n("mlp.gate_proj.weight"))
+    read_tensor(b, w.mlp.up, n("mlp.up_proj.weight"))
+    read_tensor(b, w.mlp.down, n("mlp.down_proj.weight"))
+
+def read_layers(b, layers, stem):
+    for l, w in enumerate(layers):
+        read_layer(b, w, lambda leaf: "{}.{}.{}".format(stem, l, leaf))
+
+def read_reshaped(b, w, name):
+    """`w` from the tensor `name`, of as many values in another shape."""
+    read_expr(b, w, name, lambda: src(name).transmute(w.shape, stored(name)))
+
+def read_denoiser(b, d):
+    read_reshaped(b, d.silence, "silence_latents")
+    for x, stem in [
+        (d.target_proj, "target_proj"),
+        (d.source_proj, "src_proj"),
+        (d.prompt_proj, "prompt_proj"),
+        (d.lyric_proj, "lyric_proj"),
+        (d.t_fc1, "t_embed.mlp.0"),
+        (d.t_fc2, "t_embed.mlp.2"),
+        (d.flow_head, "flow_head"),
+    ]:
+        read_wb(b, x, "model." + stem)
+    read_tensor(b, d.mask_embed, "model.embeddings.mask_embed.weight")
+    read_tensor(b, d.time_embed, "model.embeddings.time_embed.weight")
+    read_tensor(b, d.code_embed, "model.embeddings.ace_music_token_embed.weight")
+    read_tensor(b, d.code_proj, "model.embeddings.ace_music_token_proj.weight")
+    read_reshaped(b, d.no_voice, "model.vocal_ref_encoder.null_token")
+    # A convolution of one tap, and a transposed one, whose kernel is its
+    # input channels by its output's.
+    read_reshaped(b, d.proj_in.w, "model.proj_in.weight")
+    read_tensor(b, d.proj_in.bias, "model.proj_in.bias")
+    out_w = "model.proj_out.weight"
+    dims = list(d.proj_out.w.shape)
+    read_expr(b, d.proj_out.w, out_w, lambda: src(out_w).transmute(dims, stored(out_w)).permute(dims, [1, 0], stored(out_w)))
+    read_tensor(b, d.proj_out.bias, "model.proj_out.bias")
+    read_tensor(b, d.final_norm.w, "model.final_norm.weight")
+    read_layers(b, d.layers, "model.transformer.layers")
+    for l, r in enumerate(d.refiners):
+        if r == None:
+            continue
+        for w, leaf in [(r.keys, "refiner_key"), (r.values, "refiner_value")]:
+            # Stored a row's heads side by side; read a head's rows together.
+            name = "model.transformer.layers.{}.{}".format(l, leaf)
+            heads, rows, width = list(w.shape)
+            read_expr(b, w, name, lambda: src(name).transmute([rows, heads, width], stored(name)).permute([rows, heads, width], [1, 0, 2], stored(name)))
+        read_reshaped(b, r.scale, "model.transformer.layers.{}.refiner_scale".format(l))
+
+def _land(b, w, x, dims):
+    """`w` from `x`, f32 of `dims` with its input channels last, laid with
+    them ahead of its taps: one gather a row, of the import's own buffer."""
+    c_in = dims[-1]
+    taps = w.shape[1] // c_in
+    b.push(tensor(w.name + ".rows", x.transmute(w.shape, F32), F32, shape = w.shape, internal = True))
+    x = out(w.name + ".rows").gather(1, [t * c_in + i for i in range(c_in) for t in range(taps)])
+    want = encoding(w.dtype)
+    if want != F32:
+        b.push(tensor(w.name + ".laid", x, F32, shape = w.shape, internal = True))
+        x = out(w.name + ".laid").cast(want)
+    b.push(tensor(w.name, x, want, shape = w.shape))
+
+def read_conv(b, cv, stem):
+    """A convolution stored `[out, time, frequency, in]`, or `[out, in]`
+    where it has one tap."""
+    name = stem + ".weight"
+    if not b.reads_weights:
+        notes_leaf(b, cv.w, name)
+    elif len(shape(name)) == 2:
+        read_tensor(b, cv.w, name)
+    else:
+        _land(b, cv.w, src(name), [int(d) for d in shape(name)])
+    read_tensor(b, cv.bias, stem + ".bias")
+
+def read_up(b, cv, stem, stride):
+    """A transposed convolution stored `[out, time, frequency, in]`, as the
+    convolution to `stride` phases a channel its program runs."""
+    name, bias = stem + ".weight", stem + ".bias"
+    if not b.reads_weights:
+        notes_leaf(b, cv.w, name)
+        notes_leaf(b, cv.bias, bias)
+        return
+    c_out, kt, kf, c_in = [int(d) for d in shape(name)]
+    t_at, t_in, t_taps = transpose_taps(kt, stride[0], (kt - stride[0]) // 2)
+    f_at, f_in, f_taps = transpose_taps(kf, stride[1], (kf - stride[1]) // 2)
+    at, reach = [], []
+    for a in range(stride[0]):
+        for p in range(stride[1]):
+            for m in range(t_taps):
+                for n in range(f_taps):
+                    i, j = a * t_taps + m, p * f_taps + n
+                    at.append(t_at[i] * kf + f_at[j])
+                    reach.append(t_in[i] * f_in[j])
+    dims = [c_out, len(at), c_in]
+    x = src(name).transmute([c_out, kt * kf, c_in], F32).gather(1, at)
+    b.push(tensor(cv.w.name + ".phases", x, F32, shape = dims, internal = True))
+    b.push(tensor(cv.w.name + ".reach", constant(cv.w.name + ".reach", reach, [1, len(at), 1], dtype.f32), F32, shape = [1, len(at), 1], internal = True))
+    b.push(tensor(cv.w.name + ".reached", out(cv.w.name + ".phases").scale_by(out(cv.w.name + ".reach")), F32, shape = dims, internal = True))
+    phases = stride[0] * stride[1]
+    _land(b, cv.w, out(cv.w.name + ".reached"), [c_out * phases, len(at) // phases, c_in])
+    b.read_expr(cv.bias, src(bias).gather(0, [o for o in range(c_out) for _ in range(phases)]) if phases > 1 else src(bias))
+
+def read_decoder(b, m, c):
+    def act(x, stem):
+        read_tensor(b, x.alpha, stem + ".alpha")
+        read_tensor(b, x.inverse_beta, stem + ".inverse_beta")
+
+    def block(x, stem, stride):
+        act(x.act, stem + ".act")
+        read_conv(b, x.conv1, stem + ".conv1")
+        read_up(b, x.up, stem + ".transposed_conv", stride)
+        if x.shortcut != None:
+            read_conv(b, x.shortcut, stem + ".projection")
+
+    first = "bottleneck_block"
+    act(m.act1, first + ".act")
+    act(m.act2, first + ".act2")
+    read_conv(b, m.conv1, first + ".conv1")
+    read_conv(b, m.conv2, first + ".conv2")
+    read_conv(b, m.shortcut, first + ".shortcut")
+    block(m.split, "pre_split_block", [1, 1])
+    for i, x in enumerate(m.blocks):
+        block(x, "decoder_stream.{}".format(i), c.strides[i])
+    read_conv(b, m.last, "output_conv")
+
+def read_release(b, s, c):
+    composer = s.composer
+    read_tensor(b, composer.embed, "model.language_model.embed_tokens.weight")
+    read_tensor(b, composer.final_norm.w, "model.language_model.norm.weight")
+    read_layers(b, composer.layers, "model.language_model.layers")
+    read_tensor(b, composer.boundary.projection, "projection.weight")
+    read_tensor(b, composer.boundary.log_a, "log_a")
+    read_tensor(b, composer.boundary.dt_bias, "dt_bias")
+    for e, stem in [(s.prompt_encoder, "prompt_encoder"), (s.lyric_encoder, "lyrics_encoder")]:
+        read_tensor(b, e.embed, stem + ".embed_tokens.weight")
+        read_tensor(b, e.final_norm.w, stem + ".norm.weight")
+        read_layers(b, e.layers, stem + ".transformer.layers")
+    read_denoiser(b, s.dit)
+    read_decoder(b, s.decoder, c.decoder)
+
+def checkpoints(b, s, m):
+    """The formats a release of the family is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    c = config(**m.args)
+    b.read_files([
+        "lm/model.safetensors",
+        "lm/loop/weights.safetensors",
+        "dit/weights.safetensors",
+        "decoder/weights.safetensors",
+    ])
+    b.read_tokenizer(s.tokenizer, ["lm/tokenizer.json"])
+    b.read_tokenizer(s.text_tokenizer, ["dit/tokenizer/tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda ckpt: has("projection.weight") and has("model.embeddings.ace_music_token_embed.weight"),
+            extra = lambda b, s: read_release(b, s, c),
+        ),
+    ]

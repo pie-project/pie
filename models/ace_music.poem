@@ -1,0 +1,586 @@
+# ACE Music as a program: `model(size)` is the model of the size `size` names
+# (`SIZES`). A song is made by several models in turn, each its own reading:
+# `compose`, a looped Qwen 3.5 trunk that writes a plan of the song and then
+# its music tokens, 25 a second; `text` and `lyrics`, two causal Qwen 3.5
+# encoders, of the description and of the words; `denoise`, a flow-matching
+# transformer over the song's latent frames, one a music token; `vae.decode`,
+# a convolutional decoder over time and frequency whose bins the host's
+# inverse STFT turns into 48 kHz stereo; and `schedule`. Its meta states the
+# prompts, the draws and the lengths of its release (`song`). The trunks'
+# projections state no dtype: the deployment's precisions hold them.
+
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("./lib/nn.poem", "conv3d", "rmsnorm", "swiglu")
+load("./lib/norm.poem", "rmsnorm_gated")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "shifted_flow_sigmas")
+load("./lib/sizes.poem", "amended", "published", "sized")
+load("./lib/ssm.poem", "gdn_gates")
+load("./lib/text_tokenizers.poem", "ACE_MUSIC_TOKENIZER", "QWEN35_TOKENIZER")
+load("./lib/vocoder.poem", "transpose_reach")
+load("./qwen35.poem", "gated_attn", "gdn")
+
+# What the denoiser reads a row of its lane as (`kind`).
+PROMPT, LYRIC, VOICE, TIME, FRAME, PAD = 0, 1, 2, 3, 4, 5
+
+def attention_at(c, l):
+    return l % c.attn_every == c.attn_every - 1
+
+def layer(c, l):
+    """A Qwen 3.5 layer's weights: its states are its caller's, who may
+    visit it more than once."""
+    return struct(
+        attn = gated_attn(c, None) if attention_at(c, l) else None,
+        gdn = None if attention_at(c, l) else gdn(c, None, None),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp = swiglu(c.hidden, c.inter),
+    )
+
+def held(c, l):
+    """What one visit of layer `l` keeps from row to row: an attention's
+    keys and values, or a recurrence's two states."""
+    if attention_at(c, l):
+        return struct(kv = state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None)))
+    return struct(
+        conv = state([c.conv_kernel, 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim], dtype.bf16),
+        delta = state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
+    )
+
+def recur(g, c, x, arm, keeps):
+    """The gated-delta recurrence `g` over `x`, and its queries."""
+    qkv = g.conv(g.in_qkv(x), arm.state(keeps.conv))
+    z = g.in_z(x)
+    gates = gdn_gates(ops.gather.concat_cols([g.in_b(x), g.in_a(x)]), g.dt_bias, g.a_log)
+    core = ops.ssm.gated_delta(qkv, z, gates, arm.state(keeps.delta), c.k_heads, c.v_heads, c.k_dim, c.v_dim)
+    o = g.out_proj(rmsnorm_gated(core, z, g.norm, c.v_dim, c.norm_eps, "silu"))
+    return o, ops.gather.split_cols(qkv, c.k_heads * c.k_dim)[0]
+
+def attend_with(a, c, x, positions, over):
+    """The gated attention `a` over `x`, its reads `over(q, k, v)`, and its
+    queries as they are matched."""
+    hd = c.head_dim
+    q, gate = ops.gather.split_q_gate(a.qg_proj(x), hd)
+    q, k = ops.elemwise.rope(a.q_norm(q), positions, hd, c.theta, rotary.partial(c.rotary_dim), k = a.k_norm(a.k_proj(x)))
+    return a.o_proj(gate_sigmoid_mul(over(q, k, a.v_proj(x)), gate)), q
+
+def causal(w, c, y, arm, keeps):
+    """The layer `w` over a sequence read left to right."""
+    x = w.mixer_norm(y)
+    if w.attn != None:
+        def over(q, k, v):
+            ops.attn.kv_append(k, v, arm.kv(keeps.kv), arm.write_page(keeps.kv), arm.write_offset(keeps.kv))
+            return attend(q, arm, keeps.kv, c.q_heads, c.kv_heads, c.head_dim, scale_of(c), mask = True)
+
+        o = attend_with(w.attn, c, x, arm.positions(), over)[0]
+    else:
+        o = recur(w.gdn, c, x, arm, keeps)[0]
+    y = residual_add(o, y)
+    return residual_add(w.mlp(w.mlp_norm(y)), y)
+
+def scale_of(c):
+    return f32(1.0 / f32(sqrt(c.head_dim)))
+
+# The composer.
+
+def start_states(positions, width):
+    """The state the loop's first visit is handed at each position: a fixed
+    draw of `N(0, 1) / sqrt(width)`, which the release leaves to its runtime
+    (each of its backends draws its own). Drawn here from the position and
+    the column by a Feistel hash whose every step is a whole number under
+    2^24, so any device's f32 makes the same one."""
+    m = 4093.0
+    p = positions.cast(dtype.f32)
+    high = (p / m).floor()
+    x, y = p - high * m, iota_like(p, width)
+    for k in [101.0, 1009.0, 2003.0, 3001.0, 4001.0]:
+        x = (x + y * y + high * 577.0 + k) % m
+        y = (y + x * x + k) % m
+    radius = (((x + 0.5) / m).log() * -2.0).sqrt()
+    return (radius * ((y + 0.5) * (6.283185307179586 / m)).cos() * (1.0 / sqrt(width))).cast(dtype.bf16)
+
+def loop_boundary(c):
+    """What stands before the loop at each visit: the state it was left,
+    decayed, less its part along the first visit's write, and that write."""
+    s = struct(
+        projection = linear(c.hidden, c.hidden, dtype.bf16),
+        log_a = weight([c.hidden], dtype.bf16),
+        dt_bias = weight([c.hidden], dtype.bf16),
+    )
+
+    def forward(s, h, state, write):
+        like = h.cast(dtype.f32)
+        step = ((like * 0.0 + s.dt_bias.cast(dtype.f32)).exp() + 1.0).log()
+        if write == None:
+            write = (s.projection(h).cast(dtype.f32) * step.cast(dtype.bf16).cast(dtype.f32)).cast(dtype.bf16)
+        decay = (step * (like * 0.0 + s.log_a.cast(dtype.f32)).exp() * -1.0).exp().cast(dtype.bf16).cast(dtype.f32)
+        kept = (state.cast(dtype.f32) * decay).cast(dtype.bf16).cast(dtype.f32)
+        w = write.cast(dtype.f32)
+        along = (kept * w).sum_row() / ((w * w).sum_row() + c.ortho_eps)
+        kept = (kept - along * w).cast(dtype.bf16)
+        return residual_add(kept, write), write
+
+    return module(s, forward)
+
+def composer(c):
+    """The looped trunk: its layers before `c.loop`, those of it `c.depth`
+    times over, each visit keeping its own states, then the rest."""
+    first, last = c.loop
+    visits = list(range(first)) + list(range(first, last)) * c.depth + list(range(last, c.layers))
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [layer(c, l) for l in range(c.layers)],
+        boundary = loop_boundary(c),
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        visits = [held(c, l) for l in visits],
+    )
+
+    def forward(s, arm):
+        y = s.embed(arm.tokens())
+        write = None
+        for l, keeps in zip(visits, s.visits):
+            if l == first:
+                state = start_states(arm.positions(), c.hidden) if write == None else y
+                y, write = s.boundary(y, state, write)
+            y = causal(s.layers[l], c, y, arm, keeps)
+        # A lane's last row, a lane axis of its own: over the rows a fire
+        # reads out, this table's width would bound the denoiser's frames.
+        x = ops.gather.segment_pool(s.final_norm(y), arm.lane_indptr(), "last").cast(dtype.bf16)
+        output("logits", ops.linear.lm_head(x, s.embed))
+
+    return module(s, forward)
+
+# The encoders.
+
+def encoder(c):
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [layer(c, l) for l in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        states = [held(c, l) for l in range(c.layers)],
+    )
+
+    def forward(s, arm):
+        y = s.embed(arm.tokens())
+        for w, keeps in zip(s.layers, s.states):
+            y = causal(w, c, y, arm, keeps)
+        output("hidden", ops.gather.rows(s.final_norm(y), arm.readout_rows()))
+
+    return module(s, forward)
+
+# The denoiser.
+
+def refiner(c, heads, width):
+    """A read of `c.refiner_rows` learned rows by a layer's queries."""
+    rows = c.refiner_rows
+    s = struct(
+        keys = weight([heads, rows, width], dtype.bf16),
+        values = weight([heads, rows, width], dtype.bf16),
+        scale = weight([1], dtype.f32),
+    )
+
+    def forward(s, q, o, reads):
+        """`o`, and on the rows that read (`reads`, 1 or 0) what `q` reads."""
+        by_key = ops.linear.einsum("mbk,bnk->mbn", ops.gather.reshape(q, [heads, width]), s.keys)
+        score = ops.gather.reshape(by_key, [heads * rows]).cast(dtype.f32) * f32(1.0 / f32(sqrt(width)))
+        share = (score - score.max_head(rows)).exp()
+        share = (share / share.sum_head(rows)).cast(dtype.bf16)
+        read = ops.linear.einsum("mbn,bnk->mbk", ops.gather.reshape(share, [heads, rows]), s.values)
+        read = ops.gather.reshape(read, [heads * width]).cast(dtype.f32)
+        return residual_add((read * (reads * 0.0 + s.scale) * reads).cast(dtype.bf16), o)
+
+    return module(s, forward)
+
+def denoiser(c, text_width):
+    """The transformer over one lane of rows, each of a `kind`: the prompt's
+    and the lyrics' (`context`, as their encoders read them out), the voice
+    none was given for, the `timestep`, and the song's frames, each its
+    latent, its music token `code` and its index `frame`. A song of an odd
+    number of frames is padded by one that repeats the last token and holds
+    the latent of silence. Attention reads the whole lane; every other
+    recurrence runs from its end. The last layers' frames also read the
+    learned rows of their refiner."""
+    reversed_at = lambda l: l % 2 == 1 and not attention_at(c, l)
+
+    def refined(l):
+        if l < c.refined_from:
+            return None
+        return refiner(c, c.q_heads, c.head_dim) if attention_at(c, l) else refiner(c, c.k_heads, c.k_dim)
+
+    dim, z = c.hidden, c.latent_dim
+    s = struct(
+        silence = weight([c.silence_frames, z], dtype.bf16),
+        target_proj = linear(z, dim, dtype.bf16, bias = True),
+        source_proj = linear(z, dim, dtype.bf16, bias = True),
+        mask_embed = weight([2, dim], dtype.bf16),
+        time_embed = weight([c.time_marks, dim], dtype.bf16),
+        code_embed = weight([c.codes, c.code_dim], dtype.bf16),
+        code_proj = linear(c.code_dim, dim, dtype.bf16),
+        proj_in = linear(4 * dim, dim, dtype.bf16, bias = True),
+        prompt_proj = linear(text_width, dim, dtype.bf16, bias = True),
+        lyric_proj = linear(text_width, dim, dtype.bf16, bias = True),
+        no_voice = weight([1, dim], dtype.bf16),
+        t_fc1 = linear(c.t_freq, dim, dtype.bf16, bias = True),
+        t_fc2 = linear(dim, dim, dtype.bf16, bias = True),
+        layers = [layer(c, l) for l in range(c.layers)],
+        refiners = [refined(l) for l in range(c.layers)],
+        states = [None if attention_at(c, l) else held(c, l) for l in range(c.layers)],
+        final_norm = rmsnorm(dim, eps = c.norm_eps, plus_one = True),
+        proj_out = linear(dim, dim, dtype.bf16, bias = True),
+        flow_head = linear(dim, z, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        row = lambda name, width, d: arm.input(name, d, "row", width)
+        kind = row("kind", 1, dtype.i32).cast(dtype.f32)
+        frame = row("frame", 1, dtype.i32)
+        at = frame.cast(dtype.f32)
+        is_pad = kind.eq(float(PAD))
+        lanes = arm.request_of_token()
+        whole = lambda x: x.cast(dtype.f32)
+
+        # A frame's row: its latent, the silence it is drawn over, whether
+        # it is drawn, a mark every `c.mark_every` frames, and its token.
+        source = ops.gather.embed((at % float(c.silence_frames)).cast(dtype.i32), s.silence, c.silence_frames)
+        x = is_pad.select(whole(source), whole(row("latents", z, dtype.bf16))).cast(dtype.bf16)
+        drawn = ops.gather.embed(is_pad.select(fill_like(at, 0.0), fill_like(at, 1.0)).cast(dtype.i32), s.mask_embed, 2)
+        every = float(c.mark_every)
+        mark = ((at / every).floor() + 1.0).min(float(c.time_marks - 1))
+        mark = (at % every).eq(0.0).select(mark, fill_like(at, 0.0))
+        marks = ops.gather.embed(mark.cast(dtype.i32), s.time_embed, c.time_marks)
+        framed = s.proj_in(ops.gather.concat_cols([s.target_proj(x), s.source_proj(source), drawn, marks]))
+        code = s.code_proj(ops.gather.embed(row("code", 1, dtype.i32), s.code_embed, c.codes))
+        framed = residual_add(code, framed)
+
+        # The timestep's row, embedded a lane.
+        t = arm.input("timestep", dtype.f32, "lane", 1)
+        half = c.t_freq // 2
+        freqs = (iota_like(t, half) * (-9.210340371976184 / half)).exp()
+        angle = freqs * t
+        timed = ops.gather.concat_cols([angle.cos(), angle.sin()]).cast(dtype.bf16)
+        timed = ops.gather.rows(s.t_fc2(ops.elemwise.silu(s.t_fc1(timed))), lanes)
+
+        context = row("context", text_width, dtype.bf16)
+        no_voice = ops.gather.embed(ops.elemwise.scale(0.0, at).cast(dtype.i32), s.no_voice, 1)
+        y = whole(framed)
+        for of, e in [(PROMPT, s.prompt_proj(context)), (LYRIC, s.lyric_proj(context)), (VOICE, no_voice), (TIME, timed)]:
+            y = kind.eq(float(of)).select(whole(e), y)
+        y = y.cast(dtype.bf16)
+
+        # The lane's rows from its last to its first.
+        perm, csr = arm.row_permutation(), arm.group_indptr()
+        groups = arm.group_of_lane()
+        top = ops.gather.group_first(perm.cast(dtype.f32) + fill_like(perm, 0.0), csr, groups, lanes)
+        count = ops.gather.group_rows(csr, groups, lanes)
+        positions = arm.positions()
+        turned = (top + count - 1.0 - positions.cast(dtype.f32)).cast(dtype.i32)
+        turn = lambda v: ops.gather.rows(v, turned)
+
+        def over(q, k, v):
+            pack = lambda e: ops.gather.pack_rows(e, perm)
+            o = ops.attn.ragged(pack(q), pack(k), pack(v), csr, csr, c.head_dim, scale_of(c), group_block_diagonal())
+            return ops.gather.unpack_rows(o, perm)
+
+        reads = kind.ge(float(FRAME)).select(fill_like(at, 1.0), fill_like(at, 0.0))
+        for l, w in enumerate(s.layers):
+            h = w.mixer_norm(y)
+            if w.attn != None:
+                o, q = attend_with(w.attn, c, h, positions, over)
+            elif reversed_at(l):
+                o, q = recur(w.gdn, c, turn(h), arm, s.states[l])
+                o = turn(o)
+                q = turn(q) if s.refiners[l] != None else None
+            else:
+                o, q = recur(w.gdn, c, h, arm, s.states[l])
+            if s.refiners[l] != None:
+                o = s.refiners[l](q, o, reads)
+            y = residual_add(o, y)
+            y = residual_add(w.mlp(w.mlp_norm(y)), y)
+        output("velocity", s.flow_head(s.proj_out(s.final_norm(y))))
+
+    return module(s, forward)
+
+# The decoder: a latent frame's channels unfolded over frequency, then
+# blocks that widen time and frequency to the bins of an STFT.
+
+def snake(n):
+    """`x + sin(a x)^2 / b`, `a` and `1 / b` a column each."""
+    s = struct(alpha = weight([n], dtype.f32), inverse_beta = weight([n], dtype.f32))
+
+    def forward(s, x):
+        xf = x.cast(dtype.f32)
+        wave = (xf * s.alpha).sin()
+        return (xf + wave * wave * s.inverse_beta).cast(x.dtype)
+
+    return module(s, forward)
+
+def bin_snake(bins):
+    """[`snake`], its factors a frequency bin each: a row of `x` is a bin of
+    a frame. `clip` holds the latent's rows and grid, `steps` the frames
+    each has become."""
+    s = struct(alpha = weight([bins], dtype.f32), inverse_beta = weight([bins], dtype.f32))
+
+    def forward(s, x, clip, steps):
+        column = iota_like(clip.x, steps * bins) % float(bins)
+
+        def laid(w):
+            cols = (iota_like(clip.x, bins) * 0.0 + w).gather_cols(column)
+            return ops.conv.pixel_shuffle(cols, clip.grid, [steps, bins, 1])[0]
+
+        xf = x.cast(dtype.f32)
+        wave = (xf * laid(s.alpha)).sin()
+        return (xf + wave * wave * laid(s.inverse_beta)).cast(x.dtype)
+
+    return module(s, forward)
+
+def decoder_block(c, c_in, c_out, stride, bins):
+    """Two convolutions, the second transposed by `stride` (time,
+    frequency), beside a shortcut repeated as far. The transposed one is a
+    convolution to a phase a channel, shuffled out."""
+    kernel = [max(3, 2 * r) for r in stride]
+    reach = [transpose_reach(k, r, (k - r) // 2) for k, r in zip(kernel, stride)]
+    taps = [front + back + 1 for front, back in reach]
+    up_shape = conv(taps + [1], [1, 1, 1], [r[0] for r in reach] + [0], pad_back = [r[1] for r in reach] + [0])
+    k3, k1 = conv([3, 3, 1], [1, 1, 1], [1, 1, 0]), conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    phases = stride[0] * stride[1]
+    grows = phases > 1
+    s = struct(
+        act = bin_snake(bins),
+        conv1 = conv3d(c_in, c_out, 9, c.dtype, bias = dtype.f32),
+        up = conv3d(c_out, c_out * phases, taps[0] * taps[1], c.dtype, bias = dtype.f32),
+        shortcut = conv3d(c_in, c_out, 1, c.dtype, bias = dtype.f32) if grows or c_in != c_out else None,
+    )
+
+    def forward(s, x, grid, clip, steps):
+        h = s.conv1(s.act(x, clip, steps), grid, k3)[0]
+        h, g = s.up(s.act(h, clip, steps), grid, up_shape)
+        near = x if s.shortcut == None else s.shortcut(x, grid, k1)[0]
+        if grows:
+            h, g = ops.conv.pixel_shuffle(h, g, stride + [1])
+            near = ops.conv.upsample_nearest(near, grid, stride + [1], False)[0]
+        return residual_add(h, near), g
+
+    return module(s, forward)
+
+def decoder(c):
+    k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    k7 = conv([7, 7, 1], [1, 1, 1], [3, 3, 0])
+    wide = c.channels[0] * c.first_bins
+    blocks = []
+    steps, bins = 1, c.first_bins
+    for c_in, c_out, stride in zip(c.channels, c.channels[1:], c.strides):
+        blocks.append(struct(steps = steps, block = decoder_block(c, c_in, c_out, stride, bins)))
+        steps, bins = steps * stride[0], bins * stride[1]
+    s = struct(
+        act1 = snake(c.latent_dim),
+        conv1 = conv3d(c.latent_dim, wide, 1, c.dtype, bias = dtype.f32),
+        act2 = snake(wide),
+        conv2 = conv3d(wide, wide, 1, c.dtype, bias = dtype.f32),
+        shortcut = conv3d(c.latent_dim, wide, 1, c.dtype, bias = dtype.f32),
+        split = decoder_block(c, c.channels[0], 2 * c.channels[0], [1, 1], c.first_bins),
+        blocks = [b.block for b in blocks],
+        last = conv3d(c.channels[-1], 2, 49, c.dtype, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        """A piece of the latent to its `spectrum`, a row a bin of each
+        frame: the left channel's real and imaginary part, then the
+        right's. The bin past the last is zero."""
+        grid = arm.grid()
+        z = arm.input("latents", dtype.f32, "voxel", c.latent_dim, rows = most(c.chunk))
+        clip = struct(x = z, grid = grid)
+        z = z.cast(c.dtype)
+        h = s.conv1(s.act1(z), grid, k1)[0]
+        h = s.conv2(s.act2(h), grid, k1)[0]
+        h = residual_add(h, s.shortcut(z, grid, k1)[0])
+        h, grid = ops.conv.pixel_shuffle(h, grid, [1, c.first_bins, 1])
+        h, grid = s.split(h, grid, clip, 1)
+        sides = []
+        for x in ops.gather.split_cols(h, c.channels[0]):
+            g = grid
+            for b, block in zip(blocks, s.blocks):
+                x, g = block(x, g, clip, b.steps)
+            sides.append(s.last(x, g, k7)[0])
+        output("spectrum", ops.gather.concat_cols(sides).cast(dtype.f32), grid = g)
+
+    return module(s, forward)
+
+def ace_music(c):
+    """The model of dimensions `c`."""
+    trunk = lambda t: amended(c.trunk, kv = getattr(c, "kv", None), **t)
+    d = c.decoder
+    s = struct(
+        composer = composer(trunk(c.composer)),
+        prompt_encoder = encoder(trunk(c.encoder)),
+        lyric_encoder = encoder(trunk(c.encoder)),
+        dit = denoiser(trunk(c.denoiser), c.encoder["hidden"]),
+        decoder = decoder(d),
+        tokenizer = ACE_MUSIC_TOKENIZER,
+        text_tokenizer = QWEN35_TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["compose", "text", "lyrics", "denoise", "vae.decode", "schedule"])
+        switch("stream", ["latents"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 1.0, 1)
+        s.composer(reading("compose"))
+        s.prompt_encoder(reading("text"))
+        s.lyric_encoder(reading("lyrics"))
+        s.dit(reading("denoise"))
+        s.decoder(reading("vae.decode"))
+
+    def precisions(target):
+        held = compute(target) if target in [dtype.e4m3tile128, dtype.e4m3tile128a8] else target
+        return {"table": held, "ba": held}
+
+    return program(
+        s,
+        forward,
+        precisions = precisions,
+        meta = published(c, {
+            "latent": {
+                "channels": d.latent_dim,
+                "spatial_compression": 1,
+                "temporal_compression": d.hop,
+                "first_frames": d.hop,
+                "guidance": "none",
+            },
+            "text": {"max_tokens": 512, "cut": "end", "pad": "none"},
+            "audio": {
+                "sample_rate": d.sample_rate,
+                "channels": 2,
+                "istft": {"n_fft": d.n_fft, "hop": d.stft_hop},
+                # A finished song is leveled so (acemusic/audio_output.py).
+                "master": {"lufs": -16.0, "knee_db": -2.0, "ceiling_db": -0.01},
+                # The decoder reads this many frames at once, neighbours
+                # sharing `overlap` of them, each heard to its middle.
+                "chunk": {"frames": d.chunk, "overlap": d.overlap},
+            },
+            "schedule": {"kind": "flow", "shift": 1.0, "train_steps": 1},
+            # 16 intervals, two evaluations each (`DEFAULT_SAMPLER`).
+            "sampling": {"steps": 16, "guidance": 1.0, "solver": "midpoint"},
+            "song": SONG,
+        }),
+    )
+
+# How the release asks for a song (acemusic/lm/contract.py, stages.py and
+# conditions.py at ACE-Music-V1-Flash@47ec335b), in the mode that writes no
+# score. `{name}` in a text is what the request, or the plan, says.
+SONG = {
+    "tokenizer": "tokenizer",
+    "seconds": {"least": 30, "most": 600},
+    # A lyric of no words is an instrumental's, spelled so.
+    "wordless": "[Instrumental]",
+    "words": "# Caption\n{caption}\n\n# Lyric\n{lyrics}\n",
+    "most_characters": 4096,
+    "prompt": "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n<|im_start|>user\n{words}\n\n# Reference\nnone\nuse_abc: false<|im_end|>\n<|im_start|>assistant\n",
+    # The plan: YAML between these marks, its fields in this order.
+    "plan": {
+        "open": "<think>",
+        "close": "</think>",
+        "fields": ["bpm", "caption", "duration", "keyscale", "language", "timesignature"],
+        "tokens": 1024,
+        "attempts": 5,
+        "draw": {"temperature": 1.0, "top_k": 30, "top_p": 0.9},
+    },
+    # The music tokens, a frame of the latent each.
+    "music": {
+        "after": "\n\n",
+        "first": 248077,
+        "count": 32768,
+        "draw": {"temperature": 1.0, "top_k": 100, "top_p": 0.95, "penalty": 1.2, "window": 50},
+        # A run of one token this long is a stall: drawn again from before it.
+        "stall": 16,
+        "restarts": 3,
+    },
+    "stops": ["<|im_end|>", "<|endoftext|>"],
+    # What the denoiser reads of the song's words.
+    "conditions": {
+        "tokenizer": "text_tokenizer",
+        "text": {
+            "template": "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n{caption}\n\n# Metas\n- bpm: {bpm}\n- timesignature: {timesignature}\n- keyscale: {keyscale}\n- duration: {duration} seconds\n<|endoftext|>\n",
+            "tokens": 512,
+        },
+        "lyrics": {"template": "# Languages\n{language}\n\n# Lyric\n{lyrics}<|endoftext|>\n", "tokens": 2048},
+        "unknown": "N/A",
+        # The language of a song of no words, and of one the composer names none of.
+        "wordless_language": "zxx",
+        "language": "en",
+    },
+}
+
+TRUNK = struct(
+    layers = 24,
+    attn_every = 4,
+    q_heads = 8,
+    kv_heads = 2,
+    head_dim = 256,
+    rotary_dim = 64,
+    theta = 10000000.0,
+    k_heads = 16,
+    v_heads = 16,
+    k_dim = 128,
+    v_dim = 128,
+    conv_kernel = 4,
+    norm_eps = 1e-6,
+)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # ACE Music V1 Flash (`ACE-Music/ACE-Music-V1-Flash`).
+    "v1_flash": struct(
+        trunk = TRUNK,
+        # The visits the composer makes of its loop: 1 to 3, the release's 2.
+        depth = 2,
+        composer = dict(vocab = 280845, hidden = 2048, inter = 6144, loop = [8, 16], ortho_eps = 1e-6),
+        encoder = dict(vocab = 248320, hidden = 1024, inter = 3584),
+        denoiser = dict(
+            hidden = 2048,
+            inter = 6144,
+            latent_dim = 128,
+            silence_frames = 10000,
+            time_marks = 4096,
+            mark_every = 5,
+            codes = 32768,
+            code_dim = 512,
+            t_freq = 256,
+            refined_from = 18,
+            refiner_rows = 16,
+        ),
+        decoder = struct(
+            latent_dim = 128,
+            first_bins = 8,
+            channels = [1024, 1024, 512, 512, 512, 256, 256, 128],
+            strides = [[2, 2], [2, 2], [1, 2], [1, 2], [1, 4], [1, 2], [1, 2]],
+            sample_rate = 48000,
+            hop = 1920,
+            n_fft = 4096,
+            stft_hop = 480,
+            chunk = 128,
+            overlap = 32,
+        ),
+    ),
+}
+
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats: a song's are `SONG`'s own.
+FORMATS = {"v1_flash": "plain"}
+
+def config(size = "v1_flash", kv_dtype = None, decoder_dtype = "bf16", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`depth = 3`)."""
+    c = sized("ACE Music", SIZES, size, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
+    if c.depth < 1 or c.depth > 3:
+        fail("ACE Music visits its loop 1 to 3 times, not {}".format(c.depth))
+    if decoder_dtype not in ["bf16", "f16"]:
+        fail("ACE Music's decoder is bf16 or f16, not {}".format(decoder_dtype))
+    decoder = amended(c.decoder, dtype = getattr(dtype, decoder_dtype))
+    return amended(c, composer = dict(c.composer, depth = c.depth), decoder = decoder)
+
+def model(size = "v1_flash", kv_dtype = None, decoder_dtype = "bf16", **overrides):
+    """ACE Music of the size `size` names (`SIZES`), its composer's loop
+    visited `depth` times, its sound decoder's convolutions at the dtype
+    `decoder_dtype` names: `"f16"`, as released, or `"bf16"`."""
+    return ace_music(config(size = size, kv_dtype = kv_dtype, decoder_dtype = decoder_dtype, **overrides))
