@@ -5,7 +5,7 @@
 //! serving, and every logit is the eager walk's.
 
 use crate::backend::{Lane, Seated, Shell};
-use crate::model_logits::{CONTEXT, DENSE, argmax, fixture, load, same, word};
+use crate::model_logits::{CONTEXT, DENSE, argmax, fixture, load, load_lanes, same, word};
 
 /// The lengths: past the vector GEMM's widest row tile, short of the
 /// powers of two the walk lays.
@@ -90,4 +90,17 @@ fn an_unwalked_length_replays_its_family_with_a_laid_fill() {
         );
     }
     same("the laid fills against the eager walk", &got, &want);
+}
+
+/// A program whose fire holds more rows than its context (a decoder beside
+/// its memory's lane) has a top rung past it, for several lanes: the arm
+/// walk lays no one masked lane so long, whose mask no plane holds.
+#[test]
+fn a_top_rung_past_the_context_arms() {
+    let mut fixture = fixture(DENSE, None);
+    fixture.trace.facts.fire_rows = Some(66);
+    let Some(mut shell) = load_lanes(&fixture, 16, 64, 2, 128) else {
+        return;
+    };
+    shell.record_bodies(None).expect("the load arms its bodies");
 }

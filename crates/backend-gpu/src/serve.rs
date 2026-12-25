@@ -11795,6 +11795,12 @@ impl<B: Serve> Shell<B> {
         // nor reading out more rows than the load serves one fire: what a
         // deployment asks for alone.
         shapes.retain(|lanes| self.walk_fits(lanes));
+        // Nor a masked lane of more rows than its context (a top rung past
+        // it holds several lanes): the mask plane is laid for none.
+        let context = self.paging().context();
+        shapes.retain(|lanes| {
+            (lanes.iter()).all(|&(class, rows)| rows <= context || !self.masked.contains(class))
+        });
         // A decode whose token a pass still on the queue writes is fed it on
         // the device: where the weight cache streams the token table's rows,
         // the host cannot lay its misses in the arm's stage, and its gather
