@@ -269,7 +269,7 @@ template of its own.
 | `nomic_embed(size=gte_multilingual_base)` | `driver = "embed.wasm"` | |
 | `nomic_embed(size=snowflake_arctic_embed_l_v2p0)` | `driver = "embed.wasm"` | |
 | `nomic_embed(size=text_v1p5)` | `driver = "embed.wasm"` | |
-| `omnivoice` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `k2-fsa/OmniVoice` with its `audio_tokenizer/model.safetensors` copied beside `model.safetensors` as `codec.safetensors`, without which it does not speak; `voice` is `auto`, `female`, `male`, `british_female`, `american_male` or `whisper`; no voice is cloned from a clip. Its weights are CC-BY-NC, its codec under the [Boson Higgs Audio 2 license](https://huggingface.co/k2-fsa/OmniVoice/blob/main/audio_tokenizer/LICENSE): check their terms before serving |
+| `omnivoice` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `voice` is `auto`, `female`, `male`, `british_female`, `american_male` or `whisper`; no voice is cloned from a clip. Its weights are CC-BY-NC, its codec under the [Boson Higgs Audio 2 license](https://huggingface.co/k2-fsa/OmniVoice/blob/main/audio_tokenizer/LICENSE): check their terms before serving |
 | `p_image(size=oss)` | `driver = "latent.wasm"` | |
 | `paddleocr_vl` | `driver = "turns.wasm"` | |
 | `phi2` | `driver = "turns.wasm"` | |
