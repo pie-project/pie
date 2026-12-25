@@ -52,7 +52,9 @@ pub struct Call {
 /// names) at the request's arrival time;
 /// or the response that already answers it: the model list a
 /// `GET /v1/models` asks for, the request's mistake in its protocol's
-/// shape, or `load`'s refusal as a server error in that shape.
+/// shape, or `load`'s refusal (the server's setup, which no request
+/// changes) as a 501 in that shape, its reason the client's to read
+/// ([`ChatProtocol::unservable`]).
 pub async fn open<M>(
     req: &Request,
     args: &Value,
@@ -84,7 +86,8 @@ pub async fn open<M>(
     if let Some(table) = family.as_object_mut() {
         table.remove("model");
     }
-    let model = load(&family, incoming.time).map_err(|why| Response::from(protocol.server(why)))?;
+    let model =
+        load(&family, incoming.time).map_err(|why| Response::from(protocol.unservable(why)))?;
     let call = Call {
         incoming,
         protocol,

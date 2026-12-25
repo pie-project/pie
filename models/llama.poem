@@ -19,14 +19,15 @@ load("./lib/sizes.poem", "sized", "published")
 # A SentencePiece BPE of `vocab` ids (Llama's, Mistral's): spaces as `▁`,
 # one more before every segment (`prepend` "always") or the first alone
 # ("first"), as the release's file states it where unstated, bytes it cannot
-# spell as `<0xNN>` pieces; `<s>` before a text.
+# spell as `<0xNN>` pieces; `<s>` before a text, `</s>` where the model ends
+# one.
 def sentencepiece(vocab, prepend = None, specials = {}):
     return tokenizer.sentencepiece_bpe(
         vocab = vocab,
         prepend = prepend,
         unk_id = 0,
         specials = dict({"<unk>": 0, "<s>": 1, "</s>": 2}, **specials),
-        roles = {"bos": "<s>"},
+        roles = {"bos": "<s>", "eos": "</s>"},
     )
 
 # Llama 1's and Llama 2's: 32000 ids.

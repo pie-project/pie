@@ -2,6 +2,8 @@
 //! `{}` where the message goes. The patterns are the model's `format`'s, or
 //! the route's `args` over them; a route that states none, for a model that
 //! states no format, has no chat template and serves completions alone.
+//! Where neither states a `stop`, a text ends on the token the model's
+//! tokenizer gives the role `eos`.
 //!
 //! Where an output's thinking or tool calls would be read, there is
 //! nothing: these templates write neither.
@@ -63,8 +65,11 @@ pub struct Chat {
 pub struct Template {
     /// `None` for a model with no chat template.
     pub chat: Option<Chat>,
-    /// The literals of the tokens that end the model's turn.
-    pub stops: Vec<String>,
+    /// The literal of the token that ends the model's turn, where the
+    /// format or `args` state one; else the tokenizer's `eos` ends it.
+    pub stop: Option<String>,
+    /// The literal of a token that ends it besides.
+    pub end: Option<String>,
     /// How the release reads a picture; `None` refuses one.
     pub vision: Option<Vision>,
 }
@@ -248,14 +253,6 @@ impl Template {
             }
         };
         args.finish()?;
-        let stop = stop.ok_or_else(|| {
-            format!(
-                "the turns driver serves a model whose meta states its `format`, {}, or for \
-                 one with no chat template a route whose `args.stop` is the token that ends \
-                 its text",
-                one_of(FORMATS)
-            )
-        })?;
         let chat = match (user, assistant, cue) {
             (Some(user), Some(assistant), Some(cue)) => Some(Chat {
                 open: open.unwrap_or_default(),
@@ -289,21 +286,37 @@ impl Template {
         };
         Ok(Self {
             chat,
-            stops: std::iter::once(stop).chain(end).collect(),
+            stop,
+            end,
             vision,
         })
     }
 
-    /// The stops' ids, by `id`.
-    pub fn stop_ids(&self, id: impl Fn(&str) -> Option<u32>) -> Result<Vec<u32>, String> {
-        self.stops
-            .iter()
-            .map(|literal| {
-                id(literal).ok_or_else(|| {
-                    format!("this tokenizer has no `{literal}`, which `args` names a stop")
-                })
+    /// The stops' ids, each literal's by `id`: the stated `stop`, else
+    /// what `eos` reads (the token the tokenizer gives the role `eos`), then
+    /// `end`.
+    pub fn stop_ids(
+        &self,
+        id: impl Fn(&str) -> Option<u32>,
+        eos: impl FnOnce() -> Result<u32, String>,
+    ) -> Result<Vec<u32>, String> {
+        let named = |literal: &String| {
+            id(literal).ok_or_else(|| {
+                format!("this tokenizer has no `{literal}`, which `args` names a stop")
             })
-            .collect()
+        };
+        let stop = match &self.stop {
+            Some(literal) => named(literal)?,
+            None => eos().map_err(|why| {
+                format!(
+                    "{why}: the turns driver ends a text there where neither the model's \
+                     `format` ({}) nor the route's `args.stop` names the token that ends it",
+                    one_of(FORMATS)
+                )
+            })?,
+        };
+        let end = self.end.iter().map(named);
+        std::iter::once(Ok(stop)).chain(end).collect()
     }
 
     /// Why this template cannot hold `req`, where it cannot.
@@ -527,7 +540,6 @@ mod tests {
     #[test]
     fn args_are_refused_by_name() {
         let refused = |args: Value| Template::stated(&plain(), &args).unwrap_err();
-        assert!(refused(json!({})).contains("args.stop"));
         assert!(refused(json!({"stop": "s", "bos": "x"})).contains("`bos`"));
         assert!(refused(json!({"stop": "s", "strip": "x"})).contains("args.strip"));
         assert!(refused(json!({"stop": "s", "strip": true})).contains("all three"));
@@ -539,8 +551,27 @@ mod tests {
         assert!(refused(json!({"format": "falcon"})).contains("stated by its meta"));
         assert!(refused(json!([1])).contains("table"));
         let t = Template::stated(&plain(), &json!({"stop": "a", "end": "b"})).unwrap();
-        assert_eq!(t.stop_ids(|s| (s == "a").then_some(1)), {
+        assert_eq!(t.stop_ids(|s| (s == "a").then_some(1), || Ok(2)), {
             Err("this tokenizer has no `b`, which `args` names a stop".into())
         });
+    }
+
+    /// A base model's text ends on its tokenizer's `eos` where nothing
+    /// states a `stop`, and on the route's `stop` over it where one does;
+    /// a tokenizer that gives `eos` no token is refused by that role.
+    #[test]
+    fn an_unstated_stop_is_the_tokenizer_s_eos() {
+        let ids = |s: &str| (s == "</s>").then_some(2);
+        let t = Template::stated(&plain(), &json!({})).unwrap();
+        assert_eq!(t.chat, None);
+        assert_eq!(t.stop_ids(ids, || Ok(2)), Ok(vec![2]));
+        let none = || Err("this model's tokenizer gives no token the role `eos`".to_string());
+        let why = t.stop_ids(ids, none).unwrap_err();
+        assert!(
+            why.contains("role `eos`") && why.contains("args.stop"),
+            "{why}"
+        );
+        let t = Template::stated(&plain(), &json!({"stop": "</s>"})).unwrap();
+        assert_eq!(t.stop_ids(ids, || Ok(7)), Ok(vec![2]));
     }
 }
