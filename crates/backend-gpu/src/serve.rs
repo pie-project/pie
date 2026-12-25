@@ -2276,6 +2276,10 @@ impl<B: Serve> Shell<B> {
         let mut fire_estimate: Option<engine::load::FireEstimate> = None;
         // The rungs this device cannot lay, and why, said once.
         let mut said = false;
+        // A voxel ceiling fitted to memory with no rung of it feasible,
+        // searched down ([`crate::inputs::VoxelSearch`]).
+        let mut voxel_search = crate::inputs::VoxelSearch::default();
+        let mut voxel_said = false;
         let (compiled, mut span, out, out_width, pixels, readouts) = loop {
             let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
             let top = budgets.tokens.max_tokens;
@@ -2311,50 +2315,6 @@ impl<B: Serve> Shell<B> {
                     rungs = ?span.fire_bytes(buffer.bytes),
                     "each rung's activation holds its fires' own windowed rows: (tokens, bytes)"
                 );
-            }
-            // A ceiling fitted to memory whose voxel rows lay even the least
-            // rung's inputs store past one binding or its 32-bit words: every
-            // rung would be refused. The rows are cut to the most that leave
-            // the top rung's store within them (every rung's then, a store
-            // growing with its tokens; the least rung's where not even the
-            // top's other inputs fit), and the model compiled again at them.
-            if fitted_to_memory && let Some(seat) = voxel_seat {
-                let feeds = poem_exec::feeds::Feeds::of(&boot.trace, &compiled);
-                let capture = span.capture().is_some();
-                let store = |budget: &poem_compiler::Budget, seat| {
-                    lay_inputs(budget, &compiled, &feeds, capture, Some(seat))
-                        .map_or(u64::MAX, |laid| laid.bytes())
-                };
-                let least = crate::arena::bounded_budget(
-                    &budgets.tokens,
-                    rung_tokens.first().copied().unwrap_or(top),
-                );
-                let (limit, what) = crate::inputs::voxel_store_limit(binding);
-                if store(&least, seat) > limit {
-                    let bare = crate::inputs::VoxelSeat { rows: 0, ..seat };
-                    let mut rows =
-                        crate::inputs::voxel_rows_within(seat, limit, store(&budgets.tokens, bare));
-                    if rows == 0 {
-                        rows = crate::inputs::voxel_rows_within(seat, limit, store(&least, bare));
-                    }
-                    if rows == 0 {
-                        return Err(Fault::Residency(format!(
-                            "a fire's inputs at the least rung lay {} bytes before any voxel \
-                             row, past {what}: {limit} bytes",
-                            store(&least, bare)
-                        )));
-                    }
-                    tracing::info!(
-                        fitted = seat.rows,
-                        rows,
-                        limit,
-                        "the voxel ceiling fitted to memory stops where a fire's inputs store \
-                         lies within {what}"
-                    );
-                    budgets.voxels = budgets.voxels.take().map(|ladder| ladder.at(rows));
-                    voxel_seat = seat_of(budgets.voxels.as_ref());
-                    continue;
-                }
             }
             // A capturing lane's row is as wide as the load's context, in its
             // pages: the widths the span lays its rows at.
@@ -2572,9 +2532,57 @@ impl<B: Serve> Shell<B> {
                     );
                 }
             }
+            // A ceiling fitted to memory that no rung of it can lay: the
+            // model compiled once at one voxel row (nothing feasible there:
+            // refused at once), then at rows stepped toward the largest that
+            // serve (the widest rung's, so no token rung is lost, or any
+            // rung's where the widest is not feasible at one row;
+            // `crate::inputs::VoxelSearch`). Only such a load is searched: a
+            // fit with a feasible rung stays as it is.
+            let none = rooms.iter().all(|rung| why(rung.tokens).is_some());
+            if fitted_to_memory && let Some(seat) = voxel_seat {
+                let rows = u32::try_from(seat.rows).unwrap_or(u32::MAX);
+                let widest_ok = rooms.last().is_some_and(|rung| why(rung.tokens).is_none());
+                let at = crate::inputs::VoxelMeasure {
+                    rows,
+                    widest: rooms.last().map_or(u64::MAX, |rung| rung.widest),
+                    least: rooms.first().map_or(u64::MAX, |rung| rung.widest),
+                };
+                if let Some(rows) = voxel_search.step(at, widest_ok, !none, binding) {
+                    budgets.voxels = budgets.voxels.take().map(|ladder| ladder.at(rows));
+                    voxel_seat = seat_of(budgets.voxels.as_ref());
+                    continue;
+                }
+                if let Some((fitted, aim, served, compiles)) =
+                    voxel_search.ended().filter(|_| !voxel_said)
+                {
+                    voxel_said = true;
+                    if served == 0 {
+                        let least = rooms.first().map_or(0, |rung| rung.widest);
+                        return Err(Fault::Residency(format!(
+                            "no voxel ceiling lays a fire within one binding of this device: \
+                             fitted to memory at {fitted} voxel rows, and still at {rows} row, \
+                             its least rung's widest reservation is {} MiB, past the {} MiB one \
+                             binding holds ({})",
+                            least >> 20,
+                            binding >> 20,
+                            B::MAX_BUFFER_SOURCE
+                        )));
+                    }
+                    tracing::info!(
+                        fitted,
+                        rows = served,
+                        aim = ?aim,
+                        compiles,
+                        binding_mib = binding >> 20,
+                        "the voxel ceiling fitted to memory laid no rung within one binding; it \
+                         stops within 1/32 of the largest that lays one"
+                    );
+                }
+            }
             // No rung feasible: the load is refused, each rung named with
             // its span and why, and the least rung's pool in `sized`'s words.
-            if rooms.iter().all(|rung| why(rung.tokens).is_some()) {
+            if none {
                 let no = engine::load::NoRung {
                     refused: rooms
                         .iter()
