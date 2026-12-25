@@ -20,12 +20,6 @@ const Q2K_BYTES: u32 = 84;
 
 const Q3K_BYTES: u32 = 110;
 
-const Q4K_BYTES: u32 = 144;
-
-const Q5K_BYTES: u32 = 176;
-
-const Q6K_BYTES: u32 = 210;
-
 /// Weights a PTQ1_0 block holds (28 bytes, its fp16 scale inline).
 const PTQ1_0_BLOCK: u32 = 128;
 
@@ -36,9 +30,6 @@ const BLOCK_LANES: u32 = 128;
 enum Scheme {
     Q2K,
     Q3K,
-    Q4K,
-    Q5K,
-    Q6K,
 }
 
 impl Scheme {
@@ -46,9 +37,6 @@ impl Scheme {
         match self {
             Self::Q2K => "matmul_q2k",
             Self::Q3K => "matmul_q3k",
-            Self::Q4K => "matmul_q4k",
-            Self::Q5K => "matmul_q5k",
-            Self::Q6K => "matmul_q6k",
         }
     }
 
@@ -56,20 +44,11 @@ impl Scheme {
         match self {
             Self::Q2K => "q2_k",
             Self::Q3K => "q3_k",
-            Self::Q4K => "q4_k",
-            Self::Q5K => "q5_k",
-            Self::Q6K => "q6_k",
         }
     }
 }
 
-const FAMILY: [(u32, Scheme); 5] = [
-    (Q2K_BYTES, Scheme::Q2K),
-    (Q3K_BYTES, Scheme::Q3K),
-    (Q4K_BYTES, Scheme::Q4K),
-    (Q5K_BYTES, Scheme::Q5K),
-    (Q6K_BYTES, Scheme::Q6K),
-];
+const FAMILY: [(u32, Scheme); 2] = [(Q2K_BYTES, Scheme::Q2K), (Q3K_BYTES, Scheme::Q3K)];
 
 fn scheme(op: &'static str, k: u32, row_bytes: u32) -> Result<Scheme, Error> {
     let blocks = k / SUPER;
@@ -88,7 +67,7 @@ fn scheme(op: &'static str, k: u32, row_bytes: u32) -> Result<Scheme, Error> {
     Err(refuse(
         op,
         format!(
-            "a {row_bytes}-byte weight row is none of the five K-quant widths over a \
+            "a {row_bytes}-byte weight row is neither K-quant width over a \
              {k}-wide contraction ({blocks} super-blocks): {ladder}"
         ),
     ))

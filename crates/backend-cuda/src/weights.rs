@@ -176,9 +176,7 @@ pub fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
                     rows.saturating_mul(width).div_ceil(4)
                 }
                 Dtype::U8g64 | Dtype::I8g32 | Dtype::E4m3tensor => rows.saturating_mul(width),
-                Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k => {
-                    rows.saturating_mul(width)
-                }
+                Dtype::U2g16k | Dtype::I3g16k => rows.saturating_mul(width),
                 // A ternary bank states its logical width: its 28-byte blocks
                 // are `row_bytes` of it a row.
                 Dtype::Ptq1_0 => {
