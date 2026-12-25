@@ -71,7 +71,8 @@ fn conv_ref(
     y_clips: &[Clip],
     y_rows: usize,
 ) -> Vec<f32> {
-    let [kt, kh, kw] = conv.k.map(|v| v as i32);
+    let [kt, kh, kw] = conv.held().map(|v| v as i32);
+    let [dt, dh, dw] = conv.dilation.map(|v| v as i32);
     let [st, sh, sw] = conv.stride.map(|v| v as i32);
     let [pt, ph, pw] = conv.pad.map(|v| v as i32);
     let [replicate, rep_h, rep_w] = conv.pad_mode.map(|m| m == PadMode::Replicate);
@@ -88,12 +89,12 @@ fn conv_ref(
             let mut acc = 0.0f64;
             for tap in 0..taps as i32 {
                 let (it, ih, iw) = (tap / (kh * kw), (tap / kw) % kh, tap % kw);
-                let (hi, wi) = (oh * sh - ph + ih, ow * sw - pw + iw);
+                let (hi, wi) = (oh * sh - ph + ih * dh, ow * sw - pw + iw * dw);
                 if (!rep_h && (hi < 0 || hi >= ig[1])) || (!rep_w && (wi < 0 || wi >= ig[2])) {
                     continue;
                 }
                 let (hi, wi) = (hi.clamp(0, ig[1] - 1), wi.clamp(0, ig[2] - 1));
-                let mut ti = ot * st - pt + it;
+                let mut ti = ot * st - pt + it * dt;
                 let mut row: Option<&[f32]> = None;
                 if ti < 0 {
                     if let (true, Some(cache)) = (conv.causal_t, cache) {
@@ -115,6 +116,10 @@ fn conv_ref(
                     let r = ravel(ig, ti, hi, wi) as usize;
                     &x[r * c_in..(r + 1) * c_in]
                 });
+                if conv.depthwise {
+                    acc += f64::from(row[n]) * f64::from(w[n * taps + tap as usize]);
+                    continue;
+                }
                 for c in 0..c_in {
                     acc +=
                         f64::from(row[c]) * f64::from(w[n * taps * c_in + tap as usize * c_in + c]);
@@ -126,46 +131,10 @@ fn conv_ref(
     y
 }
 
-#[test]
-fn conv3d_answers_by_gather_and_by_convolution() {
+/// `cases` over two clips, by gather and by convolution, against the host's.
+fn conv3d_answers(cases: &[Conv3d], c_in: usize, c_out: usize) {
     let clips: Vec<Clip> = vec![[3, 4, 5, 0], [2, 3, 2, 60]];
     let rows = 76u32;
-    let (c_in, c_out) = (8usize, 12usize);
-    let cases = [
-        Conv3d {
-            k: [3, 3, 3],
-            stride: [1, 2, 2],
-            pad: [1, 1, 1],
-            pad_back: [1, 1, 1],
-            causal_t: false,
-            pad_mode: [PadMode::Zero; 3],
-        },
-        Conv3d {
-            k: [3, 3, 3],
-            stride: [1, 1, 1],
-            pad: [2, 1, 1],
-            pad_back: [2, 1, 1],
-            causal_t: true,
-            pad_mode: [PadMode::Replicate, PadMode::Zero, PadMode::Zero],
-        },
-        // HunyuanVideo's causal downsample: every axis replicates.
-        Conv3d {
-            k: [3, 3, 3],
-            stride: [2, 2, 2],
-            pad: [2, 1, 1],
-            pad_back: [0, 1, 1],
-            causal_t: true,
-            pad_mode: [PadMode::Replicate; 3],
-        },
-        Conv3d {
-            k: [3, 1, 3],
-            stride: [2, 1, 1],
-            pad: [1, 0, 1],
-            pad_back: [1, 0, 1],
-            causal_t: false,
-            pad_mode: [PadMode::Replicate, PadMode::Zero, PadMode::Replicate],
-        },
-    ];
     let x = data(rows as usize * c_in, 1);
     let bias = data(c_out, 3);
     let cache_rows = 2 * (20 + 6);
@@ -178,14 +147,15 @@ fn conv3d_answers_by_gather_and_by_convolution() {
     let mut runs = Vec::new();
     for (i, conv) in cases.iter().enumerate() {
         let taps = conv.taps() as usize;
-        let w = data(c_out * taps * c_in, 10 + i as u32)
+        let read = if conv.depthwise { 1 } else { c_in };
+        let w = data(c_out * taps * read, 10 + i as u32)
             .iter()
             .map(|v| round_bf16(v * 0.2))
             .collect::<Vec<_>>();
         let y_clips = conv_boxes(conv, &clips);
         let last = y_clips.last().unwrap();
         let y_rows = (last[3] + last[0] * last[1] * last[2] + 3) as usize;
-        let wt = b.bf16(c_out as u32, (taps * c_in) as u32, &w);
+        let wt = b.bf16(c_out as u32, (taps * read) as u32, &w);
         let yg = b.i32(2, 4, &flat(&y_clips));
         let y = b.bf16(y_rows as u32, c_out as u32, &vec![7.0; y_rows * c_out]);
         let yb = b.bf16(y_rows as u32, c_out as u32, &vec![7.0; y_rows * c_out]);
@@ -264,6 +234,93 @@ fn conv3d_answers_by_gather_and_by_convolution() {
     }
 }
 
+#[test]
+fn conv3d_answers_by_gather_and_by_convolution() {
+    let cases = [
+        Conv3d {
+            k: [3, 3, 3],
+            stride: [1, 2, 2],
+            pad: [1, 1, 1],
+            pad_back: [1, 1, 1],
+            causal_t: false,
+            pad_mode: [PadMode::Zero; 3],
+            dilation: [1; 3],
+            depthwise: false,
+        },
+        Conv3d {
+            k: [3, 3, 3],
+            stride: [1, 1, 1],
+            pad: [2, 1, 1],
+            pad_back: [2, 1, 1],
+            causal_t: true,
+            pad_mode: [PadMode::Replicate, PadMode::Zero, PadMode::Zero],
+            dilation: [1; 3],
+            depthwise: false,
+        },
+        // HunyuanVideo's causal downsample: every axis replicates.
+        Conv3d {
+            k: [3, 3, 3],
+            stride: [2, 2, 2],
+            pad: [2, 1, 1],
+            pad_back: [0, 1, 1],
+            causal_t: true,
+            pad_mode: [PadMode::Replicate; 3],
+            dilation: [1; 3],
+            depthwise: false,
+        },
+        Conv3d {
+            k: [3, 1, 3],
+            stride: [2, 1, 1],
+            pad: [1, 0, 1],
+            pad_back: [1, 0, 1],
+            causal_t: false,
+            pad_mode: [PadMode::Replicate, PadMode::Zero, PadMode::Replicate],
+            dilation: [1; 3],
+            depthwise: false,
+        },
+    ];
+    conv3d_answers(&cases, 8, 12);
+}
+
+/// Taps set apart, dense and a channel alone, `k` the extent they span: in a
+/// clip's frames behind a cache, and over an edge that repeats.
+#[test]
+fn a_conv_spreads_its_taps_and_convolves_a_channel_alone() {
+    let cases = [
+        Conv3d {
+            k: [3, 5, 3],
+            stride: [1, 1, 1],
+            pad: [1, 2, 1],
+            pad_back: [1, 2, 1],
+            causal_t: false,
+            pad_mode: [PadMode::Zero; 3],
+            dilation: [2, 2, 1],
+            depthwise: false,
+        },
+        Conv3d {
+            k: [3, 1, 5],
+            stride: [1, 1, 2],
+            pad: [2, 0, 2],
+            pad_back: [0, 0, 2],
+            causal_t: true,
+            pad_mode: [PadMode::Zero, PadMode::Zero, PadMode::Replicate],
+            dilation: [2, 1, 4],
+            depthwise: true,
+        },
+        Conv3d {
+            k: [1, 3, 3],
+            stride: [1, 2, 1],
+            pad: [0, 1, 1],
+            pad_back: [0, 1, 1],
+            causal_t: false,
+            pad_mode: [PadMode::Zero; 3],
+            dilation: [1; 3],
+            depthwise: true,
+        },
+    ];
+    conv3d_answers(&cases, 12, 12);
+}
+
 /// Torch's `conv3d` over `F.pad(x, (2, 1, 1, 2, 1, 1), mode="reflect")` of a
 /// `3x4x3` clip, taps `3x3x3`, one output channel (backend-cpu's
 /// `a_reflect_padded_conv_answers_what_torch_answers`, the same numbers).
@@ -289,6 +346,8 @@ fn a_conv_reflecting_its_pads_answers_what_torch_answers_by_gather_and_by_convol
                 pad_back: [1, 2, 1],
                 causal_t: false,
                 pad_mode: [PadMode::Reflect; 3],
+                dilation: [1; 3],
+                depthwise: false,
             },
             [3, 4, 3, 0],
             &REFLECT_EVERY[..],
@@ -301,6 +360,8 @@ fn a_conv_reflecting_its_pads_answers_what_torch_answers_by_gather_and_by_convol
                 pad_back: [0, 2, 1],
                 causal_t: false,
                 pad_mode: [PadMode::Zero, PadMode::Reflect, PadMode::Reflect],
+                dilation: [1; 3],
+                depthwise: false,
             },
             [1, 4, 3, 0],
             &REFLECT_BACK[..],

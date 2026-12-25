@@ -59,8 +59,10 @@ pub enum GridRule {
     },
 }
 
-/// A 3-d convolution's geometry; the weight is `[C_out, kt*kh*kw*C_in]`,
-/// tap-major (tap `(it*kh + ih)*kw + iw` outer, input channel inner).
+/// A 3-d convolution's geometry, `k` the extent its taps span and `dilation`
+/// their spacing. The weight is `[C_out, taps*C_in]`, tap-major (tap
+/// `(it*h + ih)*w + iw` outer, input channel inner), or `[C, taps]` where
+/// each channel is convolved alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conv3d {
     pub k: [u32; 3],
@@ -69,12 +71,20 @@ pub struct Conv3d {
     pub pad_back: [u32; 3],
     pub causal_t: bool,
     pub pad_mode: [poem_ir::PadMode; 3],
+    pub dilation: [u32; 3],
+    pub depthwise: bool,
 }
 
 impl Conv3d {
     #[must_use]
-    pub const fn taps(&self) -> u32 {
-        self.k[0] * self.k[1] * self.k[2]
+    pub fn taps(&self) -> u32 {
+        self.held().iter().product()
+    }
+
+    /// The taps along each axis: `k` spans `(taps - 1) * dilation + 1`.
+    #[must_use]
+    pub fn held(&self) -> [u32; 3] {
+        std::array::from_fn(|i| self.k[i].saturating_sub(1) / self.dilation[i].max(1) + 1)
     }
 
     /// The time padding after the clip: none under `causal_t`.
