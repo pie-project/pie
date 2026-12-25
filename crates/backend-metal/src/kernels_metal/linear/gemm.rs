@@ -398,6 +398,9 @@ pub fn act_x_wt(
     let fire = if half {
         fire_f16(tuning, op, [w, y], rows, columns, contraction)?
     } else {
+        if w.dtype != dtype::Dtype::Bf16 {
+            return Err(Error::DtypeUnsupported { op, dtype: w.dtype });
+        }
         let f32_out = y.dtype == dtype::Dtype::F32;
         note_shape(rows, columns, contraction, f32_out);
         let routed = route(tuning, rows, columns, contraction, f32_out);
