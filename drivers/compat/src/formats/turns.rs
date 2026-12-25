@@ -42,6 +42,10 @@ impl Pattern {
 pub struct Chat {
     /// What opens the conversation, ahead of its first message.
     pub open: String,
+    /// What closes that opening where the system messages are written inside
+    /// it, all of them, wherever they stand in the conversation; `None`
+    /// writes each where it stands.
+    pub close: Option<String>,
     /// `None` refuses a system message.
     pub system: Option<Pattern>,
     pub user: Pattern,
@@ -114,12 +118,14 @@ const FORMATS: &[Named] = &[
             })
         }),
     ),
-    // The template writes a system message behind its own, in one turn.
+    // The template writes every system message behind its own, in one turn.
     (
         "phi4_mini_reasoning",
         plain(|| {
             json!({
-                "open": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.<|end|>",
+                "open": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.",
+                "system": " {}",
+                "close": "<|end|>",
                 "user": "<|user|>{}<|end|>",
                 "assistant": "<|assistant|>{}<|end|>",
                 "cue": "<|assistant|>",
@@ -259,7 +265,7 @@ impl Template {
             Some(Value::String(text)) => Ok(Some(text)),
             Some(value) => Err(format!("`args.{key}` is a string, not {value}")),
         };
-        let (open, cue) = (text("open")?, text("cue")?);
+        let (open, close, cue) = (text("open")?, text("close")?, text("cue")?);
         let (stop, end) = (text("stop")?, text("end")?);
         let mut pattern = |key| text(key)?.map(|text| Pattern::of(key, &text)).transpose();
         let (system, user) = (pattern("system")?, pattern("user")?);
@@ -293,6 +299,7 @@ impl Template {
         let chat = match (user, assistant, cue) {
             (Some(user), Some(assistant), Some(cue)) => Some(Chat {
                 open: open.unwrap_or_default(),
+                close,
                 system,
                 user,
                 assistant,
@@ -304,6 +311,7 @@ impl Template {
             }),
             (None, None, None)
                 if open.is_none()
+                    && close.is_none()
                     && system.is_none()
                     && strip.is_none()
                     && squeeze.is_none()
@@ -410,7 +418,20 @@ impl Chat {
                 pieces.control(open);
             }
         };
+        if let Some(close) = &self.close {
+            open(&mut pieces, &mut opening);
+            for m in req.messages.iter().filter(|m| m.role == Role::System) {
+                if let Some(pattern) = &self.system {
+                    pieces.control(&pattern.before).data(&text(m));
+                    pieces.control(&pattern.after);
+                }
+            }
+            pieces.control(close);
+        }
         for m in &req.messages {
+            if self.close.is_some() && m.role == Role::System {
+                continue;
+            }
             let (pattern, squeeze) = match m.role {
                 Role::System => (self.system.as_ref(), false),
                 Role::User => (Some(&self.user), self.squeeze),
@@ -524,6 +545,32 @@ mod tests {
                 .unwrap()
                 .text(),
             "Be\n\nbrief.\n\nUser: a\nb\n\nc {}\n\nAssistant: ok\n\nUser: d\n\nAssistant:"
+        );
+    }
+
+    /// Phi-4-mini-reasoning's template writes every system message, wherever
+    /// it stands, behind its own, in the one turn it opens on.
+    #[test]
+    fn a_system_message_is_written_inside_the_opening_that_takes_it() {
+        let t = Template::stated(&json!({"format": "phi4_mini_reasoning"}), &json!({})).unwrap();
+        let written = |messages: &[(Role, &str)]| {
+            let req = request(messages);
+            assert_eq!(t.refuses(&req), None);
+            let chat = t.chat.as_ref().unwrap();
+            chat.write(&req, |_, _, _| Ok(())).unwrap().text()
+        };
+        let own = "<|system|>Your name is Phi, an AI math expert developed by Microsoft.";
+        assert_eq!(
+            written(&[(Role::User, "a")]),
+            format!("{own}<|end|><|user|>a<|end|><|assistant|>")
+        );
+        assert_eq!(
+            written(&[
+                (Role::System, "B."),
+                (Role::User, "a"),
+                (Role::System, "C.")
+            ]),
+            format!("{own} B. C.<|end|><|user|>a<|end|><|assistant|>")
         );
     }
 
