@@ -3,6 +3,7 @@
 use crate::kernels_slang::encode::{nonzero, refuse};
 use crate::kernels_slang::error::Error;
 
+pub mod channel;
 pub mod dense;
 pub mod index;
 pub mod kv_append;

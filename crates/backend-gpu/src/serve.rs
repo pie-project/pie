@@ -1573,9 +1573,10 @@ pub struct Shell<B: Serve> {
 }
 
 /// What a trace may ask of this backend beyond the ops every backend runs: no
-/// kernel here runs relative-position or channel attention, and no stage fills
-/// a fire's image marks.
+/// kernel here runs relative-position attention, and no stage fills a fire's
+/// image marks.
 const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::ChannelAttn,
     poem_exec::Feature::SegmentPool,
     poem_exec::Feature::PatchPlaces,
 ];

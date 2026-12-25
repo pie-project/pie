@@ -1,3 +1,4 @@
+mod channel;
 mod dense;
 mod kv_append;
 mod mla_loop;
