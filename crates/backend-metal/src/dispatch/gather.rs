@@ -800,7 +800,7 @@ impl Run<'_> {
                 )
             }
             Gather::Transpose { x, dims, perm, y } => {
-                gather::transpose(self.ctx(), self.uncut(*x)?, dims, perm, self.tensor(*y)?)
+                gather::transpose(self.ctx(), self.tensor(*x)?, dims, perm, self.tensor(*y)?)
             }
             Gather::CodebookLut { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
