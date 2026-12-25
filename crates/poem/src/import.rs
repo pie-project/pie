@@ -599,6 +599,7 @@ impl<'a> Builder<'a> {
                     bands: None,
                     encoding: encoding(plane.dtype),
                     scales: None,
+                    acted: w.act.is_some(),
                 };
                 let read = resolve(self.src, claim)?;
                 self.tensors.extend(read);
@@ -1070,8 +1071,11 @@ pub fn join_read(
             ));
         }
         // A plane of no axis (a static input scale) is one for the product:
-        // the first leg's, the others the same value.
-        if lead.shape.as_deref() == Some(&[]) {
+        // the first leg's, the others the same value. Legs stating none are
+        // each given one constant ([`interned`]), the product's too.
+        let unstated =
+            matches!(lead.expr, Expr::Const { .. }) && legs.iter().all(|t| t.expr == lead.expr);
+        if lead.shape.as_deref() == Some(&[]) && !unstated {
             let names: Vec<String> = legs
                 .iter()
                 .map(|t| match &t.expr {
@@ -1440,6 +1444,8 @@ struct Claim {
     pub bands: Option<Bands>,
     pub encoding: Encoding,
     pub scales: Option<Scales>,
+    /// Whether its product quantizes the activations it reads.
+    pub acted: bool,
 }
 
 #[must_use]
@@ -1501,6 +1507,7 @@ fn claim(w: &Weight, tp: u32) -> Claim {
         bands: banding(w, tp),
         encoding,
         scales,
+        acted: w.act.is_some(),
     }
 }
 
@@ -1528,6 +1535,7 @@ fn resolve(src: &ztensor::Source, claim: Claim) -> Result<Vec<TensorContract>, E
         bands,
         encoding,
         scales,
+        acted,
     } = claim;
     let stored = stored_encoding(src, &name)?;
     let read = padded(
@@ -1555,7 +1563,7 @@ fn resolve(src: &ztensor::Source, claim: Claim) -> Result<Vec<TensorContract>, E
             ..pairing.clone()
         };
         let bf16 = Encoding::Raw(DType::Bf16);
-        let read = interned(src, &name, &shape, bands, gains)?.into_iter();
+        let read = interned(src, &name, &shape, bands, gains, acted)?.into_iter();
         tensors.extend(read.map(|gains| {
             let scales = gains.expr.cast(bf16.clone());
             let extents = gains.shape.expect("a gains plane states its shape");
@@ -1575,7 +1583,7 @@ fn resolve(src: &ztensor::Source, claim: Claim) -> Result<Vec<TensorContract>, E
     });
     match (&stored, scales) {
         (Encoding::Quant(_), Some(pairing)) => {
-            tensors.extend(interned(src, &name, &shape, bands, pairing)?);
+            tensors.extend(interned(src, &name, &shape, bands, pairing, acted)?);
         }
         // An NVFP4 encode writes the codes and both weight scales; the input
         // scales are its activations' calibration, not of the weight, so they
@@ -1719,7 +1727,7 @@ fn gain_planes(
     gains: Scales,
 ) -> Result<Vec<TensorContract>, Error> {
     if gains.form != ScaleForm::E4m3TensorScaled {
-        return interned(src, name, shape, bands, gains);
+        return interned(src, name, shape, bands, gains, false);
     }
     // Its input scales are its activations', and it may hold none.
     let blocks = divided(shape, gains.channel_axis, gains.group_size, name)?;
@@ -4214,6 +4222,7 @@ fn interned(
     shape: &[i64],
     bands: Option<Bands>,
     pairing: Scales,
+    acted: bool,
 ) -> Result<Vec<TensorContract>, Error> {
     seams_clear_the_blocked_axis(of, bands.as_ref(), pairing.channel_axis, pairing.group_size);
     if pairing.form == ScaleForm::F32Tensor {
@@ -4264,23 +4273,33 @@ fn interned(
             // The tensor and input scales stop short of the contracted axis,
             // so a cut there holds them whole; a cut before it bands them.
             let lead = &shape[..shape.len() - 1];
-            let short = |name: String, shape: &[i64]| {
+            let short = |name: String, shape: &[i64], read: Expr| {
                 let expr = match &bands {
                     Some((axis, _)) if (*axis as usize) < shape.len() => {
-                        banded(&name, bands.as_ref())
+                        banded_of(read, of, bands.as_ref())
                     }
-                    _ => Expr::src(name.clone()),
+                    _ => read,
                 };
                 TensorContract::new(name, expr, shape.to_vec(), encoding(Dtype::F32))
             };
+            let global = crate::global_scales_name(of);
+            // A file quantized from plain weights states no scale for the
+            // activations: a product that leaves them unquantized is given a
+            // unit one it never applies.
             let input = crate::input_scales_name(of);
-            if src.get(&input).is_none() {
+            let slabs = &lead[..lead.len().saturating_sub(1)];
+            let scale = if src.get(&input).is_some() {
+                Expr::src(input.clone())
+            } else if acted {
                 return Err(Error::Missing(input));
-            }
+            } else {
+                let units = vec![1.0; slabs.iter().product::<i64>() as usize];
+                constant(&input, &units, slabs.to_vec(), DType::F32)?
+            };
             vec![
                 plane(crate::scales_name(of), Dtype::E4m3, declared).scaling(pairing),
-                short(crate::global_scales_name(of), lead).offsetting(of),
-                short(input, &lead[..lead.len().saturating_sub(1)]),
+                short(global.clone(), lead, Expr::src(global)).offsetting(of),
+                short(input, slabs, scale),
             ]
         }
         other => panic!(
@@ -4464,19 +4483,25 @@ fn cut_parts(w: &Weight, heads: Option<u64>, tp: u32) -> u32 {
 }
 
 fn banded(name: &str, bands: Option<&Bands>) -> Expr {
+    banded_of(Expr::src(name), name, bands)
+}
+
+/// `read`, a plane of `name`, cut as [`banded`] cuts one.
+fn banded_of(read: Expr, name: &str, bands: Option<&Bands>) -> Expr {
     let Some((axis, extents)) = bands else {
-        return Expr::src(name);
+        return read;
     };
     let at = as_axis(*axis, name);
     match extents.as_slice() {
         [] => panic!("`{name}` is cut at no seam at all"),
-        [(_, replicas)] => Expr::src(name).shard_among(at, *replicas),
+        [(_, replicas)] => read.shard_among(at, *replicas),
         many => {
             let mut start = 0;
             let legs = many
                 .iter()
                 .map(|(extent, replicas)| {
-                    let leg = Expr::src(name)
+                    let leg = read
+                        .clone()
                         .slice(at, start, *extent)
                         .shard_among(at, *replicas);
                     start += *extent;
@@ -4974,6 +4999,7 @@ mod tests {
     #[test]
     fn lib_every_case() {
         nvfp4_legs_land_their_codes_scales_and_a_tensor_scale_a_row();
+        an_nvfp4_artifact_stating_no_input_scales_is_read_where_none_is_applied();
         fp8_legs_land_their_codes_and_block_exponents_as_stored();
         a_gather_over_k_quants_computes_over_their_decoded_values();
         an_expert_rank_loads_its_slots_of_a_bank();
@@ -5418,6 +5444,163 @@ mod tests {
             let want: Vec<u8> = held.iter().flat_map(|e| [*e, 0].repeat(4)).collect();
             assert_eq!(sink.tensors["bank"], want, "rank {rank}");
         }
+    }
+
+    /// An artifact's NVFP4 weight, dense, a bank, and a bank its ranks share,
+    /// with its activations' scales stored and without: stored ones land as
+    /// they are, missing ones land one, and a product that applies them is
+    /// refused.
+    fn an_nvfp4_artifact_stating_no_input_scales_is_read_where_none_is_applied() {
+        use checkpoint::executor::Execution;
+        use checkpoint::executor::sink::MemorySink;
+        use checkpoint::plan::{StorageTarget, compile};
+        use checkpoint::types::{TensorDecl, TensorId};
+
+        let artifact = |dir: &std::path::Path, shape: &[u64], stated: Option<&[f32]>| {
+            let path = dir.join("model.zt");
+            let mut writer = checkpoint::file::write::Writer::create(&path, &Default::default())
+                .expect("the container opens");
+            writer
+                .group("w", ["w", "w.scales", "w.global_scales"].map(String::from))
+                .expect("the weight's planes are one object");
+            let (width, lead) = shape.split_last().expect("a weight has rows");
+            let rows: u64 = lead.iter().product();
+            let mut add = |name: &str, shape: &[u64], encoding: Encoding, bytes: &[u8]| {
+                let decl = TensorDecl {
+                    id: TensorId(0),
+                    name: name.to_string(),
+                    shape: shape.iter().map(|&d| d as i64).collect(),
+                    encoding,
+                    alignment: 1,
+                    visibility: Default::default(),
+                };
+                writer.add_tensor(&decl, bytes).expect("a plane lands");
+            };
+            let f32s = |values: &[f32]| -> Vec<u8> {
+                values.iter().flat_map(|v| v.to_le_bytes()).collect()
+            };
+            let whole = Weight::sym("w", shape.iter().copied(), Dtype::Nvfp4);
+            let codes = vec![0x21; (rows * width / 2) as usize];
+            add("w", shape, super::grouped(&whole), &codes);
+            let blocks = [lead, &[width / 16]].concat();
+            let scales = vec![0x38; (rows * width / 16) as usize];
+            add("w.scales", &blocks, super::encoding(Dtype::E4m3), &scales);
+            let f32_raw = super::encoding(Dtype::F32);
+            let gains = f32s(&vec![0.5; rows as usize]);
+            add("w.global_scales", lead, f32_raw.clone(), &gains);
+            if let Some(stated) = stated {
+                add(
+                    "w.input_scales",
+                    &lead[..lead.len() - 1],
+                    f32_raw,
+                    &f32s(stated),
+                );
+            }
+            writer.finish().expect("the container closes");
+            ztensor::Source::open(&path).expect("it reads back")
+        };
+        // A rank's plane of `stored`, an experts' axis cut among `tp` of them.
+        let landed = |stored: &[u64], stated: Option<&[f32]>, act, tp: u32| {
+            let dir = tempfile::tempdir().expect("a scratch directory");
+            let src = artifact(dir.path(), stored, stated);
+            let mut shape = stored.to_vec();
+            shape[0] /= u64::from(tp);
+            let shard = match tp {
+                1 => crate::Split::Replicated,
+                _ => crate::Split::Cut {
+                    axis: 0,
+                    segments: vec![shape[0]],
+                    heads: Vec::new(),
+                },
+            };
+            let weight = Weight {
+                act,
+                ..Weight::of_plane(&crate::Param {
+                    name: "w".into(),
+                    shape,
+                    shard,
+                    dtype: Dtype::Nvfp4,
+                    layout: poem_ir::ParamLayout::Natural,
+                    placement: poem_ir::ParamPlacement::Device,
+                    experts: None,
+                    format: None,
+                })
+            };
+            let mut own = super::Builder::new(&src, tp, Platform::Cuda);
+            own.read_own(&weight).map_err(|why| why.to_string())?;
+            let contract = own.build().expect("a contract");
+            let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
+            let ranks = (0..tp).map(|tp_rank| {
+                let target = StorageTarget {
+                    tp_rank,
+                    tp_size: tp,
+                    ..StorageTarget::default()
+                };
+                let plan = compile(&metadata, &contract, target).expect("it compiles");
+                let mut sink = MemorySink::default();
+                Execution::new(&plan, dir.path())
+                    .sink(&mut sink)
+                    .run()
+                    .expect("the plan executes");
+                let (scales, _) = sink.tensors["w.input_scales"].as_chunks::<4>();
+                scales
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect::<Vec<_>>()
+            });
+            Ok::<_, String>(ranks.collect::<Vec<_>>().concat())
+        };
+        let acted = Some(poem_ir::ActQuant::Nvfp4);
+        let (dense, bank) = ([4, 64], [4, 4, 64]);
+        let experts = [0.25f32, 0.5, 0.75, 1.25];
+        let cases = [
+            (&dense[..], 1, &[0.75][..]),
+            (&bank, 1, &experts),
+            (&bank, 2, &experts),
+        ];
+        for (shape, tp, stated) in cases {
+            for act in [None, acted] {
+                let read = landed(shape, Some(stated), act, tp);
+                assert_eq!(read, Ok(stated.to_vec()), "{shape:?} over {tp}, {act:?}");
+            }
+            let units = Ok(vec![1.0; stated.len()]);
+            assert_eq!(landed(shape, None, None, tp), units, "{shape:?} over {tp}");
+            let why = landed(shape, None, acted, tp).expect_err("its activations have no scale");
+            assert!(why.contains("`w.input_scales`"), "{why}");
+        }
+
+        // Legs joined into one weight, neither stating a scale: the joined
+        // one's is their one. A leg stating its own is no match for it.
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let src = artifact(dir.path(), &dense, None);
+        let codes = super::grouped(&Weight::sym("w", dense, Dtype::Nvfp4));
+        let unit = constant("w", &[1.0], Vec::new(), DType::F32).expect("a constant");
+        let joined = |second: Expr| {
+            let leg = |name: &str, scale: Expr| {
+                let f32_raw = super::encoding(Dtype::F32);
+                [
+                    TensorContract::new(name, Expr::src(name), vec![4, 64], codes.clone()),
+                    TensorContract::new(format!("{name}.input_scales"), scale, vec![], f32_raw),
+                ]
+            };
+            let mut contract = checkpoint::contract::ModelContract {
+                alignment: 1,
+                tensors: [leg("q", unit.clone()), leg("k", second)].concat(),
+                groups: Vec::new(),
+                factors: Default::default(),
+            };
+            let join = crate::Join {
+                name: "qk".into(),
+                legs: vec!["q".into(), "k".into()],
+                axis: 0,
+            };
+            super::join_read(&src, &mut contract, &join)?;
+            let mut tensors = contract.tensors.into_iter();
+            let scale = tensors.find(|t| t.name == "qk.input_scales");
+            Ok::<_, String>(scale.expect("the joined weight has a scale").expr)
+        };
+        assert_eq!(joined(unit.clone()), Ok(unit.clone()));
+        joined(Expr::src("k.input_scales")).expect_err("one leg states a scale, one none");
     }
 
     /// A bank of four experts over two ranks of three slots: rank 1 holds
