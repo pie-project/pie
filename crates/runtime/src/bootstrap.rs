@@ -965,8 +965,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                     .act_chunks
                     .first()
                     .map_or(u32::MAX, |&(tokens, _)| tokens);
-                let tracker =
-                    std::sync::Arc::new(crate::store::vm::VmTracker::new(initial_max_tokens));
+                let tracker = std::sync::Arc::new(
+                    crate::store::vm::VmTracker::new(initial_max_tokens).over(&d.chunks),
+                );
                 let t_ev = std::sync::Arc::clone(&tracker);
                 d.engine_backend
                     .on_evicted(std::sync::Arc::new(move |kind, pages| {
