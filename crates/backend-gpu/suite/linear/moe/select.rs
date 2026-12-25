@@ -1,9 +1,9 @@
 //! The batched routed matmul on the first device: routes sorted into
 //! expert tiles, gathered, multiplied a tile an expert and scattered back,
-//! against an f64 host reference, for an
-//! affine bank with an expert bias and an MXFP4 bank without, at the tile
+//! against an f64 host reference, for affine banks (64/4 with an expert
+//! bias, 32/4, 32/8 with and without one) and an MXFP4 bank, at the tile
 //! rows the device's profile picks (and the cooperative-matrix tier where
-//! the device has one).
+//! the device has one); an unbiased bank through the one-pass select too.
 
 use backend_gpu::kernels_slang::Tier;
 use backend_gpu::kernels_slang::linear::moe::select::{self, Batch, RoutedScratch};
@@ -104,6 +104,41 @@ fn the_batched_route_answers_the_reference() {
         let g = (e * N + n) * (K / 64) + k / 64;
         f64::from(scr[g]) * f64::from(code) + f64::from(zpr[g])
     };
+    // Affine banks in groups of 32 at 4 and 8 bits (GGUF's Q4_0, Q4_K, Q8_0).
+    let mut affine_of = |group: usize, bits: u32, seed: u64| {
+        let per = 32 / bits as usize;
+        let cw = words(seed, EXPERTS * N * K / per);
+        let codes = gpu.up_u32(&cw);
+        let groups = EXPERTS * N * K / group;
+        let (sc, scr) = gpu.up(&noise(seed + 1, groups)
+            .iter()
+            .map(|v| v * 0.05)
+            .collect::<Vec<_>>());
+        let (zp, zpr) = gpu.up(&noise(seed + 2, groups)
+            .iter()
+            .map(|v| v * 0.1)
+            .collect::<Vec<_>>());
+        let bank = Bank {
+            codes: t(codes, EXPERTS * N, K / per, Dtype::U32),
+            scales: t(sc, EXPERTS * N, K / group, Dtype::Bf16),
+            biases: Some(t(zp, EXPERTS * N, K / group, Dtype::Bf16)),
+            group: group as u32,
+            bits,
+        };
+        let weights: Vec<f64> = (0..EXPERTS * N * K)
+            .map(|i| {
+                let (row, k) = (i / K, i % K);
+                let code = (cw[i / per] >> ((k % per) as u32 * bits)) & ((1 << bits) - 1);
+                let g = row * (K / group) + k / group;
+                f64::from(scr[g]) * f64::from(code) + f64::from(zpr[g])
+            })
+            .collect();
+        (bank, weights)
+    };
+    let (a32_4, a32_4w) = affine_of(32, 4, 11);
+    let (a32_8, a32_8w) = affine_of(32, 8, 21);
+    let a32_4_w = |e: usize, n: usize, k: usize| a32_4w[(e * N + n) * K + k];
+    let a32_8_w = |e: usize, n: usize, k: usize| a32_8w[(e * N + n) * K + k];
     let blocks = EXPERTS * N * K / 32;
     let exps: Vec<u8> = words(6, blocks)
         .iter()
@@ -143,8 +178,11 @@ fn the_batched_route_answers_the_reference() {
     if gpu.coopmat() {
         tiers.push(Tier::Coopmat);
     }
-    let cases: [Case<'_>; 2] = [
+    let cases: [Case<'_>; 5] = [
         ("affine 64/4 biased", affine, Some(biast), &affine_w),
+        ("affine 32/4", a32_4, None, &a32_4_w),
+        ("affine 32/8", a32_8, None, &a32_8_w),
+        ("affine 32/8 biased", a32_8, Some(biast), &a32_8_w),
         ("mxfp4", mxfp4, None, &mxfp4_w),
     ];
     for (what, bank, bias, weight) in cases {
@@ -202,6 +240,21 @@ fn the_batched_route_answers_the_reference() {
                 std::slice::from_ref(&want),
                 &fires,
             );
+            // The same routes through the one-pass select, where no expert
+            // bias rides it.
+            if bias.is_none() && !coopmat(tier) {
+                let plain = |g: &Gpu, o: &[crate::gpu::Out]| {
+                    let y = t(o[0].0, pairs, N, Dtype::Bf16);
+                    g.run(|c| select::matmul_select_quant(c, tier, xt, bank, routes, y));
+                };
+                landed(
+                    &mut gpu,
+                    &format!("select {what} at {}", tier.name()),
+                    &|g| vec![(g.zeros(pairs * N), pairs * N, false)],
+                    std::slice::from_ref(&want),
+                    &plain,
+                );
+            }
         }
     }
 }
