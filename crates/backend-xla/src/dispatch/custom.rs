@@ -1054,11 +1054,6 @@ impl Run<'_> {
                 y_grid,
                 y,
             } => {
-                if *dilation != [1, 1, 1] || *depthwise {
-                    return Err(crate::lower::stablehlo::Error::Unsupported {
-                        op: "conv.conv3d (dilated or depthwise)",
-                    });
-                }
                 let conv = conv::Conv3d {
                     k: *k,
                     stride: *stride,
@@ -1066,12 +1061,15 @@ impl Run<'_> {
                     pad_back: *pad_back,
                     causal_t: *causal_t,
                     pad_mode: *pad_mode,
+                    dilation: *dilation,
+                    depthwise: *depthwise,
                 };
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
                 let x = self.tensor(*x);
                 let grid = self.tensor(*grid);
                 let bias = bias.map(|b| self.tensor(b));
-                let w = self.taps_major(self.tensor(*w), x.width, conv.taps())?;
+                let c_in = if *depthwise { 1 } else { x.width };
+                let w = self.taps_major(self.tensor(*w), c_in, conv.taps())?;
                 let Some(state) = cache else {
                     return crate::lower::lower(self.ctx(), |l| {
                         let y_grid_v = l.read(self.tensor(*y_grid))?;
