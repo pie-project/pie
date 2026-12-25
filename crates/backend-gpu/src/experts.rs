@@ -2,6 +2,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
+use checkpoint::file::serve::Piece;
 #[cfg(not(target_arch = "wasm32"))]
 use checkpoint::file::serve::{Artifact, FirstReads, is_artifact};
 use checkpoint::plan::{LoadPlan, StorageInstr};
@@ -77,9 +78,13 @@ impl Mapping {
 
     pub fn first_read<T>(
         &self,
-        _pieces: &[(u32, u64, u64)],
+        _pieces: &[(u32, Piece)],
         _read: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        match self.never {}
+    }
+
+    pub fn missed(&self, _pieces: &[(u32, Piece)]) -> Result<()> {
         match self.never {}
     }
 }
@@ -114,12 +119,12 @@ impl Mapping {
         Ok(Mapping { maps, reads })
     }
 
-    /// Runs `read`, which copies `pieces` (`(file, offset, bytes)`) out of
-    /// the mapping, and beside it checks the artifact's blocks they cover
-    /// that were not yet read.
+    /// Runs `read`, which copies `pieces` (each in its file) out of the
+    /// mapping, and beside it checks the artifact's blocks they lie in that
+    /// were not yet.
     pub fn first_read<T>(
         &self,
-        pieces: &[(u32, u64, u64)],
+        pieces: &[(u32, Piece)],
         read: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let Some((file, first)) = &self.reads else {
@@ -127,10 +132,24 @@ impl Mapping {
         };
         let mine = pieces.iter().filter(|(of, ..)| of == file);
         first.lock().expect("lock poisoned").beside(
-            mine.map(|&(_, at, bytes)| (at, bytes)),
+            mine.map(|&(_, piece)| piece),
             read,
             Fault::Residency,
         )
+    }
+
+    /// Checks the artifact's blocks `pieces` lie in that were not yet, before
+    /// a fire stages them: those it may wait on ([`FirstReads::missed`]).
+    pub fn missed(&self, pieces: &[(u32, Piece)]) -> Result<()> {
+        let Some((file, first)) = &self.reads else {
+            return Ok(());
+        };
+        let mine = pieces.iter().filter(|(of, _)| of == file);
+        first
+            .lock()
+            .expect("lock poisoned")
+            .missed(mine.map(|&(_, piece)| piece))
+            .map_err(Fault::Residency)
     }
 
     fn map(path: &std::path::Path) -> Result<memmap2::Mmap> {
@@ -277,10 +296,10 @@ impl HostPlane {
         end: u64,
         mut put: impl FnMut(u64, &[u8]),
     ) -> Result<()> {
-        self.pieces(start, end, |rel, (file, src, take)| {
-            let bytes = map.bytes(file, src, take).ok_or(Fault::Ceiling {
+        self.pieces(start, end, |rel, (file, Piece { at, bytes, .. })| {
+            let bytes = map.bytes(file, at, bytes).ok_or(Fault::Ceiling {
                 what: "bytes of the mapped checkpoint",
-                need: src + take,
+                need: at + bytes,
                 have: map.len(file),
             })?;
             put(rel, bytes);
@@ -288,12 +307,8 @@ impl HostPlane {
         })
     }
 
-    /// Adds where rows `rows` lie, `(file, offset, bytes)` a piece.
-    pub fn locate(
-        &self,
-        rows: std::ops::Range<u64>,
-        into: &mut Vec<(u32, u64, u64)>,
-    ) -> Result<()> {
+    /// Adds where rows `rows` lie, each piece in its file.
+    pub fn locate(&self, rows: std::ops::Range<u64>, into: &mut Vec<(u32, Piece)>) -> Result<()> {
         self.pieces(rows.start * self.per, rows.end * self.per, |_, piece| {
             into.push(piece);
             Ok(())
@@ -301,12 +316,12 @@ impl HostPlane {
     }
 
     /// Where the plane's bytes `[start, end)` lie, each contiguous piece
-    /// (`(file, offset, bytes)`) handed to `put` with its place past `start`.
+    /// in its file, handed to `put` with its place past `start`.
     fn pieces(
         &self,
         start: u64,
         end: u64,
-        mut put: impl FnMut(u64, (u32, u64, u64)) -> Result<()>,
+        mut put: impl FnMut(u64, (u32, Piece)) -> Result<()>,
     ) -> Result<()> {
         let mut at = start;
         let first = self.runs.partition_point(|run| run.virt + run.len <= at);
@@ -317,7 +332,12 @@ impl HostPlane {
                 }
                 let (src, avail) = run.at(at);
                 let take = avail.min(end - at);
-                put(at - start, (run.file, src, take))?;
+                let piece = Piece {
+                    at: src,
+                    bytes: take,
+                    cut: run.block < run.pitch,
+                };
+                put(at - start, (run.file, piece))?;
                 at += take;
             }
             if at >= end || run.virt > at {
