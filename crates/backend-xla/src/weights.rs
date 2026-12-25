@@ -471,6 +471,27 @@ struct Pairing {
     bits: u32,
 }
 
+/// Why no kernel here reads codes whose scales pair with them as `form`
+/// states; `None` where one does.
+fn unread(form: ScaleForm) -> Option<&'static str> {
+    Some(match form {
+        ScaleForm::RawE8M0 | ScaleForm::Bf16AffineFactors | ScaleForm::F32Factors => return None,
+        ScaleForm::E4m3TensorScaled => {
+            "is an NVFP4 bank (e4m3 scales under per-row tensor scales), and \
+             no point this shell stamps reads one; it serves on cuda"
+        }
+        ScaleForm::F32Tensor => {
+            "is an e4m3 table under one f32 scale, and no point this shell \
+             stamps reads one; it serves on cuda"
+        }
+        ScaleForm::F16Gains => {
+            "is an i4g32 or i8g32 bank (offset-binary codes under f16 gains), \
+             and no point this shell stamps reads one; it serves on cuda, rocm \
+             and the host"
+        }
+    })
+}
+
 fn pairings<'a>(
     landing: &'a LoadPlan,
     index: &BTreeMap<&str, usize>,
@@ -499,6 +520,12 @@ fn pairings<'a>(
                     why: what,
                 })
         };
+        if let Some(why) = unread(attachment.scale_form) {
+            return Err(Fault::Param {
+                name: (*name).to_string(),
+                why,
+            });
+        }
         let bits = match attachment.scale_form {
             ScaleForm::RawE8M0 => 4,
             ScaleForm::Bf16AffineFactors => match landing.affine_point_of(name) {
@@ -514,28 +541,7 @@ fn pairings<'a>(
             // A block-FP8 release's e4m3 codes beside its f32 factors, one a
             // 128x128 block (`crate::lower::stablehlo::linear::quant`'s `Tile`).
             ScaleForm::F32Factors => 8,
-            ScaleForm::E4m3TensorScaled => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an NVFP4 bank (e4m3 scales under per-row tensor scales), and \
-                          no point this shell stamps reads one; it serves on cuda",
-                });
-            }
-            ScaleForm::F32Tensor => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an e4m3 table under one f32 scale, and no point this shell \
-                          stamps reads one; it serves on cuda",
-                });
-            }
-            ScaleForm::F16Gains => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an i4g32 or i8g32 bank (offset-binary codes under f16 gains), \
-                          and no point this shell stamps reads one; it serves on cuda, rocm \
-                          and the host",
-                });
-            }
+            form => unreachable!("{form:?} is refused above"),
         };
         let biases = match (attachment.scale_form, attachment.zero_point_tensor) {
             (_, Some(id)) => Some(row(
@@ -1310,4 +1316,34 @@ fn poem_scales(of: &str) -> String {
 
 fn poem_biases(of: &str) -> String {
     format!("{of}{}", dtype::BIASES)
+}
+#[cfg(test)]
+mod stored_tests {
+    use poem::import::paired;
+    use poem::{Dtype, Platform};
+
+    /// A stored format `Platform::reads_stored` says this engine reads is one
+    /// its load takes, dense or routed.
+    #[test]
+    fn a_format_said_to_be_read_is_one_a_load_takes() {
+        let every = Dtype::ALL.into_iter().filter(|d| !d.placed());
+        for (stored, axes) in every.flat_map(|d| [(d, 2), (d, 3)]) {
+            let Some(read) = Platform::Xla.reads_stored(stored, axes) else {
+                continue;
+            };
+            let packed = paired(stored).is_some() || stored.gguf_block().is_some();
+            if !packed {
+                continue;
+            }
+            let refused = paired(read).and_then(super::unread);
+            assert_eq!(refused, None, "{stored:?} of {axes} axes");
+            // Block FP8's codes and factors are planes of their own.
+            let codes = match read {
+                Dtype::E4m3tile128 => Dtype::E4m3,
+                read => read,
+            };
+            super::plane_bytes("w", codes, &vec![256; axes])
+                .unwrap_or_else(|why| panic!("{stored:?}: {why}"));
+        }
+    }
 }

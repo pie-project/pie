@@ -1563,7 +1563,7 @@ fn resolve(src: &ztensor::Source, claim: Claim) -> Result<Vec<TensorContract>, E
         }));
         return Ok(tensors);
     }
-    if let Some(gains) = offset_gains(&name, &stored, &shape, &encoding) {
+    if let Some(gains) = apart(&name, &stored, &shape, &encoding) {
         return widened(src, name, shape, bands, encoding, gains);
     }
     let expr = ladder(&name, read, &stored, &encoding)?;
@@ -1605,24 +1605,30 @@ fn resolve(src: &ztensor::Source, claim: Claim) -> Result<Vec<TensorContract>, E
     }
     Ok(tensors)
 }
-/// How the offset-binary codes `name` is stored as (i4g32, i8g32) pair with
-/// their gains, where it is read at the float `want`.
-fn offset_gains(name: &str, stored: &Encoding, shape: &[i64], want: &Encoding) -> Option<Scales> {
+/// How the codes `name` is stored as pair with the gains beside them, where
+/// it is read at the float `want`: offset-binary ones (i4g32, i8g32), e4m3
+/// ones under one f32 scale, or NVFP4's.
+fn apart(name: &str, stored: &Encoding, shape: &[i64], want: &Encoding) -> Option<Scales> {
     let Encoding::Quant(spec) = stored else {
         return None;
     };
-    let offset = matches!(spec.scheme, QuantScheme::Int4B8 | QuantScheme::Int8B128);
-    (offset && matches!(want, Encoding::Raw(_)) && !shape.is_empty()).then(|| Scales {
+    let form = match spec.scheme {
+        QuantScheme::Int4B8 | QuantScheme::Int8B128 => ScaleForm::F16Gains,
+        QuantScheme::Fp8E4M3Tensor => ScaleForm::F32Tensor,
+        QuantScheme::Nvfp4E2M1E4M3 => ScaleForm::E4m3TensorScaled,
+        _ => return None,
+    };
+    (matches!(want, Encoding::Raw(_)) && !shape.is_empty()).then(|| Scales {
         of: name.to_string(),
         granularity: QuantGranularity::PerGroup,
         group_size: spec.normalized_group_size(),
         channel_axis: shape.len() as u32 - 1,
-        form: ScaleForm::F16Gains,
+        form,
     })
 }
 
-/// The offset-binary codes `name` read at the float `want`: each code under
-/// its group's gain.
+/// The codes `name` ([`apart`]) read at the float `want`: each under its
+/// group's gain, or the tensor's.
 fn widened(
     src: &ztensor::Source,
     name: String,
@@ -1634,15 +1640,42 @@ fn widened(
     let stored = stored_encoding(src, &name)?;
     let held = stored_shape(src, &name);
     let codes = padded(&name, bands.as_ref(), &shape, held.as_deref(), &stored);
-    let [codes_at, gains_at] = ["codes", "gains"].map(|part| format!("{name}.{part}"));
-    let mut out = interned(src, &name, &shape, bands, gains)?;
-    for plane in &mut out {
-        plane.name.clone_from(&gains_at);
-        plane.scales = None;
-        plane.visibility = checkpoint::types::Visibility::Internal;
+    let codes_at = format!("{name}.codes");
+    let mut out = vec![TensorContract::inferred(codes_at.clone(), codes, stored).internal()];
+    let mut values = Expr::out(codes_at);
+    for (at, plane) in gain_planes(src, &name, &shape, bands, gains)?
+        .into_iter()
+        .enumerate()
+    {
+        let landed = format!("{name}.gains.{at}");
+        // One the whole tensor or a row shares counts one block of the axes
+        // it stops short of.
+        let short = plane.shape.clone().unwrap_or_default();
+        let read = Expr::out(landed.clone());
+        let read = if short.len() < shape.len() {
+            let mut blocks = short;
+            blocks.resize(shape.len(), 1);
+            read.transmute(TensorType::new(blocks, plane.encoding.clone()))
+        } else {
+            read
+        };
+        out.push(TensorContract {
+            name: landed,
+            scales: None,
+            zero_points: None,
+            visibility: checkpoint::types::Visibility::Internal,
+            ..plane
+        });
+        // An NVFP4 code under its block's e4m3 scale is exact in bf16, so
+        // its row's scale is the one that rounds.
+        if at > 0 {
+            let under = format!("{name}.scaled");
+            let bf16 = Encoding::Raw(DType::Bf16);
+            out.push(TensorContract::new(under.clone(), values, shape.clone(), bf16).internal());
+            values = Expr::out(under);
+        }
+        values = values.scale_per_block(read);
     }
-    out.push(TensorContract::inferred(codes_at.clone(), codes, stored).internal());
-    let values = Expr::out(codes_at).scale_per_block(Expr::out(gains_at));
     let bf16 = Encoding::Raw(DType::Bf16);
     if want == bf16 {
         out.push(TensorContract::new(name, values, shape, bf16));
@@ -1657,6 +1690,42 @@ fn widened(
         want,
     ));
     Ok(out)
+}
+
+/// The planes the codes `name` are read under, the finest first: their gains,
+/// and an NVFP4 bank's row scales after.
+fn gain_planes(
+    src: &ztensor::Source,
+    name: &str,
+    shape: &[i64],
+    bands: Option<Bands>,
+    gains: Scales,
+) -> Result<Vec<TensorContract>, Error> {
+    if gains.form != ScaleForm::E4m3TensorScaled {
+        return interned(src, name, shape, bands, gains);
+    }
+    // Its input scales are its activations', and it may hold none.
+    let blocks = divided(shape, gains.channel_axis, gains.group_size, name)?;
+    let read = |name: String, shape: &[i64], dtype: Dtype| {
+        let expr = match &bands {
+            Some((axis, _)) if (*axis as usize) >= shape.len() => Expr::src(name.clone()),
+            bands => banded(&name, bands.as_ref()),
+        };
+        let f32s = encoding(Dtype::F32);
+        let expr = match dtype {
+            Dtype::F32 => expr,
+            _ => expr.cast(f32s.clone()),
+        };
+        TensorContract::new(name, expr, shape.to_vec(), f32s)
+    };
+    Ok(vec![
+        read(crate::scales_name(name), &blocks, Dtype::E4m3),
+        read(
+            crate::global_scales_name(name),
+            &shape[..shape.len() - 1],
+            Dtype::F32,
+        ),
+    ])
 }
 
 /// Whether `stored` is offset-binary codes (i4g32, `s·(c − 8)`, or i8g32,
@@ -4541,8 +4610,11 @@ fn seams_clear_the_blocked_axis(name: &str, bands: Option<&Bands>, channel: u32,
     );
 }
 
-pub fn scaling(w: &Weight) -> Scales {
-    let form = match w.dtype {
+/// How a weight stored at `dtype` pairs with the planes beside its codes;
+/// `None` where it is one plane.
+#[must_use]
+pub fn paired(dtype: Dtype) -> Option<ScaleForm> {
+    Some(match dtype {
         Dtype::Mxfp4 => ScaleForm::RawE8M0,
         Dtype::Nvfp4 => ScaleForm::E4m3TensorScaled,
         Dtype::E4m3tensor => ScaleForm::F32Tensor,
@@ -4557,12 +4629,18 @@ pub fn scaling(w: &Weight) -> Scales {
         | Dtype::U2g64
         | Dtype::U2g128 => ScaleForm::Bf16AffineFactors,
         Dtype::I4g32 | Dtype::I8g32 => ScaleForm::F16Gains,
-        other => panic!(
-            "`{}` is {other:?}, which pairs with nothing; only a packed bank \
+        _ => return None,
+    })
+}
+
+pub fn scaling(w: &Weight) -> Scales {
+    let form = paired(w.dtype).unwrap_or_else(|| {
+        panic!(
+            "`{}` is {:?}, which pairs with nothing; only a packed bank \
              has scales",
-            w.name
-        ),
-    };
+            w.name, w.dtype
+        )
+    });
     Scales {
         of: w.name.clone(),
         granularity: QuantGranularity::PerGroup,
@@ -4889,7 +4967,7 @@ mod tests {
 
     /// Where u4g32 is asked of i4g32 codes, or u8g32 of i8g32 ones, they land
     /// as they are, their gains in bf16 and −8 (−128) of each the zero point; where bf16 is asked of i8g32
-    /// codes, each lands under its gain.
+    /// codes, each lands under its gain, and of e4m3 ones under their one f32 scale.
     fn offset_binary_codes_are_read_as_affine_ones_or_widened() {
         use checkpoint::executor::Execution;
         use checkpoint::executor::sink::MemorySink;
@@ -4916,6 +4994,23 @@ mod tests {
                 .object(name, |o| o.shape([2, 64]).term(term).planes(bank))
                 .expect("the bank lands");
         }
+        let term = ztensor::Term::parse(Dtype::E4m3tensor.term()).expect("a type");
+        let table: Vec<u8> = (0..128u8).filter(|c| c % 128 != 127).chain([0]).collect();
+        let bank = [&table[..], &0.5f32.to_le_bytes()[..]];
+        writer
+            .object("x", |o| o.shape([2, 64]).term(term).planes(bank))
+            .expect("the table lands");
+        // Eight blocks of 16, each under an e4m3 scale, each row under its own.
+        let term = ztensor::Term::parse(Dtype::Nvfp4.term()).expect("a type");
+        let (blocks, rows) = (
+            [0x38u8, 0x40, 0x31, 0x45, 0x28, 0x3c, 0x48, 0x33],
+            [0.7f32, -1.3],
+        );
+        let rows_at: Vec<u8> = rows.iter().flat_map(|r| r.to_le_bytes()).collect();
+        let bank = [&nibbles[..], &blocks[..], &rows_at[..]];
+        writer
+            .object("y", |o| o.shape([2, 64]).term(term).planes(bank))
+            .expect("the bank lands");
         writer.finish().expect("the container closes");
         let src = ztensor::Source::open(&path).expect("it reads back");
         let param = |name: &str, dtype| crate::Param {
@@ -4932,6 +5027,8 @@ mod tests {
             param("w", Dtype::U4g32),
             param("b", Dtype::U8g32),
             param("wide", Dtype::Bf16),
+            param("x", Dtype::Bf16),
+            param("y", Dtype::Bf16),
         ];
         let contract = own_contract(&src, &params, 1, Platform::Metal).expect("a contract");
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
@@ -4954,6 +5051,21 @@ mod tests {
             .map(|(i, &c)| gains[i / 32] * (f32::from(c) - 128.0))
             .collect();
         assert_eq!(floats("wide"), want);
+        let want: Vec<f32> = (table.iter())
+            .map(|&c| 0.5 * checkpoint::codec::fp8::fp8_e4m3_to_f32(c))
+            .collect();
+        assert_eq!(floats("x"), want);
+        for (at, got) in floats("y").into_iter().enumerate() {
+            let code = nibbles[at / 2] >> (4 * (at % 2)) & 0xf;
+            let size = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][usize::from(code & 7)];
+            let code = if code & 8 == 0 { size } else { -size };
+            let scale = checkpoint::codec::fp8::fp8_e4m3_to_f32(blocks[at / 16]);
+            let want = code * scale * rows[at / 64];
+            assert!(
+                (got - want).abs() <= want.abs() / 256.0,
+                "{at}: {got}, {want}"
+            );
+        }
     }
 
     /// Q4_K or Q8_0 columns read 128 at a time in another order (a GGUF's tiled
