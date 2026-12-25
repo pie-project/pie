@@ -3,9 +3,12 @@
 //! Every packed format `Platform::reads_stored` keeps on CUDA, laid as the
 //! table a token row gather reads, is served, eager and with chains fused,
 //! where `Platform::gathers_stored` says CUDA's gather reads it, and refused
-//! at load where it says not (such a table lands widened instead).
+//! at load where it says not; declared at bf16 instead, as the canonical
+//! reads leave it, each of the latter lands widened and serves, a 2-bit
+//! affine table's rows its codes times their scales past their zero points.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use backend_cuda::{Boot, Diagnostics, Graphs, Knobs, Lane, Shell};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
@@ -15,6 +18,9 @@ const VOCAB: u32 = 256;
 const HIDDEN: u64 = 256;
 const PAGE: u32 = 16;
 const TOKENS: u32 = 1;
+
+/// Each serve's own scratch directory, whichever test thread serves.
+static SERVED: AtomicUsize = AtomicUsize::new(0);
 
 struct Micro {
     embed: Weight,
@@ -41,7 +47,9 @@ impl Drop for Scratch {
     }
 }
 
-fn write(path: &Path, table: Dtype) -> Result<(), String> {
+/// The table stored at `table`, its planes `planes` where given (else
+/// zeros), before a bf16 identity head: a token's logits are its row.
+fn write(path: &Path, table: Dtype, planes: Option<&[Vec<u8>]>) -> Result<(), String> {
     let mut writer = ztensor::Writer::create(path).map_err(|e| e.to_string())?;
     let shape = vec![u64::from(VOCAB), HIDDEN];
     let gguf = match table {
@@ -75,12 +83,15 @@ fn write(path: &Path, table: Dtype) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     } else {
         let term = ztensor::Term::parse(table.term()).map_err(|e| e.to_string())?;
-        let planes: Vec<Vec<u8>> = term
-            .planes(&shape)
-            .map_err(|e| e.to_string())?
-            .iter()
-            .map(|p| vec![0u8; p.len as usize])
-            .collect();
+        let planes: Vec<Vec<u8>> = match planes {
+            Some(planes) => planes.to_vec(),
+            None => term
+                .planes(&shape)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .map(|p| vec![0u8; p.len as usize])
+                .collect(),
+        };
         writer
             .object("embed", |o| {
                 o.shape(shape.clone())
@@ -99,26 +110,40 @@ fn write(path: &Path, table: Dtype) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
     }
-    let head = vec![0u8; (u64::from(VOCAB) * HIDDEN * 2) as usize];
+    let mut head = vec![0u8; (u64::from(VOCAB) * HIDDEN * 2) as usize];
+    for row in 0..VOCAB as usize {
+        let at = (row * HIDDEN as usize + row) * 2;
+        head[at..at + 2].copy_from_slice(&0x3f80u16.to_le_bytes());
+    }
     writer
         .add("lm_head", shape, ztensor::Leaf::BF16, &head)
         .map_err(|e| e.to_string())?;
     writer.finish().map(drop).map_err(|e| e.to_string())
 }
 
-fn serve(table: Dtype, fuse: bool) -> Result<(), String> {
+/// The logits of the prompt's last token, the table stored at `table` and
+/// declared at `declared`.
+fn serve(
+    table: Dtype,
+    declared: Dtype,
+    planes: Option<&[Vec<u8>]>,
+    fuse: bool,
+) -> Result<Vec<f32>, String> {
     let micro = Micro {
-        embed: Weight::sym("embed", [u64::from(VOCAB), HIDDEN], table),
+        embed: Weight::sym("embed", [u64::from(VOCAB), HIDDEN], declared),
         head: Weight::sym("lm_head", [u64::from(VOCAB), HIDDEN], Dtype::Bf16),
     };
     let trace = trace_hybrid("table-sweep", &micro, Platform::Cuda);
-    let dir =
-        std::env::temp_dir().join(format!("pie-table-sweep-{table:?}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "pie-table-sweep-{table:?}-{declared:?}-{}-{}",
+        std::process::id(),
+        SERVED.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let _scratch = Scratch(dir.clone());
     let container = dir.join("micro.zt");
-    write(&container, table).map_err(|e| format!("fixture: {e}"))?;
+    write(&container, table, planes).map_err(|e| format!("fixture: {e}"))?;
     let source = ztensor::Source::open(&container).map_err(|e| e.to_string())?;
     let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
         .map_err(|e| format!("contract: {e}"))?;
@@ -167,7 +192,17 @@ fn serve(table: Dtype, fuse: bool) -> Result<(), String> {
     if rows.iter().flatten().any(|v| !v.is_finite()) {
         return Err("fire: non-finite".into());
     }
-    Ok(())
+    rows.into_iter().last().ok_or_else(|| "fire: no row".into())
+}
+
+/// Every packed format CUDA's products read as stored, less the two that
+/// declare no weight: a row-scaled activation and the KV cache's.
+fn kept() -> impl Iterator<Item = Dtype> {
+    Dtype::ALL
+        .into_iter()
+        .filter(|d| !d.placed() && d.elem().is_none())
+        .filter(|d| !matches!(d, Dtype::E4m3row | Dtype::KvU4))
+        .filter(|d| Platform::Cuda.reads_stored(*d, 2) == Some(*d))
 }
 
 #[test]
@@ -175,16 +210,11 @@ fn a_table_format_said_to_be_gathered_is_served_by_the_gather() {
     if !crate::common::require_device() {
         return;
     }
-    let packed = Dtype::ALL
-        .into_iter()
-        .filter(|d| !d.placed() && d.elem().is_none());
-    // Neither declares a weight: a row-scaled activation and the KV cache's.
-    let weights = packed.filter(|d| !matches!(d, Dtype::E4m3row | Dtype::KvU4));
     let mut wrong = Vec::new();
-    for table in weights.filter(|d| Platform::Cuda.reads_stored(*d, 2) == Some(*d)) {
+    for table in kept() {
         let said = Platform::Cuda.gathers_stored(table);
         for fuse in [false, true] {
-            let served = serve(table, fuse);
+            let served = serve(table, table, None, fuse);
             if served.is_ok() != said {
                 wrong.push(format!("{table:?} (chains fused: {fuse}): {served:?}"));
             }
@@ -194,4 +224,60 @@ fn a_table_format_said_to_be_gathered_is_served_by_the_gather() {
         wrong.is_empty(),
         "`gathers_stored` and the gather disagree on: {wrong:#?}"
     );
+}
+
+#[test]
+fn a_table_format_the_gather_does_not_read_serves_widened() {
+    if !crate::common::require_device() {
+        return;
+    }
+    let mut refused = Vec::new();
+    for table in kept().filter(|d| !Platform::Cuda.gathers_stored(*d)) {
+        for fuse in [false, true] {
+            if let Err(why) = serve(table, Dtype::Bf16, None, fuse) {
+                refused.push(format!("{table:?} (chains fused: {fuse}): {why}"));
+            }
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "a table landing widened is not served: {refused:#?}"
+    );
+}
+
+#[test]
+fn a_two_bit_table_lands_as_its_codes_times_their_scales_past_their_zeros() {
+    if !crate::common::require_device() {
+        return;
+    }
+    const GROUP: usize = 64;
+    let (rows, cols) = (VOCAB as usize, HIDDEN as usize);
+    let groups = rows * cols / GROUP;
+    let codes: Vec<u8> = (0..rows * cols / 4)
+        .map(|at| (at * 37 + 11) as u8)
+        .collect();
+    // Factors exact in bf16: a scale of 1/4 to 1, a zero point of -1/2 to 1/2.
+    let scale = |g: usize| 0.25 + (g % 7) as f32 * 0.125;
+    let zero = |g: usize| -0.5 + (g % 5) as f32 * 0.25;
+    let bf16 = |f: f32| ((f.to_bits() >> 16) as u16).to_le_bytes();
+    let scales: Vec<u8> = (0..groups).flat_map(|g| bf16(scale(g))).collect();
+    let zeros: Vec<u8> = (0..groups).flat_map(|g| bf16(zero(g))).collect();
+    let planes = [codes.clone(), scales, zeros];
+    let token = ((TOKENS - 1) * 7 + 11) % VOCAB;
+    for fuse in [false, true] {
+        let got = serve(Dtype::U2g64, Dtype::Bf16, Some(&planes), fuse)
+            .unwrap_or_else(|why| panic!("u2g64 widened (chains fused: {fuse}): {why}"));
+        assert_eq!(got.len(), cols, "a logit a column");
+        for (col, got) in got.into_iter().enumerate() {
+            let at = token as usize * cols + col;
+            let code = (codes[at / 4] >> (2 * (at % 4))) & 3;
+            let g = at / GROUP;
+            let want = f32::from(code) * scale(g) + zero(g);
+            // Within the nearest bf16 to it: half a step of eight bits.
+            assert!(
+                (got - want).abs() <= want.abs() / 256.0,
+                "column {col} (chains fused: {fuse}): {got}, want {want}"
+            );
+        }
+    }
 }
