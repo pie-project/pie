@@ -21,14 +21,26 @@ load("//lib/vocoder.poem", "conv1d", "conv_transpose1d")
 AA_TAPS = 12
 AA_RATIO = 2
 
+def phase_order(like, n, ch):
+    """The columns `interleaved` gathers over `n` phases of `ch` channels,
+    a row of `like`'s rows each: column `k` (channel `⌊k / n⌋` of phase
+    `k mod n`, as the shuffle reads them) from the phases' columns side by
+    side, `(k mod n) · ch + ⌊k / n⌋`, f32 throughout. Written
+    `k · ch - ⌊(k + ½) / n⌋ · (n · ch - 1)`: each term an integer below
+    2^24, and the quotient half a column clear of an integer, so a division
+    rounded loosely floors alike."""
+    k = iota_like(like, n * ch)
+    return k * float(ch) - ((k + 0.5) / float(n)).floor() * float(n * ch - 1)
+
 def interleaved(phases, grid):
     """`phases` (each the same frames on `grid`, output frame `q · n + j`
-    the `j`th's frame `q`) as one clip of `n` times the frames."""
+    the `j`th's frame `q`) as one clip of `n` times the frames: their
+    columns side by side gathered in the order the shuffle reads
+    (`phase_order`), every value moved, none computed."""
     n = len(phases)
     ch = phases[0].width
-    x = ops.gather.reshape(ops.gather.concat_cols(phases), [n, ch])
-    x = ops.gather.reshape(ops.gather.transpose(x, [1, 0]), [n * ch])
-    return ops.conv.pixel_shuffle(x, grid, [n, 1, 1])
+    x = ops.gather.concat_cols(phases)
+    return ops.conv.pixel_shuffle(x.gather_cols(phase_order(x, n, ch)), grid, [n, 1, 1])
 
 def polyphase(ch, ratio, taps, reach, dtype = None):
     """A torch `UpSample1d` by `ratio` (its input padded with its edge frames
