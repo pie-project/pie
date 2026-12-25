@@ -40,6 +40,9 @@ pub struct DeviceBoot {
     /// `[metal] measure`: whether a load times what no stored or committed
     /// profile states under a matching key.
     pub measure: engine::rates::Measuring,
+    /// `[metal] weight_status`: where a one-process load writes its private
+    /// weight memory; `None` writes nothing.
+    pub weight_status: Option<std::path::PathBuf>,
     /// Tests only (`test-limits`): the top rung a load serves, `None` the
     /// ruling's (`Top::Ruled`, as every served load). A test that hand-builds
     /// frames wider than a miniature's ruled top (which the runtime's step
@@ -918,7 +921,7 @@ impl Engine for Metal {
             ));
         };
         let weight_memory = (self.tp.1 == 1 && self.host_comm.is_none() && self.reads_out)
-            .then(|| weight_memory::WeightMemory::for_load(&path))
+            .then(|| weight_memory::WeightMemory::for_load(&self.boot, &path))
             .flatten();
         let contract = match contract {
             Some(sent) => sent,
