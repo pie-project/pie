@@ -419,3 +419,75 @@ fn score_scratch(vocab: u32, read: u32) -> Option<u64> {
     };
     Some(session::Session::scratch_for(compiled, &extents).expect("the pass is described"))
 }
+
+/// Columns written into a table by way of its transpose leave the others as
+/// they were, where the table is a view of a vector: its rows are gathered as
+/// rows, not the vector's elements.
+#[test]
+fn columns_written_through_a_transpose_keep_the_rest() {
+    const WIDTH: u32 = 2048;
+    const AT: u32 = 768;
+    let Ok(context) = Context::bind() else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    for rows in [1, 2, 33] {
+        let table = Channel::seeded([rows * WIDTH], dtype::f32);
+        let part = Channel::seeded([rows, WIDTH - AT], dtype::f32);
+        table.note_host_put();
+        part.note_host_put();
+        let output = Channel::new([rows, WIDTH], dtype::f32);
+        let mut builder = Builder::new(WIDTH, 256);
+        builder.stage(Stage::Epilogue, || {
+            let (base, part) = (reshape(table.take(), [rows, WIDTH]), part.take());
+            let at = iota(rows);
+            let strip = transpose(gather(&base, &at));
+            let strip = scatter_set(strip, iota(WIDTH - AT) + AT, transpose(part));
+            output.put(scatter_set(base, at, transpose(strip)));
+        });
+        let trace = builder.build().unwrap();
+        let bound = bind(trace.container().clone(), vec![vec![]], Default::default()).unwrap();
+        let mut plane = Plane::new();
+        let id = register(&mut plane, &context, &bound);
+        let pools = Pools::guests_over(&context, CHUNK, GUEST_CHUNKS, GUEST_CHUNKS).unwrap();
+        let (instance, rings) = slots_for(&pools, &plane.facts(id, &pools).unwrap(), 0);
+        let pooled = session::Pooled {
+            pools: &pools,
+            chunks: None,
+            instance: &instance,
+            rings: &rings,
+        };
+        let base = |i: u32| i as f32 + 1.0;
+        let new = |i: u32| -(i as f32) - 1.0;
+        let bytes = |n: u32, of: &dyn Fn(u32) -> f32| -> Vec<u8> {
+            (0..n).flat_map(|i| of(i).to_le_bytes()).collect()
+        };
+        let seeds = [
+            (0, bytes(rows * WIDTH, &base)),
+            (1, bytes(rows * (WIDTH - AT), &new)),
+        ];
+        let instance = plane
+            .bind_placed(
+                &context,
+                id,
+                &seeds,
+                Extents::default(),
+                GeometryClass::Host,
+                PortMask::NONE,
+                &[],
+                pooled,
+            )
+            .unwrap();
+        let fired = plane.fire(&context, instance, Attach::Epilogue).unwrap();
+        assert_eq!(fired, Fired::Committed);
+        let actual = plane.instance_mut(instance).unwrap().take(2).unwrap();
+        let expected = bytes(rows * WIDTH, &|i| match (i % WIDTH).checked_sub(AT) {
+            Some(column) => new(i / WIDTH * (WIDTH - AT) + column),
+            None => base(i),
+        });
+        assert!(
+            actual.as_deref() == Some(expected.as_slice()),
+            "{rows} rows"
+        );
+    }
+}

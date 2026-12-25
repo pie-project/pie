@@ -544,7 +544,10 @@ pub(super) fn direct_wide(
         }
         tags::GATHER => {
             let (d0, d1) = (d0?, d1?);
-            let src = arg(0)?;
+            // Whether it reads elements or rows is its operand's rank as
+            // written, as a broadcast's dims are: an elided view reshape
+            // (`[1, n]` of an `[n]`) is a table of rows, its source is not.
+            let src = *op.args.first()?;
             if value_types
                 .get(src as usize)
                 .is_none_or(|ty| ty.dims.len() > 1)
