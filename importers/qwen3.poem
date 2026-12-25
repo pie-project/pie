@@ -8,6 +8,7 @@
 # the path of its field in the model's state.
 
 load("../models/qwen3.poem", "config")
+load("./lib/chat.poem", "QWEN3", "templated")
 load("./lib/codec.poem", "plain_decoder", "read_tensor", "read_weight", "told")
 load("./lib/gguf.poem", "gguf", "plain", "read_decoder")
 load("./lib/rope.poem", "turns_at")
@@ -50,7 +51,8 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
-    states = turns_at(config(**m.args).theta)
+    c = config(**m.args)
+    states = dict(turns_at(c.theta), **templated(c, QWEN3))
     return [
         checkpoint(
             "hf",

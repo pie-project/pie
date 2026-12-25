@@ -281,12 +281,14 @@ template of its own.
 | `qwen3(size=32b)` | `driver = "chatml.wasm"` | |
 | `qwen3(size=4b)` | `driver = "chatml.wasm"` | |
 | `qwen3(size=4b_2507)` | `driver = "chatml.wasm"` | |
+| `qwen3(size=4b_2507_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen3(size=8b)` | `driver = "chatml.wasm"` | |
 | `qwen35` | `driver = "chatml.wasm"` | |
 | `qwen35(size=d4b)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=3p8_27b)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=3p8_max)` | `driver = "chatml.wasm"` | |
-| `qwen35(size=next_80b_a3b)` | `driver = "chatml.wasm"` | the Instruct release's template: the Thinking one opens `<think>` itself and needs its own format |
+| `qwen35(size=next_80b_a3b)` | `driver = "chatml.wasm"` | |
+| `qwen35(size=next_80b_a3b_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=ornith1p5_397b)` | `driver = "chatml.wasm"` | |
 | `qwen36_bonsai(size=27b_2p5)` | `driver = "chatml.wasm"` | |
 | `qwen3_embed(size=embedding_0p6b)` | `driver = "embed.wasm"` | |
@@ -297,8 +299,10 @@ template of its own.
 | `qwen3_embed(size=reranker_8b)` | `driver = "embed.wasm"` | `/v1/rerank`, its score P(yes): the sigmoid of its "yes" logit less its "no". |
 | `qwen3_moe(size=235b_a22b)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=235b_a22b_2507)` | `driver = "chatml.wasm"` | |
+| `qwen3_moe(size=235b_a22b_2507_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=30b_a3b)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=30b_a3b_2507)` | `driver = "chatml.wasm"` | |
+| `qwen3_moe(size=30b_a3b_2507_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=coder_30b_a3b)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=coder_480b_a35b)` | `driver = "chatml.wasm"` | |
 | `qwen3_vl` | `driver = "chatml.wasm"` | |
@@ -324,6 +328,5 @@ Known gaps against the release templates:
 - `mistral5`: `reasoning_effort` `minimal` and `xhigh` read as `low` and `max`,
   which the release refuses; a JSON `response_format` is held only once the
   model closes a `[THINK]` block.
-- `qwen3_*_2507`: the Instruct template; the Thinking releases differ.
 - `muse_glimmer(size=1p5_30b)`: no video; a forced `tool_choice` is refused,
   and a chat's `response_format` document is stated, not grammar-held.

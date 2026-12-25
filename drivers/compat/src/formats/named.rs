@@ -30,7 +30,7 @@ pub const NAMES: &[&str] = &[
     "chatml/qwen38_max",
     "chatml/qwen3_coder",
     "chatml/qwen3_instruct",
-    "chatml/qwen3_next",
+    "chatml/qwen3_thinking",
     "chatml/qwen3_vl",
     "deepseek/r1",
     "deepseek/r1_distill",
