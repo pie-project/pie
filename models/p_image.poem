@@ -377,8 +377,10 @@ def vae_vit_block(c):
 
 def vae(c):
     """AutoencoderKLPH3Image: 36-layer ViT 16x decoder and 6-stage 3D ResNet encoder."""
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal zero")
-    shape_down = conv([3, 3, 3], [1, 2, 2], [0, 0, 0], pad_back = [0, 1, 1], time_pad = "causal zero")
+    # The encoder reflects its height and width past their edges, as its
+    # release pads each tile.
+    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal zero", space_pad = "reflect")
+    shape_down = conv([3, 3, 3], [1, 2, 2], [0, 0, 0], pad_back = [0, 1, 1], time_pad = "causal zero", space_pad = "reflect")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     pix_out = 3 * c.spatial_compression * c.spatial_compression
     enc_top = c.vae_enc_blocks[-1]
@@ -388,7 +390,7 @@ def vae(c):
     for ch, has_down in zip(c.vae_enc_blocks, c.vae_enc_down):
         stage = []
         for _ in range(c.vae_enc_resnets):
-            stage.append(vae_resnet(c_prev, ch, c.vae_eps, c.vae_groups, causal = "zero"))
+            stage.append(vae_resnet(c_prev, ch, c.vae_eps, c.vae_groups, causal = "zero", space_pad = "reflect"))
             c_prev = ch
         dn_res.append(stage)
         dn_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if has_down else None)
