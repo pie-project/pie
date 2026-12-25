@@ -1,13 +1,14 @@
 #![cfg(target_vendor = "apple")]
 
-//! Three kernels held to a host reference: the sigmoid router whose pick is
+//! Four kernels held to a host reference: the sigmoid router whose pick is
 //! limited to its best groups of experts, the latent attention that reads a
-//! window or a selection of its rows, and the mix over an attention's heads, its weight stored either way.
+//! window or a selection of its rows, the index that makes the selection, and
+//! the mix over an attention's heads, its weight stored either way.
 
 use crate::common::{bf16, bf16_bytes, bf16_floats};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
-use backend_metal::kernels_metal::attn::mla;
+use backend_metal::kernels_metal::attn::{index, mla};
 use backend_metal::kernels_metal::linear::{mix_heads, moe};
 use backend_metal::kernels_metal::tensor::{KvPool, Tensor};
 use poem_ir::{Dtype, RouteGroups};
@@ -84,6 +85,9 @@ fn a_grouped_route_a_windowed_latent_read_and_a_head_mix_answer_the_host() {
         latent_read(&mut bench, 1024, window, false);
     }
     latent_read(&mut bench, 512, None, true);
+    for (heads, ratio, repeat) in [(64, 1, 1), (12, 1, 20), (72, 2, 1), (4, 4, 1)] {
+        index_pick(&mut bench, heads, ratio, repeat);
+    }
     for w_transposed in [true, false] {
         mix(&mut bench, w_transposed);
     }
@@ -295,6 +299,94 @@ fn latent_read(bench: &mut Bench, latent: u32, window: Option<u32>, selected: bo
                 );
             }
         }
+    }
+}
+
+/// The index's pick of the budget's best keys, over whole numbers, so every
+/// score is exact and many are equal: an equal score to the earlier key.
+fn index_pick(bench: &mut Bench, heads: u32, ratio: u32, repeat: usize) {
+    const WIDTH: u32 = 128;
+    const PAGE: u32 = 16;
+    const HELD: u32 = 1600;
+    const BUDGET: u32 = 100;
+    let at = [
+        (0u32, 60 * ratio as usize),
+        (1, 799),
+        (0, 100 * ratio as usize - 1),
+        (0, 777),
+    ];
+    let at = at.repeat(repeat);
+    let rows = at.len() as u32;
+    let mut seed = u64::from(heads);
+    let mut whole = |count: u32| -> Vec<f32> {
+        plane(&mut seed, count, 3.0)
+            .iter()
+            .map(|v| v.round())
+            .collect()
+    };
+    let (q, keys) = (whole(rows * heads * WIDTH), whole(HELD * WIDTH));
+    let weights: Vec<f32> = whole(rows * heads).iter().map(|w| w + 1.0).collect();
+    let pool = pool(bench, &keys, WIDTH, &keys, WIDTH, PAGE);
+    let qt = bench.tensor(&bf16_bytes(&q), rows, heads * WIDTH, Dtype::Bf16);
+    let wt = bench.tensor(&bf16_bytes(&weights), rows, heads, Dtype::Bf16);
+    let positions: Vec<i32> = at.iter().map(|&(_, position)| position as i32).collect();
+    let lanes: Vec<i32> = at.iter().map(|&(lane, _)| lane as i32).collect();
+    let [at_t, of] =
+        [&positions, &lanes].map(|v| bench.tensor(&le(v, i32::to_le_bytes), rows, 1, Dtype::I32));
+    let scores = bench.zeroed(rows, HELD / 2, Dtype::F32);
+    let picks = bench.zeroed(rows, BUDGET, Dtype::I32);
+    bench.fire(|sink| {
+        index::topk(
+            sink,
+            qt,
+            Some(wt),
+            &pool,
+            at_t,
+            of,
+            scores,
+            heads,
+            WIDTH,
+            BUDGET,
+            ratio,
+            picks,
+        )
+        .expect("the index");
+    });
+    let got = bench.read(picks, 4);
+    let width = WIDTH as usize;
+    for (r, &(lane, position)) in at.iter().enumerate() {
+        let ranked = (position + 1) / ratio as usize;
+        let score = |j: usize| -> f32 {
+            let slot = slot(HELD, PAGE, lane, (j + 1) * ratio as usize - 1);
+            (0..heads as usize)
+                .map(|h| {
+                    let q = &q[(r * heads as usize + h) * width..][..width];
+                    let dot: f32 = q
+                        .iter()
+                        .zip(&keys[slot * width..])
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    dot.max(0.0) * weights[r * heads as usize + h]
+                })
+                .sum()
+        };
+        let mut order: Vec<(f32, usize)> = (0..ranked).map(|j| (score(j), j)).collect();
+        order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut want: Vec<i32> = (order.iter().take(BUDGET as usize))
+            .map(|o| o.1 as i32)
+            .collect();
+        want.sort_unstable();
+        want.resize(BUDGET as usize, -1);
+        let got: Vec<i32> = (got[r * BUDGET as usize * 4..][..BUDGET as usize * 4]
+            .as_chunks()
+            .0)
+            .iter()
+            .map(|b| i32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(
+            got, want,
+            "{heads} heads, a key a {ratio}, row {r} of {ranked} keys"
+        );
     }
 }
 
