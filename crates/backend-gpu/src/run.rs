@@ -1155,6 +1155,10 @@ impl<'c, B: GpuApi> Run<'c, B> {
         )
     }
 
+    /// The fire's voxel handles: a fire with no clip carries them where its
+    /// token rows read the token grid (one clip of no rows), and one whose
+    /// lane reads a clip's own grid or rows is refused before it is staged
+    /// (`serve::voxels`), so a value of the voxel axis always finds them.
     fn voxel_seat(&self, at: usize) -> &crate::inputs::VoxelHandles {
         self.fire.voxels.as_ref().unwrap_or_else(|| {
             panic!("value {at} reads the voxel axis, and no lane of this fire submitted a clip")

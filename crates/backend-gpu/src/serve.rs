@@ -1158,6 +1158,37 @@ struct PixelPlane {
     chain: Option<Vec<poem_ir::GridRule>>,
 }
 
+/// Each class's first read of a clip's own grid or rows (the voxel grid or
+/// a voxel input), by value, where it reads one. The token grid is not one:
+/// token rows read their cells off it whether or not a lane carries a clip.
+fn clip_reads(trace: &Trace, classes: &poem_ir::ClassTable) -> Vec<Option<u32>> {
+    use poem_ir::Operands as _;
+    let mut first = vec![None; classes.classes.len()];
+    let mut reads = Vec::new();
+    for (node, mask) in trace.nodes.iter().zip(&classes.node_mask) {
+        reads.clear();
+        node.op.inputs(&mut reads);
+        for read in &reads {
+            let clip = matches!(
+                trace.values[read.0 as usize].def,
+                poem_ir::Def::Input(
+                    RuntimeInput::Grid
+                        | RuntimeInput::Guest {
+                            axis: poem_ir::InputAxis::Voxel,
+                            ..
+                        }
+                )
+            );
+            if clip {
+                for class in mask.iter() {
+                    first[class].get_or_insert(read.0);
+                }
+            }
+        }
+    }
+    first
+}
+
 fn grid_chain(trace: &Trace, mut at: ValueId) -> Option<Vec<poem_ir::GridRule>> {
     let mut rules = Vec::new();
     loop {
@@ -1514,6 +1545,10 @@ pub struct Shell<B: Serve> {
 
     /// The token patch each class cuts its clips by, where it reads one.
     token_patches: Vec<Option<[u32; 3]>>,
+
+    /// Each class's first read of a clip's own grid or rows, where it reads
+    /// one: a fire of the class that carries no clip has none to give it.
+    clip_reads: Vec<Option<u32>>,
 
     gathers_readout: bool,
 
@@ -2976,6 +3011,7 @@ impl<B: Serve> Shell<B> {
         crate::window::no_schedule_straddles_its_readers(&boot.trace, &compiled)?;
 
         let token_patches = poem_exec::feeds::token_patches(&boot.trace, &compiled.classes);
+        let clip_reads = clip_reads(&boot.trace, &compiled.classes);
 
         let mut masked = poem_ir::ClassSet::default();
         for region in compiled.template() {
@@ -3513,6 +3549,7 @@ impl<B: Serve> Shell<B> {
             drops_patch_rows,
             states_mrope,
             token_patches,
+            clip_reads,
             gathers_readout,
             page_tables,
 
@@ -8919,6 +8956,36 @@ impl<B: Serve> Shell<B> {
         };
         let group_masks =
             self.group_masks_of(lanes, &composition, &group_of_lane, &packings, &clips_of)?;
+        // A fire carrying no clip: a lane of a class that reads a clip's own
+        // grid or rows is refused by name; token rows that read their cells
+        // off the token grid read one clip of no rows (as CUDA stages it),
+        // where every row is a token's.
+        let (empty_clip, empty_slots) = ([0i32; 4], [0i32; 1]);
+        let unclipped = if composition.clips() > 0 {
+            None
+        } else {
+            if let Some((row, value)) = (composition.lanes().iter())
+                .find_map(|row| Some((row, self.clip_reads[row.class as usize]?)))
+            {
+                return Err(Fault::Program {
+                    at: "serve::voxels",
+                    why: format!(
+                        "lane {} is of class {}, which reads value {value} of a clip's own grid \
+                         or rows, and no lane of this fire carries a clip",
+                        row.source, row.class
+                    ),
+                });
+            }
+            self.voxel_seat
+                .filter(|seat| seat.token_grid)
+                .map(|_| crate::inputs::VoxelFire {
+                    grid: &empty_clip,
+                    token_grid: &empty_clip,
+                    slots: &empty_slots,
+                    inputs: &[],
+                    payloads: &[],
+                })
+        };
         if composition.clips() > 0 {
             assert!(
                 self.voxel_seat.is_some(),
@@ -9032,13 +9099,17 @@ impl<B: Serve> Shell<B> {
                 mrope_positions: self.states_mrope.then_some(mrope_positions.as_slice()),
                 group_of_lane: &group_of_lane,
                 packings: &packing_fires,
-                voxels: (composition.clips() > 0).then_some(crate::inputs::VoxelFire {
-                    grid: &voxel_grid,
-                    token_grid: &voxel_token_grid,
-                    slots: &voxel_slots,
-                    inputs: &voxel_ids,
-                    payloads: &voxel_payloads,
-                }),
+                voxels: if composition.clips() > 0 {
+                    Some(crate::inputs::VoxelFire {
+                        grid: &voxel_grid,
+                        token_grid: &voxel_token_grid,
+                        slots: &voxel_slots,
+                        inputs: &voxel_ids,
+                        payloads: &voxel_payloads,
+                    })
+                } else {
+                    unclipped
+                },
                 capture: &capture_table,
                 ring_lanes: ring.as_ref().map_or(&[], |staged| staged.lanes.as_slice()),
                 ring_jobs: ring.as_ref().map_or(&[], |staged| staged.jobs.as_slice()),
