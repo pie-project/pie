@@ -917,13 +917,14 @@ pub(crate) fn at_load(
         .collect();
     let mut chip = chip;
     let mut curves = stated;
-    // A shape whose curves are stored under a stale key (a kernel's code or
-    // the method changed) serves by those figures, a fair estimate, until
-    // the next export round or `pie tune` refreshes them
-    // (`engine::rates::StaleRates::Served`): nothing is timed before ready
-    // that a figure exists for, and nothing behind serving (a timing lays
-    // buffers of its own, and nothing is laid after ready). Only a shape no
-    // layer states at all is timed here.
+    // A shape whose curves are stored under a stale key (the measuring method
+    // changed) serves by those figures, a fair estimate, until the next export
+    // round or `pie tune` refreshes them (`engine::rates::StaleRates::Served`):
+    // nothing is timed before ready that a figure exists for, and nothing
+    // behind serving (a timing lays buffers of its own, and nothing is laid
+    // after ready). Only a shape no layer states is timed here, as is one whose
+    // kernel's code changed: its curves would rank the new code by the old, so
+    // they are dropped (`profile::rates::MeasuredBy::code_moved`).
     let stale: Vec<profile::curves::KernelCurve> = chip
         .rates()
         .stale
