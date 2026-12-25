@@ -54,6 +54,18 @@ pub fn voxel_ceiling_refusal(
     })
 }
 
+/// The ladder a [`VoxelSearch`] compiles at `rows`: the ladder as fitted
+/// (`fitted`) at those rows. Each try comes of the fitted one, not the try
+/// before: a ladder at one row clamps its clips to one, which a ladder made
+/// wider from it would keep, and its fires of more clips would be refused.
+#[must_use]
+pub fn voxel_try(
+    fitted: Option<&poem_compiler::VoxelLadder>,
+    rows: u32,
+) -> Option<poem_compiler::VoxelLadder> {
+    fitted.map(|ladder| ladder.clone().at(rows))
+}
+
 /// What a voxel ceiling fitted to memory is searched down for: its widest
 /// token rung feasible, else any rung.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2081,6 +2093,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A search's tries each keep the clips the ladder was fitted with,
+    /// its one-row try among them: a try made from the try before would
+    /// keep the one clip the one-row ladder clamped to (a load of three
+    /// clips then refused every fire of more than one).
+    #[test]
+    fn each_try_of_a_voxel_search_keeps_the_clips_it_was_fitted_with() {
+        let fitted = poem_compiler::VoxelLadder {
+            max_voxels: 9_975_792,
+            buckets: Vec::new(),
+            max_clips: 3,
+            class_rows: Vec::new(),
+        };
+        let one = voxel_try(Some(&fitted), 1).expect("a ladder");
+        assert_eq!(one.max_clips, 1, "one row holds one clip");
+        let wide = voxel_try(Some(&fitted), 3_172_327).expect("a ladder");
+        assert_eq!((wide.max_voxels, wide.max_clips), (3_172_327, 3));
+        assert_eq!(
+            one.clone().at(3_172_327).max_clips,
+            1,
+            "made from the try before"
+        );
+        assert!(voxel_try(None, 1).is_none());
     }
 
     /// A voxel ceiling fitted to memory whose reservation lies past one

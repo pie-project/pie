@@ -2280,6 +2280,7 @@ impl<B: Serve> Shell<B> {
         // searched down ([`crate::inputs::VoxelSearch`]).
         let mut voxel_search = crate::inputs::VoxelSearch::default();
         let mut voxel_said = false;
+        let mut voxel_fitted: Option<Option<poem_compiler::VoxelLadder>> = None;
         let (compiled, mut span, out, out_width, pixels, readouts) = loop {
             let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
             let top = budgets.tokens.max_tokens;
@@ -2549,7 +2550,8 @@ impl<B: Serve> Shell<B> {
                     least: rooms.first().map_or(u64::MAX, |rung| rung.widest),
                 };
                 if let Some(rows) = voxel_search.step(at, widest_ok, !none, binding) {
-                    budgets.voxels = budgets.voxels.take().map(|ladder| ladder.at(rows));
+                    let fitted = voxel_fitted.get_or_insert_with(|| budgets.voxels.clone());
+                    budgets.voxels = crate::inputs::voxel_try(fitted.as_ref(), rows);
                     voxel_seat = seat_of(budgets.voxels.as_ref());
                     continue;
                 }
