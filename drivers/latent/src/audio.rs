@@ -183,11 +183,16 @@ pub async fn generate(
         None => None,
         Some(song) => {
             let (most, rate) = (song.seconds.most, audio.sample_rate as f32 / hop as f32);
+            // Two frames, the shortest a song is.
+            let least = 2.0 / rate;
             if let Some(seconds) = req.seconds
-                && !(2.0 / rate..=most).contains(&seconds)
+                && !(least..=most).contains(&seconds)
             {
                 return Err(invalid(
-                    format!("this model's songs are at most {most} `seconds`, not {seconds}"),
+                    format!(
+                        "this model's songs are of {} to {most} `seconds`, not {seconds}",
+                        (least * 100.0).ceil() / 100.0
+                    ),
                     "seconds",
                 )
                 .into());

@@ -11,7 +11,7 @@
 
 use crate::args::{Args, one_of};
 use crate::vision::Vision;
-use crate::{ChatRequest, Message, Part, Role, Thinking, ToolChoice};
+use crate::{ChatRequest, Message, Part, Role, ToolChoice};
 use inferlet::pieces::Pieces;
 use serde_json::{Value, json};
 
@@ -378,7 +378,7 @@ impl Template {
         if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
             return None;
         }
-        if self.thinks && req.thinking == Thinking::Disabled {
+        if self.thinks && req.asks_not_to_think() {
             return Some("this model thinks whatever a request asks".into());
         }
         let Some(chat) = &self.chat else {

@@ -17,7 +17,7 @@ pub mod places;
 pub mod prompt;
 pub use compat::formats::turns as template;
 
-use compat::turn::{Event, Opened, Read};
+use compat::turn::{Event, Opened, Read, past_thinking, reasons_first};
 
 use compat::{ApiError, ChatProtocol, ChatRequest, Finish, Host};
 use inferlet::guide::Guide;
@@ -123,6 +123,9 @@ impl Model {
         // A grammar that cannot be built is the request's mistake, a 400 in
         // its protocol's shape; what the template cannot hold is too.
         let guide = guide(req, &self.stops).map_err(|e| protocol.invalid(e))?;
+        // `think` is a model's that always opens the block itself.
+        let close = self.think.filter(|_| reasons_first(req, false, true));
+        let guide = past_thinking(req, guide, close.map(|(_, close)| close));
         let prompt = prompt::build(
             req,
             &self.template,
@@ -272,6 +275,16 @@ mod tests {
             let body = json!({"prompt": "hi", "stream": stream});
             assert_eq!(answer(&base, "/v1/completions", body), None);
         }
+        // Messages silent on thinking are served by a model that always
+        // thinks, and ones that ask it not to are not.
+        let thinks = json!({"stop": "</s>", "user": "U {}", "assistant": "A {}", "cue": "A",
+            "thinks": true});
+        let ask = |thinking: Value| {
+            let body = json!({"messages": say, "max_tokens": 4, "thinking": thinking});
+            answer(&thinks, "/v1/messages", body)
+        };
+        assert_eq!(ask(Value::Null), None);
+        assert_eq!(ask(json!({"type": "disabled"})).unwrap().0, 400);
     }
 
     /// A vocabulary in Llama 2's style, whose decode drops a text's first
