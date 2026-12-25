@@ -2330,7 +2330,7 @@ impl<B: Serve> Shell<B> {
                             name.clone(),
                             rect.width,
                             output.classes.clone(),
-                            u64::from(rect.rows) * u64::from(rect.width) * 2,
+                            (u64::from(rect.rows) * u64::from(rect.width) * 2).next_multiple_of(4),
                             grid_chain(&boot.trace, grid),
                         ));
                         continue;
@@ -6991,7 +6991,9 @@ impl<B: Serve> Shell<B> {
             return Ok(PixelSpans::default());
         };
         let into = &self.pixel_out[p.arm];
-        let bytes = u64::from(rows) * u64::from(self.pixels[plane].width) * 2;
+        // Whole words: a plane of an odd count of bf16 values copies its
+        // last one with the half word past it (WebGPU copies 4-byte words).
+        let bytes = (u64::from(rows) * u64::from(self.pixels[plane].width) * 2).next_multiple_of(4);
         if bytes > into.bytes() {
             return Err(Fault::Ceiling {
                 what: "pixel plane bytes",
@@ -7637,6 +7639,22 @@ impl<B: Serve> Shell<B> {
             }
             clips_of[at].get_or_insert(tile);
             shots_of[at].push(tile);
+        }
+        // A clip a conv reflecting its pads has too few voxels to mirror is
+        // refused in its request's words, before the fire is built.
+        for (seated, tile) in lanes.iter().zip(&clips_of) {
+            let Some(tile) = tile else { continue };
+            let classes = &self.compiled.classes;
+            let Some(class) = classes.class_of(seated.lane.word & classes.mask) else {
+                continue;
+            };
+            for clip in tile.boxes {
+                if let Some(why) =
+                    poem_exec::feeds::reflect_refusal(&self.trace, classes, class, *clip)
+                {
+                    return Err(program("voxel grid", format!("lane {}: {why}", tile.lane)));
+                }
+            }
         }
         let submitted: Vec<FireLane> = lanes
             .iter()
@@ -12123,9 +12141,19 @@ impl<B: Serve> Shell<B> {
         let clip = self
             .voxel_seat
             .filter(|_| self.class_runs(class, poem_ir::RowAxis::Voxels));
+        // The least clip of whole patches every conv reflecting its pads
+        // mirrors where it reads it: a smaller one is a fire's to refuse
+        // (`reflect_refusal`), not the walk's to lay.
         let boxes: Vec<[u32; 3]> = clip
             .iter()
-            .map(|seat| seat.token_patch.unwrap_or([1, 1, 1]))
+            .map(|seat| {
+                poem_exec::feeds::reflect_least(
+                    &self.trace,
+                    &self.compiled.classes,
+                    class,
+                    seat.token_patch.unwrap_or([1, 1, 1]),
+                )
+            })
             .collect();
         let voxels: u64 = boxes
             .iter()

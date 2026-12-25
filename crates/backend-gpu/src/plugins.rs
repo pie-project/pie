@@ -2168,6 +2168,7 @@ mod tests {
                     }
                     c.attrs.insert("causal".into(), BoundAttr::Bool(false));
                     c.attrs.insert("replicate".into(), BoundAttr::U32(0));
+                    c.attrs.insert("reflect".into(), BoundAttr::U32(0));
                     c.attrs.insert("depthwise".into(), BoundAttr::Bool(false));
                 }
                 "gather.rows" => {
