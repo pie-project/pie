@@ -2020,6 +2020,10 @@ pub fn emit_streamed_region(
                         (slots.a0.clone(), slots.o0.clone())
                     };
                     let o = sched.open.as_mut().expect("opened");
+                    // A pass opened for another node, of the same length,
+                    // splits the reduction too: its step says so, or the
+                    // region declares no plane for it.
+                    (o.value, o.kind) = (*input, StepKind::Partial);
                     o.nodes.push(node);
                     let _ = writeln!(
                         o.passes,
