@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::device::Context;
 use crate::device::alloc::Buffer;
 use crate::device::ctx::Frame;
-use backend_gpu::guest::widen::{Cfg, TABLE_SOURCE, WG, config_bytes, word};
+use backend_gpu::guest::widen::{Cfg, TABLE_SOURCE, WG, config_bytes, half, word};
 
 use backend_gpu::error::{Fault, Result};
 
@@ -248,13 +248,12 @@ impl Widen {
         let mut order: Vec<(usize, usize)> = Vec::new();
         let mut grouped: HashMap<(usize, usize), Vec<&Row<'_>>> = HashMap::new();
         for row in rows {
-            if !row.src_at.is_multiple_of(4) || !row.dst_at.is_multiple_of(4) {
+            if !row.dst_at.is_multiple_of(4) {
                 return Err(Fault::Program {
                     at: "guest::widen",
                     why: format!(
-                        "a widen reads and writes whole words, and was offered byte offsets \
-                         {} and {}",
-                        row.src_at, row.dst_at
+                        "a widen writes whole words, and was offered byte offset {}",
+                        row.dst_at
                     ),
                 });
             }
@@ -279,7 +278,7 @@ impl Widen {
             let mut widest = 0u32;
             for row in members {
                 bytes.extend_from_slice(&config_bytes(Cfg {
-                    src_word: word(row.src_at)?,
+                    src_half: half(row.src_at)?,
                     dst_word: word(row.dst_at)?,
                     lanes: row.lanes,
                     pad: 0,
