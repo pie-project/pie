@@ -2604,7 +2604,7 @@ impl PreparedLoad<'_> {
             .filter(|cache| cache.ringed() || preseat.is_none())
             .flat_map(|cache| cache.shape.planes.iter().map(|plane| plane.param))
             .collect();
-        weights.check_filed(&streamed)?;
+        let first_reads = weights.check_filed(&streamed)?;
         if held {
             match preseat {
                 Some(plan) => {
@@ -2626,6 +2626,9 @@ impl PreparedLoad<'_> {
                 ),
             }
         }
+        // What was seated above is checked whole; every later fill checks the
+        // blocks it is the first to read.
+        pools.check_fills(first_reads);
         Shell::hold_weight_hosts(&device, &handles, &mut weights, &mut pools)?;
         let rs_buffers = rs_at.zip(layout.rs).map(|(at, slots)| {
             crate::rs::Buffers::in_pool(
