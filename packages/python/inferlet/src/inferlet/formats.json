@@ -7621,6 +7621,193 @@
         }
       }
     },
+    "llama/llama3": {
+      "bos": {
+        "literal": "<|begin_of_text|>"
+      },
+      "stops": [
+        "<|eot_id|>",
+        "<|end_of_text|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "llama/llama31": {
       "bos": {
         "literal": "<|begin_of_text|>"

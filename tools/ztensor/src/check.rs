@@ -442,6 +442,9 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
                     ..checked
                 };
             }
+            Err(none @ Unidentified::NoImporters) => {
+                return unsupported(checked, &none.to_string());
+            }
             Err(Unidentified::None { .. }) => {}
         }
     }

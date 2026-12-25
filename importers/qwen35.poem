@@ -12,6 +12,7 @@
 #   ornith1p5_397b  ornith-ai/Ornith-1.5-397B@ce1e106d
 
 load("../models/qwen35.poem", "config")
+load("./lib/chat.poem", "templated")
 load("./lib/codec.poem", "at_path", "flattened", "held", "kept", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed", "told")
 load("./lib/gguf.poem", "v_head_order")
 
@@ -450,29 +451,39 @@ def checkpoints(b, s, m):
     variants = dflash_variants(c)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     eagle = "eagle" in getattr(c, "drafters", [])
+    states = templated(c, {
+        "qwen35": wording(has = ["loop.index0 > ns.last_query_index"], lacks = ["reasoning_effort"]),
+        "qwen38": wording(has = ["reasoning_effort"]),
+        # Ornith's shows every past turn's reasoning.
+        "ornith15": wording(lacks = ["loop.index0 > ns.last_query_index"]),
+    })
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: recurs("model.language_model."),
+            states = states,
             extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False, tower = "model.visual.", variants = variants, eagle = eagle),
         ),
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: recurs("model."),
+            states = states,
             extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight", False, variants = variants, eagle = eagle),
         ),
         checkpoint(
             "mlx",
             told = told,
             recognizes = lambda ckpt: recurs("language_model.model."),
+            states = states,
             extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True, tower = "vision_tower.", variants = variants, eagle = eagle),
         ),
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: has(NEXT_QKVZ),
+            states = states,
             extra = lambda b, s: read_qwen3_next(b, s, c),
         ),
         checkpoint(
@@ -481,6 +492,7 @@ def checkpoints(b, s, m):
             # A Bonsai GGUF is Hadamard-rotated (`prism.hadamard.*`): read
             # plainly it serves noise, so its own package reads it.
             recognizes = lambda ckpt: text_attribute("general.architecture") in GGUF_ARCHITECTURES and attribute_value("prism.hadamard.sign_values") == None,
+            states = states,
             extra = lambda b, s: read_gguf(b, s, c),
         ),
     ]

@@ -265,7 +265,11 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         merge_metadata(&mut metadata, overlay.metadata.clone());
     }
     let metadata = metadata;
-    if let Some(spec) = as_stored {
+    if let Some(mut spec) = as_stored {
+        if let Some(args) = args_told(&spec, &source, &opened, &metadata)? {
+            picked = format!("named by --arch, the checkpoint telling {args}");
+            spec.arch.args = args;
+        }
         let stem = match args.precision {
             Some(target) => serve_spec_at(&spec, &opened, target)?,
             None => serve_spec_as_stored(&spec, &opened)?,
@@ -290,6 +294,8 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         .canonical_contract(&opened)
         .map_err(|why| anyhow!("`{deployment}` does not read this checkpoint: {why}"))?;
     let consulted = poem::import::consulted();
+    runtime::catalog::whole(&serves.program().program, &opened, &contract)
+        .map_err(|why| anyhow!("`{deployment}` does not read this checkpoint: {why}"))?;
     for told in requantized(&contract, &opened)? {
         eprintln!("convert: {told}");
     }
@@ -1571,6 +1577,28 @@ fn entry_path(written: &Path, entry: &str, out: Option<&Path>) -> PathBuf {
         Some(directory) => directory.join(format!("{entry}.zt")),
         None => written.to_path_buf(),
     }
+}
+
+/// The arguments the architecture `spec` names reads `opened` under where its
+/// own leave its size or its form untold and those are others than its
+/// defaults. Refused where several sizes read it alike and nothing it states
+/// tells which it is.
+fn args_told(
+    spec: &SpecTarget,
+    source: &Source,
+    opened: &ztensor::Source,
+    metadata: &Metadata,
+) -> Result<Option<poem::Args>> {
+    let program = (spec.arch.open_with_importer(spec.importer.as_deref()))
+        .map_err(|why| anyhow!("--arch {}", why.0))?;
+    let told = runtime::catalog::args_told(&program, &source.path, opened, metadata);
+    told.map_err(|several| {
+        anyhow!(
+            "{}: {}",
+            crate::ui::short_path(&source.path),
+            several.naming_each(|entry| naming(&source.path, entry))
+        )
+    })
 }
 
 /// The model entry that reads `opened`, served by this process as the

@@ -6,6 +6,7 @@
 # field in the model's state.
 
 load("../models/falcon.poem", "config")
+load("./lib/chat.poem", "templated")
 load("./lib/codec.poem", "read_expr", "read_weight", "told")
 
 def read_ln(b, ln, stem):
@@ -63,6 +64,8 @@ def checkpoints(b, s, m):
                 )
                 and (has("lm_head.weight") if not c.tied else True)
             ),
+            # 7B and its instruct tune are of one shape.
+            states = templated(c, {}) if c.hidden == 4544 else None,
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]

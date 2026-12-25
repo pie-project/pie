@@ -538,8 +538,6 @@ def read_hf(b, m, c, mlx, packed, cut, coded = False):
         first = lambda leaf: cut_rows(src(n(leaf)), n(leaf), n_experts, cut)
         expr(f.router, n("mlp.gate.weight"), lambda: first("mlp.gate.weight"))
         if coded:
-            if packed:
-                fail("`{}`: this release holds its experts in codes of its own, none to keep packed: name its size, `-a size=neutrino2`".format(f.gate_up.name))
             expr(f.bias, "router_bias", lambda: router_bias(l, n_experts))
             coded_bank(b, f.gate_up, l, "gu", 0)
             coded_bank(b, f.down, l, "dn", 1, conv_scale)
@@ -572,6 +570,15 @@ def checkpoints(b, s, m):
     c = config(**m.args)
     packed = c.packed
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    if not getattr(c, "packs", True):
+        # Neutrino 2, by its experts' table of rates and its message
+        # queries' table.
+        return [checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda ckpt: has("L00.moe.meta") and has("side.message_input.query"),
+            extra = lambda b, s: read_hf(b, s, c, True, packed, cuts_experts(m), coded = True),
+        )]
     return [
         checkpoint(
             "hf",
@@ -588,13 +595,5 @@ def checkpoints(b, s, m):
             told = told,
             recognizes = lambda ckpt: has("model.language_model.embed_tokens.scales") and has("model.language_model.message_input.query"),
             extra = lambda b, s: read_hf(b, s, c, True, packed, cuts_experts(m)),
-        ),
-        # Neutrino 2, by its experts' table of rates and its message
-        # queries' table.
-        checkpoint(
-            "hf",
-            told = told,
-            recognizes = lambda ckpt: has("L00.moe.meta") and has("side.message_input.query"),
-            extra = lambda b, s: read_hf(b, s, c, True, packed, cuts_experts(m), coded = True),
         ),
     ]

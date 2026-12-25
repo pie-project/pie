@@ -390,6 +390,9 @@ SIZES["neutrino2"] = amended(
     },
 )
 
+# Its routed experts follow the release: packed where it holds them so.
+FORMS = {"packed": [True, False]}
+
 def config(size = "mini", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size

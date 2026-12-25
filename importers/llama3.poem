@@ -8,6 +8,7 @@
 load("../models/llama3.poem", "config")
 load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
 load("./lib/gguf.poem", "gguf", "plain", "read_decoder")
+load("./lib/rope.poem", "turns_at")
 
 def read_mtp(b, d):
     """The MTP head under `mtp.`, read as the part `mtp`."""
@@ -48,12 +49,18 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
+    # Llama 3's own context, and the one its scaled rope reaches.
+    states = dict(turns_at(c.theta), **{
+        "rope_scaling.factor": c.rope_factor,
+        "max_position_embeddings": 8192 if c.rope_factor == None else 131072,
+    })
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: plain_decoder(),
+            states = states,
             extra = read_hf,
         ),
-        gguf("llama", lambda b, s: read_decoder(b, s, plain, heads = [c.q_heads, c.kv_heads])),
+        gguf("llama", lambda b, s: read_decoder(b, s, plain, heads = [c.q_heads, c.kv_heads]), states = states),
     ]

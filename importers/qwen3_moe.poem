@@ -7,6 +7,7 @@
 # field in the model's state.
 
 load("../models/qwen3_moe.poem", "config")
+load("./lib/chat.poem", "templated")
 load("./lib/codec.poem", "cuts_experts", "read_bank", "read_weight", "told")
 load("./lib/gguf.poem", "gguf", "plain", "read_decoder")
 load("./lib/rope.poem", "turns_at")
@@ -42,20 +43,27 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
+    c = config(**m.args)
+    # The 2507 releases and Coder turn alike.
+    states = dict(turns_at(c.theta), **templated(c, {
+        "qwen3": wording(has = ["enable_thinking"]),
+        "qwen3_instruct": wording(lacks = ["<function=", "enable_thinking"]),
+        "qwen3_coder": wording(has = ["<function="]),
+    }))
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.experts.0.down_proj.weight"),
-            states = turns_at(config(**m.args).theta),
+            states = states,
             extra = lambda b, s: read_hf(b, s, False),
         ),
         checkpoint(
             "mlx",
             told = told,
             recognizes = lambda ckpt: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.switch_mlp.down_proj.weight"),
-            states = turns_at(config(**m.args).theta),
+            states = states,
             extra = lambda b, s: read_hf(b, s, True),
         ),
-        gguf("qwen3moe", lambda b, s: read_decoder(b, s, plain, cut = cuts_experts(m))),
+        gguf("qwen3moe", lambda b, s: read_decoder(b, s, plain, cut = cuts_experts(m)), states = states),
     ]

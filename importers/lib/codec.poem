@@ -1159,6 +1159,13 @@ def layer_after(at, draft, layers, cut):
             return i
     fail("the release's layers run past {} from {}".format(1 << 20, layers))
 
+def passes_draft(b, layer):
+    """Passes over the draft head a release holds as its layer `layer`
+    (`model.layers.61.`), the one after the last, for a program that serves
+    without it."""
+    if has(layer + "eh_proj.weight"):
+        b.passes_over(layer)
+
 def cuts_experts(m):
     """Whether the program `m` is a miniature of a release's first experts:
     `-a experts=` stated. Only then is a bank, router or id table holding more

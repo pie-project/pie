@@ -50,13 +50,14 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
+    states = turns_at(config(**m.args).theta)
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: plain_decoder(normed = True),
-            states = turns_at(config(**m.args).theta),
+            states = states,
             extra = read_hf,
         ),
-        gguf("qwen3", lambda b, s: read_decoder(b, s, plain)),
+        gguf("qwen3", lambda b, s: read_decoder(b, s, plain), states = states),
     ]

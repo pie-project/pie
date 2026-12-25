@@ -4,8 +4,10 @@
 # under its canonical name, the path of its field in the model's state.
 
 load("../models/llama.poem", "config")
+load("./lib/chat.poem", "templated")
 load("./lib/codec.poem", "plain_decoder", "read_bank", "read_weight", "told")
 load("./lib/gguf.poem", "gguf", "plain", "read_decoder")
+load("./lib/rope.poem", "turns_at")
 
 def read_hf(b, s):
     """Transformers' LlamaForCausalLM / MistralForCausalLM, under `model.`;
@@ -38,6 +40,12 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
+    # What tells these alike apart, and from a tune that turns otherwise.
+    states = dict(turns_at(c.theta), **dict({
+        "rope_scaling.factor": None,
+        "rms_norm_eps": c.eps,
+        "sliding_window": getattr(c, "window", None),
+    }, **templated(c, {})))
     if hasattr(s.layers[0].mlp, "router"):
         return [
             checkpoint(
@@ -50,6 +58,7 @@ def checkpoints(b, s, m):
                     # MiniMax M2 stores its experts so too.
                     and not has("model.layers.0.block_sparse_moe.e_score_correction_bias")
                 ),
+                states = states,
                 extra = read_hf,
             ),
         ]
@@ -58,7 +67,8 @@ def checkpoints(b, s, m):
             "hf",
             told = told,
             recognizes = lambda ckpt: plain_decoder(),
+            states = states,
             extra = read_hf,
         ),
-        gguf("llama", lambda b, s: read_decoder(b, s, plain, heads = [c.q_heads, c.kv_heads])),
+        gguf("llama", lambda b, s: read_decoder(b, s, plain, heads = [c.q_heads, c.kv_heads]), states = states),
     ]

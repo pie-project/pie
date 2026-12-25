@@ -322,6 +322,11 @@ fn reads(arch: &str, args: &[&str], release: &Release, without: &[&str]) -> BTre
     };
     checkpoint::plan::compile_streaming(&metadata, &contract, target)
         .unwrap_or_else(|why| panic!("{arch} {args:?}: no import lands the release: {why}"));
+    let left = program.left_past(&source, &contract).expect("it is probed");
+    assert!(
+        left.is_empty(),
+        "{arch} {args:?} leaves layers unread: {left:?}"
+    );
     let tensors = contract
         .tensors
         .iter()
