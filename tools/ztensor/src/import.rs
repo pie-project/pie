@@ -7,7 +7,9 @@ use checkpoint::contract::{BiasBy, Expr, ModelContract, ScaleFactor, TensorContr
 use checkpoint::executor::Progress;
 use checkpoint::executor::sink::TensorSink;
 use checkpoint::file::read::{parse_attributes, parse_metadata};
-use checkpoint::file::serve::{CONFIG_OBJECT, SOURCE_ENCODING_KEY, SOURCE_KEY, VERSION_KEY};
+use checkpoint::file::serve::{
+    CONFIG_OBJECT, RULES_KEY, SOURCE_ENCODING_KEY, SOURCE_KEY, VERSION_KEY,
+};
 use checkpoint::file::write::Writer;
 use checkpoint::file::{Attributes, Metadata, RawTensor};
 use checkpoint::plan::{CONVERT_TILE_MAP_MASK, LoadPlan, StorageInstr, StorageTarget};
@@ -596,11 +598,14 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         _ => None,
     };
 
-    let provenance = BTreeMap::from([
+    let mut provenance = BTreeMap::from([
         (VERSION_KEY.to_string(), pie_version().to_string()),
         (SOURCE_KEY.to_string(), source.origin.clone()),
         (SOURCE_ENCODING_KEY.to_string(), source_encoding(&metadata)),
     ]);
+    if let Some(importer) = serves.program().program.importer() {
+        provenance.insert(RULES_KEY.into(), poem::star::rules::digest(&importer)?);
+    }
     let mut writer = Writer::create_serving(&staging_out, &provenance, records.clone())
         .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     for group in &groups {
@@ -2005,6 +2010,9 @@ fn staleness(
         Ok(attributes) => attributes,
         Err(err) => return Some(format!("cannot read its provenance: {err}")),
     };
+    if let Some(changed) = runtime::catalog::rules_changed(arch, artifact) {
+        return Some(changed);
+    }
     match attributes.get(SOURCE_KEY) {
         None => return Some("it records no source".to_string()),
         Some(recorded) if recorded != source => {

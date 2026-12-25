@@ -242,6 +242,7 @@ impl ui::Report for CheckedReport {
             ("deployment", self.0.deployment.clone()),
             ("backend", self.0.backend.clone()),
             ("reads", self.0.reads.clone()),
+            ("stale", self.0.stale.clone()),
             ("package", self.0.package.clone()),
             ("base", self.0.base.clone()),
             ("reason", self.0.reason.clone()),

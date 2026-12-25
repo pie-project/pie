@@ -60,6 +60,9 @@ pub struct Checked {
     /// The stored formats of a `.zt` its platform's kernels do not read as they
     /// are, and what each lands as there.
     pub reads: Option<String>,
+    /// That it was imported by other rules than are held now, and should be
+    /// again.
+    pub stale: Option<String>,
     /// The package whose model it is.
     pub package: Option<String>,
     /// The deployment an import builds (or the `.zt` artifact serves).
@@ -234,6 +237,7 @@ pub(crate) fn of_zt_file(
             let checked = Checked {
                 package: Some(entry),
                 reads: reads(path, &served, platform),
+                stale: runtime::catalog::rules_changed(arch, path),
                 ..checked
             };
             admitted(checked, &served, platform)
@@ -340,6 +344,7 @@ fn blank(source: &str, kind: Kind) -> Checked {
         reason: None,
         unchecked: None,
         reads: None,
+        stale: None,
         package: None,
         deployment: None,
         backend: None,

@@ -21,6 +21,10 @@ pub const SOURCE_KEY: &str = "pie_source";
 /// The artifact attribute naming how that release stored its weights.
 pub const SOURCE_ENCODING_KEY: &str = "pie_source_encoding";
 
+/// The artifact attribute holding the digest of the rules it was imported by
+/// (`poem::star::rules`).
+pub const RULES_KEY: &str = "pie_import_rules";
+
 /// The object an artifact carries its release's configuration under
 /// (`ztensor::vocab::CONFIG`).
 pub const CONFIG_OBJECT: &str = "model/config";
