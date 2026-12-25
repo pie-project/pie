@@ -1897,24 +1897,20 @@ pub mod mla {
         o: Tensor,
         lse: Option<Tensor>,
     ) -> Result<(), Error> {
-        // Past `MAX_CKV` a latent is read by half the simdgroups, each strip
-        // twice as deep (`mla_naive_paged`); a selection's kernels stop there.
+        // Past `MAX_CKV` each simdgroup holds twice the columns; a
+        // selection's kernels stop there.
         let wide = selection.is_none() && kv_lora_rank > MAX_CKV;
-        let (max_ckv, split) = if wide {
-            (2 * MAX_CKV, MLA_SPLIT / 2)
-        } else {
-            (MAX_CKV, MLA_SPLIT)
-        };
+        let max_ckv = if wide { 2 * MAX_CKV } else { MAX_CKV };
         let entry = match (selection, lse) {
             (None, None) if wide => {
-                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_naive_paged_wide_bfloat16" })
+                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_wide_bfloat16" })
             }
-            (None, None) => dtype_dispatch!(op, q.dtype, { Bf16 => "mla_naive_paged_bfloat16" }),
+            (None, None) => dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_bfloat16" }),
             (Some(_), None) => {
-                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_naive_paged_selected_bfloat16" })
+                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_selected_bfloat16" })
             }
             (Some(_), Some(_)) => {
-                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_naive_paged_selected_lse_bfloat16" })
+                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_selected_lse_bfloat16" })
             }
             (None, Some(_)) => {
                 return Err(refuse(
@@ -1996,16 +1992,19 @@ pub mod mla {
         if selection.is_none() {
             args.push(window.map_or(Ok(0), |w| stated(op, w))?.arg());
         }
+        let lanes = SIMD * MLA_SPLIT;
         ctx.fire(
             Fire::at(FILE, entry).apply(Grid::of(
-                [heads * SIMD * split, rows, 1],
-                [SIMD * split, 1, 1],
+                [heads.div_ceil(MLA_HEADS) * lanes, rows, 1],
+                [lanes, 1, 1],
             )),
             &args,
         )
     }
 
     const MLA_SPLIT: u32 = 8;
+    /// The heads one threadgroup of `mla_tile_paged` reads a row for.
+    const MLA_HEADS: u32 = 8;
 
     fn latent_strip(op: &'static str, what: &str, width: u32, max: u32) -> Result<i32, Error> {
         if width == 0 || !width.is_multiple_of(SIMD) || width > max {
