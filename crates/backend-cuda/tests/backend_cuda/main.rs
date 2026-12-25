@@ -100,6 +100,7 @@ mod a_port_describing_a_neighbours_lane_is_refused;
 mod a_prefill_past_the_gemvs_grid_is_served;
 mod a_prologue_that_does_not_commit_folds_no_state;
 #[cfg(feature = "cuda")]
+mod a_qwen4_miniature_s_ngram_window_reads_the_rows_a_lane_holds;
 mod a_ragged_attention_leaves_the_rows_of_no_group_alone;
 mod a_reflect_padded_conv_answers_what_torch_answers;
 mod a_regions_own_values_outlive_its_last_pass;

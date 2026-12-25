@@ -16,13 +16,11 @@
 //! buffering and committing rows of its own in one fire, answers as a
 //! fresh prefill of its own branch.
 
-use backend_cuda::{Lane, Seated};
 use engine::chunk::SlotRole;
-use engine::fire::{FoldLen, Lineage, RsVerb};
-use poem::{Dtype, Request};
-use poem_ir::{Operation, Ssm, Trace};
+use poem::Dtype;
+use poem_ir::{Operation, Ssm};
 
-use crate::common::miniature::{self, CONTEXT, drift, finite};
+use crate::common::miniature::{self, CONTEXT, PAGE, drift, finite, seat};
 
 /// Six blocks (`M-`, `M-`, `M`, `*E`, `ME`, `ME`) at a narrow width, the
 /// indexer keeping 8 keys so a prompt is sparse.
@@ -36,7 +34,6 @@ const ENTRY: &str = "mistral5(experts=16,gdp_heads=4,heads=4,hidden=256,index_he
 const DENSE: &str = "mistral5(experts=16,gdp_heads=4,heads=4,hidden=256,index_heads=2,\
                      index_top_k=64,inter=512,latent=256,layers=6,moe_inter=256,\
                      shared_inter=256,size=nano).poem";
-const PAGE: u32 = 16;
 /// Bf16 compute over picks (experts, keys) a rounding can turn.
 const TOLERANCE: f32 = 0.1;
 
@@ -185,222 +182,6 @@ fn a_mistral5_miniature_decodes_as_it_prefills() {
         );
     }
 
-    speculates(&mut shell, &trace);
-    forks(&mut shell, &trace);
-}
-
-/// The rs pages slot `slot`'s buffer names: more than any of its rows
-/// need, whatever rows a page holds.
-fn rs_pages(slot: u32) -> Vec<u32> {
-    (slot * 64..(slot + 1) * 64).collect()
-}
-
-/// `tokens` on `slot` over `pages`, `held` rows written before, buffering
-/// them past its state (folded at `folded`, its buffer from `base`) and
-/// folding `fold` rows from there.
-fn buffered<'a>(
-    trace: &Trace,
-    slot: u32,
-    pages: &'a [u32],
-    (held, base, folded, fold): (u32, u32, u32, u32),
-    tokens: &'a [u32],
-) -> Seated<'a> {
-    Seated {
-        rs: RsVerb::Buffer {
-            pages: rs_pages(slot),
-            base,
-            folded,
-            fold: FoldLen::Host(fold),
-            lineage: Lineage::Set,
-        },
-        ..seat(trace, slot, pages, held, tokens)
-    }
-}
-
-/// A fresh prefill of `tokens` on `slot`: its last row's logits.
-fn fresh(shell: &mut backend_cuda::Shell, trace: &Trace, slot: u32, tokens: &[u32]) -> Vec<f32> {
-    let per = CONTEXT / PAGE;
-    let pages: Vec<u32> = (slot * per..(slot + 1) * per).collect();
-    shell.open(slot).expect("the slot opens");
-    let out = shell
-        .fire_media(&[seat(trace, slot, &pages, 0, tokens)], &[], &[])
-        .expect("the fresh prefill fires");
-    finite(&out);
-    out[0].clone()
-}
-
-fn joined(parts: &[&[u32]]) -> Vec<u32> {
-    parts.iter().flat_map(|part| part.iter().copied()).collect()
-}
-
-/// A speculative lane on slot 0: drafts buffered, a prefix of them kept as
-/// the lane goes on, each answer a fresh prefill's (on slot 3).
-fn speculates(shell: &mut backend_cuda::Shell, trace: &Trace) {
-    let per = CONTEXT / PAGE;
-    let pages: Vec<u32> = (0..per).collect();
-    let prompt: Vec<u32> = (0..37).map(|t| (t * 23 + 9) % 1000).collect();
-    let drafts: Vec<u32> = (0..4).map(|t| (t * 29 + 7) % 1000).collect();
-    let next: Vec<u32> = vec![411, 523];
-    let p = prompt.len() as u32;
-    shell.open(0).expect("the slot opens");
-    finite(
-        &shell
-            .fire_media(&[seat(trace, 0, &pages, 0, &prompt)], &[], &[])
-            .expect("the prompt fires"),
-    );
-    let check = |shell: &mut backend_cuda::Shell, what: &str, got: &[f32], kept: &[u32]| {
-        let want = fresh(shell, trace, 3, kept);
-        let d = drift(got, &want);
-        eprintln!("speculation, {what}: drift {d}");
-        assert!(
-            d <= TOLERANCE,
-            "a speculative lane's {what} answers {d} away from a fresh prefill"
-        );
-    };
-    // The drafts buffer whole: the state stays at the prompt.
-    let out = shell
-        .fire_media(
-            &[buffered(trace, 0, &pages, (p, p, p, 0), &drafts)],
-            &[],
-            &[],
-        )
-        .expect("the drafts fire");
-    check(shell, "drafts", &out[0], &joined(&[&prompt, &drafts]));
-    // Two drafts kept: they replay ahead of two rows of its own, and fold.
-    let out = shell
-        .fire_media(
-            &[buffered(trace, 0, &pages, (p + 2, p, p, 2), &next)],
-            &[],
-            &[],
-        )
-        .expect("the verify fires");
-    check(
-        shell,
-        "kept drafts and two rows",
-        &out[0],
-        &joined(&[&prompt, &drafts[..2], &next]),
-    );
-    // A decode step carrying those two rows folds them and itself.
-    let out = shell
-        .fire_media(
-            &[buffered(trace, 0, &pages, (p + 4, p, p + 2, 3), &[617])],
-            &[],
-            &[],
-        )
-        .expect("the carried decode fires");
-    check(
-        shell,
-        "carried decode",
-        &out[0],
-        &joined(&[&prompt, &drafts[..2], &next, &[617]]),
-    );
-    // And the lane goes on folding as it runs.
-    let out = shell
-        .fire_media(&[seat(trace, 0, &pages, p + 5, &[733])], &[], &[])
-        .expect("the folding decode fires");
-    check(
-        shell,
-        "folding decode",
-        &out[0],
-        &joined(&[&prompt, &drafts[..2], &next, &[617, 733]]),
-    );
-}
-
-/// A lane forked from slot 0's two-page prefix onto slot 1, each branch
-/// buffering rows of its own and committing them at its own pace in one
-/// fire; each answers a fresh prefill of its branch (on slots 2 and 3).
-fn forks(shell: &mut backend_cuda::Shell, trace: &Trace) {
-    let per = CONTEXT / PAGE;
-    let pages = |slot: u32| -> Vec<u32> { (slot * per..(slot + 1) * per).collect() };
-    let prefix: Vec<u32> = (0..2 * PAGE).map(|t| (t * 31 + 5) % 1000).collect();
-    let p = prefix.len() as u32;
-    let own = [pages(0), pages(1)];
-    for slot in 0..2 {
-        shell.open(slot).expect("the slot opens");
-    }
-    shell
-        .fire_media(&[seat(trace, 0, &own[0], 0, &prefix)], &[], &[])
-        .expect("the prefix fires");
-    shell.fork_state(0, 1).expect("the state forks");
-    let shared: Vec<u32> = own[0][..2].iter().chain(&own[1][2..]).copied().collect();
-    let tables = [own[0].clone(), shared];
-    let branch: [Vec<u32>; 2] = [vec![101, 202, 303], vec![404, 505]];
-    let mut kept: [Vec<u32>; 2] = [
-        joined(&[&prefix, &branch[0]]),
-        joined(&[&prefix, &branch[1]]),
-    ];
-    let compare =
-        |shell: &mut backend_cuda::Shell, step: &str, out: &[Vec<f32>], kept: &[Vec<u32>; 2]| {
-            for lane in 0..2 {
-                let want = fresh(shell, trace, 2 + lane as u32, &kept[lane]);
-                let d = drift(&out[lane], &want);
-                eprintln!("fork, {step}, branch {lane}: drift {d}");
-                assert!(
-                    d <= TOLERANCE,
-                    "a forked branch's {step} answers {d} away from a fresh prefill"
-                );
-            }
-        };
-    // Each branch buffers its rows, folding none.
-    let out = shell
-        .fire_media(
-            &[
-                buffered(trace, 0, &tables[0], (p, p, p, 0), &branch[0]),
-                buffered(trace, 1, &tables[1], (p, p, p, 0), &branch[1]),
-            ],
-            &[],
-            &[],
-        )
-        .expect("the branches buffer");
-    compare(shell, "buffered rows", &out, &kept);
-    // A decode step each: branch 0 folds two of its four rows, branch 1
-    // all three.
-    let steps = [[606u32], [707u32]];
-    let out = shell
-        .fire_media(
-            &[
-                buffered(trace, 0, &tables[0], (p + 3, p, p, 2), &steps[0]),
-                buffered(trace, 1, &tables[1], (p + 2, p, p, 3), &steps[1]),
-            ],
-            &[],
-            &[],
-        )
-        .expect("the branches step");
-    kept[0].push(steps[0][0]);
-    kept[1].push(steps[1][0]);
-    compare(shell, "a carried decode", &out, &kept);
-    // Branch 0 folds the rows it still carries with its next; branch 1
-    // folds as it runs.
-    let out = shell
-        .fire_media(
-            &[
-                buffered(trace, 0, &tables[0], (p + 4, p, p + 2, 3), &[808]),
-                seat(trace, 1, &tables[1], p + 3, &[909]),
-            ],
-            &[],
-            &[],
-        )
-        .expect("the branches step again");
-    kept[0].push(808);
-    kept[1].push(909);
-    compare(shell, "a second decode", &out, &kept);
-}
-
-/// `tokens` on `slot` over `pages`, `held` rows of them written before.
-fn seat<'a>(
-    trace: &Trace,
-    slot: u32,
-    pages: &'a [u32],
-    held: u32,
-    tokens: &'a [u32],
-) -> Seated<'a> {
-    Seated {
-        pages,
-        held: Some(held),
-        ..Seated::of(Lane {
-            slot,
-            word: trace.facts.word(&Request::new(tokens.len() as u32, false)),
-            tokens,
-        })
-    }
+    miniature::speculates(&mut shell, &trace, TOLERANCE);
+    miniature::forks(&mut shell, &trace, TOLERANCE);
 }

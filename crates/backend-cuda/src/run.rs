@@ -1673,6 +1673,29 @@ impl<'c> Run<'c> {
         Ok(Some((carry, table, entries)))
     }
 
+    /// The buffered ids of the n-gram window whose state is `state`, in a
+    /// buffering fire.
+    pub(crate) fn rs_window(
+        &self,
+        op: &'static str,
+        state: ValueId,
+    ) -> Result<Option<crate::store::rs::Plane>, crate::kernels_cuda::Error> {
+        let Some(seat) = self.rs.as_ref() else {
+            return Ok(None);
+        };
+        let row = match self.values.get(state.0 as usize).map(|v| &v.def) {
+            Some(Def::Cache(row)) => *row,
+            _ => u32::MAX,
+        };
+        match seat.buffers.planes().window(row) {
+            Some(plane) => Ok(Some(plane)),
+            None => Err(crate::kernels_cuda::Error::Backend {
+                op,
+                detail: format!("value {} is no n-gram window this load buffers", state.0),
+            }),
+        }
+    }
+
     pub(crate) fn rs_carry(
         &self,
         op: &'static str,

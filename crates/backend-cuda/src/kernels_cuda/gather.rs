@@ -8,7 +8,8 @@ pub use embed::{
     embed_mlx_affine, embed_offset_binary, embed_ptq1_0, embed_tabled, embed_vocab_shard,
     embed_weighted, k_quant_block,
 };
-pub use ngram::{ngram_ids, ngram_ids_chunked};
+pub(crate) use ngram::fold_kernel as ngram_fold_kernel;
+pub use ngram::{ngram_ids, ngram_ids_carried, ngram_ids_chunked, ngram_ids_fold};
 #[cfg(feature = "cuda")]
 pub(crate) use rows::gather_width_concat;
 pub use rows::{

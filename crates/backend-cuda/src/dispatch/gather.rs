@@ -180,7 +180,31 @@ impl Run<'_> {
                 map,
                 ngram_ids,
             } => {
-                if self.is_step_window() {
+                let step = self.is_step_window();
+                let pool = self.recurrent_absolute(*state);
+                // A buffering fire's lanes read and land rows of their buffer,
+                // and a gated step stores no window its lane's gate holds back.
+                if self.rs_buffering() || (step && !pool.write_state_mask.is_absent()) {
+                    const OP: &str = "gather.ngram_ids";
+                    let planes: Vec<_> = self.rs_window(OP, *state)?.into_iter().collect();
+                    let carry = self.rs_carry(OP, &planes, &pool)?;
+                    let lanes = (!step).then(|| self.ragged_lanes(*ids));
+                    return crate::kernels_cuda::gather::ngram_ids_carried(
+                        self.ctx(),
+                        lanes.as_ref().map_or_else(|| self.tensor(*ids), |l| l.data),
+                        lanes.as_ref().map(|l| l.indptr),
+                        &pool,
+                        *eos,
+                        mults,
+                        primes,
+                        offsets,
+                        *heads_per_ngram,
+                        map.map(|id| self.tensor(id)),
+                        &mut self.tensor(*ngram_ids),
+                        &carry,
+                    );
+                }
+                if step {
                     if mults.len() >= 2
                         && mults.len() <= 4
                         && primes.len() == offsets.len()
