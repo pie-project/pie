@@ -296,7 +296,8 @@ pub(crate) fn fault(fault: Fault) -> Error {
     }
 }
 
-const DEFAULT_STATE_SLOTS: u32 = 256;
+/// The state slots a load that states none asks for.
+pub const DEFAULT_STATE_SLOTS: u32 = 256;
 
 fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
     Budget {
