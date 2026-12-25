@@ -152,6 +152,23 @@ fn share_room(allowance: engine::Allowance, total: u64, held: u64) -> u64 {
     allowance.budget.map_or(room, |budget| room.min(budget))
 }
 
+/// What a load may take of `device`: a dry one holds nothing, so nothing
+/// limits it.
+fn working_room(allowance: engine::Allowance, device: &Device) -> Option<u64> {
+    if device.is_dry() {
+        return None;
+    }
+    limit_of(allowance, device.memory(), device.held())
+}
+
+/// The share of the bytes a device states, `held` of them others', or the
+/// stated budget where the device states none.
+fn limit_of(allowance: engine::Allowance, stated: Option<u64>, held: u64) -> Option<u64> {
+    stated.map_or(allowance.budget, |bytes| {
+        Some(share_room(allowance, bytes, held))
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Seated<'a> {
     pub lane: Lane<'a>,
@@ -566,11 +583,6 @@ fn declared_width(trace: &Trace, want: poem_ir::RuntimeInput) -> u64 {
         .unwrap_or(0)
 }
 
-/// The most pages a pool takes on a device that states no memory limit (a
-/// dry one, or a plugin that reports none) with no `[model]
-/// device_kv_budget` stated.
-const FILL_PAGES: u64 = 65536;
-
 /// What a trace may ask of this backend beyond the ops every backend runs: no
 /// kernel here runs relative-position or channel attention, and no stage fills
 /// a fire's image marks.
@@ -787,21 +799,24 @@ impl Shell {
         } else {
             weight_floor
         };
-        let room = device.memory().map_or(u64::MAX, |bytes| {
-            share_room(boot.allowance, bytes, device.held())
-                .saturating_sub(weight_floor)
-                .saturating_sub(headroom)
-                / 2
+        let limit = working_room(boot.allowance, &device);
+        let room = limit.map_or(u64::MAX, |limit| {
+            limit.saturating_sub(weight_floor).saturating_sub(headroom) / 2
         });
         let mut budgets = poem_compiler::fit_voxels(&boot.trace, budgets, &profile, room);
         if boot.slots == 0 {
-            boot.slots = poem_compiler::fit_frame_slots(
-                &boot.trace,
-                budgets.voxels.as_mut(),
-                room,
-                engine::fit::least_state_slots(1),
-                1,
-            );
+            boot.slots = match limit {
+                Some(_) => poem_compiler::fit_frame_slots(
+                    &boot.trace,
+                    budgets.voxels.as_mut(),
+                    room,
+                    engine::fit::least_state_slots(1),
+                    1,
+                ),
+                // No limit stated, no room to fill: the slots the clips of a
+                // fire at the load's budget take.
+                None => engine::fit::least_state_slots(budgets.max_clips()),
+            };
         }
         let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
         let facts = kv::probe(&boot.trace)?;
@@ -980,9 +995,7 @@ impl Shell {
         // the share leaves past what others held at open, the weights (at
         // their smallest landing) and the headroom XLA's scratch takes,
         // since it plans none of its own.
-        let working = device
-            .memory()
-            .map(|bytes| share_room(boot.allowance, bytes, device.held()));
+        let working = working_room(boot.allowance, &device);
         let weight_floor = boot.trace.params.iter().try_fold(0u64, |sum, p| {
             crate::weights::plane_bytes(&p.name, p.dtype, &p.shape).map(|b| sum + b)
         })?;
@@ -1012,15 +1025,10 @@ impl Shell {
         let held_back = (prescale > 0 && weight_floor < tpu.hbm_bytes() / 8 * 5)
             .then(|| room_at(weight_floor.saturating_add(prescale)));
         let least = u64::from(boot.context.div_ceil(boot.page_size.max(1)));
-        // A plane's cells are addressed by a 32-bit word, and a device with
-        // no limit fills to `FILL_PAGES` when no budget is stated.
+        // A plane's cells are addressed by a 32-bit word.
         let cells = u64::from(u32::MAX) / u64::from(boot.page_size.max(1)) - 1;
-        let ceiling = match (boot.kv_budget, working) {
-            (None, None) => FILL_PAGES.max(least).min(cells),
-            _ => cells,
-        };
         let demand = |pages: u64, slots: u32| {
-            if pages > ceiling {
+            if pages > cells {
                 return u64::MAX;
             }
             paging_at(pages, slots)
@@ -1049,8 +1057,13 @@ impl Shell {
             };
             u64::from(tokens.div_ceil(boot.page_size.max(1))).clamp(1, least)
         });
-        let (fit, slots) = engine::fit::pool_for(boot.kv_budget, boot.slots, seat, room, demand)
-            .map_err(|short| Fault::Residency(short.to_string()))?;
+        let (fit, slots) = match (boot.kv_budget, working) {
+            // Neither a budget nor a limit to fill: the least a pool holds,
+            // one sequence at the context.
+            (None, None) => (least, boot.slots),
+            _ => engine::fit::pool_for(boot.kv_budget, boot.slots, seat, room, demand)
+                .map_err(|short| Fault::Residency(short.to_string()))?,
+        };
         if fit < least {
             return Err(Fault::Residency(format!(
                 "seats of {seat} page(s) (`seat_tokens`) leave the pool {fit} page(s), fewer \
@@ -1066,6 +1079,14 @@ impl Shell {
             weight_floor_mib = weight_floor >> 20,
             "xla kv pool sized"
         );
+        if boot.kv_budget.is_none() && working.is_none() && !device.is_dry() {
+            tracing::warn!(
+                pool_mib = demand(fit, slots) >> 20,
+                context = boot.context,
+                "xla kv pool holds one sequence at the context: the device states no memory \
+                 limit; `[engine.memory] budget_device` states what a load may take of it"
+            );
+        }
         let paging = paging_at(fit, slots)?;
         let handles = Handles::new();
         let device_cap = working.map_or(u64::MAX, |working| {
@@ -5745,6 +5766,31 @@ impl Shell {
             h.update(std::env::var_os(var).unwrap_or_default().as_encoded_bytes());
         }
         h.finalize().to_hex().to_string()
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use engine::Allowance;
+
+    use super::{limit_of, share_room};
+
+    #[test]
+    fn a_stated_budget_is_the_limit_of_a_device_that_states_none() {
+        let of = |budget| Allowance { budget };
+        let gib = |n: u64| n << 30;
+        assert_eq!(limit_of(of(None), None, 0), None);
+        assert_eq!(limit_of(of(Some(gib(20))), None, gib(1)), Some(gib(20)));
+        let whole = share_room(of(None), gib(32), gib(2));
+        assert_eq!(limit_of(of(None), Some(gib(32)), gib(2)), Some(whole));
+        let under = limit_of(of(Some(gib(20))), Some(gib(32)), gib(2));
+        assert_eq!(under, Some(gib(20)));
+        let past = limit_of(of(Some(gib(64))), Some(gib(32)), gib(2));
+        assert_eq!(
+            past,
+            Some(whole),
+            "a budget past the device is the device's"
+        );
     }
 }
 
