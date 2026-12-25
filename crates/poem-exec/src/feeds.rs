@@ -1255,6 +1255,60 @@ pub fn reflect_least(
     extent
 }
 
+/// The least clip a load names `class`'s kernels by: [`reflect_least`]'s,
+/// and where no token rows are its clip's (`patch` none) its planes grown
+/// until the bounds of every tiling the class runs (`conv.windows`) hold a
+/// window, so an attention over them is named, and it has rows past its
+/// first to bind a run from.
+#[must_use]
+pub fn naming_clip(
+    trace: &Trace,
+    classes: &poem_ir::ClassTable,
+    class: usize,
+    patch: Option<[u32; 3]>,
+) -> [u32; 3] {
+    if let Some(patch) = patch {
+        return reflect_least(trace, classes, class, patch);
+    }
+    let mut extent = reflect_least(trace, classes, class, [1, 1, 1]);
+    let bounds: Vec<(u32, u32)> = (trace.nodes.iter())
+        .filter(|node| runs(classes, class, node))
+        .filter_map(|node| match &node.op {
+            poem_ir::Operation::Conv(poem_ir::Conv::Windows { indptr, .. }) => {
+                match &trace.values.get(indptr.0 as usize)?.ty {
+                    poem_ir::Ty::Tensor { shape, .. } => match shape.first() {
+                        Some(&poem_ir::Dim::VoxelsScaled(num, den)) => Some((num, den)),
+                        _ => None,
+                    },
+                    poem_ir::Ty::Struct(_) => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    for _ in 0..1 << 12 {
+        let rows = extent.iter().product::<u32>();
+        if rows > 2
+            && (bounds.iter())
+                .all(|&(num, den)| poem_ir::value::scaled_span(num, den, 0, rows).1 >= 2)
+        {
+            break;
+        }
+        for axis in [1, 2] {
+            extent[axis] += 1;
+        }
+    }
+    extent
+}
+
+/// Whether a lane of `class` runs `node`.
+fn runs(classes: &poem_ir::ClassTable, class: usize, node: &poem_ir::Node) -> bool {
+    classes
+        .classes
+        .get(class)
+        .is_none_or(|class| class.words.iter().any(|&word| node.guard.holds(word)))
+}
+
 /// [`reflect_refusal`], with the clip's axis too short.
 fn reflect_short(
     trace: &Trace,
@@ -1264,12 +1318,6 @@ fn reflect_short(
 ) -> Option<(usize, String)> {
     use poem_ir::{Conv, Operation, PadMode};
 
-    let runs = |node: &poem_ir::Node| {
-        classes
-            .classes
-            .get(class)
-            .is_none_or(|class| class.words.iter().any(|&word| node.guard.holds(word)))
-    };
     // The box a clip of `extent` is in `grid`: the rules making it from the
     // fire's grid applied in turn; none where another op made it or a rule
     // maps the clip to nothing.
@@ -1298,7 +1346,7 @@ fn reflect_short(
     trace
         .nodes
         .iter()
-        .filter(|node| runs(node))
+        .filter(|node| runs(classes, class, node))
         .find_map(|node| {
             let Operation::Conv(Conv::Conv3d {
                 grid,
