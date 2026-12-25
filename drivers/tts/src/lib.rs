@@ -208,7 +208,7 @@ pub fn sampling(args: &Args, own: Sampling) -> Result<Sampling, ApiError> {
         top_p: own.top_p,
         repetition_penalty: args.repetition_penalty.unwrap_or(own.repetition_penalty),
     };
-    let wrong = |what: String| ApiError::openai_server(format!("the route's args: {what}"));
+    let wrong = |what: String| ApiError::openai_unservable(format!("the route's args: {what}"));
     if by.temperature.is_nan() || by.temperature < 0.0 || by.temperature.is_infinite() {
         return Err(wrong(format!(
             "temperature {} is not 0 or more",
@@ -279,13 +279,13 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         .with_status(404));
     }
     let ask = request::parse(&compat::incoming::whole(&req).await?.bytes())?;
+    // What the artifact lacks, not what failed: a 501 whose reason the
+    // client reads.
     let unread = |why: String| {
-        ApiError::openai_server(format!(
+        ApiError::openai_unservable(format!(
             "this model has no speech program the tts driver reads: {why}"
         ))
     };
-    // What the artifact lacks, not what failed.
-    let unheld = |why: String| unread(why).with_status(501);
     let stated = inferlet::meta::meta_value().map_err(unread)?;
     if let Some(meta) = durations::Meta::of(&stated) {
         return speak_durations(&ask, &args, &meta.map_err(unread)?).await;
@@ -360,7 +360,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             ..own
         };
         let stages = meta.codec.stages.iter().map(String::as_str);
-        hear::held(stages, &meta.codec.release).map_err(unheld)?;
+        hear::held(stages, &meta.codec.release).map_err(unread)?;
         let program = delayed::Talker::bind(meta).map_err(unread)?;
         let prompt = program
             .prompt(&ask.input, *reference)
@@ -393,7 +393,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             ));
         }
         if args.repetition_penalty.is_some() {
-            return Err(ApiError::openai_server(
+            return Err(ApiError::openai_unservable(
                 "the route's args: repetition_penalty is not how this model draws its codes",
             ));
         }
@@ -412,7 +412,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             top_k: by.top_k as usize,
             top_p: own.top_p,
         };
-        hear::held(tower::CODEC, &meta.codec.release).map_err(unheld)?;
+        hear::held(tower::CODEC, &meta.codec.release).map_err(unread)?;
         let program = tower::Talker::bind(meta).map_err(unread)?;
         let turn = program
             .turn(speaker, &ask.input)
@@ -537,7 +537,7 @@ async fn speak_flow(
         ));
     }
     if args.top_k.is_some() {
-        return Err(ApiError::openai_server(
+        return Err(ApiError::openai_unservable(
             "the route's args: top_k is not how this model draws its codes",
         ));
     }
@@ -592,13 +592,13 @@ async fn speak_depth(
     untold(ask)?;
     let speaker = depth_speaker(&ask.voice, args, meta.default_speaker)?;
     if args.repetition_penalty.is_some() {
-        return Err(ApiError::openai_server(
+        return Err(ApiError::openai_unservable(
             "the route's args: repetition_penalty is not how this model draws its codes",
         ));
     }
     let by = sampling(args, meta.sampling)?;
     let books = sampling(args, meta.depth.sampling)?;
-    let program = depth::Backbone::bind(meta).map_err(ApiError::openai_server)?;
+    let program = depth::Backbone::bind(meta).map_err(ApiError::openai_unservable)?;
     let tokens = program
         .turn(speaker, &ask.input)
         .map_err(ApiError::openai_server)?;
@@ -670,7 +670,7 @@ fn untold(ask: &SpeechRequest) -> Result<(), ApiError> {
 fn depth_speaker(voice: &str, args: &Args, default_speaker: u32) -> Result<u32, ApiError> {
     let number = |said: &str, what: &str| {
         said.trim().parse::<u32>().map_err(|_| {
-            ApiError::openai_server(format!(
+            ApiError::openai_unservable(format!(
                 "the route's args: {what} `{said}` is no speaker number"
             ))
         })
@@ -754,7 +754,7 @@ async fn speak_referenced(
     by.guidance = args.cfg.unwrap_or(by.guidance);
     if let Some(sway) = args.sway {
         if !by.schedule.contains_key("sway") {
-            return Err(ApiError::openai_server(
+            return Err(ApiError::openai_unservable(
                 "the route's args: this model's schedule is not swayed",
             ));
         }
@@ -762,7 +762,7 @@ async fn speak_referenced(
     }
     let (name, stated) = reference(&ask.voice, args)?;
     let broken =
-        |why: String| ApiError::openai_server(format!("the route's reference `{name}`: {why}"));
+        |why: String| ApiError::openai_unservable(format!("the route's reference `{name}`: {why}"));
     let wav = compat::image::base64(stated.audio.trim()).map_err(broken)?;
     let (samples, rate) = media::clip::wav_as_sent(&wav).map_err(|f| broken(f.to_string()))?;
     let voice = reference::Reference {
@@ -806,14 +806,14 @@ async fn speak_unmasked(
     let speaker = voice(&ask.voice, args, meta)?;
     let language = language(ask, meta)?;
     if args.top_k.is_some() || args.repetition_penalty.is_some() {
-        return Err(ApiError::openai_server(
+        return Err(ApiError::openai_unservable(
             "the route's args: an unmasked clip draws by its temperature alone, not \
              top_k or repetition_penalty",
         ));
     }
     let temperature = args.temperature.unwrap_or(meta.unmask.temperature);
     if temperature.is_nan() || temperature < 0.0 || temperature.is_infinite() {
-        return Err(ApiError::openai_server(format!(
+        return Err(ApiError::openai_unservable(format!(
             "the route's args: temperature {temperature} is not 0 or more"
         )));
     }
@@ -1086,7 +1086,10 @@ mod tests {
             r#"{"repetition_penalty": 0}"#,
         ] {
             let args: Args = serde_json::from_str(bad).unwrap();
-            assert_eq!(sampling(&args, own).unwrap_err().status, 500, "{bad}");
+            // the server's setup: a 501 whose reason the client reads
+            let refused = sampling(&args, own).unwrap_err();
+            assert_eq!(refused.status, 501, "{bad}");
+            assert!(refused.message().starts_with("the route's args: "), "{bad}");
         }
     }
 

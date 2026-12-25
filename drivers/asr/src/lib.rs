@@ -93,7 +93,7 @@ async fn answer(
     args: &Args,
 ) -> Result<Response, ApiError> {
     let program = transcriber::Transcriber::bind(args.chunks_a_pass).map_err(|why| {
-        ApiError::openai_server(format!(
+        ApiError::openai_unservable(format!(
             "this model has no speech program the asr driver reads: {why}"
         ))
     })?;
