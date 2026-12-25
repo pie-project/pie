@@ -1265,6 +1265,15 @@ impl ReadSpan {
     pub fn bytes(&self) -> u64 {
         u64::from(self.values()) * elem(self.dtype)
     }
+
+    /// The bytes of the seat it takes: whole words, and where its rows are
+    /// not, room to start mid-word as its first row does in the plane
+    /// ([`worded`]).
+    fn seat_bytes(&self) -> u64 {
+        let row = u64::from(self.width) * elem(self.dtype);
+        let lead = if row.is_multiple_of(4) { 0 } else { 2 };
+        (self.bytes() + lead).next_multiple_of(4)
+    }
 }
 
 /// A pixel plane a fire writes (by index), its element count, and each
@@ -6337,7 +6346,7 @@ impl<B: Serve> Shell<B> {
                 span.at = layers[0] + source_row(0) * row_bytes;
                 continue;
             }
-            let copies = span_copies(span, layers, row_bytes, source_row)
+            let copies = worded(span, span_copies(span, layers, row_bytes, source_row))
                 .into_iter()
                 .map(|copy| (copy.from, copy.to, copy.bytes));
             if let Some((_, list, _)) =
@@ -10081,7 +10090,7 @@ fn readout_table<B: Serve>(
         span.seated = hosted || (read && !span.spanned);
         if span.seated {
             span.at = *at;
-            *at += span.bytes();
+            *at += span.seat_bytes();
         }
         span
     };
@@ -10284,7 +10293,8 @@ fn readout_seat(
             .iter()
             .filter(|plane| kind(plane))
             .map(|plane| {
-                rows * u64::from(plane.width) * elem(plane.dtype) * plane.values.len() as u64
+                let row = (u64::from(plane.width) * elem(plane.dtype)).next_multiple_of(4);
+                rows * row * plane.values.len() as u64
             })
             .max()
             .unwrap_or(0)
@@ -10372,7 +10382,7 @@ impl<B: Serve> engine::frame::Shell for Shell<B> {
             .readout_layout
             .iter()
             .filter(|span| span.seated)
-            .map(|span| span.at + span.bytes())
+            .map(|span| span.at + span.seat_bytes())
             .max()
             .unwrap_or(0);
         // A fire's beam fault words ride its readout back, past its rows: a
@@ -10928,6 +10938,32 @@ fn span_copies(
                 })
         })
         .collect()
+}
+
+/// `copies` of `span` moving whole words, as WebGPU copies: runs that follow
+/// one another as one, and a run of odd 16-bit rows from the word its first
+/// value lies in to the one its last does, the span moved to start as far
+/// into its first word. Rows of odd widths apart from one another stay as
+/// they are.
+fn worded(span: &mut ReadSpan, copies: Vec<SpanCopy>) -> Vec<SpanCopy> {
+    let mut runs: Vec<SpanCopy> = Vec::with_capacity(copies.len());
+    for copy in copies {
+        match runs.last_mut() {
+            Some(run) if (run.from + run.bytes, run.to + run.bytes) == (copy.from, copy.to) => {
+                run.bytes += copy.bytes;
+            }
+            _ => runs.push(copy),
+        }
+    }
+    if let [run] = runs.as_mut_slice()
+        && !(run.from | run.bytes).is_multiple_of(4)
+    {
+        let lead = run.from % 4;
+        span.at += lead;
+        run.from -= lead;
+        run.bytes = (run.bytes + lead).next_multiple_of(4);
+    }
+    runs
 }
 
 impl<B: Serve> Shell<B> {
@@ -13220,7 +13256,7 @@ mod held_tables {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, ReadSpan, ReadoutPlane, SpanCopy, readout_seat, span_copies};
+    use super::{Kind, ReadSpan, ReadoutPlane, SpanCopy, readout_seat, span_copies, worded};
     use poem_ir::Dtype;
 
     /// An arm's readout seat holds a fire's every kind of row beside the
@@ -13323,6 +13359,28 @@ mod tests {
         let copies = span_copies(&span, &LAYERS, ROW_BYTES, |k| PICKS[k as usize]);
         assert_eq!(span.bytes(), 2 * 3 * ROW_BYTES);
         assert!(reads_whole(&span, &landed(&copies, &from), &from));
+    }
+
+    /// Rows of an odd count of 16-bit values, the first of them mid-word:
+    /// one copy of whole words, and a reader finds them where the span says.
+    #[test]
+    fn odd_rows_move_as_whole_words() {
+        let mut span = ReadSpan {
+            first: 1,
+            rows: 2,
+            width: 7,
+            layers: 1,
+            dtype: Dtype::Bf16,
+            direct: true,
+            ..table_span()
+        };
+        let from: Vec<u8> = (0..64).collect();
+        let copies = span_copies(&span, &[4], 14, u64::from);
+        let copies = worded(&mut span, copies);
+        assert!((copies.iter()).all(|c| (c.from | c.to | c.bytes).is_multiple_of(4)));
+        let seat = landed(&copies, &from);
+        assert_eq!(seat[span.at as usize..][..28], from[4 + 14..][..28]);
+        assert!(copies[0].to + copies[0].bytes <= 32 + span.seat_bytes());
     }
 }
 
