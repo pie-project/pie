@@ -1744,7 +1744,7 @@ impl Program {
                 Some(name) => crate::import::Error::Missing(name),
                 None => illegible(format!("{e}")),
             };
-            if own.is_some() {
+            if let Some(tp) = own {
                 let mut reads = Vec::new();
                 formats::own_reads(named, &mut reads);
                 let declaring = formats::DECLARING.with(|d| d.borrow().is_some());
@@ -1770,6 +1770,16 @@ impl Program {
                     formats::Read::Own(w) => !stated.iter().any(|t| t.name == w.name),
                     _ => true,
                 });
+                // The program states each weight whole; a rank reads its share.
+                let reads = (reads.into_iter())
+                    .map(|read| match read {
+                        formats::Read::Own(w) => {
+                            crate::import::share_of(w, tp).map(formats::Read::Own)
+                        }
+                        read => Ok(read),
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(illegible)?;
                 return build(reads).map_err(|e| match e {
                     crate::import::Error::Missing(name) => crate::import::Error::Unimported(name),
                     e => e,

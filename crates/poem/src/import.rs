@@ -4494,6 +4494,32 @@ fn banding(w: &Weight, tp: u32) -> Option<Bands> {
     }
 }
 
+/// `w`, stated whole, as one rank of `tp` holds it: each segment of its cut
+/// that rank's share, which is what [`Builder::read_own`] reads.
+pub(crate) fn share_of(mut w: Weight, tp: u32) -> Result<Weight, String> {
+    let Split::Cut {
+        axis,
+        segments,
+        heads,
+    } = &mut w.shard
+    else {
+        return Ok(w);
+    };
+    for (i, segment) in segments.iter_mut().enumerate() {
+        let parts = Split::parts(heads.get(i).copied(), u64::from(tp))
+            .map_err(|why| format!("`{}`: {why}", w.name))?;
+        if *segment % parts != 0 {
+            return Err(format!(
+                "`{}`: {parts} ranks do not split its {segment} rows evenly",
+                w.name
+            ));
+        }
+        *segment /= parts;
+    }
+    w.shape[*axis as usize] = segments.iter().sum();
+    Ok(w)
+}
+
 /// The ways `tp` ranks cut a segment of `heads` heads.
 fn cut_parts(w: &Weight, heads: Option<u64>, tp: u32) -> u32 {
     let parts =

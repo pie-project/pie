@@ -144,16 +144,27 @@ pub fn contract_for(
     }
     // The program served reads the artifact it was made over, each
     // pipeline stage of it too.
-    let (base, _) = crate::catalog::strip_pp_suffix(&trace.name);
-    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == base) {
+    let (base, ranks) = crate::catalog::strip_pp_suffix(&trace.name);
+    if let Some(mut served) = crate::catalog::served_program().filter(|d| d.name == base) {
+        // A stage cuts by its own ranks, which its name states, and lands
+        // the weights it holds alone.
+        let stage = base != trace.name;
+        if stage {
+            served.deploy.tp = ranks.unwrap_or(1);
+        }
         let source = checkpoint::file::snapshot::open(checkpoint)
             .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
-        return served.contract(&source, trace.platform).map_err(|error| {
+        let mut contract = served.contract(&source, trace.platform).map_err(|error| {
             format!(
                 "the import contract for {:?} does not fit {checkpoint:?}: {error}",
                 trace.name
             )
-        });
+        })?;
+        if stage {
+            let read: Vec<String> = trace.params.iter().map(|p| p.name.clone()).collect();
+            poem::import::prune(&mut contract, &read);
+        }
+        return Ok(contract);
     }
     Err(format!(
         "{:#}",

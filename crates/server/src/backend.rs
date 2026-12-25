@@ -1588,6 +1588,20 @@ fn open_group_engine(
     })
 }
 
+/// Gives `req` the contract its rank lands the checkpoint by, where a joined
+/// process at `endpoint` opens it: such a process holds no program to lay
+/// its share out by.
+fn send_contract(req: &mut engine::load::LoadRequest, endpoint: &str) -> Result<()> {
+    if endpoint == "local" {
+        return Ok(());
+    }
+    if let engine::load::Checkpoint::Path(path) = &req.checkpoint {
+        let contract = runtime::engine::load::contract_for(&req.trace, path);
+        req.contract = Some(contract.map_err(|why| anyhow!(why))?);
+    }
+    Ok(())
+}
+
 /// Opens a `PP x TP_s` (and optional `EP`) CPU [`shard::group::ShardGroup`] over
 /// `backend-cpu` loopback and/or pre-joined TLS 1.3 [`shard::Shard`] followers.
 #[cfg(feature = "net")]
@@ -1881,13 +1895,9 @@ pub(crate) fn create_cpu_shard_group(
             }
             let mut req = base_request.clone();
             req.trace = stage_traces[&(s, t)].clone();
-            // A joined process holds no program to lay its stage out by: it
-            // is sent the contract.
-            if endpoint != "local"
-                && let engine::load::Checkpoint::Path(path) = &req.checkpoint
-                && let Ok(contract) = runtime::engine::load::contract_for(&req.trace, path)
-            {
-                req.contract = Some(contract);
+            // Seeded weights read no checkpoint.
+            if opts.seed.is_none() {
+                send_contract(&mut req, endpoint)?;
             }
             shard_plans.insert(
                 shard_id,
@@ -2598,6 +2608,7 @@ pub(crate) fn create_gpu_shard_group(
             if pp == 1 {
                 req.budgets = flat_budgets[sid as usize].clone();
             }
+            send_contract(&mut req, endpoint)?;
             if total_shards > 1 {
                 let trace_label = if pp > 1 {
                     req.trace.name.clone()
