@@ -2065,6 +2065,12 @@ where
         frame: &FrameSubmission,
     ) -> EngineResult<FrameTicket> {
         let submitted = self.submit_frame(frame_id, frame);
+        // Prologues run ahead (`resolve_step_control`) go with a frame
+        // refused before any step took them, at its checks as at its
+        // steps: the next frame runs its own.
+        if let Err(error) = &submitted {
+            self.hold_prologues(error);
+        }
         if submitted
             .as_ref()
             .is_ok_and(|ticket| !ticket.refused.is_empty())
