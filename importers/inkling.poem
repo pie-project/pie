@@ -3,12 +3,12 @@
 # in the model's state.
 
 load("../models/inkling.poem", "config")
-load("./lib/codec.poem", "cut_rows", "cuts_experts", "flattened", "read_expr", "read_weight", "notes_leaf", "told")
+load("./lib/codec.poem", "cut_rows", "cuts_experts", "flattened", "packed_bank", "packed_codes", "read_expr", "read_weight", "notes_leaf", "told")
 
 # How an Inkling checkpoint is laid out: the language model under
 # `model.llm.`, its MLPs' gate and up projections interleaved row by row;
 # its routed experts bf16 or (NVFP4 releases, past the dense layers)
-# ModelOpt's NVFP4, widened to bf16 as they are read.
+# ModelOpt's NVFP4, widened to bf16 as they are read or kept `packed`.
 
 # An NVFP4 expert bank (ModelOpt's: e2m1 codes two a byte, an e4m3 scale a
 # 16 along each row, an f32 scale an expert), its first `count` experts and,
@@ -34,6 +34,16 @@ def nvfp4_widened(b, name, count, cut, rows = None):
     ])
     return out(at + ".bf16")
 
+def nvfp4_packed(b, w, name, count, cut, rows = None):
+    """The same bank landed packed as `w`."""
+    if not has(name + ".scale"):
+        fail("`{}` is {} here, no NVFP4 bank to keep packed: leave `packed` out".format(name, stored(name)))
+    dims = shape(name)
+    kept = lambda expr: cut_rows(expr, name, count, cut)
+    picked = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
+    codes = src(name).transmute([dims[0], dims[1], 2 * dims[2]], packed_codes(w, True))
+    packed_bank(b, w, picked(codes), picked(src(name + ".scale")), gain = kept(src(name + ".scale2")).transmute([count, 1], raw(dtype.f32)))
+
 def read_routed(b, f, n, c, cut):
     """A layer's routed experts and their sinks: under `cut`
     (`cuts_experts`) the miniature's first experts, the router's sink rows
@@ -43,25 +53,41 @@ def read_routed(b, f, n, c, cut):
     shared_w13 = n("mlp.shared_experts.shared_w13_weight")
     shared_w2 = n("mlp.shared_experts.shared_w2_weight")
     w13, w2 = n("mlp.experts.w13_weight"), n("mlp.experts.w2_weight")
+    # The sinks, dense MLPs of their own beside a packed bank.
+    sinks = getattr(f, "sinks", None)
+    for j, sink in enumerate(sinks or []):
+        one = lambda name, first, step: src(name).slice(0, j, 1).transmute(shape(name)[1:], stored(name)).stride(0, first, c.moe_inter, step)
+        read_expr(b, sink.gate, shared_w13, lambda: one(shared_w13, 0, 2))
+        read_expr(b, sink.up, shared_w13, lambda: one(shared_w13, 1, 2))
+        read_expr(b, sink.down, shared_w2, lambda: src(shared_w2).slice(0, j, 1).transmute(shape(shared_w2)[1:], stored(shared_w2)))
     if not b.reads_weights:
         notes_leaf(b, f.router, router)
         notes_leaf(b, f.bias, gate_bias)
         notes_leaf(b, f.scale, n("mlp.gate.global_scale"))
+        if sinks != None:
+            # The NVFP4 release's codes, as they are stored.
+            b.reads_leaf(f.gate_up, w13, yields = dtype.nvfp4)
+            b.reads_leaf(f.down, w2, yields = dtype.nvfp4)
+            return
         # NVFP4 routed experts are widened to join the shared ones' bf16.
         yields = dtype.bf16 if has(w13 + ".scale") else None
         b.reads_leaf(f.gate_up, [w13, shared_w13], yields = yields)
         b.reads_leaf(f.down, [w2, shared_w2], yields = yields)
         return
-    stored = shape(gate_bias)[0]
+    every = shape(gate_bias)[0]
     first = lambda name: cut_rows(src(name), name, c.experts, cut)
-    if not cut or c.experts == stored:
+    if not cut or c.experts == every:
         b.read_expr(f.router, src(router))
     else:
-        b.read_expr(f.router, concat(0, [src(router).slice(0, 0, c.experts), src(router).slice(0, stored, c.sink)]))
+        b.read_expr(f.router, concat(0, [src(router).slice(0, 0, c.experts), src(router).slice(0, every, c.sink)]))
     b.read_expr(f.bias, first(gate_bias))
     b.read(f.scale, n("mlp.gate.global_scale"))
     # A w13's gate rows (its even ones), then its up rows.
     apart = [2 * i for i in range(c.moe_inter)] + [2 * i + 1 for i in range(c.moe_inter)]
+    if sinks != None:
+        nvfp4_packed(b, f.gate_up, w13, c.experts, cut, apart)
+        nvfp4_packed(b, f.down, w2, c.experts, cut)
+        return
     if has(w13 + ".scale"):
         # NVFP4 (the release's routed experts past layer 2): the rows
         # gathered from the stored codes and scales, widened.

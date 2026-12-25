@@ -1,4 +1,4 @@
-# Inkling: `def model(size, layers, experts, kv_dtype)` is the program its
+# Inkling: `def model(size, layers, experts, packed, kv_dtype)` is the program its
 # arguments name (`-a size=small`), `inkling(c)` the model of dimensions
 # `c`. Attention with a relative
 # bias over a local window, every `c.global_every`th layer over a longer
@@ -13,7 +13,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
+load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/peft.poem", "lora")
 load("./lib/sizes.poem", "amended", "sized", "published")
 
@@ -138,7 +138,7 @@ def decoder_layer(l, c):
         # A layer's keys and values, two planes of its kv heads a token.
         kv = state([tokens, 2, kv_heads, hd], getattr(c, "kv", None)),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = dense_mlp(c) if l < c.dense_layers else moe_mlp(c),
+        mlp = dense_mlp(c) if l < c.dense_layers else packed_moe(c) if c.packed and l >= c.packed_from else moe_mlp(c),
     )
 
     def forward(s, y, inputs, geometry, plans):
@@ -174,6 +174,33 @@ def decoder_layer(l, c):
         x = s.mlp_norm(y)
         f = s.mlp_conv(s.mlp(x), inputs)
         return residual_add(f, y)
+
+    return module(s, forward)
+
+def packed_moe(c):
+    """`moe_mlp` with its routed experts kept NVFP4, as the release packs
+    them: the sinks, bf16, are dense MLPs of their own, each times its share."""
+    mi = c.moe_inter
+    s = struct(
+        router = linear(c.hidden, c.experts + c.sink, group = "router"),
+        bias = weight([c.experts], dtype.f32),
+        scale = weight([1], dtype.f32),
+        gate_up = expert_bank(c.experts, 2 * mi, c.hidden, dtype.nvfp4, group = "experts"),
+        down = expert_bank(c.experts, c.hidden, mi, dtype.nvfp4, group = "experts"),
+        sinks = [swiglu(c.hidden, mi, group = "mlp") for _ in range(c.sink)],
+    )
+
+    def forward(s, x):
+        routed, sunk = ops.gather.split_cols(ops.linear.matmul_f32(x, s.router), c.experts)
+        routes, picked = ops.linear.moe_route(routed, c.experts, c.top_k, routing.sigmoid(), bias = s.bias)
+        sunk = sunk.sigmoid()
+        share = s.scale * c.route_scale / (picked.sum_row() + sunk.sum_row())
+        hidden = glu(ops.linear.indexed_matmul(x, s.gate_up, routes, c.top_k), gating.swiglu(), mi)
+        y = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, routes, c.top_k), picked * share)
+        total = y.cast(dtype.f32)
+        for j, sink in enumerate(s.sinks):
+            total = total + sink(x).cast(dtype.f32) * (sunk.gather_cols(fill_like(iota_like(sunk, 1), float(j))) * share)
+        return total.cast(y.dtype)
 
     return module(s, forward)
 
@@ -215,7 +242,9 @@ def inkling(c):
     def precisions(target):
         if target in [dtype.u4g64]:
             held = compute(target)
-            return {"proj": held, "router": held, "table": held, "head": held}
+            stated = {"proj": held, "router": held, "table": held, "head": held}
+            # Packed banks keep the format they are declared in.
+            return dict(stated, experts = held) if c.packed else stated
         return {}
 
     return program(
@@ -250,6 +279,7 @@ SIZES = {
         dense_layers = 2,
         top_k = 6,
         sink = 2,
+        packed_from = 3,
         route_scale = 8.0,
         norm_eps = 1e-6,
         log_floor = 128000,
@@ -279,6 +309,7 @@ SIZES = {
         dense_layers = 2,
         top_k = 6,
         sink = 2,
+        packed_from = 3,
         route_scale = 8.0,
         norm_eps = 1e-6,
         log_floor = 128000,
@@ -286,16 +317,20 @@ SIZES = {
     ),
 }
 
-def config(size = "small", layers = None, experts = None, kv_dtype = None, **overrides):
+# Its routed experts follow the release: packed where it holds them so.
+FORMS = {"packed": [True, False]}
+
+def config(size = "small", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     c = sized("Inkling", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "inkling")
-    return amended(c, experts = experts) if experts != None else c
+    return amended(c, packed = packed, **({"experts": experts} if experts != None else {}))
 
-def model(size = "small", layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "small", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
     """Inkling of the size `size` names (`SIZES`), `layers` deep and `experts`
     routed experts wide where they are given (a miniature reading a prefix
-    of the whole checkpoint: `layers = 7, experts = 8`); its kv rows at the
+    of the whole checkpoint: `layers = 7, experts = 8`), kept as the NVFP4
+    release packs them where `packed`, else widened; its kv rows at the
     dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return inkling(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))
+    return inkling(config(size = size, layers = layers, experts = experts, packed = packed, kv_dtype = kv_dtype, **overrides))
