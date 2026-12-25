@@ -1,5 +1,6 @@
 //! poem's integration tests, one binary: each module was a test file.
 
+mod a_configured_table_lands_as_its_program_stated_it;
 mod a_custom_branch_reads_no_buffer_its_builtin_does_not_vouch_for;
 mod a_format_reads_the_values_its_configuration_states;
 mod a_mistyped_port_is_refused_by_its_field_name;
