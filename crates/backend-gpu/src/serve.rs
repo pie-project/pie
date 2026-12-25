@@ -2454,13 +2454,22 @@ impl<B: Serve> Shell<B> {
             // one working set at the context lie in that room's pool, cut
             // into segments with the span whole in the last
             // (`store::pool::infeasible`).
+            // The seats, pixel planes and stores lie in host memory: they
+            // take of the device's room only where the device's memory is
+            // the host's (`DeviceMemory::unified`), and on a card of its own
+            // are held to one binding alone.
+            let unified = device.memory().unified();
             let rooms: Vec<crate::store::pool::Rung> = span
                 .act_chunks(chunk)
                 .into_iter()
                 .zip(&spans)
                 .map(|((tokens, act), &(_, widest))| {
                     let (seat, store) = reserved(tokens);
-                    let arms_bytes = u64::from(arms) * (seat + pixel_bytes + store);
+                    let arms_bytes = if unified {
+                        u64::from(arms) * (seat + pixel_bytes + store)
+                    } else {
+                        0
+                    };
                     crate::store::pool::Rung {
                         tokens,
                         act,
