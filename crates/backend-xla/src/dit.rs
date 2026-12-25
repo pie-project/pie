@@ -45,7 +45,6 @@ pub type Pixels = (Vec<f32>, Vec<[u32; 3]>);
 struct VoxelSeat {
     /// Each voxel input, by id: staged at its own width and element.
     inputs: Vec<Seat>,
-    token_patch: Option<[u32; 3]>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,7 +60,7 @@ pub struct Dit {
     feeds: Feeds,
     voxel: Option<VoxelSeat>,
     pixels: Vec<PixelsExport>,
-    /// The token patch each class reads its cells by, and its first read of
+    /// The token patch each class cuts its clips and reads its cells by, and its first read of
     /// a clip's own grid or rows (`poem_exec::feeds`), where it has one.
     token_patches: Vec<Option<[u32; 3]>>,
     clip_reads: Vec<Option<u32>>,
@@ -183,32 +182,13 @@ impl Dit {
             )));
         }
         let inputs = poem_exec::feeds::voxel_inputs(trace);
-        let mut voxel = (!inputs.is_empty()).then_some(VoxelSeat {
-            inputs,
-            token_patch: None,
+        let grids = trace.values.iter().any(|decl| {
+            matches!(
+                decl.def,
+                Def::Input(RuntimeInput::Grid | RuntimeInput::TokenGrid { .. })
+            )
         });
-        let mut grid = false;
-        for decl in &trace.values {
-            match decl.def {
-                Def::Input(RuntimeInput::TokenGrid { p }) => {
-                    voxel
-                        .get_or_insert_with(|| VoxelSeat {
-                            inputs: Vec::new(),
-                            token_patch: None,
-                        })
-                        .token_patch = Some(p);
-                }
-                Def::Input(RuntimeInput::Grid) => grid = true,
-                _ => {}
-            }
-        }
-        if grid && voxel.is_none() {
-            voxel = Some(VoxelSeat {
-                inputs: Vec::new(),
-                token_patch: None,
-            });
-        }
-        dit.voxel = voxel;
+        dit.voxel = (grids || !inputs.is_empty()).then_some(VoxelSeat { inputs });
 
         dit.pixels = trace
             .outputs
@@ -542,7 +522,6 @@ impl Dit {
         if stated.iter().all(Option::is_none) {
             return Ok(Vec::new());
         }
-        let patch = self.voxel.as_ref().and_then(|seat| seat.token_patch);
         // A guest row a lane the fire seats, its padding lanes too: a group's
         // mask walks every lane of it (`group_mask`), not only the fed ones.
         let seats = (lanes.iter())
@@ -555,9 +534,12 @@ impl Dit {
             let Some(guest) = guests.get_mut(row.source as usize) else {
                 continue;
             };
+            // A lane outside the token grid reads its rows as they are.
+            let patch = self.token_patches[row.class as usize];
             let clips = feeds
                 .get(row.source as usize)
                 .and_then(|feed| feed.clips)
+                .filter(|_| patch.is_some())
                 .map(|clips| clips.clips);
             *guest =
                 poem_exec::fire::guest_rows(row, clips, patch).map_err(poem_exec::Error::Fire)?;
@@ -649,7 +631,7 @@ impl Dit {
             ));
         }
         let mut grid = vec![0i32; clips_total * 4];
-        let mut token_grid = if seat.token_patch.is_some() {
+        let mut token_grid = if self.token_patches.iter().any(Option::is_some) {
             vec![0i32; clips_total * 4]
         } else {
             Vec::new()
@@ -676,6 +658,7 @@ impl Dit {
             }
             let mut voxel_row = i64::from(row.voxel_offset);
             let mut token_row = i64::from(row.row_offset);
+            let patch = self.token_patches[row.class as usize];
             for (c, [t, h, w]) in shot.clips.iter().enumerate() {
                 let clip = row.clip_offset as usize + c;
                 slots[clip] = feed.slot as i32;
@@ -686,10 +669,10 @@ impl Dit {
                     voxel_row as i32,
                 ]);
                 voxel_row += i64::from(*t) * i64::from(*h) * i64::from(*w);
-                if let Some(p) = seat.token_patch {
+                if let Some(p) = patch {
                     if p.contains(&0) || t % p[0] != 0 || h % p[1] != 0 || w % p[2] != 0 {
                         return Err(program(format!(
-                            "lane {}: a clip's box {:?} does not divide by the plan's token \
+                            "lane {}: a clip's box {:?} does not divide by its class's token \
                              patch {p:?}",
                             row.source,
                             [t, h, w]
@@ -705,11 +688,7 @@ impl Dit {
                     token_row += i64::from(tt) * i64::from(th) * i64::from(tw);
                 }
             }
-            // A lane whose class reads no token grid is one row (a VAE's).
-            if seat.token_patch.is_some()
-                && row.rows != 1
-                && token_row > i64::from(row.row_offset) + i64::from(row.rows)
-            {
+            if token_row > i64::from(row.row_offset) + i64::from(row.rows) {
                 return Err(program(format!(
                     "lane {}: its {} token rows are fewer than its clips' patches",
                     row.source, row.rows
