@@ -164,6 +164,28 @@ mod tests {
         }
     }
 
+    /// A routed product a release computes over quantized activations is
+    /// served over its bf16 ones: NVFP4's, whose static input scales go
+    /// unread, as an MXFP4 release's.
+    #[test]
+    fn a_routed_product_over_quantized_activations_has_a_kernel() {
+        for name in [
+            "qwen3_moe(size=30b_a3b)-nvfp4-kv-bf16",
+            "deepseek4(size=v4_flash)-mxfp4-kv-bf16",
+        ] {
+            let model = poem_compiler::catalog::parse(name).expect("the catalog holds it");
+            let trace = poem_exec::metal::a16(model.trace(poem_ir::Platform::Metal));
+            let routed = trace.nodes.iter().filter(|node| {
+                let op = &node.op;
+                matches!(op, poem_ir::Operation::Linear(op) if op.name() == "linear.indexed_matmul")
+            });
+            let lacks: Vec<_> = routed
+                .filter_map(|node| poem_exec::metal::lacks(&trace, node))
+                .collect();
+            assert!(lacks.is_empty(), "{name}: {lacks:?}");
+        }
+    }
+
     /// The ops of `name` that one of the two says lack a kernel.
     fn unlike(name: &str) -> Vec<String> {
         let model = poem_compiler::catalog::parse(name).expect("the catalog holds it");
