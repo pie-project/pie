@@ -35,7 +35,7 @@ pub(crate) fn admit(trace: &Trace) -> Result<()> {
 /// The nodes of `trace` whose own dispatch says no kernel here runs them, or
 /// none at their element. Each is dispatched over a fire that stages nothing
 /// and an encode that launches nothing, its operands at their declared widths
-/// and elements; a `Backend` refusal is of what this fire leaves out (a
+/// and elements and the rows of one token, lane and clip; a `Backend` refusal is of what this fire leaves out (a
 /// cache's pool, a segment list), and says nothing of the kernels.
 fn without_a_kernel(trace: &Trace) -> Result<Vec<(usize, KernelError)>> {
     let width = |dims: &[u64]| u32::try_from(dims.iter().product::<u64>()).unwrap_or(u32::MAX);
@@ -44,8 +44,15 @@ fn without_a_kernel(trace: &Trace) -> Result<Vec<(usize, KernelError)>> {
             .map(|decl| match (&decl.def, &decl.ty) {
                 (Def::Op(_) | Def::Merge(_), Ty::Tensor { shape, dtype }) => {
                     let sizes: Vec<u64> = (shape.iter())
-                        .map(|dim| match dim {
-                            Dim::Const(n) => *n,
+                        .map(|dim| match *dim {
+                            Dim::Const(n) => n,
+                            Dim::TokensTimes(n) => u64::from(n),
+                            Dim::LanesPlus(n) | Dim::ImagesPlus(n) | Dim::ClipsPlus(n) => {
+                                1 + u64::from(n)
+                            }
+                            Dim::VoxelsScaled(num, den) | Dim::Ragged { num, den, .. } => {
+                                u64::from(num.div_ceil(den))
+                            }
                             _ => 1,
                         })
                         .collect();
