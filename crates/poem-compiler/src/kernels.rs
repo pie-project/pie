@@ -1047,6 +1047,7 @@ mod tests {
                         call.attrs.insert("pw".into(), BoundAttr::U32(0));
                         call.attrs.insert("causal".into(), BoundAttr::Bool(false));
                         call.attrs.insert("replicate".into(), BoundAttr::U32(0));
+                        call.attrs.insert("reflect".into(), BoundAttr::U32(0));
                         call.attrs.insert("dt".into(), BoundAttr::U32(1));
                         call.attrs.insert("dh".into(), BoundAttr::U32(1));
                         call.attrs.insert("dw".into(), BoundAttr::U32(1));

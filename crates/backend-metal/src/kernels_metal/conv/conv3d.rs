@@ -221,6 +221,9 @@ pub fn conv3d(
             stated(OP, conv.dilation[1])?.arg(),
             stated(OP, conv.dilation[2])?.arg(),
             i32::from(conv.depthwise).arg(),
+            poem_ir::PadMode::reflecting(conv.pad_mode)
+                .cast_signed()
+                .arg(),
         ],
     )
 }
