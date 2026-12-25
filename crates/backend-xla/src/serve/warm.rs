@@ -527,6 +527,7 @@ impl Shell {
                 }
             }
         }
+        let (mut parts, mut shapes) = self.within_context(parts, shapes);
         // The buffered treatment of every shape the step set states buffered
         // (a lane of it buffers its recurrent rows: a stop string's, a beam's
         // or a draft's, or a decode's run-ahead under the lagged fold): its
@@ -592,6 +593,52 @@ impl Shell {
             shapes.extend(twins);
         }
         Ok(Some((parts, shapes)))
+    }
+
+    /// The ladder with no lane past the context, as no fire serves one: a
+    /// prompt past it lies in as few lanes as hold its rows, evenly. A shape
+    /// whose lanes then take no canonical layout is one no fire forms.
+    fn within_context(&self, parts: Vec<(&'static str, usize)>, shapes: Vec<Vec<Want>>) -> Ladder {
+        let context = self.lane_rows();
+        let classes = &self.compiled.classes;
+        let laid = |shape: &[Want]| {
+            let lanes: Option<Vec<_>> = shape
+                .iter()
+                .map(|w| Some((classes.class_of(w.word & classes.mask)?, w.word, w.rows)))
+                .collect();
+            let rows = shape.iter().map(|w| w.rows).sum();
+            lanes.is_some_and(|lanes| self.canonical_layout(&lanes, rows, None).is_some())
+        };
+        let mut within: Ladder = (Vec::with_capacity(parts.len()), Vec::new());
+        for (at, shape) in shapes.into_iter().enumerate() {
+            for &(name, _) in parts.iter().filter(|part| part.1 == at) {
+                within.0.push((name, within.1.len()));
+            }
+            if shape.iter().all(|w| w.rows <= context) {
+                within.1.push(shape);
+                continue;
+            }
+            let shape: Vec<Want> = shape
+                .iter()
+                .flat_map(|w| {
+                    let n = w.rows.div_ceil(context).max(1);
+                    (0..n).map(move |i| Want {
+                        rows: w.rows / n + u32::from(i < w.rows % n),
+                        ..*w
+                    })
+                })
+                .collect();
+            if laid(&shape) {
+                within.1.push(shape);
+            }
+        }
+        within
+    }
+
+    /// The most rows a lane of this load holds, its context in whole pages.
+    pub(super) fn lane_rows(&self) -> u32 {
+        let paging = self.paging();
+        paging.pages_per_slot.max(1) * paging.page_size.max(1)
     }
 
     pub fn prewarm(&mut self) -> Result<usize> {
@@ -1292,6 +1339,7 @@ impl Shell {
             } else {
                 stated.prompt_lanes.hi.min(self.prefill_lanes())
             };
+            let lane_rows = stated.lane_rows.hi.min(self.lane_rows());
             for n in stated.prompt_lanes.lo.max(1)..=widest {
                 // a fire's lanes are the load's at most
                 let most = self.budgets.tokens.max_lanes.saturating_sub(n);
@@ -1314,7 +1362,7 @@ impl Shell {
                                 || !(stated.rows.lo..=stated.rows.hi).contains(&r)
                                 || !(stated.prompt_rows.lo..=stated.prompt_rows.hi).contains(&p)
                                 || p < n * stated.lane_rows.lo.max(2)
-                                || p > n * stated.lane_rows.hi
+                                || p > n * lane_rows
                             {
                                 continue;
                             }

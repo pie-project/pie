@@ -59,9 +59,7 @@ impl Shell {
             .max_lanes
             .min(self.held.len() as u32)
             .max(1);
-        let page = self.paging().page_size.max(1);
-        let pages = self.paging().pages_per_slot.max(1);
-        let context = pages * page;
+        let context = self.lane_rows();
         let mut sets: Vec<(u32, u32)> = Vec::new();
         self.sizing = Some(0);
         self.stage_all = self.streams_experts();
@@ -102,7 +100,14 @@ impl Shell {
                 words.iter().find(|w| !w.1 && w.2).map(|w| w.0),
             );
             if let (Some(decode_word), Some(prompt_word)) = masked_words {
-                let lanes = rung.min(lanes_cap);
+                // Lanes that all together hold fewer rows than the rung leave
+                // a seat for the lane that pads it.
+                let seats = if u64::from(lanes_cap) * u64::from(context) < u64::from(rung) {
+                    lanes_cap - 1
+                } else {
+                    lanes_cap
+                };
+                let lanes = rung.min(seats);
                 if lanes > 1 {
                     match self.stage_widest(
                         prompt_word,
@@ -155,19 +160,27 @@ impl Shell {
     ) -> Result<u32> {
         let slots = self.held.len().max(1) as u32;
         let page = self.paging().page_size.max(1);
-        // A mixed fire (`beside`: its decodes' word): every lane but the
-        // last a decode of one row, the last the rung's other rows.
-        let rows: Vec<u32> = (0..lanes)
-            .map(|at| {
-                if decode || (beside.is_some() && at + 1 < lanes) {
-                    1
-                } else if beside.is_some() {
-                    rung.saturating_sub(lanes - 1).max(1)
-                } else {
-                    rung / lanes + u32::from(at < rung % lanes)
-                }
-            })
-            .collect();
+        // No lane holds more rows than the context. A mixed fire (`beside`:
+        // its decodes' word) is decodes of one row, then the prompts the
+        // rung's other rows take, as few as hold them.
+        let rows: Vec<u32> = if decode {
+            vec![1; lanes as usize]
+        } else if beside.is_some() {
+            let mut left = rung.saturating_sub(lanes);
+            let mut rows: Vec<u32> = (0..lanes)
+                .map(|_| {
+                    let more = left.min(context - 1);
+                    left -= more;
+                    1 + more
+                })
+                .collect();
+            rows.reverse();
+            rows
+        } else {
+            (0..lanes)
+                .map(|at| (rung / lanes + u32::from(at < rung % lanes)).min(context))
+                .collect()
+        };
         // The most rows a fire reads out, the store's (`readout_store_rows`),
         // shared over the lanes: each reads out its last rows up to its
         // share, so the widest fire reads out what a served one can and no
@@ -184,7 +197,6 @@ impl Shell {
         let owned: Vec<(Vec<u32>, Vec<u32>, crate::store::Scratch, Option<Masking>)> = rows
             .iter()
             .map(|&n| {
-                let n = n.min(context);
                 (
                     vec![0; n as usize],
                     (n.saturating_sub(share)..n).collect(),
@@ -230,7 +242,7 @@ impl Shell {
                 seats
                     .iter()
                     .map(|&(id, per_lane, row)| {
-                        let count = if per_lane { 1 } else { n.min(context) as usize };
+                        let count = if per_lane { 1 } else { n as usize };
                         (id, vec![0u8; count * row])
                     })
                     .collect()
@@ -252,7 +264,7 @@ impl Shell {
             .enumerate()
             .map(|(lane, &n)| TokenFeed {
                 lane,
-                at: vec![(0, 0); n.min(context) as usize],
+                at: vec![(0, 0); n as usize],
             })
             .collect();
         let seated: Vec<Seated<'_>> = owned
@@ -261,7 +273,9 @@ impl Shell {
             .zip(verbs.iter().zip(&feeds))
             .map(|((at, (tokens, readout, scratch, mask)), (verb, inputs))| {
                 let word = match beside {
-                    Some(decode_word) if at + 1 < lanes as usize => decode_word,
+                    Some(decode_word) if tokens.len() == 1 && at + 1 < lanes as usize => {
+                        decode_word
+                    }
                     _ => word,
                 };
                 let mut seated = Seated::of(Lane {
