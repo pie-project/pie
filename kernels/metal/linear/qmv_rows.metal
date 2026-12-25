@@ -47,7 +47,7 @@ inline U load_vector(const device T* x, thread U* x_thread) {
   if (bits == 2) {
 
     for (int i = 0; i < values_per_thread; i += 8) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
           x[i + 6] + x[i + 7];
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 4.0f;
@@ -60,7 +60,7 @@ inline U load_vector(const device T* x, thread U* x_thread) {
     }
   } else if (bits == 4) {
     for (int i = 0; i < values_per_thread; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3];
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 16.0f;
       x_thread[i + 2] = x[i + 2] / 256.0f;
@@ -142,7 +142,7 @@ METAL_FUNC void qmv_rows_block_unpacked(
     U xsum = 0;
     #pragma clang loop unroll(full)
     for (int i = 0; i < values_per_thread; i += 4) {
-      xsum += xr[i] + xr[i + 1] + xr[i + 2] + xr[i + 3];
+      xsum += U(xr[i]) + xr[i + 1] + xr[i + 2] + xr[i + 3];
       xc[i] = xr[i];
       xc[i + 1] = xr[i + 1];
       xc[i + 2] = xr[i + 2];

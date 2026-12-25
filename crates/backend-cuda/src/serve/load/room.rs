@@ -966,6 +966,15 @@ pub(super) fn voxel_ledger(
 /// [`voxel_ledger`]'s slabs each as its take keys it: by name, and by the
 /// region (its index) or the stream (its index) that lays it; each slab a
 /// kernel runs in pieces of (`gemm::ADAPTIVE`) at what it needs to work.
+/// A side stream's slabs (those taken by stream or lane past the main
+/// stream) are counted at the widest fire that forks onto it
+/// ([`forking_fire`]), not at the ceilings: a fire wider, or one holding
+/// voxel or patch rows, runs in order on the main stream. A body recorded
+/// at that fire replays its slabs' addresses at fewer live rows, its takes
+/// checked only as it was recorded, so a slab laid on a side stream must
+/// need no more at fewer rows: each counted here does (the products' run
+/// grows with its rows and runs in pieces of what is laid, the products'
+/// workspace and the packs' scratch are the most at any rung up to it).
 pub(super) fn voxel_slabs(
     trace: &poem_ir::Trace,
     compiled: &CompiledModel,
@@ -978,6 +987,87 @@ pub(super) fn voxel_slabs(
     if budgets.voxels.is_none() {
         return std::collections::BTreeMap::new();
     }
+    let on_side = |&(_, laid, at): &(&'static str, crate::dispatch::Laid, u32)| {
+        !matches!(laid, crate::dispatch::Laid::Region) && at != 0
+    };
+    let mut slabs = slabs_at(trace, compiled, budgets, packs, kernels, snapshots, asked);
+    slabs.retain(|key, _| !on_side(key));
+    if let Some(side) = forking_fire(compiled, budgets) {
+        let forked = slabs_at(trace, compiled, &side, packs, kernels, snapshots, asked);
+        // (a kernel whose side-stream slab needs more at fewer rows would be
+        // replayed past what is laid: every narrower forking fire's is asked)
+        #[cfg(debug_assertions)]
+        for rung in side.tokens.buckets.iter().copied() {
+            if rung >= side.tokens.max_tokens || !forks_at(compiled, rung) {
+                continue;
+            }
+            let fewer = slabs_at(
+                trace,
+                compiled,
+                &fire_of(&side.tokens, rung),
+                packs,
+                kernels,
+                snapshots,
+                asked,
+            );
+            for (key, bytes) in fewer.into_iter().filter(|(key, _)| on_side(key)) {
+                let laid = forked.get(&key).copied().unwrap_or(0);
+                debug_assert!(
+                    bytes <= laid,
+                    "the side-stream slab {key:?} needs {bytes} bytes at {rung} rows, \
+                     past the {laid} laid at {} rows",
+                    side.tokens.max_tokens
+                );
+            }
+        }
+        slabs.extend(forked.into_iter().filter(|(key, _)| on_side(key)));
+    }
+    slabs
+}
+
+/// The budgets of the widest fire that forks onto the side streams, as
+/// the walk walks it ([`crate::record::walked_schedules`]): one holding
+/// no voxel or patch rows, at the widest bucket of `budgets` a fire of
+/// which forks; `None` where none does.
+fn forking_fire(compiled: &CompiledModel, budgets: &Budgets) -> Option<Budgets> {
+    let tokens = &budgets.tokens;
+    let bucket = (std::iter::once(tokens.max_tokens).chain(tokens.buckets.iter().copied()))
+        .filter(|&bucket| bucket <= tokens.max_tokens)
+        .filter(|&bucket| forks_at(compiled, bucket))
+        .max()?;
+    Some(fire_of(tokens, bucket))
+}
+
+/// Whether the walk walks a fire of `bucket` rows holding no voxel or
+/// patch rows forked.
+fn forks_at(compiled: &CompiledModel, bucket: u32) -> bool {
+    let key = crate::record::BodyKey {
+        bucket,
+        media: false,
+        ..crate::record::BodyKey::default()
+    };
+    crate::record::walked_schedules(compiled, &key).contains(&true)
+}
+
+/// The budgets of a fire of `bucket` rows of `tokens`' ladder.
+fn fire_of(tokens: &Budget, bucket: u32) -> Budgets {
+    let mut side = tokens.clone();
+    side.max_tokens = bucket;
+    side.max_lanes = side.max_lanes.min(bucket);
+    side.buckets.retain(|&rung| rung <= bucket);
+    Budgets::of(side)
+}
+
+/// [`voxel_slabs`]'s slabs, every one counted at the fires of `budgets`.
+fn slabs_at(
+    trace: &poem_ir::Trace,
+    compiled: &CompiledModel,
+    budgets: &Budgets,
+    packs: &crate::plugins::LoadedPacks,
+    kernels: Kernels,
+    snapshots: u32,
+    asked: &Asked,
+) -> std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64> {
     #[cfg(feature = "device")]
     {
         use crate::dispatch::Laid;
@@ -1225,7 +1315,7 @@ pub(super) fn voxel_slabs(
     }
     #[cfg(not(feature = "device"))]
     {
-        let _ = (trace, compiled, packs, kernels, snapshots, asked);
+        let _ = (trace, compiled, budgets, packs, kernels, snapshots, asked);
         std::collections::BTreeMap::new()
     }
 }
@@ -1603,6 +1693,52 @@ mod refit_tests {
 mod slab_tests {
     use super::unpriced_slabs;
 
+    /// A side stream's slabs are priced at the widest fire that forks onto
+    /// it, as the walk walks it: no voxel or patch rows, at the widest
+    /// bucket within `dag_streams_until` (one past it runs in order), or at
+    /// the top where nothing bounds it; none where no fire forks.
+    #[test]
+    fn a_side_stream_is_priced_at_the_widest_fire_that_forks_onto_it() {
+        let source = poem_compiler::testing::sized_source("hunyuan_video.poem")
+            .expect("the miniature's sizes");
+        let trace = poem_compiler::catalog::open_spelled(&source, "hunyuan_video(size=mini)")
+            .unwrap_or_else(|why| panic!("{}", why.0))
+            .trace(
+                "hunyuan_video_mini",
+                poem::Platform::Cuda,
+                &poem::star::Knobs::default(),
+            )
+            .unwrap_or_else(|why| panic!("{why:#}"));
+        let ladder = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4)
+            .expect("the program reads voxels");
+        let mut tokens = poem_compiler::Budget::new(4, 2048);
+        tokens.buckets = vec![8, 64, 65, 2048];
+        let budgets = poem_compiler::Budgets::of(tokens).with_voxels(ladder);
+        let side = |dag_streams: bool, until: u32| {
+            let profile = poem_compiler::DeviceProfile {
+                dag_streams,
+                dag_streams_until: until,
+                ..poem_compiler::DeviceProfile::default()
+            };
+            let compiled =
+                poem_compiler::compile_axes(&trace, &budgets, &profile).expect("the plan bakes");
+            super::forking_fire(&compiled, &budgets)
+        };
+        let bounded = side(true, 64).expect("a fire of 64 tokens forks");
+        assert_eq!(
+            (bounded.tokens.max_tokens, bounded.tokens.buckets.as_slice()),
+            (64, [8, 64].as_slice()),
+            "the widest within the bound, not the one past it"
+        );
+        assert!(
+            bounded.voxels.is_none() && bounded.patches.is_none(),
+            "a fire forking holds no voxel or patch rows"
+        );
+        let unbounded = side(true, 0).expect("every bucket forks");
+        assert_eq!(unbounded.tokens.max_tokens, 2048);
+        assert!(unbounded.voxels.is_none());
+    }
+
     /// A debug build holds a slab the ledger prices to its count, and only
     /// those: one no stated scratch names (a ROCm kernel's own) is laid at
     /// the walk's ask and warned of, not a miscount.
@@ -1855,7 +1991,13 @@ mod slab_tests {
                 let compiled = poem_compiler::compile_axes(&trace, &budgets, &profile)
                     .unwrap_or_else(|why| panic!("{}: {why}", row.name));
                 assert!(
-                    !crate::record::forks(&compiled, until + 1, &[]),
+                    !crate::record::forks(
+                        &compiled,
+                        &crate::record::BodyKey {
+                            bucket: until + 1,
+                            ..Default::default()
+                        }
+                    ),
                     "{}: a fire past {until} rows runs in order",
                     row.name
                 );

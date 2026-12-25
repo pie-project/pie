@@ -1,4 +1,5 @@
 pub mod arena;
+mod digests;
 #[cfg(feature = "import")]
 pub mod iq_grid;
 pub mod sink;

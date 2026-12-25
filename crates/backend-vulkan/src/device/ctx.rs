@@ -2302,6 +2302,7 @@ impl Context {
             copies: std::cell::RefCell::new(Vec::new()),
             baked: std::cell::RefCell::new(std::collections::hash_map::DefaultHasher::new()),
             picks: std::cell::RefCell::new(std::collections::hash_map::DefaultHasher::new()),
+            kernels: std::cell::RefCell::new(std::collections::hash_map::DefaultHasher::new()),
             lay_only: false,
         })
     }
@@ -2733,6 +2734,9 @@ pub struct Frame {
     /// ([`Frame::pick`]).
     picks: std::cell::RefCell<std::collections::hash_map::DefaultHasher>,
 
+    /// The kernels its dispatches run, alone ([`Frame::pick_kernel`]).
+    kernels: std::cell::RefCell<std::collections::hash_map::DefaultHasher>,
+
     /// Lays the block alone ([`Context::frame_lay`]).
     lay_only: bool,
 }
@@ -3015,6 +3019,7 @@ impl Frame {
             copies: std::mem::take(&mut *self.copies.borrow_mut()),
             image: self.block.borrow_mut().take_image().seal(),
             picks: self.picks.borrow().finish(),
+            kernels: self.kernels.borrow().finish(),
             cuts: self.cuts(),
             room_pasts: self.room_pasts.borrow().clone(),
         }
@@ -3041,6 +3046,12 @@ impl Frame {
     /// lay-only walk's picks name the family whose fill it lays.
     pub(crate) fn pick(&self, what: &impl std::hash::Hash) {
         what.hash(&mut *self.picks.borrow_mut());
+    }
+
+    /// Folds a dispatch's kernel alone into the frame's kernels: two walks
+    /// alike in them whose picks differ push other scalars to one kernel.
+    pub(crate) fn pick_kernel(&self, key: &impl std::hash::Hash) {
+        key.hash(&mut *self.kernels.borrow_mut());
     }
 
     /// A lay-only frame ([`Context::frame_lay`]).
@@ -3969,6 +3980,7 @@ impl Frame {
             groups: std::mem::take(&mut *self.groups.borrow_mut()),
             copies: std::mem::take(&mut *self.copies.borrow_mut()),
             picks: self.picks.borrow().finish(),
+            kernels: self.kernels.borrow().finish(),
             indirect: self.indirect.clone(),
             indirect_all: true,
         })
@@ -4019,6 +4031,8 @@ pub struct Fill {
     pub room_pasts: Vec<u64>,
     /// The walk's picks ([`Frame::pick`]).
     pub picks: u64,
+    /// The walk's kernels ([`Frame::pick_kernel`]).
+    pub kernels: u64,
 }
 
 pub struct Kept {
@@ -4040,6 +4054,7 @@ pub struct Kept {
 
     copies: Vec<[u32; 3]>,
     picks: u64,
+    kernels: u64,
 
     indirect: Option<Arc<Vec<bool>>>,
 
@@ -4170,6 +4185,12 @@ impl Kept {
     #[must_use]
     pub fn picks(&self) -> u64 {
         self.picks
+    }
+
+    /// The walk's kernels ([`Frame::pick_kernel`]).
+    #[must_use]
+    pub fn kernels(&self) -> u64 {
+        self.kernels
     }
 
     /// Each readout copy's mark (its most rows), in order.

@@ -14,6 +14,9 @@ pub struct SchedulerLimits {
     pub max_context: usize,
     /// The rows one prefill fire takes best (0: up to `max_forward_tokens`).
     pub prefill_rows: usize,
+    /// The rows a prompt's piece takes beside other requests (0: the step
+    /// builder's own, [`::engine::FireLimits::beside_rows`]).
+    pub beside_rows: usize,
     /// The most lanes a step of prompts only (no lane decoding) carries
     /// (0: as many as `max_forward_requests`), what the engine holds a body
     /// for ([`::engine::FireLimits::prefill_lanes`]).
@@ -495,6 +498,7 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
                 max_page_refs: 256,
                 max_context: 2048,
                 prefill_rows: 0,
+                beside_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: 0,
                 max_plane_readouts: 0,

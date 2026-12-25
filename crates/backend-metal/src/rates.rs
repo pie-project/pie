@@ -704,6 +704,7 @@ pub fn at_load(
                 rates: measure_keys(device, measure_chip, &lacked, &mut say)?,
                 unsettled: false,
                 throttled: None,
+                contended: None,
             })
         },
     )

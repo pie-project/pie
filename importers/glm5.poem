@@ -1,13 +1,14 @@
-# How a release of GLM-5 or GLM-5.3 is read onto the program
-# `models/glm5.poem` makes: Transformers' names, each expert's projections a
+# How a release of GLM-5, GLM-5.3 or GLM-5.4 is read onto the program
+# `models/glm5.poem` makes: Transformers' names (GLM-5.4's under
+# `model.language_model.`, its loop's gates apart from it), each expert's projections a
 # tensor of their own, GLM-5.3's draft head the layer after the last: bf16,
-# the release's 128-square block FP8 (`*_scale_inv`), or ModelOpt's export
+# the release's 128-square block FP8 or, GLM-5.4's, MXFP8 (`*_scale_inv`), or ModelOpt's export
 # (attention and shared experts bf16, the dense MLP per-tensor e4m3, the
 # routed experts NVFP4). Each weight is read under its canonical name, the
 # path of its field in the model's state.
 
 load("../models/glm5.poem", "config")
-load("./lib/codec.poem", "bank", "cuts_layers", "layer_after", "dequantized", "kept", "land", "read_tensor", "read_weight", "notes_leaf", "told")
+load("./lib/codec.poem", "bank", "cuts_experts", "cuts_layers", "layer_after", "dequantized", "kept", "land", "read_cut", "read_tensor", "read_weight", "notes_leaf", "told")
 load("./lib/rope.poem", "turns_at")
 
 def named(a, at):
@@ -48,23 +49,23 @@ def read_experts(b, w, names, part = None):
     else:
         land(b, w, concat(0, [dequantized(b, name).transmute([1] + w.shape[1:], raw(dtype.bf16)) for name in names]))
 
-def read_moe(b, at, f, part = None):
-    read_tensor(b, f.router, at("mlp.gate.weight"), part = part)
+def read_moe(b, at, f, cut, part = None):
+    read_cut(b, f.router, at("mlp.gate.weight"), cut, part = part)
     if f.bias != None:
-        read_tensor(b, f.bias, at("mlp.gate.e_score_correction_bias"), part = part)
+        read_cut(b, f.bias, at("mlp.gate.e_score_correction_bias"), cut, part = part)
     for w, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
         read_experts(b, w, [at("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(w.shape[0])], part = part)
     for w, leaf in [(f.shared.gate, "gate_proj"), (f.shared.up, "up_proj"), (f.shared.down, "down_proj")]:
         read_weight(b, w, at("mlp.shared_experts.{}.weight".format(leaf)), quantized = "widen", part = part)
 
-def read_mtp(b, s, hidden, cut):
+def read_mtp(b, s, root, hidden, cut):
     """GLM-5.3's draft head, the layer after the release's last, as the part
     `mtp`: its fused `eh_proj` dequantized and cut in two."""
     if not hasattr(s, "mtp"):
         return
     m = s.mtp
-    draft = layer_after(lambda i, leaf: "model.layers.{}.{}".format(i, leaf), "eh_proj.weight", len(s.layers), cut)
-    at = lambda tail: "model.layers.{}.{}".format(draft, tail)
+    draft = layer_after(lambda i, leaf: root + "layers.{}.{}".format(i, leaf), "eh_proj.weight", len(s.layers), cut.layers)
+    at = lambda tail: root + "layers.{}.{}".format(draft, tail)
     t = lambda w, name: read_tensor(b, w, at(name), part = "mtp")
     t(m.pre_fc.embedding.w if m != None else None, "enorm.weight")
     t(m.pre_fc.hidden.w if m != None else None, "hnorm.weight")
@@ -85,39 +86,43 @@ def read_mtp(b, s, hidden, cut):
         return
     for w, name in named(m.attn, at):
         read_weight(b, w, name, quantized = "widen", part = "mtp")
-    read_moe(b, at, m.mlp, part = "mtp")
+    read_moe(b, at, m.mlp, cut.experts, part = "mtp")
     t(m.norm.w, "shared_head.norm.weight")
 
-def read(b, s, cut):
-    read_tensor(b, s.embed, "model.embed_tokens.weight")
-    read_tensor(b, s.final_norm.w, "model.norm.weight")
+def read(b, s, root, cut):
+    read_tensor(b, s.embed, root + "embed_tokens.weight")
+    read_tensor(b, s.final_norm.w, root + "norm.weight")
     read_tensor(b, s.head, "lm_head.weight")
+    for p, gate in enumerate(getattr(s, "damp", [])):
+        read_tensor(b, gate.w, "loop_region_gate_1_{}.weight".format(p))
+        read_tensor(b, gate.bias, "loop_region_gate_1_{}.bias".format(p))
     for l, layer in enumerate(s.layers):
-        at = lambda tail: "model.layers.{}.{}".format(l, tail)
+        at = lambda tail: root + "layers.{}.{}".format(l, tail)
         read_tensor(b, layer.attn_norm.w, at("input_layernorm.weight"))
         read_tensor(b, layer.mlp_norm.w, at("post_attention_layernorm.weight"))
         for w, name in named(layer.attn, at):
             read_weight(b, w, name, quantized = "widen")
         f = layer.mlp
         if hasattr(f, "router"):
-            read_moe(b, at, f)
+            read_moe(b, at, f, cut.experts)
         else:
             read_weight(b, f.gate, at("mlp.gate_proj.weight"), quantized = "widen")
             read_weight(b, f.up, at("mlp.up_proj.weight"), quantized = "widen")
             read_weight(b, f.down, at("mlp.down_proj.weight"), quantized = "widen")
-    read_mtp(b, s, s.final_norm.w.shape[0], cut)
+    read_mtp(b, s, root, s.final_norm.w.shape[0], cut)
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    root = "model.language_model." if c.passes > 1 else "model."
     return [checkpoint(
         "hf",
         told = told,
-        recognizes = lambda ckpt: has("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
+        recognizes = lambda ckpt: has(root + "layers.0.self_attn.kv_a_proj_with_mqa.weight"),
         # DeepSeek-V3.2 stores the same names, and GLM-5 the same names
         # at GLM-5.3's extents: the configuration tells them.
         states = turns_at(c.theta),
-        extra = lambda b, s: read(b, s, cuts_layers(m)),
+        extra = lambda b, s: read(b, s, root, struct(layers = cuts_layers(m), experts = cuts_experts(m))),
     )]

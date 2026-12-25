@@ -1,0 +1,233 @@
+# MECT-B2, a speaker encoder: a clip's log-mel read as a picture of frames by
+# bands through residual blocks of depthwise-separable convolutions, each
+# block's frames then through one small transformer layer, into what the voice
+# is (`embed` channels). Its dimensions `c`: `mels`, `channels`, `hidden`,
+# `heads`, `experts`, `pos_taps`, `bottleneck`, `embed`, `eps`, `seconds` and
+# `stages`, each a list of blocks `(convolutions, channels, band stride,
+# frame stride, expansion)`. A block's channels by its bands are always
+# `channels * mels`: `wide(c)`.
+#
+# Two readings: `clip.speaker` over the clip's frames, each frame's channels
+# and their scores, by which the host pools the clip into each channel's
+# weighted mean and deviation; and `clip.voice` over those.
+
+load("//lib/conformer.poem", "FRAMES_A_SECOND", "relu")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
+
+def wide(c):
+    return c.channels * c.mels
+
+def batch_norm(dim):
+    """A BatchNorm at its running moments, the variance's reciprocal root held."""
+    s = struct(
+        weight = weight([dim], dtype.f32),
+        bias = weight([dim], dtype.f32),
+        mean = weight([dim], dtype.f32),
+        rstd = weight([dim], dtype.f32),
+    )
+
+    def forward(s, x):
+        return ((x.cast(dtype.f32) - s.mean) * s.rstd * s.weight + s.bias).cast(x.dtype)
+
+    return module(s, forward)
+
+def picked(x, cols, of):
+    """`x`'s columns `of(i)` for `i` under `cols`, `of` arithmetic on `i`."""
+    return x.gather_cols(of(iota_like(x.cast(dtype.f32), cols)))
+
+def grouped_conv(dim, group, stride):
+    """A 3x3 convolution of `dim` channels in groups of `group`: `group`
+    depthwise ones, each over the channels turned by one more in their
+    group, summed. An axis it strides is even: the cell past its end that
+    the release pads is never read."""
+    back = [1 if by == 1 else 0 for by in stride]
+    shape = conv([1, 3, 3], [1, stride[0], stride[1]], [0, 1, 1], pad_back = [0] + back, depthwise = True)
+    s = struct(turns = [conv3d(1, dim, 9, dtype.bf16) for _ in range(group)])
+
+    def forward(s, x, grid):
+        if group == 1:
+            return s.turns[0](x, grid, shape)
+        total, to = None, None
+        for n, turn in enumerate(s.turns):
+            y, to = turn(picked(x, dim, lambda i: i - i % group + n), grid, shape)
+            y = y.cast(dtype.f32)
+            total = y if total == None else total + y
+        return total.cast(x.dtype), to
+
+    return module(s, forward)
+
+def residual_block(dim_in, dim, stride):
+    each = dim // dim_in
+    every = stride[0] * stride[1]
+    s = struct(
+        conv1 = grouped_conv(dim, 1, stride),
+        point1 = linear(dim, dim, dtype.bf16, bias = dtype.f32),
+        norm1 = batch_norm(dim),
+        conv2 = grouped_conv(dim, each, (1, 1)),
+        point2 = linear(dim, dim, dtype.bf16, bias = dtype.f32),
+        norm2 = batch_norm(dim),
+        shortcut = linear(dim_in, dim, dtype.bf16) if stride != (1, 1) or each > 1 else None,
+        shortcut_norm = batch_norm(dim) if stride != (1, 1) or each > 1 else None,
+    )
+
+    def forward(s, x, grid):
+        residual = x
+        if s.shortcut != None:
+            if every > 1:
+                # The first cell of each it strides over.
+                residual, _ = ops.conv.pixel_unshuffle(x, grid, [1, stride[0], stride[1]])
+                residual = picked(residual, dim_in, lambda i: i * every)
+            residual = s.shortcut_norm(s.shortcut(residual))
+        # Each channel is convolved into `each`, side by side.
+        y = picked(x, dim, lambda i: (i - i % each) * (1.0 / each)) if each > 1 else x
+        y, grid = s.conv1(y, grid)
+        y = relu(s.norm1(s.point1(y)))
+        y, grid = s.conv2(y, grid)
+        y = relu(s.norm2(s.point2(y)))
+        return residual_add(y, residual), grid
+
+    return module(s, forward)
+
+def soft_experts(hidden, experts):
+    """Every expert's projection, activated and mixed by a softmax gate."""
+    s = struct(
+        gate = linear(hidden, experts, dtype.bf16),
+        experts = linear(hidden, experts * hidden, dtype.bf16),
+        out = linear(hidden, hidden, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, x):
+        share = s.gate(x).cast(dtype.f32)
+        share = (share - ops.elemwise.reduce_max_row(share)).exp()
+        share = ops.gather.split_cols(share / share.sum_row(), [1] * experts)
+        each = ops.gather.split_cols(ops.elemwise.gelu(s.experts(x), True).cast(dtype.f32), [hidden] * experts)
+        mixed = each[0] * share[0]
+        for e, by in zip(each[1:], share[1:]):
+            mixed = mixed + e * by
+        return s.out(ops.elemwise.gelu(mixed.cast(x.dtype), True))
+
+    return module(s, forward)
+
+def frame_layer(c):
+    """A post-norm transformer layer in which every frame reads every other."""
+    hd = c.hidden // c.heads
+    s = struct(
+        q = linear(c.hidden, c.hidden, dtype.bf16, bias = dtype.f32),
+        k = linear(c.hidden, c.hidden, dtype.bf16, bias = dtype.f32),
+        v = linear(c.hidden, c.hidden, dtype.bf16, bias = dtype.f32),
+        o = linear(c.hidden, c.hidden, dtype.bf16, bias = dtype.f32),
+        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        mlp = soft_experts(c.hidden, c.experts),
+        mlp_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+    )
+
+    def forward(s, y, csr):
+        scale = f32(1.0 / f32(sqrt(hd)))
+        o = ops.attn.ragged(s.q(y), s.k(y), s.v(y), csr, csr, hd, scale, group_block_diagonal())
+        y = s.attn_norm(residual_add(s.o(o), y))
+        return s.mlp_norm(residual_add(s.mlp(y), y))
+
+    return module(s, forward)
+
+def to_frames(x, grid, channels, bands):
+    """A picture's rows as a row a frame, its bands' channels band after band."""
+    x, grid = ops.conv.pixel_unshuffle(x, grid, [1, 1, bands])
+    # (the unshuffle lays them channel after channel)
+    return picked(x, channels * bands, lambda i: (i % channels) * bands + (i - i % channels) * (1.0 / channels)), grid
+
+def to_picture(x, grid, channels, bands):
+    """[`to_frames`] undone."""
+    x = picked(x, channels * bands, lambda i: (i % bands) * channels + (i - i % bands) * (1.0 / bands))
+    return ops.conv.pixel_shuffle(x, grid, [1, 1, bands])
+
+def mect_block(c, dim_in, spec):
+    count, dim, band_stride, frame_stride, expansion = spec
+    inner = dim * expansion
+    bands_in = wide(c) // dim_in
+    bands = wide(c) // dim
+    s = struct(
+        convs = [
+            residual_block(dim_in if i == 0 else inner, inner, (frame_stride, band_stride) if i == 0 else (1, 1))
+            for i in range(count)
+        ],
+        reduce = linear(inner, dim, dtype.bf16, bias = dtype.f32) if expansion > 1 else None,
+        reduce_norm = batch_norm(dim) if expansion > 1 else None,
+        down = linear(wide(c), c.hidden, dtype.bf16, bias = dtype.f32),
+        down_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        pos = conv3d(1, c.hidden, c.pos_taps, dtype.bf16, bias = dtype.f32),
+        pos_norm = batch_norm(c.hidden),
+        pos_out = linear(c.hidden, c.hidden, dtype.bf16, bias = dtype.f32),
+        layer = frame_layer(c),
+        up = linear(c.hidden, wide(c), dtype.bf16, bias = dtype.f32),
+    )
+    along = conv([1, c.pos_taps, 1], [1, 1, 1], [0, c.pos_taps // 2, 0], depthwise = True)
+
+    def forward(s, x, grid, frames, csrs):
+        residual, _ = to_frames(x, grid, dim_in, bands_in)
+        for block in s.convs:
+            x, grid = block(x, grid)
+        if s.reduce != None:
+            x = s.reduce_norm(s.reduce(x))
+        x, at = to_frames(x, grid, dim, bands)
+        y = s.down_norm(s.down(x))
+        y = residual_add(s.pos_out(ops.elemwise.gelu(s.pos_norm(s.pos(y, at, along)[0]), False)), y)
+        x = residual_add(s.up(s.layer(y, csrs[frame_stride])), x)
+        if frame_stride > 1:
+            x, _ = ops.conv.upsample_nearest(x, at, [1, frame_stride, 1], False)
+        x = residual_add(x, residual)
+        x, grid = to_picture(x, frames, dim, bands)
+        return x, grid
+
+    return module(s, forward)
+
+def mect(c):
+    """The speaker encoder of dimensions `c`."""
+    stages, dim = [], c.channels
+    for specs in c.stages:
+        blocks = []
+        for spec in specs:
+            blocks.append(mect_block(c, dim, spec))
+            dim = spec[1]
+        stages.append(blocks)
+    s = struct(
+        stem = conv3d(1, c.channels, 9, dtype.bf16, bias = dtype.f32),
+        stem_norm = batch_norm(c.channels),
+        stages = stages,
+        # Each stage's share of a channel, a softmax over the stages.
+        shares = [weight([wide(c)], dtype.f32) for _ in stages],
+        score1 = linear(wide(c), c.bottleneck, dtype.bf16, bias = dtype.f32),
+        score2 = linear(c.bottleneck, wide(c), dtype.bf16, bias = dtype.f32),
+        pooled_norm = batch_norm(2 * wide(c)),
+        voice = linear(2 * wide(c), c.embed, dtype.bf16),
+    )
+
+    def forward(s, clip, pooled):
+        x = clip.input("mel", dtype.bf16, "voxel", c.mels, rows = most(c.seconds * FRAMES_A_SECOND))
+        # A clip lies as one picture, `[1, frames, 1]`, and every block's is
+        # laid out of its own frames.
+        frames = clip.grid()
+        # A clip's rows where a block reads its frames alone, or in twos.
+        _, halves = ops.conv.pixel_unshuffle(x, frames, [1, 2, 1])
+        csrs = {1: clip.group_indptr_at(frames), 2: clip.group_indptr_at(halves)}
+        x, grid = ops.conv.pixel_shuffle(x, frames, [1, 1, c.mels])
+        x, grid = s.stem(x, grid, conv([1, 3, 3], [1, 1, 1], [0, 1, 1]))
+        x = s.stem_norm(x)
+        total, by = None, None
+        for blocks, specs, share in zip(s.stages, c.stages, s.shares):
+            for block in blocks:
+                x, grid = block(x, grid, frames, csrs)
+            dim = specs[-1][1]
+            each, _ = to_frames(x, grid, dim, wide(c) // dim)
+            each = each.cast(dtype.f32)
+            e = (each * 0.0 + share).exp()
+            total = each * e if total == None else total + each * e
+            by = e if by == None else by + e
+        mixed = total / by
+        output("hidden", mixed)
+        scores = s.score1(mixed.cast(dtype.bf16)).cast(dtype.f32).tanh().cast(dtype.bf16)
+        output("scores", s.score2(scores))
+        x = pooled.input("pooled", dtype.f32, "row", 2 * wide(c))
+        output("hidden", s.voice(s.pooled_norm(x).cast(dtype.bf16)))
+
+    return module(s, forward)

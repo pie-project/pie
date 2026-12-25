@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::codec::coded::Code;
 use crate::error::{Error, OrOverflow};
 pub use crate::types::Visibility;
 use crate::types::{Axis, DType, Encoding, QuantGranularity, RepackLayout, ScaleForm};
@@ -103,6 +104,14 @@ pub enum Expr {
     Sum {
         src: Box<Expr>,
         axes: Vec<u32>,
+    },
+    /// The values a release's own codes hold, read out as `to`: `src` its
+    /// first plane, `by` the others (each a declared tensor), `code` how.
+    Coded {
+        src: Box<Expr>,
+        by: Vec<Expr>,
+        code: Box<Code>,
+        to: Encoding,
     },
 }
 
@@ -456,16 +465,15 @@ pub fn resolve_extents(requested: &[i64], total: i64) -> Result<Vec<i64>, Error>
 impl Expr {
     /// Whether this reads its source's bytes as they are stored: a plane, or
     /// a run of one (a slice, a rank's share, an expert's slots), never a
-    /// re-encoding, a repack or a value the contract derives. A load maps
-    /// such a tensor out of the file; every other one lands through the
-    /// contract.
+    /// re-encoding, a repack, its rows gathered in another order or a value
+    /// the contract derives. A load maps such a tensor out of the file; every
+    /// other one lands through the contract.
     #[must_use]
     pub fn reads_as_stored(&self) -> bool {
         match self {
             Expr::Src(_) | Expr::SrcIndexed(_) => true,
             Expr::Slice { src, .. }
             | Expr::Stride { src, .. }
-            | Expr::Gather { src, .. }
             | Expr::Shard { src, .. }
             | Expr::Experts { src, .. }
             | Expr::Select { src, .. } => src.reads_as_stored(),
@@ -492,6 +500,7 @@ impl Expr {
             Expr::Bias { .. } => "Bias",
             Expr::Unary { .. } => "Unary",
             Expr::Sum { .. } => "Sum",
+            Expr::Coded { .. } => "Coded",
             Expr::SrcIndexed(_) => "SrcIndexed",
             Expr::Select { .. } => "Select",
         }
@@ -530,6 +539,7 @@ impl Expr {
                     }
             }
             Expr::Concat { parts, .. } => parts.iter().any(Expr::is_sharded),
+            Expr::Coded { src, by, .. } => src.is_sharded() || by.iter().any(Expr::is_sharded),
         }
     }
 
@@ -651,6 +661,17 @@ impl Expr {
         }
     }
 
+    /// The values this release plane's codes hold, read with the declared
+    /// tensors `by` ([`Expr::Coded`]).
+    pub fn coded(self, by: Vec<Expr>, code: Code, to: Encoding) -> Self {
+        Expr::Coded {
+            src: Box::new(self),
+            by,
+            code: Box::new(code),
+            to,
+        }
+    }
+
     pub fn bias(self, by: f32) -> Self {
         Expr::Bias {
             src: Box::new(self),
@@ -717,7 +738,8 @@ impl Expr {
             | Expr::Scale { .. }
             | Expr::Bias { .. }
             | Expr::Unary { .. }
-            | Expr::Sum { .. } => false,
+            | Expr::Sum { .. }
+            | Expr::Coded { .. } => false,
         }
     }
 
@@ -778,6 +800,12 @@ impl Expr {
             }
             Expr::Concat { parts, .. } => {
                 for part in parts {
+                    part.visit(seen);
+                }
+            }
+            Expr::Coded { src, by, .. } => {
+                src.visit(seen);
+                for part in by {
                     part.visit(seen);
                 }
             }
@@ -852,6 +880,12 @@ impl Expr {
                 src: boxed(src)?,
                 axes,
             },
+            Expr::Coded { src, by, code, to } => Expr::Coded {
+                src: boxed(src)?,
+                by: by.into_iter().map(f).collect::<Result<_, _>>()?,
+                code,
+                to,
+            },
             Expr::Cast { src, to, chunks } => Expr::Cast {
                 src: boxed(src)?,
                 to,
@@ -921,6 +955,7 @@ mod as_stored_tests {
                 tensor("renamed", Expr::src("stored")),
                 tensor("share", Expr::src("share").shard(0)),
                 tensor("cast", Expr::src("cast").transmute(to)),
+                tensor("turned", Expr::src("turned").gather(0, vec![0, 2, 1, 3])),
             ],
             ..ModelContract::default()
         };
@@ -932,5 +967,6 @@ mod as_stored_tests {
         assert!(contract.reads_as_stored("share"));
         assert!(contract.reads_as_stored("undeclared"));
         assert!(!contract.reads_as_stored("cast"));
+        assert!(!contract.reads_as_stored("turned"));
     }
 }

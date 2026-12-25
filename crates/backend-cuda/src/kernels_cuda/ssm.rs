@@ -39,6 +39,8 @@ pub enum FoldKernel {
     Kda {
         head_dim: u32,
     },
+    /// An n-gram window's.
+    NgramIds,
 }
 
 impl FoldKernel {
@@ -47,6 +49,7 @@ impl FoldKernel {
     pub fn load(self) -> Result<(), Error> {
         match self {
             FoldKernel::Conv1d => conv1d::fold_kernel(),
+            FoldKernel::NgramIds => super::gather::ngram_fold_kernel(),
             FoldKernel::GatedDelta => gdn_recurrent::fold_kernel(),
             FoldKernel::GatedDeltaProduct { state } => gdn_recurrent::product_fold_kernel(state)?,
             FoldKernel::Mamba2 { head_dim } => mamba2::fold_kernel(head_dim),

@@ -12,10 +12,12 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
 load("./lib/sizes.poem", "sized", "published")
 
-# Falcon's byte-level BPE: 65024 ids, `<|endoftext|>` among its first.
+# Falcon's byte-level BPE: 65024 ids, `<|endoftext|>` among its first, the
+# token its text ends on (`eos`).
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 65024,
     specials = {"<|endoftext|>": 11},
+    roles = {"eos": "<|endoftext|>"},
 )
 
 def falcon_attention(c, kv):

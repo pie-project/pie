@@ -35,7 +35,9 @@ def read_hf(b, s, c, p):
             read_wb(b, w.mlp.fc1, n("mlp.fc1"))
             read_wb(b, w.mlp.fc2, n("mlp.fc2"))
         b.read(w.ls2, n("layer_scale2.lambda1"))
-    read_wb(b, enc.layernorm, p + "layernorm")
+    # (an encoder read at its layers holds no last norm)
+    if enc.layernorm != None:
+        read_wb(b, enc.layernorm, p + "layernorm")
 
 def recognizes(c, p):
     """Whether the checkpoint holds this size's encoder under `p`: its

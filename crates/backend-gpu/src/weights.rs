@@ -303,7 +303,8 @@ impl<B: GpuApi> Weights<B> {
                 dense_device_mib = layout.tiers.device >> 20,
                 files = files.len(),
                 "the weight cache's planes keep their host copy in the checkpoint, read in \
-                 place from its mapped files; the budget decides which the pool seats"
+                 place from its mapped files; the budget decides which the pool seats, each \
+                 checked against its digests as it is; what a fire reads of the rest is not"
             );
             Some(Mapping::open(snapshot, &streaming.files, &files)?)
         } else {
@@ -755,6 +756,31 @@ struct Pairing {
     bits: u32,
 }
 
+/// Why no kernel here reads codes whose scales pair with them as `form`
+/// states; `None` where one does.
+fn unread(form: ScaleForm) -> Option<&'static str> {
+    Some(match form {
+        ScaleForm::RawE8M0 | ScaleForm::Bf16AffineFactors => return None,
+        ScaleForm::F32Factors => {
+            "wants its scales expanded to f32 factors, and every quantized \
+             point this shell stamps reads them in the width they are stored"
+        }
+        ScaleForm::E4m3TensorScaled => {
+            "is an NVFP4 bank (e4m3 scales under per-row tensor scales), and \
+             no point this shell stamps reads one; it serves on cuda"
+        }
+        ScaleForm::F32Tensor => {
+            "is an e4m3 table under one f32 scale, and no point this shell \
+             stamps reads one; it serves on cuda"
+        }
+        ScaleForm::F16Gains => {
+            "is an i4g32 or i8g32 bank (offset-binary codes under f16 gains), \
+             and no point this shell stamps reads one; it serves on cuda, rocm \
+             and the host"
+        }
+    })
+}
+
 fn pairings<'a>(
     landing: &'a LoadPlan,
     index: &BTreeMap<&str, usize>,
@@ -784,6 +810,12 @@ fn pairings<'a>(
                     why: what,
                 })
         };
+        if let Some(why) = unread(attachment.scale_form) {
+            return Err(Fault::Param {
+                name: (*name).to_string(),
+                why,
+            });
+        }
         let bits = match attachment.scale_form {
             ScaleForm::RawE8M0 => 4,
             ScaleForm::Bf16AffineFactors => match landing.affine_point_of(name) {
@@ -797,38 +829,8 @@ fn pairings<'a>(
                     });
                 }
             },
-
-            ScaleForm::F32Factors => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "wants its scales expanded to f32 factors, and every quantized \
-                          point this shell stamps reads them in the width they are stored",
-                });
-            }
-            ScaleForm::E4m3TensorScaled => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an NVFP4 bank (e4m3 scales under per-row tensor scales), and \
-                          no point this shell stamps reads one; it serves on cuda",
-                });
-            }
-            ScaleForm::F32Tensor => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an e4m3 table under one f32 scale, and no point this shell \
-                          stamps reads one; it serves on cuda",
-                });
-            }
-            ScaleForm::F16Gains => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an i4g32 or i8g32 bank (offset-binary codes under f16 gains), \
-                          and no point this shell stamps reads one; it serves on cuda, rocm \
-                          and the host",
-                });
-            }
+            form => unreachable!("{form:?} is refused above"),
         };
-
         let biases = match (attachment.scale_form, attachment.zero_point_tensor) {
             (_, Some(id)) => Some(row(
                 id,
@@ -940,35 +942,24 @@ pub fn derived_bytes(trace: &Trace) -> u64 {
 }
 
 pub fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
-    trace
-        .params
-        .iter()
-        .map(|param| {
-            let (rows, width) = rectangle(&param.shape);
-            Ok(match param.dtype {
-                Dtype::Mxfp4 => rows.saturating_mul(width),
+    trace.params.iter().map(param_bytes).collect()
+}
 
-                Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => {
-                    rows.saturating_mul(width).div_ceil(2)
-                }
-
-                Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
-                    rows.saturating_mul(width).div_ceil(4)
-                }
-
-                Dtype::U8g64 => rows.saturating_mul(width),
-                other => {
-                    let element =
-                        poem_compiler::arena::elem_bytes(other).ok_or_else(|| Fault::Param {
-                            name: param.name.clone(),
-                            why: "is declared in a packed storage element that has no element \
-                                  size",
-                        })?;
-                    rows.saturating_mul(width).saturating_mul(element)
-                }
-            })
-        })
-        .collect()
+fn param_bytes(param: &poem_ir::Param) -> Result<u64> {
+    let (rows, width) = rectangle(&param.shape);
+    let codes = rows.saturating_mul(width);
+    Ok(match param.dtype {
+        Dtype::Mxfp4 | Dtype::U8g64 => codes,
+        Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => codes.div_ceil(2),
+        Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => codes.div_ceil(4),
+        other => {
+            let element = poem_compiler::arena::elem_bytes(other).ok_or_else(|| Fault::Param {
+                name: param.name.clone(),
+                why: "is declared in a packed storage element that has no element size",
+            })?;
+            codes.saturating_mul(element)
+        }
+    })
 }
 
 /// Bank `at`'s pieces where a plane of it outgrows one binding of `ceiling`
@@ -1185,5 +1176,76 @@ mod plane_tests {
             cursor,
             sizes.iter().map(|&b| plane_reservation(b)).sum::<u64>()
         );
+    }
+}
+#[cfg(test)]
+mod stored_tests {
+    use poem::import::paired;
+    use poem::{Dtype, Platform};
+
+    /// A stored format `Platform::reads_stored` says these engines read is
+    /// one their load takes, dense or routed.
+    #[test]
+    fn a_format_said_to_be_read_is_one_a_load_takes() {
+        for platform in [Platform::Vulkan, Platform::Wgpu] {
+            let every = Dtype::ALL.into_iter().filter(|d| !d.placed());
+            for (stored, axes) in every.flat_map(|d| [(d, 2), (d, 3)]) {
+                let Some(read) = platform.reads_stored(stored, axes) else {
+                    continue;
+                };
+                let packed = paired(stored).is_some() || stored.gguf_block().is_some();
+                if !packed {
+                    continue;
+                }
+                let refused = paired(read).and_then(super::unread);
+                assert_eq!(refused, None, "{platform:?} {stored:?} of {axes} axes");
+                let param = poem_ir::Param {
+                    name: "w".into(),
+                    shape: vec![256; axes],
+                    shard: poem_ir::Split::Replicated,
+                    dtype: read,
+                    layout: poem_ir::ParamLayout::Natural,
+                    placement: poem_ir::ParamPlacement::Device,
+                    experts: None,
+                    format: None,
+                };
+                super::param_bytes(&param)
+                    .unwrap_or_else(|why| panic!("{platform:?} {stored:?}: {why}"));
+            }
+        }
+    }
+
+    /// A packed table `Platform::gathers_stored` says these engines' row
+    /// gather reads binds as an affine bank, codes beside bf16 scales and
+    /// biases, at a group and width the gather is instantiated at.
+    #[test]
+    fn a_table_said_to_be_gathered_binds_as_the_bank_the_gather_decodes() {
+        for platform in [Platform::Vulkan, Platform::Wgpu] {
+            let packed = Dtype::ALL
+                .into_iter()
+                .filter(|d| !d.placed() && d.elem().is_none());
+            for read in packed.filter(|d| platform.gathers_stored(*d)) {
+                assert!(
+                    matches!(
+                        paired(read),
+                        Some(checkpoint::types::ScaleForm::Bf16AffineFactors)
+                    ),
+                    "{platform:?} {read:?} binds as {:?}",
+                    paired(read)
+                );
+                let group = match read.repr() {
+                    dtype::Fmt::Q {
+                        g: dtype::Group::N(group),
+                        ..
+                    } => *group,
+                    other => panic!("{read:?} is {other:?}"),
+                };
+                assert!(
+                    [32, 64, 128].contains(&group) && [2, 4, 8].contains(&read.bits()),
+                    "{platform:?} {read:?}: no gather at group {group}, {} bits",
+                    read.bits()
+                );
+            }
+        }
     }
 }

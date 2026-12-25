@@ -17,6 +17,7 @@ fn mapped_weights_only_count_real_copies_as_private() {
         decoded: Vec::new(),
         hosted: BTreeMap::new(),
         filed: BTreeMap::from([(0, (map, page, page))]),
+        unchecked: None,
         shares: BTreeMap::new(),
         pieces: BTreeMap::new(),
         window_ceiling: None,

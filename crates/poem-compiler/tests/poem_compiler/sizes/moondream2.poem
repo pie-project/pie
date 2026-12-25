@@ -1,0 +1,17 @@
+# Moondream 2's miniature, the tests' own: narrow, one layer deep, its
+# region model's bins and features a few, its tower one block over a 4 x 4
+# grid of 2-pixel patches.
+SIZES["mini"] = struct(
+    vocab = 96,
+    hidden = 64,
+    layers = 1,
+    q_heads = 2,
+    kv_heads = 2,
+    head_dim = 32,
+    rotary_dim = 16,
+    inter = 128,
+    theta = 10000.0,
+    eps = 1e-5,
+    region = struct(coord_feat = 16, coord_bins = 32, size_feat = 32, inner = 64),
+    vision = struct(depth = 1, hidden = 64, heads = 1, inter = 64, patch = 2, grid_side = 4, margin = 1, proj_inner = 64, eps = 1e-5),
+)

@@ -67,7 +67,7 @@ inline U load_vector(const device T* x, thread U* x_thread) {
   if (bits == 2) {
 
     for (int i = 0; i < values_per_thread; i += 8) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
           x[i + 6] + x[i + 7];
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 4.0f;
@@ -80,7 +80,7 @@ inline U load_vector(const device T* x, thread U* x_thread) {
     }
   } else if (bits == 4) {
     for (int i = 0; i < values_per_thread; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3];
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 16.0f;
       x_thread[i + 2] = x[i + 2] / 256.0f;
@@ -485,6 +485,7 @@ struct AffineQ {
 };
 
 template <typename T> using AffineU4 = AffineQ<T, 4>;
+template <typename T> using AffineU4_gs32 = AffineQ<T, 4, 32>;
 template <typename T> using AffineU8 = AffineQ<T, 8>;
 
 template <typename T> using AffineU2 = AffineQ<T, 2, 64>;
@@ -838,6 +839,8 @@ instantiate_qmv_codec(affine_qmv_tail, qmv_tail, AffineU4, bfloat16, bfloat, 64,
 instantiate_qmv_codec(affine_qmv_tail_bias, qmv_tail_bias, AffineU4, bfloat16, bfloat, 64, 4)
 instantiate_qmv_codec(affine_qmv_routed_bias, qmv_routed_bias_p2, AffineU4, bfloat16, bfloat, 64, 4)
 instantiate_qmv_codec(affine_qmv_routed, qmv_routed_p2, AffineU4, bfloat16, bfloat, 64, 4)
+instantiate_qmv_codec(affine_qmv_routed_bias, qmv_routed_bias_p2, AffineU4_gs32, bfloat16, bfloat, 32, 4)
+instantiate_qmv_codec(affine_qmv_routed, qmv_routed_p2, AffineU4_gs32, bfloat16, bfloat, 32, 4)
 
 instantiate_qmv_codec(affine_qmv_routed_bias, qmv_routed_bias, AffineU2, bfloat16, bfloat, 64, 2)
 instantiate_qmv_codec(affine_qmv_routed, qmv_routed, AffineU2, bfloat16, bfloat, 64, 2)
@@ -861,6 +864,8 @@ instantiate_qmv_codec(affine_qmv_routed, qmv_routed_p2, AffineU8, bfloat16, bflo
 
 instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_p2_slots, AffineU4, bfloat16, bfloat, 64, 4)
 instantiate_qmv_codec(affine_qmv_routed_slots, qmv_routed_p2_slots, AffineU4, bfloat16, bfloat, 64, 4)
+instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_p2_slots, AffineU4_gs32, bfloat16, bfloat, 32, 4)
+instantiate_qmv_codec(affine_qmv_routed_slots, qmv_routed_p2_slots, AffineU4_gs32, bfloat16, bfloat, 32, 4)
 instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_slots, AffineU2, bfloat16, bfloat, 64, 2)
 instantiate_qmv_codec(affine_qmv_routed_slots, qmv_routed_slots, AffineU2, bfloat16, bfloat, 64, 2)
 instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_slots, AffineU2_gs32, bfloat16, bfloat, 32, 2)

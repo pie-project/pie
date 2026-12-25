@@ -24,48 +24,6 @@ impl SlotFile {
             file,
             stride,
             slots,
-            kept: false,
-        }))
-    }
-
-    /// [`Self::open`], but the path stays for the next run: `dir/<name>`
-    /// and beside it `<name>.meta`, which names the file's slots and the
-    /// `layout` its engine wrote them in. When the meta found matches,
-    /// [`Self::kept`] is true and the slots hold what the last run left
-    /// there; otherwise the file is taken afresh. Which slots mean anything
-    /// is the caller's to remember.
-    pub fn open_kept(
-        dir: &Path,
-        name: &str,
-        slot_bytes: u64,
-        budget: u64,
-        layout: &str,
-    ) -> io::Result<Option<Self>> {
-        let Some((file, stride, slots)) = Self::locked(dir, name, slot_bytes, budget)? else {
-            return Ok(None);
-        };
-        let meta_path = dir.join(format!("{name}.meta"));
-        let meta = format!("{layout}\n{stride}\n{slots}\n");
-        let len = u64::from(slots) * stride as u64;
-        let kept = std::fs::read_to_string(&meta_path).is_ok_and(|found| found == meta)
-            && file.metadata()?.len() == len
-            && !laid_whole_for_nothing(&file, dir)?;
-        if !kept {
-            // No meta while the file is taken afresh: a run that dies here
-            // leaves nothing that reads as kept.
-            match std::fs::remove_file(&meta_path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
-            Self::reserve(&file, dir, name, slots, stride)?;
-            file.sync_all()?;
-            write_synced(&meta_path, meta.as_bytes())?;
-        }
-        Ok(Some(Self {
-            file,
-            stride,
-            slots,
-            kept,
         }))
     }
 
@@ -302,39 +260,6 @@ fn allocated(_file: &File) -> io::Result<u64> {
     ))
 }
 
-/// Whether a kept `file` was laid whole on a filesystem that keeps holes:
-/// marking it sparse frees nothing it already takes, so it is taken afresh.
-#[cfg(windows)]
-fn laid_whole_for_nothing(file: &File, dir: &Path) -> io::Result<bool> {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
-    Ok(file.metadata()?.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE == 0 && keeps_holes(dir)?)
-}
-
-#[cfg(not(windows))]
-#[allow(clippy::unnecessary_wraps)]
-fn laid_whole_for_nothing(_file: &File, _dir: &Path) -> io::Result<bool> {
-    Ok(false)
-}
-
-/// The bytes a kept slot file `dir/<name>` already takes on its disk: room
-/// a persistent tier counts as its own when it sizes itself again. Not its
-/// length, whose holes are still in the free space.
-#[must_use]
-pub fn kept_bytes(dir: &Path, name: &str) -> u64 {
-    File::open(dir.join(name))
-        .and_then(|file| allocated(&file))
-        .unwrap_or(0)
-}
-
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
 /// The room under `dir` (its nearest existing ancestor): the free space
 /// and the platform's own reserve within it ([`Room`]). Nothing when the
 /// filesystem does not say, or keeps no holes ([`Room::laid_whole`]).
@@ -483,48 +408,6 @@ mod tests {
         assert_eq!(back.as_slice(), stage.as_slice());
         assert!(file.read(4, back.as_mut_slice()).is_err());
         drop(file);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_kept_file_holds_its_slots_across_opens_until_its_layout_or_size_changes() {
-        let dir = std::env::temp_dir().join(format!("pie-slot-kept-{}", std::process::id()));
-        let mut stage = Aligned::zeroed(8192);
-        stage.as_mut_slice().fill(7);
-        {
-            let file = SlotFile::open_kept(&dir, "r0.kv", 8192, 4 * 8192, "a")
-                .unwrap()
-                .unwrap();
-            assert!(!file.kept(), "a new file holds nothing");
-            file.write(2, stage.as_slice()).unwrap();
-            file.sync().unwrap();
-            assert!(
-                SlotFile::open_kept(&dir, "r0.kv", 8192, 4 * 8192, "a").is_err(),
-                "two servers share one file"
-            );
-        }
-        {
-            let file = SlotFile::open_kept(&dir, "r0.kv", 8192, 4 * 8192, "a")
-                .unwrap()
-                .unwrap();
-            assert!(file.kept());
-            let mut back = Aligned::zeroed(8192);
-            file.read(2, back.as_mut_slice()).unwrap();
-            assert_eq!(back.as_slice(), stage.as_slice());
-        }
-        let other_layout = SlotFile::open_kept(&dir, "r0.kv", 8192, 4 * 8192, "b")
-            .unwrap()
-            .unwrap();
-        assert!(
-            !other_layout.kept(),
-            "another layout's slots read as this one's"
-        );
-        drop(other_layout);
-        let other_size = SlotFile::open_kept(&dir, "r0.kv", 8192, 8 * 8192, "b")
-            .unwrap()
-            .unwrap();
-        assert!(!other_size.kept(), "slots of another count read as kept");
-        drop(other_size);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

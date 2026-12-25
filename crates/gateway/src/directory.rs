@@ -3,7 +3,7 @@
 //! serves its pages, what each published. Read-only here: workers report to
 //! the controller, and a pool's reports come through this gateway to it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use fabric::control::DirectoryView;
@@ -22,8 +22,6 @@ pub struct Directory {
 pub struct Group {
     pub keys: Arc<Vec<Key>>,
     pub sites: Vec<WorkerId>,
-    /// The workers whose persistent disk tier keeps every page of it.
-    pub disk_sites: Vec<WorkerId>,
 }
 
 impl From<DirectoryView> for Directory {
@@ -47,7 +45,6 @@ impl Directory {
                     Group {
                         keys: Arc::new(group.keys.clone()),
                         sites: group.sites.clone(),
-                        disk_sites: group.disk_sites.clone(),
                     },
                 )
             })
@@ -82,26 +79,5 @@ impl Directory {
             .iter()
             .find(|(w, _)| *w == worker)
             .map(|(_, peer)| peer.clone())
-    }
-
-    /// `worker`'s kv page in tokens, and whether its disk tier is kept.
-    pub fn disk_tier(&self, worker: WorkerId) -> Option<(u32, bool)> {
-        self.view
-            .disk_tiers
-            .iter()
-            .find(|(w, _)| *w == worker)
-            .map(|(_, tier)| *tier)
-    }
-
-    /// Whether `worker`'s persistent disk tier keeps every page of `keys`.
-    pub fn on_disk(&self, worker: WorkerId, keys: &[Key]) -> bool {
-        self.view
-            .disk
-            .iter()
-            .find(|(w, _)| *w == worker)
-            .is_some_and(|(_, disk)| {
-                let disk: HashSet<&Key> = disk.iter().collect();
-                keys.iter().all(|key| disk.contains(key))
-            })
     }
 }

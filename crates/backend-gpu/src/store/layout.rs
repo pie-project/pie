@@ -475,8 +475,6 @@ impl Layout {
             outside_bytes: 0,
             host_chunks,
             disk_chunks,
-            disk_persistent: false,
-            disk_kept: false,
             weights: Vec::new(),
             record_bytes: 0,
             windowed: Vec::new(),

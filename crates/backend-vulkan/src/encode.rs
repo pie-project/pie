@@ -588,8 +588,24 @@ impl Sink<'_> {
             ));
         }
 
-        // The kernel, in the frame's picks; a lay-only walk lays no more.
-        self.frame.pick(&key);
+        // The scalars the commands push, the block's words left out (they lie
+        // in the fill's image).
+        let mut pushed = push.clone();
+        if let Some((_, words)) = fired {
+            for &(at, len) in words {
+                pushed[at as usize..(at + len) as usize].fill(0);
+            }
+        }
+        // The kernel and its pushed scalars, in the frame's picks: a fire laid
+        // into a family by its picks replays that family's pushed scalars, a
+        // row count among them, so a fire whose scalars differ names another.
+        // A lay-only walk binds nothing, so its bindings are no part of the
+        // picks: at equal kernels, scalars, arm and rung a fire's views lie
+        // where its rung's carve puts them, as the family's do; the barriers
+        // follow from those, and the group counts are held to the recording
+        // (`Recording::serves`). A lay-only walk lays no more.
+        self.frame.pick(&(&key, &pushed));
+        self.frame.pick_kernel(&key);
         if self.frame.lay_only() {
             self.frame.dispatches.set(self.frame.dispatches.get() + 1);
             return Ok(());
@@ -642,12 +658,6 @@ impl Sink<'_> {
                         }
                     }),
             );
-            let mut pushed = push.clone();
-            if let Some((_, words)) = fired {
-                for &(at, len) in words {
-                    pushed[at as usize..(at + len) as usize].fill(0);
-                }
-            }
             if tracing::enabled!(target: "vkbake", tracing::Level::TRACE) {
                 tracing::trace!(
                     target: "vkbake",

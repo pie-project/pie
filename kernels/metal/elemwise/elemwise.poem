@@ -1647,6 +1647,7 @@ _UNARY_OP_CODES = {
     "silu": 14,
     "gelu": 15,
     "gelu_tanh": 16,
+    "atan": 17,
 }
 
 # P1. elemwise.unary

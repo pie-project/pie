@@ -256,10 +256,7 @@ fn a_suspend_past_host_swap_spills_to_disk_and_restores_whole() {
     assert_eq!(tiers, [(HostPinned, 1), (LocalDisk, 2)]);
     assert_eq!(store.commit_suspend(txn).unwrap(), 3);
     assert_eq!(
-        (
-            store.host_swap_available(),
-            store.disk_swap_available(floor)
-        ),
+        (store.host_swap_available(), store.disk_swap_available()),
         (0, 0)
     );
     store.retire_idle();
@@ -268,10 +265,7 @@ fn a_suspend_past_host_swap_spills_to_disk_and_restores_whole() {
     let txn = store.prepare_restore(&sets, &mut granted).unwrap();
     assert_eq!(store.commit_restore(txn).unwrap(), 3);
     assert_eq!(
-        (
-            store.host_swap_available(),
-            store.disk_swap_available(floor)
-        ),
+        (store.host_swap_available(), store.disk_swap_available()),
         (1, 2)
     );
     assert_eq!(
@@ -307,10 +301,10 @@ fn a_logged_partial_or_decode_prefix_keys_the_same_as_one_pass() {
             store.share(ws, tenant_of(tenant)).unwrap();
         }
         commit_opaque(&mut store, ws, 4);
-        store.log_rows(ws, 0, &tokens[..20]).unwrap();
+        store.log_rows(ws, 0, &tokens[..20].into()).unwrap();
         store.fold(ws, 20, false).unwrap();
         for start in [20, 48, 53] {
-            store.log_rows(ws, 20, &tokens[20..start]).unwrap();
+            store.log_rows(ws, 20, &tokens[20..start].into()).unwrap();
             store.fold(ws, start as u64, true).unwrap();
             let keys = keys_ahead(&store, ws, start as u64, &tokens[start..]);
             assert_eq!(keys == expected, shares);
@@ -322,7 +316,7 @@ fn a_logged_partial_or_decode_prefix_keys_the_same_as_one_pass() {
         store.truncate(ws, 50).unwrap();
         let mut changed = tokens.clone();
         changed[50] += 1;
-        store.log_rows(ws, 50, &changed[50..53]).unwrap();
+        store.log_rows(ws, 50, &changed[50..53].into()).unwrap();
         store.fold(ws, 53, true).unwrap();
         let keys = keys_ahead(&store, ws, 53, &changed[53..]);
         let from_zero = keys_ahead(&store, ws, 0, &changed);
@@ -430,7 +424,7 @@ fn a_working_set_maps_in_what_another_sealed() {
     let run = store.cached_run(&keys);
     assert_eq!(run.len(), 4);
     assert_eq!(
-        store.attach_run(ws, &run, 3).unwrap(),
+        store.attach_run(ws, &run, 3, |pages| pages).unwrap(),
         3,
         "short of the limit"
     );
@@ -494,7 +488,7 @@ fn idle_cache_goes_to_the_host_and_comes_back_on_a_hit() {
     let pin = store.commit_promote(txn).unwrap();
     assert_eq!(on_device(&mut store, &tokens), 3);
     let run = store.cached_run(&keys);
-    assert_eq!(store.attach_run(reader, &run, 3).unwrap(), 3);
+    assert_eq!(store.attach_run(reader, &run, 3, |pages| pages).unwrap(), 3);
     store.release_reader(pin);
     store.release_working_set(reader, store.current_epoch());
     store.retire_idle();
@@ -542,11 +536,11 @@ fn promoted(store: &mut KvStore, run: &[super::TriePageLocation]) {
     store.release_reader(pin);
 }
 
+/// Idle cache demoted to the disk is copied once, a hit brings it back with
+/// its slots given back, and swap takes the slots of what is there when it
+/// must.
 #[test]
-/// A run a hit brought back from disk is on the device with its copies kept;
-/// when the device wants their room its pages settle on them with nothing
-/// copied, a restart finds them, and swap takes their slots when it must.
-fn a_persisted_run_settles_on_disk_and_outlives_hits_and_restarts() {
+fn idle_cache_on_disk_comes_back_on_a_hit_and_yields_to_swap() {
     use super::hash::{chain_slots, page_hash};
     let seed = h(52);
     let tokens: Vec<Vec<Option<Hash256>>> =
@@ -555,81 +549,45 @@ fn a_persisted_run_settles_on_disk_and_outlives_hits_and_restarts() {
             .map(|page| page.iter().map(|h| Some(*h)).collect())
             .collect();
     let keys: Vec<Hash256> = tokens.iter().map(|page| page_hash(page)).collect();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("g0.journal");
-    let store_for = || {
-        let mut store = KvStore::new_with_swap(8, 0, 8, seed);
-        store.set_page_size(4);
-        store.set_keeps(true);
-        store
-    };
-
-    let mut store = store_for();
-    assert_eq!(store.keep_disk(&path, true).unwrap(), 0);
+    let mut store = KvStore::new_with_swap(8, 0, 8, seed);
+    store.set_page_size(4);
+    store.set_keeps(true);
     let gpu = store.pool.try_alloc_n(3).unwrap();
     assert!(store.import_cached_at(
         &[],
-        tokens.clone(),
+        tokens,
         keys.clone(),
         gpu.into_iter().map(KvPageBacking::Resident).collect(),
     ));
-
-    let txn = store
-        .prepare_demote(8, |_| 0)
-        .unwrap()
-        .expect("three pages to copy");
-    assert_eq!(txn.page_count(), 3);
-    assert!(
-        store.prepare_demote(8, |_| 0).unwrap().is_none(),
-        "pages in a copy are copied once"
-    );
-    assert_eq!(store.commit_suspend(txn).unwrap(), 3);
-    store.retire_idle();
-    assert_eq!(store.persisted_pages(), 3);
-    assert_eq!(store.disk_pool.available(), 5);
-    let run = store.cached_run_any_tier(&keys);
-    promoted(&mut store, &run);
-    assert_eq!(store.persisted_pages(), 3, "a hit keeps the copies");
-    assert!(
-        store.prepare_demote(8, |_| 0).unwrap().is_none(),
-        "copied already"
-    );
-    let run = store.cached_run_any_tier(&keys);
-    assert_eq!(store.below_device(&run), 0, "the pages are on the device");
-
-    assert_eq!(
-        store.reclaim_cache(1, Steps::default()),
-        1,
-        "settled as far as is short"
-    );
-    assert_eq!(store.reclaim_cache(3, Steps::default()), 2);
-    let run = store.cached_run_any_tier(&keys);
-    assert_eq!(run.len(), 3, "the entry stays");
-    assert_eq!(store.below_device(&run), 3, "settled on its copies");
-    assert_eq!(store.disk_pool.available(), 5, "with nothing copied");
+    let demoted = |store: &mut KvStore| {
+        let txn = store
+            .prepare_demote(8, |_| 0)
+            .unwrap()
+            .expect("three pages to copy");
+        assert_eq!(txn.page_count(), 3);
+        assert!(
+            store.prepare_demote(8, |_| 0).unwrap().is_none(),
+            "pages in a copy are copied once"
+        );
+        assert_eq!(store.commit_suspend(txn).unwrap(), 3);
+        store.retire_idle();
+        assert_eq!(store.disk_pool.available(), 5);
+    };
+    demoted(&mut store);
     assert_eq!(
         store.reclaim_cache(1, Steps::default()),
         0,
         "what is on disk alone frees no device page"
     );
-
+    let run = store.cached_run_any_tier(&keys);
+    assert_eq!((run.len(), store.below_device(&run)), (3, 3));
     promoted(&mut store, &run);
     let run = store.cached_run_any_tier(&keys);
     assert_eq!(store.below_device(&run), 0, "a hit brings it back");
-    assert_eq!(store.persisted_pages(), 3, "and keeps its copies");
-    assert_eq!(store.disk_pool.available(), 5);
-    drop(store);
-
-    let mut store = store_for();
-    assert_eq!(
-        store.keep_disk(&path, true).unwrap(),
-        3,
-        "a restart finds it"
-    );
+    assert_eq!(store.disk_pool.available(), 8, "and gives its slots back");
+    demoted(&mut store);
     assert_eq!(store.make_swap_room(8, &floor), 8, "swap wins");
-    assert_eq!(store.persisted_pages(), 0);
-    drop(store);
-    assert_eq!(store_for().keep_disk(&path, true).unwrap(), 0);
+    assert!(store.cached_run_any_tier(&keys).is_empty());
 }
 
 /// Sets fork, attach, grow, rewrite, are cut back and let go under fires in
@@ -683,7 +641,7 @@ fn no_page_is_free_while_a_fire_that_reads_it_is_in_flight() {
                     let keys = keys_ahead(&store, ws, 0, &tokens);
                     let run = store.cached_run(&keys);
                     let limit = 1 + below(6) as u64;
-                    let held = store.attach_run(ws, &run, limit).unwrap() as usize;
+                    let held = store.attach_run(ws, &run, limit, |pages| pages).unwrap() as usize;
                     sets.push((ws, tokens[..held * 16].to_vec()));
                 }
                 // Grows by a page or two along its prompt, or past it.

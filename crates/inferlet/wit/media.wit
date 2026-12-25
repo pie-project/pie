@@ -20,10 +20,10 @@
 //
 // THE CACHE STATUTE. Two DIFFERENT images occupy IDENTICAL token runs of
 // one size, so tokens alone are not a content key for anything holding a
-// media span. Any reuse keyed on tokens (a guest prefix tree, fork/snapshot
-// bookkeeping, a future host-side prefix cache) MUST fold `digest()` into
-// its key for any prefix that overlaps a media run, or it will serve one
-// image's KV for another's. `digest()` exists exactly so that obeying this
+// media span. The host's own prefix cache keys a picture's rows by what the
+// picture is. Any reuse a guest keys on tokens (a prefix tree, fork/snapshot
+// bookkeeping) MUST fold `digest()` into its key for any prefix that
+// overlaps a media run, or it will serve one image's KV for another's. `digest()` exists exactly so that obeying this
 // costs one call: it hashes the PREPROCESSED span — patches, not source
 // bytes — so two encodings of one picture collide, correctly, and two
 // pictures do not.

@@ -741,11 +741,21 @@ impl Shell {
     /// read on the host before the forward is encoded (each prologue's
     /// verdict, the descriptor ports and input feeds), so the wait stays,
     /// once a step rather than once a region an instance.
-    pub(super) fn fire_prologues(&mut self, attachments: &[Attached]) -> Result<()> {
-        let ids: Vec<engine::InstanceId> = attachments
-            .iter()
-            .filter(|a| !a.adapter_only && self.programs.prologue_runs(a.instance))
-            .map(|a| a.instance)
+    /// `passes`: what each attached pass is
+    /// ([`poem_exec::prologue::attached`]). A pass whose prologue ran for
+    /// the step before, refused other lanes, runs it once
+    /// ([`poem_exec::prologue::Held`]).
+    pub(super) fn fire_prologues(
+        &mut self,
+        attachments: &[Attached],
+        passes: &[u64],
+    ) -> Result<()> {
+        self.prologues.begin();
+        let held = &mut self.prologues;
+        let ids: Vec<engine::InstanceId> = (attachments.iter().zip(passes))
+            .filter(|(a, _)| !a.adapter_only && self.programs.prologue_runs(a.instance))
+            .filter(|&(a, &pass)| held.runs(a.instance, pass, a.lane..a.lane + a.lanes.max(1)))
+            .map(|(a, _)| a.instance)
             .collect();
         if ids.is_empty() {
             return Ok(());
@@ -1778,17 +1788,27 @@ impl Shell {
         let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
         let mut voxel_payloads: Vec<Vec<u8>> = vec![Vec::new(); voxel_ids.len()];
         if composition.clips() > 0 {
-            let token_patch = self.voxel_seat.and_then(|seat| seat.token_patch);
             for row in composition.lanes() {
                 let Some(tile) = clips_of[row.source as usize] else {
                     continue;
                 };
                 // A lane outside the token grid (a VAE pass) has no token rows to check.
-                let token_patch =
-                    token_patch.filter(|_| self.token_gridded.contains(row.class as usize));
+                let token_patch = self.token_patches[row.class as usize];
                 let mut offset = row.voxel_offset;
                 let mut token_row = row.row_offset;
                 for boxed in tile.boxes {
+                    // One a conv reflecting its pads cannot mirror.
+                    if let Some(why) = poem_exec::feeds::reflect_refusal(
+                        &self.trace,
+                        &self.compiled.classes,
+                        row.class as usize,
+                        *boxed,
+                    ) {
+                        return Err(Fault::Program {
+                            at: "voxel grid",
+                            why,
+                        });
+                    }
                     if !(self.tilings.iter()).all(|tiled| tiled.admits(row.class as usize, *boxed))
                     {
                         let [t, h, w] = boxed;

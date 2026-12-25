@@ -142,6 +142,18 @@ pub fn gates(
         fan, stream_count,
         "the row's stream fan is the count the statement states"
     );
+    // The combined form's mix row: the pre and post logits and the
+    // combine's M x M. Read at another width it is read past its row.
+    let mix = 2 * fan + fan * fan;
+    if normed.width != mix {
+        return Err(refuse(
+            OP,
+            format!(
+                "the combined gates of {fan} streams read a {mix}-wide mix row, and it is {} wide",
+                normed.width
+            ),
+        ));
+    }
     debug_assert!(
         post_mix.width == fan && comb_mix.width == fan * fan,
         "the gate matrices are `[N, M]` and `[N, M, M]`"

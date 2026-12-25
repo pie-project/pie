@@ -636,7 +636,6 @@ pub async fn report_state(control: fabric::control::ControllerLink, worker: Work
         std::collections::HashMap::new();
     let mut full = true;
     let mut said_published = Vec::new();
-    let mut said_disk: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
     let mut said_off: std::collections::HashMap<[u8; 32], bool> = Default::default();
     loop {
         // A controller dialed again has heard none of it.
@@ -646,7 +645,6 @@ pub async fn report_state(control: fabric::control::ControllerLink, worker: Work
         }
         let walk = std::time::Instant::now();
         let now = runtime::offload::directory::sealed_keys();
-        let disk = runtime::offload::directory::persisted_keys();
         let off = runtime::offload::directory::off_device_keys();
         let published: Vec<(String, String)> = runtime::policy::published()
             .into_iter()
@@ -691,17 +689,9 @@ pub async fn report_state(control: fabric::control::ControllerLink, worker: Work
             pool: false,
             published: (full || published != said_published).then(|| published.clone()),
             link: link(),
-            disk_added: if full {
-                disk.iter().copied().collect()
-            } else {
-                disk.difference(&said_disk).copied().collect()
-            },
-            disk_removed: if full {
-                Vec::new()
-            } else {
-                said_disk.difference(&disk).copied().collect()
-            },
-            disk_tier: full.then(runtime::offload::directory::disk_tier).flatten(),
+            page_tokens: full
+                .then(runtime::offload::directory::page_tokens)
+                .flatten(),
             off_device: (full || off != said_off).then(|| {
                 off.iter()
                     .map(|(key, on_disk)| {
@@ -725,7 +715,6 @@ pub async fn report_state(control: fabric::control::ControllerLink, worker: Work
                 said = now;
                 said_runs = runs;
                 said_published = published;
-                said_disk = disk;
                 said_off = off;
                 full = false;
             }

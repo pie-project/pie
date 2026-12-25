@@ -217,8 +217,6 @@ pub struct EngineConfig {
     /// The engine serves windowed layers as ring + buffer
     /// (`Capabilities::windowed_state`, CONTRACT-BC 19, 21).
     pub windowed_state: bool,
-    /// The disk tier is kept for the next run (`disk_kv_persistent`).
-    pub disk_kept: Option<KeptDisk>,
     pub has_attn_page_mask: bool,
     /// [`::engine::Capabilities::pages_per_lane`].
     pub pages_per_lane: bool,
@@ -338,14 +336,6 @@ fn frames_in_flight(engines: &[EngineConfig]) -> Result<u32> {
         );
     }
     Ok(first)
-}
-
-/// A disk tier kept across runs: where its journal is, and whether the
-/// engine found its slot files as the last run left them.
-#[derive(Debug, Clone)]
-pub struct KeptDisk {
-    pub journal: PathBuf,
-    pub kept: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -746,8 +736,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             )
         })
         .collect();
-    let arena_disk_kept: Vec<Option<KeptDisk>> =
-        engine_configs.iter().map(|d| d.disk_kept.clone()).collect();
     // Each engine's pools as chunks: the shared pool it states.
     let arena_stores = engine_configs
         .iter()
@@ -1053,17 +1041,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     crate::policy::pressure::install_meter(Some(std::sync::Arc::new(
         crate::store::chunks::SlotMeter,
     )));
-    for (d, kept) in arena_disk_kept.iter().enumerate() {
-        let Some(kept) = kept else { continue };
-        let stores = crate::store::registry::get(arena_model_idx, d);
-        let taken = crate::store::registry::with_kv_lock(&stores.kv, "keep-disk", |kv| {
-            kv.keep_disk(&kept.journal, kept.kept)
-        });
-        if let Err(error) = taken {
-            tracing::warn!(%error, journal = %kept.journal.display(), "disk kv tier not kept");
-        }
-    }
-
     // A planner for each engine: each holds its own kv pages, and a process
     // runs on one of them.
     for engine in 0..engines.len().max(1) {

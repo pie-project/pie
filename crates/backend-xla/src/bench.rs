@@ -379,9 +379,9 @@ impl Bench {
         &mut self,
         body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), crate::lower::stablehlo::Error>,
     ) -> Result<bool, String> {
-        let Some(client) = client() else {
+        if client().is_none() {
             return Ok(false);
-        };
+        }
         let tracer = Tracer {
             tuning: self
                 .tuning
@@ -404,14 +404,29 @@ impl Bench {
         let results: Vec<Val> = written.iter().map(|b| env.current[b]).collect();
         let text = func.module("bench", &results);
         self.last_module = text.clone();
+        self.run_module(&text, &env.params, &written)
+    }
 
+    /// Runs the module `text`, its parameters the arrays `params` in order
+    /// and its results landing in the arrays `written`: a program traced
+    /// elsewhere (a shell's) run on arrays of the test's. `false` with no
+    /// device to run on.
+    pub fn run_module(
+        &mut self,
+        text: &str,
+        params: &[u32],
+        written: &[u32],
+    ) -> Result<bool, String> {
+        let Some(client) = client() else {
+            return Ok(false);
+        };
         let client = client.lock().map_err(|e| e.to_string())?;
         let dev = client.device(0).ok_or("the client addresses no device")?;
         let exe = client
-            .compile(&text)
+            .compile(text)
             .map_err(|e| format!("{e}\n--- module ---\n{text}"))?;
-        let mut uploads = Vec::with_capacity(env.params.len());
-        for &b in &env.params {
+        let mut uploads = Vec::with_capacity(params.len());
+        for &b in params {
             let a = &self.arrays[b as usize];
             uploads.push(
                 client

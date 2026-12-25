@@ -262,3 +262,126 @@ fn conv3d_answers_by_gather_and_by_convolution() {
         assert_close(&b.read_f32(*yb), want, 2e-2, 1e-2);
     }
 }
+
+/// Torch's `conv3d` over `F.pad(x, (2, 1, 1, 2, 1, 1), mode="reflect")` of a
+/// `3x4x3` clip, taps `3x3x3`, one output channel (backend-cpu's
+/// `a_reflect_padded_conv_answers_what_torch_answers`, the same numbers).
+const REFLECT_EVERY: [f32; 60] = [
+    -33.0, 18.0, -2.0, 17.0, -18.0, 13.0, -7.0, 12.0, -8.0, -2.0, 3.0, 7.0, 7.0, -7.0, -2.0, 2.0,
+    -8.0, -2.0, 3.0, 7.0, -13.0, 13.0, -7.0, 7.0, -13.0, 8.0, -2.0, 7.0, -8.0, 3.0, -2.0, 7.0,
+    -8.0, -2.0, 3.0, 7.0, -8.0, 3.0, -2.0, 7.0, -13.0, 13.0, -2.0, 2.0, -13.0, 13.0, -7.0, 7.0,
+    -18.0, 8.0, -2.0, 12.0, -18.0, 8.0, -7.0, 17.0, -18.0, 8.0, -2.0, 12.0,
+];
+/// Torch's `conv3d` over `F.pad(x, (0, 1, 0, 2), mode="reflect")` of a `1x4x3`
+/// clip, taps `1x3x3`.
+const REFLECT_BACK: [f32; 8] = [1.0, 4.0, 1.0, -1.0, 6.0, -6.0, 1.0, -1.0];
+
+#[test]
+fn a_conv_reflecting_its_pads_answers_what_torch_answers_by_gather_and_by_convolution() {
+    const C_IN: usize = 2;
+    let cases = [
+        (
+            Conv3d {
+                k: [3, 3, 3],
+                stride: [1, 1, 1],
+                pad: [1, 1, 2],
+                pad_back: [1, 2, 1],
+                causal_t: false,
+                pad_mode: [PadMode::Reflect; 3],
+            },
+            [3, 4, 3, 0],
+            &REFLECT_EVERY[..],
+        ),
+        (
+            Conv3d {
+                k: [1, 3, 3],
+                stride: [1, 1, 1],
+                pad: [0, 0, 0],
+                pad_back: [0, 2, 1],
+                causal_t: false,
+                pad_mode: [PadMode::Zero, PadMode::Reflect, PadMode::Reflect],
+            },
+            [1, 4, 3, 0],
+            &REFLECT_BACK[..],
+        ),
+    ];
+    let mut b = Bench::new();
+    let mut runs = Vec::new();
+    for (conv, clip, want) in cases {
+        let taps = conv.taps() as usize;
+        let rows = (clip[0] * clip[1] * clip[2]) as usize;
+        let x: Vec<f32> = (0..rows * C_IN).map(|n| (n % 5) as f32 - 2.0).collect();
+        // `[C_out, taps, C_in]`, the tap of channel `i` weighing
+        // `((2i + tap) % 3) - 1`.
+        let w: Vec<f32> = (0..taps * C_IN)
+            .map(|n| ((2 * (n % C_IN) + n / C_IN) % 3) as f32 - 1.0)
+            .collect();
+        let y_clips = conv_boxes(&conv, &[clip]);
+        let y_rows = want.len() as u32;
+        let xt = b.bf16(rows as u32, C_IN as u32, &x);
+        let gt = b.i32(1, 4, &flat(&[clip]));
+        let wt = b.bf16(1, (taps * C_IN) as u32, &w);
+        let yg = b.i32(1, 4, &flat(&y_clips));
+        let y = b.bf16(y_rows, 1, &vec![7.0; want.len()]);
+        let yb = b.bf16(y_rows, 1, &vec![7.0; want.len()]);
+        runs.push((conv, clip, xt, gt, wt, yg, y, yb, y_clips, want));
+    }
+    let host = |v: &[Clip]| -> Vec<[u32; 4]> { v.iter().map(|c| c.map(|n| n as u32)).collect() };
+    if !b
+        .run(|ctx| {
+            for (conv, clip, xt, gt, wt, yg, y, yb, y_clips, _) in &runs {
+                backend_xla::lower::lower(ctx, |l| {
+                    let y_grid_v = l.read(*yg)?;
+                    let grid_v = l.read(*gt)?;
+                    let x_v = l.read(*xt)?;
+                    let cache_v = l.read_opt(None)?;
+                    let w_v = l.read(*wt)?;
+                    let bias_v = l.read_opt(None)?;
+                    let o_y = *y;
+                    let v = conv::conv3d::conv3d(
+                        l.f(),
+                        x_v,
+                        grid_v,
+                        w_v,
+                        bias_v,
+                        *conv,
+                        cache_v,
+                        o_y.landing(),
+                        y_grid_v,
+                        [0, 0],
+                    )?;
+                    l.land(o_y, v)
+                })?;
+                backend_xla::lower::lower(ctx, |l| {
+                    let w_v = l.read(*wt)?;
+                    let x_v = l.read(*xt)?;
+                    let cache_v = l.read_opt(None)?;
+                    let bias_v = l.read_opt(None)?;
+                    let o_y = *yb;
+                    let v = conv::conv3d::conv3d_boxed(
+                        l.f(),
+                        x_v,
+                        &host(&[*clip]),
+                        w_v,
+                        bias_v,
+                        *conv,
+                        cache_v,
+                        o_y.landing(),
+                        &host(y_clips),
+                    )?;
+                    l.land(o_y, v)
+                })?;
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+        .unwrap()
+    {
+        return;
+    }
+    for (i, (.., y, yb, _, want)) in runs.iter().enumerate() {
+        eprintln!("case {i}");
+        assert_close(&b.read_f32(*y), want, 2e-2, 1e-2);
+        assert_close(&b.read_f32(*yb), want, 2e-2, 1e-2);
+    }
+}

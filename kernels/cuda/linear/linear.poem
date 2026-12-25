@@ -2265,7 +2265,7 @@ kernel(
     ],
 )
 
-# 9. linear.matmul_kquant (cuda/linear/kquant.cu::matmul_{q2k,q3k,q4k,q5k,q6k}<T, 4>)
+# 9. linear.matmul_kquant (cuda/linear/kquant.cu::matmul_{q2k,q3k}<T, 4>)
 def _linear_matmul_kquant(call, dev):
     if not call.has("act") or not call.has("w") or not call.has("y"):
         return None
@@ -2286,12 +2286,6 @@ def _linear_matmul_kquant(call, dev):
         scheme = "matmul_q2k"
     elif row_bytes == blocks * 110:
         scheme = "matmul_q3k"
-    elif row_bytes == blocks * 144:
-        scheme = "matmul_q4k"
-    elif row_bytes == blocks * 176:
-        scheme = "matmul_q5k"
-    elif row_bytes == blocks * 210:
-        scheme = "matmul_q6k"
     else:
         return None
     return launch(

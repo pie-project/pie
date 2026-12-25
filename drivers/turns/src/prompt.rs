@@ -65,6 +65,7 @@ pub fn build_with<P>(
         images,
         at: prompt.media,
         ends: prompt.ends,
+        clips: Vec::new(),
         prefix,
     })
 }

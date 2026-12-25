@@ -66,7 +66,10 @@ fn rotate(
     rotary: u32,
     span: u32,
 ) -> Result<(), Error> {
-    let entry = dtype_dispatch!(op, x.dtype, { Bf16 => "neox_mb_bfloat16" });
+    let entry = dtype_dispatch!(op, x.dtype, {
+        Bf16 => "neox_mb_bfloat16",
+        F16 => "neox_mb_float16",
+    });
     positions_stream(op, positions, x);
     let lanes = rope_grid(op, rotary, x.width, head_dim, x.rows)?;
     ctx.fire(
@@ -175,7 +178,10 @@ fn rotate_ramped(
     ramp: Ramp,
     interleaved: bool,
 ) -> Result<(), Error> {
-    let entry = dtype_dispatch!(op, x.dtype, { Bf16 => "neox_yarn_mb_bfloat16" });
+    let entry = dtype_dispatch!(op, x.dtype, {
+        Bf16 => "neox_yarn_mb_bfloat16",
+        F16 => "neox_yarn_mb_float16",
+    });
     positions_stream(op, positions, x);
     let lanes = rope_grid(op, head_dim, x.width, head_dim, x.rows)?;
     ctx.fire(

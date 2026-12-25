@@ -223,6 +223,10 @@ pub struct Denoise<'a> {
     pub sched: &'a SamplingSchedule,
     pub cells: u32,
     pub guidance: f32,
+    /// The guidance each expert's steps run at where the model states one
+    /// an expert (`sampling.guidance` a list, in its experts' order); empty
+    /// where every step runs at `guidance` ([`step_guidance`]).
+    pub by_expert: Vec<f32>,
     pub cfg: bool,
     pub constants: Vec<(&'static str, f32)>,
     /// Channels of `made` the loop's prologue fills with zeros (a negative
@@ -714,12 +718,15 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             lands.put(&at(&model_ts.read(), &Tensor::constant([1u32])));
         }
     };
-    let (cfg, guidance) = (d.cfg, d.guidance);
+    let cfg = d.cfg;
     // Where one fire carries every group, a step is one pass; past it, each
     // group (a picture's conditional, its unconditional) is a pass of its
     // own, as the release runs each its own forward, its velocity kept
     // (`kept`) for the step the last pass takes.
     let groups: Vec<u32> = (0..d.items * variants).collect();
+    // (an unguided step's: each item's conditional group alone)
+    let conditional: Vec<u32> = (0..d.items).map(|item| item * variants).collect();
+    let guidance = step_guidance(d.guidance, &d.by_expert, d.sched, denoisers())?;
     let kept: Vec<Vec<Channel>> = (samples.iter())
         .map(|sample| {
             let (rows, ch) = sample.shape.rows_and_width();
@@ -737,7 +744,9 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 .unwrap_or_default()
         })
         .collect();
-    let epilogue_of = |part: Vec<u32>, last: bool| {
+    // (`guided`: the scale the step's velocity is guided at beside its
+    // unconditional; none where it runs its conditional alone)
+    let epilogue_of = |part: Vec<u32>, last: bool, guided: Option<f32>| {
         let (stepped, grids_ep, velocities, kept) = (
             samples.clone(),
             grids.clone(),
@@ -775,11 +784,12 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 let grid = &grids_ep[sample.grid];
                 let (rows, ch) = sample.shape.rows_and_width();
                 let v = velocity_of(n, sample, 0);
-                let v = if cfg {
-                    let uncond = velocity_of(n, sample, 1);
-                    cfg_combine(&v, &uncond, &Tensor::constant([guidance]))
-                } else {
-                    v
+                let v = match guided {
+                    Some(scale) => {
+                        let uncond = velocity_of(n, sample, 1);
+                        cfg_combine(&v, &uncond, &Tensor::constant([scale]))
+                    }
+                    None => v,
                 };
                 let sig = grid.sigmas.read();
                 let xs = reshape(sample.x.take(), [rows, ch]);
@@ -849,7 +859,8 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     let pass_of = |reading: &str,
                    first: bool,
                    part: &[u32],
-                   last: bool|
+                   last: bool,
+                   guided: Option<f32>|
      -> std::result::Result<(ForwardPass, (u32, u32), u32), Failed> {
         let pass = ForwardPass::new();
         let constant = |name: &str| constants.iter().position(|(c, _)| *c == name);
@@ -888,24 +899,45 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         if first {
             pass.prologue(prologue.clone());
         }
-        pass.epilogue(epilogue_of(part.to_vec(), last));
+        pass.epilogue(epilogue_of(part.to_vec(), last, guided));
         Ok((pass, rows, clips))
     };
     let fits = fit(d.streams);
-    let parts_of = |reading: &str, first: bool| -> std::result::Result<Vec<ForwardPass>, Failed> {
-        Ok(split(&groups, &fits, |part, at| match at {
-            None => pass_of(reading, first, part, true),
-            Some(i) => pass_of(reading, first && i == 0, part, i + 1 == groups.len()),
+    // A step's passes: every group's where it is guided, else each item's
+    // conditional alone, its unconditional not run (the release's guidance
+    // at 1 runs none).
+    let parts_of = |reading: &str,
+                    first: bool,
+                    guided: Option<f32>|
+     -> std::result::Result<Vec<ForwardPass>, Failed> {
+        let groups = if guided.is_some() {
+            &groups
+        } else {
+            &conditional
+        };
+        Ok(split(groups, &fits, |part, at| match at {
+            None => pass_of(reading, first, part, true, guided),
+            Some(i) => pass_of(
+                reading,
+                first && i == 0,
+                part,
+                i + 1 == groups.len(),
+                guided,
+            ),
         })??)
     };
-    let mut passes: Vec<((String, bool), Vec<ForwardPass>)> = Vec::new();
+    // (a step's passes, by its reading, whether it is the first, and the
+    // scale it is guided at)
+    type Key = (String, bool, Option<u32>);
+    let mut passes: Vec<(Key, Vec<ForwardPass>)> = Vec::new();
     let mut readings = Vec::with_capacity(num_steps as usize);
     for step in 0..num_steps {
-        let key = (d.sched.reading(step), step == 0);
+        let guided = guided(cfg, guidance[step as usize]);
+        let key = (d.sched.reading(step), step == 0, guided.map(f32::to_bits));
         let i = match passes.iter().position(|(k, _)| *k == key) {
             Some(i) => i,
             None => {
-                passes.push((key.clone(), parts_of(&key.0, key.1)?));
+                passes.push((key.clone(), parts_of(&key.0, key.1, guided)?));
                 passes.len() - 1
             }
         };
@@ -924,6 +956,55 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     })
 }
 
+/// The model's denoisers, its experts: its `denoise` reading and each
+/// `denoise_{k+1}` beside it.
+fn denoisers() -> usize {
+    model::switch("reading").map_or(1, |readings| {
+        (readings.values.iter())
+            .filter(|r| {
+                *r == "denoise"
+                    || (r.strip_prefix("denoise_"))
+                        .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .count()
+            .max(1)
+    })
+}
+
+/// The guidance each of `sched`'s steps runs at: `guidance` at every step
+/// where `by_expert` is empty, else the number of the expert the step fires
+/// (`sched`'s `experts`), one for each of the model's `denoisers`, as Wan
+/// 2.2's pipeline guides its high-noise expert's steps at `guidance_scale`
+/// and its low-noise one's at `guidance_scale_2` (diffusers v0.43.0
+/// `pipelines/wan/pipeline_wan.py`:597-604).
+pub fn step_guidance(
+    guidance: f32,
+    by_expert: &[f32],
+    sched: &SamplingSchedule,
+    denoisers: usize,
+) -> std::result::Result<Vec<f32>, String> {
+    let steps = sched.steps() as usize;
+    if by_expert.is_empty() {
+        return Ok(vec![guidance; steps]);
+    }
+    if by_expert.len() != denoisers {
+        return Err(format!(
+            "`sampling.guidance` states {} numbers, one an expert; this model's experts are {denoisers}",
+            by_expert.len()
+        ));
+    }
+    Ok((0..steps)
+        .map(|i| by_expert[sched.experts.get(i).copied().unwrap_or(0) as usize])
+        .collect())
+}
+
+/// The scale a step runs its unconditional beside its conditional at, where
+/// the loop is guided (`cfg`) and the step's own `guidance` is not 1; none
+/// where the step runs its conditional alone.
+fn guided(cfg: bool, guidance: f32) -> Option<f32> {
+    (cfg && guidance != 1.0).then_some(guidance)
+}
+
 /// The rows a lane of a denoising pass holds at most as a sequence of the
 /// deployment (`max_sequence`, its kv context): a lane reading a state
 /// (`stateful`); 0, none, for one that keeps none, which a fire and its
@@ -936,6 +1017,41 @@ fn sequence_seat(stateful: bool, max_sequence: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wan 2.2 T2V-A14B at its card's 40 steps and 4.0 / 3.0: its schedule
+    /// hands steps 0-12 to the high-noise expert (step 12's timestep, 875,
+    /// on the boundary itself) and 13-39 to the low-noise one (backend-cpu's
+    /// `wan_2_2_a14b_hands_each_step_to_diffusers_expert`), each step guided
+    /// at its own expert's number; a request's one number guides them all,
+    /// and a list not one an expert is refused naming both counts.
+    #[test]
+    fn each_step_is_guided_at_its_own_expert_s_number() {
+        let sched = SamplingSchedule {
+            sigmas: (0..=40).map(|i| 1.0 - i as f32 / 40.0).collect(),
+            train_steps: 1000,
+            timesteps: Vec::new(),
+            experts: (0..40).map(|i| u32::from(i >= 13)).collect(),
+        };
+        let per = step_guidance(5.0, &[4.0, 3.0], &sched, 2).expect("one an expert");
+        assert_eq!(per.len(), 40);
+        assert!(per[..13].iter().all(|&g| g == 4.0), "{per:?}");
+        assert!(per[13..].iter().all(|&g| g == 3.0), "{per:?}");
+        assert_eq!(step_guidance(4.5, &[], &sched, 2), Ok(vec![4.5; 40]));
+        // (an expert at 1 runs its conditional alone: [4, 1] guides steps
+        // 0-12 and runs 13-39 a pass each)
+        let per = step_guidance(5.0, &[4.0, 1.0], &sched, 2).expect("one an expert");
+        let passes: Vec<Option<f32>> = per.iter().map(|&g| guided(true, g)).collect();
+        assert!(passes[..13].iter().all(|&g| g == Some(4.0)), "{passes:?}");
+        assert!(passes[13..].iter().all(Option::is_none), "{passes:?}");
+        for wrong in [&[4.0][..], &[4.0, 3.0, 2.0]] {
+            let refused = step_guidance(5.0, wrong, &sched, 2).expect_err("not one an expert");
+            assert!(
+                refused.contains(&format!("states {} numbers", wrong.len()))
+                    && refused.contains("experts are 2"),
+                "{refused}"
+            );
+        }
+    }
 
     /// A stateless denoising lane past the kv context but within a fire
     /// passes; a lane reading a state past it is refused naming it.

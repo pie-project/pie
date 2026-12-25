@@ -604,12 +604,27 @@ impl Pools {
             // of the serving file's mapping is let go once copied; one of a
             // held load's pageable copy (its laid planes, beside planes left
             // in the file) is no file's pages, and letting it go would zero it.
-            for &(slot, file, bytes) in fills {
-                crate::device::copy_any(stream, slot, file, bytes)?;
-                if !crate::device::alloc::in_pageable_copy(file) {
-                    self.file_spans.push((file, bytes));
+            let spans: Vec<(u64, usize)> = fills
+                .iter()
+                .filter(|&&(_, file, _)| !crate::device::alloc::in_pageable_copy(file))
+                .map(|&(_, file, bytes)| (file, bytes))
+                .collect();
+            let copy = || {
+                fills.iter().try_for_each(|&(slot, file, bytes)| {
+                    crate::device::copy_any(stream, slot, file, bytes)
+                })
+            };
+            match self.first_reads.as_mut() {
+                Some(reads) => {
+                    reads.beside(
+                        spans.iter().map(|&(at, bytes)| (at, bytes as u64)),
+                        copy,
+                        Fault::Residency,
+                    )?;
                 }
+                None => copy()?,
             }
+            self.file_spans.extend(spans);
             return Ok(());
         }
         crate::device::copy_batch(stream, false, fills)
@@ -619,8 +634,9 @@ impl Pools {
     /// filled from it, and no atom is read where it lies. A residency that
     /// does not hold every atom makes the copy a miss is read from first
     /// ([`Pools::pin_weight_hosts`]).
-    pub fn file_weights(&mut self) {
+    pub fn file_weights(&mut self, reads: Option<checkpoint::file::serve::FirstReads>) {
         self.weights_filed = true;
+        self.first_reads = reads;
     }
 
     /// The MXFP4 banks the load lays in lane order
@@ -963,20 +979,34 @@ impl Pools {
         }
         let pinned =
             crate::device::Pinned::mapped_uninit(usize::try_from(total).unwrap_or(usize::MAX))?;
-        for &(at, file, bytes) in &spans {
-            let len = usize::try_from(bytes).unwrap_or(usize::MAX);
-            // SAFETY: `file` and `bytes` are a plane of the serving file's
-            // mapping, or of the pageable copy, which the weight store holds
-            // for the load's life.
-            let plane = unsafe { core::slice::from_raw_parts(file as *const u8, len) };
-            if !pinned.write(usize::try_from(at).unwrap_or(usize::MAX), plane) {
-                return Err(Fault::program(
-                    "store::weights",
-                    "a streamed weight does not fit the pinned copy sized for it",
-                ));
+        let copy = || {
+            for &(at, file, bytes) in &spans {
+                let len = usize::try_from(bytes).unwrap_or(usize::MAX);
+                // SAFETY: `file` and `bytes` are a plane of the serving file's
+                // mapping, or of the pageable copy, which the weight store holds
+                // for the load's life.
+                let plane = unsafe { core::slice::from_raw_parts(file as *const u8, len) };
+                if !pinned.write(usize::try_from(at).unwrap_or(usize::MAX), plane) {
+                    return Err(Fault::program(
+                        "store::weights",
+                        "a streamed weight does not fit the pinned copy sized for it",
+                    ));
+                }
             }
-            self.file_spans.push((file, len));
+            Ok(())
+        };
+        match self.first_reads.as_mut() {
+            Some(reads) => {
+                reads.beside(
+                    spans.iter().map(|&(_, at, bytes)| (at, bytes)),
+                    copy,
+                    Fault::Residency,
+                )?;
+            }
+            None => copy()?,
         }
+        let copied = spans.iter().map(|&(_, file, bytes)| (file, bytes as usize));
+        self.file_spans.extend(copied);
         let base = pinned.device();
         let copies: std::collections::BTreeMap<u64, u64> = spans
             .iter()

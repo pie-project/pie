@@ -468,14 +468,15 @@ pub(crate) static OPS: &[Op] = &[
 ];
 
 pub(crate) static INPUTS: &[Op] = &[
-    // (`lanes`, the lanes one pass that is never cut carries of it, and
-    // `grid`, the `[h, w]` every picture of it is, are the package's to
-    // state or not, past the rows)
+    // (`lanes`, the lanes one pass that is never cut carries of it,
+    // `grid`, the `[h, w]` every picture of it is, and `default`, the
+    // voxels a lane reads at the default size its meta publishes, are the
+    // package's to state or not, past the rows)
     Op {
         module: "inputs",
         name: "input",
         params: &[
-            "inputs", "name", "dtype", "axis", "width", "rows", "lanes", "grid",
+            "inputs", "name", "dtype", "axis", "width", "rows", "lanes", "grid", "default",
         ],
         call: |a, heap| {
             let inputs: Input = a.next()?;
@@ -486,12 +487,14 @@ pub(crate) static INPUTS: &[Op] = &[
             let rows: Option<poem_ir::RowCount> = a.next()?;
             let lanes: Option<u32> = a.next()?;
             let grid: Option<[u32; 2]> = a.next()?;
+            let default: Option<u32> = a.next()?;
             result(
                 heap,
                 dsl("inputs.input", || {
                     let stated = poem_ir::GuestInput {
                         name,
                         rows,
+                        default,
                         lanes,
                         grid,
                     };

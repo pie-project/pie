@@ -568,23 +568,33 @@ pub enum RaggedMask {
     /// attending its whole group. Only an attention the model states so reads
     /// a lane's mask: a lane's mask over any other is refused.
     Stated,
+    /// Adds `table[head, key - row]` (each within its group, clamped to
+    /// `max_len`) to a scaled score, times `gate[row, head]` where one is
+    /// stated: `[rows, heads]`, its rows packed as `q`'s are.
     RelativeBias {
         table: ValueId,
         max_len: u32,
+        gate: Option<ValueId>,
     },
 }
 
 impl Part for RaggedMask {
     fn inputs(&self, sink: &mut Vec<ValueId>) {
         match self {
-            RaggedMask::RelativeBias { table, .. } => sink.push(*table),
+            RaggedMask::RelativeBias { table, gate, .. } => {
+                sink.push(*table);
+                sink.extend(*gate);
+            }
             RaggedMask::None | RaggedMask::GroupBlockDiagonal | RaggedMask::Stated => {}
         }
     }
     fn outputs(&self, _sink: &mut Vec<ValueId>) {}
     fn ports(&self, sink: &mut Vec<(&'static str, ValueId, Expect)>) {
         match self {
-            RaggedMask::RelativeBias { table, .. } => sink.push(("table", *table, Expect::F32)),
+            RaggedMask::RelativeBias { table, gate, .. } => {
+                sink.push(("table", *table, Expect::F32));
+                sink.extend(gate.map(|gate| ("gate", gate, Expect::F32)));
+            }
             RaggedMask::None | RaggedMask::GroupBlockDiagonal | RaggedMask::Stated => {}
         }
     }

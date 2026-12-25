@@ -52,14 +52,16 @@ pub struct Call {
 /// names) at the request's arrival time;
 /// or the response that already answers it: the model list a
 /// `GET /v1/models` asks for, the request's mistake in its protocol's
-/// shape, or `load`'s refusal as a server error in that shape.
-pub fn open<M>(
+/// shape, or `load`'s refusal (the server's setup, which no request
+/// changes) as a 501 in that shape, its reason the client's to read
+/// ([`ChatProtocol::unservable`]).
+pub async fn open<M>(
     req: &Request,
     args: &Value,
     pictured: bool,
     load: impl FnOnce(&Value, u64) -> Result<M, String>,
 ) -> Result<(Call, M), Response> {
-    let incoming = Incoming::of(req)?;
+    let incoming = Incoming::of(req).await?;
     if models::asked(&incoming) {
         let id = models::id(args, &inferlet::model::name());
         return Err(reply(&models::list(&id, incoming.time).to_string()));
@@ -69,7 +71,10 @@ pub fn open<M>(
     } else {
         parse_chat
     };
-    let (protocol, req) = parse(&incoming)?;
+    let (protocol, mut req) = parse(&incoming)?;
+    inferlet::meta::meta_value()
+        .and_then(|meta| req.sampling.or_release(&meta))
+        .map_err(|why| Response::from(protocol.server(why)))?;
     let short_id = inferlet::runtime::instance_id()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -81,7 +86,8 @@ pub fn open<M>(
     if let Some(table) = family.as_object_mut() {
         table.remove("model");
     }
-    let model = load(&family, incoming.time).map_err(|why| Response::from(protocol.server(why)))?;
+    let model =
+        load(&family, incoming.time).map_err(|why| Response::from(protocol.unservable(why)))?;
     let call = Call {
         incoming,
         protocol,
@@ -91,7 +97,7 @@ pub fn open<M>(
     Ok((call, model))
 }
 
-/// `call` served: its pictures given by URL fetched, each choice opened by
+/// `call` served: its pictures and clips given by URL fetched, each choice opened by
 /// `open` and generated until a token of `stops` (or the request's own
 /// ends), the reply out in the request's protocol, streamed where it asks.
 /// A picture that cannot be fetched, a choice `open` refuses, or one the
@@ -107,8 +113,16 @@ pub async fn serve<R: Read>(
         mut req,
         short_id,
     } = call;
-    if let Err(why) = crate::fetch::pictures(&mut req).await {
+    if let Err(why) = crate::fetch::media(&mut req).await {
         return protocol.invalid(why).into();
+    }
+    // A clip the model's meta gives no words for would go unsaid.
+    if req.messages.iter().any(|m| !m.clips.is_empty()) {
+        match crate::hear::Ear::of_model() {
+            Ok(Some(_)) => {}
+            Ok(None) => return protocol.invalid("this model hears no audio").into(),
+            Err(why) => return protocol.server(why).into(),
+        }
     }
     let mut host = Host {
         short_id,
@@ -152,6 +166,47 @@ pub async fn serve<R: Read>(
         }
         Ok(outcomes) => reply(&emit_json(&protocol, &req, &host, &outcomes)),
     }
+}
+
+/// An answer read whole, each choice's `outcomes` finished before any of it
+/// goes out (a task's, read at its end), sent as the request asks: its body,
+/// or where it streams, the frames [`whole_frames`] says.
+pub fn whole(
+    protocol: &ChatProtocol,
+    req: &ChatRequest,
+    host: &Host,
+    outcomes: &[Finished],
+) -> Response {
+    if !protocol.streams(req) {
+        return reply(&emit_json(protocol, req, host, outcomes));
+    }
+    let mut out = Out::default();
+    out.send(whole_frames(protocol, req, host, outcomes));
+    out.finish()
+}
+
+/// The frames of a streamed answer read whole: each choice's start, its
+/// content in one delta, its finish, then the reply's end (its usage where
+/// asked), as the protocol streams a generation.
+#[must_use]
+pub fn whole_frames(
+    protocol: &ChatProtocol,
+    req: &ChatRequest,
+    host: &Host,
+    outcomes: &[Finished],
+) -> Vec<SseEvent> {
+    let mut frames = Vec::new();
+    for (index, outcome) in (0u32..).zip(outcomes) {
+        let choice = req.choice_request(index);
+        let mut s = ChatStream::new(protocol, &choice, host);
+        frames.extend(sse_start(&mut s, outcome.prompt_tokens));
+        if !outcome.content.is_empty() {
+            frames.extend(sse_content(&mut s, &outcome.content));
+        }
+        frames.extend(sse_finish(&mut s, outcome));
+    }
+    frames.extend(sse_done(protocol, req, host, outcomes));
+    frames
 }
 
 /// A reply's stream: opened at its first frame.
@@ -426,7 +481,8 @@ async fn generate<R: Read>(
             && matcher.is_none()
             && s.logprobs.is_none()
             && s.prompt_logprobs.is_none()
-            && prompt.images.is_empty())
+            && prompt.images.is_empty()
+            && prompt.clips.is_empty())
         .then(|| step::drafter(&pipe))
         .transpose()?
         .flatten();
@@ -442,6 +498,27 @@ async fn generate<R: Read>(
                 }
             }
             None => {
+                // What earlier turns left of the conversation is there: only
+                // a clip past it is encoded.
+                let mut heard: Vec<step::Heard> = (prompt.clips.iter())
+                    .map(|(at, clip)| step::Heard {
+                        at: *at,
+                        rows: clip.rows as u32,
+                        clip: &clip.audio,
+                        how: crate::hear::HOW,
+                        values: Vec::new(),
+                    })
+                    .collect();
+                let mut kept = None;
+                if !heard.is_empty() {
+                    let holds = step::hold(&pipe, &prompt.tokens, &heard)?;
+                    for (row, (_, clip)) in heard.iter_mut().zip(&prompt.clips) {
+                        if row.at + row.rows > holds.rows {
+                            row.values = clip.hear(&pipe).await?;
+                        }
+                    }
+                    kept = Some(holds);
+                }
                 let mask = matcher.as_ref().map(Guide::mask);
                 let run = step::prefill(
                     pipe,
@@ -450,6 +527,8 @@ async fn generate<R: Read>(
                         images: &prompt.images,
                         at: &prompt.at,
                         ends: &prompt.ends,
+                        heard: &heard,
+                        kept,
                         inputs: None,
                     },
                     s,

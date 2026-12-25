@@ -13,7 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use client::{ClientMessage, ServeBody, ServerMessage};
+use client::{BodyPart, ClientMessage, ServeBody, ServerMessage};
 use fabric::control::{
     Ack, DirectoryView, GatewayDecisions, GatewayInfo, Health, ProcessEvent, Role, RoutingTable,
     WorkerInfo, WorkerStatus,
@@ -109,6 +109,8 @@ impl DriverWorker {
         let chunk = |data: &[u8]| ServerMessage::ServeChunk {
             corr_id,
             data: data.to_vec(),
+            text: false,
+            more: false,
         };
         let end = ServerMessage::ServeEnd { corr_id };
         match handed.path.as_str() {
@@ -161,6 +163,21 @@ impl WorkerControl for DriverWorker {
         let (body, blob) = match body {
             ServeBody::Inline(body) => (body.into_vec(), None),
             ServeBody::Blob { hash, size } => (Vec::new(), Some((hash, size, req.blobs.clone()))),
+            // Opened as it was asked for, and echoed as it is fed.
+            ServeBody::Open { websocket, .. } => {
+                let head = ServerMessage::ServeHead {
+                    corr_id,
+                    status: if websocket { 101 } else { 200 },
+                    headers: Vec::new(),
+                };
+                tokio::spawn(async move {
+                    gw.push_tokens(until_link_lost(), req_id, Tokens::Chunk(head))
+                        .await
+                });
+                return Accepted::Ok {
+                    worker: self.worker_id,
+                };
+            }
         };
         let handed = Handed {
             model: self.model.clone(),
@@ -186,6 +203,34 @@ impl WorkerControl for DriverWorker {
         }
     }
 
+    async fn feed(
+        self,
+        _: tarpc::context::Context,
+        req_id: ReqId,
+        part: BodyPart,
+    ) -> Result<(), String> {
+        let (corr_id, more) = (1, false);
+        let echo = match part {
+            BodyPart::Text(said) => ServerMessage::ServeChunk {
+                corr_id,
+                data: said.into_bytes(),
+                text: true,
+                more,
+            },
+            BodyPart::Binary(data) => ServerMessage::ServeChunk {
+                corr_id,
+                data: data.into_vec(),
+                text: false,
+                more,
+            },
+            BodyPart::End => ServerMessage::ServeEnd { corr_id },
+        };
+        let gw = &self.gateway;
+        gw.push_tokens(until_link_lost(), req_id, Tokens::Chunk(echo))
+            .await
+            .map(drop)
+            .map_err(|why| why.to_string())
+    }
     async fn cancel(self, _: tarpc::context::Context, _: ReqId) {}
     async fn set_executors(self, _: tarpc::context::Context, _: ReqId, _: Vec<WorkerId>) {}
     async fn set_priority(
@@ -530,4 +575,45 @@ async fn a_body_past_the_inline_limit_crosses_by_reference() {
     send(&rig, "POST", "/v1/rerank", &[JSON], &small).await;
     assert!(rig.last().blob.is_none());
     assert_eq!(rig.last().body, small);
+}
+
+/// A body of no stated length and a socket's messages reach the driver as
+/// they come, each answered before the next is sent.
+#[tokio::test]
+async fn a_body_that_streams_is_answered_while_it_comes() {
+    async fn until(stream: &mut TcpStream, end: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !raw.ends_with(end) {
+                raw.push(stream.read_u8().await.expect("more of the reply"));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {end:?} in {raw:?}"));
+        raw
+    }
+    let rig = rig(&["alpha"]).await;
+    let mut stream = TcpStream::connect(rig.listen_addr).await.unwrap();
+    let head = "POST /live HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let head = until(&mut stream, b"\r\n\r\n").await;
+    assert!(head.starts_with(b"HTTP/1.1 200"));
+    for chunk in [&b"2\r\nhi\r\n"[..], b"3\r\nyou\r\n", b"0\r\n\r\n"] {
+        stream.write_all(chunk).await.unwrap();
+        assert_eq!(until(&mut stream, chunk).await, chunk);
+    }
+
+    let mut socket = TcpStream::connect(rig.listen_addr).await.unwrap();
+    let head = "GET /live HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let head = until(&mut socket, b"\r\n\r\n").await;
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+    // A text and a binary message, masked by nothing; each comes back its kind.
+    for kind in [0x81u8, 0x82] {
+        let sent = [&[kind, 0x82, 0, 0, 0, 0], &b"hi"[..]].concat();
+        socket.write_all(&sent).await.unwrap();
+        let back = until(&mut socket, b"hi").await;
+        assert!(back.ends_with(&[kind, 2, b'h', b'i']), "{back:?}");
+    }
 }

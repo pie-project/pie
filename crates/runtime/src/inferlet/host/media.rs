@@ -38,6 +38,9 @@ pub struct Hearing {
     /// The samples normalized over the clip (`"scale": "normalized"`),
     /// where it hears them ([`media::mel::normalize_bands`]).
     pub normalize: Option<media::mel::Normalization>,
+    /// What a clip of another rate is resampled through; torchaudio's filter
+    /// where none.
+    pub resample: Option<media::clip::Kaiser>,
     /// The samples a clip is padded with silence to a multiple of (Whisper's
     /// 30-second window); 0 for none.
     pub pad_to: usize,
@@ -45,13 +48,14 @@ pub struct Hearing {
 
 /// The bound model's hearing, as its program's `meta.audio` states it:
 /// `{"rate", "mels", "n_fft", "hop"}` for Whisper's log-mel, and past those
-/// `"window_length"`, `"symmetric"`, `"preemphasis"`, `"edge"` (`"reflect"`
-/// or `"zeros"`) and `"scale"` (`"peak"`, `"ln"` or `"normalized"`) for
-/// another ([`media::mel::Spec`]); or `{"rate", "features": "samples"}`,
+/// `"window_length"`, `"symmetric"`, `"preemphasis"`, `"edge"` (`"reflect"`,
+/// `"zeros"` or `"within"`), `"trim"` and `"scale"` (`"peak"`, `"floored"`
+/// at `"floor"`, `"ln"` or `"normalized"`) for another ([`media::mel::Spec`]); or `{"rate", "features": "samples"}`,
 /// and `"scale": "normalized"` where it hears them normalized over the
 /// clip. A scale `"normalized"` states its form, its release's:
 /// `"normalize": {"eps", "eps_on": "variance" | "deviation", "unbiased"}`.
-/// Either may state `"pad_to"`.
+/// Either may state `"pad_to"`, and `"resample": {"taps", "cutoff",
+/// "beta"}`, the Kaiser window a clip of another rate is resampled through.
 fn hearing() -> Result<Hearing, String> {
     let m = crate::model::model();
     let none = || {
@@ -85,6 +89,21 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
         None => 0,
         Some(_) => figure("pad_to")? as usize,
     };
+    let resample = match stated("resample") {
+        None => None,
+        Some(by) => {
+            let number = |key: &str| {
+                (by.get(key).and_then(serde_json::Value::as_f64))
+                    .filter(|n| *n > 0.0)
+                    .ok_or_else(|| format!("the model's `meta.audio.resample` states no `{key}`"))
+            };
+            Some(media::clip::Kaiser {
+                taps: number("taps")?,
+                cutoff: number("cutoff")?,
+                beta: number("beta")?,
+            })
+        }
+    };
     let mel = match word("features", "log_mel")?.as_str() {
         "samples" => None,
         "log_mel" => {
@@ -110,20 +129,28 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
             let edge = match word("edge", "reflect")?.as_str() {
                 "reflect" => media::mel::Edge::Reflect,
                 "zeros" => media::mel::Edge::Zeros,
+                "within" => media::mel::Edge::Within,
                 other => {
                     return Err(format!(
-                        "the model's `meta.audio.edge` `{other}` is neither `reflect` nor `zeros`"
+                        "the model's `meta.audio.edge` `{other}` is none of `reflect`, `zeros` \
+                         and `within`"
                     ));
                 }
             };
             let scale = match word("scale", "peak")?.as_str() {
                 "peak" => media::mel::Scale::Peak,
+                "floored" => media::mel::Scale::Floored(
+                    stated("floor")
+                        .and_then(serde_json::Value::as_f64)
+                        .ok_or("the model's `meta.audio.scale` `floored` states no `floor`")?
+                        as f32,
+                ),
                 "ln" => media::mel::Scale::Ln,
                 "normalized" => media::mel::Scale::Normalized(normalization(audio)?),
                 other => {
                     return Err(format!(
-                        "the model's `meta.audio.scale` `{other}` is none of `peak`, `ln` and \
-                         `normalized`"
+                        "the model's `meta.audio.scale` `{other}` is none of `peak`, `floored`, \
+                         `ln` and `normalized`"
                     ));
                 }
             };
@@ -139,6 +166,10 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
                 preemphasis,
                 edge,
                 scale,
+                trim: match stated("trim") {
+                    None => 0,
+                    Some(_) => figure("trim")? as usize,
+                },
             })
         }
         other => {
@@ -163,6 +194,7 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
         rate,
         mel,
         normalize,
+        resample,
         pad_to,
     })
 }
@@ -202,7 +234,12 @@ fn normalization(audio: &serde_json::Value) -> Result<media::mel::Normalization,
 
 /// `bytes`, a WAV file, as `hearing` hears it.
 pub fn hear(bytes: &[u8], hearing: Hearing) -> Result<Audio, String> {
-    let samples = media::clip::wav(bytes, hearing.rate).map_err(|f| f.to_string())?;
+    let (sent, from) = media::clip::wav_as_sent(bytes).map_err(|f| f.to_string())?;
+    let filter = match hearing.resample {
+        None => media::clip::Filter::HANN,
+        Some(by) => by.between(from, hearing.rate),
+    };
+    let samples = media::clip::resample_by(&sent, from, hearing.rate, filter);
     hear_samples(Arc::new(samples), hearing)
 }
 
@@ -252,7 +289,8 @@ fn hear_samples(clip: Arc<Vec<f32>>, hearing: Hearing) -> Result<Audio, String> 
 impl Audio {
     /// `count` runs of `len` frames from `start`, one after the next, each
     /// `[mels][len]` row-major or, `by_frame`, `[len][mels]`: the cell
-    /// `to-channel` puts.
+    /// `to-channel` puts. Frames past the clip's last are zeros, as a
+    /// release pads a batch of runs.
     pub fn runs(
         &self,
         start: u32,
@@ -262,7 +300,7 @@ impl Audio {
     ) -> Result<Vec<f32>, String> {
         let (start, len, count) = (start as usize, len as usize, count as usize);
         let (frames, mels) = (self.frames as usize, self.mels as usize);
-        if len == 0 || count == 0 || start + len * count > frames {
+        if len == 0 || count == 0 || start + len * (count - 1) >= frames {
             return Err(format!(
                 "audio.to-channel: {count} runs of {len} frames from {start} are no part of the clip's {frames}"
             ));
@@ -272,12 +310,20 @@ impl Audio {
             let from = start + c * len;
             if by_frame {
                 for t in from..from + len {
-                    out.extend((0..mels).map(|m| self.mel[m * frames + t]));
+                    out.extend((0..mels).map(|m| {
+                        if t < frames {
+                            self.mel[m * frames + t]
+                        } else {
+                            0.0
+                        }
+                    }));
                 }
             } else {
                 for m in 0..mels {
                     let at = m * frames + from;
-                    out.extend_from_slice(&self.mel[at..at + len]);
+                    let held = len.min(frames - from);
+                    out.extend_from_slice(&self.mel[at..at + held]);
+                    out.resize(out.len() + len - held, 0.0);
                 }
             }
         }
@@ -708,6 +754,7 @@ mod tests {
             preemphasis: None,
             edge: media::mel::Edge::Reflect,
             scale: media::mel::Scale::Peak,
+            trim: 0,
         }
     }
 
@@ -715,6 +762,7 @@ mod tests {
         rate: 16_000,
         mel: Some(spec(8)),
         normalize: None,
+        resample: None,
         pad_to: 0,
     };
 
@@ -752,7 +800,9 @@ mod tests {
         );
         // Frame by frame: each frame's two bands together.
         assert_eq!(audio.runs(1, 2, 1, true).unwrap(), [1.0, 7.0, 2.0, 8.0]);
-        assert!(audio.runs(5, 2, 1, false).is_err());
+        // Past the clip's last frame, zeros; a run of nothing else is refused.
+        assert_eq!(audio.runs(5, 2, 1, false).unwrap(), [5.0, 0.0, 11.0, 0.0]);
+        assert!(audio.runs(6, 2, 1, false).is_err());
         assert!(audio.runs(0, 0, 1, false).is_err());
     }
 }

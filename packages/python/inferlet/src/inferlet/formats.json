@@ -2071,7 +2071,7 @@
         }
       }
     },
-    "chatml/qwen3_next": {
+    "chatml/qwen3_thinking": {
       "bos": {
         "role": "bos"
       },
@@ -2091,7 +2091,7 @@
                 {
                   "slot": "system",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2104,7 +2104,7 @@
                 {
                   "slot": "user",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2112,7 +2112,7 @@
               ],
               [
                 {
-                  "control": "<|im_start|>assistant\n"
+                  "control": "<|im_start|>assistant\n<think>\n"
                 }
               ]
             ]
@@ -2126,7 +2126,7 @@
                 {
                   "slot": "system",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2139,7 +2139,7 @@
                 {
                   "slot": "user",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2147,45 +2147,13 @@
               ],
               [
                 {
-                  "control": "<|im_start|>assistant\n"
+                  "control": "<|im_start|>assistant\n<think>\n"
                 }
               ]
             ]
           },
           "no_thinking": {
-            "runs": [
-              [
-                {
-                  "control": "<|im_start|>system\n"
-                },
-                {
-                  "slot": "system",
-                  "mark": "data",
-                  "trim": "both"
-                },
-                {
-                  "control": "<|im_end|>\n"
-                }
-              ],
-              [
-                {
-                  "control": "<|im_start|>user\n"
-                },
-                {
-                  "slot": "user",
-                  "mark": "data",
-                  "trim": "both"
-                },
-                {
-                  "control": "<|im_end|>\n"
-                }
-              ],
-              [
-                {
-                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                }
-              ]
-            ]
+            "refused": "Disabling thinking is not supported."
           }
         },
         "user": {
@@ -2198,7 +2166,7 @@
                 {
                   "slot": "user",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2206,7 +2174,7 @@
               ],
               [
                 {
-                  "control": "<|im_start|>assistant\n"
+                  "control": "<|im_start|>assistant\n<think>\n"
                 }
               ]
             ]
@@ -2220,7 +2188,7 @@
                 {
                   "slot": "user",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2228,32 +2196,13 @@
               ],
               [
                 {
-                  "control": "<|im_start|>assistant\n"
+                  "control": "<|im_start|>assistant\n<think>\n"
                 }
               ]
             ]
           },
           "no_thinking": {
-            "runs": [
-              [
-                {
-                  "control": "<|im_start|>user\n"
-                },
-                {
-                  "slot": "user",
-                  "mark": "data",
-                  "trim": "both"
-                },
-                {
-                  "control": "<|im_end|>\n"
-                }
-              ],
-              [
-                {
-                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                }
-              ]
-            ]
+            "refused": "Disabling thinking is not supported."
           }
         }
       }
@@ -7621,6 +7570,193 @@
         }
       }
     },
+    "llama/llama3": {
+      "bos": {
+        "literal": "<|begin_of_text|>"
+      },
+      "stops": [
+        "<|eot_id|>",
+        "<|end_of_text|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "llama/llama31": {
       "bos": {
         "literal": "<|begin_of_text|>"
@@ -9733,6 +9869,206 @@
               [
                 {
                   "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think></think>"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
+    "nemotron/cascade3": {
+      "bos": null,
+      "stops": [
+        "<|im_end|>",
+        "</s>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think></think>"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>"
                 }
               ]
             ]

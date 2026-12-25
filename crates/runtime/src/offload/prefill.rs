@@ -363,11 +363,8 @@ fn plan(
         if have >= limit {
             return None;
         }
-        let logged = kv.logged(ws).ok()?;
-        if (logged.len() as u64) < held {
-            return None;
-        }
-        let mut tokens = logged[..held as usize].to_vec();
+        // A peer is told a prompt by its tokens.
+        let mut tokens = kv.logged_text(ws, held).ok()??;
         tokens.extend_from_slice(&rows[..(limit * page - held) as usize]);
         let local = |p: u64| ((p - first) * page) as usize;
         Some(Pass {
