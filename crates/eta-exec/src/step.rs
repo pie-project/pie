@@ -186,7 +186,7 @@ fn exec_stage(
         overlay,
         vals,
         &|root| match root.source {
-            ValueOrigin::ChannelTake => runner.keeps(root.channel),
+            ValueOrigin::ChannelTake | ValueOrigin::ChannelRead => runner.keeps(root.channel),
             ValueOrigin::Output => runner.binds(root),
             _ => false,
         },
@@ -222,6 +222,10 @@ fn prepare_stage(
                 Value::F32(Vec::new())
             }
             ValueOrigin::ChannelTake => overlay.take(inst, root.channel),
+            // A read of a cell the runner keeps on the device is the
+            // runner's to restore, as a take of one is: the host ring holds
+            // no cell a pass put there.
+            ValueOrigin::ChannelRead if held(root) => Value::F32(Vec::new()),
             ValueOrigin::ChannelRead => overlay.resolve(inst, root.channel),
             ValueOrigin::Output if held(root) => Value::F32(Vec::new()),
             ValueOrigin::Output => bind_output(root, inputs)?,

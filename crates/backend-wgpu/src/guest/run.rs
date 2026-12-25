@@ -195,8 +195,10 @@ impl<'a> OnDevice<'a> {
                 }
                 continue;
             }
-            if root.source == ValueOrigin::ChannelTake
-                && vals[global as usize].is_empty()
+            if matches!(
+                root.source,
+                ValueOrigin::ChannelTake | ValueOrigin::ChannelRead
+            ) && vals[global as usize].is_empty()
                 && self.session.restore(&mut frame, at, local, root.channel)?
             {
                 continue;

@@ -6,6 +6,7 @@ mod dense_selection;
 mod fold;
 mod guest_state;
 mod hosted;
+mod kept_reads;
 pub mod laid_lengths;
 mod lane_refusal;
 mod outputs;
