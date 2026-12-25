@@ -953,6 +953,13 @@ impl Run<'_> {
                 v_head_dim,
                 q_latent,
             } => {
+                let held = self.tensor(*kv_b)?.dtype;
+                if held != poem_ir::Dtype::Bf16 {
+                    return Err(crate::kernels_metal::Error::DtypeUnsupported {
+                        op: "attn.mla_absorb_q",
+                        dtype: held,
+                    });
+                }
                 if self.try_attn_primitive(
                     "attn.mla_absorb_q",
                     vec![Some(*q_nope), Some(*kv_b)],
@@ -987,6 +994,13 @@ impl Run<'_> {
                 nope_dim,
                 o,
             } => {
+                let held = self.tensor(*kv_b)?.dtype;
+                if held != poem_ir::Dtype::Bf16 {
+                    return Err(crate::kernels_metal::Error::DtypeUnsupported {
+                        op: "attn.mla_absorb_out",
+                        dtype: held,
+                    });
+                }
                 if self.try_attn_primitive(
                     "attn.mla_absorb_out",
                     vec![Some(*latent), Some(*kv_b)],

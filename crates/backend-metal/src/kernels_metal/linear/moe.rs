@@ -676,7 +676,12 @@ pub fn matmul_select_tabled(
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "select_gemv" });
-    debug_assert_eq!(bank.dtype, x.dtype, "the bank rides the activation's dtype");
+    if bank.dtype != x.dtype {
+        return Err(Error::DtypeUnsupported {
+            op: OP,
+            dtype: bank.dtype,
+        });
+    }
     let fan = selected(OP, x, routes, y)?;
     // Whole eights of inputs, each row on 16 bytes: eight a load.
     let entry = if x.width.is_multiple_of(8)

@@ -152,9 +152,14 @@ pub fn lacks(trace: &Trace, node: &Node) -> Option<KernelError> {
             _ => no(Dtype::F16),
         },
         // Decoded to bf16 at the load, from affine codes alone.
-        "attn.mla_absorb_out" | "attn.mla_absorb_q" => {
-            holds(&[Dtype::Mxfp4, Dtype::Nvfp4, Dtype::Ptq1_0]).and_then(unread)
-        }
+        "attn.mla_absorb_out" | "attn.mla_absorb_q" => holds(&[
+            Dtype::F16,
+            Dtype::E4m3,
+            Dtype::Mxfp4,
+            Dtype::Nvfp4,
+            Dtype::Ptq1_0,
+        ])
+        .and_then(unread),
         "gather.embed" => holds(&[
             Dtype::E4m3,
             Dtype::Nvfp4,
@@ -164,7 +169,9 @@ pub fn lacks(trace: &Trace, node: &Node) -> Option<KernelError> {
             Dtype::U2g128,
         ])
         .and_then(unread),
-        "linear.matmul_grouped" => holds(&[Dtype::Ptq1_0]).and_then(unread),
+        "linear.matmul_grouped" => {
+            holds(&[Dtype::F16, Dtype::E4m3, Dtype::Ptq1_0]).and_then(unread)
+        }
         "linear.indexed_matmul" if f16 && !weights.is_empty() => no(Dtype::F16),
         "linear.indexed_matmul" => {
             // e4m3 codes are read under the factors beside them; a static
@@ -184,7 +191,7 @@ pub fn lacks(trace: &Trace, node: &Node) -> Option<KernelError> {
                     _,
                 ) => Some(KernelError::Unsupported { op }),
                 (_, Some(codes)) => unread(codes.dtype),
-                _ => holds(&[Dtype::Ptq1_0]).and_then(unread),
+                _ => holds(&[Dtype::F16, Dtype::Ptq1_0]).and_then(unread),
             }
         }
         "linear.matmul" if weights.len() > 1 => Some(KernelError::Unsupported { op }),
@@ -192,6 +199,7 @@ pub fn lacks(trace: &Trace, node: &Node) -> Option<KernelError> {
             weights.first().copied().and_then(no)
         }
         "linear.matmul" if f16 && lands(Dtype::F32) => no(Dtype::F32),
+        "linear.matmul" if f16 => None,
         // A lane's one f32 row multiplies bf16, f32 or decoded affine codes.
         "linear.matmul" if rows.contains(&Dtype::F32) => holds(&[
             Dtype::E4m3,
@@ -201,7 +209,9 @@ pub fn lacks(trace: &Trace, node: &Node) -> Option<KernelError> {
             Dtype::Ptq1_0,
         ])
         .and_then(unread),
-        "linear.matmul" => holds(&[Dtype::Mxfp4, Dtype::Nvfp4]).and_then(unread),
+        "linear.matmul" => {
+            holds(&[Dtype::F16, Dtype::E4m3, Dtype::Mxfp4, Dtype::Nvfp4]).and_then(unread)
+        }
         _ => None,
     }
 }
