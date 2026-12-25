@@ -2104,7 +2104,7 @@ mod tests {
                     }
                     "linear.matmul_kquant" => {
                         set_slot(&mut call, "act", Dtype::Bf16, 4, 256);
-                        set_slot(&mut call, "w", Dtype::U8, 128, 144);
+                        set_slot(&mut call, "w", Dtype::U8, 128, 84); // Q2_K
                         set_slot(&mut call, "y", Dtype::Bf16, 4, 128);
                     }
                     "linear.matmul_fp8_gemv" => {
