@@ -111,8 +111,8 @@ struct Minted {
     before: Vec<Cursor>,
     next: Vec<Cursor>,
     tickets: Vec<Ticket>,
-    shared_head: Vec<u32>,
-    shared_tail: Vec<u32>,
+    ring_head: Vec<u32>,
+    ring_tail: Vec<u32>,
 }
 
 /// Returns the adapter `lora` sink plane channels that NO launched kernel,
@@ -311,25 +311,32 @@ impl Session {
             .collect()
     }
 
+    /// Where a channel's ring stands. Programs may share one ring
+    /// ([`Endpoint`]), so the end the host moves is where it lies, and an end
+    /// the engine moves is where the fires minted over the ring, this
+    /// instance's and others', leave it. A shadow moves no ring of the
+    /// host's: it counts its own.
     fn merge(&self, channel: usize, prediction: Cursor) -> Cursor {
-        match self.rings.endpoint(channel) {
-            Some(endpoint) if endpoint.role() == HostRole::None => {
-                let (head, tail) = endpoint.predicted();
-                Cursor { head, tail }
-            }
-            Some(endpoint) => Cursor {
-                head: if endpoint.engine_owns_head() {
-                    prediction.head
-                } else {
-                    endpoint.head()
-                },
-                tail: if endpoint.engine_owns_tail() {
-                    prediction.tail
-                } else {
-                    endpoint.tail()
-                },
+        let Some(endpoint) = self.rings.endpoint(channel) else {
+            return prediction;
+        };
+        let moved = if self.shadow && endpoint.role() != HostRole::None {
+            prediction
+        } else {
+            let (head, tail) = endpoint.predicted();
+            Cursor { head, tail }
+        };
+        Cursor {
+            head: if endpoint.engine_owns_head() {
+                moved.head
+            } else {
+                endpoint.head()
             },
-            None => prediction,
+            tail: if endpoint.engine_owns_tail() {
+                moved.tail
+            } else {
+                endpoint.tail()
+            },
         }
     }
 
@@ -453,7 +460,9 @@ impl Session {
                 .get(channel as usize)
                 .map_or(0, |cursor| cursor.tail)
         });
-        if head >= settled_tail {
+        // (another program's put over the same ring, still airborne)
+        let landed_tail = (self.rings.endpoint(channel as usize)).map_or(u64::MAX, |e| e.tail());
+        if head >= settled_tail.min(landed_tail) {
             return Ok(None);
         }
         let native = self.rings.read_cell(channel as usize, head)?;
@@ -909,6 +918,25 @@ impl Session {
         })
     }
 
+    /// This instance's rings the host reads or writes: another program may
+    /// be bound to one.
+    pub fn host_rings(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.shapes.len()).filter_map(|channel| self.host_ring(channel))
+    }
+
+    /// Those of [`Self::host_rings`] the fire minted last moves an end of.
+    pub fn moved_rings(&self) -> impl Iterator<Item = usize> + '_ {
+        (self.pending.back().into_iter())
+            .flat_map(|minted| minted.ring_head.iter().chain(&minted.ring_tail))
+            .filter_map(|&channel| self.host_ring(channel as usize))
+    }
+
+    fn host_ring(&self, channel: usize) -> Option<usize> {
+        (self.rings.endpoint(channel))
+            .filter(|endpoint| endpoint.role() != HostRole::None)
+            .map(|endpoint| Arc::as_ptr(endpoint) as usize)
+    }
+
     /// The shared rings this instance's stages put.
     pub fn shared_puts<'p>(&'p self, plan: &'p ExecPlan) -> impl Iterator<Item = usize> + 'p {
         (0..self.shapes.len()).filter_map(move |channel| {
@@ -957,6 +985,11 @@ impl Session {
             .any(|channel| plan.puts_channel(channel, Attach::Prologue))
     }
 
+    /// Whether `channel` has a registered ring whose end (`owns`) fires move.
+    fn engine_moves(&self, channel: usize, owns: impl Fn(&Endpoint) -> bool) -> bool {
+        self.rings.endpoint(channel).is_some_and(|e| owns(e))
+    }
+
     fn mint(
         &mut self,
         plan: &ExecPlan,
@@ -969,8 +1002,8 @@ impl Session {
         let mut tickets: Vec<Ticket> = Vec::with_capacity(self.shapes.len());
         let mut taken: Vec<u32> = Vec::new();
         let mut put: Vec<u32> = Vec::new();
-        let mut shared_head: Vec<u32> = Vec::new();
-        let mut shared_tail: Vec<u32> = Vec::new();
+        let mut ring_head: Vec<u32> = Vec::new();
+        let mut ring_tail: Vec<u32> = Vec::new();
 
         for (channel, cursor) in before.iter().enumerate() {
             let slot = channel as u32;
@@ -1008,9 +1041,10 @@ impl Session {
                 next[channel].head = cursor.head + 1;
                 used -= 1;
                 moved_head = true;
-                if shared {
-                    shared_head.push(slot);
-                } else {
+                if self.engine_moves(channel, Endpoint::engine_owns_head) {
+                    ring_head.push(slot);
+                }
+                if !shared {
                     taken.push(slot);
                 }
             }
@@ -1023,9 +1057,10 @@ impl Session {
                 }
                 next[channel].tail = cursor.tail + 1;
                 moved_tail = true;
-                if shared {
-                    shared_tail.push(slot);
-                } else {
+                if self.engine_moves(channel, Endpoint::engine_owns_tail) {
+                    ring_tail.push(slot);
+                }
+                if !shared {
                     put.push(slot);
                 }
             }
@@ -1144,12 +1179,12 @@ impl Session {
         );
 
         self.cursors = next.clone();
-        for slot in &shared_head {
+        for slot in &ring_head {
             if let Some(endpoint) = self.rings.endpoint(*slot as usize) {
                 endpoint.predict_head();
             }
         }
-        for slot in &shared_tail {
+        for slot in &ring_tail {
             if let Some(endpoint) = self.rings.endpoint(*slot as usize) {
                 endpoint.predict_tail();
             }
@@ -1161,8 +1196,8 @@ impl Session {
             before,
             next,
             tickets,
-            shared_head,
-            shared_tail,
+            ring_head,
+            ring_tail,
         })
     }
 
@@ -1173,12 +1208,12 @@ impl Session {
             self.fires += 1;
             return Ok(Fired::Committed);
         }
-        for slot in &minted.shared_head {
+        for slot in &minted.ring_head {
             if let Some(endpoint) = self.rings.endpoint(*slot as usize) {
                 endpoint.unpredict_head(1);
             }
         }
-        for slot in &minted.shared_tail {
+        for slot in &minted.ring_tail {
             if let Some(endpoint) = self.rings.endpoint(*slot as usize) {
                 endpoint.unpredict_tail(1);
             }
@@ -1237,12 +1272,6 @@ impl Session {
             }
         }
         None
-    }
-
-    #[must_use]
-    pub fn blocked_channel(&self, plan: &ExecPlan) -> Option<u32> {
-        self.blocked_at(plan, Attach::Prologue)
-            .or_else(|| self.blocked_at(plan, Attach::Epilogue))
     }
 
     #[must_use]
