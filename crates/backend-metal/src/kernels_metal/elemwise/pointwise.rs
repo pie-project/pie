@@ -530,6 +530,10 @@ pub fn binary_broadcast(
         (Dtype::F32, Dtype::F32, Dtype::F16) => "binary_broadcast_f32_f32_f16",
         (Dtype::F32, Dtype::F16, Dtype::F16) => "binary_broadcast_f32_f16_f16",
         (Dtype::F16, Dtype::F32, Dtype::F16) => "binary_broadcast_f16_f32_f16",
+        // (add, sub, mul, max and min)
+        (Dtype::I32, Dtype::I32, Dtype::I32) if matches!(op_code, 0..=2 | 5 | 6) => {
+            "binary_broadcast_i32"
+        }
         (xd, yd, zd) => {
             return Err(refuse(
                 OP,
