@@ -33,9 +33,16 @@ mod an_output_less_run_fences_the_slot_it_read;
 mod common;
 mod common_dit;
 mod common_llm;
+mod every_op_behind_another_classs_rows_answers_as_alone;
 mod independent_hyper_connection_gates_lower;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
+#[allow(
+    dead_code,
+    reason = "the engines that keep a fold's rows test it there"
+)]
+#[path = "../../../backend-gpu/suite/paired.rs"]
+mod paired;
 
 mod a_device_open_keeps_the_process_signal_handlers;
 mod a_double_block_fires_two_streams_through_the_engine;
