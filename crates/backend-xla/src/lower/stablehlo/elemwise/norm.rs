@@ -471,13 +471,14 @@ pub fn rmsnorm_per_head_plus_one(
 }
 
 /// Norms each `group`-wide run on its own, and gains the whole row by a
-/// row-wide `1 + w` bank (group `g` reads its own slice of it).
-pub fn rmsnorm_grouped_plus_one(
+/// row-wide bank, `w` or `1 + w` (group `g` reads its own slice of it).
+pub fn rmsnorm_grouped(
     f: &mut Func,
     x: Operand,
     weight: Operand,
     group: u32,
     eps: f32,
+    plus_one: bool,
 ) -> Result<Val, Error> {
     const OP: &str = "elemwise.rmsnorm";
     expect(OP, x, &[Dtype::Bf16])?;
@@ -493,7 +494,13 @@ pub fn rmsnorm_grouped_plus_one(
     }
     let xv = x.f32(f);
     let n = inv_rms_rows(f, OP, xv, group, eps)?;
-    let g = gain(f, weight.val, i64::from(x.rows), i64::from(x.width), true)?;
+    let g = gain(
+        f,
+        weight.val,
+        i64::from(x.rows),
+        i64::from(x.width),
+        plus_one,
+    )?;
     Ok(f.mul(n, g)?)
 }
 
