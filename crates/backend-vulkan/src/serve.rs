@@ -40,6 +40,9 @@ pub struct Shelf {
     /// Fills derived without a walk.
     derived_fills: u64,
 
+    /// The shapes the arm walk left out whose first fire tried a lay.
+    left_out: std::collections::HashSet<crate::record::Key>,
+
     /// What a verifying load's walks held its fills to.
     verified: Verified,
     /// The first arm's fills' image bytes, and how many.
@@ -546,6 +549,7 @@ impl Serve for Api {
             derived: None,
             arm_families: std::collections::HashMap::new(),
             derived_fills: 0,
+            left_out: std::collections::HashSet::new(),
             verified: Verified::default(),
             image_bytes: (0, 0),
             by_picks: std::collections::HashMap::new(),
@@ -568,12 +572,19 @@ impl Serve for Api {
     }
 
     fn records_none(shell: &Shell<Api>) -> Option<&'static str> {
-        shell.shelf.recorder.refused().or_else(|| {
-            shell.always_binds_clips().then_some(
-                "every fire binds a clip's handles (token rows read their cells off the token \
-                 grid), and a fire that does is split, which no recording holds",
-            )
-        })
+        (shell.shelf.recorder.refused())
+            .or_else(|| {
+                shell.always_binds_clips().then_some(
+                    "every fire binds a clip's handles (token rows read their cells off the token \
+                     grid), and a fire that does is split, which no recording holds",
+                )
+            })
+            .or_else(|| {
+                (!shell.row_caches.whole() && !shell.row_caches.by_tokens()).then_some(
+                    "a table streams its rows by something else than the fire's token ids, so a \
+                     fire stages its misses itself, which no recording holds",
+                )
+            })
     }
 
     fn grown(_shell: &mut Shell<Api>, _arm: usize, _bytes: u64) -> Result<()> {
@@ -789,6 +800,16 @@ impl Serve for Api {
                     keep: shell.shelf.recorder.has_room().then_some(shape),
                     split: false,
                 }
+            }
+            // Left out of the arm walk: its fill is laid at its first fire,
+            // where a recorded family holds its kernels.
+            Some(shape)
+                if shell.serving
+                    && shell.eager_by_rows(rows)
+                    && shell.shelf.left_out.insert(shape) =>
+            {
+                shell.device.indirect_next(None);
+                Plan::Fill
             }
             Some(_) if shell.eager_by_rows(rows) => {
                 shell.eager_next = true;

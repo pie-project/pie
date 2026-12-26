@@ -1387,7 +1387,7 @@ where
                 bodies,
                 recorded = shell.recorded_serving(),
                 ms = started.elapsed().as_millis() as u64,
-                "the load's bodies armed before ready, on every arm, smallest first"
+                "the load's bodies armed before ready, on every arm, likeliest first"
             );
         }
         if let Some(why) = <B as crate::serve::Serve>::records_none(&shell).filter(|_| B::RECORDS) {
@@ -1430,16 +1430,15 @@ where
         shell.serving = true;
         <B as crate::serve::Serve>::serving(&mut shell).map_err(fault)?;
 
-        // What the allowance left: the set's tail from a shape on, stated
-        // eager at load by its index.
-        caps.steps.eager = shell.eager_shapes_from();
+        // What the arm walk left, stated eager at load by its index.
+        caps.steps.eager = shell.eager_shapes();
         if !caps.steps.eager.is_empty() {
             tracing::info!(
                 engine = B::KIND,
                 eager = caps.steps.eager.len(),
                 of = caps.steps.shapes.len(),
                 first = %caps.steps.shapes.shapes[caps.steps.eager[0] as usize],
-                "the step shapes past the bodies' allowance run eager, as stated"
+                "the step shapes the arm walk left a composition of run eager where it did, as stated"
             );
         }
 
