@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use poem_ir::{
-    Along, Collective, Conv, Def, InputAxis, Operands, Operation, Reads, RuntimeInput, Trace,
-    ValueId,
+    Along, Collective, Conv, Def, Elemwise, InputAxis, Operands, Operation, Reads, RuntimeInput,
+    Trace, ValueId,
 };
 
 /// How far one output reads along one axis of one input's clip.
@@ -217,6 +217,15 @@ fn carries(op: &Operation) -> bool {
     )
 }
 
+/// Whether `op` reads of its operand only how many rows it has: a piece of a
+/// clip gets the same numbers, as many as its own rows.
+fn counts(op: &Operation) -> bool {
+    matches!(
+        op,
+        Operation::Elemwise(Elemwise::Fill { .. } | Elemwise::Iota { .. })
+    )
+}
+
 fn held(trace: &Trace, held_by: &[Held], v: ValueId, by: &'static str) -> Held {
     match &trace.values[v.0 as usize].def {
         Def::Merge(arms) => arms.iter().fold(Held::Nothing, |so_far, (arm, _)| {
@@ -310,7 +319,7 @@ pub fn reaches(trace: &Trace) -> Vec<Reach> {
                         Held::Clip(std::array::from_fn(|at| tracks[at].read(axes[at], by)))
                     }
                     // (said to hold no rows, and holds the clip's)
-                    (from @ Held::Clip(_), None) => from.whole(by),
+                    (from @ Held::Clip(_), None) if !counts(&node.op) => from.whole(by),
                     (_, None) => continue,
                     (from, Some(_)) => from,
                 };
@@ -551,7 +560,7 @@ impl Reach {
 mod tests {
     use super::*;
     use crate::fixture::{Build, act};
-    use poem_ir::ops::{Conv, Elemwise, GridRule};
+    use poem_ir::ops::{Conv, GridRule};
     use poem_ir::{BinaryOp, Dtype, Guard, Operation, PadMode};
 
     /// Cells of a clip, (t, h, w) row-major.
@@ -896,6 +905,25 @@ mod tests {
         *w = x;
         let by = "conv.conv3d";
         assert_eq!(net.reach(out).axes, [Axis::Whole { by }; 3]);
+        // One number a row, of which its cells tell only how many.
+        let (mut net, x) = Net::new();
+        let filled = net.push(|_, y| {
+            let (like, width, value) = (x, 1, 2.0);
+            let fill = Elemwise::Fill {
+                like,
+                width,
+                value,
+                y,
+            };
+            fill.into()
+        });
+        let out = net.add(x, filled);
+        let own = Axis::Finite {
+            behind: 0,
+            ahead: 0,
+            step: 1,
+        };
+        assert_eq!(net.reach(out).axes, [own; 3]);
         // Its rows appended to a cache that others' queries read.
         let (mut net, x) = Net::new();
         net.build.append(x, Guard::Always);
