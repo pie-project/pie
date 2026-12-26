@@ -319,6 +319,8 @@ pub async fn generate(
             zeroed,
             noised: Vec::new(),
             from,
+            edit: None,
+            stored: Vec::new(),
         },
     )
     .await?;

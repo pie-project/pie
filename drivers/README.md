@@ -353,7 +353,7 @@ template of its own.
 | `qwen3_vl(size=8b_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen4(size=35b_a3b)` | `driver = "qwen4.wasm"` | |
 | `qwen4(size=3p8_flash_next)` | `driver = "chatml.wasm"` | |
-| `qwen_image(size=2p1)` | `driver = "latent.wasm"` | |
+| `qwen_image(size=2p1)` | `driver = "latent.wasm"` | `edit = true` among its arguments (at import, and in `[model] args`) has it edit a picture too, one a request, scaled to about a megapixel; as large a one is drawn, with no `size` in the picture's shape. At `u4g64` it takes 40 GiB with `largest = 1114112` beside it, which holds every picture drawn to that megapixel, and `[engine] max_context = 8448`; an edit past what the state holds beside another is answered 503. |
 | `sd15` | `driver = "latent.wasm"` | |
 | `sd35(size=large)` | `driver = "latent.wasm"` | |
 | `sd35(size=medium)` | `driver = "latent.wasm"` | |

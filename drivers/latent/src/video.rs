@@ -1329,6 +1329,8 @@ pub async fn generate(
             zeroed: Vec::new(),
             noised: Vec::new(),
             from: None,
+            edit: None,
+            stored: Vec::new(),
         };
         for reading in &readings {
             if let Some(refused) = sampler::refusal(&d, reading)? {
@@ -1483,6 +1485,8 @@ pub async fn generate(
             zeroed: Vec::new(),
             noised,
             from,
+            edit: None,
+            stored: Vec::new(),
         },
     )
     .await?;

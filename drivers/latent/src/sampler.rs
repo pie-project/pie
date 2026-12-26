@@ -24,6 +24,7 @@ use inferlet::latent::prelude::*;
 use inferlet::model::{InputAxis, ScheduleKind, Solver};
 
 use crate::reference::Sights;
+use crate::stored::Stored;
 use crate::{Failed, encode, encode_seen, lane, on};
 
 /// The shape of a sample a stream denoises: a latent of voxels `[frames,
@@ -282,6 +283,12 @@ pub struct Denoise<'a> {
     pub noised: Vec<Noised>,
     /// What the first stream's samples start from in place of noise alone.
     pub from: Option<Started>,
+    /// The reading its steps are fired in where it isn't the schedule's: an
+    /// edit's, over a stored sequence.
+    pub edit: Option<&'a str>,
+    /// Each group's sequence already read, over which its steps draw
+    /// ([`stored`](crate::stored)); empty for groups read whole each step.
+    pub stored: Vec<Stored>,
 }
 
 /// A latent `from` of `shape`, mixed as a flow does with `sigma` of noise
@@ -506,8 +513,10 @@ fn bind_part(
             .ok_or_else(|| format!("no prompt's inputs for group {g} of {variants} an item"))?;
         for (s, stream) in d.streams.iter().enumerate() {
             let at = pos * per + s as u32;
-            on(pass, at, reading, &stream.name)?;
-            pass.group(at, pos)?;
+            on(pass, at, d.edit.unwrap_or(reading), &stream.name)?;
+            if d.stored.is_empty() {
+                pass.group(at, pos)?;
+            }
             // A stream holding no sample and given nothing conditions its
             // group: the context rows the prompt made. A given latent's rows
             // are its cells.
@@ -584,6 +593,48 @@ impl Clips {
             self.voxels = self.voxels.saturating_add(rows);
         }
     }
+}
+
+/// Lays `pass`'s lanes, `placed` for the groups of `part`, over the
+/// sequences those groups store: each lane's rows in the slots after its
+/// sequence's, all at the place the picture drawn stands at, reading the
+/// sequence and one another. What a fire takes of them and its epilogue puts
+/// back for the next: its ids, slots and positions.
+fn drawn_over(
+    pass: &ForwardPass,
+    placed: &[Placed],
+    part: &[u32],
+    stored: &[Stored],
+) -> std::result::Result<[Channel; 3], String> {
+    let (mut indptr, mut slots, mut positions) = (vec![0u32], Vec::new(), Vec::new());
+    let (mut reach, mut sets) = (Vec::new(), Vec::new());
+    for lane in placed {
+        let over = (part.get(lane.group as usize))
+            .and_then(|&g| stored.get(g as usize))
+            .ok_or("a group draws over no stored sequence")?;
+        let to = over.slots + lane.rows;
+        slots.extend(over.slots..to);
+        positions.extend(std::iter::repeat_n(over.position, lane.rows as usize));
+        indptr.push(slots.len() as u32);
+        reach.push(to);
+        sets.push(&over.set);
+    }
+    // (every step writes the same slots: rows stated final would be sealed,
+    // and each step's written to pages of their own)
+    pass.retractable()?;
+    let words = Channel::from(vec![0i32; slots.len()]);
+    let (slots, positions) = (Channel::from(slots), Channel::from(positions));
+    pass.embed(&words, &Channel::from(indptr))?;
+    pass.state(
+        &sets,
+        StateGeometry {
+            positions: Some(&positions),
+            slots: Some(&slots),
+            kv_len: Some(&Channel::from(reach)),
+            ..StateGeometry::default()
+        },
+    )?;
+    Ok([words, slots, positions])
 }
 
 /// Whether a fire of `(total, widest)` rows, as a pass counts them, and of
@@ -725,7 +776,8 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     let num_steps = sched.steps();
     let mut ts = sched.timesteps();
     ts.push(0.0); // where the last step lands
-    let stateful = d.streams.iter().any(|s| s.decl.state);
+    // (a lane drawn over a stored sequence keeps its set from step to step)
+    let stateful = d.stored.is_empty() && d.streams.iter().any(|s| s.decl.state);
     let per = d.streams.len() as u32;
     let variants = 1 + u32::from(d.cfg);
     if d.made.len() != (d.items * variants) as usize {
@@ -1096,6 +1148,9 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 pass.mask(&Channel::from_shaped([rows, cols], bits))?;
             }
         }
+        let over = (!d.stored.is_empty())
+            .then(|| drawn_over(&pass, &placed, part, &d.stored))
+            .transpose()?;
         let rows = pass.rows()?;
         let rows = (rows.total, rows.widest_lane.unwrap_or(0));
         if first {
@@ -1105,6 +1160,10 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         let landed = stateful.then(|| Channel::new([1], dtype::u32));
         pass.epilogue(move || {
             step();
+            // (every step lays the same rows in the same slots anew)
+            for again in over.iter().flatten() {
+                again.put(again.take());
+            }
             if let Some(landed) = landed {
                 landed.put(iota(1));
             }

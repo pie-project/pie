@@ -54,6 +54,9 @@ pub struct Layout {
     pub max_pixels: Option<u64>,
     /// What each side is cut (or, alone, padded) to a whole multiple of.
     pub multiple: u32,
+    /// The pixels every picture is resized to about, whole, where the model
+    /// states them (`pixels`).
+    pub about: Option<u64>,
     /// The least pixels of a picture resized whole, where the model states
     /// them.
     pub within: Option<Within>,
@@ -219,6 +222,7 @@ impl Layout {
         });
         Ok(Layout {
             max_pixels: int(meta, "max_pixels").filter(|&n| n > 0),
+            about: int(meta, "pixels").filter(|&n| n > 0),
             within,
             short_edge: (meta.and_then(|m| m.get("short_edge")))
                 .map(ShortEdge::of)
@@ -243,13 +247,15 @@ impl Layout {
         canvas: bool,
     ) -> std::result::Result<Fitted, String> {
         let pixels = u64::from(width) * u64::from(height);
-        if let Some(within) = self.within {
+        let whole = self.about.or(self.within.map(|within| {
             let least = if canvas {
                 within.canvas_min_pixels
             } else {
                 within.min_pixels
             };
-            let to = pixels.max(least).min(self.max_pixels.unwrap_or(u64::MAX));
+            pixels.max(least).min(self.max_pixels.unwrap_or(u64::MAX))
+        }));
+        if let Some(to) = whole {
             let (w, h) = scaled(width, height, to as f64, self.multiple);
             return Ok(Fitted {
                 resize: ((w, h) != (width, height)).then_some((w, h)),
@@ -289,7 +295,7 @@ impl Layout {
     /// what it is resized to `within` the model's pixels or its short edge.
     #[must_use]
     pub fn staged(&self, side: u32, canvas: bool) -> u32 {
-        let scaled = self.within.is_some() || self.short_edge.is_some();
+        let scaled = self.about.is_some() || self.within.is_some() || self.short_edge.is_some();
         match self.fit(side, side, canvas) {
             Ok(fitted) if scaled => fitted.resize.map_or(side, |(side, _)| side),
             _ => side,
@@ -342,6 +348,9 @@ pub struct Pictures {
     pub frames: Vec<Frames>,
     pub window: Option<(u32, u32, u32, u32)>,
     pub seen: Option<Sights>,
+    /// The one whose size an edit naming none is drawn at: the first, or the
+    /// last where the model states it (`canvas` `"last"`).
+    pub canvas: usize,
 }
 
 /// An edit's pictures as the model's text encoder reads them, in order, and
@@ -369,12 +378,16 @@ impl Sights {
         };
         let (open, pad, close) = (one(written.open)?, one(written.pad)?, one(written.close)?);
         let mut pieces = Pieces::new();
-        for (i, still) in self.stills.iter().enumerate() {
-            pieces
-                .control(&written.label.replace("{}", &(i + 1).to_string()))
-                .span(Span::new(&[open], pad, still.token_count(), &[close]));
-        }
-        template.write(&mut pieces, &written.prompt(prompt));
+        template.write(&mut pieces, &written.prompt(prompt), |pieces| {
+            for (i, still) in self.stills.iter().enumerate() {
+                if i > 0 {
+                    pieces.control(written.between);
+                }
+                pieces
+                    .control(&written.label.replace("{}", &(i + 1).to_string()))
+                    .span(Span::new(&[open], pad, still.token_count(), &[close]));
+            }
+        });
         pieces.try_encode(encode)
     }
 }
@@ -396,7 +409,9 @@ pub fn lane_of_model() -> std::result::Result<model::LaneDecl, ApiError> {
     let decl = stated.then(|| lane("denoise", STREAM).ok()).flatten();
     let inputs: Option<Vec<&str>> =
         (decl.as_ref()).map(|d| d.inputs.iter().map(|i| i.name.as_str()).collect());
-    if let Some(why) = refusal_of(inputs.as_deref()) {
+    let meta = inferlet::model::meta_value().map_err(ApiError::openai_server)?;
+    let asked = (meta.pointer("/reference/argument")).and_then(Value::as_str);
+    if let Some(why) = refusal_of(inputs.as_deref(), asked) {
         return Err(ApiError::openai(why, Some("image")));
     }
     decl.ok_or_else(|| ApiError::openai_server("a reference lane its refusal let through"))
@@ -404,10 +419,15 @@ pub fn lane_of_model() -> std::result::Result<model::LaneDecl, ApiError> {
 
 /// Why a model refuses a picture to edit, if it does: it states no
 /// `reference` stream (`inputs`, its lane's inputs) or one binding no
-/// `latents`.
-fn refusal_of(inputs: Option<&[&str]>) -> Option<String> {
-    match inputs {
-        Some(inputs) if inputs.contains(&"latents") => None,
+/// `latents`; `asked`, the program's argument that gives it one
+/// (`reference.argument`), where its model edits only so.
+fn refusal_of(inputs: Option<&[&str]>, asked: Option<&str>) -> Option<String> {
+    match (inputs, asked) {
+        (Some(inputs), _) if inputs.contains(&"latents") => None,
+        (_, Some(argument)) => Some(format!(
+            "this deployment edits no pictures: its model does where it is imported and served \
+             with its argument `{argument}` (`[model] args`)"
+        )),
         _ => Some(format!(
             "this model reads no reference pictures: its `denoise` states no `{STREAM}` stream"
         )),
@@ -436,7 +456,10 @@ pub async fn pictures(
     if let Some(most) = int("/most").filter(|&most| req.references.len() as u64 > most) {
         let sent = req.references.len();
         return Err(ApiError::openai(
-            format!("this model edits at most {most} pictures a request; {sent} were sent"),
+            format!(
+                "this model edits at most {most} {} a request; {sent} were sent",
+                if most == 1 { "picture" } else { "pictures" }
+            ),
             Some("image"),
         )
         .into());
@@ -464,6 +487,10 @@ pub async fn pictures(
     let mut out = Pictures {
         frames: Vec::with_capacity(req.references.len()),
         window: None,
+        canvas: match stated.and_then(|m| m.get("canvas")).and_then(Value::as_str) {
+            Some("last") => req.references.len().saturating_sub(1),
+            _ => 0,
+        },
         seen: sight.map(|(.., written)| Sights {
             stills: Vec::with_capacity(req.references.len()),
             written,
@@ -652,7 +679,7 @@ pub async fn encode_pixels(
     {
         // Its tile is the largest one fire seats, the release's at least.
         let tiling = one_fire.map_or(tiling, |most| tiling.seated(most / (sc * sc), lh, lw));
-        return encode_tiled(pipe, &tiling, all, [height, width], [sc, c], vae.state).await;
+        return encode_tiled(pipe, &tiling, all, [height, width], [sc, c], &vae).await;
     }
     let pass = ForwardPass::new();
     on(&pass, 0, "vae.encode", "latents")?;
@@ -693,10 +720,10 @@ async fn encode_tiled(
     all: Channel,
     [height, width]: [u32; 2],
     [sc, c]: [u32; 2],
-    stateful: bool,
+    vae: &model::LaneDecl,
 ) -> std::result::Result<Channel, Failed> {
     let (lh, lw) = (height / sc, width / sc);
-    let wide = colours(&lane("vae.encode", "latents")?);
+    let wide = colours(vae);
     let mut latent = tile::Pixels {
         frames: 1,
         height: lh as usize,
@@ -711,7 +738,7 @@ async fn encode_tiled(
             let ws = WorkingSet::new();
             let pass = ForwardPass::new();
             on(&pass, 0, "vae.encode", "latents")?;
-            if stateful {
+            if vae.state {
                 pass.state(&[&ws], StateGeometry::default())?;
             }
             let (ph, pw) = (t.height * sc, t.width * sc);
@@ -763,9 +790,9 @@ mod tests {
 
     #[test]
     fn a_model_whose_reference_stream_binds_no_latents_reads_no_picture() {
-        assert_eq!(refusal_of(Some(&["latents", "reference"])), None);
+        assert_eq!(refusal_of(Some(&["latents", "reference"]), None), None);
         for inputs in [Some(&["reference"][..]), None] {
-            let why = refusal_of(inputs).expect("refused");
+            let why = refusal_of(inputs, None).expect("refused");
             assert!(why.contains("reads no reference pictures"), "{why}");
         }
     }
@@ -805,6 +832,7 @@ mod tests {
             Layout {
                 max_pixels: None,
                 multiple: 8,
+                about: None,
                 within: None,
                 short_edge: None,
                 alone: None,
