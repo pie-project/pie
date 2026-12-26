@@ -187,7 +187,10 @@ mod tests {
     fn an_edits_prompt_opens_once() {
         let seen = seen(&model("p_image")).unwrap();
         assert_eq!(seen.prompt("a red cap"), "Edit <Picture 1>. a red cap");
-        for said in [" Edit <Picture 1>. A red cap.", "subject_definitions: a cap"] {
+        for said in [
+            " Edit <Picture 1>. A red cap.",
+            "subject_definitions: a cap",
+        ] {
             assert_eq!(seen.prompt(said), said);
         }
     }
