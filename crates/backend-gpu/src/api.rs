@@ -301,6 +301,24 @@ impl<B: Host> Gpu<B> {
         }
     }
 
+    /// The lanes of `step` that land in a class the kernels refuse, each
+    /// told so ([`crate::naming::Unservable::told`]): a pass that reads
+    /// nothing out binds no program its bind could refuse.
+    fn unserved_lanes(&self, step: &Step) -> Option<Error> {
+        let unservable = &self.shell.as_ref()?.named().unservable;
+        if unservable.is_empty() {
+            return None;
+        }
+        let classes = &self.caps.as_ref()?.classes;
+        step.refuse_lanes(|lane| {
+            let word = lane.word & classes.mask;
+            let class = (classes.classes.iter()).position(|class| class.words.contains(&word))?;
+            let held = unservable.iter().find(|held| held.class == class)?;
+            Some(held.told())
+        })
+        .err()
+    }
+
     /// `step` held to the platform's bound on one submission, where the
     /// load states one (`crate::submit`): the shell told to walk it a layer
     /// at a time where it is past the bound whole, and its lanes' refusal,
@@ -1443,6 +1461,15 @@ where
             );
         }
 
+        for held in &shell.named().unservable {
+            tracing::warn!(
+                "this deployment is ready but cannot serve {}: {}; a request that needs it is \
+                 answered 501 with these words",
+                held.what,
+                held.why
+            );
+        }
+
         self.shell = Some(shell);
         self.caps = Some(caps.clone());
         Ok(Loaded {
@@ -2195,7 +2222,9 @@ where
                 return Err(error);
             }
             let step = rest.as_ref().unwrap_or(step);
-            if let Some(refused_lanes) = self.admit_step(step, at) {
+            if let Some(refused_lanes) =
+                (self.unserved_lanes(step)).or_else(|| self.admit_step(step, at))
+            {
                 self.hold_prologues(&refused_lanes);
                 if refused_lanes.stops_frame_at(index) {
                     refused = Some(refused_lanes);

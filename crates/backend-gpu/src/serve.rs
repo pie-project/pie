@@ -13440,8 +13440,10 @@ impl<B: Serve> Shell<Named<B>> {
     ///
     /// A class whose fire alone the kernels refuse is held unservable: said
     /// once, here, and the load stands; a bind that only such classes serve
-    /// is refused at the bind ([`crate::naming::refuses`]). A mix the
-    /// kernels refuse of classes they admit alone refuses the load.
+    /// is refused at the bind ([`crate::naming::refuses`]). Where no class is
+    /// left to answer a request, the load is refused
+    /// ([`crate::naming::serves_none`]). A mix the kernels refuse of classes
+    /// they admit alone refuses the load.
     fn asks(mut self, rung: Option<u32>) -> Result<Asks> {
         let regions = self.compiled.template().len();
         let span: Vec<u32> = self.span.rungs().iter().map(|rung| rung.tokens).collect();
@@ -13460,6 +13462,15 @@ impl<B: Serve> Shell<Named<B>> {
             .0
             .bound_rows(span.iter().copied().max().unwrap_or(1));
         let classes = self.compiled.classes.classes.len();
+        let lane_classes = self.classes();
+        let facts = self.trace.facts.clone();
+        let refused = |class: usize, refusal: &poem_exec::KernelError| crate::naming::Unservable {
+            class,
+            what: (lane_classes.classes.get(class)).map_or_else(String::new, |of| {
+                crate::naming::plainly(&facts, &of.words, &of.outputs)
+            }),
+            why: refusal.to_string(),
+        };
         let mut unservable: Vec<crate::naming::Unservable> = Vec::new();
         let mut mixes: Vec<(Cut, poem_exec::KernelError)> = Vec::new();
         // The launches the walk makes of a region at most: its mask's runs
@@ -13502,10 +13513,7 @@ impl<B: Serve> Shell<Named<B>> {
                         "the kernels refuse a fire of this lane class, so the load holds it \
                          unservable and refuses a bind that only such classes serve: {refusal}"
                     );
-                    unservable.push(crate::naming::Unservable {
-                        class,
-                        why: refusal.to_string(),
-                    });
+                    unservable.push(refused(class, &refusal));
                 }
             }
             // A step of each servable class: lanes of a row each, which
@@ -13531,10 +13539,7 @@ impl<B: Serve> Shell<Named<B>> {
                             "the kernels refuse a step of this lane class, so the load holds it \
                              unservable and refuses a bind that only such classes serve: {refusal}"
                         );
-                        unservable.push(crate::naming::Unservable {
-                            class,
-                            why: refusal.to_string(),
-                        });
+                        unservable.push(refused(class, &refusal));
                     }
                 }
             }
@@ -13597,6 +13602,13 @@ impl<B: Serve> Shell<Named<B>> {
                 walked[at] |= found.walked[at];
                 cut[at] |= found.cut[at];
             }
+        }
+        if let Some(held) = crate::naming::serves_none(&unservable, &lane_classes) {
+            return Err(Fault::Residency(format!(
+                "this deployment cannot serve any request: the kernels refuse every pass that \
+                 answers one, as {}: {}",
+                held.what, held.why
+            )));
         }
         // A refused mix is its unservable class's refusal, said above; one
         // of classes the kernels admit alone is a fire of servable binds
