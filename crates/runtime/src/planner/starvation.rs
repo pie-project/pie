@@ -43,9 +43,6 @@ impl ResidencyPlanner {
                     || self.port.guest_fixed_pages_of(pid).is_some()
             })
             .collect();
-        if self.fail_a_hopeless_head() {
-            return true;
-        }
         // Before anyone fails, every resident's move is read against the
         // room below, lowest in the policy's order first: one whose
         // eviction the tiers below take (its kv pages and its guest state
@@ -152,37 +149,6 @@ impl ResidencyPlanner {
             return false;
         }
         tracing::warn!(pid = %victim, head = ?head, reason = %tiers.lead(format!("planner: {tiers}")), "planner: a process fails: every tier is full");
-        true
-    }
-
-    /// Fails the head by name, for good, where it holds the device alone and
-    /// asks more than stands free beside what it holds: nobody is left whose
-    /// end would serve it, and asked again it would stand here again
-    /// ([`PlannerError::Hog`]). Whether it did.
-    fn fail_a_hopeless_head(self: &Arc<Self>) -> bool {
-        let head = self.with_inner(|inner| {
-            let (_, head) = inner.unmet_head()?;
-            let need = match head.kind {
-                WaitKind::BindRoom { pages, .. } => pages,
-                WaitKind::Allocation { rise: false, .. } => head.kv_need(),
-                _ => return None,
-            };
-            Some((head.pid, need))
-        });
-        let Some((pid, need)) = head else {
-            return false;
-        };
-        let (free, _) = self.port.device_stats();
-        if need <= free || !self.alone_on_device(pid) {
-            return false;
-        }
-        let held = self.device_pages_held(pid);
-        let total = held.saturating_add(free);
-        let hog = PlannerError::Hog { need, held, total };
-        if !self.end_process(pid, hog, None) {
-            return false;
-        }
-        tracing::warn!(%pid, reason = %hog.coded(), "planner: a process fails: it holds the device alone and asks more than is left");
         true
     }
 

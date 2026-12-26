@@ -1876,15 +1876,11 @@ impl PoolPort for RegistryPool {
         let Some(shared) = stores.shared.clone() else {
             return u32::MAX;
         };
-        // Its own as they pack at best, and the guest state a shard states
-        // less the chunks opened for its own: neither figure says too little
-        // is others'.
+        // Its own as they pack at best, and the guest state a shard states,
+        // whose ever: neither figure says too little is others'.
         let own = self.own_chunks(&stores, &shared, pid);
         let used = shared.lock().unwrap().used_state_chunks();
-        let guest = crate::store::vm::tracker(self.engine).map_or(0, |tracker| {
-            let own = tracker.guest_chunks_of(pid).unwrap_or(0);
-            tracker.stated().1.saturating_sub(own)
-        });
+        let guest = crate::store::vm::tracker(self.engine).map_or(0, |tracker| tracker.stated().1);
         used.saturating_sub(own).saturating_add(guest)
     }
 
