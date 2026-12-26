@@ -645,7 +645,7 @@ pub fn lane_classes(
     let patches = token_patches(trace, &compiled.classes);
     // Each position table and the classes reading it: what bounds a lane of
     // them, and a pass its class reads whole (plbert's 512 rows).
-    let tables: Vec<(u32, ClassSet)> = (trace.position_tables().into_iter())
+    let tables: Vec<(u32, Option<u32>, ClassSet)> = (trace.position_tables().into_iter())
         .map(|(at, rows)| {
             let mut readers = ClassSet::default();
             for region in compiled.template() {
@@ -655,13 +655,17 @@ pub fn lane_classes(
                     }
                 }
             }
-            (rows, readers)
+            (rows, trace.position_read_less(at), readers)
         })
         .collect();
-    let positions = |class: usize| {
-        let read = tables.iter().filter(|(_, readers)| readers.contains(class));
-        read.map(|(rows, _)| *rows).min()
+    let least = |class: usize| {
+        let read = tables
+            .iter()
+            .filter(|(.., readers)| readers.contains(class));
+        read.min_by_key(|(rows, ..)| *rows)
     };
+    let positions = |class: usize| least(class).map(|(rows, ..)| *rows);
+    let positions_less = |class: usize| least(class).and_then(|(_, less, _)| *less);
     // Each voxel class's own rows at the rung it was carved at: a class
     // reading a voxel input, or token patches of its clips.
     let voxels = classes_reading(trace, compiled, |def| {
@@ -700,6 +704,7 @@ pub fn lane_classes(
                 patch: patches[class],
                 voxel_rows: voxel_rows.get(class).copied().flatten(),
                 positions: positions(class),
+                positions_less: positions_less(class),
                 whole: {
                     let stated = (trace.whole_tokens.iter())
                         .filter(|whole| landed.words.iter().any(|&word| whole.over.holds(word)));

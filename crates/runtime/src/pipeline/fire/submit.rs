@@ -771,20 +771,40 @@ pub(crate) fn voxel_ceiling(
 /// Refuses at admission a pass with a lane past the learned position table
 /// its class reads (`poem_ir::LaneClass::positions`), whose rows past it a
 /// device reads as the table's first. A lane stating no positions runs on
-/// from the rows it is known to hold (`held`).
+/// from the rows it is known to hold (`held`). A class reading its table at
+/// its positions less a row input of the guest's
+/// (`poem_ir::LaneClass::positions_less`) holds that many past the lane's
+/// value of it (`staged`, its first row's as the host stages it).
 pub(crate) fn admit_pass_positions(
     req: &crate::engine::FireRequest,
     classes: &poem_ir::LaneClasses,
     held: impl Fn(usize) -> u32,
+    staged: impl Fn(usize, u32) -> Option<u32>,
 ) -> Result<(), String> {
     for (at, lane) in req.lanes.iter().enumerate() {
-        let Some(rows) = classes.of(lane.word).and_then(|class| class.positions) else {
+        let Some(class) = classes.of(lane.word) else {
             continue;
         };
-        let end = match lane.positions.iter().max() {
+        let Some(rows) = class.positions else {
+            continue;
+        };
+        let mut end = match lane.positions.iter().max() {
             Some(&last) => u64::from(last) + 1,
             None => u64::from(held(at)) + lane.tokens.len() as u64,
         };
+        if let Some(input) = class.positions_less {
+            let Some(less) = staged(at, input) else {
+                return Err(crate::planner::lead_code(
+                    crate::planner::CONTEXT_EXCEEDED,
+                    format!(
+                        "pipeline: lane {at} reads its position table at its positions less its \
+                         input #{input}, whose rows the host does not hold here; feed that \
+                         input's rows from the host"
+                    ),
+                ));
+            };
+            end = end.saturating_sub(u64::from(less));
+        }
         if end > u64::from(rows) {
             return Err(crate::planner::lead_code(
                 crate::planner::CONTEXT_EXCEEDED,
@@ -1166,7 +1186,12 @@ pub async fn submit_pass_stamped<C: FireContext>(
         stamp_lane_words(&mut req, &switched, &lanes_of, fire_wide_mask, None);
         let served = crate::model::model();
         let classes = served.classes();
-        if let Err(refusal) = admit_pass_positions(&req, classes, |at| req.lanes[at].kv.held) {
+        if let Err(refusal) = admit_pass_positions(
+            &req,
+            classes,
+            |at| req.lanes[at].kv.held,
+            |at, input| staged_row_value(&cells, &req.lanes[at].inputs, input),
+        ) {
             return Ok(Err(refusal));
         }
         if let Err(refusal) = admit_pass_voxels(&req, classes) {
@@ -2764,4 +2789,20 @@ mod tests {
         assert!(refused.starts_with(&code), "{refused}");
         assert!(refused.ends_with(super::PICTURES_READ_AHEAD), "{refused}");
     }
+}
+
+/// The first row of guest input `input` among a lane's `feeds`, as the host
+/// stages it in one of `cells`; `None` where it is not staged on the host.
+pub(crate) fn staged_row_value(
+    cells: &crate::pipeline::channel::BoundCells,
+    feeds: &[::engine::fire::InputFeed],
+    input: u32,
+) -> Option<u32> {
+    let feed = feeds.iter().find(|feed| feed.id == input)?;
+    let cell = cells
+        .iter()
+        .find(|cell| cell.lock().unwrap().global_id == feed.channel)?;
+    let bytes = crate::pipeline::channel::staged_put_bytes(cell)?;
+    let first: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    u32::try_from(i32::from_le_bytes(first)).ok()
 }

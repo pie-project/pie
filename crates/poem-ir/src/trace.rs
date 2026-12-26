@@ -493,23 +493,44 @@ impl Trace {
     /// less the offset the program adds to a position: BART's 2). A device
     /// reads a position past them as a wrong row, the table's first, and
     /// says nothing.
+    ///
+    /// A table read at a position less a row input of the guest's (an
+    /// encoder-decoder's token, at its position past the memory less the
+    /// memory's rows) holds a row for each such count instead
+    /// ([`Self::position_read_less`]).
     #[must_use]
     pub fn position_tables(&self) -> Vec<(usize, u32)> {
-        let tables = self.nodes.iter().enumerate();
-        tables
-            .filter_map(|(at, node)| match node.op {
-                Operation::Gather(crate::Gather::Embed { ids, vocab, .. }) => {
-                    let held = i64::from(vocab) - self.position_offset(ids)?;
-                    Some((at, u32::try_from(held).unwrap_or(0)))
-                }
-                _ => None,
-            })
+        self.position_reads()
+            .map(|(at, held, _)| (at, held))
             .collect()
     }
 
-    /// What `value` adds to its lane's positions; `None` where it is no
-    /// position moved by a constant.
-    fn position_offset(&self, value: ValueId) -> Option<i64> {
+    /// The guest input (by its entry of [`Self::inputs`]) each row's position
+    /// is read less of by the position table at node `at`, where it is read
+    /// so ([`Self::position_tables`]).
+    #[must_use]
+    pub fn position_read_less(&self, at: usize) -> Option<u32> {
+        self.position_reads()
+            .find(|&(table, ..)| table == at)
+            .and_then(|(.., less)| less)
+    }
+
+    fn position_reads(&self) -> impl Iterator<Item = (usize, u32, Option<u32>)> + '_ {
+        let tables = self.nodes.iter().enumerate();
+        tables.filter_map(|(at, node)| match node.op {
+            Operation::Gather(crate::Gather::Embed { ids, vocab, .. }) => {
+                let (offset, less) = self.position_offset(ids)?;
+                let held = i64::from(vocab) - offset;
+                Some((at, u32::try_from(held).unwrap_or(0), less))
+            }
+            _ => None,
+        })
+    }
+
+    /// What `value` adds to its lane's positions, and the guest row input it
+    /// takes from them, if one; `None` where it is no position moved by a
+    /// constant (and that input).
+    fn position_offset(&self, value: ValueId) -> Option<(i64, Option<u32>)> {
         use crate::{BinaryOp, Elemwise};
         let op = |value: ValueId| match self.values.get(value.0 as usize)?.def {
             Def::Op(node) => match &self.nodes.get(node as usize)?.op {
@@ -519,8 +540,24 @@ impl Trace {
             _ => None,
         };
         if let Def::Input(RuntimeInput::Positions) = self.values.get(value.0 as usize)?.def {
-            return Some(0);
+            return Some((0, None));
         }
+        // A guest's row input, through its casts.
+        let guest = |mut value: ValueId| loop {
+            match &self.values.get(value.0 as usize)?.def {
+                Def::Input(RuntimeInput::Guest {
+                    id,
+                    axis: crate::InputAxis::Row,
+                    width: 1,
+                    ..
+                }) => return Some(*id),
+                Def::Op(_) => match op(value)? {
+                    Elemwise::Cast { x, .. } => value = *x,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        };
         let constant = |value| match op(value)? {
             Elemwise::Fill { value, .. } => Some(*value as i64),
             _ => None,
@@ -533,9 +570,21 @@ impl Trace {
                 op: BinaryOp::Add,
                 ..
             } => {
-                let moved = |by, position| Some(constant(by)? + self.position_offset(position)?);
+                let moved = |by, position| {
+                    let (offset, less) = self.position_offset(position)?;
+                    Some((constant(by)? + offset, less))
+                };
                 moved(y, x).or_else(|| moved(x, y))
             }
+            Elemwise::Binary {
+                x,
+                y,
+                op: BinaryOp::Sub,
+                ..
+            } => match self.position_offset(x)? {
+                (offset, None) => Some((offset, Some(guest(y)?))),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1054,6 +1103,12 @@ pub struct LaneClass {
     /// tables ([`Trace::position_tables`]): the least of theirs.
     #[serde(default)]
     pub positions: Option<u32>,
+    /// The guest row input a lane's positions are read less of by the least
+    /// of those tables, where they are ([`Trace::position_read_less`]): its
+    /// rows hold that many positions past the input's value (an
+    /// encoder-decoder's tokens, past its memory's rows).
+    #[serde(default)]
+    pub positions_less: Option<u32>,
     /// The token pass of it no fire may cut, where its program states one
     /// (`Trace::whole_tokens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
