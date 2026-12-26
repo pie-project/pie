@@ -10,6 +10,8 @@
 //! sizes of the tests' own, which no release has, beside the tests
 //! ([`SIZES`]): `flux2(size=mini)-bf16-kv-bf16` spells one as any size.
 
+pub mod paired;
+
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
