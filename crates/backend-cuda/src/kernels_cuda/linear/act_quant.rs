@@ -1386,31 +1386,36 @@ mod tests {
         let win = buffer(&win);
         let count = RUNG * TOP as u32;
         ctx.arm_stage(win.ptr());
-        let layout = lay_out(
-            ctx,
-            "test",
-            Tensor::new(routes.ptr(), RUNG, TOP as u32, Dtype::I32),
-            EXPERTS,
-            gemm_sm100::GROUP_ALIGN,
-            true,
-        )
-        .expect("the routes are laid out");
-        let bytes = layout.rows as usize * K * 2;
-        let grouped = ctx.scratch_stream("test", GROUPED_Y, bytes).expect("rows") as u64;
-        let from = Tensor::new(x.ptr(), RUNG, K as u32, Dtype::Bf16);
-        scatter_rows(
-            ctx,
-            "test",
-            from,
-            (TOP as u32, 1),
-            layout.pos,
-            count,
-            grouped,
-        )
-        .expect("the rows scatter");
-        let mut to = Tensor::new(y.ptr(), count, K as u32, Dtype::Bf16);
-        gather_back(ctx, "test", grouped, layout.pos, TOP as u32, &mut to)
-            .expect("the rows gather back");
+        let fires = || {
+            let layout = lay_out(
+                ctx,
+                "test",
+                Tensor::new(routes.ptr(), RUNG, TOP as u32, Dtype::I32),
+                EXPERTS,
+                gemm_sm100::GROUP_ALIGN,
+                true,
+            )
+            .expect("the routes are laid out");
+            let bytes = layout.rows as usize * K * 2;
+            let grouped = ctx.scratch_stream("test", GROUPED_Y, bytes).expect("rows") as u64;
+            let from = Tensor::new(x.ptr(), RUNG, K as u32, Dtype::Bf16);
+            scatter_rows(
+                ctx,
+                "test",
+                from,
+                (TOP as u32, 1),
+                layout.pos,
+                count,
+                grouped,
+            )
+            .expect("the rows scatter");
+            let mut to = Tensor::new(y.ptr(), count, K as u32, Dtype::Bf16);
+            gather_back(ctx, "test", grouped, layout.pos, TOP as u32, &mut to)
+                .expect("the rows gather back");
+        };
+        // The slabs they take laid first, as a load lays them.
+        let _slabs = crate::sizing::laid(fires).expect("the slabs are laid");
+        fires();
         ctx.disarm_stage();
         device.synchronize().expect("the launches end");
         let mut raw = vec![0u8; PLANE * TOP * K * 2];
