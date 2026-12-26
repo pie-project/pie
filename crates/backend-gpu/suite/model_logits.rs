@@ -260,7 +260,10 @@ pub fn fixture_deployed(
             Dtype::Bf16 | Dtype::F32 | Dtype::I64 | Dtype::I32
         )
     });
-    let stem = format!("{model}{variant}-{}", deploy.layers.unwrap_or(0));
+    // Named by the planes it holds: a program that changes them reads no file
+    // an earlier one left.
+    let planes: Vec<_> = trace.params.iter().map(|p| (p, p.format)).collect();
+    let stem = format!("{model}{variant}-{:016x}", fnv(&format!("{planes:?}")));
     let container = dir.join(if encoded {
         format!("{stem}.serving.zt")
     } else {
