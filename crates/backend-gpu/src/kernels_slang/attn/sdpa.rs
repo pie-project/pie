@@ -99,6 +99,9 @@ pub enum Reach {
     /// Keys `[first, end)` of row `r` of the tables, two i32 a row, and at
     /// most `ahead` past the row's own where stated.
     Span { rows: Tensor, ahead: Option<u32> },
+    /// Keys to the last row `r` of the tables states, an i32 a row, below 0
+    /// to the row's own.
+    Last { rows: Tensor },
 }
 
 /// A row's boundary stating no mask: past every key (`sdpa.slang`'s
@@ -657,7 +660,7 @@ pub fn prefill(
     const OP: &str = "attn.prefill";
     let widths = match reach {
         Reach::Causal => &WIDTHS,
-        Reach::Span { .. } => &SPAN_WIDTHS,
+        Reach::Span { .. } | Reach::Last { .. } => &SPAN_WIDTHS,
     };
     let shape = shape(OP, q, tables, pool, window, widths, head_dim)?;
     let mut extra = match lse {
@@ -666,24 +669,31 @@ pub fn prefill(
     };
     let ahead = match reach {
         Reach::Causal => None,
-        Reach::Span { rows, ahead } => {
+        Reach::Span { rows, .. } | Reach::Last { rows } => {
             let end = u64::from(shape.table0) + u64::from(shape.rows);
+            let (ints, ahead) = match reach {
+                Reach::Span { ahead, .. } => (2, ahead),
+                _ => (1, None),
+            };
             if lse.is_some()
                 || rows.dtype != Dtype::I32
-                || rows.width != 2
+                || rows.width != ints
                 || end > u64::from(rows.rows)
             {
                 return Err(refuse(
                     OP,
                     format!(
-                        "a row's stated keys are two i32 a row, up to row {end}, and land no \
+                        "a row's stated keys are {ints} i32 a row, up to row {end}, and land no \
                          log-sum-exp: {} x {} {:?}",
                         rows.rows, rows.width, rows.dtype
                     ),
                 ));
             }
             extra.push(rows.arg());
-            Some(ahead.map_or(Ok(-1), |keys| stated(OP, keys))?)
+            Some([
+                ahead.map_or(Ok(-1), |keys| stated(OP, keys))?,
+                i32::from(ints == 1),
+            ])
         }
     };
     let (lanes, tile) = match (tactic.tile_lanes, tactic.tile_rows) {
@@ -705,7 +715,7 @@ pub fn prefill(
     let name = format!(
         "attn_sdpa_{}{}{}{}{}_bf16_d_{head_dim}",
         match (reach, lse) {
-            (Reach::Span { .. }, _) => "tiled_span",
+            (Reach::Span { .. } | Reach::Last { .. }, _) => "tiled_span",
             (Reach::Causal, Some(_)) => "tiled_lse",
             (Reach::Causal, None) => "tiled",
         },
@@ -734,6 +744,8 @@ pub fn prefill(
             let past = match reach {
                 Reach::Causal => 0,
                 Reach::Span { ahead, .. } => ahead.map_or(keys, u64::from),
+                // (a row past its own in this fire)
+                Reach::Last { .. } => u64::from(shape.rows),
             };
             keys.min(u64::from(window) + past)
         })
@@ -749,7 +761,7 @@ pub fn prefill(
     for first in (0..tiles).step_by(step as usize) {
         let mut args = args.clone();
         args.push(stated(OP, first)?.arg());
-        args.extend(ahead.map(|keys| keys.arg()));
+        args.extend(ahead.iter().flatten().map(|word| word.arg()));
         args.extend_from_slice(&ring);
         ctx.fire(
             Fire::at(SDPA, entry)

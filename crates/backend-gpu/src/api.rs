@@ -1317,7 +1317,7 @@ where
             // record a snapshot in pieces (CONTRACT-BC 16).
             rs_snapshots: shell.rs_snapshots(),
             picture_row_cuts: false,
-            picture_ceilings: false,
+            picture_ceilings: true,
             bidirectional_attention: true,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),
@@ -2384,6 +2384,7 @@ impl<B: Host> Gpu<B> {
                 positions: &row.positions,
                 grids: &row.grids,
                 token_positions: &row.token_positions,
+                ends: &row.ends,
                 runs: &row.runs,
                 places: &row.places,
             })

@@ -233,8 +233,8 @@ impl<B: GpuApi> Run<'_, B> {
         }
     }
 
-    /// Attention whose rows read their lane's keys to its last, or `ahead`
-    /// past their own: tiled whatever the rows a request brings.
+    /// Attention whose rows read other keys than a causal row's (`reach`):
+    /// tiled whatever the rows a request brings.
     #[allow(clippy::too_many_arguments)]
     fn wide_attention(
         &self,
@@ -243,7 +243,7 @@ impl<B: GpuApi> Run<'_, B> {
         mask: Option<crate::kernels_slang::Tensor>,
         cache: poem_ir::ValueId,
         window: Option<u32>,
-        ahead: Option<u32>,
+        reach: sdpa::Reach,
         head_dim: u32,
         kv_heads: u32,
         sm_scale: f32,
@@ -253,7 +253,6 @@ impl<B: GpuApi> Run<'_, B> {
         let pool = self.pool(cache);
         Self::kv_heads_agree(OP, pool, kv_heads)?;
         Self::mask_is_bytes(OP, mask)?;
-        let rows = self.attended_rows(self.bindings().tables.spans);
         sdpa::prefill(
             self.ctx,
             self.tuning().sdpa(self.tier(), head_dim),
@@ -261,7 +260,7 @@ impl<B: GpuApi> Run<'_, B> {
             &self.tables_over(q, self.prefill_tables(plan, mask)),
             pool,
             window,
-            sdpa::Reach::Span { rows, ahead },
+            reach,
             head_dim,
             sm_scale,
             o,
@@ -562,7 +561,7 @@ impl<B: GpuApi> Run<'_, B> {
                 Ok(())
             }
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 mask,
                 q,
@@ -585,7 +584,7 @@ impl<B: GpuApi> Run<'_, B> {
             ),
 
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -639,7 +638,7 @@ impl<B: GpuApi> Run<'_, B> {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 mask,
                 q,
@@ -674,7 +673,7 @@ impl<B: GpuApi> Run<'_, B> {
                 *o,
             ),
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -856,7 +855,7 @@ impl<B: GpuApi> Run<'_, B> {
                 )
             }
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead,
                 mask,
                 q,
@@ -880,7 +879,43 @@ impl<B: GpuApi> Run<'_, B> {
                 mask.map(|mask| self.tensor(mask)),
                 *cache,
                 *window,
-                *ahead,
+                sdpa::Reach::Span {
+                    rows: self.attended_rows(self.bindings().tables.spans),
+                    ahead: *ahead,
+                },
+                *head_dim,
+                *kv_heads,
+                *sm_scale,
+                self.attended(*o),
+            ),
+            Attn::Paged {
+                ceiling: Some(ceiling),
+                ahead: None,
+                mask,
+                q,
+                plan,
+                cache,
+                window,
+                head_dim,
+                kv_heads,
+                causal: true,
+                floor: _,
+                sm_scale,
+                o,
+                selection: None,
+                bias: None,
+                selected: None,
+                rel: None,
+                lse: None,
+            } => self.wide_attention(
+                *q,
+                *plan,
+                mask.map(|mask| self.tensor(mask)),
+                *cache,
+                *window,
+                sdpa::Reach::Last {
+                    rows: self.attended(*ceiling),
+                },
                 *head_dim,
                 *kv_heads,
                 *sm_scale,
@@ -893,7 +928,7 @@ impl<B: GpuApi> Run<'_, B> {
                 ..
             } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 mask,
                 q,
@@ -923,7 +958,7 @@ impl<B: GpuApi> Run<'_, B> {
                 Some(*lse),
             ),
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,

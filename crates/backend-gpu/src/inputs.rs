@@ -411,6 +411,9 @@ pub struct Handles {
     /// staged where an attention of the program is not causal.
     pub spans: Tensor,
 
+    /// An i32 a row: the row's last key, staged where the program reads it.
+    pub lasts: Tensor,
+
     pub patches: Option<PatchHandles>,
 
     pub mrope_positions: Option<Tensor>,
@@ -494,6 +497,8 @@ pub struct Fire<'a> {
 
     pub spans: &'a [i32],
 
+    pub lasts: &'a [i32],
+
     pub patches: Option<PatchFire<'a>>,
 
     pub mrope_positions: Option<&'a [i32]>,
@@ -560,6 +565,7 @@ pub struct Laid {
     mask_plane_bytes: u64,
     mask_words: u64,
     spans: u64,
+    lasts: u64,
     /// The leading rows whose words state no mask as the store holds them:
     /// a fire stating none rewrites only past them.
     words_none: u32,
@@ -723,9 +729,9 @@ impl Laid {
         // A lane's table holds as many pages as its narrowest list takes.
         let pages = u64::from(budget.max_lanes) * u64::from(paging.pages_per_slot.max(table_pages));
 
-        // A gathered window's rows, positions, rotations and owners an int a
-        // row, its mask entries two.
-        let per_gathered = 6 * rows + page_tables as u64 * (2 * lanes + (lanes + 1) + pages);
+        // A gathered window's rows, positions, rotations, owners and last keys
+        // an int a row, its mask entries and its keys' spans two each.
+        let per_gathered = 9 * rows + page_tables as u64 * (2 * lanes + (lanes + 1) + pages);
         let window_ints =
             (classes * (classes + 1) / 2 + 1) as u64 * (lanes + 1) + gathered as u64 * per_gathered;
 
@@ -762,6 +768,7 @@ impl Laid {
 
         let mask_words = take(rows * 8);
         let spans = take(rows * 8);
+        let lasts = take(rows * 4);
         let page_tables: Vec<TableAt> = (0..page_tables)
             .map(|_| TableAt {
                 indptr: take((lanes + 1) * 4),
@@ -927,6 +934,7 @@ impl Laid {
             mask_plane_bytes,
             mask_words,
             spans,
+            lasts,
             words_none: 0,
             page_tables,
             patch,
@@ -1351,6 +1359,9 @@ impl<B: GpuApi> Inputs<B> {
 
         if !fire.spans.is_empty() {
             self.store.write(self.laid.spans, bytes_of(fire.spans))?;
+        }
+        if !fire.lasts.is_empty() {
+            self.store.write(self.laid.lasts, bytes_of(fire.lasts))?;
         }
 
         match fire.mask {
@@ -1905,6 +1916,13 @@ impl<B: GpuApi> Inputs<B> {
                 2,
                 Dtype::I32,
             ),
+            lasts: i32s(
+                handles,
+                &self.store,
+                self.laid.lasts,
+                rows,
+                self.laid.room(self.laid.lasts)?,
+            )?,
             patches,
             mrope_positions,
             rs_replay: if rs_tables {
