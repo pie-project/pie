@@ -224,7 +224,7 @@ impl Run<'_> {
 mod tests {
     use engine::fire::{FoldLen, Lineage, RsVerb};
     use engine::rs::LanePlan;
-    use poem_ir::Dtype;
+    use poem_ir::{ConvOut, Dtype};
 
     use super::*;
     use crate::bench::{Bench, round_bf16};
@@ -247,7 +247,12 @@ mod tests {
     /// fire replaying the rows its lanes hold back: the rows it answers. The
     /// buffer's rows lie `pitch` wide, a slot of the state `slot` elements,
     /// neither's padding ever a value to read. `None` without a device.
-    fn replayed(width: usize, pitch: usize, slot: usize) -> Option<Vec<Vec<f32>>> {
+    fn replayed(
+        epilogue: ConvOut,
+        width: usize,
+        pitch: usize,
+        slot: usize,
+    ) -> Option<Vec<Vec<f32>>> {
         let rows = |lane: usize| PROMPTS[lane] + STEPS;
         let x = |lane: usize, row: usize, c: usize| value((lane * 1000 + row) * width + c);
         let w: Vec<f32> = (0..width * TAPS).map(|i| value(i + 5000)).collect();
@@ -333,7 +338,7 @@ mod tests {
                             bank,
                             taps,
                             1,
-                            poem_ir::ConvOut::Silu,
+                            epilogue,
                             to,
                         )?;
                         l.land(y, rows)?;
@@ -363,56 +368,71 @@ mod tests {
 
     /// Buffered rows laid wider than they are, and a state's block padded
     /// past its stride, answer bit for bit what they do laid as they are, and
-    /// what the lanes' whole rows do in one fire that buffers nothing.
+    /// what the lanes' whole rows do in one fire that buffers nothing: under
+    /// a SiLU, with the input added back, and plain.
     #[test]
     fn padded_rows_and_states_replay_what_they_hold() {
-        for width in [16usize, 8] {
-            let stride = TAPS * width;
-            let Some(plain) = replayed(width, width, stride) else {
-                return;
-            };
-            for (pitch, slot) in [
-                (width + 8, stride),
-                (width, stride + 32),
-                (width + 8, stride + 32),
-            ] {
-                assert_eq!(
-                    replayed(width, pitch, slot).unwrap(),
-                    plain,
-                    "{pitch} {slot}"
-                );
+        for epilogue in [ConvOut::Silu, ConvOut::Residual, ConvOut::Plain] {
+            for width in [16usize, 8] {
+                if !replays_as_whole(epilogue, width) {
+                    return;
+                }
             }
-            let rows = PROMPTS.map(|prompt| prompt + STEPS);
-            let total = rows[0] + rows[1];
-            let whole: Vec<f32> = (0..2)
-                .flat_map(|lane| (0..rows[lane] * width).map(move |i| (lane, i)))
-                .map(|(lane, i)| value(lane * 1000 * width + i))
-                .collect();
-            let w: Vec<f32> = (0..width * TAPS).map(|i| value(i + 5000)).collect();
-            let mut b = Bench::new();
-            let x = b.bf16(total as u32, width as u32, &whole);
-            let indptr = b.i32(3, 1, &[0, rows[0] as i32, total as i32]);
-            let seats: Vec<i32> = (0..total).map(|row| i32::from(row >= rows[0])).collect();
-            let seats = b.i32(total as u32, 1, &seats);
-            let w = b.bf16(width as u32, TAPS as u32, &w);
-            let bank = b.zeros(Dtype::Bf16, 2, stride as u32);
-            let y = b.zeros(Dtype::Bf16, total as u32, width as u32);
-            b.run(|ctx| {
-                crate::lower::lower(ctx, |l| {
-                    let x = RaggedTensor {
-                        data: l.read(x)?,
-                        indptr: l.read(indptr)?,
-                    };
-                    let (w, held, seats) = (l.read(w)?, l.read(bank)?, l.read(seats)?);
-                    let (taps, to) = (TAPS as u32, y.landing());
-                    let (rows, next) =
-                        ssm::causal_conv1d_chunked(l.f(), x, w, None, held, seats, taps, 1, to)?;
-                    l.land(y, rows)?;
-                    l.land(bank, next)
-                })
-            })
-            .unwrap();
-            assert_eq!(b.read_f32(y), plain.concat(), "{width}");
         }
+    }
+
+    /// `false` without a device.
+    fn replays_as_whole(epilogue: ConvOut, width: usize) -> bool {
+        let stride = TAPS * width;
+        let Some(plain) = replayed(epilogue, width, width, stride) else {
+            return false;
+        };
+        // (each padding on its own under the SiLU alone)
+        let padded = [
+            (width + 8, stride + 32),
+            (width + 8, stride),
+            (width, stride + 32),
+        ];
+        let cases = if epilogue == ConvOut::Silu { 3 } else { 1 };
+        for &(pitch, slot) in &padded[..cases] {
+            let got = replayed(epilogue, width, pitch, slot).unwrap();
+            assert_eq!(got, plain, "{epilogue:?} {pitch} {slot}");
+        }
+        let rows = PROMPTS.map(|prompt| prompt + STEPS);
+        let total = rows[0] + rows[1];
+        let whole: Vec<f32> = (0..2)
+            .flat_map(|lane| (0..rows[lane] * width).map(move |i| (lane, i)))
+            .map(|(lane, i)| value(lane * 1000 * width + i))
+            .collect();
+        let w: Vec<f32> = (0..width * TAPS).map(|i| value(i + 5000)).collect();
+        let mut b = Bench::new();
+        let x = b.bf16(total as u32, width as u32, &whole);
+        let indptr = b.i32(3, 1, &[0, rows[0] as i32, total as i32]);
+        let seats: Vec<i32> = (0..total).map(|row| i32::from(row >= rows[0])).collect();
+        let seats = b.i32(total as u32, 1, &seats);
+        let w = b.bf16(width as u32, TAPS as u32, &w);
+        let bank = b.zeros(Dtype::Bf16, 2, stride as u32);
+        let y = b.zeros(Dtype::Bf16, total as u32, width as u32);
+        b.run(|ctx| {
+            crate::lower::lower(ctx, |l| {
+                let x = RaggedTensor {
+                    data: l.read(x)?,
+                    indptr: l.read(indptr)?,
+                };
+                let (w, held, seats) = (l.read(w)?, l.read(bank)?, l.read(seats)?);
+                let (taps, to) = (TAPS as u32, y.landing());
+                let adds = epilogue == ConvOut::Residual;
+                let (rows, next) = if epilogue == ConvOut::Silu {
+                    ssm::causal_conv1d_chunked(l.f(), x, w, None, held, seats, taps, 1, to)?
+                } else {
+                    ssm::short_conv_chunked(l.f(), x, w, None, held, seats, taps, adds, to)?
+                };
+                l.land(y, rows)?;
+                l.land(bank, next)
+            })
+        })
+        .unwrap();
+        assert_eq!(b.read_f32(y), plain.concat(), "{epilogue:?} {width}");
+        true
     }
 }
