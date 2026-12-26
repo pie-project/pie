@@ -22,6 +22,10 @@ pub enum Role {
 
     KdaB,
 
+    /// A gated delta product's row gates (f32, each value head's log-decay,
+    /// then its updates' betas): its rows read no gate prep.
+    Gates,
+
     /// A gated-delta row's keys (the conv output's key heads, bf16), which
     /// a decode step reads its carried rows' attention weights by
     /// (`ChunkProfile::rs_corrected`).
@@ -310,14 +314,6 @@ impl Layout {
         }
         for (at, node) in trace.nodes.iter().enumerate() {
             match &node.op {
-                Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => {
-                    return Err(Fault::Unbound {
-                        what: format!(
-                            "ssm.gated_delta of {householder} updates a row, whose buffered rows \
-                             this backend lays no planes for"
-                        ),
-                    });
-                }
                 Operation::Ssm(Ssm::GatedDelta {
                     qkv,
                     gates,
@@ -326,16 +322,22 @@ impl Layout {
                     v_heads,
                     k_dim,
                     v_dim,
+                    householder,
                     y,
                     ..
                 }) => {
+                    let n = *householder;
                     let cache = cache_of(trace, *state)?;
                     gates_cache.insert(gates.0, cache);
                     region(&mut layout, cache, "scan", *y, at)?;
+                    if n > 1 {
+                        plane(&mut layout, cache, Role::Gates, *gates, at, None)?;
+                    }
                     // The prompt arm's rows keep their keys and corrected
                     // values (the recipe's rs row lays them by its `q k v`
                     // and its output): a decode step reads its carried rows
-                    // as a linear attention over them.
+                    // as a linear attention over them. A product's rows are
+                    // replayed extended, and its two planes lie unread.
                     if !poem_compiler::regime::is_step_arm(trace, node) {
                         plane(
                             &mut layout,
@@ -343,7 +345,7 @@ impl Layout {
                             Role::Keys,
                             *qkv,
                             at,
-                            Some((k_heads * k_dim, Dtype::Bf16)),
+                            Some((k_heads * k_dim * n, Dtype::Bf16)),
                         )?;
                         plane(
                             &mut layout,
@@ -351,8 +353,10 @@ impl Layout {
                             Role::U,
                             *y,
                             at,
-                            Some((v_heads * v_dim, Dtype::F32)),
+                            Some((v_heads * v_dim * n, Dtype::F32)),
                         )?;
+                    }
+                    if n == 1 && !poem_compiler::regime::is_step_arm(trace, node) {
                         plane(
                             &mut layout,
                             cache,
