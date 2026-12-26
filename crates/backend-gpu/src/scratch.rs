@@ -103,6 +103,9 @@ pub struct Rooms {
     /// f32 a channel of its group.
     channels: Option<Room>,
 
+    /// A residual blend's running sum over candidates that are not stacked.
+    blend: Option<Room>,
+
     /// A score capture's normalisers: a maximum and an inverse sum for each
     /// (capturing lane, query head, observed row), a lane of the rung's
     /// fires a row.
@@ -285,6 +288,19 @@ impl Rooms {
                 Room::lay(&mut 0, clips, floats, Dtype::F32)
             });
 
+        let blend = (trace.covers.iter())
+            .flat_map(|cover| &cover.candidates)
+            .filter_map(|cand| cand.call.as_ref())
+            // (a prefix, a norm, a projection, then two blocks or more)
+            .filter(|call| call.symbol == "fused.res_blend" && call.ins.len() > 4)
+            .filter_map(|call| of(call.outs.first().copied().flatten()?))
+            .map(|rect| (u64::from(rect.rows), u64::from(rect.width)))
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            .map(|(rows, width)| {
+                let head = u64::from(crate::kernels_slang::elemwise::blend::HEAD);
+                Room::lay(&mut 0, rows, width + head, Dtype::F32)
+            });
+
         let score = trace
             .nodes
             .iter()
@@ -342,6 +358,7 @@ impl Rooms {
             .max(split.map_or(0, |r| r.part_lse.at + r.part_lse.bytes()))
             .max(spatial.map_or(0, |r| r.at + r.bytes()))
             .max(channels.map_or(0, |r| r.at + r.bytes()))
+            .max(blend.map_or(0, |r| r.at + r.bytes()))
             .max(score.map_or(0, |r| r.at + r.bytes()))
             .max(logits.map_or(0, |r| r.at + r.bytes()));
 
@@ -359,6 +376,7 @@ impl Rooms {
             split,
             spatial,
             channels,
+            blend,
             score,
             logits,
             copy,
@@ -469,13 +487,29 @@ impl<'a, B: GpuApi> FireScratch<'a, B> {
         rows: u32,
         dim: u32,
     ) -> Option<Result<Tensor>> {
-        let room = self.rooms.channels?;
-        let weights = Room {
+        self.cut_room(handles, self.rooms.channels?, rows, dim)
+    }
+
+    /// The running sum of a blend of `rows` rows, `width` f32 each; `None`
+    /// where the load reserved no room for it.
+    pub fn blend_run(&self, handles: &Handles<B>, rows: u32, width: u32) -> Option<Result<Tensor>> {
+        self.cut_room(handles, self.rooms.blend?, rows, width)
+    }
+
+    /// `rows` rows of `width` at the start of `room`; `None` past its end.
+    fn cut_room(
+        &self,
+        handles: &Handles<B>,
+        room: Room,
+        rows: u32,
+        width: u32,
+    ) -> Option<Result<Tensor>> {
+        let cut = Room {
             rows,
-            width: dim,
+            width,
             ..room
         };
-        (weights.bytes() <= room.bytes()).then(|| self.bind(handles, weights))
+        (cut.bytes() <= room.bytes()).then(|| self.bind(handles, cut))
     }
 
     #[must_use]
