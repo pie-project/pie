@@ -834,7 +834,6 @@ impl Shell {
             });
         }
         let seats: Vec<Seat> = Vec::with_capacity(lanes.len());
-        let kv_less: Vec<bool> = Vec::with_capacity(lanes.len());
         let tables: Vec<std::borrow::Cow<'_, [u32]>> = Vec::with_capacity(lanes.len());
         // Per window list, per lane: its pages.
         let window_lists = self.pools.layout().window_lists().count();
@@ -867,11 +866,10 @@ impl Shell {
         // Rotation rows copied from a positions cell on the device before
         // the forward: the row, and the cell's buffer and byte offset.
         let position_feeds: Vec<(u32, crate::device::Buffer, u64)> = Vec::new();
-        let positions: Vec<i32> = Vec::with_capacity(rows as usize);
-        let rotations: Vec<i32> = Vec::with_capacity(rows as usize);
-        // Each row's stated position, the mrope table's fill where a row
-        // carries no stream of its own.
-        let stated_rows: Vec<i32> = Vec::with_capacity(rows as usize);
+        // Each lane's own positions, none where its rows count them, and the
+        // cells of each that places its rows itself.
+        let turned: Vec<Vec<u32>> = Vec::with_capacity(lanes.len());
+        let placed: Vec<Option<[Vec<u32>; 2]>> = Vec::with_capacity(lanes.len());
         // Each band's lane and row tables of record piece ids, filled lane
         // by lane and joined band after band below.
         let widths = self.pools.bands();
@@ -901,7 +899,6 @@ impl Shell {
         let snap_bands: Vec<Vec<i32>> = Vec::new();
         let snap_slots = 0u32;
         let snapshot_records = Vec::new();
-        let request_of_token: Vec<i32> = Vec::with_capacity(rows as usize);
         let masks: Vec<crate::mask::LaneMask<'_>> = Vec::with_capacity(lanes.len());
         let mut adapter_routes: Vec<i32> = Vec::new();
         let any_adapter = lanes.iter().any(|seated| seated.adapter.is_some());
@@ -909,7 +906,6 @@ impl Shell {
             adapter_routes.reserve(rows as usize);
         }
         let beginning: Vec<Vec<u32>> = Vec::new();
-        let writes: Vec<Option<(i32, i32)>> = Vec::with_capacity(rows as usize);
         // What each lane writes and reads of its set (`engine::extent`).
         let extents = engine::extent::FireExtents::default();
         // Each beam group's fold: the slot its
@@ -937,15 +933,13 @@ impl Shell {
         let rs_skips: Vec<u32> = Vec::with_capacity(lanes.len());
         let mut acc = LaneAccum {
             seats,
-            kv_less,
             tables,
             window_tables,
             tokens,
             token_feeds,
             position_feeds,
-            positions,
-            rotations,
-            stated_rows,
+            turned,
+            placed,
             lane_bands,
             row_bands,
             state_top,
@@ -959,11 +953,9 @@ impl Shell {
             snap_bands,
             snap_slots,
             snapshot_records,
-            request_of_token,
             masks,
             adapter_routes,
             beginning,
-            writes,
             extents,
             beam_groups,
             beam_folded,
@@ -990,15 +982,13 @@ impl Shell {
         }
         let LaneAccum {
             seats,
-            kv_less,
             tables,
             window_tables,
             tokens,
             token_feeds,
             position_feeds,
-            positions,
-            rotations,
-            stated_rows,
+            turned,
+            placed,
             lane_bands,
             row_bands,
             state_top,
@@ -1012,11 +1002,9 @@ impl Shell {
             snap_bands,
             snap_slots,
             snapshot_records,
-            request_of_token,
             masks,
             adapter_routes,
             beginning,
-            writes,
             mut extents,
             mut beam_groups,
             beam_folded: _,
@@ -1030,38 +1018,35 @@ impl Shell {
             .map_err(|why| Fault::program("serve::prepare", why))?;
         self.written.commit(extents);
 
-        let page_size = u64::from(self.pools.paging().page_size).max(1);
-        let paging = self.pools.paging();
-        let written = writes
-            .iter()
-            .flatten()
-            .map(|&(page, _)| u64::from(self.pools.list_slot(page.max(0) as u32)).saturating_add(1))
-            .max()
-            .unwrap_or(0);
+        let plan = self.row_plan(
+            &composition,
+            lanes,
+            &media_of,
+            &group_of,
+            &LaneRows {
+                seats: &seats,
+                tables: &tables,
+                window_tables: &window_tables,
+                turned: &turned,
+                placed: &placed,
+            },
+        )?;
+        // Every page of the full list the fire reads or writes.
+        let listed: Vec<u32> = (plan.tables.iter().zip(self.pools.tables()))
+            .filter(|(_, paged)| **paged == crate::store::TablePaging::List)
+            .flat_map(|(table, _)| {
+                let written = table.writes.iter().filter_map(|cell| match cell {
+                    Cell::At { page, .. } => Some(*page),
+                    Cell::Device { .. } | Cell::Nowhere => None,
+                });
+                table.pages.iter().copied().chain(written)
+            })
+            .collect();
         let demand = Demand {
-            kv_pages: seats
-                .iter()
-                .zip(&tables)
-                .zip(&kv_less)
-                // A kv-less lane takes no pages, so none is committed for it.
-                .filter(|(_, free)| !**free)
-                .map(|((seat, table), _)| {
-                    let after = u64::from(seat.have).saturating_add(u64::from(seat.rows));
-                    let pages = after.div_ceil(page_size).max(1);
-                    if table.is_empty() {
-                        paging.base(seat.slot).saturating_add(pages)
-                    } else {
-                        table
-                            .iter()
-                            .take(pages as usize)
-                            .map(|&page| self.pools.list_slot(page))
-                            .max()
-                            .map_or(0, |page| u64::from(page).saturating_add(1))
-                    }
-                })
-                .chain(std::iter::once(written))
+            kv_pages: (listed.iter())
+                .map(|&page| self.pools.list_slot(page).saturating_add(1))
                 .max()
-                .map_or(0, |pages| u32::try_from(pages).unwrap_or(u32::MAX)),
+                .unwrap_or(0),
             state_slots: state_top.max(snap_slots),
             workspace: 0,
         };
@@ -1083,18 +1068,8 @@ impl Shell {
         // seat's kv run (seat runs follow one another shape by shape): the
         // walk refused such a load ("this fire wants 13113 committed chunks
         // of the state pool and the load reserved 58").
-        for ((seat, table), &free) in seats.iter().zip(&tables).zip(&kv_less) {
-            if free || table.is_empty() || self.warming {
-                continue;
-            }
-            let after = u64::from(seat.have).saturating_add(u64::from(seat.rows));
-            let pages = usize::try_from(after.div_ceil(page_size).max(1)).unwrap_or(usize::MAX);
-            for &page in table.iter().take(pages) {
-                self.pools.admit_list_page(page)?;
-            }
-        }
-        for &(page, _) in writes.iter().flatten().filter(|_| !self.warming) {
-            self.pools.admit_list_page(page.max(0) as u32)?;
+        for &page in listed.iter().filter(|_| !self.warming) {
+            self.pools.admit_list_page(page)?;
         }
         for &id in state_ids.iter().filter(|_| !self.warming) {
             self.pools.admit_state_slot(id)?;
@@ -1109,53 +1084,16 @@ impl Shell {
         let rs_snaps: Vec<i32> = snap_bands.concat();
         let slot_of_row: Vec<i32> = row_bands.concat();
 
-        let indptr_host = kv::indptr(&seats)?;
-        let table_refs: Vec<&[u32]> = tables.iter().map(std::convert::AsRef::as_ref).collect();
-        let window_refs: Vec<Vec<&[u32]>> = window_tables
-            .iter()
-            .map(|lists| lists.iter().map(Vec::as_slice).collect())
-            .collect();
-        let mut geometries = Vec::with_capacity(self.page_tables);
-        for &paging_of in self.pools.tables() {
-            geometries.push(match paging_of {
-                crate::store::TablePaging::List => kv::geometry_with(&paging, &seats, &table_refs)?,
-                crate::store::TablePaging::Window(k) => {
-                    let k = usize::from(k);
-                    let refs = window_refs.get(k).ok_or_else(|| {
-                        Fault::program("serve::prepare", format!("window list {k} has no table"))
-                    })?;
-                    kv::geometry_with(&self.pools.window_paging(k), &seats, refs)?
-                }
-            });
-        }
-        if writes.iter().any(Option::is_some) {
-            for (geometry, &paging_of) in geometries.iter_mut().zip(self.pools.tables()) {
-                if paging_of != crate::store::TablePaging::List {
-                    continue;
-                }
-                for (row, stated) in writes.iter().enumerate() {
-                    let Some((page, offset)) = *stated else {
-                        continue;
-                    };
-                    let (Some(write_page), Some(write_offset)) = (
-                        geometry.write_page.get_mut(row),
-                        geometry.write_offset.get_mut(row),
-                    ) else {
-                        return Err(Fault::program(
-                            "serve::prepare",
-                            format!(
-                                "row {row} states an explicit write descriptor and the \
-                                 page arithmetic placed {} row(s)",
-                                geometry.write_page.len()
-                            ),
-                        ));
-                    };
-                    *write_page = page;
-                    *write_offset = offset;
-                }
-            }
-        }
-        let geometries = geometries;
+        let mut indptr_host = vec![0];
+        indptr_host.extend(
+            (composition.lanes().iter()).map(|row| narrow(u64::from(row.row_offset + row.rows))),
+        );
+        let geometries = (plan.tables.iter())
+            .map(|table| plan.geometry(table))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let positions = indices(&plan.index)?;
+        let rotations = plan.turns(self.states_mrope)?;
+        let request_of_token = ints(&plan.lanes, "lanes")?;
         // The beam groups' head step, planned over the tables as staged:
         // its records point into this arm's inputs.
         let (mut beam_records, beam_faults) = if beam_groups.is_empty() || self.warming {
@@ -1314,58 +1252,15 @@ impl Shell {
             }
         }
 
-        let mut mrope_positions: Vec<i32> = Vec::new();
-        if self.states_mrope {
-            mrope_positions = vec![0i32; rows as usize * 3];
-            for row in composition.lanes() {
-                let stated = media_of[row.source as usize]
-                    .map(|shot| shot.token_positions)
-                    .filter(|stream| !stream.is_empty());
-                let at = row.row_offset as usize * 3;
-                match stated {
-                    Some(stream) => {
-                        mrope_positions[at..at + stream.len()].copy_from_slice(stream);
-                    }
-                    None => {
-                        for i in 0..row.rows as usize {
-                            let p = stated_rows[row.row_offset as usize + i];
-                            mrope_positions[at + 3 * i] = p;
-                            mrope_positions[at + 3 * i + 1] = p;
-                            mrope_positions[at + 3 * i + 2] = p;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Each row's last key: its own, a picture's rows its last one's, all
-        // within the fire.
-        let mut picture_ends: Vec<i32> = Vec::new();
-        if self.states_ends {
-            picture_ends.clone_from(&positions);
-            for row in composition.lanes() {
-                let Some(shot) = media_of[row.source as usize] else {
-                    continue;
-                };
-                let at = row.row_offset as usize;
-                for &[route, end] in shot.ends {
-                    if route < 0 || end < 0 {
-                        continue;
-                    }
-                    if end < route || end as u32 >= row.rows {
-                        return Err(Fault::program(
-                            "serve::prepare",
-                            format!(
-                                "lane {}'s picture reads on to its row {end} from row {route}, \
-                                 past this fire's {} rows of it: a fire holds a picture whole",
-                                row.source, row.rows
-                            ),
-                        ));
-                    }
-                    picture_ends[at + route as usize] += end - route;
-                }
-            }
-        }
+        let mrope_positions: Vec<i32> = match self.states_mrope {
+            true => plan.triple.iter().flat_map(|triple| triple.0).collect(),
+            false => Vec::new(),
+        };
+        // Each row's last key: its own, a picture's rows its last one's.
+        let picture_ends = match self.states_ends {
+            true => indices(&plan.last)?,
+            false => Vec::new(),
+        };
 
         // Each row's image mark: 0 but where its lane's media marks it.
         let mut image_marks = vec![
@@ -1839,49 +1734,14 @@ impl Shell {
             })
             .collect();
 
-        let mut readout_first: Vec<u32>;
-        let mut readout_count: Vec<u32>;
-        let mut readout_indptr = vec![0u32];
-        let readout_rows: Vec<i32> = {
-            let mut placed: Vec<(u32, u32, usize, usize)> = composition
-                .lanes()
-                .iter()
-                .map(|row| {
-                    let class = row.class as usize;
-                    (row.row_offset, row.rows, row.source as usize, class)
-                })
-                .collect();
-            placed.sort_unstable();
-            let mut table = Vec::with_capacity(placed.len());
-            readout_first = vec![0u32; lanes.len()];
-            readout_count = vec![0u32; lanes.len()];
-            for (row_offset, owned, source, class) in placed {
-                let stated = lanes.get(source).and_then(|seated| seated.readout);
-                if let Some(&row) = stated.and_then(|rows| rows.iter().find(|&&row| row >= owned)) {
-                    return Err(Fault::Ceiling {
-                        what: "rows in the lane a readout names",
-                        need: u64::from(row) + 1,
-                        have: u64::from(owned),
-                    });
-                }
-                // A lane read at its own rows (`readback_row`, `row_of`)
-                // takes its last row alone here, however many it names:
-                // nothing gathers them, and beside another request's lane of
-                // a readout plane they would pass its ceiling.
-                let in_place = poem_exec::feeds::rows_in_place(&self.outputs, class);
-                let wanted: Vec<u32> = match stated {
-                    Some(rows) if !rows.is_empty() && !in_place => rows.to_vec(),
-                    _ => vec![owned.saturating_sub(1)],
-                };
-                readout_first[source] = table.len() as u32;
-                readout_count[source] = wanted.len() as u32;
-                for row in wanted {
-                    table.push(i32::try_from(row_offset + row).unwrap_or(0));
-                }
-                readout_indptr.push(table.len() as u32);
-            }
-            table
-        };
+        let readout_rows = ints(&plan.read_out.rows, "readout rows")?;
+        let readout_indptr = plan.read_out.bounds.clone();
+        let mut readout_first = vec![0u32; lanes.len()];
+        let mut readout_count = vec![0u32; lanes.len()];
+        for (row, bounds) in composition.lanes().iter().zip(readout_indptr.windows(2)) {
+            readout_first[row.source as usize] = bounds[0];
+            readout_count[row.source as usize] = bounds[1] - bounds[0];
+        }
 
         // Readout rows are gathered into the readouts-carved plane; a row or
         // voxel output is read off a tokens-shaped plane and is bounded by
@@ -3527,15 +3387,13 @@ impl Shell {
             beam_groups,
             beam_folded,
             seats,
-            kv_less,
             tables,
             window_tables,
             tokens,
             token_feeds,
             position_feeds,
-            positions,
-            rotations,
-            stated_rows,
+            turned,
+            placed,
             lane_bands,
             row_bands,
             state_top,
@@ -3549,11 +3407,9 @@ impl Shell {
             snap_bands,
             snap_slots,
             snapshot_records,
-            request_of_token,
             masks,
             adapter_routes,
             beginning,
-            writes,
             extents,
             group_folds,
             rs_skips,
@@ -3731,7 +3587,6 @@ impl Shell {
             rows: row.rows,
             kv_less: seated.kv_less,
         });
-        kv_less.push(seated.kv_less);
         tables.push(match &device_pages[source] {
             Some(pages) => std::borrow::Cow::Owned(self.pools.kv_pages(pages, None)?),
             None if seated.kv_less => std::borrow::Cow::Borrowed(seated.pages),
@@ -4079,13 +3934,6 @@ impl Shell {
         });
         rs_own.push(row.rows);
         rs_plans.push(plan);
-        if !seated.positions.is_empty() && seated.positions.len() != lane.tokens.len() {
-            return Err(Fault::Positions {
-                lane: row.source,
-                stated: seated.positions.len() as u64,
-                rows: lane.tokens.len() as u64,
-            });
-        }
         let rows_here = row.rows as usize;
         match ports.as_ref() {
             Some(ports) => {
@@ -4107,9 +3955,6 @@ impl Shell {
                 for &token in ports.tokens_for(rows_here)? {
                     tokens.push(token as i32);
                 }
-                let rows: Vec<i32> = (0..rows_here)
-                    .map(|at| narrow(u64::from(have) + at as u64))
-                    .collect();
                 // Positions its program computes in a channel: copied
                 // from the cell on the device, never read here.
                 let position_cell = match envelope_of[source] {
@@ -4129,58 +3974,28 @@ impl Shell {
                         ),
                     ));
                 }
-                let stated: Vec<i32> = match position_cell
-                    .is_none()
-                    .then(|| ports.positions_for(have, rows_here))
-                    .transpose()?
-                    .flatten()
-                {
-                    Some(stated) => stated.iter().map(|&at| narrow(u64::from(at))).collect(),
-                    None if !seated.positions.is_empty() => seated
-                        .positions
-                        .iter()
-                        .map(|&at| narrow(u64::from(at)))
-                        .collect(),
-                    None => rows.clone(),
+                let own = match position_cell {
+                    None => ports.positions_for(have, rows_here)?,
+                    Some(_) => None,
                 };
-                // The causal bound is the row order, the cache row; a
-                // stated position rotates the row and bounds nothing.
-                positions.extend(&rows);
+                turned.push(own.unwrap_or(seated.positions).to_vec());
                 if let Some((buffer, cell)) = position_cell {
-                    position_feeds.push((rotations.len() as u32, buffer, cell));
+                    position_feeds.push((row.row_offset, buffer, cell));
                 }
-                rotations.extend(if self.states_mrope { &rows } else { &stated });
-                stated_rows.extend(&stated);
-                match &device_writes[source] {
+                placed.push(match &device_writes[source] {
                     Some((slots, offsets)) => {
-                        for (&page, &off) in slots.iter().zip(offsets) {
-                            let page = self.pools.kv_page(page)?;
-                            writes.push(Some((narrow(u64::from(page)), narrow(u64::from(off)))));
-                        }
+                        let pages = (slots.iter())
+                            .map(|&page| self.pools.kv_page(page))
+                            .collect::<Result<Vec<u32>>>()?;
+                        Some([pages, offsets.clone()])
                     }
-                    None => writes.extend(std::iter::repeat_n(None, rows_here)),
-                }
-                for _ in 0..rows_here {
-                    request_of_token.push(at_lane);
-                }
+                    None => None,
+                });
             }
             None => {
-                for (at, token) in lane.tokens.iter().enumerate() {
-                    tokens.push(*token as i32);
-                    let row = narrow(u64::from(have) + at as u64);
-                    let stated = seated
-                        .positions
-                        .get(at)
-                        .map_or(row, |&p| narrow(u64::from(p)));
-                    // The causal bound is the row order, the cache row; a
-                    // stated position rotates the row and bounds nothing.
-                    // With mrope the rotation rides its own table.
-                    positions.push(row);
-                    rotations.push(if self.states_mrope { row } else { stated });
-                    stated_rows.push(stated);
-                    request_of_token.push(at_lane);
-                }
-                writes.extend(std::iter::repeat_n(None, rows_here));
+                turned.push(seated.positions.to_vec());
+                placed.push(None);
+                tokens.extend(lane.tokens.iter().map(|&token| token as i32));
             }
         }
         if !seated.kv_less {
@@ -4210,6 +4025,103 @@ impl Shell {
             }
         }
         Ok(())
+    }
+}
+
+/// A fire's lanes as the row plan reads them, in the composition's order.
+struct LaneRows<'i> {
+    seats: &'i [Seat],
+    tables: &'i [std::borrow::Cow<'i, [u32]>],
+    /// Per window list, per lane: its pages.
+    window_tables: &'i [Vec<Vec<u32>>],
+    turned: &'i [Vec<u32>],
+    placed: &'i [Option<[Vec<u32>; 2]>],
+}
+
+impl Shell {
+    /// The fire's rows worked out ([`RowPlan`]) for each of the load's page
+    /// tables.
+    fn row_plan(
+        &self,
+        composition: &Composition,
+        lanes: &[Seated<'_>],
+        media: &[Option<&Media<'_>>],
+        beams: &[Option<usize>],
+        rows: &LaneRows<'_>,
+    ) -> Result<RowPlan> {
+        let list = self.pools.paging().page_size;
+        let paged = self.pools.tables();
+        let page_sizes: Vec<u32> = (paged.iter())
+            .map(|paged| match *paged {
+                crate::store::TablePaging::List => list,
+                crate::store::TablePaging::Window(k) => {
+                    self.pools.window_paging(usize::from(k)).page_size
+                }
+            })
+            .collect();
+        let held: Vec<Vec<&[u32]>> = (0..rows.seats.len())
+            .map(|at| {
+                (paged.iter())
+                    .map(|paged| match *paged {
+                        crate::store::TablePaging::List => &*rows.tables[at],
+                        crate::store::TablePaging::Window(k) => {
+                            (rows.window_tables.get(usize::from(k)))
+                                .map_or(&[][..], |lists| lists[at].as_slice())
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let plan = RowPlan::of(composition, &page_sizes, |at, row| {
+            let source = row.source as usize;
+            let seated = &lanes[source];
+            let writes = match &rows.placed[at] {
+                _ if beams.get(source).copied().flatten().is_some() => Writes::Device,
+                Some([pages, offsets]) => Writes::Stated {
+                    pages,
+                    offsets,
+                    of: &rows.tables[at],
+                    page_size: list,
+                },
+                None => Writes::Behind,
+            };
+            let shot = media.get(source).copied().flatten();
+            Stated {
+                memory: if seated.kv_less {
+                    Memory::Nothing
+                } else {
+                    Memory::Kept {
+                        have: rows.seats[at].have,
+                        pages: &held[at],
+                        writes,
+                    }
+                },
+                positions: &rows.turned[at],
+                triples: shot
+                    .filter(|_| self.states_mrope)
+                    .map_or(&[][..], |shot| shot.token_positions),
+                ends: shot
+                    .filter(|_| self.states_ends)
+                    .map_or(&[][..], |shot| shot.ends),
+                reads: match seated.readout {
+                    None => Reads::Last,
+                    // (read at its own rows, nothing gathers them, and beside
+                    // another request's lane of a readout plane they would
+                    // pass its ceiling)
+                    Some(named)
+                        if poem_exec::feeds::rows_in_place(&self.outputs, row.class as usize) =>
+                    {
+                        Reads::InPlace(named)
+                    }
+                    Some(named) => Reads::Named(named),
+                },
+            }
+        })?;
+        // (lanes seated by slot, a load's walk's and a tuner's, may share one)
+        if cfg!(debug_assertions) && !self.warming && lanes.iter().all(|seated| seated.refs) {
+            (plan.check()).map_err(|why| Fault::program("fire::rows", why))?;
+        }
+        Ok(plan)
     }
 }
 
@@ -4252,15 +4164,13 @@ struct LaneInputs<'i, 'a> {
 /// What a fire's lane rows build, row by row ([`Shell::stage_lane`]).
 struct LaneAccum<'i, 'a> {
     seats: Vec<Seat>,
-    kv_less: Vec<bool>,
     tables: Vec<std::borrow::Cow<'a, [u32]>>,
     window_tables: Vec<Vec<Vec<u32>>>,
     tokens: Vec<i32>,
     token_feeds: Vec<(u32, crate::device::Buffer, u64)>,
     position_feeds: Vec<(u32, crate::device::Buffer, u64)>,
-    positions: Vec<i32>,
-    rotations: Vec<i32>,
-    stated_rows: Vec<i32>,
+    turned: Vec<Vec<u32>>,
+    placed: Vec<Option<[Vec<u32>; 2]>>,
     lane_bands: Vec<Vec<i32>>,
     row_bands: Vec<Vec<i32>>,
     state_top: u32,
@@ -4274,11 +4184,9 @@ struct LaneAccum<'i, 'a> {
     snap_bands: Vec<Vec<i32>>,
     snap_slots: u32,
     snapshot_records: Vec<u32>,
-    request_of_token: Vec<i32>,
     masks: Vec<crate::mask::LaneMask<'i>>,
     adapter_routes: Vec<i32>,
     beginning: Vec<Vec<u32>>,
-    writes: Vec<Option<(i32, i32)>>,
     extents: engine::extent::FireExtents,
     beam_groups: Vec<crate::beam::Group>,
     beam_folded: Vec<bool>,
