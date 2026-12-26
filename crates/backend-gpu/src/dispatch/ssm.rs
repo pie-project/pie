@@ -1,5 +1,7 @@
 use crate::backend::{Buffer as _, GpuApi, Tactics as _};
-use crate::kernels_slang::ssm::{StatePool, conv1d, gdn_prep, gdn_recurrent, kda, mamba2};
+use crate::kernels_slang::ssm::{
+    StatePool, conv1d, dyn_conv, gdn_prep, gdn_recurrent, kda, mamba2,
+};
 use crate::run::Run;
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm, ValueId};
@@ -384,8 +386,31 @@ impl<B: GpuApi> Run<'_, B> {
                 self.row_span(),
             ),
             // No kernel here reads a conv's bias a channel.
-            Ssm::DynConv { .. } | Ssm::CausalConv1d { bias: Some(_), .. } => {
+            Ssm::CausalConv1d { bias: Some(_), .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
+            Ssm::DynConv {
+                x,
+                coeff,
+                base,
+                side,
+                taps,
+                group,
+                y,
+            } => {
+                let ([x, coeff, y], span) = self.windowed([*x, *coeff, *y]);
+                dyn_conv::dyn_conv(
+                    ctx,
+                    x,
+                    self.csr(),
+                    coeff,
+                    self.tensor(*base),
+                    *side,
+                    *taps,
+                    *group,
+                    y,
+                    span,
+                )
             }
             Ssm::CausalConv1d {
                 x,

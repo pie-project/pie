@@ -3,6 +3,7 @@ mod bounded_measuring;
 mod churn;
 mod clip_streams;
 mod dense_selection;
+mod drafted_blocks;
 mod drafted_walks;
 mod fold;
 mod guest_state;

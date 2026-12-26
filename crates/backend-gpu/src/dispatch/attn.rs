@@ -686,9 +686,22 @@ impl<B: GpuApi> Run<'_, B> {
                     ..self.tensor(*floor)
                 },
             ),
-            Attn::KvEnds { .. }
-            | Attn::WindowSink { .. }
-            | Attn::ReplayFloor { mark: true, .. } => {
+            Attn::KvEnds {
+                request_of_token,
+                cache: _,
+                ends,
+            } => {
+                // Every page table counts alike the keys of a lane that holds any.
+                let Some(kv_len) = self.bindings().geometry.first().and_then(|t| t.kv_len) else {
+                    return Err(crate::kernels_slang::Error::Backend {
+                        op: op.name(),
+                        detail: "the fire binds no page table".into(),
+                    });
+                };
+                let ([rows, ends], span) = self.windowed([*request_of_token, *ends]);
+                crate::kernels_slang::attn::kv_ends::kv_ends(self.ctx, rows, kv_len, ends, span)
+            }
+            Attn::WindowSink { .. } | Attn::ReplayFloor { mark: true, .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Attn::Paged {
