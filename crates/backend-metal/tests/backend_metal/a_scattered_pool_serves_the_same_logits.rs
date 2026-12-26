@@ -14,7 +14,7 @@ use backend_metal::serve::Seated;
 use backend_metal::store::layout::{FIXED, LIST};
 use backend_metal::{Boot, Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine::chunk::{Evacuation, Growth};
+use engine::chunk::{Evacuation, Growth, SlotKind, SlotRole};
 use engine::fire::{FoldLen, Lineage, WindowFold};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
@@ -949,6 +949,35 @@ fn a_scattered_windowed_pool_serves_the_same_logits() {
 fn a_scattered_hybrid_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
     check("qwen35(layers=4,size=d0p8b)", true);
+}
+
+#[test]
+fn the_walk_reaches_a_held_row_beyond_the_top_rung() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        return;
+    }
+    let fixture = fixture("qwen35(layers=4,size=d0p8b)");
+    let mut shell = Load {
+        budget: Budget::new(1, 256),
+        context: 512,
+        slots: 1,
+        ..Load::default()
+    }
+    .boot(&fixture)
+    .and_then(|mut shell| shell.raise_whole().map(|()| shell))
+    .expect("the shell loads");
+    assert!(shell.paging().context() > 257 && shell.serves_rs_verbs());
+    assert_eq!(shell.budget().max_tokens, 256);
+    let facts = shell.chunk_facts().expect("chunk facts");
+    let rs = facts.shapes.iter().find(|s| s.role == SlotRole::RsBuffer);
+    let SlotKind::List { tokens, .. } = rs.expect("recurrent list").kind else {
+        panic!("no recurrent list")
+    };
+    assert!(256u32.is_multiple_of(tokens) && 256u32.is_multiple_of(shell.paging().page_size));
+    let top = |s: &engine::StepShape| s.treatment == engine::Treatment::Buffers && s.rows.hi == 256;
+    assert!(shell.step_shapes().shapes.iter().any(top));
+    assert_ne!(shell.warm_pipelines().expect("held row").0, 0);
 }
 
 /// A gated-delta model's prompts, served under the device's own profile,

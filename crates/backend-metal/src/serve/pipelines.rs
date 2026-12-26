@@ -362,7 +362,10 @@ impl Shell {
             shape.map_or(0, |s| s.per_chunk * past_tables)
         };
         let page_size = self.paging().page_size.max(1);
-        let kv_pages = vec![first(layout.list); context.div_ceil(page_size) as usize];
+        // A walked lane holds at most one row and brings at most the load's
+        // token budget: its page lists need only reach that far.
+        let reach = context.min(self.budgets.tokens.max_tokens.saturating_add(1));
+        let kv_pages = vec![first(layout.list); reach.div_ceil(page_size) as usize];
         let record = vec![first(layout.fixed); layout.pieces as usize];
         let windows: Vec<Vec<u32>> = layout
             .window_lists()
@@ -382,7 +385,7 @@ impl Shell {
                 (engine::fire::RsVerb::Fold, 0),
                 (
                     engine::fire::RsVerb::Buffer {
-                        pages: pages(context),
+                        pages: pages(reach),
                         base: 0,
                         folded: 0,
                         fold: engine::fire::FoldLen::Host(0),
@@ -392,7 +395,7 @@ impl Shell {
                 ),
                 (
                     engine::fire::RsVerb::Buffer {
-                        pages: pages(context),
+                        pages: pages(reach),
                         base: 0,
                         folded: 0,
                         fold: engine::fire::FoldLen::Host(held),
