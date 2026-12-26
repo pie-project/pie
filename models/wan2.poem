@@ -539,8 +539,8 @@ def wan2(c):
         # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
         # beside the unconditional where `guidance` is past 1)
         "guidance": "cfg",
-        # What the release's pipeline exports a clip at.
-        "fps": 16,
+        # What the release exports a clip at.
+        "fps": c.fps,
     }
     if hasattr(c, "vae_tile"):
         # Its release's tiled decode, past what one fire seats.
@@ -601,6 +601,9 @@ SIZES = {
         # (480*832, 832*480), of any 4n+1 frames.
         largest = 832 * 480,
         largest_source = "Wan-Video/Wan2.1@9737cba9 generate.py:94-96 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:45-53 (t2v-1.3B: 480*832, 832*480); --frame_num any 4n+1, 81 by default (Wan2.1@9737cba9 generate.py:84-85,117-121)",
+        # The frames a second its release writes a clip at
+        # (Wan-Video/Wan2.1@9737cba9 wan/configs/shared_config.py:18, `sample_fps`).
+        fps = 16,
         layers = 24,
         vocab = 256384,
         dim = 1536,
@@ -639,6 +642,9 @@ SIZES = {
         # (720*1280, 1280*720, 480*832, 832*480), of any 4n+1 frames.
         largest = 1280 * 720,
         largest_source = "Wan-Video/Wan2.2@1ea34ff4 generate.py:100-102 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:43-50 (t2v-A14B: 720*1280, 1280*720, 480*832, 832*480); --frame_num any 4n+1, its config's by default (Wan2.2@1ea34ff4 generate.py:93-94,123-127)",
+        # The frames a second its release writes a clip at
+        # (Wan-Video/Wan2.2@1ea34ff4 wan/configs/shared_config.py:18, `sample_fps`).
+        fps = 16,
         layers = 24,
         vocab = 256384,
         dim = 5120,
@@ -673,6 +679,9 @@ SIZES = {
         # 1280*704, of any 4n+1 frames.
         largest = 1280 * 704,
         largest_source = "Wan-Video/Wan2.2@1ea34ff4 generate.py:100-102 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:43-50 (ti2v-5B: 704*1280, 1280*704); --frame_num any 4n+1, its config's by default (Wan2.2@1ea34ff4 generate.py:93-94,123-127)",
+        # The frames a second its release writes a clip at
+        # (Wan-Video/Wan2.2@1ea34ff4 wan/configs/wan_ti2v_5B.py:32, `sample_fps`).
+        fps = 24,
         layers = 24,
         vocab = 256384,
         dim = 3072,
