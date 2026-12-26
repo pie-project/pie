@@ -5974,10 +5974,10 @@ mod main_seat_tests {
         // z_image: 2048² is 128² patches; its prompt states no most (the
         // context), its driver admits 512
         assert_eq!(of("z_image"), (16384, 4096, 512));
-        // sam2: a picture of 1024² is 65536 patches; its mask decoder's
+        // sam2: a picture of 1024² is 4096 patches; its mask decoder's
         // `image` and `features` rows are read in a pass of their own, in no
         // fire of the patches, and ride beside none of them
-        assert_eq!((of("sam2").0, of("sam2").1), (65536, 0));
+        assert_eq!((of("sam2").0, of("sam2").1), (4096, 0));
         let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
         let needed = |lane: u64| {
             (rungs.iter())
@@ -5985,7 +5985,7 @@ mod main_seat_tests {
                 .copied()
         };
         assert_eq!(needed(16384 + 512), Some(32768));
-        // (sam2's whole lane is the widest top's, not past it)
+        // (a whole lane may be the widest top's, not past it)
         assert_eq!(needed(65536), Some(65536));
         for name in ["flux2", "krea2", "qwen_image", "z_image"] {
             assert!(of(name).0 > 0 && row(name).2.0, "{name}: {:?}", row(name));
