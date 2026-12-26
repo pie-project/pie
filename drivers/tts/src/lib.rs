@@ -322,7 +322,8 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     let stated = inferlet::meta::meta_value().map_err(unread)?;
     let delayed = delayed::Meta::of(&stated).map_err(unread)?;
     let instructed = delayed.as_ref().is_some_and(delayed::Meta::instructed)
-        || stated.get("attributes").is_some();
+        || stated.get("attributes").is_some()
+        || stated.pointer("/prompt/instruct").is_some();
     if ask.instructions.is_some() && !instructed {
         return Err(ApiError::openai(
             "instructions are not read by this model",
@@ -523,7 +524,9 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let language = language(&ask, &meta)?;
         let by = sampling(&args, meta.sampling)?;
         let program = speech::Talker::bind(&meta).map_err(unread)?;
-        let turn = program.turn(&ask.input).map_err(ApiError::openai_server)?;
+        let turn = program
+            .turn(&ask.input, ask.instructions.as_deref())
+            .map_err(ApiError::openai_server)?;
         let max_frames = fits(turn.rows(), max_frames(&args, meta.max_frames), 0, sequence)?;
         let speech = speech::Speech {
             turn: &turn,
