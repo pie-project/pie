@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use ztensor::{Error, Leaf, Source, Writer};
+use ztensor::{format::cbor::Value, Error, Leaf, Source, Writer};
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
@@ -20,6 +20,7 @@ fn append_every_case() {
     the_original_file_is_a_prefix_of_the_appended_one();
     a_half_finished_append_is_undone_by_truncating();
     a_name_already_in_the_file_is_refused();
+    a_relabelled_object_keeps_its_data_where_it_lies();
 }
 
 fn the_original_file_is_a_prefix_of_the_appended_one() {
@@ -87,4 +88,27 @@ fn a_name_already_in_the_file_is_refused() {
     w.abandon();
 
     assert_eq!(Source::open(&path).unwrap().len(), 1);
+}
+
+fn a_relabelled_object_keeps_its_data_where_it_lies() {
+    let (path, a) = (tmp("append-relabel.zt"), f32s(&[1.0, 2.0]));
+    let mut w = Writer::options().canonical(false).create(&path).unwrap();
+    w.add("old/a", [2u64], Leaf::F32, &a).unwrap();
+    w.add("b", [1u64], Leaf::F32, &a[..4]).unwrap();
+    w.finish().unwrap();
+    let original = fs::read(&path).unwrap();
+    let at = offset_of(&Source::open(&path).unwrap(), "old/a");
+    let mut w = Writer::append(&path).unwrap();
+    let taken = matches!(w.relabel("old/a", "b", None), Err(Error::InvalidInput(_)));
+    let missing = matches!(w.relabel("none", "c", None), Err(Error::NotFound(_)));
+    assert!(taken && missing, "a taken or missing name is refused");
+    let kind = Value::Map(vec![(Value::from("kind"), Value::from("x"))]);
+    w.relabel("old/a", "a", Some(kind.clone())).unwrap();
+    w.finish().unwrap();
+    let src = Source::open(&path).unwrap();
+    assert_eq!(&fs::read(&path).unwrap()[..original.len()], &original[..]);
+    assert_eq!(src.names().collect::<Vec<_>>(), vec!["a", "b"]);
+    assert_eq!(src.tensor("a").unwrap().attributes(), Some(&kind));
+    assert_eq!(offset_of(&src, "a"), at);
+    assert_eq!(src.tensor("a").unwrap().map().unwrap(), &a[..]);
 }

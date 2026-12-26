@@ -286,6 +286,25 @@ impl Writer {
         result
     }
 
+    /// Puts the object `from` back as `to` with `attributes`, its data where it lies.
+    pub fn relabel(&mut self, from: &str, to: &str, attributes: Option<cbor::Value>) -> Result<()> {
+        if !self.appending {
+            return Err(Error::InvalidInput("relabel needs append mode".into()));
+        }
+        if let Some(attributes) = &attributes {
+            check_attributes(attributes).map_err(invalid)?;
+        }
+        let mut previous = (self.manifest.objects.remove(from))
+            .ok_or_else(|| Error::NotFound(format!("object {from:?}")))?;
+        if let Err(e) = self.check_new_object(to, &previous.shape) {
+            self.manifest.objects.insert(from.to_string(), previous);
+            return Err(e);
+        }
+        previous.attributes = attributes;
+        self.commit(to.to_string(), previous);
+        Ok(())
+    }
+
     pub fn add_shard(&mut self, name: impl Into<String>, shard: &Shard) -> Result<()> {
         if self.canonical {
             return Err(Error::InvalidInput(
