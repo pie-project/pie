@@ -13,6 +13,8 @@
 mod clips;
 mod evict;
 #[cfg(test)]
+mod memory_value;
+#[cfg(test)]
 mod readout_value;
 pub(crate) mod ring;
 mod size;
@@ -383,6 +385,9 @@ pub(crate) struct TraceRecord {
 pub struct Shell {
     /// First, so it stops before anything it loads into drops.
     behind: Behind,
+    /// What the last fire of a dry device bound to its program, and staged.
+    #[cfg(test)]
+    dry_fired: Option<(crate::trace::Signature, Vec<u32>)>,
     tuning: crate::lower::stablehlo::tuning::Tuning,
     pad: crate::chip::Pad,
     tpu: crate::chip::Tpu,
@@ -1587,6 +1592,8 @@ impl Shell {
             drafts: boot.steps.map_or(0, |rules| rules.draft_depth),
             gathers: std::collections::HashMap::new(),
             gather_shapes: std::collections::BTreeSet::new(),
+            #[cfg(test)]
+            dry_fired: None,
             readout_specs: readout_specs.clone(),
             readout_rowed,
             packing_rowed,
@@ -4309,6 +4316,10 @@ impl Shell {
         }
         let t2 = std::time::Instant::now();
         if self.device.is_dry() {
+            #[cfg(test)]
+            {
+                self.dry_fired = Some((program.sig.clone(), inputs.image().to_vec()));
+            }
             return Ok(Fired {
                 rows: vec![Vec::new(); real],
                 ..Fired::default()

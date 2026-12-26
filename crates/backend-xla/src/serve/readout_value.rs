@@ -12,7 +12,7 @@ use crate::bench::{Bench, round_bf16};
 use crate::trace::Source;
 
 /// Each parameter of `main` in `text`: its dims and element type.
-fn params_of(text: &str) -> Vec<(Vec<u32>, String)> {
+pub(super) fn params_of(text: &str) -> Vec<(Vec<u32>, String)> {
     let head = &text[text.find("@main(").expect("a main")..];
     let head = &head[..head.find(") ->").expect("a signature")];
     head.split("tensor<")

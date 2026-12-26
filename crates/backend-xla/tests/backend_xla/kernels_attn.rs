@@ -1279,7 +1279,7 @@ fn a_row_reads_past_its_own_key_to_its_bound() {
                     let call = arbiter::masked(
                         qr, &plan, plan.mask, window, one_way, d as u32, scale, o, 2,
                     )?;
-                    low::attend(ctx, call.reading_to(ahead, one_way.then_some(last)), kv)?;
+                    low::attend(ctx, call.reading(ahead, None, one_way.then_some(last)), kv)?;
                 }
                 let call = arbiter::masked_lse(
                     qr,
@@ -1293,7 +1293,7 @@ fn a_row_reads_past_its_own_key_to_its_bound() {
                     lse,
                     2,
                 )?;
-                low::attend(ctx, call.reading_to(Some(64), None), kv)
+                low::attend(ctx, call.reading(Some(64), None, None), kv)
             })
             .unwrap()
         {
@@ -1336,6 +1336,125 @@ fn a_row_reads_past_its_own_key_to_its_bound() {
                     2e-3,
                     1e-4,
                 );
+            }
+        }
+    }
+}
+
+/// A row reads from its floor to its ceiling, its last key outright: an
+/// encoder-decoder's token reads its lane's memory, far behind its own key,
+/// and its own tokens past it, by one kv. In a prompt and in a step; the keys
+/// between and beside hold large values, so one read shows. A ceiling of -1
+/// is the row's own key, a window's start stands where it lies past the
+/// floor, and a row of no key between answers zero.
+#[test]
+fn a_row_reads_from_its_floor_to_its_ceiling() {
+    let mut rng = Rng(73);
+    let (qh, kvh, d) = (4usize, 2usize, 64usize);
+    let lane0: Vec<i32> = (0..45).map(|i| (i * 7 + 3) % 50).collect();
+    let lanes = vec![lane0, vec![50, 45, 46, 47, 48, 49, 51, 52]];
+    // Each lane's memory, its first rows.
+    let memory = [100i32, 21];
+    let prompt = [(0i32, 100i32, 260i32), (1, 21, 90)];
+    let steps = [(0i32, 640i32, 1i32), (1, 119, 1)];
+    // (whose keys hold the large values: the tokens', then the memory's)
+    for loud in [false, true] {
+        let mut pool = Pool::new(&mut rng, 16, kvh, d, 53, lanes.clone(), 48);
+        let wide = kvh * d;
+        for (lane, &rows) in memory.iter().enumerate() {
+            for p in 0..pool.capacity(lane) {
+                if (p < rows as usize) == loud {
+                    let at = pool.slot(lane, p) * wide;
+                    for v in &mut pool.values[at..at + wide] {
+                        *v = round_bf16(*v * 48.0);
+                    }
+                }
+            }
+        }
+        for (runs, decode) in [(prompt, false), (steps, true)] {
+            let pad = if decode { 0 } else { 4 };
+            let mut fire = Fire::plain(&prefill_rows(&runs, pad));
+            fire.kv_len = runs.iter().map(|r| r.1 + r.2).collect();
+            let rows = fire.positions.len();
+            let of = |at: &dyn Fn(i32, i32) -> i32| -> Vec<i32> {
+                (fire.req.iter().zip(&fire.positions))
+                    .map(|(&lane, &p)| at(memory[lane as usize], p))
+                    .collect()
+            };
+            // (floors, ceilings, window): the memory; the tokens; both by
+            // turns; a window past its floor and before it; none between.
+            let cases = [
+                (of(&|_, _| 0), of(&|n, _| n - 1), None),
+                (of(&|n, _| n), of(&|_, _| -1), None),
+                (of(&|n, p| p % 2 * n), of(&|n, p| p % 2 * -n + n - 1), None),
+                (of(&|_, p| (p - 40).max(0)), of(&|_, _| -1), Some(9)),
+                (of(&|_, p| (p - 3).max(0)), of(&|_, _| -1), Some(65)),
+                (of(&|_, _| 0), of(&|n, _| n - 1), Some(8)),
+            ];
+            let q = rng.bf16s(rows * qh * d, 1.0);
+            let (w, scale) = ((qh * d) as u32, 0.125f32);
+            let mut b = Bench::new();
+            let kv = pool.bind(&mut b);
+            let (step, plan) = (fire.decode(&mut b), fire.prefill(&mut b));
+            let qt = b.bf16(rows as u32, w, &q);
+            let qr = ragged(&mut b, &runs, qt);
+            let bounds: Vec<(Tensor, Tensor, Tensor)> = (cases.iter())
+                .map(|(floor, last, _)| {
+                    let o = b.zeros(Dtype::Bf16, rows as u32, w);
+                    let n = rows as u32;
+                    (b.i32(n, 1, floor), b.i32(n, 1, last), o)
+                })
+                .collect();
+            if !b
+                .run(|ctx| {
+                    for (&(floor, last, o), (.., window)) in bounds.iter().zip(&cases) {
+                        let hd = d as u32;
+                        let call = if decode {
+                            attn::decode(qt, &step, *window, hd, scale, o)?
+                        } else {
+                            arbiter::masked(qr, &plan, plan.mask, *window, true, hd, scale, o, 2)?
+                        };
+                        low::attend(ctx, call.reading(None, Some(floor), Some(last)), kv)?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+            {
+                return;
+            }
+            for (at, ((floor, last, window), (.., o))) in cases.iter().zip(&bounds).enumerate() {
+                let reads = |r: usize| -> Vec<usize> {
+                    let (lane, p) = (fire.req[r] as usize, fire.positions[r]);
+                    if p < 0 {
+                        return Vec::new();
+                    }
+                    let first = window.map_or(0, |w| p + 1 - w as i32).max(floor[r]).max(0);
+                    let end = if last[r] < 0 { p } else { last[r] } + 1;
+                    (first..end)
+                        .map(|key| pool.slot(lane, key as usize))
+                        .collect()
+                };
+                let (keys, values) = (&pool.keys, &pool.values);
+                let scale = f64::from(scale);
+                let answers = |values: &[f32]| {
+                    let (unit, none) = (&unit, &no_bias);
+                    sdpa(
+                        &q, rows, qh, kvh, d, d, keys, values, scale, &reads, none, unit,
+                    )
+                    .0
+                };
+                let want = answers(values);
+                // (each key's share is rounded to bf16's eight bits)
+                let sizes = answers(&values.iter().map(|v| v.abs()).collect::<Vec<f32>>());
+                let got = b.read_f32(*o);
+                let live = (rows - pad) * qh * d;
+                for (i, (got, want)) in got[..live].iter().zip(&want).enumerate() {
+                    assert!(
+                        (got - want).abs() <= 1e-3 + sizes[i] / 128.0,
+                        "loud memory {loud}, step {decode}, case {at}, row {}: {got}, not {want}",
+                        i / (qh * d)
+                    );
+                }
             }
         }
     }

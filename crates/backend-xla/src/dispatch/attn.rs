@@ -60,24 +60,37 @@ impl Run<'_> {
             }
             return self.attention(&op);
         }
-        // (A decode plan's lanes fire a row each: it is the last its lane holds,
-        // so its ceiling is its own key, and the arms below read none.)
-        //
-        // A readout row attends by the fire's tables, which hold no ceiling a
-        // row: refused, never read as a causal row's own key.
+        // A row's first and last keys are its own to state: refused where no
+        // kernel here reads them, never read as a causal row's. A readout row
+        // attends by the fire's tables, which hold none a row.
         if let Attn::Paged {
-            ceiling: Some(_),
+            floor,
+            ceiling,
             q,
+            selection,
+            bias,
+            selected,
+            rel,
             ..
         } = op
-            && self.reads_out(*q)
+            && (floor.is_some() || ceiling.is_some())
         {
-            return Err(crate::lower::stablehlo::Error::Backend {
-                op: "attn.paged",
-                detail: "a readout row reads on to its picture's end (`ceiling`), which no \
-                         kernel of this backend serves yet"
-                    .to_string(),
-            });
+            let readout = self.reads_out(*q);
+            let beside = selection.is_some() || bias.is_some() || selected.is_some();
+            if readout || beside || rel.is_some() {
+                return Err(crate::lower::stablehlo::Error::Backend {
+                    op: "attn.paged",
+                    detail: format!(
+                        "a row states its first or last key (`floor`, `ceiling`) {}, which no \
+                         kernel of this backend serves yet",
+                        if readout {
+                            "over a lane's readout row"
+                        } else {
+                            "beside a selection or a bias"
+                        }
+                    ),
+                });
+            }
         }
         match op {
             // A capturing lane's rows lie in its reading program's guest
@@ -229,7 +242,7 @@ impl Run<'_> {
                 Ok(())
             }
             Attn::Paged {
-                ceiling: _,
+                ceiling,
                 ahead: None,
                 // The decode plan holds the fire's masks, and the walk applies them.
                 mask: _,
@@ -240,7 +253,7 @@ impl Run<'_> {
                 head_dim,
                 kv_heads: _,
                 causal: true,
-                floor: None,
+                floor,
                 sm_scale,
                 o,
                 selection: None,
@@ -264,7 +277,12 @@ impl Run<'_> {
                     *head_dim,
                     *sm_scale,
                     self.tensor(*o),
-                )?;
+                )?
+                .reading(
+                    None,
+                    floor.map(|first| self.tensor(first)),
+                    ceiling.map(|last| self.tensor(last)),
+                );
                 if self.reads_out(*q) {
                     let fire = self.bindings();
                     return crate::lower::attn::attend_readouts(
@@ -378,7 +396,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 // The decode plan holds the fire's masks, and the walk hides
                 // their keys among those the selection names.
@@ -544,7 +562,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 // A lane stating a mask is refused beside a bias
                 // (`Fault::MaskUnread`), so the masks state none.
@@ -648,11 +666,11 @@ impl Run<'_> {
                 o,
                 selection: None,
                 bias: None,
-                floor: None,
+                floor,
                 selected: None,
                 rel: None,
                 lse: None,
-            } if mask.is_some() || !*causal || ceiling.is_some() => {
+            } if mask.is_some() || !*causal || floor.is_some() || ceiling.is_some() => {
                 let pool = *self.pool(*cache);
                 let call = attn::arbiter::masked(
                     self.ragged(*q),
@@ -665,11 +683,15 @@ impl Run<'_> {
                     self.tensor(*o),
                     self.requests(),
                 )?
-                .reading_to(*ahead, ceiling.map(|last| self.tensor(last)));
+                .reading(
+                    *ahead,
+                    floor.map(|first| self.tensor(first)),
+                    ceiling.map(|last| self.tensor(last)),
+                );
                 crate::lower::attn::attend_fresh(self.ctx(), call, pool, self.fresh(*cache))
             }
             Attn::Paged {
-                ceiling: _,
+                ceiling,
                 ahead: None,
                 // The decode plan holds the fire's masks, and the walk applies them.
                 mask: _,
@@ -680,7 +702,7 @@ impl Run<'_> {
                 head_dim,
                 kv_heads: _,
                 causal: true,
-                floor: None,
+                floor,
                 sm_scale,
                 o,
                 lse: Some(lse),
@@ -698,7 +720,12 @@ impl Run<'_> {
                     *sm_scale,
                     self.tensor(*o),
                     self.tensor(*lse),
-                )?;
+                )?
+                .reading(
+                    None,
+                    floor.map(|first| self.tensor(first)),
+                    ceiling.map(|last| self.tensor(last)),
+                );
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
@@ -717,10 +744,10 @@ impl Run<'_> {
                 lse: Some(lse),
                 selection: None,
                 bias: None,
-                floor: None,
+                floor,
                 selected: None,
                 rel: None,
-            } if mask.is_some() || !*causal || ceiling.is_some() => {
+            } if mask.is_some() || !*causal || floor.is_some() || ceiling.is_some() => {
                 let pool = *self.pool(*cache);
                 let call = attn::arbiter::masked_lse(
                     self.ragged(*q),
@@ -734,7 +761,11 @@ impl Run<'_> {
                     self.tensor(*lse),
                     self.requests(),
                 )?
-                .reading_to(*ahead, ceiling.map(|last| self.tensor(last)));
+                .reading(
+                    *ahead,
+                    floor.map(|first| self.tensor(first)),
+                    ceiling.map(|last| self.tensor(last)),
+                );
                 crate::lower::attn::attend_fresh(self.ctx(), call, pool, self.fresh(*cache))
             }
             Attn::Paged {
@@ -749,8 +780,7 @@ impl Run<'_> {
                 sm_scale,
                 o,
                 lse: Some(lse),
-                // This backend splits no prompt's rows, so a replay floor stays 0.
-                floor: _,
+                floor: None,
                 mask: None,
                 selection: None,
                 bias: None,
