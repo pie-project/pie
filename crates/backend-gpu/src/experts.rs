@@ -29,10 +29,31 @@ fn copy_threads() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
+/// A checkpoint file's bytes, read in place.
+#[cfg(not(target_arch = "wasm32"))]
+enum Held {
+    /// Of a file on disk.
+    Mapped(memmap2::Mmap),
+    /// Of one mounted in memory (a constant the program states).
+    Mounted(std::sync::Arc<[u8]>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::ops::Deref for Held {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Held::Mapped(map) => map,
+            Held::Mounted(bytes) => bytes,
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Mapping {
-    /// Each mapped checkpoint file, by its id in the streaming plan.
-    maps: BTreeMap<u32, memmap2::Mmap>,
+    /// Each checkpoint file read, by its id in the streaming plan.
+    maps: BTreeMap<u32, Held>,
     /// What checks the bytes the weight cache's slots are filled with, of
     /// the file that states its blocks' digests (a `.zt` artifact).
     reads: Option<(u32, std::sync::Mutex<FirstReads>)>,
@@ -93,7 +114,8 @@ impl Mapping {
 impl Mapping {
     /// The checkpoint files `used` of `files` (the streaming plan's, each
     /// path under `snapshot` where relative), each mapped read-only: a
-    /// `.zt` artifact's one file, or a snapshot directory's shards.
+    /// `.zt` artifact's one file, or a snapshot directory's shards. One
+    /// mounted in memory is read there.
     pub fn open(
         snapshot: &std::path::Path,
         files: &[checkpoint::plan::CheckpointFileDecl],
@@ -108,7 +130,15 @@ impl Mapping {
             } else {
                 snapshot.join(path)
             };
-            maps.insert(decl.id.0, Mapping::map(&path)?);
+            if let Some(mounted) = ztensor::memfs::chunks(&path) {
+                let bytes = mounted.single().ok_or_else(|| Fault::Device {
+                    call: "mmap",
+                    why: format!("{} is mounted in memory in pieces", path.display()),
+                })?;
+                maps.insert(decl.id.0, Held::Mounted(bytes));
+                continue;
+            }
+            maps.insert(decl.id.0, Held::Mapped(Mapping::map(&path)?));
             if is_artifact(&path) {
                 let artifact = std::sync::Arc::new(Artifact::open(&path)?);
                 // Its reads are named by their places in the file.
@@ -196,11 +226,13 @@ impl Mapping {
     /// Lets go of the mappings' resident pages: what was copied out of the
     /// checkpoint (into pool slots) is read again only to fill a slot or
     /// stage a miss, from the page cache, so a load whose weights lie in
-    /// the pool keeps no host copy of them resident.
+    /// the pool keeps no host copy of them resident. A file mounted in
+    /// memory has no other copy, and stays.
     pub fn release(&self) {
         // The advice is unix's; elsewhere the OS trims the mapping's pages.
         #[cfg(unix)]
-        for map in self.maps.values() {
+        for held in self.maps.values() {
+            let Held::Mapped(map) = held else { continue };
             // SAFETY: a read-only private file mapping; dropping its pages
             // makes the next read fault them back in from the file, unchanged.
             let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
@@ -1102,6 +1134,74 @@ mod host_copy {
     use checkpoint::extent::{Dim, Extent};
     use checkpoint::plan::CheckpointFileDecl;
     use checkpoint::types::{CheckpointFormat, FileId};
+
+    /// A constant a contract states is a file of its plan mounted in
+    /// memory: a host plane reads its rows there, beside those of a file on
+    /// disk, before and after the resident pages are let go.
+    #[test]
+    fn a_host_plane_reads_a_constants_rows_where_it_is_mounted() {
+        use checkpoint::contract::{Expr, ModelContract, TensorContract, TensorType};
+        use checkpoint::file::{File, Metadata, RawTensor};
+        use checkpoint::plan::{StorageTarget, compile_streaming};
+        use checkpoint::types::{DType, Encoding, TensorId};
+
+        let dir = std::env::temp_dir().join(format!("pie-host-constant-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let stored: Vec<u8> = (0u8..64).collect();
+        let stated: Vec<u8> = (100u8..164).collect();
+        std::fs::write(dir.join("a.safetensors"), &stored).expect("a");
+        let raw = Encoding::Raw(DType::F32);
+        let metadata = Metadata {
+            files: vec![File {
+                id: FileId(0),
+                path: "a.safetensors".into(),
+                size_bytes: 64,
+                format: CheckpointFormat::Safetensors,
+            }],
+            tensors: vec![RawTensor {
+                id: TensorId(0),
+                name: "stored".into(),
+                file_id: FileId(0),
+                file_offset: 0,
+                span_bytes: 64,
+                shape: vec![8, 2],
+                encoding: raw.clone(),
+                profile: None,
+                factors: None,
+            }],
+        };
+        let constant = Expr::constant(TensorType::raw(vec![8, 2], DType::F32), stated.clone());
+        let contract = ModelContract {
+            alignment: 256,
+            tensors: vec![
+                TensorContract::new("table", Expr::src("stored"), vec![8, 2], raw.clone()),
+                TensorContract::new("route", constant, vec![8, 2], raw),
+            ],
+            groups: Vec::new(),
+            factors: Default::default(),
+        };
+        let plan = compile_streaming(&metadata, &contract, StorageTarget::default())
+            .expect("a contract carrying a constant compiles");
+        let planes = ["table", "route"].map(|name| {
+            let runs = super::identity_runs(&plan, name, 64).expect("it lies as it is read");
+            HostPlane::new(runs, 64, 8, 8)
+        });
+        let used = (planes.iter())
+            .flat_map(|plane| plane.runs().iter().map(|run| run.file))
+            .collect();
+        let map = Mapping::open(&dir, &plan.files, &used).expect("opened");
+        for _ in 0..2 {
+            for (plane, bytes) in planes.iter().zip([&stored, &stated]) {
+                let mut row = [0u8; 8];
+                for (at, want) in bytes.chunks(8).enumerate() {
+                    plane.row_into(&map, at as u64, &mut row).expect("a row");
+                    assert_eq!(row, want, "row {at}");
+                }
+            }
+            map.release();
+        }
+        std::fs::remove_dir_all(&dir).expect("cleared");
+    }
 
     /// A host plane's rows read in place across a snapshot directory's
     /// shards (a relative path under the directory, an absolute one as

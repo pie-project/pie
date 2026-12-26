@@ -406,6 +406,7 @@ dependencies = [
  "tracing",
  "web-std",
  "windows-sys 0.61.2",
+ "ztensor",
 ]
 
 [[package]]
