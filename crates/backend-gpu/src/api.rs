@@ -1316,7 +1316,9 @@ where
             // The prompt scans land the state as of rows inside a lane, a
             // record a snapshot in pieces (CONTRACT-BC 16).
             rs_snapshots: shell.rs_snapshots(),
-            picture_row_cuts: false,
+            // A fire routes the rows it holds of a picture, its tower input
+            // whole.
+            picture_row_cuts: true,
             picture_ceilings: true,
             bidirectional_attention: true,
             adapter_attachments: false,
