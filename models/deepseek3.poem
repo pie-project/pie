@@ -300,11 +300,18 @@ SIZES["v3p2"] = amended(
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"r1": "r1", "v3": "v3", "v3p2": "v32"}
 
+# What each release samples by where a request says nothing
+# (`generation_config.json`), of the sizes whose release says.
+SAMPLING = {
+    "r1": {"temperature": 0.6, "top_p": 0.95},
+    "v3p2": {"top_p": 0.95},
+}
+
 def config(size = "v3", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("DeepSeek-V3", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
+    return sized("DeepSeek-V3", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
 
 def model(size = "v3", layers = None, experts = None, kv_dtype = None, **overrides):
     """DeepSeek-V3 of the size `size` names (`SIZES`), `layers` deep and

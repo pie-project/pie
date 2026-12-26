@@ -27,7 +27,7 @@ const STAGED_DEEP: i32 = 8192;
 
 const STAGED_FEW_TILES: i32 = 32;
 
-/// The contraction span the register-fed tile permutes within: four quant groups.
+/// The contraction span the register-fed tile permutes within: four runs of 64 codes.
 const COOP_SPAN: i32 = 256;
 
 /// Narrower than this the staged tile is as quick (a 1024-column projection is 32 tiles).
@@ -72,8 +72,11 @@ pub(super) fn fire(
         None
     };
     let split = if partial.is_some() { split } else { 1 };
-    let entry = symbol(&format!("affine_qmm_staged_m{TILE}_k{split}"));
-    let stamp = symbol(&format!("PIE_STAGED_POINT(\"{entry}\",{TILE},{split})"));
+    let group = w.group;
+    let entry = symbol(&format!("affine_qmm_staged_gs_{group}_m{TILE}_k{split}"));
+    let stamp = symbol(&format!(
+        "PIE_STAGED_POINT(\"{entry}\",{group},{TILE},{split})"
+    ));
     ctx.fire(
         Fire::at(STAGED_FILE, entry).stamp(stamp).apply(Grid::of(
             [64 * tiles.unsigned_abs(), split.unsigned_abs(), 1],
@@ -116,8 +119,9 @@ pub fn coop(
     split: i32,
 ) -> Result<(), Error> {
     let tiles = (cols / 64).unsigned_abs();
-    let entry = symbol(&format!("affine_qmm_coop_m{TILE}_k{split}"));
-    let stamp = symbol(&format!("PIE_COOP_POINT(\"{entry}\",{split})"));
+    let group = w.group;
+    let entry = symbol(&format!("affine_qmm_coop_gs_{group}_m{TILE}_k{split}"));
+    let stamp = symbol(&format!("PIE_COOP_POINT(\"{entry}\",{group},{split})"));
     let threads = 64 * split.unsigned_abs();
     ctx.fire(
         Fire::at(STAGED_FILE, entry)

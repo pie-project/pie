@@ -103,10 +103,13 @@ SPECIALS = dict(
     )
 )
 
+# Its byte-level BPE, `<｜end▁of▁sentence｜>` the token its text ends on
+# (`eos`).
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 129280,
     split = SPLIT,
     specials = SPECIALS,
+    roles = {"eos": "<｜end▁of▁sentence｜>"},
 )
 
 def full_attention(c):

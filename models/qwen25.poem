@@ -16,7 +16,7 @@ load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/rope.poem", _yarn = "yarn")
 load("./lib/sizes.poem", "amended", "sized", "published")
-load("./lib/text_tokenizers.poem", "QWEN25_SPECIALS", "QWEN2_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN25_SPECIALS", "QWEN2_SPLIT_REGEX", "QWEN3_TOKENIZER")
 
 # Qwen 2.5's tokenizer: byte-level BPE, its 151643 merges' vocabulary then 22
 # added tokens.
@@ -148,15 +148,42 @@ SIZES = {
 # tokenizer.
 SIZES["r1_distill_1p5b"] = amended(SIZES["1p5b"], tied = False, theta = 10000.0, tokenizer = R1_DISTILL_TOKENIZER)
 
+# DeepSeek-R1-Distill-Qwen-7B, 14B and 32B: the bases' graphs, the 7B turning
+# at 1e4 and the wider two over norms of eps 1e-5.
+SIZES["r1_distill_7b"] = amended(SIZES["7b"], theta = 10000.0, tokenizer = R1_DISTILL_TOKENIZER)
+SIZES["r1_distill_14b"] = amended(SIZES["14b"], norm_eps = 1e-5, tokenizer = R1_DISTILL_TOKENIZER)
+SIZES["r1_distill_32b"] = amended(SIZES["32b"], norm_eps = 1e-5, tokenizer = R1_DISTILL_TOKENIZER)
+
+# QwQ-32B (`Qwen/QwQ-32B`): 32B's graph over norms of eps 1e-5 and Qwen 3's
+# tokenizer, whose thinking marks are tokens.
+SIZES["qwq_32b"] = amended(SIZES["32b"], norm_eps = 1e-5, tokenizer = QWEN3_TOKENIZER)
+
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"0p5b": "qwen25", "14b": "qwen25", "1p5b": "qwen25", "32b": "qwen25", "3b": "qwen25", "72b": "qwen25", "7b": "qwen25", "r1_distill_1p5b": "r1_distill"}
+FORMATS = {"0p5b": "qwen25", "14b": "qwen25", "1p5b": "qwen25", "32b": "qwen25", "3b": "qwen25", "72b": "qwen25", "7b": "qwen25", "qwq_32b": "qwq", "r1_distill_1p5b": "r1_distill", "r1_distill_7b": "r1_distill", "r1_distill_14b": "r1_distill", "r1_distill_32b": "r1_distill"}
+
+# What each release samples by where a request says nothing
+# (`generation_config.json`), of the sizes whose release says.
+SAMPLING = {
+    "0p5b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "1p5b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "3b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "7b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "14b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "32b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "72b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "qwq_32b": {"temperature": 0.6, "top_p": 0.95, "top_k": 40},
+    "r1_distill_1p5b": {"temperature": 0.6, "top_p": 0.95},
+    "r1_distill_7b": {"temperature": 0.6, "top_p": 0.95},
+    "r1_distill_14b": {"temperature": 0.6, "top_p": 0.95},
+    "r1_distill_32b": {"temperature": 0.6, "top_p": 0.95},
+}
 
 def config(size = "0p5b", layers = None, yarn = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 2.5", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
+    return sized("Qwen 2.5", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
 
 def model(size = "0p5b", layers = None, yarn = None, **overrides):
     """Qwen 2.5 of the size `size` names (`SIZES`), `layers` deep where it

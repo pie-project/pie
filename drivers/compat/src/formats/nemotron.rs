@@ -2,7 +2,7 @@
 //! a system turn that is always there, tools as nested XML, calls as
 //! `<function=…>` and `<parameter=…>` lines, results in a user turn, and a
 //! `<think>` block ahead of every answer, empty where the reasoning is not
-//! kept.
+//! kept. Cascade 3 keeps it all, and has the results in a turn of their own.
 
 use crate::args::Args;
 use crate::{ChatRequest, Effort, Message, Role, Thinking};
@@ -35,12 +35,16 @@ pub enum EffortSwitch {
 }
 
 /// Where the releases differ, as a route's `args` state it:
-/// `{ tight_reasoning, effort_switch }`.
+/// `{ tight_reasoning, keeps_reasoning, effort_switch }`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Variant {
     /// A past turn's reasoning closes on its last word and the answer follows
     /// at once (Ultra); else `</think>` has a line of its own (Super, Nano).
     pub tight_reasoning: bool,
+    /// Every past turn keeps its reasoning, with no line breaks inside the
+    /// `<think>` block or after the cue's, and results are a `tool` turn
+    /// (Cascade 3).
+    pub keeps_reasoning: bool,
     /// `None` for a release with no switch (Nano), which ignores an effort.
     pub effort_switch: Option<EffortSwitch>,
 }
@@ -51,6 +55,7 @@ const FORMATS: &[(&str, Variant)] = &[
         "nano",
         Variant {
             tight_reasoning: false,
+            keeps_reasoning: false,
             effort_switch: None,
         },
     ),
@@ -58,6 +63,7 @@ const FORMATS: &[(&str, Variant)] = &[
         "super",
         Variant {
             tight_reasoning: false,
+            keeps_reasoning: false,
             effort_switch: Some(EffortSwitch::Low),
         },
     ),
@@ -65,7 +71,16 @@ const FORMATS: &[(&str, Variant)] = &[
         "ultra",
         Variant {
             tight_reasoning: true,
+            keeps_reasoning: false,
             effort_switch: Some(EffortSwitch::Medium),
+        },
+    ),
+    (
+        "cascade3",
+        Variant {
+            tight_reasoning: true,
+            keeps_reasoning: true,
+            effort_switch: None,
         },
     ),
 ];
@@ -77,6 +92,7 @@ impl Variant {
         let mut args = Args::of("Nemotron", model, args)?;
         let mut variant = args.format(FORMATS)?;
         args.flag("tight_reasoning", &mut variant.tight_reasoning)?;
+        args.flag("keeps_reasoning", &mut variant.keeps_reasoning)?;
         if let Some(switch) = args.text("effort_switch")? {
             variant.effort_switch = Some(match switch.as_str() {
                 "low" => EffortSwitch::Low,
@@ -150,9 +166,13 @@ impl Variant {
                     p.control(TURN_END).close();
                 }
                 Role::Tool => {
-                    // Results in a row are one user turn.
+                    // Results in a row are one turn.
                     if at == 0 || turns[at - 1].role != Role::Tool {
-                        p.control(TURN).control("user\n");
+                        p.control(TURN).control(if self.keeps_reasoning {
+                            "tool\n"
+                        } else {
+                            "user\n"
+                        });
                     }
                     p.control("<tool_response>\n")
                         .data(&m.content)
@@ -162,18 +182,26 @@ impl Variant {
                     }
                 }
                 Role::Assistant => {
-                    let past = last_user.is_some_and(|last| at < last);
+                    let past = !self.keeps_reasoning && last_user.is_some_and(|last| at < last);
                     self.assistant(&mut p, m, past)?;
                 }
             }
         }
         p.control(TURN).control("assistant\n");
         if self.cue_opens(req) {
-            p.control("<think>\n");
+            p.control(self.think_open());
         } else {
             p.control(NO_THOUGHT);
         }
         Ok(p)
+    }
+
+    fn think_open(&self) -> &'static str {
+        if self.keeps_reasoning {
+            THINK_OPEN
+        } else {
+            "<think>\n"
+        }
     }
 
     /// An assistant's turn; one `past` a later user's has its reasoning cut.
@@ -184,11 +212,16 @@ impl Variant {
             } else {
                 "\n</think>\n"
             };
+            let (reasoning, content) = if self.keeps_reasoning {
+                (m.reasoning.trim(), m.content.trim())
+            } else {
+                (m.reasoning.as_str(), m.content.as_str())
+            };
             vec![
-                (Mark::Control, "<think>\n"),
-                (Mark::Data, &m.reasoning),
+                (Mark::Control, self.think_open()),
+                (Mark::Data, reasoning),
                 (Mark::Control, close),
-                (Mark::Data, &m.content),
+                (Mark::Data, content),
             ]
         } else if m.content.contains(THINK_OPEN) || m.content.contains(THINK_CLOSE) {
             answer(&m.content, THINK_OPEN, THINK_CLOSE)

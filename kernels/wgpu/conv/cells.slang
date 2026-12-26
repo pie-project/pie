@@ -20,7 +20,7 @@ struct Params {
     // `y`'s row 0 in `tgrid`'s fire-wide rows: a segmented fire's window starts later.
     uint base;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 #elif defined(PIE_GROUP_FIRST)
 [[vk::binding(0)]] StructuredBuffer<float> x;
 [[vk::binding(1)]] StructuredBuffer<int> csr;
@@ -34,7 +34,7 @@ struct Params {
     uint group_count;
     uint rows;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 #else
 [[vk::binding(0)]] StructuredBuffer<int> csr;
 [[vk::binding(1)]] StructuredBuffer<int> groups;
@@ -46,14 +46,14 @@ struct Params {
     uint group_count;
     uint rows;
 };
-PIE_PARAMS(4, Params, params);
+PIE_PARAMS_FIRED(4, Params, params);
 #endif
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
     uint row = gid.x;
-    if (row >= params.rows) {
+    if (row >= PIE_FIRE(rows)) {
         return;
     }
 #if defined(PIE_CELLS)
@@ -62,8 +62,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
         y[at + c] = 0.0;
     }
     Clip g;
-    int fire_row = int(row) + int(params.base);
-    if (clip_of(tgrid, int(params.clips), fire_row, g) < 0) {
+    int fire_row = int(row) + int(PIE_FIRE(base));
+    if (clip_of(tgrid, int(PIE_FIRE(clips)), fire_row, g) < 0) {
         y[at + params.axis] = float(positions[row]);
         return;
     }
@@ -76,16 +76,16 @@ void main(uint3 gid : SV_DispatchThreadID) {
     y[at + params.width - 1u] = float(g.w);
 #elif defined(PIE_GROUP_FIRST)
     int l = lanes[row];
-    int g = (l >= 0 && uint(l) < params.lane_count) ? groups[l] : -1;
-    int first = (g >= 0 && uint(g) < params.group_count && csr[g + 1] > csr[g]) ? csr[g] : -1;
+    int g = (l >= 0 && uint(l) < PIE_FIRE(lane_count)) ? groups[l] : -1;
+    int first = (g >= 0 && uint(g) < PIE_FIRE(group_count) && csr[g + 1] > csr[g]) ? csr[g] : -1;
     uint at = params.width * row;
     for (uint c = 0u; c < params.width; ++c) {
         y[at + c] = first >= 0 ? x[params.width * uint(first) + c] : 0.0;
     }
 #else
     int l = lanes[row];
-    int g = (l >= 0 && uint(l) < params.lane_count) ? groups[l] : -1;
-    y[row] = (g >= 0 && uint(g) < params.group_count) ? float(csr[g + 1] - csr[g]) : 0.0;
+    int g = (l >= 0 && uint(l) < PIE_FIRE(lane_count)) ? groups[l] : -1;
+    y[row] = (g >= 0 && uint(g) < PIE_FIRE(group_count)) ? float(csr[g + 1] - csr[g]) : 0.0;
 #endif
 }
 

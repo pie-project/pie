@@ -8,14 +8,16 @@
 //! prompt, its stops and languages — is the model's `meta`: `audio` and
 //! `transcribe`.
 
-use crate::ear::Ear;
+use crate::align::{Aligner, Word};
+use crate::ear::{Ear, rows_for};
 use crate::format::unsent;
-use crate::transcriber::{Heard, Sampling};
+use crate::transcriber::{Heard, Sampling, Wanted};
 use compat::seq2seq::{Attending, Pick, Readout};
 use inferlet::eta::prelude::*;
-use inferlet::lane::{Lane, one};
+use inferlet::lane::Lane;
 use inferlet::media::Audio;
 use inferlet::model;
+use inferlet::tokenizer::{self, Tokenizer};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -24,13 +26,20 @@ use std::collections::BTreeMap;
 pub struct Meta {
     pub audio: Ear,
     pub transcribe: Prompting,
+    /// How it times a transcript's words, where it does.
+    #[serde(default)]
+    pub align: Option<serde_json::Value>,
 }
 
 /// The decoder's prompt, and how it answers.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Prompting {
-    /// The prompt's tokens, each one marker; `{language}` the language's.
-    pub prompt: Vec<String>,
+    /// The tokenizer of its transcripts, where the model names several.
+    #[serde(default)]
+    pub tokenizer: Option<String>,
+    /// The prompt's tokens, each one marker or, where no text encodes to
+    /// it, its id; `{language}` the language's, `{mode}` the mode's.
+    pub prompt: Vec<Marker>,
     /// The tokens that end the transcript.
     pub stops: Vec<String>,
     /// The most tokens a window's transcript writes, as the release caps
@@ -46,6 +55,24 @@ pub struct Prompting {
     /// names it at the prompt's first `{language}`.
     #[serde(default)]
     pub default_language: Option<String>,
+    /// The marker at `{language}` of a request that says none, by which
+    /// the model hears any and names none.
+    #[serde(default)]
+    pub any_language: Option<String>,
+    /// The ways it writes a transcript, each its marker by its name, and
+    /// that of a request that says none.
+    #[serde(default)]
+    pub modes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub default_mode: Option<String>,
+}
+
+/// A token of the prompt as the model states it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Marker {
+    Id(u32),
+    Text(String),
 }
 
 /// A language the model transcribes.
@@ -68,24 +95,38 @@ impl Prompting {
     }
 }
 
-/// A prompt's token: a marker, or the language's.
+/// The one token the marker `text` encodes to.
+fn one(tokens: &Tokenizer, text: &str) -> Result<u32> {
+    match tokens.encode(text)[..] {
+        [id] => Ok(id),
+        ref ids => Err(format!("`{text}` encodes to {ids:?}, not one marker")),
+    }
+}
+
+/// A prompt's token: a marker, the language's or the mode's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Piece {
     Token(u32),
     Language,
+    Mode,
 }
 
 /// The bound model's transcriber: its readings, its meta and its markers.
 pub struct Attended {
     pub meta: Meta,
+    tokens: Tokenizer,
     conv: Lane,
     encode: Lane,
     /// The decoder over the encoder's rows.
     decoder: Attending,
     prompt: Vec<Piece>,
     stops: Vec<u32>,
-    /// Each language's marker, by its code.
+    /// Each language's marker, by its code, and any's.
     languages: BTreeMap<String, Option<u32>>,
+    any_language: Option<u32>,
+    /// Each mode's marker, by its name.
+    modes: BTreeMap<String, u32>,
+    aligner: Option<Aligner>,
 }
 
 impl Attended {
@@ -104,12 +145,22 @@ impl Attended {
             ));
         }
         let spelling = &meta.transcribe;
-        let prompt = spelling
+        let tokens = match &spelling.tokenizer {
+            None => tokenizer::only()?,
+            Some(name) => tokenizer::get(name)
+                .ok_or_else(|| format!("the model names no tokenizer `{name}`"))?,
+        };
+        let one = |text: &str| one(&tokens, text);
+        let prompt: Vec<Piece> = spelling
             .prompt
             .iter()
-            .map(|p| match p.as_str() {
-                "{language}" => Ok(Piece::Language),
-                marker => one(marker).map(Piece::Token),
+            .map(|p| match p {
+                Marker::Id(id) => Ok(Piece::Token(*id)),
+                Marker::Text(text) => match text.as_str() {
+                    "{language}" => Ok(Piece::Language),
+                    "{mode}" => Ok(Piece::Mode),
+                    marker => one(marker).map(Piece::Token),
+                },
             })
             .collect::<Result<_>>()?;
         let languages = spelling
@@ -128,6 +179,22 @@ impl Attended {
                 "the model's default language `{code}` is none it names"
             ));
         }
+        let any_language = spelling.any_language.as_deref().map(one).transpose()?;
+        let modes: BTreeMap<String, u32> = spelling
+            .modes
+            .iter()
+            .map(|(name, marker)| Ok((name.clone(), one(marker)?)))
+            .collect::<Result<_>>()?;
+        if prompt.contains(&Piece::Mode)
+            && !(spelling.default_mode.as_ref()).is_some_and(|mode| modes.contains_key(mode))
+        {
+            return Err(
+                "the model's prompt takes a `{mode}`, and its meta states none a \
+                        request means by none (`transcribe.modes`, `transcribe.default_mode`)"
+                    .to_string(),
+            );
+        }
+        let aligner = meta.align.clone().map(Aligner::bind).transpose()?;
         let stops: Vec<u32> = spelling
             .stops
             .iter()
@@ -146,37 +213,97 @@ impl Attended {
             prompt,
             stops,
             languages,
+            any_language,
+            modes,
+            aligner,
+            tokens,
             meta,
         })
     }
 
+    /// Whether the model times its transcripts' words.
+    pub fn times_words(&self) -> bool {
+        self.aligner.is_some()
+    }
+
     /// The encoder's rows for `len` frames of `clip` from `start`, and
-    /// their count.
+    /// where `scored` what the model times words by: each row's scores of
+    /// the labels, and each frame's row for its word edges.
     async fn hear(
         &self,
         clip: &Audio,
         start: u32,
         len: u32,
+        scored: bool,
         pipe: &Pipeline,
-    ) -> Result<(Vec<f32>, u32)> {
-        self.meta
-            .audio
-            .hear(&self.conv, &self.encode, clip, start, len, pipe)
+    ) -> Result<Vec<Vec<f32>>> {
+        let ear = &self.meta.audio;
+        let (features, rows) = ear.stem(&self.conv, clip, start, len, pipe).await?;
+        let (axis, x) = rows_for(&self.encode, features, rows)?;
+        let mut outputs = vec![("hidden", rows)];
+        if scored {
+            outputs.extend([("words", rows), ("near", rows)]);
+        }
+        let input = self.encode.input_on(axis)?;
+        (self.encode)
+            .fire(&[(input.name.as_str(), &x)], &outputs, pipe)
             .await
+    }
+
+    /// The words of one window's transcript `text`, `len` frames of `clip`
+    /// from `start`, by what [`Self::hear`] heard of it.
+    async fn words(
+        &self,
+        text: &str,
+        language: Option<&str>,
+        clip: &Audio,
+        (start, len): (u32, u32),
+        heard: &[Vec<f32>],
+        pipe: &Pipeline,
+    ) -> Result<Vec<Word>> {
+        let Some(aligner) = &self.aligner else {
+            return Err("this model times no words".to_string());
+        };
+        let second = self.meta.audio.frame_seconds();
+        let mut words = aligner
+            .time(
+                text,
+                &self.tokens,
+                language,
+                clip,
+                (start, len),
+                (&heard[1], &heard[2]),
+                second,
+                pipe,
+            )
+            .await?;
+        for word in &mut words {
+            word.start += f64::from(start) * second;
+            word.end += f64::from(start) * second;
+        }
+        Ok(words)
     }
 
     /// The transcript of `clip`, its language by English name, in the
     /// language `language` names (its code or name) where the request says
-    /// it. Each piece of the transcript goes to `on_text` as it is
-    /// written.
+    /// it, written and timed as `wanted`. Each piece of the transcript
+    /// goes to `on_text` as it is written.
     pub async fn transcribe(
         &self,
         clip: &Audio,
         language: Option<&str>,
+        wanted: Wanted<'_>,
         sampling: Sampling,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Heard> {
         let spelling = &self.meta.transcribe;
+        let mode =
+            match wanted.mode.or(spelling.default_mode.as_deref()) {
+                None => None,
+                Some(name) => Some(*self.modes.get(name).ok_or_else(|| {
+                    format!("this model writes no transcript of the mode `{name}`")
+                })?),
+            };
         let language = match language {
             Some(name) => Some(
                 spelling
@@ -197,21 +324,23 @@ impl Attended {
             language: language.map(str::to_string),
             text: String::new(),
             tokens: Vec::new(),
+            words: Vec::new(),
             capped: false,
         };
         let mut sent = String::new();
         let mut start = 0;
         while start < frames {
             let len = chunk.min(frames - start);
-            let (memory, _) = self.hear(clip, start, len, &pipe).await?;
+            let rows = self.hear(clip, start, len, wanted.words, &pipe).await?;
             let seconds = clip.seconds() * f64::from(len) / f64::from(frames);
             // Windows join as the model writes them: a token carries its
             // own leading space where its language spaces words.
             let lead = heard.text.clone();
             let (code, tokens, capped) = self
                 .decode(
-                    &memory,
+                    &rows[0],
                     heard.language.as_deref(),
+                    mode,
                     seconds,
                     sampling,
                     &pipe,
@@ -226,7 +355,17 @@ impl Attended {
                 .await?;
             heard.language = heard.language.or(code);
             heard.capped |= capped;
-            let text = model::decode(&tokens).map_err(|e| format!("decode: {e:?}"))?;
+            let text = self
+                .tokens
+                .decode(&tokens)
+                .map_err(|e| format!("decode: {e:?}"))?;
+            if wanted.words {
+                let language = heard.language.as_deref();
+                let words = self
+                    .words(&text, language, clip, (start, len), &rows, &pipe)
+                    .await?;
+                heard.words.extend(words);
+            }
             heard.text.push_str(&text);
             heard.tokens.extend(tokens);
             start += len;
@@ -244,15 +383,18 @@ impl Attended {
     /// the code of its language where the model named it, and whether it
     /// stopped for want of room ([`crate::transcriber::capped`]).
     /// `on_text` hears the transcript so far after each token.
+    #[allow(clippy::too_many_arguments)]
     async fn decode(
         &self,
         memory: &[f32],
         language: Option<&str>,
+        mode: Option<u32>,
         seconds: f64,
         sampling: Sampling,
         pipe: &Pipeline,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<(Option<String>, Vec<u32>, bool)> {
+        // Any language's marker stands for a language not said.
         let marker = match language {
             Some(code) => Some(
                 *self
@@ -260,7 +402,7 @@ impl Attended {
                     .get(code)
                     .ok_or_else(|| format!("this model does not know the language `{code}`"))?,
             ),
-            None => None,
+            None => self.any_language.map(Some),
         };
         let asked = sampling
             .max_tokens
@@ -280,7 +422,7 @@ impl Attended {
         let first = self.prompt.iter().position(|p| *p == Piece::Language);
         let (mut named, mut code, mut fired) = (marker.flatten(), None, 0);
         if let (None, Some(first)) = (marker, first) {
-            let head = self.spoken(&self.prompt[..first], None);
+            let head = self.spoken(&self.prompt[..first], None, mode);
             // The likeliest of the languages' markers, as the releases'
             // own language detection reads it.
             let logits: Vec<f32> = seated
@@ -298,7 +440,7 @@ impl Attended {
             named = Some(next);
             fired = first;
         }
-        let prompt = self.spoken(&self.prompt[fired..], named);
+        let prompt = self.spoken(&self.prompt[fired..], named, mode);
         let pick = if sampling.temperature > 0.0 {
             Pick::Draw {
                 temperature: sampling.temperature,
@@ -309,7 +451,7 @@ impl Attended {
         };
         let out = seated
             .decode(&prompt, &self.stops, most, pick, pipe, &mut |out| {
-                if let Ok(raw) = model::decode(out) {
+                if let Ok(raw) = self.tokens.decode(out) {
                     on_text(&raw);
                 }
             })
@@ -319,13 +461,14 @@ impl Attended {
     }
 
     /// The tokens of the prompt's `pieces`, `language` at each `{language}`
-    /// (nothing where none).
-    fn spoken(&self, pieces: &[Piece], language: Option<u32>) -> Vec<u32> {
+    /// and `mode` at each `{mode}` (nothing where none).
+    fn spoken(&self, pieces: &[Piece], language: Option<u32>, mode: Option<u32>) -> Vec<u32> {
         pieces
             .iter()
             .filter_map(|p| match p {
                 Piece::Token(t) => Some(*t),
                 Piece::Language => language,
+                Piece::Mode => mode,
             })
             .collect()
     }

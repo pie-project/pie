@@ -28,6 +28,21 @@ function wit<T>(what: string, f: () => T): T {
 /** How `resize` resamples: as Pillow does (`bilinear-no-antialias`: torch's bilinear). */
 export type Filter = _frames.Filter;
 
+/** The kinds `encodeBounds` is asked of. */
+export type ImageFormat = _frames.ImageFormat;
+/** The frame sizes an encoder takes, each inclusive. */
+export type FrameBounds = _frames.FrameBounds;
+/** Any size, sizes `within` bounds, or `nothing`, with the reason. */
+export type Encodes = _frames.Encodes;
+
+/**
+ * The frames `format` is encoded at on this engine. Ask before the passes
+ * that make a clip, not after.
+ */
+export function encodeBounds(format: ImageFormat): Encodes {
+  return wit('encodeBounds', () => _frames.encodeBounds(format));
+}
+
 /** `count` frames of `width` x `height` RGB8, held by the host. */
 export class Frames {
   /** @internal */

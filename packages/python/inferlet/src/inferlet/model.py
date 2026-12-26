@@ -241,3 +241,8 @@ def schedule() -> ScheduleFact | None:
 def max_pass_rows() -> int:
     """The most rows one pass may bind, across all its lanes."""
     return _model.max_pass_rows()
+
+
+def max_pass_clips() -> int:
+    """The voxel clips one fire binds; 0 for no bound."""
+    return _model.max_pass_clips()

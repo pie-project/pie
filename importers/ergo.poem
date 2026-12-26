@@ -2,7 +2,9 @@
 # makes: each weight under its canonical name, the path of its field in
 # the model's state.
 
+load("../models/ergo.poem", "config")
 load("./lib/codec.poem", "read_expr", "read_fused", "read_weight", "notes_leaf", "told")
+load("./lib/rope.poem", "computes")
 
 # How an Ergo checkpoint is laid out (`Amazon-FMR/Ergo`): its own names, the
 # attention's q, k and v fused, the router and the shared expert stored
@@ -63,12 +65,15 @@ def read_ergo(b, s):
         read_weight(b, f.shared_norm.w, n("feed_forward.shared_expert_output_norm.scale"))
 
 def checkpoints(b, s, m):
+    c = config(**m.args)
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = computes(c.theta, c.eps)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("tok_embeddings.weight") and has("layers.0.post_attention_residual.scale"),
             extra = read_ergo,
         ),

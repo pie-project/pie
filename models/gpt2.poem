@@ -15,10 +15,12 @@ load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm")
 load("./lib/sizes.poem", "sized")
 
-# GPT-2's byte-level BPE: 50256 merges' tokens, then `<|endoftext|>`.
+# GPT-2's byte-level BPE: 50256 merges' tokens, then `<|endoftext|>`, its
+# `eos`, the token its text ends on.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 50257,
     specials = {"<|endoftext|>": 50256},
+    roles = {"eos": "<|endoftext|>"},
 )
 
 def gpt2_attention(c):

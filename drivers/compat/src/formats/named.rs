@@ -30,9 +30,12 @@ pub const NAMES: &[&str] = &[
     "chatml/qwen38_max",
     "chatml/qwen3_coder",
     "chatml/qwen3_instruct",
-    "chatml/qwen3_next",
+    "chatml/qwen3_thinking",
     "chatml/qwen3_vl",
+    "chatml/qwen3_vl_thinking",
+    "chatml/qwq",
     "deepseek/r1",
+    "deepseek/r1_0528",
     "deepseek/r1_distill",
     "deepseek/v3",
     "deepseek/v32",
@@ -62,6 +65,7 @@ pub const NAMES: &[&str] = &[
     "lfm/lfm2",
     "lfm/lfm25",
     "lfm/lfm3",
+    "llama/llama3",
     "llama/llama31",
     "llama/llama32",
     "llama/llama4",
@@ -72,12 +76,15 @@ pub const NAMES: &[&str] = &[
     "nemotron/nano",
     "nemotron/super",
     "nemotron/ultra",
+    "nemotron/cascade3",
     "turns/falcon",
     "turns/granite_docling",
     "turns/moondream2",
     "turns/paddleocr_vl",
     "turns/phi4",
     "turns/phi4_mini",
+    "turns/phi4_mini_reasoning",
+    "turns/phi4_reasoning",
     "turns/unlimited_ocr",
 ];
 
@@ -228,7 +235,10 @@ impl Format {
         match &self.family {
             Family::Chatml(_) => all(&CHATML_STOPS),
             Family::Deepseek(_) => (vec![DEEPSEEK_END_OF_SENTENCE], vec![DEEPSEEK_END_OF_TURN]),
-            Family::Turns(t) => (t.stops.iter().map(String::as_str).collect(), Vec::new()),
+            Family::Turns(t) => {
+                let stated = t.stop.iter().chain(&t.end);
+                (stated.map(String::as_str).collect(), Vec::new())
+            }
             Family::Gemma(v) => all(v.stops()),
             Family::Glm(_) => all(&glm::STOPS),
             Family::Inkling(_) => all(&inkling::STOPS),
@@ -335,15 +345,25 @@ impl Format {
     ///
     /// # Errors
     ///
-    /// What the template refuses of the request, or `see` of a picture.
+    /// What the template refuses of the request, or `see` of a picture, the
+    /// format named.
     pub fn render(
+        &self,
+        req: &ChatRequest,
+        see: impl FnMut(&[u8]) -> Result<Span, String>,
+    ) -> Result<Encoded, String> {
+        self.rendered(req, see)
+            .map_err(|why| format!("`{}`: {why}", self.name))
+    }
+
+    fn rendered(
         &self,
         req: &ChatRequest,
         see: impl FnMut(&[u8]) -> Result<Span, String>,
     ) -> Result<Encoded, String> {
         let see = RefCell::new(see);
         let see = |bytes: &[u8]| (see.borrow_mut())(bytes);
-        if let Some(tokens) = self.encoded_as_written(req, &Tokenizer::model(), &see) {
+        if let Some(tokens) = self.encoded_as_written(req, Tokenizer::model, &see) {
             return tokens;
         }
         let text = |raw: &str| {
@@ -373,10 +393,11 @@ impl Format {
     fn encoded_as_written(
         &self,
         req: &ChatRequest,
-        tokenizer: &Tokenizer,
+        tokenizer: impl Fn() -> Tokenizer,
         see: See<'_>,
     ) -> Option<Result<Encoded, String>> {
         let chatml = |variant: &chatml::Variant| {
+            let tokenizer = tokenizer();
             let specials = chatml::Specials::find(tokenizer.id)?;
             let mut t = chatml::Template::new(tokenizer.marked, specials, variant.clone())?;
             t.bos = tokenizer.bos;
@@ -389,8 +410,9 @@ impl Format {
         };
         let deepseek = |variant: &deepseek::Variant| {
             if req.messages.iter().any(|m| !m.images.is_empty()) {
-                return Err(format!("`{}` writes no pictures", self.name));
+                return Err("this model's template writes no pictures".into());
             }
+            let tokenizer = tokenizer();
             let specials = deepseek::Specials::find(tokenizer.id)?;
             let t = deepseek::Template::new(tokenizer.plain, specials, *variant)?;
             deepseek::prompt::tools_written(req, &t)?;
@@ -444,6 +466,9 @@ impl Format {
             Family::Minimax(v) => v.write(req)?,
             Family::Nemotron(v) => v.write(req)?,
             Family::Turns(t) => {
+                if let Some(why) = t.refuses(req) {
+                    return Err(why);
+                }
                 let chat = t
                     .chat
                     .as_ref()
@@ -561,8 +586,8 @@ mod tests {
             .collect()
     }
 
-    /// What the program `spelling` publishes of itself (its meta).
-    fn meta(spelling: &str) -> Value {
+    /// The program `spelling` names.
+    fn program(spelling: &str) -> poem::star::Program {
         let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
         let (stem, args) = spelling.split_once('(').unwrap_or((spelling, ")"));
         let args = args
@@ -574,9 +599,45 @@ mod tests {
             poem::Args::parse(args.split(',')).expect("a spelling's arguments parse")
         };
         let source = poem::star::Source::dir(models);
-        let program = poem::star::Program::open_with_args(&source, &format!("{stem}.poem"), &args)
-            .unwrap_or_else(|e| panic!("`{spelling}`: {e:#}"));
-        serde_json::from_str(&program.meta()).expect("meta is JSON")
+        poem::star::Program::open_with_args(&source, &format!("{stem}.poem"), &args)
+            .unwrap_or_else(|e| panic!("`{spelling}`: {e:#}"))
+    }
+
+    /// What the program `spelling` publishes of itself (its meta).
+    fn meta(spelling: &str) -> Value {
+        serde_json::from_str(&program(spelling).meta()).expect("meta is JSON")
+    }
+
+    /// A format whose template writes no system message refuses one to an
+    /// inferlet too, by the format's name, not writing the prompt without it.
+    #[test]
+    fn a_message_a_template_cannot_hold_is_refused_not_left_out() {
+        let format = Format::named("turns/phi4_reasoning").unwrap();
+        let user = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+        let written = format.pieces(&user, &[], 0).unwrap().text();
+        assert!(written.contains("hi"), "{written}");
+        assert_eq!(
+            format.prompt(Some("Be brief."), "hi", None).unwrap_err(),
+            "`turns/phi4_reasoning`: this model's template writes no system message"
+        );
+    }
+
+    /// A program the turns driver serves with no chat format states the
+    /// token its text ends on, its tokenizer's `eos`, where a route states
+    /// no `stop`: those that state none, named.
+    #[test]
+    fn every_base_program_states_its_eos() {
+        let unstated: Vec<String> = routes()
+            .into_iter()
+            .filter(|(program, driver)| driver == "turns" && meta(program).get("format").is_none())
+            .filter(|(spelling, _)| {
+                let program = program(spelling);
+                let mut specs = program.tokenizers().values();
+                !specs.any(|(spec, _)| spec.roles.contains_key("eos"))
+            })
+            .map(|(program, _)| program)
+            .collect();
+        assert!(unstated.is_empty(), "no `eos` stated: {unstated:?}");
     }
 
     /// Every program a format driver serves states the format it is
@@ -607,6 +668,36 @@ mod tests {
         let names: BTreeSet<String> = NAMES.iter().map(|n| (*n).to_string()).collect();
         assert_eq!(names.len(), NAMES.len(), "a name is listed twice");
         assert_eq!(names, stated);
+    }
+
+    /// Every size of a chat driver's families states a `sampling` a request
+    /// takes its unnamed values from, or none.
+    #[test]
+    fn every_size_states_a_sampling_a_request_reads() {
+        const OTHERS: [&str; 5] = ["asr", "embed", "latent", "marked", "tts"];
+        let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
+        let source = poem::star::Source::dir(models);
+        let families: BTreeSet<String> = routes()
+            .into_iter()
+            .filter(|(_, driver)| !OTHERS.contains(&driver.as_str()))
+            .filter_map(|(program, _)| program.split('(').next().map(str::to_string))
+            .collect();
+        let mut stated = 0;
+        for family in families {
+            let entry = format!("{family}.poem");
+            let args = poem::Args::new();
+            let program = poem::star::Program::open_with_args(&source, &entry, &args)
+                .unwrap_or_else(|e| panic!("`{family}`: {e:#}"));
+            for size in program.sizes() {
+                let meta = meta(&format!("{family}(size={size})"));
+                let mut sampling = crate::Sampling::default();
+                sampling
+                    .or_release(&meta)
+                    .unwrap_or_else(|why| panic!("`{family}` `{size}`: {why}"));
+                stated += usize::from(sampling != crate::Sampling::default());
+            }
+        }
+        assert!(stated > 0);
     }
 
     #[test]

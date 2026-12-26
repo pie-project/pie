@@ -1,7 +1,9 @@
 //! The latent driver: `/v1/images/generations` and
 //! `/v1/images/edits` over a model that states a latent space and its
 //! schedule: its `schedule` reading, or the fact where it has none; an
-//! edit's pictures are read in its `reference` stream ([`reference`]);
+//! edit's pictures are read in its `reference` stream ([`reference`]), or,
+//! for a one-step restorer its meta states, restored larger
+//! ([`restore`]);
 //! `/v1/audio/generations` ([`audio`]) over one
 //! whose latent decodes to a waveform (its meta's `audio`); and
 //! `/v1/videos/generations` ([`video`]) over one whose latent compresses
@@ -22,7 +24,7 @@
 //! a classifier where the request's `guidance` is past 1 (one that states `"embedded"` reads `guidance`
 //! itself; a request naming no `steps` or `guidance` samples at its
 //! release's, where the meta states them, `sampling`): each picture denoised beside the empty prompt (zeros where a
-//! prompt's inputs go, where its latent space says `negative = "zeros"`).
+//! prompt's inputs go, where its latent space says `negative = "zeros"`, as for a sound: [`audio`]).
 //! A denoiser reading `image_size` reads the picture's `[height, width]`
 //! in pixels. A stream whose rows beside a picture the model's latent
 //! states (`stream_rows`), reading a latent of its own in rows, is denoised
@@ -40,7 +42,9 @@ use inferlet::model::InputAxis;
 use compat::formats::latent as template;
 
 mod audio;
+mod compose;
 mod reference;
+mod restore;
 mod sampler;
 mod tile;
 mod video;
@@ -83,6 +87,20 @@ fn decode_lanes(pass: &ForwardPass, appended: &[(String, u32)], pictures: u32) -
         pass.embed(&Channel::from(ids), &Channel::from(indptr))?;
     }
     Ok(per)
+}
+
+/// The rows the decode appends that the program embeds by id, a lane a
+/// stream beside the picture's in its group, and whether a lane of the
+/// decode holds state (`stateful`, its picture's lane's).
+fn decode_appended(stateful: bool) -> Result<(Vec<(String, u32)>, bool)> {
+    let appended = video::decode_streams(video::stated_decode_streams()?, |name| {
+        lane("vae.decode", name).is_ok()
+    })?;
+    let mut stateful = stateful;
+    for (name, _) in &appended {
+        stateful |= lane("vae.decode", name)?.state;
+    }
+    Ok((appended, stateful))
 }
 
 /// A decode pass's state, where a lane of it holds any: a set a lane.
@@ -255,6 +273,8 @@ fn encode(
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Sampling {
     steps: Option<u32>,
+    /// `guidance`: its number, or the first of one an expert
+    /// ([`guidance_by_expert`]).
     guidance: Option<f32>,
     /// `size`, `{"width", "height"}` in pixels: read by pictures and clips.
     size: Option<(u32, u32)>,
@@ -284,9 +304,28 @@ impl Sampling {
             steps: at("steps")
                 .and_then(|v| v.as_u64())
                 .and_then(|v| u32::try_from(v).ok()),
-            guidance: at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32),
+            guidance: guidance_by_expert(meta)?
+                .first()
+                .copied()
+                .or_else(|| at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32)),
             size,
         })
+    }
+}
+
+/// The guidance the meta states one an expert (`sampling.guidance` a list,
+/// in its experts' order: Wan 2.2 A14B's high-noise expert's, then its
+/// low-noise one's); empty where it states one number, or none.
+fn guidance_by_expert(meta: &serde_json::Value) -> std::result::Result<Vec<f32>, String> {
+    match meta.get("sampling").and_then(|s| s.get("guidance")) {
+        Some(serde_json::Value::Array(each)) => (each.iter())
+            .map(|g| g.as_f64().map(|g| g as f32))
+            .collect::<Option<Vec<f32>>>()
+            .filter(|each| !each.is_empty())
+            .ok_or_else(|| {
+                format!("`sampling.guidance` is a number or one an expert, not {each:?}")
+            }),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -355,17 +394,21 @@ async fn serve(
     let incoming = if is_form(&req) {
         Incoming::of_head(&req)
     } else {
-        Incoming::of(&req)?
+        Incoming::of(&req).await?
     };
     // (a program it cannot sample before any prompt it cannot read)
     streamed(model::switch("stream").is_some())?;
-    let template = inferlet::meta::meta_value()
-        .and_then(|meta| template::stated(&meta, &args))
-        .map_err(ApiError::openai_server)?;
+    let meta = inferlet::meta::meta_value().map_err(ApiError::openai_server)?;
     let modality = Modality::of_model().map_err(ApiError::openai_server)?;
     let routes = modality.routes();
     let asked = incoming.path.trim_end_matches('/');
     incoming.asks_for(routes.iter().find(|r| **r == asked).unwrap_or(&routes[0]))?;
+    // A one-step restorer reads no prompt: it draws its edit's picture
+    // larger from the picture's own latent ([`restore`]).
+    if let Some(restorer) = restore::Restore::stated(&meta).map_err(ApiError::openai_server)? {
+        return serve_restore(&incoming, &req, &restorer).await;
+    }
+    let template = template::stated(&meta, &args).map_err(ApiError::openai_server)?;
     match modality {
         Modality::Image => serve_image(&incoming, &req, &template).await,
         Modality::Audio => serve_audio(&incoming, &template).await,
@@ -621,6 +664,30 @@ pub(crate) fn decode_refusal(
     ))
 }
 
+/// Each prompt's inputs (`made`), and, where the unconditional is zeros
+/// (`zeros`: its latent space says `negative = "zeros"` and the request
+/// names no negative), after each a group of zeros in their shapes, the
+/// channels to zero beside them.
+pub(crate) fn beside_zeros(
+    made: Vec<BTreeMap<String, Channel>>,
+    zeros: bool,
+) -> (Vec<BTreeMap<String, Channel>>, Vec<Channel>) {
+    if !zeros {
+        return (made, Vec::new());
+    }
+    let mut zeroed = Vec::new();
+    let made = (made.into_iter())
+        .flat_map(|cond| {
+            let uncond: BTreeMap<String, Channel> = (cond.iter())
+                .map(|(name, ch)| (name.clone(), Channel::new(ch.shape(), ch.dtype()).queued()))
+                .collect();
+            zeroed.extend(uncond.values().copied());
+            [cond, uncond]
+        })
+        .collect();
+    (made, zeroed)
+}
+
 /// The negative prompt a request names (`named`), as its sampler reads one:
 /// the text its unconditional lanes read where it guides beside them (`cfg`,
 /// under its model's `guidance` at `scale`), the empty one where it names
@@ -702,10 +769,7 @@ pub(crate) fn one_asked(n: Option<u32>, what: &str) -> std::result::Result<(), A
 /// it (`latent.guidance` `none`).
 pub(crate) fn unguided(guidance: f32) -> ApiError {
     video::invalid(
-        format!(
-            "this model's release samples without guidance (`latent.guidance` `none`); \
-             guidance {guidance} asks for it: ask for `guidance` 1, or name none"
-        ),
+        format!("this model isn't guided; leave `guidance` out (asked for {guidance})"),
         "guidance",
     )
 }
@@ -774,19 +838,163 @@ fn size_refusal(
     Ok(Some(ApiError::openai(message, Some("size"))))
 }
 
-async fn serve_image(
+/// The largest square side, in pixels, a reference is staged at: under its
+/// layout's `max_pixels` (a megapixel for FLUX.2, as its release scales a
+/// larger one), each side a whole `multiple`; `None` where it states none.
+fn largest_reference(layout: reference::Layout) -> Option<u32> {
+    let m = layout.multiple.max(1);
+    let side = u32::try_from(layout.max_pixels?.isqrt()).unwrap_or(u32::MAX);
+    Some((side / m).max(1) * m)
+}
+
+/// The refusal of an edit whose reference pictures (`staged`, as the model
+/// reads them, in pixels) pass one pass beside the picture asked at `asked`
+/// pixels (`latents`, on `step`'s grid), where smaller ones would not:
+/// `drawn(side, latents)` admits a picture of `latents` beside every
+/// reference cut to a square of `side` pixels, the checks that admit the
+/// picture itself. It names the largest square reference drawn beside the
+/// picture asked (each side a whole `multiple`, at most `largest`, the most
+/// the model stages; where it states none, the longest side sent, so no
+/// reference past the pictures sent is tried), then, where the model states
+/// its most, the largest picture in its shape drawn beside references of
+/// it; where
+/// no reference is drawn beside it, the largest square picture drawn beside
+/// references of its own size. `None` where the references are not what
+/// refuses it: the largest reference staged beside it, or none at all,
+/// leaves the picture refused alike (the picture's own refusal stands).
+/// No memory is named: what bounds these is the rows of one pass.
+fn reference_refusal(
+    step: SizeStep,
+    (asked, default): ((u32, u32), bool),
+    latents: (u32, u32),
+    staged: &[(u32, u32)],
+    (multiple, stated): (u32, Option<u32>),
+    mut drawn: impl FnMut(u32, (u32, u32)) -> std::result::Result<bool, Failed>,
+) -> std::result::Result<Option<ApiError>, Failed> {
+    let m = multiple.max(1);
+    let sent = staged.iter().map(|&(w, h)| w.max(h)).max().unwrap_or(m);
+    let largest = stated.unwrap_or((sent / m).max(1) * m);
+    let steps = (largest / m).max(1);
+    // (the most `k` that `(k + 1) · m` is drawn at, `None` where not `m`)
+    let side = most_below(steps, |k| drawn((k + 1) * m, latents))?.map(|k| (k + 1) * m);
+    // (references no larger than the largest drawn beside it: not theirs)
+    if side.is_some_and(|side| {
+        staged
+            .iter()
+            .all(|&(w, h)| u64::from(w) * u64::from(h) <= u64::from(side) * u64::from(side))
+    }) {
+        return Ok(None);
+    }
+    let named = |sides: &[(u32, u32)]| {
+        sides
+            .iter()
+            .map(|(w, h)| format!("{w}x{h}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let these = match staged.len() {
+        1 => format!("this reference ({}) does", named(staged)),
+        n => format!("these {n} references ({}) together do", named(staged)),
+    };
+    let (w, h) = asked;
+    let picture = if default {
+        format!("the {w}x{h} picture it gets, as no `size` is named")
+    } else {
+        format!("the {w}x{h} picture asked")
+    };
+    let head = format!("{these} not fit in one pass beside {picture}");
+    let each = if staged.len() > 1 { " each" } else { "" };
+    let message = match side {
+        Some(side) => {
+            let full = match stated {
+                None => None,
+                Some(largest) => Some(step.largest_in_shape(latents, |at| {
+                    Ok((!drawn(largest, at)?).then(|| ApiError::openai(String::new(), None)))
+                })?),
+            };
+            let full = match full {
+                None => String::new(),
+                Some(Some(most)) => format!(
+                    "; references of {largest}x{largest}{each} fit beside a picture of at most \
+                     {}",
+                    step.named(most)
+                ),
+                Some(None) => format!(
+                    "; no picture this deployment draws fits beside references of \
+                     {largest}x{largest}{each}"
+                ),
+            };
+            format!(
+                "{head}: send references of at most {side}x{side}{each}, or ask a smaller \
+                 `size`{full}"
+            )
+        }
+        None => {
+            // (square pictures, each beside references of its own size)
+            let g = step.grid;
+            let long = latents.0.max(latents.1).max(g) / g;
+            let most = most_below(long, |k| {
+                let at = ((k + 1) * g, (k + 1) * g);
+                drawn((at.0 * step.sc).min(largest), at)
+            })?;
+            match most {
+                Some(k) => {
+                    let at = step.named(((k + 1) * g, (k + 1) * g));
+                    format!(
+                        "{head}, at any reference size: an edit here draws at most {at} beside \
+                         references of {at}{each}"
+                    )
+                }
+                None => format!("{head}: this deployment draws no edit beside these references"),
+            }
+        }
+    };
+    Ok(Some(ApiError::openai(message, Some("image"))))
+}
+
+/// An image request of `http`, a form or a JSON body, and the whole body
+/// its pictures are read from; what it names that is not read is logged.
+async fn image_request(
     incoming: &Incoming,
     http: &inferlet::Request,
-    template: &PromptTemplate,
-) -> std::result::Result<inferlet::Response, inferlet::Response> {
-    let mut req = if is_form(http) {
-        images::parse_form(http.header("content-type").unwrap_or_default(), &http.body)?
+) -> std::result::Result<(images::ImageRequest, inferlet::serve::Blob), inferlet::Response> {
+    // (a JSON body is read by now, its pictures with it)
+    let form = compat::incoming::whole(http).await?;
+    let req = if is_form(http) {
+        images::parse_form(http.header("content-type").unwrap_or_default(), &form)?
     } else {
         images::parse(&incoming.body)?
     };
     if let Some(line) = unread_line(&req.unread) {
         eprintln!("{line}");
     }
+    Ok((req, form))
+}
+
+/// An edit of `http` restored by the model `restorer` states.
+async fn serve_restore(
+    incoming: &Incoming,
+    http: &inferlet::Request,
+    restorer: &restore::Restore,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let (req, form) = image_request(incoming, http).await?;
+    let (png, size) = restore::draw(&req, &form, restorer)
+        .await
+        .map_err(Failed::into_error)?;
+    Ok(compat::reply(&images::body(
+        incoming.time,
+        &[png],
+        size,
+        None,
+    )))
+}
+
+async fn serve_image(
+    incoming: &Incoming,
+    http: &inferlet::Request,
+    template: &PromptTemplate,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let (mut req, form) = image_request(incoming, http).await?;
     let stated = sampling().map_err(ApiError::openai_server)?;
     // (an edit naming no size still takes its first picture's)
     (req.width, req.height) = picture_size(&req, stated);
@@ -798,7 +1006,7 @@ async fn serve_image(
         }
     } else {
         reference::lane_of_model()?;
-        reference::pictures(&req, &http.body)
+        reference::pictures(&req, &form)
             .await
             .map_err(Failed::into_error)?
     };
@@ -859,10 +1067,7 @@ async fn serve_video(
 /// is being one this driver cannot sample: a 501 saying what it lacks, in
 /// the driver's own words (no host failure to cut).
 fn unservable(why: impl Into<String>) -> ApiError {
-    ApiError::new(
-        501,
-        serde_json::json!({"error": {"message": why.into(), "type": "server_error", "param": null, "code": null}}),
-    )
+    ApiError::openai_unservable(why)
 }
 
 /// Whether the program's `denoise` states the `stream` switch this driver
@@ -1108,19 +1313,8 @@ async fn generate(
             std::iter::once(req.prompt.as_str()).chain((cfg && !zeros).then_some(negative))
         })
         .collect();
-    let mut made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
-    let mut zeroed = Vec::new();
-    if zeros {
-        made = (made.into_iter())
-            .flat_map(|cond| {
-                let uncond: BTreeMap<String, Channel> = (cond.iter())
-                    .map(|(name, ch)| (name.clone(), Channel::new(ch.shape(), ch.dtype()).queued()))
-                    .collect();
-                zeroed.extend(uncond.values().copied());
-                [cond, uncond]
-            })
-            .collect();
-    }
+    let made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
+    let (mut made, zeroed) = beside_zeros(made, zeros);
     // (the picture's `[height, width]`, where the denoiser reads it)
     let size = Channel::from_shaped([2], [height as f32, width as f32]);
     for inputs in &mut made {
@@ -1174,7 +1368,9 @@ async fn generate(
             }
         }
     };
-    let mut check = |(w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
+    let check = |streams: &mut Vec<sampler::Stream>,
+                 (w, h): (u32, u32)|
+     -> std::result::Result<Option<ApiError>, Failed> {
         for &(reading, most) in &bounds {
             if let Err(refused) = images::voxels_fit(reading, w * h, most, release) {
                 return Ok(Some(refused));
@@ -1183,15 +1379,16 @@ async fn generate(
         if let Some(refused) = decode_refusal(tiling, one_fire, 1, w * h) {
             return Ok(Some(refused));
         }
-        shape(&mut streams, [1, h, w, c]);
+        shape(streams, [1, h, w, c]);
         let d = sampler::Denoise {
-            streams: &streams,
+            streams,
             made: &made,
             items: req.n,
             seed: req.seed,
             sched: &sched,
             cells: w * h,
             guidance,
+            by_expert: Vec::new(),
             cfg,
             constants: Vec::new(),
             zeroed: Vec::new(),
@@ -1203,12 +1400,52 @@ async fn generate(
         }
         Ok(None)
     };
-    let mut refusal = size_refusal(step, asked, !req.sized, (lw, lh), &mut check)?;
+    let mut refusal = size_refusal(step, asked, !req.sized, (lw, lh), |at| {
+        check(&mut streams, at)
+    })?;
+    // An edit whose pictures leave the picture asked no room in one pass is
+    // refused for its pictures: the largest square reference that is drawn
+    // beside it, and the largest picture beside a reference as large as the
+    // model stages one ([`reference_refusal`]).
+    if refusal.is_some() && !pictures.is_empty() {
+        let layout = reference::Layout::of(meta.get(reference::STREAM), sc)?;
+        let staged: Vec<(u32, u32)> = pictures.iter().map(|p| (p.width(), p.height())).collect();
+        let stated = largest_reference(layout);
+        let mut beside = |side: u32, at: (u32, u32)| -> std::result::Result<bool, Failed> {
+            let stand_in = Channel::new([1, side / sc, side / sc, c], dtype::f32);
+            let mut held = Vec::new();
+            for stream in streams.iter_mut().filter(|s| s.name == reference::STREAM) {
+                if let Some(given) = stream.given.iter_mut().find(|(n, _)| n == "latents") {
+                    held.push(std::mem::replace(&mut given.1, stand_in));
+                }
+            }
+            let drawn = check(&mut streams, at).map(|refused| refused.is_none());
+            let mut held = held.into_iter();
+            for stream in streams.iter_mut().filter(|s| s.name == reference::STREAM) {
+                if let Some(given) = stream.given.iter_mut().find(|(n, _)| n == "latents")
+                    && let Some(own) = held.next()
+                {
+                    given.1 = own;
+                }
+            }
+            drawn
+        };
+        if let Some(refused) = reference_refusal(
+            step,
+            (asked, !req.sized),
+            (lw, lh),
+            &staged,
+            (layout.multiple, stated),
+            &mut beside,
+        )? {
+            refusal = Some(refused);
+        }
+    }
     // (a picture naming no size whose fires the prompt's rows leave short at
     // its seats' largest is drawn at the largest in its shape they leave, so
     // its size is the prompt's too)
     let fewer = match refusal {
-        Some(_) if named_none => step.largest_in_shape((lw, lh), &mut check)?,
+        Some(_) if named_none => step.largest_in_shape((lw, lh), |at| check(&mut streams, at))?,
         _ => None,
     };
     if let Some(at) = fewer {
@@ -1251,6 +1488,7 @@ async fn generate(
             sched: &sched,
             cells: n,
             guidance,
+            by_expert: Vec::new(),
             cfg,
             constants: Vec::new(),
             zeroed,
@@ -1272,15 +1510,7 @@ async fn generate(
     if colours < 3 {
         return Err(format!("`vae.decode` reads out {colours}-wide pixels, not RGB").into());
     }
-    // The rows the decode appends that the program embeds by id, a lane a
-    // stream beside the picture's in its group.
-    let appended = video::decode_streams(video::stated_decode_streams()?, |name| {
-        lane("vae.decode", name).is_ok()
-    })?;
-    let mut stateful = vae.state;
-    for (name, _) in &appended {
-        stateful |= lane("vae.decode", name)?.state;
-    }
+    let (appended, stateful) = decode_appended(vae.state)?;
     let mut pngs = Vec::with_capacity(images);
     for &x in &xs {
         if let Some(tiling) = tiled {
@@ -1301,32 +1531,8 @@ async fn generate(
             pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
             continue;
         }
-        let pass = ForwardPass::new();
-        let lanes = decode_lanes(&pass, &appended, 1)?;
-        let _sets = decode_state(&pass, lanes, stateful)?;
-        let frame = Channel::new([lh, lw, c], dtype::f32).queued();
-        pass.input(0, "latents", &frame)?;
-        pass.prologue(move || {
-            frame.put(reshape(
-                gather(
-                    reshape(x.read(), [1, lh * lw * c]),
-                    Tensor::constant([0u32]),
-                ),
-                [lh, lw, c],
-            ));
-        });
-        let rows = height * width;
-        let pixels = Channel::new([rows, 3], dtype::f32);
-        pass.epilogue(move || {
-            frame.take();
-            let read = intrinsics::output_rows(0, "pixels", rows);
-            pixels.put(if colours == 3 {
-                read
-            } else {
-                transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
-            });
-        });
-        pass.submit(&pipe)?;
+        let (pixels, _held) =
+            decode_whole(&pipe, x, [lh, lw, c], (&appended, stateful), colours, sc)?;
         if let Some(trace) = &mut trace {
             trace.passes.push("vae.decode".into());
         }
@@ -1340,6 +1546,50 @@ async fn generate(
     pipe.close();
     let size = window.map_or((width, height), |(_, _, w, h)| (w, h));
     Ok(Drawn { pngs, size, trace })
+}
+
+/// A picture's latent `x` (`[1, lh, lw, c]`) decoded in one fire of
+/// `vae.decode` on `pipe`: its RGB pixels, `[lh * sc * lw * sc, 3]` in the
+/// model's own range, [-1, 1], `sc` pixels a latent a side; a decoder
+/// reading out `colours` past 3 has the rest left out. Beside it in its
+/// group, the rows its decode appends (`appended`, [`decode_appended`]).
+/// The working sets it returns hold a stateful decoder's state until its
+/// pixels are read.
+fn decode_whole(
+    pipe: &Pipeline,
+    x: Channel,
+    [lh, lw, c]: [u32; 3],
+    (appended, stateful): (&[(String, u32)], bool),
+    colours: u32,
+    sc: u32,
+) -> std::result::Result<(Channel, Vec<WorkingSet>), Failed> {
+    let pass = ForwardPass::new();
+    let lanes = decode_lanes(&pass, appended, 1)?;
+    let sets = decode_state(&pass, lanes, stateful)?;
+    let frame = Channel::new([lh, lw, c], dtype::f32).queued();
+    pass.input(0, "latents", &frame)?;
+    pass.prologue(move || {
+        frame.put(reshape(
+            gather(
+                reshape(x.read(), [1, lh * lw * c]),
+                Tensor::constant([0u32]),
+            ),
+            [lh, lw, c],
+        ));
+    });
+    let rows = lh * sc * lw * sc;
+    let pixels = Channel::new([rows, 3], dtype::f32);
+    pass.epilogue(move || {
+        frame.take();
+        let read = intrinsics::output_rows(0, "pixels", rows);
+        pixels.put(if colours == 3 {
+            read
+        } else {
+            transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
+        });
+    });
+    pass.submit(pipe)?;
+    Ok((pixels, sets))
 }
 
 /// A picture's latent `x` (`[height, width, channels]` latents) decoded a
@@ -1573,6 +1823,12 @@ mod tests {
         );
         assert!(of(serde_json::json!({"size": 512})).is_err());
         assert_eq!(of(serde_json::json!({})), Ok(Sampling::default()));
+        // one guidance an expert: the first is a plain request's number
+        assert_eq!(
+            of(serde_json::json!({"guidance": [4.0, 3.0]})).map(|s| s.guidance),
+            Ok(Some(4.0))
+        );
+        assert!(of(serde_json::json!({"guidance": []})).is_err());
     }
 
     #[test]
@@ -1797,7 +2053,9 @@ mod tests {
         let refused = unguided(3.5);
         assert_eq!((refused.status, refused.param()), (400, Some("guidance")));
         assert!(
-            refused.message().contains("guidance 3.5 asks for it"),
+            refused
+                .message()
+                .contains("isn't guided; leave `guidance` out (asked for 3.5)"),
             "{}",
             refused.message()
         );
@@ -1834,6 +2092,139 @@ mod tests {
                 .contains("draws at most 1248x832 in this shape"),
             "{}",
             refused.message()
+        );
+    }
+
+    /// An edit whose references pass one pass beside the picture asked is
+    /// refused for its references: the largest square reference drawn
+    /// beside it (exactly: that size passes, a step larger does not), each
+    /// of several, and the largest picture beside a megapixel reference;
+    /// where none is drawn beside it, the largest square edit; no memory.
+    /// References that fit leave the picture's own refusal.
+    #[test]
+    fn an_edit_too_large_for_one_pass_names_the_largest_reference_drawn() {
+        // flux2: 8 pixels a latent, a token 2x2 latents; a reference's
+        // token 16 pixels square; a pass of at most `top` tokens beside a
+        // prompt of 512
+        let step = SizeStep { sc: 8, grid: 2 };
+        let fits = |top: u32, refs: u32| {
+            move |side: u32, (w, h): (u32, u32)| -> std::result::Result<bool, Failed> {
+                Ok(w * h / 4 + refs * (side / 16) * (side / 16) + 512 <= top)
+            }
+        };
+        let refused = |top, refs: &[(u32, u32)], asked: (u32, u32)| {
+            reference_refusal(
+                step,
+                (asked, false),
+                (asked.0 / 8, asked.1 / 8),
+                refs,
+                (16, Some(1024)),
+                fits(top, refs.len() as u32),
+            )
+            .ok()
+            .expect("checked")
+        };
+        let said = |refusal: Option<ApiError>| {
+            let refusal = refusal.expect("refused");
+            assert_eq!((refusal.status, refusal.param()), (400, Some("image")));
+            let message = refusal.message().to_string();
+            assert!(
+                !message.contains("budget_device") && !message.contains("memory"),
+                "{message}"
+            );
+            message
+        };
+        let mega = [(1024, 1024)];
+        // 512x512 beside a megapixel photo, 4096 tokens a pass: 800x800 is
+        // the largest beside it, and no picture beside the photo itself
+        let message = said(refused(4096, &mega, (512, 512)));
+        assert!(message.contains("this reference (1024x1024) does not fit in one pass beside the 512x512 picture asked"), "{message}");
+        assert!(
+            message.contains("references of at most 800x800,"),
+            "{message}"
+        );
+        assert!(
+            message
+                .contains("no picture this deployment draws fits beside references of 1024x1024"),
+            "{message}"
+        );
+        assert!(fits(4096, 1)(800, (64, 64)).ok().expect("checked"));
+        assert!(!fits(4096, 1)(816, (64, 64)).ok().expect("checked"));
+        // two of them: the bound is their sum, named for each
+        let message = said(refused(4096, &[(1024, 1024), (1024, 768)], (512, 512)));
+        assert!(
+            message.contains("these 2 references (1024x1024, 1024x768) together do not fit"),
+            "{message}"
+        );
+        assert!(
+            message.contains("references of at most 560x560 each"),
+            "{message}"
+        );
+        assert!(fits(4096, 2)(560, (64, 64)).ok().expect("checked"));
+        assert!(!fits(4096, 2)(576, (64, 64)).ok().expect("checked"));
+        // 8192 tokens a pass, 1024x1024 asked: 944x944 beside it, and a
+        // megapixel photo beside a picture of 944x944
+        let message = said(refused(8192, &mega, (1024, 1024)));
+        assert!(
+            message.contains("references of at most 944x944,"),
+            "{message}"
+        );
+        assert!(
+            message.contains("references of 1024x1024 fit beside a picture of at most 944x944"),
+            "{message}"
+        );
+        assert!(fits(8192, 1)(1024, (118, 118)).ok().expect("checked"));
+        assert!(!fits(8192, 1)(1024, (120, 120)).ok().expect("checked"));
+        // a picture no reference fits beside: the largest square edit
+        let message = said(refused(4096, &mega, (1024, 1024)));
+        assert!(message.contains("at any reference size: an edit here draws at most 672x672 beside references of 672x672"), "{message}");
+        assert!(fits(4096, 1)(672, (84, 84)).ok().expect("checked"));
+        assert!(!fits(4096, 1)(688, (86, 86)).ok().expect("checked"));
+        // references that fit: the picture's own refusal stands
+        assert!(refused(4096, &[(512, 512)], (512, 512)).is_none());
+        // no size named: the picture it gets, said so
+        let named_none = reference_refusal(
+            step,
+            ((1024, 1024), true),
+            (128, 128),
+            &mega,
+            (16, Some(1024)),
+            fits(4096, 1),
+        )
+        .ok()
+        .expect("checked");
+        let message = said(named_none);
+        assert!(
+            message.contains("beside the 1024x1024 picture it gets, as no `size` is named"),
+            "{message}"
+        );
+        // a model stating no most: nothing past the longest side sent is
+        // tried (a 4000x3000 photo, its rows in u64), and no megapixel named
+        let mut tried = 0u32;
+        let wide = reference_refusal(
+            step,
+            ((512, 512), false),
+            (64, 64),
+            &[(4000, 3000)],
+            (16, None),
+            |side: u32, (w, h): (u32, u32)| -> std::result::Result<bool, Failed> {
+                tried = tried.max(side);
+                Ok(u64::from(w * h / 4) + u64::from(side / 16).pow(2) + 512 <= 4096)
+            },
+        )
+        .ok()
+        .expect("checked");
+        assert!(tried <= 4000, "{tried}");
+        let message = said(wide);
+        assert!(message.contains("this reference (4000x3000)"), "{message}");
+        assert!(
+            message.contains("references of at most 800x800, or ask a smaller `size`"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("fit beside a picture")
+                && !message.contains("no picture this deployment"),
+            "{message}"
         );
     }
 

@@ -18,6 +18,7 @@ mod package;
 mod paths;
 pub mod pattern;
 mod program;
+pub mod rules;
 mod run;
 pub mod source;
 mod state;

@@ -1,8 +1,9 @@
 use dtype::Dtype;
 
 use crate::kernels_metal::Tuning;
-use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, refuse, stated};
+use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, refuse, stated};
 use crate::kernels_metal::error::Error;
+use crate::kernels_metal::linear::gemm::{BF16, Element, F16};
 use crate::kernels_metal::tensor::Tensor;
 
 const FILE: &str = "conv/conv3d.metal";
@@ -68,11 +69,12 @@ pub fn mma(tuning: &Tuning, c_in: u32, c_out: u32, depthwise: bool) -> bool {
     !tuning.tensor_ops() && !depthwise && c_in.is_multiple_of(8) && c_out.is_multiple_of(16)
 }
 
-fn mpp_fire(n: u32, k: u32) -> Fire {
+fn mpp_fire(n: u32, k: u32, element: Element) -> Fire {
+    let Element { suffix, name } = element;
     let symbol = crate::kernels_metal::linear::qmm::symbol;
-    let entry = symbol(&format!("conv3d_mpp_m{MPP_ROWS}_n{n}_k{k}"));
+    let entry = symbol(&format!("conv3d_mpp_m{MPP_ROWS}_n{n}_k{k}{suffix}"));
     let stamp = symbol(&format!(
-        "PIE_CONV3D_MPP_POINT(\"{entry}\",{MPP_ROWS},{n},{k})"
+        "PIE_CONV3D_MPP_POINT(\"{entry}\",{name},{MPP_ROWS},{n},{k})"
     ));
     Fire::at(MPP_FILE, entry).stamp(stamp)
 }
@@ -92,14 +94,17 @@ pub fn conv3d(
     y: Tensor,
     bases: [u32; 2],
 ) -> Result<(), Error> {
-    for (what, t) in [("input", x), ("weight", w), ("answer", y)] {
-        if t.dtype != Dtype::Bf16 {
-            return Err(Error::DtypeUnsupported {
-                op: OP,
-                dtype: t.dtype,
-            });
-        }
-        let _ = what;
+    // The tensor-op tile and the simdgroup matrices are bf16's.
+    let plain = dtype_dispatch!(OP, y.dtype, {
+        Bf16 => "conv3d_bfloat16",
+        F16 => "conv3d_float16",
+    });
+    let half = y.dtype == Dtype::F16;
+    if let Some(t) = [x, w].into_iter().find(|t| t.dtype != y.dtype) {
+        return Err(Error::DtypeUnsupported {
+            op: OP,
+            dtype: t.dtype,
+        });
     }
     let clips = super::clip_pair(OP, grid, o_grid)?;
     let c_in = x.width;
@@ -144,7 +149,7 @@ pub fn conv3d(
         ));
     }
     if let Some(cache) = cache
-        && (cache.dtype != Dtype::Bf16 || cache.width != c_in)
+        && (cache.dtype != Dtype::Bf16 || half || cache.width != c_in)
     {
         return Err(refuse(
             OP,
@@ -160,11 +165,11 @@ pub fn conv3d(
         return Ok(());
     }
     let tile = mpp_tile(tuning, c_in, c_out, conv.depthwise);
-    let mma = mma(tuning, c_in, c_out, conv.depthwise);
+    let mma = mma(tuning, c_in, c_out, conv.depthwise) && !half;
     let (fire, channels, rows) = match tile {
-        Some((n, k)) => (mpp_fire(n, k), n, MPP_ROWS),
+        Some((n, k)) => (mpp_fire(n, k, if half { F16 } else { BF16 }), n, MPP_ROWS),
         None if mma => (Fire::at(MMA_FILE, "conv3d_mma"), MMA_TILE, MMA_TILE),
-        None => (Fire::at(FILE, "conv3d_bfloat16"), SIMDS, 1),
+        None => (Fire::at(FILE, plain), SIMDS, 1),
     };
     let lanes = (c_out.div_ceil(channels))
         .checked_mul(THREADS)
@@ -216,6 +221,9 @@ pub fn conv3d(
             stated(OP, conv.dilation[1])?.arg(),
             stated(OP, conv.dilation[2])?.arg(),
             i32::from(conv.depthwise).arg(),
+            poem_ir::PadMode::reflecting(conv.pad_mode)
+                .cast_signed()
+                .arg(),
         ],
     )
 }

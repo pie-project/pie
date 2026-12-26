@@ -505,10 +505,10 @@ fn orders(shared: &Shared) -> Vec<ReplicateOrder> {
             .iter()
             .find_map(|w| {
                 directory
-                    .disk_tiers
+                    .page_tokens
                     .iter()
                     .find(|(d, _)| d == w)
-                    .map(|(_, (page, _))| u64::from(*page).max(1))
+                    .map(|(_, page)| u64::from(*page).max(1))
             })
             .unwrap_or(1)
     };
@@ -838,9 +838,9 @@ impl Port {
         *self.shared.directory.write().unwrap() = view.clone();
         let pools: HashSet<WorkerId> = view.pools.iter().copied().collect();
         let page: HashMap<WorkerId, u64> = view
-            .disk_tiers
+            .page_tokens
             .iter()
-            .map(|(w, (page, _))| (*w, u64::from(*page)))
+            .map(|(w, page)| (*w, u64::from(*page)))
             .collect();
         let mut now = HashSet::new();
         for worker in &table.workers {
@@ -925,11 +925,10 @@ impl Port {
             let page = group
                 .sites
                 .iter()
-                .chain(&group.disk_sites)
                 .find_map(|w| page.get(w).copied())
                 .unwrap_or(1);
             let tokens = u32::try_from(group.keys.len() as u64 * page).unwrap_or(u32::MAX);
-            let mut copies: Vec<(String, Tier, u32)> = group
+            let copies: Vec<(String, Tier, u32)> = group
                 .sites
                 .iter()
                 .map(|w| {
@@ -948,12 +947,6 @@ impl Port {
                     (w.0.to_string(), tier, tokens)
                 })
                 .collect();
-            copies.extend(
-                group
-                    .disk_sites
-                    .iter()
-                    .map(|w| (w.0.to_string(), Tier::Disk, tokens)),
-            );
             let held = copies
                 .first()
                 .map(|(w, _, _)| w.clone())
@@ -1226,7 +1219,6 @@ mod tests {
                     keys: vec![[1; 32]],
                     sites: vec![WorkerId(1)],
                     site_tiers: Vec::new(),
-                    disk_sites: Vec::new(),
                 },
             )],
             peers: vec![(WorkerId(1), "w1".into())],
@@ -1290,13 +1282,12 @@ mod tests {
             keys: vec![[1; 32], [2; 32], [3; 32]],
             sites: vec![WorkerId(0)],
             site_tiers: Vec::new(),
-            disk_sites: Vec::new(),
         };
         let id = hex(&[3; 32]);
         let directory = DirectoryView {
             groups: vec![([3; 32], group)],
             peers: vec![(WorkerId(0), "w0".into())],
-            disk_tiers: vec![(WorkerId(0), (16, false))],
+            page_tokens: vec![(WorkerId(0), 16)],
             ..Default::default()
         };
         let mut tables = Tables::default();

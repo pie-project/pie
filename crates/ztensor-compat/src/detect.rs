@@ -4,13 +4,25 @@ use std::path::Path;
 
 use ztensor::{Error, Result, Source, Store, Vocabulary};
 
-pub const FORMATS: &[&str] = &["gguf", "hdf5", "npz", "onnx", "pt", "safetensors", "zt"];
+pub const FORMATS: &[&str] = &[
+    "entries",
+    "gguf",
+    "hdf5",
+    "npz",
+    "onnx",
+    "pt",
+    "safetensors",
+    "zt",
+];
+
+/// The bytes a format is told by.
+const HEAD: usize = 17;
 
 pub fn detect(path: impl AsRef<Path>) -> Result<&'static str> {
     let path = path.as_ref();
     if let Some(len) = ztensor::memfs::len(path) {
-        let mut head = [0u8; 9];
-        let take = usize::try_from(len.min(9)).unwrap_or(9);
+        let mut head = [0u8; HEAD];
+        let take = usize::try_from(len.min(HEAD as u64)).unwrap_or(HEAD);
         if ztensor::memfs::read(path, 0, &mut head[..take]).is_none() {
             return Err(Error::Unsupported(format!(
                 "{}: the mounted bytes could not be read",
@@ -25,7 +37,7 @@ pub fn detect(path: impl AsRef<Path>) -> Result<&'static str> {
         });
     }
     let mut file = File::open(path)?;
-    let mut head = [0u8; 9];
+    let mut head = [0u8; HEAD];
     let mut n = 0;
     while n < head.len() {
         match file.read(&mut head[n..])? {
@@ -79,6 +91,10 @@ fn detect_head(
         if header_len > 0 && header_len < (100 << 20) {
             return Ok("safetensors");
         }
+    }
+    // A named magic, its header's length, and a JSON header.
+    if head.len() >= HEAD && head[..8].iter().all(u8::is_ascii_alphanumeric) && head[16] == b'{' {
+        return Ok("entries");
     }
     if path.extension().is_some_and(|e| e == "onnx") {
         return Ok("onnx");
@@ -141,6 +157,8 @@ impl Open {
         let projection = match format {
             #[cfg(feature = "safetensors")]
             "safetensors" => crate::safetensors::project(&store)?,
+            #[cfg(feature = "safetensors")]
+            "entries" => crate::entries::project(&store)?,
             #[cfg(feature = "gguf")]
             "gguf" => crate::gguf::project(&store)?,
             #[cfg(feature = "npz")]
@@ -155,7 +173,7 @@ impl Open {
                 return Err(Error::Unsupported(format!(
                     "{other} support is not compiled in (enable the matching \
                      ztensor-compat feature)"
-                )))
+                )));
             }
         };
         projection.into_source(store, self.vocab.as_ref())

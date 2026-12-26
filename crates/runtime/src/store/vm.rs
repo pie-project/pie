@@ -314,6 +314,9 @@ pub struct VmTracker {
     has_pending: AtomicBool,
     has_idle_unpinned: AtomicBool,
     max_fire_tokens: AtomicU32,
+    /// The load's activation rungs and what each holds of a step's replay:
+    /// what a step asks ([`engine::chunk::ChunkFacts::step_rows`]).
+    rungs: Option<engine::chunk::ChunkFacts>,
     /// The shard's last statement, one word so it is read whole: the kv
     /// target in pages (low half) and the guest chunks it is net of (high
     /// half; [`engine::CapacityUpdate::guest_chunks`]).
@@ -359,6 +362,7 @@ impl VmTracker {
             has_pending: AtomicBool::new(false),
             has_idle_unpinned: AtomicBool::new(false),
             max_fire_tokens: AtomicU32::new(initial_max_fire_tokens.max(1)),
+            rungs: None,
             stated: AtomicU64::new(0),
             pinned_pages: AtomicU32::new(0),
             unpin_preserve_ops: AtomicU64::new(0),
@@ -371,6 +375,14 @@ impl VmTracker {
             guest_closes: AtomicU64::new(0),
             guests: Mutex::default(),
         }
+    }
+
+    /// The tracker of a load of `chunks`: a step asks the rung that holds its
+    /// replay besides its own rows.
+    #[must_use]
+    pub fn over(mut self, chunks: &engine::chunk::ChunkFacts) -> Self {
+        self.rungs = Some(chunks.clone());
+        self
     }
 
     /// The guest chunks open on the shard: read on the lane before a bind or
@@ -861,7 +873,10 @@ impl VmTracker {
         let max_step_rows = submission
             .steps
             .iter()
-            .map(engine::Step::rows)
+            .map(|step| match &self.rungs {
+                Some(rungs) => rungs.step_rows(step),
+                None => step.rows(),
+            })
             .max()
             .unwrap_or(0);
         let cur_max_tokens = self.max_fire_tokens.load(Ordering::Acquire);
@@ -1422,6 +1437,7 @@ pub(crate) mod tests {
                     max_page_refs: 256,
                     max_context: 2048,
                     prefill_rows: 0,
+                    beside_rows: 0,
                     prefill_lanes: 0,
                     max_readouts: 0,
                     max_plane_readouts: 0,
@@ -1620,6 +1636,48 @@ pub(crate) mod tests {
                 ..Step::default()
             }],
         }
+    }
+
+    /// A decode step whose lane replays more buffered rows than its own rung
+    /// lays scratch for asks the shard for the rung that does.
+    #[test]
+    fn a_step_asks_the_rung_that_holds_its_replay() {
+        let rung = |rows: u64| ::engine::RungReplay {
+            own_max: None,
+            carried_max: None,
+            scratch: ::engine::ScratchBytes {
+                slot_bytes: vec![256],
+                lane_bytes: 0,
+                lane_cap: None,
+                room_bytes: rows * 256 + 256,
+                pad: 256,
+            },
+        };
+        let chunks = ::engine::chunk::ChunkFacts {
+            act_chunks: vec![(32, 1), (64, 2), (256, 3)],
+            act_replay: vec![rung(32), rung(64), rung(256)],
+            ..Default::default()
+        };
+        let tracker = VmTracker::new(32).over(&chunks);
+        let (mut engine, _, seen) = open_mock_vm_group(false);
+        let mut asked = |replayed: u32| {
+            let mut fire = fire_over(&[1]);
+            let lane = &mut fire.steps[0].lanes[0];
+            lane.tokens = vec![7];
+            lane.replay_stated = Some(::engine::LaneReplay {
+                replayed,
+                one_run: true,
+            });
+            seen.lock().unwrap().clear();
+            tracker.flush_before_fire(&mut engine, &fire).unwrap();
+            seen.lock().unwrap().iter().find_map(|op| match op {
+                ShardMutation::EnsureFireTokens(tokens) => Some(*tokens),
+                _ => None,
+            })
+        };
+        assert_eq!(asked(31), None, "the first rung holds 32 rows");
+        assert_eq!(asked(40), Some(64));
+        assert_eq!(asked(100), Some(256));
     }
 
     /// A page is stated movable while it is idle and no longer: one a fire

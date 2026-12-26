@@ -214,6 +214,7 @@ impl Variant {
                 Part::Image(i) if self.vision.is_some() => p.span(see(&m.images[*i])?),
                 // `write` refuses one where the release writes no words for it.
                 Part::Image(_) => p.control(NO_PICTURES),
+                Part::Audio(_) => p,
             };
         }
         Ok(())

@@ -140,13 +140,14 @@ mod tests {
         );
     }
 
-    /// A text program publishes its chat format alone (the catalog lists no
-    /// rows: a program is found by its name).
+    /// A text program publishes its chat format (the catalog lists no rows: a
+    /// program is found by its name).
     fn a_text_row_reports_its_format() {
         let text = poem_compiler::catalog::parse(QWEN35_TEXT).expect("qwen35 is a text program");
-        assert_eq!(text.meta(), r#"{"format":"qwen35_small"}"#);
+        let meta: serde_json::Value = serde_json::from_str(&text.meta()).expect("its meta parses");
+        assert_eq!(meta["format"], "qwen35_small");
         let facts = of(Some(QWEN35_TEXT)).expect("a stated format is a fact");
-        assert_eq!(facts.meta, serde_json::json!({ "format": "qwen35_small" }));
+        assert_eq!(facts.meta, meta);
         assert!(of(None).is_none());
         assert!(of(Some("a row this build does not ship")).is_none());
     }

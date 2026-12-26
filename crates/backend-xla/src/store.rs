@@ -314,9 +314,9 @@ pub fn window_of(trace: &Trace) -> Result<Option<u32>> {
 /// what [`Pools::reserve`] lands there, compressor and recurrent-verb
 /// planes too.
 pub fn pool_demand(trace: &Trace, paging: Paging) -> Result<u64> {
-    let mut total = 0u64;
+    let mut total = 0u128;
     for row in &trace.caches {
-        total += match row {
+        total += u128::from(match row {
             CacheRow::Kv {
                 name,
                 planes,
@@ -332,7 +332,14 @@ pub fn pool_demand(trace: &Trace, paging: Paging) -> Result<u64> {
                 } else {
                     planes.values
                 };
-                cells * (lanes(planes.keys) + lanes(values)) * elem_bytes(name, *dtype)?
+                let pitch = |width: u64| {
+                    u64::from(layout::kv_pitch(
+                        u32::try_from(width).unwrap_or(u32::MAX),
+                        *dtype,
+                    ))
+                };
+                let values = if values == 0 { 0 } else { pitch(values) };
+                cells * (lanes(pitch(planes.keys)) + lanes(values)) * elem_bytes(name, *dtype)?
             }
             CacheRow::State {
                 name, slab, dtype, ..
@@ -340,19 +347,25 @@ pub fn pool_demand(trace: &Trace, paging: Paging) -> Result<u64> {
                 // a slot as the layout lays it: whole pool rows
                 let elem = elem_bytes(name, state_dtype(*dtype))?;
                 let (per, width) = state_block(slab, elem);
-                per * width * u64::from(paging.slots + 1) * elem
+                total += u128::from(per * width * elem) * (u128::from(paging.slots) + 1);
+                continue;
             }
-        };
+        });
     }
     let cells = plane_pages(paging, false) * u64::from(paging.page_size);
     for (_, width) in compressor_rows(trace) {
         // Its `[kv, score]` pair, both bf16.
-        total += 2 * cells * lanes(width) * 2;
+        total += u128::from(2 * cells * lanes(width) * 2);
     }
     if let Some(layout) = crate::rs::Layout::read(trace)? {
-        total += rs_rows(paging) * layout.token_bytes;
+        total += u128::from(rs_rows(paging) * layout.token_bytes);
     }
-    Ok(total)
+    u64::try_from(total).map_err(|_| {
+        Fault::Residency(format!(
+            "a pool of {} state slot(s) takes {total} bytes, past any address",
+            paging.slots
+        ))
+    })
 }
 
 /// A row-major plane's row as the TPU lays it: whole 128-lane tiles.
@@ -411,9 +424,24 @@ fn layout_rows<'a>(
                 let kv_heads = restated.map_or(1, |seat| u64::from(seat.kv_heads));
                 heads[index] = (narrow(head_dim), narrow(kv_heads));
                 let shared = split.shared || split.values == 0;
+                let keys = narrow(split.keys);
+                let pitch = layout::kv_pitch(keys, *dtype);
+                // Mosaic's paged and flash kernels (128-wide heads) address
+                // a row's heads at its content width: a padded row is
+                // refused here, never misaddressed in a fire.
+                if pitch != keys && head_dim.is_multiple_of(128) {
+                    return Err(Fault::Unbound {
+                        what: format!(
+                            "cache `{name}`: {} kv heads of {head_dim} ({keys} of {dtype:?}) lie \
+                             padded to {pitch} in the pool, which the Mosaic paged and flash \
+                             kernels its 128-wide heads take do not read past",
+                            kv_heads
+                        ),
+                    });
+                }
                 kv[index] = Some((
-                    narrow(split.keys),
-                    (!shared).then(|| narrow(split.values)),
+                    pitch,
+                    (!shared).then(|| layout::kv_pitch(narrow(split.values), *dtype)),
                     *dtype,
                     windowed_row(paging, *window),
                 ));
@@ -554,8 +582,16 @@ impl Pools {
         };
         // `bytes` buys pages and state slots; the null and sink chunks lie
         // past them ([`reserved_bytes`]).
-        let least = RESERVED_CHUNKS + narrow(layout.shapes.len() as u64);
-        let chunks = (RESERVED_CHUNKS + narrow(bytes / layout.chunk_bytes.max(1))).max(least);
+        let bought = (bytes / layout.chunk_bytes.max(1)).max(layout.shapes.len() as u64);
+        let counted = |chunks: u64| {
+            u32::try_from(chunks).map_err(|_| {
+                Fault::Residency(format!(
+                    "a pool of {chunks} chunks of {} bytes, and a chunk's number is a \
+                     32-bit word",
+                    layout.chunk_bytes
+                ))
+            })
+        };
         // The staging slab: the top of the stated range, just below the
         // sink, where the runtime keeps a fire's activation span. Counted
         // once, not once a frame in flight: fires reach the device in order
@@ -590,19 +626,19 @@ impl Pools {
         };
         let inputs_rows = u64::from(staging.rows).next_multiple_of(page_rows.max(1));
         let own_rows = u64::from(own_pages) * page_rows;
-        let slab_chunks = narrow((inputs_rows + own_rows).div_ceil(chunk_rows.max(1)));
-        let chunks = chunks + slab_chunks;
+        let slab_chunks = counted((inputs_rows + own_rows).div_ceil(chunk_rows.max(1)))?;
+        let chunks = u64::from(RESERVED_CHUNKS) + bought + u64::from(slab_chunks);
         // The streamed weights seated whole, in chunks of their own just
         // below the slab: the state chunks the pool would have had stay
         // below them.
         let (chunks, weight_chunks) = match streamed {
             Some(s) if !s.is_empty() => {
                 let weight_chunks = s.chunks(layout.chunk_bytes);
-                let chunks = chunks + weight_chunks;
+                let chunks = counted(chunks + u64::from(weight_chunks))?;
                 s.seat(layout.chunk_bytes, chunks - 1 - slab_chunks - weight_chunks)?;
                 (chunks, weight_chunks)
             }
-            _ => (chunks + extra_chunks, 0),
+            _ => (counted(chunks + u64::from(extra_chunks))?, 0),
         };
         let slab_row = narrow(u64::from(chunks - 1 - slab_chunks) * chunk_rows);
         let act_chunks: Vec<(u32, u32)> = staging
@@ -1121,8 +1157,6 @@ impl Pools {
             outside_bytes: 0,
             host_chunks: 0,
             disk_chunks: 0,
-            disk_persistent: false,
-            disk_kept: false,
             weights: Vec::new(),
             // the record's bytes where it holds the rings
             record_bytes: if self.windowed.is_empty() {

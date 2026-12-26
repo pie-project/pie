@@ -993,3 +993,74 @@ pub fn yarn(
     let v = rotate_all(f, OP, &[q, k], positions, 1, &t)?;
     Ok([v[0], v[1]])
 }
+
+/// The pairs a stated table turns ([`stated`]): the head width, how far
+/// apart a pair's two halves sit, whether they interleave instead, and an
+/// interleaved M-RoPE's `(t, h, w)` sections (the positions then three a row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pairs {
+    pub head_dim: u32,
+    pub span: u32,
+    pub interleaved: bool,
+    pub sections: Option<[u32; 3]>,
+}
+
+/// A rotation at its stated frequencies (a checkpoint's rope scaling): pair
+/// `i` of each head turns at `pos · inv_freq[i]`, its cos and sin scaled by
+/// `mscale`; pairs past the table pass through. With sections, pair `i`
+/// reads its position axis as Qwen's interleaved M-RoPE does. `xs` is q, or
+/// q and k. Reference: kernels-cuda `rope_table`.
+pub fn stated(
+    f: &mut Func,
+    xs: &[Operand],
+    positions: Operand,
+    pairs: Pairs,
+    inv_freq: &[f32],
+    mscale: f32,
+) -> Result<Vec<Option<Val>>, Error> {
+    const OP: &str = "elemwise.rope";
+    let Pairs {
+        head_dim,
+        span,
+        interleaved,
+        sections,
+    } = pairs;
+    int_positions(OP, positions)?;
+    for x in xs {
+        heads(OP, x.width, head_dim)?;
+    }
+    let n = inv_freq.len();
+    let turned = u32::try_from(n).unwrap_or(u32::MAX);
+    let reach = if interleaved {
+        turned.saturating_mul(2)
+    } else {
+        span.saturating_add(turned)
+    };
+    if n == 0 || (!interleaved && span < turned) || reach > head_dim {
+        return Err(refuse(
+            OP,
+            format!(
+                "{turned} pairs {span} apart do not sit in a {head_dim}-wide head{}",
+                if interleaved { " (interleaved)" } else { "" }
+            ),
+        ));
+    }
+    let axes = if sections.is_some() { 3 } else { 1 };
+    let [_, s1, s2] = sections.unwrap_or([0; 3]);
+    let mut t = Turn::new(head_dim as usize, axes);
+    for (i, &fq) in inv_freq.iter().enumerate() {
+        let axis = match i % 3 {
+            1 if sections.is_some() && i < 3 * s1 as usize => 1,
+            2 if sections.is_some() && i < 3 * s2 as usize => 2,
+            _ => 0,
+        };
+        let (lo, hi) = if interleaved {
+            (2 * i, 2 * i + 1)
+        } else {
+            (i, i + span as usize)
+        };
+        t.pair(lo, hi, axis, fq);
+    }
+    let t = t.scaled(mscale);
+    rotate_all(f, OP, xs, positions, axes as u32, &t)
+}

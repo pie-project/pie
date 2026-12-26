@@ -12,7 +12,7 @@
 # Read from a diffusers pipeline or a bare UNet.
 
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "scaled_linear_betas")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "unet", "unet_grid")
@@ -36,11 +36,24 @@ def sd15(c, kv = None):
     # and states no largest picture; a deployment serves past it what its
     # rows hold. Its encode reads the pixels of the picture its decode makes.
     latents = made_for((c.largest // 8) * (c.largest // 8))
+    # What its release's pipeline samples a plain request at: its
+    # `__call__`'s `height` and `width`, `num_inference_steps` and
+    # `guidance_scale` (diffusers v0.6.0
+    # `pipelines/stable_diffusion/pipeline_stable_diffusion.py`:124-128;
+    # the release's `model_index.json` names `_diffusers_version` 0.6.0).
+    # Its timesteps are spaced `leading` (`timestep_spacing`), and its
+    # noise starts at unit variance: the pipeline scales it by its
+    # PNDM scheduler's `init_noise_sigma`, 1 (v0.6.0
+    # `pipeline_stable_diffusion.py`:309, `schedulers/scheduling_pndm.py`:125).
+    # Its denoiser and decode read that size's latents at least where a
+    # deployment can seat them.
+    sampling = {"steps": 50, "guidance": 7.5, "size": {"width": 512, "height": 512}, "timestep_spacing": c.spacing}
+    at_default = default_voxels(sampling, 8)
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     s = struct(
-        unet = unet(c, [ch // heads for ch, heads in zip(c.channels, c.unet_heads)], c.mid_transformer_depth, betas, latents = latents, context = c.te_max_pos, pair = True),
+        unet = unet(c, [ch // heads for ch, heads in zip(c.channels, c.unet_heads)], c.mid_transformer_depth, betas, latents = latents, context = c.te_max_pos, pair = True, latents_default = at_default),
         te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = made_for(c.largest * c.largest)),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = made_for(c.largest * c.largest), latents_default = at_default),
         tokenizer = CLIP_L_TOKENIZER,
     )
 
@@ -77,16 +90,8 @@ def sd15(c, kv = None):
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "cfg",
             },
-            # What its release's pipeline samples a plain request at: its
-            # `__call__`'s `height` and `width`, `num_inference_steps` and
-            # `guidance_scale` (diffusers v0.6.0
-            # `pipelines/stable_diffusion/pipeline_stable_diffusion.py`:124-128;
-            # the release's `model_index.json` names `_diffusers_version` 0.6.0).
-            # Its timesteps are spaced `leading` (`timestep_spacing`), and its
-            # noise starts at unit variance: the pipeline scales it by its
-            # PNDM scheduler's `init_noise_sigma`, 1 (v0.6.0
-            # `pipeline_stable_diffusion.py`:309, `schedulers/scheduling_pndm.py`:125).
-            "sampling": {"steps": 50, "guidance": 7.5, "size": {"width": 512, "height": 512}, "timestep_spacing": c.spacing},
+            # (what its release's pipeline samples a plain request at: `sampling` above)
+            "sampling": sampling,
             "conditions": [
                 {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos)]]},
             ],

@@ -72,7 +72,7 @@ impl Shell {
         if let Some(Some(held)) = self.segments.get(key).map(|seg| seg.cuttable) {
             return held;
         }
-        let script = record::cuts(&self.compiled, admits, key.bucket);
+        let script = record::cuts(&self.compiled, admits, key.bucket, key.media);
         let verdict = match script {
             Ok(_) => true,
             Err(uncut) => {

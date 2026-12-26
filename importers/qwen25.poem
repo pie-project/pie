@@ -5,8 +5,9 @@
 # field in the model's state.
 
 load("../models/qwen25.poem", "config")
+load("./lib/chat.poem", "DISTILLED", "UNTHINKING", "templated")
 load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
-load("./lib/rope.poem", "turns_at")
+load("./lib/rope.poem", "computes")
 
 def read_hf(b, s):
     read_weight(b, s.embed, "model.embed_tokens.weight")
@@ -30,12 +31,18 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    c = config(**m.args)
+    states = dict(computes(c.theta, c.norm_eps, m.args.get("yarn")), **templated(c, {
+        "qwen25": UNTHINKING,
+        "qwq": wording(has = ["<think>"], lacks = ["<｜User｜>"]),
+        "r1_distill": DISTILLED,
+    }))
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: plain_decoder(biased = True),
-            states = turns_at(config(**m.args).theta),
+            states = states,
             extra = read_hf,
         ),
     ]

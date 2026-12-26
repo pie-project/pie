@@ -10,7 +10,7 @@ pub use compat::formats::chatml as template;
 pub use compat::formats::chatml::demux;
 pub use compat::formats::chatml::prompt;
 
-use compat::turn::{Opened, past_thinking};
+use compat::turn::{Opened, past_thinking, reasons_first};
 use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::guide::Guide;
 
@@ -22,7 +22,7 @@ async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
-    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load).await?;
     let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
@@ -73,7 +73,8 @@ impl Model {
         let invalid = |e: String| protocol.invalid(e);
         let guide = guide(req, self.stops, t.variant.tools.xml_calls()).map_err(invalid)?;
         let prompt = prompt::build(req, t).map_err(invalid)?;
-        let close = t.think.filter(|_| prompt.thinking).map(|(_, close)| close);
+        let reasons = reasons_first(req, prompt.thinking, t.variant.always_thinks);
+        let close = t.think.filter(|_| reasons).map(|(_, close)| close);
         let guide = past_thinking(req, guide, close);
         let mut demux = Demux::new(
             Text::model,
@@ -96,6 +97,7 @@ impl Model {
                 images: prompt.images,
                 at: prompt.at,
                 ends: prompt.ends,
+                clips: prompt.clips,
                 prefix: prompt.prefix,
             },
             guide,

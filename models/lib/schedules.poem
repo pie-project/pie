@@ -48,6 +48,31 @@ def shifted_flow_sigmas(arm, width, shift, train_steps):
     sigma = t if shift == 1.0 else (t * shift) / (t * (shift - 1.0) + 1.0)
     return _schedule(n, i, sigma, train_steps)
 
+def trained_range_flow_sigmas(arm, width, shift, train_steps):
+    """diffusers' FlowMatchEulerDiscreteScheduler asked a step count alone:
+    `s(t) = shift · t / (1 + (shift - 1) · t)` on `n` times from 1 to the
+    least sigma it trained at, `s(1/train_steps)`, both ends among them. That
+    sigma is shifted already and is shifted again here, as the release's own
+    sampler does."""
+    n, i = _columns(arm, width)
+    least = shift / (float(max(train_steps, 1)) + shift - 1.0)
+    t = (i / (n - 1.0).max(1.0)) * (least - 1.0) + 1.0
+    sigma = (t * shift) / (t * (shift - 1.0) + 1.0)
+    return _schedule(n, i, sigma, train_steps)
+
+def pinned_or_linear_flow_sigmas(arm, width, pinned, train_steps):
+    """A distilled release's own `pinned` sigmas where `n` is their count,
+    and at any other `n` the line its pipeline samples a step count on,
+    `1 - i/n` (`linspace(1, 1/n, n)`, unshifted)."""
+    n, i = _columns(arm, width)
+    zero = 0.0 * i
+    own = zero
+    for k, p in enumerate(pinned):
+        own = i.eq(float(k)).select(zero + p, own)
+    t = (i / n) * -1.0 + 1.0
+    sigma = (zero + n).eq(float(len(pinned))).select(own, t)
+    return _schedule(n, i, sigma, train_steps)
+
 def unipc_flow_sigmas(arm, width, shift, train_steps):
     """diffusers' UniPCMultistepScheduler's flow sigmas (`use_flow_sigmas`,
     `final_sigmas_type = "zero"`): `shift · t / (1 + (shift - 1) · t)` on

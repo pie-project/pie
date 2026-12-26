@@ -44,6 +44,8 @@ struct Params {
     int pw;
     int causal;
     int replicate;
+    // The axes padded by reflection: the same bits.
+    int reflect;
     int clips;
     int rows_out;
     uint has_bias;
@@ -56,7 +58,7 @@ struct Params {
     int dw;
     int depthwise;
 };
-PIE_PARAMS(6, Params, params);
+PIE_PARAMS_FIRED(6, Params, params);
 
 groupshared float conv_fold[STRIPS][LANES];
 #if defined(PIE_FLAT)
@@ -64,36 +66,48 @@ groupshared int flat_n[STRIPS];
 groupshared int flat_l[STRIPS];
 #endif
 
+// Index `at` past an edge of an axis `n` long: mirrored about the edge, the
+// edge not repeated (torch's `reflect`), where `reflect` is set; else the
+// edge voxel. The host refuses a clip too small to mirror its pads; the
+// clamp keeps such a read inside the axis.
+int past_edge(int at, int n, int reflect) {
+    if (reflect != 0) {
+        at = at < 0 ? -at : 2 * (n - 1) - at;
+    }
+    return clamp(at, 0, n - 1);
+}
+
 // The input row tap `(it, ih, iw)` of output voxel `v` reads, or -1 for a
 // padded one.
 int tap_row(Clip in_, Voxel v, int it, int ih, int iw) {
     int hi = v.h * params.sh - params.ph + ih * params.dh;
     int wi = v.w * params.sw - params.pw + iw * params.dw;
-    // Past a spatial edge: the edge voxel where the axis replicates.
+    // Past a spatial edge: the edge voxel where the axis replicates, the
+    // voxel mirrored inside it where it reflects.
     if (hi < 0 || hi >= in_.h) {
-        if ((params.replicate & 2) == 0) {
+        if (((params.replicate | params.reflect) & 2) == 0) {
             return -1;
         }
-        hi = clamp(hi, 0, in_.h - 1);
+        hi = past_edge(hi, in_.h, params.reflect & 2);
     }
     if (wi < 0 || wi >= in_.w) {
-        if ((params.replicate & 4) == 0) {
+        if (((params.replicate | params.reflect) & 4) == 0) {
             return -1;
         }
-        wi = clamp(wi, 0, in_.w - 1);
+        wi = past_edge(wi, in_.w, params.reflect & 4);
     }
     int ti = v.t * params.st - params.pt + it * params.dt;
     if (ti < 0) {
-        if ((params.replicate & 1) == 0) {
+        if (((params.replicate | params.reflect) & 1) == 0) {
             return -1;
         }
-        ti = 0;
+        ti = past_edge(ti, in_.t, params.reflect & 1);
     }
     if (ti >= in_.t) {
-        if (params.causal != 0 || (params.replicate & 1) == 0) {
+        if (params.causal != 0 || ((params.replicate | params.reflect) & 1) == 0) {
             return -1;
         }
-        ti = in_.t - 1;
+        ti = past_edge(ti, in_.t, params.reflect & 1);
     }
     return ravel(in_, ti, hi, wi);
 }
@@ -105,8 +119,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int strip = tid / LANES;
     int lane = tid % LANES;
 #if defined(PIE_FLAT)
-    uint first = clip_row(group, params.row_span) * uint(STRIPS);
-    uint outputs = uint(params.rows_out) * uint(params.c_out);
+    uint first = clip_row(group, PIE_FIRE(row_span)) * uint(STRIPS);
+    uint outputs = uint(PIE_FIRE(rows_out)) * uint(params.c_out);
     if (first >= outputs) {
         return;
     }
@@ -115,8 +129,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int n = int(slot % uint(params.c_out));
     bool live = slot < outputs;
 #else
-    int row = int(clip_row(group, params.row_span));
-    if (row >= params.rows_out) {
+    int row = int(clip_row(group, PIE_FIRE(row_span)));
+    if (row >= PIE_FIRE(rows_out)) {
         return;
     }
     int n = int(group.x) * STRIPS + strip;
@@ -124,12 +138,12 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 #endif
 
     Clip og;
-    int fire_row = row + params.o_base;
-    int l = live ? clip_of(o_grid, params.clips, fire_row, og) : -1;
+    int fire_row = row + PIE_FIRE(o_base);
+    int l = live ? clip_of(o_grid, PIE_FIRE(clips), fire_row, og) : -1;
     float acc = 0.0;
     if (l >= 0 && live) {
         Clip in_ = clip_at(grid, l);
-        in_.off -= params.x_base;
+        in_.off -= PIE_FIRE(x_base);
         Voxel v = unravel(og, fire_row - og.off);
         int taps = params.kt * params.kh * params.kw;
         int plane = params.kh * params.kw;

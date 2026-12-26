@@ -21,11 +21,27 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/rope.poem", _yarn = "yarn")
 load("./lib/sizes.poem", "amended", "sized", "published")
-load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER")
+load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER", "QWEN2_SPLIT_REGEX")
 
 # Qwen 3's native context, which YaRN stretches (its card: factor 4 over
 # 32768 tokens).
 NATIVE = 32768
+
+# DeepSeek-R1-0528-Qwen3-8B's: the same vocabulary, DeepSeek's turns among
+# its specials.
+R1_0528_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151671,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = {
+        "<｜begin▁of▁sentence｜>": 151643,
+        "<｜end▁of▁sentence｜>": 151645,
+        "<think>": 151667,
+        "</think>": 151668,
+        "<｜User｜>": 151669,
+        "<｜Assistant｜>": 151670,
+    },
+)
 
 # The trunk layers the MTP head fuses.
 TAPS = [1, 17, 32]
@@ -76,7 +92,7 @@ def qwen3(c, yarn = None, drafters = None):
     `yarn` times where a factor is given;
     with the drafters `drafters` names, of those it may serve
     (`drafters_of`): all of them, one served at most, where it names none."""
-    rope_cfg = _yarn(struct(yarn = yarn), NATIVE)
+    rope_cfg = _yarn(struct(yarn = yarn), NATIVE) or getattr(c, "rope_scaling", None)
     available = drafters_of(c)
     if drafters == None:
         drafters = available
@@ -171,16 +187,37 @@ SIZES = {
 # Qwen 3 4B's 2507 releases (`Qwen/Qwen3-4B-Instruct-2507`, and the
 # Thinking one): 4B's widths turning at theta 5e6.
 SIZES["4b_2507"] = amended(SIZES["4b"], theta = 5000000.0)
+SIZES["4b_2507_thinking"] = SIZES["4b_2507"]
+
+# DeepSeek-R1-0528-Qwen3-8B (`deepseek-ai/DeepSeek-R1-0528-Qwen3-8B`): 8B
+# stretched four times over DeepSeek's tokens. Its configuration's
+# `attn_factor` is no key Transformers reads: YaRN's own factor stands.
+SIZES["r1_0528_8b"] = amended(SIZES["8b"], drafters = [], tokenizer = R1_0528_TOKENIZER, rope_scaling = _yarn(struct(yarn = 4), NATIVE))
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"0p6b": "qwen3", "14b": "qwen3", "1p7b": "qwen3", "32b": "qwen3", "4b": "qwen3", "4b_2507": "qwen3_instruct", "8b": "qwen3"}
+FORMATS = {"0p6b": "qwen3", "14b": "qwen3", "1p7b": "qwen3", "32b": "qwen3", "4b": "qwen3", "4b_2507": "qwen3_instruct", "4b_2507_thinking": "qwen3_thinking", "8b": "qwen3", "r1_0528_8b": "r1_0528"}
+
+# What each release samples by where a request says nothing
+# (`generation_config.json`), of the sizes whose release says.
+SAMPLING = {
+    "0p6b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "1p7b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "4b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "8b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "14b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "32b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "4b_2507": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "4b_2507_thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    # (its card's, its release holding no such file)
+    "r1_0528_8b": {"temperature": 0.6, "top_p": 0.95},
+}
 
 def config(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 3", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
+    return sized("Qwen 3", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
 
 def model(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
     """Qwen 3 of the size `size` names (`SIZES`), with the one drafter

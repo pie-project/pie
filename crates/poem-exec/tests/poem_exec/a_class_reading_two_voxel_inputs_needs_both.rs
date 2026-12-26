@@ -39,13 +39,19 @@ fn a_class_reading_two_voxel_inputs_needs_both() {
             .unwrap_or_else(|| panic!("one class reads both inputs: {needs:?}"))
             .clone()
     };
-    assert_eq!(both("most(32)").1, Some(VoxelNeed::PerLane(64 + 32)));
+    assert_eq!(both("most(32)").1, Some(VoxelNeed::PerLane(64 + 32, None)));
     assert_eq!(
         both("most(32, tile = 8)").1,
         Some(VoxelNeed::Tiled {
             most: 64 + 32,
             tile: 64 + 8
         })
+    );
+    // one run of a clip read in runs: both runs, of the clip beside the
+    // other's whole
+    assert_eq!(
+        both("made_for(32, of = 1000)").1,
+        Some(VoxelNeed::PerLane(64 + 32, Some(64 + 1000)))
     );
     // one stating no most leaves the class none stated: the room seats it
     assert_eq!(both("unbounded()").1, None);

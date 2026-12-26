@@ -598,14 +598,15 @@ pub(crate) static OPS: &[Op] = &[
     Op {
         module: "attn",
         name: "relative_bias",
-        params: &["table", "max_len"],
+        params: &["table", "max_len", "gate"],
         call: |a, heap| {
             let table: Value = a.next()?;
             let max_len: u32 = a.next()?;
+            let gate: Option<Value> = a.next()?;
             result(
                 heap,
                 dsl_try("attn.relative_bias", || {
-                    ops::attn::relative_bias(&table, max_len)
+                    ops::attn::relative_bias(&table, max_len, gate.as_ref())
                 })?,
             )
         },

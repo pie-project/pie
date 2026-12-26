@@ -286,13 +286,15 @@ fn defer_attachments(
                                 },
                             )
                             .collect();
-                        if let Some((seat, at, width, output)) = shell.pixels_row(landed, lane) {
+                        if let Some((seat, at, width, dtype, output)) =
+                            shell.pixels_row(landed, lane)
+                        {
                             seats.push(crate::guest::run::Readout {
                                 output,
                                 seat,
                                 at,
                                 width,
-                                dtype: eta_ir::Dtype::Bf16,
+                                dtype,
                             });
                         }
                         seats

@@ -176,16 +176,19 @@ def checkpoints_of(c):
     first_mla_ix = "layers.{}.self_attn.indexer.wq_b.weight".format(c.full_attn_every - 1)
     # The release's first layer is a KDA one, as no other family's is.
     kda = "layers.0.self_attn.f_a_proj.weight"
+    states = {"text_config.rms_norm_eps": c.norm_eps}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda chk: has("language_model.model." + kda) and (has("language_model.model." + first_mla_ix) == has_dsa),
             extra = lambda b, s: _huggingface(reads(b), c, s, "language_model.model.", "language_model.lm_head.weight"),
         ),
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda chk: has("model." + kda) and (has("model." + first_mla_ix) == has_dsa),
             extra = lambda b, s: _huggingface(reads(b), c, s, "model.", "lm_head.weight"),
         ),

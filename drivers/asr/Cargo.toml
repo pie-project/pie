@@ -12,3 +12,4 @@ inferlet = { path = "../../crates/inferlet" }
 compat = { path = "../compat" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+unicode-normalization = "0.1"

@@ -5,9 +5,9 @@ const VOCAB: u32 = 1024;
 
 const HIDDEN: u64 = 512;
 
-const Q4_K: Dtype = Dtype::U4g32k;
+const Q2_K: Dtype = Dtype::U2g16k;
 
-const Q6_K: Dtype = Dtype::I6g16k;
+const Q3_K: Dtype = Dtype::I3g16k;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Arm {
@@ -24,7 +24,7 @@ struct Micro {
 impl Micro {
     fn new(arm: Arm) -> Micro {
         let (proj, head) = match arm {
-            Arm::Stored => (Q4_K, Q6_K),
+            Arm::Stored => (Q2_K, Q3_K),
             Arm::Decoded => (Dtype::Bf16, Dtype::Bf16),
         };
         Micro {
@@ -64,10 +64,10 @@ fn a_stored_declaration_interns_one_byte_rectangle() {
             .find(|p| p.name == name)
             .unwrap_or_else(|| panic!("the trace interns `{name}`"))
     };
-    assert_eq!(plane("proj").shape, vec![HIDDEN, 288]);
-    assert_eq!(plane("proj").dtype, Q4_K);
-    assert_eq!(plane("lm_head").shape, vec![u64::from(VOCAB), 420]);
-    assert_eq!(plane("lm_head").dtype, Q6_K);
+    assert_eq!(plane("proj").shape, vec![HIDDEN, 168]);
+    assert_eq!(plane("proj").dtype, Q2_K);
+    assert_eq!(plane("lm_head").shape, vec![u64::from(VOCAB), 220]);
+    assert_eq!(plane("lm_head").dtype, Q3_K);
     assert_eq!(stored.params.len(), 3, "three planes for three weights");
 
     let (_, decoded) = trace(Arm::Decoded);

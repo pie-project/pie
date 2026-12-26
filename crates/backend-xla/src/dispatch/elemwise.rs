@@ -116,10 +116,59 @@ impl Run<'_> {
 
     fn elemwise(&mut self, op: &Elemwise) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
-            // A rotation at its own frequencies (a checkpoint's rope scaling) is
-            // served on CUDA.
-            Elemwise::Rope { freqs: Some(_), .. } => {
-                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            // A rotation at its own frequencies (a checkpoint's rope scaling).
+            Elemwise::Rope {
+                q,
+                k,
+                positions,
+                head_dim,
+                freqs: Some(freqs),
+                turn,
+                ..
+            } => {
+                let (span, interleaved, sections) = match (turn, k) {
+                    (poem_ir::Turn::Full { interleaved, .. }, Some(_)) => {
+                        (*head_dim / 2, *interleaved, None)
+                    }
+                    (poem_ir::Turn::Partial { span, .. }, _) => (*span, false, None),
+                    (
+                        poem_ir::Turn::Mrope {
+                            sections,
+                            form: MropeForm::Interleaved,
+                            rotary_dim,
+                            ..
+                        },
+                        Some(_),
+                    ) => (*rotary_dim / 2, false, Some(*sections)),
+                    _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+                };
+                crate::lower::lower(self.ctx(), |l| {
+                    let planes: Vec<_> = std::iter::once(*q).chain(*k).collect();
+                    let mut xs = Vec::with_capacity(planes.len());
+                    for &v in &planes {
+                        xs.push(l.read(self.tensor(v))?);
+                    }
+                    let positions_v = l.read(self.tensor(*positions))?;
+                    let vs = elemwise::rope::stated(
+                        l.f(),
+                        &xs,
+                        positions_v,
+                        elemwise::rope::Pairs {
+                            head_dim: *head_dim,
+                            span,
+                            interleaved,
+                            sections,
+                        },
+                        &freqs.inv_freq,
+                        freqs.mscale,
+                    )?;
+                    for (&v, out) in planes.iter().zip(vs) {
+                        if let Some(out) = out {
+                            l.land(self.tensor(v), out)?;
+                        }
+                    }
+                    Ok(())
+                })
             }
             Elemwise::RelativeBucketBias {
                 embedding,
@@ -162,41 +211,31 @@ impl Run<'_> {
                     poem_ir::Dtype::U32 => Elem::U32,
                     _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
-                let bcast = |f: &mut crate::lower::stablehlo::hlo::Func,
-                             v: crate::lower::stablehlo::hlo::Val|
-                 -> Result<
-                    crate::lower::stablehlo::hlo::Val,
-                    crate::lower::stablehlo::Error,
-                > {
-                    let v = f.convert(v, Elem::F32);
-                    let d = f.dims(v).to_vec();
-                    if d == [rows, width] {
-                        Ok(v)
-                    } else if d == [rows, 1] {
-                        let s = f.reshape(v, &[rows])?;
-                        f.broadcast(s, &[rows, width], &[0]).map_err(Into::into)
-                    } else if d == [rows] {
-                        f.broadcast(v, &[rows, width], &[0]).map_err(Into::into)
-                    } else if d == [width] {
-                        f.broadcast(v, &[rows, width], &[1]).map_err(Into::into)
-                    } else if d == [1, width] {
-                        let s = f.reshape(v, &[width])?;
-                        f.broadcast(s, &[rows, width], &[1]).map_err(Into::into)
-                    } else if d == [1] || d == [1, 1] {
-                        let s = f.reshape(v, &[])?;
-                        f.splat(s, &[rows, width]).map_err(Into::into)
-                    } else if d.len() == 2 && d[0] == rows && d[1] > 0 && width % d[1] == 0 {
-                        let g = d[1];
-                        let rep = width / g;
-                        let r = f.reshape(v, &[rows, g, 1])?;
-                        let b = f.broadcast(r, &[rows, g, rep], &[0, 1])?;
-                        f.reshape(b, &[rows, width]).map_err(Into::into)
-                    } else {
-                        Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
-                    }
+                // An operand declared `[n]` runs along the columns: told by
+                // its declaration, not by its handle (`elemwise::spread`).
+                let along_columns = |v: ValueId| match &self.values()[v.0 as usize].ty {
+                    poem_ir::Ty::Tensor { shape, .. } => match shape.as_slice() {
+                        [poem_ir::Dim::Const(n)] => i64::try_from(*n).ok(),
+                        _ => None,
+                    },
+                    poem_ir::Ty::Struct(_) => None,
                 };
-                let a = bcast(l.f(), x_v)?;
-                let b = bcast(l.f(), y_v)?;
+                let a = elemwise::spread::spread(
+                    l.f(),
+                    x_v,
+                    rows,
+                    width,
+                    along_columns(*x),
+                    op.name(),
+                )?;
+                let b = elemwise::spread::spread(
+                    l.f(),
+                    y_v,
+                    rows,
+                    width,
+                    along_columns(*y),
+                    op.name(),
+                )?;
                 let res = match binary {
                     poem_ir::BinaryOp::Add => l.f().add(a, b)?,
                     poem_ir::BinaryOp::Sub => l.f().sub(a, b)?,

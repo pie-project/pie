@@ -158,6 +158,7 @@ impl Variant {
                             .control("\n\n")
                             .span(span(spans, skipped + at, *i))
                             .control("\n\n"),
+                        Part::Audio(_) => &mut p,
                     };
                 }
             }
@@ -262,6 +263,7 @@ impl Variant {
                         empty = false;
                         p.span(span(spans, skipped + at, *i));
                     }
+                    Part::Audio(_) => {}
                 }
             }
 
@@ -362,7 +364,7 @@ fn system_text(m: &Message) -> String {
     }
     let texts = m.parts.iter().filter_map(|part| match part {
         Part::Text(text) => Some(format!("{} ", text.trim())),
-        Part::Image(_) => None,
+        Part::Image(_) | Part::Audio(_) => None,
     });
     texts.collect()
 }

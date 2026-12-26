@@ -29,6 +29,10 @@ pub struct Window {
     pub patch: MaskSpan,
 
     pub voxel: MaskSpan,
+
+    /// The token rows it reads: `span`'s, or a region's on another axis
+    /// ([`fallback::token_reach`]).
+    pub tokens: MaskSpan,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +154,7 @@ pub const CARRIES: fallback::Carries = fallback::Carries {
 fn seat(windows: &mut Vec<Window>, window: Window) -> u32 {
     let same = |held: &Window| {
         held.span == window.span
+            && [held.patch, held.voxel, held.tokens] == [window.patch, window.voxel, window.tokens]
             && held.pass == window.pass
             && held.passes == window.passes
             && held.gathered.as_ref().map(|g| &g.runs) == window.gathered.as_ref().map(|g| &g.runs)
@@ -234,13 +239,15 @@ fn gather_of(runs: &[MaskSpan], indptr_host: &[i32], copies: Copies<'_>) -> Wind
         })
         .collect();
 
+    let span = MaskSpan {
+        row_offset: 0,
+        rows: rows_host.len() as u32,
+        lane_offset: 0,
+        lanes: lanes.len() as u32,
+    };
     Window {
-        span: MaskSpan {
-            row_offset: 0,
-            rows: rows_host.len() as u32,
-            lane_offset: 0,
-            lanes: lanes.len() as u32,
-        },
+        span,
+        tokens: span,
         indptr_host: bounds,
         indptr: Tensor::new(NIL, 0, 1, Dtype::I32),
         indptr_at: 0,
@@ -292,37 +299,27 @@ impl Windows {
                 poem_ir::RowAxis::Voxels => voxels.spans_into(&region.mask, &mut spans),
             }
 
-            let voxel = match voxels.span(&region.mask) {
-                Ok(span) => span.unwrap_or_default(),
-                Err(runs) => {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs,
-                        promised: None,
-                    });
-                }
-            };
+            let voxel = fallback::side_span(trace, voxels, region, poem_ir::RowAxis::Voxels)
+                .map_err(|runs| Fault::Fragmented {
+                    region: at as u32,
+                    runs,
+                    promised: None,
+                })?;
 
-            let patch = match patches.span(&region.mask) {
-                Ok(span) => span.unwrap_or_default(),
-                Err(runs) => {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs,
-                        promised: None,
-                    });
-                }
-            };
+            let patch = fallback::side_span(trace, patches, region, poem_ir::RowAxis::Patches)
+                .map_err(|runs| Fault::Fragmented {
+                    region: at as u32,
+                    runs,
+                    promised: None,
+                })?;
 
-            if spans.len() > 1 {
-                let bound = fallback::bound(compiled, axis, &region.mask);
-                if fallback::promised(compiled, axis, region) || spans.len() > bound as usize {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs: spans.len(),
-                        promised: fallback::promised(compiled, axis, region).then_some(bound),
-                    });
-                }
+            if let Some(promised) = fallback::own_runs_refused(compiled, axis, region, spans.len())
+            {
+                return Err(Fault::Fragmented {
+                    region: at as u32,
+                    runs: spans.len(),
+                    promised,
+                });
             }
 
             if spans.is_empty() {
@@ -356,10 +353,13 @@ impl Windows {
                 }
                 (capped, 1)
             };
+            let reach = (axis != poem_ir::RowAxis::Tokens)
+                .then(|| fallback::token_reach(classes, &region.mask));
             of_region.push((runs.len() as u32, spans.len() as u32));
             for (i, &span) in spans.iter().enumerate() {
                 let window = Window {
                     span,
+                    tokens: reach.unwrap_or(span),
                     indptr_host: match axis {
                         poem_ir::RowAxis::Tokens if capped => vec![0, span.rows as i32],
                         poem_ir::RowAxis::Tokens => rebase(indptr_host, span)?,
@@ -430,7 +430,7 @@ impl Windows {
             Ok(Tensor::new(cut, rows, 1, Dtype::I32))
         };
         for window in &mut self.windows {
-            window.indptr_at = u32::try_from(at / 4).unwrap_or(u32::MAX);
+            window.indptr_at = crate::inputs::count("window table words", at / 4)?;
             window.indptr = take(&mut at, &window.indptr_host)?;
             let Some(gathered) = &mut window.gathered else {
                 continue;

@@ -2,6 +2,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
+use checkpoint::file::serve::Piece;
+#[cfg(not(target_arch = "wasm32"))]
+use checkpoint::file::serve::{Artifact, FirstReads, is_artifact};
 use checkpoint::plan::{LoadPlan, StorageInstr};
 use engine::load::Tiers;
 use poem_ir::{Def, Operation, Trace, ValueId};
@@ -30,6 +33,9 @@ fn copy_threads() -> usize {
 pub struct Mapping {
     /// Each mapped checkpoint file, by its id in the streaming plan.
     maps: BTreeMap<u32, memmap2::Mmap>,
+    /// What checks the bytes the weight cache's slots are filled with, of
+    /// the file that states its blocks' digests (a `.zt` artifact).
+    reads: Option<(u32, std::sync::Mutex<FirstReads>)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -69,6 +75,18 @@ impl Mapping {
     pub fn release(&self) {
         match self.never {}
     }
+
+    pub fn first_read<T>(
+        &self,
+        _pieces: &[(u32, Piece)],
+        _read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        match self.never {}
+    }
+
+    pub fn missed(&self, _pieces: &[(u32, Piece)]) -> Result<()> {
+        match self.never {}
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,6 +100,7 @@ impl Mapping {
         used: &std::collections::BTreeSet<u32>,
     ) -> Result<Mapping> {
         let mut maps = BTreeMap::new();
+        let mut reads = None;
         for decl in files.iter().filter(|decl| used.contains(&decl.id.0)) {
             let path = std::path::Path::new(&decl.path);
             let path = if path.is_absolute() {
@@ -90,8 +109,47 @@ impl Mapping {
                 snapshot.join(path)
             };
             maps.insert(decl.id.0, Mapping::map(&path)?);
+            if is_artifact(&path) {
+                let artifact = std::sync::Arc::new(Artifact::open(&path)?);
+                // Its reads are named by their places in the file.
+                let first = FirstReads::of(artifact, 0);
+                reads = Some((decl.id.0, std::sync::Mutex::new(first)));
+            }
         }
-        Ok(Mapping { maps })
+        Ok(Mapping { maps, reads })
+    }
+
+    /// Runs `read`, which copies `pieces` (each in its file) out of the
+    /// mapping, and beside it checks the artifact's blocks they lie in that
+    /// were not yet.
+    pub fn first_read<T>(
+        &self,
+        pieces: &[(u32, Piece)],
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let Some((file, first)) = &self.reads else {
+            return read();
+        };
+        let mine = pieces.iter().filter(|(of, ..)| of == file);
+        first.lock().expect("lock poisoned").beside(
+            mine.map(|&(_, piece)| piece),
+            read,
+            Fault::Residency,
+        )
+    }
+
+    /// Checks the artifact's blocks `pieces` lie in that were not yet, before
+    /// a fire stages them: those it may wait on ([`FirstReads::missed`]).
+    pub fn missed(&self, pieces: &[(u32, Piece)]) -> Result<()> {
+        let Some((file, first)) = &self.reads else {
+            return Ok(());
+        };
+        let mine = pieces.iter().filter(|(of, _)| of == file);
+        first
+            .lock()
+            .expect("lock poisoned")
+            .missed(mine.map(|&(_, piece)| piece))
+            .map_err(Fault::Residency)
     }
 
     fn map(path: &std::path::Path) -> Result<memmap2::Mmap> {
@@ -146,6 +204,9 @@ impl Mapping {
             // SAFETY: a read-only private file mapping; dropping its pages
             // makes the next read fault them back in from the file, unchanged.
             let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+        if let Some((_, first)) = &self.reads {
+            first.lock().expect("lock poisoned").let_go();
         }
     }
 }
@@ -235,6 +296,33 @@ impl HostPlane {
         end: u64,
         mut put: impl FnMut(u64, &[u8]),
     ) -> Result<()> {
+        self.pieces(start, end, |rel, (file, Piece { at, bytes, .. })| {
+            let bytes = map.bytes(file, at, bytes).ok_or(Fault::Ceiling {
+                what: "bytes of the mapped checkpoint",
+                need: at + bytes,
+                have: map.len(file),
+            })?;
+            put(rel, bytes);
+            Ok(())
+        })
+    }
+
+    /// Adds where rows `rows` lie, each piece in its file.
+    pub fn locate(&self, rows: std::ops::Range<u64>, into: &mut Vec<(u32, Piece)>) -> Result<()> {
+        self.pieces(rows.start * self.per, rows.end * self.per, |_, piece| {
+            into.push(piece);
+            Ok(())
+        })
+    }
+
+    /// Where the plane's bytes `[start, end)` lie, each contiguous piece
+    /// in its file, handed to `put` with its place past `start`.
+    fn pieces(
+        &self,
+        start: u64,
+        end: u64,
+        mut put: impl FnMut(u64, (u32, Piece)) -> Result<()>,
+    ) -> Result<()> {
         let mut at = start;
         let first = self.runs.partition_point(|run| run.virt + run.len <= at);
         for run in &self.runs[first..] {
@@ -244,12 +332,12 @@ impl HostPlane {
                 }
                 let (src, avail) = run.at(at);
                 let take = avail.min(end - at);
-                let bytes = map.bytes(run.file, src, take).ok_or(Fault::Ceiling {
-                    what: "bytes of the mapped checkpoint",
-                    need: src + take,
-                    have: map.len(run.file),
-                })?;
-                put(at - start, bytes);
+                let piece = Piece {
+                    at: src,
+                    bytes: take,
+                    cut: run.block < run.pitch,
+                };
+                put(at - start, (run.file, piece))?;
                 at += take;
             }
             if at >= end || run.virt > at {

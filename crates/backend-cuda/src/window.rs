@@ -275,6 +275,42 @@ pub(crate) fn copyable(trace: &Trace, region: &Region) -> bool {
     poem_compiler::copy::carried(trace, region.nodes.clone(), CARRIES)
 }
 
+/// Whether every region of `compiled` windows over `tables`: its mask in one
+/// run of each side axis it reads ([`fallback::side_span`]), and in no more
+/// runs of its own than it may take ([`fallback::own_runs_refused`]), the
+/// checks [`Windows::of`] makes, asked before a fire seats anything. A
+/// refusal names the classes that break the run ([`fallback::breaking`]).
+pub(crate) fn lays_whole(
+    trace: &Trace,
+    compiled: &CompiledModel,
+    tables: poem_ir::PerAxis<&WindowTable>,
+) -> Result<()> {
+    let mut spans: Vec<MaskSpan> = Vec::new();
+    for (at, region) in compiled.template().iter().enumerate() {
+        let own = compiled.axis_of(at);
+        let refused = |axis: poem_ir::RowAxis, runs: usize, promised: Option<u32>| {
+            Err(Fault::Fragmented {
+                region: at as u32,
+                runs,
+                promised,
+                classes: fallback::breaking(tables[axis], &region.mask),
+                lanes: Vec::new(),
+            })
+        };
+        for side in [poem_ir::RowAxis::Patches, poem_ir::RowAxis::Voxels] {
+            if let Err(runs) = fallback::side_runs(trace, tables[side], region, side, &mut spans) {
+                return refused(side, runs, None);
+            }
+        }
+        tables[own].spans_into(&region.mask, &mut spans);
+        let runs = spans.len();
+        if let Some(promised) = fallback::own_runs_refused(compiled, own, region, runs) {
+            return refused(own, runs, promised);
+        }
+    }
+    Ok(())
+}
+
 impl Windows {
     pub fn of(
         trace: &Trace,
@@ -339,34 +375,30 @@ impl Windows {
             };
             step_regime.push(regime);
             tables[axis].spans_into(&region.mask, &mut spans);
-            let patch = match tables[poem_ir::RowAxis::Patches].span(&region.mask) {
-                Ok(span) => span.unwrap_or_default(),
-                Err(runs) => {
-                    return Err(Fault::Fragmented {
+            let side = |axis: poem_ir::RowAxis| {
+                fallback::side_span(trace, tables[axis], region, axis).map_err(|runs| {
+                    Fault::Fragmented {
                         region: at as u32,
                         runs,
                         promised: None,
-                    });
-                }
+                        classes: fallback::breaking(tables[axis], &region.mask),
+                        lanes: Vec::new(),
+                    }
+                })
             };
-            let voxel = match tables[poem_ir::RowAxis::Voxels].span(&region.mask) {
-                Ok(span) => span.unwrap_or_default(),
-                Err(runs) => {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs,
-                        promised: None,
-                    });
-                }
-            };
+            let patch = side(poem_ir::RowAxis::Patches)?;
+            let voxel = side(poem_ir::RowAxis::Voxels)?;
             let mut segments_host: Vec<i32> = Vec::new();
             if spans.len() > 1 {
-                let bound = fallback::bound(compiled, axis, &region.mask);
-                if fallback::promised(compiled, axis, region) || spans.len() > bound as usize {
+                if let Some(promised) =
+                    fallback::own_runs_refused(compiled, axis, region, spans.len())
+                {
                     return Err(Fault::Fragmented {
                         region: at as u32,
                         runs: spans.len(),
-                        promised: fallback::promised(compiled, axis, region).then_some(bound),
+                        promised,
+                        classes: fallback::breaking(tables[axis], &region.mask),
+                        lanes: Vec::new(),
                     });
                 }
                 if fallback::grouped(compiled, axis, region.nodes.clone()) {

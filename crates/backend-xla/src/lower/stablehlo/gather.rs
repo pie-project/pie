@@ -711,6 +711,71 @@ pub fn split_q_gate(
     Ok((qv, gv))
 }
 
+/// A packed row of `heads[0]` query heads and `heads[1]` key and value
+/// heads (`[q | k | v]`, each head's columns contiguous; queries and keys
+/// `widths[0]` wide, values `widths[1]`) cut into `q`, `k` and `v` of
+/// `head_dim`-wide heads, each head zero past its own width.
+#[allow(clippy::too_many_arguments)]
+pub fn split_qkv_padded(
+    f: &mut Func,
+    packed: Operand,
+    heads: [u32; 2],
+    widths: [u32; 2],
+    head_dim: u32,
+    q: Landing,
+    k: Landing,
+    v: Landing,
+) -> Result<(Val, Val, Val), Error> {
+    const OP: &str = "gather.split_qkv_padded";
+    nonzero(OP, "the head width", head_dim)?;
+    if widths.iter().any(|&w| w == 0 || w > head_dim) {
+        return Err(refuse(
+            OP,
+            format!("head widths {widths:?} are not within the {head_dim}-wide heads they fill"),
+        ));
+    }
+    let [qh, kvh] = heads.map(u64::from);
+    let [wk, wv] = widths.map(u64::from);
+    let keys = (qh + kvh) * wk;
+    if u64::from(packed.width) != keys + kvh * wv {
+        return Err(refuse(
+            OP,
+            format!(
+                "the packed row is {} wide, and {qh} query and {kvh} kv heads of {wk} (values \
+                 {wv}) are {}",
+                packed.width,
+                keys + kvh * wv
+            ),
+        ));
+    }
+    let d = u64::from(head_dim);
+    for (t, n) in [(q, qh), (k, kvh), (v, kvh)] {
+        same_dtype(OP, packed, t)?;
+        if u64::from(t.width) != n * d || t.rows != packed.rows {
+            return Err(refuse(
+                OP,
+                format!(
+                    "a landing of {} rows by {} is not {n} heads of {d}",
+                    t.rows, t.width
+                ),
+            ));
+        }
+    }
+    let rows = i64::from(packed.rows);
+    let zero = f.const_f(elem_of(OP, packed.dtype)?, 0.0, &[]);
+    let cut = |f: &mut Func, at: u64, n: u64, w: u64| -> Result<Val, Error> {
+        let (at, n, w, d) = (at as i64, n as i64, w as i64, d as i64);
+        let block = f.slice_axis(packed.val, 1, at, at + n * w)?;
+        let block = f.reshape(block, &[rows, n, w])?;
+        let block = f.pad(block, zero, &[0, 0, 0], &[0, 0, d - w], &[0, 0, 0])?;
+        Ok(f.reshape(block, &[rows, n * d])?)
+    };
+    let qv = cut(f, 0, qh, wk)?;
+    let kv = cut(f, qh * wk, kvh, wk)?;
+    let vv = cut(f, keys, kvh, wv)?;
+    Ok((qv, kv, vv))
+}
+
 pub fn split_rows(
     f: &mut Func,
     x: Operand,
@@ -779,6 +844,56 @@ pub fn concat_cols(f: &mut Func, xs: &[Operand], y: Landing) -> Result<Val, Erro
     }
     let vals: Vec<Val> = xs.iter().map(|x| x.val).collect();
     Ok(f.concat(&vals, 1)?)
+}
+
+/// Each row of `x`, read as `dims`, with its axes in the order `perm` states:
+/// axis `i` of the result is axis `perm[i]` of the row.
+pub fn transpose(
+    f: &mut Func,
+    x: Operand,
+    dims: &[u32],
+    perm: &[u8],
+    y: Landing,
+) -> Result<Val, Error> {
+    const OP: &str = "gather.transpose";
+    same_dtype(OP, x, y)?;
+    if dims.is_empty() || dims.len() > 4 {
+        return Err(refuse(
+            OP,
+            format!(
+                "a row of {} axes, and 1 to 4 are transposed here",
+                dims.len()
+            ),
+        ));
+    }
+    let mut axes = perm.to_vec();
+    axes.sort_unstable();
+    if axes.len() != dims.len() || axes.iter().enumerate().any(|(i, &p)| i != usize::from(p)) {
+        return Err(refuse(
+            OP,
+            format!("{perm:?} is no order of a row's {} axes", dims.len()),
+        ));
+    }
+    let held: u64 = dims.iter().map(|&d| u64::from(d)).product();
+    if held != u64::from(x.width) || (y.rows, y.width) != (x.rows, x.width) {
+        return Err(refuse(
+            OP,
+            format!(
+                "{dims:?} hold {held} values, the source is {}x{} and the landing {}x{}",
+                x.rows, x.width, y.rows, y.width
+            ),
+        ));
+    }
+    let rows = i64::from(x.rows);
+    let shape: Vec<i64> = (std::iter::once(rows))
+        .chain(dims.iter().map(|&d| i64::from(d)))
+        .collect();
+    let order: Vec<i64> = (std::iter::once(0))
+        .chain(perm.iter().map(|&p| i64::from(p) + 1))
+        .collect();
+    let v = f.reshape(x.val, &shape)?;
+    let v = f.transpose(v, &order)?;
+    Ok(f.reshape(v, &[rows, i64::from(x.width)])?)
 }
 
 /// `y = x[:, offset .. offset + width]` over `y`'s rows.

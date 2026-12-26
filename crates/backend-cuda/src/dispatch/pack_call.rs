@@ -111,7 +111,97 @@ pub(crate) fn conv_call(op: &Conv, _rows: &dyn Fn(ValueId) -> u32) -> Option<Bou
                 BoundAttr::Bool(*keep_first_frame),
             ],
         ),
-        _ => return None,
+        Conv::PixelShuffle {
+            x,
+            grid,
+            r,
+            trim_t,
+            y_grid,
+            y,
+        } => (
+            "conv.pixel_shuffle",
+            vec![*x, *grid, *y_grid],
+            vec![*y],
+            [r[0], r[1], r[2], *trim_t].map(BoundAttr::U32).into(),
+        ),
+        Conv::PixelUnshuffle {
+            x,
+            grid,
+            r,
+            y_grid,
+            y,
+        } => (
+            "conv.pixel_unshuffle",
+            vec![*x, *grid, *y_grid],
+            vec![*y],
+            r.map(BoundAttr::U32).into(),
+        ),
+        Conv::AvgDown {
+            x,
+            grid,
+            factor,
+            group,
+            y_grid,
+            y,
+        } => (
+            "conv.avg_down",
+            vec![*x, *grid, *y_grid],
+            vec![*y],
+            [factor[0], factor[1], factor[2], *group]
+                .map(BoundAttr::U32)
+                .into(),
+        ),
+        Conv::ResizeBilinear {
+            x,
+            grid,
+            align_corners,
+            y_grid,
+            y,
+        } => (
+            "conv.resize_bilinear",
+            vec![*x, *grid, *y_grid],
+            vec![*y],
+            vec![BoundAttr::Bool(*align_corners)],
+        ),
+        Conv::MaxDown {
+            x,
+            grid,
+            factor,
+            y_grid,
+            y,
+        } => (
+            "conv.max_down",
+            vec![*x, *grid, *y_grid],
+            vec![*y],
+            factor.map(BoundAttr::U32).into(),
+        ),
+        Conv::Windows {
+            x,
+            grid,
+            tiling,
+            y,
+            indptr,
+        } => (
+            "conv.windows",
+            vec![*x, *grid],
+            vec![*y, *indptr],
+            tiling.size.map(BoundAttr::U32).into(),
+        ),
+        Conv::Unwindows { x, grid, tiling, y } => (
+            "conv.unwindows",
+            vec![*x, *grid],
+            vec![*y],
+            tiling.size.map(BoundAttr::U32).into(),
+        ),
+        // Each has a kernel of its own past what its pack declines, or states
+        // a call its rows cannot make a pack decline: named, so an op added
+        // is one or the other.
+        Conv::Grid { .. }
+        | Conv::Conv3d { .. }
+        | Conv::CacheStore { .. }
+        | Conv::Patchify { .. }
+        | Conv::Unpatchify { .. }
+        | Conv::Cells { .. } => return None,
     };
     Some(call(symbol, ins, outs, attrs))
 }

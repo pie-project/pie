@@ -1573,7 +1573,7 @@ impl Prepared {
     /// Whether this stage reads output `name` at `lane` (what
     /// [`Self::bind_output`] would bind), without binding it.
     #[must_use]
-    pub fn reads_output(&self, name: &str, lane: u32) -> bool {
+    pub fn reads_output(&self, name: &str, lane: u32, row_a_lane: bool) -> bool {
         let Some(named) = self.names.iter().position(|named| named == name) else {
             return false;
         };
@@ -1581,7 +1581,8 @@ impl Prepared {
         match self.reads.get(slot).copied().flatten() {
             Some(_) => true,
             None => {
-                self.reads.get(named).copied().flatten().is_some()
+                row_a_lane
+                    && self.reads.get(named).copied().flatten().is_some()
                     && (lane > 0 && lane < self.read_rows[named])
             }
         }
@@ -1598,6 +1599,7 @@ impl Prepared {
         width: u32,
         stride: u32,
         rows_held: u32,
+        row_a_lane: bool,
     ) -> Result<bool> {
         let Some(named) = self.names.iter().position(|named| named == name) else {
             return Ok(false);
@@ -1606,7 +1608,9 @@ impl Prepared {
         let (read, first) = match self.reads.get(slot).copied().flatten() {
             Some(read) => (read, slot),
             None => match self.reads.get(named).copied().flatten() {
-                Some(read) if lane > 0 && lane < self.read_rows[named] => (read, named),
+                Some(read) if row_a_lane && lane > 0 && lane < self.read_rows[named] => {
+                    (read, named)
+                }
                 _ => return Ok(false),
             },
         };
@@ -1657,6 +1661,17 @@ impl Prepared {
         self.seat_rows(first)?;
         self.regroup()?;
         Ok(true)
+    }
+
+    /// Whether this stage reads output `name` at a lane past 0: its lanes'
+    /// own rows, so that no lane's is a row of another's read.
+    #[must_use]
+    pub fn reads_apart(&self, name: &str) -> bool {
+        let Some(named) = self.names.iter().position(|named| named == name) else {
+            return false;
+        };
+        let lanes = self.reads.iter().skip(named);
+        (lanes.step_by(self.output_slots.max(1) as usize).skip(1)).any(Option::is_some)
     }
 
     /// Whether this stage's lane-0 read of output `name` covers the row of
@@ -1716,8 +1731,14 @@ impl Prepared {
     }
 
     /// The row seats of the lane-0 read at `first`, by row; empty where
-    /// its rows lie one after another from lane 0's seat.
+    /// its rows lie one after another from lane 0's seat, as they do where
+    /// lane 0 holds every row read: they are its own, and no other lane's
+    /// seat is a row of them.
     fn rows_of(&self, first: usize) -> Vec<(u32, &Slot)> {
+        let zero = self.outputs.get(first).and_then(Option::as_ref);
+        if zero.is_some_and(|zero| zero.rows_held >= self.read_rows[first]) {
+            return Vec::new();
+        }
         self.row_seats
             .range((first, 0)..(first + 1, 0))
             .map(|(&(_, row), seat)| (row, seat))

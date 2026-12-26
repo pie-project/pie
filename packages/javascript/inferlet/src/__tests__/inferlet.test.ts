@@ -10,9 +10,10 @@ import * as model from '../model.js';
 import * as tokenizer from '../tokenizer.js';
 import * as session from '../session.js';
 import * as chat from '../chat.js';
+import * as media from '../media.js';
 import * as inferlet from '../index.js';
 import { Channel, ForwardPass, Pipeline, Port, WorkingSet, dtype } from '../eta/index.js';
-import { ForwardPassStub, modelStub, sessionSpy, tokenIds, tokenizers } from './stubs.js';
+import { ForwardPassStub, WorkingSetStub, modelStub, sessionSpy, tokenIds, tokenizers } from './stubs.js';
 
 describe('package surface', () => {
   it('exports only the live modules', () => {
@@ -279,6 +280,18 @@ describe('eta state binding', () => {
     const fwd = new ForwardPass();
     fwd.checkpoints([16, 32]);
     expect(stub(fwd).checkpointSlots).toEqual([16, 32]);
+  });
+
+  it('holds a clip heard by what heard it', () => {
+    const [clip, how] = [media.Audio.decode(new Uint8Array([1])), new Uint8Array([9])];
+    const [fwd, ws] = [new ForwardPass(), new WorkingSet()];
+    fwd.heard(clip, 4, how);
+    expect(stub(fwd).heardClip).toEqual([0, clip.handle, 4, how]);
+    expect(ws.hold(new Pipeline(), [[1, 2], { clip, rows: 9, switches: [['reading', 'speech']], how }])).toBe(7);
+    expect((ws.ws as unknown as WorkingSetStub).asked).toEqual([
+      { tag: 'tokens', val: Uint32Array.from([1, 2]) },
+      { tag: 'heard', val: { clip: clip.handle, rows: 9, switches: [['reading', 'speech']], how } },
+    ]);
   });
 });
 

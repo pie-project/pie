@@ -84,12 +84,12 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     auth_token_file: Option<PathBuf>,
 
-    /// Device memory budget in bytes, overriding `[engine.memory] budget_device`.
-    #[arg(long, value_name = "BYTES")]
+    /// Device memory budget (`6GiB`, or bytes), overriding `[engine.memory] budget_device`.
+    #[arg(long, value_name = "SIZE", value_parser = cli::byte_size)]
     budget_device: Option<u64>,
 
-    /// Pinned host KV budget in bytes, overriding `[engine.memory] budget_host`.
-    #[arg(long, value_name = "BYTES")]
+    /// Pinned host KV budget (`6GiB`, or bytes), overriding `[engine.memory] budget_host`.
+    #[arg(long, value_name = "SIZE", value_parser = cli::byte_size)]
     budget_host: Option<u64>,
 
     /// Yield ratio (`0.0..=1.0`), overriding `[engine.memory] yield`.

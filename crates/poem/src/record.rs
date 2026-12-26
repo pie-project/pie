@@ -274,6 +274,11 @@ impl Recorder {
         }
     }
 
+    /// The type of the value `id`.
+    pub(crate) fn type_of(&self, id: ValueId) -> Ty {
+        self.inner.borrow().values[id.0 as usize].ty.clone()
+    }
+
     pub fn push(&self, op: impl Primitive, ins: &[&Value]) {
         let op = op.into();
         let cond = if joins_arms(&op) {
@@ -581,6 +586,14 @@ impl Recorder {
             },
         });
         ValueId((p.values.len() - 1) as u32)
+    }
+
+    /// The patch token grid `id` cuts its clips by, where it is one.
+    pub fn token_patch(&self, id: ValueId) -> Option<[u32; 3]> {
+        match self.inner.borrow().values.get(id.0 as usize)?.def {
+            Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
+            _ => None,
+        }
     }
 
     pub fn input(&self, which: RuntimeInput, ty: Ty) -> Value {

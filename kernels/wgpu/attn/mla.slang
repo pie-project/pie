@@ -11,7 +11,9 @@
 // and out of the reading. Without a prologue define, the attention: one
 // 32-lane workgroup a (head, row), causal over the request's pages or, with
 // `PIE_SELECTED`, over the keys a selection row names; scores reduce through
-// workgroup memory, no subgroup operation.
+// workgroup memory, no subgroup operation. `PIE_RING`: a windowed layer's
+// keys, where its lane's ring, buffer and fire slots hold them
+// (`attn/sdpa.slang`).
 
 float2 word_pair(uint w) {
     return float2(bf16_to_f32(w & 0xffffu), bf16_to_f32(w >> 16));
@@ -30,7 +32,7 @@ struct Params {
     int src_row_stride;
     float eps;
 };
-PIE_PARAMS(4, Params, params);
+PIE_PARAMS_FIRED(4, Params, params);
 
 // One workgroup a row.
 [shader("compute")]
@@ -69,13 +71,13 @@ struct Params {
     int nope;
     int rope;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
     int i = int(gid.x) * 2;
-    if (i >= params.total) {
+    if (i >= PIE_FIRE(total)) {
         return;
     }
     int per = params.nope + params.rope;
@@ -110,7 +112,7 @@ struct Params {
     int rope;
     int rows;
 };
-PIE_PARAMS(8, Params, params);
+PIE_PARAMS_FIRED(8, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 PIE_POOL_WRITE(uint, params.seg_words)
 PIE_POOL_VIEW(ckv_pages, uint, params.ckv_origin)
@@ -121,7 +123,7 @@ PIE_POOL_VIEW(kpe_pages, uint, params.kpe_origin)
 void main(uint3 gid : SV_DispatchThreadID) {
     int d = int(gid.x) * 2;
     uint row = gid.y;
-    if (row >= uint(params.rows)) {
+    if (row >= uint(PIE_FIRE(rows))) {
         return;
     }
     int page = int(w_page[row]);
@@ -149,7 +151,7 @@ struct Params {
     int nope;
     int v_dim;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 // `q_latent[t, h, i] = sum_j q_nope[t, h, j] * kv_b[h, j, i]`, two latent
 // columns a lane; the grid is (latent words, heads, rows).
@@ -186,7 +188,7 @@ struct Params {
     int v_dim;
     int nope;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 // `o[t, h, j] = sum_i latent[t, h, i] * kv_b[h, nope + j, i]`, two value
 // columns a lane; the grid is (value words, heads, rows).
@@ -226,9 +228,28 @@ void main(uint3 gid : SV_DispatchThreadID) {
 [[vk::binding(6)]] StructuredBuffer<uint> kv_page_indptr;
 #if defined(PIE_SELECTED)
 [[vk::binding(7)]] StructuredBuffer<int> selection;
-#define MLA_SEGMENTS_AT 8
+#define MLA_NEXT_AT 8
 #else
-#define MLA_SEGMENTS_AT 7
+#define MLA_NEXT_AT 7
+#endif
+// `PIE_LSE`: each (row, head)'s log-sum-exp of its scores, base 2 (as CUDA
+// lands it), minus infinity where it read no key: `[rows, heads]` f32.
+#if defined(PIE_LSE)
+[[vk::binding(MLA_NEXT_AT)]] RWStructuredBuffer<float> lse;
+#define MLA_RING_AT (MLA_NEXT_AT + 1)
+#else
+#define MLA_RING_AT MLA_NEXT_AT
+#endif
+#if defined(PIE_RING)
+#if defined(PIE_SELECTED)
+#error "a ring is a window's, and a selection is no window"
+#endif
+// A lane's folded index, buffer base and first row of the fire, then its
+// record's units from the sixth int on (`attn/sdpa.slang`'s `ring_lanes`).
+[[vk::binding(MLA_RING_AT)]] StructuredBuffer<int> ring_lanes;
+#define MLA_SEGMENTS_AT (MLA_RING_AT + 1)
+#else
+#define MLA_SEGMENTS_AT MLA_RING_AT
 #endif
 // The latent and rope pages, in the chunk pool's segments.
 PIE_POOL_SEGMENTS(StructuredBuffer, uint, MLA_SEGMENTS_AT)
@@ -247,12 +268,54 @@ struct Params {
     float sm_scale;
 #if defined(PIE_SELECTED)
     int top_k;
+#else
+    // The keys a row reads back through, itself included; 0 for all.
+    int window;
+#endif
+#if defined(PIE_RING)
+    // The rows the ring holds; the record's pieces its latents and rope
+    // tails lie in and the pieces a record takes; those two in u32 words
+    // past their piece's first; u32 words a record unit.
+    uint ring_rows;
+    uint ring_piece;
+    uint ring_piece_v;
+    uint pieces;
+    uint ring_k;
+    uint ring_v;
+    uint slot_stride;
 #endif
 };
-PIE_PARAMS(PIE_PARAMS_AT, Params, params);
+PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
-PIE_POOL_VIEW_RO(ckv_pages, uint, params.ckv_origin)
-PIE_POOL_VIEW_RO(kpe_pages, uint, params.kpe_origin)
+
+// The pool words request `r`'s key `j` starts at, its latent and its rope
+// tail.
+uint2 key_at(int r, int j) {
+    uint ckv = uint(params.ckv);
+    uint kpe = uint(params.kpe);
+#if defined(PIE_RING)
+    uint lane = (6u + params.pieces) * uint(r);
+    if (j < ring_lanes[lane]) {
+        uint place = uint(j) % params.ring_rows;
+        uint rec_k = uint(ring_lanes[lane + 6u + params.ring_piece]) * params.slot_stride;
+        uint rec_v = uint(ring_lanes[lane + 6u + params.ring_piece_v]) * params.slot_stride;
+        return uint2(rec_k + params.ring_k + ((place * ckv) >> 1),
+            rec_v + params.ring_v + ((place * kpe) >> 1));
+    }
+    // The row's place in the lane's page table: past the buffer's whole
+    // pages, the fire's own.
+    int base = ring_lanes[lane + 1u];
+    int first = ring_lanes[lane + 2u];
+    int buffered = max(first - base + params.page_size - 1, 0) / params.page_size;
+    int at = j >= first ? j - first + buffered * params.page_size : j - base;
+#else
+    int at = j;
+#endif
+    uint page = kv_page_indices[kv_page_indptr[uint(r)] + uint(at / params.page_size)];
+    uint tok = uint(at % params.page_size);
+    return uint2(params.ckv_origin + page * params.ckv_stride + ((tok * ckv) >> 1),
+        params.kpe_origin + page * params.kpe_stride + ((tok * kpe) >> 1));
+}
 
 groupshared float mla_fold[MLA_LANES];
 groupshared int mla_steps;
@@ -287,7 +350,6 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
     int r = req_of_token[row];
     int j_end = position_ids[row] + 1;
-    uint page_base = kv_page_indptr[uint(r)];
 
     uint qn_base = ((row * heads + h) * ckv) >> 1;
     uint qp_base = ((row * heads + h) * kpe) >> 1;
@@ -306,12 +368,15 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     }
     float m = -3.0e38;
     float lsum = 0.0;
+#if !defined(PIE_SELECTED)
+    int first_key = params.window > 0 ? max(j_end - params.window, 0) : 0;
+#endif
 
     if (lane == 0u) {
 #if defined(PIE_SELECTED)
         mla_steps = params.top_k;
 #else
-        mla_steps = j_end;
+        mla_steps = j_end - first_key;
 #endif
     }
     GroupMemoryBarrierWithGroupSync();
@@ -321,7 +386,11 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint srow = row * uint(params.top_k);
 #endif
     for (int n = 0; n < steps; n++) {
+#if defined(PIE_SELECTED)
         int j = n;
+#else
+        int j = first_key + n;
+#endif
         bool live = true;
 #if defined(PIE_SELECTED)
         j = selection[srow + uint(n)];
@@ -333,19 +402,16 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             kv[p] = float2(0.0, 0.0);
         }
         if (live) {
-            uint page = kv_page_indices[page_base + uint(j / params.page_size)];
-            uint tok = uint(j % params.page_size);
-            uint ckv_j = page * params.ckv_stride + ((tok * ckv) >> 1);
-            uint kpe_j = page * params.kpe_stride + ((tok * kpe) >> 1);
+            uint2 at = key_at(r, j);
             for (uint p = 0u; p < uint(MAX_CKV_PAIRS); p++) {
                 if (p < pairs) {
-                    kv[p] = word_pair(ckv_pages[ckv_j + lane + p * uint(MLA_LANES)]);
+                    kv[p] = word_pair(pie_pool_get(at.x + lane + p * uint(MLA_LANES)));
                     pd += dot(qn[p], kv[p]);
                 }
             }
             for (uint p = 0u; p < uint(MAX_KPE_PAIRS); p++) {
                 if (p < ppairs) {
-                    pd += dot(qp[p], word_pair(kpe_pages[kpe_j + lane + p * uint(MLA_LANES)]));
+                    pd += dot(qp[p], word_pair(pie_pool_get(at.y + lane + p * uint(MLA_LANES))));
                 }
             }
         }
@@ -368,6 +434,14 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     for (uint p = 0u; p < pairs; p++) {
         o[o_base + lane + p * uint(MLA_LANES)] = pack_bf16(acc[p].x * inv, acc[p].y * inv);
     }
+#if defined(PIE_LSE)
+    if (lane == 0u) {
+        // Minus infinity from a word the shader reads, not a constant: WGSL
+        // refuses an infinite constant.
+        float none = asfloat(0xff800000u | uint(lsum));
+        lse[row * heads + h] = lsum > 0.0 ? (m + log(lsum)) * 1.4426950408889634 : none;
+    }
+#endif
 }
 
 #endif
@@ -379,3 +453,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_mla_absorb_out_bf16 PIE_ABSORB_OUT=1 PIE_GROUP_X=64
 // pie:instantiate attn_mla_paged_bf16 PIE_GROUP_X=32
 // pie:instantiate attn_mla_paged_selected_bf16 PIE_SELECTED=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_lse_bf16 PIE_LSE=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_selected_lse_bf16 PIE_SELECTED=1 PIE_LSE=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_ring_bf16 PIE_RING=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_lse_ring_bf16 PIE_RING=1 PIE_LSE=1 PIE_GROUP_X=32

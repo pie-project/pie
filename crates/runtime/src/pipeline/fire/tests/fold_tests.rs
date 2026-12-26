@@ -276,6 +276,7 @@ async fn tenants_never_share_pages_and_one_tenants_sets_do() {
             &stores,
             ws,
             &rows(0, &tokens),
+            &tokens[..].into(),
             slots,
             Attach::Kv,
             65,
@@ -348,6 +349,7 @@ async fn tenants_never_share_pages_and_one_tenants_sets_do() {
             &stores,
             p1,
             &rows(0, &mine),
+            &mine[..].into(),
             &p1_slots,
             Attach::No,
             65,
@@ -372,6 +374,7 @@ async fn tenants_never_share_pages_and_one_tenants_sets_do() {
             &stores,
             a4,
             &rows(0, &mine),
+            &mine[..].into(),
             &a4_slots,
             Attach::Kv,
             65,
@@ -452,6 +455,7 @@ async fn a_hit_is_pinned_on_the_shard_before_it_is_mapped() {
         &stores,
         ws,
         &full,
+        &full.lanes[0].tokens[..].into(),
         &slots,
         Attach::Kv,
         65,
@@ -834,3 +838,107 @@ async fn a_set_of_a_failed_pipeline_fires_on_no_other() -> Anyhow<()> {
 // the scheduler dispatches none of them before the frame's last has
 // arrived. A fire behind one that folds by a count the device computes
 // is therefore staged before that count exists.
+
+/// A prompt read in passes each made while the ones before are on their way:
+/// none but the first can be hashed as it is made, starting inside a page
+/// no one has logged yet, and all of it seals once they land, keyed as in
+/// one pass.
+#[test]
+fn a_prompt_read_in_passes_ahead_of_each_other_seals_whole() {
+    use crate::policy::share::tenant_of;
+    use crate::store::kv::hash::Rows;
+    let model = crate::store::registry::register_model(16, &[64], &[4]);
+    let stores = crate::store::registry::get(model, 0);
+    let tokens: Vec<u32> = (0..70).map(|t| 3100 + t).collect();
+    let (ws, whole) = keyed_pass_as(&stores, &tokens, Some(tenant_of("a")));
+    written(&stores, ws, &tokens);
+    let mut kv = stores.kv.lock();
+    let passes = [0u64..20, 20..41, 41..70].map(|slots| {
+        let of = slots.start as usize..slots.end as usize;
+        let named = Rows::holding(&tokens[of], 0, &[]);
+        if slots.start > 0 {
+            assert!(kv.chain_root(ws, slots.start, 16).unwrap().is_none());
+        }
+        let Some(LogRows::Known { start, rows }) = known_rows(&named, slots.start, &slots) else {
+            panic!("the rows a pass keys are known");
+        };
+        (kv.log_begin(ws, slots.start).unwrap(), start, rows)
+    });
+    let keys = crate::store::kv::KvStore::fresh_page_keys(&whole, 16);
+    assert_eq!(
+        kv.key_at(ws, 3, 16).unwrap(),
+        None,
+        "no one has logged them"
+    );
+    for (seq, start, rows) in &passes {
+        kv.log_end(ws, *seq, Some((*start, rows))).unwrap();
+    }
+    // A state kept at a page's end goes by the name a later pass asks for.
+    assert_eq!(kv.key_at(ws, 3, 16).unwrap(), Some(keys[2]));
+    assert_eq!(kv.fold(ws, 70, false).unwrap(), 4, "every whole page");
+    assert_eq!(kv.cached_run(&keys).len(), 4, "keyed as one pass keys them");
+}
+
+/// A set maps in what its scope holds of a sequence with a clip in it, up to
+/// where another clip, or the same one heard otherwise, stands in its place;
+/// a scope that holds none of it, or a set that shares nothing, answers 0.
+#[tokio::test(flavor = "current_thread")]
+async fn a_set_holds_what_its_scope_heard_and_no_other_clip() {
+    use crate::policy::share::tenant_of;
+    use crate::store::kv::hash::Rows;
+    let model = crate::store::registry::register_model(16, &[64], &[4]);
+    let stores = crate::store::registry::get(model, 0);
+    stores.kv.lock().set_keeps(true);
+    let talk = |clip: u8, how: &[u8]| {
+        let name = heard_name("program", &[clip; 32], &[], how);
+        let mut rows = Rows::holding(&[5; 16], 0, &[]);
+        rows.extend(&Rows::of_run(20, 0, name, 0));
+        rows.extend(&Rows::holding(&[6; 30], 0, &[]));
+        rows
+    };
+    let heard = talk(1, b"encode");
+    let first = {
+        let ws = stores.kv.lock().create_working_set();
+        stores.kv.lock().share(ws, tenant_of("a")).unwrap();
+        written(&stores, ws, &[0; 66]);
+        let mut kv = stores.kv.lock();
+        kv.log_rows(ws, 0, &heard).unwrap();
+        assert_eq!(kv.fold(ws, 66, false).unwrap(), 4, "its whole pages seal");
+        ws
+    };
+    let mut ctx = super::lifecycle_tests::TestContext {
+        id: uuid::Uuid::new_v4(),
+        resources: wasmtime::component::ResourceTable::new(),
+    };
+    let mut held = async |tenant: Option<&str>, rows: &Rows| {
+        let id = stores.kv.lock().create_working_set();
+        if let Some(tenant) = tenant {
+            stores.kv.lock().share(id, tenant_of(tenant)).unwrap();
+        }
+        let ws = KvWorkingSet::new(model, 0, id, 16);
+        let cursor = CursorCell::default();
+        let at = uuid::Uuid::new_v4();
+        let answered = hold_prefix(&mut ctx, &ws, None, &cursor, at, rows).await;
+        let rows = answered.unwrap().unwrap();
+        assert_eq!(stores.kv.lock().folded(id).unwrap(), u64::from(rows));
+        assert_eq!(cursor.lock().unwrap().tail, Some(rows));
+        let again = hold_prefix(&mut ctx, &ws, None, &cursor, at, &talk(1, b"encode")).await;
+        assert_eq!(again.unwrap().is_err(), rows > 0, "asked of a fresh set");
+        rows
+    };
+    assert_eq!(held(Some("a"), &heard).await, 64);
+    assert_eq!(
+        held(Some("a"), &talk(2, b"encode")).await,
+        16,
+        "another clip"
+    );
+    assert_eq!(
+        held(Some("a"), &talk(1, b"louder")).await,
+        16,
+        "heard otherwise"
+    );
+    assert_eq!(held(Some("b"), &heard).await, 0, "another tenant's");
+    assert_eq!(held(None, &heard).await, 0, "a set that shares nothing");
+    let epoch = stores.kv.lock().current_epoch();
+    stores.kv.lock().release_working_set(first, epoch);
+}

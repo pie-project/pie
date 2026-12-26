@@ -42,6 +42,11 @@ pub struct StepRules {
     /// model drafts (its meta's `draft.depth`): a verify lane is `1 +` this
     /// many rows, every one read out. Zero for a model that drafts none.
     pub draft_depth: u32,
+    /// How often a conversation with the model is served, in microseconds
+    /// (its meta's `period_ms`), which bounds the prompts beside it
+    /// ([`crate::FireLimits::beside_rows`]). Zero where it states none.
+    #[serde(default)]
+    pub period_us: u32,
 }
 
 impl StepRules {
@@ -54,6 +59,7 @@ impl StepRules {
             kinds: vec![StepKind::Decode, StepKind::Mixed, StepKind::Prefill],
             treatments: vec![Treatment::Folds, Treatment::Buffers],
             draft_depth: 0,
+            period_us: 0,
         }
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use poem_ir::{Dim, Dtype, Operands, Operation, Ssm, Trace, Ty, ValueId};
+use poem_ir::{Def, Dim, Dtype, Gather, Operands, Operation, Ssm, Trace, Ty, ValueId};
 
 use crate::device::Buffer;
 use crate::error::{Fault, Result};
@@ -25,6 +25,7 @@ pub struct Planes(
     HashMap<u32, StepGates>,
     HashMap<u32, Corrected>,
     HashMap<u32, (Plane, u32, u32)>,
+    HashMap<u32, Plane>,
 );
 
 /// A decode step's gate prep, by its output: the step's `q k v` (whose keys
@@ -66,6 +67,7 @@ impl Planes {
             .copied()
             .chain(self.3.values().flat_map(|c| [c.k, c.u]))
             .chain(self.4.values().map(|(k, ..)| *k))
+            .chain(self.5.values().copied())
             .collect();
         planes.sort_by_key(|plane| (plane.layer, plane.at, plane.width));
         planes.dedup_by_key(|plane| (plane.layer, plane.at, plane.width));
@@ -101,6 +103,12 @@ impl Planes {
     #[must_use]
     pub fn keys_of(&self, y: ValueId) -> Option<(Plane, u32, u32)> {
         self.4.get(&y.0).copied()
+    }
+
+    /// The ids buffered for the n-gram window whose state is cache row `row`.
+    #[must_use]
+    pub fn window(&self, row: u32) -> Option<Plane> {
+        self.5.get(&row).copied()
     }
 
     #[must_use]
@@ -165,11 +173,9 @@ impl Buffers {
         let Some((planes, widths)) = read(trace, tokens)? else {
             return Ok(None);
         };
-        // The list's runs, a buffered layer's each, in the layers' order;
-        // the runs after them buffer what this engine does not (an n-gram
-        // window's ids).
+        // The list's runs, a buffered layer's each, in the layers' order.
         let held = layout.map_or_else(Vec::new, |(_, runs)| runs);
-        let fits = held.len() >= widths.len()
+        let fits = held.len() == widths.len()
             && held
                 .iter()
                 .zip(&widths)
@@ -185,11 +191,7 @@ impl Buffers {
                 ),
             ));
         }
-        let rows: Vec<u64> = held
-            .iter()
-            .take(widths.len())
-            .map(|&(offset, _)| offset)
-            .collect();
+        let rows: Vec<u64> = held.iter().map(|&(offset, _)| offset).collect();
         // A beam's fork copies a page's rows plane by plane
         // (`Buffers::page_planes`): the planes must
         // tile each buffered layer's row, or a fork leaves a plane's rows
@@ -252,6 +254,23 @@ pub fn extended_run_bytes(trace: &Trace, max_rows: u32) -> Result<u64> {
         Buffers::rows_ext(max_rows),
         ext_row_bytes(trace)?,
     ))
+}
+
+/// What the rung of `tokens` states of its replay (`ChunkFacts::act_replay`)
+/// where a row of the extended run takes `row` bytes, under a widest bucket
+/// of `max_tokens`. An n-gram window's rows are read where they are
+/// buffered: a load that buffers no others lays no run (`row` 0), and
+/// states no slot of one.
+pub(crate) fn rung_replay(row: u64, tokens: u32, max_tokens: u32) -> engine::RungReplay {
+    engine::RungReplay {
+        own_max: Some(tokens),
+        carried_max: Some(max_tokens),
+        scratch: engine::ScratchBytes {
+            slot_bytes: (row > 0).then_some(row).into_iter().collect(),
+            room_bytes: u64::from(Buffers::rows_ext(max_tokens)).saturating_mul(row),
+            ..engine::ScratchBytes::default()
+        },
+    }
 }
 
 fn ext_row_bytes(trace: &Trace) -> Result<u64> {
@@ -380,6 +399,7 @@ enum Reads {
 /// `Feeds::Alone`, Qwen4's PLE conv) in node order. A recurrence buffers its
 /// conv's rows and the planes it reads beside them; a lone conv its own
 /// input. A layer's prompt and step forms pair in that order, at one width.
+/// Each n-gram window's ids follow them, an i32 a row (two elements).
 pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)>> {
     {
         let paging = page_tokens;
@@ -662,12 +682,37 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                 ),
             });
         }
+        // After them each n-gram window's ids, a layer of its own, in the order
+        // their first reader stands.
+        let mut windows: HashMap<u32, Plane> = HashMap::new();
+        for node in &trace.nodes {
+            let Operation::Gather(Gather::NgramIds { ids, state, .. }) = &node.op else {
+                continue;
+            };
+            let Some(Def::Cache(row)) = trace.values.get(state.0 as usize).map(|v| &v.def) else {
+                continue;
+            };
+            if windows.contains_key(row) {
+                continue;
+            }
+            let plane = Plane {
+                layer: u32::try_from(widths.len()).unwrap_or(u32::MAX),
+                at: 0,
+                width: 2,
+            };
+            debug_assert_eq!(
+                trace.values[ids.0 as usize].ty.static_width().unwrap_or(1),
+                1
+            );
+            windows.insert(*row, plane);
+            widths.push(plane.width);
+        }
         if widths.is_empty() {
             return Ok(None);
         }
         let lone_rows = lone.values().map(|(x, _)| x.0).collect();
         Ok(Some((
-            Planes(planes, lone_rows, step_gates, corrected, keys_of),
+            Planes(planes, lone_rows, step_gates, corrected, keys_of, windows),
             widths,
         )))
     }
@@ -1157,6 +1202,21 @@ mod tests {
         assert_eq!(extended_run_bytes(&haru, 65536).unwrap() >> 20, 7223);
         let clip = poem_compiler::testing::deployment("clip-bf16-kv-bf16").trace(Platform::Cuda);
         assert_eq!(extended_run_bytes(&clip, 65536).unwrap(), 0);
+    }
+
+    /// DeepSeek-V4.1's only buffered rows are its n-gram window's ids: the
+    /// runtime's check (`engine::fire::rung_holds`) finds a rung for a fire
+    /// that carries some, though the load lays no extended run.
+    #[test]
+    fn a_load_of_an_ngram_window_alone_holds_a_fire_that_carries_rows() {
+        let trace = poem_compiler::testing::deployment("deepseek4(size=v4p1_flash)-bf16-kv-bf16")
+            .trace(Platform::Cuda);
+        assert!(read(&trace, PAGE).unwrap().is_some(), "a window buffers");
+        let row = ext_row_bytes(&trace).unwrap();
+        assert_eq!(row, 0, "and lays no extended run");
+        let rung = rung_replay(row, 512, 1218);
+        let rows = engine::ReplayRows::of_lanes([(1, 3), (4, 2)], true);
+        assert_eq!(engine::fire::rung_holds(&rung, rows), Ok(()));
     }
 
     fn row(width: u64, dtype: Dtype) -> ValueDecl {

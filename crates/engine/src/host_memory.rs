@@ -20,9 +20,10 @@
 //!
 //! A reading that cannot be taken is refused by name: no `MemAvailable`,
 //! or a group whose `memory.max` or `memory.current` cannot be read as a
-//! number. `/proc/meminfo` and cgroups are Linux's (and Android's); on
-//! another platform the reading is refused by name, and a load states its
-//! host budget instead.
+//! number. `/proc/meminfo` and cgroups are Linux's (and Android's). macOS
+//! counts its own pages ([`Available::host`]) and has no cgroups; on another
+//! platform the reading is refused by name, and a load states its host
+//! budget instead.
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::path::{Path, PathBuf};
@@ -34,7 +35,9 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// What the host had available to the process when read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Available {
-    /// `MemAvailable` from `/proc/meminfo`, in bytes.
+    /// `MemAvailable` from `/proc/meminfo`, in bytes; macOS's free pages and
+    /// those it gives back without writing to swap, its file cache and what
+    /// processes marked purgeable.
     pub host: u64,
     /// The least any capped cgroup ancestor leaves (`memory.max` less
     /// `memory.current`), `None` where none is capped.
@@ -105,6 +108,9 @@ impl std::fmt::Display for Available {
                 mib(group.inactive_file),
                 mib(group.held_file),
             ),
+            _ if cfg!(target_os = "macos") => {
+                write!(f, " (the host's free, file cache and purgeable pages)")
+            }
             _ => write!(
                 f,
                 " (the host's MemAvailable; no memory cgroup caps it below)"
@@ -140,12 +146,54 @@ pub fn available() -> Result<Available, String> {
     })
 }
 
+/// What the host has available to the process now, read as the module doc
+/// says.
+///
+/// # Errors
+///
+/// The kernel does not answer.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn available() -> Result<Available, String> {
+    use std::mem::size_of;
+    // Each call for the port adds a reference to it.
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    // SAFETY: no arguments; the call answers this task's host port.
+    #[allow(deprecated, reason = "the mach crate is not a dependency for one call")]
+    let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+    // SAFETY: a zeroed `vm_statistics64` is valid plain data.
+    let mut pages: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = (size_of::<libc::vm_statistics64>() / size_of::<libc::integer_t>()) as u32;
+    // SAFETY: `count` states `pages`' size in the kernel's units; the call
+    // writes no more. `sysconf` reads a constant of the system.
+    let (status, page) = unsafe {
+        let pages = (&raw mut pages).cast();
+        #[allow(deprecated, reason = "the mach crate is not a dependency for one call")]
+        let status = libc::host_statistics64(host, libc::HOST_VM_INFO64, pages, &raw mut count);
+        (status, libc::sysconf(libc::_SC_PAGESIZE))
+    };
+    let page = u64::try_from(page).unwrap_or(0);
+    if status != 0 || page == 0 {
+        return Err(format!("host_statistics64 answers {status}"));
+    }
+    // The free pages count those read ahead of a file, which the file cache
+    // may count too.
+    let free = pages.free_count.saturating_sub(pages.speculative_count);
+    let pages = [free, pages.external_page_count, pages.purgeable_count];
+    Ok(Available {
+        host: pages.into_iter().map(u64::from).sum::<u64>() * page,
+        cgroup: None,
+        binding: None,
+    })
+}
+
 /// What the host has available to the process: not read on this platform.
 ///
 /// # Errors
 ///
-/// Always: the reading is `/proc/meminfo`'s and the cgroups', Linux's.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+/// Always: the reading is `/proc/meminfo`'s and the cgroups', Linux's, or
+/// macOS's own.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 pub fn available() -> Result<Available, String> {
     Err("host memory isn't read on this platform; state budget_host".to_string())
 }
@@ -768,5 +816,22 @@ mod tests {
         };
         let err = available_of(MEMINFO, Some(OWN), Path::new("/cg"), refused).unwrap_err();
         assert!(err.contains("memory.max"), "{err}");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    /// The reading is some of the host's memory, never more than it has.
+    #[test]
+    fn a_mac_s_available_memory_is_some_of_it() {
+        let host = super::available().expect("the kernel answers").host;
+        // SAFETY: `sysconf` reads constants of the system.
+        #[allow(unsafe_code)]
+        let total =
+            unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) * libc::sysconf(libc::_SC_PAGESIZE) };
+        assert!(
+            (1..=total.unsigned_abs()).contains(&host),
+            "{host} of {total}"
+        );
     }
 }

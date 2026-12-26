@@ -33,7 +33,7 @@ struct Params {
     uint softmax_over_all;
     uint logits_pitch;
 };
-PIE_PARAMS(PIE_PARAMS_AT, Params, params);
+PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 
 groupshared float s_logits[MAX_EXPERTS];
 groupshared float chosen[MAX_TOPK];
@@ -120,7 +120,7 @@ struct Params {
     uint renormalize;
     float scaling;
 };
-PIE_PARAMS(PIE_PARAMS_AT, Params, params);
+PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 
 groupshared float s_score[MAX_EXPERTS];
 groupshared float s_rank[MAX_EXPERTS];
@@ -200,13 +200,13 @@ struct Params {
     float scaling;
     uint rows;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
     uint row = gid.x;
-    if (row >= params.rows) {
+    if (row >= PIE_FIRE(rows)) {
         return;
     }
     uint k = min(params.experts_per_token, MAX_TOPK);
@@ -241,7 +241,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 struct Params {
     uint groups;
 };
-PIE_PARAMS(1, Params, params);
+PIE_PARAMS_FIRED(1, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]

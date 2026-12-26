@@ -177,6 +177,110 @@ pub struct FireBindings {
     pub capture: Option<CaptureSeat>,
 }
 
+impl FireBindings {
+    /// A fire of one row a lane that stages nothing: each input `trace`
+    /// reads seated at its width and element, and what a load reserves by
+    /// its shape (page tables, records, clip slots) left out.
+    pub(crate) fn unstaged(trace: &poem_ir::Trace) -> FireBindings {
+        use crate::device::handles::NIL;
+        let ints = |rows: u32| Tensor::new(NIL, rows, 1, poem_ir::Dtype::I32);
+        let boxes = Tensor::new(NIL, 1, 4, poem_ir::Dtype::I32);
+        let packed = crate::inputs::PackingHandles {
+            group_indptr: ints(2),
+            lane_indptr: ints(2),
+            lane_bounds: Tensor::new(NIL, 1, 2, poem_ir::Dtype::I32),
+            permutation: ints(1),
+        };
+        let (mut inputs, mut payloads, mut packings) = (Vec::new(), Vec::new(), Vec::new());
+        let mut patches = None;
+        for decl in &trace.values {
+            let Def::Input(input) = &decl.def else {
+                continue;
+            };
+            match input {
+                RuntimeInput::Guest {
+                    id,
+                    axis,
+                    width,
+                    dtype,
+                } => {
+                    let fed = (*id, Tensor::new(NIL, 1, *width, *dtype));
+                    match axis {
+                        poem_ir::InputAxis::Voxel => payloads.push(fed),
+                        poem_ir::InputAxis::Row | poem_ir::InputAxis::Lane => inputs.push(fed),
+                    }
+                }
+                RuntimeInput::RowPermutation { select }
+                | RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptr { select } | GeomKind::LaneIndptr { select },
+                } => packings.push((poem_exec::fire::PackingKey::of(*select), packed)),
+                RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptrAt { select, down },
+                } => {
+                    let key = poem_exec::fire::PackingKey {
+                        select: *select,
+                        down: Some(*down),
+                    };
+                    packings.push((key, packed));
+                }
+                RuntimeInput::Patches => {
+                    if let (Some((_, width)), Ty::Tensor { dtype, .. }) =
+                        (decl.ty.row_shape(), &decl.ty)
+                    {
+                        let width = u32::try_from(width).unwrap_or(u32::MAX);
+                        patches = Some(Tensor::new(NIL, 1, width, *dtype));
+                    }
+                }
+                _ => {}
+            }
+        }
+        FireBindings {
+            tokens: ints(1),
+            positions: ints(1),
+            rotations: ints(1),
+            adapter_routes: Some(ints(1)),
+            readout_rows: ints(1),
+            readout_indptr: vec![0, 1],
+            nan_flags: None,
+            patches,
+            patch_segments: Some(ints(2)),
+            patch_routes: Some(ints(1)),
+            patch_positions: Some(ints(1)),
+            patch_grids: Some(ints(1)),
+            patch_places: Some(ints(1)),
+            run_segments: Some(ints(2)),
+            mrope_positions: Some(ints(1)),
+            picture_ends: Some(ints(1)),
+            image_marks: Some(ints(1)),
+            group_of_lane: Some(ints(1)),
+            packings,
+            group_masks: Vec::new(),
+            inputs,
+            voxels: Some(crate::inputs::VoxelHandles {
+                payloads,
+                grid: boxes,
+                token_grid: Some(boxes),
+                slots: Vec::new(),
+            }),
+            geometry: Vec::new(),
+            window_tables: Vec::new(),
+            tables: FireTables {
+                request_of_token: ints(1),
+                readout_positions: ints(1),
+                readout_request_of_token: ints(1),
+                readout_mask_enabled: ints(1),
+                mask: ints(1),
+                mask_enabled: ints(1),
+                mask_stride: 0,
+            },
+            rs: None,
+            rs_snaps: None,
+            rs_snap_bands: Vec::new(),
+            capture: None,
+        }
+    }
+}
+
 /// A fire's capturing lanes' rows, as its score kernels read them: each
 /// fire lane's key row and page row, f32 at its GPU address (its reader
 /// instance's rows, wherever they lie this fire; 0 for a lane that captures
@@ -242,6 +346,9 @@ impl Readers {
 pub(crate) struct HostStaging<'c> {
     pub device: &'c crate::device::Context,
     pub slot: &'c std::cell::RefCell<Option<crate::device::Buffer>>,
+    /// The held fills' ids ([`Run::fill_staged`]), apart from the
+    /// collectives': the GPU may run past a fill the host has yet to read.
+    pub fills: &'c std::cell::RefCell<Option<crate::device::Buffer>>,
     /// Host-bridged collectives this walk ran.
     pub ran: &'c std::cell::Cell<u64>,
 }
@@ -463,6 +570,8 @@ pub(crate) struct PendingFill {
     pub landed: (std::ptr::NonNull<u32>, u32),
     /// The ids' staging and its byte length.
     pub routes: (crate::device::host_service::HostPtr, usize),
+    /// Where the ids' staging ends: the next held fill's starts there.
+    pub staged_end: u64,
     /// The ring-filled param the ids read.
     pub param: usize,
     /// What the ids name of it.
@@ -832,6 +941,48 @@ impl<'c> Run<'c> {
             .collect()
     }
 
+    /// A held fill's own staging of `bytes` for its ids, bound, with its host
+    /// address and its end, past every fill still held: an await whose atoms
+    /// are all seated does not wait for its landing, so the GPU may stage the
+    /// next fill's ids before the host has read this one's.
+    pub(crate) fn fill_staged(
+        &self,
+        bytes: u64,
+    ) -> Ran<(u32, crate::device::host_service::HostPtr, u64)> {
+        const ALIGN: u64 = 256;
+        let staging = self
+            .host_staging
+            .as_ref()
+            .ok_or_else(|| run_fault("a held fill has no shared staging".to_string()))?;
+        let fault = |e: crate::error::Fault| run_fault(format!("held fill staging: {e}"));
+        let len = bytes.div_ceil(ALIGN).max(1) * ALIGN;
+        let held = self.pending_fills.borrow().back().map(|f| f.staged_end);
+        let room = staging.fills.borrow().as_ref().map_or(0, |b| b.bytes());
+        let mut start = held.unwrap_or(0);
+        if start + len > room {
+            self.drain_fills(true)?;
+            start = 0;
+        }
+        if len > room {
+            // The staging it grows out of may still be written.
+            if room > 0 {
+                self.ctx().sync_for_host()?;
+            }
+            *staging.fills.borrow_mut() = Some(
+                crate::device::Buffer::zeroed(staging.device, len.max(1 << 20)).map_err(fault)?,
+            );
+        }
+        let slot = staging.fills.borrow();
+        let buf = slot.as_ref().expect("staging seated above");
+        let handle = self.handles.bind(buf, start, len).map_err(fault)?;
+        let host = buf.host_span(start, len).map_err(fault)?;
+        Ok((
+            handle,
+            crate::device::host_service::HostPtr(host),
+            start + len,
+        ))
+    }
+
     /// Whether a routed fill may be held on the GPU ([`PendingFill`]): the
     /// walk stages host reads. Its await shares the landed word with the
     /// walk's host-bridged collectives, and stays in order with them: each
@@ -863,6 +1014,10 @@ impl<'c> Run<'c> {
     #[allow(unsafe_code)]
     fn land_fills(&self, wait: bool, seat: bool) -> Ran<()> {
         let mut fault = None;
+        #[cfg(feature = "fault-injection")]
+        if crate::device::late_fills(wait) {
+            return Ok(());
+        }
         loop {
             let Some(front) = self.pending_fills.borrow_mut().pop_front() else {
                 break;
@@ -914,7 +1069,7 @@ impl<'c> Run<'c> {
             .expert_fill
             .ok_or_else(|| fault("a held fill with no expert fill".to_string()))?;
         // SAFETY: the ids' staging, written by the GPU before its fence and
-        // not again until the await lands.
+        // not again while this fill is held (`Run::fill_staged`).
         let bytes = unsafe { std::slice::from_raw_parts(held.routes.0.0.as_ptr(), held.routes.1) };
         let picked: Vec<i32> = bytes
             .as_chunks::<4>()
@@ -2252,10 +2407,11 @@ impl<'c> Run<'c> {
         };
         let seated = self.window()?;
         let window = seated.span;
+        let tokens = seated.tokens;
         let patch = seated.patch;
         let (skip, keep) = match shape.first() {
-            Some(Dim::Tokens) => (window.row_offset, window.rows),
-            Some(Dim::TokensTimes(k)) => (window.row_offset * k, window.rows * k),
+            Some(Dim::Tokens) => (tokens.row_offset, tokens.rows),
+            Some(Dim::TokensTimes(k)) => (tokens.row_offset * k, tokens.rows * k),
             Some(Dim::Lanes) => (window.lane_offset, window.lanes),
             Some(Dim::LanesPlus(k)) => (window.lane_offset, window.lanes + k),
             Some(Dim::Readouts) => {
@@ -2422,7 +2578,7 @@ impl<'c> Run<'c> {
             return Ok(0);
         };
         Ok(match shape.first() {
-            Some(Dim::Tokens) => seated.span.row_offset,
+            Some(Dim::Tokens) => seated.tokens.row_offset,
             Some(Dim::Patches) => seated.patch.row_offset,
             Some(Dim::Voxels) => seated.voxel.row_offset,
             Some(&Dim::VoxelsScaled(n, d)) => {
@@ -2448,7 +2604,7 @@ impl<'c> Run<'c> {
             return Ok(0);
         };
         Ok(match shape.first() {
-            Some(Dim::Tokens) => seated.span.row_offset,
+            Some(Dim::Tokens) => seated.tokens.row_offset,
             Some(Dim::Voxels) => seated.voxel.row_offset,
             _ => 0,
         })
@@ -2670,13 +2826,11 @@ impl<'c> Run<'c> {
     }
 
     pub(crate) fn planes(&self, id: ValueId) -> Ran<Bank> {
-        self.banked(id)?.ok_or_else(|| {
-            run_fault(format!(
-                "value {} is bound as one dense handle, and this op reads a split-plane \
-                 bank",
-                id.0
-            ))
-        })
+        self.banked(id)?
+            .ok_or_else(|| crate::kernels_metal::Error::Unstamped {
+                op: "run",
+                detail: "it reads a split-plane bank, and its weight is one dense plane".into(),
+            })
     }
 
     /// The address table weight `id` is read through, where the weight
@@ -2792,9 +2946,7 @@ impl<'c> Run<'c> {
             .index_scores(self.handles, score, ratio)
             .transpose()
             .map_err(|fault| run_fault(format!("binding index scores failed: {fault}")))?
-            .ok_or(crate::kernels_metal::Error::Unsupported {
-                op: "attn.index_topk",
-            })
+            .ok_or_else(|| run_fault("this load reserved no room for index scores".into()))
     }
 
     /// The page table of the fire's that geometry input `kind` reads: the
@@ -2910,30 +3062,27 @@ impl<'c> Run<'c> {
         }
     }
 
-    pub(crate) fn pool_state(&self, pages: ValueId) -> Ran<Option<PoolSlabs>> {
+    pub(crate) fn pool_state(&self, pages: ValueId) -> Ran<PoolSlabs> {
         let at = pages.0 as usize;
         let Some(Def::Cache(row)) = self.values.get(at).map(|v| &v.def) else {
             return Err(run_fault(format!(
                 "value {at} is not a cache row; the pooled state is keyed by one"
             )));
         };
-        Ok(self
-            .caches
-            .compressed
-            .iter()
+        (self.caches.compressed.iter())
             .find(|(held, _)| *held == *row)
-            .map(|&(_, slabs)| slabs))
+            .map(|&(_, slabs)| slabs)
+            .ok_or_else(|| {
+                run_fault(format!(
+                    "this load holds no pooled state for cache row {row}"
+                ))
+            })
     }
 
-    pub(crate) fn ple_hash(
-        &self,
-        mults: &[u64],
-        primes: &[u64],
-        offsets: &[u64],
-    ) -> Ran<Option<Tensor>> {
+    pub(crate) fn ple_hash(&self, mults: &[u64], primes: &[u64], offsets: &[u64]) -> Ran<Tensor> {
         self.scratch
             .ple_hash(self.handles, mults, primes, offsets)
-            .transpose()
+            .ok_or_else(|| run_fault("this load wrote no such PLE hash plane".into()))?
             .map_err(|fault| {
                 run_fault(format!(
                     "the PLE hash plane this load wrote does not mint: {fault}"

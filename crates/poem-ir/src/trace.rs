@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::guard::Guard;
 use crate::ops::Operation;
-use crate::value::{Dtype, InputAxis, ValueDecl, ValueId};
+use crate::value::{Def, Dtype, InputAxis, RuntimeInput, ValueDecl, ValueId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Platform {
@@ -38,19 +38,66 @@ impl Platform {
         }
     }
 
-    /// Whether this platform's kernels read a weight of `axes` axes stored at
-    /// `dtype` as stored: a PTQ1_0 ternary bank only CUDA and Metal decode in
-    /// the dot, and of codes under f32 or f16 factors Metal reads block FP8
-    /// alone, of a routed bank (three axes); elsewhere it lands widened.
+    /// The dtype this platform's kernels read a weight of `axes` axes stored
+    /// at `dtype` as, its codes as they are; `None` where it lands widened.
+    /// Each engine's tests hold this to what its load accepts.
     #[must_use]
-    pub fn reads_stored(self, dtype: Dtype, axes: usize) -> bool {
-        match dtype {
-            Dtype::Ptq1_0 => matches!(self, Platform::Cuda | Platform::Metal),
-            Dtype::E4m3tile128 => !matches!(self, Platform::Metal) || axes >= 3,
-            Dtype::E4m3g128 | Dtype::E4m3tensor | Dtype::I4g32 | Dtype::I8g32 => {
-                !matches!(self, Platform::Metal)
-            }
+    pub fn reads_stored(self, dtype: Dtype, axes: usize) -> Option<Dtype> {
+        use Platform::{Cuda, Metal, Xla};
+        let routed = axes >= 3;
+        let as_stored = match dtype {
+            // Offset-binary codes under f16 gains CUDA alone reads. i4g32 is
+            // the u4g32 of the same codes elsewhere, its gains in bf16.
+            Dtype::I4g32 if self != Cuda => return Some(Dtype::U4g32),
+            Dtype::I8g32 if self == Metal && !routed => return Some(Dtype::U8g32),
+            Dtype::I8g32 => self == Cuda,
+            Dtype::U8g32 => self == Metal && !routed,
+            // A ternary weight only these decode in the dot, Metal no routed one.
+            Dtype::Ptq1_0 => self == Cuda || (self == Metal && !routed),
+            // Block FP8 under f32 factors, one a 128x128 block.
+            Dtype::E4m3tile128 => matches!(self, Cuda | Xla) || (self == Metal && routed),
+            Dtype::E4m3g128 | Dtype::E4m3tensor => self == Cuda,
+            // Metal has a kernel for a routed product of either alone.
+            Dtype::Nvfp4 => self == Cuda || (self == Metal && routed),
+            Dtype::Mxfp4 => self != Metal || routed,
+            // GGUF's Q2_K and Q3_K blocks, of a dense product alone; Q4_K to
+            // Q6_K land widened on every engine (an import lands them in
+            // affine codes).
+            Dtype::U2g16k | Dtype::I3g16k => self == Cuda || (self == Xla && !routed),
+            Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k => false,
             _ => true,
+        };
+        as_stored.then_some(dtype)
+    }
+
+    /// Whether this platform's token row gather (`gather.embed`, its plain
+    /// form) reads a table its kernels read as `read`
+    /// ([`Platform::reads_stored`]) as it is; a table it does not lands at
+    /// the model's own precision, and a head tied to it with it. Each
+    /// engine's tests hold this to what its gather serves.
+    #[must_use]
+    pub fn gathers_stored(self, read: Dtype) -> bool {
+        use Platform::{Cerebras, Cuda, Metal, Vulkan, Wgpu, Xla};
+        match read {
+            Dtype::Bf16 => true,
+            // CUDA's gather reads rows of the activations' own float; the
+            // wafer cuts its rows to bf16 from bf16 or f32.
+            Dtype::F16 => matches!(self, Cuda | Metal | Xla),
+            Dtype::F32 => matches!(self, Metal | Xla | Cerebras),
+            // Affine codes under scales and biases: CUDA's and Metal's gathers
+            // decode 4 and 8 bits, the wafer decodes at load no u8g32.
+            Dtype::U4g64 | Dtype::U4g32 | Dtype::U8g64 => true,
+            Dtype::U8g32 => self != Cerebras,
+            Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
+                matches!(self, Xla | Vulkan | Wgpu | Cerebras)
+            }
+            // Offset-binary codes under f16 gains.
+            Dtype::I4g32 | Dtype::I8g32 => self == Cuda,
+            // A ternary table, its blocks decoded as its rows land.
+            Dtype::Ptq1_0 => matches!(self, Cuda | Metal),
+            // GGUF's Q2_K and Q3_K blocks.
+            Dtype::U2g16k | Dtype::I3g16k => self == Cuda,
+            _ => false,
         }
     }
 
@@ -441,6 +488,95 @@ pub struct WholeTokens {
 }
 
 impl Trace {
+    /// The learned position tables: each node that looks a weight's rows up
+    /// at a lane's positions, and the positions it holds a row for (its rows
+    /// less the offset the program adds to a position: BART's 2). A device
+    /// reads a position past them as a wrong row, the table's first, and
+    /// says nothing.
+    #[must_use]
+    pub fn position_tables(&self) -> Vec<(usize, u32)> {
+        let tables = self.nodes.iter().enumerate();
+        tables
+            .filter_map(|(at, node)| match node.op {
+                Operation::Gather(crate::Gather::Embed { ids, vocab, .. }) => {
+                    let held = i64::from(vocab) - self.position_offset(ids)?;
+                    Some((at, u32::try_from(held).unwrap_or(0)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What `value` adds to its lane's positions; `None` where it is no
+    /// position moved by a constant.
+    fn position_offset(&self, value: ValueId) -> Option<i64> {
+        use crate::{BinaryOp, Elemwise};
+        let op = |value: ValueId| match self.values.get(value.0 as usize)?.def {
+            Def::Op(node) => match &self.nodes.get(node as usize)?.op {
+                Operation::Elemwise(op) => Some(op),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Def::Input(RuntimeInput::Positions) = self.values.get(value.0 as usize)?.def {
+            return Some(0);
+        }
+        let constant = |value| match op(value)? {
+            Elemwise::Fill { value, .. } => Some(*value as i64),
+            _ => None,
+        };
+        match *op(value)? {
+            Elemwise::Cast { x, .. } => self.position_offset(x),
+            Elemwise::Binary {
+                x,
+                y,
+                op: BinaryOp::Add,
+                ..
+            } => {
+                let moved = |by, position| Some(constant(by)? + self.position_offset(position)?);
+                moved(y, x).or_else(|| moved(x, y))
+            }
+            _ => None,
+        }
+    }
+
+    /// The longest lane of tokens the learned position tables hold a row
+    /// for each position of; `None` where a lane of tokens reads none.
+    #[must_use]
+    pub fn position_limit(&self) -> Option<u32> {
+        let tables = self.position_tables();
+        if tables.is_empty() {
+            return None;
+        }
+        // (a program whose classes do not resolve fails its compile: none here
+        // says nothing of its tables)
+        let classes = crate::resolve_classes(self).ok()?;
+        let mut inputs = Vec::new();
+        let embeds: Vec<usize> = (self.nodes.iter().enumerate())
+            .filter(|(_, node)| {
+                inputs.clear();
+                crate::Operands::inputs(&node.op, &mut inputs);
+                (inputs.iter()).any(|v| {
+                    matches!(
+                        self.values[v.0 as usize].def,
+                        Def::Input(RuntimeInput::Tokens)
+                    )
+                })
+            })
+            .map(|(at, _)| at)
+            .collect();
+        (0..classes.classes.len())
+            .filter(|&class| (embeds.iter()).any(|&at| classes.node_mask[at].contains(class)))
+            .map(|class| {
+                (tables.iter())
+                    .filter(|&&(at, _)| classes.node_mask[at].contains(class))
+                    .map(|&(_, rows)| rows)
+                    .min()
+            })
+            .try_fold(0, |longest, rows| rows.map(|rows| longest.max(rows)))
+            .filter(|&rows| rows > 0)
+    }
+
     /// The first op that computes in f16 (lands an f16 value), by name: a
     /// program stating `dtype.f16` compute, which an engine with no f16
     /// kernels refuses by that name at load rather than reading the rows at
@@ -491,6 +627,28 @@ impl Trace {
             let param = self.params.get(at as usize)?;
             let compute = dtype(*act)?;
             (!serves(compute, param.dtype)).then_some((param.name.as_str(), compute, param.dtype))
+        })
+    }
+
+    /// The weights a token row gather (`gather.embed`, its plain form: no
+    /// taps, scales or concatenation) reads whole rows of, each once.
+    pub fn gathered_tables(&self) -> impl Iterator<Item = &crate::Param> + '_ {
+        let mut seen = std::collections::BTreeSet::new();
+        self.nodes.iter().filter_map(move |node| {
+            let Operation::Gather(crate::ops::Gather::Embed {
+                table,
+                weights: None,
+                scales: None,
+                concat: false,
+                ..
+            }) = &node.op
+            else {
+                return None;
+            };
+            let crate::Def::Weight(at) = self.values.get(table.0 as usize)?.def else {
+                return None;
+            };
+            seen.insert(at).then(|| self.params.get(at as usize))?
         })
     }
 
@@ -561,11 +719,18 @@ impl Trace {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestInput {
     pub name: String,
     #[serde(default)]
     pub rows: Option<RowCount>,
+    /// The voxels a lane of it reads at the program's default size (the
+    /// size its meta publishes, which a request naming none is drawn at):
+    /// the floor a load seats of it where it can, a deployment seating less
+    /// said by name. Stated on the readings an ordinary request passes
+    /// through, whatever `rows` states; at most its most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<u32>,
     /// The lanes of it one pass carries that is never cut (a guided pair:
     /// the conditional and the unconditional, read together), where the
     /// program states them: each such input's rows, as `rows` states them,
@@ -577,6 +742,26 @@ pub struct GuestInput {
     /// by the input's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<[u32; 2]>,
+}
+
+/// Its `Debug` text leaves out a `default` it does not state, so a trace
+/// stating none reads, and is digested, as before the field was.
+impl std::fmt::Debug for GuestInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let GuestInput {
+            name,
+            rows,
+            default,
+            lanes,
+            grid,
+        } = self;
+        let mut s = f.debug_struct("GuestInput");
+        s.field("name", name).field("rows", rows);
+        if let Some(default) = default {
+            s.field("default", default);
+        }
+        s.field("lanes", lanes).field("grid", grid).finish()
+    }
 }
 
 /// The rows a lane binding an input carries; the guest pads its rows on device to them.
@@ -595,8 +780,16 @@ pub enum RowCount {
     /// refuses none larger. Nothing refuses a clip past it by the
     /// statement; a deployment that seats it states its seat as its `Most`
     /// (what one lane can use of the class as laid), one that does not
-    /// serves what its own rows hold.
-    Sized(u32),
+    /// serves what its own rows hold. With `of`, `most` is one run of a
+    /// clip of `of` voxels its release reads a run a pass (`made_for(run,
+    /// of = whole)`, a VAE's decode in runs of frames): no clip is refused
+    /// by it, but a pass past one run is, by the input's name and the run;
+    /// a deployment seating a share `k` of its lanes' needs seats a run of
+    /// `min(most, of × k)` and states it here.
+    Sized {
+        most: u32,
+        of: Option<u32>,
+    },
     /// A voxel input's clips' patches and `rows` rows after them, which the
     /// program makes from their index (a class token, registers); exactly
     /// `patches` patches where it states them (a fixed position table).
@@ -647,7 +840,7 @@ impl RowCount {
     pub fn most(self) -> Option<u32> {
         match self {
             RowCount::Most(n)
-            | RowCount::Sized(n)
+            | RowCount::Sized { most: n, .. }
             | RowCount::Tiled { most: n, .. }
             | RowCount::MultipleUpTo { most: n, .. } => Some(n),
             _ => None,
@@ -656,12 +849,24 @@ impl RowCount {
 
     /// The most a lane may bind, past which it is refused by the input's
     /// name: the input's `most`, but where it is its makers' largest
-    /// (`made_for(n)`), which refuses nothing.
+    /// (`made_for(n)`), which refuses nothing; one run of a clip read in
+    /// runs (`made_for(n, of = whole)`) a pass past which is refused.
     #[must_use]
     pub fn refused_past(self) -> Option<u32> {
         match self {
-            RowCount::Sized(_) | RowCount::MultipleUpTo { sized: true, .. } => None,
+            RowCount::Sized { most, of: Some(_) } => Some(most),
+            RowCount::Sized { of: None, .. } | RowCount::MultipleUpTo { sized: true, .. } => None,
             rows => rows.most(),
+        }
+    }
+
+    /// The voxels a run holds, where the input is one run of a clip read
+    /// in runs (`made_for(n, of = whole)`).
+    #[must_use]
+    pub fn run(self) -> Option<u32> {
+        match self {
+            RowCount::Sized { most, of: Some(_) } => Some(most),
+            _ => None,
         }
     }
 }
@@ -729,6 +934,10 @@ pub struct LaneClass {
     /// voxel classes carries no more than the least of theirs.
     #[serde(default)]
     pub voxel_rows: Option<u64>,
+    /// The positions a lane of it holds, where it reads learned position
+    /// tables ([`Trace::position_tables`]): the least of theirs.
+    #[serde(default)]
+    pub positions: Option<u32>,
     /// The token pass of it no fire may cut, where its program states one
     /// (`Trace::whole_tokens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -781,6 +990,24 @@ mod a_ternary_bank_is_read_as_stored_only_where_decoded_in_the_dot {
     use super::Platform;
     use crate::value::Dtype;
 
+    /// Codes under f16 gains are read as they are on CUDA alone.
+    #[test]
+    fn codes_under_f16_gains_are_affine_ones_past_cuda() {
+        for (platform, four, eight) in [
+            (Platform::Cuda, Dtype::I4g32, Some(Dtype::I8g32)),
+            (Platform::Metal, Dtype::U4g32, Some(Dtype::U8g32)),
+            (Platform::Vulkan, Dtype::U4g32, None),
+            (Platform::Wgpu, Dtype::U4g32, None),
+            (Platform::Xla, Dtype::U4g32, None),
+        ] {
+            assert_eq!(platform.reads_stored(Dtype::I4g32, 2), Some(four));
+            assert_eq!(platform.reads_stored(Dtype::I8g32, 2), eight);
+            let cuda = platform == Platform::Cuda;
+            let table = platform.reads_stored(Dtype::E4m3tensor, 2);
+            assert_eq!(table, cuda.then_some(Dtype::E4m3tensor));
+        }
+    }
+
     /// A PTQ1_0 artifact lands as stored on CUDA and Metal, and widened
     /// (its weights at the model's own precision) on every other platform.
     #[test]
@@ -795,11 +1022,14 @@ mod a_ternary_bank_is_read_as_stored_only_where_decoded_in_the_dot {
         ] {
             let decodes = matches!(platform, Platform::Cuda | Platform::Metal);
             assert_eq!(
-                platform.reads_stored(Dtype::Ptq1_0, 2),
+                platform.reads_stored(Dtype::Ptq1_0, 2).is_some(),
                 decodes,
                 "{platform:?}"
             );
-            assert!(platform.reads_stored(Dtype::Bf16, 2), "{platform:?}");
+            assert!(
+                platform.reads_stored(Dtype::Bf16, 2).is_some(),
+                "{platform:?}"
+            );
         }
     }
 }
