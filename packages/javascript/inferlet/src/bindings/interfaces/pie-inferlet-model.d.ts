@@ -36,6 +36,8 @@ export function maxPassClips(): number;
 /**
  * The voxel rows one pass of lanes of these switches binds, across all
  * its clips; 0 for a lane that reads none. Static.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
 export function maxPassVoxels(switches: Array<[string, string]>): number;
 /**
