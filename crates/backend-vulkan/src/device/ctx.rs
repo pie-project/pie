@@ -2366,7 +2366,9 @@ pub(crate) struct Inner {
     /// ([`Context::spanned`]).
     span: Mutex<Option<Stamps>>,
 
-    spare: Mutex<std::collections::HashMap<u64, Vec<vk::DescriptorSet>>>,
+    /// By layout, the sets taken for it and not yet handed out, and how many
+    /// it takes next.
+    spare: Mutex<std::collections::HashMap<u64, (Vec<vk::DescriptorSet>, usize)>>,
 
     /// The fenced submissions of this frame so far, and the most of them
     /// seen landed ([`Context::idle`]).
@@ -3193,16 +3195,20 @@ impl Frame {
         let core = &self.inner.core;
         let d = &core.device;
         let key = layout.as_raw();
-        {
+        // A frame run once takes its sets a batch at a time (it gives them
+        // back reset), a layout's first of one set and each twice the last:
+        // a frame of many kernels holds about the sets it binds. A recording
+        // keeps every set it takes for its life, so takes one at a time.
+        let batch = {
             let mut spare = self.inner.spare.lock().expect("spare lock poisoned");
-            if let Some(set) = spare.get_mut(&key).and_then(Vec::pop) {
+            let (sets, next) = spare.entry(key).or_insert((Vec::new(), 1));
+            if let Some(set) = sets.pop() {
                 return Ok(set);
             }
-        }
-        // A frame run once takes its sets a batch at a time (it gives them
-        // back reset); a recording keeps every set it takes for its life, so
-        // takes one at a time: a body holds the sets its dispatches bind.
-        let batch = if self.kept { 1 } else { SETS_PER_BATCH };
+            let batch = if self.kept { 1 } else { *next };
+            *next = (batch * 2).min(SETS_PER_BATCH);
+            batch
+        };
         let layouts = vec![layout; batch];
         let mut pools = self.inner.pools.lock().expect("pools lock poisoned");
         let mut got: Option<Vec<vk::DescriptorSet>> = None;
@@ -3236,7 +3242,8 @@ impl Frame {
                 .lock()
                 .expect("spare lock poisoned")
                 .entry(key)
-                .or_default()
+                .or_insert((Vec::new(), 1))
+                .0
                 .extend(sets);
         }
         Ok(one)
@@ -4807,6 +4814,34 @@ mod tests {
                 .device
                 .destroy_descriptor_set_layout(layout, None)
         };
+    }
+
+    /// A frame of more layouts than a pool has batches of the most sets
+    /// takes them all from one pool: each is asked for the sets it binds.
+    #[test]
+    fn a_frame_of_many_layouts_takes_one_pool() {
+        let bound = Context::bind(&crate::api::DeviceBoot::default(), engine::Allowance::WHOLE);
+        let Ok(context) = bound else {
+            eprintln!("not asked: {:?}", bound.err());
+            return;
+        };
+        let layouts: Vec<_> = (0..100).map(|_| layout(&context)).collect();
+        context.seal_descriptor_pools(1).unwrap();
+        let frame = context.frame().unwrap();
+        for &layout in &layouts {
+            frame.descriptor_set(layout).unwrap();
+        }
+        assert_eq!(context.descriptor_pools().1, 1);
+        drop(frame);
+        for layout in layouts {
+            // SAFETY: no set of the layout is in use: its frame is gone.
+            unsafe {
+                context
+                    .core
+                    .device
+                    .destroy_descriptor_set_layout(layout, None)
+            };
+        }
     }
 
     /// A build marks the cache changed and returns without writing it (no
