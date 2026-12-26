@@ -151,9 +151,10 @@ pub struct Facts {
     /// states them: a memory beside the decoder's tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fire_rows: Option<u32>,
-    /// The rows of that fire at the model's default sizes (its default
-    /// picture beside its longest text), below [`Self::fire_rows`]; `None`
-    /// where its one size is its default. Read through
+    /// The rows of that fire at the model's default sizes (its default picture
+    /// beside its longest text; a clip's, which a guest cuts to what a load
+    /// seats, its shortest at its default size), below [`Self::fire_rows`];
+    /// `None` where its one size is its default. Read through
     /// [`Self::default_pass`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_rows: Option<u32>,

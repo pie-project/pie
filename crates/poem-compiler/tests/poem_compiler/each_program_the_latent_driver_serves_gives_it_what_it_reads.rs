@@ -651,7 +651,11 @@ fn each_stated_size_is_one_the_program_reads() {
             "sd35(size=large)",
             "sdxl(size=base_1p0)",
             "z_image(size=turbo)",
+            "wan2(size=t2v_1p3b)",
+            "hunyuan_video(size=13b)",
             "ltx2(size=2p5)",
+            "wan2(size=t2v_a14b)",
+            "wan2(size=ti2v_5b)",
             "minimax_h3(size=image)",
         ]
     );

@@ -383,8 +383,8 @@ fn clip_refusal(
     };
     let most = most_below(asked, |k| Ok(refusal(k, latents)?.is_none()))?;
     let largest = match most {
-        Some(_) => None,
-        None => step.largest_in_shape(latents, |at| refusal(0, at))?,
+        Some(_) if !default => None,
+        _ => step.largest_in_shape(latents, |at| refusal(if default { asked } else { 0 }, at))?,
     };
     Ok(Some(too_long(
         grid,
@@ -397,13 +397,66 @@ fn clip_refusal(
     )))
 }
 
+/// The periods and the latents (width, height) a clip is drawn at, or its
+/// refusal.
+type Drawn = std::result::Result<(u32, (u32, u32)), ApiError>;
+
+/// The periods and the latents a clip asked `asked` periods long at
+/// `latents` (`size`, in pixels) is drawn at, or its refusal
+/// ([`clip_refusal`]). What a request names is never changed: a clip naming
+/// no length (`least`: the fewest periods it is cut to) is as much of
+/// `asked` as fits at its size; one naming no size (not `sized`) that fits
+/// so at no length is drawn at the largest size in its shape its shortest
+/// (a named length: that) does, as a picture naming none is.
+fn drawn_at(
+    grid: &FrameGrid,
+    (step, size, latents): (SizeStep, (u32, u32), (u32, u32)),
+    asked: u32,
+    least: Option<u32>,
+    sized: bool,
+    mut refusal: impl FnMut(u32, (u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
+) -> std::result::Result<Drawn, Failed> {
+    let on_grid = latents.0 % step.grid == 0 && latents.1 % step.grid == 0;
+    let periods = match least {
+        None => asked,
+        Some(least) if !on_grid => least,
+        Some(least) => {
+            most_drawn(asked, least, |k| Ok(refusal(k, latents)?.is_none()))?.unwrap_or(least)
+        }
+    };
+    let at = (step, size, latents);
+    let Some(refused) = clip_refusal(grid, at, periods, least.is_some(), &mut refusal)? else {
+        return Ok(Ok((periods, latents)));
+    };
+    let smaller = match sized || !on_grid {
+        true => None,
+        false => step.largest_in_shape(latents, |at| refusal(periods, at))?,
+    };
+    Ok(smaller.map(|at| (periods, at)).ok_or(refused))
+}
+
+/// The periods a clip naming no length is drawn at: its default's (`asked`)
+/// where that `fits`, else the most that do; `None` where those are fewer
+/// than its `least`.
+fn most_drawn(
+    asked: u32,
+    least: u32,
+    mut fits: impl FnMut(u32) -> std::result::Result<bool, Failed>,
+) -> std::result::Result<Option<u32>, Failed> {
+    if fits(asked)? {
+        return Ok(Some(asked));
+    }
+    Ok(most_below(asked, fits)?.filter(|&most| most >= least))
+}
+
 /// The 400 for a clip of `frames` frames at `size` that no fire of this
 /// deployment carries (`refused`, the loop's refusal of it): the most
-/// frames that fit at this size, on `frames`, where `most` periods do
-/// (`default`: the clip a request naming no `frames` gets); else, on
-/// `size`, that no clip of this size fits, and the `largest` size in its
+/// frames that fit at this size, on `frames`, where `most` periods do; else,
+/// on `size`, that no clip of this size fits, and the `largest` size in its
 /// shape the shortest clip fits at, or, where not even the `smallest`
-/// does, that no size would and more memory would.
+/// does, that no size would and more memory would. A clip naming no
+/// `frames` (`default`: `frames` the shortest such a one is cut to) names
+/// both: the `largest` size that length fits at, and what fits at its own.
 fn too_long(
     grid: &FrameGrid,
     (width, height): (u32, u32),
@@ -414,23 +467,24 @@ fn too_long(
     (smallest, refused): (String, &ApiError),
 ) -> ApiError {
     let why = refused.message();
-    let shortest = grid.at(0).0;
-    match (most, largest) {
-        (Some(periods), _) => {
-            let fit = grid.at(periods).0;
-            let asked = if default {
-                format!("the clip a request naming no `frames` gets is {frames}")
-            } else {
-                format!("this one is {frames}")
-            };
-            invalid(
-                format!(
-                    "this deployment denoises a clip of at most {fit} frames at {width}x{height}; \
-                     {asked}: ask for at most {fit} `frames`"
-                ),
-                "frames",
-            )
-        }
+    let shortest = if default { frames } else { grid.at(0).0 };
+    let fit = most.map(|periods| grid.at(periods).0);
+    match (fit, largest) {
+        (Some(fit), Some(largest)) => invalid(
+            format!(
+                "a clip naming no `frames` is {frames} frames at least, and this deployment \
+                 denoises at most {fit} at {width}x{height}: ask for a `size` of at most \
+                 {largest}, which it draws {frames} frames at, or for at most {fit} `frames`"
+            ),
+            "size",
+        ),
+        (Some(fit), None) => invalid(
+            format!(
+                "this deployment denoises a clip of at most {fit} frames at {width}x{height}; \
+                 this one is {frames}: ask for at most {fit} `frames`"
+            ),
+            "frames",
+        ),
         (None, Some(largest)) => invalid(
             format!(
                 "no clip of {width}x{height} fits this deployment, not even its shortest, of \
@@ -1056,13 +1110,15 @@ pub async fn generate(
         space.first_frames,
         space.temporal_compression,
     );
-    let (frames, lt) = grid.clip(req.frames)?;
+    // A clip naming no length is its release's (`sampling.frames`), else the
+    // API's default, shortened below to what this deployment seats.
+    let stated = sampling()?;
+    let (mut frames, mut lt) = grid.clip(req.frames.or(stated.frames))?;
     // One rate the clip plays at, taken once: its `fps` input, its streams'
     // rows and its MP4's all read it.
     let fps = clip_fps(req.fps, stated_fps()?, &stated_fps_rates()?)?;
     // A clip naming no size is its release's (`sampling.size`), else the
     // API's default; one naming any of it is as asked.
-    let stated = sampling()?;
     // One asked to start from a picture, or to end on one, takes that one's
     // shape ([`ends`]).
     let canvas = ends::Canvas::stated(&inferlet::model::meta_value()?)?;
@@ -1084,13 +1140,14 @@ pub async fn generate(
     // past what its decode makes at once it is refused.
     let chunks =
         tile::ClipChunks::stated(&inferlet::model::meta_value()?, space.temporal_compression)?;
-    within_decode(
-        lt,
-        width,
-        height,
+    let decode_most = (
         stated_count("decode_frames")?.filter(|_| chunks.is_none()),
         stated_count("decode_pixels")?,
-    )?;
+    );
+    let named = req.frames.is_some();
+    if named {
+        within_decode(lt, width, height, decode_most.0, decode_most.1)?;
+    }
     let (mut lh, mut lw) = (height / sc, width / sc);
     let mut cells = clip_cells(lt, (lw, lh), (width, height))?;
     // (a size the model's grid does not divide is refused with the sizes
@@ -1137,22 +1194,28 @@ pub async fn generate(
     let streams = lay(frames, lt, (lw, lh))?;
     // A stream beside the clip longer than its lane reads is the request's to
     // fix, before any pass: its rows are the clip's seconds, whatever its size.
-    let sampled =
-        || (streams.iter()).filter_map(|s| Some((s.name.as_str(), s.sample.as_ref()?, &s.decl)));
-    if let Some(refused) = samples_rows_refusal("denoise", sampled(), (frames, fps)) {
-        return Err(refused.into());
-    }
     // So is a sound longer than its decode reads, where the reply carries it.
-    if let Some(stated) = SoundDecode::of(&inferlet::model::meta_value()?)?
-        && req.reply == Reply::Mp4
-    {
-        let decode = lane(&stated.reading, &stated.stream)?;
-        let sound = sampled()
-            .filter(|(name, ..)| *name == stated.stream)
-            .map(|(name, sample, _)| (name, sample, &decode));
-        if let Some(refused) = samples_rows_refusal(&stated.reading, sound, (frames, fps)) {
-            return Err(refused.into());
+    let sound_lane = match SoundDecode::of(&inferlet::model::meta_value()?)? {
+        Some(stated) if req.reply == Reply::Mp4 => {
+            let decode = lane(&stated.reading, &stated.stream)?;
+            Some((stated, decode))
         }
+        _ => None,
+    };
+    let beside_refusal = |streams: &[sampler::Stream], frames: u32| {
+        let sampled = || {
+            (streams.iter()).filter_map(|s| Some((s.name.as_str(), s.sample.as_ref()?, &s.decl)))
+        };
+        samples_rows_refusal("denoise", sampled(), (frames, fps)).or_else(|| {
+            let (stated, decode) = sound_lane.as_ref()?;
+            let sound = sampled()
+                .filter(|(name, ..)| *name == stated.stream)
+                .map(|(name, sample, _)| (name, sample, decode));
+            samples_rows_refusal(&stated.reading, sound, (frames, fps))
+        })
+    };
+    if named && let Some(refused) = beside_refusal(&streams, frames) {
+        return Err(refused.into());
     }
     // The prompt's inputs, and its negative's under guidance.
     let pipe = Pipeline::new();
@@ -1290,47 +1353,46 @@ pub async fn generate(
     let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| {
         crate::decode_refusal(tiling, one_fire, widest_pass(l, f), w * h)
     };
-    let asked = grid.periods(lt);
-    let mut check = |k: u32, (w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
+    let check = |k: u32, (w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
         if let Some(refused) = unseated(grid.at(k), (w, h)) {
             return Ok(Some(refused));
         }
         let (f, l) = grid.at(k);
+        if let Err(refused) = within_decode(l, w * sc, h * sc, decode_most.0, decode_most.1) {
+            return Ok(Some(refused));
+        }
         let mut at = kept(lay(f, l, (w, h))?);
+        if let Some(refused) = beside_refusal(&at, f) {
+            return Ok(Some(refused));
+        }
         at.extend(sent.stand_ins((h, w), wide)?);
         refused(&at, l * h * w)
     };
-    let refusal = clip_refusal(
-        &grid,
-        (step, (width, height), (lw, lh)),
-        asked,
-        req.frames.is_none(),
-        &mut check,
-    )?;
-    // A clip naming no size this deployment denoises not at its default is
-    // drawn at the largest size in the default's shape it does at its
-    // length, the size the 400 of a named one names; its frames are never
-    // cut. Where none is, the refusal stays.
-    let smaller = match refusal {
-        Some(_) if !req.sized && lw % step.grid == 0 && lh % step.grid == 0 => step
-            .largest_in_shape((lw, lh), |at| match unencoded((at.0 * sc, at.1 * sc)) {
-                Some(refused) => Ok(Some(refused)),
-                None => check(asked, at),
-            })?,
-        _ => None,
+    let asked = grid.periods(lt);
+    let fewest = match named {
+        true => None,
+        false => Some(grid.periods(grid.clip(stated.least_frames)?.1).min(asked)),
     };
-    let mut shrunk = false;
-    match (refusal, smaller) {
-        (_, Some(at)) => {
-            (lw, lh) = at;
-            (width, height) = (lw * sc, lh * sc);
-            cells = clip_cells(lt, (lw, lh), (width, height))?;
-            sched = SamplingSchedule::of_model(steps, cells).await?;
-            streams = kept(lay(frames, lt, (lw, lh))?);
-            shrunk = true;
-        }
-        (Some(refusal), None) => return Err(refusal.into()),
-        (None, None) => {}
+    let at = (step, (width, height), (lw, lh));
+    let (drawn, latents) = drawn_at(
+        &grid,
+        at,
+        asked,
+        fewest,
+        req.sized,
+        |k, at| match unencoded((at.0 * sc, at.1 * sc)) {
+            Some(refused) => Ok(Some(refused)),
+            None => check(k, at),
+        },
+    )??;
+    let shrunk = latents != (lw, lh);
+    if shrunk || drawn < asked {
+        (lw, lh) = latents;
+        (width, height) = (lw * sc, lh * sc);
+        (frames, lt) = grid.at(drawn);
+        cells = clip_cells(lt, (lw, lh), (width, height))?;
+        sched = SamplingSchedule::of_model(steps, cells).await?;
+        streams = kept(lay(frames, lt, (lw, lh))?);
     }
     // The sound the meta states, checked before any denoising: a sample of
     // the stream it names, and its reading's lane of that stream reading
@@ -2024,6 +2086,8 @@ mod tests {
             steps: Some(8),
             guidance: Some(3.0),
             size: Some((960, 544)),
+            frames: None,
+            least_frames: None,
         };
         assert_eq!(clip_size(&req, stated), (640, DEFAULT_SIZE.1));
         let named = parse(&json!({"prompt": "a", "steps": 4, "guidance": 1.5})).unwrap();
@@ -2234,7 +2298,7 @@ mod tests {
         };
         let rows = |k: u32, (w, h): (u32, u32)| grid.at(k).1 * w * h + 512;
         let asked = grid.periods(21); // 81 frames
-        let check = |max: u32, default: bool| {
+        let check_of = |max: u32, asked: u32, default: bool| {
             let mut probes = 0;
             let at = (SizeStep { sc: 16, grid: 1 }, (832, 480), (52, 30));
             let refusal = clip_refusal(&grid, at, asked, default, |k, size| {
@@ -2245,13 +2309,14 @@ mod tests {
             });
             (refusal.ok().flatten(), probes)
         };
+        let check = |max: u32| check_of(max, asked, false);
         // Fits: no refusal, one check.
-        let (refusal, probes) = check(40_000, false);
+        let (refusal, probes) = check(40_000);
         assert!(refusal.is_none());
         assert_eq!(probes, 1);
         // Fits with fewer: the count named is the longest clip that fits,
         // one more period past it does not; a handful of checks.
-        let (refusal, probes) = check(20_000, true);
+        let (refusal, probes) = check(20_000);
         let refusal = refusal.expect("81 frames past 20000 rows");
         assert_eq!((refusal.status, refusal.param()), (400, Some("frames")));
         assert!(
@@ -2260,7 +2325,7 @@ mod tests {
             refusal.message()
         );
         assert!(
-            refusal.message().contains("no `frames` gets is 81"),
+            refusal.message().contains("this one is 81"),
             "{}",
             refusal.message()
         );
@@ -2271,19 +2336,123 @@ mod tests {
         // size in its shape the shortest clip fits at is, in pixels: 29x16
         // patches of 16 pixels (464 rows and the context's 512), as 30x17
         // (510) are past 1000.
-        let (refusal, _) = check(1_000, false);
+        let (refusal, _) = check(1_000);
         let refusal = refusal.expect("not even one frame");
         assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
         for said in ["no clip of 832x480 fits", "at most 464x256 in this shape"] {
             assert!(refusal.message().contains(said), "{}", refusal.message());
         }
+        // Naming no length, cut to 17 frames at least: past that it names the
+        // size they fit at, 38x21 patches (3990 rows and the context's), and
+        // the frames that fit at its own; at none, the size alone.
+        let (refusal, _) = check_of(4_502, grid.periods(5), true);
+        let refusal = refusal.expect("17 frames past 4502 rows");
+        assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
+        for said in [
+            "at most 5 at 832x480",
+            "at most 608x336, which it draws 17 frames at",
+            "at most 5 `frames`",
+        ] {
+            assert!(refusal.message().contains(said), "{}", refusal.message());
+        }
+        let (refusal, _) = check_of(2_000, grid.periods(5), true);
+        let refusal = refusal.expect("not even one frame");
+        assert!(
+            refusal.message().contains("not even its shortest, of 17"),
+            "{}",
+            refusal.message()
+        );
         // Fits none at any size: memory would, no size named.
-        let (refusal, _) = check(500, false);
+        let (refusal, _) = check(500);
         let refusal = refusal.expect("not even one patch");
         assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
         for said in ["serves no clip", "budget_device", "not a smaller `size`"] {
             assert!(refusal.message().contains(said), "{}", refusal.message());
         }
+    }
+
+    #[test]
+    fn a_clip_naming_no_length_is_as_much_of_its_default_as_fits() {
+        // Wan's 81 frames at 832x480 (1560 tokens a latent frame) beside 512
+        // context rows, and MiniMax-H3's 124 at 1344x768 (1008).
+        let h3 = FrameGrid {
+            first_frames: 5,
+            first_latents: 2,
+            frame_period: 17,
+            latent_period: 5,
+        };
+        for (grid, default, least, frame, seats, frames) in [
+            (WAN, 81, 17, 1560, 33_272, Some(81)),
+            (WAN, 81, 17, 1560, 33_271, Some(77)),
+            (WAN, 81, 17, 1560, 20_000, Some(45)),
+            (WAN, 81, 17, 1560, 8_312, Some(17)),
+            // (fewer than its shortest, though a still fits)
+            (WAN, 81, 17, 1560, 8_311, None),
+            (WAN, 81, 17, 1560, 2_071, None),
+            (h3, 124, 22, 1008, 37 * 1008 + 512, Some(124)),
+            (h3, 124, 22, 1008, 37 * 1008 + 511, Some(107)),
+            (h3, 124, 22, 1008, 7 * 1008 + 512, Some(22)),
+            (h3, 124, 22, 1008, 7 * 1008 + 511, None),
+        ] {
+            let periods = |frames| grid.periods(grid.clip(Some(frames)).ok().expect("a clip").1);
+            let drawn = most_drawn(periods(default), periods(least), |k| {
+                Ok(grid.at(k).1 * frame + 512 <= seats)
+            });
+            assert_eq!(
+                drawn.ok().flatten().map(|k| grid.at(k).0),
+                frames,
+                "{default} frames in {seats} rows"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clip_is_cut_then_shrunk_only_where_it_names_neither() {
+        // Wan's grid at 832x480, 52x30 patches a latent frame beside 512
+        // context rows; 81 frames, 17 the fewest of one naming none.
+        let clip = |seats: u32, frames: Option<u32>, sized: bool| {
+            let periods = |frames| WAN.periods(WAN.clip(Some(frames)).ok().expect("a clip").1);
+            let least = frames.is_none().then(|| periods(17));
+            let at = (SizeStep { sc: 16, grid: 1 }, (832, 480), (52, 30));
+            let asked = periods(frames.unwrap_or(81));
+            drawn_at(&WAN, at, asked, least, sized, |k, (w, h)| {
+                let rows = WAN.at(k).1 * w * h + 512;
+                Ok((rows > seats)
+                    .then(|| images::rows_fit(rows, rows, seats, 0).expect_err("past the fire")))
+            })
+            .ok()
+            .expect("the clip is checked")
+            .map(|(k, (w, h))| (WAN.at(k).0, w * 16, h * 16))
+            .map_err(|refused| {
+                (
+                    refused.param().map(String::from),
+                    refused.message().to_owned(),
+                )
+            })
+        };
+        let whole = 81 / 4 * 1560 + 1560 + 512;
+        for sized in [false, true] {
+            assert_eq!(clip(whole, None, sized), Ok((81, 832, 480)));
+            assert_eq!(clip(whole, Some(81), sized), Ok((81, 832, 480)));
+            // cut, its size kept
+            assert_eq!(clip(20_000, None, sized), Ok((45, 832, 480)));
+            assert_eq!(clip(8_312, None, sized), Ok((17, 832, 480)));
+        }
+        // past its shortest: the size shrinks where none is named
+        assert_eq!(clip(4_502, None, false), Ok((17, 608, 336)));
+        let (param, why) = clip(4_502, None, true).expect_err("its size is named");
+        assert_eq!(param.as_deref(), Some("size"));
+        assert!(
+            why.contains("at most 608x336, which it draws 17 frames"),
+            "{why}"
+        );
+        // a named length is never cut: its size shrinks, or it is refused
+        let (frames, width, height) = clip(20_000, Some(81), false).expect("a smaller size");
+        assert_eq!(frames, 81);
+        assert!(width < 832 && height < 480, "{width}x{height}");
+        let (param, why) = clip(20_000, Some(81), true).expect_err("both are named");
+        assert_eq!(param.as_deref(), Some("frames"));
+        assert!(why.contains("at most 45 frames at 832x480"), "{why}");
     }
 
     #[test]

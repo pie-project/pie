@@ -589,14 +589,20 @@ def wan2(c):
 # The side of the square of latents one token covers.
 PATCH = 2
 
+# The fewest frames a clip naming none is cut to, about a second: ours, not a
+# release's, four latent frames past the first.
+LEAST_FRAMES = 17
+
 SIZES = {
     # Wan 2.1 T2V-1.3B: the 1.3B Wan video DiT over UMT5-XXL, with Wan 2.1's
     # 16-channel VAE.
     "t2v_1p3b": struct(
         # What a request naming none of it is sampled at: its pipeline's
-        # defaults (diffusers v0.43.0 pipelines/wan/pipeline_wan.py:391-392),
-        # its card's guidance (Wan-AI/Wan2.1-T2V-1.3B-Diffusers README.md:188).
-        sampling = {"steps": 50, "guidance": 5.0},
+        # defaults (diffusers v0.43.0 pipelines/wan/pipeline_wan.py:391-392;
+        # its size and frames, diffusers@64e6f041 the same file:388-390, the
+        # frames Wan-Video/Wan2.1@9737cba9 generate.py:84-85 too), its card's
+        # guidance (Wan-AI/Wan2.1-T2V-1.3B-Diffusers README.md:188).
+        sampling = {"steps": 50, "guidance": 5.0, "size": {"width": 832, "height": 480}, "frames": 81, "least_frames": LEAST_FRAMES},
         # Its largest frame, 832x480: its release serves only 480P
         # (480*832, 832*480), of any 4n+1 frames.
         largest = 832 * 480,
@@ -636,8 +642,11 @@ SIZES = {
         # at 3.0 (Wan-AI/Wan2.2-T2V-A14B-Diffusers@5be7df96 README.md:192-194,
         # `guidance_scale`, `guidance_scale_2`); a request's one `guidance`
         # guides both, as its pipeline's `guidance_scale_2` unset does
-        # (pipeline_wan.py:517-518).
-        sampling = {"steps": 40, "guidance": [4.0, 3.0]},
+        # (pipeline_wan.py:517-518). Its 81 frames are its config's
+        # (Wan-Video/Wan2.2@1ea34ff4 wan/configs/shared_config.py:20); its size
+        # is the smaller its release lists (wan/configs/__init__.py:44, 480P),
+        # not the 1280*720 it defaults to (generate.py:118).
+        sampling = {"steps": 40, "guidance": [4.0, 3.0], "size": {"width": 832, "height": 480}, "frames": 81, "least_frames": LEAST_FRAMES},
         # Its largest frame, 1280x720: its release serves 480P and 720P
         # (720*1280, 1280*720, 480*832, 832*480), of any 4n+1 frames.
         largest = 1280 * 720,
@@ -673,8 +682,11 @@ SIZES = {
     # 48-channel VAE.
     "ti2v_5b": struct(
         # What a request naming none of it is sampled at: its pipeline's
-        # defaults, its card's (Wan-AI/Wan2.2-TI2V-5B-Diffusers README.md:169-170).
-        sampling = {"steps": 50, "guidance": 5.0},
+        # defaults, its card's (Wan-AI/Wan2.2-TI2V-5B-Diffusers README.md:169-170);
+        # its config's 121 frames (Wan-Video/Wan2.2@1ea34ff4
+        # wan/configs/wan_ti2v_5B.py:36) at the wide one of its two sizes
+        # (wan/configs/__init__.py:46).
+        sampling = {"steps": 50, "guidance": 5.0, "size": {"width": 1280, "height": 704}, "frames": 121, "least_frames": LEAST_FRAMES},
         # Its largest frame, 1280x704: its release serves only 704*1280 and
         # 1280*704, of any 4n+1 frames.
         largest = 1280 * 704,

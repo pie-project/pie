@@ -809,8 +809,12 @@ SIZES = {
         # modular_blocks_minimax_h3.py:371, before_denoise.py:1152), are 50
         # sigmas from 1 to the 0 it ends at, so 49 passes
         # (schedulers/scheduling_minimax_h3.py:171-175); unguided: it has no
-        # guider (denoise.py:55-56).
-        sampling = {"steps": 49},
+        # guider (denoise.py:55-56). Its 124 frames are its blocks' default
+        # (modular_blocks_minimax_h3.py:260), its size its 16:9 canvas
+        # (before_denoise.py:184-392: 768 a short side within 768x1344). A clip
+        # naming no frames is cut to `least_frames` at the fewest, a period past
+        # the first: ours, not its release's.
+        sampling = {"steps": 49, "size": {"width": 1344, "height": 768}, "frames": 124, "least_frames": 22},
         dim = 5376,
         heads = 56,
         head_dim = 128,

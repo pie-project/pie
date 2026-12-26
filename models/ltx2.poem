@@ -739,8 +739,9 @@ def ltx2(c, kv = None):
             # :331-341), masks the pads in its encoder (:350), and its
             # connectors put learned registers where the pads were
             # (models/condition_embedders/condition_embedder_ltx2.py:288-318):
-            # no pad's row reaches the denoiser.
-            "text": {"max_tokens": 1024, "cut": "end", "pad": "none"},
+            # no pad's row reaches the denoiser. It reads them all twice, each
+            # connector's in a stream of its own (`context`, `audio_context`).
+            "text": {"max_tokens": 1024, "cut": "end", "pad": "none", "streams": 2},
             "sampling": c.sampling,
             # The largest clip it serves, a frame's pixels and its frames,
             # and the documentation that states it.
@@ -802,8 +803,12 @@ SIZES = {
     "2p5": struct(
         # What a request naming none of it is sampled at, as its release
         # samples its distilled DiT: its eight sigmas, unguided (diffusers@64e6f041
-        # docs/source/en/api/pipelines/ltx2.md:515).
-        sampling = {"steps": 8, "size": {"width": 960, "height": 544}},
+        # docs/source/en/api/pipelines/ltx2.md:515), at its pipeline's size
+        # and frames (pipelines/ltx2/pipeline_ltx2.py:937-938, :1214, and its
+        # distilled example's, ltx2.md:524-541). A clip naming no frames is cut
+        # to `least_frames` at the fewest, four latent frames past the first:
+        # ours, not its release's.
+        sampling = {"steps": 8, "size": {"width": 768, "height": 512}, "frames": 121, "least_frames": 33},
         # Its largest clip, 720x1280 at 257 frames: ours, not its release's,
         # which states none (its cards and docs ask only sides of 32 and
         # frames of 8n + 1; pipeline_ltx2.py `check_inputs`). It is the clip

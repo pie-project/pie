@@ -495,8 +495,12 @@ def hunyuan_video(c, kv = dtype.bf16):
             },
             # Its release's defaults: its steps and its embedded guidance
             # (hyvideo/config.py:266-269, :343-346); its unembedded
-            # `cfg_scale` is 1, no negative (:340).
-            "sampling": {"steps": c.steps, "guidance": 6.0},
+            # `cfg_scale` is 1, no negative (:340). Its 129 frames are its
+            # default (:311-313); its size is the smaller its release lists
+            # (README.md:320, 540p), not the 1280x720 it defaults to (:302-305).
+            # A clip naming no frames is cut to `least_frames` at the fewest,
+            # four latent frames past the first: ours, not its release's.
+            "sampling": {"steps": c.steps, "guidance": 6.0, "size": {"width": 960, "height": 544}, "frames": 129, "least_frames": 17},
             "conditions": [
                 {"input": "pooled", "blocks": [[encoding("clip", "tokenizer_2", c.clip_max_pos, rows = "end")]]},
             ],
