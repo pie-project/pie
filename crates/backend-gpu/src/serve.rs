@@ -767,6 +767,34 @@ pub struct Settled {
 /// changes.
 pub const SETTLE_METHOD: u32 = 1;
 
+/// Why a voxel ceiling fitted to memory, searched down to `rows` voxel
+/// rows from `fitted`, laid no rung: its least rung's widest reservation
+/// past the `binding` one binding holds (`source`, the device's words for
+/// it) where it is, else that rung's own refusal (`refused`), its span and
+/// one working set past the pool the room leaves.
+fn no_voxel_ceiling(
+    (fitted, rows): (u32, u32),
+    least: &crate::store::pool::Rung,
+    refused: Option<&str>,
+    binding: u64,
+    source: &str,
+) -> String {
+    match refused {
+        Some(why) if least.widest <= binding => format!(
+            "no voxel ceiling lays a fire on this device: fitted to memory at {fitted} voxel \
+             rows, and still at {rows} row, its least rung of {} tokens is refused: {why}",
+            least.tokens
+        ),
+        _ => format!(
+            "no voxel ceiling lays a fire within one binding of this device: fitted to memory \
+             at {fitted} voxel rows, and still at {rows} row, its least rung's widest \
+             reservation is {} MiB, past the {} MiB one binding holds ({source})",
+            least.widest >> 20,
+            binding >> 20,
+        ),
+    }
+}
+
 /// `tier` as the number a stored settle names it by.
 fn tier_number(tier: crate::kernels_slang::Tier) -> u32 {
     match tier {
@@ -2549,15 +2577,19 @@ impl<B: Serve> Shell<B> {
                 {
                     voxel_said = true;
                     if served == 0 {
-                        let least = rooms.first().map_or(0, |rung| rung.widest);
-                        return Err(Fault::Residency(format!(
-                            "no voxel ceiling lays a fire within one binding of this device: \
-                             fitted to memory at {fitted} voxel rows, and still at {rows} row, \
-                             its least rung's widest reservation is {} MiB, past the {} MiB one \
-                             binding holds ({})",
-                            least >> 20,
-                            binding >> 20,
-                            B::MAX_BUFFER_SOURCE
+                        let least = rooms.first().ok_or_else(|| {
+                            Fault::Residency(format!(
+                                "no voxel ceiling lays a fire on this device: fitted to memory \
+                                 at {fitted} voxel rows, and still at {rows} row, its span has \
+                                 no rung"
+                            ))
+                        })?;
+                        return Err(Fault::Residency(no_voxel_ceiling(
+                            (fitted, rows),
+                            least,
+                            why(least.tokens),
+                            binding,
+                            B::MAX_BUFFER_SOURCE,
                         )));
                     }
                     tracing::info!(
@@ -13081,6 +13113,51 @@ mod held_tables {
 mod tests {
     use super::{Kind, ReadSpan, ReadoutPlane, SpanCopy, readout_seat, span_copies};
     use poem_ir::Dtype;
+
+    /// A voxel ceiling fitted to memory that laid no rung says why: where
+    /// its least rung's widest reservation lies in one binding (ACE-Music's
+    /// 0 MiB, LTX-2.5's 11 MiB, against 4095 MiB) that rung's own refusal,
+    /// not the binding; where it does not, the binding.
+    #[test]
+    fn a_voxel_ceiling_that_lays_no_rung_names_its_least_rungs_refusal() {
+        use crate::store::pool::{PAST_ONE_BINDING, PAST_THE_POOL, Rung};
+        let binding = 4095u64 << 20;
+        let narrow = Rung {
+            tokens: 1,
+            act: 1,
+            left: 0,
+            widest: 11 << 20,
+        };
+        let said = super::no_voxel_ceiling(
+            (1 << 30, 1),
+            &narrow,
+            Some(PAST_THE_POOL),
+            binding,
+            "maxBufferSize",
+        );
+        assert!(
+            said.contains(&format!(
+                "its least rung of 1 tokens is refused: {PAST_THE_POOL}"
+            )),
+            "{said}"
+        );
+        assert!(!said.contains("past the 4095 MiB"), "{said}");
+        let wide = Rung {
+            widest: 5000 << 20,
+            ..narrow
+        };
+        let said = super::no_voxel_ceiling(
+            (1 << 30, 1),
+            &wide,
+            Some(PAST_ONE_BINDING),
+            binding,
+            "maxBufferSize",
+        );
+        assert!(
+            said.contains("5000 MiB, past the 4095 MiB one binding holds (maxBufferSize)"),
+            "{said}"
+        );
+    }
 
     /// An arm's readout seat holds a fire's every kind of row beside the
     /// others, each row of a plane of several layers once a layer: the
