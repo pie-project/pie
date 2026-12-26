@@ -3821,6 +3821,8 @@ impl<B: Serve> Shell<B> {
         // A held load seats its weights in the pool itself: they are read
         // from slots from the first fire on, and the runtime adopts where.
         if weights_held {
+            // A chunk is left for the ledger, which holds each class whole.
+            shell.spread_past_the_pool(left.saturating_sub((u64::from(total) + 1) * chunk))?;
             shell.preseat_weights()?;
         } else {
             for shape in shell.row_caches.shapes() {
@@ -5459,6 +5461,57 @@ impl<B: Serve> Shell<B> {
         }
     }
 
+    /// Where the pool cannot hold every weight, lays routed experts in the
+    /// `beside` bytes of the device it does not reach
+    /// ([`Self::spread_experts`]).
+    fn spread_past_the_pool(&mut self, beside: u64) -> Result<()> {
+        if !B::LANDS || self.held_seats().fits {
+            return Ok(());
+        }
+        self.spread_experts(beside)
+    }
+
+    /// Lays routed experts outside the pool, before any fire
+    /// ([`crate::store::experts::ExpertCaches::spread`]).
+    pub fn spread_experts(&mut self, device_room: u64) -> Result<()> {
+        let Some(host) = self
+            .weights
+            .host()
+            .filter(|_| !self.expert_caches.is_empty())
+        else {
+            return Ok(());
+        };
+        let planes = self
+            .weights
+            .cached_planes(|at| self.expert_caches.streams(at));
+        let from = std::time::Instant::now();
+        let (layers, bytes) =
+            self.expert_caches
+                .spread(&self.device, host, &planes, device_room, B::RECORDS)?;
+        self.expert_caches.restage(&self.pools)?;
+        tracing::info!(
+            layers,
+            mib = bytes >> 20,
+            ms = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "the pool does not hold every routed expert: whole layers lie on the device beside \
+             it, the rest in its slots or staged"
+        );
+        Ok(())
+    }
+
+    /// Where the load would seat its weight shapes' atoms for life.
+    fn held_seats(&self) -> HeldSeats {
+        let shapes: Vec<engine::chunk::WeightShape> = (self.row_caches.facts().into_iter())
+            .chain(self.expert_caches.facts())
+            .collect();
+        let layout = self.pools.layout();
+        held_seats(
+            &shapes,
+            1 + layout.seat_chunks(),
+            layout.total_chunks - self.pools.span_chunks(),
+        )
+    }
+
     /// Seats every atom of every weight shape in slots of the load's own
     /// choosing, each shape's in chunks of its own past the seats' runs,
     /// filled from the serving file's mapping (whose pages are then let
@@ -5472,7 +5525,9 @@ impl<B: Serve> Shell<B> {
             .into_iter()
             .chain(self.expert_caches.facts())
             .collect();
-        if shapes.is_empty() {
+        // Experts left to the pool beside those past it are lent its idle
+        // chunks by the runtime, never seated for life.
+        if shapes.is_empty() || shapes.iter().any(|shape| shape.reclaimable) {
             return Ok(());
         }
         let layout = *self.pools.layout();
@@ -5482,7 +5537,7 @@ impl<B: Serve> Shell<B> {
             resident,
             end: first,
             fits,
-        } = held_seats(&shapes, 1 + layout.seat_chunks(), room);
+        } = self.held_seats();
         // Where each token-id table went, and why: the budget decides.
         for shape in self.row_caches.shapes() {
             let bytes = u64::from(shape.blocks) * shape.slot_bytes;
@@ -13542,6 +13597,7 @@ mod held_tables {
             name: format!("table{id}"),
             seated: None,
             lendable: 0,
+            reclaimable: false,
         }
     }
 

@@ -86,15 +86,8 @@ fn an_armed_bank_answers_every_prompt_length_as_an_eager_walk() {
     }
 }
 
-/// A routed MoE whose experts stage between a fire's segments (a miniature
-/// of 16 experts a layer, which a suite load seats none of): each prompt
-/// answers as an eager load does and none walks unstated, a prompt that
-/// reads out otherwise than the arm walk's lanes among them, and prompts
-/// whose stages read other routes.
-#[test]
-fn a_staged_moe_replays_each_prompt_as_an_eager_walk() {
-    use crate::backend::{Lane, Seated};
-    use crate::model_logits::{fixture_in, load, near, word};
+/// A miniature routed MoE: two layers of 16 experts.
+fn mini_moe() -> crate::model_logits::Fixture {
     const ENTRY: &str = r#"
 load("./qwen3_moe.poem", moe = "model")
 
@@ -107,7 +100,48 @@ def model():
     let source = poem::star::Source::files(files).expect("the files are held");
     let program = poem::star::Program::open(&source, "qwen3_moe_mini.poem")
         .unwrap_or_else(|why| panic!("the miniature opens: {why:#}"));
-    let fixture = fixture_in(Some(&program), "qwen3_moe_mini", None, "");
+    crate::model_logits::fixture_in(Some(&program), "qwen3_moe_mini", None, "")
+}
+
+/// The experts of `shell` the runtime places.
+fn placed_experts(shell: &crate::backend::Shell) -> engine::chunk::WeightShape {
+    let mut shapes = shell.pool_chunk_facts().weights.into_iter();
+    (shapes.find(|shape| shape.kind == engine::chunk::WeightKind::Expert))
+        .expect("the experts the runtime places")
+}
+
+/// Fires a prompt of `rows` rows on both shells: the same answer.
+fn answer_alike(
+    fixture: &crate::model_logits::Fixture,
+    what: &str,
+    rows: u32,
+    [shell, eager]: [&mut crate::backend::Shell; 2],
+) {
+    use crate::backend::{Lane, Seated};
+    let tokens: Vec<u32> = (0..rows).map(|at| (at * 37 + 11) % 256).collect();
+    let lane = [Seated {
+        held: Some(0),
+        ..Seated::of(Lane {
+            slot: 0,
+            word: crate::model_logits::word(&fixture.trace, rows),
+            tokens: &tokens,
+        })
+    }];
+    let want = eager.fire_seated(&lane).expect("the eager prompt lands");
+    let got = shell.fire_seated(&lane).expect("the prompt lands");
+    crate::model_logits::near(&format!("{rows} rows, {what}"), &got, &want);
+}
+
+/// A routed MoE whose experts stage between a fire's segments (a miniature
+/// of 16 experts a layer, which a suite load seats none of): each prompt
+/// answers as an eager load does and none walks unstated, a prompt that
+/// reads out otherwise than the arm walk's lanes among them, and prompts
+/// whose stages read other routes.
+#[test]
+fn a_staged_moe_replays_each_prompt_as_an_eager_walk() {
+    use crate::backend::{Lane, Seated};
+    use crate::model_logits::{load, near, word};
+    let fixture = mini_moe();
     let Some(mut eager) = load(&fixture, CONTEXT) else {
         return;
     };
@@ -140,4 +174,57 @@ def model():
         0,
         "every prompt replayed an armed body or walked as the load stated"
     );
+}
+
+/// A layer's experts on the device outside the pool. Of the other layer's,
+/// slots take all, others elsewhere, then none (state took them back), once
+/// every body is recorded; one in no slot is staged. Each prompt answers as an eager load's.
+#[test]
+fn experts_beside_the_pool_answer_as_staged_ones() {
+    use crate::model_logits::load;
+    let fixture = mini_moe();
+    let Some(mut eager) = load(&fixture, CONTEXT) else {
+        return;
+    };
+    let Some(mut spread) = load(&fixture, CONTEXT) else {
+        return;
+    };
+    let shape = placed_experts(&spread);
+    let layer = shape.slot_bytes * 16;
+    (spread.spread_experts(layer)).expect("the experts are laid");
+    let left = placed_experts(&spread);
+    assert_eq!((left.count, left.reclaimable), (16, true));
+    spread
+        .record_bodies(None)
+        .expect("the load arms its bodies");
+    spread.serving = true;
+    let (layout, per) = (spread.pool_layout(), shape.slots_per_chunk.max(1));
+    let first = 1 + layout.seat_chunks();
+    let segments = (first + 2 * 16).div_ceil(layout.segment_chunks);
+    (spread.commit_segments(segments)).expect("the slots are backed");
+    for (rows, named, from) in [
+        (1, 0..16, 0),
+        (9, 5..12, 16),
+        (1, 0..0, 0),
+        (9, 0..16, 0),
+        (1, 5..12, 16),
+        (9, 0..0, 0),
+    ] {
+        let resident = named
+            .map(|atom| engine::chunk::ResidentWeight {
+                atom: engine::chunk::WeightAtom {
+                    shape: shape.id,
+                    atom,
+                },
+                slot: (first + from) * per + atom,
+            })
+            .collect();
+        let told = engine::chunk::WeightResidency {
+            resident,
+            ..Default::default()
+        };
+        (spread.weight_residency(&told)).expect("the residency lands");
+        answer_alike(&fixture, "beside the pool", rows, [&mut spread, &mut eager]);
+    }
+    assert_eq!(spread.unkept_serving(), 0, "every prompt replayed");
 }

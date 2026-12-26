@@ -199,6 +199,7 @@ impl RowsShape {
             name: self.name.clone(),
             seated: None,
             lendable: 0,
+            reclaimable: false,
         }
     }
 }

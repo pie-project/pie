@@ -32,6 +32,13 @@
 //! The stage and its table are buffers that stand across fires; a recording
 //! stands while the layers with an expert in no slot do.
 //!
+//! **Experts past the pool** ([`ExpertCaches::spread`]). The kernels index the
+//! state pool in 32 bits, so on a large device it takes a part of the memory
+//! alone. Where the pool cannot hold every expert, whole layers lie in
+//! buffers of their own in the memory it cannot reach, bound in the pool's
+//! place by the ops of that layer: no kernel reads more buffers for it. The
+//! layers left to the pool stage what no slot holds.
+//!
 //! Each route counts a use of its expert (at the layer's first bank), which
 //! [`ExpertCaches::uses`] reports.
 
@@ -52,6 +59,15 @@ use crate::store::rows::{NOT_HELD, Uses};
 
 /// Bytes one fill moves through its host-visible upload at most.
 const UPLOAD: u64 = 64 << 20;
+
+/// The host threads that lay experts out of the mapped file.
+fn lay_threads() -> usize {
+    if cfg!(target_arch = "wasm32") {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    }
+}
 
 /// The routed planes of `trace` the cache streams: every plane of the
 /// checkpoint the residency census reads an expert at a time, where every
@@ -140,6 +156,15 @@ pub struct Layer {
     pub planes: Vec<Plane>,
     pub first: u32,
     pub experts: u32,
+}
+
+impl Layer {
+    /// The bytes an expert takes past its last plane: a slot may be longer,
+    /// where the chunk leaves it more.
+    fn atom_bytes(&self) -> u64 {
+        let end = self.planes.iter().map(|p| p.origin + p.bytes).max();
+        end.unwrap_or(0).next_multiple_of(4)
+    }
 }
 
 /// The layers whose experts are alike, streamed an expert a slot.
@@ -260,6 +285,7 @@ impl ExpertShape {
             // The runtime places every expert; the load seats none.
             seated: None,
             lendable: 0,
+            reclaimable: false,
         }
     }
 
@@ -269,6 +295,15 @@ impl ExpertShape {
             .iter()
             .flat_map(|l| l.planes.iter().map(|p| p.param))
     }
+}
+
+/// Where a layer's experts lie outside the pool's slots.
+#[derive(Debug)]
+enum Apart<B: GpuApi> {
+    /// Nowhere: a slot holds an expert, or a fire stages it.
+    None,
+    /// Every one on the device, `per` a buffer, for the load's life.
+    Device { bufs: Vec<B::Buffer>, per: u32 },
 }
 
 /// One expert shape's cache: which slot each atom lies in, the device's
@@ -291,6 +326,17 @@ struct Cache<B: GpuApi> {
     held: bool,
     /// The bytes a pool unit of this shape counts: `gcd(chunk, slot)`.
     unit: u64,
+    /// Each layer's experts outside the pool.
+    apart: Vec<Apart<B>>,
+    /// The atoms the runtime places: those of the layers before the first
+    /// on the device apart (the shape's last layers).
+    pooled: u32,
+    /// Experts lie past the pool ([`ExpertCaches::spread`]): the runtime
+    /// lends the layers left their slots and takes them back for state.
+    spread: bool,
+    /// Each layer that has only the slots stages at every fire, whatever
+    /// they hold: a recording's cuts stand as they come and go.
+    cuts_stand: bool,
 }
 
 impl<B: GpuApi> Cache<B> {
@@ -300,6 +346,40 @@ impl<B: GpuApi> Cache<B> {
 
     fn stage_bytes(&self) -> u64 {
         u64::from(self.shape.seats) * self.shape.slot_bytes
+    }
+
+    /// Whether a fire of layer `l` may read an expert only staging brings.
+    fn stages(&self, l: usize) -> bool {
+        let layer = &self.shape.layers[l];
+        let first = layer.first as usize;
+        matches!(self.apart[l], Apart::None)
+            && (self.cuts_stand
+                || self.slots[first..first + layer.experts as usize].contains(&NOT_HELD))
+    }
+
+    /// Lays the stage where some layer stages, and gives it back where none
+    /// does.
+    fn lay_stage(&mut self, device: &B::Context) -> Result<()> {
+        if !(0..self.shape.layers.len()).any(|l| self.stages(l)) {
+            self.stage = None;
+        } else if self.stage.is_none() {
+            self.stage = Some(B::Buffer::host(
+                device,
+                self.stage_bytes().max(4),
+                crate::books::owners::WEIGHT_CACHE,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// The shape as the runtime counts it: the atoms it places. `None`
+    /// where it places none.
+    fn facts(&self) -> Option<WeightShape> {
+        (self.pooled > 0).then(|| WeightShape {
+            count: self.pooled,
+            reclaimable: self.spread,
+            ..self.shape.facts()
+        })
     }
 }
 
@@ -372,6 +452,10 @@ impl<B: GpuApi> ExpertCaches<B> {
                 stage: None,
                 held: false,
                 unit: crate::store::layout::gcd(chunk_bytes, shape.slot_bytes),
+                apart: shape.layers.iter().map(|_| Apart::None).collect(),
+                pooled: shape.count,
+                spread: false,
+                cuts_stand: false,
                 shape,
             };
             cache.stage = Some(B::Buffer::host(
@@ -396,7 +480,170 @@ impl<B: GpuApi> ExpertCaches<B> {
     /// The weight shapes the runtime counts.
     #[must_use]
     pub fn facts(&self) -> Vec<WeightShape> {
-        self.caches.iter().map(|c| c.shape.facts()).collect()
+        self.caches.iter().filter_map(Cache::facts).collect()
+    }
+
+    /// Lays experts outside a pool that cannot hold them all: whole layers,
+    /// the last first, in at most `device_room` bytes of device memory (each
+    /// in as many bindings as the pool is bound in), and leaves
+    /// the rest to the pool's slots and the stage, a layer whose memory the
+    /// device refuses among them. Where fires are recorded (`records`) a layer
+    /// left stages at each, so no recording is lost as its slots go to state
+    /// and come back. The layers and bytes laid.
+    pub fn spread(
+        &mut self,
+        device: &B::Context,
+        host: &HostTier<B>,
+        planes: &BTreeMap<usize, &HostPlane>,
+        mut device_room: u64,
+        records: bool,
+    ) -> Result<(u32, u64)> {
+        let binding = device.max_buffer();
+        let mut laid = (0u32, 0u64);
+        for cache in &mut self.caches {
+            for l in (0..cache.shape.layers.len()).rev() {
+                let experts = cache.shape.layers[l].experts;
+                let atom = cache.shape.layers[l].atom_bytes().max(1);
+                let bytes = u64::from(experts) * atom;
+                let per = u32::try_from(binding / atom)
+                    .unwrap_or(u32::MAX)
+                    .min(experts);
+                if per == 0 || bytes > device_room || experts.div_ceil(per) > device.pool_segments()
+                {
+                    break;
+                }
+                let bufs = (0..experts.div_ceil(per))
+                    .map(|at| {
+                        let held = u64::from(per.min(experts - at * per)) * atom;
+                        B::Buffer::zeroed(device, held, crate::books::owners::WEIGHT_CACHE)
+                    })
+                    .collect::<Result<Vec<_>>>();
+                let bufs = match bufs {
+                    Ok(bufs) => bufs,
+                    Err(why) => {
+                        tracing::warn!(%why, "the device lays no more experts beside its pool");
+                        device_room = 0;
+                        break;
+                    }
+                };
+                Self::land(device, host, planes, &cache.shape, l, &bufs, per)?;
+                cache.apart[l] = Apart::Device { bufs, per };
+                cache.pooled = cache.shape.layers[l].first;
+                device_room -= bytes;
+                laid = (laid.0 + 1, laid.1 + bytes);
+            }
+            (cache.spread, cache.cuts_stand) = (true, records);
+            cache.lay_stage(device)?;
+        }
+        host.map().release();
+        Ok(laid)
+    }
+
+    /// Lays experts `experts` of layer `l` in `into`, a seat each from its
+    /// start, each block of the file checked at its first read.
+    fn lay(
+        host: &HostTier<B>,
+        planes: &BTreeMap<usize, &HostPlane>,
+        shape: &ExpertShape,
+        l: usize,
+        experts: std::ops::Range<u32>,
+        into: &B::Buffer,
+    ) -> Result<()> {
+        let layer = &shape.layers[l];
+        let mut pieces = Vec::new();
+        for plane in layer.planes.iter().filter_map(|p| planes.get(&p.param)) {
+            plane.locate(
+                u64::from(experts.start)..u64::from(experts.end),
+                &mut pieces,
+            )?;
+        }
+        let seats: Vec<(u32, u32)> = experts.clone().zip(0..).collect();
+        host.map().first_read(&pieces, || {
+            Self::copy_seats(
+                host,
+                planes,
+                shape,
+                (layer.first, layer.atom_bytes()),
+                &seats,
+                into,
+                lay_threads(),
+            )
+        })
+    }
+
+    /// Lays each `(expert, seat)` of `seats`, of the layer whose first atom
+    /// is `first`, at its seat of `bytes` bytes in `into`, over `threads`
+    /// host threads.
+    fn copy_seats(
+        host: &HostTier<B>,
+        planes: &BTreeMap<usize, &HostPlane>,
+        shape: &ExpertShape,
+        (first, bytes): (u32, u64),
+        seats: &[(u32, u32)],
+        into: &B::Buffer,
+        threads: usize,
+    ) -> Result<()> {
+        let copy = |part: &[(u32, u32)]| -> Result<()> {
+            let mut image = vec![0u8; usize::try_from(bytes).unwrap_or(0)];
+            for &(e, seat) in part {
+                Self::image(shape, first + e, host, planes, &mut image)?;
+                into.write_shared(u64::from(seat) * bytes, &image)?;
+            }
+            Ok(())
+        };
+        let part = seats.len().div_ceil(threads.max(1)).max(1);
+        if seats.len() <= part {
+            return copy(seats);
+        }
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = seats
+                .chunks(part)
+                .map(|part| scope.spawn(|| copy(part)))
+                .collect();
+            workers
+                .into_iter()
+                .try_for_each(|w| w.join().expect("a copying worker does not panic"))
+        })
+    }
+
+    /// Fills `bufs`, `per` experts each, with layer `l` of `shape`, in
+    /// uploads of [`UPLOAD`] bytes at most.
+    fn land(
+        device: &B::Context,
+        host: &HostTier<B>,
+        planes: &BTreeMap<usize, &HostPlane>,
+        shape: &ExpertShape,
+        l: usize,
+        bufs: &[B::Buffer],
+        per: u32,
+    ) -> Result<()> {
+        let experts = shape.layers[l].experts;
+        let slot = shape.layers[l].atom_bytes();
+        let step = u32::try_from(UPLOAD / slot.max(1))
+            .unwrap_or(u32::MAX)
+            .clamp(1, per);
+        let upload = B::Buffer::host(
+            device,
+            u64::from(step) * slot,
+            crate::books::owners::WEIGHT_CACHE,
+        )?;
+        let mut at = 0;
+        while at < experts {
+            // No upload lands across two buffers.
+            let end = (at + step).min(experts).min((at / per + 1) * per);
+            Self::lay(host, planes, shape, l, at..end, &upload)?;
+            let mut frame = device.frame()?;
+            frame.copy(
+                &upload,
+                0,
+                &bufs[(at / per) as usize],
+                u64::from(at % per) * slot,
+                u64::from(end - at) * slot,
+            )?;
+            frame.commit()?;
+            at = end;
+        }
+        Ok(())
     }
 
     /// Each layer of each shape with an expert no slot holds: a fire stages
@@ -405,12 +652,7 @@ impl<B: GpuApi> ExpertCaches<B> {
     pub fn staged_layers(&self) -> Vec<bool> {
         self.caches
             .iter()
-            .flat_map(|c| {
-                c.shape.layers.iter().map(|layer| {
-                    let first = layer.first as usize;
-                    c.slots[first..first + layer.experts as usize].contains(&NOT_HELD)
-                })
-            })
+            .flat_map(|c| (0..c.shape.layers.len()).map(|l| c.stages(l)))
             .collect()
     }
 
@@ -500,11 +742,11 @@ impl<B: GpuApi> ExpertCaches<B> {
             };
             let cache = &self.caches[at];
             let atom = resident.atom.atom as usize;
-            if atom >= named[at].len() {
+            if resident.atom.atom >= cache.pooled {
                 return Err(Fault::Ceiling {
                     what: "atoms of an expert shape",
                     need: u64::from(resident.atom.atom) + 1,
-                    have: u64::from(cache.shape.count),
+                    have: u64::from(cache.pooled),
                 });
             }
             pools.weight_slot(cache.shape.per_chunk, cache.shape.slot_bytes, resident.slot)?;
@@ -533,6 +775,7 @@ impl<B: GpuApi> ExpertCaches<B> {
                 }
             }
         }
+        let filled = fills.len();
         let mut pieces = Vec::new();
         for &(_, cache, atom) in &fills {
             let shape = &self.caches[cache].shape;
@@ -550,21 +793,10 @@ impl<B: GpuApi> ExpertCaches<B> {
         host.map().first_read(&pieces, || {
             self.fill(device, pools, host, planes, &mut fills)
         })?;
-        let filled = fills.len();
         for (cache, named) in self.caches.iter_mut().zip(named) {
             cache.slots = named;
             cache.held = residency.held;
-            // The stage is a fire's copy of what no slot holds: none is
-            // needed once every atom is resident.
-            if !cache.slots.contains(&NOT_HELD) {
-                cache.stage = None;
-            } else if cache.stage.is_none() {
-                cache.stage = Some(B::Buffer::host(
-                    device,
-                    cache.stage_bytes().max(4),
-                    crate::books::owners::WEIGHT_CACHE,
-                )?);
-            }
+            cache.lay_stage(device)?;
         }
         self.restage(pools)?;
         Ok(filled)
@@ -685,8 +917,16 @@ impl<B: GpuApi> ExpertCaches<B> {
         let mut entries = Vec::with_capacity(self.caches.len());
         for cache in &self.caches {
             let mut units = Vec::with_capacity(cache.slots.len() * 4);
-            for &slot in &cache.slots {
-                let unit = if slot == NOT_HELD {
+            // An expert on the device apart is named by its seat in its
+            // layer's buffers, a unit an atom ([`Self::table`]).
+            let seats = (cache.shape.layers.iter().zip(&cache.apart)).flat_map(|(layer, apart)| {
+                let apart = matches!(apart, Apart::Device { .. });
+                (0..layer.experts).map(move |e| apart.then_some(e))
+            });
+            for (&slot, seat) in cache.slots.iter().zip(seats) {
+                let unit = if let Some(seat) = seat {
+                    seat
+                } else if slot == NOT_HELD {
                     NOT_HELD
                 } else {
                     let at =
@@ -724,7 +964,7 @@ impl<B: GpuApi> ExpertCaches<B> {
             cache.hits.read(0, &mut raw)?;
             for (atom, word) in raw.as_chunks::<4>().0.iter().enumerate() {
                 let n = u32::from_le_bytes(*word);
-                if n > 0 {
+                if n > 0 && atom < cache.pooled as usize {
                     uses.push((
                         WeightAtom {
                             shape: cache.shape.id,
@@ -735,7 +975,7 @@ impl<B: GpuApi> ExpertCaches<B> {
                 }
             }
             cache.hits.zero_span(0, raw.len() as u64)?;
-            let resident = cache.resident();
+            let resident = cache.resident() + (cache.shape.count - cache.pooled);
             held.push(WeightHeld {
                 shape: cache.shape.id,
                 resident,
@@ -794,9 +1034,7 @@ impl<B: GpuApi> ExpertCaches<B> {
             origins[k] = u32::try_from(layer.planes[pk].origin / 4).unwrap_or(u32::MAX);
         }
         let count = planes[0].is_some() && planes[0] == Some(layer.planes[0].param);
-        let first = layer.first as usize;
-        let missing = cache.slots[first..first + layer.experts as usize].contains(&NOT_HELD);
-        if missing {
+        if cache.stages(l) {
             let key: StageKey = (routes.buf, routes.rows, routes.width, c, l, at.0, at.1);
             if read.borrow().last != Some(key) {
                 let cut = self.stage(handles, host, host_planes, (c, l), routes, stages)?;
@@ -815,9 +1053,24 @@ impl<B: GpuApi> ExpertCaches<B> {
             ))
         };
         let atoms = u64::from(cache.shape.count.max(1)) * 4;
-        let stage = match &cache.stage {
-            Some(stage) => bind(stage, stage.bytes())?,
-            None => bind(&self.spare, self.spare.bytes())?,
+        let stage = match (&cache.apart[l], &cache.stage) {
+            (Apart::None, Some(stage)) => stage,
+            _ => &self.spare,
+        };
+        let stage = bind(stage, stage.bytes())?;
+        let words = |bytes: u64| u32::try_from(bytes / 4).unwrap_or(u32::MAX);
+        let (pool, unit) = match &cache.apart[l] {
+            Apart::Device { bufs, per } => {
+                let mut bound = crate::kernels_slang::Segments::one(
+                    crate::kernels_slang::ABSENT,
+                    words(u64::from(*per) * layer.atom_bytes()),
+                );
+                for (at, buffer) in bufs.iter().enumerate() {
+                    bound.bufs[at] = bind(buffer, buffer.bytes())?.buf;
+                }
+                (bound, layer.atom_bytes())
+            }
+            _ => (pool, cache.unit),
         };
         Ok(Some(ExpertTable {
             units: bind(&cache.units, atoms)?,
@@ -825,8 +1078,8 @@ impl<B: GpuApi> ExpertCaches<B> {
             stage,
             hits: bind(&cache.hits, atoms)?,
             pool,
-            unit_words: u32::try_from(cache.unit / 4).unwrap_or(u32::MAX),
-            atom_words: u32::try_from(cache.shape.slot_bytes / 4).unwrap_or(u32::MAX),
+            unit_words: words(unit),
+            atom_words: words(cache.shape.slot_bytes),
             atom_first: layer.first,
             origins,
             count,
@@ -933,14 +1186,20 @@ impl<B: GpuApi> ExpertCaches<B> {
             }
         }
         host.map().missed(&pieces)?;
-        let mut image = vec![0u8; usize::try_from(cache.shape.slot_bytes).unwrap_or(0)];
         let mut entries = vec![0xffu8; layer.experts as usize * 4];
         for (&e, &seat) in &seated {
-            image.fill(0);
-            Self::image(&cache.shape, layer.first + e, host, host_planes, &mut image)?;
-            stage.write_shared(u64::from(seat) * cache.shape.slot_bytes, &image)?;
             entries[e as usize * 4..e as usize * 4 + 4].copy_from_slice(&seat.to_le_bytes());
         }
+        let seated: Vec<(u32, u32)> = seated.into_iter().collect();
+        Self::copy_seats(
+            host,
+            host_planes,
+            &cache.shape,
+            (layer.first, cache.shape.slot_bytes),
+            &seated,
+            stage,
+            1,
+        )?;
         cache
             .staged
             .write_shared(u64::from(layer.first) * 4, &entries)?;

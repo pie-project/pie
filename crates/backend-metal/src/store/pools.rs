@@ -1163,6 +1163,7 @@ impl Pools {
                 (cache.lendable() > 0).then(|| WeightShape {
                     floor_slots: cache.ring_size().map_or(0, |(floor, _)| floor),
                     lendable: cache.lendable(),
+                    reclaimable: false,
                     ..cache.facts()
                 })
             })
