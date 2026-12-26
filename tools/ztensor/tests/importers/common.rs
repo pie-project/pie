@@ -20,6 +20,7 @@ pub enum Dtype {
     I64,
     I32,
     U8,
+    U32,
 }
 
 impl Dtype {
@@ -32,12 +33,13 @@ impl Dtype {
             Dtype::I64 => "I64",
             Dtype::I32 => "I32",
             Dtype::U8 => "U8",
+            Dtype::U32 => "U32",
         }
     }
 
     fn bytes(self) -> u64 {
         match self {
-            Dtype::F32 | Dtype::I32 => 4,
+            Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
             Dtype::F16 | Dtype::BF16 => 2,
             Dtype::F8E4M3 | Dtype::U8 => 1,
             Dtype::I64 => 8,
@@ -115,6 +117,17 @@ impl Tensors {
     /// A linear's `.weight` `[out, inp]`.
     pub fn linear(&mut self, stem: impl AsRef<str>, out: usize, inp: usize) {
         self.put(format!("{}.weight", stem.as_ref()), &[out, inp]);
+    }
+
+    /// mlx_lm's `bits`-bit codes of a weight `shape`: `.weight` as u32 words,
+    /// `.scales` and `.biases` a group of 64 of its last axis each.
+    pub fn mlx(&mut self, stem: impl AsRef<str>, shape: &[usize], bits: usize) {
+        let (stem, (cols, lead)) = (stem.as_ref(), shape.split_last().expect("a shape"));
+        let words = [lead, &[cols * bits / 32]].concat();
+        let groups = [lead, &[cols / 64]].concat();
+        self.put_as(format!("{stem}.weight"), &words, Dtype::U32);
+        self.put(format!("{stem}.scales"), &groups);
+        self.put(format!("{stem}.biases"), &groups);
     }
 
     /// A linear's `.weight` `[out, inp]` and `.bias` `[out]`.
