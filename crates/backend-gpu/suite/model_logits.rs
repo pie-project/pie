@@ -109,9 +109,14 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
                     .flat_map(|_| value(next()).to_le_bytes())
                     .collect(),
             ),
-            // Ids (a hash router's token-to-expert table): all 0, an id
-            // every table holds.
-            Dtype::I64 => (ztensor::Leaf::I(64), vec![0u8; 8 * count]),
+            // Ids (a hash router's token-to-expert table, an n-gram memory's
+            // map): of the first sixteen, a row's all apart.
+            Dtype::I64 => (
+                ztensor::Leaf::I(64),
+                (0..count as u64)
+                    .flat_map(|at| (at * 5 % 16).to_le_bytes())
+                    .collect(),
+            ),
             Dtype::I32 => (ztensor::Leaf::I(32), vec![0u8; 4 * count]),
             // e4m3 codes of a small magnitude, each finite.
             Dtype::E4m3 => (
@@ -603,6 +608,108 @@ fn seats(model: &str, layers: Option<u32>) {
 #[test]
 fn a_dense_miniature_serves_two_lanes() {
     seats(DENSE, None);
+}
+
+/// The fires of two lanes, the first past a 32-row ring from its prompt on
+/// and round it again, the second behind it: prompts alone, steps together,
+/// and a prompt's rows beside a step.
+pub fn past_the_ring() -> Vec<Vec<(u32, Vec<u32>)>> {
+    let mut at = [0u32; 2];
+    let mut run = |slot: u32, rows: u32| {
+        let from = at[slot as usize];
+        at[slot as usize] += rows;
+        let token = |t: u32| (t * 37 + 11 + slot * 101) % 2000;
+        (slot, (from..from + rows).map(token).collect::<Vec<u32>>())
+    };
+    let mut fires = vec![vec![run(0, 64)], vec![run(0, 26)], vec![run(1, 20)]];
+    fires.extend((0..6).map(|_| vec![run(0, 1), run(1, 1)]));
+    fires.push(vec![run(0, 1), run(1, 30)]);
+    fires.extend((0..40).map(|_| vec![run(0, 1), run(1, 1)]));
+    fires
+}
+
+/// The families that keep several kv rows a windowed layer, or two memories
+/// over one row of ids: each cut and narrowed, every expert taken so no
+/// rounding tips a route, its window 32 rows.
+pub const RINGED: [(&str, &str); 3] = [
+    (
+        "deepseek4",
+        "size=v4_flash,layers=6,experts=16,top_k=16,window=32,hidden=1024,vocab=2048,\
+         moe_inter=256,shared_inter=256",
+    ),
+    (
+        "ernie5",
+        "size=flash,layers=8,experts=16,top_k=16,window=32,hidden=1024,vocab=2048,\
+         dense_inter=1024,moe_latent=256,moe_inter=256,shared_inter=256",
+    ),
+    (
+        "hunyuan4",
+        "size=v4p1_flash,layers=12,experts=16,top_k=16,window=32,hidden=1024,vocab=2048,\
+         dense_inter=1024,latent=256,moe_inter=256,shared_inter=256,engram_base_vocab=20000",
+    ),
+];
+
+/// `family` of the arguments `args` spells (`k=v,k=v`).
+pub fn cut_to(family: &str, args: &str) -> poem::star::Program {
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let args = args.split(',').fold(poem::Args::new(), |args, arg| {
+        let (key, value) = arg.trim().split_once('=').expect("an argument");
+        let value = (value.parse()).map_or_else(|_| poem::Arg::Str(value.into()), poem::Arg::Int);
+        args.with(key, value)
+    });
+    poem::star::Program::open(&poem::star::Source::dir(&models), &format!("{family}.poem"))
+        .and_then(|program| program.with_args(&args))
+        .unwrap_or_else(|why| panic!("`{family}` opens: {why:#}"))
+}
+
+/// A windowed layer's ring holds each of its kv rows apart, and a lane past
+/// the ring's length answers what one whose rows are all kept does.
+#[test]
+fn a_ring_of_several_kv_rows_answers_as_the_full_rows_do() {
+    for (family, args) in RINGED {
+        let tag = format!("{family}-ringed");
+        let mut fixture = fixture_in(Some(&cut_to(family, args)), &tag, None, "");
+        let mut answers = Vec::new();
+        for full in [false, true] {
+            if full {
+                for row in &mut fixture.trace.caches {
+                    if let poem_ir::CacheRow::Kv { window, .. } = row {
+                        assert!(window.is_none_or(|w| w <= 32), "{family}: {window:?}");
+                        *window = None;
+                    }
+                }
+            }
+            let Some(mut shell) = load(&fixture, CONTEXT) else {
+                return;
+            };
+            shell.open(0).expect("the slot opens");
+            shell.open(1).expect("the slot opens");
+            let mut rows = Vec::new();
+            for fire in past_the_ring() {
+                let lanes: Vec<Lane<'_>> = (fire.iter())
+                    .map(|(slot, tokens)| Lane {
+                        slot: *slot,
+                        word: word(&fixture.trace, tokens.len() as u32),
+                        tokens,
+                    })
+                    .collect();
+                rows.extend(shell.fire(&lanes).expect("the fire lands"));
+            }
+            dump(&format!("{tag}{}", if full { "-full" } else { "" }), &rows);
+            answers.push(rows);
+        }
+        let [ringed, full] = &answers[..] else {
+            unreachable!("two loads")
+        };
+        for (at, (got, want)) in ringed.iter().zip(full).enumerate() {
+            let scale = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            let off = (got.iter().zip(want)).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / scale;
+            assert!(
+                off <= 0.03,
+                "{family}: row {at} stands {off} from the full rows'"
+            );
+        }
+    }
 }
 
 /// Every fire is served from what the load built: on each family, at every

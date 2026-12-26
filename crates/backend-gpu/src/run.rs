@@ -1775,6 +1775,11 @@ impl<'c, B: GpuApi> Run<'c, B> {
         &self.caches.0
     }
 
+    /// Each compressor's state, by the kv row its gather keys by.
+    pub fn pool_states(&self) -> &'c [(u32, crate::kernels_slang::attn::pool::PoolState)] {
+        &self.caches.1
+    }
+
     pub fn is_kv_cache(&self, id: ValueId) -> bool {
         let Some(Def::Cache(c)) = self.values.get(id.0 as usize).map(|v| &v.def) else {
             return false;

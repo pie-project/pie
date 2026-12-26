@@ -71,9 +71,6 @@ impl<B: GpuApi> Run<'_, B> {
                 // lane's buffered ones, its own rows hash, and the window is
                 // kept as of the fold, as a committed conv's history is.
                 const OP: &str = "gather.ngram_ids_committed";
-                if map.is_some() {
-                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
-                }
                 let Some(hash) = self.ple_hash(mults, primes, offsets) else {
                     return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                 };
@@ -102,6 +99,7 @@ impl<B: GpuApi> Run<'_, B> {
                     primes,
                     offsets,
                     *heads_per_ngram,
+                    map.map(|map| self.tensor(map)),
                     self.tensor(*ngram_ids),
                 )
             }
@@ -116,10 +114,6 @@ impl<B: GpuApi> Run<'_, B> {
                 map,
                 ngram_ids,
             } => {
-                if map.is_some() {
-                    // Engram's id map is not carried by this backend's hasher yet.
-                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
-                }
                 let Some(hash) = self.ple_hash(mults, primes, offsets) else {
                     return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                 };
@@ -146,6 +140,7 @@ impl<B: GpuApi> Run<'_, B> {
                         primes,
                         offsets,
                         *heads_per_ngram,
+                        map.map(|map| self.tensor(map)),
                         self.tensor(*ngram_ids),
                         self.row0(),
                     )
@@ -162,6 +157,7 @@ impl<B: GpuApi> Run<'_, B> {
                         primes,
                         offsets,
                         *heads_per_ngram,
+                        map.map(|map| self.tensor(map)),
                         self.tensor(*ngram_ids),
                         self.row0(),
                     )

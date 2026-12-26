@@ -198,6 +198,9 @@ struct Compressed {
     width: u64,
     kv: u64,
     score: u64,
+    /// Beside a windowed row, its ring: `keys` the projection rows, `values`
+    /// the score rows.
+    ring: Option<RingAt>,
 }
 
 /// The rs list's slot as this shell reads it: `tokens` rows of each rs
@@ -241,6 +244,13 @@ fn disagree(what: String) -> Fault {
 }
 
 impl Rows {
+    /// The rows a fire folds into rings: the windowed kv rows and the
+    /// compressors' states beside them.
+    #[must_use]
+    pub fn rings(&self) -> usize {
+        self.buffer_rows.len() + self.compressed.iter().filter(|s| s.ring.is_some()).count()
+    }
+
     /// Lays `trace`'s rows where `recipe` (the compiler's GPU chunk
     /// recipe, the one layout source) puts them; `facts` restates kv rows'
     /// heads, `rs` is the shell's rs buffer. Refuses where the recipe lays a
@@ -492,6 +502,8 @@ impl Rows {
             let (paged, run, run_tokens) = if let Some(run) = runs.iter().find(|run| run.row == id)
             {
                 (Paged::List, run, tokens)
+            } else if let Some(run) = buffer_runs.iter().find(|run| run.row == id) {
+                (Paged::Buffer, run, tokens)
             } else {
                 return Err(disagree(format!(
                     "keeps no compressor state beside kv row {row}, which a pool gather \
@@ -506,12 +518,34 @@ impl Rows {
                     run.offset, run.per_token
                 )));
             }
+            let ring = match paged {
+                Paged::List => None,
+                Paged::Buffer => {
+                    let Some((_, at)) = rings.iter().find(|(row, _)| *row == id) else {
+                        return Err(disagree(format!(
+                            "buffers kv row {row}'s compressor state and gives it no ring"
+                        )));
+                    };
+                    let half = u64::from(at.rows) * plane;
+                    let what = format!("kv row {row}'s compressor state");
+                    let (piece, keys) = at.place(0, half, &what)?;
+                    let (values_piece, values) = at.place(half, half, &what)?;
+                    Some(RingAt {
+                        rows: at.rows,
+                        piece,
+                        keys,
+                        values_piece,
+                        values,
+                    })
+                }
+            };
             compressed.push(Compressed {
                 row,
                 paged,
                 width,
                 kv: run.offset,
                 score: run.offset + u64::from(run_tokens) * plane,
+                ring,
             });
         }
         let rs = match rs {
@@ -564,7 +598,9 @@ fn windowed_of(recipe: &ChunkRecipe) -> Vec<engine::chunk::WindowedLayer> {
 }
 
 /// Each windowed kv row's ring: the plain per-layer rings
-/// ([`crate::chunks::Rings`]) where the recipe's ring run lays the region.
+/// ([`crate::chunks::Rings`]) where the recipe's ring run lays the region. A
+/// layer of several rows (DeepSeek-V4's latents and their index keys) holds
+/// them one after another in its ring, as its buffer slot lays them.
 fn rings_of(recipe: &ChunkRecipe) -> Result<Vec<(RowId, RingRun)>> {
     let Some(windowed) = &recipe.windowed else {
         return Ok(Vec::new());
@@ -586,22 +622,25 @@ fn rings_of(recipe: &ChunkRecipe) -> Result<Vec<(RowId, RingRun)>> {
         .ok_or_else(|| disagree("states windowed layers and no ring run".to_string()))?;
     let mut out = Vec::new();
     for (at, layer) in windowed.layers.iter().enumerate() {
-        let [row] = layer.rows.as_slice() else {
-            return Err(disagree(format!(
-                "rings layer {:?} of {} kv rows, where this shell reads a ring a row",
-                layer.layer,
-                layer.rows.len()
-            )));
-        };
-        out.push((
-            *row,
-            RingRun {
-                rows: layer.window,
-                at: plain.offsets[at],
-                atom: windowed.region.atom.max(1),
-                run: run.clone(),
-            },
-        ));
+        let runs = windowed.buffer_runs(recipe, at);
+        let mut from = plain.offsets[at];
+        for id in &layer.rows {
+            let per_token = runs
+                .iter()
+                .find(|run| run.row == *id)
+                .ok_or_else(|| disagree(format!("rings kv row {id:?} and buffers it nowhere")))?
+                .per_token;
+            out.push((
+                *id,
+                RingRun {
+                    rows: layer.window,
+                    at: from,
+                    atom: windowed.region.atom.max(1),
+                    run: run.clone(),
+                },
+            ));
+            from += u64::from(layer.window) * per_token;
+        }
     }
     Ok(out)
 }
@@ -636,6 +675,9 @@ fn rs_rows(recipe: &ChunkRecipe, layout: &crate::rs::Layout) -> Result<RsRows> {
             }
             let offset = run.offset + row.plane_at(at, tokens);
             match plane_at[mine] {
+                // Two n-gram windows over the same ids buffer them once: the
+                // first's run holds them, the other's is left unread.
+                Some(_) if layout.planes[mine].role == crate::rs::Role::Ids => {}
                 Some(held) if held != offset => {
                     return Err(disagree(format!(
                         "lays this shell's rs plane of value {} at two places",
@@ -1381,11 +1423,16 @@ impl<B: GpuApi> Pools<B> {
     /// its slot unit and its keys' row words, the pieces and the words its
     /// ring's keys and values lie at, its ring rows and its values' row
     /// words, every word a u32 of the pool.
-    /// [`Self::table`] binds the same rows in the same order.
+    /// [`Self::table`] binds the same rows in the same order, the
+    /// compressors' states beside windowed rows after them.
     pub fn ring_layers(&self) -> Result<Vec<i32>> {
         let mut out = Vec::new();
-        for row in &self.rows {
-            let Row::Kv {
+        let states = self.compressed.iter().filter_map(|state| {
+            let cell = state.width * 2;
+            Some((state.paged, state.kv, state.score, [cell; 2], state.ring?))
+        });
+        let rows = self.rows.iter().filter_map(|row| match *row {
+            Row::Kv {
                 paged,
                 keys_cell,
                 values_cell,
@@ -1393,10 +1440,10 @@ impl<B: GpuApi> Pools<B> {
                 values,
                 ring: Some(ring),
                 ..
-            } = *row
-            else {
-                continue;
-            };
+            } => Some((paged, keys, values, [keys_cell, values_cell], ring)),
+            _ => None,
+        });
+        for (paged, keys, values, [keys_cell, values_cell], ring) in rows.chain(states) {
             let word = |v: u64| {
                 i32::try_from(v).map_err(|_| Fault::Unbound {
                     what: format!("ring word {v}, which passes the fold's int"),
@@ -1429,6 +1476,16 @@ impl<B: GpuApi> Pools<B> {
         let cells = u32::try_from(self.paging.pages() * u64::from(self.paging.page_size))
             .unwrap_or(u32::MAX);
         let fixed_unit = self.unit(FIXED).unwrap_or(4);
+        let ring_of = |ring: RingAt| crate::kernels_slang::Ring {
+            lanes: seats.ring_lanes,
+            rows: ring.rows,
+            piece: ring.piece,
+            values_piece: ring.values_piece,
+            pieces: self.pieces(),
+            keys: u32::try_from(ring.keys / 4).unwrap_or(u32::MAX),
+            values: u32::try_from(ring.values / 4).unwrap_or(u32::MAX),
+            slot_stride: u32::try_from(fixed_unit / 4).unwrap_or(u32::MAX),
+        };
         let mut rows = Vec::with_capacity(self.rows.len());
         for row in &self.rows {
             rows.push(match *row {
@@ -1473,16 +1530,7 @@ impl<B: GpuApi> Pools<B> {
                             u32::try_from(keys / 4).unwrap_or(u32::MAX),
                             u32::try_from(values / 4).unwrap_or(u32::MAX),
                         ],
-                        ring: ring.map(|ring| crate::kernels_slang::Ring {
-                            lanes: seats.ring_lanes,
-                            rows: ring.rows,
-                            piece: ring.piece,
-                            values_piece: ring.values_piece,
-                            pieces: self.pieces(),
-                            keys: u32::try_from(ring.keys / 4).unwrap_or(u32::MAX),
-                            values: u32::try_from(ring.values / 4).unwrap_or(u32::MAX),
-                            slot_stride: u32::try_from(fixed_unit / 4).unwrap_or(u32::MAX),
-                        }),
+                        ring: ring.map(ring_of),
                     })
                 }
                 Row::State {
@@ -1524,6 +1572,7 @@ impl<B: GpuApi> Pools<B> {
                         ],
                         page_stride: stride,
                         pitch: u32::try_from(state.width).unwrap_or(u32::MAX),
+                        ring: state.ring.map(ring_of),
                     },
                 ))
             })
