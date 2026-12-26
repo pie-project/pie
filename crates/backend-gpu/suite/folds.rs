@@ -8,8 +8,7 @@
 //! What a fire folds is told by numbers alone, so the test tells one wrong,
 //! on purpose: a row counted as folded that never was (the ring's cell holds
 //! an older row, the record lacks one). A lane that answers the same then has
-//! read neither. A record is told a row short too, which folds one twice, but
-//! for an engine that knows better where its records stand.
+//! read neither. A record is told a row short too, which folds one twice.
 //!
 //! Every engine's suite holds this file beside `paired.rs`.
 
@@ -233,7 +232,7 @@ pub fn fold_all<R: Rig>() {
                 wrong.push(format!("{name} (way {way}): {off}"));
             }
             // (a ring takes a row told twice to the cell it lies in)
-            let record = case.name != FOLDED[0] && !R::KEEPS_FOLDS;
+            let record = case.name != FOLDED[0];
             let wrongs = [
                 (2, Told::Further, "counted as folded that never was", true),
                 (3, Told::Short, "folded twice", record),

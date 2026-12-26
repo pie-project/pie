@@ -27,8 +27,9 @@ use crate::named::Named;
 use crate::run::{CacheGeometry, CacheTable, FireBindings, FireTables, Run, Scored, SlotTable};
 use crate::settle::{Airborne, Arms, Done};
 use crate::store::Pools;
-use crate::store::frozen::{DeviceFold, LaneFold, counted_on_device, merged};
+use crate::store::frozen::{DeviceFold, counted_on_device, merged};
 use crate::store::kv::{self, Paging, Seat};
+use engine::rs::LaneFold;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct HostP2pSlot {
@@ -8463,61 +8464,29 @@ impl<B: Serve> Shell<B> {
             // reads the state (§11.3, `GroupFold`), and each lane replays
             // only the rows past it, folds none itself and reports none.
             let group = beam_of.get(source).copied().flatten();
+            let mut alone = None;
+            let to = group.map_or(&mut alone, |group| &mut beam_to[group]);
+            let refused = |error| program("serve::rs", format!("lane {}: {error}", row.source));
             let fold = match (group, &verb) {
-                (
-                    Some(group),
-                    engine::fire::RsVerb::Buffer {
-                        pages,
-                        base,
-                        folded,
-                        fold: engine::fire::FoldLen::Host(count),
-                        lineage,
-                    },
-                ) => {
-                    let from = held.map_or(*folded, |held| held.max(*folded));
-                    let to = match beam_to[group] {
-                        Some(to) => to,
-                        None => {
-                            let to = folded.saturating_add(*count).min(have).max(from);
-                            beam_to[group] = Some(to);
-                            if to > from {
-                                // A copy-on-write pair's written side (the
-                                // run side copied into it ahead of the
-                                // fire) is what the fold folds, and what
-                                // the group's lanes read after it.
-                                beam_folds[group] = true;
-                                group_folds.push(GroupFold {
-                                    lane: source,
-                                    from,
-                                    to,
-                                    base: *base,
-                                    pages: pages.clone(),
-                                    record: crate::store::slot_entries(&record)?,
-                                });
-                            }
-                            to
-                        }
-                    };
-                    let mut lane_fold = LaneFold::of(
-                        &engine::fire::RsVerb::Buffer {
-                            pages: pages.clone(),
+                (Some(group), engine::fire::RsVerb::Buffer { pages, base, .. }) => {
+                    let (fold, folds) =
+                        LaneFold::grouped(&verb, row.rows, have, None, device.count, held, to)
+                            .map_err(refused)?;
+                    if let Some(rows) = folds {
+                        // A copy-on-write pair's written side (the run side
+                        // copied into it ahead of the fire) is what the fold
+                        // folds, and what the group's lanes read after it.
+                        beam_folds[group] = true;
+                        group_folds.push(GroupFold {
+                            lane: source,
+                            from: rows.start,
+                            to: rows.end,
                             base: *base,
-                            folded: to,
-                            fold: engine::fire::FoldLen::Host(0),
-                            lineage: *lineage,
-                        },
-                        row.rows,
-                        have,
-                        None,
-                        device.count,
-                        Some(to),
-                    )
-                    .map_err(|error| {
-                        program("serve::rs", format!("lane {}: {error}", row.source))
-                    })?;
-                    // The record holds the rows below the group's fold now.
-                    lane_fold.left = (to > from || held.is_some()).then_some(to);
-                    lane_fold
+                            pages: pages.clone(),
+                            record: crate::store::slot_entries(&record)?,
+                        });
+                    }
+                    fold
                 }
                 _ => LaneFold::of(
                     &verb,
@@ -8527,7 +8496,7 @@ impl<B: Serve> Shell<B> {
                     device.count,
                     held,
                 )
-                .map_err(|error| program("serve::rs", format!("lane {}: {error}", row.source)))?,
+                .map_err(refused)?,
             };
             let report = crate::store::frozen::lane_report(&verb, &fold, device, device_fire);
             if let Some(report) = report {

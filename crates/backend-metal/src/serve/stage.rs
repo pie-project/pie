@@ -3676,18 +3676,6 @@ impl Shell {
                 if beam_lane && let Some(key) = held_key {
                     self.frozen_ahead.remove(&key);
                 }
-                let ahead = held_key
-                    .filter(|_| !beam_lane)
-                    .and_then(|key| self.frozen_ahead.get(&key).copied());
-                let folded = match ahead {
-                    Some(ahead) if ahead > *folded => ahead,
-                    _ => {
-                        if let Some(key) = held_key {
-                            self.frozen_ahead.remove(&key);
-                        }
-                        *folded
-                    }
-                };
                 let pages = self
                     .pools
                     .rs_pages(pages, (!seated.refs).then_some(lane.slot))?;
@@ -3703,26 +3691,27 @@ impl Shell {
                 engine::fire::RsVerb::Buffer {
                     pages,
                     base: *base,
-                    folded,
+                    folded: *folded,
                     fold: *fold,
                     lineage: *lineage,
                 }
             }
             verb => verb.clone(),
         };
-        let plan = engine::rs::LanePlan::of(
+        let engine::rs::LaneFold { plan, left } = engine::rs::LaneFold::of(
             &rs,
             row.rows,
             first,
             masking,
             ports.as_ref().and_then(engine::ports::LanePorts::fold),
+            held_key.and_then(|key| self.frozen_ahead.get(&key).copied()),
         )
         .map_err(|error| Fault::program("serve::rs", format!("lane {source}: {error}")))?;
-        rs_one_run.push(match &rs {
-            engine::fire::RsVerb::Buffer {
-                folded, lineage, ..
-            } => engine::fire::lane_one_run(masking, *folded, first, *lineage),
-            _ => true,
+        rs_one_run.push(match (&rs, plan.gathers.as_slice()) {
+            (engine::fire::RsVerb::Buffer { base, .. }, [run]) => {
+                run.from + run.count == first - base
+            }
+            (_, runs) => runs.is_empty(),
         });
         // A beam group's lanes share their set's state: what its lanes
         // fold is folded once for all of them, from the first's buffered
@@ -3776,21 +3765,9 @@ impl Shell {
         if seated.reports != 0 {
             let end = first.saturating_add(row.rows);
             let fold = match &rs {
-                engine::fire::RsVerb::Buffer { folded, fold, .. } => {
-                    let fold = match fold {
-                        engine::fire::FoldLen::Host(n) => Some(*n),
-                        engine::fire::FoldLen::Device => {
-                            ports.as_ref().and_then(engine::ports::LanePorts::fold)
-                        }
-                    };
-                    // A beam lane folds nothing itself: its group's fold
-                    // is the runtime's, applied to the set (the group fold).
-                    if beam_fold_to.is_some() {
-                        Some(0)
-                    } else {
-                        fold.map(|n| folded.saturating_add(n).min(end) - folded)
-                    }
-                }
+                // A beam lane folds nothing itself: its group's fold is the
+                // runtime's, applied to the set (the group fold).
+                engine::fire::RsVerb::Buffer { .. } => Some(beam_fold_to.map_or(plan.froze, |_| 0)),
                 // A lane with no recurrent state to buffer (a kv-only
                 // model's): its fold is what its program's `fold` port
                 // states for it, the count the runtime adds to the set's
@@ -3806,22 +3783,14 @@ impl Shell {
                 ..engine::KvWrites::default()
             });
         }
-        if let (engine::fire::RsVerb::Buffer { folded, fold, .. }, Some(key)) = (&rs, held_key) {
-            let n = match fold {
-                engine::fire::FoldLen::Host(n) => Some(*n),
-                engine::fire::FoldLen::Device => {
-                    ports.as_ref().and_then(engine::ports::LanePorts::fold)
-                }
+        // A beam group's set is folded by the runtime as it prepares the fire
+        // (the group fold): nothing is frozen ahead of what it states. A walked
+        // fire freezes nothing: its lanes name one record.
+        if let Some(key) = held_key.filter(|_| !self.warming && !seated.kv_less) {
+            match left.filter(|_| beam_fold_to.is_none()) {
+                Some(at) => self.frozen_ahead.insert(key, at),
+                None => self.frozen_ahead.remove(&key),
             };
-            // A beam group's set is folded by the runtime as it prepares
-            // the fire (the group fold): nothing is frozen ahead of what it states.
-            let to = n.map_or(*folded, |n| {
-                folded.saturating_add(n).min(first.saturating_add(row.rows))
-            });
-            // A walked fire freezes nothing: its lanes name one record.
-            if beam_fold_to.is_none() && to > *folded && !self.warming {
-                self.frozen_ahead.insert(key, to);
-            }
         }
         if !matches!(seated.rs, engine::fire::RsVerb::Fold) && crate::diag::on().rs_trace {
             eprintln!(

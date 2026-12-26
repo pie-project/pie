@@ -7,8 +7,8 @@
 //! [`super::Pools`] copies a slot.
 use std::collections::HashMap;
 
-use engine::fire::{FoldLen, Masking, RsVerb};
-use engine::rs::LanePlan;
+use engine::fire::{FoldLen, RsVerb};
+use engine::rs::LaneFold;
 use engine::transfer::MemoryDomain;
 
 /// The tier a slot ref is counted in.
@@ -38,88 +38,6 @@ impl Tier {
 pub struct DeviceFold {
     pub count: Option<u32>,
     pub reports: u64,
-}
-
-/// One lane's fold of one fire.
-#[derive(Clone, Debug)]
-pub struct LaneFold {
-    pub plan: LanePlan,
-    /// The slot the fold leaves the record at, where the record keeps its
-    /// own position past this fire; `None` where the stated length is the
-    /// record's.
-    pub left: Option<u32>,
-}
-
-impl LaneFold {
-    /// The lane's fold: it replays from the further of the frozen length
-    /// its verb states and `held`, the slot the record's last fold left it
-    /// at. The record keeps its own position while the device counts its
-    /// fold, and for as long as it stands past what the verb states.
-    pub fn of(
-        verb: &RsVerb,
-        rows: u32,
-        first: u32,
-        mask: Option<&Masking>,
-        device: Option<u32>,
-        held: Option<u32>,
-    ) -> engine::Result<LaneFold> {
-        let RsVerb::Buffer {
-            pages,
-            base,
-            folded,
-            fold,
-            lineage,
-        } = verb
-        else {
-            return Ok(LaneFold {
-                plan: LanePlan::of(verb, rows, first, mask, device)?,
-                left: None,
-            });
-        };
-        let from = held.map_or(*folded, |held| held.max(*folded));
-        // The mask's columns start at the stated boundary (`KvDelta::folded`,
-        // the verb's `folded`); replayed from `from`, the columns between are
-        // committed slots now.
-        let shifted = mask
-            .filter(|_| from > *folded)
-            .map(|mask| after(mask, u64::from(from - *folded)));
-        let mask = shifted.as_ref().or(mask);
-        let plan = LanePlan::of(
-            &RsVerb::Buffer {
-                pages: pages.clone(),
-                base: *base,
-                folded: from,
-                fold: *fold,
-                lineage: *lineage,
-            },
-            rows,
-            first,
-            mask,
-            device,
-        )?;
-        let keeps = *fold == FoldLen::Device || from > *folded;
-        let left = keeps.then_some(from + plan.froze);
-        Ok(LaneFold { plan, left })
-    }
-
-    /// The lane's report on a fire whose fold length is the device's: the
-    /// slots its fold froze, and no rows (this engine places none).
-    #[must_use]
-    pub fn report(&self, reports: u64) -> Option<engine::KvWrites> {
-        (reports != 0).then(|| engine::KvWrites {
-            tag: reports,
-            fold: Some(self.plan.froze),
-            ..engine::KvWrites::default()
-        })
-    }
-}
-
-/// `masking` without its first `columns` columns.
-fn after(masking: &Masking, columns: u64) -> Masking {
-    match masking {
-        Masking::Extent(mask) => Masking::Extent(mask.after(columns)),
-        Masking::Rows(masks) => Masking::Rows(masks.iter().map(|m| m.after(columns)).collect()),
-    }
 }
 
 /// Whether `verb` leaves its fold length to the device.
@@ -235,8 +153,9 @@ pub fn merged(left: Vec<(Vec<u32>, Option<u32>)>) -> Vec<(Vec<u32>, Option<u32>)
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceFold, Frozen, LaneFold, counted_on_device};
+    use super::{DeviceFold, Frozen, counted_on_device};
     use engine::fire::{FoldLen, Lineage, RsVerb};
+    use engine::rs::LaneFold;
 
     fn buffer(folded: u32, fold: FoldLen) -> RsVerb {
         RsVerb::Buffer {

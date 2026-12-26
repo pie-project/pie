@@ -1,5 +1,6 @@
 use engine::fire::{FoldLen, Masking, RsReset, RsVerb};
 use engine::frame::{Demand, Shell as FrameShell};
+use engine::rs::LaneFold;
 use poem_exec::fire::rings;
 use poem_exec::fire::rows::{Memory, ReadOut, Reads, RowPlan, Stated, Writes, indices, ints};
 use poem_exec::fire::{FireDescriptor, Lane as FireLane, compose_axes_at};
@@ -1683,23 +1684,15 @@ impl Shell {
                     (RsMove::None, row.rows)
                 }
                 RsVerb::Buffer {
-                    pages,
-                    base,
-                    folded,
-                    fold,
-                    lineage,
+                    pages, base, fold, ..
                 } => {
                     rs_pages.extend_from_slice(pages);
                     rs_bases[row.source as usize] = Some((*base, pages.as_slice()));
                     // A device-counted fold not yet settled left the state
                     // past the runtime's length.
                     let slot = seated.rs_slot.unwrap_or(lane.slot);
-                    let folded = &fold_held(
-                        &mut self.rs_ahead,
-                        slot,
-                        Some(*folded),
-                        seated.rs_reset == RsReset::Fresh,
-                    );
+                    let held = (self.rs_ahead.get(&slot).copied())
+                        .filter(|_| seated.rs_reset != RsReset::Fresh);
                     let stated = match &ports {
                         Some(ports) => ports.slots(row.rows as usize)?,
                         None => None,
@@ -1707,73 +1700,44 @@ impl Shell {
                     let first = stated
                         .and_then(|slots| slots.first().copied())
                         .unwrap_or(have);
-                    if first < *folded || *folded < *base {
-                        return Err(Fault::program(
-                            "serve::rs",
-                            format!(
-                                "lane {} lands its rows at slot {first}, and its state holds \
-                                 slots below {folded} with its buffer from slot {base}; a lane \
-                                 writes past what its state holds, into its buffer",
-                                row.source
-                            ),
-                        ));
-                    }
-                    let reads = engine::fire::buffered_reads(masking, *folded, first, *lineage)
-                        .map_err(|error| {
-                            Fault::program("serve::rs", format!("lane {}: {error}", row.source))
-                        })?;
                     let cell = envelope_of[source].map_or(fire_lane, |(_, at)| at);
-                    let to = folded
-                        .saturating_add(stated_fold(*fold, cell, port)?)
-                        .min(first + row.rows);
+                    let counted = match *fold {
+                        FoldLen::Host(_) => None,
+                        FoldLen::Device => Some(stated_fold(*fold, cell, port)?),
+                    };
                     // A beam group's lanes share their set's state: what its
                     // first lane folds is folded once for all of them, from
-                    // its buffered rows, before any reads. Each lane
-                    // then replays only the rows past it and folds none
-                    // itself.
-                    let (reads, to, beam) = match group_of[source] {
-                        Some(group) => {
-                            let group_to = match beam_to[group] {
-                                Some(group_to) => group_to,
-                                None => {
-                                    let group_to = to.min(first);
-                                    if group_to > *folded {
-                                        group_folds
-                                            .push((fire_lane, *folded - base..group_to - base));
-                                    }
-                                    beam_to[group] = Some(group_to);
-                                    group_to
-                                }
-                            };
-                            let reads: Vec<std::ops::Range<u32>> = reads
-                                .iter()
-                                .filter(|span| span.end > group_to)
-                                .map(|span| span.start.max(group_to)..span.end)
-                                .collect();
-                            (reads, to, true)
-                        }
-                        None => (reads, to, false),
-                    };
-                    let replay = crate::run::replayed(&reads);
-                    // A beam group's fold moves its set's state and buffer, never its
-                    // kv working set's folded point, which anchors its pool.
-                    rs_folded[source] = Some(if beam { 0 } else { to - folded });
-                    rs_ends[source] = Some(first + row.rows);
-                    if *fold == FoldLen::Device {
-                        self.rs_ahead.insert(slot, to);
+                    // its buffered rows, before any reads. A beam group's fold
+                    // moves its set's state and buffer, never its kv working
+                    // set's folded point, which anchors its pool.
+                    let (done, folds) = match group_of[source] {
+                        Some(group) => LaneFold::grouped(
+                            &seated.rs,
+                            row.rows,
+                            first,
+                            masking,
+                            counted,
+                            held,
+                            &mut beam_to[group],
+                        ),
+                        None => LaneFold::of(&seated.rs, row.rows, first, masking, counted, held)
+                            .map(|done| (done, None)),
                     }
-                    let below: u32 = reads
-                        .iter()
-                        .map(|span| span.end.min(to).saturating_sub(span.start))
-                        .sum();
-                    let fold = if beam {
-                        0
-                    } else {
-                        below + to.saturating_sub(first).min(row.rows)
+                    .map_err(|error| {
+                        Fault::program("serve::rs", format!("lane {}: {error}", row.source))
+                    })?;
+                    if let Some(rows) = folds {
+                        group_folds.push((fire_lane, rows.start - base..rows.end - base));
+                    }
+                    match done.left {
+                        Some(at) => self.rs_ahead.insert(slot, at),
+                        None => self.rs_ahead.remove(&slot),
                     };
-                    rs_reads[fire_lane] = reads
-                        .iter()
-                        .map(|span| span.start - base..span.end - base)
+                    let (replay, fold) = (done.plan.replay, done.plan.commit);
+                    rs_folded[source] = Some(done.plan.froze);
+                    rs_ends[source] = Some(first + row.rows);
+                    rs_reads[fire_lane] = (done.plan.gathers.iter())
+                        .map(|run| run.from..run.from + run.count)
                         .collect();
                     (
                         RsMove::Scatter {
