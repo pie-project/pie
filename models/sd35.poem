@@ -297,7 +297,10 @@ def sd35(c, kv = dtype.bf16):
         # And the largest it is made for, where its makers state one under
         # that bound: what a fire top holds where a rung can.
         "made_for": c.made_for,
-        "sampling": c.sampling,
+        # (`from_picture`: an edit starts from its picture noised to 0.6 of
+        # the steps where it names no `strength`, as diffusers'
+        # StableDiffusion3Img2ImgPipeline draws)
+        "sampling": dict(c.sampling, from_picture = {"strength": 0.6, "steps": "up"}),
         "latent": {
             "channels": c.latent_ch,
             "spatial_compression": 8,

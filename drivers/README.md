@@ -47,14 +47,17 @@ async fn serve(
   and `/v1/rerank` (a reranker's, as its meta's `rerank` pairs and scores)
 - `latent`: `/v1/images/generations` (diffusion models) and
   `/v1/images/edits` (its pictures read in the model's `reference` stream;
-  for a one-step restorer, a super-resolution model, its one picture drawn
+  for a model with none, or where the request names a `strength`, its one
+  picture is where the drawing starts, redrawn as far as `strength` says and
+  only where a `mask` is transparent; for a one-step restorer, a super-resolution model, its one picture drawn
   larger, at a `size` of the picture's sides times a factor the model
   states, its prompt not read),
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
-  where it sings them), and
+  where it sings them; made over a WAV sent as `audio`), and
   `/v1/videos/generations` for one whose latent is a clip (one naming no
   length is its release's, cut to what the load seats, then, naming no size
-  either, drawn smaller: the clip's own size and length say what was drawn)
+  either, drawn smaller: the clip's own size and length say what was drawn;
+  drawn over a y4m or a GIF sent as `video`)
 - `florence`: Florence-2 tasks over the chat API
 - `seq2seq`: a text encoder-decoder (T5, BART) over the chat and completions APIs
 - `asr`: `/v1/audio/transcriptions`, `/v1/audio/translations`

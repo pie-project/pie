@@ -15,7 +15,10 @@
 //! `guidance` (by default the model's `sampling`); `seed` (0);
 //! `first_frame` and `last_frame`, each `{"image_url": ...}` as an edit's
 //! `images` are, the frames the clip starts from and ends on ([`ends`]), a
-//! clip naming no size then taking the first's shape; and
+//! clip naming no size then taking the first's shape; `video`
+//! (`{"video_url": ...}`, a `y4m` or an animated GIF) and `strength`, the clip
+//! it is drawn over and how much of it anew ([`crate::start`]), its size,
+//! length and rate the clip's where the request names none; and
 //! `response_format`: `mp4` (H.264, the default), `y4m`, or `png`, every
 //! frame a base64 PNG as `/v1/images/generations` replies.
 //!
@@ -65,7 +68,9 @@ use inferlet::model::InputAxis;
 use serde_json::{Map, Value};
 
 pub use crate::sampler::{Sample, Shape};
-use crate::{Failed, MORE_MEMORY, SizeStep, ends, lane, most_below, on, sampler, sampling, tile};
+use crate::{
+    Failed, MORE_MEMORY, SizeStep, ends, lane, most_below, on, sampler, sampling, start, tile,
+};
 
 /// The size a request that names none gets: Wan's and LTX's 480p.
 pub const DEFAULT_SIZE: (u32, u32) = (832, 480);
@@ -100,6 +105,9 @@ pub struct VideoRequest {
     /// The frames it is asked to start from and to end on.
     pub first_frame: Option<images::Reference>,
     pub last_frame: Option<images::Reference>,
+    /// The clip it is drawn over, and how much of it anew ([`start`](crate::start)).
+    pub video: Option<images::Reference>,
+    pub strength: Option<f64>,
 }
 
 /// A 400 naming `param` as the request's to fix.
@@ -191,6 +199,11 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
         reply,
         first_frame: frame("first_frame")?,
         last_frame: frame("last_frame")?,
+        video: match body.get("video") {
+            None | Some(Value::Null) => None,
+            Some(clip) => Some(images::named_clip(clip, "video_url", "video")?),
+        },
+        strength: images::strength(body)?,
     })
 }
 
@@ -1110,13 +1123,36 @@ pub async fn generate(
         space.first_frames,
         space.temporal_compression,
     );
-    // A clip naming no length is its release's (`sampling.frames`), else the
-    // API's default, shortened below to what this deployment seats.
+    // A clip naming no length is as long as the one it is drawn over, else its
+    // release's (`sampling.frames`), else the API's default, shortened below
+    // to what this deployment seats.
     let stated = sampling()?;
-    let (mut frames, mut lt) = grid.clip(req.frames.or(stated.frames))?;
+    let meta = inferlet::model::meta_value()?;
+    let reel = start::Reel::asked(req, &meta).await?;
+    let (mut frames, mut lt) = match &reel {
+        None => grid.clip(req.frames.or(stated.frames))?,
+        // (as many whole periods of it as it holds)
+        Some(reel) => {
+            let sent = reel.frames.count();
+            let held = grid.at(sent.saturating_sub(grid.first_frames) / grid.frame_period);
+            let asked = req.frames.map_or(Ok(held), |n| grid.clip(Some(n)))?;
+            if asked.0 > sent {
+                return Err(invalid(
+                    format!(
+                        "the `video` holds {sent} frames; this clip takes {}",
+                        asked.0
+                    ),
+                    "video",
+                )
+                .into());
+            }
+            asked
+        }
+    };
     // One rate the clip plays at, taken once: its `fps` input, its streams'
     // rows and its MP4's all read it.
-    let fps = clip_fps(req.fps, stated_fps()?, &stated_fps_rates()?)?;
+    let sent_fps = (reel.as_ref()).and_then(|r| Some(r.frames.fps()).filter(|fps| *fps > 0.0));
+    let fps = clip_fps(req.fps.or(sent_fps), stated_fps()?, &stated_fps_rates()?)?;
     // A clip naming no size is its release's (`sampling.size`), else the
     // API's default; one naming any of it is as asked.
     // One asked to start from a picture, or to end on one, takes that one's
@@ -1132,7 +1168,14 @@ pub async fn generate(
     .await?;
     let (width, height) = match sent.size(canvas)? {
         Some(size) if !req.sized => size,
-        _ => clip_size(req, stated),
+        _ => match &reel {
+            Some(reel) if !req.sized => {
+                let step = SizeStep::of(&meta, sc)?;
+                let cut = |side: u32| (side / (step.grid * sc)).max(1) * step.grid * sc;
+                (cut(reel.frames.width()), cut(reel.frames.height()))
+            }
+            _ => clip_size(req, stated),
+        },
     };
     let mut width = (width / sc).max(1) * sc;
     let mut height = (height / sc).max(1) * sc;
@@ -1285,6 +1328,7 @@ pub async fn generate(
             constants: vec![("fps", fps)],
             zeroed: Vec::new(),
             noised: Vec::new(),
+            from: None,
         };
         for reading in &readings {
             if let Some(refused) = sampler::refusal(&d, reading)? {
@@ -1413,6 +1457,16 @@ pub async fn generate(
     };
     let (lanes, noised) = put.lanes(&pipe, (lh, lw), wide, req.seed).await?;
     streams.extend(lanes);
+    let from = match &reel {
+        None => None,
+        Some(reel) => {
+            sched = sched.skip(reel.over.skipped(steps)?);
+            Some(sampler::Started {
+                latent: (reel.encoded(&pipe, grid, [lt, lh, lw, wide], sc, &meta)).await?,
+                drawn: None,
+            })
+        }
+    };
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -1428,6 +1482,7 @@ pub async fn generate(
             constants: vec![("fps", fps)],
             zeroed: Vec::new(),
             noised,
+            from,
         },
     )
     .await?;

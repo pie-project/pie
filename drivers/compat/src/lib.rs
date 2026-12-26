@@ -69,6 +69,7 @@ pub mod tools;
 pub mod turn;
 pub mod vision;
 pub mod voices;
+pub mod wav;
 
 pub use chat::{
     ChatProtocol, ChatStream, emit_json, parse_chat, parse_chat_as, parse_chat_pictured,
