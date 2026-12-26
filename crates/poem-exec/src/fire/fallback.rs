@@ -35,16 +35,30 @@ fn answer_at(
         .map(|row| row.fallback)
 }
 
+/// Whether the runs of a region of `mask` are copied together at `bucket`:
+/// the answer is its mask's, whichever region of it the table names.
 #[must_use]
 pub fn copies(compiled: &CompiledModel, axis: RowAxis, mask: &ClassSet, bucket: u32) -> bool {
-    compiled
-        .template()
-        .iter()
-        .enumerate()
-        .filter(|(at, region)| &region.mask == mask && compiled.axis_of(*at) == axis)
-        .any(|(_, region)| {
-            answer_at(compiled, axis, region.nodes.clone(), bucket) == Some(Fallback::Copy)
-        })
+    of_mask(compiled, axis, mask).any(|region| {
+        answer_at(compiled, axis, region.nodes.clone(), bucket) == Some(Fallback::Copy)
+    })
+}
+
+/// [`copies`] at any bucket: what a load lays room for.
+#[must_use]
+pub fn ever_copies(compiled: &CompiledModel, axis: RowAxis, mask: &ClassSet) -> bool {
+    of_mask(compiled, axis, mask)
+        .any(|region| answers(compiled, axis, region.nodes.clone()).contains(&Fallback::Copy))
+}
+
+fn of_mask<'a>(
+    compiled: &'a CompiledModel,
+    axis: RowAxis,
+    mask: &'a ClassSet,
+) -> impl Iterator<Item = &'a Region> {
+    (compiled.template().iter().enumerate())
+        .filter(move |(at, region)| &region.mask == mask && compiled.axis_of(*at) == axis)
+        .map(|(_, region)| region)
 }
 
 pub trait Serve {

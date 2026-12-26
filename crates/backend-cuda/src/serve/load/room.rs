@@ -1178,8 +1178,7 @@ fn slabs_at(
             // A region its fallback copies gathers its token rows into one
             // slab of its own, at the most a fire holds.
             let axis = compiled.axis_of(at);
-            if poem_exec::fire::fallback::answers(compiled, axis, region.nodes.clone())
-                .contains(&poem_compiler::Fallback::Copy)
+            if poem_exec::fire::fallback::ever_copies(compiled, axis, &region.mask)
                 && crate::window::copyable(trace, region)
             {
                 let slotted = |id: poem_ir::ValueId| {
