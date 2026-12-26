@@ -275,6 +275,32 @@ pub(super) fn pass_fold(
     fold
 }
 
+/// Why a pass cannot run on state that folds every row a fire writes
+/// (`RsStore::folds_as_run`): it holds rows back, or several of its lanes
+/// write one set. A draft's rejected rows, a sibling beam's would stay in
+/// the state, and every row after them be answered over it. `rows` is each
+/// lane's.
+pub(super) fn holds_back<'a>(
+    fold: &geometry::Fold,
+    mut groups: impl Iterator<Item = &'a [usize]>,
+    rows: &[usize],
+) -> Option<String> {
+    let kept = |lane: usize| {
+        fold.of(lane)
+            .is_none_or(|count| (count as usize) < rows[lane])
+    };
+    let (what, lane) = groups.find_map(|group| match *group {
+        [lane] => kept(lane).then_some(("holds rows back from its state", lane)),
+        [lane, ..] => Some(("shares its working set with other lanes", lane)),
+        [] => None,
+    })?;
+    Some(format!(
+        "lane {lane} {what}, and this model's recurrent state (short convolutions no buffer \
+         carries) folds every row as it runs: a draft's verify, a beam or a pass that may be \
+         taken back would be answered wrongly on it; fold every row a pass writes, a lane a set"
+    ))
+}
+
 /// The outputs a fire just reserved its moves for publishes to the host:
 /// the program accepts the fire's rows as it takes them.
 pub(super) fn host_reads(
@@ -1279,6 +1305,16 @@ pub async fn submit_pass_stamped<C: FireContext>(
             &groups,
             &landings,
         );
+        if !rs_ws_ids.is_empty() && stores.rs.lock().unwrap().folds_as_run() {
+            let rows: Vec<usize> = req.lanes.iter().map(|lane| lane.tokens.len()).collect();
+            if let Some(why) = holds_back(
+                &fold,
+                groups.iter().map(|(_, group)| group.as_slice()),
+                &rows,
+            ) {
+                return Ok(Err(format!("pipeline: {why}")));
+            }
+        }
         let window_state = crate::model::model().rs_caps().window_state;
         let window_only = window_only(&stores, window_state);
         // A long host pass runs as several fires; all but the last run the
@@ -2799,6 +2835,22 @@ pub(crate) fn staged_row_value(
 
 #[cfg(test)]
 mod tests {
+    /// On state that folds as it runs a pass folds every row it writes, a
+    /// lane a set; one that would keep a row back is refused.
+    #[test]
+    fn a_pass_that_holds_rows_back_from_state_that_cannot_is_refused() {
+        use super::super::geometry::Fold;
+        let refused = |fold: Fold, lanes: &[&[usize]], rows: &[usize]| {
+            super::holds_back(&fold, lanes.iter().copied(), rows).is_some()
+        };
+        let all = || Fold::Host(vec![u32::MAX]);
+        assert!(!refused(all(), &[&[0], &[1]], &[8, 1]));
+        assert!(!refused(Fold::Host(vec![8]), &[&[0]], &[8]));
+        assert!(refused(Fold::Host(vec![4]), &[&[0]], &[8]));
+        assert!(refused(Fold::Device, &[&[0]], &[1]));
+        assert!(refused(all(), &[&[0, 1]], &[1, 1]));
+    }
+
     /// A pass carrying a picture this engine's attention cannot read ahead is
     /// refused as the request's own to change, led by its code
     /// ([`::engine::REQUEST_REFUSED`]): a client is told the sentence with a

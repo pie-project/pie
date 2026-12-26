@@ -419,6 +419,10 @@ pub struct RsStore {
     /// 21): an empty buffer starts where a fire's rows first stay unfolded
     /// ([`Self::own_folds_unbuffered`]), not where the set is folded.
     window_buffer: bool,
+    /// The record holds recurrent state no buffer carries (short convs alone:
+    /// a load with no rs list), whether windowed layers have a buffer of
+    /// their own beside it or not: such state folds every row a fire writes.
+    folds_as_run: bool,
     /// A hybrid's window buffer (an rs list beside it, CONTRACT-BC 19, 21):
     /// its device slots numbered past the pages, its host rows past the host
     /// pages', and its slot's rows. Empty pools and `None` elsewhere.
@@ -518,7 +522,11 @@ impl RsStore {
         };
         let mut store = Self::build(slots, pages, host_slots, host_pages, records);
         store.rs_tokens = rs_list.map(|list| list.tokens.max(1));
-        store.window_buffer = shared.lock().unwrap().window_buffer().is_some();
+        {
+            let pool = shared.lock().unwrap();
+            store.window_buffer = pool.window_buffer().is_some();
+            store.folds_as_run = pool.recurrent() && pool.rs_list().is_none();
+        }
         store.wpages = wpages;
         store.host_wpages = host_wpages;
         store.w_tokens = hybrid.map(|list| list.tokens.max(1));
@@ -738,6 +746,7 @@ impl RsStore {
             rs_tokens: None,
             disk: None,
             window_buffer: false,
+            folds_as_run: false,
             wpages: ShapePool::new(ShapeKind::List, 0, 0, 0),
             host_wpages: ShapePool::new(ShapeKind::List, 0, 0, 0),
             w_tokens: None,
@@ -977,11 +986,18 @@ impl RsStore {
         (reach.max(wanted), wanted.saturating_sub(live))
     }
 
-    /// Rows can stand unfolded in a set: in its buffer pages. A state with
-    /// none (a pool with no rs list: Inkling's short conv state, which no
-    /// buffered plane carries) folds every row a fire writes.
+    /// Rows can stand unfolded in a set: in its buffer pages, unless its
+    /// recurrent state folds as it runs ([`Self::folds_as_run`]): what the
+    /// windowed layers beside it could hold back, it has folded.
     pub fn holds_unfolded(&self) -> bool {
-        self.pages.capacity() > 0
+        self.pages.capacity() > 0 && !self.folds_as_run
+    }
+
+    /// The recurrent state folds every row a fire writes, whatever the pass
+    /// states.
+    #[must_use]
+    pub fn folds_as_run(&self) -> bool {
+        self.folds_as_run
     }
 
     /// What is held and wanted of the device's state slots and buffer
