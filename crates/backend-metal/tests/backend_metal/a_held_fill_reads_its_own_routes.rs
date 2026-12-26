@@ -125,39 +125,52 @@ fn a_held_fill_reads_its_own_routes() {
     .expect("the artifact writes");
 
     let trace = poem::trace_hybrid("held-fills-mini", &Routed, Platform::Metal);
-    let mut engine = backend_metal::Metal::new(backend_metal::DeviceBoot::default(), contract_for);
-    engine
-        .load(LoadRequest {
-            trace: trace.clone(),
-            checkpoint: Checkpoint::Path(path),
-            budgets: Budgets {
-                max_lanes: 1,
-                max_tokens: 1,
-                buckets: vec![1],
-                max_adapters: 0,
-                page_size: 16,
-                max_context: 64,
-                context_from: Default::default(),
-                slots: 1,
-                max_patches: None,
-                max_images: None,
-                max_voxels: None,
-                max_clips: None,
+    let request = LoadRequest {
+        trace: trace.clone(),
+        checkpoint: Checkpoint::Path(path),
+        budgets: Budgets {
+            max_lanes: 1,
+            max_tokens: 1,
+            buckets: vec![1],
+            max_adapters: 0,
+            page_size: 16,
+            max_context: 64,
+            context_from: Default::default(),
+            slots: 1,
+            max_patches: None,
+            max_images: None,
+            max_voxels: None,
+            max_clips: None,
+        },
+        residency: Residency {
+            device: Allowance {
+                budget: Some(BUDGET),
             },
-            residency: Residency {
-                device: Allowance {
-                    budget: Some(BUDGET),
-                },
-                weights_held: true,
-                ..Residency::default()
-            },
-            ordinal: 0,
-            frames_in_flight: 1,
-            steps: Default::default(),
-            contract: None,
-        })
-        .expect("the miniature loads");
-    let mut fire = || {
+            weights_held: true,
+            ..Residency::default()
+        },
+        ordinal: 0,
+        frames_in_flight: 1,
+        steps: Default::default(),
+        contract: None,
+    };
+    let load = |budget| {
+        let boot = backend_metal::DeviceBoot {
+            profiles: Some(dir.join("profiles")),
+            measure: engine::rates::Measuring::Skip,
+            ..Default::default()
+        };
+        let mut engine = backend_metal::Metal::new(boot, contract_for);
+        let mut request = request.clone();
+        request.residency.device.budget = Some(budget);
+        let loaded = engine.load(request).expect("the miniature loads");
+        let shell = engine.shell_mut().expect("loaded");
+        let key = shell.pipeline_cache_key(&loaded.caps.steps.shapes);
+        let atoms = shell.weight_atoms().1;
+        let rings = !shell.weight_rings().is_empty();
+        (engine, key, atoms, rings)
+    };
+    let fire = |engine: &mut backend_metal::Metal| {
         let step = Step {
             lanes: vec![Lane {
                 slot: 0,
@@ -181,13 +194,28 @@ fn a_held_fill_reads_its_own_routes() {
             engine.live().tallied(Tally::WeightsFilledBytes),
         )
     };
-    let (first, read) = fire();
+    let (mut whole, whole_key, atoms, rings) = load(256 << 20);
+    assert!(!rings && atoms < (LAYERS as u64 * u64::from(EXPERTS)));
+    fire(&mut whole);
+    drop(whole);
+    let (whole, again_key, _, _) = load(256 << 20);
+    assert_eq!(whole_key, again_key);
+    drop(whole);
+
+    let (mut engine, ring_key, atoms, rings) = load(BUDGET);
+    assert!(rings && atoms >= (LAYERS as u64 * u64::from(EXPERTS)));
+    let (first, read) = fire(&mut engine);
+    assert_ne!(whole_key, ring_key);
     assert!(read > 0, "the first fire seats its experts from the file");
     backend_metal::device::land_fills_late(Duration::from_millis(20));
-    let (again, read_again) = fire();
+    let (again, read_again) = fire(&mut engine);
     backend_metal::device::land_fills_late(Duration::ZERO);
     assert_eq!(read_again, read, "every expert was seated already");
     assert_eq!(again, first);
+    drop(engine);
+    let (mut engine, again_key, _, _) = load(BUDGET);
+    assert_eq!(ring_key, again_key);
+    fire(&mut engine);
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
