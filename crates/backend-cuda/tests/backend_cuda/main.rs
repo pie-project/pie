@@ -128,6 +128,8 @@ mod a_state_step_behind_another_class_keeps_to_its_own_lane;
 #[cfg(feature = "cuda")]
 mod a_state_two_readings_step_replays_its_rows_in_either;
 mod a_stated_group_mask_reads_only_the_rows_it_admits;
+#[cfg(feature = "cuda")]
+mod a_step_behind_a_prompt_reads_the_blocks_its_own_lane_picked;
 mod a_stored_k_quant_row_serves_as_stored;
 mod a_synthesized_region_serves_the_logits_of_its_ops;
 mod a_table_format_said_to_be_gathered_is_served_by_the_gather;
