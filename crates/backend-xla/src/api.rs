@@ -2029,6 +2029,13 @@ impl Xla {
                 .collect(),
         );
         self.run_prologues(submission, latch)?;
+        if let Some(shell) = &mut self.shell {
+            let attached: Vec<InstanceId> = (submission.attachments.iter())
+                .map(|a| a.instance)
+                .collect();
+            let (_, pool) = shell.device_and_pool();
+            (self.programs.bring_home(&attached, pool.as_ref())).map_err(refusal)?;
+        }
         let fed = self.lane_feeds(submission)?;
         let input_cells: Vec<Vec<crate::serve::InputCell<'_>>> = fed
             .cells
