@@ -692,7 +692,11 @@ impl Deployment {
             ep: 1,
             ..self.deploy.clone()
         };
-        self.with(whole).lowering(SHAPES_ON).joins
+        let Ok(mut trace) = self.with(whole).recorded(SHAPES_ON) else {
+            return Vec::new();
+        };
+        let (shape, _) = resolved(&mut trace, 1);
+        crate::pack::joins_as(&trace, &shape)
     }
 
     /// That the artifact `src` holds apart weights an import stores joined,

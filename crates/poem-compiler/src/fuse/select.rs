@@ -28,6 +28,7 @@ use crate::view_layout::ViewLayout;
 /// One compiled pattern alternative paired with its backend [`KernelSpec`].
 /// Its shape is shared with each sub-catalog that keeps the spec, which does
 /// not plan it again.
+#[derive(Clone)]
 struct CompiledAlt {
     spec_idx: usize,
     pat_idx: usize,
@@ -36,6 +37,7 @@ struct CompiledAlt {
 }
 
 /// Active pattern + backend spec catalog indexed by `(anchor_op, anchor_tag)`.
+#[derive(Clone)]
 pub struct CompiledCatalog {
     pub patterns: Vec<PatternSpec>,
     pub specs: Vec<KernelSpec>,
@@ -737,6 +739,29 @@ fn build_spec_realizations(spec: &KernelSpec, spec_idx: u32, cand: &Candidate) -
 mod tests {
     use super::*;
     use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
+
+    #[test]
+    fn catalogs_share_compiled_shapes_only_without_an_overlay() {
+        use crate::kernels::load_catalog_with_overlay;
+
+        let first = load_catalog_with_overlay("metal", None);
+        let second = load_catalog_with_overlay("metal", None);
+        let dir = tempfile::tempdir().expect("an overlay folder");
+        let overlaid = load_catalog_with_overlay("metal", Some(dir.path()));
+        let again = load_catalog_with_overlay("metal", Some(dir.path()));
+        assert!(!first.alts.is_empty());
+        assert_eq!(first.alts.len(), second.alts.len());
+        assert_eq!(first.alts.len(), overlaid.alts.len());
+        assert_eq!(first.alts.len(), again.alts.len());
+        for (at, alt) in first.alts.iter().enumerate() {
+            assert!(Arc::ptr_eq(&alt.shape, &second.alts[at].shape));
+            assert!(!Arc::ptr_eq(&alt.shape, &overlaid.alts[at].shape));
+            assert!(!Arc::ptr_eq(
+                &overlaid.alts[at].shape,
+                &again.alts[at].shape
+            ));
+        }
+    }
 
     struct ResidualNormModel;
 
