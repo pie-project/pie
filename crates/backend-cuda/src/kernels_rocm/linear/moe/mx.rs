@@ -269,6 +269,8 @@ pub fn matmul_select_mxfp4_lanes(
                 stated(op, experts)?.arg(),
                 ArgValue::Ptr(table.table),
                 ArgValue::Ptr(table.hits),
+                fan.top_k.arg(),
+                ctx.stage(),
             ],
         );
     }
