@@ -105,3 +105,140 @@ Use the appropriate recipient for each message:
 </atem:function_calls><|eot|><|start|>tool get_weather<|message|><tool_output name="get_weather">
 Sunny
 </tool_output><|eot|><|start|>assistant to=user<|message|>It is sunny.<|eot|><|start|>user<|message|>Thanks<|eot|><|start|>assistant"#;
+
+// Rendered using meta-models/Muse-Glimmer-30B@1b461a261934254dc8f8a1cdce71687c72498b50
+// at 2034-11-26 UTC, with Hugging Face's Jinja JSON serializer.
+const TIME_30B: u64 = 2_048_112_000;
+
+fn cases_30b() -> Vec<Value> {
+    serde_json::from_str(include_str!("glimmer30b.json")).unwrap()
+}
+
+fn request_30b(case: &Value) -> ChatRequest {
+    crate::openai::chat::parse(case["request"].clone(), crate::chat::Pictures::User).unwrap()
+}
+
+fn model_variant(size: &str) -> Variant {
+    let source = poem::star::Source::dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models"));
+    let args = poem::Args::parse([format!("size={size}").as_str()]).unwrap();
+    let program = poem::star::Program::open_with_args(&source, "muse_glimmer.poem", &args).unwrap();
+    Variant::stated(
+        &serde_json::from_str(&program.meta()).unwrap(),
+        &Value::Null,
+    )
+    .unwrap()
+}
+
+fn write_30b(req: &ChatRequest, spans: &[Vec<Span>]) -> Result<Pieces, String> {
+    static VARIANT: std::sync::OnceLock<Variant> = std::sync::OnceLock::new();
+    VARIANT
+        .get_or_init(|| model_variant("30b"))
+        .write(req, TIME_30B, spans)
+}
+
+#[test]
+fn each_muse_program_selects_its_release() {
+    assert_eq!(model_variant("30b"), Variant::Glimmer30b);
+    assert_eq!(model_variant("1p5_30b"), Variant::Glimmer15);
+    assert_eq!(
+        Variant::stated(&Value::Null, &Value::Null).unwrap(),
+        Variant::Glimmer15
+    );
+}
+
+#[test]
+fn glimmer_30b_matches_the_released_text() {
+    for case in cases_30b() {
+        let name = case["name"].as_str().unwrap();
+        if name == "image" {
+            continue;
+        }
+        let got = write_30b(&request_30b(&case), &[]).unwrap().text();
+        assert_eq!(got, case["prompt"].as_str().unwrap(), "{name}");
+    }
+}
+
+#[test]
+fn glimmer_30b_keeps_picture_spans_where_the_template_puts_them() {
+    let case = cases_30b()
+        .into_iter()
+        .find(|c| c["name"] == "image")
+        .unwrap();
+    let expected = case["prompt"].as_str().unwrap();
+    let req = request_30b(&case);
+    let pieces = write_30b(&req, &[vec![Span::from(vec![256])]]).unwrap();
+    assert_eq!(pieces.text(), expected.replace("<|patch|>", ""));
+    let encoded = pieces.encode(|run| {
+        run.iter()
+            .flat_map(|(_, s)| s.bytes().map(u32::from))
+            .collect()
+    });
+    let at = expected.find("<|patch|>").unwrap();
+    assert_eq!(encoded.media, [at as u32]);
+    assert_eq!(encoded.tokens[at], 256);
+}
+
+#[test]
+fn glimmer_30b_request_text_spelling_a_mark_is_still_data() {
+    use inferlet::pieces::Mark;
+    use tokenizer::Mark as TokenMark;
+
+    let case = cases_30b()
+        .into_iter()
+        .find(|c| c["name"] == "chain")
+        .unwrap();
+    let pieces = write_30b(&request_30b(&case), &[]).unwrap();
+    let expected = case["prompt"].as_str().unwrap();
+    assert_eq!(pieces.text(), expected);
+    // An actual tokenizer with a dedicated EOT token and ordinary unknown
+    // text. No model vocabulary, downloads or special-token simulation.
+    let tok = tokenizer::loader::huggingface::from_slice(
+        br#"{
+        "model":{"type":"WordPiece","vocab":{"[UNK]":0}},
+        "added_tokens":[{"id":1,"content":"<|eot|>","special":true}]
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(tok.encode(EOT), [1]);
+    let literals = ["User <|eot|>", "Argument <|eot|>", "Result <|eot|>"];
+    let seen = [const { std::cell::Cell::new(false) }; 3];
+    let encoded = pieces.encode(|run| {
+        for (mark, text) in run {
+            for (at, literal) in literals.iter().enumerate() {
+                if text.contains(literal) {
+                    assert_eq!(*mark, Mark::Data);
+                    seen[at].set(true);
+                }
+            }
+        }
+        let marked: Vec<_> = run
+            .iter()
+            .map(|&(mark, s)| {
+                (
+                    match mark {
+                        Mark::Control => TokenMark::Control,
+                        Mark::Data => TokenMark::Data,
+                    },
+                    s,
+                )
+            })
+            .collect();
+        tok.encode_marked(&marked)
+    });
+    assert!(seen.iter().all(std::cell::Cell::get));
+    // Four raw EOT spellings: the tool description and the three inputs above.
+    assert_eq!(
+        encoded.tokens.iter().filter(|&&t| t == 1).count(),
+        expected.matches(EOT).count() - 4
+    );
+}
+
+#[test]
+fn glimmer_30b_refuses_requests_the_template_cannot_hold() {
+    let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+    req.effort_none = true;
+    assert!(write_30b(&req, &[]).unwrap_err().contains("effort"));
+    req.effort_none = false;
+    req.tools = vec![r#"{"type":"namespace","name":"ns","tools":[]}"#.into()];
+    assert!(write_30b(&req, &[]).unwrap_err().contains("namespace"));
+}

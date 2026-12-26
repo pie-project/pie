@@ -1,11 +1,11 @@
-//! Muse Glimmer 1.5's chat template: one system message that states the
+//! Muse Glimmer's chat templates: a system message that states the
 //! model, the day, the request's instructions, its tools, the reasoning
 //! strength and the recipients a message may go to; then the turns, each
 //! `<|start|>` who `<|message|>` text and `<|eot|>`, or `<|eom|>` where the
 //! same speaker goes on. An assistant's message names its recipient
 //! (`to=self` its reasoning, `to=user` its answer, `to=` a tool its call).
-//! Text the request gives is escaped as the template escapes it, so it spells
-//! no special token.
+//! The 1.5 template escapes request text; the 30B template writes it as-is.
+//! In both, the request's text is data, so it spells no special token.
 
 pub mod demux;
 
@@ -16,6 +16,7 @@ use inferlet::date::ymd;
 use inferlet::media::Filter;
 use inferlet::pieces::{Pieces, Span};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 /// The tokens that end a turn (the release's `generation_config.json`):
 /// `<|eom|>` ends a message and the turn goes on.
@@ -61,10 +62,70 @@ to=example_tool_name_2.example_function_name_2\n\n\
 Tool Use Constraints:\n\
 You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
 
+const TOOLS_TAIL_30B: &str = "\n\nHere's an example of how to call a function in the tool set:\n\
+(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\n\
+to=example_tool_name.example_function_name\n\n\
+<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n\
+<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n\
+<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n\
+</atem:invoke>\n</atem:function_calls>";
+
 const DEFERRED_FUNCTION: &str = "[deferred: use tool_search to load full schema]";
 const DEFERRED_NAMESPACE: &str = "[deferred: use tool_search to discover functions]";
+const EMPTY_PARAMETERS: &str =
+    r#"{"type": "object", "properties": {}, "additionalProperties": false}"#;
 
-/// This driver serves one form: its `args` are none.
+/// The release, as the model's meta names its prompt format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Variant {
+    #[default]
+    Glimmer15,
+    Glimmer30b,
+}
+
+impl Variant {
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        read_args(args)?;
+        let args = crate::args::Args::of("muse", model, args)?;
+        Ok(args
+            .stated_format(&[("muse", Self::Glimmer15), ("glimmer30b", Self::Glimmer30b)])?
+            .unwrap_or_default())
+    }
+
+    pub fn write(
+        self,
+        req: &ChatRequest,
+        time: u64,
+        spans: &[Vec<Span>],
+    ) -> Result<Pieces, String> {
+        let strength = strength(req)?;
+        let mut p = Pieces::new();
+        p.control(BOS);
+        let tools_30b = (self == Self::Glimmer30b)
+            .then(|| flat_tools(&req.tools))
+            .transpose()?;
+        let first = if let Some(tools) = &tools_30b {
+            if !req.messages.iter().any(|m| m.role == Role::System) {
+                system_30b(&mut p, req, time, tools, None)?;
+                p.close();
+            }
+            0
+        } else {
+            system_15(&mut p, req, time, strength)?
+        };
+        turns(&mut p, req, time, spans, first, tools_30b.as_ref(), self)?;
+        Ok(p)
+    }
+
+    fn escaped<'a>(self, text: &'a str, escape: fn(&str) -> String) -> Cow<'a, str> {
+        match self {
+            Self::Glimmer15 => Cow::Owned(escape(text)),
+            Self::Glimmer30b => Cow::Borrowed(text),
+        }
+    }
+}
+
+/// Muse's driver reads no route arguments.
 pub fn read_args(args: &Value) -> Result<(), String> {
     match args {
         Value::Null => Ok(()),
@@ -95,7 +156,7 @@ pub fn vision() -> Vision {
     }
 }
 
-/// The reasoning strength the template states for the request's effort,
+/// The reasoning strength the 1.5 template states for the request's effort,
 /// `xhigh`'s where it states none.
 fn strength(req: &ChatRequest) -> Result<u32, String> {
     if req.effort_none {
@@ -135,12 +196,12 @@ fn esc_attr(text: &str) -> String {
 /// The conversation and the cue, dated by `time` (Unix seconds), each
 /// message's pictures the spans `spans` holds for it.
 pub fn write(req: &ChatRequest, time: u64, spans: &[Vec<Span>]) -> Result<Pieces, String> {
-    let strength = strength(req)?;
-    let mut p = Pieces::new();
-    p.control(BOS);
+    Variant::default().write(req, time, spans)
+}
 
+fn system_15(p: &mut Pieces, req: &ChatRequest, time: u64, strength: u32) -> Result<usize, String> {
     let (instructions, first) = match req.messages.first() {
-        Some(m) if m.role == Role::System => (instructions(&m.content), 1),
+        Some(m) if m.role == Role::System => (instructions(&esc(&m.content)), 1),
         _ => (String::new(), 0),
     };
     let (year, month, day) = ymd(time);
@@ -167,54 +228,113 @@ pub fn write(req: &ChatRequest, time: u64, spans: &[Vec<Span>]) -> Result<Pieces
     }
     p.control("\n\n").control(&recipients(&tools.recipients));
     p.control(EOT).close();
+    Ok(first)
+}
 
+fn system_30b(
+    p: &mut Pieces,
+    req: &ChatRequest,
+    time: u64,
+    tools: &Tools,
+    message: Option<&Message>,
+) -> Result<(), String> {
+    p.control(START).control("system").control(MESSAGE);
+    let has_strength = if let Some(m) = message {
+        let text = instructions(&m.content);
+        p.data(&text);
+        text.to_lowercase().contains("reasoning strength")
+    } else {
+        let (year, month, day) = ymd(time);
+        p.control(&format!("You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: {year:04}-{month:02}-{day:02}."));
+        false
+    };
+    if !has_strength {
+        let strength = match req.effort {
+            Some(Effort::Low) => "low",
+            Some(Effort::Medium) => "medium",
+            None | Some(Effort::High) => "high",
+            Some(Effort::Xhigh) => "xhigh",
+        };
+        p.control(&format!("\n\nReasoning strength: {strength}."));
+    }
+    if let ResponseFormat::JsonSchema(schema) = &req.response_format {
+        let schema: Value =
+            serde_json::from_str(schema).map_err(|why| format!("a response schema: {why}"))?;
+        p.control("\n\nIn your final response to the user's latest message the output must adhere to the following json schema: ");
+        p.data(&tojson(&schema));
+    }
+    if !tools.is_empty() {
+        p.control("\n\n").control(TOOLS_HEAD);
+        p.data(&tools.definitions).control(TOOLS_TAIL_30B);
+    }
+    p.control("\n\n# Valid recipients: \"self\"");
+    for name in &tools.recipients {
+        p.control(", \"").data(name).control("\"");
+    }
+    p.control(", \"user\".").control(EOT);
+    Ok(())
+}
+
+fn turns(
+    p: &mut Pieces,
+    req: &ChatRequest,
+    time: u64,
+    spans: &[Vec<Span>],
+    first: usize,
+    tools_30b: Option<&Tools>,
+    variant: Variant,
+) -> Result<(), String> {
     let turns = &req.messages[first..];
     for (at, m) in turns.iter().enumerate() {
         let index = first + at;
         let continues = turns.get(at + 1).is_some_and(|next| next.role == m.role);
         match m.role {
             Role::System => {
-                p.control(START).control("system").control(MESSAGE);
-                content(&mut p, m, spans.get(index));
-                p.control(EOT);
+                if let Some(tools) = tools_30b {
+                    system_30b(p, req, time, tools, Some(m))?;
+                } else {
+                    p.control(START).control("system").control(MESSAGE);
+                    content(p, m, spans.get(index), variant);
+                    p.control(EOT);
+                }
             }
             Role::User => {
                 p.control(START).control("user").control(MESSAGE);
-                content(&mut p, m, spans.get(index));
+                content(p, m, spans.get(index), variant);
                 p.control(EOT);
             }
             Role::Tool => {
                 let name = tool_name(&req.messages, m)?;
-                p.control(START).control("tool ").data(&esc_header(&name));
+                p.control(START)
+                    .control("tool ")
+                    .data(&variant.escaped(&name, esc_header));
                 p.control(MESSAGE).control("<tool_output name=\"");
-                p.data(&esc_attr(&name)).control("\">\n");
-                content(&mut p, m, spans.get(index));
+                p.data(&variant.escaped(&name, esc_attr)).control("\">\n");
+                content(p, m, spans.get(index), variant);
                 p.control("\n</tool_output>").control(EOT);
             }
-            Role::Assistant => assistant(&mut p, m, continues)?,
+            Role::Assistant => assistant(p, m, continues, variant)?,
         }
         p.close();
     }
     p.control(START).control("assistant");
-    Ok(p)
+    Ok(())
 }
 
-/// A leading system message's text as the template states it: escaped, its
-/// reasoning effort spelled as the strength the model knows.
+/// A system message's reasoning effort spelled as the strength the model knows.
 fn instructions(text: &str) -> String {
-    esc(text)
-        .replace("Reasoning effort", "Reasoning strength")
+    text.replace("Reasoning effort", "Reasoning strength")
         .replace("Reasoning Effort", "Reasoning Strength")
         .replace("reasoning effort", "reasoning strength")
         .replace("REASONING EFFORT", "REASONING STRENGTH")
 }
 
 /// A message's parts in order, its text escaped and each picture its span.
-fn content(p: &mut Pieces, m: &Message, spans: Option<&Vec<Span>>) {
+fn content(p: &mut Pieces, m: &Message, spans: Option<&Vec<Span>>, variant: Variant) {
     for part in &m.parts {
         match part {
             Part::Text(text) => {
-                p.data(&esc(text));
+                p.data(&variant.escaped(text, esc));
             }
             Part::Image(i) => {
                 let span = spans.and_then(|s| s.get(*i)).cloned().unwrap_or_default();
@@ -227,7 +347,7 @@ fn content(p: &mut Pieces, m: &Message, spans: Option<&Vec<Span>>) {
 
 /// An assistant's turn: its reasoning to itself, then its calls (any text
 /// ahead of them as commentary) or its answer to the user.
-fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String> {
+fn assistant(p: &mut Pieces, m: &Message, continues: bool, variant: Variant) -> Result<(), String> {
     let header = |p: &mut Pieces, to: &str| {
         p.control(START)
             .control("assistant to=")
@@ -236,11 +356,11 @@ fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String>
     };
     if !m.reasoning.is_empty() {
         header(p, "self");
-        p.data(&esc(&m.reasoning)).control(EOM);
+        p.data(&variant.escaped(&m.reasoning, esc)).control(EOM);
     }
-    let body = esc(&m.content);
+    let body = variant.escaped(&m.content, esc);
     if !m.tool_calls.is_empty() {
-        if !body.is_empty() {
+        if variant == Variant::Glimmer15 && !body.is_empty() {
             header(p, "commentary");
             p.data(&body).control(EOM);
         }
@@ -248,12 +368,12 @@ fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String>
         for (at, call) in m.tool_calls.iter().enumerate() {
             p.control(START)
                 .control("assistant to=")
-                .data(&esc_header(&call.name));
+                .data(&variant.escaped(&call.name, esc_header));
             p.control(MESSAGE);
-            atem(p, &call.name, &call.arguments)?;
+            atem(p, &call.name, &call.arguments, variant)?;
             p.control(if at == last && !continues { EOT } else { EOM });
         }
-    } else if !body.is_empty() || m.reasoning.is_empty() {
+    } else if variant == Variant::Glimmer30b || !body.is_empty() || m.reasoning.is_empty() {
         header(p, "user");
         p.data(&body).control(EOT);
     }
@@ -261,21 +381,21 @@ fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String>
 }
 
 /// A past call as the model writes one.
-fn atem(p: &mut Pieces, name: &str, arguments: &str) -> Result<(), String> {
+fn atem(p: &mut Pieces, name: &str, arguments: &str, variant: Variant) -> Result<(), String> {
     let arguments = crate::tools::xml::arguments(name, arguments)?;
     p.control("<atem:function_calls>\n<atem:invoke name=\"");
-    p.data(&esc_attr(name)).control("\">\n");
+    p.data(&variant.escaped(name, esc_attr)).control("\">\n");
     for (key, value) in &arguments {
         p.control("<atem:parameter name=\"")
-            .data(&esc_attr(key))
+            .data(&variant.escaped(key, esc_attr))
             .control("\">");
         match value {
             Value::Bool(true) => p.control("true"),
             Value::Bool(false) => p.control("false"),
             Value::Null => p.control("null"),
-            Value::String(text) => p.data(&esc(text)),
+            Value::String(text) => p.data(&variant.escaped(text, esc)),
             Value::Number(n) => p.data(&n.to_string()),
-            other => p.data(&esc(&tojson(other))),
+            other => p.data(&variant.escaped(&tojson(other), esc)),
         };
         p.control("</atem:parameter>\n");
     }
@@ -318,6 +438,45 @@ impl Tools {
     }
 }
 
+/// The 30B release groups flat functions by the first segment of their names.
+fn flat_tools(tools: &[String]) -> Result<Tools, String> {
+    if tools.is_empty() {
+        return Ok(Tools::default());
+    }
+    let mut meta = String::new();
+    let mut functions = String::new();
+    let mut recipients = Vec::new();
+    for tool in tools {
+        let tool: Value = serde_json::from_str(tool).map_err(|why| format!("a tool: {why}"))?;
+        if tool["type"] == "namespace" {
+            return Err("this model's template reads flat functions, not namespace tools".into());
+        }
+        let function = tool.get("function").unwrap_or(&tool);
+        let name = function["name"].as_str().ok_or("a tool needs a name")?;
+        let description = function.get("description").map(tojson);
+        let parameters = function.get("parameters").map(tojson);
+        let namespace = name.split('.').next().unwrap_or(name);
+        let recipient = format!("{namespace}.*");
+        if !recipients.contains(&recipient) {
+            meta += &format!(
+                "\n{{\"name\": {}, \"description\": \"\"}}",
+                tojson(&Value::String(namespace.into()))
+            );
+            recipients.push(recipient);
+        }
+        functions += &format!(
+            "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+            tojson(&function["name"]),
+            description.as_deref().unwrap_or("\"\""),
+            parameters.as_deref().unwrap_or(EMPTY_PARAMETERS)
+        );
+    }
+    Ok(Tools {
+        definitions: format!("// Tool metadata{meta}\n// Function schemas{functions}"),
+        recipients,
+    })
+}
+
 /// What Jinja takes for true.
 fn truthy(value: &Value) -> bool {
     match value {
@@ -353,9 +512,7 @@ fn function_line(name: &str, function: &Value, deferred: bool) -> String {
     }
     let description = esc(&tojson(&Value::String(description)));
     let parameters = match &function["parameters"] {
-        p if !truthy(p) => {
-            r#"{"type": "object", "properties": {}, "additionalProperties": false}"#.to_string()
-        }
+        p if !truthy(p) => EMPTY_PARAMETERS.to_string(),
         p @ Value::Object(of) if !of.contains_key("additionalProperties") => {
             let written = tojson(p);
             format!(

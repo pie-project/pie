@@ -1,4 +1,4 @@
-//! The muse driver: Muse Glimmer 1.5 chat over the OpenAI, Anthropic and
+//! The muse driver: Muse Glimmer chat over the OpenAI, Anthropic and
 //! Gemini APIs.
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
@@ -15,7 +15,7 @@ use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::guide::Guide;
 
 use crate::demux::{Demux, Marks};
-use crate::template::{BOS, STOPS};
+use crate::template::{BOS, STOPS, Variant};
 
 #[inferlet::driver]
 async fn serve(
@@ -31,6 +31,7 @@ async fn serve(
 
 /// What the template says of the loaded model.
 struct Model {
+    variant: Variant,
     marks: Marks,
     /// The tokens that end its turn.
     stops: Vec<u32>,
@@ -42,12 +43,12 @@ struct Model {
 
 impl Model {
     fn load(args: &serde_json::Value, time: u64) -> Result<Self, String> {
-        template::read_args(args)?;
-        Self::find(inferlet::tokenizer::token_id, time)
+        let variant = Variant::stated(&inferlet::meta::meta_value()?, args)?;
+        Self::find(inferlet::tokenizer::token_id, time, variant)
     }
 
     /// Its tokens found by their literals through `id`.
-    fn find(id: impl Fn(&str) -> Option<u32>, time: u64) -> Result<Self, String> {
+    fn find(id: impl Fn(&str) -> Option<u32>, time: u64, variant: Variant) -> Result<Self, String> {
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -57,6 +58,7 @@ impl Model {
             })
         };
         Ok(Self {
+            variant,
             marks: Marks {
                 start: id("<|start|>")?,
                 message: id("<|message|>")?,
@@ -106,7 +108,7 @@ impl Model {
             |raw: &str| compat::prompt::after_bos(raw, Some(self.bos), inferlet::model::encode);
         let prompt = compat::prompt::build(req, text, |images| {
             let spans = compat::prompt::pictures(Some(&self.vision), req, images)?;
-            template::write(req, self.time, &spans)
+            self.variant.write(req, self.time, &spans)
         })
         .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
