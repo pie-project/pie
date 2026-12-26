@@ -264,7 +264,9 @@ fn paged_attention_answers_the_reference() {
             .collect(),
     };
     let narrow = gpu.subgroup() < 32;
-    for hd in [32usize, 64, 128] {
+    // Widths a kernel is instantiated at, and two it is told: 36 leaves a
+    // tile's upper lanes a pair short of the lower, 80 past a lane's one.
+    for hd in [32usize, 36, 64, 80, 128] {
         let scale = 1.0 / (hd as f64).sqrt();
         let one = gpu.one_segment();
         let ((keys, kr), (values, vr)) = gpu.up_planes(
@@ -352,11 +354,7 @@ fn paged_attention_answers_the_reference() {
             // Two i32 a row.
             let sb = gpu.up_i32(&spans(batch));
             let lb = gpu.up_i32(&lasts(batch));
-            let forms: &[Form] = if prefilling && hd < 64 {
-                &[Form::Stated(None), Form::Last]
-            } else if hd < 64 {
-                &[]
-            } else if prefilling {
+            let forms: &[Form] = if prefilling {
                 &[
                     Form::Tiled,
                     Form::Decode,

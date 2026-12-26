@@ -17,7 +17,12 @@ use crate::kernels_slang::tensor::{KvPool, Tensor};
 
 const SDPA: &str = "attn/sdpa.slang";
 
-/// The head widths the kernels are instantiated at.
+/// The widest head a kernel that is told its width takes (`_d_any`), at any
+/// even width.
+const ANY_WIDTH: u32 = 256;
+
+/// The head widths the kernels are instantiated at; any other runs the
+/// kernels told theirs.
 const WIDTHS: [u32; 4] = [64, 128, 256, 512];
 
 /// The head widths a tile whose rows state their keys is instantiated at; at
@@ -104,6 +109,16 @@ pub enum Reach {
     Last { rows: Tensor },
 }
 
+/// The width suffix of the kernels `head_dim`-wide heads run, of those
+/// instantiated at `widths`.
+fn width_kind(widths: &[u32], head_dim: u32) -> String {
+    if widths.contains(&head_dim) {
+        head_dim.to_string()
+    } else {
+        "any".to_string()
+    }
+}
+
 /// A row's boundary stating no mask: past every key (`sdpa.slang`'s
 /// `MASK_NONE`).
 pub const MASK_NONE: u32 = u32::MAX >> 1;
@@ -170,6 +185,8 @@ struct Shape {
     row0: u32,
     table0: u32,
     window: i32,
+    /// The width its kernel is told, where it is instantiated at none.
+    told: Option<i32>,
 }
 
 fn shape(
@@ -184,10 +201,14 @@ fn shape(
     if q.dtype != Dtype::Bf16 {
         return Err(Error::DtypeUnsupported { op, dtype: q.dtype });
     }
-    if !widths.contains(&head_dim) {
+    let told = !widths.contains(&head_dim);
+    if told && (head_dim == 0 || head_dim > ANY_WIDTH || !head_dim.is_multiple_of(2)) {
         return Err(refuse(
             op,
-            format!("no sdpa kernel is instantiated at head width {head_dim}"),
+            format!(
+                "no sdpa kernel runs at head width {head_dim}: one takes {widths:?}, or any \
+                 even width up to {ANY_WIDTH}"
+            ),
         ));
     }
     if pool.page_size <= 0 {
@@ -239,6 +260,7 @@ fn shape(
         row0: tables.row0,
         table0: tables.table0,
         window,
+        told: told.then(|| stated(op, head_dim)).transpose()?,
     })
 }
 
@@ -304,6 +326,7 @@ fn args(
         shape.row0.arg(),
         shape.table0.arg(),
     ]);
+    args.extend(shape.told.map(|width| width.arg()));
     Ok(args)
 }
 
@@ -411,13 +434,14 @@ fn decode_entry(
     };
     let subgroup = tactic.tier == Tier::Subgroup && target == Target::Spirv;
     let name = format!(
-        "attn_sdpa_{kind}{}{}_bf16_d_{head_dim}",
+        "attn_sdpa_{kind}{}{}_bf16_d_{}",
         if threads < 256 { "_t128" } else { "" },
         if subgroup && tactic.narrow {
             "_lanes_8"
         } else {
             ""
         },
+        width_kind(&WIDTHS, head_dim),
     );
     let tier = if subgroup {
         Tier::Subgroup
@@ -713,7 +737,7 @@ pub fn prefill(
             .iter()
             .all(|&buf| buf == crate::kernels_slang::ABSENT);
     let name = format!(
-        "attn_sdpa_{}{}{}{}{}_bf16_d_{head_dim}",
+        "attn_sdpa_{}{}{}{}{}_bf16_d_{}",
         match (reach, lse) {
             (Reach::Span { .. } | Reach::Last { .. }, _) => "tiled_span",
             (Reach::Causal, Some(_)) => "tiled_lse",
@@ -727,6 +751,7 @@ pub fn prefill(
             format!("_r{tile}")
         },
         if one_segment { "_seg1" } else { "" },
+        width_kind(widths, head_dim),
     );
     let entry = instantiated(OP, name)?;
     let tier = if lanes == 16 && tactic.tier == Tier::Subgroup {
