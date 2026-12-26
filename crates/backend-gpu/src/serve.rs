@@ -2098,7 +2098,7 @@ impl<B: Serve> Shell<B> {
                 rows.rs.as_ref().map(|rs| rs.tokens),
                 rows.buffer
                     .is_some()
-                    .then(|| u32::try_from(rows.windowed.len()).unwrap_or(u32::MAX)),
+                    .then(|| u32::try_from(rows.rings()).unwrap_or(u32::MAX)),
                 binding,
                 // Every load lays a fire's beam groups (`crate::beam`): the
                 // kv planes a page holds (each kv row's keys and values) and
