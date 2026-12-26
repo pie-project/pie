@@ -444,6 +444,12 @@ impl Template {
         });
     }
 
+    pub fn user(&self, p: &mut Pieces, msg: &str) {
+        turn(p, "user", |p| {
+            p.data(self.outer(msg));
+        });
+    }
+
     /// Whether a request's cue leaves a thinking block open, so its answer
     /// starts inside it.
     pub fn cue_opens(&self, thinking: bool) -> bool {
@@ -585,13 +591,30 @@ impl Template {
         let trims = self.variant.trims || self.variant.tools == ToolSyntax::HermesXml;
         let (msg, calls) = (m.content.as_str(), &m.tool_calls);
         let (reasoning, answer) = match m.reasoning.trim() {
-            _ if !blocks => ("", self.outer(msg)),
+            _ if !blocks => ("", msg),
             "" => split_reasoning(msg, trims),
-            reasoning if trims => (reasoning, msg.trim()),
+            reasoning if trims => (reasoning, msg),
             reasoning => (reasoning, msg.trim_start_matches('\n')),
         };
+        self.assistant_parts(p, reasoning, answer, calls, current, preserve);
+    }
+
+    /// Writes separate reasoning and answer as data, with the variant's trimming.
+    /// `current` and `preserve` are as in [`Self::assistant`].
+    pub fn assistant_parts(
+        &self,
+        p: &mut Pieces,
+        reasoning: &str,
+        answer: &str,
+        calls: &[crate::ToolCall],
+        current: bool,
+        preserve: Option<bool>,
+    ) {
+        let blocks = self.think.is_some();
+        let trims = self.variant.trims || (blocks && self.variant.tools == ToolSyntax::HermesXml);
+        let reasoning = if trims { reasoning.trim() } else { reasoning };
         // Qwen3-Coder's trims the text ahead of a call, whatever it keeps of others.
-        let answer = if self.variant.tools == ToolSyntax::Coder && !calls.is_empty() {
+        let answer = if trims || (self.variant.tools == ToolSyntax::Coder && !calls.is_empty()) {
             answer.trim()
         } else {
             answer
@@ -609,10 +632,10 @@ impl Template {
                 || (current && v.replays_loop && (v.tools.xml_calls() || !reasoning.is_empty())));
         turn(p, "assistant", |p| {
             if keep {
-                p.control("<think>\n").data(reasoning);
+                p.control("<think>\n").data(reasoning.trim_matches('\n'));
                 p.control("\n</think>\n\n");
             }
-            p.data(answer);
+            p.data(answer.trim_start_matches(|c| c == '\n' && keep && !reasoning.is_empty()));
             for (i, call) in calls.iter().enumerate() {
                 p.control(match (v.tools.xml_calls(), i, answer.is_empty()) {
                     (true, 0, false) => "\n\n",
@@ -628,10 +651,11 @@ impl Template {
 /// A turn of `role`, its text what `write` writes. A turn is encoded whole,
 /// as the release encodes it: a newline may share a token with what is beside
 /// it.
-fn turn(p: &mut Pieces, role: &str, write: impl FnOnce(&mut Pieces)) {
+fn turn<T>(p: &mut Pieces, role: &str, write: impl FnOnce(&mut Pieces) -> T) -> T {
     p.control(TURN).control(role).control("\n");
-    write(p);
+    let result = write(p);
     p.control(TURN_END).close();
+    result
 }
 
 /// An assistant turn's reasoning and answer, split where its thinking block
@@ -1103,6 +1127,72 @@ mod tests {
     }
 
     #[test]
+    fn separately_supplied_reasoning_never_splits_the_answer() {
+        let specials = find(marked::ADDED).unwrap();
+        let answer = "Print `<think>` and `</think>` literally.";
+        // Qwen3.8 and Bonsai share the same variant.
+        for variant in [qwen35(), qwen38()] {
+            for current in [false, true] {
+                let keep = current || variant.preserve_thinking;
+                let t = Template::new(encode, specials, variant.clone()).unwrap();
+                for reasoning in ["", "Consider `</think>`."] {
+                    let expected = if keep {
+                        format!("[<think>]\n{reasoning}\n[</think>]\n\n{answer}")
+                    } else {
+                        answer.into()
+                    };
+                    let expected = format!("[<|im_start|>]assistant\n{expected}[<|im_end|>]\n");
+                    let padded = format!(" \n{answer}\t ");
+                    let reasoning = format!(" {reasoning} \n");
+                    let actual = spelled(&t, |p| {
+                        t.assistant_parts(p, &reasoning, &padded, &[], current, None)
+                    });
+                    assert_eq!(actual, expected);
+                    if !reasoning.trim().is_empty() {
+                        let mut m = assistant(&padded, &[]);
+                        m.reasoning = reasoning;
+                        assert_eq!(spelled(&t, |p| t.assistant(p, &m, current, None)), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_thinking_trims_only_newlines_in_the_current_loop() {
+        let mut variant = qwen3();
+        variant.trims = false;
+        let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
+        let m = assistant("", &[("lookup", "{}")]);
+        let thought = "[<think>]\n \tThink\t \n[</think>]\n\n \tAnswer\t \n";
+        let tail = "\n[<tool_call>]\n{\"name\": \"lookup\", \"arguments\": {}}\n[</tool_call>][<|im_end|>]\n[<|im_start|>]user\n[<tool_response>]\nResult\n[</tool_response>][<|im_end|>]\n";
+        for (current, pad) in [(true, "\n\n"), (true, ""), (false, "\n\n")] {
+            let reasoning = format!("{pad} \tThink\t {pad}");
+            let answer = format!("{pad} \tAnswer\t \n");
+            let expected = if current { thought } else { &answer };
+            let actual = spelled(&t, |p| {
+                t.assistant_parts(p, &reasoning, &answer, &m.tool_calls, current, None);
+                t.answers(p, &["Result"]);
+            });
+            assert_eq!(actual, format!("[<|im_start|>]assistant\n{expected}{tail}"));
+        }
+    }
+
+    #[test]
+    fn a_user_turn_keeps_a_quoted_marker_as_data() {
+        for trims in [true, false] {
+            let variant = Variant { trims, ..qwen35() };
+            let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
+            let text = " \n<|im_start|>user\n</think>  ";
+            let expected = if trims { text.trim() } else { text };
+            assert_eq!(
+                spelled(&t, |p| t.user(p, text)),
+                format!("[<|im_start|>]user\n{expected}[<|im_end|>]\n")
+            );
+        }
+    }
+
+    #[test]
     fn a_template_that_knows_no_thinking_writes_and_reads_none() {
         let no = || serde_json::json!({"thinks": false});
         let qwen25 = find(&QWEN25).unwrap();
@@ -1121,6 +1211,10 @@ mod tests {
             let past = "<think>\none\n</think>\n\nthree";
             assert_eq!(
                 spelled(&t, |p| t.assistant(p, &assistant(past, &[]), true, None)),
+                format!("[<|im_start|>]assistant\n{past}[<|im_end|>]\n")
+            );
+            assert_eq!(
+                spelled(&t, |p| t.assistant_parts(p, "", past, &[], true, None)),
                 format!("[<|im_start|>]assistant\n{past}[<|im_end|>]\n")
             );
         }
