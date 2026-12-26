@@ -39,6 +39,8 @@ struct Params {
 };
 PIE_PARAMS_FIRED(8, Params, params);
 
+groupshared int walk_begin;
+groupshared int walk_end;
 groupshared float score[PIE_GROUP_X];
 groupshared int prev;
 
@@ -52,8 +54,15 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint c = local.x;
     uint k = params.k;
     uint rank = params.rank;
-    int begin = indptr[PIE_FIRE(indptr_at) + lane];
-    int end = min(indptr[PIE_FIRE(indptr_at) + lane + 1u], int(PIE_FIRE(rows)));
+    // Read uniformly: WGSL lets a barrier follow only workgroup-uniform
+    // control flow.
+    if (c == 0u) {
+        walk_begin = indptr[PIE_FIRE(indptr_at) + lane];
+        walk_end = min(indptr[PIE_FIRE(indptr_at) + lane + 1u], int(PIE_FIRE(rows)));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    int begin = workgroupUniformLoad(walk_begin);
+    int end = workgroupUniformLoad(walk_end);
     if (end <= begin) {
         return;
     }

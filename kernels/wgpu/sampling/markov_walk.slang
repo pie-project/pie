@@ -100,6 +100,7 @@ float bias(int token, uint v) {
 
 groupshared float best_v[PIE_GROUP_X];
 groupshared uint best_i[PIE_GROUP_X];
+groupshared int walk_depth;
 
 bool beats(float v, uint i, float bv, uint bi) {
     return i != NONE && (bi == NONE || v > bv || (v == bv && i < bi));
@@ -113,7 +114,13 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         return;
     }
     uint lid = local.x;
-    int depth = depth_of(row);
+    // Read uniformly: WGSL lets a barrier follow only workgroup-uniform
+    // control flow.
+    if (lid == 0u) {
+        walk_depth = depth_of(row);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    int depth = workgroupUniformLoad(walk_depth);
     if (depth < 0) {
         if (params.step == 0 && lid == 0u) {
             picks[row] = -1;
