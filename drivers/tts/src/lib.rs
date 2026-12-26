@@ -185,6 +185,12 @@ fn cloned<M: Voices>(voice: &str, args: &Args, meta: &M) -> bool {
     if meta.names().is_empty() {
         return !args.references.is_empty() && !voice.eq_ignore_ascii_case("default");
     }
+    held_reference(voice, args)
+}
+
+/// Whether `voice` names one of the route's `references`: by its own name,
+/// or as the route maps it.
+fn held_reference(voice: &str, args: &Args) -> bool {
     let held = |name: &str| (args.references.keys()).any(|n| n.eq_ignore_ascii_case(name));
     match args.voices.get(voice) {
         Some(mapped) => held(mapped),
@@ -321,6 +327,12 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     };
     let stated = inferlet::meta::meta_value().map_err(unread)?;
     let delayed = delayed::Meta::of(&stated).map_err(unread)?;
+    if !ask.context.is_empty() && stated.get("depth").is_none() {
+        return Err(ApiError::openai(
+            "earlier turns are not heard by this model",
+            Some("context"),
+        ));
+    }
     let instructed = delayed.as_ref().is_some_and(delayed::Meta::instructed)
         || stated.get("attributes").is_some()
         || stated.pointer("/prompt/instruct").is_some();
@@ -577,9 +589,14 @@ fn stated_clip<'a>(voice: &str, args: &'a Args) -> Result<(Vec<f32>, u32, &'a st
     let (name, stated) = reference(voice, args)?;
     let broken =
         |why: String| ApiError::openai_unservable(format!("the route's reference `{name}`: {why}"));
-    let wav = compat::image::base64(stated.audio.trim()).map_err(broken)?;
-    let (samples, rate) = media::clip::wav_as_sent(&wav).map_err(|f| broken(f.to_string()))?;
+    let (samples, rate) = sent_clip(&stated.audio).map_err(broken)?;
     Ok((samples, rate, &stated.text))
+}
+
+/// The samples of `audio`, a base64 WAV, at the rate it was sent at.
+fn sent_clip(audio: &str) -> Result<(Vec<f32>, u32), String> {
+    let wav = compat::image::base64(audio.trim())?;
+    media::clip::wav_as_sent(&wav).map_err(|f| f.to_string())
 }
 
 /// The name of the one voice a flow model holds.
@@ -666,7 +683,6 @@ async fn speak_depth(
     meta: &depth::Meta,
 ) -> Result<Response, ApiError> {
     untold(ask)?;
-    let speaker = depth_speaker(&ask.voice, args, meta.default_speaker)?;
     if args.repetition_penalty.is_some() {
         return Err(ApiError::openai_unservable(
             "the route's args: repetition_penalty is not how this model draws its codes",
@@ -675,11 +691,57 @@ async fn speak_depth(
     let by = sampling(args, meta.sampling)?;
     let books = sampling(args, meta.depth.sampling)?;
     let program = depth::Backbone::bind(meta).map_err(ApiError::openai_unservable)?;
-    let tokens = program
-        .turn(speaker, &ask.input)
+    let longest = program.longest().map_err(ApiError::openai_unservable)?;
+    let heard = |what: &str, param, samples: Vec<f32>, rate| {
+        let samples = media::clip::resample(&samples, rate, meta.rate);
+        let seconds = |samples: usize| samples as f64 / f64::from(meta.rate);
+        match longest {
+            _ if samples.is_empty() => {
+                Err(ApiError::openai(format!("{what} is empty"), Some(param)))
+            }
+            Some(most) if samples.len() > most => Err(ApiError::openai(
+                format!(
+                    "{what} is {:.1} s long, and this deployment hears one of at most {:.1} s",
+                    seconds(samples.len()),
+                    seconds(most)
+                ),
+                Some(param),
+            )),
+            _ => Ok(samples),
+        }
+    };
+    // A reference's voice is its clip, spoken before by the default speaker.
+    let speaks = |voice: &str| match held_reference(voice, args) {
+        true => Ok(meta.default_speaker),
+        false => depth_speaker(voice, args, meta.default_speaker),
+    };
+    let speaker = speaks(&ask.voice)?;
+    let mut before = Vec::new();
+    if held_reference(&ask.voice, args) {
+        let (samples, rate, text) = stated_clip(&ask.voice, args)?;
+        let what = format!("the clip of the voice `{}`", ask.voice);
+        before.push(depth::Spoken {
+            speaker,
+            text: text.to_string(),
+            samples: heard(&what, "voice", samples, rate)?,
+        });
+    }
+    for (at, turn) in ask.context.iter().enumerate() {
+        let what = format!("the audio of `context` {at}");
+        let (samples, rate) = sent_clip(&turn.audio)
+            .map_err(|why| ApiError::openai(format!("{what}: {why}"), Some("context")))?;
+        before.push(depth::Spoken {
+            speaker: speaks(&turn.voice)?,
+            text: turn.text.clone(),
+            samples: heard(&what, "context", samples, rate)?,
+        });
+    }
+    let prompt = program
+        .prompt(&before, speaker, &ask.input)
+        .await
         .map_err(ApiError::openai_server)?;
     let most = fits(
-        tokens.len(),
+        prompt.len(),
         max_frames(args, meta.max_frames),
         // Its backbone's prefill is cut a fire at a time.
         0,
@@ -687,7 +749,7 @@ async fn speak_depth(
     )?;
     let seed = seed(ask);
     let (audio, spoken) = program
-        .speak(&tokens, most, seed, by, books)
+        .speak(&prompt, most, seed, by, books)
         .await
         .map_err(ApiError::openai_server)?;
     let mut headers = headers(ask, seed).to_vec();
@@ -1064,6 +1126,7 @@ mod tests {
             speed: 1.0,
             seed: None,
             instructions: None,
+            context: Vec::new(),
         }
     }
 
