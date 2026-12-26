@@ -23,7 +23,8 @@ use compat::{ApiError, images};
 use inferlet::latent::prelude::*;
 use inferlet::model::{InputAxis, ScheduleKind, Solver};
 
-use crate::{Failed, encode, lane, on};
+use crate::reference::Sights;
+use crate::{Failed, encode, encode_seen, lane, on};
 
 /// The shape of a sample a stream denoises: a latent of voxels `[frames,
 /// h, w, channels]` (a picture's is one frame), or rows `[rows, channels]`
@@ -123,12 +124,15 @@ pub fn streams(
 /// model states (`conditions`), each encoding reading the prompt as given;
 /// and, where a stream reads `context` and no condition makes it, its
 /// `text` reading's rows over the prompt in its format's `template` as
-/// `context` (and their count as `length`). Nothing where neither does.
+/// `context` (and their count as `length`), and what else the reading reads
+/// out of each row by the name of an input. Nothing where neither does.
+/// `seen`, an edit's pictures the reading reads before each text.
 pub fn prompted(
     pipe: &Pipeline,
     streams: &[Stream],
     template: &PromptTemplate,
     texts: &[&str],
+    seen: Option<&Sights>,
     trace: &mut Option<Trace>,
 ) -> std::result::Result<Vec<BTreeMap<String, Channel>>, Failed> {
     let stated = model::conditions()?;
@@ -144,10 +148,16 @@ pub fn prompted(
     else {
         return Ok(made);
     };
-    let encoded = encode(pipe, context, template, texts, trace)?;
-    for (inputs, (ctx, len)) in made.iter_mut().zip(encoded) {
-        inputs.insert("context".into(), ctx);
-        inputs.insert("length".into(), len);
+    let encoded = match seen {
+        None => encode(pipe, context, &inputs, template, texts, trace)?,
+        Some(seen) => (texts.iter())
+            .map(|text| encode_seen(pipe, context, &inputs, template, text, seen, trace))
+            .collect::<std::result::Result<_, _>>()?,
+    };
+    for (inputs, encoded) in made.iter_mut().zip(encoded) {
+        inputs.insert("context".into(), encoded.hidden);
+        inputs.insert("length".into(), encoded.length);
+        inputs.extend(encoded.beside);
     }
     Ok(made)
 }
@@ -234,6 +244,20 @@ pub struct Denoise<'a> {
     /// Channels of `made` the loop's prologue fills with zeros (a negative
     /// a model reads as zeros where a prompt's inputs go).
     pub zeroed: Vec<Channel>,
+    /// The latents the loop's prologue mixes noise into before a lane reads
+    /// them.
+    pub noised: Vec<Noised>,
+}
+
+/// A latent `from` of `shape`, mixed as a flow does with `sigma` of noise
+/// (keyed `key`) into `to`.
+#[derive(Clone, Copy)]
+pub struct Noised {
+    pub from: Channel,
+    pub to: Channel,
+    pub shape: Shape,
+    pub sigma: f32,
+    pub key: [u32; 2],
 }
 
 /// What a loop leaves: each item's samples, a stream's latent at its index
@@ -696,10 +720,15 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     let model_ts = grids[0].ts;
 
     let (seeded, grids_pro, zeroed) = (samples.clone(), grids.clone(), d.zeroed.clone());
+    let noised = d.noised.clone();
     let prologue = move || {
         let zero = Tensor::constant([0u32]);
         for ch in &zeroed {
             ch.put(broadcast(Tensor::constant([0f32]), ch.shape()));
+        }
+        for n in &noised {
+            let noise = n.shape.noise(Tensor::constant(n.key));
+            n.to.put(&n.from.read() * (1.0 - n.sigma) + &noise * n.sigma);
         }
         for sample in &seeded {
             let key = scatter_set(

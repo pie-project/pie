@@ -26,7 +26,8 @@
 //! release's, where the meta states them, `sampling`): each picture denoised beside the empty prompt (zeros where a
 //! prompt's inputs go, where its latent space says `negative = "zeros"`, as for a sound: [`audio`]).
 //! A denoiser reading `image_size` reads the picture's `[height, width]`
-//! in pixels. A stream whose rows beside a picture the model's latent
+//! in pixels, one reading `references` how many pictures its edit reads. A
+//! stream whose rows beside a picture the model's latent
 //! states (`stream_rows`), reading a latent of its own in rows, is denoised
 //! beside the picture, as many rows as stated. With `trace: true` the reply
 //! carries what was handed the host ([`Trace`]), recorded as
@@ -37,6 +38,7 @@ use std::collections::BTreeMap;
 use compat::{ApiError, Incoming, images};
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
+use inferlet::media;
 use inferlet::model::InputAxis;
 
 use compat::formats::latent as template;
@@ -113,20 +115,30 @@ fn decode_state(pass: &ForwardPass, lanes: u32, stateful: bool) -> Result<Vec<Wo
     Ok(sets)
 }
 
-/// Each prompt's hidden rows, zero-padded to the rows `context` takes, and
-/// their count: one text pass, a lane and group a prompt, each read in
+/// What the `text` reading makes of a prompt: its hidden rows, zero-padded to
+/// the rows `context` takes, their count, and what else it reads out of each
+/// row that an input of the denoiser is named for.
+struct Encoded {
+    hidden: Channel,
+    length: Channel,
+    beside: Vec<(String, Channel)>,
+}
+
+/// Each prompt [`Encoded`]: one text pass, a lane and group a prompt, each read in
 /// `template` by the tokenizer the model states its `text` reading reads
 /// by ([`model::text_tokenizer`]). The first `template.drop` rows of each,
 /// the template's own, are left out. Where the model states
 /// its text padding ([`model::TextPad`]), each prompt is read padded, no row
-/// attending a pad, and its pads' rows are the prompt's too.
+/// attending a pad, and its pads' rows are the prompt's too. `inputs` are
+/// the denoiser's.
 fn encode(
     pipe: &Pipeline,
     context: &model::InputDecl,
+    inputs: &[&model::InputDecl],
     template: &PromptTemplate,
     prompts: &[&str],
     trace: &mut Option<Trace>,
-) -> Result<Vec<(Channel, Channel)>> {
+) -> Result<Vec<Encoded>> {
     let tok = model::text_tokenizer()?;
     let marked = |run: &[(inferlet::pieces::Mark, &str)]| {
         Ok::<_, String>(inferlet::pieces::encode_marked_by(&tok, run))
@@ -134,19 +146,11 @@ fn encode(
     let read = |prompt: &str| template.tokens(prompt, (tok.role("bos"), tok.role("eos")), marked);
     let suffix = &template.suffix(tok.role("eos"), marked)?;
     let drop = template.drop;
-    let text =
-        model::lane_of(&[("reading", "text")]).map_err(|_| "this model has no text reading")?;
-    let width = text
-        .outputs
-        .iter()
-        .find(|o| o.name == "hidden")
-        .map_or(0, |o| o.width);
-    if width != context.width {
-        return Err(format!(
-            "`text` reads out {width}-wide rows and `context` takes {}",
-            context.width
-        ));
-    }
+    let TextReading {
+        lane: text,
+        width,
+        beside,
+    } = TextReading::of(context, inputs)?;
     let pad = model::text_pad()?;
     let stated_cut = model::text_cut()?;
     let max = stated_cut.map(|c| c.tokens);
@@ -206,10 +210,16 @@ fn encode(
         tokens.extend(ids.iter().map(|&id| id as i32));
         indptr.push(indptr[i] + total);
         lens.push((total, len, rows));
-        out.push((
-            Channel::new([rows, width], dtype::f32).queued(),
-            Channel::from([len as f32]),
-        ));
+        out.push(Encoded {
+            hidden: Channel::new([rows, width], dtype::f32).queued(),
+            length: Channel::from([len as f32]),
+            beside: (beside.iter())
+                .map(|(name, width)| {
+                    let ch = Channel::new([rows, *width], dtype::f32).queued();
+                    (name.clone(), ch)
+                })
+                .collect(),
+        });
     }
     let all = indptr[prompts.len()];
     pass.embed(&Channel::from(tokens), &Channel::from(indptr))?;
@@ -248,16 +258,24 @@ fn encode(
                 .into(),
         );
     }
-    let hidden: Vec<Channel> = out.iter().map(|o| o.0).collect();
+    let read_out: Vec<Vec<(String, u32, Channel)>> = (out.iter())
+        .map(|o| {
+            std::iter::once(("hidden".to_string(), width, o.hidden))
+                .chain((beside.iter().zip(&o.beside)).map(|((n, w), (_, ch))| (n.clone(), *w, *ch)))
+                .collect()
+        })
+        .collect();
     pass.epilogue(move || {
-        for (i, (&(total, len, rows), h_ch)) in lens.iter().zip(&hidden).enumerate() {
+        for (i, (&(total, len, rows), outs)) in lens.iter().zip(&read_out).enumerate() {
             let r = iota(rows);
             let keep = cast(lt(&r, len), dtype::f32);
-            let h = gather(
-                intrinsics::output_rows(i as u32, "hidden", total),
-                min_elem(&r + drop, total - 1),
-            );
-            h_ch.put(&h * &broadcast(reshape(&keep, [rows, 1]), [rows, width]));
+            for (name, width, ch) in outs {
+                let h = gather(
+                    intrinsics::output_rows(i as u32, name, total),
+                    min_elem(&r + drop, total - 1),
+                );
+                ch.put(&h * &broadcast(reshape(&keep, [rows, 1]), [rows, *width]));
+            }
         }
     });
     pass.submit(pipe)?;
@@ -265,6 +283,180 @@ fn encode(
         trace.passes.push("text".into());
     }
     Ok(out)
+}
+
+/// What the `text` reading reads out for the denoiser: its lane, the width
+/// of its `hidden` rows, and its other outputs that an input of the
+/// denoiser is named for, with their widths.
+struct TextReading {
+    lane: model::LaneDecl,
+    width: u32,
+    beside: Vec<(String, u32)>,
+}
+
+impl TextReading {
+    fn of(context: &model::InputDecl, inputs: &[&model::InputDecl]) -> Result<TextReading> {
+        let lane =
+            model::lane_of(&[("reading", "text")]).map_err(|_| "this model has no text reading")?;
+        let hidden = lane.outputs.iter().find(|o| o.name == "hidden");
+        let width = hidden.map_or(0, |o| o.width);
+        if width != context.width {
+            return Err(format!(
+                "`text` reads out {width}-wide rows and `context` takes {}",
+                context.width
+            ));
+        }
+        let beside = (lane.outputs.iter())
+            .filter(|o| o.name != "hidden" && inputs.iter().any(|i| i.name == o.name))
+            .map(|o| (o.name.clone(), o.width))
+            .collect();
+        Ok(TextReading {
+            lane,
+            width,
+            beside,
+        })
+    }
+}
+
+/// [`encode`] of an edit's `prompt` after its pictures (`seen`), as their
+/// release writes them, whole and unpadded: a picture a pass over one
+/// state, the prompt in the last's, so a deployment seats one picture's
+/// patches however many an edit reads.
+fn encode_seen(
+    pipe: &Pipeline,
+    context: &model::InputDecl,
+    inputs: &[&model::InputDecl],
+    template: &PromptTemplate,
+    prompt: &str,
+    seen: &reference::Sights,
+    trace: &mut Option<Trace>,
+) -> std::result::Result<Encoded, Failed> {
+    let text = TextReading::of(context, inputs)?;
+    if model::text_pad()?.is_some() || model::text_cut()?.is_some() || template.drop > 0 {
+        return Err("an edit's text is read with its pictures whole, not padded or cut".into());
+    }
+    let tok = model::text_tokenizer()?;
+    let encoded = seen.tokens(template, prompt, |run| {
+        Ok(inferlet::pieces::encode_marked_by(&tok, run))
+    })?;
+    let rows = encoded.tokens.len() as u32;
+    if let Some(trace) = trace {
+        trace.prompts.push(encoded.tokens.clone());
+    }
+    // (each run is closed by a token, its picture's last row)
+    let ends: Vec<u32> = (encoded.media.iter().zip(&seen.stills))
+        .map(|(&at, still)| at + still.token_count() + 1)
+        .collect();
+    seen_refusal(
+        rows,
+        &ends,
+        (seen.stills.iter().map(media::Image::token_count)).max(),
+        model::max_sequence_tokens(),
+        model::max_picture_blocks(),
+    )
+    .map_or(Ok(()), Err)?;
+    let outs: Vec<(String, u32)> = std::iter::once(("hidden".to_string(), text.width))
+        .chain(text.beside.iter().cloned())
+        .collect();
+    let whole: Vec<Channel> = (outs.iter())
+        .map(|(_, width)| Channel::new([rows, *width], dtype::f32).queued())
+        .collect();
+    let set = WorkingSet::new();
+    let mut read: Vec<(u32, u32, Vec<Channel>)> = Vec::new();
+    let last = seen.stills.len() - 1;
+    let mut from = 0;
+    for (k, still) in seen.stills.iter().enumerate() {
+        let to = if k == last { rows } else { ends[k] };
+        let n = to - from;
+        let ids = encoded.tokens[from as usize..to as usize].iter();
+        let pass = ForwardPass::new();
+        pass.switch(0, "reading", "text")?;
+        pass.embed(
+            &Channel::from(ids.map(|&id| id as i32).collect::<Vec<_>>()),
+            &Channel::from([0u32, n]),
+        )?;
+        pass.media(
+            0,
+            &[media::At {
+                token_offset: encoded.media[k] - from,
+                span: media::Span::Image(still),
+            }],
+        )?;
+        pass.readout(&Channel::from_iter(0..n))?;
+        if text.lane.state {
+            pass.state(&[&set], StateGeometry::default())?;
+        }
+        let names = outs.clone();
+        if k == last {
+            let (parts, whole) = (std::mem::take(&mut read), whole.clone());
+            pass.epilogue(move || {
+                for (o, ((name, width), ch)) in names.iter().zip(&whole).enumerate() {
+                    let mut all = broadcast(Tensor::constant([0f32]), [rows, *width]);
+                    for (at, n, part) in &parts {
+                        all = scatter_set(all, &iota(*n) + *at, part[o].take());
+                    }
+                    let own = intrinsics::output_rows(0, name, n);
+                    ch.put(scatter_set(all, &iota(n) + from, own));
+                }
+            });
+        } else {
+            let part: Vec<Channel> = (outs.iter())
+                .map(|(_, width)| Channel::new([n, *width], dtype::f32).queued())
+                .collect();
+            read.push((from, n, part.clone()));
+            pass.epilogue(move || {
+                for ((name, _), ch) in names.iter().zip(&part) {
+                    ch.put(intrinsics::output_rows(0, name, n));
+                }
+            });
+        }
+        pass.submit(pipe)?;
+        if let Some(trace) = trace {
+            trace.passes.push("text".into());
+        }
+        from = to;
+    }
+    Ok(Encoded {
+        hidden: whole[0],
+        length: Channel::from([rows as f32]),
+        beside: (text.beside.into_iter().map(|(name, _)| name))
+            .zip(whole[1..].iter().copied())
+            .collect(),
+    })
+}
+
+/// The refusal of an edit whose text side a deployment does not hold: `rows`
+/// tokens, its pictures' runs ending at `ends`, the longest of `longest`;
+/// `seat` the tokens one sequence holds (0: unbounded), `blocks` the longest
+/// run one pass carries (0: unbounded). It names the pictures that do fit.
+fn seen_refusal(
+    rows: u32,
+    ends: &[u32],
+    longest: Option<u32>,
+    seat: u32,
+    blocks: u32,
+) -> Option<ApiError> {
+    let sent = ends.len();
+    let why = if blocks > 0 && longest.is_some_and(|longest| longest > blocks) {
+        format!(
+            "reads a picture as {} tokens; this deployment carries at most {blocks} of one in \
+                 one pass",
+            longest.unwrap_or(0)
+        )
+    } else if seat > 0 && rows > seat {
+        let prompt = rows - ends.last().copied().unwrap_or(0);
+        let fits = ends.iter().filter(|&&end| end + prompt <= seat).count();
+        format!(
+            "reads this edit as {rows} tokens; this deployment holds at most {seat} a sequence \
+             (`[engine] max_context`): send at most {fits} of the {sent} pictures"
+        )
+    } else {
+        return None;
+    };
+    Some(ApiError::openai(
+        format!("this model's text encoder {why}"),
+        Some("image"),
+    ))
 }
 
 /// The release's sampler defaults the model's meta states (`sampling`),
@@ -788,6 +980,10 @@ pub(crate) fn steps_refusal(steps: u32, most: Option<u32>) -> Option<ApiError> {
     ))
 }
 
+/// The key of the first reference's noise, past every sample's of an item
+/// ([`sampler`]).
+const REFERENCE_NOISE: u32 = 1 << 16;
+
 /// What a deployment that draws not even the smallest size answers with:
 /// no `size` would, more memory would.
 const MORE_MEMORY: &str =
@@ -1000,10 +1196,7 @@ async fn serve_image(
     (req.width, req.height) = picture_size(&req, stated);
     // Each picture the request edits, laid out as the model reads it.
     let pictures = if req.references.is_empty() {
-        reference::Pictures {
-            frames: Vec::new(),
-            window: None,
-        }
+        reference::Pictures::default()
     } else {
         reference::lane_of_model()?;
         reference::pictures(&req, &form)
@@ -1155,6 +1348,7 @@ async fn generate(
     // An edit that names no size makes its lone picture's canvas and
     // answers the picture's window of it.
     let window = pictures.window.filter(|_| !req.sized);
+    let seen = pictures.seen.as_ref();
     let pictures = &pictures.frames;
     let images = req.n as usize;
     let space = model::latent()?.ok_or("this model states no latent space")?;
@@ -1313,25 +1507,43 @@ async fn generate(
             std::iter::once(req.prompt.as_str()).chain((cfg && !zeros).then_some(negative))
         })
         .collect();
-    let made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
+    let made = sampler::prompted(&pipe, &streams, template, &texts, seen, &mut trace)?;
     let (mut made, zeroed) = beside_zeros(made, zeros);
-    // (the picture's `[height, width]`, where the denoiser reads it)
+    // (the picture's `[height, width]`, and how many pictures its edit
+    // reads, where the denoiser reads them)
     let size = Channel::from_shaped([2], [height as f32, width as f32]);
+    let references = Channel::from([pictures.len() as f32]);
     for inputs in &mut made {
         inputs.insert("image_size".into(), size);
+        inputs.insert("references".into(), references);
     }
 
     // Each reference picture's latent and its place, read in its own lane of
     // the `reference` stream: a picture a lane in every picture's group.
+    let mut noised = Vec::new();
     if !pictures.is_empty() {
         let ref_lane = reference::lane_of_model()?;
+        let noise = reference::noise()?;
         for (k, picture) in pictures.iter().enumerate() {
+            let mut latent = reference::encode(&pipe, picture).await?;
+            if let Some(sigma) = noise {
+                let shape = [1, picture.height() / sc, picture.width() / sc, c];
+                let to = Channel::new(shape, dtype::f32).queued();
+                noised.push(sampler::Noised {
+                    from: latent,
+                    to,
+                    shape: sampler::Shape::Clip(shape),
+                    sigma,
+                    key: [req.seed, REFERENCE_NOISE + k as u32],
+                });
+                latent = to;
+            }
             streams.push(sampler::Stream {
                 name: reference::STREAM.into(),
                 decl: ref_lane.clone(),
                 sample: None,
                 given: vec![
-                    ("latents".into(), reference::encode(&pipe, picture).await?),
+                    ("latents".into(), latent),
                     (reference::STREAM.into(), Channel::from([k as f32])),
                 ],
             });
@@ -1392,6 +1604,7 @@ async fn generate(
             cfg,
             constants: Vec::new(),
             zeroed: Vec::new(),
+            noised: Vec::new(),
         };
         for reading in &readings {
             if let Some(refused) = sampler::refusal(&d, reading)? {
@@ -1412,9 +1625,12 @@ async fn generate(
         let staged: Vec<(u32, u32)> = pictures.iter().map(|p| (p.width(), p.height())).collect();
         let stated = largest_reference(layout);
         let mut beside = |side: u32, at: (u32, u32)| -> std::result::Result<bool, Failed> {
-            let stand_in = Channel::new([1, side / sc, side / sc, c], dtype::f32);
             let mut held = Vec::new();
-            for stream in streams.iter_mut().filter(|s| s.name == reference::STREAM) {
+            let lanes = streams.iter_mut().filter(|s| s.name == reference::STREAM);
+            for (k, stream) in lanes.enumerate() {
+                // (a picture the model scales up is read no smaller)
+                let side = layout.staged(side, k == 0 && !req.sized) / sc;
+                let stand_in = Channel::new([1, side, side, c], dtype::f32);
                 if let Some(given) = stream.given.iter_mut().find(|(n, _)| n == "latents") {
                     held.push(std::mem::replace(&mut given.1, stand_in));
                 }
@@ -1492,6 +1708,7 @@ async fn generate(
             cfg,
             constants: Vec::new(),
             zeroed,
+            noised,
         },
     )
     .await?;
@@ -2093,6 +2310,23 @@ mod tests {
             "{}",
             refused.message()
         );
+    }
+
+    /// An edit's pictures a sequence does not hold are refused with the
+    /// number that fits beside the prompt, a picture past a pass's patches
+    /// by its own.
+    #[test]
+    fn an_edit_of_too_many_pictures_names_how_many_fit() {
+        let ends = [990, 1980, 2970, 3960];
+        assert!(seen_refusal(4060, &ends, Some(980), 0, 0).is_none());
+        assert!(seen_refusal(4060, &ends, Some(980), 4096, 1171).is_none());
+        let said = |seat, blocks| {
+            let refused = seen_refusal(4060, &ends, Some(980), seat, blocks).expect("refused");
+            assert_eq!((refused.status, refused.param()), (400, Some("image")));
+            refused.message().to_string()
+        };
+        assert!(said(4000, 0).contains("at most 3 of the 4 pictures"));
+        assert!(said(0, 900).contains("a picture as 980 tokens"));
     }
 
     /// An edit whose references pass one pass beside the picture asked is

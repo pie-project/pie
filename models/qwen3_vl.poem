@@ -81,7 +81,9 @@ def vision_merger(th, out, eps, postshuffle = False):
 
     return module(s, forward)
 
-def vision_tower(v, out):
+def vision_tower(v, out, rows = None):
+    """The tower of dimensions `v`, its merged rows `out` wide; `rows`, the
+    most patches one fire's stills carry where the program states them."""
     th = v.hidden
     patch_width = 3 * TEMPORAL * PATCH * PATCH
     positions = v.grid_side * v.grid_side
@@ -97,7 +99,7 @@ def vision_tower(v, out):
     # of the blocks they follow: the trunk adds the i-th to the stills' rows
     # after its i-th layer.
     def forward(s, inputs):
-        x = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH), MEAN, STD, "chw", TEMPORAL)
+        x = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH, rows = rows), MEAN, STD, "chw", TEMPORAL)
         segments = inputs.patch_segments()
         grid = inputs.patch_positions()
         y = s.patch_embed(x)
@@ -111,6 +113,20 @@ def vision_tower(v, out):
         return (s.merger(y), stacked)
 
     return module(s, forward)
+
+def seated(rows, inputs, y, arm = None):
+    """`y`, the stills' rows of it `rows`, the tower's; within `arm`, where
+    the trunk is one reading of a program of several."""
+    routes = inputs.patch_routes()
+    if arm == None:
+        return ops.gather.scatter_live_rows(rows, routes, y.on(fact.media)).everywhere()
+    stills = arm & fact.media
+    return ops.gather.scatter_live_rows(rows.on(stills), routes.on(stills), y.on(stills)).everywhere().on(arm)
+
+def seated_over(rows, inputs, y, arm = None):
+    """`y`, `rows` of a DeepStack merger added to the stills' rows of it,
+    every other row left as it is (`arm` as `seated` takes it)."""
+    return residual_add(seated(rows, inputs, ops.elemwise.scale(0.0, y), arm), y)
 
 def qwen3_attention(c):
     hd = c.head_dim
@@ -175,16 +191,14 @@ def qwen3_vl(c, experts = None):
         towered, stacked = s.tower(inputs) if vision else (None, [])
         y = s.embed(inputs.tokens())
         if towered != None:
-            imaged = y.on(fact.media)
-            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+            y = seated(towered, inputs, y)
         positions = inputs.mrope_positions() if vision else inputs.positions()
         for l, layer in enumerate(s.layers):
             y = layer(y, inputs, positions, vision)
             # DeepStack: the i-th merger's rows are added to the stills'
-            # rows after the i-th layer, every other row's left as it is.
+            # rows after the i-th layer.
             if l < len(stacked):
-                zero = ops.elemwise.scale(0.0, y).on(fact.media)
-                y = residual_add(ops.gather.scatter_live_rows(stacked[l], inputs.patch_routes(), zero).everywhere(), y)
+                y = seated_over(stacked[l], inputs, y)
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
 
