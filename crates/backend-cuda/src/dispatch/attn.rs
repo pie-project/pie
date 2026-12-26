@@ -2292,9 +2292,18 @@ impl Run<'_> {
                 mask,
                 o,
             } => {
-                if self.run_index() > 0 {
+                // Rows packed by a fire's tables are attended once, whole. A
+                // clip's are cut to the window's, as its windows' bounds are
+                // written: past them the plane as laid may hold a row more
+                // (`scaled_span`), and in a table of bounds that is no bound.
+                let clips = self.voxel_shaped(*q);
+                if self.run_index() > 0 && !clips {
                     return Ok(());
                 }
+                let laid = |id| match clips {
+                    true => self.tensor(id),
+                    false => self.fire_wide(id),
+                };
                 let packing = |id: poem_ir::ValueId| match self.values()[id.0 as usize].def {
                     poem_ir::Def::Input(poem_ir::RuntimeInput::Geometry {
                         kind: poem_ir::GeomKind::GroupIndptr { select },
@@ -2346,20 +2355,20 @@ impl Run<'_> {
                     ) => crate::kernels_cuda::attn::ragged::RaggedMask::RelativeBias {
                         table: self.tensor(*table),
                         max_len: *max_len,
-                        gate: gate.map(|gate| self.fire_wide(gate)),
+                        gate: gate.map(laid),
                     },
                 };
                 crate::kernels_cuda::attn::ragged::ragged(
                     self.ctx(),
-                    self.fire_wide(*q),
-                    self.fire_wide(*k),
-                    self.fire_wide(*v),
-                    self.fire_wide(*q_indptr),
-                    self.fire_wide(*kv_indptr),
+                    laid(*q),
+                    laid(*k),
+                    laid(*v),
+                    laid(*q_indptr),
+                    laid(*kv_indptr),
                     *head_dim,
                     *sm_scale,
                     mask,
-                    &mut self.fire_wide(*o),
+                    &mut laid(*o),
                 )
             }
             // A selection, a window, a relative bias and a mask no kernel here
