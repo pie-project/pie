@@ -135,6 +135,39 @@ pub fn prompted(
     seen: Option<&Sights>,
     trace: &mut Option<Trace>,
 ) -> std::result::Result<Vec<BTreeMap<String, Channel>>, Failed> {
+    let mut fires = Fires::default();
+    let made = prompt_fires((pipe, &mut fires), streams, template, texts, seen, trace)?;
+    fires.submit(pipe)?;
+    Ok(made)
+}
+
+/// Passes built and not sent: what they make has its shape, so a request is
+/// judged by it before anything runs. `sets`, the states they write.
+#[derive(Default)]
+pub struct Fires {
+    pub passes: Vec<ForwardPass>,
+    pub sets: Vec<WorkingSet>,
+}
+
+impl Fires {
+    pub fn submit(self, pipe: &Pipeline) -> std::result::Result<(), Failed> {
+        for pass in &self.passes {
+            pass.submit(pipe)?;
+        }
+        Ok(())
+    }
+}
+
+/// [`prompted`], its `text` reading's passes left in `fires` for the caller
+/// to send; the model's `conditions` are encoded on `pipe`.
+pub fn prompt_fires(
+    (pipe, fires): (&Pipeline, &mut Fires),
+    streams: &[Stream],
+    template: &PromptTemplate,
+    texts: &[&str],
+    seen: Option<&Sights>,
+    trace: &mut Option<Trace>,
+) -> std::result::Result<Vec<BTreeMap<String, Channel>>, Failed> {
     let stated = model::conditions()?;
     let inputs: Vec<&model::InputDecl> = streams.iter().flat_map(|s| &s.decl.inputs).collect();
     let mut made = if stated.is_empty() {
@@ -149,9 +182,9 @@ pub fn prompted(
         return Ok(made);
     };
     let encoded = match seen {
-        None => encode(pipe, context, &inputs, template, texts, trace)?,
+        None => encode(fires, context, &inputs, template, texts, trace)?,
         Some(seen) => (texts.iter())
-            .map(|text| encode_seen(pipe, context, &inputs, template, text, seen, trace))
+            .map(|text| encode_seen(fires, context, &inputs, template, text, seen, trace))
             .collect::<std::result::Result<_, _>>()?,
     };
     for (inputs, encoded) in made.iter_mut().zip(encoded) {

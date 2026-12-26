@@ -133,7 +133,7 @@ struct Encoded {
 /// attending a pad, and its pads' rows are the prompt's too. `inputs` are
 /// the denoiser's.
 fn encode(
-    pipe: &Pipeline,
+    fires: &mut sampler::Fires,
     context: &model::InputDecl,
     inputs: &[&model::InputDecl],
     template: &PromptTemplate,
@@ -253,6 +253,7 @@ fn encode(
             ..StateGeometry::default()
         };
         pass.state(&sets.iter().collect::<Vec<_>>(), geometry)?;
+        fires.sets.extend(sets);
     } else if positions.is_some() {
         return Err(
             "`text.pad.position` places a pad, and this text encoder holds no state to place it in"
@@ -279,7 +280,7 @@ fn encode(
             }
         }
     });
-    pass.submit(pipe)?;
+    fires.passes.push(pass);
     if let Some(trace) = trace {
         trace.passes.push("text".into());
     }
@@ -331,7 +332,7 @@ fn once(shape: [u32; 2]) -> Channel {
 /// state, the prompt in the last's, so a deployment seats one picture's
 /// patches however many an edit reads.
 fn encode_seen(
-    pipe: &Pipeline,
+    fires: &mut sampler::Fires,
     context: &model::InputDecl,
     inputs: &[&model::InputDecl],
     template: &PromptTemplate,
@@ -419,12 +420,13 @@ fn encode_seen(
                 ch.put(scatter_set(held, &iota(n) + from, own));
             }
         });
-        pass.submit(pipe)?;
+        fires.passes.push(pass);
         if let Some(trace) = trace {
             trace.passes.push("text".into());
         }
         from = to;
     }
+    fires.sets.push(set);
     Ok(Encoded {
         hidden: whole[0],
         length: Channel::from([rows as f32]),
@@ -1070,11 +1072,14 @@ fn largest_reference(layout: reference::Layout) -> Option<u32> {
 /// references of its own size. `None` where the references are not what
 /// refuses it: the largest reference staged beside it, or none at all,
 /// leaves the picture refused alike (the picture's own refusal stands).
+/// A picture of fewer pixels than `least` is drawn at that many and scaled
+/// down: none is named, nor a smaller `size` where the canvas is that small.
 /// No memory is named: what bounds these is the rows of one pass.
 fn reference_refusal(
     step: SizeStep,
     (asked, default): ((u32, u32), bool),
     latents: (u32, u32),
+    least: u64,
     staged: &[(u32, u32)],
     (multiple, stated): (u32, Option<u32>),
     mut drawn: impl FnMut(u32, (u32, u32)) -> std::result::Result<bool, Failed>,
@@ -1110,6 +1115,14 @@ fn reference_refusal(
     } else {
         format!("the {w}x{h} picture asked")
     };
+    let pixels = |(w, h): (u32, u32)| u64::from(w * step.sc) * u64::from(h * step.sc);
+    let drawn_at = (latents.0 * step.sc, latents.1 * step.sc);
+    let picture = if drawn_at == asked {
+        picture
+    } else {
+        let (w, h) = drawn_at;
+        format!("{picture} (drawn at {w}x{h}, this model's least, and scaled down)")
+    };
     let head = format!("{these} not fit in one pass beside {picture}");
     let each = if staged.len() > 1 { " each" } else { "" };
     let message = match side {
@@ -1122,19 +1135,38 @@ fn reference_refusal(
             };
             let full = match full {
                 None => String::new(),
-                Some(Some(most)) => format!(
+                Some(Some(most)) if pixels(most) >= least => format!(
                     "; references of {largest}x{largest}{each} fit beside a picture of at most \
                      {}",
                     step.named(most)
                 ),
-                Some(None) => format!(
+                Some(_) => format!(
                     "; no picture this deployment draws fits beside references of \
                      {largest}x{largest}{each}"
                 ),
             };
+            // (too many pixels, though its short side is within the square)
+            let long = |&(w, h): &(u32, u32)| {
+                w.min(h) <= side && u64::from(w) * u64::from(h) > u64::from(side).pow(2)
+            };
+            let squarer = if staged.iter().any(long) {
+                "squarer "
+            } else {
+                ""
+            };
+            let fewer = if staged.len() > 1 {
+                ", fewer of them"
+            } else {
+                ""
+            };
+            let smaller = if pixels(latents) > least {
+                ", ask a smaller `size`"
+            } else {
+                ""
+            };
             format!(
-                "{head}: send references of at most {side}x{side}{each}, or ask a smaller \
-                 `size`{full}"
+                "{head}: send {squarer}references of at most {side}x{side}{each}{fewer}{smaller}, \
+                 or a shorter prompt{full}"
             )
         }
         None => {
@@ -1146,14 +1178,14 @@ fn reference_refusal(
                 drawn((at.0 * step.sc).min(largest), at)
             })?;
             match most {
-                Some(k) => {
+                Some(k) if pixels(((k + 1) * g, (k + 1) * g)) >= least => {
                     let at = step.named(((k + 1) * g, (k + 1) * g));
                     format!(
                         "{head}, at any reference size: an edit here draws at most {at} beside \
                          references of {at}{each}"
                     )
                 }
-                None => format!("{head}: this deployment draws no edit beside these references"),
+                _ => format!("{head}: this deployment draws no edit beside these references"),
             }
         }
     };
@@ -1385,14 +1417,14 @@ async fn generate(
     let step = SizeStep::of(&meta, sc)?;
     // A picture under the least its model draws is drawn on a canvas of its
     // shape and resized to what was asked.
-    let canvas = (meta
-        .pointer("/latent/least_pixels")
-        .and_then(serde_json::Value::as_u64))
-    .map(|least| {
-        let pixels = u64::from(width) * u64::from(height);
-        reference::scaled(width, height, pixels.max(least) as f64, step.grid * sc)
-    })
-    .filter(|&canvas| canvas != asked);
+    let least = (meta.pointer("/latent/least_pixels")).and_then(serde_json::Value::as_u64);
+    let canvas = least
+        .map(|least| {
+            let pixels = u64::from(width) * u64::from(height);
+            reference::scaled(width, height, pixels.max(least) as f64, step.grid * sc)
+        })
+        .filter(|&canvas| canvas != asked);
+    let least = least.unwrap_or(0);
     let (width, height) = canvas.unwrap_or(asked);
     let (mut lh, mut lw) = ((height / sc).max(1), (width / sc).max(1));
     // (a size the model's grid does not divide is refused with the sizes
@@ -1537,7 +1569,16 @@ async fn generate(
             std::iter::once(req.prompt.as_str()).chain((cfg && !zeros).then_some(negative))
         })
         .collect();
-    let made = sampler::prompted(&pipe, &streams, template, &texts, seen, &mut trace)?;
+    // (sent once the picture is known to fit beside what they make)
+    let mut fires = sampler::Fires::default();
+    let made = sampler::prompt_fires(
+        (&pipe, &mut fires),
+        &streams,
+        template,
+        &texts,
+        seen,
+        &mut trace,
+    )?;
     let (mut made, zeroed) = beside_zeros(made, zeros);
     // (the picture's `[height, width]`, and how many pictures its edit
     // reads, where the denoiser reads them)
@@ -1568,11 +1609,6 @@ async fn generate(
                     (reference::STREAM.into(), Channel::from([k as f32])),
                 ],
             });
-        }
-        if let Some(trace) = &mut trace {
-            trace
-                .passes
-                .extend(pictures.iter().map(|_| "vae.encode".into()));
         }
     }
     if let Some(trace) = &mut trace {
@@ -1671,6 +1707,7 @@ async fn generate(
             step,
             (asked, !req.sized),
             (lw, lh),
+            least,
             &staged,
             (layout.multiple, stated),
             &mut beside,
@@ -1701,6 +1738,7 @@ async fn generate(
     if let Some(refusal) = refusal {
         return Err(refusal.into());
     }
+    fires.submit(&pipe)?;
     let mut noised = Vec::new();
     let lanes = (streams.iter_mut()).filter(|s| s.name == reference::STREAM);
     for (k, (stream, picture)) in lanes.zip(pictures).enumerate() {
@@ -1722,6 +1760,9 @@ async fn generate(
         }
     }
     if let Some(trace) = &mut trace {
+        trace
+            .passes
+            .extend(pictures.iter().map(|_| "vae.encode".into()));
         let mut ts = sched.timesteps();
         ts.push(0.0); // where the last step lands
         trace.latent = lat.to_vec();
@@ -2398,6 +2439,7 @@ mod tests {
                 step,
                 (asked, false),
                 (asked.0 / 8, asked.1 / 8),
+                0,
                 refs,
                 (16, Some(1024)),
                 fits(top, refs.len() as u32),
@@ -2468,6 +2510,7 @@ mod tests {
             step,
             ((1024, 1024), true),
             (128, 128),
+            0,
             &mega,
             (16, Some(1024)),
             fits(4096, 1),
@@ -2479,6 +2522,33 @@ mod tests {
             message.contains("beside the 1024x1024 picture it gets, as no `size` is named"),
             "{message}"
         );
+        // a model that draws no fewer than a megapixel, 512x512 asked: the
+        // canvas is named, no smaller `size`, and no picture under it
+        let canvas = reference_refusal(
+            step,
+            ((512, 512), false),
+            (128, 128),
+            1024 * 1024,
+            &[(2048, 512)],
+            (16, Some(1024)),
+            fits(8191, 1),
+        )
+        .ok()
+        .expect("checked");
+        let message = said(canvas);
+        assert!(
+            message.contains("the 512x512 picture asked (drawn at 1024x1024,"),
+            "{message}"
+        );
+        assert!(
+            message.contains("send squarer references of at most 944x944, or a shorter prompt;"),
+            "{message}"
+        );
+        assert!(!message.contains("`size`"), "{message}");
+        assert!(
+            message.contains("no picture this deployment draws fits"),
+            "{message}"
+        );
         // a model stating no most: nothing past the longest side sent is
         // tried (a 4000x3000 photo, its rows in u64), and no megapixel named
         let mut tried = 0u32;
@@ -2486,6 +2556,7 @@ mod tests {
             step,
             ((512, 512), false),
             (64, 64),
+            0,
             &[(4000, 3000)],
             (16, None),
             |side: u32, (w, h): (u32, u32)| -> std::result::Result<bool, Failed> {
@@ -2499,7 +2570,9 @@ mod tests {
         let message = said(wide);
         assert!(message.contains("this reference (4000x3000)"), "{message}");
         assert!(
-            message.contains("references of at most 800x800, or ask a smaller `size`"),
+            message.contains(
+                "references of at most 800x800, ask a smaller `size`, or a shorter prompt"
+            ),
             "{message}"
         );
         assert!(
