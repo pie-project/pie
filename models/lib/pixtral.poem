@@ -11,13 +11,14 @@ STD = [0.26862954, 0.26130258, 0.27577711]
 
 def image(t):
     """How a still is cut: into `t.patch`-pixel patches merged `t.merge` x
-    `t.merge`."""
+    `t.merge`, each row of them closed by a token of the text's own."""
     return media.image(
         patch = t.patch,
         block = t.merge,
         mrope = False,
         mean = MEAN,
         std = STD,
+        row_end = 1,
     )
 
 def pixtral_block(t):

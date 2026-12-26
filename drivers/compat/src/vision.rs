@@ -27,6 +27,9 @@ pub struct Vision {
     /// placed at no row, where the tower attends a class row with a
     /// picture's patches: what that still shows is not read.
     pub class: Option<u32>,
+    /// The tokens each row of a still's blocks is closed by, and its last
+    /// row, where the family's run closes them: the program leaves theirs.
+    pub closed: Option<(&'static str, &'static str)>,
 }
 
 /// A picture read whole and as at most `most` crops of `side` pixels
@@ -205,6 +208,10 @@ pub enum Frame {
     /// of the least aspect error taken, a tie to the one first in the order
     /// Python's set of them iterates (Muse Glimmer's processor).
     Nearest { factor: u32, max_blocks: u64 },
+    /// The longer side down to `side` where it is over it, aspect kept, both
+    /// rounded to a pixel (a half to the even one), each then up to a
+    /// multiple of `factor`.
+    Longest { factor: u32, side: u32 },
     /// Aspect kept: the still scaled to lie within the canvas `canvas`
     /// frames for it, the rest of the canvas `pad`ded.
     Pad { canvas: Box<Frame>, pad: Pad },
@@ -286,6 +293,7 @@ impl Vision {
             tiles: None,
             crops: None,
             class: None,
+            closed: None,
         }
     }
 
@@ -508,6 +516,23 @@ impl Vision {
         )
     }
 
+    /// Pixtral's (mistral-common's `ImageEncoder`): 14-pixel patches in 2 x 2
+    /// blocks, 1540 pixels a side at most, OpenCV's cubic resize.
+    #[must_use]
+    pub fn pixtral() -> Vision {
+        Vision {
+            filter: media::Filter::BicubicNoAntialias,
+            closed: Some(("[IMG_BREAK]", "[IMG_END]")),
+            ..Vision::marked(
+                Frame::Longest {
+                    factor: 28,
+                    side: 1540,
+                },
+                ("", "[IMG]", ""),
+            )
+        }
+    }
+
     /// Inkling 2's: as it is, on a canvas of whole 40-pixel blocks, a token
     /// each, at its top left; its tower reads a class row.
     #[must_use]
@@ -619,7 +644,9 @@ impl Vision {
     fn whole(&self, bytes: &[u8]) -> Result<(Span, media::Image), String> {
         let (frames, _) = self.frames(bytes)?;
         let image = media::Image::from_frames(&frames).map_err(|e| format!("image: {e}"))?;
-        let span = self.span(image.token_count(), inferlet::pieces::encode_marked)?;
+        let mut span = self.span(image.token_count(), inferlet::pieces::encode_marked)?;
+        let grid = image.grid();
+        self.close_rows(&mut span, (grid.h, grid.w), inferlet::pieces::encode_marked)?;
         Ok((span, image))
     }
 
@@ -822,6 +849,32 @@ impl Vision {
     ) -> Result<Span, String> {
         spelled_span(self.prefix, self.pad, count, self.suffix, encode)
     }
+
+    /// The last token of each row of a run of `grid` blocks as the family
+    /// closes it.
+    fn close_rows(
+        &self,
+        span: &mut Span,
+        (rows, columns): (u32, u32),
+        encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
+    ) -> Result<(), String> {
+        let Some((row_end, end)) = self.closed else {
+            return Ok(());
+        };
+        let one = |text| match encode(&[(Mark::Control, text)])?[..] {
+            [token] => Ok(token),
+            _ => Err(format!("this model's tokenizer has no token `{text}`")),
+        };
+        for row in 1..=rows {
+            let at = span.run + row * (columns + 1) - 1;
+            let token = span
+                .tokens
+                .get_mut(at as usize)
+                .ok_or("a picture's rows are not closed as this model's are")?;
+            *token = one(if row == rows { end } else { row_end })?;
+        }
+        Ok(())
+    }
 }
 
 /// The first frame of the picture of `bytes`, decoded.
@@ -1009,6 +1062,10 @@ impl Frame {
                 factor: *factor,
                 max_blocks: (*max_blocks).min(u64::from(blocks)),
             },
+            Frame::Longest { factor, side } => Frame::Longest {
+                factor: *factor,
+                side: (*side).min(blocks.isqrt() * factor),
+            },
             Frame::Fixed { .. } => self.clone(),
             Frame::Pad { canvas, pad } => Frame::Pad {
                 canvas: Box::new(canvas.capped(blocks)?),
@@ -1051,12 +1108,31 @@ impl Frame {
             }
             Frame::Budget { factor, max_pixels } => budget(h, w, factor, max_pixels),
             Frame::Nearest { factor, max_blocks } => nearest(h, w, factor, max_blocks),
+            Frame::Longest { factor, side } => {
+                refuse_empty()?;
+                Ok(longest(h, w, factor, side))
+            }
             Frame::Fixed { height, width } => {
                 refuse_empty()?;
                 Ok((height, width))
             }
         }
     }
+}
+
+/// [`Frame::Longest`], in floats as the processor computes it.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn longest(h: u32, w: u32, factor: u32, side: u32) -> (u32, u32) {
+    let ratio = f64::from(h.max(w)) / f64::from(side);
+    let scaled = |x: u32| {
+        let x = if ratio > 1.0 {
+            ((f64::from(x) / ratio).round_ties_even() as u32).max(1)
+        } else {
+            x
+        };
+        x.next_multiple_of(factor)
+    };
+    (scaled(h), scaled(w))
 }
 
 /// `h` by `w` scaled up to `side` where one is under it, as PaddleOCR-VL's

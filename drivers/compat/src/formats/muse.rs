@@ -93,6 +93,7 @@ pub fn vision() -> Vision {
         tiles: None,
         crops: None,
         class: None,
+        closed: None,
     }
 }
 
