@@ -13,7 +13,8 @@
 //! `no_repeat_ngram_size`), until `</s>`. The answer is the task's, as the
 //! processor's `post_process_generation` reads it: a text, or for a
 //! detection task `{"bboxes": [[x0, y0, x1, y1], ...], "labels": [...]}`
-//! in the picture's own pixels, as JSON.
+//! in the picture's own pixels, as JSON (`quad_boxes` for lines of text with
+//! their corners, `polygons` for outlines: [`task::Answer`]).
 //!
 //! The route's args: `side`, the square a picture is stretched to (768 by
 //! default, the release's).
@@ -191,7 +192,7 @@ impl Florence {
     async fn answer(&self, ask: &Ask, max_tokens: usize) -> std::result::Result<Said, String> {
         let Tokens { end, bos, pad, .. } = self.tokens;
         let (prompt, answer) = task::prompt(&ask.text);
-        let mut text = model::encode(&prompt);
+        let mut text = task::ids(&prompt, self.tokens.added_from, model::encode);
         if text.first() != Some(&bos) {
             text.insert(0, bos);
         }
