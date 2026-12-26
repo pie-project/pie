@@ -985,7 +985,7 @@ pub fn near(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) {
     for (at, (got, want)) in got.iter().zip(want).enumerate() {
         assert_eq!(got.len(), want.len(), "{what}: row {at}'s logits");
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-3);
-        let err = testing::worst(&got, want);
+        let err = testing::worst(got, want);
         worst = worst.max(err / scale);
         assert!(
             err <= scale / 64.0,
