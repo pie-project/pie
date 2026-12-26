@@ -87,6 +87,9 @@ class MemoryConfig:
     kv_device_tokens: Optional[int] = None
     # Pinned host bytes for suspended kv; omit for every seat at full context.
     budget_host: Optional[str] = None
+    # Pinned host bytes for routed experts vulkan reads in place ("0": none);
+    # omit for at most half of the host's free memory.
+    pinned_experts: Optional[str] = None
     # Disk bytes suspended kv spills to below the host (the only tier on metal
     # and vulkan); omit for the engine's default. The tier is always on.
     budget_disk: Optional[str] = None

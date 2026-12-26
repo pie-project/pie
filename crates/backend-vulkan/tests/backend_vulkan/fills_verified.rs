@@ -178,7 +178,8 @@ fn a_staged_moe_replays_each_prompt_as_an_eager_walk() {
 
 /// A layer's experts on the device outside the pool. Of the other layer's,
 /// slots take all, others elsewhere, then none (state took them back), once
-/// every body is recorded; one in no slot is staged. Each prompt answers as an eager load's.
+/// every body is recorded; one in no slot is staged, or read from the copy
+/// the device reads. Each prompt answers as an eager load's.
 #[test]
 fn experts_beside_the_pool_answer_as_staged_ones() {
     use crate::model_logits::load;
@@ -186,45 +187,47 @@ fn experts_beside_the_pool_answer_as_staged_ones() {
     let Some(mut eager) = load(&fixture, CONTEXT) else {
         return;
     };
-    let Some(mut spread) = load(&fixture, CONTEXT) else {
-        return;
-    };
-    let shape = placed_experts(&spread);
-    let layer = shape.slot_bytes * 16;
-    (spread.spread_experts(layer)).expect("the experts are laid");
-    let left = placed_experts(&spread);
-    assert_eq!((left.count, left.reclaimable), (16, true));
-    spread
-        .record_bodies(None)
-        .expect("the load arms its bodies");
-    spread.serving = true;
-    let (layout, per) = (spread.pool_layout(), shape.slots_per_chunk.max(1));
-    let first = 1 + layout.seat_chunks();
-    let segments = (first + 2 * 16).div_ceil(layout.segment_chunks);
-    (spread.commit_segments(segments)).expect("the slots are backed");
-    for (rows, named, from) in [
-        (1, 0..16, 0),
-        (9, 5..12, 16),
-        (1, 0..0, 0),
-        (9, 0..16, 0),
-        (1, 5..12, 16),
-        (9, 0..0, 0),
-    ] {
-        let resident = named
-            .map(|atom| engine::chunk::ResidentWeight {
-                atom: engine::chunk::WeightAtom {
-                    shape: shape.id,
-                    atom,
-                },
-                slot: (first + from) * per + atom,
-            })
-            .collect();
-        let told = engine::chunk::WeightResidency {
-            resident,
-            ..Default::default()
+    for copied in [0, 1] {
+        let Some(mut spread) = load(&fixture, CONTEXT) else {
+            return;
         };
-        (spread.weight_residency(&told)).expect("the residency lands");
-        answer_alike(&fixture, "beside the pool", rows, [&mut spread, &mut eager]);
+        let shape = placed_experts(&spread);
+        let layer = shape.slot_bytes * 16;
+        (spread.spread_experts(layer, copied * layer)).expect("the experts are laid");
+        let left = placed_experts(&spread);
+        assert_eq!((left.count, left.reclaimable), (16, true));
+        spread
+            .record_bodies(None)
+            .expect("the load arms its bodies");
+        spread.serving = true;
+        let (layout, per) = (spread.pool_layout(), shape.slots_per_chunk.max(1));
+        let first = 1 + layout.seat_chunks();
+        let segments = (first + 2 * 16).div_ceil(layout.segment_chunks);
+        (spread.commit_segments(segments)).expect("the slots are backed");
+        for (rows, named, from) in [
+            (1, 0..16, 0),
+            (9, 5..12, 16),
+            (1, 0..0, 0),
+            (9, 0..16, 0),
+            (1, 5..12, 16),
+            (9, 0..0, 0),
+        ] {
+            let resident = named
+                .map(|atom| engine::chunk::ResidentWeight {
+                    atom: engine::chunk::WeightAtom {
+                        shape: shape.id,
+                        atom,
+                    },
+                    slot: (first + from) * per + atom,
+                })
+                .collect();
+            let told = engine::chunk::WeightResidency {
+                resident,
+                ..Default::default()
+            };
+            (spread.weight_residency(&told)).expect("the residency lands");
+            answer_alike(&fixture, "beside the pool", rows, [&mut spread, &mut eager]);
+        }
+        assert_eq!(spread.unkept_serving(), 0, "every prompt replayed");
     }
-    assert_eq!(spread.unkept_serving(), 0, "every prompt replayed");
 }

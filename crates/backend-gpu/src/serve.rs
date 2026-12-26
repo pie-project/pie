@@ -1962,6 +1962,7 @@ impl<B: Serve> Shell<B> {
         } = fitted;
         let mut boot = boot;
         let weights_held = boot.residency.weights_held;
+        let pinned_experts = boot.residency.pinned_experts;
         let kv_budget = boot.residency.device_kv_budget;
         // On a device whose memory is the host's no host tier is seated:
         // suspended kv goes to the disk, and a stated one is refused here,
@@ -3822,7 +3823,10 @@ impl<B: Serve> Shell<B> {
         // from slots from the first fire on, and the runtime adopts where.
         if weights_held {
             // A chunk is left for the ledger, which holds each class whole.
-            shell.spread_past_the_pool(left.saturating_sub((u64::from(total) + 1) * chunk))?;
+            shell.spread_past_the_pool(
+                left.saturating_sub((u64::from(total) + 1) * chunk),
+                pinned_experts,
+            )?;
             shell.preseat_weights()?;
         } else {
             for shape in shell.row_caches.shapes() {
@@ -5462,18 +5466,31 @@ impl<B: Serve> Shell<B> {
     }
 
     /// Where the pool cannot hold every weight, lays routed experts in the
-    /// `beside` bytes of the device it does not reach
-    /// ([`Self::spread_experts`]).
-    fn spread_past_the_pool(&mut self, beside: u64) -> Result<()> {
+    /// `beside` bytes of the device it does not reach, and behind the rest a
+    /// copy the device reads, where the device has memory of its own and
+    /// reads what the host maps ([`Self::spread_experts`]): at most `pinned`
+    /// bytes, or half of what the host has free.
+    fn spread_past_the_pool(&mut self, beside: u64, pinned: Option<u64>) -> Result<()> {
         if !B::LANDS || self.held_seats().fits {
             return Ok(());
         }
-        self.spread_experts(beside)
+        let copies = if B::MAPS_HOST && self.device.memory() == engine::DeviceMemory::Own {
+            // What the host has free for this process, its cgroup's limit
+            // counted; past the pool's own tier, which fills as state is
+            // set aside.
+            let free = crate::host_memory::room_reader()().unwrap_or(0);
+            let free = u64::try_from(free).unwrap_or(0);
+            let most = pinned.unwrap_or(free / 2);
+            most.min(free.saturating_sub(self.pools.host_tier_bytes()))
+        } else {
+            0
+        };
+        self.spread_experts(beside, copies)
     }
 
     /// Lays routed experts outside the pool, before any fire
     /// ([`crate::store::experts::ExpertCaches::spread`]).
-    pub fn spread_experts(&mut self, device_room: u64) -> Result<()> {
+    pub fn spread_experts(&mut self, device_room: u64, host_room: u64) -> Result<()> {
         let Some(host) = self
             .weights
             .host()
@@ -5485,16 +5502,29 @@ impl<B: Serve> Shell<B> {
             .weights
             .cached_planes(|at| self.expert_caches.streams(at));
         let from = std::time::Instant::now();
-        let (layers, bytes) =
-            self.expert_caches
-                .spread(&self.device, host, &planes, device_room, B::RECORDS)?;
+        let [(device_layers, device_bytes), (host_layers, host_bytes)] =
+            self.expert_caches.spread(
+                &self.device,
+                host,
+                &planes,
+                device_room,
+                host_room,
+                B::RECORDS,
+            )?;
         self.expert_caches.restage(&self.pools)?;
         tracing::info!(
-            layers,
-            mib = bytes >> 20,
+            device_layers,
+            device_mib = device_bytes >> 20,
+            host_layers,
+            pinned_host_mib = host_bytes >> 20,
             ms = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX),
             "the pool does not hold every routed expert: whole layers lie on the device beside \
-             it, the rest in its slots or staged"
+             it; of the rest, an expert no slot holds is {}",
+            if host_bytes > 0 {
+                "read by the device in the pinned host copy"
+            } else {
+                "copied from the model's file as a fire asks ([engine.memory] pinned_experts)"
+            }
         );
         Ok(())
     }

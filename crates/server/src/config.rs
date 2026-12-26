@@ -973,6 +973,12 @@ pub struct MemoryConfig {
     /// workers sharing a host each find room). pie cannot compute kv again,
     /// so this is where memory contention goes: it cannot be turned off.
     pub budget_host: Option<ByteSize>,
+    /// The most host memory pinned for routed experts the device does not
+    /// hold (`"16GiB"`), so that it reads one in place where a fire asks
+    /// for it. `0` pins none: each is then copied from the model's file as a
+    /// fire asks, which is several times slower. Omit to pin them where that
+    /// leaves at least half of the host's free memory. vulkan only.
+    pub pinned_experts: Option<ByteSize>,
     /// The disk tier: the most disk suspended kv may spill into once the
     /// host tier is full (`"200GiB"`), shared by the ranks, in slot files
     /// under `disk_path`. Omitted: the engine derives it from what can be
@@ -1051,6 +1057,7 @@ impl MemoryConfig {
             kv_export: false,
             host_programs: None,
             weights_held: true,
+            pinned_experts: self.pinned_experts.map(|b| b.as_bytes()),
         }
     }
 

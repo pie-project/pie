@@ -247,6 +247,13 @@ pub struct Residency {
     /// choose its kernels once); one that takes it streams from then on.
     #[serde(default)]
     pub weights_held: bool,
+    /// The most host memory a load pins for a copy of routed experts its
+    /// device reads in place (`[engine.memory] pinned_experts`): zero pins
+    /// none. `None`: half of what the host has free at load. An engine that
+    /// pins none, or streams experts by a rule of its own, reads nothing
+    /// here.
+    #[serde(default)]
+    pub pinned_experts: Option<u64>,
 }
 
 impl Default for Residency {
@@ -278,6 +285,7 @@ impl Residency {
             disk_kv_dir: None,
             kv_export: false,
             weights_held: false,
+            pinned_experts: None,
         }
     }
 }
