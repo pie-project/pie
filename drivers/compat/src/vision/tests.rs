@@ -277,3 +277,27 @@ fn a_still_is_framed_and_its_rows_closed_as_mistral_common_does() {
     pixtral.close_rows(&mut span, (2, 3), encode).unwrap();
     assert_eq!(span.tokens, [10, 10, 10, 12, 10, 10, 10, 13]);
 }
+
+#[test]
+fn a_page_is_laid_on_the_grid_llama_4_s_processor_picks() {
+    let tiles = vision_of("llama/llama4").unwrap().tiles.unwrap();
+    // `(columns, rows)`, and what the page is resized to on them
+    // (transformers' `Llama4ImageProcessor`, 16 tiles of 336).
+    for ((h, w), grid, laid) in [
+        ((480, 640), (2, 2), (480, 640)),
+        ((100, 100), (1, 1), (336, 336)),
+        ((337, 336), (1, 2), (337, 336)),
+        ((1080, 1920), (5, 3), (945, 1680)),
+        ((3000, 1000), (2, 6), (2016, 672)),
+        ((50, 2000), (6, 1), (50, 2000)),
+        ((2000, 3000), (5, 3), (1008, 1512)),
+        ((700, 500), (2, 3), (700, 500)),
+        ((1540, 1541), (4, 4), (1343, 1344)),
+        ((28, 29), (1, 1), (324, 336)),
+        ((4000, 3), (1, 12), (4000, 3)),
+        ((5000, 5000), (4, 4), (1344, 1344)),
+    ] {
+        assert_eq!(tiles.grid(h, w), Some(grid), "{h} x {w}");
+        assert_eq!(tiles.laid(h, w, grid.0, grid.1), laid, "{h} x {w}");
+    }
+}

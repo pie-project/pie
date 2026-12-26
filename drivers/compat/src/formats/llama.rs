@@ -9,6 +9,7 @@
 pub use crate::tools::pythonic;
 
 use crate::args::Args;
+use crate::vision::Vision;
 use crate::{ChatRequest, Message, Role};
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
@@ -96,6 +97,8 @@ pub struct Variant {
     /// Tools are described in the system turn and called as Python
     /// (Llama 4); otherwise in the first user turn, and called with JSON.
     pub pythonic_tools: bool,
+    /// How the release reads a picture, where it reads any.
+    pub vision: Option<Vision>,
 }
 
 /// A format's name, and what it reads as.
@@ -111,6 +114,7 @@ const FORMATS: &[Named] = &[
         },
         date: String::new(),
         pythonic_tools: false,
+        vision: None,
     }),
     // Llama 3.3's too. Its template writes 26 Jul 2024 given no date; the
     // request's is written, as 3.2's writes it.
@@ -118,16 +122,19 @@ const FORMATS: &[Named] = &[
         markers: START_HEADER_ID,
         date: "today".into(),
         pythonic_tools: false,
+        vision: None,
     }),
     ("llama32", || Variant {
         markers: START_HEADER_ID,
         date: "today".into(),
         pythonic_tools: false,
+        vision: None,
     }),
     ("llama4", || Variant {
         markers: HEADER_START,
         date: String::new(),
         pythonic_tools: true,
+        vision: Some(Vision::llama4()),
     }),
 ];
 
