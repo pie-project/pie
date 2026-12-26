@@ -361,7 +361,9 @@ impl<B: GpuApi> Run<'_, B> {
             // kernel here reads them.
             | Ssm::CausalConv1d {
                 coeff: Some(_), ..
-            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            }
+            // Nor one's bias a channel.
+            | Ssm::CausalConv1d { bias: Some(_), .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Ssm::CausalConv1d {
                 x,
                 weight,
