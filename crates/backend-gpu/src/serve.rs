@@ -1417,15 +1417,12 @@ pub struct Shell<B: Serve> {
     /// The steps walked and not kept since the last count: each ran its
     /// regions eagerly, with no recording to replay.
     unkept: u64,
-    /// Fires of at least these rows run eager, as the load stated: the
-    /// bodies past the allowance it recorded smallest first.
+    /// Fires of at least these rows run eager where no body holds them, as
+    /// the load stated: the least the arm walk left out, its shapes unstated.
     eager_rows: Option<u32>,
-    /// The stated step shapes the load runs eager: the set's tail from this
-    /// index on, which its allowance did not hold the bodies of.
-    eager_from: Option<usize>,
-    /// The stated shapes the arm walk lays no composition of: stated eager
-    /// at load beside the allowance's tail.
-    eager_bare: Vec<usize>,
+    /// The stated step shapes the load runs eager, by index: those the arm
+    /// walk lays no composition of, and those it left one out of.
+    eager_steps: std::collections::BTreeSet<usize>,
     /// The request classes stated eager at load, by class (interim: those
     /// whose lanes carry an attachment).
     eager_classes: Vec<bool>,
@@ -3751,8 +3748,7 @@ impl<B: Serve> Shell<B> {
             recorded: 0,
             unkept: 0,
             eager_rows: None,
-            eager_from: None,
-            eager_bare: Vec::new(),
+            eager_steps: std::collections::BTreeSet::new(),
             eager_classes: Vec::new(),
             steps: None,
             step: None,
@@ -6117,14 +6113,12 @@ impl<B: Serve> Shell<B> {
         std::mem::take(&mut self.unkept)
     }
 
-    /// Whether a fire of `rows` token rows is one the load stated eager: past
-    /// the bodies' allowance, which it armed smallest first.
+    /// Whether a fire of `rows` token rows is of a shape the load stated
+    /// eager: one the arm walk left a composition of.
     #[must_use]
     pub fn eager_by_rows(&self, rows: u32) -> bool {
         if let (Some(steps), Some(step)) = (&self.steps, &self.step) {
-            return steps.shape_of(step).is_some_and(|at| {
-                self.eager_from.is_some_and(|from| at >= from) || self.eager_bare.contains(&at)
-            });
+            return (steps.shape_of(step)).is_some_and(|at| self.eager_steps.contains(&at));
         }
         self.eager_rows.is_some_and(|eager| rows >= eager)
     }
@@ -6148,18 +6142,13 @@ impl<B: Serve> Shell<B> {
         }) || prepared.lanes.iter().any(|lane| lane.kv_less)
     }
 
-    /// The stated step shapes the load runs eager, by index, ascending: the
-    /// set's tail its allowance did not hold the bodies of.
+    /// The stated step shapes the load runs eager, by index, ascending: a
+    /// fire of one still replays where its composition was armed.
     #[must_use]
-    pub fn eager_shapes_from(&self) -> Vec<u32> {
+    pub fn eager_shapes(&self) -> Vec<u32> {
         let len = self.steps.as_ref().map_or(0, engine::StepShapes::len);
-        let mut eager: Vec<usize> = self.eager_from.map_or(0..0, |from| from..len).collect();
-        eager.extend(self.eager_bare.iter().copied().filter(|&at| at < len));
-        eager.sort_unstable();
-        eager.dedup();
-        eager
-            .into_iter()
-            .map(|at| u32::try_from(at).unwrap_or(u32::MAX))
+        (self.eager_steps.range(..len))
+            .map(|&at| u32::try_from(at).unwrap_or(u32::MAX))
             .collect()
     }
 
@@ -10918,6 +10907,19 @@ impl<B: Serve> engine::frame::Shell for Shell<B> {
                     plan => plan,
                 }
             }
+            // A fire the arm walk left out, whose kernels no family it
+            // recorded holds: eager, as stated.
+            Plan::Fill
+                if self.serving
+                    && self.eager_by_rows(prepared.seats.iter().map(|seat| seat.rows).sum()) =>
+            {
+                B::ready_fill(self, &prepared);
+                self.eager_next = true;
+                Plan::Walk {
+                    keep: None,
+                    split: false,
+                }
+            }
             // A fire whose windows (a class's rows behind lanes of another
             // length) lie where no recorded body's do: no body answers
             // their rows, and none is recorded while serving, so it walks
@@ -11895,6 +11897,48 @@ enum Buffering {
     Tail,
 }
 
+/// The most time a load spends arming bodies before it is ready.
+const ARM_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+/// The share of the host memory it finds that a load's bodies may take: one
+/// part of so many.
+const ARM_SHARE: u64 = 4;
+
+/// Where an arm walk's fire of `lanes`, each `(class, rows)`, goes in the
+/// walk, which may stop before its end: decodes, then one prompt alone, then
+/// prompts beside other lanes; smallest rows first in each, more lanes first
+/// within a count of rows.
+fn arm_rank(lanes: &[(usize, u32)]) -> (u8, u32, std::cmp::Reverse<usize>) {
+    let prompts = lanes.iter().any(|&(_, rows)| rows > 1);
+    (
+        if !prompts {
+            0
+        } else if lanes.len() == 1 {
+            1
+        } else {
+            2
+        },
+        lanes.iter().map(|&(_, rows)| rows).sum(),
+        std::cmp::Reverse(lanes.len()),
+    )
+}
+
+/// Why an arm walk `spent` in, its bodies holding `used` bytes of the host's
+/// `allowance`, stops before a composition whose bodies may take `next`.
+fn arm_stop(
+    spent: std::time::Duration,
+    used: u64,
+    next: u64,
+    allowance: u64,
+) -> Option<&'static str> {
+    if spent >= ARM_TIME {
+        Some("the time a load spends on it")
+    } else if used.saturating_add(next) > allowance / ARM_SHARE {
+        Some("its share of the host's memory")
+    } else {
+        None
+    }
+}
+
 /// The composition (CONTRACT-BC 24) of an arm walk's fire of `lanes`, each
 /// `(class, rows)` reading its last row, buffering where `buffered` (a decode
 /// lane carrying a row, which a composition counts none of: `lane_carried`),
@@ -12202,8 +12246,9 @@ impl<B: Serve> Shell<B> {
     }
 
     /// Records, on a backend that keeps recordings, the bodies of the
-    /// load's decodes and prefills before it serves, smallest rows first
-    /// across kinds (within one count of rows, more lanes first): for each
+    /// load's decodes and prefills before it serves, the likeliest and
+    /// smallest first ([`arm_rank`]), within [`ARM_TIME`] and one part in
+    /// [`ARM_SHARE`] of the host's memory ([`arm_stop`]): for each
     /// class a plain one-row request lands in, a decode of each decode
     /// bucket's lanes ([`Shell::decode_buckets`]); for each class a plain
     /// longer request lands in, a prefill of every count of rows up to the
@@ -12218,9 +12263,8 @@ impl<B: Serve> Shell<B> {
     ///
     /// `steps`, where the load states them (CONTRACT-BC 24), is the set of
     /// compositions its step builder forms: the walk arms only compositions
-    /// of a stated shape, in the set's order (smallest first across kinds),
-    /// and what its allowance leaves is the set's tail from a shape on,
-    /// stated eager by its index ([`Shell::eager_shapes_from`]).
+    /// of a stated shape, and a shape it left a composition of is stated
+    /// eager by its index ([`Shell::eager_shapes`]).
     pub fn record_bodies(&mut self, steps: Option<&engine::StepShapes>) -> Result<u64> {
         if !B::RECORDS {
             return Ok(0);
@@ -12309,7 +12353,7 @@ impl<B: Serve> Shell<B> {
         // step of it is stated eager, and its shapes are not walked.
         if B::records_none(self).is_some() {
             match steps {
-                Some(_) => self.eager_from = Some(0),
+                Some(steps) => self.eager_steps = (0..steps.len()).collect(),
                 None => self.eager_rows = Some(0),
             }
             self.armed = true;
@@ -12405,12 +12449,7 @@ impl<B: Serve> Shell<B> {
                 }
             }
         }
-        shapes.sort_by_key(|lanes| {
-            (
-                lanes.iter().map(|&(_, rows)| rows).sum::<u32>(),
-                std::cmp::Reverse(lanes.len()),
-            )
-        });
+        shapes.sort_by_key(|lanes| arm_rank(lanes));
         shapes.dedup();
         // No fire of more images or clips than the artifact was baked for,
         // nor reading out more rows than the load serves one fire: what a
@@ -12500,8 +12539,7 @@ impl<B: Serve> Shell<B> {
             })
             .collect();
         // Where the load states its steps, each composition's shape: those of
-        // none are left (the step builder forms none of them), and the rest
-        // go in the set's order, smallest rows first within a shape.
+        // none are left (the step builder forms none of them).
         let (shapes, tags): (Vec<_>, Vec<Option<usize>>) = match steps {
             None => shapes.into_iter().map(|entry| (entry, None)).unzip(),
             Some(steps) => {
@@ -12528,14 +12566,7 @@ impl<B: Serve> Shell<B> {
                     })
                     .collect();
                 tagged.sort_by_key(|((lanes, fed, carried, flags), at)| {
-                    (
-                        *at,
-                        lanes.iter().map(|&(_, rows)| rows).sum::<u32>(),
-                        std::cmp::Reverse(lanes.len()),
-                        *fed,
-                        *carried as u8,
-                        *flags,
-                    )
+                    (arm_rank(lanes), *at, *fed, *carried as u8, *flags)
                 });
                 let mut covered = vec![false; steps.len()];
                 for (_, at) in &tagged {
@@ -12547,7 +12578,7 @@ impl<B: Serve> Shell<B> {
                     .collect();
                 // A stated shape the walk lays no composition of has no
                 // body: stated eager at load, its fires counted eager.
-                self.eager_bare = (0..steps.len()).filter(|&at| !covered[at]).collect();
+                self.eager_steps = (0..steps.len()).filter(|&at| !covered[at]).collect();
                 if !bare.is_empty() {
                     tracing::info!(
                         shapes = bare.len(),
@@ -12665,7 +12696,8 @@ impl<B: Serve> Shell<B> {
         let before = rss();
         let mut dearest = 0u64;
         let mut dearest_device = 0u64;
-        let mut spent_at: Option<usize> = None;
+        let mut left_out: Option<(usize, &'static str)> = None;
+        let started = crate::Instant::now();
         // The most command buffers one composition's bodies took.
         let mut dearest_cmds = 0u64;
         let _ = B::spent();
@@ -12695,40 +12727,19 @@ impl<B: Serve> Shell<B> {
                     .saturating_add(maps_before)
                     >= most
             });
-            if device_short || host_short || cmds_short || maps_short {
-                let from = lanes.iter().map(|&(_, rows)| rows).sum::<u32>();
-                let eager: Vec<String> = shapes[at..]
-                    .iter()
-                    .map(|(lanes, ..)| {
-                        format!(
-                            "{} lane(s) of classes {:?}, {} rows",
-                            lanes.len(),
-                            lanes
-                                .iter()
-                                .map(|&(class, _)| class)
-                                .collect::<std::collections::BTreeSet<_>>(),
-                            lanes.iter().map(|&(_, rows)| rows).sum::<u32>()
-                        )
-                    })
-                    .collect();
-                tracing::info!(
-                    allowance,
-                    used,
-                    device_left = self.device.left(),
-                    next_bodies = next,
-                    live_command_buffers = live_cmds,
-                    maps = ?maps_now,
-                    max_maps = ?max_maps,
-                    most_command_buffers = ?most_cmds,
-                    from_rows = from,
-                    eager = ?eager,
-                    "the bodies past the allowance run eager: every fire of at least these rows"
-                );
-                match tags[at] {
-                    // The set's tail from this composition's shape on.
-                    Some(shape) => self.eager_from = Some(shape),
-                    None => self.eager_rows = Some(from),
-                }
+            let short = if device_short {
+                Some("the device's memory")
+            } else if host_short {
+                Some("the host's memory")
+            } else if cmds_short {
+                Some("the driver's command buffers")
+            } else if maps_short {
+                Some("the process's memory maps")
+            } else {
+                arm_stop(started.elapsed(), used, next, allowance)
+            };
+            if let Some(short) = short {
+                left_out = Some((at, short));
                 break;
             }
             if at % 64 == 0 {
@@ -12832,10 +12843,9 @@ impl<B: Serve> Shell<B> {
                         %fault,
                         arm,
                         walked = at,
-                        "the arm walk ran the driver out of what a recording takes: the shapes \
-                         from here run eager, stated at load"
+                        "the arm walk ran the driver out of what a recording takes"
                     );
-                    spent_at = Some(at);
+                    left_out = Some((at, "what the driver has for a recording"));
                     break;
                 }
                 // A body's cost: what it took of the host's memory or of the
@@ -12862,15 +12872,34 @@ impl<B: Serve> Shell<B> {
             if self.recorded > families {
                 armed_shapes += 1;
             }
-            if let Some(at) = spent_at {
-                match tags[at] {
-                    Some(shape) => self.eager_from = Some(shape),
-                    None => {
-                        self.eager_rows = Some(shapes[at].0.iter().map(|&(_, rows)| rows).sum());
-                    }
-                }
+            if left_out.is_some() {
                 break;
             }
+        }
+        if let Some((at, short)) = left_out {
+            self.eager_steps.extend(tags[at..].iter().flatten());
+            if steps.is_none() {
+                self.eager_rows = (shapes[at..].iter())
+                    .map(|(lanes, ..)| lanes.iter().map(|&(_, rows)| rows).sum())
+                    .min();
+            }
+            let mut kinds = [0usize; 3];
+            for (lanes, ..) in &shapes[at..] {
+                kinds[usize::from(arm_rank(lanes).0)] += 1;
+            }
+            tracing::warn!(
+                walked = at,
+                of = shapes.len(),
+                decodes = kinds[0],
+                one_prompt = kinds[1],
+                several_lanes_of_prompts = kinds[2],
+                ms = started.elapsed().as_millis() as u64,
+                host_bytes = rss().saturating_sub(before),
+                allowance,
+                device_left = self.device.left(),
+                "the arm walk stopped at {short}: the compositions it left out run without a \
+                 body armed before ready"
+            );
         }
         self.arming = false;
         self.armed = true;
@@ -13756,6 +13785,39 @@ mod held_tables {
 mod tests {
     use super::{Kind, ReadSpan, ReadoutPlane, SpanCopy, readout_seat, span_copies, worded};
     use poem_ir::Dtype;
+
+    /// An arm walk that stops early has armed what a load fires most, and
+    /// one that ends in time and small is never cut.
+    #[test]
+    fn an_arm_walk_takes_the_likeliest_first_and_stops_at_its_bounds() {
+        use super::{ARM_TIME, arm_rank, arm_stop};
+        let decode = |lanes: usize| vec![(0, 1); lanes];
+        let mut walk = vec![
+            vec![(1, 2), (0, 1)],
+            vec![(1, 8192)],
+            vec![(1, 2), (1, 2)],
+            decode(512),
+            vec![(1, 2)],
+            decode(1),
+        ];
+        walk.sort_by_key(|lanes| arm_rank(lanes));
+        let want = [
+            decode(1),
+            decode(512),
+            vec![(1, 2)],
+            vec![(1, 8192)],
+            vec![(1, 2), (0, 1)],
+            vec![(1, 2), (1, 2)],
+        ];
+        assert_eq!(walk, want);
+
+        let (ms, gib) = (std::time::Duration::from_millis, 1u64 << 30);
+        // A 4B dense model's whole walk: 2.4 s and 563 MB, 8 GiB free.
+        assert_eq!(arm_stop(ms(2400), 563 << 20, 20 << 20, 8 * gib), None);
+        assert!(arm_stop(ARM_TIME, 0, 0, 8 * gib).is_some());
+        assert_eq!(arm_stop(ms(1), 2 * gib - 1, 1, 8 * gib), None);
+        assert!(arm_stop(ms(1), 2 * gib, 1, 8 * gib).is_some());
+    }
 
     /// A voxel ceiling fitted to memory that laid no rung says why: where
     /// its least rung's widest reservation lies in one binding (ACE-Music's
