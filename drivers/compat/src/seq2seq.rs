@@ -452,15 +452,16 @@ fn answer_bound(
         ));
     }
     // The last token written is fed by none.
-    let in_context = match context {
-        0 => usize::MAX,
-        _ => context.checked_sub(rows + opening).ok_or_else(|| {
-            format!(
-                "[context_length_exceeded] the memory is {rows} rows and the decoder opens on \
+    let in_context =
+        match context {
+            0 => usize::MAX,
+            _ => context.checked_sub(rows + opening).ok_or_else(|| {
+                format!(
+                    "[context_length_exceeded] the memory is {rows} rows and the decoder opens on \
                  {opening} tokens, past the {context} one sequence holds on this engine"
-            )
-        })? + 1,
-    };
+                )
+            })? + 1,
+        };
     let in_table = positions.map_or(usize::MAX, |most| most.saturating_sub(opening) + 1);
     Ok(in_context.min(in_table))
 }
@@ -489,9 +490,15 @@ mod tests {
         assert_eq!(answer_bound(1500, Some(1024), 600, 2), Ok(899));
         assert_eq!(answer_bound(0, None, 600, 2), Ok(usize::MAX));
         let text = answer_bound(2048, Some(1024), 1025, 2).unwrap_err();
-        assert!(text.contains("text is 1025 tokens") && text.contains("1024"), "{text}");
+        assert!(
+            text.contains("text is 1025 tokens") && text.contains("1024"),
+            "{text}"
+        );
         let full = answer_bound(600, None, 600, 2).unwrap_err();
-        assert!(full.starts_with("[context_length_exceeded] the memory is 600 rows"), "{full}");
+        assert!(
+            full.starts_with("[context_length_exceeded] the memory is 600 rows"),
+            "{full}"
+        );
     }
 
     #[test]
