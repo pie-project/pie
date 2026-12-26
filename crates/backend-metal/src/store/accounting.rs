@@ -100,7 +100,8 @@ impl Accounting {
             format!(", and `[engine.memory] budget_device` caps it at {budget}")
         });
         Err(Fault::DoesNotFit {
-            needed: self.minimum,
+            // (what the weights and the fire take past the capacity is lacked too)
+            needed: self.minimum.saturating_add(self.past()),
             room: self.pool,
             why: format!(
                 "the device does not hold this deployment: recommendedMaxWorkingSetSize is \
@@ -187,6 +188,7 @@ impl Need {
 #[cfg(test)]
 mod tests {
     use super::{Accounting, DRIVER_FLOOR, Need};
+    use crate::error::Fault;
 
     const GIB: u64 = 1 << 30;
 
@@ -227,6 +229,12 @@ mod tests {
         assert!(ok.admit().is_ok(), "11 + 4 GiB fits under ~21.3");
         let over = Accounting::of(ws, 0, None, 18 * GIB, 0, 4 * GIB);
         let why = over.admit().expect_err("18 + 4 GiB over the capacity");
+        let past = Accounting::of(ws, 0, None, 30 * GIB, 0, 4 * GIB);
+        assert!(
+            matches!(past.admit(), Err(Fault::DoesNotFit { needed, room: 0, .. })
+                if needed == 4 * GIB + past.past()),
+            "weights past the capacity are lacked beside the pool's least"
+        );
         let said = format!("{why}");
         for needle in [
             "recommendedMaxWorkingSetSize",

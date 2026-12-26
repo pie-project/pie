@@ -374,6 +374,17 @@ pub const FIRE_CEILING: engine::load::FireCeiling = engine::load::FireCeiling {
 /// fit narrows it to the device's room.
 const UNBOUNDED_CLIP_TOKENS: u32 = 40_960;
 
+/// The next fire tried where one of `tokens` does not fit: half of it, and
+/// [`FIRE_CEILING`]'s own before any under it.
+pub(crate) fn halved(tokens: u32) -> u32 {
+    let half = tokens / 2;
+    if tokens > FIRE_CEILING.tokens {
+        half.max(FIRE_CEILING.tokens)
+    } else {
+        half
+    }
+}
+
 /// The budgets a load at [`FIRE_CEILING`] and no adapter seats starts from.
 pub(crate) fn ceiling_budgets() -> LoadBudgets {
     LoadBudgets {
@@ -1006,11 +1017,13 @@ impl Engine for Metal {
         // a refused load serves nothing.
         let mut budgets = budgets;
         // A pass its program states is never cut (a guided pair at the
-        // largest picture) is one fire, and so is a picture of the one size
-        // its program reads: the top offered holds them, and narrows below
-        // as any other. A narrower fire asked is kept.
+        // largest picture, a still at its largest) is one fire, and so is a
+        // picture of the one size its program reads: the top offered holds
+        // them, and narrows below as any other. A narrower fire asked is kept.
         if budgets.max_tokens >= FIRE_CEILING.tokens {
-            let pass = crate::voxels::uncut_pass(&trace.inputs).max(trace.whole_pictures());
+            let pass = crate::voxels::uncut_pass(&trace.inputs)
+                .max(trace.whole_pictures())
+                .max(u64::from(trace.facts.fire_rows.unwrap_or(0)));
             let pass = u32::try_from(pass).unwrap_or(u32::MAX);
             // A clip whose program states no most a lane is read whole too:
             // its fire is as wide as the room leaves, to this top.
@@ -1120,7 +1133,7 @@ impl Engine for Metal {
                     measure: self.boot.measure,
                 };
                 let prepared = Shell::prepare(boot).map_err(fault)?;
-                let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
+                let narrower = halved(budgets.max_tokens).max(MIN_FITTED_FORWARD_TOKENS);
                 if narrower >= budgets.max_tokens
                     || fire_admission(prepared.arena_bytes()).is_ok()
                     || !narrows
@@ -1154,7 +1167,7 @@ impl Engine for Metal {
                     .with_partition(self.tp.0, self.tp.1),
             );
             prepared.set_ane_cache(self.boot.cache.clone());
-            let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
+            let narrower = halved(budgets.max_tokens).max(MIN_FITTED_FORWARD_TOKENS);
             match fire_admission(scratch).and_then(|()| prepared.load_for_runtime()) {
                 // The pool's lay shortened a fitted context by the chunks
                 // its tiles round to, and the load could not lay itself

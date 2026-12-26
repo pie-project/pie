@@ -305,7 +305,7 @@ pub fn fit(
     let mut rungs = vec![widest];
     while let Some(next) = rungs
         .last()
-        .map(|top| top / 2)
+        .map(|&top| crate::api::halved(top))
         .filter(|&next| next >= least)
     {
         rungs.push(next);
