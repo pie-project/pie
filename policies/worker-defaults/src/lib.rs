@@ -27,6 +27,9 @@ pub struct IdleCache {
     /// where the host counted them. A working set retained without an exit
     /// (a resting handle) is not cache a process left, and keeps every tier.
     exited: HashMap<ProcessId, Option<u32>>,
+    /// The sets whose rows [`Self::write`] wrote here, with their prompt
+    /// tokens ([`Self::rewrite`]).
+    written: HashMap<WorkingSetId, Option<u32>>,
 }
 
 impl IdleCache {
@@ -45,6 +48,22 @@ impl IdleCache {
     pub fn on_retained(&mut self, retention: &Retention) {
         if let Some(prompt) = self.left(retention) {
             Self::write(&retention.working_set, prompt);
+            self.written.insert(retention.working_set.clone(), prompt);
+        }
+    }
+
+    /// Writes the rows of each set still kept again or, with `drop`, lets
+    /// its cache sit on no tier, prompt included.
+    pub fn rewrite(&self, drop: bool) {
+        for (set, &prompt) in &self.written {
+            if !drop {
+                Self::write(set, prompt);
+                continue;
+            }
+            retention::tiers::set(&Prefix::all(set.as_str()), &[]).ok();
+            if let Some(prompt) = prompt.filter(|&p| p > 0) {
+                retention::tiers::set(&Prefix::upto(set.as_str(), prompt), &[]).ok();
+            }
         }
     }
 
@@ -68,10 +87,12 @@ impl IdleCache {
 
     /// Forgets the exited that left nothing cached: a process is in the
     /// snapshot through the call that delivers its exit, and its retention
-    /// comes no later than the next call's.
+    /// comes no later than the next call's. Forgets the sets no longer kept.
     pub fn plan(&mut self) {
         self.exited
             .retain(|process, _| snapshot::get_process(process).is_some());
+        self.written
+            .retain(|set, _| snapshot::get_working_set(set).is_some());
     }
 }
 

@@ -1451,6 +1451,12 @@ impl RsStore {
         freed
     }
 
+    /// Drops every idle checkpoint whose row lets it sit nowhere, set aside
+    /// or not: a shard keeps the backing of one set aside until it is freed.
+    pub(crate) fn drop_disallowed(&mut self, keys: impl Keys) -> usize {
+        self.reclaim_ordered(keys, true, true)
+    }
+
     /// Drops the snapshots sharing a slot with `working_sets`, so the sets'
     /// next write lands in place instead of copying to a slot the pool
     /// lacks: cached state yields to running work, whatever its key, and a
@@ -1478,6 +1484,10 @@ impl RsStore {
 
     /// [`Self::reclaim_cache`], where `at_rest` of those no fire in flight reads.
     pub fn reclaim_checkpoints(&mut self, keys: impl Keys, at_rest: bool) -> usize {
+        self.reclaim_ordered(keys, at_rest, false)
+    }
+
+    fn reclaim_ordered(&mut self, keys: impl Keys, at_rest: bool, disallowed: bool) -> usize {
         if self.checkpoints.is_empty() {
             return 0;
         }
@@ -1498,9 +1508,12 @@ impl RsStore {
                 continue;
             };
             let read = || Self::slots(ws).any(|id| self.newest_touch(id).is_some());
-            let frees = |id: RsSlotId| !live.contains(&id) && !self.is_aside(id);
+            let frees = |id: RsSlotId| !live.contains(&id) && (disallowed || !self.is_aside(id));
             if Self::slots(ws).any(frees) && !(at_rest && read()) {
                 let at = u64::from(Self::position(ws)).saturating_sub(1);
+                if disallowed && keys.cache_tiers_at(entry.owner, at) != 0 {
+                    continue;
+                }
                 let group = groups
                     .entry((entry.owner, keys.key_at(entry.owner, at)))
                     .or_insert_with(|| (Vec::new(), entry.last_use));
@@ -1515,11 +1528,13 @@ impl RsStore {
         order.sort_unstable_by_key(|(order, _)| *order);
         let mut freed = 0;
         for (_, of) in order {
-            freed += self.set_aside(&of, &live, &keys);
-            if freed == 0 {
-                freed += self.drop_keys(&of);
-            }
-            if freed > 0 {
+            let aside = self.set_aside(&of, &live, &keys);
+            freed += if aside > 0 {
+                aside
+            } else {
+                self.drop_keys(&of)
+            };
+            if freed > 0 && !disallowed {
                 break;
             }
         }

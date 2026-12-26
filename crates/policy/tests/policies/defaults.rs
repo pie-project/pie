@@ -119,3 +119,29 @@ pub fn hold_in_the_cluster(policy: &str) {
     let row = rig.row("0.4").expect("a row");
     assert!(row.contains(&"2"), "placed once there is room: {row:?}");
 }
+
+/// Outside demand lets idle cache go, prompt included, until it ends; a set gone gets no row.
+#[test]
+fn outside_demand_lets_idle_cache_go_until_it_ends() {
+    let mut rig = Rig::new("default");
+    rig.host
+        .put_worker("self", false, vec![(Tier::Device, None, 0)], 0, 0, None);
+    let rows = |rig: &Rig, id: &str| {
+        [whole(id), (id.to_string(), Some(100))].map(|p| rig.tiers.rows.get(&p).copied())
+    };
+    for id in ["a", "b"] {
+        rig.at_worker(id, "t", None, &[]);
+        rig.host.started(id);
+        rig.completed(id, None);
+    }
+    rig.at(100);
+    rig.attr(worker("self"), "pie/outside-pressure", Value::Float(0.5));
+    rig.host.run(true);
+    rig.at(700);
+    assert_eq!(rows(&rig, "a"), [Some(0), Some(0)], "its prompt too");
+    rig.host.evicted("b", "self", "policy", true);
+    rig.attr(worker("self"), "pie/outside-pressure", Value::Float(0.0));
+    rig.at(800);
+    assert_eq!(rows(&rig, "a"), [Some(1), Some(3)], "written again");
+    assert_eq!(rows(&rig, "b"), [None, None], "gone: no row");
+}

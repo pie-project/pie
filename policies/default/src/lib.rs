@@ -12,6 +12,10 @@
 //!   Nothing moves while the device has room for the fires to come, nor to
 //!   the disk. Live processes and resting handles keep the column's default
 //!   (every tier), so a suspended or parked set still moves down.
+//! - While the worker is idle and reads outside demand on the machine
+//!   (`pie/outside-pressure` above 0) for 500 ms, that cache may sit on no
+//!   tier, prompt included, so its memory goes back; its rows are written
+//!   again once the demand ends.
 //! - Among that cache, its decoded tail goes before its prompt:
 //!   `retention/priority {ws, all} = -1` and `{ws, prompt} = 0`. Equal
 //!   priorities fall to the engine's own order, least recently used.
@@ -36,6 +40,8 @@ use worker_defaults::{Defaults, wake};
 #[derive(Default)]
 struct Default {
     defaults: Defaults,
+    pressure_since: Option<Mark>,
+    dropping: bool,
 }
 
 impl Policy for Default {
@@ -48,7 +54,23 @@ impl Policy for Default {
     }
 
     fn plan(&mut self, now: Mark) {
-        wake([self.defaults.plan(now, |_| 0)]);
+        let pressured = snapshot::get_workers()
+            .into_iter()
+            .find(|worker| worker.running == 0 && worker.waiting == 0)
+            .and_then(|worker| {
+                snapshot::get_attr(&Subject::Worker(worker.id), "pie/outside-pressure").float()
+            })
+            .is_some_and(|pressure| pressure > 0.0);
+        let since = self.pressure_since.unwrap_or(now);
+        self.pressure_since = pressured.then_some(since);
+        let confirm = self.pressure_since.map(|since| since + 500 * MILLISECOND);
+        let dropping = confirm.is_some_and(|at| at <= now);
+        let scheduling = self.defaults.plan(now, |_| 0);
+        if dropping || self.dropping {
+            self.defaults.cache.rewrite(dropping);
+        }
+        self.dropping = dropping;
+        wake([scheduling, confirm.filter(|&at| at > now)]);
     }
 }
 

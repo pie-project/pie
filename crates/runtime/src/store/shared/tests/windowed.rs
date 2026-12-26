@@ -416,6 +416,38 @@ fn a_checkpoint_set_aside_takes_room_before_it_is_adopted() {
     }
 }
 
+/// A checkpoint set aside whose row then lets it sit nowhere is dropped:
+/// set aside, the shard still holds its backing.
+#[test]
+fn a_checkpoint_set_aside_goes_when_its_row_allows_no_tier() {
+    struct Nowhere;
+    impl crate::policy::retention::Keys for Nowhere {
+        fn key_at(&self, _: Option<crate::planner::ProcessId>, _: u64) -> i64 {
+            0
+        }
+        fn cache_tiers_at(&self, _: Option<crate::planner::ProcessId>, _: u64) -> u8 {
+            0
+        }
+    }
+    for facts in [windowed_facts(), hybrid_facts()] {
+        let (_shared, stores) = stores_of(&facts);
+        let mut rs = stores.rs.lock().unwrap();
+        rs.attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
+        let key = [1; 32];
+        let ws = warm(&mut rs, 6);
+        assert!(rs.checkpoint(ws, key, None).unwrap());
+        rs.release_working_set(ws);
+        rs.retire_idle();
+        assert!(rs.reclaim_cache(|_| 0) > 0);
+        assert!(
+            rs.keeps_checkpoint(&key) && !rs.has_checkpoint(&key),
+            "set aside"
+        );
+        rs.drop_disallowed(Nowhere);
+        assert!(!rs.keeps_checkpoint(&key), "dropped");
+    }
+}
+
 /// A checkpoint a fire on its way still reads keeps its room, though the set
 /// that resumed from it has written on into slots of its own: set aside, the
 /// shard could take it before the fire got there.

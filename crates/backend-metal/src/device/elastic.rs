@@ -346,6 +346,17 @@ fn leak<T: ?Sized + objc2::Message>(object: Retained<T>) {
     let _ = Retained::into_raw(object);
 }
 
+/// Waits for an unmap. If the wait expires, the GPU may still use the
+/// emptied heaps, so neither freeing them nor further Metal work is safe:
+/// the process ends.
+#[cfg(target_vendor = "apple")]
+fn flush_unmap(sparse: &Sparse) -> u64 {
+    sparse.flush().unwrap_or_else(|error| {
+        tracing::error!(%error, "Metal unmap did not land; exiting");
+        comm::hard_exit(2)
+    })
+}
+
 /// The arena's shared state: budget plus heaps waiting to be given back.
 #[derive(Default)]
 struct State {
@@ -934,7 +945,7 @@ impl Elastic {
             return Ok(());
         }
         let released: u64 = emptied.iter().map(|chunk| chunk.mapped).sum();
-        let through = self.sparse.flush()?;
+        let through = flush_unmap(&self.sparse);
         self.fence_at(through);
         let Some(arena) = self.arena() else {
             drop(emptied);
@@ -1814,11 +1825,6 @@ fn shrink(buffer: &mut Elastic, bytes: u64) -> (bool, Vec<Chunk>) {
 /// No frame may be reading the tiles this takes away; frames over the tiles
 /// below them may run on. The mapping queue cannot check that, because the
 /// frame queue signals nothing.
-///
-/// # Errors
-///
-/// [`Fault::Device`] when the mapping queue does not reach the unmap; the
-/// heaps then stay pending rather than being freed under it.
 #[cfg(target_vendor = "apple")]
 pub unsafe fn shrink_all(targets: &mut [Target<'_>]) -> Result<()> {
     let mut issued = false;
@@ -1837,7 +1843,7 @@ pub unsafe fn shrink_all(targets: &mut [Target<'_>]) -> Result<()> {
         .first()
         .map(|target| target.buffer.sparse.clone())
         .expect("something was issued from some target");
-    let through = sparse.flush()?;
+    let through = flush_unmap(&sparse);
     for target in targets.iter_mut() {
         target.buffer.fence_at(through);
     }

@@ -140,6 +140,7 @@ pub(crate) enum Event {
     /// shortfall changes, or stands a while. The policy hears an edge only
     /// when the band changes.
     TierPressure(pressure::Tier, pressure::Reading),
+    OutsidePressure(f64),
     /// Swap the policy for this one (name, component), loaded whole first:
     /// the answer is why it did not load.
     Reload(
