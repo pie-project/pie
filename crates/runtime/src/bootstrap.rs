@@ -1509,7 +1509,7 @@ async fn unserved(
             .and_then(|said| said.pointer("/error/message")?.as_str())
             .map(str::to_string)
     };
-    if let Ok(why) = tokio::time::timeout(ROUTE_WORD, read).await {
+    if let Ok(why) = crate::rt::time::timeout(ROUTE_WORD, read).await {
         return Ok(why);
     }
     process::terminate(id, Err("its word at the start came too late".to_string()));
