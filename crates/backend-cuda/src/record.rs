@@ -204,6 +204,39 @@ impl core::fmt::Display for Uncut {
     }
 }
 
+/// How this thread's last fire was laid: what a test holds its fires to.
+#[cfg(feature = "test-pins")]
+pub mod laid {
+    use std::cell::Cell;
+
+    use super::Admit;
+    use crate::window::Windows;
+
+    thread_local! {
+        static LAST: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// `None`: walked over its own rows. Else as a kept body is laid, and
+    /// whether it holds some region's rows from past the fire's first.
+    #[must_use]
+    pub fn last() -> Option<bool> {
+        LAST.get()
+    }
+
+    pub(crate) fn note(bodied: bool, admits: &[Admit], windows: &Windows) {
+        let late = |region: u32| {
+            (0..windows.runs(region)).any(|run| {
+                let span = windows.at(region, run).span();
+                span.rows > 0 && (span.row_offset > 0 || span.lane_offset > 0)
+            })
+        };
+        let kept = (0u32..)
+            .zip(admits)
+            .any(|(region, admit)| *admit == Admit::Captured && late(region));
+        LAST.set(bodied.then_some(kept));
+    }
+}
+
 #[must_use]
 pub fn widen(compiled: &CompiledModel, admits: &[Admit]) -> Vec<Admit> {
     let template = compiled.template();

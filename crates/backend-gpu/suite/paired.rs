@@ -13,11 +13,12 @@ use std::path::Path;
 use engine::Engine;
 use engine::chunk::{ChunkFacts, ShapeId, SlotKind, SlotRole};
 use engine::fire::{
-    FrameSubmission, KvDelta, Lane, LaneRecord, Readout, RsReset, Step, StepMedia, StepVoxels,
+    FoldLen, FrameSubmission, KvDelta, Lane, LaneRecord, Lineage, Readout, RsReset, Step,
+    StepMedia, StepVoxels, WindowFold,
 };
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use poem::{Dtype, Platform, Trace};
-use poem_compiler::testing::paired::{Brings, CASES, Case, Keeps, MERGE, SIDE, VOCAB};
+use poem_compiler::testing::paired::{Brings, CASES, Case, Keeps, Laid, MERGE, SIDE, VOCAB};
 
 /// How a fire ran.
 #[allow(dead_code, reason = "an engine that keeps no body runs one way")]
@@ -47,23 +48,40 @@ pub trait Rig {
     /// The ops this engine has no kernel for: a case that holds one is passed
     /// over, and says so.
     const LACKS: &'static [&'static str] = &[];
-    /// How the last fire ran.
+    /// How the last fire ran, by the engine's own word.
     fn ran(engine: &mut Self::Engine, way: usize) -> Ran;
+    /// The ways each part of a case is fired by alone too ([`Laid::Alone`]).
+    const ALONE: &'static [usize] = &[];
+    /// The parts (a case's name holds it, its place) that must have been
+    /// launched as a kept body holds them behind another class's rows.
+    const LATE: &'static [(&'static str, usize)] = &[];
+    /// Whether the last fire launched some class's rows, behind another's,
+    /// as a kept body holds them.
+    fn late(_engine: &mut Self::Engine) -> bool {
+        false
+    }
 }
 
-/// `(class, rows held, rows fired)` a lane; each fire of eight rows.
+/// `(class, rows held, rows fired)` a lane; each fire of eight rows or three,
+/// but one wide enough for the kernels of a prompt. The lanes of a fire hold
+/// other counts of keys, some past one page, each its last page filled
+/// differently and none to its end: a table read at another lane's row then
+/// tells another end.
 type Mix = &'static [(usize, u32, u32)];
 const MIXES: &[Mix] = &[
     &[(0, 0, 3), (1, 0, 5)],
     &[(0, 0, 5), (1, 0, 3)],
     &[(1, 0, 2), (0, 0, 1), (1, 0, 5)],
-    &[(0, 6, 4), (1, 9, 4)],
-    &[(0, 9, 2), (1, 6, 6)],
-    &[(0, 7, 6), (1, 7, 2)],
-    &[(1, 6, 1), (0, 11, 1), (1, 9, 1)],
+    &[(0, 6, 4), (1, 21, 4)],
+    &[(0, 37, 2), (1, 6, 6)],
+    &[(0, 7, 6), (1, 19, 2)],
+    &[(1, 6, 1), (0, 27, 1), (1, 41, 1)],
+    &[(0, 0, 41), (1, 0, 23)],
 ];
 const PAGE: u32 = 16;
-const CONTEXT: u32 = 64;
+const CONTEXT: u32 = 128;
+/// The most rows a mix fires.
+const ROWS: u32 = 64;
 const LANES: u32 = 4;
 /// How far a lane may stand from what it answers alone, of the largest
 /// value of the part compared: the rounding of another kernel of its op.
@@ -125,8 +143,8 @@ struct Set {
 }
 
 /// `count` sets of `facts`' state shapes, each shape's slots from a chunk of
-/// its own on.
-fn sets(facts: &ChunkFacts, count: u32) -> Vec<Set> {
+/// its own on, and the segments they lie in.
+fn sets(facts: &ChunkFacts, count: u32) -> (Vec<Set>, u32) {
     let mut sets: Vec<Set> = (0..count)
         .map(|slot| Set {
             slot,
@@ -140,7 +158,8 @@ fn sets(facts: &ChunkFacts, count: u32) -> Vec<Set> {
         .map(|run| run.chunks)
         .sum::<u32>()
         .max(1);
-    for shape in facts.shapes.iter().filter(|s| s.role == SlotRole::State) {
+    let state = |role| matches!(role, SlotRole::State | SlotRole::Ring);
+    for shape in facts.shapes.iter().filter(|s| state(s.role)) {
         let need = match shape.kind {
             SlotKind::Fixed { pieces } => pieces,
             SlotKind::List { tokens, .. } => CONTEXT.div_ceil(tokens),
@@ -157,11 +176,7 @@ fn sets(facts: &ChunkFacts, count: u32) -> Vec<Set> {
         }
         chunk += (need * count).div_ceil(shape.slots_per_chunk);
     }
-    assert!(
-        chunk <= facts.segment_chunks.max(1) * facts.segments.committed.max(1),
-        "the sets lie in what is committed"
-    );
-    sets
+    (sets, chunk.div_ceil(facts.segment_chunks.max(1)))
 }
 
 struct Fires<'a, R: Rig> {
@@ -170,7 +185,12 @@ struct Fires<'a, R: Rig> {
     engine: R::Engine,
     way: usize,
     sets: Vec<Set>,
+    /// Whether the load keeps windowed layers in rings.
+    windowed: bool,
+    laid: Laid,
+    /// How the fires of several lanes, one of several rows, ran.
     ran: BTreeSet<Ran>,
+    late: bool,
 }
 
 /// One lane: its set, its class, the draw of its content, and its rows.
@@ -181,6 +201,8 @@ struct Fired {
     draw: u32,
     held: u32,
     rows: u32,
+    /// Fired as its own twin, alone.
+    twin: bool,
 }
 
 impl<R: Rig> Fires<'_, R> {
@@ -213,22 +235,41 @@ impl<R: Rig> Fires<'_, R> {
             } else {
                 LaneRecord::Pieces(set.fixed.clone())
             },
+            // Every row folds into its layer's ring as it is fired.
+            window: self.windowed.then(|| WindowFold {
+                base: end / PAGE * PAGE,
+                fold: FoldLen::Host(rows),
+                lineage: Lineage::Set,
+            }),
             ..Lane::default()
         }
     }
 
-    /// Fires `lanes` in one step: each lane's rows.
-    fn fire(&mut self, lanes: &[Fired]) -> Vec<Vec<f32>> {
+    /// Fires `lanes` in one step: each lane's rows, or why the engine
+    /// refuses them.
+    fn fire(&mut self, lanes: &[Fired]) -> Result<Vec<Vec<f32>>, String> {
         let brings = self.case.brings;
         let of = |want| (0u32..).zip(lanes).filter(move |_| brings == want);
         let step = Step {
             lanes: lanes.iter().map(|&lane| self.lane(lane)).collect(),
             voxels: of(Brings::Clip)
-                .map(|(lane, of)| StepVoxels {
+                .map(|(lane, of)| (lane, of, [1, 2, 2 * of.rows]))
+                .chain(of(Brings::ClipApart).map(|(lane, of)| {
+                    let longer = if of.twin { 3 } else { 0 };
+                    (lane, of, [1, 1, of.rows + longer])
+                }))
+                .map(|(lane, of, clip)| StepVoxels {
                     lane,
-                    clips: vec![[1, 2, 2 * of.rows]],
-                    payload: (0..4 * of.rows).map(|at| unit(at, of.draw)).collect(),
-                    input: of.class as u32,
+                    clips: vec![clip],
+                    payload: (0..clip.iter().product())
+                        .map(|at| unit(at, of.draw))
+                        .collect(),
+                    // The classes read one clip input together, or each its own.
+                    input: if self.laid == Laid::Apart {
+                        of.class as u32
+                    } else {
+                        0
+                    },
                 })
                 .collect(),
             media: of(Brings::Picture)
@@ -236,17 +277,25 @@ impl<R: Rig> Fires<'_, R> {
                 .collect(),
             ..Step::default()
         };
-        let name = self.case.name;
         let mut ticket = (self.engine)
             .submit(&FrameSubmission::of(step))
-            .unwrap_or_else(|why| panic!("{name}: a fire of {} lane(s): {why}", lanes.len()));
+            .map_err(|why| format!("refused: {why}"))?;
+        if !ticket.refused.is_empty() {
+            return Err(format!("refused: {:?}", ticket.refused));
+        }
         (self.engine)
             .settle_frame(&mut ticket)
-            .unwrap_or_else(|why| panic!("{name}: the fire settles: {why}"));
-        self.ran.insert(R::ran(&mut self.engine, self.way));
-        (ticket.steps[0].readouts.iter())
+            .map_err(|why| format!("refused as it settles: {why}"))?;
+        let ran = R::ran(&mut self.engine, self.way);
+        if lanes.len() > 1 {
+            self.late |= R::late(&mut self.engine);
+            if lanes.iter().any(|lane| lane.rows > 1) {
+                self.ran.insert(ran);
+            }
+        }
+        Ok((ticket.steps[0].readouts.iter())
             .map(|readout| readout.values.clone())
-            .collect()
+            .collect())
     }
 }
 
@@ -274,52 +323,89 @@ fn picture(lane: u32, rows: u32, draw: u32) -> StepMedia {
     }
 }
 
-/// The parts of `got` that stand past [`BAR`] from `want`, rows of `widths`
-/// side by side, `rows` of them.
-fn apart(widths: &[u32], rows: u32, got: &[f32], want: &[f32]) -> Vec<String> {
-    let width = widths.iter().sum::<u32>() as usize;
-    // Two empty readouts agree, and compare nothing.
-    assert_eq!(
-        want.len(),
-        rows as usize * width,
-        "alone, a lane reads out every row it fires"
-    );
-    assert_eq!(got.len(), want.len(), "the rows read out");
-    assert!(
-        want.iter().all(|v| v.is_finite()),
-        "alone, a lane is finite"
-    );
-    let mut out = Vec::new();
-    let mut first = 0;
-    for (part, &wide) in widths.iter().enumerate() {
-        let of = |rows: &[f32]| -> Vec<Vec<f32>> {
-            (rows.chunks(width))
-                .map(|row| row[first..first + wide as usize].to_vec())
-                .collect()
-        };
-        let (got, want) = (of(got), of(want));
-        let most = (want.iter().flatten()).fold(0f32, |m, v| m.max(v.abs()));
-        for (row, (got, want)) in got.iter().zip(&want).enumerate() {
-            let off = (got.iter().zip(want))
-                .map(|(a, b)| (a - b).abs())
-                .fold(
-                    0f32,
-                    |m, v| if v.is_nan() { f32::INFINITY } else { m.max(v) },
-                );
-            if off > most * BAR {
-                out.push(format!(
-                    "part {part} row {row}: {off} off, the largest {most}"
-                ));
-            }
-        }
-        first += wide as usize;
-    }
-    out
+/// What a case's fires compared.
+struct Compared {
+    /// Each part's columns, side by side in a row.
+    widths: Vec<u32>,
+    /// Each part's least and largest value, a lane alone.
+    spread: Vec<[f32; 2]>,
+    values: usize,
 }
 
-/// Every pair of `case` one way: what stood apart, and the paths taken.
-fn run<R: Rig>(case: &Case, way: usize, wrong: &mut Vec<String>) -> BTreeSet<Ran> {
-    let (trace, widths) = case.trace(R::PLATFORM);
+impl Compared {
+    /// The parts of `got` that stand past [`BAR`] from `want`, `rows` rows.
+    fn apart(&mut self, rows: u32, got: &[f32], want: &[f32]) -> Vec<String> {
+        let width = self.widths.iter().sum::<u32>() as usize;
+        // Two empty readouts agree, and compare nothing.
+        for (who, read) in [("alone", want), ("together", got)] {
+            if read.len() != rows as usize * width {
+                return vec![format!(
+                    "{who}, {} values read out of {rows} rows of {width}",
+                    read.len()
+                )];
+            }
+        }
+        if want.iter().any(|v| !v.is_finite()) {
+            return vec!["alone, a row is not finite".to_string()];
+        }
+        self.values += want.len();
+        let mut out = Vec::new();
+        let mut first = 0;
+        for (part, (&wide, spread)) in self.widths.iter().zip(&mut self.spread).enumerate() {
+            let cut = first..first + wide as usize;
+            first = cut.end;
+            let of = |rows: &[f32]| -> Vec<Vec<f32>> {
+                (rows.chunks(width))
+                    .map(|row| row[cut.clone()].to_vec())
+                    .collect()
+            };
+            let (got, want) = (of(got), of(want));
+            for &v in want.iter().flatten() {
+                *spread = [spread[0].min(v), spread[1].max(v)];
+            }
+            let most = (want.iter().flatten()).fold(0f32, |m, v| m.max(v.abs()));
+            for (row, (got, want)) in got.iter().zip(&want).enumerate() {
+                let off = (got.iter().zip(want))
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(
+                        0f32,
+                        |m, v| if v.is_nan() { f32::INFINITY } else { m.max(v) },
+                    );
+                if off > most * BAR {
+                    out.push(format!(
+                        "part {part} row {row}: {off} off, the largest {most}"
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// What of the case could have shown no fault.
+    fn hollow(&self) -> Vec<String> {
+        let same = |(part, [least, most]): (usize, &[f32; 2])| {
+            (least >= most).then(|| format!("part {part} is {most} in every row of every lane"))
+        };
+        (self.spread.iter().enumerate())
+            .filter_map(same)
+            .chain((self.values == 0).then(|| "nothing was compared".to_string()))
+            .collect()
+    }
+}
+
+/// What a case's fires took.
+#[derive(Default)]
+struct Took {
+    /// The paths of its fires of several lanes and rows.
+    ran: BTreeSet<Ran>,
+    /// Whether a class was launched behind another as a kept body holds it.
+    late: bool,
+    values: usize,
+}
+
+/// Every pair of `case` one way: what stood apart, into `wrong`.
+fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> Took {
+    let (trace, widths) = case.trace(R::PLATFORM, laid);
     let dir = std::env::temp_dir().join(format!(
         "pie-paired-{:?}-{}",
         R::PLATFORM,
@@ -329,43 +415,45 @@ fn run<R: Rig>(case: &Case, way: usize, wrong: &mut Vec<String>) -> BTreeSet<Ran
     let path = dir.join("paired.zt");
     write(&path, &trace);
     let mut engine = R::open(way);
-    let clips = case.brings == Brings::Clip;
+    let clips = matches!(case.brings, Brings::Clip | Brings::ClipApart);
     let pictures = case.brings == Brings::Picture;
-    let loaded = engine
-        .load(LoadRequest {
-            trace: trace.clone(),
-            checkpoint: Checkpoint::Path(path),
-            budgets: Budgets {
-                max_lanes: LANES,
-                max_tokens: 16,
-                buckets: vec![16],
-                page_size: PAGE,
-                max_context: CONTEXT,
-                slots: 2 * LANES,
-                max_patches: pictures.then_some(16 * MERGE * MERGE),
-                max_images: pictures.then_some(LANES),
-                max_voxels: clips.then_some(256),
-                max_clips: clips.then_some(LANES),
-                ..Budgets::default()
-            },
-            residency: Residency {
-                device: R::device(),
-                ..Residency::default()
-            },
-            ordinal: 0,
-            frames_in_flight: 1,
-            steps: Default::default(),
-            contract: None,
-        })
-        .unwrap_or_else(|why| panic!("{}: the load: {why}", case.name));
+    let loaded = engine.load(LoadRequest {
+        trace: trace.clone(),
+        checkpoint: Checkpoint::Path(path),
+        budgets: Budgets {
+            max_lanes: LANES,
+            max_tokens: ROWS,
+            buckets: vec![16, ROWS],
+            page_size: PAGE,
+            max_context: CONTEXT,
+            slots: 2 * LANES,
+            max_patches: pictures.then_some(ROWS * MERGE * MERGE),
+            max_images: pictures.then_some(LANES),
+            max_voxels: clips.then_some(256),
+            max_clips: clips.then_some(LANES),
+            ..Budgets::default()
+        },
+        residency: Residency {
+            device: R::device(),
+            ..Residency::default()
+        },
+        ordinal: 0,
+        frames_in_flight: 1,
+        steps: Default::default(),
+        contract: None,
+    });
+    let loaded = match loaded {
+        Ok(loaded) => loaded,
+        Err(why) => {
+            wrong.push(format!(
+                "{} {laid:?} (way {way}): the load refused: {why}",
+                case.name
+            ));
+            return Took::default();
+        }
+    };
     R::loaded(&mut engine, way);
-    let mut facts = loaded.caps.chunks.clone();
-    if case.keeps != Keeps::Nothing {
-        let segments = facts.segments.committed.max(1);
-        let pool = engine.pool().expect("the engine keeps a pool");
-        pool.commit(segments).expect("the first segment commits");
-        facts.segments.committed = segments;
-    }
+    let facts = &loaded.caps.chunks;
     // An engine starts at its least rung; the table's fires want its widest.
     if let [(least, _), .., (widest, _)] = facts.act_chunks[..] {
         let pool = engine.pool().expect("the engine keeps a pool");
@@ -380,7 +468,13 @@ fn run<R: Rig>(case: &Case, way: usize, wrong: &mut Vec<String>) -> BTreeSet<Ran
                 fixed: Vec::new(),
             })
             .collect(),
-        Keeps::Kv | Keeps::Record => sets(&facts, 2 * LANES),
+        Keeps::Kv | Keeps::Record => {
+            let (sets, segments) = sets(facts, 2 * LANES);
+            let pool = engine.pool().expect("the engine keeps a pool");
+            pool.commit(segments.max(facts.segments.committed))
+                .expect("the sets' segments commit");
+            sets
+        }
     };
     let mut fires = Fires::<R> {
         case,
@@ -388,7 +482,15 @@ fn run<R: Rig>(case: &Case, way: usize, wrong: &mut Vec<String>) -> BTreeSet<Ran
         engine,
         way,
         sets,
+        windowed: !facts.windowed.is_empty(),
+        laid,
         ran: BTreeSet::new(),
+        late: false,
+    };
+    let mut compared = Compared {
+        spread: vec![[f32::INFINITY, f32::NEG_INFINITY]; widths.len()],
+        widths,
+        values: 0,
     };
     // Twice over, so what the first round kept serves the second.
     for round in 0..2u32 {
@@ -401,10 +503,12 @@ fn run<R: Rig>(case: &Case, way: usize, wrong: &mut Vec<String>) -> BTreeSet<Ran
                     draw: 1 + round * 100 + at * 10 + set as u32,
                     held,
                     rows,
+                    twin: false,
                 })
                 .collect();
             let twin = |lane: &Fired| Fired {
                 set: lane.set + LANES as usize,
+                twin: true,
                 ..*lane
             };
             let keeps = case.keeps != Keeps::Nothing;
@@ -414,20 +518,43 @@ fn run<R: Rig>(case: &Case, way: usize, wrong: &mut Vec<String>) -> BTreeSet<Ran
                     rows: lane.held,
                     ..*lane
                 };
-                fires.fire(&[history]);
-                fires.fire(&[twin(&history)]);
-            }
-            let mut check = |fires: &mut Fires<'_, R>, lanes: &[Fired], what: &str| {
-                let alone: Vec<Vec<f32>> = (lanes.iter())
-                    .map(|lane| fires.fire(&[twin(lane)]).swap_remove(0))
-                    .collect();
-                let together = fires.fire(lanes);
-                for (lane, (got, want)) in together.iter().zip(&alone).enumerate() {
-                    for found in apart(&widths, lanes[lane].rows, got, want) {
+                for history in [history, twin(&history)] {
+                    if let Err(why) = fires.fire(&[history]) {
                         wrong.push(format!(
-                            "{} (way {way}, round {round}, mix {at}, {what}) lane {lane}: {found}",
-                            case.name
+                            "{} {laid:?} (way {way}): {} rows alone {why}",
+                            case.name, history.rows
                         ));
+                    }
+                }
+            }
+            let mut check = |fires: &mut Fires<'_, R>, lanes: &[Fired], when: &str| {
+                let mut say = |what: String| {
+                    wrong.push(format!(
+                        "{} {laid:?} (way {way}, round {round}, mix {at}, {when}) {what}",
+                        case.name
+                    ));
+                };
+                let mut alone: Vec<Vec<f32>> = Vec::new();
+                for lane in lanes {
+                    match fires.fire(&[twin(lane)]) {
+                        Ok(mut rows) => alone.push(rows.swap_remove(0)),
+                        Err(why) => return say(format!("alone {why}")),
+                    }
+                }
+                let together = match fires.fire(lanes) {
+                    Ok(together) => together,
+                    Err(why) => return say(format!("together {why}")),
+                };
+                if together.len() != lanes.len() {
+                    say(format!(
+                        "{} lanes read out of {}",
+                        together.len(),
+                        lanes.len()
+                    ));
+                }
+                for (lane, (got, want)) in together.iter().zip(&alone).enumerate() {
+                    for found in compared.apart(lanes[lane].rows, got, want) {
+                        say(format!("lane {lane}: {found}"));
                     }
                 }
             };
@@ -445,9 +572,29 @@ fn run<R: Rig>(case: &Case, way: usize, wrong: &mut Vec<String>) -> BTreeSet<Ran
         }
     }
     let ran = std::mem::take(&mut fires.ran);
+    let late = fires.late;
     drop(fires);
     let _ = std::fs::remove_dir_all(&dir);
-    ran
+    for hollow in compared.hollow() {
+        wrong.push(format!("{} {laid:?} (way {way}): {hollow}", case.name));
+    }
+    Took {
+        ran,
+        late,
+        values: compared.values,
+    }
+}
+
+/// [`run`], a panic of it a line among the others, which still run.
+fn caught<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> Took {
+    let fired = AssertUnwindSafe(|| run::<R>(case, laid, way, wrong));
+    catch_unwind(fired).unwrap_or_else(|why| {
+        let why = (why.downcast_ref::<String>().map(String::as_str))
+            .or_else(|| why.downcast_ref::<&str>().copied())
+            .unwrap_or("a panic of no message");
+        wrong.push(format!("{} {laid:?} (way {way}): {why}", case.name));
+        Took::default()
+    })
 }
 
 /// Fires the table's cases, those whose names hold `PIE_PAIRED` where it is
@@ -456,6 +603,7 @@ pub fn fire_all<R: Rig>() {
     let only = std::env::var("PIE_PAIRED").ok();
     let mut wrong = Vec::new();
     let mut ran = BTreeSet::new();
+    let mut asked = 0;
     for case in CASES {
         if only
             .as_ref()
@@ -463,27 +611,58 @@ pub fn fire_all<R: Rig>() {
         {
             continue;
         }
+        asked += 1;
         if let Some(op) = R::LACKS.iter().find(|op| case.holds(op, R::PLATFORM)) {
             eprintln!("{}: passed over, no `{op}` here", case.name);
             continue;
         }
+        let mut own = BTreeSet::new();
         for way in 0..R::WAYS {
-            // A case that panics is a line among the others, which still run.
-            let fired = AssertUnwindSafe(|| run::<R>(case, way, &mut wrong));
-            let took = match catch_unwind(fired) {
-                Ok(took) => took,
-                Err(why) => {
-                    let why = (why.downcast_ref::<String>().map(String::as_str))
-                        .or_else(|| why.downcast_ref::<&str>().copied())
-                        .unwrap_or("a panic of no message");
-                    wrong.push(format!("{} (way {way}): {why}", case.name));
-                    continue;
-                }
-            };
-            eprintln!("{} (way {way}): {took:?}", case.name);
-            ran.extend(took);
+            let took = caught::<R>(case, Laid::Apart, way, &mut wrong);
+            eprintln!(
+                "{} (way {way}): {} values, {:?}{}",
+                case.name,
+                took.values,
+                took.ran,
+                if took.late { ", kept late" } else { "" }
+            );
+            own.extend(took.ran);
+        }
+        for path in R::PATHS.iter().filter(|path| !own.contains(path)) {
+            eprintln!("{}: no fire of it ran {path:?}", case.name);
+        }
+        ran.extend(own);
+        if R::ALONE.is_empty() {
+            continue;
+        }
+        let parts = case.trace(R::PLATFORM, Laid::Apart).1.len();
+        for part in 0..parts {
+            let mut late = false;
+            for &way in R::ALONE {
+                let took = caught::<R>(case, Laid::Alone(part), way, &mut wrong);
+                eprintln!(
+                    "{} part {part} alone (way {way}): {} values, {:?}{}",
+                    case.name,
+                    took.values,
+                    took.ran,
+                    if took.late {
+                        ", kept late"
+                    } else {
+                        ", NEVER kept late"
+                    }
+                );
+                late |= took.late;
+            }
+            let must = |(name, at): &(&str, usize)| *at == part && case.name.contains(name);
+            if !late && R::LATE.iter().any(must) {
+                wrong.push(format!(
+                    "{} part {part}: no fire kept it behind another class's rows",
+                    case.name
+                ));
+            }
         }
     }
+    assert!(asked > 0, "no case's name holds {only:?}");
     assert!(
         wrong.is_empty(),
         "{} rows apart or cases refused:\n{}",

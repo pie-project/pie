@@ -2814,6 +2814,8 @@ impl Shell {
                     }
                 });
         let bodied = bodied && readouts_fit && lanes_fit;
+        #[cfg(feature = "test-pins")]
+        record::laid::note(bodied, &admits, &windows);
         let readout_live = readout_rows.len() as u32;
         if bodied {
             readout_rows.resize(readout_ceiling as usize, 0);

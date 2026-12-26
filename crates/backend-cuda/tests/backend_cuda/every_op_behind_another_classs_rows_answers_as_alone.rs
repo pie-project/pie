@@ -36,7 +36,7 @@ impl Rig for Cuda {
         engine::Allowance::default()
     }
 
-    fn ran(engine: &mut Self::Engine, way: usize) -> Ran {
+    fn ran(engine: &mut Self::Engine, _way: usize) -> Ran {
         let hits = engine
             .shell()
             .expect("a loaded engine")
@@ -44,11 +44,19 @@ impl Rig for Cuda {
             .tally
             .hits;
         let replayed = hits > HITS.replace(hits);
-        match WAYS[way] {
-            Graphs::Off => Ran::Plain,
-            _ if replayed => Ran::Replayed,
-            _ => Ran::Bodied,
+        match backend_cuda::record::laid::last() {
+            Some(_) if replayed => Ran::Replayed,
+            Some(_) => Ran::Bodied,
+            None => Ran::Plain,
         }
+    }
+
+    const ALONE: &'static [usize] = &[2];
+    const LATE: &'static [(&'static str, usize)] =
+        &[("a selected attention", 0), ("argmax", 0), ("argmax", 2)];
+
+    fn late(_engine: &mut Self::Engine) -> bool {
+        backend_cuda::record::laid::last() == Some(true)
     }
 }
 

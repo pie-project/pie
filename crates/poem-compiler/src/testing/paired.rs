@@ -7,6 +7,10 @@
 //! [`CASES`] is held to the IR's ops: one with no case and no reason in
 //! [`UNPAIRED`] fails [`uncovered`]'s test.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use poem::ops::{attn, conv, elemwise, gather, linear, sampling, ssm};
 use poem::{
     Dtype, ForwardHybrid, IndexScore, Input, InputAxis, Platform, Request, StateRows, Trace, Value,
@@ -42,6 +46,9 @@ pub enum Brings {
     Tokens,
     /// A clip of [`PATCH`] voxels a token row, one channel each, f32.
     Clip,
+    /// A clip of one voxel a token row, which no token row reads: alone, the
+    /// lane brings a longer one, so only there do its axes lie apart.
+    ClipApart,
     /// A picture of `MERGE x MERGE` patches a token row.
     Picture,
 }
@@ -65,10 +72,32 @@ pub struct Case {
     body: fn(&Class) -> Vec<Value>,
 }
 
+/// How a case's program is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Laid {
+    /// Each class its own maths from its tokens on: every weight its own,
+    /// every op a class's.
+    Apart,
+    /// What the ops read is made over the whole fire, and one part's ops
+    /// alone are each class's own. An engine that keeps what it launches
+    /// keeps a class's rows where every op beside them finds its own: the
+    /// tables, products and appends of [`Laid::Apart`] do not, and the ops
+    /// among them are then walked whatever class lies ahead.
+    Alone(usize),
+}
+
 /// One class's side of a program: its rows, and weights of its own name.
 pub struct Class {
     inputs: Input,
     name: &'static str,
+    /// What the classes read together, where they do.
+    fire: Option<Rc<Fire>>,
+}
+
+/// The rows of both classes, and what was made over them, by name.
+struct Fire {
+    whole: Class,
+    made: RefCell<BTreeMap<String, Vec<Value>>>,
 }
 
 impl Class {
@@ -81,33 +110,67 @@ impl Class {
         self.weight(name, &[out, inner], Dtype::Bf16)
     }
 
+    /// What `make` makes under `name`: the class's own, or this class's rows
+    /// of what both read, made once.
+    fn read(&self, name: &str, make: impl Fn(&Class) -> Vec<Value>) -> Vec<Value> {
+        let Some(fire) = &self.fire else {
+            return make(self);
+        };
+        let held = fire.made.borrow().get(name).cloned();
+        let held = held.unwrap_or_else(|| {
+            let made = make(&fire.whole);
+            fire.made
+                .borrow_mut()
+                .insert(name.to_string(), made.clone());
+            made
+        });
+        (held.iter())
+            .map(|value| value.on(fact::switch_is("class", self.name)))
+            .collect()
+    }
+
     /// `out` columns of the lane's tokens, from a table of the name's own.
     fn row(&self, name: &str, out: u32) -> Value {
-        gather::embed(&self.inputs.tokens(), &self.w(name, VOCAB, out), VOCAB)
+        let row = self.read(&format!("row {name} {out}"), |c| {
+            let table = c.w(name, VOCAB, out);
+            vec![gather::embed(&c.inputs.tokens(), &table, VOCAB)]
+        });
+        row[0].clone()
     }
 
     /// As [`Self::row`], through a product: a value an op may take in place.
     fn turned(&self, name: &str, out: u32) -> Value {
-        linear::matmul(&self.row("x", W), &self.w(name, out, W))
+        let turned = self.read(&format!("turned {name} {out}"), |c| {
+            vec![linear::matmul(&c.row("x", W), &c.w(name, out, W))]
+        });
+        turned[0].clone()
     }
 
-    fn append(&self, kv: &str, k: &Value, v: Option<&Value>) {
-        attn::kv_append(
-            k,
-            v,
-            self.inputs.kv(kv),
-            &self.inputs.write_page(kv),
-            &self.inputs.write_offset(kv),
-        );
+    /// Files the rows' keys `k` columns wide under `kv`, and their values
+    /// `v` wide where it holds any.
+    fn append(&self, kv: &str, k: u32, v: Option<u32>) {
+        self.read(&format!("append {kv}"), |c| {
+            attn::kv_append(
+                &c.turned("k", k),
+                v.map(|v| c.turned("v", v)).as_ref(),
+                c.inputs.kv(kv),
+                &c.inputs.write_page(kv),
+                &c.inputs.write_offset(kv),
+            );
+            Vec::new()
+        });
     }
 
     /// The class's clip at `width` channels.
     fn clip(&self, width: u32) -> Value {
-        let x = self
-            .inputs
-            .input(self.name, Dtype::F32, InputAxis::Voxel, 1, None);
-        let x = elemwise::cast(&x, Dtype::Bf16);
-        linear::matmul(&x, &self.w("lift", width, 1))
+        let clip = self.read("clip", |c| {
+            let x = c
+                .inputs
+                .input(c.name, Dtype::F32, InputAxis::Voxel, 1, None);
+            let x = elemwise::cast(&x, Dtype::Bf16);
+            vec![linear::matmul(&x, &c.w("lift", width, 1))]
+        });
+        clip[0].clone()
     }
 
     /// Voxel rows of the input grid, a token row each patch of them.
@@ -120,6 +183,29 @@ impl Class {
             &self.inputs.token_grid(PATCH),
         )
     }
+}
+
+/// The keys behind a drafted block's last that its rows read.
+const SUNK: u32 = 8;
+
+/// A drafted block's attention: each row reads the window that ends at its
+/// lane's last key, wherever its own lies.
+fn sunk(c: &Class) -> Vec<Value> {
+    let i = &c.inputs;
+    let (heads, head) = (64, 512);
+    c.append("kv", head, None);
+    let ends = attn::kv_ends(&i.request_of_token(), i.kv("kv"));
+    let sunk = attn::window_sink(
+        &c.turned("q", heads * head),
+        &ends,
+        &i.request_of_token(),
+        i.kv("kv"),
+        &c.weight("sink", &[heads], Dtype::F32),
+        SUNK,
+        head,
+        1.0 / (head as f32).sqrt(),
+    );
+    vec![ends, sunk]
 }
 
 /// A number a row as a column of its own, f32.
@@ -411,7 +497,7 @@ pub const CASES: &[Case] = &[
         body: |c| {
             let i = &c.inputs;
             let q = c.turned("q", PLANE);
-            c.append("kv", &c.turned("k", PLANE), Some(&c.turned("v", PLANE)));
+            c.append("kv", PLANE, Some(PLANE));
             let read = |window| {
                 attn::attend(
                     &q, i, "kv", HEADS, HEADS, HEAD, SCALE, window, None, None, false, None, None,
@@ -430,23 +516,18 @@ pub const CASES: &[Case] = &[
         states: |spec| {
             spec.kv("kv", Dtype::Bf16, [512], 512);
         },
-        body: |c| {
-            let i = &c.inputs;
-            let (heads, head) = (64, 512);
-            c.append("kv", &c.turned("kv", head), None);
-            let ends = attn::kv_ends(&i.request_of_token(), i.kv("kv"));
-            let sunk = attn::window_sink(
-                &c.turned("q", heads * head),
-                &ends,
-                &i.request_of_token(),
-                i.kv("kv"),
-                &c.weight("sink", &[heads], Dtype::F32),
-                8,
-                head,
-                1.0 / (head as f32).sqrt(),
-            );
-            vec![ends, sunk]
+        body: sunk,
+        ..TOKENS
+    },
+    // The same keys kept as far as they are read: their page table still
+    // tells each lane's end.
+    Case {
+        name: "window_sink, kv_ends over a window's rings",
+        keeps: Keeps::Kv,
+        states: |spec| {
+            spec.kv("kv", Dtype::Bf16, [512], 512).window(SUNK);
         },
+        body: sunk,
         ..TOKENS
     },
     Case {
@@ -456,23 +537,26 @@ pub const CASES: &[Case] = &[
         body: |c| {
             let i = &c.inputs;
             let q = c.turned("q", PLANE);
-            c.append("kv", &c.turned("k", PLANE), Some(&c.turned("v", PLANE)));
-            let keys = i.kv("keys");
-            let (page, offset) = (i.write_page("keys"), i.write_offset("keys"));
-            attn::index_kv_append(&c.turned("key", HEAD), keys, &page, &offset);
-            let (at, lane, _) = attn::pool_boundary(&i.positions(), &i.row_valid(), RATIO);
-            let mean = attn::index_block_mean(&at, &lane, keys, HEAD, RATIO, Dtype::Bf16);
-            attn::pool_kv_append(&mean, &at, &lane, keys, &page, &offset);
-            let picked = attn::index_topk(
-                &c.turned("iq", PLANE),
-                None,
-                keys,
-                HEADS,
-                HEAD,
-                2,
-                RATIO,
-                IndexScore::Pooled,
-            );
+            c.append("kv", PLANE, Some(PLANE));
+            let picked = c.read("picked", |c| {
+                let i = &c.inputs;
+                let keys = i.kv("keys");
+                let (page, offset) = (i.write_page("keys"), i.write_offset("keys"));
+                attn::index_kv_append(&c.turned("key", HEAD), keys, &page, &offset);
+                let (at, lane, _) = attn::pool_boundary(&i.positions(), &i.row_valid(), RATIO);
+                let mean = attn::index_block_mean(&at, &lane, keys, HEAD, RATIO, Dtype::Bf16);
+                attn::pool_kv_append(&mean, &at, &lane, keys, &page, &offset);
+                vec![attn::index_topk(
+                    &c.turned("iq", PLANE),
+                    None,
+                    keys,
+                    HEADS,
+                    HEAD,
+                    2,
+                    RATIO,
+                    IndexScore::Pooled,
+                )]
+            });
             let read = attn::attend(
                 &q,
                 i,
@@ -485,12 +569,12 @@ pub const CASES: &[Case] = &[
                 None,
                 None,
                 false,
-                Some(&picked),
+                Some(&picked[0]),
                 Some(RATIO),
                 false,
                 false,
             );
-            vec![read, elemwise::cast(&picked, Dtype::F32)]
+            vec![read, picked[0].clone()]
         },
         ..TOKENS
     },
@@ -503,29 +587,33 @@ pub const CASES: &[Case] = &[
         },
         body: |c| {
             let i = &c.inputs;
-            let keys = i.kv("keys");
-            let (page, offset) = (i.write_page("keys"), i.write_offset("keys"));
-            attn::pool_state_write(
-                // At this ratio an entry gathers its own block and the one
-                // before it, each from a half of the columns.
-                &c.turned("kv", 2 * HEAD),
-                &c.turned("score", 2 * HEAD),
-                keys,
-                &page,
-                &offset,
-                HEAD,
-                RATIO,
-            );
-            let (at, lane, _) = attn::pool_boundary(&i.positions(), &i.row_valid(), RATIO);
-            let entries = attn::pool_gather(&at, &lane, keys, None, HEAD, RATIO, Dtype::Bf16);
-            attn::pool_kv_append(
-                &entries,
-                &at,
-                &lane,
-                i.kv("pool"),
-                &i.write_page("pool"),
-                &i.write_offset("pool"),
-            );
+            c.read("filed", |c| {
+                let i = &c.inputs;
+                let keys = i.kv("keys");
+                let (page, offset) = (i.write_page("keys"), i.write_offset("keys"));
+                attn::pool_state_write(
+                    // At this ratio an entry gathers its own block and the one
+                    // before it, each from a half of the columns.
+                    &c.turned("kv", 2 * HEAD),
+                    &c.turned("score", 2 * HEAD),
+                    keys,
+                    &page,
+                    &offset,
+                    HEAD,
+                    RATIO,
+                );
+                let (at, lane, _) = attn::pool_boundary(&i.positions(), &i.row_valid(), RATIO);
+                let entries = attn::pool_gather(&at, &lane, keys, None, HEAD, RATIO, Dtype::Bf16);
+                attn::pool_kv_append(
+                    &entries,
+                    &at,
+                    &lane,
+                    i.kv("pool"),
+                    &i.write_page("pool"),
+                    &i.write_offset("pool"),
+                );
+                Vec::new()
+            });
             let (read, lse) = attn::pool_lse(
                 &c.turned("q", PLANE),
                 &i.positions(),
@@ -555,13 +643,17 @@ pub const CASES: &[Case] = &[
             let i = &c.inputs;
             let (rank, rope, nope, wide) = (PLANE, 32, 16, 16);
             let pages = i.kv("kv");
-            attn::mla_kv_append(
-                &c.turned("c", rank),
-                &c.turned("pe", rope),
-                pages,
-                &i.write_page("kv"),
-                &i.write_offset("kv"),
-            );
+            c.read("filed", |c| {
+                let i = &c.inputs;
+                attn::mla_kv_append(
+                    &c.turned("c", rank),
+                    &c.turned("pe", rope),
+                    i.kv("kv"),
+                    &i.write_page("kv"),
+                    &i.write_offset("kv"),
+                );
+                Vec::new()
+            });
             let q_b = c.turned("q", HEADS * (nope + rope));
             let (q_nope, q_pe) = attn::mla_split_q_b(&q_b, HEADS, nope, rope);
             let b = c.w("b", HEADS * (nope + wide), rank);
@@ -594,6 +686,8 @@ pub const CASES: &[Case] = &[
                 1,
                 None,
             );
+            // The rows mark how far their lane is, and read it back.
+            let _ = attn::replay_floor(&i.positions(), i.state("floor"), true);
             let floor = attn::replay_floor(&i.positions(), i.state("floor"), false);
             vec![
                 ssm::causal_conv1d(
@@ -691,6 +785,49 @@ pub const CASES: &[Case] = &[
             )]
         },
         ..TOKENS
+    },
+    // A lane's voxels lie at the rows its tokens do, and are read first: the
+    // ops after them still need their own lanes' bounds.
+    Case {
+        name: "as many tokens as voxels",
+        brings: Brings::ClipApart,
+        keeps: Keeps::Record,
+        states: |spec| {
+            kv(spec);
+            spec.state("conv", [4, u64::from(W)], Dtype::Bf16);
+        },
+        body: |c| {
+            let i = &c.inputs;
+            let plane = elemwise::cast(&elemwise::silu(&c.clip(8)), Dtype::F32);
+            poem::output(&format!("{}.plane", c.name), &plane, Some(&i.grid()));
+            c.append("kv", PLANE, Some(PLANE));
+            vec![
+                ssm::causal_conv1d(
+                    &c.turned("a", W),
+                    &c.w("taps", W, 4),
+                    None,
+                    i.state("conv"),
+                    4,
+                ),
+                attn::attend(
+                    &c.turned("q", PLANE),
+                    i,
+                    "kv",
+                    HEADS,
+                    HEADS,
+                    HEAD,
+                    SCALE,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    false,
+                    false,
+                ),
+            ]
+        },
     },
     Case {
         name: "conv3d, group_norm",
@@ -837,33 +974,51 @@ pub const UNPAIRED: &[(&str, &str)] = &[
 ];
 
 /// A case as a program, and its parts' columns as the last recording had them.
-struct Program<'a>(&'a Case, std::cell::RefCell<Vec<u32>>);
+struct Program<'a> {
+    case: &'a Case,
+    laid: Laid,
+    widths: RefCell<Vec<u32>>,
+}
 
 impl ForwardHybrid for Program<'_> {
     fn states(&self) -> StateRows {
         let mut spec = StateRows::new();
-        (self.0.states)(&mut spec);
+        (self.case.states)(&mut spec);
         spec
     }
 
     fn forward(&self, inputs: Input) {
         inputs.recorder().declare_switch("class", &CLASSES);
+        let fire = (self.laid != Laid::Apart).then(|| {
+            Rc::new(Fire {
+                whole: Class {
+                    inputs: inputs.clone(),
+                    name: "both",
+                    fire: None,
+                },
+                made: RefCell::default(),
+            })
+        });
         let arms = CLASSES.map(|name| {
-            let class = Class {
+            let parts = (self.case.body)(&Class {
                 inputs: inputs.on(fact::switch_is("class", name)),
                 name,
+                fire: fire.clone(),
+            });
+            let kept: Vec<Value> = match self.laid {
+                // The part's own type: a cast here would lie beside its op.
+                Laid::Alone(part) => vec![parts[part].clone()],
+                Laid::Apart => (parts.iter())
+                    .map(|part| elemwise::cast(part, Dtype::F32))
+                    .collect(),
             };
-            let parts: Vec<Value> = (self.0.body)(&class)
-                .iter()
-                .map(|part| elemwise::cast(part, Dtype::F32))
-                .collect();
-            *self.1.borrow_mut() = parts.iter().map(|part| part.width() as u32).collect();
-            match &parts[..] {
+            *self.widths.borrow_mut() = kept.iter().map(|part| part.width() as u32).collect();
+            match &kept[..] {
                 [one] => one.clone(),
                 parts => gather::concat_cols(&parts.iter().collect::<Vec<_>>()),
             }
         });
-        let rows = Value::merge(arms.to_vec());
+        let rows = elemwise::cast(&Value::merge(arms.to_vec()), Dtype::F32);
         poem::output(
             "logits",
             &gather::gather_rows(&rows, &inputs.readout_rows()),
@@ -876,17 +1031,21 @@ impl Case {
     /// Whether the case records the op named `op`.
     #[must_use]
     pub fn holds(&self, op: &str, platform: Platform) -> bool {
-        let (trace, _) = self.trace(platform);
+        let (trace, _) = self.trace(platform, Laid::Apart);
         trace.nodes.iter().any(|node| op_name(&node.op) == op)
     }
 
     /// The case's program, and the columns of each part side by side in its
     /// rows.
     #[must_use]
-    pub fn trace(&self, platform: Platform) -> (Trace, Vec<u32>) {
-        let program = Program(self, std::cell::RefCell::default());
+    pub fn trace(&self, platform: Platform, laid: Laid) -> (Trace, Vec<u32>) {
+        let program = Program {
+            case: self,
+            laid,
+            widths: RefCell::default(),
+        };
         let trace = poem::trace_hybrid("paired", &program, platform);
-        (trace, program.1.into_inner())
+        (trace, program.widths.into_inner())
     }
 
     /// The fact word of a lane of `class` firing `rows`.
@@ -903,7 +1062,7 @@ impl Case {
 pub fn uncovered(platform: Platform) -> Vec<&'static str> {
     let mut seen = std::collections::BTreeSet::new();
     for case in CASES {
-        let (trace, _) = case.trace(platform);
+        let (trace, _) = case.trace(platform, Laid::Apart);
         seen.extend(trace.nodes.iter().map(|node| op_name(&node.op)));
     }
     Operation::vocabulary()
