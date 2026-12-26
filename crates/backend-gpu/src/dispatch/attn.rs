@@ -315,7 +315,7 @@ impl<B: GpuApi> Run<'_, B> {
         window: Option<u32>,
         head_dim: u32,
         sm_scale: f32,
-        ratio: u32,
+        blocks: poem_ir::Blocks,
         o: poem_ir::ValueId,
     ) -> Result<(), crate::kernels_slang::Error> {
         if window.is_some() {
@@ -334,7 +334,7 @@ impl<B: GpuApi> Run<'_, B> {
             self.pool(cache),
             head_dim,
             sm_scale,
-            ratio,
+            blocks,
             self.attended(selection),
             self.attended(o),
         )
@@ -665,13 +665,6 @@ impl<B: GpuApi> Run<'_, B> {
                 None,
             ),
 
-            Attn::Paged {
-                selection: Some(_),
-                bias: None,
-                selected: Some(poem_ir::Blocks { per_head: true, .. }),
-                lse: None,
-                ..
-            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             // Bounded replay's floors are DeepSeek-V4.1's, served on CUDA.
             Attn::KvEnds { .. } | Attn::WindowSink { .. } | Attn::ReplayFloor { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
@@ -692,11 +685,7 @@ impl<B: GpuApi> Run<'_, B> {
                 sm_scale,
                 o,
                 bias: None,
-                selected:
-                    Some(poem_ir::Blocks {
-                        ratio,
-                        per_head: false,
-                    }),
+                selected: Some(blocks),
                 rel: None,
                 lse: None,
             } if self.is_decode_plan(*plan) => self.selected_attention(
@@ -708,7 +697,7 @@ impl<B: GpuApi> Run<'_, B> {
                 *window,
                 *head_dim,
                 *sm_scale,
-                *ratio,
+                *blocks,
                 *o,
             ),
             Attn::Paged {
@@ -728,11 +717,7 @@ impl<B: GpuApi> Run<'_, B> {
                 // This backend splits no prompt's rows, so a replay floor stays 0.
                 floor: _,
                 causal: true,
-                selected:
-                    Some(poem_ir::Blocks {
-                        ratio,
-                        per_head: false,
-                    }),
+                selected: Some(blocks),
                 rel: None,
                 lse: None,
             } => {
@@ -749,7 +734,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *window,
                     *head_dim,
                     *sm_scale,
-                    *ratio,
+                    *blocks,
                     *o,
                 )
             }
