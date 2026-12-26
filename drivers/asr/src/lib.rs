@@ -11,8 +11,9 @@
 //! answered in the request's
 //! `response_format` ([`format`]), or streamed as `transcript.text.delta` events where it asks. `serve`
 //! only moves these between the request and the response. A clip past the
-//! longest the model hears is heard a piece at a time ([`cut`]), or, by a
-//! model that times its segments, a window at a time ([`windows`]).
+//! longest the model hears is heard a piece at a time ([`cut`]), or, where
+//! its segments are asked of a model that times them, a window at a time
+//! ([`windows`]).
 //!
 //! The route's args: `max_tokens`, the most a pass of a transcript writes
 //! (by default the model's `meta.transcribe.cap`); `chunks_a_pass`, the log-mel
@@ -168,7 +169,7 @@ async fn answer(
         let span = cut::Span::bound(program.seated_seconds(&clip), context_bound)?;
         let read = |start: usize, len: usize| clip.samples(start as u32, len as u32);
         let pieces = match &span {
-            _ if program.follows(&clip, wanted) => vec![whole.clone()],
+            _ if program.follows(wanted) => vec![whole.clone()],
             Some(span) => span.pieces(whole.len(), read)?,
             None => vec![whole.clone()],
         };
