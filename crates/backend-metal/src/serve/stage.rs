@@ -2002,6 +2002,39 @@ impl Shell {
             });
         }
         let slots = self.arena.fire_slots(&self.handles, fire)?;
+        if self.warming || cfg!(debug_assertions) {
+            use poem_exec::fire::{cells, reach::Readouts};
+            cells::Fire {
+                trace: &self.trace,
+                compiled: &self.compiled,
+                lanes: composition.lanes(),
+                laid: &self.laid,
+                read_out: Readouts {
+                    bounds: &readout_indptr,
+                    every: readout_indptr.last().copied().unwrap_or(0),
+                },
+                clips: &clip_starts,
+                place: &|id| {
+                    let slot = (*slots.0.get(id.0 as usize)?)?;
+                    Some(cells::Place {
+                        buffer: 0,
+                        first: self.handles.get(slot.buf)?.offset(),
+                        row_bytes: u64::from(slot.width)
+                            * poem_compiler::arena::elem_bytes(slot.dtype)?,
+                        rows: slot.rows,
+                    })
+                },
+                windows: &|region| {
+                    let runs = 0..windows.runs(region);
+                    runs.map(|run| &**windows.at(region, run)).collect()
+                },
+            }
+            .check()
+            .map_err(|why| Fault::Program {
+                at: "fire::cells",
+                why,
+            })?;
+        }
         // What the fire touches on the device: its rows of the carve, its
         // rung's planes, and the own-row chunks its windowed lanes took. The
         // rs scratch its kernels are handed is mapped once it is encoded.

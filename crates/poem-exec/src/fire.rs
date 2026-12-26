@@ -3,6 +3,7 @@ use std::fmt;
 #[cfg(test)]
 pub(crate) mod fixture;
 
+pub mod cells;
 pub mod clips;
 pub mod compose;
 pub mod descriptor;

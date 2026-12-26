@@ -3601,7 +3601,7 @@ impl Shell {
                 composition.voxel_classes(),
             ]),
             &indptr_host,
-            cfg!(debug_assertions).then(|| composition.lanes()),
+            (!self.laddered || cfg!(debug_assertions)).then(|| composition.lanes()),
         )?;
 
         let handles = &self.handles;
@@ -4041,6 +4041,41 @@ impl Shell {
             readouts,
         };
         let slots = self.slots(fire_rows);
+        let clip_starts = self.laid.0.clips().starts(&clip_boxes, composition.lanes());
+        if !self.laddered || cfg!(debug_assertions) {
+            poem_exec::fire::cells::Fire {
+                trace: &self.trace,
+                compiled: &self.compiled,
+                lanes: composition.lanes(),
+                laid: &self.laid.0,
+                read_out: reach::Readouts {
+                    bounds: &readout_indptr,
+                    every: u32::try_from(readouts).unwrap_or(u32::MAX),
+                },
+                clips: &clip_starts,
+                // (values that share a column share a handle, and no two
+                // columns bytes)
+                place: &|id| {
+                    let slot = (*slots.0.get(id.0 as usize)?)?;
+                    Some(poem_exec::fire::cells::Place {
+                        buffer: u64::from(slot.buf),
+                        first: 0,
+                        row_bytes: u64::from(slot.width)
+                            * poem_compiler::arena::elem_bytes(slot.dtype)?,
+                        rows: slot.rows,
+                    })
+                },
+                windows: &|region| {
+                    let runs = 0..windows.runs(region);
+                    runs.map(|run| &**windows.at(region, run)).collect()
+                },
+            }
+            .check()
+            .map_err(|why| Fault::Program {
+                at: "fire::cells",
+                why,
+            })?;
+        }
         let planes = self.planes(&composition, &slots, plane_rows)?;
         // The host readers' readout rows, gathered apart after the fire.
         let host = self.host_tables(&composition, &planes, &plane_layout, lanes, real);
@@ -4061,7 +4096,6 @@ impl Shell {
         let readout_spans: Vec<(u32, u32)> = (windows.all().iter())
             .map(|w| read_out.of(w.tokens.lane_offset, w.tokens.lanes))
             .collect();
-        let clip_starts = self.laid.0.clips().starts(&clip_boxes, composition.lanes());
         // (a clip's rows past its convolutions are its box's, which the
         // voxels it was fed do not tell)
         if !clip_starts.is_empty() {

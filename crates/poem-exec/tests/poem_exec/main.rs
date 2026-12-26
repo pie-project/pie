@@ -3,6 +3,7 @@
 mod a_class_reading_two_voxel_inputs_needs_both;
 mod a_clip_too_small_to_mirror_is_refused_where_its_conv_reads_it;
 mod a_decoder_over_memory_states_the_context_its_sets_take;
+mod a_fires_launches_keep_to_their_lanes;
 mod a_lane_class_holds_the_positions_its_table_does;
 mod a_lane_is_told_what_its_classes_run;
 mod a_lane_reads_its_score_planes;

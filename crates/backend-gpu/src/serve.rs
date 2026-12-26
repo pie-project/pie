@@ -9672,6 +9672,36 @@ impl<B: Serve> Shell<B> {
         let slots = self
             .span
             .slots(&self.handles, rung, fire_rows, scored, room)?;
+        if B::NAMES || self.arming || cfg!(debug_assertions) {
+            use poem_exec::fire::{cells, reach::Readouts};
+            cells::Fire {
+                trace: &self.trace,
+                compiled: &self.compiled,
+                lanes: composition.lanes(),
+                laid: &self.laid,
+                read_out: Readouts {
+                    bounds: &readout_indptr,
+                    every: u32::try_from(readouts).unwrap_or(u32::MAX),
+                },
+                clips: &clip_starts,
+                place: &|id| {
+                    let slot = (*slots.0.get(id.0 as usize)?)?;
+                    Some(cells::Place {
+                        buffer: 0,
+                        first: self.handles.get(slot.buf)?.offset(),
+                        row_bytes: u64::from(slot.width)
+                            * poem_compiler::arena::elem_bytes(slot.dtype)?,
+                        rows: slot.rows,
+                    })
+                },
+                windows: &|region| {
+                    let runs = 0..windows.runs(region);
+                    runs.map(|run| &**windows.at(region, run)).collect()
+                },
+            }
+            .check()
+            .map_err(|why| program("fire::cells", why))?;
+        }
         self.last_capture = self.capture_rows(&composition, &slots);
         let below = self.carve_below(rung)?;
         let caches = self.pools.table(
