@@ -426,6 +426,105 @@ fn the_compressed_pool_answers_the_reference() {
     );
 }
 
+/// A pool that keeps an entry every few positions, its pages that much
+/// smaller, is written, read and ranked as one a whole row a position is.
+#[test]
+fn a_packed_pool_answers_as_one_a_row_a_position() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let t = |b: u32, r: usize, w: usize, d: Dtype| Tensor::new(b, r as u32, w as u32, d);
+    let (bf, int) = (Dtype::Bf16, Dtype::I32);
+    let (heads, rows, blocks) = (3usize, 2usize, 2 * PAGE / RATIO);
+    let (table, spans) = (gpu.up_u32(&[1, 0]), gpu.up_u32(&[0, 2]));
+    let closed: Vec<i32> = (1..=blocks).map(|b| (b * RATIO - 1) as i32).collect();
+    let (at, zeros) = (gpu.up_i32(&closed), gpu.up_i32(&vec![0; blocks]));
+    let (entries, _) = gpu.up(&noise(21, blocks * HD));
+    let (q, _) = gpu.up(&noise(22, rows * heads * HD));
+    let positions = gpu.up_i32(&[15, 9]);
+    let mut answers = Vec::new();
+    for wide in [HD, HD / RATIO] {
+        let plane = t(gpu.zeros(2 * PAGE * wide), 2 * PAGE, wide, bf);
+        let (table, spans) = (t(table, 2, 1, Dtype::U32), t(spans, 2, 1, Dtype::U32));
+        let pool = KvPool::planes(
+            plane,
+            plane,
+            table,
+            spans,
+            PAGE as i32,
+            wide as u64,
+            wide as u64,
+        );
+        let (o, lse) = (gpu.zeros(rows * heads * HD), gpu.zeros(2 * rows * heads));
+        let (scores, picked) = (gpu.zeros(2 * rows * blocks), gpu.up_i32(&[-9; 4]));
+        let (asked, own) = (t(q, rows, heads * HD, bf), t(zeros, rows, 1, int));
+        let (hs, hd, ratio) = (heads as u32, HD as u32, RATIO as u32);
+        gpu.run(|c| {
+            let (at, own) = (t(at, blocks, 1, int), t(zeros, blocks, 1, int));
+            backend_gpu::kernels_slang::attn::pool::kv_append(
+                c,
+                t(entries, blocks, HD, bf),
+                at,
+                own,
+                &pool,
+                table,
+                table,
+            )
+        });
+        gpu.run(|c| {
+            backend_gpu::kernels_slang::attn::pool::attention_lse(
+                c,
+                asked,
+                t(positions, rows, 1, int),
+                own,
+                &pool,
+                ratio,
+                hs,
+                hd,
+                0.125,
+                t(o, rows, heads * HD, bf),
+                t(lse, rows, heads, Dtype::F32),
+            )
+        });
+        gpu.run(|c| {
+            backend_gpu::kernels_slang::attn::index::topk(
+                c,
+                asked,
+                None,
+                &pool,
+                t(positions, rows, 1, int),
+                own,
+                t(scores, rows, blocks, Dtype::F32),
+                hs,
+                hd,
+                2,
+                ratio,
+                false,
+                t(picked, rows, 2, int),
+            )
+        });
+        answers.push([
+            gpu.down_f32(o, rows * heads * HD / 2),
+            gpu.down_f32(lse, rows * heads),
+            gpu.down_f32(scores, rows * blocks),
+            gpu.down_f32(picked, rows * 2),
+        ]);
+    }
+    let bits = |planes: &[Vec<f32>; 4]| {
+        planes
+            .concat()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<u32>>()
+    };
+    assert!(
+        answers[0][1].iter().any(|lse| *lse != 0.0),
+        "nothing was read"
+    );
+    assert_eq!(bits(&answers[0]), bits(&answers[1]));
+}
+
 /// Two lanes each close a block whose eight rows lie in the ring in the
 /// lane's record, its buffer's slots and the fire's; the second's lineage
 /// skips four buffered rows of its set.

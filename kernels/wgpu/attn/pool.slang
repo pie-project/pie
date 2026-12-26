@@ -186,6 +186,7 @@ struct Params {
     int head_dim;
     int page_size;
     int rows;
+    int pack;
 };
 PIE_PARAMS_FIRED(9, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -194,11 +195,18 @@ PIE_POOL_VIEW(comp_kv_pages, uint, params.k_origin)
 #endif
 
 #if defined(PIE_BLOCK_MEAN) || defined(PIE_STORE)
+// The positions a row of the pool stands for: the mean's keys lie one a
+// position, the entries a store packs one every `pack`.
+#if defined(PIE_STORE)
+#define PACK params.pack
+#else
+#define PACK 1
+#endif
 // The bf16 element position `pos` of request `req`'s `width`-wide pool row
 // starts at: its page, `page_stride` words a page, then the row in it.
 uint pool_row(int req, int pos, uint width) {
     uint page = page_indices[page_indptr[uint(req)] + uint(pos / params.page_size)];
-    return page * (2u * params.page_stride) + uint(pos % params.page_size) * width;
+    return page * (2u * params.page_stride) + uint(pos % params.page_size / PACK) * width;
 }
 #endif
 
@@ -362,6 +370,7 @@ struct Params {
 #endif
     int page_size;
     float scale;
+    int pack;
 };
 PIE_PARAMS_FIRED(PIE_AFTER + 10, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -370,10 +379,11 @@ PIE_POOL_VIEW_RO(comp_kv_pages, uint, params.k_origin)
 groupshared float pool_q[POOL_HEAD_MAX];
 groupshared int pool_visible;
 
-// The bf16 element position `pos` of request `req`'s pool row starts at.
+// The bf16 element position `pos` of request `req`'s pool row starts at, its
+// pages an entry every `pack` positions.
 uint pool_row(int req, int pos, uint width) {
     uint page = page_indices[page_indptr[uint(req)] + uint(pos / params.page_size)];
-    return page * (2u * params.page_stride) + uint(pos % params.page_size) * width;
+    return page * (2u * params.page_stride) + uint(pos % params.page_size / params.pack) * width;
 }
 
 // The pooled entry step `n` reads, or -1.

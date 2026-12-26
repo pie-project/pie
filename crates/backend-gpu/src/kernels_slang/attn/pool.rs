@@ -350,6 +350,31 @@ pub fn gather(
     )
 }
 
+/// The positions an entry of `pool` stands for, each entry a `row`-wide row
+/// at its block's last position: 1, or where the pool's positions are a
+/// share of a row wide (a program that keeps an entry every few tokens) the
+/// positions its pages pack one by.
+pub(super) fn packing(op: &'static str, pool: &KvPool, row: u32) -> Result<i32, Error> {
+    if pool.seq_stride >= u64::from(row) {
+        return Ok(1);
+    }
+    let pack = u64::from(row).checked_div(pool.seq_stride).unwrap_or(0);
+    let pack = stated(op, u32::try_from(pack).unwrap_or(0))?;
+    if pack == 0
+        || pool.seq_stride * u64::from(pack.unsigned_abs()) != u64::from(row)
+        || pool.page_size % pack != 0
+    {
+        return Err(refuse(
+            op,
+            format!(
+                "a {row}-wide entry does not pack into a pool {} wide a position at {} a page",
+                pool.seq_stride, pool.page_size
+            ),
+        ));
+    }
+    Ok(pack)
+}
+
 pub fn kv_append(
     ctx: &Ctx<'_>,
     entries: Tensor,
@@ -369,6 +394,7 @@ pub fn kv_append(
     let head_dim = nonzero(OP, "the pooled entry's width", entries.width)?;
     let rows = nonzero(OP, "rows", entries.rows)?;
     let pairs = super::even_lanes(OP, "pooled entry", head_dim)?;
+    let pack = packing(OP, pool, head_dim)?;
     ctx.fire(
         Fire::at(POOL, entry).apply(Grid::of([pairs, rows, 1], [LANE_GROUP, 1, 1])),
         &[
@@ -387,6 +413,7 @@ pub fn kv_append(
             stated(OP, head_dim)?.arg(),
             pool.page_size.arg(),
             stated(OP, rows)?.arg(),
+            pack.arg(),
         ],
     )
 }
@@ -434,6 +461,7 @@ pub fn attention_lse(
     if entries.page_size <= 0 {
         return Err(refuse(OP, "the compressed cache page size is zero"));
     }
+    let pack = packing(OP, entries, head_dim)?;
     let (num_q_heads, head_dim) = reader_head(OP, heads, head_dim)?;
     let rows = nonzero(OP, "rows", o.rows)?;
     let ratio = stated(OP, nonzero(OP, "the pooling ratio", ratio)?)?;
@@ -460,6 +488,7 @@ pub fn attention_lse(
             ratio.arg(),
             entries.page_size.arg(),
             sm_scale.arg(),
+            pack.arg(),
         ],
     )
 }
@@ -499,6 +528,7 @@ pub fn attention_lse_selected(
     if entries.page_size <= 0 {
         return Err(refuse(OP, "the compressed cache page size is zero"));
     }
+    let pack = packing(OP, entries, head_dim)?;
     let (num_q_heads, head_dim) = reader_head(OP, heads, head_dim)?;
     let rows = nonzero(OP, "rows", o.rows)?;
     let ratio = nonzero(OP, "the pooling ratio", ratio)?;
@@ -546,6 +576,7 @@ pub fn attention_lse_selected(
             stated(OP, top_k)?.arg(),
             entries.page_size.arg(),
             sm_scale.arg(),
+            pack.arg(),
         ],
     )
 }
