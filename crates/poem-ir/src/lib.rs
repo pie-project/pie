@@ -52,10 +52,10 @@ pub use kernel::{
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
-    ActQuant, Attn, BinaryOp, Blocks, Chunks, Collective, CommId, Conv, ConvOut, Elemwise,
+    ActQuant, Along, Attn, BinaryOp, Blocks, Chunks, Collective, CommId, Conv, ConvOut, Elemwise,
     GateActivation, Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis, NormWeight,
-    Operation, PadMode, PixelOrder, Pooling, RaggedMask, ReduceAxis, ReduceOp, Relative, RopeForm,
-    RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, Turn, UnaryOp,
+    Operation, PadMode, PixelOrder, Pooling, RaggedMask, Reads, ReduceAxis, ReduceOp, Relative,
+    RopeForm, RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, Turn, UnaryOp,
     VoxelSegment, Yarn,
 };
 pub use packing::{packing_rowed, readout_rowed};

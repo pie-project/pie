@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
+use crate::ops::reads::{Reads, list};
 use crate::value::ValueId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -173,6 +174,34 @@ pub enum Elemwise {
         #[output]
         y: ValueId,
     },
+}
+
+impl Elemwise {
+    /// What a row of the output reads of each input.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Own, Unrowed};
+        match self {
+            Elemwise::Rope {
+                q, k, positions, ..
+            } => {
+                list(sink, Own, [*q, *positions]);
+                list(sink, Own, *k);
+            }
+            Elemwise::RelativeBucketBias { embedding, .. } => list(sink, Unrowed, [*embedding]),
+            Elemwise::Binary { x, y, .. } => list(sink, Own, [*x, *y]),
+            Elemwise::RopeAxes { x, positions, .. } => list(sink, Own, [*x, *positions]),
+            Elemwise::Unary { x, .. }
+            | Elemwise::Cast { x, .. }
+            | Elemwise::Reduce { x, .. }
+            | Elemwise::BitUnpack { x, .. } => list(sink, Own, [*x]),
+            Elemwise::Select { cond, a, b, .. } => list(sink, Own, [*cond, *a, *b]),
+            // Only how many rows there are, no row's values.
+            Elemwise::Fill { like, .. } | Elemwise::Iota { like, .. } => {
+                list(sink, Unrowed, [*like]);
+            }
+            Elemwise::Peer { x, at, .. } => list(sink, Own, [*x, *at]),
+        }
+    }
 }
 
 /// What an [`Elemwise::Binary`] computes.

@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Op;
 use crate::check::Expect;
-use crate::operands::Part;
+use crate::operands::{Operands, Part};
 use crate::ops::conv::VoxelSegment;
+use crate::ops::reads::{Along, Reads, list};
 use crate::value::ValueId;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
@@ -466,6 +467,213 @@ pub enum Attn {
 }
 
 impl Attn {
+    /// What a row of the output reads of each input.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Carried, Own, Unrowed, Whole};
+        match self {
+            Attn::Paged {
+                q,
+                plan,
+                cache,
+                mask,
+                selection,
+                bias,
+                floor,
+                ceiling,
+                causal,
+                ..
+            } => {
+                let row = if *causal && ceiling.is_none() {
+                    Carried
+                } else {
+                    Whole
+                };
+                list(sink, row, [*q]);
+                let stated = [mask, selection, bias, floor, ceiling];
+                list(sink, row, stated.into_iter().copied().flatten());
+                list(sink, Unrowed, [*plan, *cache]);
+            }
+            Attn::MlaPaged {
+                q,
+                plan,
+                q_pe,
+                selection,
+                cache,
+                ..
+            } => {
+                list(sink, Carried, [*q, *q_pe]);
+                list(sink, Carried, *selection);
+                list(sink, Unrowed, [*plan, *cache]);
+            }
+            Attn::Voxel {
+                q,
+                k,
+                v,
+                grid,
+                segment,
+                ..
+            } => {
+                let time = match segment {
+                    VoxelSegment::Frames(1) => Along::OWN,
+                    VoxelSegment::Clip | VoxelSegment::Frames(_) | VoxelSegment::Causal => {
+                        Along::All
+                    }
+                };
+                list(
+                    sink,
+                    Reads::Cells([time, Along::All, Along::All]),
+                    [*q, *k, *v],
+                );
+                list(sink, Unrowed, [*grid]);
+            }
+            Attn::Channel { q, k, v, grid, .. } => {
+                list(sink, Whole, [*q, *k, *v]);
+                list(sink, Unrowed, [*grid]);
+            }
+            Attn::MlaAbsorbQ {
+                q_nope: x, kv_b, ..
+            }
+            | Attn::MlaAbsorbOut {
+                latent: x, kv_b, ..
+            } => {
+                list(sink, Own, [*x]);
+                list(sink, Unrowed, [*kv_b]);
+            }
+            // What a plan holds, it holds a lane, no row.
+            Attn::Plan {
+                kv_indptr,
+                kv_indices,
+                last_page_len,
+                kv_len,
+                ..
+            }
+            | Attn::MlaPlan {
+                kv_indptr,
+                kv_indices,
+                last_page_len,
+                kv_len,
+                ..
+            } => list(
+                sink,
+                Unrowed,
+                [*kv_indptr, *kv_indices, *last_page_len, *kv_len],
+            ),
+            // The rows an append writes, each from its own.
+            Attn::KvAppend {
+                k,
+                v,
+                cache,
+                write_page,
+                write_offset,
+            } => {
+                list(sink, Own, [*k, *write_page, *write_offset]);
+                list(sink, Own, *v);
+                list(sink, Unrowed, [*cache]);
+            }
+            Attn::MlaKvAppend {
+                kv_c,
+                k_pe,
+                cache,
+                write_page,
+                write_offset,
+            } => {
+                list(sink, Own, [*kv_c, *write_page, *write_offset]);
+                list(sink, Own, *k_pe);
+                list(sink, Unrowed, [*cache]);
+            }
+            Attn::PoolStateWrite {
+                kv,
+                score,
+                pages,
+                write_page,
+                write_offset,
+                ..
+            } => {
+                list(sink, Own, [*kv, *score, *write_page, *write_offset]);
+                list(sink, Unrowed, [*pages]);
+            }
+            Attn::IndexTopk {
+                q, keys, weights, ..
+            } => {
+                list(sink, Carried, [*q]);
+                list(sink, Carried, *weights);
+                list(sink, Unrowed, [*keys]);
+            }
+            Attn::IndexBlockMean {
+                boundary_pos,
+                boundary_req,
+                keys,
+                ..
+            } => {
+                list(sink, Carried, [*boundary_pos, *boundary_req]);
+                list(sink, Unrowed, [*keys]);
+            }
+            Attn::PoolBoundary {
+                positions,
+                row_valid,
+                ..
+            } => list(sink, Own, [*positions, *row_valid]),
+            Attn::PoolGather {
+                boundary_pos,
+                boundary_req,
+                pages,
+                ape,
+                ..
+            } => {
+                list(sink, Carried, [*boundary_pos, *boundary_req]);
+                list(sink, Unrowed, [*pages]);
+                list(sink, Unrowed, *ape);
+            }
+            Attn::PoolKvAppend {
+                entries,
+                boundary_pos,
+                boundary_req,
+                pool,
+                write_page,
+                write_offset,
+            } => {
+                let rows = [
+                    *entries,
+                    *boundary_pos,
+                    *boundary_req,
+                    *write_page,
+                    *write_offset,
+                ];
+                list(sink, Carried, rows);
+                list(sink, Unrowed, [*pool]);
+            }
+            Attn::PoolLse {
+                q,
+                positions,
+                request_of_token,
+                selection,
+                entries,
+                ..
+            } => {
+                list(sink, Carried, [*q, *positions, *request_of_token]);
+                list(sink, Carried, *selection);
+                list(sink, Unrowed, [*entries]);
+            }
+            Attn::ReplayFloor {
+                positions, state, ..
+            } => {
+                list(sink, Carried, [*positions]);
+                list(sink, Unrowed, [*state]);
+            }
+            Attn::Dense { .. }
+            | Attn::Ragged { .. }
+            | Attn::RelPos { .. }
+            | Attn::ScoreCapture { .. }
+            | Attn::ScorePages { .. }
+            | Attn::KvEnds { .. }
+            | Attn::WindowSink { .. } => {
+                let mut ins = Vec::new();
+                self.inputs(&mut ins);
+                list(sink, Whole, ins);
+            }
+        }
+    }
+
     /// Whether the op names a row's request by its lane in the fire and
     /// looks it up in the whole fire's tables (`request_of_token`, or a
     /// table made of it: `attn.pool_boundary`'s `boundary_req`). A gathered

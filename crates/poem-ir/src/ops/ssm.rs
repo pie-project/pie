@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
+use crate::ops::reads::{Reads, list};
 use crate::value::ValueId;
 
 /// Epilogue applied to a [`Ssm::CausalConv1d`] output.
@@ -150,4 +151,66 @@ pub enum Ssm {
         #[output]
         y: ValueId,
     },
+}
+
+impl Ssm {
+    /// What a row of the output reads of each input.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Carried, Unrowed, Whole};
+        match self {
+            Ssm::CausalConv1d {
+                x,
+                weight,
+                state,
+                bias,
+                coeff,
+                ..
+            } => {
+                list(sink, Carried, [*x]);
+                list(sink, Carried, *coeff);
+                list(sink, Unrowed, [*weight, *state]);
+                list(sink, Unrowed, *bias);
+            }
+            Ssm::DynConv { x, coeff, base, .. } => {
+                list(sink, Whole, [*x, *coeff]);
+                list(sink, Unrowed, [*base]);
+            }
+            Ssm::GatedDelta {
+                qkv,
+                z,
+                gates,
+                state,
+                ..
+            } => {
+                list(sink, Carried, [*qkv, *z, *gates]);
+                list(sink, Unrowed, [*state]);
+            }
+            Ssm::Kda {
+                mixed,
+                f,
+                b,
+                dt_bias,
+                a_log,
+                state,
+                ..
+            } => {
+                list(sink, Carried, [*mixed, *f, *b]);
+                list(sink, Unrowed, [*dt_bias, *a_log, *state]);
+            }
+            Ssm::Mamba2 {
+                xbc,
+                dt,
+                z,
+                a_log,
+                dt_bias,
+                d,
+                norm,
+                state,
+                ..
+            } => {
+                list(sink, Carried, [*xbc, *dt, *z]);
+                list(sink, Unrowed, [*a_log, *dt_bias, *d, *norm, *state]);
+            }
+        }
+    }
 }
