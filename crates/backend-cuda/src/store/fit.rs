@@ -110,6 +110,21 @@ pub(super) fn weights_claim(least: u32, weight_chunks: u64, chunk: u64, unit: u6
         .saturating_sub(backed(least, chunk, unit))
 }
 
+/// What a load the card is short of can be served by, as its refusal says
+/// it: one reading voxels (a picture's or a clip's) takes its room by their
+/// rows, and the context is only its text's.
+pub(crate) const fn shorter(voxels: bool) -> &'static str {
+    if voxels {
+        "Raise `[engine.memory] budget_device`, serve a smaller size of the model or a \
+         quantized one (pictures and clips of fewer pixels or frames take less room), or free \
+         what else holds the device; a lower `[engine] max_context` shortens only the text it \
+         reads."
+    } else {
+        "Lower `[engine] max_context`, raise `[engine.memory] budget_device`, serve a \
+         quantized deployment of the model, or free what else holds the device."
+    }
+}
+
 /// What the card has left to grow the pool's range by, in whole pages of
 /// `page`: its `free` bytes past the activation's span still to back
 /// (`unbacked`) and what is `held` beside the pool, counted once.
@@ -801,6 +816,21 @@ impl Pools {
         self.contiguous = true;
     }
 
+    /// The pages backing the pool's first `chunks` chunks takes of the card,
+    /// as [`Pools::fit`] places them.
+    fn grows(&self, chunks: u32, placed: bool, whole: bool) -> Result<u64> {
+        let boundary = if whole {
+            let page = self.pool.page_bytes().max(1);
+            self.chunks.boundary_unbacked_bytes(chunks).div_ceil(page)
+        } else {
+            0
+        };
+        Ok(self
+            .chunks
+            .growth_for(chunks, placed.then_some(self.contiguous))?
+            .saturating_add(boundary))
+    }
+
     /// `whole`: the pool is stated whole past this fit, so the state's
     /// chunks of the segment the activation starts in are backed whatever
     /// it fits ([`chunks::Chunks::boundary_unbacked_bytes`]).
@@ -888,8 +918,14 @@ impl Pools {
                 else {
                     return false;
                 };
+                let page = self.pool.page_bytes().max(1);
+                let held = set.programs.saturating_add(set.bodies);
                 set.programs >= programs
                     && engine::chunk::fit(set.limit, chunk, 0, set.least).is_ok()
+                    && (!elastic::mapped_on_demand()
+                        || self
+                            .grows(set.least, placed, whole)
+                            .is_ok_and(|grows| grows <= growth_room(free, unbacked, held, page)))
             };
             // Never down to a window the rows are read through.
             let shortest = self.paging.window.map_or(1, |window| {
@@ -936,8 +972,8 @@ impl Pools {
                     "the card does not hold this deployment's graph bodies: {resident}; past \
                      one working set at the declared context and the weights the pool seats it \
                      has {spare} bytes, and the bodies took {bodies} when this deployment last \
-                     armed whole. Lower `[engine] max_context`, raise `[engine.memory] \
-                     budget_device`, or free what else holds the device."
+                     armed whole. {}",
+                    shorter(self.voxels)
                 ))
             })?;
         let held = programs.saturating_add(bodies);
@@ -971,9 +1007,8 @@ impl Pools {
                 return Err(short(format!(
                     "the card does not hold this deployment: {resident}; under the load's \
                      allowance that leaves {room} bytes for the state pool, and one working set \
-                     at the declared context needs {need}. Lower `[engine] max_context`, raise \
-                     `[engine.memory] budget_device`, serve a quantized deployment of the \
-                     model, or free what else holds the device."
+                     at the declared context needs {need}. {}",
+                    shorter(self.voxels)
                 )));
             }
         };
@@ -989,18 +1024,21 @@ impl Pools {
             // part rounded apart would come a page short of a claim that
             // is exactly its growth.
             let have = growth_room(free, unbacked, held, page);
-            let growth = |chunks: u32| -> Result<u64> {
-                let boundary = if whole {
-                    self.chunks.boundary_unbacked_bytes(chunks).div_ceil(page)
-                } else {
-                    0
-                };
-                Ok(self
-                    .chunks
-                    .growth_for(chunks, placed.then_some(self.contiguous))?
-                    .saturating_add(boundary))
-            };
-            most_grown(least, fitted, have, page, chunk, growth)?
+            let growth = |chunks: u32| self.grows(chunks, placed, whole);
+            let fitted = most_grown(least, fitted, have, page, chunk, growth)?;
+            let grows = growth(fitted)?;
+            if grows > have {
+                return Err(short(format!(
+                    "the card does not hold this deployment: {resident}; one working set at the \
+                     declared context is {need} bytes of the state pool, and backing it beside a \
+                     fire's activation, in map units of {} bytes, takes {} bytes more of the card \
+                     than the load has left. {}",
+                    self.chunks.map_unit(),
+                    (grows - have).saturating_mul(page),
+                    shorter(self.voxels),
+                )));
+            }
+            fitted
         } else {
             fitted
         };
@@ -1403,5 +1441,22 @@ mod tests {
             need
         );
         assert_eq!(claim(need, weights, None, live, programs, MEASURING), need);
+    }
+
+    /// A video model's load under 20 GiB: its state's 99 map units of 30 MiB
+    /// and its activation's 106 are 6150 MiB, under the 6184 its fit read
+    /// before its kernels and streams were down and past the 6144 its pool
+    /// opened with. The activation's 131 chunks of 24 MiB alone are 3144.
+    #[test]
+    fn an_activation_is_counted_in_the_units_it_is_backed_in() {
+        use crate::store::span_backed;
+        const MIB: u64 = 1 << 20;
+        let (chunk, unit) = (24 * MIB, 30 * MIB);
+        let state = super::backed(123, chunk, unit);
+        let span = span_backed(3121 * MIB, chunk, unit);
+        assert_eq!((state, span), (2970 * MIB, 3180 * MIB));
+        assert!((6144 * MIB..6184 * MIB).contains(&(state + span)));
+        // Chunks of whole units start on one, wherever the pool ends.
+        assert_eq!(span_backed(33 * MIB, 32 * MIB, 32 * MIB), 64 * MIB);
     }
 }

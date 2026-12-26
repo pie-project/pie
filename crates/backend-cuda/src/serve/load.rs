@@ -5,7 +5,9 @@ mod staged;
 pub use self::staged::*;
 mod measure;
 use self::measure::*;
+mod beside;
 mod net;
+use self::beside::*;
 use poem_compiler::arena::{LiveSlot, Peak};
 use poem_compiler::{Budget, Budgets, CompiledModel, DeviceProfile};
 
@@ -611,6 +613,43 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             boot.trace.nodes.len()
         );
     }
+    // Every generated kernel compiled and loaded now, before a fire can
+    // ask for one; each grows the context's spill reservation to what it
+    // reports, so the room the fit reads below is what is left after the most
+    // any of them spills.
+    let generated =
+        crate::synth::Regions::load(&boot.trace, &regions, &anchored, &device.ctx().tuning())?;
+    // The guest code every serving load runs, loaded now for the same
+    // reason: the card has no room for it once the pool and the bodies
+    // fill what this reads.
+    let mut programs = ProgramPlane::new(crate::program::compile::Disk::rooted(
+        boot.cache_dir.map(|dir| dir.join(CODE_DIR)),
+    ));
+    programs.open_fan()?;
+    if let Some(guest_code) = boot.knobs.guest_code {
+        let guests = guest_code(&boot.trace, boot.page_size, crate::api::CODEGEN)
+            .map_err(|why| Fault::Unbound { what: why })?;
+        programs.warm(&device, &guests)?;
+    }
+    // And the streams a voxel load's plan runs on (counted on a plan at its
+    // least rows; one served that forks wider opens the rest), megabytes
+    // each: its fit is by this one reading of the card, and what lands after
+    // it is short in the pool. (A token load's fit is cut again with its
+    // weights down, `refit`.)
+    if let Some(ladder) = &boot.voxels {
+        let budgets = Budgets {
+            tokens: boot.budget.clone(),
+            patches: boot.patches.clone(),
+            voxels: Some(match ladder.max_voxels {
+                0 => ladder.clone().at(ladder.max_clips),
+                _ => ladder.clone(),
+            }),
+        };
+        // (a plan refused here is refused by the fit, which says why)
+        if let Ok(compiled) = poem_compiler::compile_axes(&boot.trace, &budgets, &profile) {
+            open_streams(&mut device, &compiled)?;
+        }
+    }
     // The activation arena and the attention workspaces are sized from
     // `max_forward_tokens`, and on a wide model at a long envelope they are
     // gigabytes before a sequence seats. The card's share after the weight
@@ -622,7 +661,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         &boot.trace,
         boot.residency.resident_bytes(&boot.trace)?,
         0,
-    )?;
+    )?
+    // (the store is one allocation, in the driver's pages)
+    .next_multiple_of(crate::device::elastic::LOGICAL_PAGE_BYTES);
     let after_weights =
         crate::device::elastic::room_under(ceiling, free, total).saturating_sub(weight_tier);
     // Each byte charged once: what the card holds now (this process's
@@ -733,6 +774,67 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // arena, the same at each top past their rows, once at each rows.
     let stated_asks = room::Asked::default();
     let carves = poem_compiler::Carves::default();
+    // What the load lays in the span beside the working set of a fire of
+    // `budgets`, `counted` of it counted there: the inputs as the load
+    // reserves them, their pool's tables those of a pool of this room; and
+    // the bytes of that pool's chunks.
+    // (once a top: no class's voxel rows move it)
+    let staged_memo: std::sync::Mutex<std::collections::HashMap<u32, (u64, u64)>> =
+        std::sync::Mutex::default();
+    let staged_at = |budgets: &Budgets, plan: &CompiledModel, counted: u64| -> Result<(u64, u64)> {
+        let budget = &budgets.tokens;
+        let laid = (staged_memo.lock().ok()).and_then(|memo| memo.get(&budget.max_tokens).copied());
+        if let Some(laid) = laid {
+            return Ok(laid);
+        }
+        let paging = pool_paging(
+            (boot.page_size, boot.context, boot.slots, 1),
+            window,
+            budget.max_tokens,
+            budget.max_lanes,
+            engine.window_spare,
+        )?;
+        let tables = crate::store::pool_tables(
+            &boot.trace,
+            paging,
+            budgets,
+            boot.knobs.diagnostics.chunk_bytes,
+            if boot.knobs.weight_pin() == super::WeightPin::UntabledExperts {
+                &[]
+            } else {
+                boot.residency.cached_experts()
+            },
+            !boot.knobs.dense_weights(),
+            after_weights,
+        )?;
+        let staged = StagedOf::of(&boot.trace, plan);
+        let inputs = Inputs::laid(staged.asks(
+            budget,
+            engine.fire_lanes_of(budget.max_lanes),
+            paging,
+            &facts,
+            (device_info, toggles),
+            boot.runahead,
+            patch_seat(&boot.trace, boot.patches.as_ref()),
+            tables,
+            mask_allowance(&boot.knobs),
+        ))?;
+        let predicates = crate::store::rs::Predicate::reserve(
+            budget.max_lanes,
+            snapshots > 0,
+            tables.ids_a_lane,
+        )?;
+        let units = device_info.num_sm;
+        let arenas = crate::program::launch::Arenas::bytes_for(flight_of(units), units);
+        let laid = (
+            staged_beside(inputs.bytes(), counted, predicates.bytes(), arenas),
+            tables.chunk_bytes,
+        );
+        if let Ok(mut memo) = staged_memo.lock() {
+            memo.insert(budget.max_tokens, laid);
+        }
+        Ok(laid)
+    };
     let lay = |tokens: u32,
                voxels: &Option<poem_compiler::VoxelLadder>,
                net: bool|
@@ -782,18 +884,36 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         // are down and arming has fired them, counted alike in both plans:
         // the planes its dense gemms decode (bounded by their stated
         // formats), the readout's indices (eight bytes a lane and row), the
-        // recurrences' extended run (`store::rs::extended_run_bytes`). The
-        // graph bodies are not counted: both plans arm the same bodies, out
-        // of the same room. The inputs' reserve and the lane arenas (a few
-        // hundred MiB) are laid after the fit from what it does not know,
-        // alike for both plans, and are not counted. The stated plan is
-        // sized beside them; the uniform plan keeps its working set, and
-        // only what it is compared by drops by them.
+        // recurrences' extended run (`store::rs::extended_run_bytes`), and
+        // the staged runs beside them ([`staged_beside`]: the inputs' slab
+        // and the lane arenas, a few hundred MiB). The graph bodies are not
+        // counted: both plans arm the same bodies, out of the same room.
+        // The stated plan is sized beside them; the uniform plan keeps its
+        // working set, and only what it is compared by drops by them. A
+        // token load's tops count the staged runs alone.
+        let (staged, chunk) =
+            staged_at(&budgets, &compiled, attention).map_err(|e| e.to_string())?;
         let extras = if derive_voxels {
             fit_extras(&boot.trace, &compiled, budget.max_lanes, tokens)
                 .map_err(|e| e.to_string())?
+                .saturating_add(staged)
         } else {
-            0
+            staged
+        };
+        let seat = (voxels.as_ref()).map_or(0, |ladder| seat_bytes(&boot.trace, &compiled, ladder));
+        // (and the map units it is backed in; the windowed rows are the pool's)
+        let extras = if derive_voxels {
+            let span = (bytes - windowed)
+                .saturating_add(extras)
+                .saturating_add(seat);
+            let unit = crate::device::elastic::map_unit_on(
+                boot.ordinal,
+                after_weights.saturating_add(span),
+            )
+            .map_err(|e| e.to_string())?;
+            extras.saturating_add(crate::store::span_backed(span, chunk, unit).saturating_sub(span))
+        } else {
+            extras
         };
         let bytes = if net {
             bytes
@@ -801,7 +921,6 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             bytes.saturating_add(extras)
         };
         let launches = u32::try_from(compiled.template().len()).unwrap_or(u32::MAX);
-        let seat = (voxels.as_ref()).map_or(0, |ladder| seat_bytes(&boot.trace, &compiled, ladder));
         if boot.knobs.diagnostics.arm_trace && derive_voxels {
             eprintln!(
                 "[arm-trace] fit term at {tokens} tokens ({}, {} rows): arena {} MiB, scratch {} \
@@ -2703,6 +2822,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
     }
     Ok(Baked {
+        generated,
+        programs,
         anchor_run: anchor_run.load(std::sync::atomic::Ordering::Relaxed),
         least,
         netted: net_taken,
@@ -2712,8 +2833,6 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         compiled,
         budgets,
         profile,
-        regions,
-        anchored,
         specs,
         packs,
         keys,
@@ -2726,6 +2845,65 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         desugared_single_token,
         desugared_lane_tokens,
     })
+}
+
+/// Opens the streams `compiled` runs on beside the main one, and the stream
+/// and setters of its conditionals; what is open stays.
+fn open_streams(device: &mut Context, compiled: &CompiledModel) -> Result<()> {
+    device.open_lanes(
+        compiled.streams.streams.saturating_sub(1),
+        compiled.streams.events,
+    )?;
+    let mut wants_if = false;
+    let mut wants_switch = false;
+    for region in &compiled.regions {
+        match region.lowering {
+            poem_compiler::Lowering::AlwaysLaunch => {}
+            poem_compiler::Lowering::If => wants_if = true,
+            poem_compiler::Lowering::Switch { .. } => wants_switch = true,
+        }
+    }
+    if wants_if || wants_switch {
+        device.open_conditional()?;
+        let warmed = |what: &str, outcome: core::result::Result<(), crate::kernels_cuda::Error>| {
+            outcome.map_err(|why| Fault::Unbound {
+                what: format!(
+                    "the {what} this artifact's baked conditional needs, which \
+                     answered {why}"
+                ),
+            })
+        };
+        if wants_if {
+            warmed(
+                "conditional setter",
+                crate::kernels_cuda::runtime::graph::set_conditional(
+                    device.ctx(),
+                    0,
+                    0,
+                    0,
+                    false,
+                    crate::kernels_cuda::runtime::graph::Arm::Warm,
+                    0,
+                ),
+            )?;
+        }
+        if wants_switch {
+            warmed(
+                "switch setter",
+                crate::kernels_cuda::runtime::graph::set_switch(
+                    device.ctx(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    crate::kernels_cuda::runtime::graph::Arm::Warm,
+                    0,
+                ),
+            )?;
+        }
+        crate::device::ctx::sync(device.stream())?;
+    }
+    Ok(())
 }
 
 /// What a trace may ask of this backend beyond the ops every backend runs: ROCm ships no
@@ -2755,6 +2933,8 @@ impl Shell {
         let expert_ranks = boot.expert.size;
         crate::program::launch::state_queue_masks(&boot.knobs.queue_masks);
         let Baked {
+            generated: regions,
+            mut programs,
             anchor_run,
             least,
             netted,
@@ -2764,8 +2944,6 @@ impl Shell {
             compiled,
             budgets,
             profile,
-            regions: folded,
-            anchored,
             specs,
             packs,
             keys,
@@ -2789,24 +2967,6 @@ impl Shell {
             boot.knobs.weight_pin(),
             boot.knobs.weights_held,
         );
-        // Every generated kernel compiled and loaded now, before a fire can
-        // ask for one; each grows the context's spill reservation to what it
-        // reports, so the room read below is what is left after the most
-        // any of them spills.
-        let regions =
-            crate::synth::Regions::load(&boot.trace, &folded, &anchored, &device.ctx().tuning())?;
-        // The guest code every serving load runs, loaded now for the same
-        // reason: the card has no room for it once the pool and the bodies
-        // fill what this reads.
-        let mut programs = ProgramPlane::new(crate::program::compile::Disk::rooted(
-            boot.cache_dir.map(|dir| dir.join(CODE_DIR)),
-        ));
-        programs.open_fan()?;
-        if let Some(guest_code) = boot.knobs.guest_code {
-            let kernels = guest_code(&boot.trace, boot.page_size, crate::api::CODEGEN)
-                .map_err(|why| Fault::Unbound { what: why })?;
-            programs.warm(&device, &kernels)?;
-        }
         let (free_before, device_total) = crate::store::device_memory()?;
         crate::device::held::heap_mark();
         // The pool's address space is reserved for every page its bytes
@@ -2991,60 +3151,7 @@ impl Shell {
             )
             .seated(boot.budget.max_lanes)
             .spare(engine.window_spare);
-        device.open_lanes(
-            compiled.streams.streams.saturating_sub(1),
-            compiled.streams.events,
-        )?;
-        let mut wants_if = false;
-        let mut wants_switch = false;
-        for region in &compiled.regions {
-            match region.lowering {
-                poem_compiler::Lowering::AlwaysLaunch => {}
-                poem_compiler::Lowering::If => wants_if = true,
-                poem_compiler::Lowering::Switch { .. } => wants_switch = true,
-            }
-        }
-        if wants_if || wants_switch {
-            device.open_conditional()?;
-            let warmed =
-                |what: &str, outcome: core::result::Result<(), crate::kernels_cuda::Error>| {
-                    outcome.map_err(|why| Fault::Unbound {
-                        what: format!(
-                            "the {what} this artifact's baked conditional needs, which \
-                         answered {why}"
-                        ),
-                    })
-                };
-            if wants_if {
-                warmed(
-                    "conditional setter",
-                    crate::kernels_cuda::runtime::graph::set_conditional(
-                        device.ctx(),
-                        0,
-                        0,
-                        0,
-                        false,
-                        crate::kernels_cuda::runtime::graph::Arm::Warm,
-                        0,
-                    ),
-                )?;
-            }
-            if wants_switch {
-                warmed(
-                    "switch setter",
-                    crate::kernels_cuda::runtime::graph::set_switch(
-                        device.ctx(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        crate::kernels_cuda::runtime::graph::Arm::Warm,
-                        0,
-                    ),
-                )?;
-            }
-            crate::device::ctx::sync(device.stream())?;
-        }
+        open_streams(&mut device, &compiled)?;
 
         let mut facts = kv::probe(&boot.trace)?;
         crate::window::no_schedule_straddles_its_readers(&boot.trace, &compiled)?;
@@ -3328,32 +3435,7 @@ impl Shell {
         );
         // A page table a kv shape: the full rows' and the windowed rows'.
         let page_tables = pools.geometries();
-        let patch_seat = boot.patches.as_ref().and_then(|ladder| {
-            boot.trace.values.iter().find_map(|decl| {
-                let (
-                    poem_ir::Def::Input(poem_ir::RuntimeInput::Patches),
-                    poem_ir::Ty::Tensor { shape, dtype },
-                ) = (&decl.def, &decl.ty)
-                else {
-                    return None;
-                };
-                let width: u64 = shape
-                    .iter()
-                    .skip(1)
-                    .map(|dim| match dim {
-                        poem_ir::Dim::Const(n) => *n,
-                        _ => 1,
-                    })
-                    .product();
-                let element = poem_compiler::arena::elem_bytes(*dtype).unwrap_or(0);
-                Some(crate::inputs::PatchSeat {
-                    rows: u64::from(ladder.max_patches),
-                    row_bytes: width * element,
-                    images: u64::from(ladder.max_images),
-                    dtype: *dtype,
-                })
-            })
-        });
+        let patch_seat = patch_seat(&boot.trace, boot.patches.as_ref());
         let mrope_seat = boot.trace.values.iter().any(|decl| {
             matches!(
                 decl.def,
@@ -3405,48 +3487,41 @@ impl Shell {
                 crate::device::free_bytes().unwrap_or(0) >> 20
             );
         }
-        let inputs = Inputs::reserve(
+        let tables = pools.tables(buffers.as_ref())?;
+        // (a debug build holds the fit's reading of a pool not yet reserved to
+        // the pool: one read apart would miscount the slab again)
+        debug_assert_eq!(
+            tables,
+            crate::store::PoolTables {
+                seatable: tables.seatable,
+                ..crate::store::pool_tables(
+                    &boot.trace,
+                    paging,
+                    &budgets,
+                    boot.knobs.diagnostics.chunk_bytes,
+                    if boot.knobs.weight_pin() == super::WeightPin::UntabledExperts {
+                        &[]
+                    } else {
+                        boot.residency.cached_experts()
+                    },
+                    !boot.knobs.dense_weights(),
+                    ceiling,
+                )?
+            },
+            "the pool's tables, as the fit reads them"
+        );
+        let staged_of = StagedOf::of(&boot.trace, &compiled);
+        let inputs = Inputs::reserve(staged_of.asks(
             &boot.budget,
             engine.fire_lanes_of(boot.budget.max_lanes),
             paging,
-            page_tables,
             &facts,
-            compiled.classes.classes.len(),
-            compiled.template().len(),
-            poem_exec::fire::max_runs(&compiled),
-            poem_exec::fire::fragmentable(&compiled),
-            device.device(),
-            device.toggles(),
+            (device.device(), device.toggles()),
             boot.runahead,
             patch_seat,
-            mrope_seat,
-            marks_seat,
-            ends_seat,
-            &feeds.seats(),
-            feeds.selections.len(),
-            !mask_read.is_empty() || !wide.is_empty(),
-            &schedule_streams(&boot.trace, &compiled),
-            pools.ids_a_lane(),
-            buffers.as_ref().map(crate::store::rs::Buffers::page_tokens),
-            // A beam's fork copies a page's rows of every kv plane the pool
-            // holds (`Pools::page_planes`).
-            pools.page_planes().len(),
-            // A hybrid beam's fork copies a page's first rows of each
-            // buffered plane.
-            buffers
-                .as_ref()
-                .map(crate::store::rs::Buffers::page_planes)
-                .transpose()?
-                .map_or(0, |planes| planes.len()),
-            // A stretch a packing an attention stating a mask reads.
-            stated_feeds.len(),
-            // A fire's beam work names no more pages than the pool seats.
-            pools.seatable_pages(),
-            // The lanes stating masks are held to an allowance, the runtime
-            // cutting a pass to it; a wide class stages a plane for lanes
-            // stating none, which the runtime does not count.
-            wide.is_empty().then_some(mask_allowance(&boot.knobs)),
-        )?;
+            tables,
+            mask_allowance(&boot.knobs),
+        ))?;
 
         let exports = Exports::of(&boot.trace, &compiled, boot.context, boot.page_size)?;
         // A capturing lane's rows are its reader's; the fire stages only
@@ -3706,7 +3781,7 @@ impl Shell {
         // A guest program's epilogue launches a block a lane, so a flight
         // past the card's SMs runs in waves anyway: a wider group flies in
         // several, and its scratch is held at this width, not at the lanes.
-        let flight = 1 << shell.device.device().num_sm.max(1).ilog2();
+        let flight = flight_of(shell.device.device().num_sm);
         shell.programs.set_flight(flight);
         shell.programs.set_fire_lanes(shell.fire_lanes());
         let voxel_rows = shell.voxels.as_ref().map_or(0, |store| store.seat().rows);
@@ -4281,6 +4356,12 @@ const fn hold_of(records: bool, recorded: Option<u64>, late: bool) -> u64 {
     }
 }
 
+/// The lanes a guest program's launches fly at once on `units`.
+const fn flight_of(units: u32) -> u32 {
+    let units = if units == 0 { 1 } else { units };
+    1 << units.ilog2()
+}
+
 fn patch_fold(trace: &poem_ir::Trace) -> u32 {
     trace.patch_fold()
 }
@@ -4308,10 +4389,10 @@ pub(super) struct Baked {
     pub(super) compiled: CompiledModel,
     pub(super) budgets: Budgets,
     pub(super) profile: DeviceProfile,
-    /// The region each `fused.region` of the trace names, by key.
-    pub(super) regions: std::collections::BTreeMap<u64, poem_loop::Region>,
-    /// The anchored region each `fused.anchored` of the trace names, by key.
-    pub(super) anchored: std::collections::BTreeMap<u64, poem_loop::Anchored>,
+    /// The generated kernels the trace's regions fire, loaded.
+    pub(super) generated: crate::synth::Regions,
+    /// The guests' code, loaded.
+    pub(super) programs: ProgramPlane,
     /// The active [`poem_ir::KernelSpec`] table on this shard.
     pub(super) specs: Vec<poem_ir::KernelSpec>,
     /// Loaded Layer-1 binaries and Layer-2 `.so`/static plugins.

@@ -433,6 +433,8 @@ pub struct Pools {
     fire_pages: u64,
     /// The chunks the fit left the cache rows, of the range's.
     fitted: u32,
+    /// The load reads voxels: what a refusal advises ([`fit::shorter`]).
+    voxels: bool,
     /// A graph body names addresses in the range: it is never reserved
     /// anew ([`Pools::pin`]).
     pinned: bool,
@@ -722,6 +724,7 @@ impl Pools {
             own,
             pool,
             chunks,
+            voxels: budgets.voxels.is_some(),
             row_caches: Vec::new(),
             expert_caches: Vec::new(),
             use_record: None,
@@ -1796,6 +1799,23 @@ impl Pools {
             .map(|rs| (rs.slot.tokens, rs.layers.clone()))
     }
 
+    /// The tables this pool's load stages, `buffers` its recurrences'.
+    pub fn tables(&self, buffers: Option<&rs::Buffers>) -> Result<PoolTables> {
+        let rs = buffers
+            .map(|buffers| -> Result<_> {
+                Ok((buffers.page_tokens(), buffers.page_planes()?.len()))
+            })
+            .transpose()?;
+        Ok(PoolTables {
+            chunk_bytes: self.chunks.layout().chunk_bytes,
+            page_tables: self.geometries(),
+            ids_a_lane: self.ids_a_lane(),
+            kv_planes: self.page_planes().len(),
+            rs,
+            seatable: self.seatable_pages(),
+        })
+    }
+
     /// The most full-context kv pages and rs buffer pages the range can
     /// seat, every chunk it reserves taken by that shape alone: what pages
     /// of each kind one fire can name, whatever its lanes' contexts.
@@ -2662,6 +2682,69 @@ fn lay(
     layout::Layout::of(trace, &recipe, &streamed, &banks)
 }
 
+/// The tables a load's inputs stage for its pool, as the pool states them
+/// once it is reserved ([`Pools::geometries`], [`Pools::ids_a_lane`],
+/// [`Pools::page_planes`], [`Pools::seatable_pages`], [`rs::Buffers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolTables {
+    /// The bytes of one of its chunks.
+    pub chunk_bytes: u64,
+    /// The page tables a fire stages.
+    pub page_tables: usize,
+    /// The ids a fire stages a lane for the recurrent rows.
+    pub ids_a_lane: u32,
+    /// The planes a full-context kv page holds.
+    pub kv_planes: usize,
+    /// A buffered recurrence's page tokens and planes.
+    pub rs: Option<(u32, usize)>,
+    pub seatable: SeatablePages,
+}
+
+/// The [`PoolTables`] of a pool of `room` bytes, before it is reserved: laid
+/// as [`Pools::reserve`] lays it for `budgets`.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_tables(
+    trace: &Trace,
+    paging: Paging,
+    budgets: &poem_compiler::Budgets,
+    chunk_bytes: Option<u64>,
+    experts: &[usize],
+    rows: bool,
+    room: u64,
+) -> Result<PoolTables> {
+    let layout = lay(trace, &paging, budgets, chunk_bytes, experts, rows)?;
+    let chunks = u32::try_from(room / layout.chunk_bytes.max(1)).unwrap_or(u32::MAX);
+    let beside = poem_compiler::chunk::BesideRings::of(
+        poem_compiler::chunk::windowed_throughout(trace),
+        u64::from(paging.slots) * u64::from(paging.pages_per_slot),
+        chunks,
+        0,
+    );
+    let layout = layout.paged_beside_rings(paging.page_size, beside);
+    let kv_planes = (trace.caches.iter())
+        .map(|row| match row {
+            CacheRow::Kv { planes, window, .. } if window.is_none() || paging.window.is_none() => {
+                planes.len()
+            }
+            _ => 0,
+        })
+        .sum();
+    let tokens = (layout.rs.as_ref()).map_or(1, |shape| shape.slot.tokens.max(1));
+    let rs = rs::read(trace, tokens)?.map(|(planes, _)| (tokens, planes.all().len()));
+    let seats = |per_chunk: Option<u32>| u64::from(chunks) * u64::from(per_chunk.unwrap_or(0));
+    Ok(PoolTables {
+        chunk_bytes: layout.chunk_bytes,
+        page_tables: usize::from(layout.list.is_some()) + layout.windows.len(),
+        ids_a_lane: (layout.fixed.as_ref()).map_or(1, |fixed| fixed.ids_a_lane().max(1)),
+        kv_planes,
+        rs,
+        seatable: SeatablePages {
+            kv: seats(layout.list.as_ref().map(|list| list.per_chunk)),
+            rs: seats(layout.rs.as_ref().map(|shape| shape.slot.per_chunk)),
+        },
+    })
+}
+
 /// What one working set at `paging`'s context takes of the state pool as
 /// the pool counts it ([`Pools::working_set`]'s need): the chunks a pool of
 /// its pages binds beside the null chunk and the guests' shapes, with its
@@ -2698,6 +2781,23 @@ pub fn least_sequence_backed(
         .div_ceil(unit)
         .saturating_mul(unit);
     Ok(OneSet { chunks, bytes })
+}
+
+/// The most a fire's activation of `bytes` takes of the card under a pool of
+/// `chunk`-byte chunks, backed in whole map units of `unit`: its whole chunks,
+/// and what lies under them of the unit they start in, which the pool's end
+/// parts wherever its chunks come to.
+#[must_use]
+pub fn span_backed(bytes: u64, chunk: u64, unit: u64) -> u64 {
+    let (chunk, unit) = (chunk.max(1), unit.max(1));
+    let (mut step, mut rest) = (chunk, unit);
+    while rest > 0 {
+        (step, rest) = (rest, step % rest);
+    }
+    let span = bytes.div_ceil(chunk).saturating_mul(chunk);
+    (span.saturating_add(unit - step))
+        .div_ceil(unit)
+        .saturating_mul(unit)
 }
 
 /// One working set as the pool counts it ([`least_sequence_backed`]).

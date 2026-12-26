@@ -1822,8 +1822,7 @@ impl Shell {
         {
             return Err(Fault::Residency(format!(
                 "this deployment's graph bodies would not record: {} of {attempted} \
-                 compositions armed{}, with room left. Lower `[engine] max_context`, raise \
-                 `[engine.memory] budget_device`, or free what else holds the device; on a \
+                 compositions armed{}, with room left. {} On a \
                  device another process shares, state `[engine.memory] budget_device` as this \
                  engine's part of it, so the fit leaves the other process its room. \
                  ({report})",
@@ -1835,6 +1834,7 @@ impl Shell {
                     ),
                     None => String::new(),
                 },
+                crate::store::shorter(self.voxels.is_some()),
             )));
         }
         if super::diag::on().arm_trace {

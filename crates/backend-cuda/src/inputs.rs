@@ -1252,37 +1252,105 @@ impl MaskSeat {
 /// The threads that fault a staging slot's pages in before it is pinned.
 const STAGING_FAULTERS: usize = 16;
 
+/// What [`Inputs`] are laid for: the load's budget and paging, and what its
+/// trace and plan stage a fire. A voxel load's fit counts its slab
+/// ([`Inputs::laid`]) at each top it weighs, by the words the load reserves
+/// it by.
+pub struct Asks<'a> {
+    pub budget: &'a Budget,
+    pub fire_lanes: u32,
+    pub paging: Paging,
+    pub page_tables: usize,
+    pub facts: &'a Facts,
+    pub classes: usize,
+    pub regions: usize,
+    pub runs: u32,
+    pub gathered: usize,
+    pub device: Device,
+    pub toggles: Toggles,
+    pub runahead: engine::runahead::Runahead,
+    pub patch: Option<PatchSeat>,
+    pub mrope: bool,
+    pub marks: bool,
+    pub ends: bool,
+    pub seats: &'a [Seat],
+    pub selections: usize,
+    pub masked: bool,
+    pub schedule_streams: &'a [Option<u32>],
+    pub state_ids: u32,
+    pub rs_page_tokens: Option<u32>,
+    pub kv_planes: usize,
+    pub rs_planes: usize,
+    pub group_mask_feeds: usize,
+    pub seatable: crate::store::SeatablePages,
+    pub mask_allowance: Option<u64>,
+}
+
 impl Inputs {
-    #[allow(clippy::too_many_arguments)]
-    pub fn reserve(
-        budget: &Budget,
-        fire_lanes: u32,
-        paging: Paging,
-        page_tables: usize,
-        facts: &Facts,
-        classes: usize,
-        regions: usize,
-        runs: u32,
-        gathered: usize,
-        device: Device,
-        toggles: Toggles,
-        runahead: engine::runahead::Runahead,
-        patch: Option<PatchSeat>,
-        mrope: bool,
-        marks: bool,
-        ends: bool,
-        seats: &[Seat],
-        selections: usize,
-        masked: bool,
-        schedule_streams: &[Option<u32>],
-        state_ids: u32,
-        rs_page_tokens: Option<u32>,
-        kv_planes: usize,
-        rs_planes: usize,
-        group_mask_feeds: usize,
-        seatable: crate::store::SeatablePages,
-        mask_allowance: Option<u64>,
-    ) -> Result<Inputs> {
+    /// The inputs of `asks`, their staging slots pinned.
+    pub fn reserve(asks: Asks<'_>) -> Result<Inputs> {
+        let depth = asks.runahead.staging_depth();
+        let context = u64::from(asks.paging.pages_per_slot) * u64::from(asks.paging.page_size);
+        let mut inputs = Inputs::laid(asks)?;
+        let slot_bytes = usize::try_from(inputs.stage_bytes).unwrap_or(usize::MAX);
+        tracing::info!(
+            "inputs: {depth} staging slot(s) of {} KiB pinned, a {} KiB slab; a fire's beam \
+             work names {} pages at most, and its stated masks {} bits ({} rows at the \
+             context; 0, unbounded)",
+            inputs.stage_bytes >> 10,
+            inputs.bytes() >> 10,
+            inputs.pages_at.bases_cap,
+            inputs.mask_stated,
+            MaskSeat {
+                stated: inputs.mask_stated,
+                staged: 0,
+            }
+            .rows(context)
+        );
+        // A slot spans the widest fire's every staged table (a dense mask
+        // at every row by the context, gigabytes on a long one), a slot a
+        // fire in flight: faulted in before it is pinned.
+        for _ in 0..depth {
+            inputs
+                .staging
+                .push(Pinned::mapped_faulted(slot_bytes, STAGING_FAULTERS)?);
+        }
+        inputs.free = Free::of(depth);
+        Ok(inputs)
+    }
+
+    /// The inputs of `asks` with no staging slot: where each table lies in
+    /// the slab, and the slab's bytes ([`Inputs::bytes`]), nothing taken.
+    pub fn laid(asks: Asks<'_>) -> Result<Inputs> {
+        let Asks {
+            budget,
+            fire_lanes,
+            paging,
+            page_tables,
+            facts,
+            classes,
+            regions,
+            runs,
+            gathered,
+            device,
+            toggles,
+            runahead,
+            patch,
+            mrope,
+            marks,
+            ends,
+            seats,
+            selections,
+            masked,
+            schedule_streams,
+            state_ids,
+            rs_page_tokens,
+            kv_planes,
+            rs_planes,
+            group_mask_feeds,
+            seatable,
+            mask_allowance,
+        } = asks;
         let rows = u64::from(budget.max_tokens);
         let lanes = u64::from(crate::window::lane_capacity(budget.max_lanes));
         let pages = lanes * u64::from(paging.pages_per_slot);
@@ -1527,28 +1595,9 @@ impl Inputs {
         // knows what else its fires take there ([`Inputs::lay`]); till then
         // it stands in, as every span of a size-only walk does.
         let store = Buffer::lent(usize::try_from(total).unwrap_or(usize::MAX));
-        let depth = runahead.staging_depth();
-        let slot_bytes = usize::try_from(stage_bytes).unwrap_or(usize::MAX);
-        tracing::info!(
-            "inputs: {depth} staging slot(s) of {} KiB pinned, a {} KiB slab; a fire's beam \
-             work names {} pages at most, and its stated masks {} bits ({} rows at the \
-             context; 0, unbounded)",
-            stage_bytes >> 10,
-            total >> 10,
-            pages_at.bases_cap,
-            mask_seat.stated,
-            mask_seat.rows(context)
-        );
-        let mut staging = Vec::with_capacity(depth);
-        // A slot spans the widest fire's every staged table (a dense mask
-        // at every row by the context, gigabytes on a long one), a slot a
-        // fire in flight: faulted in before it is pinned.
-        for _ in 0..depth {
-            staging.push(Pinned::mapped_faulted(slot_bytes, STAGING_FAULTERS)?);
-        }
         let mut inputs = Inputs {
-            staging,
-            free: Free::of(depth),
+            staging: Vec::new(),
+            free: Free::of(0),
             stage_bytes,
             tokens,
             positions,
