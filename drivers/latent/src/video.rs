@@ -2394,7 +2394,7 @@ mod tests {
             (h3, 124, 22, 1008, 7 * 1008 + 512, Some(22)),
             (h3, 124, 22, 1008, 7 * 1008 + 511, None),
         ] {
-            let periods = |frames| grid.periods(grid.clip(Some(frames)).ok().expect("a clip").1);
+            let periods = |frames| grid.periods(grid.clip(Some(frames)).expect("a clip").1);
             let drawn = most_drawn(periods(default), periods(least), |k| {
                 Ok(grid.at(k).1 * frame + 512 <= seats)
             });
@@ -2411,7 +2411,7 @@ mod tests {
         // Wan's grid at 832x480, 52x30 patches a latent frame beside 512
         // context rows; 81 frames, 17 the fewest of one naming none.
         let clip = |seats: u32, frames: Option<u32>, sized: bool| {
-            let periods = |frames| WAN.periods(WAN.clip(Some(frames)).ok().expect("a clip").1);
+            let periods = |frames| WAN.periods(WAN.clip(Some(frames)).expect("a clip").1);
             let least = frames.is_none().then(|| periods(17));
             let at = (SizeStep { sc: 16, grid: 1 }, (832, 480), (52, 30));
             let asked = periods(frames.unwrap_or(81));
