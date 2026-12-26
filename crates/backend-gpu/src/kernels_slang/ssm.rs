@@ -13,6 +13,7 @@ pub mod conv1d;
 pub mod gdn_prep;
 pub mod gdn_recurrent;
 pub mod kda;
+pub mod mamba2;
 
 /// A recurrent state pool: the bank of slots and the slots of each row.
 /// `bank` carries the row's geometry (its width is one record's elements);
