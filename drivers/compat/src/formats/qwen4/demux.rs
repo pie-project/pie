@@ -145,4 +145,16 @@ mod tests {
         assert_eq!(d.reasoning_text, "hello");
         assert_eq!(d.tool_calls.len(), 1);
     }
+
+    #[test]
+    fn xml_string_is_read_by_its_schema() {
+        let span = "\n<function=f>\n<parameter=a>\n123\n</parameter>\n</function>\n";
+        let (name, raw) = parse_call(span).unwrap();
+        let tools =
+            [r#"{"name":"f","parameters":{"properties":{"a":{"type":"string"}}}}"#.to_string()];
+        assert_eq!(
+            crate::tools::xml::typed(&name, &raw, &tools),
+            r#"{"a":"123"}"#
+        );
+    }
 }

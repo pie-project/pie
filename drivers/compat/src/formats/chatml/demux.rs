@@ -180,15 +180,20 @@ mod tests {
 
     #[test]
     fn a_calls_python_literals_are_read_only_where_stated() {
-        const LITERAL: fn(u32) -> Vec<u8> = |token| match token {
-            6 => b"\n<function=f>\n<parameter=a>\nTrue\n</parameter>\n</function>\n".to_vec(),
+        const LITERAL: fn(u32) -> Vec<u8> = |token| {
+            match token {
+            6 => b"\n<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nFalse\n</parameter>\n<parameter=c>\nNone\n</parameter>\n</function>\n".to_vec(),
             token => bytes(token),
+        }
         };
         let tools = [
-            r#"{"function":{"name":"f","parameters":{"properties":{"a":{"type":"boolean"}}}}}"#
+            r#"{"function":{"name":"f","parameters":{"properties":{"a":{"type":"boolean"},"b":{"type":"boolean"},"c":{"type":"null"}}}}}"#
                 .to_string(),
         ];
-        for (tools, arguments) in [(&tools[..], r#"{"a":true}"#), (&[], r#"{"a":"True"}"#)] {
+        for (tools, arguments) in [
+            (&tools[..], r#"{"a":true,"b":false,"c":null}"#),
+            (&[], r#"{"a":"True","b":"False","c":"None"}"#),
+        ] {
             let mut d = Demux::new(
                 || Text::new(LITERAL),
                 None,
@@ -209,35 +214,48 @@ mod tests {
 
     #[test]
     fn xml_parameters_keep_declared_strings_and_decode_other_types() {
-        const VALUES: fn(u32) -> Vec<u8> = |token| match token {
+        const VALUES: fn(u32) -> Vec<u8> = |token| {
+            match token {
             6 => concat!(
                 "\n<function=f>\n",
+                "<parameter=year>\n1979\n</parameter>\n",
                 "<parameter=integer_text>\n123\n</parameter>\n",
                 "<parameter=decimal_text>\n1.0\n</parameter>\n",
                 "<parameter=boolean_text>\ntrue\n</parameter>\n",
                 "<parameter=null_text>\nnull\n</parameter>\n",
-                "<parameter=object_text>\n{ \"a\" :  1 }\n</parameter>\n",
+                "<parameter=object_text>\n{ \"port\":8080, \"enabled\":true }\n</parameter>\n",
+                "<parameter=array_text>\n[1, 2]\n</parameter>\n",
                 "<parameter=spaces>\n  123 \t\n</parameter>\n",
                 "<parameter=lines>\n\nfirst\r\nsecond\n\n</parameter>\n",
                 "<parameter=quoted_text>\n\"123\"\n</parameter>\n",
                 "<parameter=number>\n1.0\n</parameter>\n",
+                "<parameter=integer>\n123\n</parameter>\n",
                 "<parameter=boolean>\ntrue\n</parameter>\n",
                 "<parameter=array>\n[1, true]\n</parameter>\n",
                 "<parameter=object>\n{ \"a\" :  1 }\n</parameter>\n",
+                "<parameter=list_null>\nnull\n</parameter>\n<parameter=list_text>\n123\n</parameter>\n",
+                "<parameter=any_null>\nnull\n</parameter>\n<parameter=any_text>\n123\n</parameter>\n",
+                "<parameter=empty_text>\n\n</parameter>\n<parameter=empty_integer>\n\n</parameter>\n",
+                "<parameter=unknown>\n1979\n</parameter>\n",
                 "</function>\n",
             )
             .as_bytes()
             .to_vec(),
             token => bytes(token),
+        }
         };
         let tools = [serde_json::json!({"function": {"name": "f", "parameters": {
             "type": "object", "properties": {
-                "integer_text": {"type": "string"}, "decimal_text": {"type": "string"},
+                "year": {"type": "string"}, "integer_text": {"type": "string"}, "decimal_text": {"type": "string"},
                 "boolean_text": {"type": "string"}, "null_text": {"type": "string"},
-                "object_text": {"type": "string"}, "spaces": {"type": "string"},
+                "object_text": {"type": "string"}, "array_text": {"type": "string"}, "spaces": {"type": "string"},
                 "lines": {"type": "string"}, "quoted_text": {"type": "string"},
-                "number": {"type": "number"}, "boolean": {"type": "boolean"},
-                "array": {"type": "array"}, "object": {"type": "object"}
+                "number": {"type": "number"}, "integer": {"type": "integer"}, "boolean": {"type": "boolean"},
+                "array": {"type": "array"}, "object": {"type": "object"},
+                "list_null": {"type": ["string", "null"]}, "list_text": {"type": ["string", "null"]},
+                "any_null": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "any_text": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "empty_text": {"type": "string"}, "empty_integer": {"type": "integer"}
             }
         }}})
         .to_string()];
@@ -253,10 +271,12 @@ mod tests {
         assert_eq!(
             arguments,
             serde_json::json!({
-                "integer_text": "123", "decimal_text": "1.0", "boolean_text": "true",
-                "null_text": "null", "object_text": "{ \"a\" :  1 }", "spaces": "  123 \t",
+                "year": "1979", "integer_text": "123", "decimal_text": "1.0", "boolean_text": "true",
+                "null_text": "null", "object_text": "{ \"port\":8080, \"enabled\":true }", "array_text": "[1, 2]", "spaces": "  123 \t",
                 "lines": "\nfirst\r\nsecond\n", "quoted_text": "\"123\"",
-                "number": 1.0, "boolean": true, "array": [1, true], "object": {"a": 1}
+                "number": 1.0, "integer": 123, "boolean": true, "array": [1, true], "object": {"a": 1},
+                "list_null": null, "list_text": "123", "any_null": null, "any_text": "123",
+                "empty_text": "", "empty_integer": "", "unknown": 1979
             })
         );
     }
