@@ -684,19 +684,28 @@ impl<B: GpuApi> ExpertCaches<B> {
             }
             Ok(())
         };
-        let part = seats.len().div_ceil(threads.max(1)).max(1);
-        if seats.len() <= part {
-            return copy(seats);
+        // A tab spawns no thread.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = threads;
+            copy(seats)
         }
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = seats
-                .chunks(part)
-                .map(|part| scope.spawn(|| copy(part)))
-                .collect();
-            workers
-                .into_iter()
-                .try_for_each(|w| w.join().expect("a copying worker does not panic"))
-        })
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let part = seats.len().div_ceil(threads.max(1)).max(1);
+            if seats.len() <= part {
+                return copy(seats);
+            }
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = seats
+                    .chunks(part)
+                    .map(|part| scope.spawn(|| copy(part)))
+                    .collect();
+                workers
+                    .into_iter()
+                    .try_for_each(|w| w.join().expect("a copying worker does not panic"))
+            })
+        }
     }
 
     /// Fills `bufs`, `per` experts each, with layer `l` of `shape`, in

@@ -9,6 +9,7 @@ use backend_cuda::Shell;
 use backend_cuda::{Lane, Seated};
 #[cfg(feature = "cuda")]
 use engine::fire::{FoldLen, Lineage, RsVerb};
+#[cfg(feature = "cuda")]
 use poem::Request;
 use poem::star::{Deploy, Program, Source};
 use poem::{Dtype, Platform};

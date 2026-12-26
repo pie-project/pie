@@ -5532,7 +5532,7 @@ impl<B: Serve> Shell<B> {
         let planes = self
             .weights
             .cached_planes(|at| self.expert_caches.streams(at));
-        let from = std::time::Instant::now();
+        let from = crate::Instant::now();
         let [(device_layers, device_bytes), (host_layers, host_bytes)] =
             self.expert_caches.spread(
                 &self.device,
