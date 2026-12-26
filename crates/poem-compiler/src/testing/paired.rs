@@ -68,6 +68,8 @@ pub struct Case {
     pub brings: Brings,
     pub keeps: Keeps,
     states: fn(&mut StateRows),
+    /// What both classes read, made once over the rows of either.
+    shared: fn(&Class) -> Vec<Value>,
     /// What the case compares, a row a token row each.
     body: fn(&Class) -> Vec<Value>,
 }
@@ -90,6 +92,8 @@ pub enum Laid {
 pub struct Class {
     inputs: Input,
     name: &'static str,
+    /// The class's rows of what [`Case::shared`] made.
+    shared: Vec<Value>,
     /// What the classes read together, where they do.
     fire: Option<Rc<Fire>>,
 }
@@ -208,6 +212,45 @@ fn sunk(c: &Class) -> Vec<Value> {
     vec![ends, sunk]
 }
 
+/// A small tower over a lane's picture, its merged and its pooled patches
+/// landed on token rows.
+fn tower(c: &Class) -> Vec<Value> {
+    // Only a lane with a picture has these, and lands them.
+    let media = || fact::has(fact::Media);
+    let i = &c.inputs.on(media());
+    let raw = i.pixels(3 * SIDE * SIDE, None);
+    let x = gather::pixels(&raw, [0.5; 3], [0.25; 3], PixelOrder::Hwc, 1);
+    let x = linear::matmul(
+        &elemwise::cast(&x, Dtype::Bf16),
+        &c.w("p", W, 3 * SIDE * SIDE),
+    );
+    let (ids, weights) = gather::grid_taps(
+        &i.patch_positions(),
+        &i.image_grids(),
+        &i.patch_segments(),
+        TapKind::Corners,
+        8,
+    );
+    let placed = gather::embed_weighted(&ids, &weights, &c.w("table", 64, W), 64);
+    let x = elemwise::add(&x, &elemwise::cast(&placed, Dtype::Bf16));
+    let merged = gather::merge_rows(&x, MERGE);
+    let pooled = gather::pool_rows(&x, MERGE);
+    let lay = |y: &Value, name: &str| {
+        let row = c.row(name, W);
+        let bare = elemwise::add(&row, &row).on(!media());
+        let landed = gather::scatter_live_rows(y, &i.patch_routes(), &row.on(media()));
+        Value::merge(vec![landed, bare])
+    };
+    let merged = linear::matmul(&merged, &c.w("m", W, W * MERGE * MERGE));
+    vec![lay(&merged, "under"), lay(&pooled, "over")]
+}
+
+/// A row's heads side by side, as a value declared so.
+fn flat(x: &Value) -> Value {
+    let width = x.width();
+    gather::slice(&gather::reshape(x, &[width]), 0, width as u32)
+}
+
 /// A number a row as a column of its own, f32.
 fn column(x: &Value) -> Value {
     let x = elemwise::cast(x, Dtype::F32);
@@ -228,7 +271,7 @@ fn pooled(spec: &mut StateRows) {
 }
 
 fn latent(spec: &mut StateRows) {
-    spec.kv("kv", Dtype::Bf16, [u64::from(PLANE), 32], 0);
+    spec.kv("kv", Dtype::Bf16, [u64::from(PLANE), 64], 0);
 }
 
 fn full() -> Turn {
@@ -240,13 +283,21 @@ const TOKENS: Case = Case {
     brings: Brings::Tokens,
     keeps: Keeps::Nothing,
     states: none,
+    shared: |_| Vec::new(),
     body: |_| Vec::new(),
 };
 
 pub const CASES: &[Case] = &[
     Case {
         name: "embed, matmul",
-        body: |c| vec![c.row("x", W), c.turned("a", PLANE), c.turned("odd", 7)],
+        body: |c| {
+            let x = c.row("x", W);
+            vec![
+                gather::embed(&c.inputs.tokens(), &c.w("table", VOCAB, W), VOCAB),
+                linear::matmul(&x, &c.w("a", PLANE, W)),
+                linear::matmul(&x, &c.w("odd", 7, W)),
+            ]
+        },
         ..TOKENS
     },
     // Each operand's column taken for the result in turn.
@@ -314,9 +365,9 @@ pub const CASES: &[Case] = &[
         body: |c| {
             let x = c.turned("a", W);
             let cut = gather::split_cols(&x, &[7, W - 7]);
-            let (left, right) = gather::split_heads(&c.turned("b", W), 4, 5, W / 4 - 5);
+            let (left, right) = gather::split_heads(&c.turned("b", W), 4, 6, W / 4 - 6);
             let (q, k, v) =
-                gather::split_qkv_padded(&c.turned("packed", 2 * 9 + 9 + 11), [2, 1], [9, 11], 16);
+                gather::split_qkv_padded(&c.turned("packed", 2 * 8 + 8 + 16), [2, 1], [8, 16], 16);
             let turned = gather::transpose(&gather::reshape(&x, &[4, u64::from(W) / 4]), &[1, 0]);
             vec![
                 gather::concat_cols(&[&cut[1], &cut[0]]),
@@ -326,7 +377,7 @@ pub const CASES: &[Case] = &[
                 k,
                 v,
                 gather::slice(&x, 3, 9),
-                gather::reshape(&turned, &[u64::from(W)]),
+                flat(&turned),
             ]
         },
         ..TOKENS
@@ -348,13 +399,19 @@ pub const CASES: &[Case] = &[
         ..TOKENS
     },
     Case {
-        name: "codebook_lut, bit_unpack",
+        name: "codebook_lut",
         body: |c| {
-            let bits = elemwise::cast(&sampling::top_k(&c.turned("a", W), TOP).1, Dtype::U32);
-            let codes = elemwise::bit_unpack(&bits, 4, false);
-            let codes = elemwise::cast(&codes, Dtype::I32);
+            let codes = sampling::top_k(&c.turned("a", 16), TOP).1;
             let table = c.weight("codes", &[16], Dtype::F32);
             vec![gather::codebook_lut(&codes, &table)]
+        },
+        ..TOKENS
+    },
+    Case {
+        name: "bit_unpack",
+        body: |c| {
+            let bits = elemwise::cast(&sampling::top_k(&c.turned("a", W), TOP).1, Dtype::U32);
+            vec![elemwise::bit_unpack(&bits, 4, false)]
         },
         ..TOKENS
     },
@@ -364,13 +421,10 @@ pub const CASES: &[Case] = &[
             let x = gather::reshape(&c.turned("a", W), &[4, u64::from(W) / 4]);
             let by_head = c.weight("heads", &[4, 8, W / 4], Dtype::Bf16);
             let mix = c.w("mix", 3, 4);
-            let table = c.w("rel", 2 * 8 - 1, 8);
+            let table = c.w("rel", 8, 2 * 8 - 1);
             vec![
-                gather::reshape(&linear::einsum("mbk,bnk->mbn", &x, &by_head), &[32]),
-                gather::reshape(
-                    &linear::einsum("mhd,nh->mnd", &x, &mix),
-                    &[3 * u64::from(W) / 4],
-                ),
+                flat(&linear::einsum("mbk,bnk->mbn", &x, &by_head)),
+                flat(&linear::einsum("mhd,nh->mnd", &x, &mix)),
                 elemwise::add_bias(&c.weight("bias", &[W], Dtype::Bf16), &c.turned("b", W)),
                 linear::rel_bias(&c.turned("r", 4 * 8), &table, 4, 8, 2 * 8 - 1),
             ]
@@ -382,7 +436,7 @@ pub const CASES: &[Case] = &[
         body: |c| {
             let x = c.row("x", W);
             let route = |name: &str, score, bias: Option<&Weight>| {
-                let logits = linear::matmul(&x, &c.w(name, 8, W));
+                let logits = c.turned(name, 8);
                 linear::moe_route(&logits, 8, 2, score, bias, None, None, None, None, None)
             };
             let sigmoid = RouteScore::Sigmoid {
@@ -641,7 +695,7 @@ pub const CASES: &[Case] = &[
         states: latent,
         body: |c| {
             let i = &c.inputs;
-            let (rank, rope, nope, wide) = (PLANE, 32, 16, 16);
+            let (rank, rope, nope, wide) = (PLANE, 64, 16, 16);
             let pages = i.kv("kv");
             c.read("filed", |c| {
                 let i = &c.inputs;
@@ -667,12 +721,11 @@ pub const CASES: &[Case] = &[
         ..TOKENS
     },
     Case {
-        name: "causal_conv1d, ngram_ids, replay_floor",
+        name: "causal_conv1d, ngram_ids",
         keeps: Keeps::Record,
         states: |spec| {
             spec.state("conv", [4, u64::from(W)], Dtype::Bf16);
             spec.state("ids", [2], Dtype::I32);
-            spec.state("floor", [1], Dtype::I32);
         },
         body: |c| {
             let i = &c.inputs;
@@ -686,9 +739,6 @@ pub const CASES: &[Case] = &[
                 1,
                 None,
             );
-            // The rows mark how far their lane is, and read it back.
-            let _ = attn::replay_floor(&i.positions(), i.state("floor"), true);
-            let floor = attn::replay_floor(&i.positions(), i.state("floor"), false);
             vec![
                 ssm::causal_conv1d(
                     &c.turned("a", W),
@@ -698,8 +748,22 @@ pub const CASES: &[Case] = &[
                     4,
                 ),
                 gather::embed_concat(&ids, &c.w("memory", VOCAB, W), VOCAB),
-                column(&floor),
             ]
+        },
+        ..TOKENS
+    },
+    Case {
+        name: "replay_floor",
+        keeps: Keeps::Record,
+        states: |spec| {
+            spec.state("floor", [1], Dtype::I32);
+        },
+        body: |c| {
+            // The rows mark how far their lane is, and read it back.
+            let i = &c.inputs;
+            let _ = attn::replay_floor(&i.positions(), i.state("floor"), true);
+            let floor = attn::replay_floor(&i.positions(), i.state("floor"), false);
+            vec![column(&floor)]
         },
         ..TOKENS
     },
@@ -708,13 +772,25 @@ pub const CASES: &[Case] = &[
         keeps: Keeps::Record,
         states: |spec| {
             let head = u64::from(HEAD);
+            spec.state("conv", [4, 3 * u64::from(PLANE)], Dtype::Bf16);
             spec.state("delta", [u64::from(HEADS), head, head], Dtype::Bf16);
         },
         body: |c| {
-            let gates =
-                elemwise::sigmoid(&elemwise::cast(&c.turned("gates", 2 * HEADS), Dtype::F32));
-            vec![ssm::gated_delta(
+            // A load keeps the conv's input and the gates' to replay them.
+            let qkv = ssm::causal_conv1d(
                 &c.turned("qkv", 3 * PLANE),
+                &c.w("taps", 3 * PLANE, 4),
+                None,
+                c.inputs.state("conv"),
+                4,
+            );
+            let gates = ssm::gdn_gates(
+                &c.turned("gates", 2 * HEADS),
+                &c.weight("dt_bias", &[HEADS], Dtype::F32),
+                &c.weight("a_log", &[HEADS], Dtype::F32),
+            );
+            vec![ssm::gated_delta(
+                &qkv,
                 &c.turned("z", PLANE),
                 &gates,
                 c.inputs.state("delta"),
@@ -763,14 +839,22 @@ pub const CASES: &[Case] = &[
         name: "mamba2",
         keeps: Keeps::Record,
         states: |spec| {
+            spec.state("conv", [4, u64::from(HEADS) * 64 + 256], Dtype::Bf16);
             spec.state("state", [u64::from(HEADS), 64, 128], Dtype::F32);
         },
         body: |c| {
             // The heads and the state the engines have a kernel for.
             let (inner, state) = (HEADS * 64, 128);
             let head = |name: &str| c.weight(name, &[HEADS], Dtype::F32);
-            vec![ssm::mamba2(
+            let xbc = ssm::causal_conv1d(
                 &c.turned("xbc", inner + 2 * state),
+                &c.w("taps", inner + 2 * state, 4),
+                None,
+                c.inputs.state("conv"),
+                4,
+            );
+            vec![ssm::mamba2(
+                &xbc,
                 &c.turned("dt", HEADS),
                 &c.turned("z", inner),
                 &head("a_log"),
@@ -828,6 +912,7 @@ pub const CASES: &[Case] = &[
                 ),
             ]
         },
+        ..TOKENS
     },
     Case {
         name: "conv3d, group_norm",
@@ -915,36 +1000,23 @@ pub const CASES: &[Case] = &[
     Case {
         name: "a picture: pixels, grid_taps, merge_rows, pool_rows, scatter_live_rows",
         brings: Brings::Picture,
+        // A tower reads a fire's pictures at once, whatever their lanes'
+        // classes, and its rows land at once.
+        shared: tower,
         body: |c| {
-            // Only a lane with a picture has these, and lands them.
-            let media = || fact::has(fact::Media);
-            let i = &c.inputs.on(media());
-            let raw = i.pixels(3 * SIDE * SIDE, None);
-            let x = gather::pixels(&raw, [0.5; 3], [0.25; 3], PixelOrder::Hwc, 1);
-            let x = linear::matmul(
-                &elemwise::cast(&x, Dtype::Bf16),
-                &c.w("p", W, 3 * SIDE * SIDE),
-            );
-            let (ids, weights) = gather::grid_taps(
-                &i.patch_positions(),
-                &i.image_grids(),
-                &i.patch_segments(),
-                TapKind::Bilinear,
-                8,
-            );
-            let placed = gather::embed_weighted(&ids, &weights, &c.w("table", 64, W), 64);
-            let x = elemwise::add(&x, &elemwise::cast(&placed, Dtype::Bf16));
-            let merged = gather::merge_rows(&x, MERGE);
-            let pooled = gather::pool_rows(&x, MERGE);
-            let lay = |y: &Value, name: &str| {
-                let row = c.row(name, W);
-                let bare = elemwise::add(&row, &row).on(!media());
-                let landed = gather::scatter_live_rows(y, &i.patch_routes(), &row.on(media()));
-                Value::merge(vec![landed, bare])
-            };
-            let merged = linear::matmul(&merged, &c.w("m", W, W * MERGE * MERGE));
-            vec![lay(&merged, "under"), lay(&pooled, "over")]
+            vec![
+                linear::matmul(&c.shared[0], &c.w("under", W, W)),
+                linear::matmul(&c.shared[1], &c.w("over", W, W)),
+            ]
         },
+        ..TOKENS
+    },
+    // A class's own tower: its merged rows, their routes and the rows they
+    // land on all lie past another class's patches.
+    Case {
+        name: "a picture, a tower each: merge_rows, pool_rows, scatter_live_rows",
+        brings: Brings::Picture,
+        body: tower,
         ..TOKENS
     },
 ];
@@ -994,15 +1066,24 @@ impl ForwardHybrid for Program<'_> {
                 whole: Class {
                     inputs: inputs.clone(),
                     name: "both",
+                    shared: Vec::new(),
                     fire: None,
                 },
                 made: RefCell::default(),
             })
         });
+        let shared = (self.case.shared)(&Class {
+            inputs: inputs.clone(),
+            name: "both",
+            shared: Vec::new(),
+            fire: None,
+        });
         let arms = CLASSES.map(|name| {
+            let of = || fact::switch_is("class", name);
             let parts = (self.case.body)(&Class {
-                inputs: inputs.on(fact::switch_is("class", name)),
+                inputs: inputs.on(of()),
                 name,
+                shared: shared.iter().map(|value| value.on(of())).collect(),
                 fire: fire.clone(),
             });
             let kept: Vec<Value> = match self.laid {
@@ -1048,10 +1129,12 @@ impl Case {
         (trace, program.widths.into_inner())
     }
 
-    /// The fact word of a lane of `class` firing `rows`.
+    /// The fact word of a lane of `class` firing `rows`, `bare` where it
+    /// brings no picture though the case's lanes do.
     #[must_use]
-    pub fn word(&self, trace: &Trace, class: usize, rows: u32) -> u64 {
-        let lane = Request::new(rows, false).with_media(self.brings == Brings::Picture);
+    pub fn word(&self, trace: &Trace, class: usize, rows: u32, bare: bool) -> u64 {
+        let pictured = self.brings == Brings::Picture && !bare;
+        let lane = Request::new(rows, false).with_media(pictured);
         trace.facts.word(&lane.switched("class", CLASSES[class]))
     }
 }

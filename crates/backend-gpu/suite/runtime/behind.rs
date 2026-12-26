@@ -12,6 +12,13 @@ struct Suite;
 impl Rig for Suite {
     type Engine = backend::Engine;
     const PLATFORM: poem::Platform = backend::PLATFORM;
+    const LACKS: &'static [&'static str] = &[
+        "elemwise.bit_unpack",
+        "attn.kv_ends",
+        "attn.window_sink",
+        "attn.replay_floor",
+        "ssm.dyn_conv",
+    ];
     /// Every fire walked, and where the backend records, its fires kept.
     const WAYS: usize = if RECORDS { 2 } else { 1 };
     const PATHS: &'static [Ran] = if RECORDS {

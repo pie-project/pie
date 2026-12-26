@@ -51,6 +51,7 @@ impl Rig for Cuda {
         }
     }
 
+    const LACKS: &'static [&'static str] = &["elemwise.bit_unpack"];
     const ALONE: &'static [usize] = &[2];
     const LATE: &'static [(&'static str, usize)] =
         &[("a selected attention", 0), ("argmax", 0), ("argmax", 2)];

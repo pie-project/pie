@@ -95,6 +95,15 @@ fn mixed(at: u32, seed: u32) -> u32 {
     x ^ (x >> 13)
 }
 
+/// The rows a lane of `rows` reads out: every one, or eight from its first to
+/// its last, as a load seats no more than sixteen a fire here.
+fn read(rows: u32) -> Vec<u32> {
+    match rows {
+        0..=8 => (0..rows).collect(),
+        _ => (0..8).map(|at| at * (rows - 1) / 7).collect(),
+    }
+}
+
 /// A value of `[-1, 1)`.
 fn unit(at: u32, seed: u32) -> f32 {
     (mixed(at, seed) >> 8) as f32 / 8_388_608.0 - 1.0
@@ -203,6 +212,8 @@ struct Fired {
     rows: u32,
     /// Fired as its own twin, alone.
     twin: bool,
+    /// Brings no picture, where the case's lanes do.
+    bare: bool,
 }
 
 impl<R: Rig> Fires<'_, R> {
@@ -212,7 +223,7 @@ impl<R: Rig> Fires<'_, R> {
         let end = held + rows;
         Lane {
             slot: set.slot,
-            word: self.case.word(self.trace, of.class, rows),
+            word: self.case.word(self.trace, of.class, rows, of.bare),
             tokens: (held..end).map(|at| mixed(at, of.draw) % VOCAB).collect(),
             kv: KvDelta {
                 held,
@@ -220,7 +231,7 @@ impl<R: Rig> Fires<'_, R> {
                 write_end: end,
                 ..KvDelta::default()
             },
-            readout: Readout::Rows((0..rows).collect()),
+            readout: Readout::Rows(read(rows)),
             kv_less: self.case.keeps == Keeps::Nothing,
             rs_reset: if held == 0 {
                 RsReset::Fresh
@@ -273,6 +284,7 @@ impl<R: Rig> Fires<'_, R> {
                 })
                 .collect(),
             media: of(Brings::Picture)
+                .filter(|(_, of)| !of.bare)
                 .map(|(lane, of)| picture(lane, of.rows, of.draw))
                 .collect(),
             ..Step::default()
@@ -429,7 +441,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
             slots: 2 * LANES,
             max_patches: pictures.then_some(ROWS * MERGE * MERGE),
             max_images: pictures.then_some(LANES),
-            max_voxels: clips.then_some(256),
+            max_voxels: clips.then_some(2048),
             max_clips: clips.then_some(LANES),
             ..Budgets::default()
         },
@@ -495,7 +507,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
     // Twice over, so what the first round kept serves the second.
     for round in 0..2u32 {
         for (at, mix) in (0u32..).zip(MIXES) {
-            let beside: Vec<Fired> = (0usize..)
+            let mut beside: Vec<Fired> = (0usize..)
                 .zip(*mix)
                 .map(|(set, &(class, held, rows))| Fired {
                     set,
@@ -504,8 +516,26 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
                     held,
                     rows,
                     twin: false,
+                    bare: false,
                 })
                 .collect();
+            // Text lanes of both classes beside their pictures: a class
+            // without patches that lies between two with them parts their
+            // token rows, never their patches.
+            let rows: u32 = beside.iter().map(|lane| lane.rows).sum();
+            if pictures && beside.len() == 2 && rows + 4 <= ROWS {
+                for class in 0..2 {
+                    beside.push(Fired {
+                        set: 2 + class,
+                        class,
+                        draw: 5 + round * 100 + at * 10 + class as u32,
+                        held: 0,
+                        rows: 2,
+                        twin: false,
+                        bare: true,
+                    });
+                }
+            }
             let twin = |lane: &Fired| Fired {
                 set: lane.set + LANES as usize,
                 twin: true,
@@ -553,7 +583,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
                     ));
                 }
                 for (lane, (got, want)) in together.iter().zip(&alone).enumerate() {
-                    for found in compared.apart(lanes[lane].rows, got, want) {
+                    for found in compared.apart(read(lanes[lane].rows).len() as u32, got, want) {
                         say(format!("lane {lane}: {found}"));
                     }
                 }
