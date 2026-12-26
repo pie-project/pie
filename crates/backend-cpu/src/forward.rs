@@ -963,8 +963,21 @@ impl Forward {
     /// the trace's arms chosen by `word`. Returns every output the word's
     /// arms write, in the order the trace first names them.
     pub fn step(&mut self, tokens: &[u32], start: u32, word: u64) -> Result<Vec<Output>, String> {
+        let last = tokens.len().checked_sub(1).map(|row| row as u32);
+        self.step_reading(tokens, start, word, last.as_slice())
+    }
+
+    /// Like [`Forward::step`], reading out the rows `read` names rather than
+    /// the last.
+    pub fn step_reading(
+        &mut self,
+        tokens: &[u32],
+        start: u32,
+        word: u64,
+        read: &[u32],
+    ) -> Result<Vec<Output>, String> {
         let routes = vec![-1i32; tokens.len()];
-        self.step_adapted(tokens, start, word, &routes)
+        self.step_routed(tokens, start, word, &routes, read)
     }
 
     /// Like [`Forward::step`], with explicit per-token adapter slot routes
@@ -975,6 +988,18 @@ impl Forward {
         start: u32,
         word: u64,
         adapter_routes: &[i32],
+    ) -> Result<Vec<Output>, String> {
+        let last = tokens.len().checked_sub(1).map(|row| row as u32);
+        self.step_routed(tokens, start, word, adapter_routes, last.as_slice())
+    }
+
+    fn step_routed(
+        &mut self,
+        tokens: &[u32],
+        start: u32,
+        word: u64,
+        adapter_routes: &[i32],
+        read: &[u32],
     ) -> Result<Vec<Output>, String> {
         let n = tokens.len();
         if adapter_routes.len() != n {
@@ -1005,13 +1030,9 @@ impl Forward {
                     v: adapter_routes.to_vec(),
                 },
                 Def::Input(RuntimeInput::ReadoutRows) => Held::Ints {
-                    rows: usize::from(n > 0),
+                    rows: read.len(),
                     width: 1,
-                    v: if n > 0 {
-                        vec![n as i32 - 1]
-                    } else {
-                        Vec::new()
-                    },
+                    v: read.iter().map(|&row| row as i32).collect(),
                 },
                 // one lane: its rows in order, packed whole where it is selected
                 Def::Input(RuntimeInput::RowPermutation { .. }) => Held::Ints {
