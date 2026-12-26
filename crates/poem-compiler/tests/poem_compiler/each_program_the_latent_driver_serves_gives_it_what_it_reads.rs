@@ -1083,6 +1083,19 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
     );
 }
 
+/// What a program states of its sampling beside its size's (Wan 2's solver) is published with
+/// it, neither in the other's place.
+#[test]
+fn a_program_s_own_sampling_is_published_beside_its_size_s() {
+    let sampling = &meta(&opened("wan2(size=t2v_1p3b)"))["sampling"];
+    assert_eq!(sampling["solver"]["kind"], "unipc", "{sampling}");
+    assert_eq!(
+        (&sampling["steps"], &sampling["frames"]),
+        (&50.into(), &81.into()),
+        "{sampling}"
+    );
+}
+
 /// Wan 2.2 T2V-A14B states its card's guidance one an expert, 4.0 its high-noise expert's and
 /// 3.0 its low-noise one's, at 40 steps; the same size as one denoiser (`experts=1`) stating
 /// two is refused as it opens, naming both counts.
