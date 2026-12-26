@@ -1544,6 +1544,8 @@ mod canonical_reads_tests {
     use poem::star::{Knobs, Program, Source};
     use poem::{Dtype, Platform};
 
+    use super::{Deployment, one_rank};
+
     /// Qwen3 0.6B one layer deep, its table tied as its head.
     fn program() -> Program {
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
