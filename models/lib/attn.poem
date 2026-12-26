@@ -203,7 +203,7 @@ def attend(
     return o
 
 def memory_rows(arm):
-    """`(first, last)` of an encoder-decoder's token rows, its driver's: the
+    """`(first, last)` of an encoder-decoder's token rows, given a lane: the
     lane's first token slot past its memory (its memory's rows) and the
     memory's last slot. A lane's kv holds its memory's keys and values at
     slots `0..first` (its `memory` stream's pass, `ops.attn.kv_append` of its
