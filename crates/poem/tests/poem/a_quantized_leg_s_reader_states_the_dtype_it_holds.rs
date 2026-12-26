@@ -19,32 +19,20 @@ const U32: &str = "U32";
 
 const CODEC: &str = include_str!("../../../../importers/lib/codec.poem");
 
-/// The program whose weight `w`, `rows` by `cols`, reads the leg `name`,
-/// stating what it holds where `state` (else noting it read plainly), its
-/// format telling a quantized leg by `told`, where it states it.
-fn program(name: &str, rows: u64, cols: u64, state: bool) -> Program {
-    stated(name, rows, cols, state, "")
-}
-
-fn stated(name: &str, rows: u64, cols: u64, state: bool, told: &str) -> Program {
-    let note = if state {
-        format!(r#"notes_leaf(b, s.w, "{name}")"#)
-    } else {
-        format!(r#"b.reads_leaf(s.w, "{name}")"#)
-    };
+fn program(names: &[&str], rows: u64, cols: u64) -> Program {
     let entry = format!(
         r#"
-load("./lib/codec.poem", "notes_leaf", "told")
+load("./lib/codec.poem", "read_weight")
 
 def forward(s, inputs):
     output("logits", s.w(s.embed(inputs.tokens())))
 
 def read(b, s):
     b.reads_leaf(s.embed, "embed.weight")
-    {note}
+    read_weight(b, s.w, {names:?})
 
 def checkpoints(b, s):
-    return [checkpoint("hf"{told}, recognizes = lambda ckpt: has("{name}"), extra = read)]
+    return [checkpoint("hf", recognizes = lambda ckpt: has({names:?}[0]), extra = read)]
 
 def model():
     return program(
@@ -101,7 +89,7 @@ fn held(precisions: &std::collections::BTreeMap<String, poem::Precision>) -> Dty
 /// statement is refused, the refusal naming it.
 fn told(src: &ztensor::Source, rows: u64, cols: u64, cases: &[(&str, Option<Dtype>)]) {
     for (name, want) in cases {
-        let stated = program(name, rows, cols, true).stored_precisions(src);
+        let stated = program(&[name], rows, cols).stored_precisions(src);
         match (stated, want) {
             (Ok(precisions), Some(want)) => assert_eq!(held(&precisions), *want, "{name}"),
             (Err(why), None) => {
@@ -166,7 +154,7 @@ fn block_factors_are_told_from_exponents_under_the_same_name() {
 #[test]
 fn quantized_bytes_are_told_however_they_are_spelled() {
     const R: u64 = 8;
-    const C: u64 = 64;
+    const C: u64 = 128;
     let dir = tempfile::tempdir().unwrap();
     let src = release(
         dir.path(),
@@ -177,6 +165,18 @@ fn quantized_bytes_are_told_however_they_are_spelled() {
             ("affine.weight", &[R, C / 8], U32),
             ("affine.scales", &[R, C / 64], BF16),
             ("affine.biases", &[R, C / 64], BF16),
+            ("split8.weight", &[R, C / 4], U32),
+            ("split8.scales", &[R, C / 128], BF16),
+            ("split8.biases", &[R, C / 128], BF16),
+            ("split8b.weight", &[R, C / 4], U32),
+            ("split8b.scales", &[R, C / 128], BF16),
+            ("split8b.biases", &[R, C / 128], BF16),
+            ("wide4.weight", &[R, C / 8], U32),
+            ("wide4.scales", &[R, C / 128], BF16),
+            ("wide4.biases", &[R, C / 128], BF16),
+            ("wide.weight", &[R, C / 4], U32),
+            ("wide.scales", &[R, C / 128], F32),
+            ("wide.biases", &[R, C / 128], F32),
             ("six.weight", &[R, C * 6 / 32], U32),
             ("six.scales", &[R, C / 64], BF16),
             ("six.biases", &[R, C / 64], BF16),
@@ -215,6 +215,9 @@ fn quantized_bytes_are_told_however_they_are_spelled() {
         &[
             ("mlx.weight", Some(Dtype::Mxfp4)),
             ("affine.weight", Some(Dtype::U4g64)),
+            ("split8.weight", Some(Dtype::U8g64)),
+            ("wide4.weight", Some(Dtype::Bf16)),
+            ("wide.weight", Some(Dtype::Bf16)),
             ("six.weight", Some(Dtype::Bf16)),
             ("hf_blocks", Some(Dtype::Mxfp4)),
             ("leg.weight", Some(Dtype::Mxfp4)),
@@ -231,4 +234,8 @@ fn quantized_bytes_are_told_however_they_are_spelled() {
             ("words.weight", None),
         ],
     );
+    let joined = program(&["split8.weight", "split8b.weight"], 2 * R, C)
+        .stored_precisions(&src)
+        .unwrap();
+    assert_eq!(held(&joined), Dtype::Bf16);
 }
