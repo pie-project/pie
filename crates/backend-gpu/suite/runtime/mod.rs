@@ -12,6 +12,7 @@ mod kept_reads;
 pub mod laid_lengths;
 mod laid_recurrent;
 mod lane_refusal;
+mod merged_twice;
 mod outputs;
 mod pooled_selection;
 mod port;
