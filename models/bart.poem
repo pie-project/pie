@@ -11,7 +11,7 @@
 # `proj` is every projection; `table` the shared token table, at the compute
 # dtype whatever an import's target.
 
-load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows")
+load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
 load("./lib/sizes.poem", "amended", "sized")
@@ -131,7 +131,7 @@ def bart_decoder(c, n_layers):
         mem = mem_arm.input("memory", s.emb_norm.w.dtype, "row", c.d_model)
         first, last = memory_rows(dec_arm)
 
-        pos_idx = (dec_arm.positions().cast(dtype.f32) + 2.0).cast(dtype.i32)
+        pos_idx = (token_positions(dec_arm, first).cast(dtype.f32) + 2.0).cast(dtype.i32)
         pos = ops.gather.embed(pos_idx, s.pos_embed, pos_slots)
         y = s.emb_norm(residual_add(shared(dec_arm.tokens()), pos))
         for layer in s.layers:
