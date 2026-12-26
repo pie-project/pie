@@ -219,6 +219,7 @@ fn load_engines(
                 frames_in_flight,
                 residency,
                 max_context: e.max_context,
+                max_patches: e.max_patches,
                 measure: e.measure,
                 overrides: &model_overrides,
             };
@@ -243,6 +244,7 @@ fn load_engines(
                 frames_in_flight,
                 residency,
                 max_context: e.max_context,
+                max_patches: e.max_patches,
                 measure: e.measure,
                 overrides: &model_overrides,
             };
@@ -633,6 +635,7 @@ fn create_engine_group(
         frames_in_flight,
         residency,
         cfg.engine.max_context,
+        cfg.engine.max_patches,
         cfg.engine.measure,
         &m.overrides()?,
         opened,
