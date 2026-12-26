@@ -59,7 +59,9 @@ async fn serve(
   where it sings them; made over a WAV sent as `audio`), and
   `/v1/videos/generations` for one whose latent is a clip (one naming no
   length is its release's, cut to what the load seats, then, naming no size
-  either, drawn smaller: the clip's own size and length say what was drawn;
+  either, drawn smaller, as `x-drawn-smaller: size=832x480 frames=21
+  default=832x480 default_frames=81` says, or in a JSON reply, a picture's
+  too, the field `drawn_smaller`;
   drawn over a y4m or a GIF sent as `video`)
 - `florence`: Florence-2 tasks over the chat API
 - `seq2seq`: a text encoder-decoder (T5, BART) over the chat and completions APIs

@@ -862,10 +862,12 @@ async fn decoded_sound(
 }
 
 /// The finished clip: its frames, its sound track where the model decodes
-/// one, and how the request asked them sent.
+/// one, what it is short of where it is drawn smaller than its default, and
+/// how the request asked them sent.
 pub struct Clip {
     pub frames: Frames,
     pub sound: Option<Pcm>,
+    pub smaller: Option<crate::Smaller>,
     pub reply: Reply,
 }
 
@@ -899,6 +901,7 @@ impl Clip {
                         created,
                         &pngs,
                         (self.frames.width(), self.frames.height()),
+                        self.smaller.map(|smaller| smaller.field()),
                         None,
                     )
                     .into_bytes(),
@@ -1431,6 +1434,11 @@ pub async fn generate(
             None => check(k, at),
         },
     )??;
+    let smaller = crate::Smaller::of(
+        (latents.0 * sc, latents.1 * sc),
+        (width, height),
+        Some((grid.at(drawn).0, grid.at(asked).0)),
+    );
     let shrunk = latents != (lw, lh);
     if shrunk || drawn < asked {
         (lw, lh) = latents;
@@ -1685,6 +1693,7 @@ pub async fn generate(
         return Ok(Clip {
             frames,
             sound,
+            smaller,
             reply: req.reply,
         });
     }
@@ -1747,6 +1756,7 @@ pub async fn generate(
         return Ok(Clip {
             frames,
             sound,
+            smaller,
             reply: req.reply,
         });
     }
@@ -1782,6 +1792,7 @@ pub async fn generate(
     Ok(Clip {
         frames,
         sound,
+        smaller,
         reply: req.reply,
     })
 }

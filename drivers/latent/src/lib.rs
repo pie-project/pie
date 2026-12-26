@@ -1253,6 +1253,7 @@ async fn serve_restore(
         &[png],
         size,
         None,
+        None,
     )))
 }
 
@@ -1309,6 +1310,7 @@ async fn serve_image(
         incoming.time,
         &drawn.pngs,
         drawn.size,
+        drawn.smaller.map(|smaller| smaller.field()),
         trace,
     )))
 }
@@ -1340,11 +1342,11 @@ async fn serve_video(
     let (bytes, content_type) = clip
         .encoded(incoming.time)
         .map_err(ApiError::openai_server)?;
-    Ok(inferlet::Response::bytes(
-        200,
-        &[("content-type".to_string(), content_type.to_string())],
-        &bytes,
-    ))
+    let mut headers = vec![("content-type".to_string(), content_type.to_string())];
+    if let Some(smaller) = clip.smaller.filter(|_| clip.reply != video::Reply::Png) {
+        headers.push(smaller.header());
+    }
+    Ok(inferlet::Response::bytes(200, &headers, &bytes))
 }
 
 /// What no request to this deployment can be served, the program its model
@@ -1401,12 +1403,72 @@ impl From<&str> for Failed {
     }
 }
 
+/// The header a reply of bare bytes says a [`Smaller`] drawing in; one of
+/// JSON says it in the field `drawn_smaller`.
+pub const DRAWN_SMALLER: &str = "x-drawn-smaller";
+
+/// A drawing short of its default, of a request that named no size (or, of
+/// a clip, no length) where this deployment does not seat the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Smaller {
+    pub size: (u32, u32),
+    pub default: (u32, u32),
+    /// A clip's frames drawn, and its default's.
+    pub frames: Option<(u32, u32)>,
+}
+
+impl Smaller {
+    /// `None` where the default is what was drawn.
+    #[must_use]
+    pub fn of(
+        size: (u32, u32),
+        default: (u32, u32),
+        frames: Option<(u32, u32)>,
+    ) -> Option<Smaller> {
+        (size != default || frames.is_some_and(|(drawn, default)| drawn != default)).then_some(
+            Smaller {
+                size,
+                default,
+                frames,
+            },
+        )
+    }
+
+    /// `size=832x480 frames=21 default=832x480 default_frames=81`.
+    #[must_use]
+    pub fn header(&self) -> (String, String) {
+        let ((w, h), (dw, dh)) = (self.size, self.default);
+        let said = match self.frames {
+            Some((n, dn)) => {
+                format!("size={w}x{h} frames={n} default={dw}x{dh} default_frames={dn}")
+            }
+            None => format!("size={w}x{h} default={dw}x{dh}"),
+        };
+        (DRAWN_SMALLER.to_string(), said)
+    }
+
+    /// The same, as the field of a JSON reply.
+    #[must_use]
+    pub fn field(&self) -> serde_json::Value {
+        let ((w, h), (dw, dh)) = (self.size, self.default);
+        let mut said =
+            serde_json::json!({"size": format!("{w}x{h}"), "default": format!("{dw}x{dh}")});
+        if let Some((n, dn)) = self.frames {
+            said["frames"] = n.into();
+            said["default_frames"] = dn.into();
+        }
+        said
+    }
+}
+
 /// What [`generate`] draws: each picture's PNG, the size drawn (the
-/// request's, or what this deployment seats of a request naming none), and
-/// the trace where one was asked.
+/// request's, or what this deployment seats of a request naming none, said
+/// where that is [`Smaller`] than its default), and the trace where one was
+/// asked.
 struct Drawn {
     pngs: Vec<Vec<u8>>,
     size: (u32, u32),
+    smaller: Option<Smaller>,
     trace: Option<Trace>,
 }
 
@@ -1548,6 +1610,7 @@ async fn generate(
     // its shape that it does ([`unsized_latents`]); a size a request names
     // is drawn as asked, or refused.
     let named_none = !req.sized && pictures.is_empty();
+    let default = (lw * sc, lh * sc);
     if named_none {
         (lw, lh) = unsized_latents(step, (lw, lh), seated)?;
     }
@@ -2048,7 +2111,15 @@ async fn generate(
         (width, height)
     };
     let size = window.map_or(drawn, |(_, _, w, h)| (w, h));
-    Ok(Drawn { pngs, size, trace })
+    let smaller = (named_none && canvas.is_none())
+        .then(|| Smaller::of(size, default, None))
+        .flatten();
+    Ok(Drawn {
+        pngs,
+        size,
+        smaller,
+        trace,
+    })
 }
 
 /// The colours a picture keeps of the `colours` a decoder reads out: RGB,
@@ -2887,5 +2958,20 @@ mod tests {
                 .expect("a size"),
             (127, 127)
         );
+    }
+
+    #[test]
+    fn a_drawing_short_of_its_default_says_both() {
+        let clip = Smaller::of((832, 480), (832, 480), Some((21, 81))).expect("shorter");
+        let (_, said) = clip.header();
+        assert_eq!(
+            said,
+            "size=832x480 frames=21 default=832x480 default_frames=81"
+        );
+        assert_eq!(clip.field()["default_frames"], 81);
+        let picture = Smaller::of((800, 800), (1024, 1024), None).expect("smaller");
+        assert_eq!(picture.header().1, "size=800x800 default=1024x1024");
+        assert_eq!(picture.field()["default"], "1024x1024");
+        assert_eq!(Smaller::of((832, 480), (832, 480), Some((81, 81))), None);
     }
 }
