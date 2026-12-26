@@ -321,7 +321,9 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     };
     let stated = inferlet::meta::meta_value().map_err(unread)?;
     let delayed = delayed::Meta::of(&stated).map_err(unread)?;
-    if ask.instructions.is_some() && !delayed.as_ref().is_some_and(delayed::Meta::instructed) {
+    let instructed = delayed.as_ref().is_some_and(delayed::Meta::instructed)
+        || stated.get("attributes").is_some();
+    if ask.instructions.is_some() && !instructed {
         return Err(ApiError::openai(
             "instructions are not read by this model",
             Some("instructions"),
@@ -885,9 +887,16 @@ async fn speak_unmasked(
         )));
     }
     let seed = seed(ask);
+    let described = (meta.attributes)
+        .resolve(
+            speaker.voice.as_deref(),
+            ask.instructions.as_deref(),
+            &ask.input,
+        )
+        .map_err(|why| ApiError::openai(why, Some("instructions")))?;
     let speech = unmask::Speech {
         text: &ask.input,
-        voice: speaker.voice.as_deref(),
+        voice: described.as_deref(),
         language,
         max_frames: max_frames(args, meta.max_positions),
         seed,
