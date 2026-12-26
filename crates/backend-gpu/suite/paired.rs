@@ -194,8 +194,9 @@ struct Fires<'a, R: Rig> {
     engine: R::Engine,
     way: usize,
     sets: Vec<Set>,
-    /// Whether the load keeps windowed layers in rings.
-    windowed: bool,
+    /// The rows a page of the windowed layers holds, where the load keeps
+    /// them in rings.
+    windowed: Option<u32>,
     laid: Laid,
     /// How the fires of several lanes, one of several rows, ran.
     ran: BTreeSet<Ran>,
@@ -247,8 +248,8 @@ impl<R: Rig> Fires<'_, R> {
                 LaneRecord::Pieces(set.fixed.clone())
             },
             // Every row folds into its layer's ring as it is fired.
-            window: self.windowed.then(|| WindowFold {
-                base: end / PAGE * PAGE,
+            window: self.windowed.map(|page| WindowFold {
+                base: end - end % page,
                 fold: FoldLen::Host(rows),
                 lineage: Lineage::Set,
             }),
@@ -494,7 +495,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
         engine,
         way,
         sets,
-        windowed: !facts.windowed.is_empty(),
+        windowed: (!facts.windowed.is_empty()).then(|| facts.page_tokens()),
         laid,
         ran: BTreeSet::new(),
         late: false,
