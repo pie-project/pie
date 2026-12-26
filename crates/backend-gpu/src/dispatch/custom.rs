@@ -422,7 +422,17 @@ impl<B: GpuApi> Run<'_, B> {
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
-                // Combined form (comb=true, i.e. !independent) only; independent runs on loop floor.
+                // Of the two forms of gates, the one that mixes no stream into
+                // another answers apart from CUDA's here, op by op.
+                "fused.hc_gates" if call.attr(0).as_bool() => {
+                    return Err(crate::error::kernel(crate::kernels_slang::Error::Backend {
+                        op: "fused.hc_gates",
+                        detail: "hyper-connection gates that mix no stream into another \
+                                 (independent ones) are not served on this device: their \
+                                 answers stand apart from the reference's"
+                            .to_string(),
+                    }));
+                }
                 "fused.hc_gates" if !call.attr(0).as_bool() => {
                     crate::kernels_slang::elemwise::hc::gates(
                         self.ctx,
