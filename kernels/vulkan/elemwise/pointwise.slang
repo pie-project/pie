@@ -9,6 +9,15 @@
 #define PIE_FLAT_SPAN 8388608u
 #define PIE_FLAT_LANE(gid) ((gid).x + (gid).y * PIE_FLAT_SPAN)
 
+// `a / b`, exact where `b` divides `a` in whole numbers: a device's quotient
+// may stand a few ulps off, and one just under a whole number floors to the
+// one before it (Python's `//`).
+float quotient(float a, float b) {
+    float q = a / b;
+    float whole = round(q);
+    return whole * b == a ? whole : q;
+}
+
 // The floored remainder (Python's `%`): `a / b` rounded over a whole number
 // is a step off, which the remainder's range tells.
 float floored_mod(float a, float b) {
@@ -33,7 +42,7 @@ float2 combine(float2 a, float2 b) {
 #elif PIE_OP == 1
     return a * b;
 #elif PIE_OP == 2
-    return a / b;
+    return float2(quotient(a.x, b.x), quotient(a.y, b.y));
 #else
     return float2(floored_mod(a.x, b.x), floored_mod(a.y, b.y));
 #endif
@@ -630,7 +639,7 @@ float apply_binary(uint op, float a, float b) {
         case 0u: return a + b;
         case 1u: return a - b;
         case 2u: return a * b;
-        case 3u: return a / b;
+        case 3u: return quotient(a, b);
         case 4u: return floored_mod(a, b);
         case 5u: return max(a, b);
         case 6u: return min(a, b);
