@@ -6,7 +6,7 @@
 //! with its windows elsewhere; the suite says by which paths its fires ran.
 //! Every engine's suite holds this file.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
@@ -208,8 +208,8 @@ struct Fires<'a, R: Rig> {
     opened: &'a mut Opened<R::Engine>,
     way: usize,
     laid: Laid,
-    /// How the fires of several lanes, one of several rows, ran.
-    ran: BTreeSet<Ran>,
+    /// How the fires of several lanes, one of several rows, ran, and how many.
+    ran: BTreeMap<Ran, usize>,
     late: bool,
 }
 
@@ -228,6 +228,18 @@ struct Fired {
     /// Brings its clip's voxels in twice the rows, half as long: a plane
     /// strided down holds other rows of it, a fire's counts being the same.
     tall: bool,
+    /// Reads out its last row alone, as a served prompt does: a body carries
+    /// a row a lane, and a fire that reads more walks.
+    last: bool,
+}
+
+impl Fired {
+    fn reads(&self) -> Vec<u32> {
+        match self.last {
+            true => vec![self.rows - 1],
+            false => read(self.rows),
+        }
+    }
 }
 
 impl<R: Rig> Fires<'_, R> {
@@ -245,7 +257,7 @@ impl<R: Rig> Fires<'_, R> {
                 write_end: end,
                 ..KvDelta::default()
             },
-            readout: Readout::Rows(read(rows)),
+            readout: Readout::Rows(of.reads()),
             kv_less: self.case.keeps == Keeps::Nothing,
             rs_reset: if held == 0 {
                 RsReset::Fresh
@@ -319,7 +331,7 @@ impl<R: Rig> Fires<'_, R> {
         if lanes.len() > 1 {
             self.late |= R::late(&mut self.opened.engine);
             if lanes.iter().any(|lane| lane.rows > 1) {
-                self.ran.insert(ran);
+                *self.ran.entry(ran).or_default() += 1;
             }
         }
         Ok((ticket.steps[0].readouts.iter())
@@ -426,7 +438,7 @@ impl Compared {
 #[derive(Default)]
 struct Took {
     /// The paths of its fires of several lanes and rows.
-    ran: BTreeSet<Ran>,
+    ran: BTreeMap<Ran, usize>,
     /// Whether a class was launched behind another as a kept body holds it.
     late: bool,
     values: usize,
@@ -553,7 +565,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
         opened: &mut opened,
         way,
         laid,
-        ran: BTreeSet::new(),
+        ran: BTreeMap::new(),
         late: false,
     };
     let mut compared = Compared {
@@ -575,6 +587,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
                     twin: false,
                     bare: false,
                     tall: false,
+                    last: (at + round) % 2 == 1,
                 })
                 .collect();
             // Text lanes of both classes beside their pictures: a class
@@ -592,6 +605,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
                         twin: false,
                         bare: true,
                         tall: false,
+                        last: (at + round) % 2 == 1,
                     });
                 }
             }
@@ -642,7 +656,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
                     ));
                 }
                 for (lane, (got, want)) in together.iter().zip(&alone).enumerate() {
-                    for found in compared.apart(read(lanes[lane].rows).len() as u32, got, want) {
+                    for found in compared.apart(lanes[lane].reads().len() as u32, got, want) {
                         say(format!("lane {lane}: {found}"));
                     }
                 }
@@ -704,7 +718,8 @@ fn caught<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) 
 pub fn fire_all<R: Rig>() {
     let only = std::env::var("PIE_PAIRED").ok();
     let mut wrong = Vec::new();
-    let mut ran = BTreeSet::new();
+    let mut ran: BTreeMap<Ran, usize> = BTreeMap::new();
+    let mut never: Vec<&str> = Vec::new();
     let mut asked = 0;
     for case in CASES {
         if only
@@ -718,7 +733,7 @@ pub fn fire_all<R: Rig>() {
             eprintln!("{}: passed over, no `{op}` here", case.name);
             continue;
         }
-        let mut own = BTreeSet::new();
+        let mut own: BTreeMap<Ran, usize> = BTreeMap::new();
         for way in 0..R::WAYS {
             let took = caught::<R>(case, Laid::Apart, way, &mut wrong);
             eprintln!(
@@ -728,12 +743,19 @@ pub fn fire_all<R: Rig>() {
                 took.ran,
                 if took.late { ", kept late" } else { "" }
             );
-            own.extend(took.ran);
+            for (path, fires) in took.ran {
+                *own.entry(path).or_default() += fires;
+            }
         }
-        for path in R::PATHS.iter().filter(|path| !own.contains(path)) {
+        for path in R::PATHS.iter().filter(|path| !own.contains_key(path)) {
             eprintln!("{}: no fire of it ran {path:?}", case.name);
         }
-        ran.extend(own);
+        if !own.contains_key(&Ran::Replayed) {
+            never.push(case.name);
+        }
+        for (path, fires) in own {
+            *ran.entry(path).or_default() += fires;
+        }
         if R::ALONE.is_empty() {
             continue;
         }
@@ -764,6 +786,10 @@ pub fn fire_all<R: Rig>() {
             }
         }
     }
+    eprintln!("fires of several classes, by the path they ran: {ran:?}");
+    if R::PATHS.contains(&Ran::Replayed) {
+        eprintln!("cases no fire of which was replayed: {never:?}");
+    }
     assert!(asked > 0, "no case's name holds {only:?}");
     assert!(
         wrong.is_empty(),
@@ -773,7 +799,7 @@ pub fn fire_all<R: Rig>() {
     );
     if only.is_none() {
         for path in R::PATHS {
-            assert!(ran.contains(path), "no pair ran {path:?}: {ran:?}");
+            assert!(ran.contains_key(path), "no pair ran {path:?}: {ran:?}");
         }
     }
 }
