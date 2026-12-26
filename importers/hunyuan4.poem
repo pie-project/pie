@@ -95,7 +95,7 @@ def read_attention(b, a, at, c, part):
     read_expr(b, ix.k_norm.w, kn, lambda: src(kn).gather(0, one), part = part)
     read_expr(b, ix.k_norm.bias, kb, lambda: src(kb).gather(0, one), part = part)
 
-def read_flash_attention(b, a, at):
+def read_flash_attention(b, a, at, part = None):
     for w, leaf in [
         (a.q_a_proj, "q_a_proj.weight"),
         (a.q_a_norm.w, "q_a_layernorm.weight"),
@@ -108,7 +108,7 @@ def read_flash_attention(b, a, at):
         (a.sink, "learnable_sink_param"),
         (a.after.w, "post_proj_norm.weight"),
     ]:
-        read_tensor(b, w, at("self_attn." + leaf))
+        read_tensor(b, w, at("self_attn." + leaf), part = part)
     ix = a.indexer
     if ix == None:
         return
@@ -225,6 +225,8 @@ def read_hf(b, s, c, cut):
         read_token_map(b, s.token_map, c.engram_layers[0], c)
     if getattr(s, "mtp", None) != None:
         read_mtp(b, s.mtp, c)
+    if getattr(s, "dfly", None) != None or "dfly" in c.drafters:
+        read_dfly(b, s.dfly, c)
     if c.vision != None:
         read_tower(b, s.tower, c.vision)
         # What the release holds none of: the window's one tap, on its first
@@ -236,6 +238,37 @@ def read_hf(b, s, c, cut):
             b.push(tensor(w.name + ".one", fill(0.0, [channels, 1], F32).bias(1.0), F32, shape = [channels, 1], internal = True))
             b.push(tensor(w.name + ".f32", concat(1, [out(w.name + ".one"), fill(0.0, [channels, width - 1], F32)]), F32, internal = True))
             b.push(tensor(w.name, out(w.name + ".f32").cast(BF16), BF16, shape = w.shape))
+
+def read_dfly(b, m, c):
+    """The block drafter `m`, the part `dfly`, under `model.dfly_layers.`; its
+    confidence head, which says how many of a block to verify, is not read."""
+    part = "dfly"
+    one = lambda w, name: read_tensor(b, w, "model.dfly_layers." + name, part = part)
+    one(m.fuse_token.w if m != None else None, "mtp_fusion.enorm.weight")
+    if m == None:
+        return
+    one(m.fuse_row.w, "mtp_fusion.hnorm.weight")
+    one(m.fuse, "mtp_fusion.eh_proj.weight")
+    for gate, leaf in zip(m.gates, ["gate", "gate1", "gate2"]):
+        one(gate, "mtp_fusion." + leaf)
+    for l, layer in enumerate(m.layers):
+        at = lambda leaf: "{}.{}".format(l, leaf)
+        read_flash_attention(b, layer.attn, lambda leaf: "model.dfly_layers." + at(leaf), part)
+        one(layer.attn_norm.w, at("input_layernorm.weight"))
+        one(layer.mlp_norm.w, at("post_attention_layernorm.weight"))
+        for leg in ["gate", "up", "down"]:
+            one(getattr(layer.mlp, leg), at("mlp.{}_proj.weight".format(leg)))
+    one(m.norm.w, "final_norm.weight")
+    for w, leaf in [
+        (m.fix_row.w, "hidden_norm.weight"),
+        (m.fix_token.w, "embed_norm.weight"),
+        (m.fix_gate, "gate_proj.weight"),
+        (m.fix_up, "up_proj.weight"),
+        (m.fix_down, "down_proj.weight"),
+        (m.fix_out, "out_proj.weight"),
+        (m.fix_scale, "slot_scale"),
+    ]:
+        one(w, "logit_correction." + leaf)
 
 def read_tower(b, t, v):
     """The tower `t`, the part `vision`, under `vit.`; None where it is

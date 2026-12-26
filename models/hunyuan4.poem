@@ -192,17 +192,22 @@ def indexer(c, keys):
 
     return module(s, forward)
 
-def rows_seen(c, axes, starts, inputs):
-    """Where the rows of a model that takes pictures stand, a picture's three
-    positions a row moving those behind it back from their slots: `slots`,
-    each row's in its lane's keys; `starts`, the `(t, h, w)` its key group's
-    first token turns by, `start` its `t`, `apart` where the three differ."""
+def slots_of(inputs):
+    """Each row's slot in its lane's keys, where pictures leave the rows
+    behind them at positions short of theirs."""
     positions = inputs.positions()
     # A lane's last row knows its slot, and the lane's rows lie alike far
     # from theirs.
     behind = iota_like(positions, 1) * 0.0 + inputs.picture_ends().cast(dtype.f32) - positions.cast(dtype.f32)
     last = ops.gather.segment_pool(ops.gather.pack_rows(behind, inputs.row_permutation()), inputs.lane_indptr(), "last")
-    slots = (positions.cast(dtype.f32) + ops.gather.rows(last, inputs.request_of_token())).cast(dtype.i32)
+    return (positions.cast(dtype.f32) + ops.gather.rows(last, inputs.request_of_token())).cast(dtype.i32)
+
+def rows_seen(c, axes, starts, inputs):
+    """Where the rows of a model that takes pictures stand, a picture's rows
+    turned by three positions: `slots`, each row's; `starts`, the `(t, h, w)`
+    its key group's first token turns by, `start` its `t`, `apart` where the
+    three differ."""
+    slots = slots_of(inputs)
     # Each position in digits a bf16 state holds exactly, taken as the
     # group's first row of the window left them.
     at = inputs.mrope_positions().cast(dtype.f32)
@@ -303,10 +308,13 @@ def attention(c, kv, ix = None, adapted = False, window = None):
         text = lambda x, at: ops.elemwise.rope(x, at, rope_dim, c.theta, turn)
         return rope_pictured(x, inputs, positions, heads, rope_dim, 0, c.theta, seen.axes if seen != None else None, text)
 
-    def forward(s, x, inputs, positions, selection = None, prefill_only = False, seen = None):
-        pages = inputs.kv(s.kv)
-        write_page = inputs.write_page(s.kv)
-        write_offset = inputs.write_offset(s.kv)
+    # `kv` are the latent rows of the layer whose it reads, where it has none
+    # of its own.
+    def forward(s, x, inputs, positions, selection = None, prefill_only = False, seen = None, kv = None):
+        rows = kv if kv != None else s.kv
+        pages = inputs.kv(rows)
+        write_page = inputs.write_page(rows)
+        write_offset = inputs.write_offset(rows)
 
         q_a = s.q_a_norm(s.q_a_proj(x))
         q_b = s.q_b_proj(q_a)
@@ -330,7 +338,7 @@ def attention(c, kv, ix = None, adapted = False, window = None):
 
         # The picked keys, the sinks folded in once over both kinds of lane.
         scored = attend_mla(
-            q, q_pe, inputs, s.kv, c.heads, c.kv_lora_rank, sm_scale,
+            q, q_pe, inputs, rows, c.heads, c.kv_lora_rank, sm_scale,
             window = window, selection = selection, sinks = s.sink, prefill_only = prefill_only,
         )
 
@@ -518,6 +526,138 @@ def mtp_drafter(c, kv, keys):
         group = "fusion",
     )
 
+# The block drafter (DFly 2.1): the anchor token and masks through a few
+# layers, each of which keeps no rows: it reads the latent rows of a layer of
+# the trunk, those that layer's last ranking picked, and the block's own rows
+# behind it, written past the trunk's where the verified tokens' then go. The
+# head is the trunk's, its logits corrected row by row by the token given to
+# the row before.
+
+def column(x):
+    """A number a row as a column of f32."""
+    return iota_like(x, 1) * 0.0 + x.cast(dtype.f32)
+
+def of_lane(x, rows, pooling):
+    """One of each lane's rows of `x` ("first"), or their mean, at every row
+    of the lane: `rows` the selection `x` is on."""
+    pooled = ops.gather.segment_pool(ops.gather.pack_rows(x, rows.row_permutation()), rows.lane_indptr(), pooling)
+    return ops.gather.rows(pooled, rows.request_of_token())
+
+def block_dfly(c, d):
+    """The block drafter of dimensions `d`."""
+    norm = lambda: rmsnorm(c.hidden, eps = c.norm_eps)
+    groups, hd = c.index_top_k // c.index_ratio, 128
+    # What a trunk's row leaves the block after it: its final row, and each
+    # target layer's picked groups, three digits each.
+    left = c.hidden + 3 * groups * len(d.targets)
+    held_heads = (left + hd - 1) // hd
+    base = 128.0
+    s = struct(
+        fuse_token = norm(),
+        fuse_row = norm(),
+        fuse = linear(2 * c.hidden, c.hidden, group = "fusion"),
+        gates = [weight([c.hidden]) for _ in range(3)],
+        layers = [
+            struct(
+                attn_norm = norm(),
+                attn = attention(c, None),
+                mlp_norm = norm(),
+                mlp = swiglu(c.hidden, d.inter, group = "proj"),
+            )
+            for _ in d.targets
+        ],
+        norm = norm(),
+        # The correction of a row's logits.
+        fix_row = norm(),
+        fix_token = norm(),
+        fix_gate = linear(2 * c.hidden, c.hidden, group = "fusion"),
+        fix_up = linear(2 * c.hidden, c.hidden, group = "fusion"),
+        fix_down = linear(c.hidden, d.rank, group = "fusion"),
+        fix_out = linear(d.rank, c.vocab, group = "fusion"),
+        fix_scale = weight([d.block]),
+        held = state([tokens, 2, held_heads, hd], dtype.bf16),
+    )
+
+    def leave(s, trunk, row, picks):
+        """The trunk's rows kept beside a key that says they are the trunk's."""
+        parts = [row]
+        for picked in picks:
+            tokens = picked.gather_cols(iota_like(row, groups) * float(c.index_ratio)).cast(dtype.f32)
+            # A group a row, from one; none is none.
+            group = (tokens * (1.0 / c.index_ratio)).floor() + 1.0
+            rest = (group * (1.0 / base)).floor()
+            parts += [x.cast(dtype.bf16) for x in [group % base, rest % base, (rest * (1.0 / base)).floor()]]
+        if held_heads * hd > left:
+            parts.append((iota_like(row, held_heads * hd - left) * 0.0).cast(dtype.bf16))
+        key = (iota_like(row, held_heads * hd) % float(hd)).eq(0.0).cast(dtype.bf16)
+        ops.attn.kv_append(key, ops.gather.concat_cols(parts), trunk.kv(s.held), trunk.write_page(s.held), trunk.write_offset(s.held))
+
+    def taken(s, block):
+        """What the row before each block left, at every row of the block."""
+        at = block.positions()
+        marks = (iota_like(at, held_heads * hd) % float(hd)).eq(0.0)
+        none = (marks * 0.0).cast(dtype.bf16)
+        ops.attn.kv_append(none, none, block.kv(s.held), block.write_page(s.held), block.write_offset(s.held))
+        plan = ops.attn.plan(block, held_heads, held_heads, hd, 2)
+        o = ops.attn.paged((marks * 1024.0).cast(dtype.bf16), plan, block.kv(s.held), 2, hd, held_heads, 1.0)
+        return of_lane(o, block, "first")
+
+    def forward(s, e, embed, head, trunk, row, picks, kvs, block, slots):
+        leave(s, trunk, row, picks)
+        ids = block.tokens()
+        at = column(slots)
+        start = of_lane(at, block, "first")
+        place = at - start
+        count = of_lane(place, block, "last") + 1.0
+        widths = [c.hidden] + [groups] * (3 * len(d.targets))
+        if held_heads * hd > left:
+            widths.append(held_heads * hd - left)
+        kept = [x.cast(dtype.f32) for x in ops.gather.split_cols(taken(s, block), widths)]
+
+        # The anchor's token and the trunk's last row, added to the first rows.
+        anchor = of_lane(e, block, "first").cast(e.dtype)
+        fused = s.fuse(ops.gather.concat_cols([s.fuse_token(anchor), s.fuse_row(kept[0].cast(e.dtype))])).cast(dtype.f32)
+        h = e.cast(dtype.f32)
+        for i, gate in enumerate(s.gates):
+            h = h + fused * gate * place.eq(float(i))
+        h = h.cast(e.dtype)
+
+        # The block's rows up to a row's own.
+        own = start + iota_like(at, d.block)
+        own = own.le(at).select(own, fill_like(at, -1.0))
+        n = groups * c.index_ratio
+        slot = iota_like(at, n)
+        for i, (layer, kv) in enumerate(zip(s.layers, kvs)):
+            low, mid, high = kept[1 + 3 * i:4 + 3 * i]
+            group = (high * base + mid) * base + low - 1.0
+            tokens = group.gather_cols((slot * (1.0 / c.index_ratio)).floor()) * float(c.index_ratio) + slot % float(c.index_ratio)
+            tokens = (tokens.ge(0.0) * tokens.lt(start)).select(tokens, fill_like(at, -1.0))
+            selection = ops.gather.concat_cols([tokens, own]).cast(dtype.i32)
+            o, _ = layer.attn(layer.attn_norm(h), block, block.positions(), selection, kv = kv)
+            h = residual_add(o, h)
+            h = residual_add(layer.mlp(layer.mlp_norm(h)), h)
+        h = s.norm(h)
+
+        logits = ops.linear.lm_head(h, head)
+        row = s.fix_row(h)
+        token = of_lane(column(ids), block, "first")
+        corrected, picks = logits, token
+        scale = iota_like(at, d.block) * 0.0 + s.fix_scale
+        for i in range(d.block):
+            here = place.eq(float(i))
+            both = ops.gather.concat_cols([row, s.fix_token(embed(token.cast(dtype.i32)))])
+            low = s.fix_down(glu(s.fix_gate(both), gating.swiglu(), up = s.fix_up(both)))
+            low = (low.cast(dtype.f32) * scale.gather_cols(fill_like(at, float(i)))).cast(low.dtype)
+            biased = residual_add(s.fix_out(low), logits)
+            given = column(ops.sampling.argmax([biased]))
+            corrected = here.select(biased, corrected)
+            picks = here.select(given, picks)
+            # Handed to every row of its lane.
+            token = (of_lane(given * here, block, "mean") * count + 0.5).floor()
+        return corrected, picks
+
+    return module(s, forward)
+
 def vision_block(v):
     """A pre-norm ViT block; its patches turn by nothing."""
     th = v.hidden
@@ -600,6 +740,11 @@ def image(v):
     one more after each row of them, all placed by M-RoPE."""
     return media.image(patch = v.patch, block = v.merge, mrope = True, mean = HALF, std = HALF, row_end = 1)
 
+def ranks(l):
+    """Whether layer `l` ranks its own keys or, the first and every fourth
+    from the second aside, reads the last ranking or a window."""
+    return l == 0 or (l - 1) % 4 == 0
+
 # The weights and forward of Hy4.
 
 def hunyuan4(c):
@@ -608,10 +753,8 @@ def hunyuan4(c):
     latent = lambda: state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], kv_rows.fp8 if getattr(c, "kv", None) == dtype.e4m3 else None)
     index_keys = lambda: state([tokens, c.index_head_dim], dtype.bf16 if getattr(c, "kv", None) == dtype.e4m3 else None)
 
-    # Whether layer `l` ranks its own keys ("full") or reads the last
-    # ranking ("shared"): the first, then every fourth from the second.
-    ranks = lambda l: l == 0 or (l - 1) % 4 == 0
     drafts = "mtp" in getattr(c, "drafters", [])
+    blocks = "dfly" in getattr(c, "drafters", [])
 
     remembers = [l for l in c.engram_layers or [] if l < c.layers]
     s = struct(
@@ -629,35 +772,65 @@ def hunyuan4(c):
             taps = weight([9, c.index_ratio]),
             state = state([c.index_ratio, 9], dtype.bf16),
         ) if c.vision != None else None,
+        dfly = block_dfly(c, c.dfly) if blocks else None,
         tokenizer = getattr(c, "tokenizer", TOKENIZER),
     )
 
-    def forward(s, inputs):
+    def forward(s, everything):
+        # A drafted block's rows run the drafter alone: the trunk runs every
+        # other lane.
+        inputs, block = everything, None
+        if s.dfly != None:
+            switch("reading", ["trunk", "draft"])
+            drafting = fact.switch("reading", "draft")
+            inputs, block = everything.on(~drafting), everything.on(drafting)
         positions = inputs.positions()
         # The tower runs ahead of the trunk that reads its rows.
-        towered = s.tower(inputs) if s.tower != None else None
-        y = s.embed(inputs.tokens())
+        towered = s.tower(everything) if s.tower != None else None
+        y = s.embed(everything.tokens())
         seen, pictured = None, None
         if towered != None:
-            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), y.on(fact.media)).everywhere()
-            y = inputs.image_marks().cast(dtype.f32).eq(1.0).select(s.tower.newline, y)
+            y = ops.gather.scatter_live_rows(towered, everything.patch_routes(), y.on(fact.media)).everywhere()
+            y = everything.image_marks().cast(dtype.f32).eq(1.0).select(s.tower.newline, y)
             pictured = inputs.tokens().cast(dtype.f32).eq(float(c.image_token))
             seen = rows_seen(c, pair_axes(c.mrope_sections), s.starts, inputs)
+        embedded = y
+        if block != None:
+            y = y.on(~drafting)
         streams = hc_expand(y, c.streams)
 
         carried = (streams, None)
-        for layer in s.layers:
+        picks = []
+        for l, layer in enumerate(s.layers):
             carried = layer(carried, inputs, positions, s.token_map, seen, pictured)
+            if block != None and l in c.dfly_targets:
+                picks.append(carried[1])
         streams, _ = carried
 
         y = s.hc_head(streams)
+        last = s.final_norm(y) if block != None else None
         y = ops.gather.rows(y, inputs.readout_rows())
         x = s.final_norm(y)
         logits = ops.linear.lm_head(x, s.head)
 
+        if block != None:
+            drafted, given = s.dfly(
+                embedded.on(drafting), s.embed, s.head, inputs, last, picks, [s.layers[l].attn.kv for l in c.dfly_targets],
+                block, slots_of(block) if towered != None else block.positions(),
+            )
+            rows = block.readout_rows()
+            logits = merge([ops.gather.rows(drafted, rows), logits])
+            block_drafter(logits, rows = c.dfly.block, mask_token = c.dfly.mask_token, proposals_from = 0)
+            output("mtp.logits", logits.on(drafting))
+            output("mtp.drafts", ops.gather.rows(given, rows).cast(dtype.i32))
         if s.mtp != None:
             s.mtp(inputs, x, logits, s.embed, s.head, positions = positions)
         output("logits", logits)
+
+    # What a guest drafts by: the draft head's depth, or the block's shape.
+    draft = {"depth": 1} if drafts else {}
+    if blocks:
+        draft = {"block": {"rows": c.dfly.block, "mask_token": c.dfly.mask_token, "proposals_from": 0}}
 
     # Imported to `target`, each by its recipe: the
     # router and the draft head's input projections at the compute dtype;
@@ -671,7 +844,7 @@ def hunyuan4(c):
             laid["table"] = held
         if c.vision != None:
             laid["tower"] = held
-        if drafts:
+        if drafts or blocks:
             laid["fusion"] = held
         if target == dtype.mxfp8:
             laid["dense"] = held
@@ -683,13 +856,17 @@ def hunyuan4(c):
     return program(
         s,
         forward,
-        drafting = ["mtp"],
-        parts = dict({"mtp": "mtp"} if drafts else {}, **({"vision": "tower"} if c.vision != None else {})),
+        drafting = ["mtp", "dfly"],
+        parts = {
+            name: field
+            for name, field, held in [("mtp", "mtp", drafts), ("dfly", "dfly", blocks), ("vision", "tower", c.vision != None)]
+            if held
+        },
         media = {"vision": image(c.vision)} if c.vision != None else {},
         precisions = precisions,
         # Whether it takes pictures: a program built without its tower takes
         # none.
-        meta = published(c, dict({"draft": {"depth": 1}} if drafts else {}, vision = c.vision != None)),
+        meta = published(c, dict({"draft": draft} if draft else {}, vision = c.vision != None)),
         # Over MXFP8, e4m3 activations in blocks of 32, as the FP8 release's config
         # states.
         acts = [dtype.mxfp8a8g32],
@@ -739,10 +916,14 @@ SIZES = {
     # Tencent Hy4.1-flash (tencent/Hy4.1-flash): 42 layers, the first, the
     # second and every fourth after it over the whole context, the others over
     # 512 rows; one dense layer, then 512 experts of a 1536-wide latent,
-    # sixteen a token; Engram memories ahead of four. Its draft layers are not
-    # read.
+    # sixteen a token; Engram memories ahead of four; its block drafter the
+    # part `dfly`.
     "v4p1_flash": struct(
-        drafters = [],
+        drafters = ["dfly"],
+        # The trunk's layers whose rows and rankings the block drafter's
+        # layers read, one each.
+        dfly_targets = [25, 29, 33, 37, 41],
+        dfly = struct(inter = 9216, block = 7, rank = 128, mask_token = 120009, targets = []),
         layers = 42,
         vocab = 120832,
         hidden = 3072,
@@ -813,7 +994,13 @@ def config(size = "preview", drafter = None, layers = None, experts = None, visi
         fail("Hy4 `{}` drafts by {}, not `{}`".format(size, c.drafters, drafter))
     if not vision:
         c = amended(c, vision = None)
-    return amended(c, drafters = [drafter] if drafter != None else [])
+    c = amended(c, drafters = [drafter] if drafter != None else [])
+    if drafter == "dfly":
+        # A miniature's drafter reads the last of its layers that rank.
+        if layers != None:
+            c = amended(c, dfly_targets = [l for l in range(c.layers) if ranks(l)][-len(c.dfly_targets):])
+        c = amended(c, dfly = amended(c.dfly, targets = c.dfly_targets))
+    return c
 
 def model(size = "preview", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
     """Hy4 of the size `size` names (`SIZES`), with its MTP draft head where
