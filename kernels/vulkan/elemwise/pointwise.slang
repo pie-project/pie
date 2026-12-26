@@ -630,8 +630,10 @@ float eval_at(uint idx) {
     bool xw = (params.flags & 1u) != 0u;
     bool yw = (params.flags & 2u) != 0u;
     bool same = (params.flags & 4u) != 0u;
-    float a = read_x(bcast_idx(row, col, params.out_w, params.x_rows, params.x_w, xw));
-    float b = same ? a : read_y(bcast_idx(row, col, params.out_w, params.y_rows, params.y_w, yw));
+    // An operand's rows are a row count of the fire's (or a weight's 1):
+    // fire data, so a body recorded at one length replays another.
+    float a = read_x(bcast_idx(row, col, params.out_w, PIE_FIRE(x_rows), params.x_w, xw));
+    float b = same ? a : read_y(bcast_idx(row, col, params.out_w, PIE_FIRE(y_rows), params.y_w, yw));
     return apply_binary(params.op, a, b);
 }
 
@@ -759,12 +761,12 @@ uint sel_idx(uint row, uint col, uint out_w, uint in_rows, uint in_w) {
 float select_at(uint idx) {
     uint row = idx / params.out_w;
     uint col = idx % params.out_w;
-    float cv = read_cond(sel_idx(row, col, params.out_w, params.c_rows, params.c_w));
+    float cv = read_cond(sel_idx(row, col, params.out_w, PIE_FIRE(c_rows), params.c_w));
     if (cv != 0.0) {
-        uint ai = sel_idx(row, col, params.out_w, params.a_rows, params.a_w);
+        uint ai = sel_idx(row, col, params.out_w, PIE_FIRE(a_rows), params.a_w);
         return (params.flags & 1u) != 0u ? read_cond(ai) : act_at(a_buf, ai);
     }
-    uint bi = sel_idx(row, col, params.out_w, params.b_rows, params.b_w);
+    uint bi = sel_idx(row, col, params.out_w, PIE_FIRE(b_rows), params.b_w);
     if ((params.flags & 2u) != 0u) {
         return read_cond(bi);
     }

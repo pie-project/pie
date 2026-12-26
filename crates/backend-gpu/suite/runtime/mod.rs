@@ -9,6 +9,7 @@ mod halves_cast;
 mod hosted;
 mod kept_reads;
 pub mod laid_lengths;
+mod laid_recurrent;
 mod lane_refusal;
 mod outputs;
 mod pooled_selection;
