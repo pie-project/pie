@@ -299,3 +299,37 @@ fn a_ceiling_under_the_one_size_a_text_program_reads_leaves_its_text() {
     drop(shell);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A picture read a patch of `PATCH` a token: no clip of it is smaller.
+struct LargePatches;
+
+const PATCH: [u32; 3] = [1, 16, 16];
+
+impl ForwardHybrid for LargePatches {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        let x = inputs.input("patches", Dtype::F32, InputAxis::Voxel, 1, None);
+        let tokens = inputs.token_grid(PATCH);
+        let rows = conv::patchify(&x, &inputs.grid(), PATCH, &tokens);
+        poem::output("rows", &rows, Some(&tokens));
+    }
+}
+
+/// A ceiling of fewer voxels than the lanes of the load's own walk carry
+/// between them loads: the walk steps as many lanes as it holds clips of.
+#[test]
+fn a_ceiling_of_two_clips_loads_where_more_lanes_step() {
+    let Some(device) = device() else {
+        return;
+    };
+    let trace = trace_hybrid("large-patches", &LargePatches, backend::PLATFORM);
+    let rows = 2 * PATCH.iter().product::<u32>();
+    let (shell, dir) = load(&trace, VoxelLadder::new(rows, 4), &device);
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut shell = shell.expect("the load walks no more clips than its ceiling holds");
+    shell.walk_binds().expect("the bind walk");
+    assert_eq!(shell.voxel_limits(), (4, rows));
+}
