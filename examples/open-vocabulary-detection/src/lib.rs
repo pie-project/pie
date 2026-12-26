@@ -1,5 +1,6 @@
-//! Open-vocabulary detection: an image and text queries in, the boxes the
-//! model finds for them out, each with its query and score.
+//! Open-vocabulary detection: an image and what to find in it, text queries
+//! or a picture of the thing, in; the boxes the model finds for them out,
+//! each with its query and score.
 //!
 //! The model is read by its meta's `detection`: the still it reads (padded
 //! square, resized, normalized), a `query` reading (a query's tokens to its
@@ -8,6 +9,10 @@
 //! token's row after the patches). A patch's score for a query is the sigmoid of its
 //! scaled cosine to the query; its box the model's, `(cx, cy, w, h)` over
 //! the padded square.
+//!
+//! A picture asks by its thing: its patch of the highest `objectness`, whose
+//! class embedding stands where a text's does. Its boxes that overlap a
+//! better one are dropped, as the release does for a picture's.
 
 use inferlet::eta::prelude::*;
 use inferlet::frames::{Frames, ImageFormat};
@@ -23,6 +28,9 @@ struct Input {
     image: String,
     /// The queries, `;`-separated.
     queries: String,
+    /// The name of an attached picture of a thing to find
+    /// (`pie run --file like=cat.jpg -- --like like`).
+    like: String,
     /// The least score a detection keeps.
     threshold: f32,
 }
@@ -32,6 +40,7 @@ impl Default for Input {
         Input {
             image: "image".into(),
             queries: String::new(),
+            like: String::new(),
             threshold: 0.1,
         }
     }
@@ -46,10 +55,21 @@ struct Detection {
     bbox: [f32; 4],
 }
 
+/// The thing a picture asks by: its box in that picture, and how sure the
+/// model is that there is one.
+#[derive(Serialize)]
+struct Thing {
+    #[serde(rename = "box")]
+    bbox: [f32; 4],
+    objectness: f32,
+}
+
 #[derive(Serialize)]
 struct Output {
     width: u32,
     height: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    like: Option<Thing>,
     detections: Vec<Detection>,
 }
 
@@ -197,28 +217,88 @@ fn sigmoid(v: f32) -> f32 {
     1.0 / (1.0 + (-v).exp())
 }
 
-#[inferlet::main]
-async fn main(input: Input) -> Result<Output> {
-    let spec = spec()?;
-    let queries: Vec<String> = input
-        .queries
-        .split(';')
-        .map(str::trim)
-        .filter(|q| !q.is_empty())
-        .map(str::to_string)
-        .collect();
-    if queries.is_empty() {
-        return Err("no query: give `--queries \"a cat;a dog\"`".into());
+/// The most a picture's box may overlap a better one of its (intersection
+/// over union), as the release's own cut is.
+const MOST_OVERLAP: f32 = 0.3;
+
+/// How much `a` and `b` overlap, intersection over union.
+fn overlap(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let area = |b: [f32; 4]| (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    let both = area([
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]);
+    both / (area(a) + area(b) - both).max(1e-12)
+}
+
+/// `v` at length one.
+fn unit(v: &[f32]) -> Vec<f32> {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt() + 1e-6;
+    v.iter().map(|x| x / norm).collect()
+}
+
+/// What the `detect` reading makes of a picture, a row a patch.
+struct Seen {
+    width: u32,
+    height: u32,
+    /// The padded square's side in the picture's pixels.
+    side: f32,
+    class_w: usize,
+    classes: Vec<f32>,
+    scale_shift: Vec<f32>,
+    /// `(cx, cy, w, h)` over the padded square.
+    boxes: Vec<f32>,
+    /// Empty where it was not asked.
+    objectness: Vec<f32>,
+}
+
+impl Seen {
+    fn class(&self, at: usize) -> &[f32] {
+        &self.classes[at * self.class_w..][..self.class_w]
     }
-    let blob = inferlet::session::file(&input.image).ok_or_else(|| {
-        format!(
-            "no file `{}` attached (`--file {}=<path>`)",
-            input.image, input.image
-        )
-    })?;
-    let mut picture = Frames::decode(&blob).map_err(|e| format!("image: {e}"))?;
+
+    /// Patch `at`'s box in the picture's pixels, whole.
+    fn bbox(&self, at: usize) -> [f32; 4] {
+        let [cx, cy, w, h] = [0, 1, 2, 3].map(|k| self.boxes[at * 4 + k] * self.side);
+        [cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0]
+    }
+
+    /// `bbox` kept inside the picture.
+    fn inside(&self, [x0, y0, x1, y1]: [f32; 4]) -> [f32; 4] {
+        let (w, h) = (self.width as f32, self.height as f32);
+        [
+            x0.clamp(0.0, w),
+            y0.clamp(0.0, h),
+            x1.clamp(0.0, w),
+            y1.clamp(0.0, h),
+        ]
+    }
+
+    /// Each patch's score for the query of unit embedding `query`, where it
+    /// is `threshold` at least.
+    fn scores(&self, query: &[f32], threshold: f32) -> Vec<(usize, f32)> {
+        (0..self.classes.len() / self.class_w)
+            .filter_map(|at| {
+                let class = unit(self.class(at));
+                let cos = class.iter().zip(query).map(|(a, b)| a * b).sum::<f32>();
+                let (scale, shift) = (self.scale_shift[at * 2], self.scale_shift[at * 2 + 1]);
+                let score = sigmoid((cos + shift) * scale);
+                (score >= threshold).then_some((at, score))
+            })
+            .collect()
+    }
+}
+
+/// The attached picture `name` read by the `detect` reading, each patch's
+/// objectness too where `objects`.
+async fn see(spec: &Spec, name: &str, objects: bool) -> Result<Seen> {
+    let blob = inferlet::session::file(name)
+        .ok_or_else(|| format!("no file `{name}` attached (`--file {name}=<path>`)"))?;
+    let mut picture = Frames::decode(&blob).map_err(|e| format!("{name}: {e}"))?;
     if picture.count() > 1 {
-        picture = picture.frame(0).map_err(|e| format!("image: {e}"))?;
+        picture = picture.frame(0).map_err(|e| format!("{name}: {e}"))?;
     }
     let (pw, ph) = (picture.width(), picture.height());
 
@@ -226,7 +306,7 @@ async fn main(input: Input) -> Result<Output> {
     let side = pw.max(ph);
     let rgb = picture
         .encode(ImageFormat::RawRgb8, None)
-        .map_err(|e| format!("image: {e}"))?
+        .map_err(|e| format!("{name}: {e}"))?
         .bytes();
     let pad = (spec.pad * 255.0).round() as u8;
     let mut square = vec![pad; (side * side * 3) as usize];
@@ -238,7 +318,7 @@ async fn main(input: Input) -> Result<Output> {
     let resized = Frames::from_rgb8(&square, side, side, 1, 0.0)
         .and_then(|f| f.resize(size, size, Filter::Bilinear))
         .and_then(|f| f.encode(ImageFormat::RawRgb8, None))
-        .map_err(|e| format!("image: {e}"))?
+        .map_err(|e| format!("{name}: {e}"))?
         .bytes();
     let pixels: Vec<f32> = resized
         .iter()
@@ -259,20 +339,23 @@ async fn main(input: Input) -> Result<Output> {
         field("scale_shift")?,
         field("boxes")?,
     );
-
-    let query_w = width_of(&spec.query.0, &spec.query.1)?;
-    let mut embedded = Vec::with_capacity(queries.len());
-    for q in &queries {
-        let e = embed(&spec, q, query_w).await?;
-        let norm = e.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
-        embedded.push(e.iter().map(|v| v / norm).collect::<Vec<f32>>());
-    }
+    let object = if objects {
+        Some(field("objectness")?)
+    } else {
+        None
+    };
 
     // The detect lane carries the still; its rows are the patches, then
     // the class token's, read out first to last.
     let grid = size / spec.patch;
     let cells = grid * grid;
-    let (class_w, box_w) = (width_of(&detect, &classes)?, width_of(&detect, &boxes)?);
+    let class_w = width_of(&detect, &classes)?;
+    let mut outputs = vec![
+        (classes.as_str(), cells, class_w),
+        (&scale_shift, cells, 2),
+        (&boxes, cells, 4),
+    ];
+    outputs.extend(object.as_deref().map(|object| (object, cells, 1)));
     let heads = fire(
         |pass| {
             pass.switch(0, "reading", &detect)?;
@@ -280,43 +363,96 @@ async fn main(input: Input) -> Result<Output> {
             pass.input(0, &detect_in, &ch)?;
             Ok(vec![ch])
         },
-        &[
-            (&classes, cells, class_w),
-            (&scale_shift, cells, 2),
-            (&boxes, cells, box_w),
-        ],
+        &outputs,
     )
     .await?;
-    let (class_rows, scale_rows, box_rows) = (&heads[0], &heads[1], &heads[2]);
+    let mut heads = heads.into_iter();
+    let mut head = || heads.next().unwrap_or_default();
+    Ok(Seen {
+        width: pw,
+        height: ph,
+        side: side as f32,
+        class_w: class_w as usize,
+        classes: head(),
+        scale_shift: head(),
+        boxes: head(),
+        objectness: head(),
+    })
+}
 
-    let span = side as f32;
+#[inferlet::main]
+async fn main(input: Input) -> Result<Output> {
+    let spec = spec()?;
+    let queries: Vec<String> = input
+        .queries
+        .split(';')
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_string)
+        .collect();
+    if queries.is_empty() && input.like.is_empty() {
+        return Err(
+            "nothing to find: give `--queries \"a cat;a dog\"`, or a picture of it by \
+                    `--file like=<path>` and `--like like`"
+                .into(),
+        );
+    }
+    let mut asked = Vec::with_capacity(queries.len());
+    if !queries.is_empty() {
+        let width = width_of(&spec.query.0, &spec.query.1)?;
+        for q in queries {
+            let query = unit(&embed(&spec, &q, width).await?);
+            asked.push((q, query));
+        }
+    }
+    let (mut like, mut likeness) = (None, None);
+    if !input.like.is_empty() {
+        let seen = see(&spec, &input.like, true).await?;
+        // The first of equals, as an argmax takes it.
+        let (at, objectness) = (seen.objectness.iter().copied().enumerate())
+            .reduce(|best, next| if next.1 > best.1 { next } else { best })
+            .ok_or("the model saw no patch of the picture to find by")?;
+        likeness = Some(unit(seen.class(at)));
+        like = Some(Thing {
+            bbox: seen.inside(seen.bbox(at)),
+            objectness: sigmoid(objectness),
+        });
+    }
+
+    let seen = see(&spec, &input.image, false).await?;
     let mut detections = Vec::new();
-    for at in 0..cells as usize {
-        let c = &class_rows[at * class_w as usize..][..class_w as usize];
-        let norm = c.iter().map(|v| v * v).sum::<f32>().sqrt() + 1e-6;
-        let (scale, shift) = (scale_rows[at * 2], scale_rows[at * 2 + 1]);
-        let [cx, cy, w, h] = [0, 1, 2, 3].map(|k| box_rows[at * box_w as usize + k]);
-        for (q, e) in queries.iter().zip(&embedded) {
-            let cos = c.iter().zip(e).map(|(a, b)| a * b).sum::<f32>() / norm;
-            let score = sigmoid((cos + shift) * scale);
-            if score >= input.threshold {
-                detections.push(Detection {
-                    query: q.clone(),
-                    score,
-                    bbox: [
-                        ((cx - w / 2.0) * span).clamp(0.0, pw as f32),
-                        ((cy - h / 2.0) * span).clamp(0.0, ph as f32),
-                        ((cx + w / 2.0) * span).clamp(0.0, pw as f32),
-                        ((cy + h / 2.0) * span).clamp(0.0, ph as f32),
-                    ],
-                });
+    let mut found = |query: &str, at: usize, score: f32| {
+        detections.push(Detection {
+            query: query.to_string(),
+            score,
+            bbox: seen.inside(seen.bbox(at)),
+        });
+    };
+    for (query, embedding) in &asked {
+        for (at, score) in seen.scores(embedding, input.threshold) {
+            found(query, at, score);
+        }
+    }
+    if let Some(likeness) = &likeness {
+        let mut scored = seen.scores(likeness, input.threshold);
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut kept: Vec<[f32; 4]> = Vec::new();
+        for (at, score) in scored {
+            let bbox = seen.bbox(at);
+            if kept
+                .iter()
+                .all(|&better| overlap(better, bbox) <= MOST_OVERLAP)
+            {
+                kept.push(bbox);
+                found(&input.like, at, score);
             }
         }
     }
     detections.sort_by(|a, b| b.score.total_cmp(&a.score));
     Ok(Output {
-        width: pw,
-        height: ph,
+        width: seen.width,
+        height: seen.height,
+        like,
         detections,
     })
 }
