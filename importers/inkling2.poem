@@ -4,7 +4,7 @@
 # of its field in the model's state.
 
 load("../models/inkling2.poem", "config")
-load("./lib/codec.poem", "cut_rows", "cuts_experts", "exponents", "flattened", "land", "packed_bank", "packed_codes", "recip", "notes_leaf", "told")
+load("./lib/codec.poem", "cut_rows", "cuts_experts", "exponents", "flattened", "land", "packed_bank", "packed_codes", "read_tensor", "recip", "notes_leaf", "told")
 
 # Which layers attend in full, and which the loop runs, as the program
 # lays them out.
@@ -355,6 +355,36 @@ def side_name(leaf):
         leaf = leaf.replace(given, stored_as)
     return leaf
 
+def read_tower(b, t, mlx):
+    """The tower `t`, the part `vision`: the release's names under
+    `model.visual.`, or transformers' under `model.vision_tower.`, as mlx_lm
+    keeps them; None where it is probed with the part cut."""
+    pick = lambda native, renamed: "model.vision_tower." + renamed if mlx else "model.visual." + native
+    one = lambda w, native, renamed: read_tensor(b, w, pick(native, renamed), part = "vision")
+    one(t.patch_embed if t != None else None, "backbone.embeddings.patch_embedding.weight", "embeddings.patch_embedding.weight")
+    if t == None:
+        return
+    one(t.pos_embed, "backbone.embeddings.position_embedding", "embeddings.position_embedding.weight")
+    one(t.cls, "backbone.embeddings.class_embedding", "embeddings.class_embedding")
+    one(t.cls_pos, "backbone.embeddings.cls_position_embedding", "embeddings.cls_position_embedding")
+    both = lambda w, native, renamed: [
+        one(half, native + leaf, renamed + leaf)
+        for half, leaf in [(w.w, ".weight"), (w.bias, ".bias")]
+    ]
+    both(t.pre_norm, "backbone.ln_pre", "pre_layernorm")
+    for l, blk in enumerate(t.blocks):
+        native, renamed = "backbone.layers.{}.".format(l), "layers.{}.".format(l)
+        both(blk.norm1, native + "ln_1", renamed + "layernorm_before")
+        both(blk.norm2, native + "ln_2", renamed + "layernorm_after")
+        for w, leaf in [(blk.q_proj, "q_proj"), (blk.k_proj, "k_proj"), (blk.v_proj, "v_proj"), (blk.o_proj, "out_proj")]:
+            both(w, native + "self_attn." + leaf, renamed + "self_attn." + leaf)
+        both(blk.fc1, native + "mlp.c_fc", renamed + "mlp.fc1")
+        both(blk.fc2, native + "mlp.c_proj", renamed + "mlp.fc2")
+        one(blk.attn_scale, native + "ls_1.gamma", renamed + "lambda_1")
+        one(blk.mlp_scale, native + "ls_2.gamma", renamed + "lambda_2")
+    one(t.proj_in, "proj_in.weight", "merger.linear_1.weight")
+    one(t.proj_out, "proj_out.weight", "merger.linear_2.weight")
+
 # How an Inkling 2 checkpoint is laid out: the release's own, the language
 # model under `model.llm.`; its experts' gate and up projections
 # interleaved row by row, NVFP4 on the first layers and MXFP8 on the last,
@@ -406,6 +436,8 @@ def read_hf(b, m, c, mlx, packed, cut, coded = False):
         b.push(tensor(w.name + ".scaled", fn().scale(attn_scale), F32, shape = [c.hidden], internal = True))
         b.push(tensor(w.name, out(w.name + ".scaled").cast(BF16), BF16, shape = [c.hidden]))
 
+    if c.vision != None:
+        read_tower(b, m.tower, mlx)
     n_experts = c.experts
     if coded:
         coded_embedding(b, m.embed)

@@ -380,7 +380,7 @@ impl crate::tagged::Family for Template {
     fn write(
         &self,
         req: &ChatRequest,
-        _images: &mut Vec<inferlet::media::Image>,
+        _images: &mut Vec<inferlet::media::Picture>,
     ) -> Result<Pieces, String> {
         write(req)
     }

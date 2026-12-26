@@ -92,6 +92,7 @@ pub fn vision() -> Vision {
         suffix: "<|image_end|>",
         tiles: None,
         crops: None,
+        class: None,
     }
 }
 

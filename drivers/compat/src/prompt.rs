@@ -40,7 +40,7 @@ pub type Opened = (Pieces, usize);
 pub fn build(
     req: &ChatRequest,
     text: impl FnOnce(&str) -> Opened,
-    chat: impl FnOnce(&mut Vec<media::Image>) -> Result<Pieces, String>,
+    chat: impl FnOnce(&mut Vec<media::Picture>) -> Result<Pieces, String>,
 ) -> Result<Prompt, String> {
     build_encoded(req, text, |images| {
         chat(images)?.try_encode(inferlet::pieces::encode_marked)
@@ -56,7 +56,7 @@ pub fn build(
 pub fn build_encoded(
     req: &ChatRequest,
     text: impl FnOnce(&str) -> Opened,
-    chat: impl FnOnce(&mut Vec<media::Image>) -> Result<Encoded, String>,
+    chat: impl FnOnce(&mut Vec<media::Picture>) -> Result<Encoded, String>,
 ) -> Result<Prompt, String> {
     let mut images = Vec::new();
     let (encoded, prefix) = match completion(req, text) {
@@ -66,7 +66,7 @@ pub fn build_encoded(
     let encoded = nonempty(encoded, || inferlet::model::role("bos"))?;
     Ok(Prompt {
         tokens: encoded.tokens,
-        images: images.into_iter().map(media::Picture::from).collect(),
+        images,
         at: encoded.media,
         ends: encoded.ends,
         clips: Vec::new(),
@@ -113,11 +113,11 @@ pub fn after_bos(raw: &str, bos: Option<u32>, encode: impl FnOnce(&str) -> Vec<u
 pub fn picture(
     vision: Option<&Vision>,
     bytes: &[u8],
-    images: &mut Vec<media::Image>,
+    images: &mut Vec<media::Picture>,
 ) -> Result<Span, String> {
     let vision = vision.ok_or("this model reads no pictures")?;
-    let (span, image) = vision.picture(bytes)?;
-    images.push(image);
+    let (span, picture) = vision.read(bytes)?;
+    images.push(picture);
     Ok(span)
 }
 
@@ -126,7 +126,7 @@ pub fn picture(
 pub fn pictures(
     vision: Option<&Vision>,
     req: &ChatRequest,
-    images: &mut Vec<media::Image>,
+    images: &mut Vec<media::Picture>,
 ) -> Result<Vec<Vec<Span>>, String> {
     req.messages
         .iter()

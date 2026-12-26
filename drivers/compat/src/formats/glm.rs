@@ -516,7 +516,7 @@ impl crate::tagged::Family for Variant {
     fn write(
         &self,
         req: &ChatRequest,
-        images: &mut Vec<inferlet::media::Image>,
+        images: &mut Vec<inferlet::media::Picture>,
     ) -> Result<Pieces, String> {
         let vision = self.vision.as_ref();
         Variant::write(self, req, &mut |bytes| {

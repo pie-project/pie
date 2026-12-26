@@ -216,6 +216,7 @@ impl Format {
             Family::Chatml(v) => v.vision.clone(),
             Family::Gemma(v) => v.vision.clone(),
             Family::Glm(v) => v.vision.clone(),
+            Family::Inkling(f) => f.vision.clone(),
             Family::Turns(t) => t.vision.clone(),
             _ => None,
         }
@@ -458,7 +459,7 @@ impl Format {
                         .ok_or_else(|| "a picture past those seen".to_string())
                 })?
             }
-            Family::Inkling(f) => f.write(req)?,
+            Family::Inkling(f) => f.write(req, spans)?,
             Family::Inst(v) => v.write(req, time, spans)?,
             Family::Invoke(f) => f.write(req)?,
             Family::Lfm(v) => v.write(req)?,

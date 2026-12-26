@@ -280,6 +280,7 @@ impl Florence {
             suffix: "",
             tiles: None,
             crops: None,
+            class: None,
         };
         let (frames, (height, width)) = stretched.frames(bytes)?;
         Ok((frames, (width, height)))

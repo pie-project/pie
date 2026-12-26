@@ -23,6 +23,10 @@ pub struct Vision {
     /// How a picture is cut into overlapping crops beside its whole, where
     /// the family reads one so.
     pub crops: Option<Crops>,
+    /// A picture's run holds a still of one block of this side beside it,
+    /// placed at no row, where the tower attends a class row with a
+    /// picture's patches: what that still shows is not read.
+    pub class: Option<u32>,
 }
 
 /// A picture read whole and as at most `most` crops of `side` pixels
@@ -281,6 +285,7 @@ impl Vision {
             suffix,
             tiles: None,
             crops: None,
+            class: None,
         }
     }
 
@@ -484,6 +489,31 @@ impl Vision {
         )
     }
 
+    /// Inkling 2's: as it is, on a canvas of whole 40-pixel blocks, a token
+    /// each, at its top left; its tower reads a class row.
+    #[must_use]
+    pub fn inkling2() -> Vision {
+        Vision {
+            class: Some(40),
+            ..Vision::marked(
+                Frame::Pad {
+                    canvas: Box::new(Frame::Ceil {
+                        factor: 40,
+                        min_pixels: 0,
+                        max_pixels: u64::from(u32::MAX),
+                    }),
+                    pad: Pad {
+                        enlarge_below: Some(0),
+                        place: Place::Start,
+                        fill: [0; 3],
+                        round: Round::Down,
+                    },
+                },
+                ("", "<|unused_200054|>", ""),
+            )
+        }
+    }
+
     /// The side of a fixed square `args.image_size` states, where it states
     /// one.
     ///
@@ -516,9 +546,47 @@ impl Vision {
     /// # Errors
     ///
     /// Bytes that are no picture, a still the frame refuses, markers the
-    /// model's tokenizer does not spell, or a family that cuts a page into
-    /// tiles ([`Vision::stills`]).
+    /// model's tokenizer does not spell, or a family that reads a picture as
+    /// more than its own still ([`Vision::read`], [`Vision::stills`]).
     pub fn picture(&self, bytes: &[u8]) -> Result<(Span, media::Image), String> {
+        if self.class.is_some() {
+            return Err("this model reads a picture beside a still of its class row".into());
+        }
+        self.one(bytes)
+    }
+
+    /// The picture of `bytes` as its run is bound: [`Vision::picture`], and
+    /// the still of its class row where the tower reads one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vision::picture`]'s.
+    pub fn read(&self, bytes: &[u8]) -> Result<(Span, media::Picture), String> {
+        let (span, image) = self.one(bytes)?;
+        let Some(side) = self.class else {
+            return Ok((span, image.into()));
+        };
+        let refused = |e| format!("image: {e}");
+        let blank = vec![0; (side * side * 3) as usize];
+        let blank = media::Frames::from_rgb8(&blank, side, side, 1, 0.0).map_err(refused)?;
+        let class = media::Image::from_frames(&blank).map_err(refused)?;
+        let laid = media::Lay::At(media::Strided {
+            offset: 0,
+            stride: image.grid().w,
+        });
+        let run = media::Stills {
+            rows: image.token_count(),
+            stills: vec![
+                (image, laid),
+                (class, media::Lay::Placed(media::Place { row: 0, col: 0 })),
+            ],
+            row_ends: Vec::new(),
+            ends: Vec::new(),
+        };
+        Ok((span, media::Picture::Stills(run)))
+    }
+
+    fn one(&self, bytes: &[u8]) -> Result<(Span, media::Image), String> {
         if self.tiles.is_some() || self.crops.is_some() {
             return Err(
                 "this model reads a picture as tiles or crops, which this template does not write"
@@ -692,7 +760,12 @@ impl Vision {
     pub fn frames(&self, bytes: &[u8]) -> Result<(media::Frames, (u32, u32)), String> {
         let mut frames = decoded(bytes)?;
         let size = (frames.height(), frames.width());
-        let frame = self.frame.capped(inferlet::model::max_picture_blocks())?;
+        // The class row's block is one of those the engine reads.
+        let blocks = match (inferlet::model::max_picture_blocks(), self.class) {
+            (blocks, Some(_)) if blocks > 1 => blocks - 1,
+            (blocks, _) => blocks,
+        };
+        let frame = self.frame.capped(blocks)?;
         let laid = frame.laid(size.0, size.1)?;
         let (sh, sw) = laid.still;
         if (sh, sw) != (frames.height(), frames.width()) {
