@@ -63,14 +63,7 @@ pub fn stated_voxels(
     plan: &poem_compiler::CompiledModel,
     tokens: u32,
 ) -> Option<u32> {
-    // (an exact count is the one size its input reads)
-    let refuses = |rows: poem_ir::RowCount| {
-        matches!(rows, poem_ir::RowCount::Exact(_)) || rows.refused_past().is_some()
-    };
-    let stated = |seat: &poem_exec::feeds::Seat| {
-        (trace.inputs.get(seat.id as usize)).is_some_and(|input| input.rows.is_some_and(refuses))
-    };
-    if !poem_exec::feeds::voxel_inputs(trace).iter().all(stated) {
+    if !(poem_exec::feeds::voxel_inputs(trace).iter()).all(|seat| refuses_past(trace, seat.id)) {
         return None;
     }
     (poem_exec::feeds::voxel_needs(trace, plan).iter())
@@ -80,6 +73,98 @@ pub fn stated_voxels(
             Some(u32::try_from(rows.div_ceil(u64::from(d.max(1)))).unwrap_or(u32::MAX))
         })
         .try_fold(1, |most, rows| Some(most.max(rows?)))
+}
+
+/// Whether input `id` refuses a clip past what it states: an exact count is
+/// the one size it reads, and one made for its rows (`made_for(n)`, its
+/// makers' largest) refuses none.
+fn refuses_past(trace: &poem_ir::Trace, id: u32) -> bool {
+    let rows = trace.inputs.get(id as usize).and_then(|input| input.rows);
+    rows.is_some_and(|rows| {
+        matches!(rows, poem_ir::RowCount::Exact(_)) || rows.refused_past().is_some()
+    })
+}
+
+/// What a fire of a voxel class reads at most, as its program states it
+/// ([`stated_classes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatedClass {
+    pub class: usize,
+    /// The voxel rows it reads: `None` where it states nothing.
+    pub reads: Option<u64>,
+    /// Its widest voxel value over what it reads.
+    pub growth: (u32, u32),
+    /// Whether no fire of it can read more: its every input refuses a clip
+    /// past what it states, or its voxels are the patches of its tokens.
+    pub bounded: bool,
+}
+
+/// Each voxel class of `plan` with what one fire of it reads, of `tokens`
+/// tokens at most: one lane, or the lanes of a pass never cut.
+#[must_use]
+pub fn stated_classes(
+    trace: &poem_ir::Trace,
+    plan: &poem_compiler::CompiledModel,
+    tokens: u32,
+) -> Vec<StatedClass> {
+    // (the program's own, not the plan's, which a carve scales)
+    let growth = poem_compiler::arena::voxel_growth(trace, &plan.classes);
+    (poem_exec::feeds::voxel_needs(trace, plan).into_iter())
+        .map(|class| StatedClass {
+            class: class.class,
+            reads: class.need.map(|need| need.voxels(tokens, 1)),
+            growth: growth.get(class.class).copied().unwrap_or((1, 1)),
+            bounded: matches!(class.need, Some(poem_exec::feeds::VoxelNeed::PerToken(..)))
+                || (!class.read.is_empty() && class.read.iter().all(|&id| refuses_past(trace, id))),
+        })
+        .collect()
+}
+
+/// `ladder` with each class at the rows it states it reads, grown, where
+/// they are fewer than the ladder's: a diffusion UNet of hundreds of
+/// channels a latent is not carved at the rows of the pixels its VAE
+/// decodes to. A class a larger clip than stated may come to keeps the
+/// ladder's rows, unless `pressed` (memory does not hold it there, and a
+/// smaller ceiling would take the rows from every class).
+#[must_use]
+pub fn own_rows(
+    ladder: &poem_compiler::VoxelLadder,
+    classes: &[StatedClass],
+    pressed: bool,
+) -> poem_compiler::VoxelLadder {
+    let most = ladder.max_voxels;
+    let own = |class: &StatedClass| {
+        let (n, d) = (u64::from(class.growth.0), u64::from(class.growth.1.max(1)));
+        class
+            .reads
+            .filter(|_| class.bounded || pressed)
+            .map(|reads| reads.saturating_mul(n).div_ceil(d).max(1))
+            .and_then(|rows| u32::try_from(rows).ok())
+            .map_or(most, |rows| rows.min(most))
+    };
+    if classes.iter().all(|class| own(class) == most) {
+        return ladder.clone();
+    }
+    let len = classes.iter().map(|class| class.class + 1).max();
+    let mut rows = vec![0; len.unwrap_or(0)];
+    let mut growth = vec![(1, 1); rows.len()];
+    for class in classes {
+        (rows[class.class], growth[class.class]) = (own(class), class.growth);
+    }
+    let mut laid = ladder.clone().with_class_rows(rows);
+    // A growth of terms past 32 bits is carved rounded up, and may then
+    // hold a row fewer than stated: that class keeps the widest rows.
+    let carved = poem_compiler::arena::carve_growth(&growth, Some(&laid));
+    for class in classes {
+        let holds = |(n, d): (u32, u32), rows: u32| {
+            u64::from(rows) * u64::from(d.max(1)) / u64::from(n.max(1))
+        };
+        let own = laid.class_rows[class.class];
+        if holds(carved[class.class], laid.max_voxels) < holds(class.growth, own) {
+            laid.class_rows[class.class] = laid.max_voxels;
+        }
+    }
+    laid
 }
 
 /// The ladder a [`VoxelSearch`] compiles at `rows`: the ladder as fitted
@@ -2211,6 +2296,95 @@ mod tests {
             at.payloads[1].1 - at.payloads[0].1,
             pixels.bytes().next_multiple_of(ALIGN)
         );
+    }
+
+    /// SD 1.5's UNet holds hundreds of channels a latent and reads 32,768 of
+    /// them (its guided pair at its makers' largest), its VAE 1,048,576
+    /// pixels. Its latents are made for their rows and refuse none past
+    /// them, so its classes keep one ceiling where memory holds it, and are
+    /// carved at their own only where it does not: every size it states
+    /// then lies in a tenth of the arena.
+    #[test]
+    fn a_unet_is_carved_at_its_latents_where_memory_presses() {
+        let trace = poem_compiler::catalog::trace_of(
+            "sd15",
+            Dtype::Bf16,
+            Dtype::Bf16,
+            poem_ir::Platform::Vulkan,
+        );
+        let compile = |ladder: &poem_compiler::VoxelLadder| {
+            let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 4096))
+                .with_voxels(ladder.clone());
+            poem_compiler::compile_axes(&trace, &budgets, &Default::default())
+                .unwrap_or_else(|why| panic!("sd15 compiles: {why}"))
+        };
+        let one = poem_compiler::VoxelLadder::new(1 << 20, 4);
+        let plan = compile(&one);
+        let classes = stated_classes(&trace, &plan, 4096);
+        assert_eq!(own_rows(&one, &classes, false), one, "one ceiling");
+        let own = own_rows(&one, &classes, true);
+        assert_eq!((own.max_voxels, own.max_clips), (1 << 20, 4));
+        let carved = compile(&own);
+        assert!(
+            carved.arena.bytes < plan.arena.bytes / 10,
+            "{} of {}",
+            carved.arena.bytes,
+            plan.arena.bytes
+        );
+        // Each class holds what it states.
+        let lanes = poem_exec::feeds::lane_classes(&trace, &carved, &[]);
+        let holds: Vec<(u64, u64)> = (classes.iter())
+            .map(|class| {
+                let holds = lanes.classes[class.class].voxel_rows;
+                (class.reads.expect("stated"), holds.expect("voxels"))
+            })
+            .collect();
+        assert_eq!(
+            holds,
+            [(32_768, 32_768), (16_384, 16_384), (1 << 20, 1 << 20)]
+        );
+    }
+
+    /// A class that refuses more than it states is carved at it whatever
+    /// memory holds; one that states nothing keeps the ladder's rows, as
+    /// does one whose carve's growth would hold a row fewer than it states.
+    #[test]
+    fn a_class_is_carved_at_no_fewer_rows_than_it_states() {
+        let class = |class, reads, growth, bounded| StatedClass {
+            class,
+            reads,
+            growth,
+            bounded,
+        };
+        let ladder = poem_compiler::VoxelLadder::new(268_324, 8);
+        let at = |classes: &[StatedClass], pressed| own_rows(&ladder, classes, pressed);
+        let read = [
+            class(1, Some(4096), (1, 1), true),
+            class(2, Some(1369), (196, 1), true),
+            class(3, Some(1000), (4, 1), false),
+            class(5, None, (1, 1), false),
+        ];
+        assert_eq!(
+            at(&read, false).class_rows,
+            [0, 4096, 268_324, 268_324, 0, 268_324]
+        );
+        assert_eq!(
+            at(&read, true).class_rows,
+            [0, 4096, 268_324, 4000, 0, 268_324]
+        );
+        // every class of fewer rows takes the fire's ceiling with it
+        assert_eq!(at(&read[..1], false).max_voxels, 4096);
+        for (reads, growth) in [(16_777_213, (255, 2)), (4_093, (65_521, 3)), (77, (1, 7))] {
+            let ladder = poem_compiler::VoxelLadder::new(u32::MAX - 1, 8);
+            let classes = [
+                class(0, Some(reads), growth, true),
+                class(1, None, (1, 1), false),
+            ];
+            let laid = own_rows(&ladder, &classes, false);
+            let (n, d) = poem_compiler::arena::carve_growth(&[growth, (1, 1)], Some(&laid))[0];
+            let holds = u64::from(laid.max_voxels) * u64::from(d) / u64::from(n);
+            assert!(holds >= reads, "{holds} of {reads} at {growth:?}");
+        }
     }
 
     /// Runs a [`VoxelSearch`] from `fitted` rows whose least rung reserves

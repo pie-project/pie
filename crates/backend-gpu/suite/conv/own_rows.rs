@@ -118,7 +118,7 @@ fn fire(shell: &mut Shell, trace: &Trace, streams: &[(&str, [u32; 3], &[f32])]) 
 }
 
 /// A device binding [`BINDING`] at most, where the suite has one.
-fn device() -> Option<backend::DeviceBoot> {
+pub(super) fn device() -> Option<backend::DeviceBoot> {
     let device = backend::DeviceBoot {
         max_buffer: Some(BINDING),
         ..crate::gpu::device_boot()
@@ -132,7 +132,7 @@ fn device() -> Option<backend::DeviceBoot> {
 
 /// `trace`, a program of no weights, loaded with `voxels` its ladder, and
 /// the scratch directory its empty checkpoint lies in.
-fn load(
+pub(super) fn load(
     trace: &Trace,
     voxels: VoxelLadder,
     device: &backend::DeviceBoot,

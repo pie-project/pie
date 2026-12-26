@@ -644,6 +644,11 @@ struct Fitted<B: Serve> {
     tuning: B::Tuning,
     tier: crate::kernels_slang::Tier,
     budgets: Budgets,
+    /// What each voxel class states it reads, where the ceiling was fitted
+    /// to memory, and whether every class is held to it already
+    /// ([`crate::inputs::own_rows`]).
+    voxel_classes: Vec<crate::inputs::StatedClass>,
+    voxel_pressed: bool,
     profile: DeviceProfile,
     /// Every pipeline a fire of the load asks for, built.
     pipelines: B::Pipelines,
@@ -1806,20 +1811,64 @@ impl<B: Serve> Shell<B> {
             .as_ref()
             .map_or(0, |ladder| ladder.max_voxels);
         let mut budgets = poem_compiler::fit_voxels(&boot.trace, budgets, &profile, room);
+        let mut voxel_classes = Vec::new();
+        let mut voxel_pressed = false;
         // One fitted to memory stops at what the program's inputs state.
         if stated == 0
             && let Some(ladder) = budgets.voxels.clone()
         {
             let plan = poem_compiler::compile_axes(&boot.trace, &budgets, &profile)?;
-            let most = crate::inputs::stated_voxels(&boot.trace, &plan, boot.budget.max_tokens);
+            let tokens = boot.budget.max_tokens;
+            voxel_classes = crate::inputs::stated_classes(&boot.trace, &plan, tokens);
+            let most = crate::inputs::stated_voxels(&boot.trace, &plan, tokens);
             if let Some(most) = most.filter(|&most| most < ladder.max_voxels) {
                 tracing::info!(
                     fitted = ladder.max_voxels,
                     rows = most,
                     "the voxel ceiling is what the program's inputs state, less than memory holds"
                 );
-                budgets.voxels = Some(ladder.at(most));
+                budgets.voxels = Some(ladder.clone().at(most));
             }
+            // Each class at its own rows where they are fewer; where the
+            // room holds some class fewer than it states with the others
+            // carved as wide, what it holds with each at its own.
+            let held = budgets.voxels.clone().unwrap_or(ladder);
+            let widest = (voxel_classes.iter())
+                .filter_map(|class| {
+                    let (n, d) = class.growth;
+                    let rows = class.reads?.saturating_mul(u64::from(n));
+                    Some(rows.div_ceil(u64::from(d.max(1))))
+                })
+                .max()
+                .and_then(|rows| u32::try_from(rows).ok())
+                .unwrap_or(u32::MAX);
+            let mut own = crate::inputs::own_rows(&held, &voxel_classes, false);
+            if held.max_voxels < widest {
+                let at = |rows: u32| {
+                    crate::inputs::own_rows(&held.clone().at(rows), &voxel_classes, true)
+                };
+                let rows = poem_compiler::voxels_within(room, held.max_voxels, |rows| {
+                    let budgets = Budgets {
+                        voxels: Some(at(rows.min(widest))),
+                        ..budgets.clone()
+                    };
+                    poem_compiler::compile_axes(&boot.trace, &budgets, &profile)
+                        .map_or(u64::MAX, |plan| plan.arena.bytes)
+                });
+                if rows > held.max_voxels {
+                    own = at(rows.min(widest));
+                    voxel_pressed = true;
+                }
+            }
+            if own != held {
+                tracing::info!(
+                    ceiling = own.max_voxels,
+                    rows = ?own.class_rows,
+                    pressed = voxel_pressed,
+                    "each voxel class is carved at the rows its program states, where fewer"
+                );
+            }
+            budgets.voxels = Some(own);
         }
         if boot.slots == 0 {
             boot.slots = poem_compiler::fit_frame_slots(
@@ -1837,6 +1886,8 @@ impl<B: Serve> Shell<B> {
                 tuning,
                 tier,
                 budgets,
+                voxel_classes,
+                voxel_pressed,
                 profile,
                 pipelines: B::Pipelines::default(),
                 asks: Asks::default(),
@@ -1854,6 +1905,8 @@ impl<B: Serve> Shell<B> {
             tuning,
             tier,
             budgets,
+            voxel_classes,
+            voxel_pressed,
             profile,
             ..
         } = fitted;
@@ -1881,6 +1934,8 @@ impl<B: Serve> Shell<B> {
                 tuning: tuning.clone(),
                 tier: *tier,
                 budgets: budgets.clone(),
+                voxel_classes: voxel_classes.clone(),
+                voxel_pressed: *voxel_pressed,
                 profile: profile.clone(),
                 pipelines: Default::default(),
                 asks: Asks::default(),
@@ -1899,6 +1954,8 @@ impl<B: Serve> Shell<B> {
             tuning,
             tier,
             mut budgets,
+            voxel_classes,
+            mut voxel_pressed,
             profile,
             pipelines,
             asks,
@@ -2616,6 +2673,25 @@ impl<B: Serve> Shell<B> {
             // fit with a feasible rung stays as it is.
             let none = rooms.iter().all(|rung| why(rung.tokens).is_some());
             if fitted_to_memory && let Some(seat) = voxel_seat {
+                // First each class at the rows it states, at the same ceiling:
+                // the class past the binding may be one that never reads them.
+                if none
+                    && !std::mem::replace(&mut voxel_pressed, true)
+                    && let Some(ladder) = budgets.voxels.as_ref()
+                {
+                    let own = crate::inputs::own_rows(ladder, &voxel_classes, true);
+                    if own != *ladder {
+                        tracing::info!(
+                            ceiling = own.max_voxels,
+                            rows = ?own.class_rows,
+                            "no rung lies in one binding at one voxel ceiling: each class is \
+                             carved at the rows its program states"
+                        );
+                        budgets.voxels = Some(own);
+                        voxel_seat = seat_of(budgets.voxels.as_ref());
+                        continue;
+                    }
+                }
                 let rows = u32::try_from(seat.rows).unwrap_or(u32::MAX);
                 let widest_ok = rooms.last().is_some_and(|rung| why(rung.tokens).is_none());
                 let at = crate::inputs::VoxelMeasure {
@@ -2625,7 +2701,8 @@ impl<B: Serve> Shell<B> {
                 };
                 if let Some(rows) = voxel_search.step(at, widest_ok, !none, binding) {
                     let fitted = voxel_fitted.get_or_insert_with(|| budgets.voxels.clone());
-                    budgets.voxels = crate::inputs::voxel_try(fitted.as_ref(), rows);
+                    budgets.voxels = crate::inputs::voxel_try(fitted.as_ref(), rows)
+                        .map(|at| crate::inputs::own_rows(&at, &voxel_classes, true));
                     voxel_seat = seat_of(budgets.voxels.as_ref());
                     continue;
                 }
@@ -12809,11 +12886,22 @@ impl<B: Serve> Shell<B> {
             let clips = carrying(&|class| self.carries_clip(class));
             // (a lone clip stands: a load no naming clip fits is refused
             // by that fire's name)
+            // (grown by the widest growth among them, as a fire's are
+            // counted: `compose`)
             let voxels = || -> u64 {
-                let classes: std::collections::BTreeSet<usize> =
-                    lanes.iter().map(|&(class, _)| class).collect();
-                (classes.into_iter())
+                let classes: std::collections::BTreeSet<usize> = (lanes.iter())
+                    .map(|&(class, _)| class)
                     .filter(|&class| self.carries_clip(class))
+                    .collect();
+                let (n, d) = (classes.iter())
+                    .filter_map(|&class| self.compiled.voxel_growth.get(class).copied())
+                    .max_by(|a, b| {
+                        let cross =
+                            |a: &(u32, u32), b: &(u32, u32)| u64::from(a.0) * u64::from(b.1);
+                        cross(a, b).cmp(&cross(b, a))
+                    })
+                    .unwrap_or((1, 1));
+                let rows: u64 = (classes.into_iter())
                     .map(|class| {
                         carrying(&|held| held == class)
                             * self
@@ -12822,7 +12910,8 @@ impl<B: Serve> Shell<B> {
                                 .iter()
                                 .product::<u64>()
                     })
-                    .sum()
+                    .sum();
+                (rows * u64::from(n)).div_ceil(u64::from(d.max(1)))
             };
             clips <= seat.clips && (clips <= 1 || voxels() <= seat.rows)
         })
