@@ -4,18 +4,13 @@
 //! alone (`kernels_attn`), the walk must hand them: a step whose bounds were
 //! dropped on the way would read every key of its lane, and say nothing.
 
-use std::collections::HashMap;
-use std::path::Path;
-
 use poem::ops::{attn, elemwise, gather, linear};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, fact};
 use poem_ir::InputAxis;
 
-use super::readout_value::params_of;
-use super::{Boot, InputCell, Lane, Seated, Shell};
-use crate::api::DeviceBoot;
-use crate::bench::{Bench, round_bf16};
-use crate::trace::Source;
+use super::whole_fires::Fires;
+use super::{InputCell, Lane, Seated};
+use crate::bench::round_bf16;
 
 /// (a page of it is eight pool rows, which a read of a few takes with no DMA)
 const WIDTH: usize = 128;
@@ -160,43 +155,14 @@ fn written(memory: &[f32], tokens: &[u32]) -> Vec<f32> {
 #[test]
 fn a_step_through_a_whole_fire_reads_its_memory_and_its_own_rows() {
     let trace = poem::trace_hybrid("small encoder-decoder", &Small, Platform::Xla);
-    let contract = checkpoint::contract::ModelContract {
-        alignment: 1,
-        tensors: Vec::new(),
-        groups: Vec::new(),
-        factors: Default::default(),
-    };
-    let mut shell = Shell::load_dry(
-        Boot {
-            trace: trace.clone(),
-            contract: &contract,
-            checkpoint: Path::new("/dev/null"),
-            budget: poem_compiler::Budget::new(2, 64),
-            patches: None,
-            page_size: 16,
-            context: 64,
-            slots: 2,
-            kv_budget: None,
-            allowance: engine::Allowance::WHOLE,
-            device: &DeviceBoot::default(),
-            steps: None,
-        },
-        None,
-        false,
-    )
-    .unwrap();
-    // (no on-chip memory: the walks any backend runs, for a TPU's kernels)
-    shell.tuning.vmem_bytes = 0;
-    let decls = shell.input_decls();
+    let mut fires = Fires::of(&trace, 64, &weight);
+    let decls = fires.shell.input_decls();
     let id = |name: &str| decls.iter().position(|d| d.name == name).unwrap() as u32;
-    let pages = shell.pools().scratch(0, 4).pages;
+    let pages = fires.shell.pools().scratch(0, 4).pages;
     let memory: Vec<f32> = weight("memory", MEMORY * WIDTH);
     let tokens = [3u32, 17, 9, 30, 4, 21];
     let want = written(&memory, &tokens);
 
-    // What the fires before left of each buffer a program reads and writes.
-    let mut kept: HashMap<Source, Vec<u8>> = HashMap::new();
-    let mut text = String::new();
     let (mut held, mut got) = (0u32, Vec::new());
     for fire in [None, Some(0..4), Some(4..5), Some(5..6)] {
         let ids = fire
@@ -231,66 +197,12 @@ fn a_step_through_a_whole_fire_reads_its_memory_and_its_own_rows() {
                 tokens: &ids,
             })
         };
-        let traced = shell.device().dry_texts().len();
-        shell.fire_full(&[lane]).unwrap();
         held += rows as u32;
-        // (a step of the shape before runs its program again)
-        if let Some(new) = shell
-            .device()
-            .dry_texts()
-            .get(traced..)
-            .and_then(<[_]>::last)
-        {
-            text.clone_from(new);
-        }
-        let (sig, image) = shell.dry_fired.take().unwrap();
-
-        let mut b = Bench::new();
-        let mut params = Vec::new();
-        for (source, (dims, elem)) in sig.params.iter().zip(params_of(&text)) {
-            let (r, w) = (dims[0], dims.get(1).copied().unwrap_or(1));
-            let dtype = match elem.as_str() {
-                "ui32" => Dtype::U32,
-                "f32" => Dtype::F32,
-                "bf16" => Dtype::Bf16,
-                other => panic!("{source:?} lies in {other}"),
-            };
-            params.push(match *source {
-                Source::Stage => {
-                    let mut words = image.clone();
-                    words.resize((r * w) as usize, 0);
-                    b.u32(r, w, &words)
-                }
-                Source::Weight {
-                    param, transposed, ..
-                } => {
-                    let v = weight(&trace.params[param as usize].name, (r * w) as usize);
-                    let (r, w) = (r as usize, w as usize);
-                    let v: Vec<f32> = match transposed {
-                        true => (0..r * w).map(|i| v[i % w * r + i / w]).collect(),
-                        false => v,
-                    };
-                    b.bf16(r as u32, w as u32, &v)
-                }
-                source => match kept.get(&source) {
-                    Some(bytes) => b.raw(dtype, r, w, bytes.clone()),
-                    None => b.zeros(dtype, r, w),
-                },
-            });
-        }
-        let ids: Vec<u32> = params.iter().map(|t| t.buf).collect();
-        let results: Vec<usize> = (sig.results.iter())
-            .map(|result| result.expect("every result is a buffer the fire keeps").1)
-            .collect();
-        let to: Vec<u32> = results.iter().map(|&at| ids[at]).collect();
-        if !b.run_module(&text, &ids, &to).unwrap() {
+        let Some((read, _)) = fires.fire(&[lane]) else {
             return;
-        }
-        for &at in &results {
-            kept.insert(sig.params[at], b.bytes(params[at]).to_vec());
-            if fire.is_some() && matches!(sig.params[at], Source::Readout { .. }) {
-                got.extend(b.read_f32(params[at])[..rows * WIDTH].to_vec());
-            }
+        };
+        if fire.is_some() {
+            got.extend_from_slice(&read[..rows * WIDTH]);
         }
     }
     assert_eq!(got.len(), want.len());
