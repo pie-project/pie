@@ -1680,6 +1680,48 @@ impl Prepared {
         Ok(true)
     }
 
+    /// The bytes that lay at `from` lie in `held` now: every output seated
+    /// inside them is read there.
+    pub fn move_seats(&mut self, from: u64, held: &super::held::Held) -> Result<()> {
+        let follow = |seat: &mut Slot| -> bool {
+            let apart = (seat.base.address_at(seat.offset))
+                .and_then(|at| at.checked_sub(from))
+                .filter(|&apart| apart < held.bytes());
+            if let Some(apart) = apart {
+                seat.base = held.buffer().clone();
+                seat.offset = held.offset() + apart;
+            }
+            apart.is_some()
+        };
+        let mut moved = Vec::new();
+        for (slot, seat) in self.outputs.iter_mut().enumerate() {
+            let Some(seat) = seat else {
+                continue;
+            };
+            if !follow(seat) {
+                continue;
+            }
+            self.seats[slot].at = address_of(&seat.base, seat.offset)?;
+            self.addresses.write(
+                (slot * size_of::<OutputSeat>()) as u64,
+                &record_bytes(&self.seats[slot]),
+            )?;
+            moved.push(slot);
+        }
+        for (&(first, _), seat) in &mut self.row_seats {
+            if follow(seat) {
+                moved.push(first);
+            }
+        }
+        if moved.is_empty() {
+            return Ok(());
+        }
+        for first in moved {
+            self.seat_rows(first)?;
+        }
+        self.regroup()
+    }
+
     /// Whether this stage reads output `name` at a lane past 0: its lanes'
     /// own rows, so that no lane's is a row of another's read.
     #[must_use]
