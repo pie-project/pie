@@ -251,6 +251,12 @@ impl From<ApiError> for inferlet::Response {
     }
 }
 
+/// What an `OPTIONS` is answered where the model is one the driver serves.
+#[must_use]
+pub fn served() -> inferlet::Response {
+    inferlet::Response::bytes(204, &[], &[])
+}
+
 /// A whole JSON reply, 200.
 #[must_use]
 pub fn reply(body: &str) -> inferlet::Response {

@@ -601,17 +601,26 @@ async fn serve(
     };
     // (a program it cannot sample before any prompt it cannot read)
     streamed(model::switch("stream").is_some())?;
-    let meta = inferlet::meta::meta_value().map_err(ApiError::openai_server)?;
-    let modality = Modality::of_model().map_err(ApiError::openai_server)?;
+    let meta = inferlet::meta::meta_value().map_err(ApiError::openai_unservable)?;
+    let modality = Modality::of_model().map_err(ApiError::openai_unservable)?;
     let routes = modality.routes();
     let asked = incoming.path.trim_end_matches('/');
-    incoming.asks_for(routes.iter().find(|r| **r == asked).unwrap_or(&routes[0]))?;
+    let options = incoming.asks_options();
+    if !options {
+        incoming.asks_for(routes.iter().find(|r| **r == asked).unwrap_or(&routes[0]))?;
+    }
     // A one-step restorer reads no prompt: it draws its edit's picture
     // larger from the picture's own latent ([`restore`]).
-    if let Some(restorer) = restore::Restore::stated(&meta).map_err(ApiError::openai_server)? {
+    if let Some(restorer) = restore::Restore::stated(&meta).map_err(ApiError::openai_unservable)? {
+        if options {
+            return Ok(compat::served());
+        }
         return serve_restore(&incoming, &req, &restorer).await;
     }
-    let template = template::stated(&meta, &args).map_err(ApiError::openai_server)?;
+    let template = template::stated(&meta, &args).map_err(ApiError::openai_unservable)?;
+    if options {
+        return Ok(compat::served());
+    }
     match modality {
         Modality::Image => serve_image(&incoming, &req, &template).await,
         Modality::Audio => serve_audio(&incoming, &template).await,

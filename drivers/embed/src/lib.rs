@@ -44,6 +44,14 @@ async fn serve(
     let incoming = Incoming::of(&req).await?;
     let meta = inferlet::meta::meta_value().map_err(ApiError::openai_server)?;
     let rule = Rule::of_meta(&meta).map_err(ApiError::openai_unservable)?;
+    if incoming.asks_options() {
+        // A ranker's prompt is its rule, and pictures are embedded whole; an
+        // embedder of text alone cuts it as its format states.
+        if rule.is_none() && !Reading::all().iter().any(Reading::sees) {
+            Cut::stated(&meta, &args).map_err(ApiError::openai_unservable)?;
+        }
+        return Ok(compat::served());
+    }
     if incoming.path.trim_end_matches('/') == RERANK {
         incoming.asks_for(RERANK)?;
         let Some(rule) = rule else {

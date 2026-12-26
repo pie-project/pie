@@ -1451,9 +1451,74 @@ async fn check_routes() -> Result<()> {
         program::expect_world(&driver, program::World::Driver)
             .await
             .map_err(|why| anyhow::anyhow!("the route `{}`: {why:#}", mount.prefix))?;
+        if let Some(why) = unserved(&mount, driver).await? {
+            tracing::error!(
+                route = mount.prefix,
+                driver = mount.program,
+                "this route's driver does not serve the loaded model, and answers every \
+                 request 501: {why}"
+            );
+        }
     }
     Ok(())
 }
+
+/// Why the driver `mount` runs serves no request to the loaded model: what
+/// it answers an `OPTIONS` with a 501. A driver that answers another status,
+/// or none in [`ROUTE_WORD`], says nothing of it. The start goes on: a
+/// program launched by itself needs no route.
+async fn unserved(
+    mount: &crate::inferlet::routes::Mount,
+    driver: program::Program,
+) -> Result<Option<String>> {
+    use crate::inferlet::host::serve::{Arriving, SERVE_EVENTS_HELD, ServeEvent};
+    let (sink, mut events) = tokio::sync::mpsc::channel(SERVE_EVENTS_HELD);
+    let served = process::Served {
+        request: process::ServedRequest {
+            method: crate::inferlet::host::pie::inferlet::serve::Method::Options,
+            path: mount.prefix.clone(),
+            query: String::new(),
+            headers: Vec::new(),
+            websocket: false,
+            body: Arriving::Whole(bytes::Bytes::new()),
+        },
+        args: mount.args.to_string(),
+        sink,
+        route: mount.prefix.clone(),
+        request_id: "start".to_string(),
+    };
+    let (id, _ending) = process::spawn_served(
+        "pie".to_string(),
+        driver,
+        served,
+        crate::policy::Arrival::default(),
+        Vec::new(),
+    )?;
+    let read = async {
+        let mut body = Vec::new();
+        while let Some(event) = events.recv().await {
+            match event {
+                ServeEvent::Head { status: 501, .. } => {}
+                ServeEvent::Head { .. } | ServeEvent::Abort => return None,
+                ServeEvent::Chunk { data, .. } => body.extend_from_slice(&data),
+                ServeEvent::End => break,
+            }
+        }
+        let said: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+        said.as_ref()
+            .and_then(|said| said.pointer("/error/message")?.as_str())
+            .map(str::to_string)
+    };
+    if let Ok(why) = tokio::time::timeout(ROUTE_WORD, read).await {
+        return Ok(why);
+    }
+    process::terminate(id, Err("its word at the start came too late".to_string()));
+    Ok(None)
+}
+
+/// How long the start waits for a route's driver to say whether it serves
+/// the loaded model.
+const ROUTE_WORD: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One warm run: `sampler` decoding as `input` asks, launched as a program
 /// is (`pie run`'s path), to its end.
