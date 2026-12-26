@@ -232,6 +232,32 @@ pub fn rmsnorm_no_scale(
     )
 }
 
+/// The gated norm's kernel, of f32 rows or bf16 ones, weighted or not, their
+/// gate a sigmoid or a SiLU.
+fn gated_entry(
+    op: &'static str,
+    x: Tensor,
+    gate: Tensor,
+    weighted: bool,
+    sigmoid: bool,
+) -> Result<&'static str, Error> {
+    dtype_dispatch!(op, gate.dtype, { Bf16 => () });
+    Ok(dtype_dispatch!(op, x.dtype, {
+        F32 => match (weighted, sigmoid) {
+            (true, true) => "elemwise_norm_gated_rms_sigmoid_bf16",
+            (true, false) => "elemwise_norm_gated_rms_bf16",
+            (false, true) => "elemwise_norm_gated_rms_unscaled_sigmoid_bf16",
+            (false, false) => "elemwise_norm_gated_rms_unscaled_bf16",
+        },
+        Bf16 => match (weighted, sigmoid) {
+            (true, true) => "elemwise_norm_gated_rms_sigmoid_rows_bf16",
+            (true, false) => "elemwise_norm_gated_rms_rows_bf16",
+            (false, true) => "elemwise_norm_gated_rms_unscaled_sigmoid_rows_bf16",
+            (false, false) => "elemwise_norm_gated_rms_unscaled_rows_bf16",
+        }
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gated(
     ctx: &Ctx<'_>,
@@ -239,14 +265,16 @@ fn gated(
     entry: &'static str,
     x: Tensor,
     gate: Tensor,
-    weight: Tensor,
+    weight: Option<Tensor>,
     vd: u32,
     eps: f32,
     y: Tensor,
     span: crate::kernels_slang::ssm::RowSpan,
 ) -> Result<(), Error> {
-    debug_assert_eq!(x.dtype, Dtype::F32, "`{op}` norms an f32 accumulator");
-    debug_assert_eq!(weight.dtype, Dtype::F32, "`{op}` scales by an f32 weight");
+    debug_assert!(
+        weight.is_none_or(|w| w.dtype == Dtype::F32),
+        "`{op}` scales by an f32 weight"
+    );
     nonzero(op, "rows", x.rows)?;
     if x.width == 0 || !x.width.is_multiple_of(vd) {
         return Err(refuse(
@@ -272,26 +300,28 @@ fn gated(
     ctx.fire(
         Fire::at(NORM, entry).apply(Grid::of([groups, 1, 1], [GROUP, 1, 1])),
         &[
-            x.arg(),
-            gate.arg(),
-            weight.arg(),
-            y.arg_mut(),
-            eps.arg(),
-            stated(op, vd)?.arg(),
-            (x.width / vd).arg(),
-            first.arg(),
-        ],
+            &[x.arg(), gate.arg()][..],
+            weight.map(|w| w.arg()).as_slice(),
+            &[
+                y.arg_mut(),
+                eps.arg(),
+                stated(op, vd)?.arg(),
+                (x.width / vd).arg(),
+                first.arg(),
+            ],
+        ]
+        .concat(),
     )
 }
 
-/// `y = x / rms(x) * weight * gate`, each `head_dim`-wide head normed alone;
+/// `y = x / rms(x) * weight * gate` (no weight, 1), each `head_dim`-wide head normed alone;
 /// the gate is `z * sigmoid(z)`, or `sigmoid(z)` with `sigmoid_gate`.
 #[allow(clippy::too_many_arguments)]
 pub fn rmsnorm_gated(
     ctx: &Ctx<'_>,
     x: Tensor,
     gate: Tensor,
-    weight: Tensor,
+    weight: Option<Tensor>,
     head_dim: u32,
     eps: f32,
     sigmoid_gate: bool,
@@ -299,11 +329,7 @@ pub fn rmsnorm_gated(
     span: crate::kernels_slang::ssm::RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rmsnorm_gated";
-    let entry = if sigmoid_gate {
-        dtype_dispatch!(OP, gate.dtype, { Bf16 => "elemwise_norm_gated_rms_sigmoid_bf16" })
-    } else {
-        dtype_dispatch!(OP, gate.dtype, { Bf16 => "elemwise_norm_gated_rms_bf16" })
-    };
+    let entry = gated_entry(OP, x, gate, weight.is_some(), sigmoid_gate)?;
     let vd = nonzero(OP, "the stated value-head width", head_dim)?;
     gated(ctx, OP, entry, x, gate, weight, vd, eps, y, span)
 }
@@ -314,14 +340,14 @@ pub fn rmsnorm_gated_by(
     ctx: &Ctx<'_>,
     x: Tensor,
     gate: Tensor,
-    weight: Tensor,
+    weight: Option<Tensor>,
     heads: u32,
     eps: f32,
     y: Tensor,
     span: crate::kernels_slang::ssm::RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rmsnorm_gated_by";
-    let entry = dtype_dispatch!(OP, gate.dtype, { Bf16 => "elemwise_norm_gated_rms_sigmoid_bf16" });
+    let entry = gated_entry(OP, x, gate, weight.is_some(), true)?;
     nonzero(OP, "the stated head count", heads)?;
     if x.width == 0 || !x.width.is_multiple_of(heads) {
         return Err(refuse(
