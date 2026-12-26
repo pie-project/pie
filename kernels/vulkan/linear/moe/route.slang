@@ -15,9 +15,25 @@
 #define MAX_EXPERTS 1024u
 static const float NEG = -3.0e38;
 
+// The routers' logits: bf16, or f32 (`PIE_LOGITS_F32`) as a router projected
+// in f32 lands them.
+#if defined(PIE_LOGITS_F32)
+#define PIE_LOGIT float
+
+float logit_at(StructuredBuffer<float> buf, uint i) {
+    return buf[i];
+}
+#else
+#define PIE_LOGIT uint
+
+float logit_at(StructuredBuffer<uint> buf, uint i) {
+    return bf16_at(buf, i);
+}
+#endif
+
 #if defined(PIE_SOFTMAX)
 
-[[vk::binding(0)]] StructuredBuffer<uint> logits;
+[[vk::binding(0)]] StructuredBuffer<PIE_LOGIT> logits;
 [[vk::binding(1)]] RWStructuredBuffer<int> expert_ids;
 [[vk::binding(2)]] RWStructuredBuffer<float> expert_weights;
 #if defined(PIE_SCALED)
@@ -48,7 +64,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint k = min(params.experts_per_token, MAX_TOPK);
     uint pitch = params.logits_pitch != 0u ? params.logits_pitch : n;
     for (uint e = lid; e < MAX_EXPERTS; e += uint(PIE_GROUP_X)) {
-        s_logits[e] = e < n ? bf16_at(logits, row * pitch + e) : NEG;
+        s_logits[e] = e < n ? logit_at(logits, row * pitch + e) : NEG;
     }
     GroupMemoryBarrierWithGroupSync();
     if (lid != 0u) {
@@ -102,7 +118,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
 #elif defined(PIE_SIGMOID)
 
-[[vk::binding(0)]] StructuredBuffer<uint> logits;
+[[vk::binding(0)]] StructuredBuffer<PIE_LOGIT> logits;
 #if defined(PIE_BIASED)
 [[vk::binding(1)]] StructuredBuffer<float> correction;
 [[vk::binding(2)]] RWStructuredBuffer<int> expert_ids;
@@ -145,7 +161,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         float s = NEG;
         float rank = NEG;
         if (e < n) {
-            s = score_of(bf16_at(logits, row * n + e));
+            s = score_of(logit_at(logits, row * n + e));
 #if defined(PIE_BIASED)
             rank = s + correction[e];
 #else
@@ -262,3 +278,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate linear_moe_route_topk_sqrt_softplus_bf16 PIE_SIGMOID=1 PIE_BIASED=1 PIE_SQRT_SOFTPLUS=1 PIE_GROUP_X=256
 // pie:instantiate linear_moe_route_hash_bf16 PIE_HASH=1 PIE_GROUP_X=256
 // pie:instantiate linear_moe_route_group_routes PIE_GROUP_ROUTES=1 PIE_GROUP_X=256
+// pie:instantiate linear_moe_route_topk_softmax_f32 PIE_SOFTMAX=1 PIE_GROUP_X=256 PIE_LOGITS_F32=1
+// pie:instantiate linear_moe_route_topk_sigmoid_f32 PIE_SIGMOID=1 PIE_GROUP_X=256 PIE_LOGITS_F32=1
+// pie:instantiate linear_moe_route_topk_sigmoid_biased_f32 PIE_SIGMOID=1 PIE_BIASED=1 PIE_GROUP_X=256 PIE_LOGITS_F32=1
+// pie:instantiate linear_moe_route_topk_sqrt_softplus_f32 PIE_SIGMOID=1 PIE_BIASED=1 PIE_SQRT_SOFTPLUS=1 PIE_GROUP_X=256 PIE_LOGITS_F32=1
