@@ -19,11 +19,9 @@
 //! holds is copied from the host into a seat of a host-visible stage the
 //! kernels bind (Vulkan: host-visible memory read in place; wgpu: written
 //! through the queue). The stage is a copy of the experts one layer of one
-//! fire reads, never the bank: the host copy is the mapped artifact. Binding
-//! the whole bank host-visible instead would pin a second host copy of
-//! every expert (wgpu cannot bind mapped memory to a kernel at all), so
-//! staging is the one road on both engines. A fire with every expert
-//! resident flushes and stages nothing, and the stage is given back.
+//! fire reads, never the bank: the host copy is the mapped artifact. A fire
+//! with every expert resident flushes and stages nothing, and the stage is
+//! given back.
 //!
 //! A staged fire records like any other (where the API records): each flush of a kept frame
 //! ends a segment of the recording, and the stage's host step ([`Cut`]: the
@@ -558,36 +556,44 @@ impl<B: GpuApi> ExpertCaches<B> {
             )?;
         }
         let seats: Vec<(u32, u32)> = experts.clone().zip(0..).collect();
+        let of: Vec<&Plane> = layer.planes.iter().collect();
+        let atom = |e: u32, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>| {
+            Self::pieces(&of, 0, u64::from(e), host, planes, put)
+        };
         host.map().first_read(&pieces, || {
-            Self::copy_seats(
-                host,
-                planes,
-                shape,
-                (layer.first, layer.atom_bytes()),
-                &seats,
-                into,
-                lay_threads(),
-            )
+            Self::copy_seats(atom, 0, layer.atom_bytes(), &seats, into, lay_threads())
         })
     }
 
-    /// Lays each `(expert, seat)` of `seats`, of the layer whose first atom
-    /// is `first`, at its seat of `bytes` bytes in `into`, over `threads`
-    /// host threads.
+    /// Lays each `(expert, seat)` of `seats`, whose pieces `atom` hands out,
+    /// at its seat of `bytes` bytes from `at` of `into`, over `threads` host
+    /// threads.
     fn copy_seats(
-        host: &HostTier<B>,
-        planes: &BTreeMap<usize, &HostPlane>,
-        shape: &ExpertShape,
-        (first, bytes): (u32, u64),
+        atom: impl Fn(u32, &mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()> + Sync,
+        at: u64,
+        bytes: u64,
         seats: &[(u32, u32)],
         into: &B::Buffer,
         threads: usize,
     ) -> Result<()> {
         let copy = |part: &[(u32, u32)]| -> Result<()> {
-            let mut image = vec![0u8; usize::try_from(bytes).unwrap_or(0)];
+            // A queue's write takes an expert whole. A mapped buffer takes
+            // each piece straight from the file's pages: a buffer between
+            // them is pages faulted in anew, dearer than the bytes.
+            let mut held = Vec::new();
             for &(e, seat) in part {
-                Self::image(shape, first + e, host, planes, &mut image)?;
-                into.write_shared(u64::from(seat) * bytes, &image)?;
+                let seat = at + u64::from(seat) * bytes;
+                if B::MAPS_HOST {
+                    atom(e, &mut |rel, piece| into.write_shared(seat + rel, piece))?;
+                    continue;
+                }
+                held.resize(usize::try_from(bytes).unwrap_or(0), 0u8);
+                atom(e, &mut |rel, piece| {
+                    let rel = usize::try_from(rel).unwrap_or(usize::MAX);
+                    held[rel..rel + piece.len()].copy_from_slice(piece);
+                    Ok(())
+                })?;
+                into.write_shared(seat, &held)?;
             }
             Ok(())
         };
@@ -802,35 +808,25 @@ impl<B: GpuApi> ExpertCaches<B> {
         Ok(filled)
     }
 
-    /// Atom `atom` of `shape` laid as its slot holds it: each plane's
-    /// expert row from its origin.
-    fn image(
-        shape: &ExpertShape,
-        atom: u32,
+    /// Expert `expert` of a layer's planes `of`, each piece the file holds
+    /// whole handed to `put` with its place past byte `from` of the atom.
+    fn pieces(
+        of: &[&Plane],
+        from: u64,
+        expert: u64,
         host: &HostTier<B>,
         planes: &BTreeMap<usize, &HostPlane>,
-        into: &mut [u8],
+        put: &mut dyn FnMut(u64, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let layer = shape
-            .layers
-            .iter()
-            .rfind(|l| l.first <= atom)
-            .ok_or(Fault::Ceiling {
-                what: "atoms of an expert shape",
-                need: u64::from(atom) + 1,
-                have: u64::from(shape.count),
-            })?;
-        let expert = u64::from(atom - layer.first);
-        for plane in &layer.planes {
+        for plane in of {
             let host_plane = planes.get(&plane.param).ok_or_else(|| Fault::Unbound {
                 what: format!(
                     "routed plane param {}, which the host tier does not hold",
                     plane.param
                 ),
             })?;
-            let from = usize::try_from(plane.origin).unwrap_or(usize::MAX);
-            let len = usize::try_from(plane.bytes).unwrap_or(0);
-            host_plane.row_into(host.map(), expert, &mut into[from..from + len])?;
+            let at = plane.origin - from;
+            host_plane.row(host.map(), expert, |rel, bytes| put(at + rel, bytes))?;
         }
         Ok(())
     }
@@ -866,7 +862,15 @@ impl<B: GpuApi> ExpertCaches<B> {
                 let shape = &self.caches[cache].shape;
                 image.clear();
                 image.resize(usize::try_from(shape.slot_bytes).unwrap_or(0), 0);
-                Self::image(shape, atom, host, planes, &mut image)?;
+                let l = shape.layers.partition_point(|l| l.first <= atom) - 1;
+                let layer = &shape.layers[l];
+                let of: Vec<&Plane> = layer.planes.iter().collect();
+                let expert = u64::from(atom - layer.first);
+                Self::pieces(&of, 0, expert, host, planes, &mut |rel, piece| {
+                    let rel = usize::try_from(rel).unwrap_or(usize::MAX);
+                    image[rel..rel + piece.len()].copy_from_slice(piece);
+                    Ok(())
+                })?;
                 upload.write(at, &image)?;
                 at += shape.slot_bytes;
             }
@@ -1177,6 +1181,11 @@ impl<B: GpuApi> ExpertCaches<B> {
                 have: u64::from(cache.shape.seats),
             });
         }
+        // Nothing missed: no kernel reads the stage, which stays as it was.
+        if seated.is_empty() {
+            return Ok(());
+        }
+        let of: Vec<&Plane> = layer.planes.iter().collect();
         let mut pieces = Vec::new();
         for plane in &layer.planes {
             if let Some(plane) = host_planes.get(&plane.param) {
@@ -1191,15 +1200,10 @@ impl<B: GpuApi> ExpertCaches<B> {
             entries[e as usize * 4..e as usize * 4 + 4].copy_from_slice(&seat.to_le_bytes());
         }
         let seated: Vec<(u32, u32)> = seated.into_iter().collect();
-        Self::copy_seats(
-            host,
-            host_planes,
-            &cache.shape,
-            (layer.first, cache.shape.slot_bytes),
-            &seated,
-            stage,
-            1,
-        )?;
+        let atom = |e: u32, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>| {
+            Self::pieces(&of, 0, u64::from(e), host, host_planes, put)
+        };
+        Self::copy_seats(atom, 0, cache.shape.slot_bytes, &seated, stage, 1)?;
         cache
             .staged
             .write_shared(u64::from(layer.first) * 4, &entries)?;

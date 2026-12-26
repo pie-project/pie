@@ -319,6 +319,17 @@ impl HostPlane {
         self.copy_row(map, row, out.as_mut_ptr())
     }
 
+    /// Row `row` of this plane as it lies mapped, each contiguous piece
+    /// handed to `put` with its place in the row.
+    pub fn row(
+        &self,
+        map: &Mapping,
+        row: u64,
+        put: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.read(map, row * self.per, (row + 1) * self.per, put)
+    }
+
     /// The plane's bytes `[start, end)`, each contiguous piece handed to
     /// `put` with its place past `start`.
     fn read(
@@ -326,7 +337,7 @@ impl HostPlane {
         map: &Mapping,
         start: u64,
         end: u64,
-        mut put: impl FnMut(u64, &[u8]),
+        mut put: impl FnMut(u64, &[u8]) -> Result<()>,
     ) -> Result<()> {
         self.pieces(start, end, |rel, (file, Piece { at, bytes, .. })| {
             let bytes = map.bytes(file, at, bytes).ok_or(Fault::Ceiling {
@@ -334,8 +345,7 @@ impl HostPlane {
                 need: at + bytes,
                 have: map.len(file),
             })?;
-            put(rel, bytes);
-            Ok(())
+            put(rel, bytes)
         })
     }
 
@@ -396,6 +406,7 @@ impl HostPlane {
             unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), into.add(rel as usize), src.len());
             }
+            Ok(())
         })
     }
 
