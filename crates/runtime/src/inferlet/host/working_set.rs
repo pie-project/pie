@@ -80,6 +80,15 @@ impl std::fmt::Debug for HostRead {
 }
 
 impl HostRead {
+    /// Whether it is `cell`'s value `index`, or one before it.
+    pub(crate) fn of(
+        &self,
+        cell: &Arc<Mutex<crate::pipeline::channel::ChannelCell>>,
+        index: u64,
+    ) -> bool {
+        self.index <= index && std::ptr::eq(self.cell.as_ptr(), Arc::as_ptr(cell))
+    }
+
     /// The host has taken the cell, or its ring is gone (nothing will).
     fn taken(&self) -> bool {
         self.cell

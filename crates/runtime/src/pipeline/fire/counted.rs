@@ -427,6 +427,7 @@ pub(crate) async fn fire_counted<C: FireContext>(
     }
     let unqueued = unfired.submitted();
     epoch.retire_on(&completion);
+    let reads = super::host_reads(&cells, &accesses);
     ticket_reservation.commit();
     advance_shadow(ctx, &fwd)?;
     // Each working set ends at the slot it folded.
@@ -473,6 +474,7 @@ pub(crate) async fn fire_counted<C: FireContext>(
             engine,
             fwd_rep,
             cells,
+            reads,
             failure: pipeline_failure,
             retired: None,
             lane: Some(quorum_pipeline_id),
