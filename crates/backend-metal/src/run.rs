@@ -309,6 +309,9 @@ pub enum StructSlot {
 pub struct Readers {
     of: Vec<Vec<u32>>,
     covered: Vec<bool>,
+    /// Per value, the first node whose launch may land it before its own node
+    /// runs (`poem_compiler::ahead`), as the arena holds its slot for it.
+    ahead: Vec<Option<u32>>,
 }
 
 impl Readers {
@@ -329,7 +332,13 @@ impl Readers {
             }
         }
         let covers = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
+        let mut ahead: Vec<Option<u32>> = vec![None; trace.values.len()];
+        for (value, at) in poem_compiler::ahead::lands_ahead(trace) {
+            let first = &mut ahead[value.0 as usize];
+            *first = Some(first.map_or(at, |held| held.min(at)));
+        }
         Self {
+            ahead,
             of: readers,
             covered: covers.iter().map(Option::is_some).collect(),
         }
@@ -1143,6 +1152,15 @@ impl<'c> Run<'c> {
         (self.readers.covered.get(at as usize)).is_some_and(|&covered| covered)
     }
 
+    /// Whether the launch at node `at` may land each of `values` before its
+    /// own node runs: the arena keeps their slots theirs from there on.
+    pub(crate) fn lands_ahead(&self, at: u32, values: &[ValueId]) -> bool {
+        values.iter().all(|value| {
+            let first = self.readers.ahead.get(value.0 as usize).copied().flatten();
+            first.is_some_and(|first| first <= at)
+        })
+    }
+
     /// When a projection of `value` may run on the register tile (a 4-bit,
     /// 64-group bank over at most eight rows, a whole number of the tile's
     /// 64 columns), the arrival counters the widest split one takes: the
@@ -1219,6 +1237,7 @@ impl<'c> Run<'c> {
         };
         if !nodes.contains(&at)
             || !nodes.contains(&at2)
+            || !self.lands_ahead(at, &[y2])
             || d2 != head_dim
             || e2 != eps
             || x2 == y

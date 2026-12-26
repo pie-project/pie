@@ -962,7 +962,7 @@ pub fn carve_blind_vs_shared(
 ) -> Result<(u64, u64), Error> {
     let mut placements = columns(trace, budgets, classes, conc)?;
     let (mut spans, live_in) = lives(trace, &placements, classes);
-    outlive_the_region(trace, conc, &mut spans);
+    outlive_the_region(trace, classes, conc, &mut spans);
     let stacks = stacks(trace, &placements);
     let cover_scratch_init = collect_cover_scratch(trace, budgets, classes, None);
     let mut conservative = placements.clone();
@@ -1001,7 +1001,7 @@ fn carve_filtered(
         return Err(Error::overwritten(trace, read));
     }
     let (mut spans, live_in) = lives(trace, &placements, classes);
-    outlive_the_region(trace, conc, &mut spans);
+    outlive_the_region(trace, classes, conc, &mut spans);
     if let Some(active) = active {
         for ((placement, span), live) in placements.iter_mut().zip(&mut spans).zip(&live_in) {
             if live.disjoint(active) && placement.is_arena() {
@@ -1783,7 +1783,18 @@ fn flatten(placements: &mut [Placement]) {
     }
 }
 
-fn outlive_the_region(trace: &Trace, conc: &Concurrency, spans: &mut [Option<Span>]) {
+/// Keeps a value a region reads and another wrote live to the end of the
+/// region that reads it, where that region's ops may run more than once: over
+/// each stretch of rows its classes lie in, or a routed segment over its
+/// experts' passes. Every run reads the value, so an op after its reader may
+/// not be seated on its bytes. A region of one class, whose rows are one
+/// stretch, and no routed op runs once: what it reads dies at its reader.
+fn outlive_the_region(
+    trace: &Trace,
+    classes: &ClassTable,
+    conc: &Concurrency,
+    spans: &mut [Option<Span>],
+) {
     let end = trace.nodes.len() as u32;
     let mut region_end: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
     for at in 0..end {
@@ -1796,12 +1807,27 @@ fn outlive_the_region(trace: &Trace, conc: &Concurrency, spans: &mut [Option<Spa
             passed.insert(conc.region_of(at as u32) + 1);
         }
     }
+    // (the region behind a router runs in its experts' passes too)
+    let mut repeats = passed.clone();
+    for (at, node) in trace.nodes.iter().enumerate() {
+        let routed = matches!(
+            node.op,
+            Operation::Linear(
+                poem_ir::Linear::MoeRoute { .. }
+                    | poem_ir::Linear::IndexedMatmul { .. }
+                    | poem_ir::Linear::WeightedSum { .. }
+            )
+        );
+        if routed || classes.node_mask[at].len() != 1 {
+            repeats.insert(conc.region_of(at as u32));
+        }
+    }
     for span in spans.iter_mut().flatten() {
         if span.last >= end {
             continue;
         }
         let (born, read) = (conc.region_of(span.first), conc.region_of(span.last));
-        if born != read {
+        if born != read && repeats.contains(&read) {
             if let Some(&last) = region_end.get(&read) {
                 span.last = span.last.max(last);
             }
@@ -1859,6 +1885,12 @@ fn lives(
                 touch(placements, &mut spans, &mut live_in, *value, at, mask);
             }
         }
+    }
+
+    // What a launch lands ahead of its node holds its slot from the launch.
+    for (value, at) in crate::ahead::lands_ahead(trace) {
+        let mask = &classes.node_mask[at as usize];
+        touch(placements, &mut spans, &mut live_in, value, at, mask);
     }
 
     for output in &trace.outputs {
@@ -2300,6 +2332,35 @@ mod tests {
         a_merge_of_two_sizes_is_refused_rather_than_carved();
         a_capture_row_is_written_in_place_only_through_itself();
         a_fire_read_out_whole_fits_the_readout_plane_at_its_bucket();
+        a_value_outlives_its_reader_only_in_a_region_that_repeats();
+    }
+
+    /// One class's rows are one stretch, so its region runs once and what it
+    /// reads dies at its reader; two classes' may lie apart, their region run
+    /// over each, so what it reads lasts to its end.
+    fn a_value_outlives_its_reader_only_in_a_region_that_repeats() {
+        let mut b = Build::new();
+        let x = b.input(8);
+        let both = b.op(x, 8, Guard::Always);
+        let one = b.op(both, 8, fact(0));
+        let one = b.op(one, 8, fact(0));
+        let other = b.op(x, 8, !fact(0));
+        let joined = b.merge(&[(one, fact(0)), (other, !fact(0))], 8);
+        let after = b.op(joined, 8, Guard::Always);
+        let after = b.op(after, 8, Guard::Always);
+        b.out(after);
+
+        let classes = resolve_classes(&b.trace).expect("resolves");
+        let regions = region::coalesce(&b.trace, &classes).expect("the fixture coalesces");
+        let conc = Concurrency::sequential(&regions, b.trace.nodes.len());
+        let map = carve(&b.trace, &budget(), &classes, &conc).expect("it carves");
+        let last = |v: ValueId| map.spans[map.root(v).0 as usize].expect("a slot").last;
+        assert_eq!(
+            last(both),
+            1,
+            "read once, by the first op of one class's region"
+        );
+        assert_eq!(last(joined), 5, "read by op 4 of a region of both classes");
     }
 
     /// A fire whose every row is read out (a drafter's verify) launches at
