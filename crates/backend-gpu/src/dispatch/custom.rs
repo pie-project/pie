@@ -970,7 +970,37 @@ impl<B: GpuApi> Run<'_, B> {
                     self.grid_base(*tgrid, *y),
                 )
             }
-            Conv::CacheStore { .. } | Conv::MaxDown { .. } | Conv::ResizeBilinear { .. } => {
+            Conv::MaxDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                y,
+            } => resample::max_down(
+                ctx,
+                self.tensor(*x),
+                self.tensor(*grid),
+                *factor,
+                self.tensor(*y_grid),
+                self.tensor(*y),
+                [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+            ),
+            Conv::ResizeBilinear {
+                x,
+                grid,
+                align_corners,
+                y_grid,
+                y,
+            } => resample::resize_bilinear(
+                ctx,
+                self.tensor(*x),
+                self.tensor(*grid),
+                *align_corners,
+                self.tensor(*y_grid),
+                self.tensor(*y),
+                [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+            ),
+            Conv::CacheStore { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Conv::Windows {

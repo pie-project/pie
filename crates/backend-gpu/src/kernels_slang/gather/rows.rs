@@ -254,6 +254,28 @@ fn move_rows(
     }
     let rows = nonzero(op, "rows to move", tight.rows)?;
     let width = nonzero(op, "the width of a row this copy moves", tight.width)?;
+    // A gather lands rows of an odd count of 16-bit values flat; a scatter's
+    // would share words between its rows.
+    if halves(tight.dtype) && width % 2 == 1 && entry == "gather_rows_words" {
+        let total = u64::from(rows) * u64::from(width);
+        let lanes = u32::try_from(total.div_ceil(2)).map_err(|_| {
+            refuse(
+                op,
+                format!("{total} values is more than one launch addresses"),
+            )
+        })?;
+        return ctx.fire(
+            Fire::at(ROWS, "gather_rows_halves")
+                .apply(crate::kernels_slang::encode::flat_grid(lanes)),
+            &[
+                args[0].arg(),
+                args[1].arg_mut(),
+                index.arg(),
+                width.arg(),
+                rows.arg(),
+            ],
+        );
+    }
     let pitch = words(op, "row this copy moves", tight.dtype, width)?;
     ctx.fire(
         Fire::at(ROWS, entry).apply(grid(op, pitch, rows)?),
