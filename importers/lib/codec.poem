@@ -968,7 +968,12 @@ def fused(reads, legs, name, axis = 0, rows = None, cut = False):
     at = 0
     for leg in legs:
         width = leg.shape[axis]
-        if rows == None:
+        # A run of rows is read by name: MLX codes keep their scales and biases.
+        if axis == 0 and rows == None:
+            reads.read_rows(leg, name, at, width)
+        elif axis == 0:
+            reads.read_gathered(leg, name, rows[at:at + width])
+        elif rows == None:
             reads.read_expr(leg, whole.slice(axis, at, width))
         else:
             reads.read_expr(leg, whole.gather(axis, rows[at:at + width]))
