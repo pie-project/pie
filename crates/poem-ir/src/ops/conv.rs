@@ -289,6 +289,32 @@ impl GridRule {
         }
     }
 
+    /// Whether every box the rule accepts makes exactly the share of rows
+    /// [`Self::row_scale`] states, so that clips lie end to end where their
+    /// scaled voxels do; short of it, a clip leaves rows of its share unused.
+    #[must_use]
+    pub fn fills(self) -> bool {
+        match self {
+            GridRule::Conv {
+                k,
+                stride,
+                pad,
+                pad_back,
+                causal_t,
+            } => (0..3).all(|at| {
+                let back = if causal_t && at == 0 { 0 } else { pad_back[at] };
+                stride[at] <= 1 && pad[at] + back + 1 == k[at]
+            }),
+            GridRule::Upsample {
+                factor,
+                keep_first_frame,
+            } => !keep_first_frame || factor[0] == 1,
+            GridRule::Shuffle { trim_t, .. } => trim_t == 0,
+            GridRule::Unshuffle { .. } => true,
+            GridRule::AvgDown { factor } => factor[0] == 1,
+        }
+    }
+
     /// Whether a clip of `extent` keeps this rule's out rows within the
     /// share [`Self::row_scale`] states: out voxels x den <= in voxels x num.
     /// A fire carrying a clip a rule does not admit would write past the

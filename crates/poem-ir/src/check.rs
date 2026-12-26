@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter};
 
 use crate::{
-    Attn, Def, Dim, Dtype, InputAxis, Operands, Operation, RowCount, RuntimeInput, StructKind,
-    Trace, Ty, ValueId,
+    Attn, Conv, Def, Dim, Dtype, Fact, Guard, InputAxis, Operands, Operation, RowCount,
+    RuntimeInput, StructKind, Trace, Ty, ValueId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +156,15 @@ pub enum Fault {
         arm: ValueId,
         merge_ty: Ty,
         arm_ty: Ty,
+    },
+    /// A merge of classes whose clips' rows `node` may leave short of the
+    /// share they are carved at.
+    MergeShort {
+        merge: ValueId,
+        arms: [(ValueId, String); 2],
+        node: usize,
+        op: &'static str,
+        dim: Dim,
     },
     PortKind {
         node: usize,
@@ -575,6 +584,9 @@ pub fn check(trace: &Trace) -> Result<(), Vec<Fault>> {
                         });
                     }
                 }
+                if let Some(fault) = short_merge(trace, id, arms) {
+                    faults.push(fault);
+                }
             }
         }
         if !matches!(decl.def, Def::Weight(_))
@@ -648,6 +660,111 @@ fn available(
             }
         }
         _ => {}
+    }
+}
+
+/// The merge `id` of `arms`, where a clip's voxel rows may be fewer than the
+/// share of its voxels they are carved at. Two classes' clips in one fire
+/// then lie apart: a class's rows are cut from its clips' scaled voxels on,
+/// rounded out to whole rows, where its last may be the next class's first
+/// (a step landing there writes over it), and a grid over both classes
+/// counts the rows the clips have, so it reads the second's short of them.
+fn short_merge(trace: &Trace, id: ValueId, arms: &[(ValueId, Guard)]) -> Option<Fault> {
+    let Ty::Tensor { shape, .. } = &trace.values[id.0 as usize].ty else {
+        return None;
+    };
+    let dim = *shape.first()?;
+    dim.voxel_scale()?;
+    let [(one, by), (other, of), ..] = arms else {
+        return None;
+    };
+    let mut seen = HashSet::new();
+    let node = (arms.iter()).find_map(|&(arm, _)| short_rows(trace, arm, &mut seen))?;
+    let class = |guard: &Guard| describe(trace, guard);
+    Some(Fault::MergeShort {
+        merge: id,
+        arms: [(*one, class(by)), (*other, class(of))],
+        node,
+        op: trace.nodes[node].op.name(),
+        dim,
+    })
+}
+
+/// The node that may leave a clip fewer of `id`'s rows than its share: the
+/// rule its grid was made by, or a tiling, which pads to whole windows.
+fn short_rows(trace: &Trace, id: ValueId, seen: &mut HashSet<u32>) -> Option<usize> {
+    if !seen.insert(id.0) {
+        return None;
+    }
+    let decl = trace.values.get(id.0 as usize)?;
+    let Ty::Tensor { shape, .. } = &decl.ty else {
+        return None;
+    };
+    shape.first()?.voxel_scale()?;
+    match &decl.def {
+        Def::Merge(arms) => arms
+            .iter()
+            .find_map(|&(arm, _)| short_rows(trace, arm, seen)),
+        Def::Op(at) => {
+            let at = *at as usize;
+            let grid = match &trace.nodes.get(at)?.op {
+                Operation::Conv(Conv::Windows { .. }) => return Some(at),
+                Operation::Conv(
+                    Conv::Conv3d { y_grid: grid, .. }
+                    | Conv::Upsample { y_grid: grid, .. }
+                    | Conv::ResizeBilinear { y_grid: grid, .. }
+                    | Conv::PixelShuffle { y_grid: grid, .. }
+                    | Conv::PixelUnshuffle { y_grid: grid, .. }
+                    | Conv::AvgDown { y_grid: grid, .. }
+                    | Conv::MaxDown { y_grid: grid, .. }
+                    | Conv::Unwindows { grid, .. }
+                    | Conv::Unpatchify { grid, .. }
+                    | Conv::GroupNorm { grid, .. }
+                    | Conv::CacheStore { grid, .. },
+                ) => *grid,
+                op => {
+                    let mut inputs = Vec::new();
+                    op.inputs(&mut inputs);
+                    return inputs.iter().find_map(|&x| short_rows(trace, x, seen));
+                }
+            };
+            short_grid(trace, grid)
+        }
+        _ => None,
+    }
+}
+
+/// The first rule from `grid` back to the fire's that leaves a clip short.
+fn short_grid(trace: &Trace, mut grid: ValueId) -> Option<usize> {
+    for _ in 0..=trace.nodes.len() {
+        let Def::Op(at) = trace.values.get(grid.0 as usize)?.def else {
+            return None;
+        };
+        let at = at as usize;
+        let Operation::Conv(Conv::Grid { grid: of, rule, .. }) = &trace.nodes.get(at)?.op else {
+            return None;
+        };
+        if !rule.fills() {
+            return Some(at);
+        }
+        grid = *of;
+    }
+    None
+}
+
+/// `guard`'s lanes, its facts by the names the program gives them.
+fn describe(trace: &Trace, guard: &Guard) -> String {
+    match guard {
+        Guard::Always => "every lane".to_string(),
+        Guard::Fact(bit) => match trace.facts.table.get(usize::from(*bit)) {
+            Some(Fact::Switch { name, value }) => format!("`{name}` = `{value}`"),
+            Some(Fact::Builtin(what)) => format!("{what:?}"),
+            Some(Fact::ScalarInterval { field, index }) => format!("{field:?} interval {index}"),
+            None => format!("fact {bit}"),
+        },
+        Guard::Not(of) => format!("not {}", describe(trace, of)),
+        Guard::And(a, b) => format!("{} and {}", describe(trace, a), describe(trace, b)),
+        Guard::Or(a, b) => format!("({} or {})", describe(trace, a), describe(trace, b)),
     }
 }
 
@@ -989,6 +1106,26 @@ impl Display for Fault {
                     V(*arm),
                     T(arm_ty),
                     T(merge_ty)
+                )
+            }
+            Fault::MergeShort {
+                merge,
+                arms: [(one, by), (other, of)],
+                node,
+                op,
+                dim,
+            } => {
+                write!(
+                    f,
+                    "merge {} joins {} (the lanes of {by}) and {} (of {of}) at {}, and node \
+                     {node} ({op}) may leave a clip fewer rows than that share of its voxels: \
+                     with clips of both in one fire the rows of one would be written over, or \
+                     read, as the other's. Merge them before that node, or give each an output \
+                     of its own",
+                    V(*merge),
+                    V(*one),
+                    V(*other),
+                    D(*dim),
                 )
             }
             Fault::CausalAhead { node, op, ahead } => {
