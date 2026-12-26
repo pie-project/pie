@@ -26,12 +26,13 @@ const SCORE: &str = "attn/score.slang";
 
 const THREADS: u32 = 256;
 
-const STAMPS: [u32; 3] = [64, 128, 256];
+const STAMPS: [u32; 4] = [64, 128, 256, 512];
 
-const NORM: [&str; 3] = [
+const NORM: [&str; 4] = [
     "attn_score_norm_bf16_d_64",
     "attn_score_norm_bf16_d_128",
     "attn_score_norm_bf16_d_256",
+    "attn_score_norm_bf16_d_512",
 ];
 
 fn stamp_for(head_dim: u32) -> Option<usize> {
@@ -72,22 +73,21 @@ struct MassForm {
 }
 
 /// The mass kernel's form on a device of `workgroup_bytes` of workgroup
-/// memory, and its keys a tile: the widest that fits the device and
-/// `heads` query heads over `kv_heads` of `head_dim`, every kv head's row of
-/// a tile's keys and every query head's row staged at once.
+/// memory, its keys a tile and the query heads it sums a dispatch: the widest
+/// that fits the device and `kv_heads` of `head_dim`, every kv head's row of
+/// a tile's keys staged at once, and of the `heads` query heads' rows as many
+/// as fit.
 fn mass_form(
     workgroup_bytes: u32,
     heads: u32,
     kv_heads: u32,
     head_dim: u32,
-) -> Option<(MassForm, u32)> {
+) -> Option<(MassForm, u32, u32)> {
     let run = head_dim / 2 + 1;
     MASS.into_iter().find_map(|form| {
-        let fits = workgroup_bytes >= form.bytes
-            && heads <= MASS_HEADS
-            && heads.saturating_mul(run) <= form.q;
-        let tile = (form.rows / kv_heads.saturating_mul(run).max(1)).min(THREADS / heads.max(1));
-        (fits && tile > 0).then_some((form, tile))
+        let summed = heads.min(MASS_HEADS).min(form.q / run);
+        let tile = (form.rows / kv_heads.saturating_mul(run).max(1)).min(THREADS / summed.max(1));
+        (workgroup_bytes >= form.bytes && summed > 0 && tile > 0).then_some((form, tile, summed))
     })
 }
 
@@ -240,12 +240,12 @@ pub fn capture(
             format!("{heads} query heads do not group over {kv_heads} kv heads"),
         ));
     }
-    let Some((mass, tile)) = mass_form(workgroup_bytes, heads, kv_heads, head_dim) else {
+    let Some((mass, tile, summed)) = mass_form(workgroup_bytes, heads, kv_heads, head_dim) else {
         return Err(refuse(
             OP,
             format!(
                 "{heads} query heads over {kv_heads} kv heads of {head_dim}: no form of the mass \
-                 kernel stages a key's rows and the heads' query rows in the {workgroup_bytes} \
+                 kernel stages a key's rows and a head's query row in the {workgroup_bytes} \
                  bytes of workgroup memory this device states"
             ),
         ));
@@ -304,7 +304,7 @@ pub fn capture(
     let norm_x = launches("normaliser", u64::from(at.capturing) * u64::from(THREADS))?;
     let mass_x = launches("mass", u64::from(tiles.min(MASS_GRID)) * u64::from(THREADS))?;
 
-    let scalars = |into: bool, tile: u32| -> Result<Vec<ArgValue>, Error> {
+    let scalars = |into: bool, first: u32| -> Result<Vec<ArgValue>, Error> {
         Ok(vec![
             pool.pool.words.arg(),
             pool.origin[0].arg(),
@@ -319,6 +319,8 @@ pub fn capture(
             i32::from(into).arg(),
             stated(OP, q_heads)?.arg(),
             stated(OP, tile)?.arg(),
+            stated(OP, first)?.arg(),
+            stated(OP, summed.min(heads - first))?.arg(),
         ])
     };
     let reads = [
@@ -342,20 +344,23 @@ pub fn capture(
             &reads[..],
             &[at.stats.arg_mut()],
             &pool.pool.args(false),
-            &scalars(into, tile)?,
+            &scalars(into, 0)?,
         ]
         .concat(),
     )?;
-    ctx.fire(
-        Fire::at(SCORE, mass.entry).apply(Grid::of([mass_x, at.capturing, 1], [THREADS, 1, 1])),
-        &[
-            &reads[..],
-            &[at.stats.arg(), at.scores.arg_mut()],
-            &pool.pool.args(false),
-            &scalars(into, tile)?,
-        ]
-        .concat(),
-    )
+    for first in (0..heads).step_by(summed as usize) {
+        ctx.fire(
+            Fire::at(SCORE, mass.entry).apply(Grid::of([mass_x, at.capturing, 1], [THREADS, 1, 1])),
+            &[
+                &reads[..],
+                &[at.stats.arg(), at.scores.arg_mut()],
+                &pool.pool.args(false),
+                &scalars(into || first > 0, first)?,
+            ]
+            .concat(),
+        )?;
+    }
+    Ok(())
 }
 
 /// The final key rows `keys` (`[capturing, context]`) summed a kv page of

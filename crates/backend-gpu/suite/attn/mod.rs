@@ -8,4 +8,5 @@ mod pool;
 mod pool_behind;
 mod rel_pos;
 mod ring;
+mod score;
 mod sdpa;
