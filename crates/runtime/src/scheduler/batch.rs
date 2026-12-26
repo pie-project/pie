@@ -36,8 +36,9 @@ pub(crate) struct RequestCapacityUsage {
     /// fixed readout store holds them to. A float lane's rows land through
     /// the engine's readout landing and are not counted.
     pub(crate) readouts: usize,
-    /// The rows every lane of the request reads out, its float lanes' (an
-    /// encoder's, an embedding's every row) included
+    /// The rows every lane of the request reads out through the engine's
+    /// table of readout rows, its float lanes' included, and one of a lane
+    /// read at its own rows (an encoder's, an embedding's)
     /// ([`crate::engine::FireRequest::readouts`]): what a plane the program
     /// carves at its readouts ceiling holds one fire to,
     /// `max_plane_readouts`, as the load holds one fire's rows to
@@ -115,7 +116,8 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         .map(|v| usize::try_from(v.voxels()).unwrap_or(usize::MAX))
         .fold(0usize, usize::saturating_add);
     // Admission refused a voxel lane of no class (`admit_pass_voxels`).
-    let voxel_ceiling = crate::model::registered()
+    let model = crate::model::registered();
+    let voxel_ceiling = (model.as_ref())
         .and_then(|model| {
             crate::pipeline::fire::voxel_ceiling(&req.request, model.classes())
                 .ok()
@@ -130,7 +132,9 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         replayed_rows: req.request.replayed as usize,
         page_refs: req.request.pages().count(),
         readouts: req.request.sequence_readouts(),
-        plane_readouts: req.request.readouts(),
+        plane_readouts: req
+            .request
+            .readouts(model.as_ref().map(|model| model.classes())),
         images,
         patch_rows,
         clips,
