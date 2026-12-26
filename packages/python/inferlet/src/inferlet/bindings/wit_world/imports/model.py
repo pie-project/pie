@@ -247,3 +247,11 @@ def rs_state_size() -> int:
     none (attention only, windowed or not).
     """
     raise NotImplementedError
+def takes_rows_back() -> bool:
+    """
+    Whether a pass of tokens can be taken back: the rows it wrote and did
+    not fold, written over, leave no trace. False where a recurrent state
+    (a short convolution's) takes in every row written: verify no guesses
+    there. Says nothing of lanes that carry audio or image frames.
+    """
+    raise NotImplementedError

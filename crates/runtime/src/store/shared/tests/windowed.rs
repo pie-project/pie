@@ -214,6 +214,22 @@ pub(crate) fn hybrid_facts() -> ChunkFacts {
     facts
 }
 
+/// Rings beside a window buffer, and state beside an rs list, are taken
+/// back; state with a window buffer alone (a short convolution's) is not.
+#[test]
+fn rows_are_taken_back_where_a_buffer_holds_each_state() {
+    let mut unbuffered = hybrid_facts();
+    unbuffered.shapes.retain(|shape| shape.id != RS);
+    for (facts, back) in [
+        (windowed_facts(), true),
+        (hybrid_facts(), true),
+        (unbuffered, false),
+    ] {
+        let (shared, _) = stores_of(&facts);
+        assert_eq!(shared.lock().unwrap().takes_rows_back(), back);
+    }
+}
+
 /// Two frames in flight: lane A's fire folds its buffered rows (frame N,
 /// still running), and every slot then free is handed to the next frame.
 /// The slots A's fold frees are not among them: its fire still reads them

@@ -1379,6 +1379,16 @@ impl SharedPool {
         self.recurrent
     }
 
+    /// Whether a pass of tokens can be taken back: the window buffer holds
+    /// the windowed layers' unfolded rows, the rs list the recurrent state's.
+    /// No list states which states it covers: token lanes with one it buffers
+    /// beside one it cannot would be answered yes. Lanes of audio or image
+    /// frames are not asked about (Zonos 3's codec stages mix).
+    #[must_use]
+    pub fn takes_rows_back(&self) -> bool {
+        !self.recurrent || self.rs_list.is_some()
+    }
+
     /// The list the rs store's buffer pages are slots of: the rs list, or,
     /// on a load of windowed layers and no recurrent ones, the window
     /// buffer. A hybrid's window buffer is a pool of its own beside it
