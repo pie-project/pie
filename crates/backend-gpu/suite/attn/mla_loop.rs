@@ -37,6 +37,7 @@ def model():
         loop_end = 3,
         loop_window = 8,
         drafters = [],
+        vision = False,
     )
 "#;
 
