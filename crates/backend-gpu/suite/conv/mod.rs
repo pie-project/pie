@@ -3,6 +3,7 @@ mod class_rows;
 mod clip_read_on_tokens;
 mod decoder;
 mod kept_frames;
+mod late_halves;
 mod own_rows;
 mod pads;
 mod planes;
