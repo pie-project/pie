@@ -631,10 +631,11 @@ def _held(name, encodings):
     """Whether the checkpoint holds `name` stored as one of `encodings`."""
     return name != None and has(name) and stored(name) in encodings
 
-def _mlx(w, name, scales, biases):
+def _mlx(w, name, scales, biases, split):
     """MLX's affine codes `name` (u32 words beside `scales` and `biases`) of
     `w`, at the width and grouping their extents count: bf16 where no dtype
-    names them (they are read decoded)."""
+    names them, except that BF16 factors of eight-bit groups of 128 can be repeated
+    over groups of 64 at the same width for a whole read."""
     columns = w.shape[-1]
     words = shape(name)[-1]
     groups = shape(scales)[-1]
@@ -649,7 +650,12 @@ def _mlx(w, name, scales, biases):
         (2, 64): dtype.u2g64,
         (2, 128): dtype.u2g128,
     }
-    if (bits, group) in named:
+    if (split and group == 128 and bits == 8
+        and _held(scales, [BF16]) and _held(biases, [BF16])
+        and shape(name)[:-1] == list(w.shape[:-1])
+        and shape(scales) == shape(biases) and shape(scales)[:-1] == shape(name)[:-1]):
+        held = dtype.u8g64
+    elif (bits, group) in named:
         held = named[(bits, group)]
     elif bits in [2, 3, 4, 5, 6, 8]:
         held = dtype.bf16
@@ -720,7 +726,7 @@ def _int4(w, name):
         order = order if has(order) else None,
     )
 
-def told(w, name):
+def told(w, name, split = False):
     """How the leg `name` of `w` is stored, where its codes are quantized by
     scales the release keeps beside them: the `layout` of its codes and
     those planes, each named (MXFP4, NVFP4, block or per-channel FP8, MXFP8,
@@ -736,7 +742,7 @@ def told(w, name):
     if held == U32 and stem != None and has(scales_name(stem)):
         if not has(stem + ".biases") and _held(scales_name(stem), [U8]):
             return layout("mxfp4", dtype.mxfp4, exponents = scales_name(stem))
-        return _mlx(w, name, scales_name(stem), biases_name(stem))
+        return _mlx(w, name, scales_name(stem), biases_name(stem), split)
     if held == U8 and name.endswith("_blocks") and _held(name[:-len("_blocks")] + "_scales", [U8]):
         return layout("mxfp4", dtype.mxfp4, exponents = name[:-len("_blocks")] + "_scales")
     if held == U8 and _held(beside("weight_scale"), [U8]) and not has(beside("weight_scale_2")):
@@ -791,7 +797,7 @@ def _flat(names):
         out.extend(_flat(n))
     return out
 
-def notes_leaf(reads, w, names):
+def notes_leaf(reads, w, names, split = False):
     """Notes, while the reads are probed, that `w` reads the tensors `names`
     (a name, or lists of them), stating the dtype they hold as the release
     stores them where they are quantized (`told`): what `w` is held at
@@ -800,10 +806,11 @@ def notes_leaf(reads, w, names):
     if w == None or reads.reads_weights:
         return
     held = None
-    for name in _flat(names):
+    names = _flat(names)
+    for name in names:
         if not has(name):
             continue
-        stated = told(w, name)
+        stated = told(w, name, split and len(names) == 1)
         if stated == None:
             continue
         d = stated.dtype
@@ -1086,7 +1093,7 @@ def read_weight(b, w, names, rows = None, quantized = "refuse", part = None):
     """The weight `w` from its legs `names` (one name, or several joined
     along its rows): `codec.weight`."""
     if not b.reads_weights:
-        notes_leaf(b, w, names)
+        notes_leaf(b, w, names, split = rows == None)
         if part != None:
             b.reads_part(part, names)
         return
@@ -1130,7 +1137,7 @@ def read_stacked_bank(b, w, stem, legs = None, part = None):
 def read_tensor(b, w, name, part = None):
     """The weight `w` from the tensor `name` as it is stored: `b.read`."""
     if not b.reads_weights:
-        notes_leaf(b, w, name)
+        notes_leaf(b, w, name, split = True)
         if part != None:
             b.reads_part(part, name)
         return
@@ -1187,7 +1194,7 @@ def read_cut(b, w, name, cut, part = None):
     its leading axis cut to `w`'s (a miniature's first experts read from a
     whole release's router or bank)."""
     if not b.reads_weights:
-        notes_leaf(b, w, name)
+        notes_leaf(b, w, name, split = not cut)
         if part != None:
             b.reads_part(part, name)
         return

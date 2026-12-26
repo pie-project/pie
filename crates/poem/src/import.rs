@@ -2697,6 +2697,37 @@ fn affine_planes(
     if parts.len() == 1
         && let Some((bits, group)) = mlx_unnamed(src, w, &parts[0])?
     {
+        if (bits, group, w.dtype) == (8, 128, Dtype::U8g64) && layout::is(&parts[0], Scheme::Affine)
+        {
+            let part = &parts[0];
+            let scales = beside(w, part, Plane::Scales)?;
+            let biases = beside(w, part, Plane::Biases)?;
+            let bf16 = encoding(Dtype::Bf16);
+            let axis = channel_axis(w);
+            let shape = extents(w);
+            let held = divided(&shape, axis.into(), group, &w.name)?;
+            if stored_encoding(src, &scales)? == bf16
+                && stored_encoding(src, &biases)? == bf16
+                && stored_shape(src, &scales).as_ref() == Some(&held)
+                && stored_shape(src, &biases).as_ref() == Some(&held)
+            {
+                holds_the_declared_rectangle(w, 0, &[unpacked_extents(src, w, part)?])?;
+                let take: Vec<_> = (0..2 * held[usize::from(axis)]).map(|i| i / 2).collect();
+                let spread = |name, from| {
+                    let expr = Expr::src(from).gather(axis, take.clone());
+                    TensorContract::inferred(name, expr, bf16.clone())
+                };
+                return Ok(vec![
+                    TensorContract::inferred(
+                        w.name.clone(),
+                        Expr::src(part.clone()).transmute(TensorType::new(shape, grouped(w))),
+                        grouped(w),
+                    ),
+                    spread(crate::scales_name(&w.name), scales).scaling(scaling(w)),
+                    spread(crate::biases_name(&w.name), biases).offsetting(w.name.clone()),
+                ]);
+            }
+        }
         return unnamed_decoded(src, w, &parts[0], bits, group);
     }
     if parts.len() > 1
@@ -3454,7 +3485,7 @@ fn affine_reencoded(
 /// The width and grouping of `part`, where MLX stored it at a width and
 /// grouping no affine row here names (six bits in a mixed recipe's
 /// embedding, eight in groups of 128): no deployment serves such codes, so
-/// they are read only decoded.
+/// they are read decoded unless their eight-bit groups can be split exactly.
 fn mlx_unnamed(src: &ztensor::Source, w: &Weight, part: &str) -> Result<Option<(u8, u32)>, Error> {
     let Some(scales) = layout::of(part).and_then(|l| l.planes.get(&Plane::Scales).cloned()) else {
         return Ok(None);
@@ -5162,7 +5193,6 @@ mod tests {
         a_weight_of_no_whole_blocks_is_refused_by_name_and_extents();
         a_scaled_fp8_weight_over_raw_values_is_refused_by_name();
         every_joined_leg_s_input_scale_is_consulted();
-        offset_binary_codes_are_read_as_affine_ones_or_widened();
         a_bank_of_two_block_formats_is_refused_by_name();
         a_bank_s_columns_are_read_in_an_order_of_whole_groups();
         a_k_quant_lands_affine_and_what_it_rounds_is_told();
@@ -5171,6 +5201,7 @@ mod tests {
     /// Where u4g32 is asked of i4g32 codes, or u8g32 of i8g32 ones, they land
     /// as they are, their gains in bf16 and −8 (−128) of each the zero point; where bf16 is asked of i8g32
     /// codes, each lands under its gain, and of e4m3 ones under their one f32 scale.
+    #[test]
     fn offset_binary_codes_are_read_as_affine_ones_or_widened() {
         use checkpoint::executor::Execution;
         use checkpoint::executor::sink::MemorySink;
@@ -5231,6 +5262,12 @@ mod tests {
                 (o.shape([2, 64]).term(term)).planes([&nibbles[..32], &at[..4], &at[4..]])
             })
             .expect("the bank lands");
+        use ztensor::Leaf;
+        let pair = [&bytes[..], &bytes[..]].concat();
+        writer.add("zz0", [1, 64], Leaf::U32, &pair).unwrap();
+        writer.add("zz2", [1, 2], Leaf::BF16, &at[..4]).unwrap();
+        writer.add("zz3", [1, 2], Leaf::BF16, &at[4..]).unwrap();
+        writer.add("zz4", [1, 2], Leaf::F32, &[0; 8]).unwrap();
         writer.finish().expect("the container closes");
         let src = ztensor::Source::open(&path).expect("it reads back");
         let param = |name: &str, dtype| crate::Param {
@@ -5252,7 +5289,22 @@ mod tests {
             param("z", Dtype::Bf16),
             param("zeroed", Dtype::Bf16),
         ];
-        let contract = own_contract(&src, &params, 1, Platform::Metal).expect("a contract");
+        let mut contract = own_contract(&src, &params, 1, Platform::Metal).expect("a contract");
+        let w = Weight::sym("zz0", [1, 256], Dtype::U8g64);
+        for (s, b) in [("zz2", "zz3"), ("zz4", "zz4")] {
+            let layout = layout::Layout {
+                scheme: Scheme::Affine,
+                dtype: Dtype::Bf16,
+                planes: [(Plane::Scales, s.into()), (Plane::Biases, b.into())].into(),
+            };
+            let layouts = [("zz0".into(), layout)].into();
+            let read = layout::stating(layouts, || planes(&src, &w, "zz0")).unwrap();
+            if s == "zz4" {
+                assert!(read.iter().any(|t| t.name.ends_with(".mlx.stored")));
+            } else {
+                contract.tensors.extend(read);
+            }
+        }
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
         let target = StorageTarget::for_backend(checkpoint::types::BackendKind::Metal, 0, 1);
         let plan = compile(&metadata, &contract, target).expect("a Metal load compiles it");
@@ -5303,6 +5355,13 @@ mod tests {
                 (got - want).abs() <= want.abs() / 256.0,
                 "{at}: {got}, {want}"
             );
+        }
+        let s = floats("zz0.scales");
+        let b = floats("zz0.biases");
+        for (i, &code) in pair.iter().enumerate() {
+            let want = f32::from(code) * factor(i / 128) + factor(2 + i / 128);
+            let got = f32::from(sink.tensors["zz0"][i]) * s[i / 64] + b[i / 64];
+            assert_eq!(got.to_bits(), want.to_bits(), "{i}");
         }
     }
 
