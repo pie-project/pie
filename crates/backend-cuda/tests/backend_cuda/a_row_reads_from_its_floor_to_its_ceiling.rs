@@ -273,7 +273,7 @@ fn a_row_reads_from_its_floor_to_its_ceiling() {
 }
 
 /// The tensor-core decode, and its short causal verify of up to eight rows.
-const GQA: &str = "sdpa.decode.gqa = true\n";
+const GQA: &str = "[kernel]\nsdpa.decode.gqa = true\n";
 
 // One lane alone, its steps a row each, or eight, over a memory of 60, 590 and 1,500
 // rows that ends mid-page, at both head widths the GQA split bodies serve:
