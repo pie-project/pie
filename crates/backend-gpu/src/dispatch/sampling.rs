@@ -6,7 +6,8 @@ use crate::run::Run;
 
 impl<B: GpuApi> DispatchSampling for Run<'_, B> {
     fn dispatch(&mut self, op: &Sampling) -> Result<(), KernelError> {
-        self.sampling(op).map_err(crate::error::kernel)
+        let done = self.sampling(op).map_err(crate::error::kernel);
+        crate::zz::note(op, done)
     }
 }
 

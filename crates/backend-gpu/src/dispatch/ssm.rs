@@ -6,7 +6,8 @@ use poem_ir::{Operands, Ssm, ValueId};
 
 impl<B: GpuApi> DispatchSsm for Run<'_, B> {
     fn dispatch(&mut self, op: &Ssm) -> Result<(), KernelError> {
-        self.ssm(op).map_err(crate::error::kernel)
+        let done = self.ssm(op).map_err(crate::error::kernel);
+        crate::zz::note(op, done)
     }
 }
 

@@ -11,7 +11,8 @@ use crate::run::Run;
 
 impl<B: GpuApi> DispatchCollective for Run<'_, B> {
     fn dispatch(&mut self, op: &Collective) -> Result<(), KernelError> {
-        self.collective(op).map_err(crate::error::kernel)
+        let done = self.collective(op).map_err(crate::error::kernel);
+        crate::zz::note(op, done)
     }
 }
 

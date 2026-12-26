@@ -1,0 +1,185 @@
+//! TEMP: the Vulkan suite's ringed miniatures on CUDA, from the same planes.
+use crate::common::{contract_of, miniature};
+use backend_cuda::{Lane, Shell};
+use poem::{Dtype, Platform, Request};
+use poem_compiler::{Budget, catalog::Deployment};
+
+#[path = "../../../backend-gpu/suite/zz_ringed.rs"]
+mod ringed;
+
+#[test]
+fn zz_values() {
+    if !crate::common::require_device() {
+        return;
+    }
+    let dir = std::path::PathBuf::from(std::env::var("ZZ_DIR").unwrap());
+    let fixtures = std::path::PathBuf::from(std::env::var("ZZ_FIXTURES").unwrap());
+    let ringed = ringed::RINGED.map(|(family, args)| (family, args, "ringed"));
+    let others = ringed::OTHERS.map(|(family, args)| (family, args, "other"));
+    for (family, args, tag) in (ringed.into_iter().chain(others)).chain([ringed::FLOORED]) {
+        let run = std::panic::AssertUnwindSafe(|| {
+            let program = ringed::narrowed(family, args);
+            let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
+            let trace = Deployment::of_target(program, deploy)
+                .unwrap_or_else(|why| panic!("{}", why.0))
+                .trace(Platform::Cuda);
+            let floats = fixtures.join(format!("{family}-{tag}-0.zt"));
+            let artifact = dir.join(format!("{family}.serving.zt"));
+            drop(std::fs::remove_file(&artifact));
+            checkpoint::testkit::artifact::import(
+                &floats,
+                &contract_of(&floats, &trace),
+                &checkpoint::layout::Records::canonical(),
+                &artifact,
+            )
+            .unwrap_or_else(|why| panic!("{family} imports: {why}"));
+            let contract = contract_of(&artifact, &trace);
+            let target = checkpoint::plan::StorageTarget::for_backend(
+                checkpoint::types::BackendKind::Cuda,
+                0,
+                1,
+            );
+            let prospect = backend_cuda::weights::prospect(&trace, &contract, &artifact, target)
+                .unwrap_or_else(|why| panic!("{why}"));
+            let mut shell = Shell::load(backend_cuda::Boot {
+                patches: backend_cuda::tune::patches(&trace, 4),
+                residency: backend_cuda::experts::Plan::cut(&prospect.ranking),
+                kv_budget: None,
+                ..crate::common::boot(
+                    trace.clone(),
+                    &contract,
+                    &artifact,
+                    Budget::new(4, 256),
+                    256,
+                    4,
+                )
+            })
+            .unwrap_or_else(|why| panic!("{family} loads: {why}"));
+            for slot in 0..4 {
+                shell.open(slot).unwrap();
+            }
+            let word = |rows: u32| trace.facts.word(&Request::new(rows, false));
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut fresh: Vec<u8> = Vec::new();
+            let mut held = [Vec::new(), Vec::new()];
+            for fire in ringed::past_the_ring() {
+                let lanes: Vec<Lane<'_>> = fire
+                    .iter()
+                    .map(|(slot, tokens)| Lane {
+                        slot: *slot,
+                        word: word(tokens.len() as u32),
+                        tokens,
+                    })
+                    .collect();
+                let out = shell
+                    .fire(&lanes)
+                    .unwrap_or_else(|why| panic!("{family}: {why}"));
+                miniature::finite(&out);
+                bytes.extend(out.iter().flatten().flat_map(|v| v.to_le_bytes()));
+                for (slot, tokens) in &fire {
+                    held[*slot as usize].extend_from_slice(tokens);
+                    shell.open(3).unwrap();
+                    let whole = shell
+                        .fire(&[Lane {
+                            slot: 3,
+                            word: word(held[*slot as usize].len() as u32),
+                            tokens: &held[*slot as usize],
+                        }])
+                        .unwrap();
+                    fresh.extend(whole[0].iter().flat_map(|v| v.to_le_bytes()));
+                }
+            }
+            std::fs::write(dir.join(format!("cuda-{family}-{tag}.bin")), bytes).unwrap();
+            std::fs::write(dir.join(format!("cuda-{family}-{tag}-fresh.bin")), fresh).unwrap();
+            drop(std::fs::remove_file(&artifact));
+        });
+        println!(
+            "zz {family} {}",
+            if std::panic::catch_unwind(run).is_ok() {
+                "landed"
+            } else {
+                "FAILED"
+            }
+        );
+    }
+}
+
+#[test]
+fn zz_marks() {
+    use backend_cuda::{Media, Seated};
+    if !crate::common::require_device() {
+        return;
+    }
+    let dir = std::path::PathBuf::from(std::env::var("ZZ_DIR").unwrap());
+    let fixtures = std::path::PathBuf::from(std::env::var("ZZ_FIXTURES").unwrap());
+    let deploy = poem::star::Deploy {
+        parts: vec!["vision".to_string()],
+        ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
+    };
+    let model = ringed::MARKED;
+    let trace = poem_compiler::catalog::traced(model, &deploy, model, Platform::Cuda)
+        .unwrap_or_else(|why| panic!("{}", why.0));
+    let floats = fixtures.join(format!("{model}-marks-0.zt"));
+    let artifact = dir.join("marks.serving.zt");
+    drop(std::fs::remove_file(&artifact));
+    checkpoint::testkit::artifact::import(
+        &floats,
+        &contract_of(&floats, &trace),
+        &checkpoint::layout::Records::canonical(),
+        &artifact,
+    )
+    .unwrap_or_else(|why| panic!("imports: {why}"));
+    let contract = contract_of(&artifact, &trace);
+    let mut shell = Shell::load(backend_cuda::Boot {
+        patches: Some(poem_compiler::PatchLadder::new(4096, 4)),
+        kv_budget: None,
+        ..crate::common::boot(
+            trace.clone(),
+            &contract,
+            &artifact,
+            Budget::new(4, 512),
+            512,
+            4,
+        )
+    })
+    .unwrap_or_else(|why| panic!("loads: {why}"));
+    for slot in 0..4 {
+        shell.open(slot).unwrap();
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    for fire in ringed::pictured() {
+        let media: Vec<_> = (fire.iter().enumerate())
+            .filter_map(|(lane, (_, _, still))| still.as_ref().map(|still| (lane, still)))
+            .map(|(lane, still)| Media {
+                lane: lane as u32,
+                rows: &[4096],
+                patches: &still.patches,
+                routes: &still.routes,
+                positions: &still.positions,
+                grids: &[1, 64, 64],
+                token_positions: &[],
+                marks: &still.marks,
+                ends: &[],
+                runs: &[],
+                places: &[],
+            })
+            .collect();
+        let seated: Vec<_> = (fire.iter())
+            .map(|(slot, tokens, still)| {
+                Seated::of(Lane {
+                    slot: *slot,
+                    word: trace.facts.word(
+                        &Request::new(tokens.len() as u32, false).with_media(still.is_some()),
+                    ),
+                    tokens,
+                })
+            })
+            .collect();
+        let out = shell
+            .fire_media(&seated, &[], &media)
+            .unwrap_or_else(|why| panic!("{why}"));
+        bytes.extend(out.iter().flatten().flat_map(|v| v.to_le_bytes()));
+    }
+    std::fs::write(dir.join("cuda-marks.bin"), bytes).unwrap();
+    drop(std::fs::remove_file(&artifact));
+}

@@ -8,7 +8,8 @@ use crate::run::{Run, StructSlot};
 
 impl<B: GpuApi> DispatchAttn for Run<'_, B> {
     fn dispatch(&mut self, op: &Attn) -> Result<(), KernelError> {
-        self.attention(op).map_err(crate::error::kernel)
+        let done = self.attention(op).map_err(crate::error::kernel);
+        crate::zz::note(op, done)
     }
 }
 

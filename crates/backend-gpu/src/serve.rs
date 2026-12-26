@@ -1647,6 +1647,15 @@ const SERVES: &[poem_exec::Feature] = &[
 ];
 
 impl<B: Serve> Shell<B> {
+    /// TEMP
+    pub fn zz_dry(boot: Boot<'_, B>, admit: bool) -> Result<Asks> {
+        if admit {
+            poem_exec::admit(&boot.trace, SERVES)?;
+        }
+        let (boot, fitted) = Shell::fit(boot)?;
+        Shell::name(&boot, &fitted, None)
+    }
+
     pub fn load(boot: Boot<'_, B>) -> Result<Shell<B>> {
         poem_exec::admit(&boot.trace, SERVES)?;
         // Each phase's time, said once the load stands: what a boot that
@@ -6498,6 +6507,50 @@ impl<B: Serve> Shell<B> {
                 media: &[],
                 clips: &[],
                 folds,
+                done: None,
+                guests: None,
+                beams: &[],
+            },
+            None,
+        )?;
+        let enqueued = FrameShell::enqueue(self, prepared)?;
+        let landed = FrameShell::settle(self, enqueued)?;
+        self.rows_of(&landed)
+    }
+
+    /// TEMP
+    pub fn zz_media(
+        &mut self,
+        lanes: &[Seated<'_, B>],
+        media: &[Media<'_>],
+    ) -> Result<Vec<Vec<f32>>> {
+        use engine::frame::Shell as FrameShell;
+        // A direct fire states no step composition of its own.
+        self.step = None;
+        // A served load fired before the engine placed its programs hangs
+        // the device on what placing them sets up: refused, by name.
+        if self.unplaced {
+            return Err(Fault::Unbound {
+                what: "the load's programs, which the engine places once the shell is raised \
+                       (`Programs::load`): a served load fires nothing before"
+                    .to_string(),
+            });
+        }
+        // A direct fire's seat-addressed lanes read the seats' runs: back
+        // their segments first, off the fire's path.
+        if lanes.iter().any(|lane| !lane.refs) {
+            let seats = self.pools.seat_segments();
+            self.commit_segments(seats)?;
+        }
+        let prepared = FrameShell::prepare(
+            self,
+            StepView {
+                lanes,
+                attachments: &[],
+
+                media,
+                clips: &[],
+                folds: &[],
                 done: None,
                 guests: None,
                 beams: &[],
