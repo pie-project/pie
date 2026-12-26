@@ -73,3 +73,56 @@ fn rmsnorm_and_its_per_head_plus_one_form_answer_the_host() {
         1e-2,
     );
 }
+
+/// A row normed with no gain, whole and in runs, and one normed in runs under
+/// a row-wide gain, plain and `1 + w`: the host's answer.
+#[test]
+fn a_row_with_no_gain_and_a_grouped_row_answer_the_host() {
+    let (rows, width, group) = (5u32, 768u32, 128u32);
+    let xs = data((rows * width) as usize, 11);
+    let ws = data(width as usize, 12);
+    let mut b = Bench::new();
+    let x = b.bf16(rows, width, &xs);
+    let w = b.bf16(1, width, &ws);
+    let [whole, runs, plain, one] = [(); 4].map(|()| b.zeros(dtype::Dtype::Bf16, rows, width));
+    if !b
+        .run(|ctx| {
+            for (y, axis) in [(whole, width), (runs, group)] {
+                backend_xla::lower::lower(ctx, |l| {
+                    let x = l.read(x)?;
+                    let v = norm::rmsnorm_no_scale(l.f(), x, axis, 1e-6)?;
+                    l.land(y, v)
+                })?;
+            }
+            for (y, plus_one) in [(plain, false), (one, true)] {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (x, w) = (l.read(x)?, l.read(w)?);
+                    let v = norm::rmsnorm_grouped(l.f(), x, w, group, 1e-6, plus_one)?;
+                    l.land(y, v)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let host = |axis: u32, gain: &dyn Fn(usize) -> f32| -> Vec<f32> {
+        (xs.chunks(width as usize))
+            .flat_map(|row| {
+                (row.chunks(axis as usize).enumerate()).flat_map(move |(at, run)| {
+                    let mean = run.iter().map(|v| v * v).sum::<f32>() / axis as f32;
+                    let inv = 1.0 / (mean + 1e-6).sqrt();
+                    let first = at * axis as usize;
+                    (run.iter().enumerate())
+                        .map(move |(i, v)| v * inv * gain(first + i))
+                        .collect::<Vec<f32>>()
+                })
+            })
+            .collect()
+    };
+    assert_close(&b.read_f32(whole), &host(width, &|_| 1.0), 1e-2, 1e-2);
+    assert_close(&b.read_f32(runs), &host(group, &|_| 1.0), 1e-2, 1e-2);
+    assert_close(&b.read_f32(plain), &host(group, &|c| ws[c]), 1e-2, 1e-2);
+    assert_close(&b.read_f32(one), &host(group, &|c| 1.0 + ws[c]), 1e-2, 1e-2);
+}

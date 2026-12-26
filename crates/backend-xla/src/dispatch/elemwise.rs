@@ -882,11 +882,18 @@ impl Run<'_> {
                     l.land(o_y, v)
                 })
             }
-            (NormWeight::None, NormAxis::Head(head_dim)) => crate::lower::lower(self.ctx(), |l| {
+            (NormWeight::None, axis) => crate::lower::lower(self.ctx(), |l| {
                 let x_t = self.tensor(m.x);
                 let x_v = l.read(x_t)?;
                 let o_y = self.tensor(m.y);
-                let v = match l.sums(x_t) {
+                // With no gain a group is a head, and a row one of its width.
+                // (Sums a kernel landed beside `x` are its heads'.)
+                let (head_dim, sums) = match axis {
+                    NormAxis::Head(head_dim) => (head_dim, l.sums(x_t)),
+                    NormAxis::Group(group) => (group, None),
+                    NormAxis::Row => (x_t.width, None),
+                };
+                let v = match sums {
                     Some(s) => {
                         elemwise::norm::rmsnorm_no_scale_from_sums(l.f(), x_v, s, head_dim, m.eps)?
                     }
@@ -894,23 +901,17 @@ impl Run<'_> {
                 };
                 l.land(o_y, v)
             }),
-            (NormWeight::PlusOne(weight), NormAxis::Group(group)) => {
-                crate::lower::lower(self.ctx(), |l| {
-                    let x_v = l.read(self.tensor(m.x))?;
-                    let weight_v = l.read(self.tensor(weight))?;
-                    let o_y = self.tensor(m.y);
-                    let v = elemwise::norm::rmsnorm_grouped_plus_one(
-                        l.f(),
-                        x_v,
-                        weight_v,
-                        group,
-                        m.eps,
-                    )?;
-                    l.land(o_y, v)
-                })
-            }
-            _ => Err(crate::lower::stablehlo::Error::Unsupported {
-                op: "fused.rmsnorm",
+            (
+                gain @ (NormWeight::Scale(weight) | NormWeight::PlusOne(weight)),
+                NormAxis::Group(group),
+            ) => crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(m.x))?;
+                let weight_v = l.read(self.tensor(weight))?;
+                let o_y = self.tensor(m.y);
+                let plus_one = matches!(gain, NormWeight::PlusOne(_));
+                let v =
+                    elemwise::norm::rmsnorm_grouped(l.f(), x_v, weight_v, group, m.eps, plus_one)?;
+                l.land(o_y, v)
             }),
         }
     }
