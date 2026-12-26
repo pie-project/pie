@@ -1,7 +1,7 @@
 # How a denoiser over one packed sequence reads the pictures it is conditioned
 # on (`load("./lib/conditioned.poem", ...)`): the MiniMax-H3 backbone's rule,
 # for its conditioned frames and references. Each picture is mixed once with a
-# little noise, as a flow mixes it, by the driver (its meta's
+# little noise, as a flow mixes it, before it is read (the meta's
 # `reference.noise`), and its rows are held at that noise at every step
 # (`held`); a prompt's rows that stand for its pictures keep the prompt's
 # timestep, the target's, and take a picture's modulation
