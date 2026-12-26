@@ -118,9 +118,32 @@ fn request_30b(case: &Value) -> ChatRequest {
     crate::openai::chat::parse(case["request"].clone(), crate::chat::Pictures::User).unwrap()
 }
 
+fn model_variant(size: &str) -> Variant {
+    let source = poem::star::Source::dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models"));
+    let args = poem::Args::parse([format!("size={size}").as_str()]).unwrap();
+    let program = poem::star::Program::open_with_args(&source, "muse_glimmer.poem", &args).unwrap();
+    Variant::stated(
+        &serde_json::from_str(&program.meta()).unwrap(),
+        &Value::Null,
+    )
+    .unwrap()
+}
+
 fn write_30b(req: &ChatRequest, spans: &[Vec<Span>]) -> Result<Pieces, String> {
-    Variant::stated(&serde_json::json!({"format": "glimmer30b"}), &Value::Null)?
+    static VARIANT: std::sync::OnceLock<Variant> = std::sync::OnceLock::new();
+    VARIANT
+        .get_or_init(|| model_variant("30b"))
         .write(req, TIME_30B, spans)
+}
+
+#[test]
+fn each_muse_program_selects_its_release() {
+    assert_eq!(model_variant("30b"), Variant::Glimmer30b);
+    assert_eq!(model_variant("1p5_30b"), Variant::Glimmer15);
+    assert_eq!(
+        Variant::stated(&Value::Null, &Value::Null).unwrap(),
+        Variant::Glimmer15
+    );
 }
 
 #[test]
