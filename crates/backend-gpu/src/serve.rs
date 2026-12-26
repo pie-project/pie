@@ -722,6 +722,10 @@ pub struct Media<'a> {
 
     pub token_positions: &'a [i32],
 
+    /// Each of the lane's rows that reads on past its own key, and the row it
+    /// reads to (`RuntimeInput::PictureEnds`).
+    pub ends: &'a [[i32; 2]],
+
     /// Each span, its run of the lane; empty, each its own.
     pub runs: &'a [u32],
 
@@ -1561,6 +1565,8 @@ pub struct Shell<B: Serve> {
     drops_patch_rows: bool,
 
     states_mrope: bool,
+    /// The trace reads each row's last key.
+    states_ends: bool,
 
     /// The token patch each class cuts its clips by, where it reads one.
     token_patches: Vec<Option<[u32; 3]>>,
@@ -3070,6 +3076,8 @@ impl<B: Serve> Shell<B> {
         let token_patches = poem_exec::feeds::token_patches(&boot.trace, &compiled.classes);
         let clip_reads = poem_exec::feeds::clip_reads(&boot.trace, &compiled.classes);
 
+        let states_ends = (boot.trace.values.iter())
+            .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::PictureEnds)));
         let mut masked = poem_ir::ClassSet::default();
         let mut wide = poem_ir::ClassSet::default();
         for region in compiled.template() {
@@ -3638,6 +3646,7 @@ impl<B: Serve> Shell<B> {
             copies: false,
             masked,
             wide,
+            states_ends,
             corrected,
             carrying,
             adapter_fact,
@@ -8035,6 +8044,9 @@ impl<B: Serve> Shell<B> {
 
         let mut request_of_token: Vec<i32> = Vec::with_capacity(rows as usize);
         let mut spans: Vec<i32> = Vec::new();
+        // Each row's last key: its own, a picture's rows its last one's, all
+        // within the fire.
+        let mut lasts: Vec<i32> = Vec::new();
 
         let mut rs_plans: Vec<engine::rs::LanePlan> = Vec::with_capacity(lanes.len());
         // Whether each lane's decode steps carry its buffered rows in their
@@ -8385,12 +8397,36 @@ impl<B: Serve> Shell<B> {
                     word: lane.word,
                 });
             }
+            let ends = media_of[source]
+                .filter(|_| self.states_ends)
+                .map_or(&[][..], |shot| shot.ends);
+            if let Some([from, to]) = ends
+                .iter()
+                .find(|&&[from, to]| from >= 0 && to >= 0 && (to < from || to as u32 >= row.rows))
+            {
+                return Err(program(
+                    "serve::prepare",
+                    format!(
+                        "lane {}'s picture reads on to its row {to} from row {from}, past this \
+                         fire's {} rows of it: a fire holds a picture whole",
+                        row.source, row.rows
+                    ),
+                ));
+            }
+            if self.states_ends {
+                let at = lasts.len();
+                lasts.extend((0..row.rows).map(|row| narrow(u64::from(have) + u64::from(row))));
+                for &[from, to] in ends.iter().filter(|[from, to]| *from >= 0 && *to >= 0) {
+                    lasts[at + from as usize] = narrow(u64::from(have)) + to;
+                }
+            }
             masks.push(crate::mask::LaneMask {
                 mask: masking,
                 have,
                 folded: seated.folded.min(have),
                 rows: row.rows,
                 wide: self.wide.contains(row.class as usize),
+                ends,
             });
 
             let runs_correction = self.corrected.contains(row.class as usize);
@@ -8795,6 +8831,7 @@ impl<B: Serve> Shell<B> {
                 request_of_token: &request_of_token,
                 mask_words: staged.as_ref().map_or(&[], |staged| &staged.words),
                 spans: &spans,
+                lasts: &lasts,
             },
             &[],
             &[],
@@ -9236,6 +9273,7 @@ impl<B: Serve> Shell<B> {
                 page_tables: &geometries,
                 mask: staged.as_ref(),
                 spans: &spans,
+                lasts: &lasts,
                 patches: (patch_rows > 0).then_some(crate::inputs::PatchFire {
                     payload: &patch_payload,
                     segments: &patch_segments,
@@ -9445,6 +9483,7 @@ impl<B: Serve> Shell<B> {
                 mask: bound.mask,
                 mask_words: bound.mask_words,
                 spans: bound.spans,
+                lasts: bound.lasts,
             },
 
             group_of_lane: bound.group_of_lane,
@@ -11449,6 +11488,7 @@ fn lane_views<B: Serve>(
                 positions: &shot.positions,
                 grids: &shot.grids,
                 token_positions: &[],
+                ends: &[],
                 runs: &[],
                 places: &[],
             })

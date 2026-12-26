@@ -17,6 +17,10 @@ pub struct LaneMask<'a> {
 
     /// Its rows read their lane's keys to its last, not each to its own.
     pub wide: bool,
+
+    /// Its rows that read past their own key: each, and the lane's row whose
+    /// key is its last.
+    pub ends: &'a [[i32; 2]],
 }
 
 impl LaneMask<'_> {
@@ -105,13 +109,22 @@ pub fn stage(lanes: &[LaneMask<'_>]) -> Result<Option<Staged>> {
         }
 
         let buffer = lane.buffer();
+        let mut lasts: Vec<u64> = (0..u64::from(lane.rows)).collect();
+        for &[row, end] in lane.ends {
+            if let (Ok(row), Ok(end)) = (usize::try_from(row), u64::try_from(end))
+                && let Some(last) = lasts.get_mut(row)
+            {
+                *last = end.max(*last);
+            }
+        }
         for q in 0..lane.rows as usize {
             // A row reads no own row after it, whatever its bits say: its
-            // columns end at its own key; a wide lane's at the lane's last.
+            // columns end at its own key, or the last it states; a wide
+            // lane's at the lane's last.
             let columns = if lane.wide {
                 extent
             } else {
-                buffer + q as u64 + 1
+                buffer + lasts[q] + 1
             };
             let offset = u32::try_from(out.bytes.len()).map_err(|_| Fault::Ceiling {
                 what: "bytes of one fire's mask plane",
@@ -157,6 +170,7 @@ mod tests {
             folded: 10,
             rows: 2,
             wide: false,
+            ends: &[],
         };
         let staged = stage(&[lane(&mask)]).unwrap().unwrap();
         assert_eq!(staged.words, vec![10, 0, 10, 3]);
@@ -171,6 +185,14 @@ mod tests {
             ..lane(&mask)
         };
         let staged = stage(&[wide]).unwrap().unwrap();
+        assert_eq!(staged.words, vec![10, 0, 10, 4]);
+        assert_eq!(staged.bytes, vec![0, 1, 1, 1, 0, 1, 1, 1]);
+        // A row that reads to the lane's next one: its columns end there.
+        let reads_on = LaneMask {
+            ends: &[[0, 1]],
+            ..lane(&mask)
+        };
+        let staged = stage(&[reads_on]).unwrap().unwrap();
         assert_eq!(staged.words, vec![10, 0, 10, 4]);
         assert_eq!(staged.bytes, vec![0, 1, 1, 1, 0, 1, 1, 1]);
         // Its extent is its buffer and its rows, not its keys.

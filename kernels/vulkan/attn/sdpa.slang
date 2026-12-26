@@ -24,7 +24,8 @@
 // in order), every row walking the tile's keys in step.
 // A tile whose rows read other keys than a causal row's (`PIE_SPAN`) takes
 // each row's keys `[first, end)` from a table, two ints a row, and an
-// `ahead` that ends them that many keys past the row's own.
+// `ahead` that ends them that many keys past the row's own; or (`lasts`) its
+// last key alone, an int a row, below 0 its own.
 // `PIE_FOLD` folds the split partials by their LSEs.
 
 static const float NEG_INF = -3.0e38;
@@ -194,7 +195,8 @@ uint mask_byte(uint i) {
 #if !defined(PIE_TILED)
 #error "a row's stated keys are the tile's"
 #endif
-// The keys row `r` of the tables may read, `[row_spans[2 r], row_spans[2 r + 1])`.
+// The keys row `r` of the tables may read, `[row_spans[2 r], row_spans[2 r + 1])`,
+// or its last key `row_spans[r]`.
 [[vk::binding(SDPA_SEGMENTS_AT)]] StructuredBuffer<int> row_spans;
 #define SDPA_RING_AT (SDPA_SEGMENTS_AT + 1)
 #else
@@ -257,6 +259,8 @@ struct Params {
 #if defined(PIE_SPAN)
     // The keys past its own a row reads at most; below 0, no such bound.
     int ahead;
+    // The table states each row's last key alone.
+    int lasts;
 #endif
 #if defined(PIE_SPLIT)
     int splits;
@@ -460,6 +464,10 @@ int ring_start(Keys at, int q_pos) {
 // `start`.
 int last_of(uint row, int q_pos) {
 #if defined(PIE_SPAN)
+    if (params.lasts != 0) {
+        int stated = row_spans[table_row(row)];
+        return stated < 0 ? q_pos : stated;
+    }
     int last = row_spans[2u * table_row(row) + 1u] - 1;
     return params.ahead >= 0 ? min(last, q_pos + params.ahead) : last;
 #else
@@ -469,7 +477,7 @@ int last_of(uint row, int q_pos) {
 
 int first_of(uint row, int start) {
 #if defined(PIE_SPAN)
-    return max(start, row_spans[2u * table_row(row)]);
+    return params.lasts != 0 ? start : max(start, row_spans[2u * table_row(row)]);
 #else
     return start;
 #endif
