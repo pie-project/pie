@@ -187,3 +187,6 @@ def precisions(target, _m):
         "layers.*.mixer.o*_proj": target,
         "layers.*.mixer.q_*_proj": target,
     }
+
+# The file that answers for it.
+serves = "invoke.wasm"

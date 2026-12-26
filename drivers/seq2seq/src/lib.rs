@@ -5,8 +5,8 @@
 //! encoded once by the `encode` reading, between the tokens the model gives
 //! the roles `bos` and `eos`, each only where it states one. The encoder's
 //! `hidden` rows are then the memory every `decode` fire reads
-//! ([`compat::seq2seq`]). The decoder opens on the tokens the model's meta
-//! states as `decoder_start` (the release's `decoder_start_token_id`, and its
+//! ([`compat::seq2seq`]). The decoder opens on the tokens the model gives
+//! the role `start` (the release's `decoder_start_token_id`, and its
 //! `forced_bos_token_id` where it has one) and writes until `eos` or the
 //! request's `max_tokens`: greedily at temperature 0, else drawn at it. A
 //! stream is answered whole.
@@ -110,18 +110,10 @@ impl Seq2seq {
                 attending.width()
             ));
         }
-        let start = inferlet::meta::meta_value()?
-            .get("decoder_start")
-            .and_then(serde_json::Value::as_array)
-            .map(|ids| {
-                ids.iter()
-                    .filter_map(|id| id.as_u64().and_then(|id| u32::try_from(id).ok()))
-                    .collect::<Vec<u32>>()
-            })
-            .filter(|ids| !ids.is_empty())
-            .ok_or(
-                "this model's meta states no `decoder_start`, the tokens its decoder opens on",
-            )?;
+        let mut start = vec![inferlet::tokenizer::role("start")?];
+        while let Ok(next) = inferlet::tokenizer::role(&format!("start.{}", start.len())) {
+            start.push(next);
+        }
         Ok(Seq2seq {
             attending,
             bos: inferlet::tokenizer::role("bos").ok(),

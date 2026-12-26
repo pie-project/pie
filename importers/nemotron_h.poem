@@ -141,3 +141,6 @@ def precisions(target, m):
             if "*" in c.pattern[l:l + 2]:
                 rules["layers.{}.**".format(l)] = compute(target)
     return rules
+
+# The file that answers for it.
+serves = "nemotron.wasm"

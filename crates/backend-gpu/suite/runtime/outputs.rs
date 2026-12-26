@@ -107,7 +107,7 @@ pub(super) fn write(path: &Path, planes: &BTreeMap<String, (Vec<u64>, Vec<f32>)>
     emit::write(
         path,
         &records,
-        &BTreeMap::new(),
+        &Default::default(),
         4096,
         &objects,
         |o, p, _| panic!("{o}/{p} is not streamed here"),

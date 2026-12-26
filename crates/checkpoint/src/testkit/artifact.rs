@@ -59,7 +59,7 @@ pub fn import(
                 ))
             })
     };
-    let mut writer = Writer::create_serving(out, &BTreeMap::new(), records.clone())?;
+    let mut writer = Writer::create_serving(out, &Default::default(), records.clone())?;
     for attachment in &plan.attachments {
         let object = name_of(attachment.tensor)?;
         let mut planes = vec![object.clone(), name_of(attachment.scale_tensor)?];

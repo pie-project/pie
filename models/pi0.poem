@@ -207,6 +207,8 @@ def pi0(c):
         # `policy` is what a guest runs it by (`examples/robot-actions`): an
         # action reads the whole chunk.
         meta = {
+            # The pictures and the task, then the state and the chunk.
+            "context": c.cameras * (c.vision.image_size // c.vision.patch) * (c.vision.image_size // c.vision.patch) + c.task_tokens + 1 + c.chunk_size,
             "fire_rows": c.cameras * (c.vision.image_size // c.vision.patch) * (c.vision.image_size // c.vision.patch) + c.task_tokens,
             "policy": {
                 "chunk": c.chunk_size,

@@ -185,11 +185,14 @@ SAMPLING = {
     "r1_0528_8b": {"temperature": 0.6, "top_p": 0.95},
 }
 
+# The longest context each size's release serves (its `config.json`).
+CONTEXT = {"0p6b": 40960, "14b": 40960, "1p7b": 40960, "32b": 40960, "4b": 40960, "4b_2507": 262144, "4b_2507_thinking": 262144, "8b": 40960, "r1_0528_8b": 131072}
+
 def config(size = "0p6b", drafter = None, layers = None, yarn = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 3", SIZES, size, layers = layers, dtype = dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
+    return sized("Qwen 3", SIZES, size, layers = layers, dtype = dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size), context = CONTEXT.get(size))
 
 def model(size = "0p6b", drafter = None, layers = None, yarn = None, dtype = None, **overrides):
     """Qwen 3 of the size `size` names (`SIZES`), with the one drafter

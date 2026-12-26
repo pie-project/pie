@@ -210,11 +210,14 @@ SAMPLING = {
     "2_70b_instruct": {"temperature": 0.6, "top_p": 0.9},
 }
 
+# The longest context each size's release serves (its `config.json`).
+CONTEXT = {"1_13b": 2048, "1_30b": 2048, "1_65b": 2048, "1_7b": 2048, "2_13b": 4096, "2_13b_instruct": 4096, "2_70b": 4096, "2_70b_instruct": 4096, "2_7b": 4096, "2_7b_instruct": 4096, "mistral_7b_v0p1": 32768, "mistral_7b_v0p1_instruct": 32768, "mistral_7b_v0p3": 32768, "mistral_7b_v0p3_instruct": 32768, "mixtral_8x22b": 65536, "mixtral_8x7b": 32768, "mixtral_8x7b_instruct": 32768}
+
 def config(size = "2_7b", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Llama", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
+    c = sized("Llama", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size), context = CONTEXT.get(size))
     if experts != None:
         if getattr(c, "experts", None) == None:
             fail("Llama `{}` routes no experts: `experts` is a routed size's".format(size))

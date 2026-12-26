@@ -439,7 +439,7 @@ def config(size = "v5p3_flash", layers = None, experts = None, vision = True, kv
     fields = {"experts": experts} if experts != None else {}
     if not vision:
         fields["vision"] = False
-    return sized("GLM-5.3-Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), **fields)
+    return sized("GLM-5.3-Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), **fields, context = 1048576)
 
 def model(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """GLM-5.3-Flash of the size `size` names (`SIZES`), `layers` deep and

@@ -4,10 +4,13 @@
 
 use std::collections::BTreeSet;
 
-use poem_ir::{Attn, Def, Gather, Guard, Operands, Operation, Request, RuntimeInput, Trace};
+use poem_ir::{
+    Attn, Def, Gather, Guard, Operands, Operation, Platform, Request, RuntimeInput, Trace,
+};
 
 use crate::error::KernelError;
 
+pub mod cerebras;
 pub mod metal;
 
 /// An op or runtime input some backends have no kernel or staging for.
@@ -91,6 +94,40 @@ pub fn admit(trace: &Trace, serves: &[Feature]) -> Result<(), KernelError> {
         });
     }
     Ok(())
+}
+
+/// Refuses `trace` where a load on `platform` refuses it before it reads a
+/// weight, as far as a host with no device tells: every kernel on Metal and
+/// Cerebras; elsewhere what the load states of f16 and, of ROCm (`rocm`, whose
+/// traces are CUDA's), of grouped routes, as a missing kernel shows
+/// only as that engine names its fires on its device.
+///
+/// # Errors
+/// What the engine lacks, by name.
+pub fn admit_on(platform: Platform, rocm: bool, trace: Trace) -> Result<(), String> {
+    use engine::load::{
+        f16_reads_f16, refuse_f16_compute, refuse_grouped_routes, refuse_unserved_products,
+    };
+    let said = |why| match why {
+        engine::Error::Load(why) => why,
+        why => why.to_string(),
+    };
+    match platform {
+        Platform::Metal => metal::admit(&metal::a16(trace)),
+        Platform::Cuda => {
+            if rocm {
+                refuse_grouped_routes("rocm", &trace).map_err(said)?;
+            }
+            refuse_unserved_products("cuda", &trace, f16_reads_f16).map_err(said)
+        }
+        Platform::Cerebras => {
+            refuse_f16_compute(platform.backend(), &trace).map_err(said)?;
+            cerebras::admit(&trace).map_err(|why| why.to_string())
+        }
+        Platform::Vulkan | Platform::Wgpu | Platform::Xla => {
+            refuse_f16_compute(platform.backend(), &trace).map_err(said)
+        }
+    }
 }
 
 /// What the nodes of `lacking` lack of an engine's kernels, by the readings

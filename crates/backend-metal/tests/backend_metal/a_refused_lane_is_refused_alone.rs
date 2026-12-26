@@ -74,7 +74,7 @@ pub(super) fn write(path: &Path, table: &[f32]) {
     emit::write(
         path,
         &Records::canonical(),
-        &BTreeMap::new(),
+        &Default::default(),
         4096,
         &objects,
         |o, p, _| panic!("{o}/{p} is not streamed here"),

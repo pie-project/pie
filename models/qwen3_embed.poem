@@ -221,11 +221,14 @@ SIZES = {
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"embedding_0p6b": "qwen3", "embedding_4b": "qwen3", "embedding_8b": "qwen3"}
 
+# The longest context each size's release serves (its `config.json`).
+CONTEXT = {"embedding_0p6b": 32768, "embedding_4b": 40960, "embedding_8b": 40960, "reranker_0p6b": 40960, "reranker_4b": 40960, "reranker_8b": 40960}
+
 def config(size = "embedding_0p6b", layers = None, kv_dtype = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 3 Embedding", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, format = FORMATS.get(size))
+    return sized("Qwen 3 Embedding", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, format = FORMATS.get(size), context = CONTEXT.get(size))
 
 def model(size = "embedding_0p6b", layers = None, kv_dtype = None, dtype = None, **overrides):
     """Qwen 3 Embedding of the size `size` names (`SIZES`), `layers` deep where it

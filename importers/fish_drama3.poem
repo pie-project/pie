@@ -182,3 +182,6 @@ def precisions(target, _m):
         "audio_dec.**": dtype.bf16,
         "codec.**": dtype.bf16,
     }
+
+# The file that answers for it.
+serves = "tts.wasm"

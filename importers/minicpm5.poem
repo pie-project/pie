@@ -84,3 +84,6 @@ def precisions(target, _m):
         "head": target,
         "layers.*.mlp.router": compute(target) if target == dtype.u4g64 else target,
     }
+
+# The file that answers for it.
+serves = "invoke.wasm"

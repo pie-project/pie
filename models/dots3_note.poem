@@ -299,7 +299,7 @@ def config(size = "prev", layers = None, experts = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Dots3 NOTE", SIZES, size, layers = layers, overrides = overrides, format = "dots")
+    c = sized("Dots3 NOTE", SIZES, size, layers = layers, overrides = overrides, format = "dots", context = 524288)
     if layers != None:
         c = amended(c, full_layers = [l for l in c.full_layers if l < layers])
     if experts != None:

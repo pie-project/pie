@@ -507,3 +507,6 @@ def precisions(target, _m):
         "layers.*.mlp.router": scores,
         "layers.*.mlp.shared_gate": scores,
     }
+
+# The file that answers for it.
+serves = "chatml.wasm"

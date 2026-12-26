@@ -16,8 +16,9 @@ load("./lib/sizes.poem", "amended", "sized")
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 50265,
     specials = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": 50264},
-    # The tokens its release's post-processor wraps a text in.
-    roles = {"bos": "<s>", "eos": "</s>"},
+    # The tokens its release's post-processor wraps a text in, and those its
+    # decoder opens on: its `decoder_start_token_id`, `forced_bos_token_id`.
+    roles = {"bos": "<s>", "eos": "</s>", "start": ["</s>", "<s>"]},
 )
 
 # Submodules: post-LN bidirectional BART encoder and post-LN KV-cached causal +
@@ -142,15 +143,14 @@ def bart(c, layers = None):
         s.encoder(reading("encode"), s.shared)
         s.decoder(reading("decode"), s.shared)
 
-    # The decoder opens on `</s>`, the release's `decoder_start_token_id`,
-    # then `<s>`, its `forced_bos_token_id`. The context it serves: a lane
+    # The context it serves: a lane
     # holds the encoder's rows (the memory) and then the decoder's tokens,
     # each at most the `max_pos` its position tables index (`positions`).
     # The memory's pass holds its rows in one fire.
     return program(
         s,
         forward,
-        meta = {"decoder_start": [2, 0], "context": 2 * c.max_pos, "fire_rows": c.max_pos, "positions": c.max_pos},
+        meta = {"context": 2 * c.max_pos, "fire_rows": c.max_pos, "positions": c.max_pos},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

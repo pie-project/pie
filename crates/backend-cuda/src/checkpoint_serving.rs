@@ -468,7 +468,7 @@ mod tests {
         emit::write(
             &path,
             &Records::canonical(),
-            &BTreeMap::new(),
+            &Default::default(),
             4096,
             &leaves(&planes),
             |o, p, _| panic!("{o}/{p} is not streamed"),
@@ -494,7 +494,7 @@ mod tests {
         emit::write(
             &path,
             &Records::canonical(),
-            &BTreeMap::new(),
+            &Default::default(),
             4096,
             &[Object {
                 name: "w",

@@ -116,3 +116,6 @@ def precisions(target, _m):
         "layers.*.indexer.**": compute(target) if target == dtype.u4g64 else target,
         "layers.*.mlp.router": compute(target),
     }
+
+# The file that answers for it.
+serves = "minimax.wasm"

@@ -65,3 +65,6 @@ def checkpoints(b, s, m):
 def precisions(target, _m):
     """What of the family is stored otherwise than an import stores it."""
     return {"books_head": compute(target)}
+
+# The file that answers for it.
+serves = "tts.wasm"

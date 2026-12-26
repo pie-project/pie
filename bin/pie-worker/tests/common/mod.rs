@@ -795,17 +795,9 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
         .expect("execute load plan");
 
     let records = checkpoint::layout::Records::canonical();
-    let mut writer = checkpoint::file::write::Writer::create_serving(
-        out_zt,
-        &std::collections::BTreeMap::new(),
-        records,
-    )
-    .expect("create serving zt");
-
-    for join in served.stored_joins() {
-        let stated = poem::import::stating_join(&join);
-        writer.state(join.name, checkpoint::file::serve::JOINED_KEY, stated);
-    }
+    let mut writer =
+        checkpoint::file::write::Writer::create_serving(out_zt, &Default::default(), records)
+            .expect("create serving zt");
 
     let name_of = |id: checkpoint::types::TensorId| -> String {
         plan.tensors
@@ -838,15 +830,6 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
             .group_as(w.name.clone(), [w.name.clone(), scales], Some(term))
             .expect("group planes");
     }
-
-    let cfg_bytes = std::fs::read(snap_dir.join("config.json")).unwrap_or_else(|_| b"{}".to_vec());
-    writer
-        .add_profiled(
-            ztensor::vocab::CONFIG,
-            checkpoint::file::serve::CONFIG_OBJECT,
-            &cfg_bytes,
-        )
-        .expect("add config");
 
     let tok_path = snap_dir.join("tokenizer.json");
     if tok_path.exists() {

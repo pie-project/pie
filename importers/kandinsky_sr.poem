@@ -107,3 +107,6 @@ def precisions(target, _m):
         "dit.out_proj.w": target,
         "dit.vis_in.w": target,
     }
+
+# The file that answers for it.
+serves = "latent.wasm"

@@ -49,7 +49,16 @@ def model():
 /// The program's checkpoint: its four matrices, zeros.
 fn artifact_at(path: &Path) -> Result<()> {
     use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
-    let mut writer = checkpoint::file::write::Writer::create(path, &Default::default())?;
+    // Its config names the .poem in its place.
+    let pointers = checkpoint::file::serve::Pointers {
+        poem: Some(checkpoint::file::serve::PoemPointer {
+            file: "named.poem".into(),
+            args: Vec::new(),
+        }),
+        driver: None,
+    };
+    let records = checkpoint::layout::Records::canonical();
+    let mut writer = checkpoint::file::write::Writer::create_serving(path, &pointers, records)?;
     let matrices = [
         ("attn_o", 16),
         ("attn_qkv", 48),
@@ -67,11 +76,6 @@ fn artifact_at(path: &Path) -> Result<()> {
         };
         writer.add_tensor(&decl, &vec![0u8; rows as usize * 16 * 2])?;
     }
-    writer.add_profiled(
-        ztensor::vocab::CONFIG,
-        server::weights::CONFIG_OBJECT,
-        b"{}",
-    )?;
     writer.finish()?;
     Ok(())
 }

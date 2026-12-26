@@ -595,6 +595,8 @@ def chatterbox(c, kv_dt = None):
     for r in c.hift_rates:
         src_frames *= r
     meta = {
+        # The longest text and speech its position tables hold.
+        "context": c.text_max_pos + c.speech_max_pos,
         "speech": {
             "lm": "t3",
             "cond": "t3.cond",

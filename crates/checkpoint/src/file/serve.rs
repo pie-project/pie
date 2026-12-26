@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ztensor::format::cbor::Value;
 use ztensor::{DigestAlgorithm, Manifest, Object, Plane};
 
 use crate::error::Error;
@@ -13,27 +14,74 @@ use crate::term::{blob_planes, plane_of};
 
 pub const READERS: usize = 8;
 
-/// The artifact attribute naming the pie that wrote it.
-pub const VERSION_KEY: &str = "pie_version";
+/// What an artifact names beside its tensors, as its root attributes: the
+/// .poem that serves it and the driver that answers for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pointers {
+    pub poem: Option<PoemPointer>,
+    /// The driver's file (`chatml.wasm`).
+    pub driver: Option<String>,
+}
 
-/// The artifact attribute naming the release it was imported from.
-pub const SOURCE_KEY: &str = "pie_source";
+/// A .poem's file (`qwen35.poem`) and the arguments its `model` takes, each
+/// a scalar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PoemPointer {
+    pub file: String,
+    pub args: Vec<(String, Value)>,
+}
 
-/// The artifact attribute naming how that release stored its weights.
-pub const SOURCE_ENCODING_KEY: &str = "pie_source_encoding";
+impl Pointers {
+    /// Those the artifact at `path` states.
+    ///
+    /// # Errors
+    ///
+    /// A file that does not open.
+    pub fn of(path: &Path) -> Result<Pointers, Error> {
+        let source = ztensor::Source::open(path).map_err(Error::from)?;
+        Ok(Pointers::read(source.attributes()))
+    }
 
-/// The artifact attribute holding the digest of the rules it was imported by
-/// (`poem::star::rules`).
-pub const RULES_KEY: &str = "pie_import_rules";
+    fn read(attributes: Option<&Value>) -> Pointers {
+        let file = |at: &Value| at.get("file")?.as_text().map(str::to_string);
+        let named = |key: &str| attributes?.get(key);
+        let poem = named("poem").and_then(|at| {
+            let args = match at.get("args") {
+                Some(Value::Map(entries)) => entries.as_slice(),
+                _ => &[],
+            };
+            Some(PoemPointer {
+                file: file(at)?,
+                args: (args.iter())
+                    .filter_map(|(key, value)| Some((key.as_text()?.to_string(), value.clone())))
+                    .collect(),
+            })
+        });
+        Pointers {
+            poem,
+            driver: named("driver").and_then(file),
+        }
+    }
 
-/// The attribute of a stored weight an import joined from several of its
-/// program's: their names (`legs`), in the order their rows lie, and the
-/// `axis` those rows run along.
-pub const JOINED_KEY: &str = "joined";
-
-/// The object an artifact carries its release's configuration under
-/// (`ztensor::vocab::CONFIG`).
-pub const CONFIG_OBJECT: &str = "model/config";
+    /// The root attributes stating them.
+    pub(crate) fn attributes(&self) -> Value {
+        let text = |text: &str| Value::Text(text.to_string());
+        let mut root = Vec::new();
+        if let Some(poem) = &self.poem {
+            let args = (poem.args.iter()).map(|(key, value)| (text(key), value.clone()));
+            let fields = vec![
+                (text("args"), Value::Map(args.collect())),
+                (text("file"), text(&poem.file)),
+            ];
+            root.push((text("poem"), Value::Map(fields)));
+        }
+        if let Some(driver) = &self.driver {
+            let fields = vec![(text("file"), text(driver))];
+            root.push((text("driver"), Value::Map(fields)));
+        }
+        Value::Map(root)
+    }
+}
 
 pub struct Artifact {
     path: PathBuf,
@@ -619,7 +667,7 @@ impl FirstReads {
 fn unreadable(why: &Error) -> String {
     format!(
         "a weight left in the checkpoint does not read back ({why}). {}",
-        rebuild(None),
+        REIMPORT,
     )
 }
 
@@ -667,14 +715,8 @@ pub fn read_head(path: &Path) -> Result<Manifest, Error> {
         })
 }
 
-/// The command that writes the artifact at `source` again.
-#[must_use]
-pub fn rebuild(source: Option<&str>) -> String {
-    match source {
-        Some(source) => format!("ztensor import --force {source}"),
-        None => "ztensor import --force <this deployment's checkpoint>".to_string(),
-    }
-}
+/// What a reader of a damaged artifact is told to do.
+pub const REIMPORT: &str = "Import its release again: `ztensor import --force <release>`";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()

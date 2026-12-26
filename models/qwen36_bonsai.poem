@@ -226,7 +226,7 @@ def config(size = "27b_2p5", layers = None, yarn = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Ternary-Bonsai", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
+    return sized("Ternary-Bonsai", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size), context = 262144)
 
 def model(size = "27b_2p5", layers = None, yarn = None, **overrides):
     """Ternary-Bonsai of the size `size` names (`SIZES`), `layers` deep where

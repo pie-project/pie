@@ -308,7 +308,7 @@ def config(size = "small", layers = None, experts = None, packed = False, kv_dty
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Inkling", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "inkling")
+    c = sized("Inkling", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "inkling", context = 1048576)
     return amended(c, packed = packed, **({"experts": experts} if experts != None else {}))
 
 def model(size = "small", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use allocative::Allocative;
+use either::Either;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{GlobalsBuilder, Methods, MethodsBuilder, MethodsStatic};
 use starlark::starlark_simple_value;
@@ -64,10 +65,27 @@ impl<'v> StarlarkValue<'v> for Namespace {
     }
 }
 
+/// The tokens a tokenizer gives roles: each a token, or the tokens in order a
+/// role is spelled by.
+type Roles = UnpackDictEntries<String, Either<String, UnpackListOrTuple<String>>>;
+
+/// `roles` by name, the tokens of one spelled by several under `start`,
+/// `start.1` and so on.
+fn named(roles: Roles) -> BTreeMap<String, String> {
+    let spelled = |(role, tokens): (String, Either<String, UnpackListOrTuple<String>>)| {
+        let tokens = tokens.either(|one| vec![one], |several| several.items);
+        (tokens.into_iter().enumerate()).map(move |(at, token)| match at {
+            0 => (role.clone(), token),
+            at => (format!("{role}.{at}"), token),
+        })
+    };
+    roles.entries.into_iter().flat_map(spelled).collect()
+}
+
 fn spec(
     vocab: u32,
     specials: UnpackDictEntries<String, u32>,
-    roles: UnpackDictEntries<String, String>,
+    roles: Roles,
     text: UnpackListOrTuple<String>,
     kind: Kind,
 ) -> SpecValue {
@@ -75,7 +93,7 @@ fn spec(
         kind,
         vocab,
         specials: specials.entries.into_iter().collect(),
-        roles: roles.entries.into_iter().collect(),
+        roles: named(roles),
         text: text.items.into_iter().collect(),
         shown: Default::default(),
         offset: 0,
@@ -131,8 +149,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] split: NoneOr<Value<'v>>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] roles: Roles,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
@@ -173,8 +190,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] split: NoneOr<Value<'v>>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] roles: Roles,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = NoneOr::None)] unk_id: NoneOr<u32>,
@@ -205,8 +221,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named)] unk_id: u32,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] roles: Roles,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,
@@ -233,8 +248,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named)] unk_id: u32,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] roles: Roles,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = "##".to_owned())] prefix: String,
@@ -265,8 +279,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named)] unk_id: u32,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] roles: Roles,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,

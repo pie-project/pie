@@ -8,7 +8,6 @@ use crate::{Dtype, Platform, Split, Weight};
 use checkpoint::contract::{
     BiasBy, Expr, ModelContract, ScaleFactor, Scales, TensorContract, TensorType,
 };
-use checkpoint::file::serve::JOINED_KEY;
 use checkpoint::types::{
     Axis, DType, Encoding, QuantGranularity, QuantScheme, QuantSpec, RepackLayout, ScaleForm,
     TILED_BAND,
@@ -792,31 +791,56 @@ pub fn own_contract(
     Ok(contract)
 }
 
-/// `join` as the weight it makes states it in an artifact ([`JOINED_KEY`]).
+/// Of `joins`, those the artifact `src` stores: each one it holds whole; and
+/// where it holds one's legs only in part (legs of unlike formats are not
+/// stored as one), the runs of the others it holds joined, told by the name
+/// such a run goes by ([`crate::Join::name_of`]).
 #[must_use]
-pub fn stating_join(join: &crate::Join) -> Value {
-    let legs = join.legs.iter().map(|leg| Value::Text(leg.clone()));
-    let legs = (Value::Text("legs".into()), Value::Array(legs.collect()));
-    let axis = (Value::Text("axis".into()), Value::Uint(join.axis.into()));
-    Value::Map(vec![legs, axis])
+pub fn joins_in(joins: &[crate::Join], src: &ztensor::Source) -> Vec<crate::Join> {
+    let mut held = Vec::new();
+    for join in joins {
+        if src.get(&join.name).is_some() {
+            held.push(join.clone());
+            continue;
+        }
+        let lacked: Vec<&str> = (join.legs.iter().map(String::as_str))
+            .filter(|leg| src.get(leg).is_none())
+            .collect();
+        let mut at = 0;
+        while at + 1 < lacked.len() {
+            let run = (at + 2..=lacked.len()).rev().find_map(|end| {
+                let legs = &lacked[at..end];
+                let name = (names_of(legs).into_iter()).find(|name| src.get(name).is_some())?;
+                Some((name, end))
+            });
+            let Some((name, end)) = run else {
+                at += 1;
+                continue;
+            };
+            held.push(crate::Join {
+                name,
+                legs: lacked[at..end].iter().map(|leg| leg.to_string()).collect(),
+                axis: join.axis,
+            });
+            at = end;
+        }
+    }
+    held
 }
 
-/// The joins of its program's weights the artifact `src` states it stores
-/// ([`stating_join`]).
-#[must_use]
-pub fn stated_joins(src: &ztensor::Source) -> Vec<crate::Join> {
-    let stated = |tensor: ztensor::Tensor<'_>| {
-        let joined = tensor.attributes()?.get(JOINED_KEY)?;
-        let legs = joined.get("legs")?.as_array()?.iter();
-        Some(crate::Join {
-            name: tensor.name().to_string(),
-            legs: legs
-                .map(|leg| leg.as_text().map(str::to_string))
-                .collect::<Option<_>>()?,
-            axis: u32::try_from(joined.get("axis")?.as_u64()?).ok()?,
-        })
-    };
-    src.tensors().filter_map(stated).collect()
+/// The names `legs` may go by joined: their own, or, of biases each named
+/// for its weight (`q_bias`, `k_bias`), their weights' and what follows
+/// (`qk_bias`).
+fn names_of(legs: &[&str]) -> Vec<String> {
+    let mut names = vec![crate::Join::name_of(legs)];
+    for (at, _) in legs[0].match_indices(['_', '.']) {
+        let suffix = &legs[0][at..];
+        let bare: Option<Vec<&str>> = legs.iter().map(|leg| leg.strip_suffix(suffix)).collect();
+        if let Some(bare) = bare.filter(|bare| bare.iter().all(|leg| !leg.is_empty())) {
+            names.push(format!("{}{suffix}", crate::Join::name_of(&bare)));
+        }
+    }
+    names
 }
 
 /// Each joined `[gate | up]` weight `interleaved` names stored with its

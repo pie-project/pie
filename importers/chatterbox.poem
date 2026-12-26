@@ -188,3 +188,6 @@ def precisions(target, _m):
         "s3_cfm.**": compute(target),
         "s3_enc.**": compute(target),
     }
+
+# The file that answers for it.
+serves = "tts.wasm"

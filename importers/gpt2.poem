@@ -52,3 +52,6 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, "transformer."),
         ),
     ]
+
+# The file that answers for it.
+serves = "turns.wasm"

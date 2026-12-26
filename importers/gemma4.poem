@@ -323,3 +323,6 @@ def precisions(target, _m):
         "ple.**": target,
         "tower.projection": target,
     }
+
+# The file that answers for it.
+serves = "gemma.wasm"

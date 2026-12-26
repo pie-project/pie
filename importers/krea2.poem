@@ -175,3 +175,6 @@ def precisions(target, _m):
         "dit.txtfusion.**": compute(target),
         "te.**": compute(target),
     }
+
+# The file that answers for it.
+serves = "latent.wasm"

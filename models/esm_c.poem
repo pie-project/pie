@@ -12,7 +12,7 @@
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "layernorm")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "published", "sized")
 
 # ESM-C's residue vocabulary (ESM++'s `tokenizer.json`): its markers, one
 # token a residue, unsplit.
@@ -117,7 +117,7 @@ def esm_c(c, layers = None):
         output("logits", s.head(x))
         output("embeddings", x)
 
-    return program(s, forward)
+    return program(s, forward, meta = published(c))
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -149,7 +149,7 @@ def config(size = "300m", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("ESM C", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("ESM C", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, context = 4096)
 
 def model(size = "300m", layers = None, kv_dtype = None, **overrides):
     """ESM C of the size `size` names (`SIZES`), `layers` deep where it

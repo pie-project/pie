@@ -239,3 +239,6 @@ def precisions(target, m):
         "layers.*.gdn.in_a": compute(target),
         "layers.*.gdn.in_b": compute(target),
     }
+
+# The file that answers for it.
+serves = "chatml.wasm"

@@ -54,7 +54,16 @@ def model():
 /// (`a_log` zero, so the state decays by a half a row).
 fn artifact_at(path: &Path) -> Result<()> {
     use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
-    let mut writer = checkpoint::file::write::Writer::create(path, &Default::default())?;
+    // Its config names the .poem in its place.
+    let pointers = checkpoint::file::serve::Pointers {
+        poem: Some(checkpoint::file::serve::PoemPointer {
+            file: "named.poem".into(),
+            args: Vec::new(),
+        }),
+        driver: None,
+    };
+    let records = checkpoint::layout::Records::canonical();
+    let mut writer = checkpoint::file::write::Writer::create_serving(path, &pointers, records)?;
     let dtype = |name: &str| {
         if name == "a_log" {
             DType::F32
@@ -90,11 +99,6 @@ fn artifact_at(path: &Path) -> Result<()> {
         };
         writer.add_tensor(&decl, &bytes)?;
     }
-    writer.add_profiled(
-        ztensor::vocab::CONFIG,
-        server::weights::CONFIG_OBJECT,
-        b"{}",
-    )?;
     writer.finish()?;
     Ok(())
 }

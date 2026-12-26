@@ -17,7 +17,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "geglu", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "published", "sized")
 load("./lib/text_tokenizers.poem", "GEMMA4_TOKENIZER")
 
 def self_conditioning(c):
@@ -191,6 +191,7 @@ def diffusion_gemma(c):
     return program(
         s,
         forward,
+        meta = published(c),
     )
 
 SIZES = {
@@ -226,7 +227,7 @@ def config(size = "26b_a4b", layers = None, experts = None, kv_dtype = None, **o
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     stated = {"experts": experts} if experts != None else {}
-    return sized("DiffusionGemma", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
+    return sized("DiffusionGemma", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, context = 262144, **stated)
 
 def model(size = "26b_a4b", layers = None, experts = None, kv_dtype = None, **overrides):
     """DiffusionGemma of the size `size` names (`SIZES`), `layers` deep and

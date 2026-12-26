@@ -154,3 +154,6 @@ def precisions(target, _m):
         "layers.*.attn.o_down": dtype.bf16,
         "layers.*.mlp.router*": compute(target),
     }
+
+# The file that answers for it.
+serves = "invoke.wasm"

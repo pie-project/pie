@@ -29,4 +29,4 @@ pub use dispatch::{
     DispatchGather, DispatchLinear, DispatchProbe, DispatchSampling, DispatchSsm,
 };
 pub use error::{Error, KernelError, Result};
-pub use serves::{Feature, admit, metal, unserved};
+pub use serves::{Feature, admit, admit_on, cerebras, metal, unserved};

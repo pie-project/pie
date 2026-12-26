@@ -29,7 +29,8 @@ pub struct TokenizerSpec {
     pub specials: BTreeMap<String, u32>,
     /// Roles the model gives single tokens (`"pad"` → `"<|endoftext|>"`):
     /// an open set the host gives no meaning to, resolved to ids at load
-    /// ([`crate::contract::roles`]) and answered to a guest by name.
+    /// ([`crate::contract::roles`]) and answered to a guest by name. One of
+    /// several tokens names the later ones `start.1`, `start.2`.
     #[serde(default)]
     pub roles: BTreeMap<String, String>,
     /// The added tokens that are ordinary text to the release (`"<b>"`,

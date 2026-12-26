@@ -587,3 +587,6 @@ def precisions(target, _m):
         "layers.*.mlp.router": wide,
         "codec.stages.**": target,
     }
+
+# The file that answers for it.
+serves = "tts.wasm"

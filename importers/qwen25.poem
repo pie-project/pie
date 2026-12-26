@@ -46,3 +46,7 @@ def checkpoints(b, s, m):
             extra = read_hf,
         ),
     ]
+
+def serves(m):
+    """The file that answers for its release."""
+    return "deepseek.wasm" if m.args.get("size", "").startswith("r1_") else "chatml.wasm"

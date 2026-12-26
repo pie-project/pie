@@ -459,6 +459,7 @@ def voxcpm2(c, kv_dt = None):
     # decode reads back (the decoder's causal reach) and a stream's first
     # and later pieces; the audio's rate and a latent frame's samples.
     meta = {
+        "context": c.context,
         "latent": {
             "stack": STACK,
             "encode": "feat_encode",
@@ -529,7 +530,7 @@ def config(size = "2b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("VoxCPM2", SIZES, size, overrides = overrides)
+    return sized("VoxCPM2", SIZES, size, overrides = overrides, context = 8192)
 
 def model(size = "2b", kv_dtype = None, **overrides):
     """VoxCPM2 of the size `size` names (`SIZES`), its kv rows at the dtype

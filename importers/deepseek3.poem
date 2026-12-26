@@ -93,3 +93,6 @@ def precisions(target, _m):
         "layers.*.attn.kv_b_proj": dtype.bf16,
         "layers.*.mlp.router": dtype.bf16,
     }
+
+# The file that answers for it.
+serves = "deepseek.wasm"

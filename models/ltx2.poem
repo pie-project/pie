@@ -861,7 +861,7 @@ def config(size = "2p5", kv_dtype = None, **overrides):
     # Its release reads a prompt as written, stripped, no chat template
     # (pipeline_ltx2.py `_get_gemma_prompt_embeds`: `prompt = [p.strip() for p
     # in prompt]`, then the tokenizer; a template only to enhance a prompt).
-    return sized("LTX-2", SIZES, size, overrides = overrides, format = "plain")
+    return sized("LTX-2", SIZES, size, overrides = overrides, format = "plain", context = 1024)
 
 def model(size = "2p5", kv_dtype = None, **overrides):
     """LTX-2 of the size `size` names (`SIZES`), its text encoders' kv rows

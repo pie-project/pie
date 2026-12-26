@@ -64,3 +64,7 @@ def checkpoints(b, s, m):
         ),
         gguf("qwen3", lambda b, s: read_decoder(b, s, plain), states = states),
     ]
+
+def serves(m):
+    """The file that answers for its release."""
+    return "deepseek.wasm" if m.args.get("size", "").startswith("r1_") else "chatml.wasm"

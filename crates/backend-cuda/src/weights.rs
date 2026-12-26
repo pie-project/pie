@@ -674,7 +674,7 @@ impl Weights {
                             let why = match rotten {
                                 Rotten::Bytes(why) => format!(
                                     "the checkpoint's own images do not read back ({why}). {}",
-                                    checkpoint::file::serve::rebuild(None),
+                                    checkpoint::file::serve::REIMPORT,
                                 ),
                                 Rotten::Machine(why) => format!(
                                     "this machine could not read the checkpoint's images ({why})"
@@ -2610,7 +2610,7 @@ mod tests {
         emit::write(
             &path,
             &Records::canonical(),
-            &BTreeMap::new(),
+            &Default::default(),
             4096,
             &objects,
             |o, p, _| panic!("{o}/{p} is not streamed"),

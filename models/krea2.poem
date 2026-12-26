@@ -537,7 +537,7 @@ def config(size = "12b", kv_dtype = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Krea-2", SIZES, size, dtype = dtype, overrides = overrides, format = FORMATS.get(size))
+    return sized("Krea-2", SIZES, size, dtype = dtype, overrides = overrides, format = FORMATS.get(size), context = 546)
 
 def model(size = "12b", kv_dtype = None, dtype = None, **overrides):
     """Krea-2 of the size `size` names (`SIZES`), its text encoders' kv rows

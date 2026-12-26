@@ -505,11 +505,14 @@ SIZES["neutrino2"] = amended(
 # Its routed experts follow the release: packed where it holds them so.
 FORMS = {"packed": [True, False]}
 
+# The longest context each size's release serves (its `config.json`).
+CONTEXT = {"mini": 1048576, "neutrino2": 131072, "small": 1048576}
+
 def config(size = "mini", layers = None, experts = None, packed = False, vision = True, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Inkling 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "inkling2")
+    c = sized("Inkling 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "inkling2", context = CONTEXT.get(size))
     if layers != None:
         c = amended(c, loop_end = min(c.loop_end, layers))
     if experts != None:

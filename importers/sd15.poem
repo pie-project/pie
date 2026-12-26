@@ -227,3 +227,6 @@ def precisions(target, _m):
         "te.embed": target,
         "unet.**": target,
     }
+
+# The file that answers for it.
+serves = "latent.wasm"

@@ -73,3 +73,6 @@ def precisions(target, _m):
         "embed": ends,
         "head": ends,
     }
+
+# The file that answers for it.
+serves = "glm.wasm"

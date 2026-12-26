@@ -402,3 +402,7 @@ def precisions(target, _m):
         "mtp.block.mlp.down": dense,
         "ple.table": dtype.u4g32 if target == dtype.u4g64 else target,
     }
+
+def serves(m):
+    """The file that answers for its release."""
+    return "chatml.wasm" if m.args.get("size") == "3p8_flash_next" else "qwen4.wasm"

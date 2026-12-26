@@ -47,3 +47,6 @@ def precisions(target, _m):
         "embed": target,
         "head": target,
     }
+
+# The file that answers for it.
+serves = "chatml.wasm"

@@ -691,21 +691,26 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    /// The architecture `arch` and `args` state.
+    /// What `arch` and `args` state; the file unnamed where no `arch` is.
     ///
     /// # Errors
     ///
-    /// No `arch` stated.
-    pub fn arch(&self) -> Result<runtime::arch::Arch> {
-        let file = self.arch.as_deref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "model {:?}: name the architecture serving {:?}: `[model] arch = \
-                 \"<family>.poem\"` in the config, or `--arch <family>.poem`",
-                self.name,
-                self.weights,
-            )
-        })?;
-        runtime::arch::Arch::of_table(file, &self.args).map_err(|why| anyhow::anyhow!(why.0))
+    /// An argument that is no scalar.
+    pub fn stated(&self) -> Result<runtime::arch::Arch> {
+        runtime::arch::Arch::of_table(self.arch.as_deref().unwrap_or_default(), &self.args)
+            .map_err(|why| anyhow::anyhow!(why.0))
+    }
+
+    /// The architecture serving `artifact`, the one it names as this config
+    /// restates it; and the driver it names.
+    ///
+    /// # Errors
+    ///
+    /// An artifact that names no .poem.
+    pub fn arch(&self, artifact: &Path) -> Result<(runtime::arch::Arch, Option<String>)> {
+        let (named, driver) = runtime::arch::Arch::of_artifact(artifact)
+            .map_err(|why| anyhow::anyhow!("model {:?}: {}", self.name, why.0))?;
+        Ok((named.restated(self.stated()?), driver))
     }
 
     /// Sets each of `args` over what `[model] args` states.
@@ -1348,13 +1353,12 @@ mod tests {
              weights = \"./qwen3-0.6b.zt\"",
         ))
         .expect("the four keys");
-        let arch = cfg.model.arch().unwrap();
+        let arch = cfg.model.stated().unwrap();
         assert_eq!(arch.file, "qwen3.poem");
         assert_eq!(arch.args.get("size"), Some(&poem::Arg::Str("0.6b".into())));
         assert_eq!(cfg.model.overrides().unwrap().kv, Some(poem::Dtype::E4m3));
         let unstated = Config::parse(MINIMAL_METAL).unwrap();
-        let why = unstated.model.arch().unwrap_err().to_string();
-        assert!(why.contains("--arch"), "{why}");
+        assert_eq!(unstated.model.stated().unwrap().file, "");
         let stated = MINIMAL_METAL.replace("[model]\n", "[model]\ndtype = \"bf16\"\n");
         let why = Config::parse_file(&stated, None).unwrap_err();
         assert!(

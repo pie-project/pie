@@ -161,9 +161,9 @@ fn load_engines(
     #[cfg(not(feature = "net"))]
     drop(base_overrides);
     let backend = if is_cpu { "cuda" } else { flavor.as_str() };
-    let arch = m.arch()?;
-    let resolved_model = weights::resolve(&m.weights, Some(&arch))
+    let resolved_model = weights::resolve(&m.weights, Some(&m.stated()?))
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
+    let (arch, _) = m.arch(resolved_model.path())?;
     served_program(
         m,
         &arch,
@@ -479,9 +479,9 @@ fn load_without_engine(
     policy: Option<translate::Policy>,
 ) -> Result<Loaded> {
     let m = &user_cfg.model;
-    let arch = m.arch()?;
-    let resolved = weights::resolve(&m.weights, Some(&arch))
+    let resolved = weights::resolve(&m.weights, Some(&m.stated()?))
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
+    let (arch, _) = m.arch(resolved.path())?;
     let artifact = resolved.path().to_path_buf();
     let metadata = resolved
         .metadata()

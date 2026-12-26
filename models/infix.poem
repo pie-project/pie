@@ -10,7 +10,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "published", "sized")
 
 # InfiX-V1's tokenizer: byte-level BPE, its 128000 merges' vocabulary then
 # 1280 added tokens, each pinned where the release spells it (800 numbered
@@ -222,6 +222,7 @@ def infix(c):
     return program(
         s,
         forward,
+        meta = published(c),
     )
 
 # The sizes `model(size)` names, each the dimensions `infix(c)` is made of.
@@ -263,7 +264,7 @@ def config(size = "v1", layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("InfiX-V1", SIZES, size, layers = layers, overrides = overrides)
+    return sized("InfiX-V1", SIZES, size, layers = layers, overrides = overrides, context = 262144)
 
 def model(size = "v1", layers = None, **overrides):
     """InfiX-V1 of the size `size` names (`SIZES`), `layers` deep where given

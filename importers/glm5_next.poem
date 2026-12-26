@@ -210,3 +210,6 @@ def precisions(target, _m):
         "mtp.fc_*": dtype.bf16,
         "tower.**": dtype.bf16,
     }
+
+# The file that answers for it.
+serves = "glm.wasm"

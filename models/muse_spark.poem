@@ -14,7 +14,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm")
 load("./lib/norm.poem", "norm_gate", "rmsnorm_gated", "rmsnorm_no_scale")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "published", "sized")
 load("./lib/text_tokenizers.poem", "MUSE_SPARK_TOKENIZER")
 
 # For the functions whose own `dtype` hides the dtypes' names.
@@ -131,6 +131,7 @@ def muse_spark(c):
     return program(
         s,
         forward,
+        meta = published(c),
     )
 
 # The sizes of the release, each its dimensions.
@@ -165,7 +166,7 @@ def config(size = "open", layers = None, experts = None, kv_dtype = None, expert
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("Muse Spark", SIZES, size, layers = layers, kv_dtype = kv_dtype, experts_dtype = experts_dtype, overrides = overrides, **fields)
+    return sized("Muse Spark", SIZES, size, layers = layers, kv_dtype = kv_dtype, experts_dtype = experts_dtype, overrides = overrides, context = 1048576, **fields)
 
 def model(size = "open", layers = None, experts = None, kv_dtype = None, experts_dtype = None, **overrides):
     """Muse Spark of the size `size` names (`SIZES`), `layers` deep and

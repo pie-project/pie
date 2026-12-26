@@ -20,8 +20,9 @@ T5_TOKENIZER = tokenizer.unigram(
     prepend_always = True,
     unk_id = 2,
     specials = {"<pad>": 0, "</s>": 1, "<unk>": 2, "<extra_id_0>": 32099},
-    # The token its release's post-processor ends a text with.
-    roles = {"eos": "</s>"},
+    # The token its release's post-processor ends a text with, and the one its
+    # decoder opens on (`decoder_start_token_id`).
+    roles = {"eos": "</s>", "start": "<pad>"},
 )
 
 # UMT5's: 256000 pieces and 300 sentinels, `<s>` before `<unk>`.
@@ -30,8 +31,9 @@ UMT5_TOKENIZER = tokenizer.unigram(
     prepend_always = True,
     unk_id = 3,
     specials = {"<pad>": 0, "</s>": 1, "<s>": 2, "<unk>": 3, "<extra_id_0>": 256299},
-    # The token its release's post-processor ends a text with.
-    roles = {"eos": "</s>"},
+    # The token its release's post-processor ends a text with, and the one its
+    # decoder opens on (`decoder_start_token_id`).
+    roles = {"eos": "</s>", "start": "<pad>"},
 )
 
 def t5_encoder(c, n_layers):
@@ -189,14 +191,13 @@ def t5(c, layers = None):
         s.encoder(inputs.on(fact.switch("reading", "encode")), s.shared)
         s.decoder(inputs.on(fact.switch("reading", "decode")), s.shared)
 
-    # The decoder opens on `<pad>`, the release's `decoder_start_token_id`. A
-    # lane holds the encoder's rows (the memory) and then the decoder's
+    # A lane holds the encoder's rows (the memory) and then the decoder's
     # tokens, each at most the `max_len` its bias table reaches. The memory's
     # pass holds its rows in one fire.
     return program(
         s,
         forward,
-        meta = {"decoder_start": [0], "context": 2 * c.max_len, "fire_rows": c.max_len},
+        meta = {"context": 2 * c.max_len, "fire_rows": c.max_len},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

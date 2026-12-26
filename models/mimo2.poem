@@ -183,7 +183,7 @@ def config(size = "flash", layers = None, experts = None, dtype = None, experts_
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("MiMo-V2.6", SIZES, size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, **fields)
+    return sized("MiMo-V2.6", SIZES, size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, **fields, context = 1048576)
 
 def model(size = "flash", layers = None, experts = None, dtype = None, experts_dtype = None, **overrides):
     """MiMo-V2.6 of the size `size` names (`SIZES`), `layers` deep and

@@ -625,13 +625,16 @@ FORMATS = {"3p8_flash_next": "qwen38"}
 # (`generation_config.json`).
 SAMPLING = {"top_p": 0.95, "top_k": 20}
 
+# The longest context each size's release serves (its `config.json`).
+CONTEXT = {"35b_a3b": 1048576, "3p8_flash_next": 262144}
+
 def config(size = "35b_a3b", layers = None, experts = None, yarn = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     family = getattr(SIZES[size], "family", "Qwen 4") if size in SIZES else "Qwen 4"
     fields = {"experts": experts} if experts != None else {}
-    return sized(family, SIZES, size, layers = layers, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), **fields)
+    return sized(family, SIZES, size, layers = layers, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), **fields, context = CONTEXT.get(size))
 
 def model(size = "35b_a3b", layers = None, experts = None, yarn = None, experts_dtype = None, **overrides):
     """Qwen 4 of the size `size` names (`SIZES`), `layers` deep and `experts`

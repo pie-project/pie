@@ -619,7 +619,7 @@ def config(size = "3b", layers = None, experts = None, kv_dtype = None, **overri
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     stated = {"experts": experts} if experts != None else {}
-    return sized("Unlimited-OCR", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "unlimited_ocr", **stated)
+    return sized("Unlimited-OCR", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "unlimited_ocr", **stated, context = 32768)
 
 def model(size = "3b", layers = None, experts = None, kv_dtype = None, **overrides):
     """Unlimited-OCR of the size `size` names (`SIZES`), `layers` deep and `experts` routed experts wide where

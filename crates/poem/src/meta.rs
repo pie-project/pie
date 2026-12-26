@@ -4,7 +4,7 @@
 //! [`FIRE_ROWS`], the rows of one fire, which size its budgets.
 
 /// The top-level key of a model's meta naming the context it serves, in
-/// tokens, where its checkpoint's config would read as another.
+/// tokens.
 pub const CONTEXT: &str = "context";
 
 /// The top-level key of a model's meta naming the rows of the largest fire

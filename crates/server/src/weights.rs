@@ -5,8 +5,6 @@ use runtime::model::ModelMetadata;
 
 use checkpoint::file::read::{parse_metadata, read_object};
 
-pub use checkpoint::file::serve::CONFIG_OBJECT;
-
 /// The `.zt` artifact a model's weights are, as `ztensor import` wrote it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
@@ -25,31 +23,10 @@ impl Model {
         &self.path
     }
 
-    /// The context the checkpoint the artifact was imported from declares
-    /// ([`declared_context`] of the config it carries as [`CONFIG_OBJECT`]):
-    /// `None` where the artifact is unreadable or its config states no
-    /// length.
-    #[must_use]
-    pub fn declared_context(&self) -> Option<u32> {
-        let checkpoint = parse_metadata(&self.path).ok()?;
-        let config = read_object(&checkpoint, CONFIG_OBJECT).ok()??;
-        declared_context(&config)
-    }
-
     pub fn metadata(&self) -> Result<ModelMetadata> {
         let path = &self.path;
         let checkpoint =
             parse_metadata(path).map_err(|err| anyhow!("cannot read {}: {err}", path.display()))?;
-
-        let config = read_object(&checkpoint, CONFIG_OBJECT)?.ok_or_else(|| {
-            anyhow!(
-                "artifact {} carries no {}; it was written when an artifact \
-                     carried a resolved `pie.model/1` document instead of the \
-                     checkpoint's own config. Re-import it with `ztensor import`",
-                path.display(),
-                CONFIG_OBJECT,
-            )
-        })?;
 
         // Each tokenizer it carries whole, by the name its objects go under.
         let descriptor = tokenizer::canonical::under("", tokenizer::canonical::DESCRIPTOR);
@@ -83,7 +60,6 @@ impl Model {
         }
         Ok(ModelMetadata {
             tokenizer: (!tokenizer.is_empty()).then_some(tokenizer),
-            config,
             weights: model_artifact_digest(path)
                 .inspect_err(|why| {
                     tracing::warn!(
@@ -94,109 +70,6 @@ impl Model {
                 .ok(),
         })
     }
-}
-
-/// The context the checkpoint's config declares, as vLLM derives its
-/// default `max_model_len`: the least of the length keys the (text) config
-/// states, stretched by a rope scaling's factor where the scaling leaves the
-/// stated length unscaled (linear, dynamic), a YaRN reaching at least its
-/// original length times its factor. `None` where the config states no
-/// length.
-#[must_use]
-pub fn declared_context(config: &[u8]) -> Option<u32> {
-    const KEYS: [&str; 9] = [
-        "max_position_embeddings",
-        "n_positions",
-        "max_seq_len",
-        "seq_length",
-        "model_max_length",
-        "max_target_positions",
-        "max_sequence_length",
-        "max_seq_length",
-        "seq_len",
-    ];
-    let config: serde_json::Value = serde_json::from_slice(config).ok()?;
-    let text = config
-        .get("text_config")
-        .or_else(|| config.get("llm_config"))
-        .or_else(|| config.get("language_config"))
-        .filter(|text| text.is_object())
-        .unwrap_or(&config);
-    let length = |c: &serde_json::Value| {
-        if let Some(stated) = c
-            .get("model_max_length")
-            .and_then(serde_json::Value::as_f64)
-        {
-            return Some(stated);
-        }
-        KEYS.iter()
-            .filter_map(|key| c.get(*key).and_then(serde_json::Value::as_f64))
-            .reduce(f64::min)
-    };
-    // A GGUF's own key-value block, carried when no config.json came beside
-    // it, states the context as `<architecture>.context_length`.
-    let gguf = || {
-        let arch = config.get("general.architecture")?.as_str()?;
-        config.get(format!("{arch}.context_length"))?.as_f64()
-    };
-    let stated = length(text).or_else(|| length(&config)).or_else(gguf)?;
-    let mut context = stated;
-    let scalings = ["rope_scaling", "rope_parameters"]
-        .iter()
-        .filter_map(|key| text.get(*key).or_else(|| config.get(*key)))
-        .filter(|rope| !rope.is_null());
-    for rope in scalings {
-        // `rope_parameters` may be per layer type: `{ "full_attention": {...} }`.
-        let each: Vec<&serde_json::Value> = if rope.get("rope_type").is_some()
-            || rope.get("type").is_some()
-            || rope.get("factor").is_some()
-        {
-            vec![rope]
-        } else {
-            rope.as_object()
-                .map(|layers| layers.values().filter(|v| v.is_object()).collect())
-                .unwrap_or_default()
-        };
-        let factor = each
-            .iter()
-            .filter(|rope| {
-                let kind = rope
-                    .get("rope_type")
-                    .or_else(|| rope.get("type"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("default");
-                !matches!(
-                    kind,
-                    "su" | "longrope"
-                        | "llama3"
-                        | "yarn"
-                        | "deepseek_yarn"
-                        | "deepseek_llama_scaling"
-                )
-            })
-            .filter_map(|rope| rope.get("factor").and_then(serde_json::Value::as_f64))
-            .next_back();
-        if let Some(factor) = factor
-            && config.get("model_type").and_then(serde_json::Value::as_str) != Some("gemma3")
-        {
-            context *= factor;
-            break;
-        }
-        // A YaRN reaches its original length times its factor, which a
-        // config that added the scaling by hand leaves its length short of.
-        for rope in &each {
-            if rope.get("rope_type").or_else(|| rope.get("type")) == Some(&"yarn".into())
-                && let (Some(factor), Some(original)) = (
-                    rope.get("factor").and_then(serde_json::Value::as_f64),
-                    rope.get("original_max_position_embeddings")
-                        .and_then(serde_json::Value::as_f64),
-                )
-            {
-                context = context.max(original * factor);
-            }
-        }
-    }
-    whole(context)
 }
 
 fn whole(context: f64) -> Option<u32> {
@@ -334,65 +207,6 @@ pub(crate) mod tests {
     fn weights_every_case() {
         a_checkpoint_is_refused_with_the_import_that_converts_it();
         an_artifact_hands_over_its_compiled_metadata();
-        an_artifact_declares_its_checkpoints_context();
-    }
-
-    /// vLLM's default `max_model_len`: the least length key, a linear or
-    /// dynamic factor stretching it, YaRN's and llama3's left as stated
-    /// (their configs state the stretched length), a text config read
-    /// before the outer one.
-    #[test]
-    fn a_config_declares_its_context() {
-        let qwen3 = br#"{"max_position_embeddings": 40960, "rope_scaling": null}"#;
-        assert_eq!(declared_context(qwen3), Some(40960));
-        let added = br#"{"max_position_embeddings": 40960, "rope_scaling":
-            {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}}"#;
-        assert_eq!(declared_context(added), Some(131_072));
-        let gptoss = br#"{"max_position_embeddings": 131072, "rope_scaling":
-            {"rope_type": "yarn", "factor": 32.0, "original_max_position_embeddings": 4096}}"#;
-        assert_eq!(declared_context(gptoss), Some(131_072));
-        let linear = br#"{"max_position_embeddings": 4096, "rope_scaling":
-            {"type": "linear", "factor": 2.0}}"#;
-        assert_eq!(declared_context(linear), Some(8192));
-        let vl = br#"{"text_config": {"max_position_embeddings": 262144,
-            "rope_parameters": {"rope_type": "default", "mrope_section": [11, 11, 10]}},
-            "vision_config": {"max_position_embeddings": 1024}}"#;
-        assert_eq!(declared_context(vl), Some(262_144));
-        let gemma = br#"{"text_config": {"max_position_embeddings": 262144, "rope_parameters":
-            {"full_attention": {"rope_type": "proportional", "partial_rotary_factor": 0.25},
-             "sliding_attention": {"rope_type": "default"}}}}"#;
-        assert_eq!(declared_context(gemma), Some(262_144));
-        let gguf = br#"{"general.architecture": "qwen35", "qwen35.context_length": 262144}"#;
-        assert_eq!(declared_context(gguf), Some(262_144));
-        assert_eq!(declared_context(br#"{"hidden_size": 8}"#), None);
-    }
-
-    /// An artifact declares the context of the checkpoint it was imported
-    /// from, out of the config it carries: Qwen3.5's (its text config's
-    /// 262144) and Qwen3's (40960), whose programs state none, so a load
-    /// of either served 4096 tokens a sequence where the checkpoint itself
-    /// served its release's context.
-    fn an_artifact_declares_its_checkpoints_context() {
-        let dir = tempfile::tempdir().unwrap();
-        let qwen35 = br#"{"architectures": ["Qwen3_5ForConditionalGeneration"],
-            "text_config": {"max_position_embeddings": 262144, "rope_parameters":
-                {"rope_type": "default", "mrope_section": [11, 11, 10]}},
-            "vision_config": {"num_position_embeddings": 2304}}"#;
-        assert_eq!(
-            artifact(dir.path(), qwen35, true).declared_context(),
-            Some(262_144)
-        );
-        let qwen3 = br#"{"architectures": ["Qwen3ForCausalLM"],
-            "max_position_embeddings": 40960, "rope_scaling": null}"#;
-        assert_eq!(
-            artifact(dir.path(), qwen3, true).declared_context(),
-            Some(40960)
-        );
-        assert_eq!(artifact(dir.path(), b"{}", true).declared_context(), None);
-        assert_eq!(
-            Model::artifact(dir.path().join("absent.zt")).declared_context(),
-            None
-        );
     }
 
     fn a_checkpoint_is_refused_with_the_import_that_converts_it() {
@@ -430,15 +244,12 @@ pub(crate) mod tests {
         assert!(why.contains("--arch <family>.poem"), "{why}");
     }
 
-    pub(crate) fn artifact(dir: &Path, config: &[u8], whole_tokenizer: bool) -> Model {
+    pub(crate) fn artifact(dir: &Path, weight: u8, whole_tokenizer: bool) -> Model {
         let path = dir.join("model.zt");
         let canonical = tokenizer::Tokenizer::from_vocab(&["a".to_string(), "b".to_string()])
             .to_canonical()
             .unwrap();
         let mut writer = Writer::create(&path, &Default::default()).unwrap();
-        writer
-            .add_profiled(ztensor::vocab::CONFIG, CONFIG_OBJECT, config)
-            .unwrap();
         for (name, bytes) in canonical.objects() {
             if !whole_tokenizer && name == tokenizer::canonical::MERGE_TABLE {
                 continue;
@@ -462,7 +273,7 @@ pub(crate) mod tests {
                     alignment: 1,
                     visibility: Default::default(),
                 },
-                &[1u8, 2, 3, 4],
+                &[weight; 4],
             )
             .unwrap();
         writer.finish().unwrap();
@@ -471,13 +282,10 @@ pub(crate) mod tests {
 
     fn an_artifact_hands_over_its_compiled_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        let config = br#"{"version":"pie.model/1","vocab_size":7,"num_hidden_layers":4}"#;
-        let lifted = artifact(dir.path(), config, true).metadata().unwrap();
-
-        assert_eq!(lifted.config, config);
+        let lifted = artifact(dir.path(), 1, true).metadata().unwrap();
         // Another artifact's cached state is another's to read.
         let other = tempfile::tempdir().unwrap();
-        let other = artifact(other.path(), b"{}", true).metadata().unwrap();
+        let other = artifact(other.path(), 2, true).metadata().unwrap();
         assert!(lifted.weights.is_some());
         assert_ne!(lifted.weights, other.weights);
         let original = tokenizer::Tokenizer::from_vocab(&["a".to_string(), "b".to_string()]);
@@ -496,7 +304,7 @@ pub(crate) mod tests {
         }
 
         // One it carries in part is left out, and the other is not.
-        let lifted = artifact(dir.path(), config, false).metadata().unwrap();
+        let lifted = artifact(dir.path(), 1, false).metadata().unwrap();
         assert!(rebuilt(&lifted, "tokenizer").is_none());
         assert!(rebuilt(&lifted, "tokenizer_2").is_some());
     }

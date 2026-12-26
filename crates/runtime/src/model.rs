@@ -15,7 +15,6 @@ static COVER_FINGERPRINT: crate::slot::Slot<String> = crate::slot::Slot::new();
 #[derive(Clone, Debug)]
 pub struct ModelMetadata {
     pub tokenizer: Option<Vec<(String, Vec<u8>)>>,
-    pub config: Vec<u8>,
     /// What names the artifact's weights by content; `None` where its
     /// objects carry no digest.
     pub weights: Option<[u8; 32]>,

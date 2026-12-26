@@ -274,6 +274,7 @@ def hunyuan3_image(c, kv = None):
         s,
         forward,
         meta = {
+            "context": c.context,
             # Its release writes the prompt into its chat unpadded and uncut
             # (HunyuanImage-3.0@6e9113a6, hunyuan_image_3/
             # tokenization_hunyuan_image_3.py:1441-1446, `encode_general(...,
@@ -333,7 +334,7 @@ def config(size = "80b_a13b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("HunyuanImage 3", SIZES, size, overrides = overrides)
+    return sized("HunyuanImage 3", SIZES, size, overrides = overrides, context = 22800)
 
 def model(size = "80b_a13b", kv_dtype = None, **overrides):
     """HunyuanImage 3 of the size `size` names (`SIZES`), its text encoders' kv rows

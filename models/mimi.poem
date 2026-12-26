@@ -12,9 +12,8 @@ def mimi(c):
     """The Mimi codec of dimensions `c`."""
     # Its release states no longest clip: Transformers' `MimiModel` encodes
     # and decodes a clip of any length (its transformers attend in a sliding
-    # window, their positions rotary), and neither card nor config bounds
-    # one (`max_position_embeddings` bounds no check). Each deployment
-    # seats it.
+    # window, their positions rotary). Its context is its config's
+    # `max_position_embeddings`.
     s = struct(**mimi_fields(c, None))
 
     def forward(s, inputs):
@@ -47,6 +46,7 @@ def mimi(c):
     # own block of `hidden`'s columns); its release states no longest clip
     # (`largest`).
     meta = {
+        "context": c.context,
         "rate": 24000,
         "largest": None,
         "frame_samples": mimi_frame_samples(c),
@@ -64,7 +64,7 @@ def config(size = "24khz", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Mimi", SIZES, size, overrides = overrides)
+    return sized("Mimi", SIZES, size, overrides = overrides, context = 8000)
 
 def model(size = "24khz", **overrides):
     """Mimi of the size `size` names (`SIZES`)."""

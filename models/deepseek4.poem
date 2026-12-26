@@ -1243,7 +1243,7 @@ def cut(size, layers, experts, overrides = {}):
             decoder = c.decoder if c.decoder != None and c.decoder < layers else None,
             dspark_targets = [layers - targets + t for t in range(targets)],
         )
-    return sized("DeepSeek-V4", SIZES, size, layers = layers, format = FORMATS.get(size), **fields)
+    return sized("DeepSeek-V4", SIZES, size, layers = layers, format = FORMATS.get(size), context = 1048576, **fields)
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.

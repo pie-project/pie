@@ -94,3 +94,6 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_xlm_roberta(b, s, c),
         ),
     ]
+
+# The file that answers for it.
+serves = "embed.wasm"

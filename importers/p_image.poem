@@ -215,3 +215,6 @@ def precisions(target, _m):
         "dit.refine.**": compute(target),
         "vae.**": compute(target),
     }
+
+# The file that answers for it.
+serves = "latent.wasm"

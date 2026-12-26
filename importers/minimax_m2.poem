@@ -49,3 +49,6 @@ def checkpoints(b, s, m):
         })),
         extra = read,
     )]
+
+# The file that answers for it.
+serves = "minimax.wasm"

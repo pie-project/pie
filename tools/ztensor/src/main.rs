@@ -13,7 +13,6 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow};
 use checkpoint::executor::Progress;
 use checkpoint::file::read::parse_metadata;
-use checkpoint::file::serve::{SOURCE_KEY, VERSION_KEY};
 use clap::{Args, Parser, Subcommand};
 use ui::{Align, Answer, Bar, JsonProgress, Mark, Palette, Row, Table};
 
@@ -50,7 +49,7 @@ enum Command {
     #[command(visible_alias = "pack")]
     Import(ImportArgs),
 
-    /// Inspect a `.zt` serving artifact: its layout, entry, provenance, tensors, and what its model publishes.
+    /// Inspect a `.zt` serving artifact: its layout, entry, driver, tensors, and what its model publishes.
     #[command(visible_alias = "inspect")]
     Info {
         /// Path to a `.zt` serving artifact (or directory containing one).
@@ -100,11 +99,10 @@ pub struct ImportArgs {
     #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
     pub args: Vec<String>,
 
-    /// The target its weights are imported to (`u4g64`): each group at the
-    /// dtype the model's `precisions(target)` states, else at it; a weight
-    /// the release stores quantized is kept as stored. None named, each as
-    /// the release stores it. The artifact holds them so: serving it names
-    /// none.
+    /// The target its weights are imported to (`u4g64`): the products
+    /// of its repeated layers at it, the rest as the model computes; one the
+    /// release stores quantized is kept as stored. None named, each as the
+    /// release stores it.
     #[arg(long, value_name = "DTYPE", requires = "arch", value_parser = parse_precision)]
     pub precision: Option<poem::Dtype>,
 
@@ -119,7 +117,7 @@ pub struct ImportArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Overwrite an existing artifact even when up-to-date.
+    /// Write over an existing artifact, which is kept otherwise.
     #[arg(long)]
     pub force: bool,
 
@@ -269,8 +267,7 @@ struct ArtifactInfo {
     bytes: u64,
     tensors: usize,
     entry: Option<String>,
-    written_by: Option<String>,
-    source: Option<String>,
+    driver: Option<String>,
     served: Option<facts::ServedFacts>,
 }
 
@@ -282,6 +279,9 @@ impl ui::Report for ArtifactInfo {
         if let Some(entry) = &self.entry {
             row("entry", entry.clone());
         }
+        if let Some(driver) = &self.driver {
+            row("driver", driver.clone());
+        }
         row("size", ui::bytes(self.bytes));
         row("tensors", self.tensors.to_string());
         row(
@@ -291,12 +291,6 @@ impl ui::Report for ArtifactInfo {
                 n => format!("root + {n} shards"),
             },
         );
-        if let Some(source) = &self.source {
-            row("source", source.clone());
-        }
-        if let Some(written_by) = &self.written_by {
-            row("written by", format!("pie {written_by}"));
-        }
         table.print(palette);
 
         if let Some(served) = &self.served {
@@ -376,9 +370,18 @@ fn inspect_artifact(path: &Path, arch: Option<&runtime::arch::Arch>) -> Result<A
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum();
     let tensors = metadata.weights().count();
-    let attributes = checkpoint::file::zt::read_attributes(&root)?;
-    let written_by = attributes.get(VERSION_KEY).cloned();
-    let source = attributes.get(SOURCE_KEY).cloned();
+    let (named, driver) = match runtime::arch::Arch::of_artifact(&root) {
+        Ok((named, driver)) => (Some(named), driver),
+        Err(why) => {
+            eprintln!("{}", why.0);
+            (None, None)
+        }
+    };
+    let arch = match (named, arch) {
+        (Some(named), Some(stated)) => Some(named.restated(stated.clone())),
+        (named, stated) => named.or(stated.cloned()),
+    };
+    let arch = arch.as_ref();
     let trace_platform = import::default_host_platform();
     let served = facts::of_artifact(&root, arch, trace_platform);
     let entry = arch.map(|arch| format!("{}{}", arch.file, arch.flags()));
@@ -390,8 +393,7 @@ fn inspect_artifact(path: &Path, arch: Option<&runtime::arch::Arch>) -> Result<A
         bytes,
         tensors,
         entry,
-        written_by,
-        source,
+        driver,
         served,
     })
 }

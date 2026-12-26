@@ -53,3 +53,6 @@ def checkpoints(b, s, m):
         checkpoint("hf", told = told, recognizes = recognizes(""), extra = lambda b, s: read_hf(b, s, "")),
         checkpoint("hf", told = told, recognizes = recognizes("model."), extra = lambda b, s: read_hf(b, s, "model.")),
     ]
+
+# The file that answers for it.
+serves = "seq2seq.wasm"

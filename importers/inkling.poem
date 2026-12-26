@@ -169,3 +169,6 @@ def precisions(target, m):
             for name in ["gate_up", "down"]:
                 rules["layers.{}.mlp.{}".format(l, name)] = dtype.nvfp4
     return rules
+
+# The file that answers for it.
+serves = "inkling.wasm"

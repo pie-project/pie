@@ -204,3 +204,6 @@ def precisions(target, _m):
         "lyric_encoder.embed": target,
         "prompt_encoder.embed": target,
     }
+
+# The file that answers for it.
+serves = "latent.wasm"

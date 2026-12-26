@@ -263,8 +263,6 @@ impl Deployment {
         }
         let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);
         let digest = program.digest().map_err(|e| said(&e))?;
-        // A joined weight's format is each of its legs'.
-        let joins = poem::import::stated_joins(src);
         let mut tried = Vec::new();
         for candidate in candidates {
             let mut serving = parts.clone();
@@ -287,6 +285,13 @@ impl Deployment {
                 traced.gathered_tables().map(|p| p.name.as_str()).collect();
             let axes = |name: &str| src.tensor(name).map_or(0, |tensor| tensor.shape().len());
             let read = canonical_reads(formats, &tables, axes, platform, unread);
+            // A joined weight's format is each of its legs'.
+            let joins = match (platform == SHAPES_ON).then(|| traced.clone()) {
+                Some(traced) => Some(traced),
+                None => program.trace(name, SHAPES_ON, &nominal).ok(),
+            }
+            .map(|traced| poem::import::joins_in(&lowering_of(&traced, 1).joins, src))
+            .unwrap_or_default();
             let precisions = program.artifact_precisions(&read, &joins);
             let stored = stored_weights(&precisions);
             let knobs = Knobs {
@@ -591,6 +596,19 @@ impl Deployment {
         lowered(trace, &self.deploy).map_err(Refused)
     }
 
+    /// [`Deployment::try_trace`] with no weight stored in codes: what its ops
+    /// ask of `platform`, whatever its weights are laid at.
+    pub fn plain_trace(&self, platform: Platform) -> Result<Trace, Refused> {
+        let knobs = Knobs {
+            precisions: BTreeMap::new(),
+            ..self.served.knobs.clone()
+        };
+        let trace = (self.served.program)
+            .trace(&self.name, platform, &knobs)
+            .map_err(|why| Refused(format!("{why:#}")))?;
+        lowered(trace, &self.deploy).map_err(Refused)
+    }
+
     /// Why `trace`, this deployment's on `platform`, does not run there where
     /// it computes in f16 and the platform's engine has no f16 kernels: the
     /// op that does, and the arguments of the program that say so, for the
@@ -637,7 +655,7 @@ impl Deployment {
                 platform,
                 &s.knobs,
                 &self.lowering(platform),
-                &poem::import::stated_joins(src),
+                &poem::import::joins_in(&self.stored_joins(), src),
                 self.deploy.tp,
             );
         }

@@ -567,7 +567,7 @@ def config(size = "turbo", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Z-Image", SIZES, size, overrides = overrides, format = FORMATS.get(size))
+    return sized("Z-Image", SIZES, size, overrides = overrides, format = FORMATS.get(size), context = 512)
 
 def model(size = "turbo", kv_dtype = None, **overrides):
     """Z-Image of the size `size` names (`SIZES`), its text encoder's kv rows

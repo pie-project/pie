@@ -107,12 +107,43 @@ pub fn configured_routes(user: &config::Config) -> Result<Vec<Routed>> {
         });
     }
     if routes.is_empty() {
+        routes.extend(own_driver(user));
+    }
+    if routes.is_empty() {
         tracing::info!(
             "no `[routes]` mounts a driver: the HTTP API answers 404 but for `/_pie/*` \
              (`--driver <file>.wasm` mounts one at `/`)"
         );
     }
     Ok(routes)
+}
+
+/// The driver the model's artifact names, at `/`: what a configuration
+/// mounting none serves. Where the artifact does not read or the driver is not
+/// here, that is said, and none is mounted.
+fn own_driver(user: &config::Config) -> Option<Routed> {
+    let model = crate::weights::resolve(&user.model.weights, None).ok()?;
+    let (_, named) = runtime::arch::Arch::of_artifact(model.path()).ok()?;
+    let named = named?;
+    match driver(&named) {
+        Ok((component, source)) => {
+            tracing::info!(
+                driver = named,
+                "the artifact's own driver is mounted at `/`"
+            );
+            Some(Routed {
+                prefix: "/".to_string(),
+                driver: named,
+                component,
+                source,
+                args: serde_json::json!({}),
+            })
+        }
+        Err(why) => {
+            tracing::warn!("the artifact's own driver is not mounted: {why:#}");
+            None
+        }
+    }
 }
 
 /// The driver `spec` names: a path's component, or a stock driver's, from

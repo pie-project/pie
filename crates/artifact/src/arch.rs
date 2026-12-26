@@ -4,7 +4,9 @@
 
 use std::path::Path;
 
+use checkpoint::file::serve::{PoemPointer, Pointers};
 use poem::{Arg, Args};
+use ztensor::format::cbor::Value;
 
 use crate::catalog::Refused;
 
@@ -50,6 +52,90 @@ impl Arch {
             args.set(key, arg);
         }
         Ok(Arch::new(file, args))
+    }
+
+    /// The architecture the artifact at `artifact` names, and its driver's
+    /// file where it names one.
+    ///
+    /// # Errors
+    ///
+    /// An unreadable file, or one naming no .poem, as an earlier pie wrote.
+    pub fn of_artifact(artifact: &Path) -> Result<(Arch, Option<String>), Refused> {
+        let shown = artifact.display();
+        let pointers =
+            Pointers::of(artifact).map_err(|why| Refused(format!("cannot read {shown}: {why}")))?;
+        let Some(poem) = pointers.poem else {
+            return Err(Refused(format!(
+                "`{shown}` names no .poem: an earlier pie wrote it. Import its release again."
+            )));
+        };
+        let mut args = Args::new();
+        for (key, value) in poem.args {
+            let arg = match value {
+                Value::Text(text) => Arg::Str(text),
+                Value::Bool(b) => Arg::Bool(b),
+                Value::Float(f) => Arg::Float(f),
+                Value::Uint(i) if i64::try_from(i).is_ok() => Arg::Int(i as i64),
+                Value::Nint(i) if i64::try_from(i).is_ok() => Arg::Int(-1 - i as i64),
+                other => {
+                    return Err(Refused(format!(
+                        "`{shown}` states `{key}` of its .poem as {other:?}, no scalar"
+                    )));
+                }
+            };
+            args.set(&key, arg);
+        }
+        Ok((Arch::new(&poem.file, args), pointers.driver))
+    }
+
+    /// The architecture serving the artifact at `artifact`: the one it names,
+    /// as `stated` changes it ([`Self::restated`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::of_artifact`].
+    pub fn serving(artifact: &Path, stated: Option<&Arch>) -> Result<Arch, Refused> {
+        let (named, _) = Arch::of_artifact(artifact)?;
+        Ok(match stated {
+            Some(stated) => named.restated(stated.clone()),
+            None => named,
+        })
+    }
+
+    /// What an artifact names this architecture by.
+    #[must_use]
+    pub fn pointer(&self) -> PoemPointer {
+        let value = |arg: &Arg| match arg {
+            Arg::Bool(b) => Value::Bool(*b),
+            Arg::Int(i) => match u64::try_from(*i) {
+                Ok(i) => Value::Uint(i),
+                Err(_) => Value::Nint((-1 - *i) as u64),
+            },
+            Arg::Float(f) => Value::Float(*f),
+            Arg::Str(text) => Value::Text(text.clone()),
+        };
+        PoemPointer {
+            file: self.file.clone(),
+            args: (self.args.iter())
+                .map(|(key, arg)| (key.to_string(), value(arg)))
+                .collect(),
+        }
+    }
+
+    /// `self` as `stated` changes it: another file, under its arguments
+    /// alone; the same, each argument over its own.
+    #[must_use]
+    pub fn restated(self, stated: Arch) -> Arch {
+        if !stated.file.is_empty() && stated.stem() != self.stem() {
+            return stated;
+        }
+        let file = match stated.file.is_empty() {
+            true => self.file,
+            false => stated.file,
+        };
+        let args =
+            (stated.args.iter()).fold(self.args, |args, (key, arg)| args.with(key, arg.clone()));
+        Arch { file, args }
     }
 
     /// Whether `file` names a path rather than an installed model.
@@ -196,6 +282,40 @@ mod tests {
         );
         let nested: toml::Table = toml::from_str("dims = [1, 2]").unwrap();
         assert!(Arch::of_table("qwen35.poem", &nested).is_err());
+    }
+
+    #[test]
+    fn an_artifact_names_its_poem_and_its_driver() {
+        use checkpoint::file::write::Writer;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, pointers: &Pointers| {
+            let path = dir.path().join(name);
+            let records = checkpoint::layout::Records::canonical();
+            let writer = Writer::create_serving(&path, pointers, records).unwrap();
+            writer.finish().unwrap();
+            path
+        };
+        let args = [
+            "size=0p6b",
+            "layers=2",
+            "at=-3",
+            "scale=0.5",
+            "vision=false",
+        ];
+        let arch = named("qwen3.poem", &args).restated(Arch::new(
+            "",
+            Args::new().with("tag", Arg::Str("0.5".into())),
+        ));
+        let pointers = Pointers {
+            poem: Some(arch.pointer()),
+            driver: Some("chatml.wasm".into()),
+        };
+        assert_eq!(
+            Arch::of_artifact(&write("new.zt", &pointers)).unwrap(),
+            (arch, Some("chatml.wasm".into()))
+        );
+        let old = Arch::of_artifact(&write("old.zt", &Pointers::default())).unwrap_err();
+        assert!(old.0.contains("names no .poem"), "{old}");
     }
 
     #[test]

@@ -72,3 +72,7 @@ def checkpoints(b, s, m):
         ),
         gguf("llama", lambda b, s: read_decoder(b, s, plain, heads = [c.q_heads, c.kv_heads]), states = states),
     ]
+
+def serves(m):
+    """The file that answers for its release."""
+    return "inst.wasm" if getattr(config(**m.args), "format", None) != None else "turns.wasm"

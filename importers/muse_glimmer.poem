@@ -139,3 +139,6 @@ def precisions(target, _m):
         "embed": target,
         "lm_head": target,
     }
+
+# The file that answers for it.
+serves = "muse.wasm"

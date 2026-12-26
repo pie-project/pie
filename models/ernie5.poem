@@ -454,7 +454,7 @@ def config(size = "flash", layers = None, experts = None, kv_dtype = None, dtype
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = "ernie", **fields)
+    return sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = "ernie", **fields, context = 1048576)
 
 def model(size = "flash", layers = None, experts = None, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """ERNIE-5.5 Flash of the size `size` names (`SIZES`), `layers` deep and

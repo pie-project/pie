@@ -224,3 +224,6 @@ def precisions(target, _m):
         "blocks.*.routed.up": dtype.mxfp4,
         "blocks.*.routed.down": dtype.mxfp4,
     }
+
+# The file that answers for it.
+serves = "inst.wasm"

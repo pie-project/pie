@@ -127,3 +127,6 @@ def precisions(target, _m):
         "layers.*.mixer.in_a": compute(target),
         "layers.*.mixer.in_b": compute(target),
     }
+
+# The file that answers for it.
+serves = "realtime.wasm"

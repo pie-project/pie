@@ -6,12 +6,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use checkpoint::contract::{BiasBy, Expr, ModelContract, ScaleFactor, TensorContract, TensorType};
 use checkpoint::executor::Progress;
 use checkpoint::executor::sink::TensorSink;
-use checkpoint::file::read::{parse_attributes, parse_metadata};
-use checkpoint::file::serve::{
-    CONFIG_OBJECT, JOINED_KEY, RULES_KEY, SOURCE_ENCODING_KEY, SOURCE_KEY, VERSION_KEY,
-};
+use checkpoint::file::read::parse_metadata;
+use checkpoint::file::serve::Pointers;
 use checkpoint::file::write::Writer;
-use checkpoint::file::{Attributes, Metadata, RawTensor};
+use checkpoint::file::{Metadata, RawTensor};
 use checkpoint::plan::{CONVERT_TILE_MAP_MASK, LoadPlan, StorageInstr, StorageTarget};
 use checkpoint::types::{
     CheckpointFormat, DType, Encoding, FileId, TensorDecl, TensorId, Visibility,
@@ -20,10 +18,6 @@ use checkpoint::verify::ContractView;
 use runtime::engine::load::Platform;
 
 pub const AUX_PREFIX: &str = "aux.";
-
-pub(crate) fn pie_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct ImportOptions {
@@ -44,7 +38,7 @@ pub struct ImportOptions {
     /// The platform the user names the artifact for (`--platform`, or the
     /// config's `[engine].type`): an artifact that does not load on it is
     /// refused. None named, one that loads on any platform is kept.
-    pub platform: Option<Platform>,
+    pub platform: Option<crate::check::Engine>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +119,14 @@ pub struct SpecTarget {
     pub importer: Option<PathBuf>,
 }
 
+/// Says which of `deployment`'s products compute plain, and why.
+fn say_plain(deployment: &runtime::catalog::Deployment, opened: &ztensor::Source) {
+    let held = &deployment.served;
+    for line in (held.program).computes_plain(opened, &held.knobs.precisions) {
+        eprintln!("import: {line}");
+    }
+}
+
 /// The program `spec` names reading `opened` as it is stored
 /// (`Deployment::of_program`), served by this process so the import finds it
 /// by its name: that name. Its drafter and kv are the program's own, as its
@@ -139,6 +141,7 @@ fn serve_spec_as_stored(spec: &SpecTarget, opened: &ztensor::Source) -> Result<S
     let deployment =
         runtime::catalog::Deployment::of_program(program, &stem, opened, None, None, 1, 1)
             .map_err(|why| anyhow!("--arch {entry}: {}", why.0))?;
+    say_plain(&deployment, opened);
     runtime::catalog::serve(deployment);
     Ok(stem)
 }
@@ -160,6 +163,7 @@ fn serve_spec_at(
     let (deployment, kept) =
         runtime::catalog::Deployment::of_program_at(program, &stem, opened, target)
             .map_err(|why| anyhow!("--precision {}: {}", poem::star::word(target), why.0))?;
+    say_plain(&deployment, opened);
     if !kept.is_empty() {
         let mut at: BTreeMap<String, usize> = BTreeMap::new();
         for precision in kept.values() {
@@ -350,47 +354,21 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
 
     if final_out.exists() && !args.force {
-        if let Some(reason) = staleness(
-            &final_out,
-            &source.origin,
-            deployment,
-            arch,
-            &declared,
-            &serves,
-            args.platform,
-        ) {
-            eprintln!(
-                "{}: rebuilding {} ({reason})",
-                source.name,
-                final_out.display()
-            );
+        let kept = format!(
+            "{} is kept; `--force` writes it anew",
+            crate::ui::short_path(&final_out)
+        );
+        return Ok(Outcome::noop(if args.delete_source {
+            // Nothing in it says which release it was imported from.
+            format!("{kept}. The source is kept too: only an import that writes it deletes it")
         } else {
-            let up_to_date = format!(
-                "{} is up to date at {}",
-                source.name,
-                crate::ui::short_path(&final_out)
-            );
-            if args.delete_source {
-                if let Some(kept) = source_kept(
-                    &round_trips(deployment, arch, &final_out, args.platform)?,
-                    args.platform,
-                ) {
-                    return Ok(Outcome::noop(format!("{up_to_date}\n{kept}")));
-                }
-                eprintln!("{up_to_date}");
-                if args.dry_run {
-                    report_would_delete(&metadata);
-                    return Ok(Outcome::noop("dry run: nothing was deleted"));
-                }
-                delete_source(&source.name, &metadata, &final_out)?;
-                return Ok(Outcome::did("deleted the source files"));
-            }
-            return Ok(Outcome::noop(up_to_date));
-        }
+            kept
+        }));
     }
 
+    runs_somewhere(&serves, args.platform)?;
+    let platform = args.platform.map(|engine| engine.platform);
     refuse_a_decode_of_packed_codes(deployment, &contract, &metadata)?;
-    let attributes = gguf_attributes(&source, &metadata);
 
     let landing = checkpoint::plan::compile(&metadata, &contract, decode_target())
         .map_err(|err| anyhow!("{deployment}: the contract does not fit this checkpoint: {err}"))?;
@@ -428,27 +406,6 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     if tokenizers.is_empty() {
         eprintln!("convert: WARNING - {}", no_tokenizer(&source));
     }
-    let config = if let Some(bytes) = carry_config(&source)? {
-        eprintln!(
-            "convert: carrying the checkpoint's config.json ({} bytes) as {CONFIG_OBJECT}",
-            bytes.len()
-        );
-        bytes
-    } else if let Some(attributes) = attributes.as_ref().filter(|a| !a.is_empty()) {
-        let bytes = attributes.to_json().into_bytes();
-        eprintln!(
-            "convert: no config.json beside the weights; carrying the GGUF's own \
-             key-value block ({} bytes) as {CONFIG_OBJECT} instead",
-            bytes.len()
-        );
-        bytes
-    } else {
-        eprintln!(
-            "convert: no config.json beside the weights; carrying empty {{}} as {CONFIG_OBJECT}"
-        );
-        b"{}".to_vec()
-    };
-
     let consume = should_consume_source(&args);
     if consume {
         for file in &metadata.files {
@@ -468,15 +425,6 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         for (path, bytes) in canonical.objects_under(name) {
             meta.push((path, ztensor::vocab::TOKENIZER, bytes));
         }
-    }
-    meta.push((CONFIG_OBJECT.to_string(), ztensor::vocab::CONFIG, config));
-    for (folder, bytes) in carry_component_configs(&source)? {
-        let object = component_config_object(&folder);
-        eprintln!(
-            "convert: carrying the {folder} component's config.json ({} bytes) as {object}",
-            bytes.len()
-        );
-        meta.push((object, ztensor::vocab::CONFIG, bytes));
     }
 
     let started = std::time::Instant::now();
@@ -615,15 +563,13 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         _ => None,
     };
 
-    let mut provenance = BTreeMap::from([
-        (VERSION_KEY.to_string(), pie_version().to_string()),
-        (SOURCE_KEY.to_string(), source.origin.clone()),
-        (SOURCE_ENCODING_KEY.to_string(), source_encoding(&metadata)),
-    ]);
-    if let Some(importer) = serves.program().program.importer() {
-        provenance.insert(RULES_KEY.into(), poem::star::rules::digest(&importer)?);
-    }
-    let mut writer = Writer::create_serving(&staging_out, &provenance, records.clone())
+    let program = &serves.program().program;
+    let named = runtime::arch::Arch::new(&arch.file, program.args().clone());
+    let pointers = Pointers {
+        poem: Some(named.pointer()),
+        driver: program.driver()?,
+    };
+    let mut writer = Writer::create_serving(&staging_out, &pointers, records.clone())
         .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     for group in &groups {
         writer
@@ -633,10 +579,6 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
                 group.term.clone(),
             )
             .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
-    }
-    for join in serves.stored_joins() {
-        let stated = poem::import::stating_join(&join);
-        writer.state(join.name, JOINED_KEY, stated);
     }
     if consume {
         eprintln!(
@@ -673,7 +615,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             return Err(err);
         }
     };
-    let refused = match round_trips(deployment, arch, &staging_out, args.platform) {
+    let refused = match round_trips(deployment, arch, &staging_out, platform) {
         Ok(refused) => refused,
         Err(why) => {
             let removed = std::fs::remove_file(&staging_out).is_ok();
@@ -702,7 +644,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         crate::ui::short_path(&out_file)
     );
     let loads: Vec<String> = (PROVEN_ON.into_iter())
-        .chain(args.platform.filter(|named| !PROVEN_ON.contains(named)))
+        .chain(platform.filter(|named| !PROVEN_ON.contains(named)))
         .filter(|platform| refused.iter().all(|(p, _)| p != platform))
         .map(|platform| format!("{platform:?}"))
         .collect();
@@ -713,7 +655,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             loads.join(", ")
         ));
     }
-    match source_kept(&refused, args.platform) {
+    match source_kept(&refused, platform) {
         Some(kept) if args.delete_source => did.push_str(&format!("\n{kept}")),
         _ if args.delete_source => delete_source(&source.name, &metadata, &out_file)?,
         _ => {}
@@ -1135,17 +1077,6 @@ fn compile_decode(
     Ok(plan)
 }
 
-fn gguf_attributes(source: &Source, metadata: &Metadata) -> Option<Attributes> {
-    if !metadata
-        .files
-        .iter()
-        .any(|file| file.format == CheckpointFormat::Gguf)
-    {
-        return None;
-    }
-    parse_attributes(&source.path).ok()
-}
-
 fn report_would_delete(metadata: &Metadata) {
     let bytes = source_bytes(metadata);
     eprintln!(
@@ -1366,30 +1297,6 @@ impl TensorSink for Spool {
     }
 }
 
-fn source_encoding(metadata: &checkpoint::file::Metadata) -> String {
-    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for tensor in metadata.weights() {
-        seen.insert(match &tensor.encoding {
-            checkpoint::types::Encoding::Raw(dtype)
-                if checkpoint::types::is_block_scaled(*dtype) =>
-            {
-                format!("quant:{}", format!("{dtype:?}").to_lowercase())
-            }
-            checkpoint::types::Encoding::Raw(dtype) => {
-                format!("raw:{}", format!("{dtype:?}").to_lowercase())
-            }
-            checkpoint::types::Encoding::Quant(spec) => {
-                let name = format!("{:?}", spec.scheme);
-                format!(
-                    "quant:{}",
-                    name.strip_prefix("Gguf").unwrap_or(&name).to_lowercase()
-                )
-            }
-        });
-    }
-    seen.into_iter().collect::<Vec<_>>().join(",")
-}
-
 pub struct Source {
     pub path: PathBuf,
     pub name: String,
@@ -1503,7 +1410,7 @@ fn refusals(
                     )
                 })?;
             let trace = stored.try_trace(platform).map_err(|why| why.0)?;
-            crate::check::lacks_a_kernel(&stored, platform, trace).map_or(Ok(()), Err)
+            crate::check::lacks_a_kernel(&stored, platform.into(), trace).map_or(Ok(()), Err)
         });
         if let Err(why) = lands {
             refused.push((platform, why));
@@ -1523,6 +1430,37 @@ fn source_kept(refused: &[(Platform, String)], named: Option<Platform>) -> Optio
              ({host:?}). Name the platform it is for (`--platform`) to delete the source."
         )
     })
+}
+
+/// Refuses `serves` before a weight is read where its ops alone, whatever its
+/// weights are stored at, ask what the platform `named` does not run, or, none
+/// named, what no platform in [`PROVEN_ON`] runs.
+fn runs_somewhere(
+    serves: &runtime::catalog::Deployment,
+    named: Option<crate::check::Engine>,
+) -> Result<()> {
+    let lacks = |engine: crate::check::Engine| match serves.plain_trace(engine.platform) {
+        Ok(trace) => crate::check::lacks_a_kernel(serves, engine, trace),
+        Err(why) => Some(why.0),
+    };
+    if let Some(engine) = named {
+        let on = match engine.rocm {
+            true => "Rocm".to_string(),
+            false => format!("{:?}", engine.platform),
+        };
+        return match lacks(engine) {
+            Some(why) => bail!("nothing is written: it would not load on {on}: {why}"),
+            None => Ok(()),
+        };
+    }
+    let mut refused = Vec::new();
+    for platform in PROVEN_ON {
+        match lacks(platform.into()) {
+            Some(why) => refused.push(format!("on {platform:?}, {why}")),
+            None => return Ok(()),
+        }
+    }
+    bail!("nothing is written: no platform would load it: {}", refused.join("; "))
 }
 
 /// Whether the artifact at `artifact` serves as `deployment`: it loads on
@@ -1861,60 +1799,6 @@ fn yields<'a>(
     }
 }
 
-pub(crate) fn carry_config(source: &Source) -> Result<Option<Vec<u8>>> {
-    if source.path.is_file() {
-        return Ok(None);
-    }
-    let candidates: [&str; 3] = if checkpoint::file::diffusers::is_pipeline(&source.path) {
-        [
-            checkpoint::file::diffusers::PIPELINE_INDEX,
-            checkpoint::file::diffusers::MODULAR_PIPELINE_INDEX,
-            "config.json",
-        ]
-    } else {
-        [
-            "config.json",
-            checkpoint::file::diffusers::PIPELINE_INDEX,
-            checkpoint::file::diffusers::MODULAR_PIPELINE_INDEX,
-        ]
-    };
-    for name in candidates {
-        let path = source.path.join(name);
-        if !path.exists() {
-            continue;
-        }
-        let raw =
-            std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        if let Err(err) = serde_json::from_slice::<serde_json::Value>(&raw) {
-            // Python's json writes `Infinity` and `NaN` bare; the carried
-            // config is spelled as JSON reads it.
-            let text = String::from_utf8_lossy(&raw);
-            let spelled = checkpoint::file::snapshot::python_literals(&text);
-            serde_json::from_str::<serde_json::Value>(&spelled)
-                .map_err(|_| anyhow!("cannot parse {}: {err}", path.display()))?;
-            return Ok(Some(spelled.into_bytes()));
-        }
-        return Ok(Some(raw));
-    }
-    Ok(None)
-}
-
-pub(crate) fn carry_component_configs(source: &Source) -> Result<Vec<(String, Vec<u8>)>> {
-    if !checkpoint::file::diffusers::is_pipeline(&source.path) {
-        return Ok(Vec::new());
-    }
-    Ok(checkpoint::file::diffusers::configs(&source.path)
-        .map_err(|err| anyhow!("cannot read {}: {err}", source.path.display()))?
-        .into_iter()
-        .filter(|(folder, _)| !folder.is_empty())
-        .collect())
-}
-
-fn component_config_object(folder: &str) -> String {
-    let root = CONFIG_OBJECT.strip_suffix("/config").unwrap_or("model");
-    format!("{root}/{folder}/config")
-}
-
 fn report_pipeline(path: &Path) -> Result<()> {
     use checkpoint::file::diffusers;
 
@@ -2014,59 +1898,6 @@ fn compile_tokenizer(source: &Source) -> Result<Option<tokenizer::canonical::Can
     eprintln!("convert: the tokenizer is read from {}", from.display());
     (tokenizer.to_canonical().map(Some))
         .map_err(|err| anyhow!("cannot serialize {}: {err:#}", from.display()))
-}
-
-/// Why the artifact at `artifact` is not the one this import would write,
-/// from `source`, as `deployment` of the architecture `arch`; none where
-/// it is.
-fn staleness(
-    artifact: &Path,
-    source: &str,
-    deployment: &str,
-    arch: &runtime::arch::Arch,
-    declared: &[poem::Weight],
-    serves: &runtime::catalog::Deployment,
-    named: Option<Platform>,
-) -> Option<String> {
-    let attributes = match checkpoint::file::zt::read_attributes(artifact) {
-        Ok(attributes) => attributes,
-        Err(err) => return Some(format!("cannot read its provenance: {err}")),
-    };
-    if let Some(changed) = runtime::catalog::rules_changed(arch, artifact) {
-        return Some(changed);
-    }
-    match attributes.get(SOURCE_KEY) {
-        None => return Some("it records no source".to_string()),
-        Some(recorded) if recorded != source => {
-            return Some(format!("the source changed: {recorded} → {source}"));
-        }
-        Some(_) => {}
-    }
-    // Each weight at the dtype this import lands it at (`--precision`'s, or
-    // as stored): an artifact holding one at another is imported again.
-    let read = checkpoint::file::snapshot::open(artifact)
-        .map_err(|e| format!("{e}"))
-        .and_then(|src| Ok((poem_compiler::catalog::artifact_formats(&src)?, src)));
-    let (formats, src) = match read {
-        Ok(read) => read,
-        Err(why) => return Some(format!("cannot read its formats: {why}")),
-    };
-    if let Some(apart) = serves.held_apart(&src) {
-        return Some(apart);
-    }
-    if let Some(weight) = declared.iter().find(|w| {
-        formats
-            .get(&w.name)
-            .is_some_and(|stored| *stored != w.dtype)
-    }) {
-        return Some(format!(
-            "`{}` is stored {:?}, and this import lands it at {:?}",
-            weight.name, formats[&weight.name], weight.dtype
-        ));
-    }
-    round_trips(deployment, arch, artifact, named)
-        .err()
-        .map(|why| format!("it does not land as `{deployment}`: {why:#}"))
 }
 
 /// The stem of the entry `entry` names: `qwen35(size=d0p8b)` of itself, or of a
@@ -3281,9 +3112,6 @@ def model():
             };
             writer.add_tensor(&decl, &bytes).expect("a plane");
         }
-        writer
-            .add_profiled(ztensor::vocab::CONFIG, CONFIG_OBJECT, b"{}")
-            .expect("its config");
         writer.finish().expect("it closes");
 
         let arch = runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new());
@@ -3375,22 +3203,21 @@ def model():
             "the platforms it does not load on are said last: {said}"
         );
         let named = home.path().join("for_cuda.zt");
-        import(&named, Some(Platform::Cuda)).unwrap_or_else(|why| panic!("{why:#}"));
+        import(&named, Some(Platform::Cuda.into())).unwrap_or_else(|why| panic!("{why:#}"));
         assert!(
             named.is_file(),
             "an artifact the named platform loads is kept"
         );
 
         let refused = home.path().join("for_metal.zt");
-        let why = import(&refused, Some(Platform::Metal))
+        let why = import(&refused, Some(Platform::Metal.into()))
             .expect_err("an artifact the named platform does not load is refused");
         let why = format!("{why:#}");
         assert!(
-            why.contains("does not load on Metal, the platform it is for"),
+            why.contains("nothing is written: it would not load on Metal"),
             "{why}"
         );
-        assert!(why.contains("It has been removed."), "{why}");
-        assert!(!refused.exists(), "the refused artifact is removed");
+        assert!(!refused.exists(), "it is refused before it is written");
         runtime::catalog::clear_program();
     }
 
@@ -3427,20 +3254,15 @@ def model():
             )
             .unwrap_or_else(|why| panic!("{why:#}"));
 
-            // Its configuration is the object the config profile names.
-            let written = checkpoint::file::read::parse_metadata(&artifact).expect("metadata");
-            let config = written
-                .profiled_object(CONFIG_OBJECT)
-                .expect("a configuration");
-            assert_eq!(config.profile.as_deref(), Some(ztensor::vocab::CONFIG));
+            // It names the program serving it, and holds its tensors alone.
+            let (named, driver) =
+                runtime::arch::Arch::of_artifact(&artifact).expect("it names its .poem");
             assert_eq!(
-                checkpoint::file::read::read_object(&written, CONFIG_OBJECT).expect("read"),
-                Some(b"{}".to_vec())
+                (named.file.as_str(), driver),
+                (&*entry.to_string_lossy(), None)
             );
-            // It names no program: the one serving it is stated.
-            let checked = crate::check::of_zt_file("tiny.zt", &artifact, Platform::Cuda, None);
-            let reason = checked.reason.unwrap_or_default();
-            assert!(reason.contains("`--arch"), "{reason}");
+            let checked = crate::check::of_zt_file("tiny.zt", &artifact, Platform::Cuda.into(), None);
+            assert!(checked.package.is_some(), "{:?}", checked.reason);
             let src = checkpoint::file::snapshot::open(&artifact).expect("open");
             let formats = poem_compiler::catalog::artifact_formats(&src).expect("formats");
             assert_eq!(

@@ -41,3 +41,5 @@ def checkpoints(b, s, m):
         ),
     ]
 
+# The file that answers for it.
+serves = "turns.wasm"

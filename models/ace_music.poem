@@ -456,6 +456,8 @@ def ace_music(c):
             # 16 intervals, two evaluations each (`DEFAULT_SAMPLER`).
             "sampling": {"steps": 16, "guidance": 1.0, "solver": "midpoint"},
             "song": SONG,
+            # The longest song, behind its words and its plan.
+            "context": SONG["seconds"]["most"] * d.sample_rate // d.hop + SONG["conditions"]["text"]["tokens"] + SONG["conditions"]["lyrics"]["tokens"] + SONG["plan"]["tokens"] + 3,
             # Every frame of a song reads every other beside its words: no
             # fire cuts one of 4 minutes. A deployment whose fires are wider
             # writes a longer one.

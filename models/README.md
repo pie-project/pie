@@ -12,6 +12,7 @@ A family defines:
 |---|---|
 | `def model(size = ..., ...)` | The program its arguments name (`--arch qwen3.poem -a size=8b`; `[model] arch` and `args`) |
 | `def config(size = ..., ...)` | The dimensions `model` is built from; `-a hidden=256` overrides one field of the size |
+| `CONTEXT` | The longest context each size's release serves |
 | `SIZES` | Each size's dimensions, by the name `-a size=` gives it (`0p6b`, `v4p1_flash`: `p` for a point) |
 | `TOKENIZER` | The tokenizer and its special tokens |
 | `media.image(...)` | How the host resizes and patches pictures (vision models) |
@@ -31,6 +32,10 @@ def precisions(target, _m):
     return {"embed": target, "tower.**": compute(target)}
 ```
 
+An importer also names the driver that answers for the family, as `serves =
+"chatml.wasm"` (or `def serves(m)` where sizes differ): a `.zt` carries it
+beside its `.poem`, so `--weights` alone serves it.
+
 By default a layer's products and the routed experts take the target; tables,
 heads, routers, what stands once and an optional part stay at the compute
 dtype.
@@ -45,7 +50,7 @@ dtype.
 ## Naming
 
 `{family}{gen}[_{qualifier}].poem`, lowercase `a-z0-9_`, flat (only `lib/` is
-a subdirectory). Names are stable keys used by `.zt` stamps and overlays.
+a subdirectory). Names are stable keys: a `.zt` names its file and arguments, an overlay its file.
 
 - Generation attaches directly: `llama4`, `qwen25`, `flux2`. No `1` on the
   first generation (`flux`, `inkling`).

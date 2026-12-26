@@ -92,7 +92,7 @@ impl Fixture {
         emit::write(
             path,
             &records(),
-            &provenance(),
+            &Default::default(),
             align,
             &objects,
             |object, plane, _| {
@@ -107,19 +107,6 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
-}
-
-fn provenance() -> BTreeMap<String, String> {
-    BTreeMap::from([
-        (
-            checkpoint::file::serve::VERSION_KEY.to_string(),
-            "0.4.0".to_string(),
-        ),
-        (
-            checkpoint::file::serve::SOURCE_KEY.to_string(),
-            "qwen/qwen3-30b-a3b".to_string(),
-        ),
-    ])
 }
 
 fn flip(path: &Path, object: &str, at: u64) {

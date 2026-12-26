@@ -40,7 +40,7 @@ fn write(path: &Path) {
     emit::write(
         path,
         &Records::canonical(),
-        &BTreeMap::new(),
+        &Default::default(),
         4096,
         &[leaf("embed", &raw), leaf("proj", &other)],
         |o, p, _| panic!("{o}/{p} is not streamed here"),

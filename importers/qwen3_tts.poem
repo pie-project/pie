@@ -182,3 +182,6 @@ def precisions(target, _m):
         "text_embed": talker,
         "pred_proj.w": target,
     }
+
+# The file that answers for it.
+serves = "tts.wasm"

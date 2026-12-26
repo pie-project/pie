@@ -194,3 +194,6 @@ def precisions(target, _m):
         "layers.*.mlp.up": dtype.mxfp4,
         "layers.*.mlp.down": dtype.mxfp4,
     }
+
+# The file that answers for it.
+serves = "harmony.wasm"

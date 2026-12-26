@@ -243,7 +243,7 @@ impl Weights {
         emit::write(
             &path,
             &Records::canonical(),
-            &BTreeMap::new(),
+            &Default::default(),
             4096,
             &objects,
             |o, p, _| panic!("{o}/{p} is not streamed here"),

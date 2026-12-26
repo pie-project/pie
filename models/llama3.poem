@@ -245,11 +245,14 @@ FORMATS = {"1b": "llama32", "3b": "llama32", "3_8b": "llama3", "3_70b": "llama3"
 SAMPLING = {"temperature": 0.6, "top_p": 0.9}
 R1_DISTILL_SAMPLING = {"temperature": 0.6, "top_p": 0.95}
 
+# The longest context each size's release serves (its `config.json`).
+CONTEXT = {"1b": 131072, "3_70b": 8192, "3_8b": 8192, "3b": 131072, "70b": 131072, "8b": 131072, "r1_distill_70b": 131072, "r1_distill_8b": 131072}
+
 def config(size = "8b", drafter = None, layers = None, kv_dtype = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, sampling = R1_DISTILL_SAMPLING if size.startswith("r1_distill_") else SAMPLING, format = FORMATS.get(size, "llama31"))
+    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, sampling = R1_DISTILL_SAMPLING if size.startswith("r1_distill_") else SAMPLING, format = FORMATS.get(size, "llama31"), context = CONTEXT.get(size))
 
 def model(size = "8b", drafter = None, layers = None, kv_dtype = None, dtype = None, **overrides):
     """Llama 3 of the size `size` names (`SIZES`), with the one drafter

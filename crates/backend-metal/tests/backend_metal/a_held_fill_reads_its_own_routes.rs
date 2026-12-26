@@ -117,7 +117,7 @@ fn a_held_fill_reads_its_own_routes() {
     emit::write(
         &path,
         &Records::canonical(),
-        &BTreeMap::new(),
+        &Default::default(),
         4096,
         &objects,
         |o, p, _| panic!("{o}/{p} is not streamed here"),

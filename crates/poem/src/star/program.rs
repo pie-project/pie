@@ -1496,6 +1496,35 @@ impl Program {
         self.importer_file.clone()
     }
 
+    /// The file of the driver its importer names (`serves`), where it names
+    /// one.
+    pub fn driver(&self) -> anyhow::Result<Option<String>> {
+        let Some(serves) = self.importer.as_ref().and_then(|i| i.serves.as_ref()) else {
+            return Ok(None);
+        };
+        Module::with_temp_heap(|module| {
+            let mut eval = Evaluator::new(&module);
+            let heap = module.heap();
+            let serves = heap.access_owned_frozen_value(serves);
+            let named = if serves.unpack_str().is_some() {
+                serves
+            } else {
+                let model = heap.access_owned_frozen_value(&self.model);
+                let m = with_args(model, &self.built, heap);
+                eval.eval_function(serves, &[m], &[]).map_err(|e| {
+                    anyhow::anyhow!("`{}`: its importer's `serves(m)`: {e}", self.entry)
+                })?
+            };
+            let file = named.unpack_str().filter(|file| file.ends_with(".wasm"));
+            file.map(|file| Some(file.to_string())).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`{}`: its importer's `serves` names no `.wasm`: {named}",
+                    self.entry
+                )
+            })
+        })
+    }
+
     /// [`Program::import_lowered`], the release read by the importer at
     /// `importer` (its `checkpoints(b, s, m)`, `m` this program's model),
     /// or, with none, by the model's own `checkpoints(b, s)`.
@@ -2565,28 +2594,56 @@ impl Program {
             .collect())
     }
 
-    /// Of the products stating a quantization of their activations, those
-    /// `precisions` store plain; and of those stating none, those stored in
-    /// codes such a quantization multiplies.
+    /// What a load or an import of `src` says of how its products compute, its
+    /// weights at `precisions`, a line each: how many of those stating a
+    /// quantized `dtype` compute plain, being stored plain; and how many
+    /// compute plain though the release states a quantization of their
+    /// activations.
     #[must_use]
-    pub fn unquantized(
+    pub fn computes_plain(
         &self,
+        src: &ztensor::Source,
         precisions: &BTreeMap<String, crate::Precision>,
-    ) -> (Vec<String>, BTreeMap<String, usize>) {
+    ) -> Vec<String> {
         let mut declared = Vec::new();
         leaves(self.frozen_model().state.to_value(), "", &mut declared);
-        let (mut plain, mut unstated) = (Vec::new(), BTreeMap::new());
+        let stated = activations_stated(src);
+        let (mut quantized, mut plain) = (0, Vec::new());
+        let mut unstated: BTreeMap<String, usize> = BTreeMap::new();
         for (path, leaf) in declared {
             let stored = precisions.get(&path).map(|p| p.dtype);
-            match (leaf.dtype.and_then(|at| at.act), stored) {
-                (Some(_), None) => plain.push(path),
-                (None, Some(at)) if crate::Precision::ACTED.iter().any(|p| p.dtype == at) => {
-                    *unstated.entry(crate::star::values::word(at)).or_default() += 1;
+            if leaf.dtype.is_some_and(|at| at.act.is_some()) {
+                quantized += 1;
+                if stored.is_none_or(|at| crate::compute_dtype(at) == Some(at)) {
+                    plain.push(path);
                 }
-                _ => {}
+            } else if let (Some(dtype), Some(act)) = (stored, stated)
+                && crate::Precision::pairs(dtype, act)
+            {
+                let word = crate::star::values::precision_word(crate::Precision {
+                    dtype,
+                    act: Some(act),
+                });
+                *unstated.entry(word).or_default() += 1;
             }
         }
-        (plain, unstated)
+        let mut lines = Vec::new();
+        if let Some(first) = plain.first() {
+            lines.push(format!(
+                "`{}`: {} of the {quantized} weights whose `dtype` quantizes activations are \
+                 stored plain, and compute plain (`{first}` the first)",
+                self.entry,
+                plain.len(),
+            ));
+        }
+        lines.extend(unstated.into_iter().map(|(word, n)| {
+            format!(
+                "`{}`: the release computes {n} weights in `{word}`, and the program states no \
+                 `dtype` for them: they compute plain",
+                self.entry
+            )
+        }));
+        lines
     }
 
     /// The precisions the release `src` computes its products in, as the
@@ -2607,14 +2664,7 @@ impl Program {
             return Ok(told);
         }
         let stored = self.stored_precisions(src)?;
-        let stated = || {
-            let at = "quantization_config.weight_block_size";
-            let found = crate::import::format::configured(src.attributes()?, at)?;
-            match found.as_array()?.last()?.as_u64()? {
-                gran @ (32 | 128) => Some(ActQuant::E4m3 { gran: gran as u32 }),
-                _ => None,
-            }
-        };
+        let stated = activations_stated(src);
         for key in open {
             // The products the argument reaches: those that state it.
             let reaching = Arg::Str("nvfp4a4".into());
@@ -2631,7 +2681,7 @@ impl Program {
                 };
                 let act = match held.dtype {
                     Dtype::Nvfp4 => (key == EXPERTS_DTYPE).then_some(ActQuant::Nvfp4),
-                    Dtype::Mxfp4 => stated(),
+                    Dtype::Mxfp4 => stated,
                     Dtype::Fp8b32 | Dtype::Mxfp8 => Some(ActQuant::E4m3 { gran: 32 }),
                     _ => Some(ActQuant::E4m3 { gran: 128 }),
                 };
@@ -2670,6 +2720,17 @@ impl Program {
 
     fn frozen_model(&self) -> &FrozenModel {
         model_of(&self.model)
+    }
+}
+
+/// How `src`'s configuration states its activations quantized beside MXFP4
+/// codes: in blocks as wide as `quantization_config.weight_block_size`.
+fn activations_stated(src: &ztensor::Source) -> Option<poem_ir::ActQuant> {
+    let at = "quantization_config.weight_block_size";
+    let found = crate::import::format::configured(src.attributes()?, at)?;
+    match found.as_array()?.last()?.as_u64()? {
+        gran @ (32 | 128) => Some(poem_ir::ActQuant::E4m3 { gran: gran as u32 }),
+        _ => None,
     }
 }
 
@@ -3173,6 +3234,9 @@ struct Importer {
     checkpoints: OwnedFrozenValue,
     /// `precisions(target, m)`: what departs from how an import stores weights.
     stored: Option<OwnedFrozenValue>,
+    /// `serves`: the file of the driver that answers for the family, or a
+    /// function of the model where its sizes differ.
+    serves: Option<OwnedFrozenValue>,
 }
 
 /// The entries of `dict`, if it is one.
@@ -3671,6 +3735,7 @@ fn imported_by(file: &std::path::Path, models: &Source) -> anyhow::Result<Import
             anyhow::anyhow!("the importer {file:?} defines no `checkpoints(b, s, m)`")
         })?,
         stored: module.get("precisions").ok(),
+        serves: module.get("serves").ok(),
     })
 }
 

@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ztensor::format::cbor::{self, Value};
 use ztensor::{Leaf, Plane, Term};
 
 use crate::error::Error;
+use crate::file::serve::Pointers;
 use crate::layout::Records;
 use crate::term::{blob_planes, gguf_name, term_of};
 use crate::types::{Encoding, TensorDecl};
@@ -55,11 +56,9 @@ pub struct Writer {
     open: Option<Open>,
     groups: BTreeMap<String, Group>,
     member_of: BTreeMap<String, String>,
-    /// What an object's attributes state beside its description
-    /// ([`Writer::state`]).
-    stated: BTreeMap<String, Vec<(Value, Value)>>,
     sharding: Option<Sharding>,
     metadata: BTreeMap<String, String>,
+    pointers: Pointers,
     serving: Option<Records>,
 }
 
@@ -147,9 +146,10 @@ impl Writer {
         Self::opened(path, metadata, None)
     }
 
+    /// An artifact at `path`, naming what `pointers` names.
     pub fn create_serving(
         path: &Path,
-        metadata: &BTreeMap<String, String>,
+        pointers: &Pointers,
         records: Records,
     ) -> Result<Self, Error> {
         if let Some(parent) = path.parent() {
@@ -157,50 +157,9 @@ impl Writer {
                 Error::Checkpoint(format!("cannot create {}: {err}", parent.display()))
             })?;
         }
-        Self::opened(path, metadata, Some(records))
-    }
-
-    pub fn append_serving(
-        path: &Path,
-        metadata: &BTreeMap<String, String>,
-        records: Records,
-    ) -> Result<Self, Error> {
-        let mut carried = BTreeMap::new();
-        {
-            let source = ztensor::Source::open(path).map_err(Error::from)?;
-            if let Some(Value::Map(entries)) = source.attributes() {
-                for (key, value) in entries {
-                    if let (Value::Text(key), Value::Text(value)) = (key, value) {
-                        carried.insert(key.clone(), value.clone());
-                    }
-                }
-            }
-        }
-        // A key `family/…` written anew replaces its whole family: a file of a
-        // package rewritten without it is gone, not carried over.
-        let families: BTreeSet<&str> = metadata
-            .keys()
-            .filter_map(|key| key.rfind('/').map(|at| &key[..=at]))
-            .collect();
-        carried.retain(|key, _| !families.iter().any(|family| key.starts_with(family)));
-        for (key, value) in metadata {
-            carried.insert(key.clone(), value.clone());
-        }
-        let writer = ztensor::Writer::options()
-            .canonical(false)
-            .blocks(crate::BLOCK_BYTES)
-            .append(path)
-            .map_err(Error::from)?;
-        Ok(Self {
-            writer: Some(writer),
-            open: None,
-            groups: BTreeMap::new(),
-            member_of: BTreeMap::new(),
-            stated: BTreeMap::new(),
-            sharding: None,
-            metadata: carried,
-            serving: Some(records),
-        })
+        let mut writer = Self::opened(path, &BTreeMap::new(), Some(records))?;
+        writer.pointers = pointers.clone();
+        Ok(writer)
     }
 
     fn opened(
@@ -227,9 +186,9 @@ impl Writer {
             open: None,
             groups: BTreeMap::new(),
             member_of: BTreeMap::new(),
-            stated: BTreeMap::new(),
             sharding: None,
             metadata: metadata.clone(),
+            pointers: Pointers::default(),
             serving: records,
         })
     }
@@ -256,8 +215,8 @@ impl Writer {
             open: None,
             groups: BTreeMap::new(),
             member_of: BTreeMap::new(),
-            stated: BTreeMap::new(),
             metadata: metadata.clone(),
+            pointers: Pointers::default(),
             serving: None,
             sharding: Some(Sharding {
                 root: root.to_path_buf(),
@@ -269,12 +228,6 @@ impl Writer {
                 profiled: Vec::new(),
             }),
         })
-    }
-
-    /// States `key` of `object` in its attributes, before it is written.
-    pub fn state(&mut self, object: impl Into<String>, key: &str, value: Value) {
-        let stated = (Value::Text(key.to_string()), value);
-        self.stated.entry(object.into()).or_default().push(stated);
     }
 
     pub fn group(
@@ -392,12 +345,6 @@ impl Writer {
         let mut described = object_of(decl)?;
         if let Some(term) = self.groups.get(&decl.name).and_then(|g| g.term.clone()) {
             described.term = Some(term);
-        }
-        if let Some(stated) = self.stated.remove(&decl.name) {
-            match &mut described.attributes {
-                Some(Value::Map(entries)) => entries.extend(stated),
-                none => *none = Some(Value::Map(stated)),
-            }
         }
         let shape: Vec<u64> = decl
             .shape
@@ -585,9 +532,7 @@ impl Writer {
             .canonical(false)
             .publish(&sharding.root)
             .map_err(Error::from)?;
-        if self.serving.take().is_some() {
-            root.set_attributes(serving_attributes(&sharding.attributes));
-        } else if !sharding.attributes.is_empty() {
+        if !sharding.attributes.is_empty() {
             root.set_attributes(text_map(&sharding.attributes));
         }
         for (name, path) in &shards {
@@ -618,10 +563,9 @@ impl Writer {
             return self.finish_sharded(sharding);
         }
         let serving = self.serving.take();
-        let metadata = std::mem::take(&mut self.metadata);
         let mut writer = self.writer.take().expect("writer present");
         if serving.is_some() {
-            writer.set_attributes(serving_attributes(&metadata));
+            writer.set_attributes(self.pointers.attributes());
         }
         writer.finish().map_err(Error::from)?;
         Ok(())
@@ -645,16 +589,6 @@ pub(crate) fn pad_to(
         *cursor += n as u64;
     }
     Ok(())
-}
-
-/// The attributes of a serving artifact: its provenance `metadata`.
-pub(crate) fn serving_attributes(metadata: &BTreeMap<String, String>) -> Value {
-    Value::Map(
-        metadata
-            .iter()
-            .map(|(key, value)| (Value::Text(key.clone()), Value::Text(value.clone())))
-            .collect(),
-    )
 }
 
 pub fn write_zt(

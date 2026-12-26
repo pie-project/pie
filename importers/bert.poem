@@ -54,3 +54,6 @@ def checkpoints(b, s, m):
             extra = (lambda p, mpnet: lambda b, s: read_hf(b, s, c, p, mpnet))(p, mpnet),
         ))
     return formats
+
+# The file that answers for it.
+serves = "embed.wasm"

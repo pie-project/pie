@@ -319,3 +319,6 @@ def precisions(target, _m):
         "te2.**": compute(target),
         "te3.**": compute(target),
     }
+
+# The file that answers for it.
+serves = "latent.wasm"

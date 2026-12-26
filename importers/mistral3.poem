@@ -111,3 +111,6 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight"),
         ),
     ]
+
+# The file that answers for it.
+serves = "inst.wasm"

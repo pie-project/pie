@@ -17,7 +17,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "layernorm", "rmsnorm")
 load("./lib/norm.poem", "rmsnorm_gated_by")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "published", "sized")
 load("./lib/text_tokenizers.poem", "KIMI_SPLIT_REGEX")
 
 # Kimi's token ids: its tiktoken ranks, then the reserved tail its
@@ -309,6 +309,7 @@ def kimi_k3(c, layers = None, experts = None):
     return program(
         s,
         forward,
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -386,7 +387,7 @@ def config(size = "2p8t", layers = None, experts = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Kimi-K3", SIZES, size, layers = layers, overrides = overrides)
+    return sized("Kimi-K3", SIZES, size, layers = layers, overrides = overrides, context = 1048576)
 
 def model(size = "2p8t", layers = None, experts = None, **overrides):
     """Kimi-K3 of the size `size` names (`SIZES`), `layers` deep and

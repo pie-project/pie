@@ -946,7 +946,7 @@ def config(size = "preview", drafter = None, layers = None, experts = None, visi
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     stated = {"experts": experts} if experts != None else {}
-    c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, sampling = SAMPLING, **stated)
+    c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, sampling = SAMPLING, **stated, context = 1048576)
     if drafter != None and drafter not in c.drafters:
         fail("Hy4 `{}` drafts by {}, not `{}`".format(size, c.drafters, drafter))
     if not vision:

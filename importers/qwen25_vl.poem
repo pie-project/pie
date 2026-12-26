@@ -67,3 +67,6 @@ def checkpoints(b, s, m):
             extra = read_hf,
         ),
     ]
+
+# The file that answers for it.
+serves = "chatml.wasm"

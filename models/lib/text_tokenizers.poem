@@ -269,8 +269,8 @@ QWEN3_SPECIALS = dict(QWEN25_SPECIALS, **{
     "</think>": 151668,
 })
 
-# Qwen 3's (its dense and MoE models', Qwen3-Embedding's rerankers', Qwen
-# 3.5 3B's and Qwen3-Next's): byte-level BPE, its 151643 merges' vocabulary
+# Qwen 3's (its dense and MoE models', Qwen3-Embedding's rerankers' and
+# Qwen3-Next's): byte-level BPE, its 151643 merges' vocabulary
 # then 26 added tokens.
 QWEN3_TOKENIZER = tokenizer.byte_bpe(
     vocab = 151669,

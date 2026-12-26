@@ -274,6 +274,7 @@ def qwen3_asr(c):
     # chunks and attention windows, and the chat turn a clip sits in, its
     # `{context}` the request's prompt and `{language}` the language said.
     meta = {
+        "context": c.context,
         "audio": {
             "rate": 16000,
             "mels": c.audio_mels,
@@ -371,7 +372,7 @@ def config(size = "0p6b", layers = None, audio_layers = None, kv_dtype = None, *
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Qwen3-ASR", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    c = sized("Qwen3-ASR", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, context = 65536)
     if audio_layers != None:
         c = amended(c, audio_layers = audio_layers)
     return c

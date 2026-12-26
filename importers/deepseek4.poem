@@ -498,3 +498,7 @@ def precisions(target, m):
         "mtp.block.mlp.gate_up.*": dtype.mxfp4,
         "mtp.block.mlp.down": dtype.mxfp4,
     }
+
+def serves(m):
+    """The file that answers for its release."""
+    return "intellect.wasm" if m.args.get("size") == "intellect4" else "deepseek.wasm"

@@ -4340,6 +4340,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "checkpoint",
+ "either",
  "pie-poem",
  "pie-poem-ir",
  "serde",

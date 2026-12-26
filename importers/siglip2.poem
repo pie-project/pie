@@ -77,3 +77,6 @@ def precisions(target, m):
         for tower, inter in [("text", c.t_inter), ("vision", c.v_inter)]
         if inter % 64 != 0
     }
+
+# The file that answers for it.
+serves = "embed.wasm"

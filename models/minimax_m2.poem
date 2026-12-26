@@ -130,11 +130,14 @@ FORMATS = {"m2p5": "m25", "m2p7": "m27"}
 # (`generation_config.json`).
 SAMPLING = {"top_p": 0.95, "top_k": 40}
 
+# The longest context each size's release serves (its `config.json`).
+CONTEXT = {"m2p5": 196608, "m2p7": 204800}
+
 def config(size = "m2p5", layers = None, experts = None, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniMax-M2", SIZES, size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size))
+    return sized("MiniMax-M2", SIZES, size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), context = CONTEXT.get(size))
 
 def model(size = "m2p5", layers = None, experts = None, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """MiniMax-M2 of the size `size` names (`SIZES`), `layers` deep and

@@ -222,3 +222,6 @@ def precisions(target, m):
     if not config(**m.args).te_qk_norm:
         return {"te.proj.**": compute(target), "dit.double.*.txt.attn.**": compute(target)}
     return {"te.**": compute(target)}
+
+# The file that answers for it.
+serves = "latent.wasm"

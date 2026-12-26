@@ -190,3 +190,6 @@ def precisions(target, _m):
         "dit.*_pad_mod": compute(target),
         "te.embed": target,
     }
+
+# The file that answers for it.
+serves = "latent.wasm"

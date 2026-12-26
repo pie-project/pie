@@ -81,7 +81,7 @@ fn affine(trace: &Trace, p: &poem_ir::Param) -> bool {
 /// relative-position or channel attention (a plain attention over the clip would silently stand
 /// in for it), and no stage fills each token row's image mark (a zero read in its place would
 /// leave the rows a model fills itself unfilled).
-const SERVES: &[poem_exec::Feature] = &[];
+const SERVES: &[super::Feature] = &[];
 
 /// The first thing `trace` states that the wafer does not run, refused before anything compiles.
 /// An adapter bank is not: the model's own weights run without one, and an adapter a registration
@@ -94,7 +94,7 @@ pub fn admit(trace: &Trace) -> Result<(), Refusal> {
     {
         return Err(Refusal::StreamedBank(bank.name.clone()));
     }
-    if let Err(poem_exec::KernelError::Unsupported { op }) = poem_exec::admit(trace, SERVES) {
+    if let Err(crate::KernelError::Unsupported { op }) = super::admit(trace, SERVES) {
         return Err(Refusal::Op(op));
     }
     match trace

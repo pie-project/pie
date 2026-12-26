@@ -12,7 +12,7 @@ load("./lib/attn.poem", "two_sided")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
 load("./lib/pool.poem", "pooled_embedding")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "published", "sized")
 
 # ModernBERT's byte-level BPE (OLMo's, NFC first): 50368 ids, its markers
 # where the release pins them.
@@ -126,6 +126,7 @@ def modernbert(c):
         forward,
         parts = {"mlm": "head"},
         # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -168,7 +169,7 @@ def config(size = "base", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("ModernBERT", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("ModernBERT", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, context = 8192)
 
 def model(size = "base", layers = None, kv_dtype = None, **overrides):
     """ModernBERT of the size `size` names (`SIZES`), `layers` deep where it

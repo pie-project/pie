@@ -74,3 +74,6 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_release(b, s, c),
         ),
     ]
+
+# The file that answers for it.
+serves = "tts.wasm"

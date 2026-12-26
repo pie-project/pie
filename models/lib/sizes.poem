@@ -41,11 +41,11 @@ def sized(family, sizes, size, layers = None, kv_dtype = None, dtype = None, exp
 
 def published(c, meta = {}):
     """What a program of `c` publishes of itself (`program(..., meta = ...)`):
-    `meta`, and where `c` states them and `meta` does not the chat format its
-    release writes its prompts in (`format`), by its name among the chat
-    formats, and what its release samples by where a request says nothing
-    (`sampling`)."""
-    stated = {key: getattr(c, key, None) for key in ["format", "sampling"]}
+    `meta`, and where `c` states them and `meta` does not the longest context
+    its release serves (`context`), the chat format it writes its prompts in
+    (`format`), by its name among the chat formats, and what it samples by
+    where a request says nothing (`sampling`)."""
+    stated = {key: getattr(c, key, None) for key in ["context", "format", "sampling"]}
     return {key: value for key, value in stated.items() if value != None} | meta
 
 def default_voxels(sampling, per_side):

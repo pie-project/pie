@@ -344,7 +344,7 @@ mod tests {
         let cfg = build_config("", None, &cli.common_overrides()).expect("valid config");
         assert_eq!(cfg.model.weights, "/tmp/qwen35-0.8b.zt");
         assert_eq!(cfg.model.name, "qwen35");
-        let arch = cfg.model.arch().unwrap();
+        let arch = cfg.model.stated().unwrap();
         assert_eq!(arch.file, "qwen35.poem");
         assert_eq!(arch.args.to_string(), "layers=2 size=d0p8b vision=false");
         assert_eq!(cfg.routes["/"].driver(), "chatml.wasm");
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(cfg.model.weights, "m.zt");
         assert_eq!(cfg.model.name, "mine");
         assert_eq!(
-            cfg.model.arch().unwrap().args.to_string(),
+            cfg.model.stated().unwrap().args.to_string(),
             "kv_dtype=e4m3 size=4b"
         );
         assert_eq!(cfg.routes["/"].driver(), "./mine.wasm");

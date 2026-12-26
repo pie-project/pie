@@ -52,7 +52,7 @@ Import a checkpoint for an architecture (a file in `share/pie/models`;
 ```bash
 hf download Qwen/Qwen3.5-0.8B --local-dir qwen3.5-0.8b
 ztensor import qwen3.5-0.8b --arch qwen35.poem -a size=d0p8b -o qwen3.5-0.8b.zt
-pie-server --arch qwen35.poem -a size=d0p8b --weights qwen3.5-0.8b.zt --driver chatml.wasm
+pie-server --weights qwen3.5-0.8b.zt
 ```
 
 `--precision u4g64` imports its layers' weights at 4 bits; the artifact is

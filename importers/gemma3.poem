@@ -115,3 +115,6 @@ def checkpoints(b, s, m):
         # The trunk alone: llama.cpp keeps a tower in a file of its own.
         gguf("gemma3", lambda b, s: read_decoder(b, s, block, plus_one = True)),
     ]
+
+# The file that answers for it.
+serves = "gemma.wasm"

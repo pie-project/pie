@@ -90,3 +90,6 @@ def precisions(target, _m):
         "audio.**": compute(target),
         "text.**": target,
     }
+
+# The file that answers for it.
+serves = "asr.wasm"

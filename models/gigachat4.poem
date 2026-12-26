@@ -348,7 +348,7 @@ def config(size = "37b_a4b", layers = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("GigaChat-4", SIZES, size, layers = layers, dtype = dtype, overrides = overrides, format = FORMATS.get(size))
+    return sized("GigaChat-4", SIZES, size, layers = layers, dtype = dtype, overrides = overrides, format = FORMATS.get(size), context = 1048576)
 
 def model(size = "37b_a4b", layers = None, dtype = None, **overrides):
     """GigaChat-4 of the size `size` names (`SIZES`), `layers` deep where

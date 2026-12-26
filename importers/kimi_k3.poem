@@ -209,3 +209,6 @@ def precisions(target, _m):
         "head": dtype.bf16,
         "layers.**": dtype.bf16,
     }
+
+# The file that answers for it.
+serves = "kimi.wasm"
