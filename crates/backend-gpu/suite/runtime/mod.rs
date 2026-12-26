@@ -21,6 +21,7 @@ mod scores;
 mod settle_key;
 mod slots;
 mod staged_roots;
+mod step_inputs;
 mod tables;
 mod two_streams;
 mod unplaced;
