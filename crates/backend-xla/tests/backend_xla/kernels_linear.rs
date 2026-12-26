@@ -277,3 +277,27 @@ fn a_product_within_each_head_answers_the_host_s_sum() {
         assert_close(&b.read_f32(o), &want, 1e-5, 1e-5);
     }
 }
+
+/// A product within each head over a weight held as codes, no plain floats,
+/// is refused by name.
+#[test]
+fn a_product_within_each_head_over_codes_is_refused() {
+    use backend_xla::lower::stablehlo::linear::mix::batched_matmul;
+    let mut b = Bench::new();
+    let act = b.bf16(1, 4, &[1.0; 4]);
+    let codes = b.u8(2, 2, &[1, 2, 3, 4]);
+    let y = b.zeros(Dtype::Bf16, 1, 4);
+    let refused = b.run(|ctx| {
+        backend_xla::lower::lower(ctx, |l| {
+            let (a, w) = (l.read(act)?, l.read(codes)?);
+            let v = batched_matmul(l.f(), a, w, 2, 2, 1, false, y.landing())?;
+            l.land(y, v)
+        })
+    });
+    match refused {
+        // (no device)
+        Ok(false) => {}
+        Ok(true) => panic!("codes were multiplied as weights"),
+        Err(why) => assert!(why.contains("linear.batched_matmul"), "{why}"),
+    }
+}
