@@ -99,13 +99,13 @@ impl DecodePass {
         let grammar_mask = Channel::new([words], dtype::u32);
         let embed_indptr = Channel::from([0u32, len]);
         let token_out = Channel::new([1], dtype::i32).capacity(channel_capacity() as u32);
-        let pow2 = pow2_d.clone();
+        let pow2 = *pow2_d;
 
         let decode = ForwardPass::new();
         decode.embed(&token_in, &embed_indptr)?;
         decode.state(&[ws], StateGeometry::folding())?;
-        let token_out_ep = token_out.clone();
-        let grammar_mask_ep = grammar_mask.clone();
+        let token_out_ep = token_out;
+        let grammar_mask_ep = grammar_mask;
         decode.epilogue(move || {
             let packed = grammar_mask_ep.take();
             let j = iota(vocab);
