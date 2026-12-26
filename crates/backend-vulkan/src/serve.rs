@@ -879,6 +879,9 @@ impl Serve for Api {
         }
         let picks = picked(prepared.arm, prepared.rung, fill.picks);
         let Some(Some(family)) = shell.shelf.by_picks.get(&picks).copied() else {
+            // A fire whose windows lie where no family's were recorded:
+            // no body answers their rows ([`Shell::windows_unlaid`]).
+            shell.windows_unlaid = fill.windowed;
             return Ok(false);
         };
         let Some(held) = shell.shelf.recorder.family(family) else {

@@ -1385,6 +1385,16 @@ pub struct Shell<B: Serve> {
     /// and the host time those passes took, all told.
     laid_at_first_fire: u64,
     pub lay_ns: u64,
+    /// The fire's lay-only pass found no family whose views lie where its
+    /// own windows do ([`Serve::lay_fill`]): the fire walks live, never
+    /// recorded, where no body can answer its windows' rows.
+    pub windows_unlaid: bool,
+    /// Serving fires walked so, since the last count.
+    walked_for_window: u64,
+    /// Whether a fire walked so was named, once a load.
+    walked_for_window_named: bool,
+    /// The step the plan just walked is one so.
+    window_walk: bool,
     /// The arm walk's compositions a lay-only pass laid, not walked, and
     /// the host time its passes took.
     pub laid_walk: u64,
@@ -3497,6 +3507,10 @@ impl<B: Serve> Shell<B> {
             arm_filled: false,
             filled_in_fire: 0,
             laid_at_first_fire: 0,
+            windows_unlaid: false,
+            walked_for_window: 0,
+            walked_for_window_named: false,
+            window_walk: false,
             lay_ns: 0,
             laid_walk: 0,
             lay_walk_ns: 0,
@@ -5729,6 +5743,13 @@ impl<B: Serve> Shell<B> {
     /// ([`engine::live::Tally::FilledInFire`]).
     pub fn filled_serving(&mut self) -> u64 {
         std::mem::take(&mut self.filled_in_fire)
+    }
+
+    /// The serving fires since the last count that walked live as their
+    /// windows lie where no body was recorded
+    /// ([`engine::live::Tally::WalkedForWindow`]).
+    pub fn walked_for_window_serving(&mut self) -> u64 {
+        std::mem::take(&mut self.walked_for_window)
     }
 
     /// The serving fires since the last count whose fill a lay-only pass
@@ -9544,6 +9565,7 @@ impl<B: Serve> Shell<B> {
     /// host from its own rows and reads, with nothing bound, hashed,
     /// recorded or built. Whether a family took it.
     fn lay_once(&mut self, prepared: &mut Prepared<'_, B>) -> Result<bool> {
+        self.windows_unlaid = false;
         let Some(frame) = B::lay_frame(&self.device, prepared.arm)? else {
             return Ok(false);
         };
@@ -10385,6 +10407,31 @@ impl<B: Serve> engine::frame::Shell for Shell<B> {
                     plan => plan,
                 }
             }
+            // A fire whose windows (a class's rows behind lanes of another
+            // length) lie where no recorded body's do: no body answers
+            // their rows, and none is recorded while serving, so it walks
+            // live, counted apart from what the load stated eager.
+            Plan::Fill
+                if self.serving && !self.arming && std::mem::take(&mut self.windows_unlaid) =>
+            {
+                B::ready_fill(self, &prepared);
+                if !self.walked_for_window_named {
+                    self.walked_for_window_named = true;
+                    tracing::warn!(
+                        classes = ?prepared.descriptor.classes,
+                        rows = ?prepared.seats.iter().map(|seat| seat.rows).collect::<Vec<_>>(),
+                        rung = prepared.rung,
+                        "a serving fire's class windows lie where no body of its kernels was \
+                         recorded: it walks live, never recorded (counted walked_for_window; \
+                         named once a load)"
+                    );
+                }
+                self.window_walk = true;
+                Plan::Walk {
+                    keep: None,
+                    split: false,
+                }
+            }
             Plan::Fill => {
                 // A lay-only pass that laid no fill took what the plan laid
                 // for the next frame: laid again for the fill walk's.
@@ -10468,10 +10515,12 @@ impl<B: Serve> engine::frame::Shell for Shell<B> {
         // recording can hold, as its backend's plan said).
         let stated_eager = std::mem::take(&mut self.eager_next)
             || self.eager_by_rows(prepared.seats.iter().map(|seat| seat.rows).sum::<u32>());
-        let keep = keep.filter(|_| !stated_eager);
+        let window_walk = std::mem::take(&mut self.window_walk);
+        let keep = keep.filter(|_| !stated_eager && !window_walk);
         self.recorded += u64::from(keep.is_some());
         self.eager += u64::from(stated_eager);
-        self.unkept += u64::from(keep.is_none() && !stated_eager);
+        self.walked_for_window += u64::from(window_walk);
+        self.unkept += u64::from(keep.is_none() && !stated_eager && !window_walk);
         // An arm walk's fire its fill answered runs nothing: it lands on an
         // empty submission, and walking it again would only lay what the
         // fill laid.
