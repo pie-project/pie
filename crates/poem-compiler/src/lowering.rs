@@ -3,7 +3,16 @@ use poem_ir::{ClassTable, Def, Trace, ValueId};
 use crate::budget::{Budget, DeviceProfile};
 use crate::compiled::{Lowering, Region};
 
-pub(crate) fn region_us(trace: &Trace, region: &Region, profile: &DeviceProfile) -> f32 {
+/// Each node's root cover ([`poem_ir::cover::cover_of_node`]), read once for
+/// every region priced.
+pub(crate) type Owner = [Option<poem_ir::cover::CoverId>];
+
+pub(crate) fn region_us(
+    trace: &Trace,
+    owner: &Owner,
+    region: &Region,
+    profile: &DeviceProfile,
+) -> f32 {
     if trace.covers.is_empty() {
         return region
             .nodes
@@ -12,7 +21,6 @@ pub(crate) fn region_us(trace: &Trace, region: &Region, profile: &DeviceProfile)
             .map(|node| profile.family_us.of(&node.op))
             .sum();
     }
-    let owner = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
     let mut total = 0.0f32;
     let mut j = region.nodes.start;
     while j < region.nodes.end {
@@ -37,13 +45,12 @@ pub(crate) fn region_us(trace: &Trace, region: &Region, profile: &DeviceProfile)
     total
 }
 
-fn nodes(trace: &Trace, region: &Region) -> f32 {
+fn nodes(trace: &Trace, owner: &Owner, region: &Region) -> f32 {
     if trace.covers.is_empty() {
         #[allow(clippy::cast_precision_loss)]
         return region.nodes.len() as f32;
     }
     // Each root Cover counts as 1 launch rather than cover.span.len() launches.
-    let owner = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
     let mut launches = 0u32;
     let mut j = region.nodes.start;
     while j < region.nodes.end {
@@ -72,8 +79,9 @@ pub(crate) fn lower(
         return;
     }
 
+    let owner = &poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len())[..];
     let mut claimed = vec![false; regions.len()];
-    for group in switch_groups(trace, regions, classes, budget, profile) {
+    for group in switch_groups(trace, owner, regions, classes, budget, profile) {
         for (arm, &at) in group.members.iter().enumerate() {
             claimed[at] = true;
             regions[at].lowering = Lowering::Switch {
@@ -100,18 +108,18 @@ pub(crate) fn lower(
         if !region.windowed(all) {
             continue;
         }
-        if !fat(trace, region, profile) {
+        if !fat(trace, owner, region, profile) {
             continue;
         }
-        if !profits(nodes(trace, region), 1, profile) {
+        if !profits(nodes(trace, owner, region), 1, profile) {
             continue;
         }
         region.lowering = Lowering::If;
     }
 }
 
-fn fat(trace: &Trace, region: &Region, profile: &DeviceProfile) -> bool {
-    region_us(trace, region, profile) >= profile.fat_region_us
+fn fat(trace: &Trace, owner: &Owner, region: &Region, profile: &DeviceProfile) -> bool {
+    region_us(trace, owner, region, profile) >= profile.fat_region_us
 }
 
 fn profits(skipped: f32, arms: u8, profile: &DeviceProfile) -> bool {
@@ -126,6 +134,7 @@ struct Group {
 
 fn switch_groups(
     trace: &Trace,
+    owner: &Owner,
     regions: &[Region],
     classes: &ClassTable,
     budget: &Budget,
@@ -179,17 +188,20 @@ fn switch_groups(
             !regions[at].collective
                 && !regions[at].ep_collective
                 && regions[at].windowed(all)
-                && fat(trace, &regions[at], profile)
+                && fat(trace, owner, &regions[at], profile)
         }) {
             continue;
         }
         if !pairwise_disjoint(regions, &members) {
             continue;
         }
-        let launches: f32 = members.iter().map(|&at| nodes(trace, &regions[at])).sum();
+        let launches: f32 = members
+            .iter()
+            .map(|&at| nodes(trace, owner, &regions[at]))
+            .sum();
         let widest = members
             .iter()
-            .map(|&at| nodes(trace, &regions[at]))
+            .map(|&at| nodes(trace, owner, &regions[at]))
             .fold(0.0f32, f32::max);
         #[allow(clippy::cast_possible_truncation)]
         if !profits(launches - widest, members.len() as u8, profile) {
