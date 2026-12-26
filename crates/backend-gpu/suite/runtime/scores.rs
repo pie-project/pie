@@ -467,7 +467,7 @@ fn the_score_rows_are_the_oracles() {
         }
     };
     let (want_keys, want_pages) = (floats(KEYS), floats(PAGES));
-    let most = |got: &[f32], want: &[f32]| -> f32 { testing::worst(&got, want) };
+    let most = |got: &[f32], want: &[f32]| -> f32 { testing::worst(got, want) };
     let layers = trace
         .nodes
         .iter()

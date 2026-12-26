@@ -475,7 +475,7 @@ fn a_conv_decoder_fires_over_a_voxel_input() {
             .get(at..at + want.len())
             .unwrap_or_else(|| panic!("lane {lane}: the plane stops at {}", plane.len()));
         at += want.len();
-        let worst = testing::worst(&got, &want);
+        let worst = testing::worst(got, &want);
         let mean = got
             .iter()
             .zip(&want)
