@@ -11,11 +11,13 @@ STD = [0.26862954, 0.26130258, 0.27577711]
 
 def image(t):
     """How a still is cut: into `t.patch`-pixel patches merged `t.merge` x
-    `t.merge`, each row of them closed by a token of the text's own."""
+    `t.merge`, each row of them closed by a token of the text's own. The
+    text reads its picture causally, so a fire may hold some of its rows."""
     return media.image(
         patch = t.patch,
         block = t.merge,
         mrope = False,
+        split_rows = True,
         mean = MEAN,
         std = STD,
         row_end = 1,
