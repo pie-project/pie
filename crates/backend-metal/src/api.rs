@@ -1370,6 +1370,7 @@ impl Engine for Metal {
                 .unwrap_or(u32::MAX),
                 // Each lane's rung bounds what it replays.
                 replayed_rows: 0,
+                window_pages: 0,
                 dispatch_depth: 0,
                 max_images: shell.patch_limits().0,
                 max_patch_rows: shell.patch_limits().1,

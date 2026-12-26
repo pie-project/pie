@@ -1247,6 +1247,7 @@ mod tests {
                 max_readouts: 0,
                 max_plane_readouts: 0,
                 replayed_rows: 0,
+                window_pages: 0,
                 dispatch_depth: 1,
                 max_images: 0,
                 max_patch_rows: 0,

@@ -1081,6 +1081,7 @@ impl Engine for Cuda {
                 // no table holds a row, so a fire replays what its lanes'
                 // contexts hold.
                 replayed_rows: shell.fire_lanes().saturating_mul(paging.context()),
+                window_pages: shell.pools().own_pages_bound(),
                 dispatch_depth: 0,
                 max_images: shell.patch_limits().0,
                 max_patch_rows: shell.patch_limits().1,

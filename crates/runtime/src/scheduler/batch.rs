@@ -30,6 +30,9 @@ pub(crate) struct RequestCapacityUsage {
     /// The buffered recurrent rows its lanes replay, a decode lane's
     /// included ([`crate::engine::FireRequest::replayed`]).
     pub(crate) replayed_rows: usize,
+    /// The pages its lanes with kv rows take of their own rows
+    /// ([`::engine::caps::window_pages`]).
+    pub(crate) window_pages: usize,
     pub(crate) page_refs: usize,
     /// The rows the request's sequence lanes read out
     /// ([`crate::engine::FireRequest::sequence_readouts`]): what the engine's
@@ -90,7 +93,6 @@ fn least_ceiling(a: usize, b: usize) -> usize {
 
 pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> RequestCapacityUsage {
     let forward_requests = req.wire_row_count().max(1);
-    let _ = page_size;
     let images = req
         .request
         .media
@@ -129,6 +131,11 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         forward_tokens: req.request.tokens(),
         carried_rows: req.request.carried as usize,
         replayed_rows: req.request.replayed as usize,
+        window_pages: (req.request.lanes.iter())
+            .filter(|lane| !lane.kv_less)
+            .map(|lane| u32::try_from(lane.tokens.len()).unwrap_or(u32::MAX))
+            .map(|rows| ::engine::caps::window_pages(rows, page_size) as usize)
+            .fold(0usize, usize::saturating_add),
         page_refs: req.request.pages().count(),
         readouts: req.request.sequence_readouts(),
         plane_readouts: req.request.readouts(),
@@ -402,6 +409,7 @@ pub(crate) struct StepGroup {
     forward_tokens: usize,
     carried_rows: usize,
     replayed_rows: usize,
+    window_pages: usize,
     page_refs: usize,
     /// The rows its members' sequence lanes read out: no more than the
     /// engine's `max_readouts`, its fixed readout store's rows under its
@@ -563,6 +571,13 @@ impl StepGroup {
                 || self.forward_requests == 0
                 || self.replayed_rows.saturating_add(usage.replayed_rows)
                     <= limits.max_replayed_rows)
+            // The pages the engine lays for a fire's own rows of its
+            // windowed layers: a fire that would take more goes in a step
+            // after.
+            && (limits.max_window_pages == 0
+                || self.forward_requests == 0
+                || self.window_pages.saturating_add(usage.window_pages)
+                    <= limits.max_window_pages)
             && self.page_refs.saturating_add(usage.page_refs) <= limits.max_page_refs
             && (limits.max_readouts == 0
                 || self.readouts.saturating_add(usage.readouts) <= limits.max_readouts)
@@ -652,6 +667,7 @@ impl StepGroup {
         self.forward_tokens = self.forward_tokens.saturating_add(usage.forward_tokens);
         self.carried_rows = self.carried_rows.saturating_add(usage.carried_rows);
         self.replayed_rows = self.replayed_rows.saturating_add(usage.replayed_rows);
+        self.window_pages = self.window_pages.saturating_add(usage.window_pages);
         self.page_refs = self.page_refs.saturating_add(usage.page_refs);
         self.readouts = self.readouts.saturating_add(usage.readouts);
         self.plane_readouts = self.plane_readouts.saturating_add(usage.plane_readouts);
@@ -681,6 +697,7 @@ impl StepGroup {
             || self.forward_tokens >= limits.max_forward_tokens
             || self.carried_rows >= limits.max_forward_tokens
             || (limits.max_replayed_rows > 0 && self.replayed_rows >= limits.max_replayed_rows)
+            || (limits.max_window_pages > 0 && self.window_pages >= limits.max_window_pages)
             || self.page_refs >= limits.max_page_refs
             || (limits.max_readouts > 0 && self.readouts >= limits.max_readouts)
             || (limits.max_plane_readouts > 0 && self.plane_readouts >= limits.max_plane_readouts)
@@ -1079,6 +1096,7 @@ mod tests {
             readout_store: 0,
             max_plane_readouts: 0,
             max_replayed_rows: 0,
+            max_window_pages: 0,
             max_images: 0,
             max_patch_rows: 0,
             max_clips: 0,
@@ -1093,9 +1111,32 @@ mod tests {
         a_frames_cells_are_one_per_member_and_never_shared();
         a_step_carries_no_more_than_its_rungs_tokens();
         a_step_reads_out_no_more_rows_than_the_load_reserved();
+        a_step_takes_no_more_window_pages_than_the_load_laid();
         a_step_seats_the_clips_of_one_word();
         a_float_lane_no_plane_bounds_reads_out_past_the_sequence_readouts();
         a_pass_past_the_top_that_no_fire_cuts_is_refused_by_name();
+    }
+
+    /// Where a load lays pages for a few of its longest texts, a text past
+    /// them waits for the step after, and one alone is taken whatever it holds.
+    fn a_step_takes_no_more_window_pages_than_the_load_laid() {
+        let text = |instance: u64, rows: u32| {
+            let lane = crate::engine::fire::lane_of(0, vec![1; rows as usize], 0, vec![]);
+            pending(FireRequest::one(lane), InstanceId(instance))
+        };
+        // Two texts of 16 rows: a page and one more each.
+        let laid = SchedulerLimits {
+            max_window_pages: 4,
+            ..limits()
+        };
+        let mut step = StepGroup::default();
+        assert!(step.accepts(&text(1, 48), laid, 16) && step.accepts(&text(1, 64), laid, 16));
+        assert!(!step.push(&text(1, 16), laid, 16));
+        assert!(step.accepts(&text(2, 16), laid, 16));
+        assert!(!step.accepts(&text(2, 17), laid, 16));
+        assert!(step.push(&text(2, 16), laid, 16), "the step is full");
+        assert!(!step.accepts(&text(3, 1), laid, 16));
+        assert!(step.accepts(&text(3, 1), limits(), 16), "no bound stated");
     }
 
     /// Where the program carves a plane at its readouts ceiling, a float

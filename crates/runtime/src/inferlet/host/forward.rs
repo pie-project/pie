@@ -2728,6 +2728,7 @@ mod tests {
             readout_store: 8,
             max_plane_readouts: 0,
             max_replayed_rows: 0,
+            max_window_pages: 0,
             max_images: 16,
             max_patch_rows: 4096,
             max_clips: 0,

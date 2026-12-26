@@ -24,6 +24,13 @@ pub struct DeviceFacts {
 
 pub use eta_ir::artifact::LibraryForms;
 
+/// The pages of `page` rows a lane's `rows` lie in at most, one more than
+/// they fill: a lane may start inside a page.
+#[must_use]
+pub const fn window_pages(rows: u32, page: u32) -> u32 {
+    rows.div_ceil(if page == 0 { 1 } else { page }) + 1
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FireLimits {
     pub max_lanes: u32,
@@ -65,6 +72,13 @@ pub struct FireLimits {
     /// going in the steps after.
     #[serde(default)]
     pub replayed_rows: u32,
+    /// The pages of its own rows one fire's lanes with kv rows take
+    /// together, a lane of `n` rows [`window_pages`] (0: no bound): what the
+    /// engine lays for the rows its windowed layers read past their rings.
+    /// The runtime steps no more than this together, a member that would
+    /// take more going in a step after.
+    #[serde(default)]
+    pub window_pages: u32,
     /// The frames the engine would have the runtime keep posted where
     /// `[runtime] frame_dispatch_depth` is not stated (0: the runtime's own).
     #[serde(default)]
@@ -400,6 +414,7 @@ mod mixed_lanes {
                 max_readouts: 0,
                 max_plane_readouts: 0,
                 replayed_rows: 0,
+                window_pages: 0,
                 dispatch_depth: 0,
                 max_images: 0,
                 max_patch_rows: 0,

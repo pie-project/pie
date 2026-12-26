@@ -41,6 +41,9 @@ pub struct SchedulerLimits {
     /// summed ([`::engine::FireLimits::replayed_rows`]; 0: no bound past
     /// each fire's rung).
     pub max_replayed_rows: usize,
+    /// The most pages of their own rows one step's lanes with kv rows take
+    /// ([`::engine::FireLimits::window_pages`]; 0: no bound).
+    pub max_window_pages: usize,
     /// The most images one step's lanes carry across their media spans
     /// ([`::engine::FireLimits::max_images`]; 0: no bound).
     pub max_images: usize,
@@ -503,6 +506,7 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
                 max_readouts: 0,
                 max_plane_readouts: 0,
                 replayed_rows: 0,
+                window_pages: 0,
                 dispatch_depth: 1,
                 max_images: 0,
                 max_patch_rows: 0,

@@ -244,6 +244,9 @@ impl StatedKv {
 /// load's carves are laid `bytes` lower.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwnRows {
+    /// The pages the runtime holds a fire's lanes to; 0 where the fire's
+    /// rows alone bound them.
+    pub bound: u32,
     pub start: u64,
     pub pages: u32,
     pub page_bytes: u64,
@@ -517,7 +520,7 @@ impl Pools {
         // The pages a fire's own rows take where its lane folds them past
         // what its ring holds (`OwnRows`): at the activation's top, above
         // every carve.
-        let own_pages = own_rows(&layout, own_rows_tokens);
+        let own_pages = own_rows(&layout, own_rows_tokens, &paging, windowed_lane(trace)?);
         let own_bytes = own_pages.map_or(0, |own| own.bytes);
         let carved = activation;
         let activation = activation + own_bytes;
@@ -841,6 +844,12 @@ impl Pools {
     #[must_use]
     pub fn own_rows_bytes(&self) -> u64 {
         self.own.map_or(0, |own| own.bytes)
+    }
+
+    /// The own-row pages the runtime holds a fire's lanes to; 0, no bound.
+    #[must_use]
+    pub fn own_pages_bound(&self) -> u32 {
+        self.own.map_or(0, |own| own.bound)
     }
 
     /// Own-row page `page`'s id, as a window-buffer page.
@@ -2694,17 +2703,87 @@ pub struct PoolTables {
     pub seatable: SeatablePages,
 }
 
+/// The longest lanes a load lays own-row pages for in one fire, where its
+/// program states how long they are.
+const LANES_A_FIRE: u32 = 4;
+
+/// The own-row pages of `page` rows a load lays, and the bound the runtime
+/// holds a fire's lanes to (`FireLimits::window_pages`; 0: none).
+///
+/// For a fire of `top` rows, whose every lane may start inside a page, twice
+/// the pages they fill: a model that chats. Where a lane brings at most
+/// `most` rows, what [`LANES_A_FIRE`] of them take, or one lane of the whole
+/// `context`, if that is fewer. One fire's worth, however many are in flight:
+/// only the device touches them, a fire after the one before it.
+fn own_row_pages(top: u32, page: u32, context: u32, most: Option<u32>) -> (u32, u32) {
+    let every = 2 * top.div_ceil(page) + 1;
+    let lane = |rows: u32| engine::caps::window_pages(rows.min(top), page);
+    most.map(|most| (LANES_A_FIRE * lane(most)).max(lane(context)))
+        .filter(|&few| few < every)
+        .map_or((every, 0), |few| (few, few))
+}
+
+/// The most rows a lane brings of any class that writes a windowed cache,
+/// where each of them has a bound a longer lane is refused by; `None` where
+/// one has none, or a table of distances alone, which answers a longer lane.
+fn windowed_lane(trace: &Trace) -> Result<Option<u32>> {
+    let windowed = |id: &poem_ir::ValueId| {
+        let poem_ir::Def::Cache(row) = trace.values[id.0 as usize].def else {
+            return false;
+        };
+        matches!(
+            trace.caches[row as usize],
+            CacheRow::Kv {
+                window: Some(_),
+                ..
+            }
+        )
+    };
+    let classes = poem_ir::resolve_classes(trace)
+        .map_err(|why| Fault::program("store::own_rows", format!("{why:?}")))?;
+    let mut read = Vec::new();
+    let mut writes = poem_ir::ClassSet::default();
+    for (node, mask) in trace.nodes.iter().zip(&classes.node_mask) {
+        read.clear();
+        node.op.inputs(&mut read);
+        if read.iter().any(windowed) {
+            for class in mask.iter() {
+                writes.insert(class);
+            }
+        }
+    }
+    let readings = trace.readings(&classes);
+    let most = writes.iter().map(|class| match readings[class]?.bound? {
+        poem_ir::Bound::Distances(_) => None,
+        bound => Some(bound.rows()),
+    });
+    Ok(most
+        .collect::<Option<Vec<u32>>>()
+        .and_then(|all| all.into_iter().max()))
+}
+
 /// The pages the own rows of a fire of `tokens` take where its lane folds
 /// them past what its ring holds, of a load that keeps rings: at the
 /// activation's top, above every carve (`start`, set where it is reserved).
 /// What [`Pools::reserve`] lays and what a fit counts of them.
-fn own_rows(layout: &layout::Layout, tokens: u32) -> Option<OwnRows> {
+///
+/// `lane` is the most rows a lane that reads a windowed cache brings, where
+/// every class that does states one ([`windowed_lane`]).
+fn own_rows(
+    layout: &layout::Layout,
+    tokens: u32,
+    paging: &Paging,
+    lane: Option<u32>,
+) -> Option<OwnRows> {
     let ring = &layout.ring.as_ref()?.ring;
-    let pages = 2 * tokens.div_ceil(ring.page_rows) + 1;
+    // (the runtime counts a lane's pages at the kv page's rows)
+    let lane = lane.filter(|_| ring.page_rows == paging.page_size);
+    let (pages, bound) = own_row_pages(tokens, ring.page_rows, paging.context(), lane);
     let grain = (layout.windows.first()).map_or(1, |window| window.grain.max(1));
     Some(OwnRows {
         start: 0,
         pages,
+        bound,
         page_bytes: ring.page_bytes,
         grain,
         bytes: u64::from(pages) * ring.page_bytes + grain,
@@ -2715,7 +2794,11 @@ fn own_rows(layout: &layout::Layout, tokens: u32) -> Option<OwnRows> {
 /// asks them of many tops: a fire's rows move none of them but the least a
 /// streamed table keeps ([`layout::RowsShape::floor`]), which it does not read.
 #[derive(Debug)]
-pub struct Shapes(layout::Layout);
+pub struct Shapes {
+    layout: layout::Layout,
+    /// [`windowed_lane`]'s.
+    lane: Option<u32>,
+}
 
 impl Shapes {
     pub fn of(
@@ -2726,7 +2809,10 @@ impl Shapes {
         experts: &[usize],
         rows: bool,
     ) -> Result<Shapes> {
-        lay(trace, &paging, budgets, chunk_bytes, experts, rows).map(Shapes)
+        Ok(Shapes {
+            layout: lay(trace, &paging, budgets, chunk_bytes, experts, rows)?,
+            lane: windowed_lane(trace)?,
+        })
     }
 }
 
@@ -2739,7 +2825,7 @@ pub fn pool_tables(
     tokens: u32,
     room: u64,
 ) -> Result<PoolTables> {
-    let layout = shapes.0.clone();
+    let layout = shapes.layout.clone();
     let chunks = u32::try_from(room / layout.chunk_bytes.max(1)).unwrap_or(u32::MAX);
     let beside = poem_compiler::chunk::BesideRings::of(
         poem_compiler::chunk::windowed_throughout(trace),
@@ -2760,7 +2846,7 @@ pub fn pool_tables(
     let rs = rs::read(trace, page)?.map(|(planes, _)| (page, planes.all().len()));
     let seats = |per_chunk: Option<u32>| u64::from(chunks) * u64::from(per_chunk.unwrap_or(0));
     Ok(PoolTables {
-        own_rows: own_rows(&layout, tokens).map_or(0, |own| own.bytes),
+        own_rows: own_rows(&layout, tokens, &paging, shapes.lane).map_or(0, |own| own.bytes),
         chunk_bytes: layout.chunk_bytes,
         page_tables: usize::from(layout.list.is_some()) + layout.windows.len(),
         ids_a_lane: (layout.fixed.as_ref()).map_or(1, |fixed| fixed.ids_a_lane().max(1)),
@@ -2788,7 +2874,7 @@ pub fn least_sequence_backed(
     units: (u64, u64),
     room: u64,
 ) -> Result<OneSet> {
-    let layout = shapes.0.clone();
+    let layout = shapes.layout.clone();
     let ceiling = u32::try_from(room / layout.chunk_bytes.max(1)).unwrap_or(u32::MAX);
     let beside = poem_compiler::chunk::BesideRings::of(
         poem_compiler::chunk::windowed_throughout(trace),
@@ -3044,6 +3130,21 @@ fn wide(n: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fire's own-row pages follow its top, but where a program states how
+    /// long its lanes are: four of them, or one whole context, and the
+    /// runtime is told. A model that chats (Gemma 3) states none.
+    #[test]
+    fn a_stated_lane_bounds_a_fires_own_rows() {
+        assert_eq!(own_row_pages(7513, 16, 4096, None), (941, 0));
+        assert_eq!(own_row_pages(7513, 16, 4096, Some(1024)), (260, 260));
+        // One lane of a long context; a top four lanes do not fit under.
+        assert_eq!(own_row_pages(7513, 16, 32768, Some(1024)), (471, 471));
+        assert_eq!(own_row_pages(64, 16, 4096, Some(1024)), (9, 0));
+        let chats = poem_compiler::testing::deployment("gemma3(size=1b)-bf16-kv-bf16")
+            .trace(poem_ir::Platform::Cuda);
+        assert_eq!(windowed_lane(&chats).expect("its classes resolve"), None);
+    }
 
     /// A hybrid model's working set binds a chunk of every state shape its
     /// load states, its row buffer's and an adapter's among them, beside the

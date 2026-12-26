@@ -1739,7 +1739,12 @@ pub async fn submit_pass_stamped<C: FireContext>(
             &full,
             cuttable,
             rs_ws_ids.is_empty() || window_only,
-            mask_share(&full, prefill_share(page_size, engine), &stores, engine),
+            window_share(
+                &full,
+                mask_share(&full, prefill_share(page_size, engine), &stores, engine),
+                (spec.as_ref()).map_or(0, |spec| spec.limits.max_window_pages),
+                page_size,
+            ),
             page_size,
             &forced,
             &switched.tails,

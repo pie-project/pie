@@ -389,6 +389,30 @@ pub(super) fn lora_program_of<C: FireContext>(
     Ok(container_has_lora_sink(&p.instance.program.bound.container))
 }
 
+/// The rows a piece of a pass of several lanes takes so its lanes with kv rows
+/// take no more than the `laid` pages of their own rows a fire holds
+/// ([`::engine::FireLimits::window_pages`]; 0: no bound), each lane's share
+/// lying in a page more than it fills. A lone lane fits by the engine's word.
+pub(super) fn window_share(
+    req: &crate::engine::FireRequest,
+    share: u32,
+    laid: usize,
+    page: u32,
+) -> u32 {
+    let lanes = req.lanes.iter().filter(|lane| !lane.kv_less).count();
+    let taken: usize = (req.lanes.iter())
+        .filter(|lane| !lane.kv_less)
+        .map(|lane| u32::try_from(lane.tokens.len()).unwrap_or(u32::MAX))
+        .map(|rows| ::engine::caps::window_pages(rows, page) as usize)
+        .sum();
+    if laid == 0 || lanes < 2 || taken <= laid {
+        return share;
+    }
+    let rows = (laid.saturating_sub(lanes).max(1)).saturating_mul(page.max(1) as usize);
+    let rows = u32::try_from(rows).unwrap_or(u32::MAX);
+    if share == 0 { rows } else { share.min(rows) }
+}
+
 /// The rows a piece of a lone masked lane takes so its mask plane fits the
 /// room of the rung it runs at: a rung of `t` tokens holds `max(t * t,
 /// max_context)` mask bits ([`::engine::Lane::mask`]), and a piece of `r`
