@@ -142,8 +142,9 @@ fn a_row_of_another_float_answers_the_host() {
     let [w, bias] = [&ws, &bs].map(|v| b.f32(1, width, v));
     let halves = xs.iter().flat_map(|&v| f16_bits(v).to_le_bytes()).collect();
     let half = b.raw(F16, rows, width, halves);
-    let half_out = b.zeros(F16, rows, width);
+    let [half_out, half_sum, half_normed] = [(); 3].map(|()| b.zeros(F16, rows, width));
     let [sum, standard, normed, biased] = [(); 4].map(|()| b.zeros(F32, rows, width));
+    let [layered, summed, half_layered] = [(); 3].map(|()| b.zeros(F32, rows, width));
     if !b
         .run(|ctx| {
             backend_xla::lower::lower(ctx, |l| {
@@ -160,12 +161,25 @@ fn a_row_of_another_float_answers_the_host() {
                 l.land(standard, v)?;
                 let v = norm::rmsnorm(l.f(), x, w, 1e-6)?;
                 l.land(normed, v)?;
+                let v = norm::layernorm(l.f(), x, w, bias, 1e-6)?;
+                l.land(layered, v)?;
+                let v = norm::residual_add(l.f(), y, half)?;
+                l.land(half_sum, v)?;
+                let v = norm::layernorm(l.f(), half, w, bias, 1e-6)?;
+                l.land(half_normed, v)?;
                 let v = norm::add_bias(l.f(), bias, half)?;
                 l.land(half_out, v)
             })?;
             backend_xla::lower::lower(ctx, |l| {
-                let v = l.read(half_out)?.f32(l.f());
-                l.land(biased, v)
+                for (from, to) in [
+                    (half_out, biased),
+                    (half_sum, summed),
+                    (half_normed, half_layered),
+                ] {
+                    let v = l.read(from)?.f32(l.f());
+                    l.land(to, v)?;
+                }
+                Ok(())
             })
         })
         .unwrap()
@@ -192,4 +206,17 @@ fn a_row_of_another_float_answers_the_host() {
         1e-3,
         1e-3,
     );
+    assert_close(&b.read_f32(summed), &host(&|i| xs[i] + ys[i]), 1e-3, 1e-3);
+    let want: Vec<f32> = (xs.chunks(width as usize))
+        .flat_map(|row| {
+            let mean = row.iter().sum::<f32>() / width as f32;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / width as f32;
+            let inv = 1.0 / (var + 1e-6).sqrt();
+            (row.iter().enumerate())
+                .map(|(c, v)| (v - mean) * inv * ws[c] + bs[c])
+                .collect::<Vec<f32>>()
+        })
+        .collect();
+    assert_close(&b.read_f32(layered), &want, 1e-5, 1e-5);
+    assert_close(&b.read_f32(half_layered), &want, 2e-3, 2e-3);
 }

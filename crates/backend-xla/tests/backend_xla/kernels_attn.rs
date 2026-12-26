@@ -703,12 +703,31 @@ fn ragged_answers_every_mask_form() {
         .iter()
         .map(|_| b.zeros(Dtype::Bf16, rows as u32, (qh * d) as u32))
         .collect();
+    // The first again over f16 rows, its answer read back in f32.
+    let [qw, kw] = [(qh * d) as u32, (kvh * d) as u32];
+    let half = [(qt, qw), (kt, kw), (vt, kw)].map(|(t, w)| (t, b.zeros(Dtype::F16, t.rows, w)));
+    let half_out = b.zeros(Dtype::F16, rows as u32, qw);
+    let back = b.zeros(Dtype::F32, rows as u32, qw);
     if !b
         .run(|ctx| {
             for (m, &o) in masks.iter().zip(&outs) {
                 forward(ctx, qt, kt, vt, qit, kit, d as u32, kvh as u32, 0.18, m, o)?;
             }
-            Ok(())
+            for (from, to) in half {
+                backend_xla::lower::lower(ctx, |l| {
+                    let v = l.read(from)?.f32(l.f());
+                    l.land(to, v)
+                })?;
+            }
+            let [q, k, v] = half.map(|(_, t)| t);
+            let m = &masks[0];
+            forward(
+                ctx, q, k, v, qit, kit, d as u32, kvh as u32, 0.18, m, half_out,
+            )?;
+            backend_xla::lower::lower(ctx, |l| {
+                let v = l.read(half_out)?.f32(l.f());
+                l.land(back, v)
+            })
         })
         .unwrap()
     {
@@ -745,6 +764,10 @@ fn ragged_answers_every_mask_form() {
             &unit,
         );
         check_rows(&b.read_f32(o), &want, qh * d, rows, 2e-3);
+        if which == 0 {
+            // (the reference rounds to bf16)
+            check_rows(&b.read_f32(back), &want, qh * d, rows, 2e-3);
+        }
     }
 }
 

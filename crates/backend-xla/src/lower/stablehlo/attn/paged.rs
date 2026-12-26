@@ -846,10 +846,15 @@ enum Layout {
 
 /// `p · v` in f32 from bf16 values, `p` in bf16: one MXU pass (a prefill's
 /// blocks took two, `p` split as `hi + lo`: v5e Qwen3-0.6B pf256-512 44.0k
-/// against 48.5k tok/s, Raw prefill 36.5k against 40.2k).
+/// against 48.5k tok/s, Raw prefill 36.5k against 40.2k). Over f16 values `p`
+/// is f16, their own element.
 fn pv(f: &mut Func, lay: Layout, p: Val, v: Val, parts: Option<&[Val]>) -> Built<Val> {
     let split = f.ty(v).rank() == 3;
-    let pb = f.convert(p, Elem::Bf16);
+    let held = match f.elem(v) {
+        Elem::F16 => Elem::F16,
+        _ => Elem::Bf16,
+    };
+    let pb = f.convert(p, held);
     if let Some(parts) = parts {
         return by_parts(f, pb, parts, 1);
     }
