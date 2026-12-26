@@ -1131,7 +1131,7 @@ pub async fn generate(
     if cfg {
         texts.push(negative);
     }
-    let made = sampler::prompted(&pipe, &streams, template, &texts, &mut None)?;
+    let made = sampler::prompted(&pipe, &streams, template, &texts, None, &mut None)?;
     // A stream conditioning on a value nothing here makes is left out.
     let kept = |mut streams: Vec<sampler::Stream>| {
         streams.retain(|stream| {
@@ -1165,6 +1165,7 @@ pub async fn generate(
             cfg,
             constants: vec![("fps", fps)],
             zeroed: Vec::new(),
+            noised: Vec::new(),
         };
         for reading in &readings {
             if let Some(refused) = sampler::refusal(&d, reading)? {
@@ -1298,6 +1299,7 @@ pub async fn generate(
             cfg,
             constants: vec![("fps", fps)],
             zeroed: Vec::new(),
+            noised: Vec::new(),
         },
     )
     .await?;

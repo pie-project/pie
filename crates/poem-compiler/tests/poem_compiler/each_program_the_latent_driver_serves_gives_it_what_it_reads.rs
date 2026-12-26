@@ -9,13 +9,15 @@ use poem::star::{Knobs, Program, Source};
 use poem_ir::{Def, GeomKind, InputAxis, Platform, RowCount, RuntimeInput};
 
 /// What the driver binds of a denoiser's lanes.
-const BOUND: [&str; 10] = [
+const BOUND: [&str; 12] = [
     "latents",
     "timestep",
     "fps",
     "target_timestep",
     "guidance",
     "image_size",
+    "references",
+    "pictured",
     "context",
     "length",
     "seconds_start",
