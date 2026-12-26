@@ -142,6 +142,33 @@ fn the_unary_arctangent_answers_the_host_s() {
     close(&gpu.down(y, n), &want, "atan bf16");
 }
 
+/// A whole number's multiples divide by it to whole numbers, so that a floor
+/// after the division (`//`) is the count, whatever the device's division
+/// rounds: a stream's column by every width up to a wide row's.
+#[test]
+fn a_multiple_divides_to_a_whole_number() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    use backend_gpu::kernels_slang::elemwise::pointwise::binary_broadcast;
+    let (rows, width) = (4096usize, 8usize);
+    let times = |k: usize| (k % width + 1) as f32;
+    let by: Vec<f32> = (1..=rows).map(|b| b as f32).collect();
+    let xv: Vec<f32> = (0..rows * width)
+        .map(|k| by[k / width] * times(k))
+        .collect();
+    let (x, y) = (gpu.up_f32(&xv), gpu.up_f32(&by));
+    let z = gpu.up_f32(&vec![7.0; rows * width]);
+    let at = |buf: u32, width: usize| Tensor::new(buf, rows as u32, width as u32, Dtype::F32);
+    gpu.run(|k| {
+        let (r, w, xt, yt) = (rows as u32, width as u32, at(x, width), at(y, 1));
+        binary_broadcast(k, 3, xt, r, w, false, yt, r, 1, false, at(z, width))
+    });
+    let want: Vec<f32> = (0..rows * width).map(times).collect();
+    assert_eq!(gpu.down_f32(z, rows * width), want);
+}
+
 /// `elemwise.binary` over i32 rows is whole-number arithmetic: sums and
 /// products past 2^24, which an f32 rounds, negatives and the widest ones,
 /// row against row, against one row, one column and one number, a value

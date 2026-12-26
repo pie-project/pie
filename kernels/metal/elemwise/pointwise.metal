@@ -2,6 +2,15 @@
 #include <metal_simdgroup>
 using namespace metal;
 
+// `a / b`, exact where `b` divides `a` in whole numbers: fast math's quotient
+// may stand a few ulps off, and one just under a whole number floors to the
+// one before it (Python's `//`).
+inline float quotient(float a, float b) {
+  const float q = a / b;
+  const float whole = precise::round(q);
+  return whole * b == a ? whole : q;
+}
+
 // Floored: x - y·floor(x / y), as Python's `%`, and exact: fast math's
 // quotient of whole numbers past 2^23 can round up to the next one, and the
 // remainder then lands below 0.
@@ -34,7 +43,7 @@ template <typename T>
     const device T* y  [[buffer(1)]],
     device T* o        [[buffer(2)]],
     uint gid           [[thread_position_in_grid]]) {
-  o[gid] = static_cast<T>(float(x[gid]) / float(y[gid]));
+  o[gid] = static_cast<T>(quotient(float(x[gid]), float(y[gid])));
 }
 
 template <typename T>
@@ -690,7 +699,7 @@ template <typename X, typename Y, typename O>
     case 0u:  r = a + b; break;
     case 1u:  r = a - b; break;
     case 2u:  r = a * b; break;
-    case 3u:  r = a / b; break;
+    case 3u:  r = quotient(a, b); break;
     case 4u:  r = floored_mod(a, b); break;
     case 5u:  r = fmax(a, b); break;
     case 6u:  r = fmin(a, b); break;
