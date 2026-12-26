@@ -65,16 +65,6 @@ impl From<poem_exec::store::Fault> for Fault {
     }
 }
 
-const STATE_DTYPE: Dtype = Dtype::Bf16;
-
-fn state_dtype(declared: Dtype) -> Dtype {
-    match declared {
-        Dtype::I32 => Dtype::I32,
-        Dtype::Bf16 => Dtype::Bf16,
-        _ => STATE_DTYPE,
-    }
-}
-
 /// The null chunk; the sink is the pool's top chunk ([`Pools::sink_chunk`]),
 /// one past the range the load states (`ChunkFacts::total_chunks`): every
 /// kernel that treats a plane view's last page or block as the sink (the
@@ -453,9 +443,9 @@ fn layout_rows<'a>(
             CacheRow::State {
                 name, slab, dtype, ..
             } => {
-                let elem = elem_bytes(name, state_dtype(*dtype))?;
+                let elem = elem_bytes(name, *dtype)?;
                 let (per, width) = state_block(slab, elem);
-                state[index] = Some((narrow(per), narrow(width), state_dtype(*dtype)));
+                state[index] = Some((narrow(per), narrow(width), *dtype));
             }
         }
     }

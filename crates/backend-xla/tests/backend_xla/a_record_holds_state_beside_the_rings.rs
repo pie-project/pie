@@ -5,7 +5,7 @@
 
 use backend_xla::snapshot::{Bits, pieces};
 use backend_xla::store::kv::Paging;
-use backend_xla::store::layout::{Kind, TARGET_CHUNK};
+use backend_xla::store::layout::{Kind, TARGET_CHUNK, What};
 use backend_xla::store::{layout_of, window_of};
 use engine::chunk::ShapeId;
 use engine::fire::{FoldLen, Lane, LaneRecord, Lineage, RsSnapshot, Step, WindowFold};
@@ -84,4 +84,24 @@ fn a_snapshot_s_pieces_each_fold_their_rows_into_the_rings() {
         ]
     );
     assert_eq!(cut[0].copies, [(ring, 3, 6), (ring, 4, 7), (state, 5, 8)]);
+}
+
+/// A recurrence whose program states its state f32 keeps it f32 between
+/// fires, beside the bf16 taps of its conv.
+#[test]
+fn a_state_rests_at_the_dtype_its_program_states() {
+    let trace = poem_compiler::testing::deployment("nemotron_h(size=nano)-bf16-kv-bf16")
+        .trace(poem_ir::Platform::Xla);
+    let paging = Paging::of(16, 4096, 4, 1).unwrap();
+    let layout = layout_of(&trace, paging, None, TARGET_CHUNK).unwrap();
+    let mut held = Vec::new();
+    for (row, cache) in (0u32..).zip(&trace.caches) {
+        let poem_ir::CacheRow::State { dtype, .. } = cache else {
+            continue;
+        };
+        let (_, plane) = layout.find(What::State { row }).unwrap();
+        assert_eq!(plane.dtype, *dtype);
+        held.push(plane.dtype);
+    }
+    assert!(held.contains(&dtype::Dtype::F32) && held.contains(&dtype::Dtype::Bf16));
 }
