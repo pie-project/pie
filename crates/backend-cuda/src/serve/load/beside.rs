@@ -153,3 +153,9 @@ pub(super) fn staged_beside(inputs: u64, counted: u64, predicates: u64, arenas: 
         .sum::<u64>()
         .saturating_sub(counted)
 }
+
+/// What a span of `bytes` takes past them: the pool's range holds the
+/// activation in whole chunks (`store::chunks`).
+pub(super) fn to_whole_chunk(bytes: u64, chunk: u64) -> u64 {
+    bytes.div_ceil(chunk.max(1)).saturating_mul(chunk.max(1)) - bytes
+}

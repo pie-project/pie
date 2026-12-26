@@ -1800,6 +1800,7 @@ impl Pools {
             })
             .transpose()?;
         Ok(PoolTables {
+            chunk_bytes: self.chunks.layout().chunk_bytes,
             page_tables: self.geometries(),
             ids_a_lane: self.ids_a_lane(),
             kv_planes: self.page_planes().len(),
@@ -2679,6 +2680,8 @@ fn lay(
 /// [`Pools::page_planes`], [`Pools::seatable_pages`], [`rs::Buffers`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolTables {
+    /// The bytes of one of its chunks.
+    pub chunk_bytes: u64,
     /// The page tables a fire stages.
     pub page_tables: usize,
     /// The ids a fire stages a lane for the recurrent rows.
@@ -2723,6 +2726,7 @@ pub fn pool_tables(
     let rs = rs::read(trace, tokens)?.map(|(planes, _)| (tokens, planes.all().len()));
     let seats = |per_chunk: Option<u32>| u64::from(chunks) * u64::from(per_chunk.unwrap_or(0));
     Ok(PoolTables {
+        chunk_bytes: layout.chunk_bytes,
         page_tables: usize::from(layout.list.is_some()) + layout.windows.len(),
         ids_a_lane: (layout.fixed.as_ref()).map_or(1, |fixed| fixed.ids_a_lane().max(1)),
         kv_planes,
