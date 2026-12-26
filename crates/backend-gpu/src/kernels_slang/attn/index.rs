@@ -22,6 +22,9 @@ const Q_ROPE_GROUP: u32 = 32;
 
 const MAX_ROPE_DIM: u32 = 256;
 
+/// The blocks a head's ranking stages in shared memory.
+const MAX_BLOCK_PICKS: u32 = 64;
+
 fn rotated(op: &'static str, rope_dim: u32, head_dim: u32) -> Result<i32, Error> {
     if !rope_dim.is_multiple_of(2) {
         return Err(refuse(
@@ -198,6 +201,8 @@ pub fn block_mean(
     )
 }
 
+/// Each row's `top_k` best of its request's every `ratio`-th cached key, or
+/// (`tokens`) the `ratio` keys each stands for and then those past the last.
 pub fn topk(
     ctx: &Ctx<'_>,
     q: Tensor,
@@ -210,6 +215,7 @@ pub fn topk(
     head_dim: u32,
     top_k: u32,
     ratio: u32,
+    tokens: bool,
     selection: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.index_topk";
@@ -248,7 +254,12 @@ pub fn topk(
             "the index head weights are not one per stated head",
         ));
     }
-    if selection.width != top_k {
+    let budget = if tokens {
+        (u64::from(top_k) + 1) * u64::from(ratio) - 1
+    } else {
+        u64::from(top_k)
+    };
+    if u64::from(selection.width) != budget {
         return Err(refuse(
             OP,
             "the selection this statement allocated is not the budget it stated",
@@ -298,6 +309,89 @@ pub fn topk(
                 stated(OP, top_k)?.arg(),
                 stated(OP, ratio)?.arg(),
                 i32::from(weighted).arg(),
+                i32::from(tokens).arg(),
+            ],
+        ]
+        .concat(),
+    )
+}
+
+/// Each head's `top_k` blocks of `ratio` cached keys, by the best key of
+/// each its query scores, the row's own block always among them; `scores`
+/// holds each head's blocks a row.
+pub fn topk_block_max(
+    ctx: &Ctx<'_>,
+    q: Tensor,
+    keys: &KvPool,
+    positions: Tensor,
+    request_of_token: Tensor,
+    scores: Tensor,
+    heads: u32,
+    head_dim: u32,
+    top_k: u32,
+    ratio: u32,
+    selection: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "attn.index_topk";
+    let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "attn_index_block_max_bf16" });
+    let heads = nonzero(OP, "the head count this ranking states", heads)?;
+    let head_dim = nonzero(OP, "the key width this ranking states", head_dim)?;
+    super::even_lanes(OP, "index key", head_dim)?;
+    let ratio = nonzero(OP, "the block width this ranking states", ratio)?;
+    if keys.page_size <= 0 {
+        return Err(refuse(OP, "the index cache page size is zero"));
+    }
+    pool_pitch(OP, keys, head_dim)?;
+    let rows = nonzero(OP, "rows", selection.rows)?;
+    if q.width != heads.saturating_mul(head_dim)
+        || !(1..=MAX_BLOCK_PICKS).contains(&top_k)
+        || selection.width != heads.saturating_mul(top_k)
+        || selection.dtype != Dtype::I32
+    {
+        return Err(refuse(
+            OP,
+            format!(
+                "{heads} heads {head_dim} wide pick {top_k} blocks each (at most \
+                 {MAX_BLOCK_PICKS}) of a {}-wide query into a {}-wide selection",
+                q.width, selection.width
+            ),
+        ));
+    }
+    let stride = nonzero(OP, "the score slab's blocks a head", scores.width / heads)?;
+    if scores.dtype != Dtype::F32 || scores.rows < rows {
+        return Err(refuse(
+            OP,
+            format!(
+                "the score slab seats {} rows and this ranking launches {rows}",
+                scores.rows
+            ),
+        ));
+    }
+    ctx.fire(
+        Fire::at(INDEX, entry)
+            .groups([rows, heads, 1])
+            .group([K_BLOCK, 1, 1]),
+        &[
+            &[
+                q.arg(),
+                positions.arg(),
+                request_of_token.arg(),
+                keys.page_indices.arg(),
+                keys.page_indptr.arg(),
+                scores.arg_mut(),
+                selection.arg_mut(),
+            ][..],
+            &keys.pool.args(false),
+            &[
+                keys.pool.words.arg(),
+                keys.origin[0].arg(),
+                keys.page_stride[0].arg(),
+                stated(OP, heads)?.arg(),
+                stated(OP, head_dim)?.arg(),
+                keys.page_size.arg(),
+                stated(OP, stride)?.arg(),
+                stated(OP, top_k)?.arg(),
+                stated(OP, ratio)?.arg(),
             ],
         ]
         .concat(),

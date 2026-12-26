@@ -214,18 +214,30 @@ impl Rooms {
             .nodes
             .iter()
             .filter_map(|node| match &node.op {
-                Operation::Attn(Attn::IndexTopk { selection, .. }) => of(*selection),
+                Operation::Attn(Attn::IndexTopk {
+                    selection,
+                    score,
+                    heads,
+                    ratio,
+                    ..
+                }) => {
+                    let keys = u64::from(paging.pages_per_slot) * u64::from(paging.page_size);
+                    // Each head's blocks, or a score a key.
+                    let scored = match score {
+                        poem_ir::IndexScore::BlockMax => {
+                            u64::from(*heads) * keys.div_ceil(u64::from(*ratio).max(1))
+                        }
+                        poem_ir::IndexScore::Pooled | poem_ir::IndexScore::PooledTokens => keys,
+                    };
+                    of(*selection).map(|rect| (u64::from(rect.rows), scored))
+                }
                 _ => None,
             })
-            .map(|rect| u64::from(rect.rows))
-            .max()
-            .filter(|rows| *rows > 0)
-            .and_then(|rows| {
-                let keys = u64::from(paging.pages_per_slot) * u64::from(paging.page_size);
-                (keys > 0).then(|| {
-                    let mut at = 0u64;
-                    Room::lay(&mut at, rows, keys, Dtype::F32)
-                })
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            .filter(|&(rows, scored)| rows > 0 && scored > 0)
+            .map(|(rows, scored)| {
+                let mut at = 0u64;
+                Room::lay(&mut at, rows, scored, Dtype::F32)
             });
 
         let split = trace

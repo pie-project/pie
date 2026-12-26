@@ -665,14 +665,6 @@ impl<B: GpuApi> Run<'_, B> {
                 selected: Some(poem_ir::Blocks { per_head: true, .. }),
                 lse: None,
                 ..
-            }
-            | Attn::IndexTopk {
-                score: IndexScore::BlockMax,
-                ..
-            }
-            | Attn::IndexTopk {
-                score: IndexScore::PooledTokens,
-                ..
             } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             // Bounded replay's floors are DeepSeek-V4.1's, served on CUDA.
             Attn::KvEnds { .. } | Attn::WindowSink { .. } | Attn::ReplayFloor { .. } => {
@@ -1372,7 +1364,7 @@ impl<B: GpuApi> Run<'_, B> {
                 head_dim,
                 top_k,
                 ratio,
-                score: IndexScore::Pooled,
+                score: score @ (IndexScore::Pooled | IndexScore::PooledTokens),
                 selection,
             } => {
                 let Some(scores) = self.index_scores() else {
@@ -1394,9 +1386,49 @@ impl<B: GpuApi> Run<'_, B> {
                     *head_dim,
                     *top_k,
                     *ratio,
+                    *score == IndexScore::PooledTokens,
                     self.tensor(*selection),
                 )
             }
+
+            Attn::IndexTopk {
+                q,
+                weights: None,
+                keys,
+                heads,
+                head_dim,
+                top_k,
+                ratio,
+                score: IndexScore::BlockMax,
+                selection,
+            } => {
+                let Some(scores) = self.index_scores() else {
+                    return Err(crate::kernels_slang::Error::Unsupported {
+                        op: "attn.index_topk",
+                    });
+                };
+                let fire = self.bindings();
+                let (positions, request_of_token) = (fire.positions, fire.tables.request_of_token);
+                crate::kernels_slang::attn::index::topk_block_max(
+                    self.ctx,
+                    self.tensor(*q),
+                    self.pool(*keys),
+                    self.cut_rows(positions),
+                    self.cut_rows(request_of_token),
+                    scores,
+                    *heads,
+                    *head_dim,
+                    *top_k,
+                    *ratio,
+                    self.tensor(*selection),
+                )
+            }
+
+            Attn::IndexTopk {
+                weights: Some(_),
+                score: IndexScore::BlockMax,
+                ..
+            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
 
             Attn::IndexBlockMean {
                 boundary_pos,
