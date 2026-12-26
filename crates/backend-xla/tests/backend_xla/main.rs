@@ -25,6 +25,7 @@ mod a_rung_past_the_context_is_laid_over_lanes_it_holds;
 mod a_sink_xla_does_not_run_is_refused_at_registration;
 mod a_stale_trace_record_is_traced_again;
 mod a_video_program_s_readings_fire;
+mod a_windowed_program_loads_with_few_lanes;
 mod an_adapter_lies_in_its_slots;
 mod an_output_less_run_fences_the_slot_it_read;
 mod common;

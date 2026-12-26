@@ -2981,7 +2981,13 @@ impl Shell {
                         .filter(|r| r.as_ref() == Some(&ring_refs))
                         .count()
                         == 1;
+                    // (what a sizing or a ladder fire writes no lane reads: one
+                    // past the runtime's largest takes the pages again)
+                    let again = self.sizing.is_some() || self.scratch_fire;
                     let mut own = || -> Result<u32> {
+                        if again && !own_grains.is_empty() {
+                            own_taken %= own_grains.len();
+                        }
                         let page = own_grains.get(own_taken).copied().ok_or(Fault::Ceiling {
                             what: "own-row pages of a windowed fire",
                             need: own_taken as u64 + 1,
