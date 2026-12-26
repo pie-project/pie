@@ -11,8 +11,8 @@ use crate::align::Word;
 use crate::request::{Format, Task};
 use serde_json::json;
 
-/// A run of a transcript, and the seconds of the clip it is spoken from and
-/// to.
+/// A run of a transcript, the seconds of the clip it is spoken from and to,
+/// and how the model wrote it, where it says.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Segment {
     pub start: f64,
@@ -22,6 +22,16 @@ pub struct Segment {
     /// The second its window opens at.
     pub seek: f64,
     pub temperature: f32,
+    pub written: Option<Written>,
+}
+
+/// How likely and how repetitive a window's transcript is, and how likely
+/// the window is to hold no speech.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Written {
+    pub avg_logprob: f64,
+    pub compression_ratio: f64,
+    pub no_speech_prob: f64,
 }
 
 /// What the model heard.
@@ -137,7 +147,7 @@ pub fn body(task: Task, format: Format, t: &Transcript) -> (&'static str, Vec<u8
             if t.segments {
                 body["segments"] = (t.segments().iter().enumerate())
                     .map(|(id, cue)| {
-                        json!({
+                        let mut segment = json!({
                             "id": id,
                             "seek": (cue.seek * 100.0).round() as u64,
                             "start": hundredths(cue.start),
@@ -145,7 +155,13 @@ pub fn body(task: Task, format: Format, t: &Transcript) -> (&'static str, Vec<u8
                             "text": cue.text.trim(),
                             "tokens": cue.tokens,
                             "temperature": cue.temperature,
-                        })
+                        });
+                        if let Some(w) = &cue.written {
+                            segment["avg_logprob"] = w.avg_logprob.into();
+                            segment["compression_ratio"] = w.compression_ratio.into();
+                            segment["no_speech_prob"] = w.no_speech_prob.into();
+                        }
+                        segment
                     })
                     .collect();
             }

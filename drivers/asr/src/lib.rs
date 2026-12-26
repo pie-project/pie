@@ -11,7 +11,8 @@
 //! answered in the request's
 //! `response_format` ([`format`]), or streamed as `transcript.text.delta` events where it asks. `serve`
 //! only moves these between the request and the response. A clip past the
-//! longest the model hears is heard a piece at a time ([`cut`]).
+//! longest the model hears is heard a piece at a time ([`cut`]), or, by a
+//! model that times its segments, a window at a time ([`windows`]).
 //!
 //! The route's args: `max_tokens`, the most a pass of a transcript writes
 //! (by default the model's `meta.transcribe.cap`); `chunks_a_pass`, the log-mel
@@ -28,13 +29,14 @@ pub mod format;
 pub mod request;
 pub mod transcriber;
 pub mod transducer;
+pub mod windows;
 
 use compat::ApiError;
 use format::Transcript;
 use inferlet::media::Audio;
 use inferlet::serve::Method;
 use inferlet::{Request, Response};
-use request::{Task, Transcription};
+use request::{Format, Task, Transcription};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -98,7 +100,7 @@ async fn answer(
         ))
     })?;
     let clip = Audio::decode(file).map_err(|why| ApiError::openai(why, Some("file")))?;
-    if ask.task == Task::Translate {
+    if ask.task == Task::Translate && !program.translates() {
         return Err(ApiError::openai(
             "this model transcribes, and does not translate: send it to /v1/audio/transcriptions",
             Some("model"),
@@ -136,6 +138,8 @@ async fn answer(
     let wanted = transcriber::Wanted {
         mode: ask.mode.as_deref(),
         words: ask.words,
+        segments: ask.segments && !matches!(ask.format, Format::Json | Format::Text),
+        task: ask.task,
     };
     let duration = clip.seconds();
     let seed = seed();
@@ -164,6 +168,7 @@ async fn answer(
         let span = cut::Span::bound(program.seated_seconds(&clip), context_bound)?;
         let read = |start: usize, len: usize| clip.samples(start as u32, len as u32);
         let pieces = match &span {
+            _ if program.follows(&clip, wanted) => vec![whole.clone()],
             Some(span) => span.pieces(whole.len(), read)?,
             None => vec![whole.clone()],
         };

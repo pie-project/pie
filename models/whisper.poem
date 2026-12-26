@@ -13,7 +13,8 @@
 # log-mel of the clip padded to 30 seconds, each 30-second window a frame
 # row of bands (`grid`) through the stem's convolutions (`convs`, kernel,
 # stride and padding over the frames), and the decoder's prompt, which
-# names the clip's language or, unsaid, lets the model name it.
+# names the clip's language or, unsaid, lets the model name it, whether it
+# is transcribed or translated into English, and how segments are timed.
 #
 # Its projections are the group `proj`, its token table `table`, which an
 # import to a quantized target keeps at the compute dtype. Norms, the stem
@@ -128,6 +129,17 @@ LANGUAGES = [
     ("jw", "Javanese"),
     ("su", "Sundanese"),
     ("yue", "Cantonese"),
+]
+
+# The tokens no transcript is written of: the speaker tags and the music and
+# annotation marks of `whisper/tokenizer.py`'s `non_speech_tokens`, as each
+# release's `generation_config.json` lists them (`suppress_tokens`).
+NON_SPEECH = [
+    1, 2, 7, 8, 9, 10, 14, 25, 26, 27, 28, 29, 31, 58, 59, 60, 61, 62, 63, 90, 91, 92, 93, 359, 503, 522, 542, 873,
+    893, 902, 918, 922, 931, 1350, 1853, 1982, 2460, 2627, 3246, 3253, 3268, 3536, 3846, 3961, 4183, 4667, 6585, 6647,
+    7273, 9061, 9383, 10428, 10929, 11938, 12033, 12331, 12562, 13793, 14157, 14635, 15265, 15618, 16553, 16604, 18362,
+    18956, 20075, 21675, 22520, 26130, 26161, 26435, 28279, 29464, 31650, 32302, 32470, 36865, 42863, 47425, 49870,
+    50254,
 ]
 
 def languages(ids):
@@ -330,18 +342,24 @@ def whisper(c):
     def precisions(target):
         return {"table": compute(target)}
 
-    prompt = ["<|startoftranscript|>", "{language}", "<|transcribe|>", "<|notimestamps|>"]
+    prompt = ["<|startoftranscript|>", "{language}", "{task}", "<|notimestamps|>"]
+    tasks = {"transcribe": "<|transcribe|>"}
+    if c.translates:
+        tasks["translate"] = "<|translate|>"
+    # The first of the 1501 timestamps that end the vocabulary, the markers
+    # before it.
+    begin = c.tokenizer_vocab - 1501
 
     # Its release's `whisper/decoding.py`: `sample_len =
     # options.sample_len or model.dims.n_text_ctx // 2`, 224 a window.
     cap = c.max_tgt // 2
 
     # The context it serves: a lane holds the encoder's rows (the memory,
-    # `max_src` of a 30 s window) first and the decoder's tokens (its prompt,
-    # the transcript its release caps, and the stop) after them, each token
-    # at its own count in the learned table of `max_target_positions` (448).
+    # `max_src` of a 30 s window) first and the decoder's tokens after them
+    # (what came before the window, the prompt, the transcript and the stop),
+    # as many as its learned table of `max_target_positions` (448) places.
     meta = {
-        "context": c.max_src + len(prompt) + cap + 1,
+        "context": c.max_src + c.max_tgt + 1,
         "audio": {
             "rate": 16000,
             "mels": c.mel_bins,
@@ -354,6 +372,21 @@ def whisper(c):
         },
         "transcribe": {
             "prompt": prompt,
+            "tasks": tasks,
+            "previous": "<|startofprev|>",
+            # `whisper/decoding.py`: a timestamp every 20 ms (two log-mel
+            # frames), the first within a second (`max_initial_timestamp`);
+            # `<|nospeech|>` read after the first marker, and never written,
+            # as the tasks, `<|startoftranscript|>`, `<|startoflm|>`,
+            # `<|startofprev|>` and `<|notimestamps|>` are not.
+            "timestamps": {
+                "off": "<|notimestamps|>",
+                "begin": "<|0.00|>",
+                "frames": 2,
+                "first": 50,
+                "silence": begin - 2,
+                "suppress": NON_SPEECH + [50258] + [begin - i for i in range(1, 7)],
+            },
             "stops": ["<|endoftext|>"],
             "cap": {"most": cap},
             # The tokens its decoder's learned position table indexes, the
@@ -379,6 +412,7 @@ SIZES = {
         max_tgt = 448,
         eps = 1e-5,
         tokenizer_vocab = 51865,
+        translates = True,
     ),
     # Whisper small (`openai/whisper-small`).
     "small": struct(
@@ -393,6 +427,7 @@ SIZES = {
         max_tgt = 448,
         eps = 1e-5,
         tokenizer_vocab = 51865,
+        translates = True,
     ),
     # Whisper large-v3 (`openai/whisper-large-v3`).
     "large_v3": struct(
@@ -407,6 +442,7 @@ SIZES = {
         max_tgt = 448,
         eps = 1e-5,
         tokenizer_vocab = 51866,
+        translates = True,
     ),
     # Whisper large-v3-turbo (`openai/whisper-large-v3-turbo`): large-v3's encoder, four decoder layers.
     "large_v3_turbo": struct(
@@ -421,6 +457,8 @@ SIZES = {
         max_tgt = 448,
         eps = 1e-5,
         tokenizer_vocab = 51866,
+        # Its release: "the `turbo` model is not trained for translation tasks".
+        translates = False,
     ),
 }
 
