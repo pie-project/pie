@@ -1278,6 +1278,59 @@ pub fn naming_clip(
     class: usize,
     patch: Option<[u32; 3]>,
 ) -> [u32; 3] {
+    let mut extent = least_named(trace, classes, class, patch);
+    // Each extent a whole number of its token patch and of every grid the
+    // class reads group bounds at (`GeomKind::GroupIndptrAt`'s `down`), so
+    // of their least common multiple: a clip they do not divide is a fire's
+    // to refuse ([`Feeds::check_clips`]), never the load's to lay.
+    let downs = group_downs(trace, classes, class);
+    for axis in 0..3 {
+        let whole = (downs.iter().map(|down| down[axis]))
+            .chain(patch.map(|patch| patch[axis]))
+            .fold(1, |whole, side| lcm(whole, side.max(1)));
+        extent[axis] = extent[axis].next_multiple_of(whole);
+    }
+    extent
+}
+
+fn lcm(a: u32, b: u32) -> u32 {
+    let gcd = |mut a: u32, mut b: u32| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    a / gcd(a, b).max(1) * b
+}
+
+/// The grids a lane of `class` reads group bounds at, each extent divided by
+/// its `down`.
+#[must_use]
+pub fn group_downs(trace: &Trace, classes: &poem_ir::ClassTable, class: usize) -> Vec<[u32; 3]> {
+    let mut downs = Vec::new();
+    for node in trace.nodes.iter().filter(|node| runs(classes, class, node)) {
+        let mut read = Vec::new();
+        node.op.inputs(&mut read);
+        for value in read {
+            if let Some(Def::Input(RuntimeInput::Geometry {
+                kind: GeomKind::GroupIndptrAt { down, .. },
+            })) = trace.values.get(value.0 as usize).map(|decl| &decl.def)
+                && !downs.contains(down)
+            {
+                downs.push(*down);
+            }
+        }
+    }
+    downs
+}
+
+/// [`naming_clip`]'s clip before it is held to the class's group grids.
+fn least_named(
+    trace: &Trace,
+    classes: &poem_ir::ClassTable,
+    class: usize,
+    patch: Option<[u32; 3]>,
+) -> [u32; 3] {
     if let Some(patch) = patch {
         return reflect_least(trace, classes, class, patch);
     }

@@ -6,6 +6,7 @@ mod a_decoder_over_memory_states_the_context_its_sets_take;
 mod a_lane_class_holds_the_positions_its_table_does;
 mod a_lane_is_told_what_its_classes_run;
 mod a_lane_reads_its_score_planes;
+mod a_naming_clip_is_whole_on_its_group_grids;
 mod a_pass_pooling_whole_lanes_is_never_cut;
 mod a_token_pass_no_fire_cuts_is_stated;
 mod a_whole_pass_s_length_is_each_of_its_statings;

@@ -12825,6 +12825,18 @@ impl<B: Serve> Shell<B> {
             });
         let clip = self.voxel_seat.filter(|_| self.carries_clip(class));
         let boxes: Vec<[u32; 3]> = clip.iter().map(|_| self.naming_box(class)).collect();
+        // A clip whose patches are the class's token rows carries as many
+        // rows as its patches: a clip grown to its grids carries more than
+        // one.
+        let rows = match self.token_patches[class] {
+            Some(p) if !p.contains(&0) => {
+                let patches: u32 = (boxes.iter())
+                    .map(|b| (0..3).map(|k| b[k] / p[k]).product::<u32>())
+                    .sum();
+                rows.max(patches)
+            }
+            _ => rows,
+        };
         let voxels: u64 = boxes
             .iter()
             .map(|b| u64::from(b[0]) * u64::from(b[1]) * u64::from(b[2]))
@@ -12838,8 +12850,13 @@ impl<B: Serve> Shell<B> {
                     .filter(|(input, readers)| input.voxel() && readers.contains(class))
                     .map(|(input, _)| (input.id, zeros(input.row_bytes()))),
             );
+            // A class whose voxel regions read no input of its own (a
+            // UNet's text beside its picture) lays the plan's first.
             if payloads.is_empty() {
-                payloads.push((0, zeros(seat.row_bytes)));
+                payloads.push(match self.voxel_inputs.first() {
+                    Some(input) => (input.id, zeros(input.row_bytes())),
+                    None => (0, zeros(seat.row_bytes)),
+                });
             }
         }
         let mut inputs = Vec::new();
