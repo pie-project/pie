@@ -659,6 +659,7 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
             Filter::Bicubic => still::Filter::Bicubic,
             Filter::Lanczos => still::Filter::Lanczos,
             Filter::BilinearNoAntialias => still::Filter::BilinearNoAntialias,
+            Filter::BicubicNoAntialias => still::Filter::BicubicNoAntialias,
         };
         match self.ctx().table.get(&this)?.resize(width, height, filter) {
             Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),

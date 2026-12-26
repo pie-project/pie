@@ -42,8 +42,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((rgb.into_raw(), width, height))
 }
 
-/// How a picture's pixels are resampled. Every filter but
-/// [`Filter::BilinearNoAntialias`] is Pillow's: its weights over every
+/// How a picture's pixels are resampled. Every filter but the two
+/// `NoAntialias` ones is Pillow's: its weights over every
 /// source pixel a target one covers (so a shrunk picture is antialiased),
 /// held to 22 bits, a pass across and then one down, each rounded to bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +62,9 @@ pub enum Filter {
     /// however many it covers: what shrinks a picture without antialiasing
     /// (torch's `interpolate(mode = "bilinear")`).
     BilinearNoAntialias,
+    /// Cubic (a = -3/4) between the sixteen nearest, the edge repeated past
+    /// it (OpenCV's `INTER_CUBIC`).
+    BicubicNoAntialias,
 }
 
 impl Filter {
@@ -71,7 +74,7 @@ impl Filter {
         match self {
             Filter::Box => 0.5,
             Filter::Bilinear | Filter::Hamming | Filter::BilinearNoAntialias => 1.0,
-            Filter::Bicubic => 2.0,
+            Filter::Bicubic | Filter::BicubicNoAntialias => 2.0,
             Filter::Lanczos => 3.0,
         }
     }
@@ -101,8 +104,9 @@ impl Filter {
                     x.sin() / x * (0.54 + 0.46 * x.cos())
                 }
             }
-            Filter::Bicubic => {
-                let (a, x) = (-0.5, x.abs());
+            Filter::Bicubic | Filter::BicubicNoAntialias => {
+                let a = if self == Filter::Bicubic { -0.5 } else { -0.75 };
+                let x = x.abs();
                 if x < 1.0 {
                     ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
                 } else if x < 2.0 {
@@ -212,8 +216,18 @@ pub fn resize(
     if owed == 0 || target == 0 {
         return Ok(vec![0; target]);
     }
-    if filter == Filter::BilinearNoAntialias {
-        return Ok(unaliased(rgb, width, height, target_width, target_height));
+    if matches!(
+        filter,
+        Filter::BilinearNoAntialias | Filter::BicubicNoAntialias
+    ) {
+        return Ok(unaliased(
+            rgb,
+            width,
+            height,
+            target_width,
+            target_height,
+            filter,
+        ));
     }
     // Across, then down, each pass rounded to bytes, as Pillow resizes: what
     // overshoots at a hard edge is cut off before the second pass reads it.
@@ -254,23 +268,27 @@ pub fn resize(
     Ok(out)
 }
 
-/// [`Filter::BilinearNoAntialias`]: each target pixel between the four
-/// source pixels about its center.
+/// A `NoAntialias` filter: each target pixel between the source pixels
+/// about its center, two or four a side.
 fn unaliased(
     rgb: &[u8],
     width: u32,
     height: u32,
     target_width: u32,
     target_height: u32,
+    filter: Filter,
 ) -> Vec<u8> {
-    let (rows, cols) = (nearest(height, target_height), nearest(width, target_width));
+    let (rows, cols) = (
+        nearest(height, target_height, filter),
+        nearest(width, target_width, filter),
+    );
     let at = |y: usize, x: usize, c: usize| f32::from(rgb[(y * width as usize + x) * 3 + c]);
     let mut out = Vec::with_capacity(rows.len() * cols.len() * 3);
-    for &(y0, y1, fy) in &rows {
-        for &(x0, x1, fx) in &cols {
+    for row in &rows {
+        for col in &cols {
             for c in 0..3 {
-                let across = |y| at(y, x0, c) * (1.0 - fx) + at(y, x1, c) * fx;
-                let v = across(y0) * (1.0 - fy) + across(y1) * fy;
+                let across = |y| col.iter().map(|&(x, w)| at(y, x, c) * w).sum::<f32>();
+                let v: f32 = row.iter().map(|&(y, w)| across(y) * w).sum();
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 out.push(v.round().clamp(0.0, 255.0) as u8);
             }
@@ -381,18 +399,29 @@ pub fn mirror(
     Ok(out)
 }
 
-/// For each of `to` pixels along a side, the two of `from` about its center
-/// and how far it lies from the first to the second.
-fn nearest(from: u32, to: u32) -> Vec<(usize, usize, f32)> {
+/// For each of `to` pixels along a side, those of `from` about its center
+/// that `filter` reads, two or four, and each one's weight; past an edge,
+/// the edge's again.
+fn nearest(from: u32, to: u32, filter: Filter) -> Vec<Vec<(usize, f32)>> {
     let scale = f64::from(from) / f64::from(to);
+    #[allow(clippy::cast_possible_truncation)]
+    let reach = filter.support() as i64;
     (0..to)
         .map(|i| {
-            let center = ((f64::from(i) + 0.5) * scale - 0.5).max(0.0);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let first = (center as usize).min(from as usize - 1);
+            let center = (f64::from(i) + 0.5) * scale - 0.5;
             #[allow(clippy::cast_possible_truncation)]
-            let past = (center - first as f64) as f32;
-            (first, (first + 1).min(from as usize - 1), past)
+            let first = center.floor() as i64;
+            (first + 1 - reach..=first + reach)
+                .map(|x| {
+                    let held = x.clamp(0, i64::from(from) - 1);
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        clippy::cast_precision_loss
+                    )]
+                    (held as usize, filter.weight(center - x as f64) as f32)
+                })
+                .collect()
         })
         .collect()
 }
@@ -413,6 +442,7 @@ mod tests {
     fn still_every_case() {
         a_png_decodes_back_to_the_pixels_it_encoded();
         a_covering_resize_is_pillow_s_to_the_byte();
+        a_cubic_resize_without_antialiasing_is_opencv_s();
         a_crop_cuts_within_and_pads_past_the_picture();
         a_mirrored_canvas_reads_the_picture_as_numpy_pads_it();
         jpeg_and_webp_carry_the_same_picture();
@@ -463,6 +493,23 @@ mod tests {
         ];
         assert_eq!(red(Filter::Bicubic), bicubic.map(Vec::from));
         assert_eq!(red(Filter::Lanczos), lanczos.map(Vec::from));
+    }
+
+    /// `cv2.resize` of a 5 x 7 pattern to 3 x 4, in floats, rounded after.
+    fn a_cubic_resize_without_antialiasing_is_opencv_s() {
+        let pattern: Vec<u8> = (0..5u32)
+            .flat_map(|y| (0..7u32).map(move |x| (y, x)))
+            .flat_map(|(y, x)| {
+                let third = if (x + y) % 5 == 0 { 255 } else { 0 };
+                [(x * 37 + y * 91) as u8, (x * x * 5 + y * 17) as u8, third]
+            })
+            .collect();
+        let want = [
+            34, 5, 112, 119, 28, 0, 186, 78, 77, 148, 168, 68, 210, 35, 0, 0, 57, 29, 68, 107, 29,
+            137, 197, 0, 80, 64, 68, 167, 87, 77, 69, 137, 0, 120, 227, 112,
+        ];
+        let got = resize(&pattern, 7, 5, 4, 3, Filter::BicubicNoAntialias).expect("resizes");
+        assert_eq!(got, want);
     }
 
     /// A window over a picture: what it covers is the picture's, what it
