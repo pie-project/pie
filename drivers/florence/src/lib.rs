@@ -210,12 +210,12 @@ impl Florence {
         let mut tokens = vec![pad; run];
         tokens.extend_from_slice(&text);
 
-        // The encoder's rows fill a set of their own, the decoder's tokens
-        // another: a prompt past one is refused, an answer that fills one ends.
-        inferlet::step::prompt_fits(tokens.len())?;
+        // A lane holds the encoder's rows, then the decoder's tokens: a
+        // prompt past the table it is read by is refused, an answer stops
+        // where the context or the table does.
         let most = max_tokens
             .saturating_sub(1)
-            .min(inferlet::step::answer_room(2)?)
+            .min(self.attending.answer_room(tokens.len(), 2)?)
             .min(self.attending.room(tokens.len(), 2)?);
         let memory = self.encode(&tokens, &image, &pipe).await?;
         let seated = self.attending.seat(&memory, most as u32 + 2, pad)?;
