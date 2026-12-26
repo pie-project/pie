@@ -58,6 +58,13 @@ impl Turn {
         self.freq[axis][hi] = freq;
     }
 
+    /// Turns `lo` and `hi` each by its own angle, `pos[axis] · freq[0]` and
+    /// `pos[axis] · freq[1]`.
+    pub(crate) fn pair_apart(&mut self, lo: usize, hi: usize, axis: usize, freq: [f32; 2]) {
+        self.pair(lo, hi, axis, freq[0]);
+        self.freq[axis][hi] = freq[1];
+    }
+
     /// A pair the table names but leaves unturned (a ladder's identity pad).
     pub(crate) fn still(&mut self, lo: usize, hi: usize) {
         self.partner[lo] = hi as i64;

@@ -441,6 +441,7 @@ pub enum RopeForm {
     Neox,
     Split,
     SplitLadder,
+    InterleavedTiled,
 }
 
 /// `thetas[axis]^e` as the Metal kernel takes it, `exp(e·ln(base))`.
@@ -453,7 +454,9 @@ fn theta_pow(base: f32, e: f32) -> f32 {
 /// `dims[a]` channels of the `rotary_dim` prefix of each head in order, pair
 /// `within` of axis `a` turning at `theta_a^(-2·within/dims[a])` —
 /// interleaved `(c + 2j, c + 2j + 1)`, neox `(angle, angle + r/2)`, split
-/// `(c + j, c + dims[a]/2 + j)`. `SplitLadder` walks the whole row's
+/// `(c + j, c + dims[a]/2 + j)`. `InterleavedTiled` pairs as the interleaved
+/// do, and each column `k` of an axis turns at the angle of `k mod dims[a]/2`,
+/// a pair's two at two angles. `SplitLadder` walks the whole row's
 /// `heads · r/2` angles: the first `(heads·r − Σdims)/2` stay put, then the
 /// axes take them round-robin at `theta_a^(f/(dims[a]/2 − 1))`. Columns past
 /// the rotary prefix are copied. Reference: kernels-metal `rope_axes`.
@@ -565,18 +568,21 @@ pub fn rope_axes(
                 axis += 1;
             }
             let within = angle - first_angle;
-            let f = theta_pow(thetas[axis], -2.0 * within as f32 / dims[axis] as f32);
+            let half = (dims[axis] / 2) as usize;
+            let freq =
+                |j: usize| theta_pow(thetas[axis], -2.0 * (j % half) as f32 / dims[axis] as f32);
             let (lo, hi) = match form {
-                RopeForm::Interleaved => {
+                RopeForm::Interleaved | RopeForm::InterleavedTiled => {
                     (first_channel + 2 * within, first_channel + 2 * within + 1)
                 }
                 RopeForm::Neox => (angle, angle + angles),
-                _ => (
-                    first_channel + within,
-                    first_channel + (dims[axis] / 2) as usize + within,
-                ),
+                _ => (first_channel + within, first_channel + half + within),
             };
-            t.pair(lo, hi, axis, f);
+            if form == RopeForm::InterleavedTiled {
+                t.pair_apart(lo, hi, axis, [freq(2 * within), freq(2 * within + 1)]);
+            } else {
+                t.pair(lo, hi, axis, freq(within));
+            }
         }
         t
     };
