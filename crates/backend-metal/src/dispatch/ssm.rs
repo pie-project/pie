@@ -86,15 +86,6 @@ impl Run<'_> {
                     snaps,
                 )
             }
-            // The committed walk's conv takes no bias.
-            Ssm::CausalConv1d {
-                bias: Some(_), x, ..
-            } if self.rs_buffers(*x) => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
-            }
-            Ssm::Mamba2 { .. } if self.rs_seat().is_some() => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
-            }
             Ssm::Mamba2 {
                 xbc,
                 dt,
@@ -111,7 +102,8 @@ impl Run<'_> {
                 y,
             } => {
                 let snaps = self.rs_snapshots(*state)?;
-                if snaps.is_none() {
+                let seat = self.rs_seat();
+                if snaps.is_none() && seat.is_none() {
                     let chunked = !self.is_step_window();
                     let lanes = if chunked { self.ssm_lanes()? } else { 0 };
                     if self.try_ssm_primitive(
@@ -149,6 +141,16 @@ impl Run<'_> {
                     heads: *heads,
                     groups: *groups,
                 };
+                if let Some(seat) = seat {
+                    return self.mamba2_committed(
+                        &seat,
+                        (*xbc, *dt),
+                        self.tensor(*z)?,
+                        m,
+                        (*state, *state_dim),
+                        self.tensor(*y)?,
+                    );
+                }
                 let (dt, z, y) = (self.tensor(*dt), self.tensor(*z), self.tensor(*y));
                 if self.is_step_window() && snaps.is_none() {
                     return ssm::mamba2(
@@ -177,6 +179,7 @@ impl Run<'_> {
             Ssm::CausalConv1d {
                 x,
                 weight,
+                bias,
                 state,
                 coeff: None,
                 conv_width,
@@ -189,6 +192,7 @@ impl Run<'_> {
                 let conv = crate::rs::Convolved {
                     x: *x,
                     weight: self.tensor(*weight)?,
+                    bias: bias.map(|bias| self.tensor(bias)).transpose()?,
                     state: *state,
                     conv_width: *conv_width,
                     dilation: *dilation,
@@ -838,6 +842,65 @@ impl crate::run::Run<'_> {
         self.rs_scatter(OP, seat, keys_plane, planes.keys)?;
         self.rs_scatter(OP, seat, u_plane, planes.u)?;
         self.rs_land(OP, seat, ext_y, y)
+    }
+
+    /// Mamba-2 over a buffering fire's extended rows: each lane's carried
+    /// rows re-stepped from their convolved input and buffered step sizes
+    /// ahead of its own.
+    fn mamba2_committed(
+        &self,
+        seat: &crate::rs::Seat,
+        (xbc, dt): (poem_ir::ValueId, poem_ir::ValueId),
+        z: crate::kernels_metal::Tensor,
+        m: ssm::Mamba2,
+        (state, state_dim): (poem_ir::ValueId, u32),
+        y: crate::kernels_metal::Tensor,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        const OP: &str = "ssm.mamba2_committed";
+        let failed = |detail: String| crate::kernels_metal::Error::Backend { op: OP, detail };
+        let plane = seat.layout.in_of.get(&xbc.0).copied().ok_or_else(|| {
+            failed(format!(
+                "value {} keeps no plane in this load's rs buffer",
+                xbc.0
+            ))
+        })?;
+        let ext_xbc = self.rs_ext_of(OP, seat, xbc)?;
+        let ext_dt = self.rs_extend(OP, seat, dt)?;
+        // The beam groups' folds first: each group's state takes the rows
+        // its beams share before any of its lanes reads it.
+        if let Some(folds) = seat.folds {
+            let paged = |id| {
+                seat.paged(self.handles(), id).ok_or_else(|| {
+                    failed("a beam group folds rows it reads through no page table".to_string())
+                })
+            };
+            ssm::mamba2_group_fold(
+                self.ctx(),
+                folds,
+                self.window_lanes()?,
+                self.rs_committed(seat, state)?.slots,
+                [paged(xbc)?, paged(dt)?],
+                m,
+                &self.recurrent(state)?,
+                y.width.checked_div(m.heads).unwrap_or(0),
+            )?;
+        }
+        let xb = seat.plane(plane);
+        ssm::mamba2_committed(
+            self.ctx(),
+            ext_xbc,
+            self.qo_indptr()?,
+            &self.rs_committed(seat, state)?,
+            ext_dt,
+            z,
+            m,
+            &self.recurrent(state)?,
+            state_dim,
+            y,
+            xb,
+            self.rs_snapshots(state)?,
+        )?;
+        self.rs_scatter(OP, seat, plane, xb)
     }
 
     /// The carried scan ([`ssm::gated_delta_carried`]) over the window's

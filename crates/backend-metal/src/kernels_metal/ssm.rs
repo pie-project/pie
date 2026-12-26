@@ -1511,6 +1511,130 @@ pub fn mamba2_chunked(
     m.norm(ctx, y)
 }
 
+/// Mamba-2 over a buffering fire's extended rows (`xbc` and `dt`; `z` and
+/// `y` the fire's own): the state stored as it stands after each lane's
+/// commit and as of each of `snapshots`' rows, each own row's convolved
+/// `x | B` landed in `xb` at its own row, for the fire to scatter into its
+/// buffer; then the group norm.
+#[allow(clippy::too_many_arguments)]
+pub fn mamba2_committed(
+    ctx: &Ctx<'_>,
+    xbc: Tensor,
+    indptr: Tensor,
+    committed: &Committed,
+    dt: Tensor,
+    z: Tensor,
+    m: Mamba2,
+    state: &RecurrentPool,
+    state_dim: u32,
+    y: Tensor,
+    xb: Tensor,
+    snapshots: Option<Snapshots>,
+) -> Result<(), Error> {
+    const OP: &str = "ssm.mamba2_committed";
+    let head_dim = m.check(OP, xbc, dt, z, y, state_dim)?;
+    if xb.dtype != Dtype::Bf16 || xb.width != xbc.width - m.groups * state_dim {
+        return Err(refuse(
+            OP,
+            format!(
+                "a plane of {} {:?} a row, where Mamba-2 keeps its {} bf16 `x | B`",
+                xb.width,
+                xb.dtype,
+                xbc.width - m.groups * state_dim
+            ),
+        ));
+    }
+    let lanes = committed_lanes(OP, indptr)?;
+    let [snaps, lane0] = snapshot_args(ctx, OP, snapshots)?;
+    ctx.fire(
+        Fire::at(
+            "ssm/mamba2.metal",
+            match head_dim {
+                64 => "mamba2_committed_p64_bfloat16",
+                _ => "mamba2_committed_p80_bfloat16",
+            },
+        )
+        .apply(Grid::of(
+            [4 * head_dim, m.heads, lanes],
+            [4 * head_dim, 1, 1],
+        )),
+        &[
+            xbc.arg(),
+            indptr.arg(),
+            committed.replay.arg(),
+            committed.commit.arg(),
+            committed.slots.arg(),
+            stated(OP, committed.lane0)?.arg(),
+            dt.arg(),
+            z.arg(),
+            m.a_log.arg(),
+            m.dt_bias.arg(),
+            m.d.arg(),
+            state.state.arg_mut(),
+            y.arg_mut(),
+            xb.arg_mut(),
+            stated(OP, m.heads)?.arg(),
+            stated(OP, m.groups)?.arg(),
+            snaps,
+            lane0,
+            state.segments.arg(),
+        ],
+    )?;
+    m.norm(ctx, y)
+}
+
+/// Each beam group's Mamba-2 fold before the layer's step: the rows every
+/// live beam shares, read through the group's first lane's page table row
+/// from its buffered `x | B` and `dt`, for the groups whose lane lies in this
+/// window (`lane0`, `lanes`).
+#[allow(clippy::too_many_arguments)]
+pub fn mamba2_group_fold(
+    ctx: &Ctx<'_>,
+    folds: GroupFolds,
+    (lane0, lanes): (u32, u32),
+    slots: Tensor,
+    [xb, dt]: [Paged; 2],
+    m: Mamba2,
+    state: &RecurrentPool,
+    head_dim: u32,
+) -> Result<(), Error> {
+    const OP: &str = "ssm.mamba2_group_fold";
+    if folds.count == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        Fire::at(
+            "ssm/mamba2.metal",
+            match head_dim {
+                64 => "mamba2_group_fold_p64_bfloat16",
+                80 => "mamba2_group_fold_p80_bfloat16",
+                _ => return Err(refuse(OP, format!("a head of {head_dim}, not 64 or 80"))),
+            },
+        )
+        .apply(Grid::of([4 * head_dim, m.heads, 1], [4 * head_dim, 1, 1])),
+        &[
+            folds.table.arg(),
+            stated(OP, lane0)?.arg(),
+            stated(OP, lanes)?.arg(),
+            slots.arg(),
+            m.a_log.arg(),
+            m.dt_bias.arg(),
+            state.state.arg_mut(),
+            stated(OP, m.heads)?.arg(),
+            stated(OP, m.groups)?.arg(),
+            xb.slab.arg_mut(),
+            xb.pages.arg(),
+            xb.page_tokens.arg(),
+            xb.page_bytes.arg(),
+            xb.row_bytes.arg(),
+            dt.slab.arg_mut(),
+            dt.row_bytes.arg(),
+            state.segments.arg(),
+            xb.page_ints.arg(),
+        ],
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Committed {
     pub replay: Tensor,
@@ -1559,6 +1683,7 @@ pub fn causal_conv1d_committed(
     indptr: Tensor,
     committed: &Committed,
     weight: Tensor,
+    bias: Option<Tensor>,
     state: &RecurrentPool,
     conv_width: u32,
     dilation: u32,
@@ -1566,7 +1691,7 @@ pub fn causal_conv1d_committed(
     y: Tensor,
 ) -> Result<(), Error> {
     causal_conv1d_committed_landing(
-        ctx, x, indptr, committed, weight, state, conv_width, dilation, epilogue, y, None,
+        ctx, x, indptr, committed, weight, bias, state, conv_width, dilation, epilogue, y, None,
     )
 }
 
@@ -1579,6 +1704,7 @@ pub fn causal_conv1d_committed_landing(
     indptr: Tensor,
     committed: &Committed,
     weight: Tensor,
+    bias: Option<Tensor>,
     state: &RecurrentPool,
     conv_width: u32,
     dilation: u32,
@@ -1623,6 +1749,8 @@ pub fn causal_conv1d_committed_landing(
             lane0,
             state.segments.arg(),
             conv_epilogue(epilogue).arg(),
+            conv_bias(ctx, bias)?,
+            i32::from(bias.is_some()).arg(),
         ],
     )
 }
@@ -1783,7 +1911,7 @@ fn short_record_floats(k_heads: u32, v_heads: u32) -> u64 {
 /// per-head table's prepass. A load that buffers recurrent rows builds them
 /// before ready, a beam's long carry being one its warm walk does not reach.
 #[must_use]
-pub fn carried_pipelines() -> [Fire; 11] {
+pub fn carried_pipelines() -> [Fire; 13] {
     [
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_short_bfloat16_s_8_v_4"),
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_prep_bfloat16"),
@@ -1796,6 +1924,8 @@ pub fn carried_pipelines() -> [Fire; 11] {
         Fire::at(GDN_SCAN_FILE, "gated_delta_group_fold_bfloat16"),
         Fire::at("ssm/conv1d.metal", "causal_conv1d_group_fold_bfloat16"),
         Fire::at("ssm/gated_delta.metal", "gdn_product_group_fold_bfloat16"),
+        Fire::at("ssm/mamba2.metal", "mamba2_group_fold_p64_bfloat16"),
+        Fire::at("ssm/mamba2.metal", "mamba2_group_fold_p80_bfloat16"),
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_bfloat16_s_8_v_2"),
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_bfloat16_s_8_v_16"),
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_dots_bfloat16"),
@@ -2673,6 +2803,7 @@ pub fn causal_conv1d_verify(
     indptr: Tensor,
     committed: &Committed,
     weight: Tensor,
+    bias: Option<Tensor>,
     state: &RecurrentPool,
     conv_width: u32,
     dilation: u32,
@@ -2707,7 +2838,7 @@ pub fn causal_conv1d_verify(
     let lanes = committed_lanes(OP, indptr)?;
     // A decode window through a page table: a thread a channel, as the
     // prompt conv (`causal_conv1d_carried`).
-    if let (true, Some(paged), None) = (own_only, paged, snapshots.as_ref()) {
+    if let (true, Some(paged), None, None) = (own_only, paged, snapshots.as_ref(), bias) {
         return ctx.fire(
             Fire::at("ssm/conv1d.metal", "causal_conv1d_carried_bfloat16").apply(Grid::of(
                 [channels, lanes, 1],
@@ -2790,6 +2921,8 @@ pub fn causal_conv1d_verify(
             i32::from(own_only).arg(),
             committed.ext_replay.arg(),
             conv_epilogue(epilogue).arg(),
+            conv_bias(ctx, bias)?,
+            i32::from(bias.is_some()).arg(),
         ],
     )
 }

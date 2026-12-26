@@ -322,6 +322,8 @@ template <typename T>
     const constant int& snap_lane0 [[buffer(14)]],
     const device ulong* map        [[buffer(15)]],
     const constant int& epilogue   [[buffer(16)]],
+    const device T* bias           [[buffer(17)]],
+    const constant int& has_bias   [[buffer(18)]],
     uint2 pos [[thread_position_in_grid]]) {
   const int c = int(pos.x);
   const int r = int(pos.y);
@@ -353,8 +355,9 @@ template <typename T>
   const size_t pcol = piece.col;
   const size_t tap0 = size_t(c) * taps;
 
+  const float bias_v = has_bias != 0 ? float(bias[c]) : 0.0f;
   for (int t = 0; t < span; ++t) {
-    float acc = 0.0f;
+    float acc = bias_v;
     for (int k = 0; k < width; ++k) {
       const int src = t - (width - 1 - k) * dil;
       const float tap = (src < 0)
@@ -411,7 +414,8 @@ template <typename T>
       const device itype*, const device float*, device float*,          \
       device itype*, const constant int&, const constant int&,          \
       const constant int&, const device int*, const constant int&,      \
-      const device ulong*, const constant int&, uint2);
+      const device ulong*, const constant int&, const device itype*,    \
+      const constant int&, uint2);
 
 instantiate_causal_conv1d_committed(bfloat16, bfloat)
 
@@ -475,6 +479,8 @@ template <typename T>
     const constant int& own_only   [[buffer(23)]],
     const device int* ext_replay   [[buffer(24)]],
     const constant int& epilogue   [[buffer(25)]],
+    const device T* bias           [[buffer(26)]],
+    const constant int& has_bias   [[buffer(27)]],
     uint3 pos [[thread_position_in_grid]],
     uint3 at [[thread_position_in_threadgroup]],
     uint3 shape [[threads_per_threadgroup]]) {
@@ -552,9 +558,12 @@ template <typename T>
     }
     // A lane that takes no extended carried rows (a compact decode lane)
     // makes its own rows' outputs alone, as a carried window's do.
+    const float4 bias_v = has_bias != 0
+        ? float4(*reinterpret_cast<const device vec<T, 4>*>(bias + col))
+        : float4(0.0f);
     const bool own_rows = own_only != 0 || ext_replay[lane0 + r] < rep;
     for (int t = (own_rows ? rep : 0) + first; t < span; t += rows) {
-      float4 acc = 0.0f;
+      float4 acc = bias_v;
       for (int k = 0; k < width; ++k) {
         const float4 in = tap(t - (width - 1 - k) * dil);
         acc.x += in.x * w[k].x;
@@ -618,7 +627,8 @@ template <typename T>
       const constant int&, device uchar*, const device int*,            \
       const constant uint&, const constant uint&, const constant uint&, \
       const constant int&, const device ulong*, const constant int&,    \
-      const device int*, const constant int&, uint3, uint3, uint3);
+      const device int*, const constant int&, const device itype*,      \
+      const constant int&, uint3, uint3, uint3);
 
 instantiate_causal_conv1d_verify(bfloat16, bfloat)
 

@@ -358,6 +358,7 @@ fn a_prompt_scan_lands_its_snapshots() {
                 ext_replay: gpu.ints(&[0], Dtype::I32),
             },
             weight,
+            None,
             &conv_pool(5, T),
             WIDTH,
             1,

@@ -72,6 +72,7 @@ mod buffered_rows_go_through_the_page_table;
 mod common;
 mod each_stream_s_clips_lie_in_their_own_boxes;
 mod every_unit_compiles;
+mod mamba2_replays_its_buffered_rows;
 mod mma_attention_matches_fp64;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;

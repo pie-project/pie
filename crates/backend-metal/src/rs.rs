@@ -38,7 +38,16 @@ pub enum Role {
     /// A gated delta product's row corrected values `u` (f32, `householder`
     /// a value head): what a beam group's fold adds.
     ProductU,
+    /// A Mamba-2 row's step sizes (bf16, a head each).
+    Mamba2Dt,
+    /// A Mamba-2 row's convolved `x | B` (bf16): what a beam group's fold
+    /// steps the state by.
+    Mamba2Xb,
 }
+
+/// Whether a Mamba-2 layer's rows are buffered and replayed, as the chunk
+/// plan lays them.
+const RS_MAMBA2: bool = poem_compiler::chunk::ChunkProfile::ON_DEVICE_METAL.rs_mamba2;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Plane {
@@ -111,9 +120,10 @@ pub fn scratch_rows(own: u32, carried: u32) -> u32 {
 #[must_use]
 pub fn compact(trace: &Trace) -> bool {
     use poem_ir::Operands;
-    let buffered: std::collections::HashSet<u32> = poem_compiler::rs::buffered_convs(trace, false)
-        .map(|conv| conv.y.0)
-        .collect();
+    let buffered: std::collections::HashSet<u32> =
+        poem_compiler::rs::buffered_convs(trace, RS_MAMBA2)
+            .map(|conv| conv.y.0)
+            .collect();
     let mut reads = Vec::new();
     let mut any = false;
     let paged = trace.nodes.iter().all(|node| {
@@ -347,10 +357,9 @@ impl Layout {
             };
 
         // The convs the rs buffer covers, by their output: the chunk plan's
-        // rule (`poem_compiler::rs::buffered_convs`), not a mirror of it. This
-        // engine replays no Mamba-2 layer, so a Mamba-2 conv commits with it.
+        // rule (`poem_compiler::rs::buffered_convs`), not a mirror of it.
         let deferred: std::collections::HashSet<u32> =
-            poem_compiler::rs::buffered_convs(trace, false)
+            poem_compiler::rs::buffered_convs(trace, RS_MAMBA2)
                 .map(|conv| conv.y.0)
                 .collect();
         for node in &trace.nodes {
@@ -421,6 +430,25 @@ impl Layout {
                             *v_heads, *k_dim, *v_dim,
                         ));
                     }
+                }
+                Operation::Ssm(Ssm::Mamba2 {
+                    xbc,
+                    dt,
+                    groups,
+                    state_dim,
+                    state,
+                    ..
+                }) if deferred.contains(&xbc.0) => {
+                    let cache = cache_of(trace, *state)?;
+                    let xb = row_of(trace, *xbc)?.0 - groups * state_dim;
+                    plane(&mut layout, cache, Role::Mamba2Dt, *dt, None)?;
+                    plane(
+                        &mut layout,
+                        cache,
+                        Role::Mamba2Xb,
+                        *xbc,
+                        Some((xb, Dtype::Bf16, u64::from(xb) * 2)),
+                    )?;
                 }
                 Operation::Ssm(Ssm::Kda {
                     f,
@@ -913,6 +941,7 @@ pub struct Seat {
 pub struct Convolved {
     pub x: ValueId,
     pub weight: Tensor,
+    pub bias: Option<Tensor>,
     pub state: ValueId,
     pub conv_width: u32,
     pub dilation: u32,
