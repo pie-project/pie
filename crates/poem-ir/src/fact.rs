@@ -158,6 +158,11 @@ pub struct Facts {
     /// [`Self::default_pass`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_rows: Option<u32>,
+    /// The rows of that fire at each length a guest may cut it to (a clip's
+    /// frames, on its program's grid), ascending, [`Self::fire_rows`] the
+    /// last; empty where no guest cuts it to a length.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_rows: Vec<u32>,
     /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
     #[serde(default)]
     pub scalar_axes: Vec<ScalarAxis>,
