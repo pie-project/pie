@@ -8,7 +8,9 @@
 //! 16 lanes, 32 on WGSL), a request straddling a tile, and walked a row a
 //! workgroup (the few-rows arm), with and without its LSE, its second
 //! request masked past a boundary; and that tile over keys each row states,
-//! past its own among them, or its last key alone.
+//! past its own among them, or its last key alone; and the tile and the walk
+//! with a learned bias on the scores of the nearest keys, a late row's scores
+//! grown.
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::attn::sdpa;
@@ -167,7 +169,14 @@ fn selected(b: &Batch, sel: &[i32]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// Each row's attention over `keys[r]`, and its base-2 LSE.
+/// The distances a biased form's bias covers, and the keys its scores grow
+/// past.
+const EXTENT: usize = 9;
+const LOG_FLOOR: u32 = 12;
+const LOG_ALPHA: f32 = 0.5;
+
+/// Each row's attention over `keys[r]`, and its base-2 LSE; `bias` is
+/// `EXTENT` a head a row.
 fn reference(
     b: &Batch,
     keys: &[Vec<usize>],
@@ -176,6 +185,7 @@ fn reference(
     v: &[f64],
     hd: usize,
     scale: f64,
+    bias: Option<&[f32]>,
 ) -> (Vec<f64>, Vec<f64>) {
     let rows = b.positions.len();
     let mut o = vec![0.0; rows * QH * hd];
@@ -188,11 +198,17 @@ fn reference(
             let s: Vec<f64> = keys[r]
                 .iter()
                 .map(|&kp| {
-                    qv.iter()
-                        .zip(&k[at(kp)..][..hd])
+                    let dot = (qv.iter().zip(&k[at(kp)..][..hd]))
                         .map(|(a, c)| a * c)
-                        .sum::<f64>()
-                        * scale
+                        .sum::<f64>();
+                    let Some(bias) = bias else {
+                        return dot * scale;
+                    };
+                    let pos = b.positions[r] as usize;
+                    let near = (bias[(r * QH + h) * EXTENT..][..EXTENT]).get(pos - kp);
+                    let past = ((pos + 1) as f64 / f64::from(LOG_FLOOR)).max(1.0);
+                    (dot * scale + near.map_or(0.0, |x| f64::from(*x)))
+                        * (1.0 + f64::from(LOG_ALPHA) * past.ln())
                 })
                 .collect();
             let top = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -219,6 +235,9 @@ enum Form {
     Split,
     Selected,
     Tiled,
+    /// The walk and the tile with a relative bias.
+    BiasedDecode,
+    BiasedTiled,
     /// The tile over stated keys, at most so many past a row's own.
     Stated(Option<u32>),
     /// The tile over each row's last key.
@@ -354,7 +373,26 @@ fn paged_attention_answers_the_reference() {
             // Two i32 a row.
             let sb = gpu.up_i32(&spans(batch));
             let lb = gpu.up_i32(&lasts(batch));
-            let forms: &[Form] = if prefilling {
+            let near: Vec<f32> = (0..rows * QH * EXTENT)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+                .collect();
+            let bias = sdpa::Bias {
+                rows: t(gpu.up_f32(&near), rows, QH * EXTENT, Dtype::F32),
+                extent: EXTENT as u32,
+                log_floor: LOG_FLOOR,
+                log_alpha: LOG_ALPHA,
+            };
+            let forms: &[Form] = if prefilling && hd == 128 {
+                &[
+                    Form::Tiled,
+                    Form::Decode,
+                    Form::Stated(None),
+                    Form::Stated(Some(4)),
+                    Form::Last,
+                    Form::BiasedTiled,
+                    Form::BiasedDecode,
+                ]
+            } else if prefilling {
                 &[
                     Form::Tiled,
                     Form::Decode,
@@ -377,27 +415,39 @@ fn paged_attention_answers_the_reference() {
                         Form::Last => to_last(batch, window),
                         _ => causal(batch, window),
                     };
-                    let (want_o, want_l) = reference(batch, &keys, &qr, &kr, &vr, hd, scale);
+                    let biased = matches!(form, Form::BiasedDecode | Form::BiasedTiled);
+                    let (want_o, want_l) = reference(
+                        batch,
+                        &keys,
+                        &qr,
+                        &kr,
+                        &vr,
+                        hd,
+                        scale,
+                        biased.then_some(&near),
+                    );
                     let win = window.map(|w| w as u32);
                     let shape = format!("{what} {form:?} d {hd} window {window:?}");
 
-                    let tactics: &[(bool, u32, u32, u32)] =
-                        if matches!(form, Form::Tiled | Form::Stated(_) | Form::Last) {
-                            &[
-                                (false, 256, 32, 32),
-                                (false, 256, 16, 32),
-                                (false, 256, 8, 32),
-                                (false, 256, 16, 16),
-                                (true, 256, 16, 16),
-                            ]
-                        } else {
-                            &[
-                                (true, 256, 32, 32),
-                                (true, 128, 32, 32),
-                                (false, 256, 32, 32),
-                                (false, 128, 32, 32),
-                            ]
-                        };
+                    let tactics: &[(bool, u32, u32, u32)] = if matches!(
+                        form,
+                        Form::Tiled | Form::BiasedTiled | Form::Stated(_) | Form::Last
+                    ) {
+                        &[
+                            (false, 256, 32, 32),
+                            (false, 256, 16, 32),
+                            (false, 256, 8, 32),
+                            (false, 256, 16, 16),
+                            (true, 256, 16, 16),
+                        ]
+                    } else {
+                        &[
+                            (true, 256, 32, 32),
+                            (true, 128, 32, 32),
+                            (false, 256, 32, 32),
+                            (false, 128, 32, 32),
+                        ]
+                    };
                     for &(subgroup, threads, tile, lanes) in tactics {
                         // The subgroup tile folds a row's 16 lanes in one
                         // subgroup; WGSL's subgroup kernels fold 32.
@@ -442,7 +492,10 @@ fn paged_attention_answers_the_reference() {
                                  tables: &sdpa::Tables,
                                  ot: Tensor,
                                  lse: Option<Tensor>| match form {
-                                    Form::Tiled | Form::Stated(_) | Form::Last => sdpa::prefill(
+                                    Form::Tiled
+                                    | Form::BiasedTiled
+                                    | Form::Stated(_)
+                                    | Form::Last => sdpa::prefill(
                                         c,
                                         tactic,
                                         qt,
@@ -459,6 +512,7 @@ fn paged_attention_answers_the_reference() {
                                             },
                                             _ => sdpa::Reach::Causal,
                                         },
+                                        biased.then_some(bias),
                                         hd as u32,
                                         scale as f32,
                                         ot,
@@ -476,19 +530,22 @@ fn paged_attention_answers_the_reference() {
                                         t(sel, rows, TOP_K, Dtype::I32),
                                         ot,
                                     ),
-                                    Form::Decode | Form::Split => sdpa::decode(
-                                        c,
-                                        tactic,
-                                        qt,
-                                        tables,
-                                        &spool,
-                                        win,
-                                        hd as u32,
-                                        scale as f32,
-                                        ot,
-                                        lse,
-                                        matches!(form, Form::Split).then_some(split),
-                                    ),
+                                    Form::Decode | Form::BiasedDecode | Form::Split => {
+                                        sdpa::decode(
+                                            c,
+                                            tactic,
+                                            qt,
+                                            tables,
+                                            &spool,
+                                            win,
+                                            biased.then_some(bias),
+                                            hd as u32,
+                                            scale as f32,
+                                            ot,
+                                            lse,
+                                            matches!(form, Form::Split).then_some(split),
+                                        )
+                                    }
                                 };
                             let label = format!(
                                 "{shape} subgroup {subgroup} threads {threads} rows {tile} lanes {lanes} lse {with_lse}"

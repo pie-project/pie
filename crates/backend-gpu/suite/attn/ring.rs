@@ -566,6 +566,7 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
                                 } else {
                                     sdpa::Reach::Causal
                                 },
+                                None,
                                 hd as u32,
                                 scale,
                                 ot,
@@ -580,6 +581,7 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
                                 &staged.tables,
                                 &kv,
                                 win,
+                                None,
                                 hd as u32,
                                 scale,
                                 ot,
