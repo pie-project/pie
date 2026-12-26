@@ -13556,6 +13556,12 @@ impl<B: Serve> Shell<Named<B>> {
             }),
             why: refusal.to_string(),
         };
+        // (a class no request asks for is walked as any, for its regions'
+        // kernels, and its refusal is told to nobody)
+        let asked_for = |class: usize| {
+            (lane_classes.classes.get(class))
+                .is_none_or(|of| crate::naming::asked_for(&facts, &of.words))
+        };
         let mut unservable: Vec<crate::naming::Unservable> = Vec::new();
         let mut mixes: Vec<(Cut, poem_exec::KernelError)> = Vec::new();
         // The launches the walk makes of a region at most: its mask's runs
@@ -13592,12 +13598,14 @@ impl<B: Serve> Shell<Named<B>> {
                 if let Some(refusal) = self.name_fire(&lanes, &mut found, None)?
                     && !unservable.iter().any(|held| held.class == class)
                 {
-                    tracing::warn!(
-                        class,
-                        rung = tokens,
-                        "the kernels refuse a fire of this lane class, so the load holds it \
-                         unservable and refuses a bind that only such classes serve: {refusal}"
-                    );
+                    if asked_for(class) {
+                        tracing::warn!(
+                            class,
+                            rung = tokens,
+                            "the kernels refuse a fire of this lane class, so the load holds it \
+                             unservable and refuses a bind that only such classes serve: {refusal}"
+                        );
+                    }
                     unservable.push(refused(class, &refusal));
                 }
             }
@@ -13621,12 +13629,15 @@ impl<B: Serve> Shell<Named<B>> {
                         step.pop();
                     }
                     if let Some(refusal) = self.name_fire(&step, &mut found, None)? {
-                        tracing::warn!(
-                            class,
-                            rung = tokens,
-                            "the kernels refuse a step of this lane class, so the load holds it \
-                             unservable and refuses a bind that only such classes serve: {refusal}"
-                        );
+                        if asked_for(class) {
+                            tracing::warn!(
+                                class,
+                                rung = tokens,
+                                "the kernels refuse a step of this lane class, so the load holds \
+                                 it unservable and refuses a bind that only such classes serve: \
+                                 {refusal}"
+                            );
+                        }
                         unservable.push(refused(class, &refusal));
                     }
                 }
@@ -13754,10 +13765,12 @@ impl<B: Serve> Shell<Named<B>> {
         for fire in crate::kernels_slang::runtime::beam::kernels() {
             self.pipelines.0.name(fire).map_err(crate::error::kernel)?;
         }
+        let unfired = unservable.iter().map(|held| held.class).collect();
+        unservable.retain(|held| asked_for(held.class));
         Ok(Asks {
             kernels: self.pipelines.0.kernels(),
             dispatches,
-            refused: unservable.iter().map(|held| held.class).collect(),
+            refused: unfired,
             unservable,
             rungs: span,
         })

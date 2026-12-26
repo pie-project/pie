@@ -268,6 +268,16 @@ pub fn plainly(facts: &poem_ir::Facts, words: &[u64], outputs: &[poem_ir::Output
     said
 }
 
+/// Whether a request may ask for the class of `words`: not where every one
+/// of them holds the fact a backend alone states, of the prompt rows it sends
+/// through an encoder ([`poem_ir::Builtin::Encode`]). A program's own switch
+/// is a request's to state, whatever its name.
+#[must_use]
+pub fn asked_for(facts: &poem_ir::Facts, words: &[u64]) -> bool {
+    let encode = poem_ir::Builtin::Encode;
+    words.is_empty() || !words.iter().all(|&word| facts.holds(word, encode))
+}
+
 /// The refused class where the load can serve no request at all: every class
 /// that writes an output is one the kernels refuse. Where another writes
 /// one, a request may be served by it, as far as the program states (what it

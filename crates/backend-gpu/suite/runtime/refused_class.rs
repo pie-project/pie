@@ -1,12 +1,14 @@
-//! A class a request states by a switch stops at an op no kernel here runs,
-//! its lanes over a state, so a load's walks on the device would fire it: the
-//! load stands and tells of it, a lane of it is refused in those words, and a
-//! lane of the other class is served.
+//! A class only a backend's own split of a prompt fires (its rows run an
+//! encoder alone) and a class a request states by a switch both stop at one op
+//! no kernel here runs: the load tells of the switch's alone, and a lane of it
+//! is refused in those words. A lane of neither is served.
 
 use engine::Engine;
 use engine::fire::{FrameSubmission, Lane, LaneRecord, Readout, Step};
 use poem::ops::{attn, gather};
 use poem::{Dtype, ForwardHybrid, Input, Request, StateRows, Weight, fact};
+
+use crate::backend::Seated;
 
 use super::outputs::{Loaded, VOCAB, WIDTH, loaded};
 
@@ -20,21 +22,23 @@ impl ForwardHybrid for Marked {
     }
 
     fn forward(&self, inputs: Input) {
+        // (named as the backend's own fact is: a program's switch is not it)
         inputs
             .recorder()
             .declare_switch("reading", &["decode", "encode"]);
         let table = Weight::sym("embed", [u64::from(VOCAB), u64::from(WIDTH)], Dtype::Bf16);
         let x = gather::embed(&inputs.tokens(), &table, VOCAB);
         let at = inputs.positions();
-        let marked = at.on(fact::switch_is("reading", "encode"));
-        let _ = attn::replay_floor(&marked, inputs.state("mark"), true);
+        for marked in [fact::encode(), fact::switch_is("reading", "encode")] {
+            let _ = attn::replay_floor(&at.on(marked), inputs.state("mark"), true);
+        }
         let read = gather::gather_rows(&x, &inputs.readout_rows());
         poem::output("logits", &read, None);
     }
 }
 
 #[test]
-fn a_refused_class_leaves_the_load_standing() {
+fn a_class_no_request_asks_for_is_not_told_of() {
     let Some(Loaded {
         mut engine,
         trace,
@@ -47,6 +51,7 @@ fn a_refused_class_leaves_the_load_standing() {
     let word = |request: Request| trace.facts.word(&request);
     let (plain, asked) = (Request::new(1, false), Request::new(1, false));
     let asked = word(asked.switched("reading", "encode"));
+    let split = word(plain.clone().encoding(true));
     let plain = word(plain);
 
     let shell = engine.shell_mut().expect("loaded");
@@ -56,14 +61,27 @@ fn a_refused_class_leaves_the_load_standing() {
             .position(|class| class.words.contains(&(word & classes.mask)))
             .expect("a class of the word")
     };
+    assert!(
+        class_of(split) != class_of(plain),
+        "the backend's split is a class of its own"
+    );
     let told: Vec<(usize, String)> = (shell.named().unservable.iter())
         .map(|held| (held.class, held.told()))
         .collect();
     assert_eq!(
         told.iter().map(|(class, _)| *class).collect::<Vec<_>>(),
         [class_of(asked)],
-        "the refused class is told of: {told:?}"
+        "the switch's class alone is told of: {told:?}"
     );
+
+    // Told of to nobody, a fire of the split's is no less refused.
+    let unsaid = Seated::of(crate::backend::Lane {
+        slot: 0,
+        word: split,
+        tokens: &[3],
+    });
+    let unsaid = shell.fire_seated(&[unsaid]).expect_err("no kernel runs it");
+    assert!(unsaid.to_string().contains("attn.replay_floor"), "{unsaid}");
 
     let mut fire = |words: &[u64]| {
         let lanes = (0u32..).zip(words).map(|(slot, &word)| Lane {
@@ -96,7 +114,7 @@ fn a_refused_class_leaves_the_load_standing() {
         .collect();
     assert_eq!(faults, [(1, told[0].1.as_str())]);
     assert!(told[0].1.contains(engine::UNSERVED), "{told:?}");
-    fire(&[plain]).expect("a lane of the other class is served");
+    fire(&[plain]).expect("a lane of neither is served");
 
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
