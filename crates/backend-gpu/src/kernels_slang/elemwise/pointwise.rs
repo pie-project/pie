@@ -437,7 +437,8 @@ pub fn unary_op(ctx: &Ctx<'_>, op: u32, x: Tensor, y: Tensor) -> Result<(), Erro
     )
 }
 
-/// 2D broadcast select: `out = (cond != 0) ? a : b`.
+/// 2D broadcast select: `out = (cond != 0) ? a : b`, each of `a` and `b` f32
+/// values or bf16 ones.
 pub fn select_broadcast(
     ctx: &Ctx<'_>,
     cond: Tensor,
@@ -446,7 +447,8 @@ pub fn select_broadcast(
     out: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.select";
-    if a.dtype != out.dtype || b.dtype != out.dtype {
+    let read = |t: Tensor| matches!(t.dtype, Dtype::F32 | Dtype::Bf16);
+    if !read(a) || !read(b) {
         return Err(refuse(
             OP,
             format!(
@@ -466,7 +468,11 @@ pub fn select_broadcast(
     let a_eq_cond = a == cond;
     let b_eq_cond = b == cond;
     let b_eq_a = !b_eq_cond && b == a;
-    let flags = u32::from(a_eq_cond) | (u32::from(b_eq_cond) << 1) | (u32::from(b_eq_a) << 2);
+    let flags = u32::from(a_eq_cond)
+        | (u32::from(b_eq_cond) << 1)
+        | (u32::from(b_eq_a) << 2)
+        | (u32::from(a.dtype == Dtype::F32) << 3)
+        | (u32::from(b.dtype == Dtype::F32) << 4);
     ctx.fire(
         Fire::at(POINTWISE, entry).apply(grid),
         &[

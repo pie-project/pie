@@ -203,6 +203,8 @@ pub struct FireBindings {
     pub readout_rows: Tensor,
 
     pub adapter_routes: Option<Tensor>,
+    /// Each token row's image mark, staged where the model reads them.
+    pub image_marks: Option<Tensor>,
 
     pub patches: Option<Tensor>,
 
@@ -1135,10 +1137,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
                     )
                 })
             }
-            Def::Input(RuntimeInput::ImageMarks) => unreachable!(
-                "value {at} reads this fire's image marks, which this backend does not stage: \
-                 its load admits no trace reading them (`poem_exec::admit`)"
-            ),
+            Def::Input(RuntimeInput::ImageMarks) => self.fire.image_marks.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's image marks, which were not staged")
+            }),
             Def::Input(RuntimeInput::PatchRoutes) => self.fire.patch_routes.unwrap_or_else(|| {
                 panic!(
                     "value {at} reads where this fire's tower rows land, which no lane \
