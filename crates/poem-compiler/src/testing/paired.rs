@@ -793,7 +793,7 @@ pub const CASES: &[Case] = &[
             );
             let gates = ssm::gdn_gates(
                 &c.turned("gates", 2 * HEADS),
-                &c.weight("dt_bias", &[HEADS], Dtype::F32),
+                &c.weight("dt_bias", &[HEADS], Dtype::Bf16),
                 &c.weight("a_log", &[HEADS], Dtype::F32),
             );
             vec![ssm::gated_delta(
@@ -892,7 +892,7 @@ pub const CASES: &[Case] = &[
             let head = |name: &str| c.weight(name, &[HEADS], Dtype::F32);
             let gates = ssm::gdn_gates(
                 &c.turned("gates", 2 * HEADS),
-                &head("delta.dt_bias"),
+                &c.weight("delta.dt_bias", &[HEADS], Dtype::Bf16),
                 &head("delta.a_log"),
             );
             let (inner, state) = (HEADS * 64, 128);
