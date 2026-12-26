@@ -4,7 +4,7 @@
 //! once, split after; one packed gated unit.
 
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
-use poem_ir::canon;
+use poem_ir::{RaggedMask, canon};
 
 const VOCAB: u32 = 64;
 const HIDDEN: u64 = 128;
@@ -296,4 +296,67 @@ fn routed_legs_join_into_one_bank() {
     let joins = poem_compiler::pack::joins(&trace_hybrid("moe", &apart, Platform::Cuda));
     assert_eq!(joins.len(), 1);
     assert_eq!((joins[0].name.as_str(), joins[0].axis), ("gate_up", 1));
+}
+
+/// Two blocks, each attending its own rows and then one context both read.
+struct Blocks {
+    blocks: Vec<[Weight; 6]>,
+}
+
+impl ForwardHybrid for Blocks {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        let context = ops::gather::embed(&inputs.tokens(), &embed(), VOCAB);
+        let (perm, bounds) = (inputs.row_permutation(), inputs.group_indptr());
+        let pack = |x: &poem::Value| ops::gather::pack_rows(x, &perm);
+        let attend = |x: &poem::Value, read: &poem::Value, legs: &[Weight]| {
+            let [q, k, v] = [(x, 0), (read, 1), (read, 2)]
+                .map(|(from, leg)| pack(&ops::linear::matmul(from, &legs[leg])));
+            let y = ops::attn::ragged(&q, &k, &v, &bounds, &bounds, 32, 0.125, RaggedMask::None)
+                .expect("heads of one width");
+            ops::elemwise::residual_add(&ops::gather::unpack_rows(&y, &perm), x)
+        };
+        let mut x = ops::elemwise::residual_add(&context, &context);
+        for legs in &self.blocks {
+            x = attend(&x, &x, &legs[..3]);
+            x = attend(&x, &context, &legs[3..]);
+        }
+        poem::output("logits", &ops::linear::lm_head(&x, &head()), None);
+    }
+}
+
+/// A block's q, k and v join, and its keys and values of a context, but not
+/// two blocks' of one context: joined, they would all be held until the last
+/// block had read its own.
+#[test]
+fn a_context_two_blocks_read_is_joined_in_each() {
+    let blocks = (0..2)
+        .map(|b| {
+            ["q", "k", "v", "cross_q", "cross_k", "cross_v"].map(|leg| {
+                let name = format!("blocks.{b}.{leg}");
+                Weight::sym(name.as_str(), [HIDDEN, HIDDEN], Dtype::Bf16)
+                    .columns()
+                    .heads([4])
+            })
+        })
+        .collect();
+    let trace = trace_hybrid("blocks", &Blocks { blocks }, Platform::Cuda);
+    let joins: Vec<Vec<String>> = (poem_compiler::pack::joins(&trace).into_iter())
+        .map(|join| join.legs)
+        .collect();
+    let legs = |b: u32, of: &[&str]| -> Vec<String> {
+        of.iter().map(|leg| format!("blocks.{b}.{leg}")).collect()
+    };
+    assert_eq!(
+        joins,
+        [
+            legs(0, &["q", "k", "v"]),
+            legs(0, &["cross_k", "cross_v"]),
+            legs(1, &["q", "k", "v"]),
+            legs(1, &["cross_k", "cross_v"]),
+        ]
+    );
 }
