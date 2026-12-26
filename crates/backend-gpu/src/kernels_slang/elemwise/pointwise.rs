@@ -406,9 +406,9 @@ pub fn binary_broadcast(
     )
 }
 
-/// Complete 17-op unary kernel (`0=exp, 1=log, 2=recip, 3=sin, 4=cos, 5=sqrt,
+/// Complete 18-op unary kernel (`0=exp, 1=log, 2=recip, 3=sin, 4=cos, 5=sqrt,
 /// 6=rsqrt, 7=tanh, 8=erf, 9=floor, 10=neg, 11=abs, 12=sign, 13=sigmoid,
-/// 14=silu, 15=gelu, 16=gelu_tanh`), supporting both out-of-place and in-place.
+/// 14=silu, 15=gelu, 16=gelu_tanh, 17=atan`), supporting both out-of-place and in-place.
 pub fn unary_op(ctx: &Ctx<'_>, op: u32, x: Tensor, y: Tensor) -> Result<(), Error> {
     const OP: &str = "elemwise.unary";
     if x.dtype != y.dtype {

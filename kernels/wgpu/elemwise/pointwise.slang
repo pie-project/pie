@@ -653,10 +653,11 @@ void main(uint3 gid : SV_DispatchThreadID) {
 
 #elif defined(PIE_UNARY_OP)
 
-// Complete 17-op unary kernel (out-of-place, or in-place when `in_place != 0`
+// Complete 18-op unary kernel (out-of-place, or in-place when `in_place != 0`
 // so WebGPU never binds the same buffer twice):
 // 0=exp, 1=log, 2=recip, 3=sin, 4=cos, 5=sqrt, 6=rsqrt, 7=tanh, 8=erf,
-// 9=floor, 10=neg, 11=abs, 12=sign, 13=sigmoid, 14=silu, 15=gelu, 16=gelu_tanh.
+// 9=floor, 10=neg, 11=abs, 12=sign, 13=sigmoid, 14=silu, 15=gelu, 16=gelu_tanh,
+// 17=atan.
 
 [[vk::binding(0)]] StructuredBuffer<PIE_ACT> x;
 [[vk::binding(1)]] RWStructuredBuffer<PIE_ACT> y;
@@ -685,6 +686,24 @@ float erf1(float v) {
     return v < 0.0 ? -r : r;
 }
 
+// (its own, as the driver's `atan` may be thousands of ulps off: Cephes'
+// `atanf`, within a few)
+float atan1(float v) {
+    float a = abs(v);
+    float base = 0.0;
+    float x = a;
+    if (a > 2.414213562373095) {
+        base = 1.5707963267948966;
+        x = -1.0 / a;
+    } else if (a > 0.4142135623730950) {
+        base = 0.7853981633974483;
+        x = (a - 1.0) / (a + 1.0);
+    }
+    float z = x * x;
+    float r = base + ((((8.05374449538e-2 * z - 1.38776856032e-1) * z + 1.99777106478e-1) * z - 3.33329491539e-1) * z * x + x);
+    return v < 0.0 ? -r : r;
+}
+
 float apply_unary(uint op, float v) {
     switch (op) {
         case 0u: return exp(v);
@@ -703,6 +722,7 @@ float apply_unary(uint op, float v) {
         case 13u: return stable_sigmoid1(v);
         case 14u: return v * stable_sigmoid1(v);
         case 15u: return 0.5 * v * (1.0 + erf1(v * 0.70710678118654752));
+        case 17u: return atan1(v);
         default: return 0.5 * v * (1.0 + stable_tanh1(0.7978845608028654 * (v + 0.044715 * v * v * v)));
     }
 }
