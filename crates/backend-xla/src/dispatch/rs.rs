@@ -224,6 +224,7 @@ impl Run<'_> {
 mod tests {
     use engine::fire::{FoldLen, Lineage, RsVerb};
     use engine::rs::LanePlan;
+    use poem::{ForwardHybrid, Input, Platform, StateRows, Weight, fact};
     use poem_ir::{ConvOut, Dtype};
 
     use super::*;
@@ -246,12 +247,15 @@ mod tests {
     /// Two lanes of a causal convolution, a prompt then single steps, each
     /// fire replaying the rows its lanes hold back: the rows it answers. The
     /// buffer's rows lie `pitch` wide, a slot of the state `slot` elements,
-    /// neither's padding ever a value to read. `None` without a device.
+    /// neither's padding ever a value to read. Each fire's reading holds its
+    /// rows back in the plane `planes` names it, by turns. `None` without a
+    /// device.
     fn replayed(
         epilogue: ConvOut,
         width: usize,
         pitch: usize,
         slot: usize,
+        planes: &[usize],
     ) -> Option<Vec<Vec<f32>>> {
         let rows = |lane: usize| PROMPTS[lane] + STEPS;
         let x = |lane: usize, row: usize, c: usize| value((lane * 1000 + row) * width + c);
@@ -263,7 +267,8 @@ mod tests {
             stride: 2,
             offset: 1,
         };
-        let mut buffer = vec![64.0f32; 12 * PAGE * pitch];
+        let kept = planes.iter().max().map_or(0, |last| last + 1);
+        let mut buffers = vec![vec![64.0f32; 12 * PAGE * pitch]; kept];
         let mut state = vec![64.0f32; 3 * slot];
         let seats = [2usize, 0];
         for seat in seats {
@@ -272,6 +277,7 @@ mod tests {
         let mut out = vec![Vec::new(), Vec::new()];
         let (mut have, mut folded) = ([0usize; 2], [0usize; 2]);
         for fire in 0..=STEPS {
+            let buffer = &mut buffers[planes[fire % planes.len()]];
             let own = [0, 1].map(|lane| if fire == 0 { PROMPTS[lane] } else { 1 });
             let plans: Vec<LanePlan> = [0, 1]
                 .map(|lane| {
@@ -306,7 +312,7 @@ mod tests {
                 land: ints(&mut b, &map.land),
             };
             let own_t = b.bf16(total, wide, &fed);
-            let buffer_t = b.bf16((12 * PAGE) as u32, pitch as u32, &buffer);
+            let buffer_t = b.bf16((12 * PAGE) as u32, pitch as u32, buffer);
             let ext = b.zeros(Dtype::Bf16, map.rows_ext, wide);
             let y = b.zeros(Dtype::Bf16, map.rows_ext, wide);
             let state_t = b.bf16(3, slot as u32, &state);
@@ -349,7 +355,7 @@ mod tests {
             if !ran {
                 return None;
             }
-            (buffer, state) = (b.read_f32(buffer_t), b.read_f32(state_t));
+            (*buffer, state) = (b.read_f32(buffer_t), b.read_f32(state_t));
             let y = b.read_f32(y);
             for lane in 0..2 {
                 for row in indptr[lane]..indptr[lane + 1] {
@@ -381,10 +387,58 @@ mod tests {
         }
     }
 
+    /// One state, stepped by two readings, each over rows of its own.
+    struct Readings;
+
+    impl ForwardHybrid for Readings {
+        fn states(&self) -> StateRows {
+            let mut states = StateRows::new();
+            states.state("taps", [TAPS as u64, 16], Dtype::Bf16);
+            states
+        }
+
+        fn forward(&self, inputs: Input) {
+            let readings = ["one", "other"];
+            inputs.recorder().declare_switch("reading", &readings);
+            let table = Weight::sym("embed", [16, 16], Dtype::Bf16);
+            let w = Weight::sym("w", [16, TAPS as u64], Dtype::Bf16);
+            for name in readings {
+                let arm = inputs.on(fact::switch_is("reading", name));
+                let x = poem::ops::gather::embed(&arm.tokens(), &table, 16);
+                let y = poem::ops::ssm::causal_conv1d(&x, &w, None, arm.state("taps"), TAPS as u32);
+                poem::output(name, &y, None);
+            }
+        }
+    }
+
+    /// The rows a fire of one reading leaves unfolded are the rows the next
+    /// replays, of whichever reading: fires that take the two by turns answer
+    /// what one reading alone does.
+    #[test]
+    fn a_state_two_readings_step_replays_its_rows_in_either() {
+        let trace = poem::trace_hybrid("two readings", &Readings, Platform::Xla);
+        let layout = crate::rs::Layout::read(&trace).unwrap().unwrap();
+        let planes: Vec<usize> = (trace.nodes.iter())
+            .filter_map(|node| match &node.op {
+                poem_ir::Operation::Ssm(poem_ir::Ssm::CausalConv1d { x, .. }) => {
+                    Some(layout.in_of[&x.0])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(planes.len(), 2, "a convolution a reading");
+        let fired = |planes: &[usize]| replayed(ConvOut::Silu, 16, 16, TAPS * 16, planes);
+        let Some(alone) = fired(&planes[..1]) else {
+            return;
+        };
+        assert_eq!(fired(&planes).unwrap(), alone);
+        assert_eq!(fired(&[planes[1], planes[0]]).unwrap(), alone);
+    }
+
     /// `false` without a device.
     fn replays_as_whole(epilogue: ConvOut, width: usize) -> bool {
         let stride = TAPS * width;
-        let Some(plain) = replayed(epilogue, width, width, stride) else {
+        let Some(plain) = replayed(epilogue, width, width, stride, &[0]) else {
             return false;
         };
         // (each padding on its own under the SiLU alone)
@@ -395,7 +449,7 @@ mod tests {
         ];
         let cases = if epilogue == ConvOut::Silu { 3 } else { 1 };
         for &(pitch, slot) in &padded[..cases] {
-            let got = replayed(epilogue, width, pitch, slot).unwrap();
+            let got = replayed(epilogue, width, pitch, slot, &[0]).unwrap();
             assert_eq!(got, plain, "{epilogue:?} {pitch} {slot}");
         }
         let rows = PROMPTS.map(|prompt| prompt + STEPS);
