@@ -632,15 +632,15 @@ impl<'c> Run<'c> {
     }
 
     pub(crate) fn qo_indptr_host(&self) -> &'c [i32] {
-        &self.window().indptr_host
+        &self.window().bounds
     }
 
     /// Whether every lane in the active window carries exactly 1 token
     /// (single-token decode step regime vs. multi-token / ragged chunked regime).
     pub(crate) fn is_step_window(&self) -> bool {
         let window = self.window();
-        if window.indptr_host.len() >= 2 {
-            window.indptr_host.windows(2).all(|w| w[1] - w[0] == 1)
+        if window.bounds.len() >= 2 {
+            window.bounds.windows(2).all(|w| w[1] - w[0] == 1)
         } else {
             window.span.rows == window.span.lanes
         }

@@ -4,8 +4,9 @@ use crate::device::conditional::Kind;
 use crate::device::graph::Event;
 use crate::kernels_cuda::Tensor;
 use poem_compiler::{CompiledModel, Lowering, Phase, Region};
-use poem_exec::fire::{EventId, MaskSpan, Sink, WindowTable, fallback};
-use poem_exec::store::check::{self, rebase};
+use poem_exec::fire::window::{self, Copied, Copying, Cutting, Refused};
+use poem_exec::fire::{EventId, LaneRow, MaskSpan, Sink, WindowTable, fallback};
+use poem_exec::store::check;
 use poem_ir::{Dtype, Trace};
 
 use crate::error::{Fault, Result};
@@ -82,7 +83,6 @@ impl Window {
 
 #[derive(Debug, Clone)]
 pub struct Gathered {
-    pub runs: Vec<MaskSpan>,
     pub rows_host: Vec<i32>,
     pub rows: Tensor,
     pub page_tables: Vec<GatheredTable>,
@@ -148,11 +148,25 @@ pub const fn lane_capacity(max_lanes: u32) -> u32 {
     max_lanes.saturating_mul(2)
 }
 
+/// The most windows a fire of `compiled` cuts, copies apart: the classes lie
+/// in one order on each axis a region runs on, a window a run of them there.
+#[must_use]
+pub fn most_spans(compiled: &CompiledModel) -> usize {
+    let classes = compiled.classes.classes.len();
+    let runs_on = |axis| (0..compiled.template().len()).any(|at| compiled.axis_of(at) == axis);
+    let axes = poem_ir::RowAxis::ALL
+        .into_iter()
+        .filter(|&axis| runs_on(axis));
+    // A mask of no class there is its axis's own empty window.
+    axes.count() * (classes * (classes + 1) / 2 + 1)
+}
+
 impl Slots {
+    /// Room for `spans` windows ([`most_spans`]) and the `gathered` copies.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        classes: usize,
+        spans: usize,
         lanes: u64,
         segs: u32,
         gathered: usize,
@@ -166,7 +180,7 @@ impl Slots {
         let mask = if masked { 3 * lanes + 3 } else { 0 };
         Slots {
             stride: lanes + 1 + 2 * u64::from(segs.max(1)),
-            slots: (classes * (classes + 1) / 2 + 1 + gathered) as u64,
+            slots: (spans + 1 + gathered) as u64,
             gathered: gathered as u64,
             gathered_stride: rows + page_tables as u64 * (3 * lanes + 1 + pages) + mask,
         }
@@ -239,9 +253,7 @@ impl Seat {
 
 #[derive(Debug, Clone, Default)]
 pub struct Windows {
-    windows: Vec<Window>,
-    runs: Vec<u32>,
-    of_region: Vec<(u32, u32)>,
+    windows: window::Windows<Window>,
     axes: Vec<poem_ir::RowAxis>,
     /// Regions whose covers unconditionally require `ExecCapability::EagerOnly`
     /// (`CompiledModel::template()[i].eager_only`): always admitted as `Admit::Island`.
@@ -311,6 +323,14 @@ pub(crate) fn lays_whole(
     Ok(())
 }
 
+impl std::ops::Deref for Windows {
+    type Target = window::Windows<Window>;
+
+    fn deref(&self) -> &window::Windows<Window> {
+        &self.windows
+    }
+}
+
 impl Windows {
     pub fn of(
         trace: &Trace,
@@ -319,10 +339,8 @@ impl Windows {
         indptr_host: &[i32],
         copies: Copies<'_>,
         slots: Slots,
+        held_to: Option<&[LaneRow]>,
     ) -> Result<Windows> {
-        let mut windows: Vec<Window> = Vec::new();
-        let mut runs: Vec<u32> = Vec::with_capacity(compiled.template().len());
-        let mut of_region: Vec<(u32, u32)> = Vec::with_capacity(compiled.template().len());
         let mut axes: Vec<poem_ir::RowAxis> = Vec::with_capacity(compiled.template().len());
         let mut eager_only: Vec<bool> = Vec::with_capacity(compiled.template().len());
         let mut step_regime: Vec<Option<bool>> = Vec::with_capacity(compiled.template().len());
@@ -344,8 +362,6 @@ impl Windows {
             });
         let has_single_token =
             trace.facts.holds(u64::MAX, poem_ir::Builtin::SingleToken) || scalar_one_bit.is_some();
-        let mut spans: Vec<MaskSpan> = Vec::new();
-        let segment_cap = fallback::max_runs(compiled);
 
         for (at, region) in compiled.template().iter().enumerate() {
             let axis = compiled.axis_of(at);
@@ -374,89 +390,58 @@ impl Windows {
                 None
             };
             step_regime.push(regime);
-            tables[axis].spans_into(&region.mask, &mut spans);
-            let side = |axis: poem_ir::RowAxis| {
-                fallback::side_span(trace, tables[axis], region, axis).map_err(|runs| {
-                    Fault::Fragmented {
-                        region: at as u32,
-                        runs,
-                        promised: None,
-                        classes: fallback::breaking(tables[axis], &region.mask),
-                        lanes: Vec::new(),
-                    }
-                })
-            };
-            let patch = side(poem_ir::RowAxis::Patches)?;
-            let voxel = side(poem_ir::RowAxis::Voxels)?;
-            let mut segments_host: Vec<i32> = Vec::new();
-            if spans.len() > 1 {
-                if let Some(promised) =
-                    fallback::own_runs_refused(compiled, axis, region, spans.len())
-                {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs: spans.len(),
-                        promised,
-                        classes: fallback::breaking(tables[axis], &region.mask),
-                        lanes: Vec::new(),
-                    });
-                }
-                if fallback::grouped(compiled, axis, region.nodes.clone()) {
-                    let union = union_of(&spans);
-                    segments_host = spans
-                        .iter()
-                        .flat_map(|span| {
-                            [
-                                (span.row_offset - union.row_offset) as i32,
-                                span.rows as i32,
-                            ]
-                        })
-                        .collect();
-                    spans.clear();
-                    spans.push(union);
-                }
-            }
-            if spans.is_empty() {
-                spans.push(MaskSpan::default());
-            }
+        }
 
-            if spans.len() > 1
-                && copies.enabled
-                && fallback::copies(compiled, axis, &region.mask, copies.bucket)
-                && copyable(trace, region)
-            {
-                let mut gathered = gather_of(&spans, indptr_host, copies.page_tables, copies.mask);
-                gathered.spans[poem_ir::RowAxis::Patches] = patch;
-                gathered.spans[poem_ir::RowAxis::Voxels] = voxel;
-                seats(slots, &gathered)?;
-                of_region.push((runs.len() as u32, 1));
-                runs.push(insert(&mut windows, gathered));
-                continue;
-            }
-
-            of_region.push((runs.len() as u32, spans.len() as u32));
-            for &span in &spans {
-                let window = Window {
-                    spans: poem_ir::PerAxis::new([span, patch, voxel]),
-                    indptr_host: match axis {
-                        poem_ir::RowAxis::Tokens => rebase(indptr_host, span)?,
-                        poem_ir::RowAxis::Patches | poem_ir::RowAxis::Voxels => Vec::new(),
-                    },
-                    indptr: Tensor::new(0, 0, 1, Dtype::I32),
-                    gathered: None,
-                    segments_host: segments_host.clone(),
-                    segments: Tensor::new(0, 0, 2, Dtype::I32),
-                    segment_cap,
-                };
-                seats(slots, &window)?;
-                runs.push(insert(&mut windows, window));
-            }
+        let carries = |region: &Region| copyable(trace, region);
+        let cutting = Cutting {
+            copies: copies.enabled.then_some(Copying {
+                bucket: copies.bucket,
+                pages: copies.page_tables,
+                carries: &carries,
+            }),
+            grouped: true,
+            held_to,
+        };
+        let segment_cap = fallback::max_runs(compiled);
+        let windows = window::Windows::cut(trace, compiled, tables, indptr_host, &cutting)
+            .map_err(|refused| match refused {
+                Refused::Broken(broken) => Fault::Fragmented {
+                    region: broken.region,
+                    runs: broken.runs,
+                    promised: broken.promised,
+                    classes: fallback::breaking(
+                        tables[broken.axis],
+                        &compiled.template()[broken.region as usize].mask,
+                    ),
+                    lanes: Vec::new(),
+                },
+                Refused::Bounds(fault) => fault.into(),
+                Refused::Unheld(why) => Fault::program("window::cut", why),
+            })?
+            .map(|cut| Window {
+                spans: poem_ir::PerAxis::new([cut.span, cut.patch, cut.voxel]),
+                indptr_host: cut.bounds,
+                indptr: Tensor::new(0, 0, 1, Dtype::I32),
+                segments_host: cut.groups.into_iter().flatten().collect(),
+                segments: Tensor::new(0, 0, 2, Dtype::I32),
+                segment_cap,
+                gathered: cut.copied.map(|copied| gathered(copied, copies.mask)),
+            })
+            // A window here says nothing of the token rows a side axis
+            // reaches: two that differ in them alone take one slot.
+            .merged(|a, b| {
+                a.spans == b.spans
+                    && a.indptr_host == b.indptr_host
+                    && a.segments_host == b.segments_host
+                    && a.gathered.as_ref().map(|g| &g.rows_host)
+                        == b.gathered.as_ref().map(|g| &g.rows_host)
+            });
+        for window in windows.all() {
+            seats(slots, window)?;
         }
 
         let mut table = Windows {
             windows,
-            runs,
-            of_region,
             axes,
             eager_only,
             step_regime,
@@ -473,9 +458,9 @@ impl Windows {
     }
 
     fn fill_live(&mut self) {
-        let seat = Seat::new(self.of_region.len() as u64, u64::from(self.max_runs()));
+        let seat = Seat::new(u64::from(self.regions()), u64::from(self.max_runs()));
         let mut live = vec![0u32; seat.words() as usize];
-        for region in 0..self.of_region.len() as u32 {
+        for region in 0..self.regions() {
             for run in 0..self.runs(region) {
                 let Some(at) = seat.at(region, run) else {
                     continue;
@@ -492,19 +477,9 @@ impl Windows {
         self.seat = seat;
     }
 
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.windows.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.windows.is_empty()
-    }
-
     /// Every window's span on the primary axis, whatever region runs it.
     pub fn spans(&self) -> impl Iterator<Item = MaskSpan> + '_ {
-        self.windows.iter().map(Window::span)
+        self.all().iter().map(Window::span)
     }
 
     /// Every window's vectors at the words its slot is carved at, the gaps
@@ -549,13 +524,13 @@ impl Windows {
             }
         }
         let lay = |out: &mut Out| {
-            for (slot, window) in self.windows.iter().enumerate() {
+            for (slot, window) in self.all().iter().enumerate() {
                 out.open(self.slots.at(slot));
                 out.put(&window.indptr_host);
                 out.put(&window.segments_host);
             }
             assert!(
-                self.windows.iter().enumerate().all(|(slot, window)| {
+                self.all().iter().enumerate().all(|(slot, window)| {
                     let words = (window.indptr_host.len() + window.segments_host.len()) as u64;
                     self.slots.fits(words) && self.slots.at(slot) < self.slots.tail()
                 }),
@@ -563,7 +538,7 @@ impl Windows {
             );
             out.open(self.slots.tail());
             for (which, gathered) in self
-                .windows
+                .all()
                 .iter()
                 .filter_map(|window| window.gathered.as_ref())
                 .enumerate()
@@ -621,13 +596,13 @@ impl Windows {
                 out.resize(at, 0);
             }
         };
-        for (slot, window) in self.windows.iter().enumerate() {
+        for (slot, window) in self.all().iter().enumerate() {
             open(&mut out, self.slots.at(slot));
             out.extend_from_slice(&window.indptr_host);
             out.extend_from_slice(&window.segments_host);
         }
         assert!(
-            self.windows.iter().enumerate().all(|(slot, window)| {
+            self.all().iter().enumerate().all(|(slot, window)| {
                 let words = (window.indptr_host.len() + window.segments_host.len()) as u64;
                 self.slots.fits(words) && self.slots.at(slot) < self.slots.tail()
             }),
@@ -635,7 +610,7 @@ impl Windows {
         );
         open(&mut out, self.slots.tail());
         for (which, gathered) in self
-            .windows
+            .all()
             .iter()
             .filter_map(|window| window.gathered.as_ref())
             .enumerate()
@@ -669,13 +644,14 @@ impl Windows {
             *at += entries as u64 * 4;
             Tensor::new(here, entries as u32 / cols.max(1), cols, Dtype::I32)
         };
-        for (slot, window) in self.windows.iter_mut().enumerate() {
+        for (slot, window) in self.windows.all_mut().iter_mut().enumerate() {
             let mut at = base + slots.at(slot) * 4;
             window.indptr = take(&mut at, window.indptr_host.len(), 1);
             window.segments = take(&mut at, window.segments_host.len(), 2);
         }
         for (which, gathered) in self
             .windows
+            .all_mut()
             .iter_mut()
             .filter_map(|window| window.gathered.as_mut())
             .enumerate()
@@ -749,58 +725,18 @@ impl Windows {
     }
 
     #[must_use]
-    pub fn runs(&self, region: u32) -> u32 {
-        self.of_region.get(region as usize).map_or(0, |held| held.1)
-    }
-
-    #[must_use]
-    pub fn launches(&self) -> u32 {
-        self.of_region.iter().map(|&(_, runs)| runs.max(1)).sum()
-    }
-
-    #[must_use]
     pub fn copied(&self) -> u32 {
-        self.of_region
-            .iter()
-            .filter(|&&(start, _)| {
-                self.runs
-                    .get(start as usize)
-                    .and_then(|&index| self.windows.get(index as usize))
+        (0..self.regions())
+            .filter(|&region| {
+                self.get(region, 0)
                     .is_some_and(|window| window.gathered.is_some())
             })
             .count() as u32
     }
 
     #[must_use]
-    pub fn max_runs(&self) -> u32 {
-        self.of_region
-            .iter()
-            .map(|&(_, runs)| runs)
-            .max()
-            .unwrap_or(1)
-            .max(1)
-    }
-
-    #[must_use]
-    pub fn at(&self, region: u32, run: u32) -> &Window {
-        self.of_region
-            .get(region as usize)
-            .filter(|&&(_, runs)| run < runs)
-            .and_then(|&(start, _)| self.runs.get((start + run) as usize))
-            .and_then(|index| self.windows.get(*index as usize))
-            .unwrap_or_else(|| {
-                panic!(
-                    "region {region} has no run {run}; this fire cut it into {} \
-                     over a template of {}",
-                    self.runs(region),
-                    self.of_region.len()
-                )
-            })
-    }
-
-    #[must_use]
     pub fn covers_fire(&self, rows: u32) -> bool {
-        (0..self.of_region.len() as u32).all(|region| {
+        (0..self.regions()).all(|region| {
             (0..self.runs(region)).all(|run| {
                 let window = self.at(region, run);
                 window.span().rows == 0 || window.is_whole(rows)
@@ -810,7 +746,7 @@ impl Windows {
 
     #[must_use]
     pub fn covers_fire_shifted(&self, rows: u32, shifted: &[bool], lane_shifted: &[bool]) -> bool {
-        (0..self.of_region.len() as u32).all(|region| {
+        (0..self.regions()).all(|region| {
             self.admit_axes(
                 region,
                 poem_ir::PerAxis::new([rows, 0, 0]),
@@ -839,7 +775,7 @@ impl Windows {
         lane_shifted: &[bool],
         staging: Staging<'_>,
     ) -> Vec<Admit> {
-        (0..self.of_region.len() as u32)
+        (0..self.regions())
             .map(|region| self.admit_axes(region, totals, shifted, lane_shifted, staging))
             .collect()
     }
@@ -977,17 +913,6 @@ pub fn no_grouped_window_is_also_a_prepare_window(compiled: &CompiledModel) -> R
     Ok(())
 }
 
-fn union_of(spans: &[MaskSpan]) -> MaskSpan {
-    let first = spans.first().copied().unwrap_or_default();
-    let last = spans.last().copied().unwrap_or_default();
-    MaskSpan {
-        row_offset: first.row_offset,
-        rows: (last.row_offset + last.rows) - first.row_offset,
-        lane_offset: first.lane_offset,
-        lanes: (last.lane_offset + last.lanes) - first.lane_offset,
-    }
-}
-
 fn seats(slots: Slots, window: &Window) -> Result<()> {
     let words = (window.indptr_host.len() + window.segments_host.len()) as u64;
     if !slots.fits(words) {
@@ -1000,114 +925,42 @@ fn seats(slots: Slots, window: &Window) -> Result<()> {
     Ok(())
 }
 
-fn insert(windows: &mut Vec<Window>, window: Window) -> u32 {
-    let same = |held: &Window| {
-        held.spans == window.spans
-            && held.segments_host == window.segments_host
-            && held.gathered.as_ref().map(|g| &g.runs) == window.gathered.as_ref().map(|g| &g.runs)
-    };
-    let index = match windows.iter().position(same) {
-        Some(index) => index,
-        None => {
-            windows.push(window);
-            windows.len() - 1
+/// What a copied window carries: its rows, its lanes' pages and their masks'
+/// entries.
+fn gathered(copied: Copied, mask: Option<(&[i64], &[u32])>) -> Gathered {
+    let unbound = Tensor::new(0, 0, 1, Dtype::I32);
+    let lanes = || copied.lanes.iter().map(|&lane| lane as usize);
+    let mask = mask.map(|(indptr, origins)| {
+        let at = |lane: usize| indptr.get(lane).copied().unwrap_or(0);
+        GatheredMask {
+            // The offsets' last entry closes the last lane's run.
+            indptr_host: lanes()
+                .map(at)
+                .chain([lanes().last().map_or(0, |lane| at(lane + 1))])
+                .collect(),
+            origin_host: lanes()
+                .map(|lane| origins.get(lane).copied().unwrap_or(crate::mask::NONE))
+                .collect(),
+            indptr: Tensor::new(0, 0, 1, Dtype::I64),
+            origin: Tensor::new(0, 0, 1, Dtype::U32),
         }
-    };
-    index as u32
-}
-
-fn gather_of(
-    runs: &[MaskSpan],
-    indptr_host: &[i32],
-    page_tables: &[Geometry],
-    mask: Option<(&[i64], &[u32])>,
-) -> Window {
-    let mut rows_host: Vec<i32> = Vec::new();
-    let mut lanes: Vec<usize> = Vec::new();
-    let mut bounds: Vec<i32> = vec![0];
-    for run in runs {
-        for row in run.row_offset..run.row_offset + run.rows {
-            rows_host.push(row as i32);
-        }
-        for lane in run.lane_offset..run.lane_offset + run.lanes {
-            let lane = lane as usize;
-            let width = indptr_host
-                .get(lane + 1)
-                .zip(indptr_host.get(lane))
-                .map_or(0, |(end, start)| end - start);
-            bounds.push(bounds.last().copied().unwrap_or(0) + width);
-            lanes.push(lane);
-        }
-    }
-
-    let gathered_tables = page_tables
-        .iter()
-        .map(|table| {
-            let mut page_indptr_host: Vec<i32> = vec![0];
-            let mut page_indices_host: Vec<i32> = Vec::new();
-            let mut last_page_lens_host: Vec<i32> = Vec::new();
-            let mut kv_len_host: Vec<i32> = Vec::new();
-            for &lane in &lanes {
-                let start = table.indptr.get(lane).copied().unwrap_or(0).max(0) as usize;
-                let end = table.indptr.get(lane + 1).copied().unwrap_or(0).max(0) as usize;
-                let pages = table.indices.get(start..end).unwrap_or(&[]);
-                page_indices_host.extend_from_slice(pages);
-                page_indptr_host.push(page_indices_host.len() as i32);
-                last_page_lens_host.push(table.last_page_len.get(lane).copied().unwrap_or(0));
-                kv_len_host.push(table.kv_len.get(lane).copied().unwrap_or(0));
-            }
-            GatheredTable {
-                page_indptr_host,
-                page_indices_host,
-                last_page_lens_host,
-                kv_len_host,
-                page_indptr: Tensor::new(0, 0, 1, Dtype::I32),
-                page_indices: Tensor::new(0, 0, 1, Dtype::I32),
-                last_page_lens: Tensor::new(0, 0, 1, Dtype::I32),
-                kv_len: Tensor::new(0, 0, 1, Dtype::I32),
-            }
-        })
-        .collect();
-
-    Window {
-        spans: poem_ir::PerAxis::new([
-            MaskSpan {
-                row_offset: 0,
-                rows: rows_host.len() as u32,
-                lane_offset: 0,
-                lanes: lanes.len() as u32,
-            },
-            MaskSpan::default(),
-            MaskSpan::default(),
-        ]),
-        indptr_host: bounds,
-        indptr: Tensor::new(0, 0, 1, Dtype::I32),
-        segments_host: Vec::new(),
-        segments: Tensor::new(0, 0, 2, Dtype::I32),
-        segment_cap: 0,
-        gathered: Some(Gathered {
-            runs: runs.to_vec(),
-            rows: Tensor::new(0, 0, 1, Dtype::I32),
-            rows_host,
-            page_tables: gathered_tables,
-            mask: mask.map(|(indptr, origins)| {
-                let at = |lane: usize| indptr.get(lane).copied().unwrap_or(0);
-                GatheredMask {
-                    // The offsets' last entry closes the last lane's run.
-                    indptr_host: lanes
-                        .iter()
-                        .map(|&lane| at(lane))
-                        .chain([lanes.last().map_or(0, |&lane| at(lane + 1))])
-                        .collect(),
-                    origin_host: lanes
-                        .iter()
-                        .map(|&lane| origins.get(lane).copied().unwrap_or(crate::mask::NONE))
-                        .collect(),
-                    indptr: Tensor::new(0, 0, 1, Dtype::I64),
-                    origin: Tensor::new(0, 0, 1, Dtype::U32),
-                }
-            }),
-        }),
+    });
+    Gathered {
+        rows_host: copied.rows,
+        rows: unbound,
+        page_tables: (copied.pages.into_iter())
+            .map(|pages| GatheredTable {
+                page_indptr_host: pages.indptr,
+                page_indices_host: pages.indices,
+                last_page_lens_host: pages.last_page_len,
+                kv_len_host: pages.kv_len,
+                page_indptr: unbound,
+                page_indices: unbound,
+                last_page_lens: unbound,
+                kv_len: unbound,
+            })
+            .collect(),
+        mask,
     }
 }
 
@@ -1516,7 +1369,6 @@ mod tests {
             kv_len: t(),
         };
         let gathered = |rows: i32, tables: usize, mask: bool| Gathered {
-            runs: Vec::new(),
             rows_host: (0..rows).map(|r| 1000 + r).collect(),
             rows: t(),
             page_tables: (0..tables).map(|k| table(2 + k as i32)).collect(),
@@ -1530,7 +1382,7 @@ mod tests {
         let cases: Vec<(Slots, Vec<Window>)> = vec![
             (Slots::new(1, 4, 1, 0, 0, 0, 0, false), vec![plain(0, 3)]),
             (
-                Slots::new(2, 4, 2, 0, 0, 0, 0, false),
+                Slots::new(3, 4, 2, 0, 0, 0, 0, false),
                 vec![
                     plain(0, 3),
                     Window {
@@ -1541,7 +1393,7 @@ mod tests {
                 ],
             ),
             (
-                Slots::new(2, 4, 1, 2, 16, 2, 8, true),
+                Slots::new(3, 4, 1, 2, 16, 2, 8, true),
                 vec![
                     plain(0, 2),
                     Window {
@@ -1564,12 +1416,10 @@ mod tests {
         ];
         for (n, (slots, windows)) in cases.into_iter().enumerate() {
             let table = Windows {
-                runs: (0..windows.len() as u32).collect(),
-                of_region: vec![(0, windows.len() as u32)],
                 axes: vec![poem_ir::RowAxis::Tokens],
                 eager_only: vec![false],
                 step_regime: vec![None],
-                windows,
+                windows: window::Windows::laid([windows]),
                 slots,
                 live_words: Vec::new(),
                 seat: Seat::default(),
@@ -1586,7 +1436,6 @@ mod tests {
     fn window_every_case() {
         a_recording_cursor_with_nowhere_to_put_a_conditional_still_refuses_it();
         the_live_seat_is_every_windows_own_rows_and_offset_at_a_fixed_stride();
-        two_masks_share_a_slot_in_every_fire_of_a_key_or_in_none_of_them();
     }
 
     fn a_recording_cursor_with_nowhere_to_put_a_conditional_still_refuses_it() {
@@ -1636,13 +1485,11 @@ mod tests {
 
     fn windows(spans: &[Vec<Window>]) -> Windows {
         let mut table = Windows {
-            windows: Vec::new(),
-            runs: Vec::new(),
-            of_region: Vec::new(),
-            axes: Vec::new(),
+            windows: window::Windows::laid(spans.iter().cloned()),
+            axes: vec![poem_ir::RowAxis::Tokens; spans.len()],
             eager_only: Vec::new(),
             step_regime: Vec::new(),
-            slots: Slots::new(2, 8, 1, 1, 64, 1, 32, false),
+            slots: Slots::new(3, 8, 1, 1, 64, 1, 32, false),
             live_words: Vec::new(),
             seat: Seat::default(),
             live_base: 0,
@@ -1650,15 +1497,6 @@ mod tests {
             qo_absolute_base: 0,
             qo_absolute_lanes: 0,
         };
-        for region in spans {
-            let start = table.runs.len() as u32;
-            for window in region {
-                table.runs.push(table.windows.len() as u32);
-                table.windows.push(window.clone());
-            }
-            table.of_region.push((start, region.len() as u32));
-            table.axes.push(poem_ir::RowAxis::Tokens);
-        }
         table.fill_live();
         table
     }
@@ -1673,10 +1511,10 @@ mod tests {
         assert_eq!(stride, 2, "the widest region cuts two runs");
         assert_eq!(
             table.live().len(),
-            table.of_region.len() * stride * 4,
+            table.regions() as usize * stride * 4,
             "regions x max_runs x 4, and no run's words are missing",
         );
-        for region in 0..table.of_region.len() as u32 {
+        for region in 0..table.regions() {
             for run in 0..table.runs(region) {
                 let seat = 4 * (region as usize * stride + run as usize);
                 let span = table.at(region, run).span();
@@ -1691,79 +1529,5 @@ mod tests {
             }
         }
         assert_eq!(&table.live()[4..8], &[0, 0, 0, 0]);
-    }
-
-    fn bounded(span: MaskSpan) -> Window {
-        Window {
-            spans: poem_ir::PerAxis::new([span, MaskSpan::default(), MaskSpan::default()]),
-            indptr_host: (0..=span.lanes as i32).collect(),
-            ..plain(0, 0)
-        }
-    }
-
-    fn resolved(a: (u32, u32), b: (u32, u32)) -> [MaskSpan; 3] {
-        let one = |(rows, lanes): (u32, u32), row_offset, lane_offset| MaskSpan {
-            row_offset,
-            rows,
-            lane_offset,
-            lanes,
-        };
-        let first = if a.0 == 0 {
-            MaskSpan::default()
-        } else {
-            one(a, 0, 0)
-        };
-        let second = if b.0 == 0 {
-            MaskSpan::default()
-        } else {
-            one(b, a.0, a.1)
-        };
-        let both = match (a.0 == 0, b.0 == 0) {
-            (false, false) => one((a.0 + b.0, a.1 + b.1), 0, 0),
-            (false, true) => first,
-            (true, false) => second,
-            (true, true) => MaskSpan::default(),
-        };
-        [first, both, second]
-    }
-
-    fn two_masks_share_a_slot_in_every_fire_of_a_key_or_in_none_of_them() {
-        let seated = |a, b| {
-            let [first, both, second] = resolved(a, b);
-            let mut held: Vec<Window> = Vec::new();
-            let map: Vec<u32> = [first, both, first, second]
-                .into_iter()
-                .map(|span| insert(&mut held, bounded(span)))
-                .collect();
-            (map, held.len())
-        };
-
-        let wide = seated((10, 2), (3, 3));
-        assert_eq!(
-            wide.0,
-            vec![0, 1, 0, 2],
-            "three distinct masks, three slots"
-        );
-        assert_eq!(
-            seated((4, 1), (6, 6)),
-            wide,
-            "the lane split moved every span and no slot",
-        );
-        assert_eq!(
-            seated((1, 1), (1, 1)),
-            wide,
-            "nor does the row split, down to one row a class",
-        );
-
-        let absent = seated((10, 2), (0, 0));
-        assert_eq!(
-            absent.0,
-            vec![0, 0, 0, 1],
-            "the both-classes mask is the A mask when B has no rows",
-        );
-        assert_ne!(
-            absent.0, wide.0,
-            "and that is a different key, so a different body"
-        );
     }
 }

@@ -3408,7 +3408,7 @@ impl Shell {
             paging,
             page_tables,
             &facts,
-            compiled.classes.classes.len(),
+            crate::window::most_spans(&compiled),
             compiled.template().len(),
             poem_exec::fire::max_runs(&compiled),
             poem_exec::fire::fragmentable(&compiled),

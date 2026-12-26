@@ -9156,9 +9156,11 @@ impl<B: Serve> Shell<B> {
         let mut windows = Windows::of(
             &self.trace,
             &self.compiled,
-            composition.classes(),
-            composition.patch_classes(),
-            composition.voxel_classes(),
+            poem_ir::PerAxis::new([
+                composition.classes(),
+                composition.patch_classes(),
+                composition.voxel_classes(),
+            ]),
             &indptr_host,
             crate::window::Copies {
                 bucket,
@@ -9173,8 +9175,7 @@ impl<B: Serve> Shell<B> {
                 spans: &spans,
                 lasts: &lasts,
             },
-            &[],
-            &[],
+            (B::NAMES || self.arming || cfg!(debug_assertions)).then(|| composition.lanes()),
         )?;
         let boundaries = windows.packed();
 
@@ -11660,10 +11661,6 @@ impl poem_exec::fire::Sink for Counting<'_> {
 
     fn cond_end(&mut self) {
         self.cursor.cond_end();
-    }
-
-    fn tail(&mut self, in_tail: bool) {
-        self.cursor.tail(in_tail);
     }
 
     fn fork(&mut self, event: poem_exec::fire::EventId) {

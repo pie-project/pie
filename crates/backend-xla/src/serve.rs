@@ -3604,8 +3604,7 @@ impl Shell {
                 composition.voxel_classes(),
             ]),
             &indptr_host,
-            &[],
-            &[],
+            cfg!(debug_assertions).then(|| composition.lanes()),
         )?;
 
         let handles = &self.handles;
@@ -3988,7 +3987,7 @@ impl Shell {
                 let replays = true;
                 let mut maps = std::collections::HashMap::new();
                 for window in windows.all() {
-                    if window.indptr_host.is_empty() {
+                    if window.bounds.is_empty() {
                         continue;
                     }
                     let span = window.span;
@@ -3998,7 +3997,7 @@ impl Shell {
                     }
                     let map = crate::rs::WindowMap::of(
                         &rs_plans,
-                        &window.indptr_host,
+                        &window.bounds,
                         span.lane_offset,
                         paging.page_size.max(1),
                         replays.then_some(descriptor.bucket),

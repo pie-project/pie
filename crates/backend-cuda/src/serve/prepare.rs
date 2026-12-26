@@ -2615,6 +2615,7 @@ impl Shell {
                             .map(|staged| (&staged.indptr[..], &staged.origins[..])),
                     },
                     self.inputs.window_slots(),
+                    (self.arming || cfg!(debug_assertions)).then(|| composition.lanes()),
                 )?;
                 let packed = std::sync::Arc::new(windows.packed());
                 if windows.copied() == 0 {

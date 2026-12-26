@@ -451,20 +451,14 @@ mod seat_tests {
     }
 }
 
-type FillKey = (ValueId, Option<ShapeId>, u32, u32, bool);
+type FillKey = (ValueId, Option<ShapeId>, u32, u32);
 
 #[derive(Default)]
 struct LastFill(std::cell::Cell<Option<FillKey>>);
 
 impl LastFill {
     fn seen(&self, place: &At, ids: ValueId, cache: Option<ShapeId>) -> bool {
-        let key = (
-            ids,
-            cache,
-            place.region.get(),
-            place.run.get(),
-            place.tail.get(),
-        );
+        let key = (ids, cache, place.region.get(), place.run.get());
         self.0.replace(Some(key)) == Some(key)
     }
 }
@@ -620,13 +614,12 @@ struct Laid {
 }
 
 /// The rows of a value a walk's place reads: its window's spans (rows,
-/// patches, voxels), pass and tail; or, where the window is gathered into the
-/// copy room or cut into passes the encoder may skip, the region, run and
-/// tail themselves.
+/// patches, voxels); or, where the window is gathered into the copy room,
+/// the region and run themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rows {
-    Span([poem_exec::fire::MaskSpan; 3], bool),
-    Region(u32, u32, bool),
+    Span([poem_exec::fire::MaskSpan; 3]),
+    Region(u32, u32),
 }
 
 /// Where a routed MLP that keeps its rows sorted, as Splash's does, has got
@@ -1876,7 +1869,7 @@ impl<'c> Run<'c> {
             {
                 return false;
             }
-            let Some(window) = self.windows.at(index, 0) else {
+            let Some(window) = self.windows.get(index, 0) else {
                 return false;
             };
             if window.gathered.is_some()
@@ -2109,7 +2102,7 @@ impl<'c> Run<'c> {
 
     pub(crate) fn window(&self) -> Ran<&'c Window> {
         let (region, run) = (self.place.region.get(), self.place.run.get());
-        self.windows.at(region, run).ok_or_else(|| {
+        self.windows.get(region, run).ok_or_else(|| {
             run_fault(format!(
                 "region {region} has no run {run}; this fire cut it into {} over a template of {}",
                 self.windows.runs(region),
@@ -2127,7 +2120,7 @@ impl<'c> Run<'c> {
     }
 
     pub(crate) fn qo_indptr_host(&self) -> Ran<&'c [i32]> {
-        Ok(&self.window()?.indptr_host)
+        Ok(&self.window()?.bounds)
     }
 
     /// Whether every lane in the active window carries exactly 1 token
@@ -2136,8 +2129,8 @@ impl<'c> Run<'c> {
         let Ok(window) = self.window() else {
             return false;
         };
-        if window.indptr_host.len() >= 2 {
-            window.indptr_host.windows(2).all(|w| w[1] - w[0] == 1)
+        if window.bounds.len() >= 2 {
+            window.bounds.windows(2).all(|w| w[1] - w[0] == 1)
         } else {
             window.span.rows == window.span.lanes
         }
@@ -3244,16 +3237,9 @@ impl<'c> Run<'c> {
     fn rows_here(&self) -> Ran<Rows> {
         let window = self.window()?;
         Ok(if window.gathered.is_some() {
-            Rows::Region(
-                self.place.region.get(),
-                self.place.run.get(),
-                self.place.tail.get(),
-            )
+            Rows::Region(self.place.region.get(), self.place.run.get())
         } else {
-            Rows::Span(
-                [window.span, window.patch, window.voxel],
-                self.place.tail.get(),
-            )
+            Rows::Span([window.span, window.patch, window.voxel])
         })
     }
 
