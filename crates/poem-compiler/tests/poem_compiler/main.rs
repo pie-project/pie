@@ -40,6 +40,7 @@ mod drama3_s_codebook_tower_reads_its_heads_and_turns_in_halves;
 mod each_program_the_latent_driver_serves_gives_it_what_it_reads;
 mod every_entry_opens;
 mod every_models_lib_helper_anchors_to_its_cover;
+mod every_op_has_a_paired_fire;
 mod every_precision_entry_names_the_dtype_a_target_states;
 mod every_rank_plans_its_share_of_each_plane;
 mod f5_tts_computes_its_cfm_in_f16_as_its_release_deploys;
