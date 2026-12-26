@@ -1477,11 +1477,6 @@ impl Pools {
     }
 
     #[must_use]
-    pub fn has_windowed(&self) -> bool {
-        self.layout.window().is_some()
-    }
-
-    #[must_use]
     pub fn has_state(&self) -> bool {
         // recurrent state, not a windowed load's rings: what the fire's
         // padding, the ladder and snapshots weigh

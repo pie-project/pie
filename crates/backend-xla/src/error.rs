@@ -390,6 +390,20 @@ impl fmt::Display for Fault {
 
 impl std::error::Error for Fault {}
 
+impl From<poem_exec::fire::rows::Refused> for Fault {
+    fn from(refused: poem_exec::fire::rows::Refused) -> Fault {
+        use poem_exec::fire::rows::Refused;
+        match refused {
+            Refused::Positions { lane, stated, rows } => Fault::Positions { lane, stated, rows },
+            Refused::Misstated(why) => Fault::Program {
+                at: "serve::prepare",
+                why,
+            },
+            Refused::Held(fault) => fault.into(),
+        }
+    }
+}
+
 impl From<poem_compiler::Error> for Fault {
     fn from(refusal: poem_compiler::Error) -> Self {
         Self::Bake(refusal)

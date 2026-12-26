@@ -320,6 +320,34 @@ impl Paging {
         self.context().min(asked)
     }
 
+    /// The pages a lane seated by `slot` keeps `rows` rows in: the slot's
+    /// own run of them.
+    ///
+    /// # Errors
+    ///
+    /// A slot the load does not have, or more rows than one holds.
+    pub fn run(&self, slot: u32, rows: u32) -> Result<Vec<u32>> {
+        if slot >= self.slots {
+            return Err(Fault::Ceiling {
+                what: "kv slots",
+                need: u64::from(slot) + 1,
+                have: u64::from(self.slots),
+            });
+        }
+        if rows > self.context() {
+            return Err(Fault::Ceiling {
+                what: "kv tokens in one slot",
+                need: u64::from(rows),
+                have: u64::from(self.context()),
+            });
+        }
+        let pages = u64::from(rows.div_ceil(self.page_size).max(1));
+        let first = self.base(slot);
+        (first..first + pages)
+            .map(|page| narrow(page, "page indices").map(|page| page as u32))
+            .collect()
+    }
+
     #[must_use]
     pub fn base(&self, slot: u32) -> u64 {
         u64::from(slot) * u64::from(self.pages_per_slot)

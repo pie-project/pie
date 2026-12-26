@@ -10,6 +10,7 @@ pub mod descriptor;
 pub mod fallback;
 pub mod packing;
 pub mod reach;
+pub mod rows;
 pub mod sink;
 pub mod walk;
 pub mod window;
