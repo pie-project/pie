@@ -1,5 +1,5 @@
 use crate::backend::{Buffer as _, GpuApi, Tactics as _};
-use crate::kernels_slang::ssm::{StatePool, conv1d, gdn_prep, gdn_recurrent, kda};
+use crate::kernels_slang::ssm::{StatePool, conv1d, gdn_prep, gdn_recurrent, kda, mamba2};
 use crate::run::Run;
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm, ValueId};
@@ -355,8 +355,43 @@ impl<B: GpuApi> Run<'_, B> {
                     ),
                 })
             }
-            Ssm::Mamba2 { .. }
-            | Ssm::DynConv { .. }
+            Ssm::Mamba2 {
+                xbc,
+                dt,
+                z,
+                a_log,
+                dt_bias,
+                d,
+                norm,
+                eps,
+                state,
+                heads,
+                groups,
+                state_dim,
+                y,
+            } => mamba2::mamba2(
+                ctx,
+                mamba2::Rows {
+                    xbc: self.attended(*xbc),
+                    dt: self.attended(*dt),
+                    z: self.attended(*z),
+                },
+                (!self.is_step_window()).then(|| self.csr()),
+                mamba2::Mamba2 {
+                    a_log: self.slang_of(*a_log),
+                    dt_bias: self.slang_of(*dt_bias),
+                    d: self.slang_of(*d),
+                    norm: self.slang_of(*norm),
+                    eps: *eps,
+                    heads: *heads,
+                    groups: *groups,
+                },
+                &self.state_pool(*state),
+                *state_dim,
+                self.attended(*y),
+                self.row_span(),
+            ),
+            Ssm::DynConv { .. }
             // A conv with each row's own taps (Inkling 2's dynamic conv): no
             // kernel here reads them.
             | Ssm::CausalConv1d {
