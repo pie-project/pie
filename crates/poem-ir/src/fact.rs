@@ -151,12 +151,26 @@ pub struct Facts {
     /// states them: a memory beside the decoder's tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fire_rows: Option<u32>,
+    /// The rows of that fire at the model's default sizes (its default
+    /// picture beside its longest text), below [`Self::fire_rows`]; `None`
+    /// where its one size is its default. Read through
+    /// [`Self::default_pass`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_rows: Option<u32>,
     /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
     #[serde(default)]
     pub scalar_axes: Vec<ScalarAxis>,
 }
 
 impl Facts {
+    /// The rows of the widest pass no guest cuts at the model's default
+    /// sizes: what a fire top must hold ([`Self::default_rows`], else
+    /// [`Self::fire_rows`]); past it, `fire_rows` is held where a rung can.
+    #[must_use]
+    pub fn default_pass(&self) -> Option<u32> {
+        self.default_rows.or(self.fire_rows)
+    }
+
     /// The guard over the rows `builtin` holds for, giving it a bit if the
     /// trace has not read it yet.
     pub fn builtin(&mut self, builtin: Builtin) -> Guard {

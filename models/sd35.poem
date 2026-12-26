@@ -416,7 +416,11 @@ SIZES = {
     "medium": struct(
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
-        sampling = {"steps": 40, "guidance": 4.5},
+        # (and its size, 1024x1024: the same pipeline, diffusers@64e6f04
+        # pipelines/stable_diffusion_3/pipeline_stable_diffusion_3.py:224-228, 927-928, at
+        # SD3Transformer2DModel's default sample size of 128, models/transformers/
+        # transformer_sd3.py:122; its release's own transformer config not read here)
+        sampling = {"steps": 40, "guidance": 4.5, "size": {"width": 1024, "height": 1024}},
         layers = 24,
         vocab = 32128,
         dim = 1536,

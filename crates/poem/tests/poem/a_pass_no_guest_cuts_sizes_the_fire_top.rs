@@ -30,3 +30,58 @@ fn a_pass_no_guest_cuts_is_its_programs_fire_rows() {
         assert_eq!(trace.facts.fire_rows, Some(rows), "{file}");
     }
 }
+
+/// A latent program's still is one pass: its default picture beside its
+/// longest text is what a fire top must hold (`Facts::default_pass`), its
+/// largest (or its default beside a reference at its most) what it holds
+/// where a rung can (`Facts::fire_rows`).
+#[test]
+fn a_still_at_its_default_and_at_its_most_sizes_the_fire_top() {
+    let source = Source::dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models"));
+    // (a picture's tokens: its pixels over the square of 16, its side's
+    // size multiple, beside its 512 text tokens)
+    for (file, size, default, most) in [
+        ("z_image", "turbo", 4096 + 512, 16384 + 512),
+        ("flux2", "klein_4b", 4096 + 512, 16384 + 512),
+        // (its conditions' rows: CLIP-L and bigG side by side, 77, then
+        // T5's 256)
+        ("sd35", "medium", 4096 + 333, 147456 + 333),
+        // (its text states no bound: one row past the picture)
+        ("qwen_image", "2p1", 4096 + 1, 16800 + 1),
+        // (2048² in 32-pixel tokens beside its 4096 text tokens, its one size)
+        ("minimax_h3", "image", 4096 + 4096, 4096 + 4096),
+        // (a UNet's tokens are its latents: SD 1.5's 512² (1024² its
+        // largest) and SDXL's 1024² over 8-pixel
+        // latents, beside CLIP's 77; a guided pair two lanes of one pass at
+        // its most)
+        ("sd15", "base", 4096 + 77, 2 * (16384 + 77)),
+        ("sdxl", "base_1p0", 16384 + 77, 2 * (16384 + 77)),
+    ] {
+        let args = poem::Args::parse([format!("size={size}").as_str()]).unwrap();
+        let program = Program::open_with_args(&source, &format!("{file}.poem"), &args)
+            .unwrap_or_else(|e| panic!("{file}: {e:#}"));
+        let trace = program
+            .trace("m", Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{file}: {e:#}"));
+        let facts = &trace.facts;
+        assert_eq!(
+            (facts.default_pass(), facts.fire_rows),
+            (Some(default), Some(most)),
+            "{file}"
+        );
+    }
+    // Every other still program's default picture is held, and its most is
+    // no less.
+    for (file, size) in [("sd35", "large"), ("krea2", "12b"), ("flux", "dev")] {
+        let args = poem::Args::parse([format!("size={size}").as_str()]).unwrap();
+        let program = Program::open_with_args(&source, &format!("{file}.poem"), &args)
+            .unwrap_or_else(|e| panic!("{file}: {e:#}"));
+        let trace = program
+            .trace("m", Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{file}: {e:#}"));
+        let facts = &trace.facts;
+        let default = facts.default_pass().unwrap_or(0);
+        assert!(default >= 1024 * 1024 / (16 * 16), "{file}: {default}");
+        assert!(facts.fire_rows >= Some(default), "{file}");
+    }
+}
