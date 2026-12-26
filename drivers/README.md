@@ -63,7 +63,9 @@ async fn serve(
 - `tts`: `/v1/audio/speech`
   (speech that reaches the most frames a request may speak, short of its
   end, is cut: an answer sent whole says `x-speech-cut: max_frames=N`, and a
-  streamed one ends without a mark but in the worker's log)
+  streamed one ends without a mark but in the worker's log;
+  `context`, for a model that goes on from what was said before, is its
+  earlier turns, each `{"voice", "text", "audio"}`, the audio a base64 WAV)
 - `realtime`: `/v1/realtime`, a live spoken conversation over a WebSocket in
   OpenAI's realtime events, for a model that listens while it speaks, or one
   that hears whose turn it is beside a chat model and a voice
