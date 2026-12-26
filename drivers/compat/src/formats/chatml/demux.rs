@@ -206,4 +206,58 @@ mod tests {
             assert_eq!(d.tool_calls[0].arguments, arguments);
         }
     }
+
+    #[test]
+    fn xml_parameters_keep_declared_strings_and_decode_other_types() {
+        const VALUES: fn(u32) -> Vec<u8> = |token| match token {
+            6 => concat!(
+                "\n<function=f>\n",
+                "<parameter=integer_text>\n123\n</parameter>\n",
+                "<parameter=decimal_text>\n1.0\n</parameter>\n",
+                "<parameter=boolean_text>\ntrue\n</parameter>\n",
+                "<parameter=null_text>\nnull\n</parameter>\n",
+                "<parameter=object_text>\n{ \"a\" :  1 }\n</parameter>\n",
+                "<parameter=spaces>\n  123 \t\n</parameter>\n",
+                "<parameter=lines>\n\nfirst\r\nsecond\n\n</parameter>\n",
+                "<parameter=quoted_text>\n\"123\"\n</parameter>\n",
+                "<parameter=number>\n1.0\n</parameter>\n",
+                "<parameter=boolean>\ntrue\n</parameter>\n",
+                "<parameter=array>\n[1, true]\n</parameter>\n",
+                "<parameter=object>\n{ \"a\" :  1 }\n</parameter>\n",
+                "</function>\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            token => bytes(token),
+        };
+        let tools = [serde_json::json!({"function": {"name": "f", "parameters": {
+            "type": "object", "properties": {
+                "integer_text": {"type": "string"}, "decimal_text": {"type": "string"},
+                "boolean_text": {"type": "string"}, "null_text": {"type": "string"},
+                "object_text": {"type": "string"}, "spaces": {"type": "string"},
+                "lines": {"type": "string"}, "quoted_text": {"type": "string"},
+                "number": {"type": "number"}, "boolean": {"type": "boolean"},
+                "array": {"type": "array"}, "object": {"type": "object"}
+            }
+        }}})
+        .to_string()];
+        let mut d = Demux::new(|| Text::new(VALUES), None, false, "x".into(), 0, true, true);
+        d.python(&tools);
+        for token in [5, 6, 7] {
+            d.feed(token);
+        }
+        d.finish();
+        assert_eq!(d.tool_calls.len(), 1);
+        let arguments: serde_json::Value =
+            serde_json::from_str(&d.tool_calls[0].arguments).unwrap();
+        assert_eq!(
+            arguments,
+            serde_json::json!({
+                "integer_text": "123", "decimal_text": "1.0", "boolean_text": "true",
+                "null_text": "null", "object_text": "{ \"a\" :  1 }", "spaces": "  123 \t",
+                "lines": "\nfirst\r\nsecond\n", "quoted_text": "\"123\"",
+                "number": 1.0, "boolean": true, "array": [1, true], "object": {"a": 1}
+            })
+        );
+    }
 }
