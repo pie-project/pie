@@ -364,6 +364,9 @@ pub struct Lane {
     pub outputs: Vec<poem_ir::OutputDecl>,
     /// The patch its token grid reads: its voxels attend as one token row a patch.
     pub patch: Option<[u32; 3]>,
+    /// The least voxel rows a fire of some class it lands in carries; `None`
+    /// where none reads voxels.
+    pub voxel_rows: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -605,6 +608,7 @@ impl Model {
             embeds: landed.iter().any(|class| class.embeds),
             outputs,
             patch: landed.iter().find_map(|class| class.patch),
+            voxel_rows: landed.iter().filter_map(|class| class.voxel_rows).min(),
         })
     }
 

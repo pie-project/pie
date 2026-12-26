@@ -428,6 +428,22 @@ pub fn clips_fit(clips: u32, most: u32) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// A 400 for a pass one group of which reads more voxel rows (its picture's
+/// latents and its references') than one fire of this deployment carries
+/// (`most`, `model.max-pass-voxels()`; 0: unbounded), naming both.
+pub fn pass_voxels_fit(voxels: u32, most: u32) -> Result<(), ApiError> {
+    if most > 0 && voxels > most {
+        return Err(invalid(
+            format!(
+                "this `size` denoises {voxels} latents in one pass; this deployment carries at \
+                 most {most}"
+            ),
+            "size",
+        ));
+    }
+    Ok(())
+}
+
 /// The largest picture a model's meta states (`largest`): its latents, its
 /// pixels, the source stating it, and whether its release's code refuses a
 /// larger one (`enforced`) or it is its makers' word, past which a

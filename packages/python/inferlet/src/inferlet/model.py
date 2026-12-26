@@ -246,3 +246,9 @@ def max_pass_rows() -> int:
 def max_pass_clips() -> int:
     """The voxel clips one fire binds; 0 for no bound."""
     return _model.max_pass_clips()
+
+
+def max_pass_voxels(switches: list[tuple[str, str]]) -> int:
+    """The voxel rows one pass of lanes of these ``(name, value)`` switches
+    binds, across all its clips; 0 for a lane that reads none."""
+    return _model.max_pass_voxels(list(switches))
