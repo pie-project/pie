@@ -637,11 +637,21 @@ pub const CASES: &[Case] = &[
         keeps: Keeps::Record,
         states: |spec| {
             let head = u64::from(HEAD);
+            spec.state("conv", [4, 3 * u64::from(PLANE)], Dtype::Bf16);
             spec.state("state", [u64::from(HEADS), head, head], Dtype::F32);
         },
         body: |c| {
-            vec![ssm::kda(
+            // Its rows come of a short conv, whose input a load keeps to
+            // replay it.
+            let mixed = ssm::causal_conv1d(
                 &c.turned("mixed", 3 * PLANE),
+                &c.w("taps", 3 * PLANE, 4),
+                None,
+                c.inputs.state("conv"),
+                4,
+            );
+            vec![ssm::kda(
+                &mixed,
                 &c.turned("decay", PLANE),
                 &c.turned("beta", HEADS),
                 &c.weight("dt_bias", &[HEADS, HEAD], Dtype::F32),
@@ -769,7 +779,9 @@ pub const CASES: &[Case] = &[
         name: "a picture: pixels, grid_taps, merge_rows, pool_rows, scatter_live_rows",
         brings: Brings::Picture,
         body: |c| {
-            let i = &c.inputs;
+            // Only a lane with a picture has these, and lands them.
+            let media = || fact::has(fact::Media);
+            let i = &c.inputs.on(media());
             let raw = i.pixels(3 * SIDE * SIDE, None);
             let x = gather::pixels(&raw, [0.5; 3], [0.25; 3], PixelOrder::Hwc, 1);
             let x = linear::matmul(
@@ -788,7 +800,10 @@ pub const CASES: &[Case] = &[
             let merged = gather::merge_rows(&x, MERGE);
             let pooled = gather::pool_rows(&x, MERGE);
             let lay = |y: &Value, name: &str| {
-                gather::scatter_live_rows(y, &i.patch_routes(), &c.row(name, W))
+                let row = c.row(name, W);
+                let bare = elemwise::add(&row, &row).on(!media());
+                let landed = gather::scatter_live_rows(y, &i.patch_routes(), &row.on(media()));
+                Value::merge(vec![landed, bare])
             };
             let merged = linear::matmul(&merged, &c.w("m", W, W * MERGE * MERGE));
             vec![lay(&merged, "under"), lay(&pooled, "over")]
@@ -876,10 +891,9 @@ impl Case {
 
     /// The fact word of a lane of `class` firing `rows`.
     #[must_use]
-    pub fn word(trace: &Trace, class: usize, rows: u32) -> u64 {
-        trace
-            .facts
-            .word(&Request::new(rows, false).switched("class", CLASSES[class]))
+    pub fn word(&self, trace: &Trace, class: usize, rows: u32) -> u64 {
+        let lane = Request::new(rows, false).with_media(self.brings == Brings::Picture);
+        trace.facts.word(&lane.switched("class", CLASSES[class]))
     }
 }
 

@@ -190,7 +190,7 @@ impl<R: Rig> Fires<'_, R> {
         let end = held + rows;
         Lane {
             slot: set.slot,
-            word: Case::word(self.trace, of.class, rows),
+            word: self.case.word(self.trace, of.class, rows),
             tokens: (held..end).map(|at| mixed(at, of.draw) % VOCAB).collect(),
             kv: KvDelta {
                 held,
@@ -261,6 +261,7 @@ fn picture(lane: u32, rows: u32, draw: u32) -> StepMedia {
     StepMedia {
         lane,
         rows: vec![patches],
+        runs: vec![0],
         patches: (0..patches * 3 * SIDE * SIDE)
             .map(|at| mixed(at, draw) as u8)
             .collect(),
