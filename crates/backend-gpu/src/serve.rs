@@ -1959,23 +1959,22 @@ impl<B: Serve> Shell<B> {
         let chunk = rows.chunk_bytes;
         let rs_bytes = rows.rs.as_ref().map_or(0, |rs| rs.bytes);
         let rs_tokens = rows.rs.as_ref().map_or(0, |rs| rs.tokens);
-        // One working set: its pages, its record and one written
-        // copy-on-write, and a chunk of the rs list for the rows a fire
-        // leaves unfolded (as the runtime counts one), beside the null chunk.
+        // One working set, as the runtime counts it: its pages, its record
+        // and one written copy-on-write, and a chunk of the rs list, beside
+        // the null chunk. No recurrent row is laid for the context, whatever
+        // the model: the rows a lane leaves unfolded, or may take back, are
+        // slots its fires take of the pool as they stand and give back as
+        // they fold.
         let least_chunks = crate::store::layout::Layout::least_chunks(
             chunk,
             [rows.list_bytes, rows.fixed_bytes],
             rows.pieces,
             asked.pages_per_slot,
-        ) + chunk.checked_div(rs_bytes).map_or(0, |per| {
-            asked
-                .context()
-                .div_ceil(rs_tokens.max(1))
-                .div_ceil(u32::try_from(per).unwrap_or(1).max(1))
-        }) + rows.buffer.map_or(0, |b| {
-            let per = u32::try_from(chunk / b.bytes.max(1)).unwrap_or(1).max(1);
-            asked.context().div_ceil(b.tokens.max(1)).div_ceil(per)
-        });
+        ) + u32::from(rows.rs.is_some())
+            + rows.buffer.map_or(0, |b| {
+                let per = u32::try_from(chunk / b.bytes.max(1)).unwrap_or(1).max(1);
+                asked.context().div_ceil(b.tokens.max(1)).div_ceil(per)
+            });
         // The most pages a lane's table takes: its context's, of the kv
         // page or the window buffer's (as many rows a slot), and as many
         // fire slots past them.
