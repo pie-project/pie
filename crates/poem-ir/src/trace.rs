@@ -1111,6 +1111,16 @@ pub struct LaneClass {
     /// (`Trace::whole_tokens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whole: Option<WholePass>,
+    /// How far each voxel output of it reads along each voxel input's clip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reaches: Vec<ClassReach>,
+}
+
+/// How far a class's output `output` reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassReach {
+    pub output: String,
+    pub reach: crate::reach::Reach,
 }
 
 /// A class's token pass no fire may cut: `lanes` lanes of it read whole

@@ -111,6 +111,44 @@ interface model {
     // its clips; 0 for a lane that reads none. Static.
     max-pass-voxels: func(switches: list<tuple<string, string>>) -> result<u32, error>;
 
+    // A box of a clip's cells, along time, height and width.
+    record cells {
+        start: tuple<u32, u32, u32>,
+        extent: tuple<u32, u32, u32>,
+    }
+
+    // One pass of a clip read in several: the cells it is given, and what is
+    // kept of the output it makes (counted from that output's own first
+    // cell), which goes at `at` in the whole clip's.
+    record clip-piece {
+        read: cells,
+        kept: cells,
+        at: tuple<u32, u32, u32>,
+    }
+
+    // `extent`: the output's, of the whole clip; `settled`: the first of its
+    // frames that stay as they are where the clip goes on past its end.
+    record clip-cut {
+        extent: tuple<u32, u32, u32>,
+        settled: u32,
+        pieces: list<clip-piece>,
+    }
+
+    // The passes that make output `output`, of a clip of `extent` cells bound
+    // to the voxel input `input` of a lane of these switches, just as one
+    // pass of the whole clip makes it: that pass alone where one fire holds
+    // the clip. Only its frames from `made` on, where a clip goes on from one
+    // already read: `at` still counts from the whole's first, and no more of
+    // the cells before is read than reaches them. Refused, naming what reads
+    // the whole of it, where the clip is past a fire and can't be cut.
+    cut-clip: func(
+        switches: list<tuple<string, string>>,
+        input: string,
+        output: string,
+        extent: tuple<u32, u32, u32>,
+        made: u32,
+    ) -> result<clip-cut, error>;
+
     // The most blocks (one token each) one picture's run may carry: the
     // engine's patch limit over a block's patches and, where no fire may
     // hold part of a picture, its widest fire. 0 when nothing bounds it.

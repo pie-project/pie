@@ -237,8 +237,7 @@ pub struct Language {
 }
 
 /// What the model states of its speech ([`model::meta`]): the audio's
-/// `rate` and a frame's samples, the frames its codec's decoder reads past
-/// a frame each side (`decode_context`), how it is unmasked, how long a text
+/// `rate` and a frame's samples, how it is unmasked, how long a text
 /// speaks, the positions its backbone reads (`max_positions`: a turn and
 /// its clip together; the decoder's rows stated by the same), its turn,
 /// its voices and languages by meta key, the voice an unnamed one speaks
@@ -247,7 +246,6 @@ pub struct Language {
 pub struct Meta {
     pub rate: u32,
     pub frame_samples: u32,
-    pub decode_context: u32,
     pub unmask: Unmask,
     pub duration: Duration,
     pub max_positions: usize,
@@ -275,7 +273,6 @@ impl Meta {
         Ok(Meta {
             rate: stated(meta, "rate")?,
             frame_samples: stated(meta, "frame_samples")?,
-            decode_context: stated(meta, "decode_context")?,
             unmask: stated(meta, "unmask")?,
             duration: stated(meta, "duration")?,
             max_positions: stated(meta, "max_positions")?,
@@ -599,48 +596,10 @@ impl Unmasker {
             .await?
             .remove(0);
 
-        // The decoder reads at most the frames its input seats a pass: the
-        // clip in pieces, each read with the frames its decoder reaches past
-        // it.
-        let out = only(&self.decode)?;
-        let (name, channels) = (out.name.clone(), out.width);
-        let fs = self.meta.frame_samples as usize;
-        let into = self
-            .decode
-            .decl
-            .inputs
-            .iter()
-            .find(|i| i.axis == model::InputAxis::Voxel)
-            .ok_or("the `codec.decode` lane takes no voxel input")?;
-        let w = width as usize;
-        let mut wave = Vec::with_capacity(t * fs);
-        for piece in pieces(
-            t,
-            into.rows
-                .and_then(model::RowCount::most)
-                .map_or(t, |most| most as usize),
-            self.meta.decode_context as usize,
-        )? {
-            let frames = (piece.read.end - piece.read.start) as u32;
-            let samples = frames * fs as u32;
-            let heard = self
-                .decode
-                .clip(
-                    frames,
-                    &[(
-                        into.name.as_str(),
-                        &latents[piece.read.start * w..piece.read.end * w],
-                    )],
-                    &[(name.as_str(), samples)],
-                    pipe,
-                )
-                .await?
-                .remove(0);
-            // The audio is the decoder's first channel.
-            let heard: Vec<f32> = heard.iter().step_by(channels as usize).copied().collect();
-            let from = (piece.own.start - piece.read.start) * fs;
-            wave.extend_from_slice(&heard[from..from + (piece.own.end - piece.own.start) * fs]);
-        }
+        let output = only(&self.decode)?.name.clone();
+        let input = self.decode.input_on(model::InputAxis::Voxel)?.name.clone();
+        let latents = &latents[..t * width as usize];
+        let mut wave = self.decode.sound(&input, latents, 0, &output, pipe).await?;
         if let Some(peak) = self.meta.peak {
             compat::peak::to_peak(&mut wave, peak);
         }
@@ -695,45 +654,6 @@ fn judge(
     (code, score)
 }
 
-/// A piece of a clip decoded in one pass: the frames it reads, and its
-/// own among them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Piece {
-    pub read: std::ops::Range<usize>,
-    pub own: std::ops::Range<usize>,
-}
-
-/// The pieces `t` frames decode in, a pass reading at most `most` frames,
-/// `context` of them past its own on each side the clip has.
-///
-/// # Errors
-///
-/// A pass too short to read a frame of its own beside its context.
-pub fn pieces(t: usize, most: usize, context: usize) -> Result<Vec<Piece>> {
-    let own = most.saturating_sub(2 * context);
-    if own == 0 {
-        return Err(format!(
-            "the codec decodes {most} frames a pass, and reads {context} past a frame each side"
-        ));
-    }
-    if t <= most {
-        return Ok(vec![Piece {
-            read: 0..t,
-            own: 0..t,
-        }]);
-    }
-    Ok((0..t)
-        .step_by(own)
-        .map(|a| {
-            let b = (a + own).min(t);
-            Piece {
-                read: a.saturating_sub(context)..(b + context).min(t),
-                own: a..b,
-            }
-        })
-        .collect())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -743,7 +663,6 @@ pub(crate) mod tests {
     pub(crate) const OMNIVOICE: &str = r#"{
         "rate": 24000,
         "frame_samples": 960,
-        "decode_context": 16,
         "max_positions": 40960,
         "unmask": {"mask": 1024, "steps": 32, "guidance": 2.0, "form": "push", "t_shift": 0.1,
             "book_penalty": 5.0, "position_temperature": 5.0, "temperature": 0.0,
@@ -784,18 +703,6 @@ pub(crate) mod tests {
         // 14.1 is 25 frames, under the floor of 50: 50 * (25 / 50)^(1/3).
         assert_eq!(d.frames("Nice to meet you."), 39);
         assert_eq!(d.frames("你好"), 29);
-    }
-
-    #[test]
-    fn a_clip_past_a_pass_decodes_in_pieces_each_read_with_its_context() {
-        let p = |read: std::ops::Range<usize>, own: std::ops::Range<usize>| Piece { read, own };
-        assert_eq!(pieces(60, 68, 16).unwrap(), vec![p(0..60, 0..60)]);
-        // 36 frames of their own a pass, 16 more each side the clip has.
-        assert_eq!(
-            pieces(95, 68, 16).unwrap(),
-            vec![p(0..52, 0..36), p(20..88, 36..72), p(56..95, 72..95)]
-        );
-        assert!(pieces(95, 32, 16).is_err());
     }
 
     #[test]

@@ -201,6 +201,7 @@ fn a_pass_of_voxels_past_its_class_is_refused_as_never_fitting() {
             positions: None,
             positions_less: None,
             whole: None,
+            reaches: Vec::new(),
         }],
     };
     let pass = |clips: &[[u32; 3]]| {
@@ -253,6 +254,7 @@ fn a_lane_past_its_position_table_is_refused_by_its_length() {
         positions,
         positions_less: None,
         whole: None,
+        reaches: Vec::new(),
     };
     let classes = poem_ir::LaneClasses {
         mask: 0xff,

@@ -1,62 +1,12 @@
-//! What each output of a trace reads of each clip it is given, axis by axis,
-//! and the pieces a clip is cut into where that shows a cut changes nothing.
+//! What each output of a trace reads of each clip it is given, axis by axis.
 
 use std::collections::BTreeMap;
 
+use poem_ir::reach::{Axis, Reach};
 use poem_ir::{
-    Along, Collective, Conv, Def, Elemwise, InputAxis, Operands, Operation, Reads, RuntimeInput,
-    Trace, ValueId,
+    Along, Collective, Conv, Def, Elemwise, GridRule, InputAxis, Operands, Operation, Reads,
+    RuntimeInput, Trace, ValueId,
 };
-
-/// How far one output reads along one axis of one input's clip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Axis {
-    /// The cells `s..e` of the input make their share of the output out of
-    /// `s - behind .. e + ahead`, for `s` and `e` whole multiples of `step`.
-    Finite { behind: u64, ahead: u64, step: u64 },
-    /// A state holds what came before: passes of whole `step`s, in order.
-    Carried { step: u64 },
-    /// Any cell of the axis; `by` is the first op that does.
-    Whole { by: &'static str },
-}
-
-/// What output `output` of a trace reads of the voxel input `input`, both by
-/// their place in the trace's lists.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reach {
-    pub input: usize,
-    pub output: usize,
-    /// Along time, height and width.
-    pub axes: [Axis; 3],
-    /// The output's cells to the input's along each axis, `(out, in)` in
-    /// lowest terms.
-    pub scale: [(u64, u64); 3],
-}
-
-/// A box of cells: where it begins and how far it goes, along each axis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cells {
-    pub start: [u32; 3],
-    pub extent: [u32; 3],
-}
-
-impl Cells {
-    #[must_use]
-    pub fn rows(self) -> u64 {
-        self.extent.iter().map(|&n| u64::from(n)).product()
-    }
-}
-
-/// One fire of a clip cut in several.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Piece {
-    /// What it is given, of the input's clip.
-    pub read: Cells,
-    /// What is kept of what it makes, counted from its own first cell.
-    pub kept: Cells,
-    /// Where that goes in the whole clip's output.
-    pub at: [u32; 3],
-}
 
 /// One axis of a value on the way from the input.
 #[derive(Clone, Copy)]
@@ -351,18 +301,18 @@ pub fn reaches(trace: &Trace) -> Vec<Reach> {
             let axes = std::array::from_fn(|at| {
                 let track = tracks[at];
                 if let Some(by) = track.whole {
-                    return Axis::Whole { by };
+                    return Axis::Whole { by: by.into() };
                 }
                 if track.carried {
                     return match track.bare {
-                        Some(by) => Axis::Whole { by },
+                        Some(by) => Axis::Whole { by: by.into() },
                         None => Axis::Carried { step: track.step },
                     };
                 }
                 // (passes of whole steps hold whole blocks; a piece of a clip
                 // of any length need not)
                 if let Some(by) = track.blocks {
-                    return Axis::Whole { by };
+                    return Axis::Whole { by: by.into() };
                 }
                 let own = own(track);
                 let (mut from, mut to) = own;
@@ -385,15 +335,41 @@ pub fn reaches(trace: &Trace) -> Vec<Reach> {
                     step: track.step,
                 }
             });
+            let Some(rules) = out.grid.and_then(|grid| rules(trace, grid)) else {
+                continue;
+            };
             found.push(Reach {
-                input,
-                output,
+                input: input as u32,
+                output: output as u32,
                 axes,
                 scale: tracks.map(|t| (t.cells.1, t.cells.0)),
+                rules,
             });
         }
     }
     found
+}
+
+/// The rules that make `grid` of the clips' own, in order; `None` where it is
+/// not made of them alone.
+fn rules(trace: &Trace, mut grid: ValueId) -> Option<Vec<GridRule>> {
+    let mut rules = Vec::new();
+    loop {
+        match &trace.values[grid.0 as usize].def {
+            Def::Input(RuntimeInput::Grid) => break,
+            Def::Op(node) => match &trace.nodes[*node as usize].op {
+                Operation::Conv(Conv::Grid { grid: of, rule, .. }) => {
+                    rules.push(*rule);
+                    grid = *of;
+                }
+                _ => return None,
+            },
+            Def::Merge(arms) if arms.len() == 1 => grid = arms[0].0,
+            _ => return None,
+        }
+    }
+    rules.reverse();
+    Some(rules)
 }
 
 /// A step of the input far from either end of its axis.
@@ -433,129 +409,6 @@ fn context(
     spans
 }
 
-/// One axis of a clip cut in `pieces`: what each reads and keeps of the input.
-#[derive(Clone)]
-struct Cut {
-    parts: Vec<((u64, u64), (u64, u64))>,
-    widest: u64,
-    read: u64,
-}
-
-impl Axis {
-    fn cut(self, extent: u64, pieces: u64) -> Option<Cut> {
-        let whole = Cut {
-            parts: vec![((0, extent), (0, extent))],
-            widest: extent,
-            read: extent,
-        };
-        if pieces <= 1 {
-            return Some(whole);
-        }
-        let Axis::Finite {
-            behind,
-            ahead,
-            step,
-        } = self
-        else {
-            return None;
-        };
-        let steps = extent.div_ceil(step);
-        if pieces > steps {
-            return None;
-        }
-        let parts: Vec<_> = (0..pieces)
-            .map(|at| {
-                let from = at * steps / pieces * step;
-                let to = ((at + 1) * steps / pieces * step).min(extent);
-                let first = from.saturating_sub(behind) / step * step;
-                ((first, (to + ahead).min(extent)), (from, to))
-            })
-            .collect();
-        let lengths = || parts.iter().map(|((first, last), _)| last - first);
-        Some(Cut {
-            widest: lengths().max()?,
-            read: lengths().sum(),
-            parts,
-        })
-    }
-}
-
-impl Reach {
-    /// The pieces of a clip of `extent`, each of at most `most` cells, that
-    /// make its output of `out` cells between them and read the fewest cells
-    /// doing so; `None` where the axes that can be cut don't bring it under.
-    /// An axis a state carries is the caller's to pass in order.
-    #[must_use]
-    pub fn pieces(&self, extent: [u32; 3], out: [u32; 3], most: u64) -> Option<Vec<Piece>> {
-        let cuts =
-            |axis: usize| (1..).map_while(move |n| self.axes[axis].cut(extent[axis].into(), n));
-        let (heights, widths): (Vec<Cut>, Vec<Cut>) = (cuts(1).collect(), cuts(2).collect());
-        let mut best: Option<(u64, [Cut; 3])> = None;
-        for t in cuts(0) {
-            for h in &heights {
-                let fits = |w: &&Cut| t.widest * h.widest * w.widest <= most;
-                let Some(w) = widths.iter().find(fits) else {
-                    continue;
-                };
-                let read = t.read * h.read * w.read;
-                if best.as_ref().is_none_or(|(least, _)| read < *least) {
-                    best = Some((read, [&t, h, w].map(Cut::clone)));
-                }
-            }
-        }
-        let (_, [t, h, w]) = best?;
-        let mut pieces = Vec::new();
-        for t in &t.parts {
-            for h in &h.parts {
-                for w in &w.parts {
-                    pieces.push(self.piece([*t, *h, *w], extent, out));
-                }
-            }
-        }
-        Some(pieces)
-    }
-
-    fn piece(
-        &self,
-        parts: [((u64, u64), (u64, u64)); 3],
-        extent: [u32; 3],
-        out: [u32; 3],
-    ) -> Piece {
-        let cells = |n: u64| u32::try_from(n).expect("a cell of a clip the caller counted in u32");
-        let mut piece = Piece {
-            read: Cells {
-                start: [0; 3],
-                extent: [0; 3],
-            },
-            kept: Cells {
-                start: [0; 3],
-                extent: [0; 3],
-            },
-            at: [0; 3],
-        };
-        for axis in 0..3 {
-            let ((first, last), (from, to)) = parts[axis];
-            let (num, den) = self.scale[axis];
-            // An axis read whole has no share of the output to speak of.
-            let made = |n: u64| {
-                if n == 0 {
-                    0
-                } else if n == u64::from(extent[axis]) {
-                    u64::from(out[axis])
-                } else {
-                    n / den * num
-                }
-            };
-            piece.read.start[axis] = cells(first);
-            piece.read.extent[axis] = cells(last - first);
-            piece.at[axis] = cells(made(from));
-            piece.kept.start[axis] = cells(made(from) - made(first));
-            piece.kept.extent[axis] = cells(made(to) - made(from));
-        }
-        piece
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +430,8 @@ mod tests {
     struct Net {
         build: Build,
         rules: BTreeMap<u32, GridRule>,
+        /// The grid each value lies on.
+        grids: BTreeMap<u32, ValueId>,
     }
 
     impl Net {
@@ -590,15 +445,34 @@ mod tests {
                 dtype: Dtype::Bf16,
             };
             let x = build.value(Def::Input(clip), act(1));
-            let rules = BTreeMap::new();
-            (Net { build, rules }, x)
+            let grid = build.value(Def::Input(RuntimeInput::Grid), act(4));
+            let net = Net {
+                build,
+                rules: BTreeMap::new(),
+                grids: BTreeMap::from([(x.0, grid)]),
+            };
+            (net, x)
         }
 
-        fn push(&mut self, op: impl FnOnce(ValueId, ValueId) -> Operation) -> ValueId {
+        /// An op over `x`, its output on the grid `rule` makes of `x`'s.
+        fn push(
+            &mut self,
+            x: ValueId,
+            rule: Option<GridRule>,
+            op: impl FnOnce(ValueId, ValueId) -> Operation,
+        ) -> ValueId {
+            let grid = self.grids[&x.0];
             let node = self.build.trace.nodes.len() as u32;
-            let grid = self.build.value(Def::Input(RuntimeInput::Grid), act(4));
             let y = self.build.value(Def::Op(node), act(1));
             self.build.push(op(grid, y), Guard::Always);
+            self.grids.insert(y.0, grid);
+            if let Some(rule) = rule {
+                self.rules.insert(y.0, rule);
+                let on = self.build.value(Def::Op(node + 1), act(4));
+                self.grids.insert(y.0, on);
+                self.build
+                    .push(Conv::Grid { grid, rule, y: on }.into(), Guard::Always);
+            }
             y
         }
 
@@ -608,7 +482,14 @@ mod tests {
             [k, stride, pad, back, dilation]: [u32; 5],
             mode: PadMode,
         ) -> ValueId {
-            let y = self.push(|grid, y| {
+            let rule = GridRule::Conv {
+                k: [(k - 1) * dilation + 1, 3, 1],
+                stride: [stride, 1, 1],
+                pad: [pad, 1, 0],
+                pad_back: [back, 1, 0],
+                causal_t: false,
+            };
+            self.push(x, Some(rule), |grid, y| {
                 Operation::Conv(Conv::Conv3d {
                     x,
                     grid,
@@ -626,20 +507,15 @@ mod tests {
                     y_grid: grid,
                     y,
                 })
-            });
-            let rule = GridRule::Conv {
-                k: [(k - 1) * dilation + 1, 3, 1],
-                stride: [stride, 1, 1],
-                pad: [pad, 1, 0],
-                pad_back: [back, 1, 0],
-                causal_t: false,
-            };
-            self.rules.insert(y.0, rule);
-            y
+            })
         }
 
         fn up(&mut self, x: ValueId, factor: [u32; 3], keep_first_frame: bool) -> ValueId {
-            let y = self.push(|grid, y| {
+            let rule = GridRule::Upsample {
+                factor,
+                keep_first_frame,
+            };
+            self.push(x, Some(rule), |grid, y| {
                 Operation::Conv(Conv::Upsample {
                     x,
                     grid,
@@ -648,25 +524,19 @@ mod tests {
                     y_grid: grid,
                     y,
                 })
-            });
-            let rule = GridRule::Upsample {
-                factor,
-                keep_first_frame,
-            };
-            self.rules.insert(y.0, rule);
-            y
+            })
         }
 
         fn add(&mut self, x: ValueId, y: ValueId) -> ValueId {
             let op = BinaryOp::Add;
-            self.push(|_, z| Elemwise::Binary { x, y, op, z }.into())
+            self.push(x, None, |_, z| Elemwise::Binary { x, y, op, z }.into())
         }
 
         fn reach(&mut self, out: ValueId) -> Reach {
             self.build.trace.outputs = vec![poem_ir::Output {
                 name: "out".into(),
                 value: out,
-                grid: None,
+                grid: Some(self.grids[&out.0]),
                 planes: Vec::new(),
             }];
             let [reach] = reaches(&self.build.trace)
@@ -739,9 +609,10 @@ mod tests {
             }
         }
 
-        /// Asserts that `clip` cut to pieces of `most` cells makes what it
-        /// makes whole, and gives the number of pieces.
-        fn cut_alike(&mut self, out: ValueId, extent: [u32; 3], most: u64) -> usize {
+        /// Asserts that a clip cut to pieces of `most` cells makes what it
+        /// makes whole, from its frame `from` on, and that a shorter one's
+        /// settled frames are its own; gives the number of pieces.
+        fn cut_alike(&mut self, out: ValueId, extent: [u32; 3], from: u32, most: u64) -> usize {
             let reach = self.reach(out);
             let clip: Clip = (
                 extent,
@@ -751,7 +622,8 @@ mod tests {
                     .collect(),
             );
             let whole = self.run(out, &clip);
-            let pieces = reach.pieces(extent, whole.0, most).expect("a cut");
+            assert_eq!(reach.out(extent), Some(whole.0));
+            let pieces = reach.pieces(extent, from, most).expect("a cut");
             let mut made = vec![None; whole.1.len()];
             for piece in &pieces {
                 assert!(piece.read.rows() <= most);
@@ -765,11 +637,18 @@ mod tests {
                     assert_eq!(had, None, "two pieces make one cell");
                 }
             }
-            let made: Vec<i64> = made
-                .into_iter()
-                .map(|x| x.expect("every cell is made"))
+            let frame = whole.0[1] * whole.0[2];
+            let short = [extent[0] * 2 / 3, extent[1], extent[2]];
+            let held = (short[0] * short[1] * short[2]) as usize;
+            let before = self.run(out, &(short, clip.1[..held].to_vec()));
+            let settled = (reach.settled(short).expect("a box") * frame) as usize;
+            assert_eq!(before.1[..settled], whole.1[..settled]);
+            let asked = (from.min(whole.0[0]) * frame) as usize;
+            assert!(made[..asked].iter().all(Option::is_none));
+            let made: Vec<i64> = (made[asked..].iter())
+                .map(|x| x.expect("every cell asked for is made"))
                 .collect();
-            assert_eq!(made, whole.1);
+            assert_eq!(made, whole.1[asked..]);
             pieces.len()
         }
     }
@@ -796,15 +675,60 @@ mod tests {
                 }
             );
             for frames in [121, 126, 131] {
-                assert!(net.cut_alike(out, [frames, 9, 2], 900) > 2);
+                let all = net.cut_alike(out, [frames, 9, 2], 0, 900);
+                assert!(all > 2);
+                assert!(net.cut_alike(out, [frames, 9, 2], 41, 900) < all);
             }
         }
+        // Convs that pad nothing make fewer cells than their strides count.
+        let (mut net, x) = Net::new();
+        let a = net.conv(x, [10, 5, 0, 0, 1], PadMode::Zero);
+        let out = net.conv(a, [3, 2, 0, 0, 1], PadMode::Zero);
+        for frames in 60..75 {
+            for from in [0, 1, 4] {
+                net.cut_alike(out, [frames, 3, 2], from, 240);
+            }
+        }
+        // A causal one that grows, its first frame kept: a clip goes on from
+        // the frames settled before it, or from all that were made.
+        let (mut net, x) = Net::new();
+        let a = net.up(x, [4, 1, 1], true);
+        let out = net.conv(a, [3, 1, 2, 0, 1], PadMode::Zero);
+        let reach = net.reach(out);
+        for frames in [2, 5, 9] {
+            let settled = reach.settled([frames, 3, 2]).expect("a box");
+            assert_eq!(settled, (frames - 1) * 4);
+            for made in [settled, settled + 1] {
+                net.cut_alike(out, [frames + 6, 3, 2], made, 30);
+            }
+        }
+    }
+
+    fn whole(by: &str) -> Axis {
+        Axis::Whole { by: by.into() }
+    }
+
+    /// The pieces are found, not tried one count after another: a sound of
+    /// millions of samples, a sample a step, is cut at once.
+    #[test]
+    fn a_long_sound_is_cut_at_once() {
+        let (mut net, x) = Net::new();
+        let out = net.conv(x, [9, 1, 4, 4, 1], PadMode::Zero);
+        let reach = net.reach(out);
+        let began = std::time::Instant::now();
+        let pieces = reach.pieces([20_000_000, 1, 1], 0, 40_000).expect("a cut");
+        assert!(began.elapsed().as_millis() < 500, "{:?}", began.elapsed());
+        assert_eq!(pieces.len(), 501);
+        assert!(reach.pieces([20_000_000, 1, 1], 0, 8).is_err());
+        // A picture cut both ways, a cell a step.
+        assert!(reach.pieces([1, 4000, 4000], 0, 40_000).is_ok());
+        assert!(began.elapsed().as_millis() < 500, "{:?}", began.elapsed());
     }
 
     #[test]
     fn an_axis_read_whole_or_from_a_state_is_not_cut() {
         let (mut net, x) = Net::new();
-        let normed = net.push(|grid, y| {
+        let normed = net.push(x, None, |grid, y| {
             Operation::Conv(Conv::GroupNorm {
                 x,
                 grid,
@@ -817,17 +741,13 @@ mod tests {
             })
         });
         let reach = net.reach(normed);
-        assert_eq!(
-            reach.axes,
-            [Axis::Whole {
-                by: "conv.group_norm"
-            }; 3]
+        assert_eq!(reach.axes, [(); 3].map(|()| whole("conv.group_norm")));
+        let why = reach.pieces([4, 4, 4], 0, 63).expect_err("past a fire");
+        assert!(
+            why.contains("`conv.group_norm` reads all of its height"),
+            "{why}"
         );
-        assert_eq!(reach.pieces([4, 4, 4], [4, 4, 4], 63), None);
-        assert_eq!(
-            reach.pieces([4, 4, 4], [4, 4, 4], 64).map(|p| p.len()),
-            Some(1)
-        );
+        assert_eq!(reach.pieces([4, 4, 4], 0, 64).map(|p| p.len()), Ok(1));
 
         let (mut net, x) = Net::new();
         let y = net.conv(x, [3, 2, 2, 0, 1], PadMode::Zero);
@@ -840,8 +760,9 @@ mod tests {
         assert_eq!(net.reach(y).axes[0], Axis::Carried { step: 2 });
         // Blocks counted from the clip's end are whole ones in each of its
         // passes, and need not be in a piece of any length.
-        let halved = |net: &mut Net, x| {
-            net.push(|grid, y| {
+        let halved = |net: &mut Net, x: ValueId| {
+            let rule = GridRule::AvgDown { factor: [2, 1, 1] };
+            net.push(x, Some(rule), |grid, y| {
                 Operation::Conv(Conv::AvgDown {
                     x,
                     grid,
@@ -856,8 +777,7 @@ mod tests {
         assert_eq!(net.reach(out).axes[0], Axis::Carried { step: 4 });
         let (mut net, x) = Net::new();
         let out = halved(&mut net, x);
-        let by = "conv.avg_down";
-        assert_eq!(net.reach(out).axes[0], Axis::Whole { by });
+        assert_eq!(net.reach(out).axes[0], whole("conv.avg_down"));
     }
 
     /// What is not of the clip's own cells, or can't be told to be, is read
@@ -881,11 +801,13 @@ mod tests {
             let (mut net, x) = Net::new();
             let beside = net.build.value(Def::Input(beside), act(1));
             let out = net.add(x, beside);
-            let by = "elemwise.binary";
-            assert_eq!(net.reach(out).axes, [Axis::Whole { by }; 3]);
+            assert_eq!(
+                net.reach(out).axes,
+                [(); 3].map(|()| whole("elemwise.binary"))
+            );
         }
         let (mut net, x) = Net::new();
-        let sent = net.push(|_, y| {
+        let sent = net.push(x, None, |_, y| {
             Operation::Collective(Collective::Recv {
                 comm: Default::default(),
                 src_stage: 0,
@@ -894,8 +816,10 @@ mod tests {
             })
         });
         let out = net.add(x, sent);
-        let by = "elemwise.binary";
-        assert_eq!(net.reach(out).axes, [Axis::Whole { by }; 3]);
+        assert_eq!(
+            net.reach(out).axes,
+            [(); 3].map(|()| whole("elemwise.binary"))
+        );
         // An operand said to hold no rows that holds the clip's.
         let (mut net, x) = Net::new();
         let out = net.conv(x, [1, 1, 0, 0, 1], PadMode::Zero);
@@ -903,11 +827,10 @@ mod tests {
             unreachable!()
         };
         *w = x;
-        let by = "conv.conv3d";
-        assert_eq!(net.reach(out).axes, [Axis::Whole { by }; 3]);
+        assert_eq!(net.reach(out).axes, [(); 3].map(|()| whole("conv.conv3d")));
         // One number a row, of which its cells tell only how many.
         let (mut net, x) = Net::new();
-        let filled = net.push(|_, y| {
+        let filled = net.push(x, None, |_, y| {
             let (like, width, value) = (x, 1, 2.0);
             let fill = Elemwise::Fill {
                 like,
@@ -923,7 +846,7 @@ mod tests {
             ahead: 0,
             step: 1,
         };
-        assert_eq!(net.reach(out).axes, [own; 3]);
+        assert_eq!(net.reach(out).axes, [(); 3].map(|()| own.clone()));
         // Its rows appended to a cache that others' queries read.
         let (mut net, x) = Net::new();
         net.build.append(x, Guard::Always);
@@ -931,8 +854,11 @@ mod tests {
         let q = net.build.value(Def::Input(RuntimeInput::Tokens), act(4));
         let plan = net.build.prepare_over(at, Guard::Always);
         let out = net.build.decode(q, plan, Guard::Always);
+        net.grids.insert(out.0, net.grids[&x.0]);
         // (each written where its page says, already a place of its own)
-        let by = "attn.kv_append";
-        assert_eq!(net.reach(out).axes, [Axis::Whole { by }; 3]);
+        assert_eq!(
+            net.reach(out).axes,
+            [(); 3].map(|()| whole("attn.kv_append"))
+        );
     }
 }

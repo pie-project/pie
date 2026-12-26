@@ -602,11 +602,10 @@ impl Voice {
 }
 
 /// The decoder turning latent frames into audio as they come: the frames
-/// not yet heard behind `context` already decoded.
+/// not yet heard.
 struct Frames<'v> {
     voice: &'v Voice,
     pacing: Pacing,
-    frame_samples: u32,
     latents: Vec<f32>,
     heard: usize,
 }
@@ -616,7 +615,6 @@ impl<'v> Frames<'v> {
         Frames {
             voice,
             pacing: meta.pacing,
-            frame_samples: meta.frame_samples,
             latents: Vec::new(),
             heard: 0,
         }
@@ -639,36 +637,12 @@ impl<'v> Frames<'v> {
         if to == self.heard {
             return Ok(Vec::new());
         }
-        let from = self.heard.saturating_sub(self.pacing.context);
-        let w = self.voice.width;
-        let t = (to - from) as u32;
-        let samples = t * self.frame_samples;
-        let decode = &self.voice.decode;
-        let pass = ForwardPass::new();
-        decode.switch(&pass, 0)?;
-        let frames = Channel::from_shaped(
-            [t, 1, 1, w],
-            &self.latents[from * w as usize..to * w as usize],
-        );
-        pass.input(0, "latents", &frames)?;
-        // The audio is the decoder's first channel.
-        let channels = decode.width("audio")?;
-        let out = Channel::new([samples, 1], dtype::f32);
-        pass.epilogue(move || {
-            let all = reshape(
-                intrinsics::output_rows(0, "audio", samples),
-                [samples * channels],
-            );
-            out.put(reshape(
-                gather(&all, iota(samples) * channels),
-                [samples, 1],
-            ));
-        });
-        pass.submit(pipe).context("the latent decode")?;
-        let wave: Vec<f32> = out.take_host::<Vec<f32>>().await?;
-        let skip = (self.heard - from) * self.frame_samples as usize;
+        let upto = &self.latents[..to * self.voice.width as usize];
+        let wave = (self.voice.decode)
+            .sound("latents", upto, self.heard as u32, "audio", pipe)
+            .await?;
         self.heard = to;
-        Ok(wave[skip..].iter().map(|x| x.clamp(-1.0, 1.0)).collect())
+        Ok(wave.iter().map(|x| x.clamp(-1.0, 1.0)).collect())
     }
 }
 
@@ -685,7 +659,7 @@ mod tests {
             "zero_star": true, "zero_init": 0.04}, "min_patches": 2, "patches_per_token": 6, "patches_plus": 10,
             "max_patches": 2000,
             "open": "<|audio_start|>"},
-        "pacing": {"context": 24, "first": 16, "every": 32},
+        "pacing": {"first": 16, "every": 32},
         "rate": 48000,
         "frame_samples": 1920
     }"#;
@@ -696,7 +670,7 @@ mod tests {
         assert!(Meta::states(&meta));
         let m = Meta::of(&meta).unwrap();
         assert_eq!(m.latent.stack, ["base_lm", "residual_lm"]);
-        assert_eq!((m.rate, m.latent.patch, m.pacing.context), (48_000, 4, 24));
+        assert_eq!((m.rate, m.latent.patch, m.pacing.first), (48_000, 4, 16));
         let mut lacking = meta.clone();
         lacking.as_object_mut().unwrap().remove("pacing");
         assert!(Meta::of(&lacking).unwrap_err().contains("`pacing`"));

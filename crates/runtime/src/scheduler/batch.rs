@@ -1225,6 +1225,7 @@ mod tests {
                 positions: None,
                 positions_less: None,
                 whole: None,
+                reaches: Vec::new(),
             }],
         };
         crate::model::register_classes(classes.clone());

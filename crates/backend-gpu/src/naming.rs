@@ -345,6 +345,7 @@ mod tests {
             positions: None,
             positions_less: None,
             whole: None,
+            reaches: Vec::new(),
             outputs: outputs
                 .iter()
                 .map(|name| poem_ir::OutputDecl {

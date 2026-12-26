@@ -152,6 +152,36 @@ impl pie::inferlet::model::Host for ProcessCtx {
         }))
     }
 
+    async fn cut_clip(
+        &mut self,
+        switches: Vec<(String, String)>,
+        input: String,
+        output: String,
+        extent: (u32, u32, u32),
+        made: u32,
+    ) -> Result<std::result::Result<pie::inferlet::model::ClipCut, String>> {
+        let model = model::model();
+        Ok(model
+            .cut_clip(&switches, &input, &output, extent.into(), made)
+            .map(|(out, settled, pieces)| {
+                let cells = |cells: poem_ir::reach::Cells| pie::inferlet::model::Cells {
+                    start: cells.start.into(),
+                    extent: cells.extent.into(),
+                };
+                pie::inferlet::model::ClipCut {
+                    extent: out.into(),
+                    settled,
+                    pieces: (pieces.into_iter())
+                        .map(|piece| pie::inferlet::model::ClipPiece {
+                            read: cells(piece.read),
+                            kept: cells(piece.kept),
+                            at: piece.at.into(),
+                        })
+                        .collect(),
+                }
+            }))
+    }
+
     async fn max_picture_blocks(&mut self) -> Result<u32> {
         // Where no picture fits, one block: the cut refuses it by name.
         Ok(super::media::picture_blocks().unwrap_or(1))

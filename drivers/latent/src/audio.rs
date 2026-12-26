@@ -26,8 +26,8 @@
 //! with the solver the release states. A song's latent is a frame a music
 //! token, behind the rows of its words in the one lane that denoises it.
 //! The `vae.decode` reading turns the latent into `audio` rows, cut to the
-//! asked length; or, a piece at a time (`audio.chunk`), into the `spectrum`
-//! whose inverse transform (`audio.istft`) is the sound.
+//! asked length; or into the `spectrum` whose inverse transform
+//! (`audio.istft`) is the sound.
 
 use std::collections::BTreeMap;
 
@@ -223,13 +223,13 @@ pub async fn generate(
         frames = composed.codes.len() as u32;
         wanted = req.seconds.map_or(frames * hop, |_| wanted);
     }
-    let chunk = Chunk::of_model()?;
+    let spectrum = Spectrum::of_model()?;
     // A clip past the frames the decoder states it reads a lane is the
     // request's to fix: a 400 naming both, before any pass.
     let vae = lane("vae.decode", "latents")?;
     for input in vae.inputs.iter().filter(|i| i.name == "latents") {
         if let Some(most) = input.rows.and_then(inferlet::model::RowCount::most)
-            && chunk.is_none()
+            && spectrum.is_none()
             && frames > most
         {
             return Err(invalid(
@@ -326,13 +326,12 @@ pub async fn generate(
     .await?;
     let x = denoised.samples[0][latents_at].ok_or("the clip's latent")?;
 
-    if let Some(chunk) = chunk {
-        let mut samples = chunk
-            .decode(&pipe, x, [rows, c], first..first + frames)
-            .await?;
+    if let Some(spectrum) = spectrum {
+        let clip = inferlet::lane::Clip::whole(x, first, [frames, 1, 1]);
+        let mut samples = spectrum.decode(&pipe, clip).await?;
         pipe.close();
         samples.truncate((wanted * audio.channels) as usize);
-        if let Some(master) = &chunk.master {
+        if let Some(master) = &spectrum.master {
             master.level(&mut samples, audio.channels as usize, audio.sample_rate);
         }
         if let Some(peak) = peak {
@@ -378,103 +377,35 @@ pub async fn generate(
     })
 }
 
-/// How a decoder that reads out a spectrum is fired: `frames` latent frames
-/// at once, neighbours sharing `overlap`, each piece heard from the middle
-/// of what it shares with the one before to the middle of what it shares
-/// with the one after; and the transform (`audio.istft`) that makes them
-/// sound.
+/// What makes sound of a decoder's spectrum: the transform (`audio.istft`),
+/// and how the whole is leveled, where the release levels it.
 #[derive(Clone, Copy, Debug, Deserialize)]
-struct Chunk {
-    #[serde(rename = "chunk")]
-    piece: Piece,
+struct Spectrum {
     istft: Stft,
-    /// How the whole sound is leveled, where the release levels it.
     master: Option<Master>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
-struct Piece {
-    frames: u32,
-    overlap: u32,
-}
-
-impl Piece {
-    /// The pieces of `total` frames: where each starts, and the frames of
-    /// the whole it is heard at.
-    fn of(self, total: u32) -> Vec<(u32, core::ops::Range<u32>)> {
-        let last = total.saturating_sub(self.frames);
-        let hop = (self.frames - self.overlap).max(1) as usize;
-        let mut heard = 0;
-        let mut pieces = Vec::new();
-        for start in (0..last).step_by(hop).chain([last]) {
-            let end = if start == last {
-                total
-            } else {
-                start + self.frames - self.overlap / 2
-            };
-            pieces.push((start, heard..end));
-            heard = end;
-        }
-        pieces
-    }
-}
-
-impl Chunk {
-    fn of_model() -> Result<Option<Chunk>> {
+impl Spectrum {
+    fn of_model() -> Result<Option<Spectrum>> {
         match inferlet::model::meta_value()?.get("audio") {
-            Some(audio) if audio.get("chunk").is_some() => serde_json::from_value(audio.clone())
+            Some(audio) if audio.get("istft").is_some() => serde_json::from_value(audio.clone())
                 .map(Some)
                 .map_err(|why| format!("the model's `audio`: {why}")),
             _ => Ok(None),
         }
     }
 
-    /// The sound, interleaved, of the rows `at` of `x`, a latent of `shape`.
-    async fn decode(
-        &self,
-        pipe: &Pipeline,
-        x: Channel,
-        shape: [u32; 2],
-        at: core::ops::Range<u32>,
-    ) -> Result<Vec<f32>> {
-        let total = at.end - at.start;
-        let (n, c) = (self.piece.frames.min(total), shape[1]);
+    /// The sound, interleaved, of `clip`, frames of a latent.
+    async fn decode(&self, pipe: &Pipeline, clip: inferlet::lane::Clip<'_>) -> Result<Vec<f32>> {
         let vae = inferlet::lane::Lane::on("vae.decode", Some("latents"))?;
         // A row a bin of a frame of the transform, a real and an imaginary
         // part a channel; the bin past the last is zero.
-        let width = vae.width("spectrum")?;
-        let bins = self.istft.n_fft as u32 / 2;
-        let hop = inferlet::model::latent()?.map_or(1, |l| l.temporal_compression);
-        let each = bins * (hop / self.istft.hop as u32).max(1);
+        let width = vae.width("spectrum")? as usize;
+        let bins = self.istft.n_fft / 2;
         let mut sides: Vec<Overlap> = (0..width / 2).map(|_| Overlap::new(self.istft)).collect();
         let mut sound: Vec<Vec<f32>> = vec![Vec::new(); sides.len()];
-        for (start, heard) in self.piece.of(total) {
-            let pass = vae.pass()?;
-            let clip = Channel::new([n, 1, 1, c], dtype::f32).queued();
-            pass.input(0, "latents", &clip)?;
-            let (from, skip) = (
-                Channel::from([at.start + start]),
-                Channel::from([(heard.start - start) * each]),
-            );
-            pass.prologue(move || {
-                let rows = iota(n) + &broadcast(from.read(), [n]);
-                let latent = gather(reshape(x.read(), shape), rows);
-                clip.put(reshape(latent, [n, 1, 1, c]));
-            });
-            let kept = (heard.end - heard.start) * each;
-            let out = Channel::new([kept, width], dtype::f32);
-            pass.epilogue(move || {
-                clip.take();
-                let rows = iota(kept) + &broadcast(skip.read(), [kept]);
-                out.put(gather(
-                    intrinsics::output_rows(0, "spectrum", n * each),
-                    rows,
-                ));
-            });
-            pass.submit(pipe).context("the `vae.decode` fire")?;
-            let read: Vec<f32> = out.take_host().await?;
-            let (bins, width) = (bins as usize, width as usize);
-            let len = kept as usize / bins * (bins + 1);
+        vae.read("latents", clip, "spectrum", pipe, |part| {
+            let len = part.extent[0] as usize * (bins + 1);
             for (side, (overlap, sound)) in sides.iter_mut().zip(&mut sound).enumerate() {
                 sound.extend(overlap.push_bins(len, |i| {
                     let (frame, bin) = (i / (bins + 1), i % (bins + 1));
@@ -482,10 +413,12 @@ impl Chunk {
                         return (0.0, 0.0);
                     }
                     let at = (frame * bins + bin) * width + 2 * side;
-                    (f64::from(read[at]), f64::from(read[at + 1]))
+                    (f64::from(part.values[at]), f64::from(part.values[at + 1]))
                 }));
             }
-        }
+            Ok(())
+        })
+        .await?;
         for (overlap, sound) in sides.into_iter().zip(&mut sound) {
             sound.extend(overlap.finish());
         }
