@@ -199,8 +199,8 @@ def mtp_drafter(c, experts):
     return mtp(
         c,
         attention(c, latent(c), ix = indexer(c, index_keys(c))),
-        # Over NVFP4 codes the draft's experts compute plain.
-        glm5_moe(c, experts, None if c.experts_dtype == dtype.nvfp4a4 else c.experts_dtype),
+        # An NVFP4 export leaves the draft's experts as its dense weights are.
+        glm5_moe(c, experts, c.dtype),
         lambda: rmsnorm(c.hidden, eps = c.norm_eps),
         attend = lambda attn, x, rows, positions: attn(x, rows, struct(at = positions, axes = None), prefill_only = True)[0],
         picks = 1,
@@ -363,7 +363,7 @@ def config(size = "v5p3", layers = None, experts = None, vision = True, kv_dtype
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("GLM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size))
+    c = sized("GLM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), context = 1048576)
     if not vision:
         c = amended(c, vision = False)
     # A cut ahead of the loop's end keeps the looped layers it reaches.
