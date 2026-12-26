@@ -496,7 +496,7 @@ impl Layout {
                 slot_bytes(self.fixed),
                 slot_bytes(self.rs),
             ],
-            self.pieces,
+            Self::least_record_slots(self.pieces),
             u32::try_from(pages).unwrap_or(u32::MAX),
             windows
                 .iter()
@@ -523,14 +523,14 @@ impl Layout {
     }
 
     /// The chunks one working set at `pages` kv pages takes beside the null
-    /// chunk: its pages, its record and one a fire writes copy-on-write, a
-    /// recurrent model's state rows (a row a page) and each window list's
+    /// chunk: its pages, the `records` slots of its record (and of one a fire
+    /// writes copy-on-write, [`Self::least_record_slots`]), a recurrent model's state rows (a row a page) and each window list's
     /// `(slot bytes, slots)`.
     #[must_use]
     pub fn least_chunks(
         chunk_bytes: u64,
         [list, fixed, rs]: [u64; 3],
-        pieces: u32,
+        records: u32,
         pages: u32,
         windows: impl IntoIterator<Item = (u64, u32)>,
     ) -> u32 {
@@ -545,10 +545,7 @@ impl Layout {
             .into_iter()
             .map(|(bytes, slots)| chunks(slots, bytes))
             .sum();
-        1 + chunks(pages, list)
-            + chunks(Self::least_record_slots(pieces), fixed)
-            + chunks(pages, rs)
-            + windows
+        1 + chunks(pages, list) + chunks(records, fixed) + chunks(pages, rs) + windows
     }
 
     /// Slots for the active record and one checkpoint or copy-on-write record.

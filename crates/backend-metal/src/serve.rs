@@ -4970,7 +4970,7 @@ mod tables {
         let mut layout = Layout::new(chunk, 27, 1, 128, [chunk, 0], 1, 0, 16)
             .expect("a ref-addressed sequence")
             .with_tables(2);
-        layout.state_floor = Layout::least_chunks(chunk, [chunk, 0, 0], 1, 16, []);
+        layout.state_floor = Layout::least_chunks(chunk, [chunk, 0, 0], 2, 16, []);
         // Null, two table chunks and sixteen KV pages leave eight chunks for weights.
         assert!(Pools::seats_every_atom(&layout, &[(8, 1)]));
         assert!(!Pools::seats_every_atom(&layout, &[(9, 1)]));

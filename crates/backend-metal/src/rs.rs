@@ -111,13 +111,6 @@ pub fn scratch_rows(own: u32, carried: u32) -> u32 {
 #[must_use]
 pub fn compact(trace: &Trace) -> bool {
     use poem_ir::Operands;
-    let state = |id: &ValueId| {
-        matches!(
-            trace.values.get(id.0 as usize).map(|value| &value.def),
-            Some(Def::Cache(row))
-                if matches!(trace.caches.get(*row as usize), Some(poem_ir::CacheRow::State { .. }))
-        )
-    };
     let buffered: std::collections::HashSet<u32> = poem_compiler::rs::buffered_convs(trace, false)
         .map(|conv| conv.y.0)
         .collect();
@@ -126,7 +119,7 @@ pub fn compact(trace: &Trace) -> bool {
     let paged = trace.nodes.iter().all(|node| {
         reads.clear();
         node.op.inputs(&mut reads);
-        if !reads.iter().any(state) {
+        if !reads.iter().any(|id| reads_state(trace, id)) {
             return true;
         }
         any = true;
@@ -168,19 +161,12 @@ pub fn compact(trace: &Trace) -> bool {
 #[must_use]
 pub fn snapshots(trace: &Trace) -> u32 {
     use poem_ir::Operands;
-    let state = |id: &ValueId| {
-        matches!(
-            trace.values.get(id.0 as usize).map(|value| &value.def),
-            Some(Def::Cache(row))
-                if matches!(trace.caches.get(*row as usize), Some(poem_ir::CacheRow::State { .. }))
-        )
-    };
     let mut reads = Vec::new();
     let mut any = false;
     let lands = trace.nodes.iter().all(|node| {
         reads.clear();
         node.op.inputs(&mut reads);
-        if !reads.iter().any(state) {
+        if !reads.iter().any(|id| reads_state(trace, id)) {
             return true;
         }
         any = true;
@@ -214,6 +200,29 @@ pub fn snapshots(trace: &Trace) -> u32 {
     } else {
         0
     }
+}
+
+/// Whether every state of `trace` is a convolution's over a clip's frames,
+/// the last ones before the next: a clip is read from its first frame to its
+/// last by one lane, and no other goes on from where it is.
+#[must_use]
+pub fn clip_states(trace: &Trace) -> bool {
+    use poem_ir::Operands;
+    let mut reads = Vec::new();
+    trace.nodes.iter().all(|node| {
+        reads.clear();
+        node.op.inputs(&mut reads);
+        matches!(node.op, Operation::Conv(_)) || !reads.iter().any(|id| reads_state(trace, id))
+    })
+}
+
+/// Whether `id` is a state row.
+fn reads_state(trace: &Trace, id: &ValueId) -> bool {
+    matches!(
+        trace.values.get(id.0 as usize).map(|value| &value.def),
+        Some(Def::Cache(row))
+            if matches!(trace.caches.get(*row as usize), Some(poem_ir::CacheRow::State { .. }))
+    )
 }
 
 fn row_of(trace: &Trace, id: ValueId) -> Result<(u32, Dtype, u64)> {

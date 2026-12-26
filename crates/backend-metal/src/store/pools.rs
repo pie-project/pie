@@ -175,6 +175,9 @@ pub struct Rows {
     pub tokens: u32,
     pub fixed_bytes: u64,
     pub pieces: u32,
+    /// Its states are a clip's alone ([`crate::rs::clip_states`]): written in
+    /// place by the one lane that holds them, so a sequence takes one record.
+    pub clip_states: bool,
     /// The window lists, in the recipe's order; none
     /// where nothing is windowed.
     pub windows: Vec<WindowRows>,
@@ -251,7 +254,11 @@ impl Rows {
                 self.fixed_bytes,
                 self.rs.as_ref().map_or(0, |rs| rs.bytes),
             ],
-            self.pieces,
+            if self.clip_states {
+                self.pieces
+            } else {
+                Layout::least_record_slots(self.pieces)
+            },
             pages,
             self.windows
                 .iter()
@@ -541,6 +548,7 @@ impl Rows {
             tokens,
             fixed_bytes,
             pieces,
+            clip_states: crate::rs::clip_states(trace),
             windows,
             // The kv list's table first (the All axis reads it), then the
             // window lists' in order.
@@ -792,6 +800,7 @@ impl Pools {
             tokens: 16,
             fixed_bytes: 0,
             pieces: 1,
+            clip_states: false,
             windows: Vec::new(),
             tables: Vec::new(),
             bands: Vec::new(),
@@ -829,6 +838,7 @@ impl Pools {
             tokens: 16,
             fixed_bytes: 0,
             pieces: 1,
+            clip_states: false,
             windows: Vec::new(),
             tables: Vec::new(),
             bands: Vec::new(),
