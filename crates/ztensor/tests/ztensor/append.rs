@@ -95,6 +95,10 @@ fn a_relabelled_object_keeps_its_data_where_it_lies() {
     let mut w = Writer::options().canonical(false).create(&path).unwrap();
     w.add("old/a", [2u64], Leaf::F32, &a).unwrap();
     w.add("b", [1u64], Leaf::F32, &a[..4]).unwrap();
+    let attrs = ztensor::format::cbor::map([("nnz", 2u64.into()), ("index", Value::from("u32"))]);
+    #[rustfmt::skip]
+    w.object("csr", |o| o.shape([2u64, 3]).term(Leaf::F32)
+        .layout("zt.sparse_csr/2").attributes(attrs.clone()).bytes(&[0; 520])).unwrap();
     w.finish().unwrap();
     let original = fs::read(&path).unwrap();
     let at = offset_of(&Source::open(&path).unwrap(), "old/a");
@@ -102,13 +106,15 @@ fn a_relabelled_object_keeps_its_data_where_it_lies() {
     let taken = matches!(w.relabel("old/a", "b", None), Err(Error::InvalidInput(_)));
     let missing = matches!(w.relabel("none", "c", None), Err(Error::NotFound(_)));
     assert!(taken && missing, "a taken or missing name is refused");
+    assert!(w.relabel("csr", "lost", None).is_err());
     let kind = Value::Map(vec![(Value::from("kind"), Value::from("x"))]);
     w.relabel("old/a", "a", Some(kind.clone())).unwrap();
     w.finish().unwrap();
     let src = Source::open(&path).unwrap();
     assert_eq!(&fs::read(&path).unwrap()[..original.len()], &original[..]);
-    assert_eq!(src.names().collect::<Vec<_>>(), vec!["a", "b"]);
+    assert_eq!(src.names().collect::<Vec<_>>(), vec!["a", "b", "csr"]);
     assert_eq!(src.tensor("a").unwrap().attributes(), Some(&kind));
+    assert_eq!(src.tensor("csr").unwrap().attributes(), Some(&attrs));
     assert_eq!(offset_of(&src, "a"), at);
     assert_eq!(src.tensor("a").unwrap().map().unwrap(), &a[..]);
 }
