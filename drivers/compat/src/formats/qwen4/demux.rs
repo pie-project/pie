@@ -18,6 +18,7 @@ pub struct Demux {
     choice: u32,
     pub reasoning_text: String,
     pub tool_calls: Vec<ToolCall>,
+    schemas: Vec<String>,
 }
 
 impl Demux {
@@ -29,7 +30,7 @@ impl Demux {
         inside: bool,
         short_id: String,
         choice: u32,
-        tools: bool,
+        tools: &[String],
     ) -> Self {
         let protocol = Protocol {
             think_open: vec![think.0],
@@ -43,11 +44,12 @@ impl Demux {
             hold: vec![TOOL_CALL_OPEN.into()],
         };
         Self {
-            inner: demux::Demux::new(text, protocol, tools),
+            inner: demux::Demux::new(text, protocol, !tools.is_empty()),
             short_id,
             choice,
             reasoning_text: String::new(),
             tool_calls: Vec::new(),
+            schemas: tools.to_vec(),
         }
     }
 
@@ -80,8 +82,8 @@ impl Demux {
                 demux::Event::ToolCall { name, arguments } => {
                     let call = ToolCall {
                         id: call_id(&self.short_id, self.choice, self.tool_calls.len()),
+                        arguments: crate::tools::xml::typed(&name, &arguments, &self.schemas),
                         name,
-                        arguments,
                     };
                     self.tool_calls.push(call.clone());
                     Event::ToolCall(call)
@@ -121,7 +123,7 @@ mod tests {
             3 => "hello",
             4 => "world",
             5 => "<tool_call>",
-            6 => "\n<function=f>\n<parameter=a>\nx\n</parameter>\n</function>\n",
+            6 => "\n<function=f>\n<parameter=a>\n123\n</parameter>\n</function>\n",
             7 => "</tool_call>",
             _ => "",
         };
@@ -130,7 +132,14 @@ mod tests {
 
     #[test]
     fn a_call_is_named_by_the_short_id() {
-        let mut d = Demux::new(|| Text::new(bytes), (1, 2), true, "abc".into(), 0, true);
+        let mut d = Demux::new(
+            || Text::new(bytes),
+            (1, 2),
+            true,
+            "abc".into(),
+            0,
+            &["{}".into()],
+        );
         let mut events: Vec<Event> = [3, 2, 4, 5, 6, 7].iter().flat_map(|&t| d.feed(t)).collect();
         events.extend(d.finish());
         events.retain(|e| *e != Event::Text(String::new()));
@@ -139,7 +148,7 @@ mod tests {
             Some(&Event::ToolCall(ToolCall {
                 id: "call_abc_0".into(),
                 name: "f".into(),
-                arguments: r#"{"a":"x"}"#.into(),
+                arguments: r#"{"a":123}"#.into(),
             }))
         );
         assert_eq!(d.reasoning_text, "hello");
@@ -148,13 +157,13 @@ mod tests {
 
     #[test]
     fn xml_string_is_read_by_its_schema() {
-        let span = "\n<function=f>\n<parameter=a>\n123\n</parameter>\n</function>\n";
-        let (name, raw) = parse_call(span).unwrap();
         let tools =
             [r#"{"name":"f","parameters":{"properties":{"a":{"type":"string"}}}}"#.to_string()];
-        assert_eq!(
-            crate::tools::xml::typed(&name, &raw, &tools),
-            r#"{"a":"123"}"#
-        );
+        let mut d = Demux::new(|| Text::new(bytes), (1, 2), false, "x".into(), 0, &tools);
+        for token in [5, 6, 7] {
+            d.feed(token);
+        }
+        d.finish();
+        assert_eq!(d.tool_calls[0].arguments, r#"{"a":"123"}"#);
     }
 }

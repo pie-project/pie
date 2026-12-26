@@ -876,8 +876,7 @@ pub fn parse_json_call(span: &str) -> Option<(String, String)> {
 }
 
 /// A `<function=NAME><parameter=K>V</parameter>…</function>` span as the
-/// name and its arguments' JSON object; each value JSON where it reads as
-/// JSON, and a string where it does not.
+/// name and its arguments' JSON object, with each value still bare text.
 pub fn parse_call(span: &str) -> Option<(String, String)> {
     const FUNCTION_OPEN: &str = "<function=";
     const FUNCTION_CLOSE: &str = "</function>";
@@ -899,8 +898,7 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
         let end = value.find(PARAMETER_CLOSE)?;
         let text = value[..end].strip_prefix('\n').unwrap_or(&value[..end]);
         let text = text.strip_suffix('\n').unwrap_or(text);
-        let parsed = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()));
-        arguments.insert(key, parsed);
+        arguments.insert(key, Value::String(text.to_string()));
         body = &value[end + PARAMETER_CLOSE.len()..];
     }
     Some((name, Value::Object(arguments).to_string()))
@@ -1043,13 +1041,12 @@ mod tests {
     }
 
     #[test]
-    fn a_call_reads_back_with_json_values_where_they_read() {
+    fn a_call_reads_back_raw_values() {
         let call = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n\
                     <parameter=days>\n3\n</parameter>\n</function>";
-        assert_eq!(
-            parse_call(call),
-            Some(("get_weather".into(), r#"{"city":"Paris","days":3}"#.into()))
-        );
+        let (name, arguments) = parse_call(call).unwrap();
+        assert_eq!(name, "get_weather");
+        assert_eq!(arguments, r#"{"city":"Paris","days":"3"}"#);
     }
 
     /// The tokens of Qwen 2.5's tokenizer this driver asks for, which has no

@@ -85,8 +85,8 @@ impl Model {
             !req.callable_tools().is_empty(),
             t.variant.tools.xml_calls(),
         );
-        if t.variant.tools == ToolSyntax::Coder {
-            demux.python(&req.callable_tools());
+        if t.variant.tools.xml_calls() {
+            demux.schemas(&req.callable_tools(), t.variant.tools == ToolSyntax::Coder);
         }
         if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
             demux.verbatim();

@@ -20,8 +20,9 @@ pub struct Demux {
     choice: u32,
     pub reasoning_text: String,
     pub tool_calls: Vec<ToolCall>,
-    /// The tools whose calls spell Python's literals ([`Self::python`]).
-    python: Vec<String>,
+    xml: bool,
+    schemas: Vec<String>,
+    python: bool,
 }
 
 impl Demux {
@@ -63,14 +64,16 @@ impl Demux {
             choice,
             reasoning_text: String::new(),
             tool_calls: Vec::new(),
-            python: Vec::new(),
+            xml,
+            schemas: Vec::new(),
+            python: false,
         }
     }
 
-    /// A call to one of `tools` spells its booleans and nulls as Python
-    /// does, read by the tool's schema ([`python_literals`]).
-    pub fn python(&mut self, tools: &[String]) {
-        self.python = tools.to_vec();
+    /// Interpret XML values by the schemas, including Python literals when requested.
+    pub fn schemas(&mut self, tools: &[String], python: bool) {
+        self.schemas = tools.to_vec();
+        self.python = python;
     }
 
     /// A raw prompt's continuation: every token is text.
@@ -100,8 +103,16 @@ impl Demux {
                 demux::Event::ReasoningEnd => Event::ReasoningEnd,
                 demux::Event::Text(s) => Event::Text(s),
                 demux::Event::ToolCall { name, arguments } => {
-                    let arguments =
-                        python_literals(&self.python, &name, &arguments).unwrap_or(arguments);
+                    let arguments = if self.xml {
+                        crate::tools::xml::typed(&name, &arguments, &self.schemas)
+                    } else {
+                        arguments
+                    };
+                    let arguments = if self.python {
+                        python_literals(&self.schemas, &name, &arguments).unwrap_or(arguments)
+                    } else {
+                        arguments
+                    };
                     let call = ToolCall {
                         id: call_id(&self.short_id, self.choice, self.tool_calls.len()),
                         name,
@@ -203,7 +214,7 @@ mod tests {
                 true,
                 true,
             );
-            d.python(tools);
+            d.schemas(tools, true);
             for token in [5, 6, 7] {
                 d.feed(token);
             }
@@ -260,7 +271,7 @@ mod tests {
         }}})
         .to_string()];
         let mut d = Demux::new(|| Text::new(VALUES), None, false, "x".into(), 0, true, true);
-        d.python(&tools);
+        d.schemas(&tools, true);
         for token in [5, 6, 7] {
             d.feed(token);
         }
