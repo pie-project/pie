@@ -560,7 +560,8 @@ def vggt(c, layers = None):
     # How one picture is read, as the release's `pad` preprocessing does:
     # aspect kept, its longer side the frame's, padded square with white,
     # its pixels in [0, 1] (the program normalizes them). It is its scene's
-    # first frame, its special tokens' rows before its patches'.
+    # first frame, or a `later` one, its special tokens' rows before its
+    # patches'.
     head = lambda reading, output, columns: {
         "reading": reading,
         "input": "pyramid",
@@ -583,10 +584,19 @@ def vggt(c, layers = None):
                 "output": "features",
                 "lead": 1 + c.registers,
                 "given": {"frame_kind": 0},
+                "later": {"frame_kind": 1},
             },
             "heads": {
                 "depth": dict(head("depth", "depth", ["depth"]), nearer = "less"),
                 "points": head("point", "points", ["x", "y", "z"]),
+            },
+            "camera": {
+                "reading": "camera",
+                "input": "camera_tokens",
+                "output": "pose",
+                "refine": "refine",
+                "encoding": "pose_enc",
+                "steps": 4,
             },
         },
     }
