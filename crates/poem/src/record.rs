@@ -254,6 +254,16 @@ impl Recorder {
 
     pub fn push(&self, op: impl Primitive, ins: &[&Value]) {
         let op = op.into();
+        if !matches!(
+            op,
+            Operation::Elemwise(
+                poem_ir::Elemwise::Binary { .. } | poem_ir::Elemwise::Select { .. }
+            )
+        ) {
+            for v in ins {
+                v.unwidened(op.name());
+            }
+        }
         let cond = if joins_arms(&op) {
             join(ins)
         } else {
@@ -1018,6 +1028,50 @@ impl Value {
                 dtype: self.dtype(),
             },
         }
+    }
+
+    /// These rows as an op beside `width`-wide ones reads them, each column
+    /// or the whole row `n` times: the same value, at the width it is read.
+    pub(crate) fn widened(&self, n: u32) -> Value {
+        if self.rec.is_pattern() {
+            return self.clone();
+        }
+        assert!(n > 0, "a row read no time at all");
+        let mut wide = self.clone();
+        let Ty::Tensor { shape, dtype } = &self.ty else {
+            panic!("a struct value has no width");
+        };
+        let shape = match shape.as_slice() {
+            [Dim::Const(w)] => vec![Dim::Const(w * u64::from(n))],
+            [rows, ..] => vec![*rows, Dim::Const(self.width() * u64::from(n))],
+            [] => panic!("a rank-0 value has no width"),
+        };
+        wide.ty = Ty::Tensor {
+            shape,
+            dtype: *dtype,
+        };
+        wide
+    }
+
+    /// Refuses a [`Self::widened`] read by `op`, which reads a row as it is.
+    fn unwidened(&self, op: &str) {
+        let count = |ty: &Ty| match ty {
+            Ty::Tensor { shape, .. } => shape
+                .iter()
+                .filter_map(|dim| match dim {
+                    Dim::Const(n) => Some(*n),
+                    _ => None,
+                })
+                .product(),
+            Ty::Struct(_) => 1u64,
+        };
+        let held = count(&self.rec.type_of(self.id));
+        assert!(
+            count(&self.ty) == held,
+            "`{op}` reads a row as it is: `spread` and `tiled` say how an elementwise op reads \
+             {held} columns beside {}",
+            count(&self.ty)
+        );
     }
 
     #[must_use]

@@ -14,7 +14,8 @@ def _rmsnorm_inner(x, weight, plus_one, head_dim, eps):
         ss, denom = sq.sum_row(), x.width
     else:
         ss, denom = sq.sum_head(head_dim), head_dim
-    out = xf * (ss * _fill_inv(ss, denom) + eps).rsqrt()
+    by = (ss * _fill_inv(ss, denom) + eps).rsqrt()
+    out = xf * (by if head_dim == None else by.spread(head_dim))
     if weight != None:
         scaled = out * weight
         out = (out + scaled) if plus_one else scaled
@@ -30,11 +31,11 @@ def rmsnorm_plus_one(x, weight, eps):
 
 def rmsnorm_per_head(x, weight, head_dim, eps):
     """Per-head RMSNorm with multiplicative gain `weight`."""
-    return _rmsnorm_inner(x, weight, False, head_dim, eps)
+    return _rmsnorm_inner(x, weight.tiled(x.width // head_dim), False, head_dim, eps)
 
 def rmsnorm_per_head_plus_one(x, weight, head_dim, eps):
     """Per-head RMSNorm with `(1 + weight)` gain."""
-    return _rmsnorm_inner(x, weight, True, head_dim, eps)
+    return _rmsnorm_inner(x, weight.tiled(x.width // head_dim), True, head_dim, eps)
 
 def rmsnorm_no_scale(x, head_dim, eps):
     """Per-head RMSNorm without a scale weight."""
@@ -49,11 +50,11 @@ def rmsnorm_gated(x, gate, weight, head_dim, eps, act):
     d = x.width if head_dim == 0 else head_dim
     xf = x.cast(dtype.f32)
     ss = (xf * xf).sum_head(d)
-    n = xf * (ss * _fill_inv(ss, d) + eps).rsqrt()
+    n = xf * (ss * _fill_inv(ss, d) + eps).rsqrt().spread(d)
     if weight != None:
         wv = weight
         wf = wv if wv.dtype == dtype.f32 else wv.cast(dtype.f32)
-        n = n * wf
+        n = n * wf.tiled(x.width // d)
     gf = gate.cast(dtype.f32)
     if act == "silu":
         g = gf.silu()
@@ -123,7 +124,7 @@ def l2_clip(x, head_dim, threshold, scale = None):
         xf = xf * scale
     n = (xf * xf).sum_head(head_dim).sqrt()
     f = ((n + 1e-6).recip() * threshold).min(1.0)
-    return (xf * f).cast(x.dtype)
+    return (xf * f.spread(head_dim)).cast(x.dtype)
 
 def l2_normalize(x, eps = 1e-12):
     """Row-wise L2 normalization `x / sqrt(sum(x^2) + eps)` in F32."""

@@ -13,6 +13,7 @@ pub(crate) mod elemwise {
         reduce_max_head, reduce_sum, reduce_sum_head, reduce_sum_stride, rsqrt, select, sigmoid,
         sin, sub, tanh, weight_val,
     };
+    use crate::ops::rows::{spread, tiled};
     use crate::record::Value;
     use poem_ir::{Dim, Dtype, NormAxis};
 
@@ -40,9 +41,17 @@ pub(crate) mod elemwise {
         let ms = mul(&ss, &inv_w);
         let eps_v = fill(&ms, eps);
         let r = rsqrt(&add(&ms, &eps_v));
+        let r = match axis {
+            NormAxis::Row => r,
+            NormAxis::Head(d) | NormAxis::Group(d) => spread(&r, d),
+        };
         let mut out = mul(&xf, &r);
         if let Some((w, plus_one)) = weight {
             let wv = weight_val(x, w);
+            let wv = match axis {
+                NormAxis::Head(d) => tiled(&wv, (x.width() / u64::from(d)) as u32),
+                NormAxis::Row | NormAxis::Group(_) => wv,
+            };
             let scaled = mul(&out, &wv);
             out = if plus_one { add(&out, &scaled) } else { scaled };
         }
@@ -184,9 +193,9 @@ pub(crate) mod elemwise {
         let comb_b = peer(&base_row, &comb_idx);
         let comb_logits = add(&comb_scaled, &comb_b);
         let rmax = reduce_max_head(&comb_logits, m);
-        let ce = crate::ops::elemwise::exp(&sub(&comb_logits, &rmax));
+        let ce = crate::ops::elemwise::exp(&sub(&comb_logits, &spread(&rmax, m)));
         let rsum = reduce_sum_head(&ce, m);
-        let mut c = add(&div(&ce, &rsum), &eps_v);
+        let mut c = add(&div(&ce, &spread(&rsum, m)), &eps_v);
         let col_norm = |cur: &Value| {
             let cs = reduce_sum_stride(cur, m);
             let cs_eps = add(&cs, &eps_v);
@@ -196,7 +205,7 @@ pub(crate) mod elemwise {
         let row_norm = |cur: &Value| {
             let rs = reduce_sum_head(cur, m);
             let rs_eps = add(&rs, &eps_v);
-            div(cur, &rs_eps)
+            div(cur, &spread(&rs_eps, m))
         };
         c = col_norm(&c);
         for _ in 1..sinkhorn.max(1) {
@@ -204,7 +213,7 @@ pub(crate) mod elemwise {
             c = col_norm(&c);
         }
         let sf = cast(streams, Dtype::F32);
-        let weighted = mul(&sf, &pre);
+        let weighted = mul(&sf, &spread(&pre, h));
         let summed = reduce_sum(&weighted, poem_ir::ReduceAxis::Stride(h));
         let x = cast(&summed, streams.dtype());
         (x, post_scaled, c)
@@ -226,7 +235,7 @@ pub(crate) mod elemwise {
         let eps_v = fill(&logits, hc_eps);
         let g = add(&sig, &eps_v);
         let sf = cast(streams, Dtype::F32);
-        let weighted = mul(&sf, &g);
+        let weighted = mul(&sf, &spread(&g, h));
         let summed = reduce_sum(&weighted, poem_ir::ReduceAxis::Stride(h));
         cast(&summed, streams.dtype())
     }
@@ -486,11 +495,11 @@ pub(crate) mod attn {
     use crate::fact::Predicate;
     use crate::forward::Input;
     use crate::ops::attn::{PagedOpts, capture_scores, paged, plan};
+    use crate::ops::rows::spread;
     use crate::record::Value;
     use poem_ir::Dtype;
 
     pub fn sink(o: &Value, lse: &Value, sink_w: &Weight, head_dim: u32) -> Value {
-        let _ = head_dim;
         let big = crate::ops::elemwise::fill(lse, 3.0e38);
         let abs_lse = crate::ops::elemwise::abs(lse);
         let finite = crate::ops::elemwise::lt(&abs_lse, &big);
@@ -502,7 +511,7 @@ pub(crate) mod attn {
         let one = crate::ops::elemwise::fill(lse, 1.0);
         let r = crate::ops::elemwise::select(&finite, &sig, &one);
         let of = crate::ops::elemwise::cast(o, Dtype::F32);
-        let scaled = crate::ops::elemwise::mul(&of, &r);
+        let scaled = crate::ops::elemwise::mul(&of, &spread(&r, head_dim));
         crate::ops::elemwise::cast(&scaled, o.dtype())
     }
 
@@ -514,7 +523,7 @@ pub(crate) mod attn {
         heads: u32,
         head_dim: u32,
     ) -> (Value, Value) {
-        let _ = (heads, head_dim);
+        let _ = heads;
         let a = crate::ops::elemwise::cast(o1, Dtype::F32);
         let b = crate::ops::elemwise::cast(o2, Dtype::F32);
         let big = crate::ops::elemwise::fill(lse1, 3.0e38);
@@ -535,12 +544,14 @@ pub(crate) mod attn {
         let nw1 = crate::ops::elemwise::mul(&w1, &inv);
         let nw2 = crate::ops::elemwise::mul(&w2, &inv);
         let merged = crate::ops::elemwise::add(
-            &crate::ops::elemwise::mul(&a, &nw1),
-            &crate::ops::elemwise::mul(&b, &nw2),
+            &crate::ops::elemwise::mul(&a, &spread(&nw1, head_dim)),
+            &crate::ops::elemwise::mul(&b, &spread(&nw2, head_dim)),
         );
-        let ov1 = crate::ops::elemwise::select(&f1, &merged, &b);
-        let o =
-            crate::ops::elemwise::cast(&crate::ops::elemwise::select(&f2, &ov1, &a), o1.dtype());
+        let ov1 = crate::ops::elemwise::select(&spread(&f1, head_dim), &merged, &b);
+        let o = crate::ops::elemwise::cast(
+            &crate::ops::elemwise::select(&spread(&f2, head_dim), &ov1, &a),
+            o1.dtype(),
+        );
         let log2e = crate::ops::elemwise::fill(lse1, std::f32::consts::LOG2_E);
         let lm = crate::ops::elemwise::add(
             &mx,

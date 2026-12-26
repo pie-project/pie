@@ -24,8 +24,8 @@ def merge_lse(o1, lse1, o2, lse2, heads, head_dim):
     w1, w2 = ((lse1 - mx) * ln2).exp(), ((lse2 - mx) * ln2).exp()
     total = w1 + w2
     inv = total.recip()
-    merged = a * (w1 * inv) + b * (w2 * inv)
-    o = f2.select(f1.select(merged, b), a).cast(o1.dtype)
+    merged = a * (w1 * inv).spread(head_dim) + b * (w2 * inv).spread(head_dim)
+    o = f2.spread(head_dim).select(f1.spread(head_dim).select(merged, b), a).cast(o1.dtype)
     lm = mx + total.log() * fill_like(lse1, _LOG2_E)
     lse = f2.select(f1.select(lm, lse2), lse1)
     return (o, lse)
@@ -36,7 +36,7 @@ def sink(o, lse, sink_w, head_dim):
     finite = lse.abs().lt(big)
     diff = lse * fill_like(lse, _LN_2) - sink_w
     r = finite.select(diff.sigmoid(), fill_like(lse, 1.0))
-    return (o.cast(dtype.f32) * r).cast(o.dtype)
+    return (o.cast(dtype.f32) * r.spread(head_dim)).cast(o.dtype)
 
 def logit_softcap(x, cap):
     """Softcaps logits via `cap * tanh(x / cap)`."""

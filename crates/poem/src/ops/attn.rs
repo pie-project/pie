@@ -248,7 +248,7 @@ pub fn sink_rows(o: &Value, lse: &Value, sink: &Value, head_dim: u32) -> anyhow:
     let one = super::elemwise::fill(lse, 1.0);
     let r = super::elemwise::select(&finite, &sig, &one);
     let of = super::elemwise::cast(o, Dtype::F32);
-    let scaled = super::elemwise::mul(&of, &r);
+    let scaled = super::elemwise::mul(&of, &super::rows::spread(&r, head_dim));
     Ok(super::elemwise::cast(&scaled, o.dtype()))
 }
 
@@ -362,6 +362,11 @@ pub fn mla_absorb_q(
     v_head_dim: u32,
 ) -> Value {
     let r = q_nope.rec();
+    // The plan its attention reads stands ahead of it, so that the absorbed
+    // query, the attention and what it absorbs out of it lie together.
+    if !r.is_pattern() {
+        mla_plan(&Input::of(q_nope), heads, kv_lora_rank);
+    }
     let width = u64::from(heads) * u64::from(kv_lora_rank);
     let q_latent = r.fresh(tensor(q_nope.rows(), width, q_nope.dtype()));
     r.push(

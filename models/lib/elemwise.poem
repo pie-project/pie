@@ -74,7 +74,7 @@ def gate_sigmoid_mul_heads(x, gate, head_dim, scale):
     if gate.width != x.width // head_dim:
         fail("gate_sigmoid_mul_heads: expected {} head gates, got {}".format(x.width // head_dim, gate.width))
     xf, gf = x.cast(dtype.f32), gate.cast(dtype.f32)
-    return (xf * (gf.sigmoid() * scale)).cast(x.dtype)
+    return (xf * (gf.sigmoid() * scale).spread(head_dim)).cast(x.dtype)
 
 def ple_gate(key, query, value, streams):
     """Per-layer-embedding stream gate over `streams` copies of `value`."""
@@ -83,7 +83,7 @@ def ple_gate(key, query, value, streams):
     d = dot * (1.0 / sqrt(h))
     g = (d.sign() * d.abs().max(1e-6).sqrt()).sigmoid()
     v_rep = value.gather_cols(iota_like(key, h * streams) % h)
-    return (v_rep.cast(dtype.f32) * g).cast(value.dtype)
+    return (v_rep.cast(dtype.f32) * g.spread(h)).cast(value.dtype)
 
 def modulate(x, m, lane_of_row, form):
     """AdaLN modulation (`"scale_shift"`, `"shift_scale"`, `"scale"`, or
