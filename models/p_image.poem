@@ -231,7 +231,9 @@ def denoiser(c):
         t = held(arm.input("timestep", dtype.f32, "lane", 1), fact.switch("stream", "reference"), c.reference_noise)
         t_h3 = ops.elemwise.add(fill_like(t, 1.0), ops.elemwise.scale(-1.0, t))
         temb = s.t_out(ops.elemwise.silu(s.t_in(sinusoid(t_h3, c.t_freq, 10000.0, True, 1.0))))
-        stemb = ops.elemwise.silu(temb)
+        # (its release casts it to its modulation's bf16 past the activation:
+        # diffusers 0.43.0 models/transformers/transformer_minimax_h3.py:130)
+        stemb = ops.elemwise.silu(temb).cast(dtype.bf16)
         stemb_txt, stemb_rest = stemb.on(text), stemb.on(~text)
         stemb_audio, stemb_img = stemb_rest.on(audio), stemb_rest.on(~audio)
 
