@@ -650,6 +650,10 @@ mod tests {
         let mut stated = BTreeSet::new();
         for (program, driver) in routes() {
             let meta = meta(&program);
+            // (a one-step restorer reads no prompt)
+            if driver == "latent" && meta.pointer("/latent/restore").is_some() {
+                continue;
+            }
             if driver == "latent" {
                 let read = latent::stated(&meta, &json!({}));
                 assert!(read.is_ok(), "{program}: {}", read.unwrap_err());
