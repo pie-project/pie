@@ -22,7 +22,6 @@ pub struct Demux {
     pub tool_calls: Vec<ToolCall>,
     xml: bool,
     schemas: Vec<String>,
-    python: bool,
 }
 
 impl Demux {
@@ -66,14 +65,12 @@ impl Demux {
             tool_calls: Vec::new(),
             xml,
             schemas: Vec::new(),
-            python: false,
         }
     }
 
-    /// Interpret XML values by the schemas, including Python literals when requested.
-    pub fn schemas(&mut self, tools: &[String], python: bool) {
+    /// Interpret XML values by the schemas.
+    pub fn schemas(&mut self, tools: &[String]) {
         self.schemas = tools.to_vec();
-        self.python = python;
     }
 
     /// A raw prompt's continuation: every token is text.
@@ -104,11 +101,7 @@ impl Demux {
                 demux::Event::Text(s) => Event::Text(s),
                 demux::Event::ToolCall { name, arguments } => {
                     let arguments = if self.xml {
-                        crate::tools::xml::typed(&name, &arguments, &self.schemas)
-                    } else {
-                        arguments
-                    };
-                    let arguments = if self.python {
+                        let arguments = crate::tools::xml::typed(&name, &arguments, &self.schemas);
                         python_literals(&self.schemas, &name, &arguments).unwrap_or(arguments)
                     } else {
                         arguments
@@ -193,18 +186,40 @@ mod tests {
     fn a_calls_python_literals_are_read_only_where_stated() {
         const LITERAL: fn(u32) -> Vec<u8> = |token| {
             match token {
-            6 => b"\n<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nFalse\n</parameter>\n<parameter=c>\nNone\n</parameter>\n</function>\n".to_vec(),
+                6 => concat!(
+                    "\n<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nFalse\n</parameter>\n<parameter=c>\nNone\n</parameter>\n",
+                    "<parameter=count>\n2\n</parameter>\n<parameter=year>\n1979\n</parameter>\n",
+                    "<parameter=list>\nNone\n</parameter>\n<parameter=union>\nNone\n</parameter>\n<parameter=nullable>\nNone\n</parameter>\n",
+                    "<parameter=t>\nTrue\n</parameter>\n<parameter=f>\nFalse\n</parameter>\n<parameter=n>\nNone\n</parameter>\n",
+                    "<parameter=both>\nTrue\n</parameter>\n<parameter=lower>\ntrue\n</parameter>\n<parameter=unknown>\nTrue\n</parameter>\n</function>\n",
+                ).as_bytes().to_vec(),
             token => bytes(token),
         }
         };
-        let tools = [
-            r#"{"function":{"name":"f","parameters":{"properties":{"a":{"type":"boolean"},"b":{"type":"boolean"},"c":{"type":"null"}}}}}"#
-                .to_string(),
-        ];
-        for (tools, arguments) in [
-            (&tools[..], r#"{"a":true,"b":false,"c":null}"#),
-            (&[], r#"{"a":"True","b":"False","c":"None"}"#),
+        let tools = [r#"{"function":{"name":"f","parameters":{"properties":{
+                "a":{"type":"boolean"}, "b":{"type":"boolean"}, "c":{"type":"null"},
+                "count":{"type":"integer"}, "year":{"type":"string"},
+                "list":{"type":["boolean","null"]}, "union":{"type":["string","null"]},
+                "nullable":{"type":"boolean","nullable":true},
+                "t":{"type":"string"}, "f":{"type":"string"}, "n":{"type":"string"},
+                "both":{"type":["string","boolean"]}, "lower":{"type":["string","boolean"]}
+            }}}}"#
+            .to_string()];
+        let other = [tools[0].replacen("\"name\":\"f\"", "\"name\":\"other\"", 1)];
+        let untyped = r#"{"a":"True","b":"False","c":"None","count":2,"year":1979,"list":"None","union":"None","nullable":"None","t":"True","f":"False","n":"None","both":"True","lower":true,"unknown":"True"}"#;
+        let typed = r#"{"a":true,"b":false,"c":null,"count":2,"year":"1979","list":null,"union":null,"nullable":null,"t":"True","f":"False","n":"None","both":"True","lower":"true","unknown":"True"}"#;
+        for (variant, tools, arguments) in [
+            ("qwen35", &tools[..], typed),
+            ("qwen35_small", &tools[..], typed),
+            ("qwen38", &tools[..], typed),
+            ("ornith15", &tools[..], typed),
+            ("nanbeige43", &tools[..], typed),
+            ("qwen3_coder", &tools[..], typed),
+            ("qwen35", &[], untyped),
+            ("qwen35", &other[..], untyped),
         ] {
+            let meta = serde_json::json!({"format":variant});
+            let variant = super::super::Variant::stated(&meta, &serde_json::Value::Null).unwrap();
             let mut d = Demux::new(
                 || Text::new(LITERAL),
                 None,
@@ -212,9 +227,9 @@ mod tests {
                 "x".into(),
                 0,
                 true,
-                true,
+                variant.tools.xml_calls(),
             );
-            d.schemas(tools, true);
+            d.schemas(tools);
             for token in [5, 6, 7] {
                 d.feed(token);
             }
@@ -271,7 +286,7 @@ mod tests {
         }}})
         .to_string()];
         let mut d = Demux::new(|| Text::new(VALUES), None, false, "x".into(), 0, true, true);
-        d.schemas(&tools, true);
+        d.schemas(&tools);
         for token in [5, 6, 7] {
             d.feed(token);
         }

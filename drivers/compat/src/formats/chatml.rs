@@ -904,10 +904,7 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
     Some((name, Value::Object(arguments).to_string()))
 }
 
-/// The arguments of a call to one of `tools`, `True`, `False` and `None` read
-/// as JSON's where the tool's schema has the argument a boolean or nullable:
-/// Qwen3-Coder's template shows the model its past calls spelled so. One the
-/// schema has a string, or does not name, stays the text it is.
+/// Read Python literals allowed by the schema, preserving strings except nullable `None`.
 pub fn python_literals(tools: &[String], name: &str, arguments: &str) -> Option<String> {
     let tool = tools.iter().find_map(|tool| {
         let tool: Value = serde_json::from_str(tool).ok()?;
@@ -923,7 +920,10 @@ pub fn python_literals(tools: &[String], name: &str, arguments: &str) -> Option<
             Some("None") => ("null", Value::Null),
             _ => continue,
         };
-        if properties.get(key).is_some_and(|of| allows(of, kind)) {
+        if properties
+            .get(key)
+            .is_some_and(|of| allows(of, kind) && (kind == "null" || !allows(of, "string")))
+        {
             *value = read;
         }
     }
