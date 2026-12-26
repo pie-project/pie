@@ -13044,7 +13044,11 @@ impl<B: Serve> Shell<Named<B>> {
                 }
             })
             .collect();
-        let mut walked = vec![false; regions];
+        // (a region of no class: no output reads what it makes, so no fire
+        // runs it, and none asks for its kernels)
+        let mut walked: Vec<bool> = (self.compiled.template().iter())
+            .map(|region| region.mask.is_empty())
+            .collect();
         let mut cut = vec![false; regions];
         let mut mixed = false;
         let mut dispatches = 0;
