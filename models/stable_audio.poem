@@ -335,7 +335,12 @@ def stable_audio(c):
                 # encoded)
                 "negative": "zeros",
             },
-            "audio": {"sample_rate": c.sample_rate, "channels": c.audio_ch},
+            # (its clip divided by its loudest sample, every channel's, then
+            # clamped, as its model card's example writes it out:
+            # stabilityai/stable-audio-open-1.0 README.md,
+            # `output.div(torch.max(torch.abs(output))).clamp(-1, 1)`;
+            # diffusers' pipeline returns it unscaled)
+            "audio": {"sample_rate": c.sample_rate, "channels": c.audio_ch, "peak": 1.0},
             # The release's T5 tokenizer cuts a prompt at 128 tokens and pads
             # it there (diffusers@64e6f041 pipelines/stable_audio/
             # pipeline_stable_audio.py:147-152), masks the pads in its encoder

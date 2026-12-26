@@ -191,7 +191,7 @@ impl Meta {
             speakers: stated(meta, "speakers")?,
             default_speaker: stated(meta, "default_speaker")?,
             languages: stated(meta, "languages")?,
-            peak: meta.get("peak").map(|_| stated(meta, "peak")).transpose()?,
+            peak: compat::peak::stated(Some(meta), "meta")?,
         })
     }
 }
@@ -549,11 +549,7 @@ impl Unmasker {
             wave.extend_from_slice(&heard[from..from + (piece.own.end - piece.own.start) * fs]);
         }
         if let Some(peak) = self.meta.peak {
-            let top = wave.iter().fold(0f32, |m, x| m.max(x.abs()));
-            if top > 1e-6 {
-                let scale = peak / top;
-                wave.iter_mut().for_each(|x| *x *= scale);
-            }
+            compat::peak::to_peak(&mut wave, peak);
         }
         Ok(wave.into_iter().map(|x| x.clamp(-1.0, 1.0)).collect())
     }
