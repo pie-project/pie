@@ -64,9 +64,9 @@ def tower_block(c, limit):
 
     return module(s, forward)
 
-def tower_merger(c, limit, tanh):
-    """Vision-to-language projection, LayerNorm + GELU (its `tanh` form or the
-    exact one), and a SwiGLU clamped at `limit` where one is given."""
+def tower_merger(c, limit):
+    """Vision-to-language projection, LayerNorm + exact GELU, and a
+    SwiGLU clamped at `limit` where one is given."""
     out = c.hidden
     bf = dtype.bf16
     s = struct(
@@ -78,16 +78,15 @@ def tower_merger(c, limit, tanh):
     )
 
     def forward(s, y):
-        g = ops.elemwise.gelu(s.norm(s.proj(y)), tanh)
+        g = ops.elemwise.gelu(s.norm(s.proj(y)), False)
         a = glu(s.gate(g), gating.swiglu(), up = s.up(g), limit = limit)
         return s.down(a)
 
     return module(s, forward)
 
-def vision_tower(c, limit = None, tanh = False):
+def vision_tower(c, limit = None):
     """The vision tower: patch embed, ViT blocks, spatial merge, and merger:
-    the part `vision`; its SwiGLUs clamped at `limit` where one is given,
-    its merger's GELU the `tanh` form or the exact one."""
+    the part `vision`; its SwiGLUs clamped at `limit` where one is given."""
     vh = c.vision_hidden
     patch = c.vision_patch
     temporal = c.vision_temporal
@@ -98,7 +97,7 @@ def vision_tower(c, limit = None, tanh = False):
         blocks = [tower_block(c, limit) for _ in range(c.vision_depth)],
         post_norm = rmsnorm(vh, bf, eps = c.norm_eps),
         downsample = linear(merge * merge * vh, c.hidden, bf, bias = bf),
-        merger = tower_merger(c, limit, tanh),
+        merger = tower_merger(c, limit),
     )
 
     def forward(s, inputs):

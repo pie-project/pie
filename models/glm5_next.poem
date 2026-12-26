@@ -325,7 +325,7 @@ def glm5_next(c):
     parts = {}
     media = {}
     if sees:
-        fields["tower"] = vision_tower(c, limit = c.swiglu_limit, tanh = True)
+        fields["tower"] = vision_tower(c, limit = c.swiglu_limit)
         parts["vision"] = "tower"
         media["vision"] = image(c)
     if drafts:
