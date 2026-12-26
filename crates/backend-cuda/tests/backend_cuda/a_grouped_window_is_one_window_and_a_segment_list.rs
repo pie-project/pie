@@ -90,6 +90,7 @@ fn the_segment_lists_are_staged_beside_the_boundaries_in_the_one_copy() {
         &indptr(&rows),
         Copies::off(),
         test_slots(),
+        None,
     )
     .expect("the windows");
 

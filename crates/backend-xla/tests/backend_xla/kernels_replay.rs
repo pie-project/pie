@@ -79,7 +79,15 @@ fn a_rows_kv_end_is_its_lanes_last_key() {
     let req = b.i32(6, 1, &[0, 1, -1, 2, 1, 0]);
     let ends = b.zeros(Dtype::I32, 6, 1);
     if !b
-        .run(|ctx| attn::kv_ends(ctx, req, &pool, last, ends))
+        .run(|ctx| {
+            attn::kv_ends(
+                ctx,
+                req,
+                &pool,
+                poem_exec::fire::reach::ByFireLane::whole(last),
+                ends,
+            )
+        })
         .unwrap()
     {
         return;

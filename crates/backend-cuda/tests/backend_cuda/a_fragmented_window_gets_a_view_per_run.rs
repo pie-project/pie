@@ -82,6 +82,7 @@ fn a_window_p4_promised_whole_is_still_a_bake_integrity_refusal() {
         &indptr(&vec![1; count]),
         backend_cuda::window::Copies::off(),
         test_slots(),
+        None,
     )
     .expect_err("a promise P4 made and this table broke");
     // Refused as a broken promise, the bound P4 counted named: not as a

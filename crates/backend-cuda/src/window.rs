@@ -936,7 +936,7 @@ fn gathered(copied: Copied, mask: Option<(&[i64], &[u32])>) -> Gathered {
             // The offsets' last entry closes the last lane's run.
             indptr_host: lanes()
                 .map(at)
-                .chain([lanes().last().map_or(0, |lane| at(lane + 1))])
+                .chain([lanes().next_back().map_or(0, |lane| at(lane + 1))])
                 .collect(),
             origin_host: lanes()
                 .map(|lane| origins.get(lane).copied().unwrap_or(crate::mask::NONE))
