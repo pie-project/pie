@@ -865,7 +865,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
         // A run past the first binds each value from a row past its first,
         // which some device's kernels have a form of their own for.
         if self.ctx.binds_only() && most > GROUPS_AN_AXIS && rows > 2 {
-            self.voxel_run.set(Some((2, rows - 2)));
+            self.voxel_run.set(Some((2, (rows - 2).min(ROWS_A_RUN))));
             let took = fire(self);
             self.voxel_run.set(None);
             took?;

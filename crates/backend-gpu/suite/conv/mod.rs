@@ -8,5 +8,6 @@ mod pads;
 mod planes;
 mod planes_of_two_elements;
 mod reflect;
+mod row_runs;
 mod two_inputs;
 mod windows;
