@@ -241,7 +241,7 @@ PIE_PARAMS_FIRED(2, Params, params);
 void main(uint3 gid : SV_DispatchThreadID) {
     uint c = gid.x;
     uint o = gid.y;
-    if (c >= params.words || o >= params.rows) {
+    if (c >= params.words || o >= PIE_FIRE(rows)) {
         return;
     }
     float2 acc = float2(0.0, 0.0);
@@ -280,11 +280,11 @@ float x_at(uint i) {
 void main(uint3 gid : SV_DispatchThreadID) {
     uint c = gid.x;
     uint lane = gid.y;
-    if (c >= params.width || lane >= params.lanes) {
+    if (c >= params.width || lane >= PIE_FIRE(lanes)) {
         return;
     }
-    int lo = clamp(bounds[2u * lane], 0, params.x_rows);
-    int hi = clamp(bounds[2u * lane + 1u], 0, params.x_rows);
+    int lo = clamp(bounds[2u * lane], 0, PIE_FIRE(x_rows));
+    int hi = clamp(bounds[2u * lane + 1u], 0, PIE_FIRE(x_rows));
     float v = 0.0;
     if (hi > lo) {
         int first = params.pooling == 1u ? hi - 1 : lo;
