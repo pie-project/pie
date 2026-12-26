@@ -392,8 +392,8 @@ pub trait Serve: GpuApi {
 
     /// Why this load records no fire at all, where it records none (its
     /// weights stream): every fire runs eager, stated at load.
-    fn records_none(shelf: &Self::Shelf) -> Option<&'static str> {
-        let _ = shelf;
+    fn records_none(shell: &Shell<Self>) -> Option<&'static str> {
+        let _ = shell;
         None
     }
 
@@ -5850,6 +5850,14 @@ impl<B: Serve> Shell<B> {
         self.eager_rows.is_some_and(|eager| rows >= eager)
     }
 
+    /// Whether every fire binds a clip's handles, one that carries no clip
+    /// too: where token rows read their cells off the token grid, it binds
+    /// one clip of no rows.
+    #[must_use]
+    pub fn always_binds_clips(&self) -> bool {
+        self.voxel_seat.is_some_and(|seat| seat.token_grid)
+    }
+
     /// A fire of a kind the load stated eager (interim): a lane of an
     /// attachment class, a float lane.
     fn eager_kind(&self, prepared: &Prepared<'_, B>) -> bool {
@@ -9120,9 +9128,8 @@ impl<B: Serve> Shell<B> {
                     ),
                 });
             }
-            self.voxel_seat
-                .filter(|seat| seat.token_grid)
-                .map(|_| crate::inputs::VoxelFire {
+            self.always_binds_clips()
+                .then_some(crate::inputs::VoxelFire {
                     grid: &empty_clip,
                     token_grid: &empty_clip,
                     slots: &empty_slots,
@@ -11826,11 +11833,17 @@ impl<B: Serve> Shell<B> {
         // tower or the voxel plane reads its fire's images or clips, which
         // the walk's fires carry none of (`lane_views` lays them beside the
         // lanes, and an arm's fire takes the lanes alone). (A mask is armed:
-        // every class of a load that masks carries one.)
+        // every class of a load that masks carries one.) A class that reads
+        // neither kv nor a state (an encoder's) is fired without a seat,
+        // which no recording holds ([`Shell::eager_kind`]).
+        let seatless: Vec<bool> = (self.classes().classes.iter())
+            .map(|class| !class.reads_kv && !class.reads_state)
+            .collect();
         let attached: Vec<bool> = (0..table.classes.len())
             .map(|class| {
                 let lane = self.naming_lane(class, 1).ok();
-                self.captures(class)
+                seatless[class]
+                    || self.captures(class)
                     || lane.as_ref().is_some_and(|lane| lane.adapter.is_some())
                     || lane.as_ref().is_some_and(|lane| !lane.inputs.is_empty())
                     || lane.as_ref().is_some_and(NamingLane::carries_media)
@@ -11838,9 +11851,6 @@ impl<B: Serve> Shell<B> {
             .collect();
         for request in facts.requests() {
             if let Some(class) = table.class_of(facts.word(&request) & table.mask) {
-                if attached[class] {
-                    continue;
-                }
                 if request.query_len() == 1 {
                     decoding[class] = true;
                 } else {
@@ -11848,17 +11858,18 @@ impl<B: Serve> Shell<B> {
                 }
             }
         }
-        for class in 0..attached.len() {
-            if attached[class] {
-                decoding[class] = false;
-                prefilling[class] = false;
-            }
+        for (class, eager) in attached.iter().enumerate() {
+            decoding[class] &= !eager;
+            prefilling[class] &= !eager;
         }
         let eager_classes: Vec<String> = (0..attached.len())
             .filter(|&class| attached[class])
             .map(|class| {
                 let lane = self.naming_lane(class, 1).ok();
                 let mut what = Vec::new();
+                if seatless[class] {
+                    what.push("no kv nor state");
+                }
                 if self.captures(class) {
                     what.push("capture");
                 }
@@ -11882,9 +11893,20 @@ impl<B: Serve> Shell<B> {
             tracing::info!(
                 classes = eager_classes.len(),
                 eager = ?eager_classes,
-                "request classes whose lanes carry an attachment run eager, stated at load (their \
-                 commands do not yet read it as data); float fires too"
+                "request classes whose lanes carry an attachment (their commands do not yet read \
+                 it as data) or keep neither kv nor state run eager, stated at load; float fires \
+                 too"
             );
+        }
+        // A load no fire of which a recording holds has none to arm: every
+        // step of it is stated eager, and its shapes are not walked.
+        if B::records_none(self).is_some() {
+            match steps {
+                Some(_) => self.eager_from = Some(0),
+                None => self.eager_rows = Some(0),
+            }
+            self.armed = true;
+            return Ok(0);
         }
         let tile = *crate::kernels_slang::linear::gemm::VECTOR_ROWS
             .last()

@@ -1388,9 +1388,7 @@ where
                 "the load's bodies armed before ready, on every arm, smallest first"
             );
         }
-        if let Some(why) =
-            <B as crate::serve::Serve>::records_none(&shell.shelf).filter(|_| B::RECORDS)
-        {
+        if let Some(why) = <B as crate::serve::Serve>::records_none(&shell).filter(|_| B::RECORDS) {
             tracing::info!(
                 engine = B::KIND,
                 "{why}: every fire runs eager, stated at load, and none is recorded"

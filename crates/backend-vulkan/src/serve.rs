@@ -567,8 +567,13 @@ impl Serve for Api {
         shelf.recorder = crate::record::Recorder::refusing(why);
     }
 
-    fn records_none(shelf: &Shelf) -> Option<&'static str> {
-        shelf.recorder.refused()
+    fn records_none(shell: &Shell<Api>) -> Option<&'static str> {
+        shell.shelf.recorder.refused().or_else(|| {
+            shell.always_binds_clips().then_some(
+                "every fire binds a clip's handles (token rows read their cells off the token \
+                 grid), and a fire that does is split, which no recording holds",
+            )
+        })
     }
 
     fn grown(_shell: &mut Shell<Api>, _arm: usize, _bytes: u64) -> Result<()> {
@@ -633,6 +638,8 @@ impl Serve for Api {
         // platform's bound on one submission walks a layer at a time by the
         // shell's own admission, `backend_gpu::submit`; whole, a 512x512 VAE
         // decode outlasts one Adreno submission and loses the device).
+        // A fire that binds a clip's handles is split: a load every fire of
+        // which does records none (`records_none`).
         let split = prepared.bindings.voxels.is_some();
         let key = (shell.shelf.recorder.records()
             && prepared.bindings.group_masks.is_empty()

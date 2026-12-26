@@ -24,3 +24,4 @@ mod staged_roots;
 mod tables;
 mod two_streams;
 mod unplaced;
+mod walk_eager;
