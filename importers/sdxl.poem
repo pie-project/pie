@@ -1,10 +1,32 @@
 # How a release is read onto the program `models/sdxl.poem` makes. Each
 # weight is read under its canonical name, the path of its field in the
-# model's state.
+# model's state. A release is a diffusers pipeline (or its bare U-Net), or
+# the one file Stability's code writes, which most tunes are passed around
+# as: the same weights under that code's names (`./lib/unet2d.poem`,
+# `./lib/clip_text.poem`), and no tokenizer.
 
+load("./lib/clip_text.poem", "read_clip", "read_open_clip")
 load("./lib/codec.poem", "told")
 load("../models/sdxl.poem", "config")
 load("./lib/staged.poem", "via")
+load("./lib/unet2d.poem", "diffusers_names", "read_unet", "stability_names")
+
+# Where Stability's single file keeps each part.
+SINGLE_FILE = struct(
+    unet = "model.diffusion_model.",
+    te1 = "conditioner.embedders.0.transformer.",
+    te2 = "conditioner.embedders.1.model.",
+    vae = "first_stage_model.",
+)
+
+# What a tune of another schedule states in its single file, a tensor named
+# for it (ComfyUI's `supported_models.SDXL.model_type` reads the same):
+# nothing else in the file tells it from SDXL Base, whose weights it holds.
+OTHER_SCHEDULES = [
+    ("v_pred", "predicts velocity"),
+    ("edm_vpred.sigma_max", "predicts velocity on an EDM schedule"),
+    ("edm_mean", "samples on Playground v2.5's EDM schedule"),
+]
 
 def checkpoints_of(c):
 
@@ -33,82 +55,6 @@ def checkpoints_of(c):
         head = cv.bias.name + ".head"
         reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
         reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape))
-
-    def read_unet_resnet(reads, r, stem):
-        read_gn(reads, r.norm1, stem + ".norm1")
-        read_conv(reads, r.conv1, stem + ".conv1")
-        read_b(reads, r.time_proj, stem + ".time_emb_proj")
-        read_gn(reads, r.norm2, stem + ".norm2")
-        read_conv(reads, r.conv2, stem + ".conv2")
-        if r.shortcut != None:
-            read_conv(reads, r.shortcut, stem + ".conv_shortcut")
-
-    def read_spatial_transformer(reads, st, stem):
-        read_gn(reads, st.norm, stem + ".norm")
-        read_b(reads, st.proj_in, stem + ".proj_in")
-        for i, b in enumerate(st.blocks):
-            bp = "{}.transformer_blocks.{}.".format(stem, i)
-            read_gn(reads, b.norm1, bp + "norm1")
-            reads.read(b.attn1_q, bp + "attn1.to_q.weight")
-            reads.read(b.attn1_k, bp + "attn1.to_k.weight")
-            reads.read(b.attn1_v, bp + "attn1.to_v.weight")
-            read_b(reads, b.attn1_out, bp + "attn1.to_out.0")
-            read_gn(reads, b.norm2, bp + "norm2")
-            reads.read(b.attn2_q, bp + "attn2.to_q.weight")
-            reads.read(b.attn2_k, bp + "attn2.to_k.weight")
-            reads.read(b.attn2_v, bp + "attn2.to_v.weight")
-            read_b(reads, b.attn2_out, bp + "attn2.to_out.0")
-            read_gn(reads, b.norm3, bp + "norm3")
-            read_b(reads, b.ff_in, bp + "ff.net.0.proj")
-            read_b(reads, b.ff_out, bp + "ff.net.2")
-        read_b(reads, st.proj_out, stem + ".proj_out")
-
-    def read_unet(reads, u, p):
-        read_b(reads, u.time_embed.linear_1, p + "time_embedding.linear_1")
-        read_b(reads, u.time_embed.linear_2, p + "time_embedding.linear_2")
-        read_b(reads, u.add_embed.linear_1, p + "add_embedding.linear_1")
-        read_b(reads, u.add_embed.linear_2, p + "add_embedding.linear_2")
-        read_conv(reads, u.conv_in, p + "conv_in")
-
-        for i, (stage_r, stage_a, dnc) in enumerate(zip(u.down_res, u.down_attn, u.down_conv)):
-            for r, (res, attn) in enumerate(zip(stage_r, stage_a)):
-                read_unet_resnet(reads, res, "{}down_blocks.{}.resnets.{}".format(p, i, r))
-                if attn != None:
-                    read_spatial_transformer(reads, attn, "{}down_blocks.{}.attentions.{}".format(p, i, r))
-            if dnc != None:
-                read_conv(reads, dnc, "{}down_blocks.{}.downsamplers.0.conv".format(p, i))
-
-        read_unet_resnet(reads, u.mid_res0, p + "mid_block.resnets.0")
-        read_spatial_transformer(reads, u.mid_attn, p + "mid_block.attentions.0")
-        read_unet_resnet(reads, u.mid_res1, p + "mid_block.resnets.1")
-
-        for i, (stage_r, stage_a, upc) in enumerate(zip(u.up_res, u.up_attn, u.up_conv)):
-            for r, (res, attn) in enumerate(zip(stage_r, stage_a)):
-                read_unet_resnet(reads, res, "{}up_blocks.{}.resnets.{}".format(p, i, r))
-                if attn != None:
-                    read_spatial_transformer(reads, attn, "{}up_blocks.{}.attentions.{}".format(p, i, r))
-            if upc != None:
-                read_conv(reads, upc, "{}up_blocks.{}.upsamplers.0.conv".format(p, i))
-
-        read_gn(reads, u.conv_norm_out, p + "conv_norm_out")
-        read_conv(reads, u.conv_out, p + "conv_out")
-
-    def read_clip(reads, te, p):
-        reads.read(te.embed, p + "text_model.embeddings.token_embedding.weight")
-        reads.read(te.pos_embed, p + "text_model.embeddings.position_embedding.weight")
-        for l, w in enumerate(te.layers):
-            bp = "{}text_model.encoder.layers.{}.".format(p, l)
-            read_gn(reads, w.norm1, bp + "layer_norm1")
-            read_b(reads, w.q, bp + "self_attn.q_proj")
-            read_b(reads, w.k, bp + "self_attn.k_proj")
-            read_b(reads, w.v, bp + "self_attn.v_proj")
-            read_b(reads, w.o, bp + "self_attn.out_proj")
-            read_gn(reads, w.norm2, bp + "layer_norm2")
-            read_b(reads, w.fc1, bp + "mlp.fc1")
-            read_b(reads, w.fc2, bp + "mlp.fc2")
-        read_gn(reads, te.final_norm, p + "text_model.final_layer_norm")
-        if te.text_proj != None:
-            reads.read(te.text_proj, p + "text_projection.weight")
 
     def read_vae_resnet(reads, r, stem):
         read_gn(reads, r.norm1, stem + ".norm1")
@@ -139,8 +85,8 @@ def checkpoints_of(c):
                 reads.read(leg.bias, n(nm) + ".bias")
             read_vae_resnet(reads, mid.res1, stem + ".block_2")
 
-    def read_vae(reads, v):
-        at = lambda tail: "vae." + tail
+    def read_vae(reads, v, p):
+        at = lambda tail: p + tail
         read_conv(reads, v.post_quant_conv, at("post_quant_conv"))
         conv_head(reads, v.quant_conv, at("quant_conv"), 2 * c.latent_ch)
         diffusers = has(at("decoder.mid_block.resnets.0.conv1.weight"))
@@ -176,8 +122,8 @@ def checkpoints_of(c):
             return "dit."
         return ""
 
-    def read(reads, m):
-        read_unet(reads, m.unet, unet_prefix())
+    def read_pipeline(reads, m):
+        read_unet(reads, m.unet, diffusers_names(unet_prefix()))
         if has("te1.text_model.embeddings.token_embedding.weight"):
             read_clip(reads, m.te1, "te1.")
         elif has("te.text_model.embeddings.token_embedding.weight"):
@@ -185,7 +131,20 @@ def checkpoints_of(c):
         if has("te2.text_model.embeddings.token_embedding.weight"):
             read_clip(reads, m.te2, "te2.")
         if has_prefix("vae."):
-            read_vae(reads, m.vae)
+            read_vae(reads, m.vae, "vae.")
+
+    def read_single_file(reads, m):
+        at = SINGLE_FILE
+        for mark, what in OTHER_SCHEDULES:
+            if has(mark):
+                fail("this checkpoint states `{}`: it {}, and this program samples as SDXL Base does, predicting noise on its DDPM schedule; its pictures would be wrong".format(mark, what))
+        read_unet(reads, m.unet, stability_names(at.unet, m.unet))
+        if has_prefix(at.te1):
+            read_clip(reads, m.te1, at.te1)
+        if has_prefix(at.te2):
+            read_open_clip(reads, m.te2, at.te2)
+        if has_prefix(at.vae):
+            read_vae(reads, m.vae, at.vae)
 
     return [
         checkpoint(
@@ -197,7 +156,17 @@ def checkpoints_of(c):
                 has(p + "down_blocks.0.resnets.0.conv1.weight") and has(p + "add_embedding.linear_1.weight")
                 for p in ["unet.", "dit.", ""]
             ]),
-            extra = via(read),
+            extra = via(read_pipeline),
+        ),
+        checkpoint(
+            "hf",
+            told = told,
+            # The same embedding, as Stability's code names it.
+            recognizes = lambda chk: (
+                has(SINGLE_FILE.unet + "input_blocks.0.0.weight")
+                and has(SINGLE_FILE.unet + "label_emb.0.0.weight")
+            ),
+            extra = via(read_single_file),
         ),
     ]
 
@@ -205,6 +174,8 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
-    b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"])
-    b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt"])
+    # A single file holds no tokenizer: both encoders read CLIP's vocabulary,
+    # which pie ships (`importers/tokenizers/clip`).
+    b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
+    b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
     return checkpoints_of(c)

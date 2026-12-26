@@ -20,7 +20,9 @@ cp "$root"/models/*.poem "$out/models/"
 cp -R "$root/models/lib" "$out/models/lib"
 echo "== models in $out/models"
 mkdir -p "$out/importers"
-(cd "$root/importers" && find . -name '*.poem' | tar -cf - -T -) | (cd "$out/importers" && tar -xf -)
+# The importers, and the tokenizers they read a release that holds none with.
+(cd "$root/importers" && find . \( -name '*.poem' -o -path './tokenizers/*' -type f \) | tar -cf - -T -) | (cd "$out/importers" && tar -xf -)
 test -f "$out/importers/lib/codec.poem"
+test -f "$out/importers/tokenizers/clip/merges.txt"
 echo "== importers in $out/importers"
 python3 "$root/scripts/build-path-audit.py" "$out"

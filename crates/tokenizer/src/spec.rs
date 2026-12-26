@@ -251,6 +251,13 @@ pub const GGUF_JSON: &str = "gguf-json:";
 /// them: `shifted:<file>`.
 pub const SHIFTED: &str = "shifted:";
 
+/// The prefix of a candidate that names files pie ships beside its importers
+/// (`importers/tokenizers/`), not the checkpoint's own: `shipped:<file>` or
+/// `shipped:<vocab>+<merges>`, each relative to that directory. It is what a
+/// release holding its weights alone (a single-file checkpoint) is read with,
+/// named after the release's own places so those are read where it has them.
+pub const SHIPPED: &str = "shipped:";
+
 /// One of the places `b.read_tokenizer(s.tok, [candidates])` names, tried in
 /// order: the first that exists is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,6 +286,13 @@ pub enum Candidate<'a> {
     /// directory, the key one of its top-level keys ([`Source::CharMap`]).
     /// It exists when the file does.
     CharMap { file: &'a str, key: &'a str },
+    /// A file pie ships, spelled `shipped:<file>` ([`SHIPPED`]). It exists
+    /// where this pie's importers hold it.
+    ShippedFile(&'a str),
+    /// A vocabulary and its merges pie ships, spelled
+    /// `shipped:<vocab>+<merges>` ([`SHIPPED`]). It exists where this pie's
+    /// importers hold both.
+    ShippedVocabMerges { vocab: &'a str, merges: &'a str },
 }
 
 impl<'a> Candidate<'a> {
@@ -297,6 +311,20 @@ impl<'a> Candidate<'a> {
         }
         if let Some(file) = text.strip_prefix(SHIFTED) {
             return Ok(Self::Shifted(Self::relative(file, text)?));
+        }
+        if let Some(files) = text.strip_prefix(SHIPPED) {
+            let named = Self::parse(files)
+                .with_context(|| format!("the tokenizer candidate {text:?}, of what pie ships"))?;
+            return match named {
+                Self::File(file) => Ok(Self::ShippedFile(file)),
+                Self::VocabMerges { vocab, merges } => {
+                    Ok(Self::ShippedVocabMerges { vocab, merges })
+                }
+                _ => bail!(
+                    "the tokenizer candidate {text:?} names what pie ships no file of; \
+                     `shipped:<file>` or `shipped:<vocab>+<merges>` names the files"
+                ),
+            };
         }
         ensure!(
             !text.starts_with("gguf:"),

@@ -1,0 +1,153 @@
+# A latent U-Net (`models/lib/unet.poem`) read from a release. Two codebases
+# name its blocks: diffusers (`down_blocks.0.resnets.0`), and Stability's, by
+# which its single-file checkpoints are written (`input_blocks.1.0`). One
+# reader reads both: `read_unet` reads each weight by the name a spelling
+# (`diffusers_names`, `stability_names`) gives it, so a layout is its names and no reader
+# of its own. The spellings count any U-Net's stages. The reader reads SDXL's:
+# one that embeds a size and pooled text (`add_embed`) and whose attention
+# projects by linears; SD 1.5's, with no such embedding and 1x1 convolutions
+# there, is still read by `importers/sd15.poem`.
+
+def diffusers_names(p):
+    """diffusers' names, under the prefix `p`."""
+    block = lambda side, kind: lambda i, r: "{}{}_blocks.{}.{}.{}".format(p, side, i, kind, r)
+    return struct(
+        time = lambda k: "{}time_embedding.linear_{}".format(p, k),
+        add = lambda k: "{}add_embedding.linear_{}".format(p, k),
+        conv_in = p + "conv_in",
+        down_res = block("down", "resnets"),
+        down_attn = block("down", "attentions"),
+        down_conv = lambda i: "{}down_blocks.{}.downsamplers.0.conv".format(p, i),
+        mid_res = lambda r: "{}mid_block.resnets.{}".format(p, r),
+        mid_attn = p + "mid_block.attentions.0",
+        up_res = block("up", "resnets"),
+        up_attn = block("up", "attentions"),
+        up_conv = lambda i: "{}up_blocks.{}.upsamplers.0.conv".format(p, i),
+        norm_out = p + "conv_norm_out",
+        conv_out = p + "conv_out",
+        resnet = struct(
+            norm1 = "norm1",
+            conv1 = "conv1",
+            time_proj = "time_emb_proj",
+            norm2 = "norm2",
+            conv2 = "conv2",
+            shortcut = "conv_shortcut",
+        ),
+    )
+
+def stability_names(p, u):
+    """Stability's names for the U-Net `u`, under the prefix `p`. Its blocks
+    are counted in one run down (`input_blocks`: the first its `conv_in`, a
+    stage's downsampler a block of its own) and one run up (`output_blocks`:
+    a stage's upsampler inside its last block, after its attention)."""
+    down, down_conv, n = {}, {}, 1
+    for i, (stage, conv) in enumerate(zip(u.down_res, u.down_conv)):
+        for r in range(len(stage)):
+            down[(i, r)] = n
+            n += 1
+        if conv != None:
+            down_conv[i] = n
+            n += 1
+    up, n = {}, 0
+    for i, stage in enumerate(u.up_res):
+        for r in range(len(stage)):
+            up[(i, r)] = n
+            n += 1
+
+    def up_conv(i):
+        last = len(u.up_res[i]) - 1
+        return "{}output_blocks.{}.{}.conv".format(p, up[(i, last)], 1 if u.up_attn[i][last] == None else 2)
+
+    return struct(
+        time = lambda k: "{}time_embed.{}".format(p, 2 * (k - 1)),
+        add = lambda k: "{}label_emb.0.{}".format(p, 2 * (k - 1)),
+        conv_in = p + "input_blocks.0.0",
+        down_res = lambda i, r: "{}input_blocks.{}.0".format(p, down[(i, r)]),
+        down_attn = lambda i, r: "{}input_blocks.{}.1".format(p, down[(i, r)]),
+        down_conv = lambda i: "{}input_blocks.{}.0.op".format(p, down_conv[i]),
+        mid_res = lambda r: "{}middle_block.{}".format(p, 2 * r),
+        mid_attn = p + "middle_block.1",
+        up_res = lambda i, r: "{}output_blocks.{}.0".format(p, up[(i, r)]),
+        up_attn = lambda i, r: "{}output_blocks.{}.1".format(p, up[(i, r)]),
+        up_conv = up_conv,
+        norm_out = p + "out.0",
+        conv_out = p + "out.2",
+        resnet = struct(
+            norm1 = "in_layers.0",
+            conv1 = "in_layers.2",
+            time_proj = "emb_layers.1",
+            norm2 = "out_layers.0",
+            conv2 = "out_layers.3",
+            shortcut = "skip_connection",
+        ),
+    )
+
+def _biased(reads, proj, stem):
+    reads.read(proj.w, stem + ".weight")
+    reads.read(proj.bias, stem + ".bias")
+
+def _conv(reads, cv, stem):
+    name = stem + ".weight"
+    reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
+    reads.read(cv.bias, stem + ".bias")
+
+def _resnet(reads, r, stem, leaf):
+    _biased(reads, r.norm1, stem + "." + leaf.norm1)
+    _conv(reads, r.conv1, stem + "." + leaf.conv1)
+    _biased(reads, r.time_proj, stem + "." + leaf.time_proj)
+    _biased(reads, r.norm2, stem + "." + leaf.norm2)
+    _conv(reads, r.conv2, stem + "." + leaf.conv2)
+    if r.shortcut != None:
+        _conv(reads, r.shortcut, stem + "." + leaf.shortcut)
+
+def _transformer(reads, st, stem):
+    # Both codebases name what is inside an attention block alike.
+    _biased(reads, st.norm, stem + ".norm")
+    _biased(reads, st.proj_in, stem + ".proj_in")
+    for i, b in enumerate(st.blocks):
+        bp = "{}.transformer_blocks.{}.".format(stem, i)
+        _biased(reads, b.norm1, bp + "norm1")
+        reads.read(b.attn1_q, bp + "attn1.to_q.weight")
+        reads.read(b.attn1_k, bp + "attn1.to_k.weight")
+        reads.read(b.attn1_v, bp + "attn1.to_v.weight")
+        _biased(reads, b.attn1_out, bp + "attn1.to_out.0")
+        _biased(reads, b.norm2, bp + "norm2")
+        reads.read(b.attn2_q, bp + "attn2.to_q.weight")
+        reads.read(b.attn2_k, bp + "attn2.to_k.weight")
+        reads.read(b.attn2_v, bp + "attn2.to_v.weight")
+        _biased(reads, b.attn2_out, bp + "attn2.to_out.0")
+        _biased(reads, b.norm3, bp + "norm3")
+        _biased(reads, b.ff_in, bp + "ff.net.0.proj")
+        _biased(reads, b.ff_out, bp + "ff.net.2")
+    _biased(reads, st.proj_out, stem + ".proj_out")
+
+def read_unet(reads, u, names):
+    """The U-Net `u`'s weights, each by the name `names` spells it."""
+    _biased(reads, u.time_embed.linear_1, names.time(1))
+    _biased(reads, u.time_embed.linear_2, names.time(2))
+    _biased(reads, u.add_embed.linear_1, names.add(1))
+    _biased(reads, u.add_embed.linear_2, names.add(2))
+    _conv(reads, u.conv_in, names.conv_in)
+
+    for i, (stage_r, stage_a, conv) in enumerate(zip(u.down_res, u.down_attn, u.down_conv)):
+        for r, (res, attn) in enumerate(zip(stage_r, stage_a)):
+            _resnet(reads, res, names.down_res(i, r), names.resnet)
+            if attn != None:
+                _transformer(reads, attn, names.down_attn(i, r))
+        if conv != None:
+            _conv(reads, conv, names.down_conv(i))
+
+    _resnet(reads, u.mid_res0, names.mid_res(0), names.resnet)
+    _transformer(reads, u.mid_attn, names.mid_attn)
+    _resnet(reads, u.mid_res1, names.mid_res(1), names.resnet)
+
+    for i, (stage_r, stage_a, conv) in enumerate(zip(u.up_res, u.up_attn, u.up_conv)):
+        for r, (res, attn) in enumerate(zip(stage_r, stage_a)):
+            _resnet(reads, res, names.up_res(i, r), names.resnet)
+            if attn != None:
+                _transformer(reads, attn, names.up_attn(i, r))
+        if conv != None:
+            _conv(reads, conv, names.up_conv(i))
+
+    _biased(reads, u.conv_norm_out, names.norm_out)
+    _conv(reads, u.conv_out, names.conv_out)
