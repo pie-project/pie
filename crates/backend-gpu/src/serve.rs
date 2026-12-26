@@ -2817,6 +2817,27 @@ impl<B: Serve> Shell<B> {
                 }
             }
         };
+        // A ceiling fitted to memory that ends under a count a lane always
+        // brings serves no request of that class: said here, not by the first
+        // one. The load is refused where that leaves nothing to serve; a
+        // program of a text side serves its text.
+        if fitted_to_memory && let Some(past) = poem_exec::feeds::exact_past(&boot.trace, &compiled)
+        {
+            let why = format!(
+                "the voxel ceiling fitted to memory holds {} voxel rows of input `{}` a fire, and \
+                 the program reads exactly {} a lane: no request of it could ever fit on this \
+                 device (one binding holds {} MiB; {} MiB are left past the weights)",
+                past.holds,
+                past.input,
+                past.needs,
+                binding >> 20,
+                pool_left >> 20,
+            );
+            if !poem_exec::feeds::serves_text(&boot.trace, &compiled) {
+                return Err(Fault::Residency(why));
+            }
+            tracing::warn!("{why}; the load serves its text alone");
+        }
         // A chunk the binding bounded below the one asked lands at its own
         // rung's top: the dense kernel chosen again for it.
         if budgets.tokens.max_tokens.max(1) != asked_chunk {

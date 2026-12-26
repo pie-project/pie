@@ -117,19 +117,30 @@ fn fire(shell: &mut Shell, trace: &Trace, streams: &[(&str, [u32; 3], &[f32])]) 
     }
 }
 
-#[test]
-fn a_long_narrow_input_and_a_short_wide_one_share_a_fire_at_the_ceiling() {
+/// A device binding [`BINDING`] at most, where the suite has one.
+fn device() -> Option<backend::DeviceBoot> {
     let device = backend::DeviceBoot {
         max_buffer: Some(BINDING),
         ..crate::gpu::device_boot()
     };
     if crate::gpu::bound(&device).is_none() {
         eprintln!("not asked: no device");
-        return;
+        return None;
     }
+    Some(device)
+}
+
+/// `trace`, a program of no weights, loaded with `voxels` its ladder, and
+/// the scratch directory its empty checkpoint lies in.
+fn load(
+    trace: &Trace,
+    voxels: VoxelLadder,
+    device: &backend::DeviceBoot,
+) -> (Result<Shell, backend_gpu::Fault>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!(
-        "pie-{}-own-voxel-rows-{}",
+        "pie-{}-own-voxel-rows-{}-{}",
         backend::NAME,
+        trace.name,
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -139,26 +150,25 @@ fn a_long_narrow_input_and_a_short_wide_one_share_a_fire_at_the_ceiling() {
         .expect("the container opens")
         .finish()
         .expect("the container closes");
-    let trace = trace_hybrid("long-and-wide", &LongAndWide, backend::PLATFORM);
     let contract = {
         let source = ztensor::Source::open(&container).expect("the container opens");
         poem::import::Builder::new(&source, 1, backend::PLATFORM)
             .build()
             .expect("the contract builds")
     };
-    let mut shell = Shell::load(Boot {
+    let shell = Shell::load(Boot {
         trace: trace.clone(),
         contract: &contract,
         checkpoint: &container,
         budget: Budget::new(4, 16),
         patches: None,
-        voxels: Some(VoxelLadder::new(MOST, 4)),
+        voxels: Some(voxels),
         profile: None,
         page_size: 16,
         context: 64,
         slots: 4,
         runahead: engine::runahead::Runahead::F1,
-        device: &device,
+        device,
         residency: engine::load::Residency {
             device: crate::gpu::share(),
             ..engine::load::Residency::default()
@@ -168,8 +178,18 @@ fn a_long_narrow_input_and_a_short_wide_one_share_a_fire_at_the_ceiling() {
         // rows its budget states, not the fire top's one row and one lane.
         check: Some(backend_gpu::serve::CheckRungs::To(16)),
         places_programs: false,
-    })
-    .expect("each input at its own rows lies in one binding");
+    });
+    (shell, dir)
+}
+
+#[test]
+fn a_long_narrow_input_and_a_short_wide_one_share_a_fire_at_the_ceiling() {
+    let Some(device) = device() else {
+        return;
+    };
+    let trace = trace_hybrid("long-and-wide", &LongAndWide, backend::PLATFORM);
+    let (shell, dir) = load(&trace, VoxelLadder::new(MOST, 4), &device);
+    let mut shell = shell.expect("each input at its own rows lies in one binding");
     // (as the engine's load does: a fire of both streams binds the second's
     // rows past the first's)
     shell.walk_binds().expect("the bind walk");
@@ -191,6 +211,87 @@ fn a_long_narrow_input_and_a_short_wide_one_share_a_fire_at_the_ceiling() {
     fire(&mut shell, &trace, &[("long", [1, 128, 128], &long)]);
     let wide = drawn(13, MOST as usize / GROWTH * WIDE);
     fire(&mut shell, &trace, &[("wide", [1, 32, 32], &wide)]);
+    drop(shell);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A picture of `MOST` rows, no other, each as wide as one binding holds
+/// fewer of; beside a text side of its tokens' ids, where it has one.
+struct OneSize {
+    text: bool,
+}
+
+impl ForwardHybrid for OneSize {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        let rows = Some(poem_ir::RowCount::Exact(MOST));
+        inputs
+            .recorder()
+            .declare_switch("reading", &["picture", "text"]);
+        if self.text {
+            let text = inputs.on(fact::switch_is("reading", "text"));
+            poem::output("ids", &elemwise::cast(&text.tokens(), Dtype::F32), None);
+        }
+        let inputs = inputs.on(fact::switch_is("reading", "picture"));
+        let x = inputs.input("picture", Dtype::Bf16, InputAxis::Voxel, WIDE as u32, rows);
+        poem::output("picture", &elemwise::add(&x, &x), Some(&inputs.grid()));
+    }
+}
+
+/// A ceiling fitted to memory that ends under the one count its program
+/// reads refuses the load, naming both: no request of it could ever fit.
+#[test]
+fn a_ceiling_under_the_one_size_a_program_reads_refuses_the_load() {
+    let Some(device) = device() else {
+        return;
+    };
+    let trace = trace_hybrid("one-size", &OneSize { text: false }, backend::PLATFORM);
+    // (0 rows: left to the load, which fits them to memory)
+    let mut ladder = VoxelLadder::new(1, 1);
+    ladder.max_voxels = 0;
+    let (shell, dir) = load(&trace, ladder, &device);
+    let _ = std::fs::remove_dir_all(&dir);
+    let why = match shell {
+        Ok(_) => panic!("a load that serves no picture is refused"),
+        Err(why) => why.to_string(),
+    };
+    assert!(
+        why.contains("input `picture`") && why.contains(&format!("exactly {MOST} a lane")),
+        "{why}"
+    );
+    let holds: u32 = (why.split("holds ").nth(1))
+        .and_then(|rest| rest.split(' ').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("the rows it holds: {why}"));
+    assert!((1..MOST).contains(&holds), "{why}");
+}
+
+/// The same picture beside a text side: the load serves the text it served
+/// before, and leaves the picture to the request's refusal.
+#[test]
+fn a_ceiling_under_the_one_size_a_text_program_reads_leaves_its_text() {
+    let Some(device) = device() else {
+        return;
+    };
+    let trace = trace_hybrid("one-size-and-text", &OneSize { text: true }, backend::PLATFORM);
+    let mut ladder = VoxelLadder::new(1, 1);
+    ladder.max_voxels = 0;
+    let (shell, dir) = load(&trace, ladder, &device);
+    let mut shell = shell.expect("a load with text to serve comes up");
+    assert!(shell.voxel_limits().1 < MOST, "no fire holds its picture");
+    shell.open(0).expect("slot 0 opens");
+    let tokens = [7u32, 9, 11];
+    let lanes = [Seated {
+        kv_less: true,
+        ..Seated::of(Lane {
+            slot: 0,
+            word: (trace.facts).word(&Request::new(3, false).switched("reading", "text")),
+            tokens: &tokens,
+        })
+    }];
+    shell.fire_voxels(&lanes, &[]).expect("a text lane fires");
     drop(shell);
     let _ = std::fs::remove_dir_all(&dir);
 }
