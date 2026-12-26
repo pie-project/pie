@@ -11593,6 +11593,9 @@ pub struct Asks {
     pub kernels: Vec<crate::naming::Kernel>,
     pub dispatches: u32,
     pub unservable: Vec<crate::naming::Unservable>,
+    /// The classes the kernels refuse a fire of: a load's walks on the device
+    /// lay no fire of one, which would fail there as here.
+    pub refused: Vec<usize>,
     /// The rungs of the load's span, the one named from among them.
     pub rungs: Vec<u32>,
 }
@@ -12064,9 +12067,10 @@ impl<B: Serve> Shell<B> {
         let mut shapes: Vec<Vec<(usize, u32)>> = Vec::new();
         // A capturing class's lanes lay score rows in a bound program's score
         // room, which no instance has at load: the walk leaves those classes
-        // to the fires that bind them.
+        // to the fires that bind them. No fire of a class the kernels refuse
+        // is served, so none is walked.
         let classes: Vec<usize> = (0..self.compiled.classes.classes.len())
-            .filter(|&class| !self.captures(class))
+            .filter(|&class| !self.captures(class) && !self.asks.refused.contains(&class))
             .collect();
         for &class in &classes {
             // Every count of lanes with every power of two of rows they can
@@ -12180,7 +12184,7 @@ impl<B: Serve> Shell<B> {
             .filter(|_| self.rs_layout.is_some())
         {
             let page = rs.page_tokens();
-            for class in (0..self.compiled.classes.classes.len()).filter(|&c| !self.captures(c)) {
+            for &class in &classes {
                 let mut tokens = 1u32;
                 while tokens <= top {
                     for rows in [tokens / 2 + 1, tokens] {
@@ -12199,7 +12203,7 @@ impl<B: Serve> Shell<B> {
         // One lane each, at most a seat's rows.
         if self.snaps.is_some() {
             let seat = self.seat_rows().unwrap_or(u64::from(top));
-            for class in (0..self.compiled.classes.classes.len()).filter(|&c| !self.captures(c)) {
+            for &class in &classes {
                 let mut tokens = 2u32;
                 while tokens <= top {
                     let rows =
@@ -12337,6 +12341,7 @@ impl<B: Serve> Shell<B> {
             .map(|class| {
                 let lane = self.naming_lane(class, 1).ok();
                 seatless[class]
+                    || self.asks.refused.contains(&class)
                     || self.captures(class)
                     || lane.as_ref().is_some_and(|lane| lane.adapter.is_some())
                     || lane.as_ref().is_some_and(|lane| !lane.inputs.is_empty())
@@ -12363,6 +12368,9 @@ impl<B: Serve> Shell<B> {
                 let mut what = Vec::new();
                 if seatless[class] {
                     what.push("no kv nor state");
+                }
+                if self.asks.refused.contains(&class) {
+                    what.push("refused by the kernels");
                 }
                 if self.captures(class) {
                     what.push("capture");
@@ -13749,6 +13757,7 @@ impl<B: Serve> Shell<Named<B>> {
         Ok(Asks {
             kernels: self.pipelines.0.kernels(),
             dispatches,
+            refused: unservable.iter().map(|held| held.class).collect(),
             unservable,
             rungs: span,
         })
