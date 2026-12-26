@@ -1,0 +1,9 @@
+# What the importers of Pixtral's tower (`models/lib/pixtral.poem`) share.
+
+def merger_rows(name, merge):
+    """The patch merger `name`'s rows. The release folds a block of patches
+    channel by channel, each channel's `merge` x `merge` patches together;
+    the program, patch by patch."""
+    patches = merge * merge
+    channels = shape(name)[1] // patches
+    return src(name).gather(1, [d * patches + p for p in range(patches) for d in range(channels)])

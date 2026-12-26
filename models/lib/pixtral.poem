@@ -22,7 +22,8 @@ def image(t):
     )
 
 def pixtral_block(t):
-    """One Pixtral encoder block: RMSNorm, 2D-RoPE dense attention, SwiGLU."""
+    """One Pixtral encoder block: RMSNorm, dense attention turned by a
+    patch's row and column (`tower_axes`), SwiGLU."""
     th = t.hidden
     hd = t.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
@@ -36,15 +37,22 @@ def pixtral_block(t):
         mlp = swiglu(th, t.inter, group = "tower"),
     )
 
-    def forward(s, y, segments, grid):
+    def forward(s, y, segments, at):
         n = s.attn_norm(y)
-        q, k, v = s.q(n), s.k(n), s.v(n)
-        q, k = ops.elemwise.rope(q, grid, hd, t.theta, rotary.mrope([0, hd // 4, hd // 4], "blocked", hd), k = k)
-        o = ops.attn.dense(q, k, v, segments, hd, sm_scale)
+        turned = lambda x: ops.elemwise.rope_axes(x, at, [hd // 2, hd // 2, 0, 0], [t.theta, t.theta, 0.0, 0.0], "neox", hd, hd)
+        o = ops.attn.dense(turned(s.q(n)), turned(s.k(n)), s.v(n), segments, hd, sm_scale)
         y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.ffn_norm(y)), y)
 
     return module(s, forward)
+
+def tower_axes(grid, t):
+    """What each patch of `grid` turns by, its row and its column. Of a
+    head's frequencies the rows take the even ones and the columns the odd:
+    the same ladder one step on, here the column scaled by that step."""
+    _, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+    step = fill_like(col, t.theta).pow(-2.0 / t.head_dim)
+    return ops.gather.concat_cols([row, col * step])
 
 def vision_tower(c, t):
     """Pixtral's encoder and the patch-merging projector after it, its GELU
@@ -57,7 +65,7 @@ def vision_tower(c, t):
         ln_pre = rmsnorm(th, eps = t.norm_eps),
         blocks = [pixtral_block(t) for _ in range(t.depth)],
         proj_norm = rmsnorm(th, eps = c.norm_eps),
-        patch_merger = linear(merged_width, th, group = "tower"),
+        merger = linear(merged_width, th, group = "tower"),
         linear_1 = linear(th, c.hidden, group = "tower"),
         linear_2 = linear(c.hidden, c.hidden, group = "tower"),
     )
@@ -65,12 +73,12 @@ def vision_tower(c, t):
     def forward(s, inputs):
         x = ops.gather.pixels(inputs.pixels(patch_width), MEAN, STD, "chw", 1)
         segments = inputs.patch_segments()
-        grid = inputs.patch_positions()
+        at = tower_axes(inputs.patch_positions(), t)
         y = s.ln_pre(s.patch_conv(x))
         for blk in s.blocks:
-            y = blk(y, segments, grid)
+            y = blk(y, segments, at)
         folded = ops.gather.merge_rows(s.proj_norm(y), t.merge)
-        h = s.patch_merger(folded)
+        h = s.merger(folded)
         return s.linear_2(ops.elemwise.gelu(s.linear_1(h), getattr(t, "gelu_tanh", False)))
 
     return module(s, forward)
