@@ -472,9 +472,9 @@ impl<B: GpuApi> Run<'_, B> {
                     [tq, self.tensor(*k), self.tensor(*v)],
                     self.tensor(*grid),
                     rel_pos::Weights {
-                        rel_k: self.slang_of(*rel_k),
-                        bias_u: self.slang_of(*bias_u),
-                        bias_v: self.slang_of(*bias_v),
+                        rel_k: self.tensor(*rel_k),
+                        bias_u: self.tensor(*bias_u),
+                        bias_v: self.tensor(*bias_v),
                     },
                     *heads,
                     *sm_scale,

@@ -390,7 +390,7 @@ impl<B: GpuApi> Run<'_, B> {
             } => crate::kernels_slang::linear::rel_bias::rel_bias(
                 self.ctx,
                 self.tensor(*x),
-                self.slang_of(*w),
+                self.tensor(*w),
                 *heads,
                 *d_rel,
                 *extent,
