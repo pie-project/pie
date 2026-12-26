@@ -261,8 +261,7 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                // (only the CUDA pack's `cuda/attn/rel_pos.cu` runs it: ROCm ships none, and no
-                // other attention stands in for it)
+                // (a shape its pack declines: no other attention stands in for it)
                 let _ = (
                     q, k, v, grid, rel_k, bias_u, bias_v, heads, sm_scale, base, chunks, o,
                 );
@@ -622,7 +621,8 @@ impl Run<'_> {
                 //   prefill (SM100a tcgen05 / FA2 Tensor Core) across ALL prompt lengths
                 //   (`span_rows`), BF16 & E4M3 KV pools, padded live widths, sliding window,
                 //   causal & non-causal, and fire-staged custom/tree/wide masks.
-                // - ROCm: unchanged (`is_decode_plan || span_rows <= 16` over BF16 pools).
+                // - ROCm: a decode, up to 16 rows, and any fire that reads past its rows'
+                //   own keys (`ahead`, `ceiling`), over BF16 pools.
                 let mask_supported = match *mask {
                     None => true,
                     Some(m) => self.is_port_value(m),
@@ -633,14 +633,10 @@ impl Run<'_> {
                     self.is_decode_plan(*plan)
                         || (span_rows > 0 && span_rows <= 16)
                         || ahead.is_some()
+                        || ceiling.is_some()
                 };
                 #[cfg(not(feature = "rocm"))]
                 let use_poem_paged = true;
-                // (ROCm's packs know no ceiling)
-                #[cfg(feature = "rocm")]
-                if ceiling.is_some() {
-                    return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
-                }
                 if mask_supported
                     && use_poem_paged
                     && let Some(packs) = self.loaded_packs()

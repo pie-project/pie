@@ -262,6 +262,13 @@ def _rocm_paged_attn(call, dev):
     is_decode = call.attr("is_decode", call.bucket_rows == 1)
     hnd_layout = call.attr("hnd_layout", False)
     has_mask = call.attr("has_mask", False)
+    # Each row's last key outright (below its own or past it), and its first:
+    # the scalar kernels' alone (a stated mask's bits still say which of the
+    # keys between them a row reads).
+    ceiled = call.has("ceiling")
+    floored = call.has("floor")
+    if ceiled and not causal_bool:
+        return None
     group = qh // kvh
     hnd_str = "true" if hnd_layout else "false"
     mask_str = "true" if has_mask else "false"
@@ -276,6 +283,8 @@ def _rocm_paged_attn(call, dev):
         and softcap == 0.0
         and not call.has("sinks")
         and k_stride == v_stride
+        and not ceiled
+        and not floored
     )
     if mfma_eligible and is_decode and group <= 16:
         sm_count = max(dev.sm_count, 1)
@@ -392,19 +401,21 @@ def _rocm_paged_attn(call, dev):
         )
         return plan(step_prepare = prep, passes = [work], scratch_bytes = 0)
 
-    # Scalar fallback (`paged_k1.hip`) for softcap, sinks, or unsupported geometry.
+    # Scalar fallback (`paged_k1.hip`) for softcap, sinks, a ceiling, a floor, or unsupported geometry.
     max_work_items = max(call.bucket_rows + max_lanes, call.bucket_rows * 4)
-    max_splits = 16
+    # (a whole prefill of bounded rows is one split a row: sixteen would lay
+    # sixteen partials a row it never fills)
+    max_splits = 1 if (ceiled or floored) and call.bucket_rows > 16 else 16
     plan_bytes = 16 + max_work_items * 32
     scratch_bytes = (call.bucket_rows * qh * max_splits * (hd + 1)) * 4
     prep = launch(
-        key = "rocm_paged_attn_plan_w{}_c{}_a{}".format(window_len, causal, ahead),
+        key = "rocm_paged_attn_plan_w{}_c{}_a{}_r{}_f{}".format(window_len, causal, ahead, 1 if ceiled else 0, 1 if floored else 0),
         source = "paged_k1.hip",
         entry = "pie_paged_step_prepare",
         grid = [1, 1, 1],
         block = [256, 1, 1],
         plan_bytes = plan_bytes,
-        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR],
+        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR, IN("ceiling", offset = False) if ceiled else NULL_PTR, IN("floor", offset = False) if floored else NULL_PTR],
     )
     work = launch(
         source = "paged_k1.hip",
