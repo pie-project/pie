@@ -191,7 +191,13 @@ impl Orders {
                 // picks lie.
                 Gather::Rows { x, rows, .. } => {
                     self.in_place(trace, &[*x], name);
-                    self.of(trace, *rows, name).unwrap_or(Order::Fire)
+                    let picks = self.of(trace, *rows, name).unwrap_or(Order::Fire);
+                    // (a permutation picks each request's rows together: a
+                    // number computed of one picks any)
+                    if let Order::Packed(_) = picks {
+                        packed_by(*rows);
+                    }
+                    picks
                 }
                 Gather::GroupFirst { x, csr, lanes, .. } => {
                     within(*x, *csr);

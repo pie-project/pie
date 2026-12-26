@@ -424,6 +424,23 @@ fn value_methods(builder: &mut MethodsBuilder) {
         dsl("expand_as", || rows::expand(&x, &to)).map(hold)
     }
 
+    /// This row beside one `n` times as wide, each column beside `n` of the
+    /// other's in turn (`a a b b`): a head's own number beside its channels.
+    fn spread(
+        this: &ValueHandle,
+        #[starlark(require = pos)] n: u32,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        dsl("spread", || rows::spread(&x, n)).map(hold)
+    }
+
+    /// This weight's row, cast or as it is, beside one `n` times as wide,
+    /// over and over (`a b a b`): a head's channels beside each head.
+    fn tiled(this: &ValueHandle, #[starlark(require = pos)] n: u32) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        dsl("tiled", || rows::tiled(&x, n)).map(hold)
+    }
+
     /// The rows of this value its request asks to be read out.
     fn read(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
         unary_method(this, "read", rows::read)

@@ -254,6 +254,16 @@ impl Recorder {
 
     pub fn push(&self, op: impl Primitive, ins: &[&Value]) {
         let op = op.into();
+        if !matches!(
+            op,
+            Operation::Elemwise(
+                poem_ir::Elemwise::Binary { .. } | poem_ir::Elemwise::Select { .. }
+            )
+        ) {
+            for v in ins {
+                v.unwidened(op.name());
+            }
+        }
         let cond = if joins_arms(&op) {
             join(ins)
         } else {
@@ -690,6 +700,7 @@ impl Recorder {
         grid: Option<&Value>,
         planes: &[u32],
     ) {
+        value.unwidened("output");
         if !self.pattern {
             let trace = self.inner.borrow();
             (self.orders.borrow()).in_place(&trace, &[value.id], &format!("output {name}"));
@@ -1020,6 +1031,57 @@ impl Value {
         }
     }
 
+    /// These rows as an op beside `width`-wide ones reads them, each column
+    /// or the whole row `n` times: the same value, at the width it is read.
+    pub(crate) fn widened(&self, n: u32) -> Value {
+        if self.rec.is_pattern() {
+            return self.clone();
+        }
+        assert!(n > 0, "a row read no time at all");
+        let mut wide = self.clone();
+        let Ty::Tensor { shape, dtype } = &self.ty else {
+            panic!("a struct value has no width");
+        };
+        let shape = match shape.as_slice() {
+            [Dim::Const(w)] => vec![Dim::Const(w * u64::from(n))],
+            [rows, ..] => vec![*rows, Dim::Const(self.width() * u64::from(n))],
+            [] => panic!("a rank-0 value has no width"),
+        };
+        wide.ty = Ty::Tensor {
+            shape,
+            dtype: *dtype,
+        };
+        wide
+    }
+
+    /// The columns a row of this value is computed with, where it is
+    /// [`Self::widened`] to more.
+    pub(crate) fn widened_from(&self) -> Option<u64> {
+        let count = |ty: &Ty| match ty {
+            Ty::Tensor { shape, .. } => shape
+                .iter()
+                .filter_map(|dim| match dim {
+                    Dim::Const(n) => Some(*n),
+                    _ => None,
+                })
+                .product(),
+            Ty::Struct(_) => 1u64,
+        };
+        let held = count(&self.rec.type_of(self.id));
+        (count(&self.ty) != held).then_some(held)
+    }
+
+    /// Refuses a [`Self::widened`] read by `op`, which reads a row as it is.
+    fn unwidened(&self, op: &str) {
+        if let Some(held) = self.widened_from() {
+            panic!(
+                "`{op}` reads a row as it is: `spread` and `tiled` say how an elementwise op \
+                 reads {held} columns beside {}",
+                self.width()
+            );
+        }
+    }
+
     #[must_use]
     pub fn dtype(&self) -> Dtype {
         let Ty::Tensor { dtype, .. } = &self.ty else {
@@ -1054,6 +1116,9 @@ impl Value {
     #[must_use]
     pub fn merge(arms: Vec<Value>) -> Value {
         assert!(arms.len() >= 2, "a merge wants at least two arms");
+        for arm in &arms {
+            arm.unwidened("merge");
+        }
         let writes: Vec<Vec<(i64, Option<Guard>)>> = (arms.iter())
             .map(|a| {
                 let mut sink = Vec::new();
