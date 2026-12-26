@@ -229,7 +229,8 @@ fn worst(a: &[f32], b: &[f32]) -> f32 {
     })
 }
 
-const NEAR: f32 = 1e-4;
+/// A step of bf16 at the outputs' size, under 1/16.
+const NEAR: f32 = 2.5e-4;
 
 // Two lanes of three fires each, a prompt then shorter steps, at a head width
 // FA2 serves and at one the split kernel does: each row reads from its floor
