@@ -174,6 +174,10 @@ pub struct FireTables {
     /// Two i32 a row: the keys `[first, end)` its lane holds; a window cuts
     /// them by its rows.
     pub spans: Tensor,
+
+    /// Each row's last key (`RuntimeInput::PictureEnds`), an i32 a row; a
+    /// window cuts them by its rows.
+    pub lasts: Tensor,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -559,6 +563,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
             }
             if handle.buf == self.fire.tables.spans.buf {
                 return gathered.spans;
+            }
+            if handle.buf == self.fire.tables.lasts.buf {
+                return gathered.lasts;
             }
         }
         let span = self.window().span;
@@ -1103,9 +1110,8 @@ impl<'c, B: GpuApi> Run<'c, B> {
         match &self.values[at].def {
             Def::Input(RuntimeInput::Tokens) => self.fire.tokens,
             Def::Input(RuntimeInput::ReadoutRows) => self.fire.readout_rows,
-            // (a text row's last key is its own; the runtime refuses this
-            // backend the pictures that read further)
-            Def::Input(RuntimeInput::Positions | RuntimeInput::PictureEnds) => self.fire.rotations,
+            Def::Input(RuntimeInput::Positions) => self.fire.rotations,
+            Def::Input(RuntimeInput::PictureEnds) => self.fire.tables.lasts,
 
             Def::Input(RuntimeInput::Mask) => self.fire.tables.mask,
 
@@ -1850,8 +1856,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 plan: p,
                 causal,
                 floor,
+                ceiling,
                 ..
-            }) if *p == plan => !*causal || floor.is_some(),
+            }) if *p == plan => !*causal || floor.is_some() || ceiling.is_some(),
             _ => false,
         })
     }

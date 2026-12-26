@@ -8,7 +8,7 @@
 //! 16 lanes, 32 on WGSL), a request straddling a tile, and walked a row a
 //! workgroup (the few-rows arm), with and without its LSE, its second
 //! request masked past a boundary; and that tile over keys each row states,
-//! past its own among them.
+//! past its own among them, or its last key alone.
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::attn::sdpa;
@@ -117,6 +117,36 @@ fn stated(b: &Batch, window: Option<usize>, ahead: Option<u32>) -> Vec<Vec<usize
         .collect()
 }
 
+/// Each row's last key alone: its request's fifth past its own, its own
+/// (below 0) every third row, and every seventh one before its own.
+fn lasts(b: &Batch) -> Vec<i32> {
+    (spans(b).chunks(2).zip(&b.positions).enumerate())
+        .map(|(r, (span, &pos))| match r {
+            r if r % 3 == 0 => -1,
+            r if r % 7 == 1 && pos > 0 => pos - 1,
+            _ => (pos + 5).min(span[1].max(pos + 1) - 1),
+        })
+        .collect()
+}
+
+/// The keys a row stating `lasts` reads: its window's first to that last,
+/// through its mask.
+fn to_last(b: &Batch, window: Option<usize>) -> Vec<Vec<usize>> {
+    (lasts(b).iter().enumerate())
+        .map(|(r, &last)| {
+            let pos = b.positions[r] as usize;
+            let start = window.map_or(0, |w| (pos + 1).saturating_sub(w));
+            (start..=usize::try_from(last).unwrap_or(pos))
+                .filter(|&kp| {
+                    b.masks[r]
+                        .as_ref()
+                        .is_none_or(|(origin, m)| kp < *origin || m[kp - origin] != 0)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// The keys of the blocks `sel` names (a negative id or one past the row's
 /// whole blocks skipped), then the row's open block.
 fn selected(b: &Batch, sel: &[i32]) -> Vec<Vec<usize>> {
@@ -191,6 +221,8 @@ enum Form {
     Tiled,
     /// The tile over stated keys, at most so many past a row's own.
     Stated(Option<u32>),
+    /// The tile over each row's last key.
+    Last,
 }
 
 const SPLITS: usize = 8;
@@ -319,8 +351,9 @@ fn paged_attention_answers_the_reference() {
 
             // Two i32 a row.
             let sb = gpu.up_i32(&spans(batch));
+            let lb = gpu.up_i32(&lasts(batch));
             let forms: &[Form] = if prefilling && hd < 64 {
-                &[Form::Stated(None)]
+                &[Form::Stated(None), Form::Last]
             } else if hd < 64 {
                 &[]
             } else if prefilling {
@@ -329,6 +362,7 @@ fn paged_attention_answers_the_reference() {
                     Form::Decode,
                     Form::Stated(None),
                     Form::Stated(Some(4)),
+                    Form::Last,
                 ]
             } else {
                 &[Form::Decode, Form::Split, Form::Selected]
@@ -342,6 +376,7 @@ fn paged_attention_answers_the_reference() {
                     let keys = match form {
                         Form::Selected => selected(batch, &selection),
                         Form::Stated(ahead) => stated(batch, window, ahead),
+                        Form::Last => to_last(batch, window),
                         _ => causal(batch, window),
                     };
                     let (want_o, want_l) = reference(batch, &keys, &qr, &kr, &vr, hd, scale);
@@ -349,7 +384,7 @@ fn paged_attention_answers_the_reference() {
                     let shape = format!("{what} {form:?} d {hd} window {window:?}");
 
                     let tactics: &[(bool, u32, u32, u32)] =
-                        if matches!(form, Form::Tiled | Form::Stated(_)) {
+                        if matches!(form, Form::Tiled | Form::Stated(_) | Form::Last) {
                             &[
                                 (false, 256, 32, 32),
                                 (false, 256, 16, 32),
@@ -392,11 +427,12 @@ fn paged_attention_answers_the_reference() {
                             split_min_keys: MIN_KEYS,
                             prefill_work: 0,
                         };
-                        let lses: &[bool] = if matches!(form, Form::Selected | Form::Stated(_)) {
-                            &[false]
-                        } else {
-                            &[false, true]
-                        };
+                        let lses: &[bool] =
+                            if matches!(form, Form::Selected | Form::Stated(_) | Form::Last) {
+                                &[false]
+                            } else {
+                                &[false, true]
+                            };
                         let works = lses.iter().flat_map(|&lse| [(lse, 0), (lse, 1)]);
                         for (with_lse, prefill_work) in works {
                             let tactic = sdpa::Tactic {
@@ -408,7 +444,7 @@ fn paged_attention_answers_the_reference() {
                                  tables: &sdpa::Tables,
                                  ot: Tensor,
                                  lse: Option<Tensor>| match form {
-                                    Form::Tiled | Form::Stated(_) => sdpa::prefill(
+                                    Form::Tiled | Form::Stated(_) | Form::Last => sdpa::prefill(
                                         c,
                                         tactic,
                                         qt,
@@ -419,6 +455,9 @@ fn paged_attention_answers_the_reference() {
                                             Form::Stated(ahead) => sdpa::Reach::Span {
                                                 rows: t(sb, rows, 2, Dtype::I32),
                                                 ahead,
+                                            },
+                                            Form::Last => sdpa::Reach::Last {
+                                                rows: t(lb, rows, 1, Dtype::I32),
                                             },
                                             _ => sdpa::Reach::Causal,
                                         },

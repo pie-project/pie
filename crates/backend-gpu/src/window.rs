@@ -68,6 +68,11 @@ pub struct Gathered {
 
     pub spans: Tensor,
 
+    /// The window's rows' last keys, relayed as its positions.
+    pub lasts_host: Vec<i32>,
+
+    pub lasts: Tensor,
+
     pub page_tables: Vec<GatheredTable>,
 }
 
@@ -111,6 +116,9 @@ pub struct Copies<'a> {
 
     /// The fire's rows' keys, two ints a row; empty where none is read.
     pub spans: &'a [i32],
+
+    /// The fire's rows' last keys, an int a row; empty where none is read.
+    pub lasts: &'a [i32],
 }
 
 impl Copies<'_> {
@@ -125,6 +133,7 @@ impl Copies<'_> {
             request_of_token: &[],
             mask_words: &[],
             spans: &[],
+            lasts: &[],
         }
     }
 }
@@ -226,6 +235,12 @@ fn gather_of(runs: &[MaskSpan], indptr_host: &[i32], copies: Copies<'_>) -> Wind
         })
         .collect();
 
+    let lasts_host: Vec<i32> = if copies.lasts.is_empty() {
+        Vec::new()
+    } else {
+        relay(copies.lasts)
+    };
+
     let page_tables = copies
         .page_tables
         .iter()
@@ -282,6 +297,8 @@ fn gather_of(runs: &[MaskSpan], indptr_host: &[i32], copies: Copies<'_>) -> Wind
             mask_words_host,
             spans: Tensor::new(NIL, 0, 2, Dtype::I32),
             spans_host,
+            lasts: Tensor::new(NIL, 0, 1, Dtype::I32),
+            lasts_host,
             page_tables,
         }),
 
@@ -428,6 +445,7 @@ impl Windows {
             out.extend_from_slice(&gathered.request_of_token_host);
             out.extend_from_slice(&gathered.mask_words_host);
             out.extend_from_slice(&gathered.spans_host);
+            out.extend_from_slice(&gathered.lasts_host);
             for table in &gathered.page_tables {
                 out.extend_from_slice(&table.page_indptr_host);
                 out.extend_from_slice(&table.page_indices_host);
@@ -463,6 +481,7 @@ impl Windows {
             gathered.mask_words = Tensor::new(words.buf, words.rows / 2, 2, Dtype::U32);
             let spans = take(&mut at, &gathered.spans_host)?;
             gathered.spans = Tensor::new(spans.buf, spans.rows / 2, 2, Dtype::I32);
+            gathered.lasts = take(&mut at, &gathered.lasts_host)?;
             for table in &mut gathered.page_tables {
                 table.page_indptr = take(&mut at, &table.page_indptr_host)?;
                 table.page_indices = take(&mut at, &table.page_indices_host)?;
