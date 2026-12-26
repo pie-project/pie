@@ -654,6 +654,38 @@ pub(super) fn checked_piece_width(
     Ok(widest)
 }
 
+/// Refuses a pass one of whose pieces takes more pages of its lanes' own rows
+/// than the `laid` a fire holds ([`::engine::FireLimits::window_pages`]; 0:
+/// no bound): more lanes than any cut fits, each taking a page and one more
+/// however few its rows, or lanes no fire may cut. It would be stepped alone,
+/// past what the engine laid.
+pub(super) fn checked_window_pages(
+    req: &crate::engine::FireRequest,
+    cuts: &[Vec<Option<(u32, u32)>>],
+    laid: usize,
+    page: u32,
+) -> Result<(), String> {
+    let taken = |piece: &Vec<Option<(u32, u32)>>| -> usize {
+        (req.lanes.iter().zip(piece))
+            .filter(|(lane, _)| !lane.kv_less)
+            .filter_map(|(_, cut)| *cut)
+            .map(|(from, to)| ::engine::caps::window_pages(to - from, page) as usize)
+            .sum()
+    };
+    let most = cuts.iter().map(taken).max().unwrap_or(0);
+    if laid == 0 || most <= laid {
+        return Ok(());
+    }
+    Err(crate::planner::lead_code(
+        crate::planner::NEVER_FITS,
+        format!(
+            "pipeline: a pass of {} lanes takes {most} pages of rows its windowed layers read, \
+             past the {laid} a fire of this deployment holds — send fewer lanes a pass",
+            req.lanes.len()
+        ),
+    ))
+}
+
 fn picture_width_refusal(rows: u32, capacity: usize) -> String {
     format!(
         "pipeline: indivisible media span of {rows} token rows exceeds the {capacity} tokens a fire \
@@ -1758,6 +1790,14 @@ pub async fn submit_pass_stamped<C: FireContext>(
             Ok(rows) => rows,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        if let Err(refusal) = checked_window_pages(
+            &full,
+            &cuts,
+            (spec.as_ref()).map_or(0, |spec| spec.limits.max_window_pages),
+            page_size,
+        ) {
+            return Ok(Err(refusal));
+        }
         let whole_compact = scratch.compact(&stores, &full, &whole, &frozen, false);
         if let Err(refusal) = replay_rung(
             &stores,

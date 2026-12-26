@@ -8,6 +8,35 @@ fn cut_every_case() {
     a_pass_no_fire_may_cut_goes_whole();
     a_piece_holds_its_pictures_ends();
     a_page_is_cut_at_its_tile_rows_and_a_wide_row_finer();
+    a_pass_of_more_lanes_than_the_window_pages_hold_is_refused();
+}
+
+/// Of the pages a load lays for its lanes' own rows, several long lanes are
+/// cut to fit; lanes that take more however they are cut, or that no fire may
+/// cut, are refused by name.
+fn a_pass_of_more_lanes_than_the_window_pages_hold_is_refused() {
+    let lanes = |count: usize, rows: u32| {
+        let mut req = prefill_lane(0, rows, 16);
+        req.lanes = vec![req.lanes[0].clone(); count];
+        req
+    };
+    let cut = |req: &crate::engine::FireRequest, cuttable: bool| {
+        let share = window_share(req, 0, 20, 16);
+        let cuts = pass_pieces(req, cuttable, true, share, 16, &[], &[]);
+        checked_window_pages(req, &cuts, 20, 16)
+    };
+    assert_eq!(cut(&lanes(2, 1000), true), Ok(()));
+    assert_eq!(cut(&lanes(10, 1000), true), Ok(()), "two pages each");
+    let refused = cut(&lanes(11, 1000), true).expect_err("past any cut");
+    assert!(refused.contains("11 lanes"), "{refused}");
+    cut(&lanes(2, 1000), false).expect_err("no fire may cut it");
+    let many = lanes(11, 1000);
+    let whole = pass_pieces(&many, false, false, 0, 16, &[], &[]);
+    assert_eq!(
+        checked_window_pages(&many, &whole, 0, 16),
+        Ok(()),
+        "no bound"
+    );
 }
 
 /// A page of 2 rows of 3 tiles `tile_px` a side and its whole `whole_px`
