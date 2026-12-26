@@ -203,7 +203,10 @@ def denoiser(c):
             return ops.gather.unpack_rows(o, joint.perm)
 
         t = arm.input("timestep", dtype.f32, "lane", 1)
-        t_sin = sinusoid(t, 256, 10000.0, True, 1.0)
+        # (its release hands each sinusoid to its embedder in the weights'
+        # dtype, and the modulations read what they make: hyvideo/modules/
+        # embed_layers.py:153-155)
+        t_sin = sinusoid(t, 256, 10000.0, True, 1.0).cast(dtype.bf16)
         temb = s.t_embed(t_sin)
         pooled = arm.input("pooled", dtype.bf16, "lane", c.pooled_in)
         temb = ops.elemwise.add(temb, s.vec_embed(pooled))
@@ -214,7 +217,7 @@ def denoiser(c):
             # pipeline_hunyuan_video.py:976-985).
             g = arm.input("guidance", dtype.f32, "lane", 1)
             g = ((g.cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16)).cast(dtype.f32)
-            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True)))
+            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True).cast(dtype.bf16)))
         stemb = ops.elemwise.silu(temb)
 
         stemb_txt, stemb_vid = stemb.on(text), stemb.on(~text)
