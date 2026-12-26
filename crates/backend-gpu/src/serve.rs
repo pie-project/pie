@@ -13002,7 +13002,7 @@ impl<B: Serve> Shell<B> {
                 match rs {
                     Some(RsWalk::Buffer(carried)) => self.rs_walk_lane(&mut lane, rows, carried)?,
                     Some(RsWalk::Snapshot) => lane.snapshots.push(self.walk_snapshot(at)?),
-                    None if lanes.len() > self.held.len() => {
+                    None if lanes.len() > self.held.len() || self.past_seat(rows) => {
                         // Refs the pool takes as any lane's: a bind-only fire
                         // reads and writes none, and a load need lay no seat
                         // runs ([`Pools::walk_refs`]).
@@ -13329,6 +13329,11 @@ impl<B: Serve> Shell<B> {
                 (class, u32::try_from(rows).unwrap_or(u32::MAX))
             })
             .collect()
+    }
+
+    /// Whether a walk's lane of `rows` rows is longer than a seat holds.
+    fn past_seat(&self, rows: u32) -> bool {
+        (self.seat_rows()).is_some_and(|seat| u64::from(rows) > seat)
     }
 
     /// The rows one seat holds, where the pool pages them.

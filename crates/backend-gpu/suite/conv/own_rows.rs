@@ -4,7 +4,7 @@
 //! one binding, and a fire of both at the ceiling reads each back whole.
 
 use crate::backend::{self, Boot, Clips, Lane, Seated, Shell};
-use poem::ops::{conv, elemwise};
+use poem::ops::{attn, conv, elemwise, gather};
 use poem::{Dtype, ForwardHybrid, Input, InputAxis, Request, StateRows, Trace, fact, trace_hybrid};
 use poem_compiler::{Budget, VoxelLadder};
 
@@ -137,6 +137,18 @@ pub(super) fn load(
     voxels: VoxelLadder,
     device: &backend::DeviceBoot,
 ) -> (Result<Shell, backend_gpu::Fault>, std::path::PathBuf) {
+    // Two lanes in one fire: a load of no weight lays its fires to the
+    // rows its budget states, not the fire top's one row and one lane.
+    load_to(trace, voxels, device, 16)
+}
+
+/// [`load`], its fires laid to `top` rows.
+fn load_to(
+    trace: &Trace,
+    voxels: VoxelLadder,
+    device: &backend::DeviceBoot,
+    top: u32,
+) -> (Result<Shell, backend_gpu::Fault>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "pie-{}-own-voxel-rows-{}-{}",
         backend::NAME,
@@ -160,7 +172,7 @@ pub(super) fn load(
         trace: trace.clone(),
         contract: &contract,
         checkpoint: &container,
-        budget: Budget::new(4, 16),
+        budget: Budget::new(4, top),
         patches: None,
         voxels: Some(voxels),
         profile: None,
@@ -174,9 +186,7 @@ pub(super) fn load(
             ..engine::load::Residency::default()
         },
         handed: None,
-        // Two lanes in one fire: a load of no weight lays its fires to the
-        // rows its budget states, not the fire top's one row and one lane.
-        check: Some(backend_gpu::serve::CheckRungs::To(16)),
+        check: Some(backend_gpu::serve::CheckRungs::To(top)),
         places_programs: false,
     });
     (shell, dir)
@@ -332,4 +342,54 @@ fn a_ceiling_of_two_clips_loads_where_more_lanes_step() {
     let mut shell = shell.expect("the load walks no more clips than its ceiling holds");
     shell.walk_binds().expect("the bind walk");
     assert_eq!(shell.voxel_limits(), (4, rows));
+}
+
+/// A text that keeps its keys and values beside a picture's pass, which
+/// takes no seat.
+struct TextAndPass;
+
+const HEAD: u32 = 64;
+
+impl ForwardHybrid for TextAndPass {
+    fn states(&self) -> StateRows {
+        let head = u64::from(HEAD);
+        let mut rows = StateRows::new();
+        rows.kv("kv", Dtype::Bf16, [head, head], HEAD);
+        rows
+    }
+
+    fn forward(&self, inputs: Input) {
+        inputs
+            .recorder()
+            .declare_switch("reading", &["paint", "text"]);
+        let arm = inputs.on(fact::switch_is("reading", "paint"));
+        let x = arm.input("patches", Dtype::Bf16, InputAxis::Voxel, 4, None);
+        let tokens = arm.token_grid([1, 1, 1]);
+        let rows = conv::patchify(&x, &arm.grid(), [1, 1, 1], &tokens);
+        poem::output("rows", &elemwise::add(&rows, &rows), Some(&tokens));
+        let arm = inputs.on(fact::switch_is("reading", "text"));
+        let x = arm.input("text", Dtype::Bf16, InputAxis::Row, HEAD, None);
+        let (page, offset) = (arm.write_page("kv"), arm.write_offset("kv"));
+        attn::kv_append(&x, Some(&x), arm.kv("kv"), &page, &offset);
+        let y = attn::attend(
+            &x, &arm, "kv", 1, 1, HEAD, 0.125, None, None, None, false, None, None, false, false,
+        );
+        let y = gather::gather_rows(&y, &arm.readout_rows());
+        poem::output("logits", &y, None);
+    }
+}
+
+/// A load whose fires are longer than its every seat together (four of 64
+/// rows) binds them all: a walk's lane of such a fire reads no page of a seat.
+#[test]
+fn a_fire_longer_than_every_seat_is_walked() {
+    let Some(device) = device() else {
+        return;
+    };
+    let trace = trace_hybrid("text-and-pass", &TextAndPass, backend::PLATFORM);
+    let (shell, dir) = load_to(&trace, VoxelLadder::new(1024, 4), &device, 1024);
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut shell = shell.expect("the load comes up");
+    assert_eq!(shell.budget().max_tokens, 1024);
+    shell.walk_binds().expect("every fire shape binds");
 }
