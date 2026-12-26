@@ -56,7 +56,7 @@ pub use ops::{
     Relative, RopeForm, RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, Turn,
     UnaryOp, VoxelSegment, Yarn,
 };
-pub use packing::packing_rowed;
+pub use packing::{packing_rowed, readout_rowed};
 pub use poem_ir_macros::Op;
 pub use regime::{
     PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,

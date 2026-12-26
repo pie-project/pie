@@ -1538,6 +1538,9 @@ pub struct Shell<B: Serve> {
     /// Per value of `trace`: a selection's packing table, or made of them
     /// alone ([`poem_ir::packing_rowed`]).
     packing_rowed: Vec<bool>,
+    /// The values declared over tokens whose rows are those read out
+    /// ([`poem_ir::readout_rowed`]).
+    readout_rowed: Vec<bool>,
     compiled: CompiledModel,
 
     budgets: Budgets,
@@ -3778,6 +3781,7 @@ impl<B: Serve> Shell<B> {
             asks,
             handles,
             packing_rowed: poem_ir::packing_rowed(&boot.trace),
+            readout_rowed: poem_ir::readout_rowed(&boot.trace),
             trace: boot.trace,
             compiled,
             budgets,
@@ -8964,7 +8968,7 @@ impl<B: Serve> Shell<B> {
                     .any(|name| name == SCORE_PAGES);
             (captures, pages)
         }));
-        let (readout_rows, readout_layout) = readout_table(
+        let (readout_rows, readout_indptr, readout_layout) = readout_table(
             &composition,
             lanes,
             &self.readouts,
@@ -9779,6 +9783,8 @@ impl<B: Serve> Shell<B> {
             positions: bound.positions,
             rotations: bound.rotations,
             readout_rows: bound.readout_rows,
+            readout_indptr,
+            readouts: u32::try_from(readouts).unwrap_or(u32::MAX),
 
             adapter_routes: bound.adapter_routes,
             image_marks: bound.image_marks,
@@ -10213,6 +10219,7 @@ impl<B: Serve> Shell<B> {
                 self.weights.host(),
             )
             .with_packing_rowed(&self.packing_rowed)
+            .with_readout_rowed(&self.readout_rowed)
             .with_stages(!dry && !self.arming)
             .with_cache(
                 &self.row_caches,
@@ -10447,7 +10454,9 @@ pub struct Landed {
 /// The output a capturing lane's page row reads out (`poem`'s finish).
 pub const SCORE_PAGES: &str = "attn.scores.pages";
 
-type ReadoutTable = (Vec<i32>, Vec<ReadSpan>);
+/// The table's rows, where each placed lane's start among them (and their
+/// end), and the spans.
+type ReadoutTable = (Vec<i32>, Vec<u32>, Vec<ReadSpan>);
 
 /// Each lane's host span (at its index) and then a span of every other
 /// output its program reads, with the readout table the host spans pick.
@@ -10503,8 +10512,10 @@ fn readout_table<B: Serve>(
     };
     let mut table: Vec<i32> = Vec::with_capacity(lanes.len());
     let mut layout: Vec<ReadSpan> = (0..lanes.len()).map(ReadSpan::empty).collect();
+    let mut bounds: Vec<u32> = Vec::with_capacity(lanes.len() + 1);
     let mut at = 0u64;
     for row in composition.lanes() {
+        bounds.push(u32::try_from(table.len()).unwrap_or(u32::MAX));
         let source = row.source as usize;
         let Some(host) = host_of(row.class as usize) else {
             continue;
@@ -10604,6 +10615,7 @@ fn readout_table<B: Serve>(
                 .map(|&at| i32::try_from(at).unwrap_or(i32::MAX)),
         );
     }
+    bounds.push(u32::try_from(table.len()).unwrap_or(u32::MAX));
     for (lane_row, row) in composition.lanes().iter().enumerate() {
         let source = row.source as usize;
         let class = row.class as usize;
@@ -10666,7 +10678,7 @@ fn readout_table<B: Serve>(
             layout.push(placed(span, &mut at, hosts, true, run));
         }
     }
-    Ok((table, layout))
+    Ok((table, bounds, layout))
 }
 
 /// The bytes an arm's readout seat takes for a fire of `budget`: the host's
