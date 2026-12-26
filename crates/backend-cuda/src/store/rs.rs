@@ -467,6 +467,7 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
             .filter(|conv| conv.feeds == poem_compiler::rs::Feeds::Alone)
             .map(|conv| (conv.node, (conv.x, conv.chunked)))
             .collect();
+        let replayed = poem_compiler::rs::replayed(trace, true);
         for (at, node) in trace.nodes.iter().enumerate() {
             if let Some(&(x, chunked)) = lone.get(&at) {
                 let width =
@@ -483,6 +484,9 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                 continue;
             }
             let chunked = !poem_compiler::regime::is_step_arm(trace, node);
+            if !replayed.contains(&at) {
+                continue;
+            }
             let reads = match &node.op {
                 Operation::Ssm(Ssm::GatedDelta {
                     qkv,
@@ -597,24 +601,10 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                     continue;
                 }
                 return Err(Fault::Unbound {
-                    what: match reads {
-                        Reads::GatedDelta { .. } => format!(
-                            "the chunked recurrence at node {at}, whose `qkv` and `gates` are \
-                             not written by a chunked conv and a gate prep — this shell buffers \
-                             the two in-projection planes those ops read and knows no third \
-                             shape"
-                        ),
-                        Reads::Kda { .. } => format!(
-                            "the chunked KDA recurrence at node {at}, whose `mixed` is not \
-                             written by a chunked conv — this shell buffers the conv's rows \
-                             beside the forget and beta projections and knows no other shape"
-                        ),
-                        Reads::Mamba2 { .. } => format!(
-                            "the chunked Mamba-2 recurrence at node {at}, whose `xbc` is not \
-                             written by a chunked conv — this shell buffers the conv's rows \
-                             beside the step sizes and knows no other shape"
-                        ),
-                    },
+                    what: format!(
+                        "the chunked recurrence at node {at}, fed by a short conv's other \
+                         reading: its rows are buffered by the reading that lands them"
+                    ),
                 });
             };
             if let Some(late) = core::iter::once(conv_at)

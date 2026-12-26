@@ -877,6 +877,66 @@ pub const CASES: &[Case] = &[
         },
         ..TOKENS
     },
+    // Nothing to replay them from: they commit as they run.
+    Case {
+        name: "gated_delta, kda, mamba2 no short conv feeds",
+        keeps: Keeps::Record,
+        states: |spec| {
+            let head = u64::from(HEAD);
+            spec.state("delta", [u64::from(HEADS), head, head], Dtype::Bf16);
+            spec.state("kda", [u64::from(HEADS), head, head], Dtype::F32);
+            spec.state("mamba", [u64::from(HEADS), 64, 128], Dtype::F32);
+        },
+        body: |c| {
+            let i = &c.inputs;
+            let head = |name: &str| c.weight(name, &[HEADS], Dtype::F32);
+            let gates = ssm::gdn_gates(
+                &c.turned("gates", 2 * HEADS),
+                &head("delta.dt_bias"),
+                &head("delta.a_log"),
+            );
+            let (inner, state) = (HEADS * 64, 128);
+            vec![
+                ssm::gated_delta(
+                    &c.turned("qkv", 3 * PLANE),
+                    &c.turned("delta.z", PLANE),
+                    &gates,
+                    i.state("delta"),
+                    HEADS,
+                    HEADS,
+                    HEAD,
+                    HEAD,
+                ),
+                ssm::kda(
+                    &c.turned("mixed", 3 * PLANE),
+                    &c.turned("decay", PLANE),
+                    &c.turned("beta", HEADS),
+                    &c.weight("kda.dt_bias", &[HEADS, HEAD], Dtype::F32),
+                    &head("kda.a_log"),
+                    i.state("kda"),
+                    HEADS,
+                    HEAD,
+                    1e-6,
+                    0.0,
+                ),
+                ssm::mamba2(
+                    &c.turned("xbc", inner + 2 * state),
+                    &c.turned("dt", HEADS),
+                    &c.turned("z", inner),
+                    &head("a_log"),
+                    &head("dt_bias"),
+                    &head("d"),
+                    &c.weight("norm", &[inner], Dtype::Bf16),
+                    1e-6,
+                    i.state("mamba"),
+                    HEADS,
+                    1,
+                    state,
+                ),
+            ]
+        },
+        ..TOKENS
+    },
     // A lane's voxels lie at the rows its tokens do, and are read first: the
     // ops after them still need their own lanes' bounds.
     Case {
