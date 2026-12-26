@@ -3522,7 +3522,7 @@ impl<B: Serve> Shell<B> {
                 max_tokens: boot.budget.max_tokens,
                 whole: crate::guest::ring::guest_whole(lane_planes(
                     &boot.trace,
-                    pixels.iter().map(|plane| (plane.4, plane.6)),
+                    pixels.iter().map(|plane| (plane.4, plane.5)),
                     budgets.max_voxels(),
                 )),
             },

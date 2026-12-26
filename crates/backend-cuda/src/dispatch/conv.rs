@@ -732,12 +732,7 @@ impl Run<'_> {
                 let bases = [self.grid_base(*grid, *x)?, 0];
                 self.voxel_primitive(&call, bases, "conv.windows")
             }
-            Conv::Unwindows {
-                x,
-                grid,
-                tiling: _,
-                y,
-            } => {
+            Conv::Unwindows { grid, y, .. } => {
                 if self.tensor(*grid).rows == 0 || self.tensor(*y).rows == 0 {
                     return Ok(());
                 }
