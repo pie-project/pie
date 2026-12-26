@@ -40,6 +40,7 @@ load("./lib/ngram.poem", "ngram_hashes")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./lib/norm.poem", "rmsnorm_no_scale", "rmsnorm_per_head")
 load("./lib/peft.poem", "lora")
+load("./lib/positions.poem", "still_sides")
 load("./lib/sizes.poem", "amended", "published", "sized")
 
 # Hy4's tokenizer: byte-level BPE, its 120000 merges' vocabulary then 832
@@ -686,21 +687,15 @@ def table_taps(grid, grids, segments, side):
     `(size + 0.1) / side` of its size, as the release states the scale: the
     patches' centres lie a little off the grid's."""
     _, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
-    # Each still's sides, off where a table finer than any still is tapped.
-    fine = 1024.0
-    ids, weights = ops.gather.grid_taps(grid, grids, segments, "centered", int(fine))
-    first, _ = ops.gather.split_cols(ids.cast(dtype.f32), [1, 3])
-    _, w01, w10, w11 = ops.gather.split_cols(weights, [1, 1, 1, 1])
-    tapped_row = (first * (1.0 / fine)).floor()
+    high, wide = still_sides(grid, grids, segments)
 
-    def taps(at, tapped):
-        size = ((at + 0.5) * fine / (tapped + 0.5) + 0.5).floor()
+    def taps(at, size):
         src = ((at + 0.5) * float(side) / (size + 0.1) - 0.5).max(0.0).min(float(side - 1))
         low = src.floor()
         return low, (low + 1.0).min(float(side - 1)), src - low
 
-    y0, y1, fy = taps(row, tapped_row + w10 + w11)
-    x0, x1, fx = taps(col, first - tapped_row * fine + w01 + w11)
+    y0, y1, fy = taps(row, high)
+    x0, x1, fx = taps(col, wide)
     gy, gx = fy * -1.0 + 1.0, fx * -1.0 + 1.0
     at = ops.gather.concat_cols([y * float(side) + x for y in [y0, y1] for x in [x0, x1]])
     return at.cast(dtype.i32), ops.gather.concat_cols([gy * gx, gy * fx, fy * gx, fy * fx])
