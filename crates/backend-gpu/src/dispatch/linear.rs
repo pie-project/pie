@@ -380,10 +380,25 @@ impl<B: GpuApi> Run<'_, B> {
                 }
             }
 
+            Linear::RelBias {
+                x,
+                w,
+                heads,
+                d_rel,
+                extent,
+                y,
+            } => crate::kernels_slang::linear::rel_bias::rel_bias(
+                self.ctx,
+                self.tensor(*x),
+                self.slang_of(*w),
+                *heads,
+                *d_rel,
+                *extent,
+                self.tensor(*y),
+            ),
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
-            Linear::RelBias { .. }
-            | Linear::BatchedMatmul { .. }
+            Linear::BatchedMatmul { .. }
             | Linear::MixHeads { .. }
             | Linear::MoeRoute {
                 score: poem_ir::RouteScore::SigmoidSink { .. },
