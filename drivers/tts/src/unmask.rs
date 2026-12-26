@@ -763,9 +763,9 @@ pub(crate) mod tests {
                 [{"en": "male", "zh": "男"}, {"en": "female", "zh": "女"}],
                 [{"en": "low pitch", "zh": "低音调"}],
                 [{"en": "british accent"}],
-                [{"zh": "四川话"}],
+                [{"zh": "四川话"}]
             ],
-            "join": [", ", "，"],
+            "join": [", ", "，"]
         },
         "languages": {"en": {"name": "english"}, "zh": {"name": "chinese"}},
         "peak": 0.5
