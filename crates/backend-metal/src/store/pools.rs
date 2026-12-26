@@ -3,8 +3,6 @@
 //! runtime hands out translated to the physical slots kernels address, and
 //! the copies, spills and evacuations that move slots.
 
-use std::collections::HashSet;
-
 use crate::kernels_metal::{KvPool, RecurrentPool, StateMap, Tensor};
 use checkpoint::file::serve::{FirstReads, Piece};
 use engine::chunk::{ChunkFacts, Evacuation, ShapeId, SlotCopy, WeightShape};
@@ -584,9 +582,7 @@ impl Rows {
 
 /// The rs planes' places in an rs-list slot, read off the recipe's
 /// `RsLayout`: each rs row's run, its planes one after another, each plane
-/// `tokens` rows; the shell's planes matched by the values they buffer. A
-/// state several readings step has a row for each, and this shell one place:
-/// the first row's.
+/// `tokens` rows; the shell's planes matched by the values they buffer.
 fn rs_rows(rs: &RsLayout, layout: &crate::rs::Layout) -> Result<RsRows> {
     if rs.is_empty() {
         return Err(disagree(
@@ -595,9 +591,7 @@ fn rs_rows(rs: &RsLayout, layout: &crate::rs::Layout) -> Result<RsRows> {
     }
     let tokens = u64::from(rs.tokens);
     let mut plane_at: Vec<Option<u64>> = vec![None; layout.planes.len()];
-    let mut laid = HashSet::new();
     for (id, row) in &rs.rows {
-        let again = row.state.is_some_and(|state| !laid.insert(state));
         let run = rs
             .run(*id)
             .ok_or_else(|| disagree(format!("lays no run for rs row {id:?}")))?;
@@ -616,7 +610,6 @@ fn rs_rows(rs: &RsLayout, layout: &crate::rs::Layout) -> Result<RsRows> {
             }
             let offset = run.offset + row.plane_at(at, tokens);
             match plane_at[mine] {
-                Some(_) if again => {}
                 Some(held) if held != offset => {
                     return Err(disagree(format!(
                         "lays this shell's rs plane of value {} at two places",
@@ -3533,61 +3526,6 @@ mod ring_tests;
 
 #[cfg(test)]
 mod record_tests {
-    use std::collections::BTreeMap;
-
-    use poem_compiler::chunk::{RowId, RsLayout, RsPlane, RsRow, TokenRun};
-    use poem_ir::{Dtype, ValueId};
-
-    use crate::rs::{Layout, Plane, Role};
-
-    /// Two readings of one model step one state, each by values of its own:
-    /// the state's rows lie where the first reading's row lays them. A plane
-    /// one row lays twice is refused.
-    #[test]
-    fn a_state_two_readings_step_lies_in_one_place() {
-        let layout = Layout {
-            planes: vec![Plane {
-                cache: 3,
-                role: Role::ConvX,
-                width: 4,
-                dtype: Dtype::Bf16,
-                row_bytes: 8,
-            }],
-            in_of: [(10, 0), (20, 0)].into(),
-            ..Layout::default()
-        };
-        let rs = |rows: &[&[u32]]| {
-            let ids = || (0..).map(RowId::Rs);
-            RsLayout {
-                tokens: 16,
-                bytes: 1024,
-                runs: (ids().zip(rows).zip(0..))
-                    .map(|((row, values), at)| TokenRun {
-                        row,
-                        layer: Some(0),
-                        offset: 256 * at,
-                        per_token: 8 * values.len() as u64,
-                    })
-                    .collect(),
-                rows: (ids().zip(rows))
-                    .map(|(row, values)| {
-                        let planes = (values.iter())
-                            .map(|&value| RsPlane {
-                                value: ValueId(value),
-                                bytes: 8,
-                            })
-                            .collect();
-                        let state = Some(3);
-                        (row, RsRow { state, planes })
-                    })
-                    .collect::<BTreeMap<_, _>>(),
-            }
-        };
-        let laid = super::rs_rows(&rs(&[&[10], &[20]]), &layout).unwrap();
-        assert_eq!(laid.plane_at, [0]);
-        assert!(super::rs_rows(&rs(&[&[10, 20]]), &layout).is_err());
-    }
-
     /// The null record names no slot; a record of no refs is no null record.
     #[test]
     fn a_record_is_stated_whole_or_null() {
