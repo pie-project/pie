@@ -653,6 +653,21 @@ def vggt(c, layers = None):
                 "encoding": "pose_enc",
                 "steps": 4,
             },
+            # Points of the first picture followed through the scene, as the
+            # release's track head does: four passes of `track`, a point
+            # looked for on seven halvings of each picture's map, four cells
+            # about it.
+            "tracks": {
+                "maps": {"reading": "track_feat", "input": "pyramid", "output": "track_fmap"},
+                "down": 2,
+                "reading": "track",
+                "input": "tracks",
+                "output": "moved",
+                "steps": 4,
+                "levels": 7,
+                "radius": 4,
+                "beside": c.track_virtual,
+            },
         },
     }
 
