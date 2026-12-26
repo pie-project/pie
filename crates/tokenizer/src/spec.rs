@@ -251,6 +251,9 @@ pub const GGUF_JSON: &str = "gguf-json:";
 /// them: `shifted:<file>`.
 pub const SHIFTED: &str = "shifted:";
 
+/// The prefix of a candidate `resplit:<file>:<split>` ([`Candidate::Resplit`]).
+pub const RESPLIT: &str = "resplit:";
+
 /// One of the places `b.read_tokenizer(s.tok, [candidates])` names, tried in
 /// order: the first that exists is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,6 +264,9 @@ pub enum Candidate<'a> {
     /// A file that spells the model's ids itself, the spec's offset already
     /// taken: `shifted:<file>` ([`SHIFTED`]).
     Shifted(&'a str),
+    /// A file stating the spec's split or exactly `split`, read with the
+    /// spec's ([`RESPLIT`]); the file ends at the first `:`, as a split may hold one.
+    Resplit { file: &'a str, split: &'a str },
     /// The checkpoint's GGUF metadata ([`GGUF_METADATA`]). It exists when
     /// the checkpoint is a GGUF that carries `tokenizer.ggml.tokens`.
     GgufMetadata,
@@ -297,6 +303,13 @@ impl<'a> Candidate<'a> {
         }
         if let Some(file) = text.strip_prefix(SHIFTED) {
             return Ok(Self::Shifted(Self::relative(file, text)?));
+        }
+        if let Some(rest) = text.strip_prefix(RESPLIT) {
+            let Some((file, split)) = rest.split_once(':').filter(|(_, s)| !s.is_empty()) else {
+                bail!("the tokenizer candidate {text:?} names no split: `{RESPLIT}<file>:<split>`");
+            };
+            let file = Self::relative(file, text)?;
+            return Ok(Self::Resplit { file, split });
         }
         ensure!(
             !text.starts_with("gguf:"),
@@ -873,6 +886,27 @@ impl Tokenizer {
             Self::from_spec(spec, Source::HfJson(&bytes))
         };
         tokenizer.with_context(|| format!("reading {}", path.display()))
+    }
+
+    /// [`Tokenizer::from_spec_file`] over a `tokenizer.json` splitting as the spec states
+    /// or, in its one step, as `older` does ([`Candidate::Resplit`]): that one holds the
+    /// spec's split.
+    pub fn from_spec_file_resplit(spec: &TokenizerSpec, path: &Path, older: &str) -> Result<Self> {
+        Self::from_spec_file(spec, path).or_else(|own| {
+            let mut was = spec.clone();
+            let Kind::ByteBpe { split: Some(s), .. } = &mut was.kind else {
+                return Err(own);
+            };
+            let want = std::mem::replace(s, older.into());
+            let mut read = Self::from_spec_file(&was, path).map_err(|_| own)?;
+            let one = want.one().context("the spec's split is no one regex")?;
+            let Pipeline::ByteLevelRegex { splitters, .. } = &mut read.pipeline else {
+                bail!("{path:?} holds no byte-level split");
+            };
+            ensure!(splitters.len() == 1, "{path:?} splits in many steps");
+            splitters[0].regex = fancy_regex::Regex::new(&crate::loader::oniguruma::as_fancy(one))?;
+            Ok(read)
+        })
     }
 
     /// [`Tokenizer::from_spec`] over the character map under `key` of the

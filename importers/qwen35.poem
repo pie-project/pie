@@ -16,6 +16,7 @@ load("./lib/chat.poem", "QWEN3", "templated")
 load("./lib/codec.poem", "at_path", "flattened", "held", "kept", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed", "told")
 load("./lib/gguf.poem", "v_head_order")
 load("./lib/rope.poem", "computes")
+load("../models/lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 def read_attn(b, a, n, norm):
     read_weight(b, a.qg_proj, n("self_attn.q_proj.weight"), quantized = "read")
@@ -450,7 +451,8 @@ def checkpoints(b, s, m):
     those `config(**m.args).dflash` states)."""
     c = config(**m.args)
     variants = dflash_variants(c)
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
+    # Some repacked copies state an older split than their release (Ornith 1.5's MLX 4-bit, Qwen 2's).
+    b.read_tokenizer(s.tokenizer, ["resplit:tokenizer.json:" + QWEN2_SPLIT_REGEX, "gguf:tokenizer.ggml"])
     eagle = "eagle" in getattr(c, "drafters", [])
     states = dict(computes(c.theta, c.norm_eps), **templated(c, dict(QWEN3, **{
         "qwen35": wording(has = ["loop.index0 > ns.last_query_index"], lacks = ["reasoning_effort"]),
