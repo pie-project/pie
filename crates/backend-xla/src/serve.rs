@@ -20,7 +20,11 @@ mod readout_value;
 pub(crate) mod ring;
 mod size;
 mod stream;
+#[cfg(test)]
+mod streams_value;
 mod warm;
+#[cfg(test)]
+mod whole_fires;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -386,9 +390,6 @@ pub(crate) struct TraceRecord {
 pub struct Shell {
     /// First, so it stops before anything it loads into drops.
     behind: Behind,
-    /// What the last fire of a dry device bound to its program, and staged.
-    #[cfg(test)]
-    dry_fired: Option<(crate::trace::Signature, Vec<u32>)>,
     tuning: crate::lower::stablehlo::tuning::Tuning,
     pad: crate::chip::Pad,
     tpu: crate::chip::Tpu,
@@ -1614,8 +1615,6 @@ impl Shell {
             drafts: boot.steps.map_or(0, |rules| rules.draft_depth),
             gathers: std::collections::HashMap::new(),
             gather_shapes: std::collections::BTreeSet::new(),
-            #[cfg(test)]
-            dry_fired: None,
             readout_specs: readout_specs.clone(),
             readout_rowed,
             packing_rowed,
@@ -4347,8 +4346,27 @@ impl Shell {
         if self.device.is_dry() {
             #[cfg(test)]
             {
-                self.dry_fired = Some((program.sig.clone(), inputs.image().to_vec()));
+                crate::exec::ran::log(&program.sig, &program, &inputs);
+                if !ring_folds.is_empty() {
+                    self.pools
+                        .copy_pages(&self.device, &self.handles, &ring_folds)?;
+                }
+                // (which rows are each lane's, with no planes to read them of)
+                return Ok(Fired {
+                    kept: self.kept(
+                        &composition,
+                        lanes,
+                        &planes,
+                        Vec::new(),
+                        (&readout_layout, &plane_layout),
+                        &[],
+                        real,
+                        Vec::new(),
+                    ),
+                    ..Fired::default()
+                });
             }
+            #[cfg(not(test))]
             return Ok(Fired {
                 rows: vec![Vec::new(); real],
                 ..Fired::default()
