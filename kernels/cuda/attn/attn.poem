@@ -1315,8 +1315,10 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     work_grid_y = kvh if use_gqa else qh
     gen_block = 64 if hd <= 64 else (128 if hd <= 128 else 256)
     work_block = (256 if hd == 128 else 128) if use_gqa else (32 if use_warp else gen_block)
-    split_counter_floats = 65536 if use_gqa else 0
-    scratch_bytes = (split_counter_floats + call.bucket_rows * qh * max_splits * (hd + 1)) * 4
+    scratch_bytes = call.bucket_rows * qh * max_splits * (hd + 1) * 4
+    # The GQA bodies merge a row's splits in-kernel, counting them in a slab
+    # of their own that each launch leaves at zero.
+    counter_bytes = max(call.bucket_rows, 1) * kvh * 4 if use_gqa else 0
     eff_scale = sm_scale if sm_scale > 0.0 else 0.08838835
 
     prep = launch(
@@ -1342,6 +1344,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
             STEP_PLAN,
             sink_arg,
             SCRATCH,
+            ZEROED_SCRATCH if use_gqa else NULL_PTR,
             out_arg,
             call.bucket_rows,
             qh,
@@ -1355,7 +1358,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
         ],
     )
     if use_gqa:
-        return plan(step_prepare = prep, passes = [work], scratch_bytes = scratch_bytes)
+        return plan(step_prepare = prep, passes = [work], scratch_bytes = scratch_bytes, zeroed_bytes = counter_bytes)
     merge = launch(
         source = "paged.cu",
         entry = "pie_paged_merge_bf16",
