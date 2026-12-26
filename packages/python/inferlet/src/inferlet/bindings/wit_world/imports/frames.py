@@ -209,6 +209,12 @@ class Frames:
     A host-side handle to decoded pixels: `count` frames of `width` x
     `height` interleaved RGB8, in presentation order.
     
+    A handle may hold an alpha beside its colours, a byte a pixel: a still
+    read by `decode-rgba`, or pixels built four wide. Every verb carries
+    it; what reads three colours reads them as the file or the model states
+    them, the alpha unread. `png` and `webp` keep it; `raw-rgb8` leaves it
+    out; any other format shows the picture over white.
+    
     Self-describing: the guest never hardcodes a model's
     latent geometry or frame rate, it asks. A still image is a handle with
     `count() == 1`; `fps()` is then meaningless and reads 0.
@@ -218,8 +224,9 @@ class Frames:
     def from_rgb8(cls, bytes: bytes, width: int, height: int, count: int, fps: float) -> Self:
         """
         Build a handle from raw interleaved RGB8. `bytes` must be exactly
-        `count * height * width * 3` long; every other length is refused by
-        name with both figures.
+        `count * height * width * 3` long, or `* 4`, an alpha after each
+        pixel's colours; every other length is refused by name with both
+        figures.
         
         This is the constructor that lets a test, or a guest holding pixels
         it made itself, reach the encoders before a VAE decode pass
@@ -237,8 +244,9 @@ class Frames:
         the plane on `ch`; this takes that cell host-side, the way
         `channel.take` would, and turns it into frames.
         
-        The cell must be `count * height * width * 3` f32 in the model's own
-        range, [-1, 1] — what the `pixels` seam lands for an RGB decoder —
+        The cell must be `count * height * width * 3` f32 (or `* 4`, a
+        decoder's that draws an alpha) in the model's own range, [-1, 1] —
+        what the `pixels` seam lands for an RGB decoder —
         one row per output voxel in `(t, h, w)` order, `w` fastest, which is
         exactly presentation order. Values are mapped to RGB8 by
         `(x + 1) / 2` and CLAMPED, so a decoder that overshoots produces a
@@ -277,6 +285,15 @@ class Frames:
         """
         raise NotImplementedError
     @classmethod
+    def decode_rgba(cls, b: blob.Blob) -> Self:
+        """
+        `decode`, a still's alpha kept where a pixel of it shows through:
+        for a model that reads one. `decode` leaves it out.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    @classmethod
     def concat(cls, parts: List[Self]) -> Self:
         """
         Join `parts`, in order, into one handle host-side; parts must share
@@ -291,7 +308,8 @@ class Frames:
         cell, the inverse of `from-channel` and to the same statute — the
         bytes do not enter linear memory.
         
-        The cell is written as `count * height * width * 3` f32 in the
+        The cell is written as `count * height * width * 3` f32 (or, where
+        the channel is that wide, `* 4`, an opaque frame's alpha 1) in the
         model's own range, [-1, 1], one row per voxel in `(t, h, w)`
         order with `w` fastest, which is what a VAE encode pass's
         pixel input reads. RGB8 maps by `2 * (x / 255) - 1`, exactly
@@ -338,6 +356,12 @@ class Frames:
         a side's length). A zero side is refused.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def over(self, fill: Tuple[int, int, int]) -> Self:
+        """
+        Every frame set over the colour `fill` by its alpha, and opaque; one
+        with no alpha as it is.
         """
         raise NotImplementedError
     def frame(self, index: int) -> Self:

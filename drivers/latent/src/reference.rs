@@ -477,12 +477,13 @@ pub async fn pictures(
                 SeenAt::Pixels(pixels) => seen_at(w, h, pixels, multiple),
                 SeenAt::ShortEdge(edge) => edge.fit(w, h, multiple),
             };
-            let still = if at == (w, h) {
-                Image::from_frames(&frames)
+            let sized = if at == (w, h) {
+                Ok(frames.over((255, 255, 255)))
             } else {
-                (frames.resize(at.0, at.1, Filter::Lanczos))
-                    .and_then(|sized| Image::from_frames(&sized))
+                (frames.resize(at.0, at.1, Filter::Lanczos)).map(|f| f.over((255, 255, 255)))
             };
+            // (a picture that shows through is seen over white)
+            let still = sized.and_then(|sized| Image::from_frames(&sized));
             sights.stills.push(still.map_err(|e| {
                 if e.contains("NoVisionFrontEnd") {
                     ApiError::openai(TOWERLESS, Some("image"))
@@ -539,7 +540,13 @@ pub async fn picture(
             inferlet::frames::Blob::from_bytes(&bytes, "")
         }
     };
-    let frames = Frames::decode(&blob).map_err(refused)?;
+    let read = lane("vae.encode", "latents").is_ok_and(|vae| colours(&vae) > 3);
+    let frames = if read {
+        Frames::decode_rgba(&blob)
+    } else {
+        Frames::decode(&blob)
+    };
+    let frames = frames.map_err(refused)?;
     if frames.count() > 1 {
         return frames.frame(0).map_err(refused);
     }
@@ -603,12 +610,13 @@ pub fn refusal(i: usize, picture: &Frames) -> std::result::Result<Option<ApiErro
 /// ([`tile`]).
 pub async fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Channel, Failed> {
     let (width, height) = (picture.width(), picture.height());
-    let all = Channel::seeded([1, height * width * 3], dtype::f32);
+    let wide = colours(&lane("vae.encode", "latents")?);
+    let all = Channel::seeded([1, height * width * wide], dtype::f32);
     all.set_frames(picture)?;
     encode_pixels(pipe, all, [height, width]).await
 }
 
-/// [`encode`] of a picture's pixels, `all` (`[1, height * width * 3]`, in
+/// [`encode`] of a picture's pixels, `all` (`[1, height * width * colours]`, in
 /// the model's own range, [-1, 1]).
 pub async fn encode_pixels(
     pipe: &Pipeline,
@@ -636,10 +644,11 @@ pub async fn encode_pixels(
     if vae.state {
         pass.state(&[&ws], StateGeometry::default())?;
     }
-    let pixels = Channel::new([1, height, width, 3], dtype::f32).queued();
+    let wide = colours(&vae);
+    let pixels = Channel::new([1, height, width, wide], dtype::f32).queued();
     pass.input(0, "pixels", &pixels)?;
     pass.prologue(move || {
-        pixels.put(reshape(all.read(), [1, height, width, 3]));
+        pixels.put(reshape(all.read(), [1, height, width, wide]));
     });
     let latent = Channel::new([1, lh, lw, c], dtype::f32).queued();
     pass.epilogue(move || {
@@ -651,6 +660,12 @@ pub async fn encode_pixels(
     });
     pass.submit(pipe)?;
     Ok(latent)
+}
+
+/// The colours the model's encode (`vae`) reads of a pixel: RGB's three, or
+/// an alpha after them.
+fn colours(vae: &model::LaneDecl) -> u32 {
+    (vae.inputs.iter().find(|i| i.name == "pixels")).map_or(3, |i| i.width.max(3))
 }
 
 /// `encode` a tile a fire: each tile's pixels encoded alone, its latents
@@ -665,6 +680,7 @@ async fn encode_tiled(
     stateful: bool,
 ) -> std::result::Result<Channel, Failed> {
     let (lh, lw) = (height / sc, width / sc);
+    let wide = colours(&lane("vae.encode", "latents")?);
     let mut latent = tile::Pixels {
         frames: 1,
         height: lh as usize,
@@ -690,13 +706,11 @@ async fn encode_tiled(
                     .flat_map(|y| (left..left + pw).map(move |x| y * width + x))
                     .collect::<Vec<u32>>(),
             );
-            let pixels = Channel::new([1, ph, pw, 3], dtype::f32).queued();
+            let pixels = Channel::new([1, ph, pw, wide], dtype::f32).queued();
             pass.input(0, "pixels", &pixels)?;
             pass.prologue(move || {
-                pixels.put(reshape(
-                    gather(reshape(all.read(), [height * width, 3]), cells.read()),
-                    [1, ph, pw, 3],
-                ));
+                let tile = gather(reshape(all.read(), [height * width, wide]), cells.read());
+                pixels.put(reshape(tile, [1, ph, pw, wide]));
             });
             let rows = t.height * t.width;
             let out = Channel::new([rows, c], dtype::f32);
