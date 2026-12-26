@@ -1,3 +1,4 @@
+mod blocks;
 mod channel;
 mod dense;
 mod kv_append;
