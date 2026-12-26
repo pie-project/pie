@@ -191,3 +191,28 @@ fn a_release_read_by_its_named_files_reads_those_alone() {
         .to_string();
     assert!(why.contains("`t3_mtl.safetensors`"), "{why}");
 }
+
+/// Two heads a release saves apart, each a bare `weight` (BGE-M3's), are read
+/// under their files' stems, the model beside them under its own names.
+#[test]
+fn heads_named_alike_are_read_under_their_stems() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, name, value) in [
+        ("model.safetensors", "enc.w", 1.0),
+        ("one.safetensors", "weight", 2.0),
+        ("two.safetensors", "weight", 3.0),
+    ] {
+        safetensors(&dir.path().join(file), name, &[value]);
+    }
+    let files = ["model.safetensors", "one.safetensors", "two.safetensors"].map(String::from);
+    let source = checkpoint::file::snapshot::open_files(dir.path(), &files).unwrap();
+    let names: Vec<_> = source.names().collect();
+    assert_eq!(names, ["enc.w", "one.weight", "two.weight"]);
+    let two = source
+        .tensor("two.weight")
+        .unwrap()
+        .bytes()
+        .unwrap()
+        .into_owned();
+    assert_eq!(two, 3f32.to_le_bytes());
+}

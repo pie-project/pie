@@ -41,7 +41,9 @@ async fn serve(
 
 ## Other drivers
 
-- `embed`: `/v1/embeddings` (texts, and pictures for a model that reads them)
+- `embed`: `/v1/embeddings` (texts, and pictures for a model that reads them;
+  `"outputs": ["lexical_weights", "colbert"]` for a weight and a vector a token
+  beside each text's vector, of a model that writes them)
   and `/v1/rerank` (a reranker's, as its meta's `rerank` pairs and scores)
 - `latent`: `/v1/images/generations` (diffusion models) and
   `/v1/images/edits` (its pictures read in the model's `reference` stream;

@@ -1326,7 +1326,9 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     /// The files of the checkpoint the import reads, each a path relative
     /// to its directory (a release shipping several checkpoints beside each
     /// other, their tensors named alike, read by the one this model is):
-    /// any other container beside them is not read.
+    /// any other container beside them is not read. Those of `paths` that
+    /// name a tensor alike are each read under their stem (`head.pt`'s
+    /// `weight` is `head.weight`).
     fn read_files(
         #[starlark(this)] _this: &ReadsHandle,
         #[starlark(require = pos)] paths: UnpackList<String>,
