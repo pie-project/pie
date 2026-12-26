@@ -974,8 +974,11 @@ __global__ __launch_bounds__(NW * 64) void moe_mxfp4_route(const bf16* __restric
                                                            const u8* __restrict__ codes, const u8* __restrict__ scales,
                                                            bf16* __restrict__ out, int act_div, int n, int k,
                                                            int num_experts, const u64* __restrict__ expert_table,
-                                                    unsigned int* __restrict__ expert_hits) {
-    const int r = static_cast<int>(blockIdx.x), e = routes[r];
+                                                           unsigned int* __restrict__ expert_hits, int top,
+                                                           const u32* __restrict__ win) {
+    const Window window{win};
+    if (!window.live(blockIdx.x, top)) return;
+    const int r = static_cast<int>(window.plane(blockIdx.x, top)), e = routes[r];
     if (e < 0 || e >= num_experts) return;
     if (blockIdx.y == 0 && threadIdx.x == 0) expert_note(expert_hits, e, 1u);
     fp4_group_tile<NW, TN, 1, NB>(act, nullptr, r, 1, expert_plane(codes, 1LL * n * (k / 2), expert_table, 2, 0, e),
