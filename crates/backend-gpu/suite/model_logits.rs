@@ -844,6 +844,26 @@ fn serve_refs(
     rows
 }
 
+/// A lane that names no record (ref 0 a piece) of a class that reads
+/// recurrent state is refused by name, never served as one that holds none.
+#[test]
+fn a_lane_that_reads_state_and_names_none_is_refused() {
+    let fixture = fixture("qwen35", Some(4));
+    let Some(mut shell) = load(&fixture, CONTEXT) else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let none = vec![0; shell.pools().pieces() as usize];
+    let refused = shell
+        .fire_seated(&[Seated {
+            refs: true,
+            record: Some(&none),
+            ..seat(&fixture.trace, 0, 0, &[1, 2, 3])
+        }])
+        .expect_err("the lane is refused");
+    assert!(refused.to_string().contains("null record"), "{refused}");
+}
+
 /// A model served out of the chunk pool lands the same logits, bit for bit,
 /// wherever its slots sit: in the seats' own runs, or scattered over chunks
 /// the runtime names by slot refs in a segment of their own, those chunks
