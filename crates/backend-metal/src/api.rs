@@ -350,9 +350,9 @@ const DEFAULT_STATE_SLOTS: u32 = 256;
 /// many tokens walks no wider fire, and the runtime lifts its largest rung
 /// to the limit told: told wider, it packs fires the walk refuses.
 fn told_within(budgets: &mut LoadBudgets, served: &Budget) {
+    budgets.max_lanes = budgets.max_lanes.min(served.max_lanes);
     if served.max_tokens < budgets.max_tokens {
         budgets.max_tokens = served.max_tokens;
-        budgets.max_lanes = budgets.max_lanes.min(served.max_lanes);
         budgets.buckets.clone_from(&served.buckets);
     }
 }
@@ -2661,6 +2661,12 @@ mod told {
         told_within(&mut told, &crate::top::bounded(&baked, asked.max_tokens));
         assert_eq!(told.max_tokens, asked.max_tokens);
         assert_eq!(told.max_lanes, asked.max_lanes);
+
+        let mut served = crate::top::bounded(&baked, asked.max_tokens);
+        served.max_lanes = 64;
+        told_within(&mut told, &served);
+        assert_eq!(told.max_tokens, asked.max_tokens);
+        assert_eq!(told.max_lanes, served.max_lanes);
     }
 }
 
