@@ -2079,6 +2079,8 @@ mod tests {
                             .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
                         call.attrs.insert("experts".into(), BoundAttr::U32(64));
                         call.attrs.insert("top_k".into(), BoundAttr::U32(4));
+                        call.attrs.insert("groups".into(), BoundAttr::U32(0));
+                        call.attrs.insert("sinks".into(), BoundAttr::U32(0));
                     }
                     "linear.weighted_sum" => {
                         call.dtypes.remove("shared");
