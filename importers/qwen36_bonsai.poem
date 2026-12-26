@@ -169,7 +169,10 @@ def read_mlx(b, s):
     # the same `-1` the GGUF reader gives them (the GDN norm is plain).
     minus_one = lambda e: e.bias(-1.0)
     t = lambda leaf: "language_model.model." + leaf
-    read_tensor(b, s.embed, t("embed_tokens.weight"))
+    if b.reads_weights:
+        read_tensor(b, s.embed, t("embed_tokens.weight"))
+    else:
+        b.reads_leaf(s.embed, t("embed_tokens.weight"), yields = dtype.bf16)
     read_over(b, s.final_norm.w, t("norm.weight"), minus_one)
     read_tensor(b, s.head, "language_model.lm_head.weight")
     for l, w in enumerate(s.layers):
