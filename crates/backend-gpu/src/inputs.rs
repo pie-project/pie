@@ -54,6 +54,37 @@ pub fn voxel_ceiling_refusal(
     })
 }
 
+/// The widest voxel value's rows of a fire holding what each voxel class of
+/// `plan` states it reads: the voxels `tokens` tokens are the patches of, or
+/// the rows its input states a lane (times the lanes a pass never cut
+/// carries); more lanes are more fires. `None` where a class states nothing,
+/// or some voxel input refuses no clip past what it states (`made_for(n)`,
+/// its makers' largest): what memory holds serves a larger one.
+#[must_use]
+pub fn stated_voxels(
+    trace: &poem_ir::Trace,
+    plan: &poem_compiler::CompiledModel,
+    tokens: u32,
+) -> Option<u32> {
+    // (an exact count is the one size its input reads)
+    let refuses = |rows: poem_ir::RowCount| {
+        matches!(rows, poem_ir::RowCount::Exact(_)) || rows.refused_past().is_some()
+    };
+    let stated = |seat: &poem_exec::feeds::Seat| {
+        (trace.inputs.get(seat.id as usize)).is_some_and(|input| input.rows.is_some_and(refuses))
+    };
+    if !poem_exec::feeds::voxel_inputs(trace).iter().all(stated) {
+        return None;
+    }
+    (poem_exec::feeds::voxel_needs(trace, plan).iter())
+        .map(|class| {
+            let (n, d) = (plan.voxel_growth.get(class.class).copied()).unwrap_or((1, 1));
+            let rows = class.need?.voxels(tokens, 1).saturating_mul(u64::from(n));
+            Some(u32::try_from(rows.div_ceil(u64::from(d.max(1)))).unwrap_or(u32::MAX))
+        })
+        .try_fold(1, |most, rows| Some(most.max(rows?)))
+}
+
 /// The ladder a [`VoxelSearch`] compiles at `rows`: the ladder as fitted
 /// (`fitted`) at those rows. Each try comes of the fitted one, not the try
 /// before: a ladder at one row clamps its clips to one, which a ladder made
@@ -2115,6 +2146,36 @@ mod tests {
                 frames: 1,
             }),
         )
+    }
+
+    /// Haru's voxel inputs each refuse a lane past what they state, and 16
+    /// lanes of a live frame of 3,200 samples are the most one fire reads.
+    /// One of them made for its rows, refusing none past them, leaves the
+    /// ceiling to memory.
+    #[test]
+    fn a_ceiling_stops_at_what_every_voxel_input_refuses_past() {
+        let source = poem::star::Source::dir(poem_compiler::catalog::models_dir());
+        let program = poem::star::Program::open(&source, "haru.poem").expect("Haru opens");
+        let deploy = poem::star::Deploy {
+            parts: vec!["audio".to_string()],
+            ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
+        };
+        let mut trace = poem_compiler::catalog::Deployment::of_target(program, deploy)
+            .unwrap_or_else(|why| panic!("{}", why.0))
+            .trace(poem_ir::Platform::Vulkan);
+        let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(16, 256))
+            .with_voxels(poem_compiler::VoxelLadder::new(1 << 20, 16));
+        let plan = poem_compiler::compile_axes(&trace, &budgets, &Default::default())
+            .unwrap_or_else(|why| panic!("Haru bakes: {why}"));
+        assert_eq!(super::stated_voxels(&trace, &plan, 256), Some(16 * 3200));
+        let heard = (trace.inputs.iter_mut())
+            .find(|input| matches!(input.rows, Some(poem_ir::RowCount::Most(_))))
+            .expect("a clip of at most so many samples");
+        heard.rows = Some(poem_ir::RowCount::Sized {
+            most: 3200,
+            of: None,
+        });
+        assert_eq!(super::stated_voxels(&trace, &plan, 256), None);
     }
 
     /// Runs a [`VoxelSearch`] from `fitted` rows whose least rung reserves

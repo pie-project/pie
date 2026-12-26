@@ -1795,6 +1795,21 @@ impl<B: Serve> Shell<B> {
             .as_ref()
             .map_or(0, |ladder| ladder.max_voxels);
         let mut budgets = poem_compiler::fit_voxels(&boot.trace, budgets, &profile, room);
+        // One fitted to memory stops at what the program's inputs state.
+        if stated == 0
+            && let Some(ladder) = budgets.voxels.clone()
+        {
+            let plan = poem_compiler::compile_axes(&boot.trace, &budgets, &profile)?;
+            let most = crate::inputs::stated_voxels(&boot.trace, &plan, boot.budget.max_tokens);
+            if let Some(most) = most.filter(|&most| most < ladder.max_voxels) {
+                tracing::info!(
+                    fitted = ladder.max_voxels,
+                    rows = most,
+                    "the voxel ceiling is what the program's inputs state, less than memory holds"
+                );
+                budgets.voxels = Some(ladder.at(most));
+            }
+        }
         // A fire's voxel inputs are staged in its inputs store, which one
         // binding holds and 32-bit words address: a ceiling stated past them
         // is refused by name (one fitted to memory stops where the store
