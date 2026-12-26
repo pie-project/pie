@@ -170,3 +170,15 @@ fn a_sound_decoder_s_residuals_fire() {
     let sound: &[_] = &[("reading", "sound.decode"), ("stream", "audio")];
     fire(&mut shell, &trace, &[(sound, 1, Some([16, 1, 1]))]).unwrap();
 }
+
+/// A velocity is a row a latent voxel, four a token: laid a ring of the token
+/// rows a fire holds, FLUX.1 was refused a picture of 512 by 512.
+#[test]
+fn a_velocity_lands_a_row_a_voxel() {
+    let trace = poem_compiler::catalog::trace_of("flux", Dtype::Bf16, Dtype::Bf16, Platform::Xla);
+    let mut shell = load(trace.clone());
+    let latents: &[_] = &[("reading", "denoise"), ("stream", "latents")];
+    let context: &[_] = &[("reading", "denoise"), ("stream", "context")];
+    let lanes: &[Fired<'_>] = &[(context, 256, None), (latents, 1024, Some([1, 64, 64]))];
+    fire(&mut shell, &trace, lanes).unwrap();
+}
