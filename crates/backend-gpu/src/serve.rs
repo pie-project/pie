@@ -11711,6 +11711,9 @@ struct NamingLane<B: Serve> {
     /// The rows it holds before its own (its first row's position), which
     /// an rs lane folded at 0 replays from its buffer.
     carried: u32,
+    /// The rows it names to read out: of a lane ahead of another class's,
+    /// two that make no run, which go through the table of rows read out.
+    names: Option<[u32; 2]>,
     /// The rows it lands its state as of: a prompt's lane that snapshots,
     /// whose scans take their snapshot twins.
     snapshots: Vec<engine::fire::RsSnapshot>,
@@ -11844,6 +11847,7 @@ fn lane_views<B: Serve>(
             record: lane.by_ref.as_ref().map(|(_, record)| record.as_slice()),
             rs: &lane.rs,
             rs_snapshots: &lane.snapshots,
+            readout: lane.names.as_ref().map(|names| &names[..]),
             ..Seated::of(Lane {
                 slot: at as u32,
                 word: lane.word,
@@ -12968,6 +12972,15 @@ impl<B: Serve> Shell<B> {
                     }
                     None => {}
                 }
+                // A lane whose rows are read where they lie puts none into
+                // the table of rows read out: ahead of another class's lane
+                // it names two that make no run, so that the rows read out
+                // behind it start past the table's first.
+                let rowed = (self.readout_for(class))
+                    .is_some_and(|plane| self.readouts[plane].seam == Kind::Rows);
+                if rowed && rows > 1 && at + 1 < lanes.len() && lanes[at + 1].0 != class {
+                    lane.names = Some([1, 0]);
+                }
                 Ok(lane)
             })
             .collect::<Result<Vec<NamingLane<B>>>>()?;
@@ -13270,6 +13283,7 @@ impl<B: Serve> Shell<B> {
             by_ref: None,
             rs: engine::fire::RsVerb::Fold,
             carried: 0,
+            names: None,
             snapshots: Vec::new(),
         })
     }
