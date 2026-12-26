@@ -88,3 +88,11 @@ fn fire_a_picture(name: &str, side: u32, patch: usize) -> Result<(), String> {
 fn a_picture_normed_with_no_gain_fires() {
     fire_a_picture("gemma4(size=e2b)", 24, 768).unwrap();
 }
+
+/// Gemma 3 reads each row of a picture on to the picture's last, which no
+/// kernel here does: it was read as a causal row, silently.
+#[test]
+fn a_picture_read_on_to_its_end_is_refused_by_name() {
+    let why = fire_a_picture("gemma3(size=4b)", 16, 588).unwrap_err();
+    assert!(why.contains("picture's end (`ceiling`)"), "{why}");
+}
