@@ -275,6 +275,9 @@ struct Params {
 #if defined(PIE_SELECTED)
     int top_k;
     int ratio;
+    // Each kv head reads its own run of blocks, the row's open one among
+    // them, not one run every head shares and the open block after it.
+    int per_head;
 #endif
 #if defined(PIE_TILED)
     int n_rows;
@@ -511,6 +514,20 @@ float biased(uint row, uint q_head, Keys at, int q_pos, int kp, float score) {
         score *= 1.0 + params.log_alpha * log(n / params.log_floor);
     }
     return score;
+}
+#endif
+
+#if defined(PIE_SELECTED)
+// The blocks a row at `q_pos` may be named, and where its run of them starts.
+int named_blocks(int q_pos) {
+    return params.per_head != 0 ? q_pos / params.ratio + 1 : (q_pos + 1) / params.ratio;
+}
+
+uint named_at(uint row, int kv_head) {
+    uint run = params.per_head != 0
+        ? fire_row(row) * uint(params.n_kv_heads) + uint(kv_head)
+        : fire_row(row);
+    return run * uint(params.top_k);
 }
 #endif
 
@@ -847,9 +864,9 @@ void decode_walk(uint row, uint q_head, uint tid, int k_lo, int k_hi, int q_pos,
         // `keeps` carries the causal and mask tests, so the selected walk
         // only has to name cells: a block below `nblocks`, then the open one.
 #if defined(PIE_SELECTED)
-        int nblocks = (q_pos + 1) / params.ratio;
+        int nblocks = named_blocks(q_pos);
         int sel_end = min(params.top_k, nblocks) * params.ratio;
-        int steps = sel_end + (params.ratio - 1);
+        int steps = params.per_head != 0 ? sel_end : sel_end + (params.ratio - 1);
 #else
         int steps = k_hi - k_lo + 1;
 #endif
@@ -857,7 +874,7 @@ void decode_walk(uint row, uint q_head, uint tid, int k_lo, int k_hi, int q_pos,
 #if defined(PIE_SELECTED)
             int kp;
             if (n < sel_end) {
-                int c = selection[fire_row(row) * uint(params.top_k) + uint(n / params.ratio)];
+                int c = selection[named_at(row, kv_head) + uint(n / params.ratio)];
                 if (c < 0 || c >= nblocks) {
                     continue;
                 }
@@ -1068,9 +1085,9 @@ void decode_walk(uint row, uint q_head, uint tid, int k_lo, int k_hi, int q_pos,
     float max_score = NEG_INF;
     float sum_exp = 0.0;
 #if defined(PIE_SELECTED)
-    int nblocks = (q_pos + 1) / params.ratio;
+    int nblocks = named_blocks(q_pos);
     int sel_end = min(params.top_k, nblocks) * params.ratio;
-    int steps = sel_end + (params.ratio - 1);
+    int steps = params.per_head != 0 ? sel_end : sel_end + (params.ratio - 1);
 #else
     int steps = k_hi - k_lo + 1;
 #endif
@@ -1082,7 +1099,7 @@ void decode_walk(uint row, uint q_head, uint tid, int k_lo, int k_hi, int q_pos,
 #if defined(PIE_SELECTED)
         int kp = -1;
         if (n < sel_end) {
-            int c = selection[fire_row(row) * uint(params.top_k) + uint(n / params.ratio)];
+            int c = selection[named_at(row, kv_head) + uint(n / params.ratio)];
             if (c >= 0 && c < nblocks) {
                 kp = c * params.ratio + (n % params.ratio);
             }
