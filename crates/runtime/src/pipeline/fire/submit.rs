@@ -2776,21 +2776,6 @@ pub async fn pipeline_close<C: FireContext>(ctx: &mut C, this: Resource<Pipeline
     pipeline_close_inner(ctx, &this).await
 }
 
-#[cfg(test)]
-mod tests {
-    /// A pass carrying a picture this engine's attention cannot read ahead is
-    /// refused as the request's own to change, led by its code
-    /// ([`::engine::REQUEST_REFUSED`]): a client is told the sentence with a
-    /// 400, not that the server failed.
-    #[test]
-    fn a_picture_this_engine_cannot_read_ahead_is_the_request_s_own_refusal() {
-        let refused = super::pictures_refused();
-        let code = format!("[{}] ", ::engine::REQUEST_REFUSED);
-        assert!(refused.starts_with(&code), "{refused}");
-        assert!(refused.ends_with(super::PICTURES_READ_AHEAD), "{refused}");
-    }
-}
-
 /// The first row of guest input `input` among a lane's `feeds`, as the host
 /// stages it in one of `cells`; `None` where it is not staged on the host.
 pub(crate) fn staged_row_value(
@@ -2805,4 +2790,19 @@ pub(crate) fn staged_row_value(
     let bytes = crate::pipeline::channel::staged_put_bytes(cell)?;
     let first: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
     u32::try_from(i32::from_le_bytes(first)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    /// A pass carrying a picture this engine's attention cannot read ahead is
+    /// refused as the request's own to change, led by its code
+    /// ([`::engine::REQUEST_REFUSED`]): a client is told the sentence with a
+    /// 400, not that the server failed.
+    #[test]
+    fn a_picture_this_engine_cannot_read_ahead_is_the_request_s_own_refusal() {
+        let refused = super::pictures_refused();
+        let code = format!("[{}] ", ::engine::REQUEST_REFUSED);
+        assert!(refused.starts_with(&code), "{refused}");
+        assert!(refused.ends_with(super::PICTURES_READ_AHEAD), "{refused}");
+    }
 }
