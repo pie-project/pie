@@ -50,3 +50,36 @@ fn the_port_cast_answers_the_reference() {
         eprintln!("port cast {frames:?}: exact");
     }
 }
+
+/// A cell of more words than one dimension of workgroups holds (65,535 of
+/// 256): the words past it ride the grid's second, and the store's elements
+/// at both ends of the seat stand.
+#[test]
+fn a_port_cast_past_one_dimension_lands_every_value() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    // (a cell of them lies in 128 MiB, the least a WebGPU device binds)
+    let (at, n) = (3, 65_535 * 256 * 2 + 77);
+    // (each value a small whole one, told from its neighbours' and from its
+    // like a row of the grid on)
+    let value = |i: usize| ((i % 251) + 1) as f32;
+    let cell: Vec<f32> = (0..n).map(value).collect();
+    let (store, _) = gpu.up(&vec![0.0; at + n + 3]);
+    let x = gpu.up_f32(&cell);
+    gpu.run(|c| {
+        backend_gpu::kernels_slang::runtime::port::cast(
+            c,
+            backend_gpu::kernels_slang::Tensor::new(x, 1, n as u32, Dtype::F32),
+            backend_gpu::kernels_slang::Tensor::new(store, 1, (at + n + 3) as u32, Dtype::Bf16),
+            at as u32,
+        )
+    });
+    let got = gpu.down(store, at + n + 3);
+    let wrong = (got.iter().enumerate()).find(|&(i, &got)| {
+        let want = i.checked_sub(at).filter(|&i| i < n).map_or(0.0, value);
+        got != want
+    });
+    assert_eq!(wrong, None);
+}
