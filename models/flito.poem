@@ -23,11 +23,6 @@
 # columns `COLUMNS` as a .ply of Gaussians holds them.
 #
 # LiTo's mesh and point decoders are not read.
-#
-# Its weights state no dtype but the convolutions', the blocks' scales and the
-# tables of frequencies: the deployment's precisions hold the rest, the
-# projections of DINOv2 and the generator the group `proj`, the decoders'
-# `dense`, held at the compute dtype whatever the import's target.
 
 load("./dino2.poem", "MEAN", "STD", "dinov2_layer", "patch_stem")
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
@@ -138,14 +133,14 @@ def picture_encoder(c):
 # picture in its own rows (`joint`), the other across (`cross`). Their residual
 # stream is f32, as LiTo's autocast keeps it.
 
-def self_attention(dim, qkv_dim, heads, group):
+def self_attention(dim, qkv_dim, heads):
     """A row's query, key and value of one projection, its query and key
     normed over all their heads."""
     s = struct(
-        qkv = linear(dim, 3 * qkv_dim, bias = True, group = group),
+        qkv = linear(dim, 3 * qkv_dim, bias = True),
         q_norm = rmsnorm(qkv_dim, eps = 1e-8),
         k_norm = rmsnorm(qkv_dim, eps = 1e-8),
-        o = linear(qkv_dim, dim, bias = True, group = group),
+        o = linear(qkv_dim, dim, bias = True),
     )
     hd = qkv_dim // heads
 
@@ -160,15 +155,15 @@ def self_attention(dim, qkv_dim, heads, group):
 
     return module(s, forward)
 
-def cross_attention(dim, kv_dim, qkv_dim, heads, group):
+def cross_attention(dim, kv_dim, qkv_dim, heads):
     s = struct(
         norm = layernorm(dim, eps = 1e-5),
         kv_norm = layernorm(kv_dim, eps = 1e-5),
-        q = linear(dim, qkv_dim, bias = True, group = group),
-        kv = linear(kv_dim, 2 * qkv_dim, bias = True, group = group),
+        q = linear(dim, qkv_dim, bias = True),
+        kv = linear(kv_dim, 2 * qkv_dim, bias = True),
         q_norm = rmsnorm(qkv_dim, eps = 1e-8),
         k_norm = rmsnorm(qkv_dim, eps = 1e-8),
-        o = linear(qkv_dim, dim, bias = True, group = group),
+        o = linear(qkv_dim, dim, bias = True),
     )
 
     def forward(s, x, kv, q_g, kv_g):
@@ -180,9 +175,9 @@ def cross_attention(dim, kv_dim, qkv_dim, heads, group):
 
 def generator_mlp(dim, inter):
     s = struct(
-        gate = linear(dim, inter, group = "proj"),
-        up = linear(dim, inter, group = "proj"),
-        down = linear(inter, dim, bias = True, group = "proj"),
+        gate = linear(dim, inter),
+        up = linear(dim, inter),
+        down = linear(inter, dim, bias = True),
     )
 
     def forward(s, x):
@@ -193,8 +188,8 @@ def generator_mlp(dim, inter):
 def two_layers(dim_in, dim, act):
     """A projection, `act` and a projection."""
     s = struct(
-        fc1 = linear(dim_in, dim, bias = True, group = "proj"),
-        fc2 = linear(dim, dim, bias = True, group = "proj"),
+        fc1 = linear(dim_in, dim, bias = True),
+        fc2 = linear(dim, dim, bias = True),
     )
 
     def forward(s, x):
@@ -205,7 +200,7 @@ def two_layers(dim_in, dim, act):
 def joint_block(c):
     s = struct(
         norm1 = rmsnorm(c.dim, eps = 1e-6),
-        attn = self_attention(c.dim, c.dim, c.heads, "proj"),
+        attn = self_attention(c.dim, c.dim, c.heads),
         attn_scale = weight([c.dim], dtype.f32),
         norm2 = rmsnorm(c.dim, eps = 1e-6),
         mlp = generator_mlp(c.dim, c.inter),
@@ -225,14 +220,14 @@ def joint_generator(c, layers):
     dim, n = c.dim, c.latents
     each = c.lead // 3
     s = struct(
-        x_embed = linear(c.latent_dim, dim, bias = True, group = "proj"),
+        x_embed = linear(c.latent_dim, dim, bias = True),
         pos = weight([n, dim]),
         context_embed = two_layers(c.context, dim, lambda x: ops.elemwise.gelu(x, True)),
         t_embeds = [two_layers(256, dim, ops.elemwise.silu) for _ in range(3)],
         t_pos = weight([c.lead, dim]),
         blocks = [joint_block(c) for _ in range(layers)],
         norm_out = rmsnorm(dim, eps = 1e-6),
-        out = linear(dim, c.latent_dim, bias = True, group = "proj"),
+        out = linear(dim, c.latent_dim, bias = True),
     )
 
     def forward(s, arm):
@@ -267,8 +262,8 @@ def cross_block(c):
     s = struct(
         # (the shift, scale and gate of the attention, then of the MLP)
         table = weight([6, c.dim], dtype.f32),
-        attn = self_attention(c.dim, c.dim, c.heads, "proj"),
-        cross = cross_attention(c.dim, c.dim, c.dim, c.heads, "proj"),
+        attn = self_attention(c.dim, c.dim, c.heads),
+        cross = cross_attention(c.dim, c.dim, c.dim, c.heads),
         mlp = generator_mlp(c.dim, c.inter),
     )
 
@@ -294,19 +289,19 @@ def cross_generator(c, layers):
     half of a guided pair."""
     dim, n = c.dim, c.latents
     s = struct(
-        x_embed = linear(c.latent_dim, dim, bias = True, group = "proj"),
+        x_embed = linear(c.latent_dim, dim, bias = True),
         x_norm = layernorm(dim, eps = 1e-6),
         pos = weight([n, dim]),
-        pos_proj = linear(dim, dim, bias = True, group = "proj"),
+        pos_proj = linear(dim, dim, bias = True),
         t_freqs = weight([c.t_freqs], dtype.f32),
         t_embed = two_layers(2 * c.t_freqs, dim, ops.elemwise.silu),
-        t0 = linear(dim, 6 * dim, bias = True, group = "proj"),
+        t0 = linear(dim, 6 * dim, bias = True),
         empty = weight([c.context]),
         context_embed = two_layers(c.context, dim, lambda x: ops.elemwise.gelu(x, True)),
         blocks = [cross_block(c) for _ in range(layers)],
-        t_out = linear(dim, dim, bias = True, group = "proj"),
-        mod_out = linear(dim, 2 * dim, bias = True, group = "proj"),
-        out = linear(dim, c.latent_dim, bias = True, group = "proj"),
+        t_out = linear(dim, dim, bias = True),
+        mod_out = linear(dim, 2 * dim, bias = True),
+        out = linear(dim, c.latent_dim, bias = True),
     )
 
     def forward(s, arm):
@@ -336,8 +331,8 @@ def cross_generator(c, layers):
 
 def decoder_mlp(dim, inter, out, gated):
     s = struct(
-        fc1 = linear(dim, (2 if gated else 1) * inter, bias = not gated, group = "dense"),
-        fc2 = linear(inter, out, bias = not gated, group = "dense"),
+        fc1 = linear(dim, (2 if gated else 1) * inter, bias = not gated),
+        fc2 = linear(inter, out, bias = not gated),
     )
 
     def forward(s, x):
@@ -352,7 +347,7 @@ def decoder_head(dim, out):
         norm = layernorm(dim, eps = 1e-6),
         mlp = decoder_mlp(dim, dim, dim, True),
         norm_out = layernorm(dim, eps = 1e-6),
-        out = linear(dim, out, bias = True, group = "dense"),
+        out = linear(dim, out, bias = True),
     )
 
     def forward(s, x):
@@ -365,14 +360,14 @@ def decoder_block(dim, kv_dim, qkv_dim, heads, gated, selves):
     i-th within the windows `windows[i]`."""
     s = struct(
         # (the Gaussians' decoder turns the latents once more each block)
-        turn = linear(kv_dim, kv_dim, group = "dense") if gated else None,
-        cross = cross_attention(dim, kv_dim, qkv_dim, heads, "dense"),
+        turn = linear(kv_dim, kv_dim) if gated else None,
+        cross = cross_attention(dim, kv_dim, qkv_dim, heads),
         norm = layernorm(dim, eps = 1e-6),
         mlp = decoder_mlp(dim, 4 * dim, dim, gated),
         selves = [
             struct(
                 norm1 = layernorm(dim, eps = 1e-6),
-                attn = self_attention(dim, qkv_dim, heads, "dense"),
+                attn = self_attention(dim, qkv_dim, heads),
                 norm2 = layernorm(dim, eps = 1e-6),
                 mlp = decoder_mlp(dim, 4 * dim, dim, gated),
             )
@@ -426,13 +421,13 @@ def structure_decoder(c):
     dim, side = c.dec_dim, c.side
     n = side * side * side
     s = struct(
-        latents_embed = linear(c.latent_dim, dim, bias = True, group = "dense"),
+        latents_embed = linear(c.latent_dim, dim, bias = True),
         queries = weight([n, dim]),
         freqs = weight([c.structure_freqs], dtype.f32),
-        place = linear(3 + 6 * c.structure_freqs, dim, bias = True, group = "dense"),
+        place = linear(3 + 6 * c.structure_freqs, dim, bias = True),
         blocks = [decoder_block(dim, dim, 2 * dim, c.dec_heads, False, 2) for _ in range(c.structure_blocks)],
         norm = layernorm(dim, eps = 1e-6),
-        out = linear(dim, c.cube_latent, bias = True, group = "dense"),
+        out = linear(dim, c.cube_latent, bias = True),
         cube_in = cube_conv(c.cube_latent, c.cube[0]),
         middle = [cube_block(c.cube[0]) for _ in range(2)],
         stages = [[cube_block(ch) for _ in range(2)] for ch in c.cube],
@@ -489,7 +484,7 @@ def gaussian_decoder(c):
     dim, each = c.dec_dim, c.gaussians
     s = struct(
         freqs = weight([c.point_freqs], dtype.f32),
-        point = linear(3 + 6 * c.point_freqs, dim, bias = True, group = "dense"),
+        point = linear(3 + 6 * c.point_freqs, dim, bias = True),
         point_mlp = decoder_head(dim, dim),
         blocks = [decoder_block(dim, c.latent_dim, dim, c.dec_heads, True, 2) for _ in range(c.gaussian_blocks)],
         # A Gaussian's offset, rotation and scales; its opacity and its
@@ -549,9 +544,6 @@ def flito(c, layers = None):
         s.structure(reading("structure"))
         s.gaussians(reading("gaussians"))
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     # How a picture becomes Gaussians, as the release's demo does: the square
     # about the picture's center that the object, where its alpha is past
     # `solid`, fills `fill` of; a state of noise taken from `start` to 1 by
@@ -573,7 +565,7 @@ def flito(c, layers = None):
         },
     }
 
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 

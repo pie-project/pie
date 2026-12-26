@@ -4,10 +4,6 @@
 # per-block LayerScale and an exact-GELU or (`c.use_swiglu`) SwiGLU MLP, read
 # from timm safetensors.
 #
-# Its weights state no dtype but the stem's and the LayerScales': the
-# deployment's precisions hold them, the encoder's projections the group
-# `proj`.
-#
 # A lane carries a still as its clip, handed in [-1, 1] and normalized as the
 # release's transform normalizes it: its rows are the still's patches, then
 # the register rows and the CLS row it makes (`patches_plus`). Each lane's
@@ -38,8 +34,8 @@ def patch_stem(c):
 def dinov3_mlp(c):
     if c.use_swiglu:
         s = struct(
-            fc1 = linear(c.hidden, 2 * c.inter, bias = True, group = "proj"),
-            fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
+            fc1 = linear(c.hidden, 2 * c.inter, bias = True),
+            fc2 = linear(c.inter, c.hidden, bias = True),
         )
 
         def forward(s, x):
@@ -49,8 +45,8 @@ def dinov3_mlp(c):
         return module(s, forward)
 
     s = struct(
-        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
-        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
+        fc1 = linear(c.hidden, c.inter, bias = True),
+        fc2 = linear(c.inter, c.hidden, bias = True),
     )
 
     def forward(s, x):
@@ -67,8 +63,8 @@ def dinov3_block(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, eps = c.eps),
-        qkv = linear(dim, 3 * dim, group = "proj"),
-        proj = linear(dim, dim, bias = True, group = "proj"),
+        qkv = linear(dim, 3 * dim),
+        proj = linear(dim, dim, bias = True),
         gamma_1 = weight([dim], dtype.f32),
         norm2 = layernorm(dim, eps = c.eps),
         mlp = dinov3_mlp(c),

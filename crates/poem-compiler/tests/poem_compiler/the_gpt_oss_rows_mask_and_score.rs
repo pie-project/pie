@@ -21,8 +21,8 @@ fn count(trace: &poem::Trace, wanted: impl Fn(&Operation) -> bool) -> usize {
 // and the trace reads that row out once (`attn.scores`, `attn.scores.pages`).
 /// A drafted row, a quantized one and one at an e4m3 cache.
 const ROWS: [&str; 3] = [
-    "gpt_oss(drafter=dflash,size=20b)-dflash-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
-    "gpt_oss(experts=64,size=120b)-u4g32-mxfp4-kv-bf16@table=u4g32,head=u4g32,proj=u4g32,router=u8g64,experts=mxfp4",
+    "gpt_oss(drafter=dflash,size=20b)-dflash-u4g64-mxfp4-kv-bf16@experts=mxfp4",
+    "gpt_oss(experts=64,size=120b)-u4g32-mxfp4-kv-bf16@experts=mxfp4",
     "gpt_oss(size=120b)-bf16-mxfp4-kv-e4m3@experts=mxfp4",
 ];
 

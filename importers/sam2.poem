@@ -164,3 +164,21 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, m):
+    """What of the family is stored otherwise than an import stores it."""
+    # A width the codes' groups of 64 do not tile stays as it is; a stage's
+    # first block reads the stage before it.
+    dims = config(**m.args).dims
+    rules = {
+        "mask_dec.final_t2i.**": target,
+        "mask_dec.hyper_mlps.**": compute(target),
+        "mem_enc.fuser.**": compute(target),
+    }
+    for i, dim in enumerate(dims):
+        if dim % 64 != 0:
+            rules["vision.stages.{}.**".format(i)] = compute(target)
+        if i > 0 and dims[i - 1] % 64 != 0:
+            for name in ["proj", "qkv"]:
+                rules["vision.stages.{}.0.{}.w".format(i, name)] = compute(target)
+    return rules

@@ -6,11 +6,8 @@
 # cross-attention to the encoder's memory, and a ReLU residual multi-quantile
 # head, read from Amazon's `ChronosBoltModelForForecasting` safetensors.
 #
-# Its weights state no dtype: the deployment's precisions hold them. The
-# layers' projections are the group `proj`; the residual blocks (`dense`)
-# and the decoder's token table (`table`) are held at the compute dtype
-# whatever the import's target. It is given patches of the series and,
-# after them, the REG token's row; it states no media.
+# It is given patches of the series and, after them, the REG token's row; it
+# states no media.
 
 load("./lib/elemwise.poem", "relu", "residual_add")
 load("./lib/nn.poem", "rmsnorm")
@@ -19,9 +16,9 @@ load("./lib/sizes.poem", "amended", "sized")
 def patch_residual_block(in_dim, hidden_dim, out_dim):
     """Chronos-Bolt ReLU residual block `output(relu(hidden(x))) + residual(x)`."""
     s = struct(
-        hidden_layer = linear(in_dim, hidden_dim, bias = True, group = "dense"),
-        output_layer = linear(hidden_dim, out_dim, bias = True, group = "dense"),
-        residual_layer = linear(in_dim, out_dim, bias = True, group = "dense"),
+        hidden_layer = linear(in_dim, hidden_dim, bias = True),
+        output_layer = linear(hidden_dim, out_dim, bias = True),
+        residual_layer = linear(in_dim, out_dim, bias = True),
     )
 
     def forward(s, x):
@@ -33,13 +30,13 @@ def patch_residual_block(in_dim, hidden_dim, out_dim):
 def t5_encoder_layer(c):
     s = struct(
         attn_norm = rmsnorm(c.d_model, eps = c.eps),
-        q = linear(c.d_model, c.d_model, group = "proj"),
-        k = linear(c.d_model, c.d_model, group = "proj"),
-        v = linear(c.d_model, c.d_model, group = "proj"),
-        o = linear(c.d_model, c.d_model, group = "proj"),
+        q = linear(c.d_model, c.d_model),
+        k = linear(c.d_model, c.d_model),
+        v = linear(c.d_model, c.d_model),
+        o = linear(c.d_model, c.d_model),
         ffn_norm = rmsnorm(c.d_model, eps = c.eps),
-        wi = linear(c.d_model, c.d_ff, group = "proj"),
-        wo = linear(c.d_ff, c.d_model, group = "proj"),
+        wi = linear(c.d_model, c.d_ff),
+        wo = linear(c.d_ff, c.d_model),
     )
 
     def forward(s, y, rows, table):
@@ -88,18 +85,18 @@ def chronos_encoder(c, n_layers):
 def t5_decoder_layer(c):
     s = struct(
         self_norm = rmsnorm(c.d_model, eps = c.eps),
-        self_q = linear(c.d_model, c.d_model, group = "proj"),
-        self_k = linear(c.d_model, c.d_model, group = "proj"),
-        self_v = linear(c.d_model, c.d_model, group = "proj"),
-        self_o = linear(c.d_model, c.d_model, group = "proj"),
+        self_q = linear(c.d_model, c.d_model),
+        self_k = linear(c.d_model, c.d_model),
+        self_v = linear(c.d_model, c.d_model),
+        self_o = linear(c.d_model, c.d_model),
         cross_norm = rmsnorm(c.d_model, eps = c.eps),
-        cross_q = linear(c.d_model, c.d_model, group = "proj"),
-        cross_k = linear(c.d_model, c.d_model, group = "proj"),
-        cross_v = linear(c.d_model, c.d_model, group = "proj"),
-        cross_o = linear(c.d_model, c.d_model, group = "proj"),
+        cross_q = linear(c.d_model, c.d_model),
+        cross_k = linear(c.d_model, c.d_model),
+        cross_v = linear(c.d_model, c.d_model),
+        cross_o = linear(c.d_model, c.d_model),
         ffn_norm = rmsnorm(c.d_model, eps = c.eps),
-        wi = linear(c.d_model, c.d_ff, group = "proj"),
-        wo = linear(c.d_ff, c.d_model, group = "proj"),
+        wi = linear(c.d_model, c.d_ff),
+        wo = linear(c.d_ff, c.d_model),
     )
 
     def forward(s, y, mem, self_rows, dec_g, mem_g, dec_table):
@@ -165,7 +162,7 @@ def chronos(c, layers = None):
     """The Chronos-Bolt of dimensions `c`, its encoder and decoder each
     `layers` deep (their own depths if none)."""
     s = struct(
-        shared = embed(c.vocab, c.d_model, group = "table"),
+        shared = embed(c.vocab, c.d_model),
         encoder = chronos_encoder(c, layers or c.enc_layers),
         decoder = chronos_decoder(c, layers or c.dec_layers),
     )
@@ -175,9 +172,6 @@ def chronos(c, layers = None):
         switch("stream", ["tokens", "memory"])
         s.encoder(inputs.on(fact.switch("reading", "encode")), s.shared)
         s.decoder(inputs.on(fact.switch("reading", "decode")), s.shared)
-
-    def precisions(target):
-        return {"table": compute(target), "dense": compute(target)}
 
     # How a series is read and its forecast written, as the release's
     # pipeline does (its `chronos_config`): the last `context` values, scaled
@@ -212,7 +206,6 @@ def chronos(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = meta,
     )
 

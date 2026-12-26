@@ -12,14 +12,6 @@
 #   memories, a causal encoder-decoder's bounded replay, and DSpark's block
 #   draft head (the part `dspark`, `mtp.*` in the release).
 #
-# Its weights state no dtype: each follows the deployment, in a group: the
-# projections an attention quantizes and the shared experts `proj`; V4-Flash's table, head, pools'
-# compressors and indexers' scorers, and every attention's grouped
-# down-projection, `dense`; the routed banks `experts`; Engram's hashed
-# tables `table`; the routers, and V4.1's table, head, compressors and
-# indexers' scorers, `held` at the compute dtype. An import to one dtype
-# holds `held` and `table` at the compute dtype.
-#
 # Its kv rows follow the deployment's kv dtype: on e4m3 DeepSeek's fp8 rows
 # (FlashMLA's fp8_ds_mla) for the window and the pools, the index keys bf16;
 # on nvfp4 the window MXFP8, the pools NVFP4 and the keys FP4.
@@ -43,7 +35,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/ngram.poem", "ngram_hashes")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "amended", "dtype_named", "sized", "published")
 
 # DeepSeek-V4's tokenizer: byte-level BPE, its 128000 merges' vocabulary
 # then 1280 added tokens to 129279; its split the file's own.
@@ -66,6 +58,11 @@ TOKENIZER = tokenizer.byte_bpe(
 WINDOW = {dtype.e4m3: kv_rows.fp8_mla576, dtype.nvfp4: kv_rows.mx8}
 POOL = {dtype.e4m3: kv_rows.fp8_mla576, dtype.nvfp4: kv_rows.nv4}
 KEYS = {dtype.e4m3: dtype.bf16, dtype.nvfp4: kv_rows.fp4_keys}
+
+# For the functions whose own `dtype` hides the dtypes' names.
+BF16 = dtype.bf16
+F32 = dtype.f32
+I64 = dtype.i64
 
 # Submodules: manifold hyper-connection mix and collapse head, compressed KV
 # pool and indexer, window/pool multi-latent attention, Engram conditional
@@ -138,12 +135,12 @@ def hc_head(c):
 
     return module(s, forward)
 
-def pool_compressor(hidden, entries, norm_w, group, ratio, eps, has_gate = True, has_ape = True):
+def pool_compressor(hidden, entries, norm_w, ratio, eps, has_gate = True, has_ape = True, dtype = None):
     """Compresses `ratio` token rows into one pooled latent entry."""
     s = struct(
-        wkv = linear(hidden, entries, group = group),
-        wgate = linear(hidden, entries, group = group) if has_gate else None,
-        ape = weight([ratio, entries], dtype.f32) if has_ape else None,
+        wkv = linear(hidden, entries, dtype = dtype),
+        wgate = linear(hidden, entries, dtype = dtype) if has_gate else None,
+        ape = weight([ratio, entries], F32) if has_ape else None,
         norm = rmsnorm(norm_w, eps = eps),
     )
 
@@ -152,7 +149,7 @@ def pool_compressor(hidden, entries, norm_w, group, ratio, eps, has_gate = True,
             state_kv = s.wkv(x)
             state_score = s.wgate(x)
             ops.attn.pool_state_write(state_kv, state_score, pages, write_page, write_offset, norm_w, ratio)
-            pooled = ops.attn.pool_gather(bpos, breq, pages, s.ape, norm_w, ratio, dtype.bf16)
+            pooled = ops.attn.pool_gather(bpos, breq, pages, s.ape, norm_w, ratio, BF16)
             return s.norm(pooled)
         return s.norm(s.wkv(x))
 
@@ -172,27 +169,27 @@ def kv_pool(entries, compressor, ratio, head_dim):
 
     return module(s, forward)
 
-def pool_indexer(c, w_group, keys, ratio, owner, has_compressor = False):
+def pool_indexer(c, keys, ratio, owner, has_compressor = False):
     """Sparse top-k pool key indexer (V4 compressed keys or CSA2 shared keys)."""
     idx_w = c.index_heads * c.index_head_dim
     s = struct(
-        wq_b = linear(c.q_lora, idx_w, group = "proj"),
-        weights_proj = linear(c.hidden, c.index_heads, group = w_group),
+        wq_b = linear(c.q_lora, idx_w, dtype = c.dtype),
+        weights_proj = linear(c.hidden, c.index_heads, dtype = c.dtype),
         compressor = (
             pool_compressor(
                 c.hidden,
                 2 * c.index_head_dim,
                 c.index_head_dim,
-                w_group,
                 ratio,
                 c.norm_eps,
                 has_gate = True,
                 has_ape = True,
+                dtype = c.dtype,
             )
             if has_compressor
             else None
         ),
-        wk = linear(c.kv_latent, c.index_head_dim, group = "held") if owner and not has_compressor else None,
+        wk = linear(c.kv_latent, c.index_head_dim, dtype = c.dtype) if owner and not has_compressor else None,
         k_norm = rmsnorm(c.index_head_dim, eps = c.norm_eps) if owner and not has_compressor else None,
         keys = keys,
     )
@@ -244,7 +241,6 @@ def pool_indexer(c, w_group, keys, ratio, owner, has_compressor = False):
 
 def attention(
         c,
-        norm_dt,
         theta,
         use_yarn,
         q_head_norm,
@@ -254,24 +250,21 @@ def attention(
         indexer_mod,
         selection_mode,
         window_sink = None,
-        q_dt = None,
-        w_dt = None,
-        q_group = "proj",
-        w_group = "dense"):
+        dtype = None):
     """Multi-latent attention over a sliding window and optional compressed pool."""
     q_w = c.heads * c.head_dim
     o_out = c.o_groups * c.o_lora
     o_in = q_w // c.o_groups
     sm_scale = f32(1.0 / f32(sqrt(c.head_dim)))
     s = struct(
-        q_down = linear(c.hidden, c.q_lora, q_dt, group = q_group),
-        q_norm = rmsnorm(c.q_lora, norm_dt, eps = c.norm_eps),
-        q_up = linear(c.q_lora, q_w, q_dt, group = q_group),
-        kv_down = linear(c.hidden, c.kv_latent, q_dt, group = q_group),
-        kv_norm = rmsnorm(c.kv_latent, norm_dt, eps = c.norm_eps),
-        o_down = linear(o_in, o_out, w_dt, group = w_group),
-        o_up = linear(o_out, c.hidden, q_dt, group = q_group),
-        sink = weight([c.heads], norm_dt),
+        q_down = linear(c.hidden, c.q_lora, dtype = dtype),
+        q_norm = rmsnorm(c.q_lora, eps = c.norm_eps),
+        q_up = linear(c.q_lora, q_w, dtype = dtype),
+        kv_down = linear(c.hidden, c.kv_latent, dtype = dtype),
+        kv_norm = rmsnorm(c.kv_latent, eps = c.norm_eps),
+        o_down = linear(o_in, o_out),
+        o_up = linear(o_out, c.hidden, dtype = dtype),
+        sink = weight([c.heads]),
         kv = state([tokens, c.kv_latent], WINDOW.get(getattr(c, "kv", None))),
         pool = pool_mod,
         indexer = indexer_mod,
@@ -448,8 +441,8 @@ def engram_memory(c, layer_idx):
 
     s = struct(
         # The hashed n-gram table: a few rows a token, gathered where held.
-        table = embed(hashes.rows, c.engram_head_dim, group = "table"),
-        wkv = linear(cols * c.engram_head_dim, (c.streams + 1) * c.hidden, group = "proj"),
+        table = embed(hashes.rows, c.engram_head_dim),
+        wkv = linear(cols * c.engram_head_dim, (c.streams + 1) * c.hidden, dtype = c.dtype),
         q_weight = weight([c.streams, c.hidden]),
         k_weight = weight([c.streams, c.hidden]),
         # The last `ngram - 1` tokens a lane read.
@@ -478,12 +471,12 @@ def engram_memory(c, layer_idx):
 
     return module(s, forward)
 
-def clamped_swiglu(hidden, inter, limit, dt = None, group = None):
+def clamped_swiglu(hidden, inter, limit, dtype = None):
     """Clamped SwiGLU feed-forward block (`s.gate`, `s.up`, `s.down`)."""
     s = struct(
-        gate = linear(hidden, inter, dt, group = group),
-        up = linear(hidden, inter, dt, group = group),
-        down = linear(inter, hidden, dt, group = group),
+        gate = linear(hidden, inter, dtype = dtype),
+        up = linear(hidden, inter, dtype = dtype),
+        down = linear(inter, hidden, dtype = dtype),
     )
 
     def forward(s, x, _ids = None, _streams = None, _following = None):
@@ -491,21 +484,20 @@ def clamped_swiglu(hidden, inter, limit, dt = None, group = None):
 
     return module(s, forward)
 
-def moe_flash(c, experts, top_k, is_hash, banks_dt = None, shared_dt = None, single_pass = False):
+def moe_flash(c, experts, top_k, is_hash, dtype = None, experts_dtype = None, single_pass = False):
     """DeepSeekMoE block with hash or bias routing beside a clamped SwiGLU
-    shared expert: its banks `banks_dt` where stated, else the group
-    `experts`; its shared expert `shared_dt` where stated, else `proj`."""
-    bank_group = None if banks_dt else "experts"
+    shared expert, which computes in `dtype`, the experts in
+    `experts_dtype`."""
     s = struct(
-        router = linear(c.hidden, experts, group = "held"),
-        tid2eid = weight([c.vocab, top_k], dtype.i64) if is_hash else None,
-        bias = None if is_hash else weight([experts], dtype.f32),
+        router = linear(c.hidden, experts),
+        tid2eid = weight([c.vocab, top_k], I64) if is_hash else None,
+        bias = None if is_hash else weight([experts], F32),
         gate_up = struct(
-            gate = expert_bank(experts, c.moe_inter, c.hidden, banks_dt, group = bank_group),
-            up = expert_bank(experts, c.moe_inter, c.hidden, banks_dt, group = bank_group),
+            gate = expert_bank(experts, c.moe_inter, c.hidden, dtype = experts_dtype),
+            up = expert_bank(experts, c.moe_inter, c.hidden, dtype = experts_dtype),
         ),
-        down = expert_bank(experts, c.hidden, c.moe_inter, banks_dt, group = bank_group),
-        shared = clamped_swiglu(c.hidden, c.shared_inter, c.swiglu_limit, shared_dt, None if shared_dt else "proj"),
+        down = expert_bank(experts, c.hidden, c.moe_inter, dtype = experts_dtype),
+        shared = clamped_swiglu(c.hidden, c.shared_inter, c.swiglu_limit, dtype = dtype),
     )
 
     def forward(s, x, ids, streams, following):
@@ -566,15 +558,14 @@ def decoder_layer(
         c,
         attn_mod,
         mlp_mod,
-        norm_dt,
         single_pass = False,
         has_dspark = False,
         engram_mod = None):
     """Hyper-connected decoder layer: attention (LoRA-adapted), MLP, optional Engram."""
     s = struct(
         attn_mix = hc_mix(c),
-        attn_norm = rmsnorm(c.hidden, norm_dt, eps = c.norm_eps),
-        mlp_norm = rmsnorm(c.hidden, norm_dt, eps = c.norm_eps),
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         attn = attn_mod,
         mlp_mix = hc_mix(c),
         mlp = mlp_mod,
@@ -618,21 +609,15 @@ def decoder_layer(
 
 def mtp_head(c):
     """V4-Flash multi-token prediction draft head over trunk streams and logits."""
-    bf = dtype.bf16
     s = struct(
-        enorm = rmsnorm(c.hidden, bf, eps = c.norm_eps),
-        hnorm = rmsnorm_head(c.hidden, bf, eps = c.norm_eps),
-        e_proj = linear(c.hidden, c.hidden, bf),
-        h_proj = linear(c.hidden, c.streams * c.hidden, bf),
+        enorm = rmsnorm(c.hidden, eps = c.norm_eps),
+        hnorm = rmsnorm_head(c.hidden, eps = c.norm_eps),
+        e_proj = linear(c.hidden, c.hidden),
+        h_proj = linear(c.hidden, c.streams * c.hidden),
         block = decoder_layer(
             c,
             attention(
                 c,
-                q_dt = bf,
-                w_dt = bf,
-                q_group = None,
-                w_group = None,
-                norm_dt = bf,
                 theta = c.theta,
                 use_yarn = False,
                 q_head_norm = True,
@@ -647,13 +632,10 @@ def mtp_head(c):
                 experts = c.draft_experts,
                 top_k = c.top_k,
                 is_hash = False,
-                banks_dt = dtype.mxfp4,
-                shared_dt = bf,
             ),
-            norm_dt = bf,
         ),
         hc_head = hc_head(c),
-        norm = rmsnorm(c.hidden, bf, eps = c.norm_eps),
+        norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
 
     def forward(s, embed_mod, head_mod, rows, streams, logits):
@@ -695,7 +677,6 @@ def dspark_head(c):
             c,
             attention(
                 c,
-                norm_dt = None,
                 theta = c.theta,
                 use_yarn = False,
                 q_head_norm = False,
@@ -705,27 +686,29 @@ def dspark_head(c):
                 indexer_mod = None,
                 selection_mode = "none",
                 window_sink = c.window + c.dspark_block,
+                dtype = c.dtype,
             ),
             moe_flash(
                 c,
                 experts = c.dspark_experts,
+                dtype = c.dtype,
+                experts_dtype = c.experts_dtype,
                 top_k = c.dspark_top_k,
                 is_hash = False,
                 single_pass = True,
             ),
-            norm_dt = None,
             single_pass = True,
             has_dspark = True,
         )
         for _ in range(c.dspark_stages)
     ]
     s = struct(
-        main_proj = linear(c.hidden * len(c.dspark_targets), c.hidden, group = "proj"),
+        main_proj = linear(c.hidden * len(c.dspark_targets), c.hidden, dtype = c.dtype),
         main_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         stages = stages,
         norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        markov_embed = embed(c.vocab, c.dspark_rank, group = "held"),
-        markov_head = linear(c.dspark_rank, c.vocab, group = "held"),
+        markov_embed = embed(c.vocab, c.dspark_rank),
+        markov_head = linear(c.dspark_rank, c.vocab),
     )
 
     def forward(s, embed_mod, head_mod, inputs, rows, taps, trunk_x):
@@ -814,11 +797,11 @@ def flash_layers(c):
                     c.hidden,
                     entries,
                     c.kv_latent,
-                    "dense",
                     ratio,
                     c.norm_eps,
                     has_gate = True,
                     has_ape = True,
+                    dtype = c.dtype,
                 ),
                 ratio,
                 c.head_dim,
@@ -826,7 +809,6 @@ def flash_layers(c):
         ix_mod = (
             pool_indexer(
                 c,
-                w_group = "dense",
                 keys = state([tokens // ratio, c.index_head_dim], KEYS.get(getattr(c, "kv", None))),
                 ratio = ratio,
                 owner = True,
@@ -839,7 +821,6 @@ def flash_layers(c):
             c,
             attention(
                 c,
-                norm_dt = dtype.bf16,
                 theta = c.compress_theta if ratio != None else c.theta,
                 use_yarn = ratio != None,
                 q_head_norm = True,
@@ -848,14 +829,16 @@ def flash_layers(c):
                 pool_owner = ratio != None,
                 indexer_mod = ix_mod,
                 selection_mode = "own" if has_indexer else "none",
+                dtype = c.dtype,
             ),
             moe_flash(
                 c,
                 experts = c.experts,
+                dtype = c.dtype,
+                experts_dtype = c.experts_dtype,
                 top_k = c.top_k,
                 is_hash = l < c.num_hash_layers,
             ),
-            norm_dt = dtype.bf16,
         )
 
     return [flash_layer(l) for l in range(c.layers)]
@@ -893,11 +876,11 @@ def v41_layers(c):
                     c.hidden,
                     c.kv_latent,
                     c.kv_latent,
-                    "held",
                     ratio,
                     c.norm_eps,
                     has_gate = ratio > 1,
                     has_ape = False,
+                    dtype = c.dtype,
                 )
                 if owner
                 else None
@@ -906,7 +889,6 @@ def v41_layers(c):
         ix_mod = (
             pool_indexer(
                 c,
-                w_group = "held",
                 keys = index_keys[kv_of],
                 ratio = ratio,
                 owner = owner,
@@ -920,7 +902,6 @@ def v41_layers(c):
             c,
             attention(
                 c,
-                norm_dt = None,
                 theta = c.compress_theta if ratio > 0 else c.theta,
                 use_yarn = ratio > 0,
                 q_head_norm = False,
@@ -929,15 +910,17 @@ def v41_layers(c):
                 pool_owner = owner,
                 indexer_mod = ix_mod,
                 selection_mode = selection_mode,
+                dtype = c.dtype,
             ),
             moe_flash(
                 c,
                 experts = c.experts,
+                dtype = c.dtype,
+                experts_dtype = c.experts_dtype,
                 top_k = c.top_k,
                 is_hash = False,
                 single_pass = True,
             ),
-            norm_dt = None,
             single_pass = True,
             engram_mod = engram_memory(c, l) if l in c.engram_layers else None,
         )
@@ -962,8 +945,8 @@ def deepseek4(c, kv_dtype = None):
 
     if single_pass:
         s = struct(
-            embed = embed(c.vocab, c.hidden, group = "held"),
-            head = linear(c.hidden, c.vocab, group = "held"),
+            embed = embed(c.vocab, c.hidden),
+            head = linear(c.hidden, c.vocab),
             hc_head = None,
             layers = v41_layers(c),
             # The causal encoder-decoder's replay mark: where a lane's replay floor stands.
@@ -976,8 +959,8 @@ def deepseek4(c, kv_dtype = None):
         )
     else:
         s = struct(
-            embed = embed(c.vocab, c.hidden, group = "dense"),
-            head = linear(c.hidden, c.vocab, group = "dense"),
+            embed = embed(c.vocab, c.hidden),
+            head = linear(c.hidden, c.vocab),
             hc_head = hc_head(c),
             layers = flash_layers(c),
             replay = None,
@@ -1081,15 +1064,6 @@ def deepseek4(c, kv_dtype = None):
                 s.mtp(s.embed, s.head, rows, streams, logits)
         output("logits", logits)
 
-    # Imported to `target`: the projections and banks at `target`; the
-    # routers, V4.1's table, head, pools' compressors and indexers' scorers
-    # (`held`) and Engram's tables at the compute dtype.
-    def precisions(target):
-        held = {"held": compute(target)}
-        if single_pass:
-            held["table"] = compute(target)
-        return held
-
     parts = {}
     if s.mtp != None:
         parts["mtp"] = "mtp"
@@ -1100,12 +1074,7 @@ def deepseek4(c, kv_dtype = None):
         forward,
         drafting = ["mtp", "dspark"],
         parts = parts,
-        precisions = precisions,
         meta = published(c, {"draft": {"depth": 1}} if s.mtp != None else {}),
-        # Over the release's FP8 and MXFP4, e4m3 activations in the blocks its
-        # config states: 1x128 for V4, 1x32 for V4.1; over a fine-tune's MXFP8,
-        # 1x32.
-        acts = [dtype.fp8b32a8g32, dtype.mxfp4a8g32] if single_pass else [dtype.fp8b128a8, dtype.mxfp8a8g32, dtype.mxfp4a8],
     )
 
 # DeepSeek-V4-Flash (`deepseek-ai/DeepSeek-V4-Flash`), and an MTP draft head a
@@ -1280,14 +1249,14 @@ def cut(size, layers, experts, overrides = {}):
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"intellect4": "intellect4", "v4p1_flash": "v41", "v4_flash": "v4", "v4_pro": "v4"}
 
-def config(size = "v4_flash", layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "v4_flash", layers = None, experts = None, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return cut(size, layers, experts, overrides)
+    return amended(cut(size, layers, experts, overrides), dtype = dtype_named(dtype), experts_dtype = dtype_named(experts_dtype))
 
-def model(size = "v4_flash", layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "v4_flash", layers = None, experts = None, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """DeepSeek-V4 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (`cut`), its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return deepseek4(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides), kv_dtype = kv_dtype)
+    return deepseek4(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, **overrides), kv_dtype = kv_dtype)

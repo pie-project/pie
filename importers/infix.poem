@@ -76,3 +76,11 @@ def checkpoints(b, s, m):
             extra = read_hf,
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "head": target,
+        "layers.*.mlp.router": compute(target) if target == dtype.u4g64 else target,
+    }

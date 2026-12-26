@@ -1,16 +1,12 @@
 # Qwen 3 Embedding & Reranker as a program: `def model(size, ...)` is the
-# program its arguments name (`-a size=embedding_0p6b`), `qwen3_embed(c)`
-# the model of dimensions `c`. A causal Qwen 3 dense trunk (per-head q and k
-# RMS norms, full RoPE, a SwiGLU MLP). An embedder (`c.reranker` False) emits
-# each lane's L2-normalized pooled hidden state as `"embeddings"`, one row a
-# lane; a reranker projects each lane's pooled state through its head as
-# `"logits"`, one row a lane (the row Qwen3-Reranker's yes/no score reads). The
-# pooling is `c.pooling`, as the release's sentence-transformers
-# `1_Pooling/config.json` states it, taken in the graph. Its weights state no
-# dtype: the deployment's precisions hold them. A deployment quantizes the
-# activations of the group `proj` by its `act` knob, and imports its weights to
-# the dtype its `weights` knob states, the table and the head at the compute
-# dtype.
+# program its arguments name (`-a size=embedding_0p6b`), `qwen3_embed(c)` the
+# model of dimensions `c`. A causal Qwen 3 dense trunk (per-head q and k RMS
+# norms, full RoPE, a SwiGLU MLP). An embedder (`c.reranker` False) emits each
+# lane's L2-normalized pooled hidden state as `"embeddings"`, one row a lane;
+# a reranker projects each lane's pooled state through its head as `"logits"`,
+# one row a lane (the row Qwen3-Reranker's yes/no score reads). The pooling is
+# `c.pooling`, as the release's sentence-transformers `1_Pooling/config.json`
+# states it, taken in the graph.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
@@ -51,15 +47,14 @@ def decoder_layer(c):
             c.q_heads,
             c.kv_heads,
             c.head_dim,
-            None,
             state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None)),
             c.theta,
             eps = c.norm_eps,
             qk_norm = "head",
-            group = "proj",
+            dtype = c.dtype,
         ),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = swiglu(c.hidden, c.inter, group = "proj"),
+        mlp = swiglu(c.hidden, c.inter, dtype = c.dtype),
         lora = residual_lora(c.hidden),
     )
 
@@ -97,8 +92,8 @@ def qwen3_embed(c, yarn = None):
     stretched `yarn` times where a factor is given."""
     rope_cfg = _yarn(struct(yarn = yarn), NATIVE)
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head") if (c.reranker and not c.tied) else None,
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab) if (c.reranker and not c.tied) else None,
         layers = [decoder_layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = getattr(c, "tokenizer", None) or (QWEN3_TOKENIZER if c.reranker else EMBED_TOKENIZER),
@@ -119,18 +114,9 @@ def qwen3_embed(c, yarn = None):
         else:
             output("embeddings", pooled_embedding(y, inputs, c.pooling))
 
-    def precisions(target):
-        held = {"table": compute(target)}
-        if s.head != None:
-            held["head"] = compute(target)
-        return held
-
     return program(
         s,
         forward,
-        precisions = precisions,
-        # Over FP8, e4m3 activations in 1x128 blocks.
-        acts = [dtype.e4m3g128a8],
         meta = published(c, {"rerank": RERANK} if c.reranker else {}),
     )
 
@@ -235,14 +221,14 @@ SIZES = {
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"embedding_0p6b": "qwen3", "embedding_4b": "qwen3", "embedding_8b": "qwen3"}
 
-def config(size = "embedding_0p6b", layers = None, kv_dtype = None, **overrides):
+def config(size = "embedding_0p6b", layers = None, kv_dtype = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 3 Embedding", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
+    return sized("Qwen 3 Embedding", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, format = FORMATS.get(size))
 
-def model(size = "embedding_0p6b", layers = None, kv_dtype = None, **overrides):
+def model(size = "embedding_0p6b", layers = None, kv_dtype = None, dtype = None, **overrides):
     """Qwen 3 Embedding of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return qwen3_embed(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))
+    return qwen3_embed(config(size = size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, **overrides))

@@ -1,16 +1,13 @@
-# Granite-Docling-v2 (`ibm-granite/granite-docling-v2-2b`) as a family:
-# `def model(size, ...)` is the program its arguments name (`-a size=2b`),
-# `granite_docling(c)` the model of dimensions `c`. IBM's scaled GQA
-# document VLM (embedding, residual, attention and logit multipliers), a
-# SigLIP vision tower (the part `vision`), and an MTP draft head of
-# `c.mtp_layers` layers (the part `mtp`). A still is one 512-pixel tile: its
-# blocks land with a fixed sine-cosine table of their places in it, and the
-# tower's DeepStack taps are added to the still's rows after the first
-# decoder layers, one each. Its weights state no dtype: the deployment's
-# precisions hold them; imported to a target, the table, the tower and the
-# draft head stay at the compute dtype. Its kv rows are kept at the
-# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by `importers/granite_docling.poem`.
+# Granite-Docling-v2 (`ibm-granite/granite-docling-v2-2b`) as a family: `def
+# model(size, ...)` is the program its arguments name (`-a size=2b`),
+# `granite_docling(c)` the model of dimensions `c`. IBM's scaled GQA document
+# VLM (embedding, residual, attention and logit multipliers), a SigLIP vision
+# tower (the part `vision`), and an MTP draft head of `c.mtp_layers` layers
+# (the part `mtp`). A still is one 512-pixel tile: its blocks land with a
+# fixed sine-cosine table of their places in it, and the tower's DeepStack
+# taps are added to the still's rows after the first decoder layers, one each.
+# Its kv rows are kept at the `kv_dtype` it is given, else at the deployment's
+# kv dtype. A release is read onto it by `importers/granite_docling.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -55,13 +52,13 @@ def vision_block(th, ti, heads, eps):
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         norm1 = layernorm(th, eps = eps),
-        q_proj = linear(th, th, bias = True, group = "tower"),
-        k_proj = linear(th, th, bias = True, group = "tower"),
-        v_proj = linear(th, th, bias = True, group = "tower"),
-        out_proj = linear(th, th, bias = True, group = "tower"),
+        q_proj = linear(th, th, bias = True),
+        k_proj = linear(th, th, bias = True),
+        v_proj = linear(th, th, bias = True),
+        out_proj = linear(th, th, bias = True),
         norm2 = layernorm(th, eps = eps),
-        fc1 = linear(th, ti, bias = True, group = "tower"),
-        fc2 = linear(ti, th, bias = True, group = "tower"),
+        fc1 = linear(th, ti, bias = True),
+        fc2 = linear(ti, th, bias = True),
     )
 
     def forward(s, y, segments):
@@ -75,8 +72,8 @@ def vision_block(th, ti, heads, eps):
 def deepstack_merger(merged, out):
     s = struct(
         norm = layernorm(merged, eps = 1e-5),
-        linear_1 = linear(merged, out, bias = True, group = "tower"),
-        linear_2 = linear(out, out, bias = True, group = "tower"),
+        linear_1 = linear(merged, out, bias = True),
+        linear_2 = linear(out, out, bias = True),
     )
 
     def forward(s, folded):
@@ -106,15 +103,15 @@ def vision_tower(v, out):
     positions = v.grid_side * v.grid_side
     merged = MERGE * MERGE * th
     s = struct(
-        patch_embed = linear(patch_width, th, bias = True, group = "tower"),
+        patch_embed = linear(patch_width, th, bias = True),
         pos_embed = weight([positions, th]),
         blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
         deepstack = [deepstack_merger(merged, out) for _ in range(len(v.deepstack))],
         post_norm = layernorm(th, eps = v.eps),
         ln_in = layernorm(th, eps = 1e-5),
-        coarse_proj = linear(merged, out, group = "tower"),
+        coarse_proj = linear(merged, out),
         ln_mid = layernorm(out, eps = 1e-5),
-        mlp_fc2 = linear(out, out, group = "tower"),
+        mlp_fc2 = linear(out, out),
         ln_out = layernorm(out, eps = 1e-5),
     )
 
@@ -136,14 +133,14 @@ def vision_tower(v, out):
 
     return module(s, forward)
 
-def attention(c, adapted = False, group = None):
+def attention(c, adapted = False):
     hd = c.head_dim
     sm_scale = f32(c.attn_scale)
-    o_proj = linear(c.q_heads * hd, c.hidden, group = group)
+    o_proj = linear(c.q_heads * hd, c.hidden)
     s = struct(
-        q_proj = linear(c.hidden, c.q_heads * hd, group = group),
-        k_proj = linear(c.hidden, c.kv_heads * hd, group = group),
-        v_proj = linear(c.hidden, c.kv_heads * hd, group = group),
+        q_proj = linear(c.hidden, c.q_heads * hd),
+        k_proj = linear(c.hidden, c.kv_heads * hd),
+        v_proj = linear(c.hidden, c.kv_heads * hd),
         o_proj = lora(o_proj) if adapted else o_proj,
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
@@ -178,11 +175,11 @@ def mtp_layer(c):
     s = struct(
         enorm = rmsnorm(c.hidden, eps = c.eps),
         hnorm = rmsnorm(c.hidden, eps = c.eps),
-        eh_proj = linear(2 * c.hidden, c.hidden, group = "mtp"),
+        eh_proj = linear(2 * c.hidden, c.hidden),
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = attention(c, group = "mtp"),
+        attn = attention(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        mlp = swiglu(c.hidden, c.inter, group = "mtp"),
+        mlp = swiglu(c.hidden, c.inter),
         post_norm = rmsnorm(c.hidden, eps = c.eps),
     )
 
@@ -205,7 +202,7 @@ def granite_docling(c, layers = None, drafter = None):
         fail("Granite-Docling drafts by its MTP head (`mtp`) alone, not `{}`".format(drafter))
     layers = layers or c.layers
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [decoder_layer(c) for _ in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tower = vision_tower(c.vision, c.hidden),
@@ -239,21 +236,12 @@ def granite_docling(c, layers = None, drafter = None):
             mx = ops.gather.rows(mh, inputs.readout_rows())
             output("draft_logits", ops.elemwise.scale(1.0 / c.logits_scaling, ops.linear.lm_head(mx, s.embed)))
 
-    # Imported to `target`: the trunk's projections at the target; the table,
-    # the tower and the draft head at the compute dtype.
-    def precisions(target):
-        held = {"table": compute(target), "tower": compute(target)}
-        if drafter == "mtp":
-            held["mtp"] = compute(target)
-        return held
-
     return program(
         s,
         forward,
         drafting = ["mtp"],
         parts = {"vision": "tower", "mtp": "mtp"} if drafter == "mtp" else {"vision": "tower"},
         media = {"vision": IMAGE},
-        precisions = precisions,
         meta = published(c),
     )
 

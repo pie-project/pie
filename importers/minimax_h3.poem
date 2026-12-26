@@ -10,6 +10,7 @@ load("../models/minimax_h3.poem", "config")
 load("./lib/staged.poem", "reads")
 load("./lib/vocoder.poem", "read_conv_transpose", "read_weight_normed")
 load("./qwen3_vl.poem", "read_tower")
+load("./lib/stored.poem", "at_least_8_bits")
 
 # How a MiniMax H3 release is laid out: a diffusers pipeline's components
 # under `dit.` and `te.`. Its q, k and v are apart where the program holds
@@ -230,3 +231,12 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     b.read_tokenizer(s.tokenizer, ["te/tokenizer.json", "tokenizer/tokenizer.json"])
     return checkpoints_of(config(**m.args), s)
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "dit.blocks.*.adaln.**": at_least_8_bits(target),
+        "dit.refine.**": compute(target),
+        "dit.step_out.**": compute(target),
+        "vae.**": compute(target),
+    }

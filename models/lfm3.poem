@@ -1,17 +1,14 @@
-# The LiquidAI LFM3 family: `def model(size, layers, kv_dtype)` is the
-# program its arguments name (`-a size=1p7b`), `lfm3(c)` the model of
-# dimensions `c`. Gated
-# short-convolution layers (`B*x` through a depthwise causal conv, gated by
-# `C`) between GQA layers, which alternate full attention (zero-tail partial
-# RoPE over the first quarter of each head's pairs) and sliding attention
-# (full RoPE), each with per-head q/k RMSNorm and a per-head sigmoid output
-# gate; sandwich RMSNorms around every operator and SwiGLU MLP, a final
-# `embedding_norm`, and the head tied to the table. Its projections (the
-# group `proj`) and its table (`table`) state no dtype: the deployment's
-# precisions hold them, or its `weights` knob. Its norms and conv taps
+# The LiquidAI LFM3 family: `def model(size, layers, kv_dtype)` is the program
+# its arguments name (`-a size=1p7b`), `lfm3(c)` the model of dimensions `c`.
+# Gated short-convolution layers (`B*x` through a depthwise causal conv, gated
+# by `C`) between GQA layers, which alternate full attention (zero-tail
+# partial RoPE over the first quarter of each head's pairs) and sliding
+# attention (full RoPE), each with per-head q/k RMSNorm and a per-head sigmoid
+# output gate; sandwich RMSNorms around every operator and SwiGLU MLP, a final
+# `embedding_norm`, and the head tied to the table. Its norms and conv taps
 # compute in the deployment's compute dtype; its kv rows are kept at the
-# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by importers/lfm3.poem.
+# `kv_dtype` it is given, else at the deployment's kv dtype. A release is read
+# onto it by importers/lfm3.poem.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
@@ -48,9 +45,9 @@ def short_conv(c):
     """LFM's gated short conv: `in_proj` packs `[B | C | x]`; `C * conv(B * x)`."""
     h, kw = c.hidden, c.conv_width
     s = struct(
-        in_proj = linear(h, 3 * h, group = "proj"),
+        in_proj = linear(h, 3 * h),
         conv = weight([h, kw]),
-        out_proj = linear(h, h, group = "proj"),
+        out_proj = linear(h, h),
         state = state([kw, h], dtype.bf16),
     )
 
@@ -74,11 +71,11 @@ def attention(c, kind):
     win = None if is_full else c.window
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q_proj = linear(c.hidden, c.q_heads * hd, group = "proj"),
-        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        gate_proj = linear(c.hidden, c.q_heads, group = "proj"),
-        o_proj = lora(linear(c.q_heads * hd, c.hidden, group = "proj")),
+        q_proj = linear(c.hidden, c.q_heads * hd),
+        k_proj = linear(c.hidden, c.kv_heads * hd),
+        v_proj = linear(c.hidden, c.kv_heads * hd),
+        gate_proj = linear(c.hidden, c.q_heads),
+        o_proj = lora(linear(c.q_heads * hd, c.hidden)),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
@@ -103,7 +100,7 @@ def decoder_layer(c, kind):
         attn = None if is_conv else attention(c, kind),
         post_operator_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         ffn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = swiglu(c.hidden, c.inter, group = "proj"),
+        mlp = swiglu(c.hidden, c.inter),
         post_ffn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
 
@@ -124,7 +121,7 @@ def lfm3(c, layers = None):
     if layers > len(kinds):
         fail("LFM3 states {} layer types and the model asks {} layers".format(len(kinds), layers))
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [decoder_layer(c, kind) for kind in kinds],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,

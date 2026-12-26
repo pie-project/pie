@@ -15,7 +15,25 @@ A family defines:
 | `SIZES` | Each size's dimensions, by the name `-a size=` gives it (`0p6b`, `v4p1_flash`: `p` for a point) |
 | `TOKENIZER` | The tokenizer and its special tokens |
 | `media.image(...)` | How the host resizes and patches pictures (vision models) |
-| `precisions(target)` | Weight dtypes per group for an import to `target` |
+
+`dtype`, on an op or a layer, is the precision it **computes** in: `bf16`,
+`f32`, or one that quantizes its activations (`e4m3tile128a8`). Unstated, it
+is the deployment's. What a weight is stored at is the `.zt`'s to say. A
+family whose releases quantize activations takes `dtype` (and
+`experts_dtype`) as arguments; an import fills them in from the release.
+
+How an import to a target (`ztensor import --precision`) stores a family's
+weights is in its importer, as `precisions(target, m)`: only what departs from
+the default, by path.
+
+```python
+def precisions(target, _m):
+    return {"embed": target, "tower.**": compute(target)}
+```
+
+By default a layer's products and the routed experts take the target; tables,
+heads, routers, what stands once and an optional part stay at the compute
+dtype.
 
 ## Where Pie looks
 

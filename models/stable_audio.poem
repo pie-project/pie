@@ -1,13 +1,11 @@
 # Stable Audio Open as a program: `model(size)` is the model of the size
 # `size` names (`SIZES`). A continuous-latent DiT with Fourier timing
-# conditioners and cross-attention over T5-base's rows of the prompt, and
-# the Oobleck stereo VAE, each its own reading: `text` (T5), `denoise` (the
-# DiT, its lanes the streams `dit_backbone` names), `vae.encode`,
-# `vae.decode` and `schedule`. Its meta states its latent (64 channels a
-# frame of 2048 samples), the waveform it decodes to (44.1 kHz stereo), its
-# v-objective schedule and the release's sampling defaults. The DiT layers'
-# and T5's projections state no dtype: the deployment's precisions hold
-# them.
+# conditioners and cross-attention over T5-base's rows of the prompt, and the
+# Oobleck stereo VAE, each its own reading: `text` (T5), `denoise` (the DiT,
+# its lanes the streams `dit_backbone` names), `vae.encode`, `vae.decode` and
+# `schedule`. Its meta states its latent (64 channels a frame of 2048
+# samples), the waveform it decodes to (44.1 kHz stereo), its v-objective
+# schedule and the release's sampling defaults.
 
 load("./lib/elemwise.poem", "residual_add", _snake = "snake")
 load("./lib/mlp.poem", "gating", "glu")
@@ -141,7 +139,7 @@ def number_embedder(fourier_dim, cond_dim, max_value):
     pi x w)]` projected."""
     s = struct(
         freqs = weight([fourier_dim], dtype.f32),
-        proj = linear(2 * fourier_dim + 1, cond_dim, dtype.bf16, bias = True),
+        proj = linear(2 * fourier_dim + 1, cond_dim, bias = True),
     )
 
     def forward(s, x):
@@ -159,14 +157,14 @@ def dit_layer(c, dt):
     kv_w = c.kv_heads * hd
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        pre_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        pre_norm = layernorm(dim, eps = c.eps),
         self_qkv = linear(dim, 3 * dim, dt),
         self_out = linear(dim, dim, dt),
-        cross_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        cross_norm = layernorm(dim, eps = c.eps),
         cross_q = linear(dim, dim, dt),
         cross_kv = linear(c.cond_dim, 2 * kv_w, dt),
         cross_out = linear(dim, dim, dt),
-        ff_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        ff_norm = layernorm(dim, eps = c.eps),
         ff1 = linear(dim, 2 * c.ffn, dt, bias = True),
         ff2 = linear(c.ffn, dim, dt, bias = True),
     )
@@ -222,17 +220,17 @@ def dit_backbone(c, dt):
         sec_start = number_embedder(c.fourier_dim, c.cond_dim, c.seconds_max),
         sec_total = number_embedder(c.fourier_dim, c.cond_dim, c.seconds_max),
         t_freqs = weight([c.fourier_dim], dtype.f32),
-        t_fc1 = linear(2 * c.fourier_dim, c.dim, dtype.bf16, bias = True),
-        t_fc2 = linear(c.dim, c.dim, dtype.bf16, bias = True),
-        cond_fc1 = linear(c.cond_dim, c.cond_dim, dtype.bf16),
-        cond_fc2 = linear(c.cond_dim, c.cond_dim, dtype.bf16),
-        global_fc1 = linear(2 * c.cond_dim, c.dim, dtype.bf16),
-        global_fc2 = linear(c.dim, c.dim, dtype.bf16),
-        pre_conv = linear(c.latent_dim, c.latent_dim, dtype.bf16),
-        post_conv = linear(c.latent_dim, c.latent_dim, dtype.bf16),
-        project_in = linear(c.latent_dim, c.dim, dtype.bf16),
+        t_fc1 = linear(2 * c.fourier_dim, c.dim, bias = True),
+        t_fc2 = linear(c.dim, c.dim, bias = True),
+        cond_fc1 = linear(c.cond_dim, c.cond_dim),
+        cond_fc2 = linear(c.cond_dim, c.cond_dim),
+        global_fc1 = linear(2 * c.cond_dim, c.dim),
+        global_fc2 = linear(c.dim, c.dim),
+        pre_conv = linear(c.latent_dim, c.latent_dim),
+        post_conv = linear(c.latent_dim, c.latent_dim),
+        project_in = linear(c.latent_dim, c.dim),
         layers = [dit_layer(c, dt) for _ in range(c.layers)],
-        project_out = linear(c.dim, c.latent_dim, dtype.bf16),
+        project_out = linear(c.dim, c.latent_dim),
     )
 
     def forward(s, arm):
@@ -293,8 +291,6 @@ def dit_backbone(c, dt):
 
 def stable_audio(c):
     """The model of dimensions `c`."""
-    # The weights stating no dtype the deployment's precisions hold; its kv
-    # rows are kept at its kv dtype.
     dt = None
     s = struct(
         te = t5_encoder(c.t5_vocab, c.cond_dim, c.t5_heads, c.t5_head_dim, c.t5_inter, c.t5_layers, c.t5_buckets, c.prompt_tokens, c.t5_eps, gated = False),

@@ -214,3 +214,11 @@ def checkpoints(b, s, m):
     b.passes_over("te.")
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
     return checkpoints_of(config(**m.args))
+
+def precisions(target, m):
+    """What of the family is stored otherwise than an import stores it."""
+    # What a release leaves wide in its blocks and encoder: [klein] its text
+    # encoder, [dev] the text's own attention.
+    if not config(**m.args).te_qk_norm:
+        return {"te.proj.**": compute(target), "dit.double.*.txt.attn.**": compute(target)}
+    return {"te.**": compute(target)}

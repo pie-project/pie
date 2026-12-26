@@ -83,3 +83,13 @@ def checkpoints(b, s, m):
         })),
         extra = read,
     )]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": dtype.bf16,
+        "head": dtype.bf16,
+        "layers.*.attn.indexer.weights_proj": dtype.bf16,
+        "layers.*.attn.kv_b_proj": dtype.bf16,
+        "layers.*.mlp.router": dtype.bf16,
+    }

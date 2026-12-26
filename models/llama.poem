@@ -1,15 +1,12 @@
-# The Llama family as a program: `model(size)` is Llama 1, Llama 2, Mistral
-# 7B or Mixtral of a size (`SIZES`), `llama(c)` the model of dimensions `c`.
+# The Llama family as a program: `model(size)` is Llama 1, Llama 2, Mistral 7B
+# or Mixtral of a size (`SIZES`), `llama(c)` the model of dimensions `c`.
 # Llama 1, Llama 2 and Mistral 7B are one graph, Mixtral that graph with
 # routed MLPs: pre-RMSNorm grouped-query attention over plain RoPE (over a
-# sliding window where `c.window` states one, as Mistral 7B v0.1's), a
-# SwiGLU MLP (softmax-routed SwiGLU experts where `c.experts` states them)
-# and an untied LM head, read from Hugging Face safetensors by
-# `importers/llama.poem`. Its weights state no dtype: the deployment's
-# precisions hold them. Its kv rows are kept at the `kv_dtype` it is given,
-# else at the deployment's kv dtype. A deployment importing its weights to
-# one dtype (its `weights` knob) keeps the table and the head at that
-# dtype's compute dtype: `precisions(target)`.
+# sliding window where `c.window` states one, as Mistral 7B v0.1's), a SwiGLU
+# MLP (softmax-routed SwiGLU experts where `c.experts` states them) and an
+# untied LM head, read from Hugging Face safetensors by
+# `importers/llama.poem`. Its kv rows are kept at the `kv_dtype` it is given,
+# else at the deployment's kv dtype.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -81,17 +78,14 @@ def routed_mlp(c, experts):
         c.inter,
         experts,
         min(c.top_k, experts),
-        None,
         score = routing.softmax(),
-        group = "experts",
-        router_group = "router",
     )
 
 def decoder_layer(c, experts):
     kv = state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))
     window = getattr(c, "window", None)
     attn = (
-        attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, None, kv, c.theta, eps = c.eps)
+        attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, kv, c.theta, eps = c.eps)
         if window == None
         else sliding_attention(c, kv)
     )
@@ -118,8 +112,8 @@ def llama(c, layers = None, experts = None):
     routed = getattr(c, "experts", None) != None
     experts = (experts or c.experts) if routed else None
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(c, experts) for _ in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tokenizer = getattr(c, "tokenizer", None) or LLAMA_TOKENIZER,
@@ -133,18 +127,9 @@ def llama(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`: the table, the head and a router at the target's
-    # compute dtype.
-    def precisions(target):
-        held = {"table": compute(target), "head": compute(target)}
-        if routed:
-            held["router"] = compute(target)
-        return held
-
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c),
     )
 

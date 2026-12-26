@@ -339,3 +339,14 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, c, struct(experts = cuts_experts(m), table = "engram_base_vocab" in m.args)),
         ),
     ]
+
+def precisions(target, m):
+    """What of the family is stored otherwise than an import stores it."""
+    rules = {"embed": target, "head": target}
+    if target == dtype.u4g64 and m.args.get("size") == "preview":
+        # The preview's 4-bit conversion holds its experts in 2 bits.
+        c = config(**m.args)
+        for l in range(c.dense_layers, c.layers):
+            for name in ["gate_up", "down"]:
+                rules["layers.{}.mlp.{}".format(l, name)] = dtype.u2g64
+    return rules

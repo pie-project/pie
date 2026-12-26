@@ -110,9 +110,9 @@ def codec_decoder(c):
 
 def codec_quantizer(c):
     s = struct(
-        books = [embed(c.codec_book, c.codec_dim, dtype.bf16) for _ in range(c.codebooks)],
-        proj_out = [linear(c.codec_dim, c.codec_proj, dtype.bf16, bias = True) for _ in range(c.codebooks)],
-        fc2 = linear(c.codec_proj, c.codec_latent, dtype.bf16, bias = True),
+        books = [embed(c.codec_book, c.codec_dim) for _ in range(c.codebooks)],
+        proj_out = [linear(c.codec_dim, c.codec_proj, bias = True) for _ in range(c.codebooks)],
+        fc2 = linear(c.codec_proj, c.codec_latent, bias = True),
     )
 
     def forward(s, arm):
@@ -167,11 +167,11 @@ def omnivoice(c):
         tokenizer = TOKENIZER,
         codec_dec = codec_decoder(c),
         codec_q = codec_quantizer(c),
-        text_embed = embed(c.vocab, c.hidden, dtype.bf16),
-        audio_embed = embed(audio_total, c.hidden, dtype.bf16),
+        text_embed = embed(c.vocab, c.hidden),
+        audio_embed = embed(audio_total, c.hidden),
         layers = [qwen3_bidir_layer(c) for _ in range(c.layers)],
         norm = rmsnorm(c.hidden, eps = c.eps),
-        audio_heads = linear(c.hidden, audio_total, dtype.bf16),
+        audio_heads = linear(c.hidden, audio_total),
     )
 
     def forward(s, inputs):

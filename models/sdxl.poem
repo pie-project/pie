@@ -6,14 +6,13 @@
 # epsilon-prediction DDPM schedule (scaled-linear betas, timesteps spaced
 # `leading`) as a flow the guest steps (`epsilon_sigmas`; its `denoise` reads
 # out the velocity of the noise it predicts). A prompt is both encoders'
-# penultimate rows side by side, padded to 77 tokens, and bigG's projected
-# end of text pooled (`meta["conditions"]`); its denoiser reads the picture's
-# `image_size` for its time ids. Its UNet's and text encoders' projections and tables are the group `proj`,
-# held at the deployment's precision; its convolutions and the VAE state their
-# own dtypes. Read from a diffusers pipeline or a bare UNet.
+# penultimate rows side by side, padded to 77 tokens, and bigG's projected end
+# of text pooled (`meta["conditions"]`); its denoiser reads the picture's
+# `image_size` for its time ids. Read from a diffusers pipeline or a bare
+# UNet.
 
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "scaled_linear_betas")
-load("./lib/sizes.poem", "default_voxels", "sized", "published")
+load("./lib/sizes.poem", "dtype_named", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "unet", "unet_grid")
@@ -199,4 +198,4 @@ def config(size = "base_1p0", kv_dtype = None, **overrides):
 def model(size = "base_1p0", kv_dtype = None, **overrides):
     """Stable Diffusion XL of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return sdxl(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return sdxl(config(size = size, **overrides), kv = dtype_named(kv_dtype or "bf16"))

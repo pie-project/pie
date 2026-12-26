@@ -4,9 +4,7 @@
 # relative-position bucket bias (layer 0's shared by every layer, or each
 # layer its own).
 #
-# Their projections are the group `proj` and state no dtype: the
-# deployment's precisions hold them. Each field is named as the importers
-# read it.
+# Each field is named as the importers read it.
 
 load("//lib/elemwise.poem", "relu", "residual_add")
 load("//lib/mlp.poem", "gating", "glu", "quick_gelu")
@@ -27,13 +25,13 @@ def clip_layer(hidden, heads, head_dim, inter, eps, kv, quick = True):
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         norm1 = layernorm(hidden, eps = eps),
-        q = linear(hidden, hidden, group = "proj", bias = True),
-        k = linear(hidden, hidden, group = "proj", bias = True),
-        v = linear(hidden, hidden, group = "proj", bias = True),
-        o = linear(hidden, hidden, group = "proj", bias = True),
+        q = linear(hidden, hidden, bias = True),
+        k = linear(hidden, hidden, bias = True),
+        v = linear(hidden, hidden, bias = True),
+        o = linear(hidden, hidden, bias = True),
         norm2 = layernorm(hidden, eps = eps),
-        fc1 = linear(hidden, inter, group = "proj", bias = True),
-        fc2 = linear(inter, hidden, group = "proj", bias = True),
+        fc1 = linear(hidden, inter, bias = True),
+        fc2 = linear(inter, hidden, bias = True),
         kv = state([tokens, 2, heads, head_dim], kv),
     )
 
@@ -59,11 +57,9 @@ def clip_encoder(
         kv,
         quick = True,
         with_proj = False,
-        embed_dtype = None,
         readout = "hidden",
         most = None):
-    """CLIP text encoder (`clip_layer`). Its token table is of the group
-    `proj`, or held at `embed_dtype` where given; `with_proj` adds the
+    """CLIP text encoder (`clip_layer`). `with_proj` adds the
     unbiased `text_proj`. What it outputs, as `readout` names:
     `"hidden"`, the final norm's rows; `"joined"`, the penultimate layer's
     rows beside the final rows projected, as `hidden`; `"split"`, the
@@ -72,11 +68,11 @@ def clip_encoder(
     given, states the length of its pass (the prompt it is handed, cut or
     padded, at most its position table)."""
     s = struct(
-        embed = embed(vocab, hidden, embed_dtype) if embed_dtype != None else embed(vocab, hidden, group = "proj"),
-        pos_embed = weight([max_pos, hidden], dtype.bf16),
+        embed = embed(vocab, hidden),
+        pos_embed = weight([max_pos, hidden]),
         layers = [clip_layer(hidden, heads, head_dim, inter, eps, kv, quick) for _ in range(layers)],
         final_norm = layernorm(hidden, eps = eps),
-        text_proj = linear(hidden, hidden, group = "proj") if with_proj else None,
+        text_proj = linear(hidden, hidden) if with_proj else None,
     )
 
     def forward(s, arm):
@@ -112,16 +108,16 @@ def t5_layer(hidden, heads, head_dim, inter, max_tokens, eps, buckets = None, ma
     inner = heads * head_dim
     s = struct(
         attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, inner, group = "proj"),
-        k = linear(hidden, inner, group = "proj"),
-        v = linear(hidden, inner, group = "proj"),
-        o = linear(inner, hidden, group = "proj"),
+        q = linear(hidden, inner),
+        k = linear(hidden, inner),
+        v = linear(hidden, inner),
+        o = linear(inner, hidden),
         rel_bias = weight([buckets, heads]) if buckets != None else None,
         ffn_norm = rmsnorm(hidden, eps = eps),
-        wi_0 = linear(hidden, inter, group = "proj") if gated else None,
-        wi_1 = linear(hidden, inter, group = "proj") if gated else None,
-        wi = None if gated else linear(hidden, inter, group = "proj"),
-        wo = linear(inter, hidden, group = "proj"),
+        wi_0 = linear(hidden, inter) if gated else None,
+        wi_1 = linear(hidden, inter) if gated else None,
+        wi = None if gated else linear(hidden, inter),
+        wo = linear(inter, hidden),
     )
 
     def forward(s, y, arm, rows, table = None):
@@ -139,14 +135,13 @@ def t5_layer(hidden, heads, head_dim, inter, max_tokens, eps, buckets = None, ma
 
     return module(s, forward)
 
-def t5_encoder(vocab, hidden, heads, head_dim, inter, layers, buckets, max_tokens, eps, per_layer = False, embed_dtype = None, gated = True):
+def t5_encoder(vocab, hidden, heads, head_dim, inter, layers, buckets, max_tokens, eps, per_layer = False, gated = True):
     """T5 text encoder (`t5_layer`) outputting its final norm's rows as
     `hidden`: layer 0's bias table (`s.rel_bias`, out to 128 tokens) shared
-    by every layer, or each layer's own where `per_layer` (UMT5). Its token
-    table is of the group `proj`, or held at `embed_dtype` where given; its
+    by every layer, or each layer's own where `per_layer` (UMT5). Its
     FFNs are T5 v1.1's GeGLU, or T5 v1.0's ReLU where not `gated`."""
     s = struct(
-        embed = embed(vocab, hidden, embed_dtype) if embed_dtype != None else embed(vocab, hidden, group = "proj"),
+        embed = embed(vocab, hidden),
         rel_bias = None if per_layer else weight([buckets, heads]),
         layers = [
             t5_layer(hidden, heads, head_dim, inter, max_tokens, eps, buckets = buckets if per_layer else None, gated = gated)

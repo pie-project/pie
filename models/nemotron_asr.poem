@@ -12,10 +12,6 @@
 # default prompt (`c.prompt`, its auto-detection) as `linear_1` over `h`
 # plus that prompt's column of `linear_1` beside its bias. Three readings:
 # `audio.conv` over a clip's log-mel, `audio.encode` and `decode`.
-#
-# The conformer projections are the group `proj`; the subsampler's and the
-# encoder's own projections and the prediction network `dense`, which an
-# import to a quantized target keeps at the compute dtype.
 
 load(
     "./lib/conformer.poem",
@@ -47,10 +43,10 @@ def prompt_projector(c):
     if c.prompt < 0 or c.prompt >= c.prompts:
         fail("the prompt {} is none of the {} prompts".format(c.prompt, c.prompts))
     s = struct(
-        linear_1 = linear(c.enc_dim, c.prompt_ffn, group = "dense"),
+        linear_1 = linear(c.enc_dim, c.prompt_ffn),
         bias_1 = weight([c.prompt_ffn], dtype.f32),
         prompt_1 = weight([c.prompt_ffn], dtype.f32),
-        linear_2 = linear(c.prompt_ffn, c.enc_dim, bias = True, group = "dense"),
+        linear_2 = linear(c.prompt_ffn, c.enc_dim, bias = True),
     )
 
     def forward(s, y):
@@ -78,16 +74,13 @@ def nemotron_asr(c):
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     # The release's log-mel, not normalized; its greedy RNN-T reading of the
     # joint: the blank and at most `max_symbols_per_step` tokens a frame.
     meta = {
         "audio": nemo_hearing(c.mels, normalized = False, causal = True, seconds = c.largest),
         "transducer": {"blank": c.vocab - 1, "max_symbols": 10},
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

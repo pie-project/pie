@@ -10,11 +10,6 @@
 # `c.pooling` states, then L2-normalized) and, where served, BGE-M3's
 # multi-vector `"colbert"` rows (the part `colbert`) and sparse
 # `"lexical_weights"` (the part `sparse`), each part a size names in `c.parts`.
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection of the encoder; `table` the token table and
-# `head` the heads beside it (the classifier, ColBERT's and the sparse
-# projection), at the compute dtype whatever an import's target.
 
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
@@ -55,10 +50,10 @@ def bidirectional_attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        k = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        v = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        o = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        q = linear(c.hidden, c.hidden, bias = True),
+        k = linear(c.hidden, c.hidden, bias = True),
+        v = linear(c.hidden, c.hidden, bias = True),
+        o = linear(c.hidden, c.hidden, bias = True),
         kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
     )
 
@@ -75,10 +70,10 @@ def bidirectional_attention(c):
 def encoder_layer(c):
     s = struct(
         attn = bidirectional_attention(c),
-        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
-        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
-        ffn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        attn_norm = layernorm(c.hidden, eps = c.eps),
+        fc1 = linear(c.hidden, c.inter, bias = True),
+        fc2 = linear(c.inter, c.hidden, bias = True),
+        ffn_norm = layernorm(c.hidden, eps = c.eps),
     )
 
     def forward(s, y, inputs):
@@ -90,8 +85,8 @@ def encoder_layer(c):
 
 def classification_head(hidden, labels):
     s = struct(
-        dense = linear(hidden, hidden, bias = True, group = "head"),
-        out_proj = linear(hidden, labels, bias = True, group = "head"),
+        dense = linear(hidden, hidden, bias = True),
+        out_proj = linear(hidden, labels, bias = True),
     )
 
     def forward(s, x):
@@ -109,17 +104,17 @@ def xlm_roberta(c, layers = None):
     labels = getattr(c, "labels", None)
     heads = [p for p in getattr(c, "parts", []) if p in ["colbert", "sparse"]] if labels == None else []
     fields = dict(
-        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        word_embed = embed(c.vocab, c.hidden),
         pos_embed = weight([pos_len, c.hidden]),
         tok_type_bias = weight([c.hidden]),
-        emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        emb_norm = layernorm(c.hidden, eps = c.eps),
         layers = [encoder_layer(c) for _ in range(layers)],
         classifier = classification_head(c.hidden, labels) if labels != None else None,
     )
     if "colbert" in heads:
-        fields["colbert"] = linear(c.hidden, c.hidden, bias = True, group = "head")
+        fields["colbert"] = linear(c.hidden, c.hidden, bias = True)
     if "sparse" in heads:
-        fields["sparse"] = linear(c.hidden, 1, bias = True, group = "head")
+        fields["sparse"] = linear(c.hidden, 1, bias = True)
     fields["tokenizer"] = TOKENIZER if labels == None else RERANKER_TOKENIZER
     s = struct(**fields)
 
@@ -145,12 +140,6 @@ def xlm_roberta(c, layers = None):
         output("embeddings", pooled_embedding(y, inputs, c.pooling))
 
     # `head` only where a head is declared: a plain embedder has none.
-    has_head = labels != None or len(heads) > 0
-
-    def precisions(target):
-        if has_head:
-            return {"table": compute(target), "head": compute(target)}
-        return {"table": compute(target)}
 
     # The context it serves: the rows of its learned position table, which
     # are the tokens its release reads (its specials among them). Its
@@ -167,7 +156,6 @@ def xlm_roberta(c, layers = None):
         s,
         forward,
         parts = {p: p for p in heads},
-        precisions = precisions,
         meta = {"context": pos_len, "rerank": RERANK} if labels != None else {"context": pos_len},
         # An embedder pools each lane to one normalized vector, which is what
         # `/v1/embeddings` asks; a classifier reads out a score, which

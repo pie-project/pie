@@ -1,15 +1,11 @@
-# The MiMo-V2.6 family as a program: `def model(size, ...)` is the program
-# its arguments name (`-a size=pro`), `mimo2(c)` the model of dimensions `c`,
-# each size's in `SIZES`. GQA over heads laid 256
-# wide (the release's 192-wide query/key heads and 128-wide value heads
-# zero-padded by the attention prologue), full on `c.full` layers and over a
-# 128-token window with sinks on the rest; a dense SwiGLU on `c.dense`
-# layers, sigmoid-routed SwiGLU experts elsewhere. Its weights state no
-# dtype: the fused qkv and the dense MLPs (the group `proj`), the output
-# projections (`o_proj`), the routed experts (`experts`), the router
-# (`router`), the table (`table`) and the head (`head`) take the
-# deployment's precisions. Its kv rows are kept at the deployment's kv
-# dtype. A release is read onto it by importers/mimo2.poem.
+# The MiMo-V2.6 family as a program: `def model(size, ...)` is the program its
+# arguments name (`-a size=pro`), `mimo2(c)` the model of dimensions `c`, each
+# size's in `SIZES`. GQA over heads laid 256 wide (the release's 192-wide
+# query/key heads and 128-wide value heads zero-padded by the attention
+# prologue), full on `c.full` layers and over a 128-token window with sinks on
+# the rest; a dense SwiGLU on `c.dense` layers, sigmoid-routed SwiGLU experts
+# elsewhere. Its kv rows are kept at the deployment's kv dtype. A release is
+# read onto it by importers/mimo2.poem.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -44,8 +40,8 @@ def attention(c, is_full):
     q_qk = c.q_heads * c.qk_head_dim
     kv_kv = kv_heads * (c.qk_head_dim + c.v_head_dim)
     s = struct(
-        qkv = linear(c.hidden, q_qk + kv_kv, group = "proj"),
-        o_proj = lora(linear(c.q_heads * c.v_head_dim, c.hidden, group = "o_proj")),
+        qkv = linear(c.hidden, q_qk + kv_kv, dtype = c.dtype),
+        o_proj = lora(linear(c.q_heads * c.v_head_dim, c.hidden, dtype = c.dtype)),
         sinks = None if is_full else weight([c.q_heads]),
         # Keys and values, each head laid 256 wide; the split cutting them
         # out says the widths before the zeros.
@@ -73,14 +69,13 @@ def attention(c, is_full):
 def decoder_layer(l, c, is_full, experts, top_k):
     """Pre-norm decoder layer: padded GQA (LoRA-adapted) + dense or routed SwiGLU MLP."""
     mlp = (
-        swiglu(c.hidden, c.dense_inter, group = "proj")
+        swiglu(c.hidden, c.dense_inter, dtype = c.dtype)
         if l in c.dense
         else moe(
-            c.hidden, c.inter, experts, top_k, None,
-            score = routing.sigmoid(renormalize = True, scaling = 1.0),
+            c.hidden, c.inter, experts, top_k, score = routing.sigmoid(renormalize = True, scaling = 1.0),
             bias = True,
-            group = "experts",
-            router_group = "router",
+            dtype = c.experts_dtype,
+            router_dtype = c.dtype,
         )
     )
     s = struct(
@@ -104,8 +99,8 @@ def mimo2(c):
         fail("the output projection reads a padded head's first half, its values")
     top_k = min(c.top_k, c.experts)
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c, l in c.full, c.experts, top_k) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
@@ -122,9 +117,6 @@ def mimo2(c):
     return program(
         s,
         forward,
-        # Over the release's FP8 and its MXFP4 experts, e4m3 activations, as its
-        # config states (`activation_scheme: dynamic`).
-        acts = [dtype.e4m3g128a8, dtype.mxfp4a8],
         meta = published(c),
     )
 
@@ -186,15 +178,15 @@ SIZES = {
 # (`generation_config.json`).
 SAMPLING = {"top_p": 0.95}
 
-def config(size = "flash", layers = None, experts = None, **overrides):
+def config(size = "flash", layers = None, experts = None, dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("MiMo-V2.6", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING, **fields)
+    return sized("MiMo-V2.6", SIZES, size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, **fields)
 
-def model(size = "flash", layers = None, experts = None, **overrides):
+def model(size = "flash", layers = None, experts = None, dtype = None, experts_dtype = None, **overrides):
     """MiMo-V2.6 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts)."""
-    return mimo2(config(size = size, layers = layers, experts = experts, **overrides))
+    return mimo2(config(size = size, layers = layers, experts = experts, dtype = dtype, experts_dtype = experts_dtype, **overrides))

@@ -8,12 +8,8 @@
 # `self_cond_weights`, through a GeGLU and a norm). The model states no
 # schedule: how many steps, at what temperature, is the guest's.
 #
-# Its weights state no dtype: the deployment's precisions hold them, by group:
-# `proj` (attention and the dense MLP), `experts` and `router` (routed),
-# `selfcond` (the self-conditioning MLP), `table` (the embedding, at the
-# compute dtype under an import). Its kv rows are kept at the `kv_dtype` it
-# is given, else at the deployment's kv dtype. `importers/gemma4_diffusion.poem`
-# reads a release onto it.
+# Its kv rows are kept at the `kv_dtype` it is given, else at the deployment's
+# kv dtype. `importers/gemma4_diffusion.poem` reads a release onto it.
 
 load("./lib/attn.poem", "logit_softcap", _attend = "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -29,7 +25,7 @@ def self_conditioning(c):
     root = f32(sqrt(c.hidden))
     s = struct(
         pre_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = geglu(c.hidden, c.inter, group = "selfcond"),
+        mlp = geglu(c.hidden, c.inter),
     )
 
     def forward(s, y, embed, inputs, denoise):
@@ -57,10 +53,10 @@ def attention(c, is_global, kv):
     q_w = c.q_heads * head_dim
     kv_w = kv_heads * head_dim
     s = struct(
-        q = linear(c.hidden, q_w, group = "proj"),
-        k = linear(c.hidden, kv_w, group = "proj"),
-        v = linear(c.hidden, kv_w, group = "proj"),
-        o = linear(q_w, c.hidden, group = "proj"),
+        q = linear(c.hidden, q_w),
+        k = linear(c.hidden, kv_w),
+        v = linear(c.hidden, kv_w),
+        o = linear(q_w, c.hidden),
         q_norm = rmsnorm_head(head_dim, eps = c.norm_eps),
         k_norm = rmsnorm_head(head_dim, eps = c.norm_eps),
         kv = kv,
@@ -98,14 +94,14 @@ def moe(c, experts):
     mi = c.moe_inter
     s = struct(
         router_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        router = linear(c.hidden, experts, group = "router"),
+        router = linear(c.hidden, experts),
         per_expert_scale = weight([experts]),
         pre_ffw_norm_2 = rmsnorm(c.hidden, eps = c.norm_eps),
         post_ffw_norm_1 = rmsnorm(c.hidden, eps = c.norm_eps),
         post_ffw_norm_2 = rmsnorm(c.hidden, eps = c.norm_eps),
-        gate = expert_bank(experts, mi, c.hidden, group = "experts"),
-        up = expert_bank(experts, mi, c.hidden, group = "experts"),
-        down = expert_bank(experts, c.hidden, mi, group = "experts"),
+        gate = expert_bank(experts, mi, c.hidden),
+        up = expert_bank(experts, mi, c.hidden),
+        down = expert_bank(experts, c.hidden, mi),
     )
 
     def forward(s, y, dense_out):
@@ -137,7 +133,7 @@ def decoder_layer(c, is_global, experts, kv):
         attn = attention(c, is_global, kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = geglu(c.hidden, c.inter, group = "proj"),
+        mlp = geglu(c.hidden, c.inter),
         moe = moe(c, experts),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         scalar = weight([1]),
@@ -167,7 +163,7 @@ def diffusion_gemma(c):
         return state([tokens, 2, c.kv_heads, c.head_dim], kv)
 
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         self_cond = self_conditioning(c),
         layers = [
             decoder_layer(c, full_at(l), c.experts, kv_state(full_at(l)))
@@ -192,18 +188,9 @@ def diffusion_gemma(c):
         logits = logit_softcap(ops.linear.lm_head(x, s.embed), c.softcap)
         output("logits", logits)
 
-    # Imported to `target`: the embedding at the compute dtype, the router
-    # 8-bit under 4-bit codes.
-    def precisions(target):
-        return {
-            "table": compute(target),
-            "router": dtype.u8g64 if target == dtype.u4g64 else target,
-        }
-
     return program(
         s,
         forward,
-        precisions = precisions,
     )
 
 SIZES = {

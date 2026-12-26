@@ -1,13 +1,11 @@
 # The Mistral 3 family as a program: `model(size)` is Mistral 3 of a size
-# (`SIZES`), `mistral3(c)` the model of dimensions `c`. Pre-norm
-# grouped-query attention (every layer full, or one in `c.full_every` full and
-# the rest over a `c.window`-row sliding window), a residual single-request
-# LoRA beside it, a SwiGLU MLP and an untied head; and, where `c.vision`
-# states one, Pixtral's 2D-RoPE vision tower with Mistral 3's 2x2 patch
-# merger and GELU projector: the part `vision`. Read from Hugging Face
-# safetensors by `importers/mistral3.poem`. Its weights state no dtype: the
-# deployment's precisions hold them, the table, the head and the tower at the
-# compute dtype of the target a deployment imports to (`precisions(target)`).
+# (`SIZES`), `mistral3(c)` the model of dimensions `c`. Pre-norm grouped-query
+# attention (every layer full, or one in `c.full_every` full and the rest over
+# a `c.window`-row sliding window), a residual single-request LoRA beside it,
+# a SwiGLU MLP and an untied head; and, where `c.vision` states one, Pixtral's
+# 2D-RoPE vision tower with Mistral 3's 2x2 patch merger and GELU projector:
+# the part `vision`. Read from Hugging Face safetensors by
+# `importers/mistral3.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -98,8 +96,8 @@ def mistral3(c):
     window = getattr(c, "window", None)
     full_at = lambda l: window == None or l % c.full_every == 0
     fields = dict(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(c, full_at(l)) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = TOKENIZER,
@@ -122,18 +120,11 @@ def mistral3(c):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    def precisions(target):
-        held = {"table": compute(target), "head": compute(target)}
-        if t != None:
-            held["tower"] = compute(target)
-        return held
-
     return program(
         s,
         forward,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
-        precisions = precisions,
         meta = published(c),
     )
 

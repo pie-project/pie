@@ -1,12 +1,10 @@
 # Moondream 2 (`vikhyatk/moondream2`) as a family: `def model(size, ...)` is
-# the program its arguments name (`-a size=2b`), `moondream2(c)` the model
-# of dimensions `c`. A SigLIP vision encoder with a 2-layer GELU projection
-# MLP (the part `vision`) feeds a Phi-1.5 parallel-block decoder with
-# partial RoPE, fused QKV and a biased LM head. Its weights state no dtype:
-# the deployment's precisions hold them; imported to a target, the table,
-# the head and the tower stay at the compute dtype. Its kv rows are kept at
-# the `kv_dtype` it is given, else at the deployment's kv dtype. A release
-# is read onto it by `importers/moondream2.poem`.
+# the program its arguments name (`-a size=2b`), `moondream2(c)` the model of
+# dimensions `c`. A SigLIP vision encoder with a 2-layer GELU projection MLP
+# (the part `vision`) feeds a Phi-1.5 parallel-block decoder with partial
+# RoPE, fused QKV and a biased LM head. Its kv rows are kept at the `kv_dtype`
+# it is given, else at the deployment's kv dtype. A release is read onto it by
+# `importers/moondream2.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
@@ -52,11 +50,11 @@ def vision_block(th, ti, heads, eps):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(th, eps = eps),
-        qkv = linear(th, 3 * th, bias = True, group = "tower"),
-        proj = linear(th, th, bias = True, group = "tower"),
+        qkv = linear(th, 3 * th, bias = True),
+        proj = linear(th, th, bias = True),
         ln2 = layernorm(th, eps = eps),
-        fc1 = linear(th, ti, bias = True, group = "tower"),
-        fc2 = linear(ti, th, bias = True, group = "tower"),
+        fc1 = linear(th, ti, bias = True),
+        fc2 = linear(ti, th, bias = True),
     )
 
     def forward(s, y, segments):
@@ -110,12 +108,12 @@ def vision_tower(v, out_dim):
     patch_w = 3 * v.patch * v.patch
     positions = v.grid_side * v.grid_side
     s = struct(
-        patch_emb = linear(patch_w, th, bias = True, group = "tower"),
+        patch_emb = linear(patch_w, th, bias = True),
         pos_emb = weight([positions, th]),
         blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
         post_ln = layernorm(th, eps = v.eps),
-        proj_fc1 = linear(2 * th, v.proj_inner, bias = True, group = "tower"),
-        proj_fc2 = linear(v.proj_inner, out_dim, bias = True, group = "tower"),
+        proj_fc1 = linear(2 * th, v.proj_inner, bias = True),
+        proj_fc2 = linear(v.proj_inner, out_dim, bias = True),
     )
 
     def forward(s, inputs):
@@ -221,7 +219,7 @@ def places(r):
 
 def region(c):
     r = c.region
-    linear_r = lambda i, o: linear(i, o, bias = True, group = "region")
+    linear_r = lambda i, o: linear(i, o, bias = True)
     s = struct(
         coord_features = weight([r.coord_feat // 2]),
         coord_encoder = linear_r(r.coord_feat, c.hidden),
@@ -257,10 +255,10 @@ def moondream2(c):
     """The Moondream 2 model of dimensions `c`, its vision tower the part
     `vision`."""
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [phi_layer(c) for _ in range(c.layers)],
         post_ln = layernorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, bias = True, group = "head"),
+        head = linear(c.hidden, c.vocab, bias = True),
         tower = vision_tower(c.vision, c.hidden),
         region = region(c),
         tokenizer = TOKENIZER,
@@ -291,17 +289,11 @@ def moondream2(c):
             output("coord", coords)
             output("size", sizes)
 
-    # Imported to `target`: the decoder's projections at the target; the
-    # table, the head and the tower at the compute dtype.
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target), "tower": compute(target), "region": compute(target)}
-
     return program(
         s,
         forward,
         parts = {"vision": "tower", "region": "region"},
         media = {"vision": image(c.vision)},
-        precisions = precisions,
         meta = published(c, {"places": places(c.region)}),
     )
 

@@ -3,10 +3,8 @@
 # transformer: its whole stack (pre-norm layers of full grouped-query
 # attention, rotated in full, and a SwiGLU MLP) runs `c.passes` times over
 # shared weights, each pass with keys and values of its own, and the final
-# norm closes each pass: the second pass reads the first's normed output,
-# the head the last's. Its weights state no dtype: the deployment's
-# precisions hold them; its kv rows are kept at the `kv_dtype` it is given,
-# else at the deployment's kv dtype. Read from Transformers' safetensors by
+# norm closes each pass: the second pass reads the first's normed output, the
+# head the last's. Read from Transformers' safetensors by
 # `importers/nanbeige4.poem`; a miniature (`layers`) reads the first layers of
 # the whole model's checkpoint.
 
@@ -44,10 +42,10 @@ def attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(c.hidden, c.q_heads * hd, group = "proj"),
-        k = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        v = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        o = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        q = linear(c.hidden, c.q_heads * hd),
+        k = linear(c.hidden, c.kv_heads * hd),
+        v = linear(c.hidden, c.kv_heads * hd),
+        o = linear(c.q_heads * hd, c.hidden),
         # A pass's keys and values, two planes of its kv heads a token.
         kv = [state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)) for _ in range(c.passes)],
     )
@@ -66,7 +64,7 @@ def layer(c):
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
         attn = attention(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        mlp = swiglu(c.hidden, c.inter, group = "proj"),
+        mlp = swiglu(c.hidden, c.inter),
     )
 
     def forward(s, y, inputs, positions, p):
@@ -79,10 +77,10 @@ def layer(c):
 def nanbeige4(c):
     """The Nanbeige 4 model of dimensions `c`; the head untied."""
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        head = linear(c.hidden, c.vocab),
         tokenizer = TOKENIZER,
     )
 

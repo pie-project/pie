@@ -8,6 +8,7 @@ load("../models/lfm2_moe.poem", "config")
 load("./lib/codec.poem", "cuts_experts", "notes_leaf", "read_expr", "read_tensor", "squeezed", "told")
 load("./lib/gguf.poem", "dense", "gguf", "projected", "read_decoder", "routed")
 load("./lib/rope.poem", "turns_at")
+load("./lib/stored.poem", "at_least_8_bits")
 
 def read_bank(b, w, names):
     """A routed bank from each expert's plane, stacked on its leading axis."""
@@ -111,3 +112,7 @@ def checkpoints(b, s, m):
         gguf("lfm2", lambda b, s: read_gguf(b, s, False), states = states),
         gguf("lfm2moe", lambda b, s: read_gguf(b, s, cuts_experts(m)), states = states),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"embed": at_least_8_bits(target)}

@@ -7,10 +7,16 @@ def amended(c, **fields):
     stated.update(fields)
     return struct(**stated)
 
-def sized(family, sizes, size, layers = None, kv_dtype = None, overrides = {}, **fields):
+def dtype_named(word):
+    """The dtype or precision `word` names (`"e4m3"`), `None` where none."""
+    return getattr(dtype, word) if word != None else None
+
+def sized(family, sizes, size, layers = None, kv_dtype = None, dtype = None, experts_dtype = None, overrides = {}, **fields):
     """The dimensions of `family`'s size `size` (a key of `sizes`), `layers`
     deep where given, its kv rows at the dtype `kv_dtype` names (`"e4m3"`)
-    where given, each of `overrides` (a family's arguments named for a field
+    where given, its products computed in the precision `dtype` names
+    (`"e4m3tile128a8"`) and its routed experts' in `experts_dtype`'s where
+    given, each of `overrides` (a family's arguments named for a field
     of the size: `hidden = 256`) stated over the field it names, and
     `fields` stated over them; a size `sizes` has not fails, naming those it
     has, and an override naming no field of it, or of another type, fails
@@ -30,8 +36,8 @@ def sized(family, sizes, size, layers = None, kv_dtype = None, overrides = {}, *
             fail("{} `{}` is {} layers deep: a cut keeps 1 to {}, not {}".format(family, size, c.layers, c.layers, layers))
         fields["layers"] = layers
     if kv_dtype != None:
-        fields["kv"] = getattr(dtype, kv_dtype)
-    return amended(c, **fields) if fields else c
+        fields["kv"] = dtype_named(kv_dtype)
+    return amended(c, dtype = dtype_named(dtype), experts_dtype = dtype_named(experts_dtype), **fields)
 
 def published(c, meta = {}):
     """What a program of `c` publishes of itself (`program(..., meta = ...)`):

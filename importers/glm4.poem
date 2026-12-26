@@ -65,3 +65,11 @@ def checkpoints(b, s, m):
         })),
         extra = read,
     )]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    ends = compute(target) if target == dtype.nvfp4 else target
+    return {
+        "embed": ends,
+        "head": ends,
+    }

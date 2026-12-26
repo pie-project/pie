@@ -28,7 +28,7 @@ use starlark::values::list::{AllocList, ListRef, UnpackList};
 
 use crate::star::media::{Image, Media};
 
-use crate::args::KV_DTYPE;
+use crate::args::{DTYPES, EXPERTS_DTYPE, KV_DTYPE};
 use crate::star::formats::PartReads;
 use crate::star::module::Stage;
 use crate::star::package::Evaluated;
@@ -66,13 +66,6 @@ pub(crate) struct ModelGen<V> {
     /// The fields of its state its drafting heads are (`["mtp"]`): what
     /// they hold alone no trunk layer reads.
     pub(crate) drafting: V,
-    /// `precisions(target)`: the dtype each group of weights is imported
-    /// to where a deployment imports them to `target`, or `None`.
-    pub(crate) precisions: V,
-    /// How it computes over the dtypes it stores: a list of acted
-    /// precisions (`dtype.e4m3tile128a8`), each a stored dtype and the
-    /// quantization of the activations a product over it reads.
-    pub(crate) acts: V,
     /// What it publishes of itself to its guests (`{"latent": {"channels":
     /// 32}}`): a dict of plain values the host passes on as JSON, unread.
     pub(crate) meta: V,
@@ -101,8 +94,6 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             media: self.media.freeze(freezer)?,
             exclusive: self.exclusive.freeze(freezer)?,
             drafting: self.drafting.freeze(freezer)?,
-            precisions: self.precisions.freeze(freezer)?,
-            acts: self.acts.freeze(freezer)?,
             meta: self.meta.freeze(freezer)?,
             args: self.args.freeze(freezer)?,
         })
@@ -127,8 +118,6 @@ where
             "media" => Some(self.media.to_value()),
             "exclusive" => Some(self.exclusive.to_value()),
             "drafting" => Some(self.drafting.to_value()),
-            "precisions" => Some(self.precisions.to_value()),
-            "acts" => Some(self.acts.to_value()),
             "meta" => Some(self.meta.to_value()),
             "args" => Some(self.args.to_value()),
             _ => None,
@@ -137,7 +126,6 @@ where
 
     fn dir_attr(&self) -> Vec<String> {
         vec![
-            "acts".into(),
             "args".into(),
             "checkpoints".into(),
             "compute".into(),
@@ -148,7 +136,6 @@ where
             "media".into(),
             "meta".into(),
             "parts".into(),
-            "precisions".into(),
             "state".into(),
         ]
     }
@@ -166,10 +153,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// each part's media by the part's name (`{"vision":
     /// media.image(...)}`); `drafting`, the fields of its state (a path to
     /// one below a field, as a part's) its drafting heads are (`["mtp"]`),
-    /// whose weights and states no trunk layer reads; `acts`,
-    /// how it computes over the dtypes it stores (`[dtype.e4m3tile128a8]`:
-    /// a product over block-FP8 codes reads e4m3 activations in 1x128
-    /// blocks), which a checkpoint served as stored takes; `meta`, what it
+    /// whose weights and states no trunk layer reads; `meta`, what it
     /// publishes of itself to its guests (`{"latent": {"channels": 32}}`), a
     /// dict of bools, ints, floats, strings, `None`, and lists and dicts of
     /// them, which the host passes on as JSON, unread. A program's entry
@@ -184,8 +168,6 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] media: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] drafting: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] precisions: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] meta: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
@@ -263,18 +245,6 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
                 checkpoints.get_type()
             );
         }
-        let precisions = precisions.into_option().unwrap_or_else(Value::new_none);
-        if !precisions.is_none() && !callable(precisions) {
-            anyhow::bail!(
-                "`program(..., precisions = ...)`: `precisions` is a function of the dtype a \
-                 deployment imports to, not {}",
-                precisions.get_type()
-            );
-        }
-        let acts = acts
-            .into_option()
-            .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
-        acts_of(acts)?;
         let meta = meta
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
@@ -289,8 +259,6 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             media,
             exclusive,
             drafting,
-            precisions,
-            acts,
             meta,
             args: Value::new_none(),
         }))
@@ -803,11 +771,11 @@ pub struct Program {
     built: Args,
     /// The `checkpoints(b, s, m)` of the importer that reads a release onto
     /// it ([`importer_at`]), where there is one.
-    importer: Option<OwnedFrozenValue>,
+    importer: Option<Importer>,
     /// The file that importer was read from.
     importer_file: Option<std::path::PathBuf>,
-    /// Whether its entry's `model(...)` takes a `kv_dtype`.
-    takes_kv: bool,
+    /// The arguments its entry's `model(...)` takes.
+    takes: BTreeSet<String>,
     modules: BTreeMap<String, FrozenModule>,
     order: Vec<String>,
     model: OwnedFrozenValue,
@@ -820,14 +788,11 @@ pub struct Program {
     /// The parts whose field holds no weight (a drafter's rows alone):
     /// served whatever a checkpoint holds.
     weightless: BTreeSet<String>,
-    /// The group each weight declared in one (`linear(..., group = ...)`)
-    /// is in, by the weight's path: what a deployment's `act` knob names.
-    groups: BTreeMap<String, String>,
-    /// The leaf weights stating no dtype, by path: those a deployment's
-    /// precisions hold.
+    /// The leaf weights (`linear`, `embed`, `expert_bank`), by path: those a
+    /// deployment's precisions hold.
+    held: BTreeSet<String>,
     /// The fields of the state that are `by_part`.
     by_part: BTreeSet<String>,
-    unstated: BTreeSet<String>,
     media: BTreeMap<String, Media>,
 }
 
@@ -985,7 +950,7 @@ impl Program {
             built.set(name, arg.clone());
         }
         let called = parameters.is_some();
-        let takes_kv = parameters.is_some_and(|p| p.iter().any(|p| p == KV_DTYPE));
+        let takes: BTreeSet<String> = parameters.into_iter().flatten().collect();
         if !called {
             anyhow::bail!(
                 "`{key}` defines no `model` its arguments call: a program's entry defines \
@@ -1064,35 +1029,7 @@ impl Program {
             .collect();
         let mut declared_leaves = Vec::new();
         leaves(state, "", &mut declared_leaves);
-        let mut groups = BTreeMap::new();
-        for (path, leaf) in &declared_leaves {
-            let Some(group) = &leaf.group else { continue };
-            match groups.insert(path.clone(), group.clone()) {
-                Some(other) if other != *group => anyhow::bail!(
-                    "`{key}`: `{path}` is declared in the groups `{other}` and `{group}`; a \
-                     weight one `by_part` field's parts each hold is in one group"
-                ),
-                _ => {}
-            }
-        }
-        let shared: BTreeMap<&String, BTreeSet<Option<&String>>> =
-            declared_leaves
-                .iter()
-                .fold(BTreeMap::new(), |mut m, (path, leaf)| {
-                    m.entry(path).or_default().insert(leaf.group.as_ref());
-                    m
-                });
-        if let Some((path, _)) = shared.iter().find(|(_, g)| g.len() > 1) {
-            anyhow::bail!(
-                "`{key}`: `{path}` is in a group in one part's value of its `by_part` field and \
-                 in none in another's; a weight the parts each hold is in one group"
-            );
-        }
-        let unstated = declared_leaves
-            .iter()
-            .filter(|(_, leaf)| leaf.dtype.is_none())
-            .map(|(path, _)| path.clone())
-            .collect();
+        let held = declared_leaves.into_iter().map(|(path, _)| path).collect();
         let by_part = starlark::values::structs::StructRef::from_value(state)
             .map(|s| {
                 s.iter()
@@ -1101,16 +1038,6 @@ impl Program {
                     .collect()
             })
             .unwrap_or_default();
-        let frozen = model_of(&model);
-        if let Acts::ByGroup(by) = acts_of(frozen.acts.to_value())? {
-            let declared: BTreeSet<&String> = groups.values().collect();
-            if let Some(unknown) = by.keys().find(|g| !declared.contains(g)) {
-                anyhow::bail!(
-                    "`{key}`: `program(..., acts = ...)` names the group `{unknown}`, and the model \
-                     declares {declared:?}"
-                );
-            }
-        }
         let media = declared_media(&model);
         // Of an in-memory source, the files it is made of alone.
         let source = match source {
@@ -1130,7 +1057,7 @@ impl Program {
             built,
             importer,
             importer_file,
-            takes_kv,
+            takes,
             modules,
             order,
             model,
@@ -1139,8 +1066,7 @@ impl Program {
             parts,
             declared,
             weightless,
-            groups,
-            unstated,
+            held,
             by_part,
             media,
         })
@@ -1177,7 +1103,7 @@ impl Program {
     /// `-a kv_dtype=e4m3` states it.
     fn args_under(&self, knobs: &Knobs) -> Args {
         match knobs.kv {
-            Some(kv) if self.takes_kv && self.args.get(KV_DTYPE).is_none() => {
+            Some(kv) if self.takes.contains(KV_DTYPE) && self.args.get(KV_DTYPE).is_none() => {
                 self.args.clone().with_kv(kv)
             }
             _ => self.args.clone(),
@@ -1341,64 +1267,6 @@ impl Program {
         &self.tokenizers
     }
 
-    /// The quantization of the activations each group of weights reads,
-    /// served as `precisions` (as stored) holds them: that of the dtypes the
-    /// model states it computes over (`program(..., acts = ...)`), for every
-    /// group or for that one, where a weight of the group is held at one. A
-    /// member whose dtype forms no acted pair with it (a release's bf16
-    /// projection beside FP8 ones) reads its activations as they are, as a
-    /// group's `act` knob leaves it. Refused where the group's weights tell
-    /// no one quantization: two dtypes stated over different ones, or a
-    /// dtype the model does not state that would take the group's too. A
-    /// deployment's `act` knob, where given, is that instead.
-    pub fn stored_acts(
-        &self,
-        precisions: &BTreeMap<String, crate::Precision>,
-    ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
-        let acts = acts_of(self.frozen_model().acts.to_value())?;
-        // Each group's dtypes, and one weight held at each.
-        let mut by_group: BTreeMap<&str, Vec<(Dtype, &str)>> = BTreeMap::new();
-        for (name, group) in &self.groups {
-            if let Some(p) = precisions.get(name) {
-                let dtypes = by_group.entry(group).or_default();
-                if dtypes.iter().all(|(d, _)| *d != p.dtype) {
-                    dtypes.push((p.dtype, name));
-                }
-            }
-        }
-        let mut stated = BTreeMap::new();
-        for (group, dtypes) in by_group {
-            let of = |dtype: Dtype| {
-                acts.of(group)
-                    .iter()
-                    .find_map(|(d, act)| (*d == dtype).then_some(*act))
-            };
-            let Some((first, act)) = dtypes.iter().find_map(|(d, _)| of(*d).map(|act| (*d, act)))
-            else {
-                continue;
-            };
-            let apart = dtypes.iter().find(|(d, _)| match of(*d) {
-                Some(other) => other != act,
-                None => crate::Precision::pairs(*d, act),
-            });
-            if let Some((other, _)) = apart {
-                let held: Vec<String> = dtypes
-                    .iter()
-                    .map(|(d, name)| format!("`{name}` {d:?}"))
-                    .collect();
-                anyhow::bail!(
-                    "`{}`: the group `{group}` holds {}, and quantizes its activations one way: \
-                     the model states {act:?} over {first:?}, and {} over {other:?}",
-                    self.entry,
-                    held.join(", "),
-                    of(*other).map_or("nothing".to_string(), |act| format!("{act:?}")),
-                );
-            }
-            stated.insert(group.to_string(), act);
-        }
-        Ok(stated)
-    }
-
     /// What the model publishes of itself to its guests (`program(..., meta =
     /// ...)`), as JSON: `{}` where it states nothing.
     #[must_use]
@@ -1433,7 +1301,6 @@ impl Program {
     /// else bf16.
     pub fn trace(&self, name: &str, platform: Platform, knobs: &Knobs) -> anyhow::Result<Recorded> {
         let knobs = self.resolved(knobs);
-        self.acted(&knobs)?;
         let dead = self.dead(&knobs)?;
         let served = self.served(&knobs)?;
         let (_, _, model) = evaluate(
@@ -1443,9 +1310,7 @@ impl Program {
             &knobs,
             &mut Evaluated::default(),
         )?;
-        let policy = self.policy(&model, &knobs)?;
-        let _facts = Facts::set(self.facts(&knobs, &policy)?);
-        let _held = Held::with(&knobs, policy);
+        let _held = Held::set(&knobs);
         Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
             let heap = module.heap();
@@ -1658,7 +1523,7 @@ impl Program {
         platform: Option<Platform>,
         knobs: &Knobs,
         lowering: &crate::Lowering,
-        importer: Option<OwnedFrozenValue>,
+        importer: Option<Importer>,
         own: Option<(u32, &[crate::Join])>,
     ) -> Result<ModelContract, crate::import::Error> {
         use crate::star::formats;
@@ -1681,7 +1546,6 @@ impl Program {
             }
         }
         let knobs = self.resolved(knobs);
-        self.acted(&knobs).map_err(failed)?;
         let dead = self.dead(&knobs).map_err(failed)?;
         let served = self.served(&knobs).map_err(failed)?;
         let (_, _, model) = evaluate(
@@ -1692,8 +1556,6 @@ impl Program {
             &mut Evaluated::default(),
         )
         .map_err(failed)?;
-        let policy = self.policy(&model, &knobs).map_err(failed)?;
-        let _facts = Facts::set(self.facts(&knobs, &policy).map_err(failed)?);
         let fields = tokenizer_fields(&model)
             .into_iter()
             .map(|(name, value, _)| (name, value))
@@ -1711,7 +1573,7 @@ impl Program {
             });
         });
         let _reading = Reading;
-        let _held = Held::with(&knobs, policy);
+        let _held = Held::set(&knobs);
         let mut contract = Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
             let heap = module.heap();
@@ -1723,7 +1585,7 @@ impl Program {
                 .and_then(|state| cut(state, knobs.layers, heap))
                 .map_err(failed)?;
             let checkpoints = match &importer {
-                Some(own) => heap.access_owned_frozen_value(own),
+                Some(own) => heap.access_owned_frozen_value(&own.checkpoints),
                 None => checkpoints_of(model),
             };
             if own.is_none() && checkpoints.is_none() {
@@ -2192,8 +2054,8 @@ impl Program {
     /// tensor's dtype), its activations read as they are, as the format
     /// reading `src` reads it. A weight reading
     /// none of the tensors `src` holds is left out; one whose legs are
-    /// stored at two dtypes is refused, and one stating its own dtype, which
-    /// it holds whatever is stored, is left out. A weight stored f32 or f16
+    /// stored at two dtypes is refused, and one its importer states plain
+    /// whatever is stored is left out. A weight stored f32 or f16
     /// is left out too: the kernels compute at one float dtype, so a
     /// release's wide tensors are read over to it at load, as a stated
     /// weight's are, rather than served at their own width beside it. What
@@ -2221,8 +2083,7 @@ impl Program {
         let stored: BTreeSet<&str> = src.names().collect();
         let mut held = BTreeMap::new();
         for (name, (_, names, yields)) in leaves {
-            // A weight stating its dtype holds it, whatever is stored.
-            if !self.unstated.contains(&name) {
+            if !self.held.contains(&name) {
                 continue;
             }
             // A read laying its planes out anew holds the dtype it yields.
@@ -2276,6 +2137,13 @@ impl Program {
                 held.insert(name, crate::Precision::of(dtype));
             }
         }
+        let stated = self.stated_stored(None)?;
+        held.retain(|path, _| {
+            !stated
+                .of(path, false)
+                .flatten()
+                .is_some_and(|at| crate::compute_dtype(at) == Some(at))
+        });
         Ok(held)
     }
 
@@ -2384,7 +2252,7 @@ impl Program {
                 .iter()
                 .find(|j| j.name == *object)
                 .map_or_else(|| vec![object.clone()], |j| j.legs.clone());
-            for leg in legs.into_iter().filter(|l| self.unstated.contains(l)) {
+            for leg in legs.into_iter().filter(|l| self.held.contains(l)) {
                 held.insert(leg, crate::Precision::of(dtype));
             }
         }
@@ -2396,82 +2264,6 @@ impl Program {
     /// model's drafters, say.
     pub fn exclusive(&self) -> &[Vec<String>] {
         &self.declared.exclusive
-    }
-
-    /// The group each weight declared in one (`linear(..., group = ...)`)
-    /// is in, by the weight's path: what a deployment's `act` knob names.
-    pub fn groups(&self) -> &BTreeMap<String, String> {
-        &self.groups
-    }
-
-    /// The precision each group of weights is held at where `knobs` import
-    /// them to a target: what the model's `precisions(target)` (`model`
-    /// evaluated under `knobs`) states, each a group the model declares.
-    fn policy(
-        &self,
-        model: &OwnedFrozenValue,
-        knobs: &Knobs,
-    ) -> anyhow::Result<BTreeMap<String, crate::Precision>> {
-        let Some(target) = knobs.weights else {
-            return Ok(BTreeMap::new());
-        };
-        let stated_by = |model: &OwnedFrozenValue| model_of(model).precisions;
-        if stated_by(model).to_value().is_none() {
-            return Ok(BTreeMap::new());
-        }
-        let declared: BTreeSet<&String> = self.groups.values().collect();
-        Module::with_temp_heap(|module| {
-            let mut eval = Evaluator::new(&module);
-            let heap = module.heap();
-            let model = heap.access_owned_frozen_value(model);
-            let precisions = model_in(model).precisions.to_value();
-            let stated = eval
-                .eval_function(precisions, &[heap.alloc(DtypeValue(target))], &[])
-                .map_err(|e| anyhow::anyhow!("`{}`: `precisions({target:?})`: {e}", self.entry))?;
-            let entries = dict_entries(stated).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "`{}`: `precisions({target:?})` maps a group to its dtype, not {}",
-                    self.entry,
-                    stated.get_type()
-                )
-            })?;
-            let mut policy = BTreeMap::new();
-            for (group, dtype) in entries {
-                let group = group
-                    .unpack_str()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("`{}`: a group is named, not {group}", self.entry)
-                    })?
-                    .to_string();
-                if !declared.contains(&group) {
-                    anyhow::bail!(
-                        "`{}`: `precisions({target:?})` states the group `{group}`, and the \
-                         model declares {declared:?}",
-                        self.entry
-                    );
-                }
-                policy.insert(group, crate::star::values::precision(dtype)?);
-            }
-            Ok(policy)
-        })
-    }
-
-    /// Whether every group `knobs`' `act` names is one the model declares.
-    fn acted(&self, knobs: &Knobs) -> anyhow::Result<()> {
-        let declared: BTreeSet<&String> = self.groups.values().collect();
-        if let Some(unknown) = knobs
-            .act
-            .iter()
-            .flat_map(BTreeMap::keys)
-            .find(|g| !declared.contains(g))
-        {
-            anyhow::bail!(
-                "`{}`: the knob `act` names the group `{unknown}`, and the model declares \
-                 {declared:?}",
-                self.entry,
-            );
-        }
-        Ok(())
     }
 
     /// The parts a deployment serves from `src`: `wanted` (a config's
@@ -2620,161 +2412,254 @@ impl Program {
         })
     }
 
-    /// Whether the model states the dtype each group of weights is
-    /// imported to at a target (`precisions(target)`).
-    pub fn states_precisions(&self) -> bool {
-        !self.frozen_model().precisions.to_value().is_none()
-    }
-
-    /// The first weight `knobs`' target holds that contracts over no whole
-    /// number of the target's groups, named with its contracted extent: a
-    /// leaf of a served part stating no dtype, held neither by
-    /// `knobs.precisions` nor by the model's `precisions(target)` at another
-    /// dtype. `None` where every one is whole, or no target is grouped.
-    pub fn ungrouped(&self, knobs: &Knobs) -> anyhow::Result<Option<String>> {
-        let Some(target) = knobs.weights else {
-            return Ok(None);
-        };
-        // (a target of no groups, which the model's policy lays out as is)
-        if affine_group(target).is_none() && self.frozen_model().precisions.to_value().is_none() {
-            return Ok(None);
-        }
-        self.first_laid(knobs, |path, leaf, dtype| {
-            if leaf.dtype.is_some() {
-                return None;
-            }
-            let group = affine_group(dtype)?;
-            let k = *leaf.kind.shape().last()?;
-            (!k.is_multiple_of(group)).then(|| {
-                format!(
-                    "`{path}` contracts over {k}, which is not a whole number of the \
-                     {group}-code groups {dtype:?} holds it in"
-                )
-            })
-        })
-    }
-
-    /// The first weight the program declares at a quantized dtype that
-    /// `knobs`' target would lay out at another quantized one (its group's
-    /// dtype as the model's `precisions(target)` states it, else the
-    /// target), named with both: the declaration holds the weight, so a
-    /// target quantizing it otherwise is refused, never silently passed
-    /// over. A weight declared at a compute dtype (`dtype.bf16`), or a
-    /// target laying it out at one, is no conflict. `None` where there is
-    /// none, or no target.
-    pub fn contradicted(&self, knobs: &Knobs) -> anyhow::Result<Option<String>> {
-        if knobs.weights.is_none() {
-            return Ok(None);
-        }
-        let quantized = |dtype: Dtype| crate::compute_dtype(dtype) != Some(dtype);
-        self.first_laid(knobs, |path, leaf, laid| {
-            let declared = leaf.dtype?.dtype;
-            (quantized(declared) && quantized(laid) && declared != laid).then(|| {
-                format!(
-                    "`{path}` is declared at {declared:?}, and the target would hold it \
-                     at {laid:?}"
-                )
-            })
-        })
-    }
-
-    /// The first finding `visit` makes of a leaf weight of a part `knobs`
-    /// serves and `knobs.precisions` holds none of, given the dtype its
-    /// target lays it out at: its group's as the model's `precisions(target)`
-    /// states it, else the target. `None` with no target.
-    fn first_laid(
+    /// What importing the program to `target` stores each quantized leaf
+    /// weight of what `knobs` serves at, by its path, one not named plain:
+    /// `knobs.precisions` where they name it, else as its family's importer
+    /// states ([`crate::star::stored`]).
+    ///
+    /// # Errors
+    ///
+    /// A weight contracts over no whole number of the groups its dtype codes
+    /// it in, named with its extent.
+    pub fn laid(
         &self,
+        target: Dtype,
         knobs: &Knobs,
-        mut visit: impl FnMut(&str, &crate::star::module::DeferredLeaf, Dtype) -> Option<String>,
-    ) -> anyhow::Result<Option<String>> {
-        let Some(target) = knobs.weights else {
-            return Ok(None);
+    ) -> anyhow::Result<BTreeMap<String, crate::Precision>> {
+        let stated = self.stated_stored(Some(target))?;
+        let plain = Knobs {
+            precisions: BTreeMap::new(),
+            ..knobs.clone()
         };
-        let knobs = self.resolved(knobs);
-        let (_, _, model) = evaluate(
-            &self.source,
-            &self.entry,
-            &self.args_under(&knobs),
-            &knobs,
-            &mut Evaluated::default(),
-        )?;
-        let policy = self.policy(&model, &knobs)?;
-        let unserved: Vec<&String> = self
+        let otherwise =
+            crate::star::stored::read_otherwise(&self.trace("", Platform::Cuda, &plain)?);
+        let model = self.frozen_model();
+        let drafting = drafting_of(model.drafting.to_value())?;
+        let optional: Vec<&String> = self
             .declared
             .parts
             .iter()
-            .filter(|(part, _)| knobs.parts.as_ref().is_some_and(|p| !p.contains(*part)))
+            .filter(|(part, _)| self.declared.group_of(part).is_none())
+            .flat_map(|(_, place)| &place.fields)
+            .filter(|field| !drafting.iter().any(|path| path.join(".") == **field))
+            .collect();
+        let under = |path: &str, field: &str| {
+            path.strip_prefix(field)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
+        // A plain target the program does not compute in is held as asked: an
+        // engine with no product over it refuses it by the weight's name.
+        let asked = crate::compute_dtype(target) == Some(target)
+            && Some(target) != self.compute().or(Some(Dtype::Bf16));
+        let mut laid = knobs.precisions.clone();
+        let mut declared = Vec::new();
+        leaves(model.state.to_value(), "", &mut declared);
+        let served = self.served(knobs)?;
+        let unserved: Vec<&String> = (self.declared.parts.iter())
+            .filter(|(part, _)| !served.contains(*part))
             .flat_map(|(_, place)| &place.fields)
             .collect();
-        let state = model_of(&model).state.to_value();
-        let mut found = Vec::new();
-        leaves(state, "", &mut found);
-        for (path, leaf) in found {
-            let under = |field: &&String| path == **field || path.starts_with(&format!("{field}."));
-            if knobs.precisions.contains_key(&path) || unserved.iter().any(under) {
+        for (path, leaf) in declared {
+            if knobs.precisions.contains_key(&path)
+                || unserved.iter().any(|field| under(&path, field))
+            {
                 continue;
             }
-            let laid = leaf
-                .group
-                .as_ref()
-                .and_then(|g| policy.get(g))
-                .map_or(target, |p| p.dtype);
-            if let Some(why) = visit(&path, leaf, laid) {
-                return Ok(Some(why));
+            let table = matches!(leaf.kind, crate::star::module::LeafKind::Embed { .. });
+            let expert = matches!(leaf.kind, crate::star::module::LeafKind::ExpertBank { .. });
+            let wider = leaf.dtype.is_some_and(|at| {
+                at.act.is_none() && Some(at.dtype) != self.compute().or(Some(Dtype::Bf16))
+            });
+            let trunk = expert
+                || crate::star::stored::repeated(&path)
+                    && !optional.iter().any(|field| under(&path, field))
+                || self.declared.parts.iter().any(|(part, place)| {
+                    (self.declared.group_of(part).is_some()
+                        || place
+                            .fields
+                            .iter()
+                            .any(|f| drafting.iter().any(|p| p.join(".") == *f)))
+                        && place.fields.iter().any(|field| under(&path, field))
+                });
+            let at = match stated.of(&path, expert) {
+                Some(at) => at.unwrap_or(Dtype::Bf16),
+                None if trunk && !wider && !table && !otherwise.contains(&path) => target,
+                None => continue,
+            };
+            if crate::compute_dtype(at) == Some(at) && !(asked && at == target) {
+                continue;
+            }
+            if let (Some(group), Some(k)) = (affine_group(at), leaf.kind.shape().last())
+                && !k.is_multiple_of(group)
+            {
+                anyhow::bail!(
+                    "`{path}` contracts over {k}, which is not a whole number of the \
+                     {group}-code groups {at:?} holds it in"
+                );
+            }
+            laid.insert(path, crate::Precision::of(at));
+        }
+        Ok(laid)
+    }
+
+    /// What the family's importer states its weights are stored at under
+    /// `target`, or as a release stores them (`precisions(target, m)`).
+    fn stated_stored(&self, target: Option<Dtype>) -> anyhow::Result<crate::star::stored::Stored> {
+        let Some(stored) = self.importer.as_ref().and_then(|i| i.stored.as_ref()) else {
+            return Ok(crate::star::stored::Stored::default());
+        };
+        Module::with_temp_heap(|module| {
+            let mut eval = Evaluator::new(&module);
+            let heap = module.heap();
+            let m = with_args(
+                heap.access_owned_frozen_value(&self.model),
+                &self.built,
+                heap,
+            );
+            let stored = heap.access_owned_frozen_value(stored);
+            let at = target.map_or_else(Value::new_none, |at| heap.alloc(DtypeValue(at)));
+            let said = || format!("`{}`: its importer's `precisions(target, m)`", self.entry);
+            let stated = eval
+                .eval_function(stored, &[at, m], &[])
+                .map_err(|e| anyhow::anyhow!("{}: {e}", said()))?;
+            let entries = dict_entries(stated)
+                .ok_or_else(|| anyhow::anyhow!("{} maps paths to dtypes, not {stated}", said()))?;
+            let mut rules = Vec::new();
+            for (path, dtype) in entries {
+                let path = path.unpack_str().ok_or_else(|| {
+                    anyhow::anyhow!("{} names weights by path, not {path}", said())
+                })?;
+                let dtype = match dtype.is_none() {
+                    true => None,
+                    false => Some(crate::star::values::precision(dtype)?.dtype),
+                };
+                rules.push((path.to_string(), dtype));
+            }
+            Ok(crate::star::stored::Stored(rules))
+        })
+    }
+
+    /// The leaf weights `pattern` names as an importer's `precisions` does, or,
+    /// for `experts`, every routed expert's.
+    #[must_use]
+    pub fn named(&self, pattern: &str) -> Vec<String> {
+        let mut declared = Vec::new();
+        leaves(self.frozen_model().state.to_value(), "", &mut declared);
+        let stated = crate::star::stored::Stored(vec![(pattern.to_string(), None)]);
+        (declared.into_iter())
+            .filter(|(path, leaf)| {
+                let expert = matches!(leaf.kind, crate::star::module::LeafKind::ExpertBank { .. });
+                expert && pattern == "experts" || stated.of(path, expert).is_some()
+            })
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    /// The paths of [`Program::stated_stored`] at `target` that name no weight
+    /// of the program: what a typo leaves.
+    pub fn unmatched(&self, target: Dtype) -> anyhow::Result<Vec<String>> {
+        let stated = self.stated_stored(Some(target))?;
+        Ok((stated.0.into_iter())
+            .map(|(pattern, _)| pattern)
+            .filter(|p| !self.held.iter().any(|w| crate::star::stored::matches(p, w)))
+            .collect())
+    }
+
+    /// Of the products stating a quantization of their activations, those
+    /// `precisions` store plain; and of those stating none, those stored in
+    /// codes such a quantization multiplies.
+    #[must_use]
+    pub fn unquantized(
+        &self,
+        precisions: &BTreeMap<String, crate::Precision>,
+    ) -> (Vec<String>, BTreeMap<String, usize>) {
+        let mut declared = Vec::new();
+        leaves(self.frozen_model().state.to_value(), "", &mut declared);
+        let (mut plain, mut unstated) = (Vec::new(), BTreeMap::new());
+        for (path, leaf) in declared {
+            let stored = precisions.get(&path).map(|p| p.dtype);
+            match (leaf.dtype.and_then(|at| at.act), stored) {
+                (Some(_), None) => plain.push(path),
+                (None, Some(at)) if crate::Precision::ACTED.iter().any(|p| p.dtype == at) => {
+                    *unstated.entry(crate::star::values::word(at)).or_default() += 1;
+                }
+                _ => {}
             }
         }
-        Ok(None)
+        (plain, unstated)
+    }
+
+    /// The precisions the release `src` computes its products in, as the
+    /// arguments ([`DTYPES`]) its entry takes and is given none of: those of
+    /// the codes `src` stores the products each one reaches in. FP8 codes are
+    /// multiplied by e4m3 activations, in blocks of 128 or, under e8m0
+    /// factors of 32, of 32; MXFP4 codes as wide as the release's
+    /// configuration states (`quantization_config.weight_block_size`), where
+    /// it states one; routed experts in NVFP4 by NVFP4 activations. An NVFP4
+    /// projection reads its activations plain.
+    pub fn computing(&self, src: &ztensor::Source) -> anyhow::Result<Args> {
+        use poem_ir::ActQuant;
+        let mut told = Args::new();
+        let open: Vec<&str> = (DTYPES.into_iter())
+            .filter(|key| self.takes.contains(*key) && self.args.get(key).is_none())
+            .collect();
+        if open.is_empty() {
+            return Ok(told);
+        }
+        let stored = self.stored_precisions(src)?;
+        let stated = || {
+            let at = "quantization_config.weight_block_size";
+            let found = crate::import::format::configured(src.attributes()?, at)?;
+            match found.as_array()?.last()?.as_u64()? {
+                gran @ (32 | 128) => Some(ActQuant::E4m3 { gran: gran as u32 }),
+                _ => None,
+            }
+        };
+        for key in open {
+            // The products the argument reaches: those that state it.
+            let reaching = Arg::Str("nvfp4a4".into());
+            let reached = self.with_args(&self.args.clone().with(key, reaching))?;
+            let mut declared = Vec::new();
+            leaves(reached.frozen_model().state.to_value(), "", &mut declared);
+            let mut at = BTreeSet::new();
+            for (path, leaf) in declared {
+                let Some(held) = stored
+                    .get(&path)
+                    .filter(|_| leaf.dtype.is_some_and(|dtype| dtype.act.is_some()))
+                else {
+                    continue;
+                };
+                let act = match held.dtype {
+                    Dtype::Nvfp4 => (key == EXPERTS_DTYPE).then_some(ActQuant::Nvfp4),
+                    Dtype::Mxfp4 => stated(),
+                    Dtype::Fp8b32 | Dtype::Mxfp8 => Some(ActQuant::E4m3 { gran: 32 }),
+                    _ => Some(ActQuant::E4m3 { gran: 128 }),
+                };
+                let act = act.filter(|act| crate::Precision::pairs(held.dtype, *act));
+                at.extend(act.map(|act| {
+                    crate::star::values::precision_word(crate::Precision {
+                        dtype: held.dtype,
+                        act: Some(act),
+                    })
+                }));
+            }
+            let mut words = at.into_iter();
+            match (words.next(), words.next()) {
+                (Some(word), None) => {
+                    told.set(key, Arg::Str(word));
+                }
+                (Some(one), Some(other)) => anyhow::bail!(
+                    "`{}`: the release stores the products `{key}` reaches in codes of `{one}` \
+                     and of `{other}`, and one precision is what it names",
+                    self.entry
+                ),
+                _ => {}
+            }
+        }
+        Ok(told)
     }
 
     /// `knobs` with the kv dtype resolved: the knob's, else the model's, else bf16.
-    /// The activations' quantization the model states of what `knobs`
-    /// holds as stored, group by group: none where the knob `act` is given.
-    /// The quantization of the activations each group of weights reads
-    /// under `knobs` (held as stored, or imported to a target), as the model
-    /// states it computes over what it holds: none where the knob `act` is
-    /// given.
-    pub fn target_acts(
-        &self,
-        knobs: &Knobs,
-    ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
-        let knobs = self.resolved(knobs);
-        let (_, _, model) = evaluate(
-            &self.source,
-            &self.entry,
-            &self.args_under(&knobs),
-            &knobs,
-            &mut Evaluated::default(),
-        )?;
-        let policy = self.policy(&model, &knobs)?;
-        self.facts(&knobs, &policy)
-    }
-
-    /// Held as stored (`knobs.precisions`) or imported to a target, each
-    /// group at what `policy` (`precisions(target)`) lays it out at, else at
-    /// the target.
-    fn facts(
-        &self,
-        knobs: &Knobs,
-        policy: &BTreeMap<String, crate::Precision>,
-    ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
-        if knobs.act.is_some() {
-            return Ok(BTreeMap::new());
-        }
-        let mut held = knobs.precisions.clone();
-        if let Some(target) = knobs.weights {
-            for (name, group) in &self.groups {
-                if self.unstated.contains(name) && !held.contains_key(name) {
-                    let at = policy
-                        .get(group)
-                        .copied()
-                        .unwrap_or_else(|| crate::Precision::of(target));
-                    held.insert(name.clone(), at);
-                }
-            }
-        }
-        self.stored_acts(&held)
-    }
-
     fn resolved(&self, knobs: &Knobs) -> Knobs {
         Knobs {
             kv: Some(knobs.kv.or_else(|| self.kv()).unwrap_or(Dtype::Bf16)),
@@ -3090,7 +2975,7 @@ fn stated_of(
     entry: &str,
     model: &OwnedFrozenValue,
     built: &Args,
-    importer: Option<&OwnedFrozenValue>,
+    importer: Option<&Importer>,
     src: Option<&ztensor::Source>,
 ) -> anyhow::Result<(Tokenizers, PartReads, Option<Vec<String>>)> {
     let probed = probe(entry, model, built, importer, src)?;
@@ -3113,7 +2998,7 @@ fn probe(
     entry: &str,
     model: &OwnedFrozenValue,
     built: &Args,
-    importer: Option<&OwnedFrozenValue>,
+    importer: Option<&Importer>,
     src: Option<&ztensor::Source>,
 ) -> anyhow::Result<Probed> {
     use crate::star::formats;
@@ -3166,7 +3051,7 @@ fn probe(
         let (state, forward) = parts_of(model);
         let state = unless_decided(state, None, heap);
         let checkpoints = match importer {
-            Some(own) => heap.access_owned_frozen_value(own),
+            Some(own) => heap.access_owned_frozen_value(&own.checkpoints),
             None => checkpoints_of(model),
         };
         let root = heap.alloc(crate::star::module::Module {
@@ -3282,71 +3167,12 @@ fn probe(
     })
 }
 
-/// The acted precisions a model states it computes over
-/// (`program(..., acts = ...)`): each a stored dtype and the quantization of
-/// the activations a product over it reads.
-type Acted = Vec<(Dtype, poem_ir::ActQuant)>;
-
-/// What `program(..., acts = ...)` states: for every group alike (a list of
-/// acted precisions), or group by group (a dict of a group to one, or a
-/// list of them).
-enum Acts {
-    Every(Acted),
-    ByGroup(BTreeMap<String, Acted>),
-}
-
-impl Acts {
-    /// The acted precisions the group `group` computes over.
-    fn of(&self, group: &str) -> &[(Dtype, poem_ir::ActQuant)] {
-        match self {
-            Acts::Every(acted) => acted,
-            Acts::ByGroup(by) => by.get(group).map_or(&[], Vec::as_slice),
-        }
-    }
-}
-
-/// The acts `acts` (`program(..., acts = ...)`) states.
-fn acts_of(acts: Value<'_>) -> anyhow::Result<Acts> {
-    let said = || {
-        anyhow::anyhow!(
-            "`program(..., acts = ...)` lists acted precisions (`[dtype.e4m3tile128a8]`), or \
-             maps a group to one or a list of them (`{{\"experts\": dtype.nvfp4a4}}`), not {acts}"
-        )
-    };
-    // One acted precision, or a list of them, one a dtype.
-    let acted = |value: Value<'_>| -> anyhow::Result<Acted> {
-        let items: Vec<Value<'_>> = match starlark::values::list::ListRef::from_value(value) {
-            Some(list) => list.iter().collect(),
-            None => vec![value],
-        };
-        let mut by_dtype: Acted = Vec::new();
-        for item in items {
-            let Some(crate::Precision {
-                dtype,
-                act: Some(act),
-            }) = item
-                .downcast_ref::<crate::star::values::PrecisionValue>()
-                .map(|p| p.0)
-            else {
-                return Err(said());
-            };
-            if by_dtype.iter().any(|(d, _)| *d == dtype) {
-                anyhow::bail!("`program(..., acts = ...)` states {dtype:?}'s activations twice");
-            }
-            by_dtype.push((dtype, act));
-        }
-        Ok(by_dtype)
-    };
-    if starlark::values::list::ListRef::from_value(acts).is_some() {
-        return Ok(Acts::Every(acted(acts)?));
-    }
-    let entries = dict_entries(acts).ok_or_else(said)?;
-    let mut by_group = BTreeMap::new();
-    for (group, value) in entries {
-        let group = group.unpack_str().ok_or_else(said)?;
-        by_group.insert(group.to_string(), acted(value)?);
-    }
-    Ok(Acts::ByGroup(by_group))
+/// What reads a release onto a family's programs.
+#[derive(Clone)]
+struct Importer {
+    checkpoints: OwnedFrozenValue,
+    /// `precisions(target, m)`: what departs from how an import stores weights.
+    stored: Option<OwnedFrozenValue>,
 }
 
 /// The entries of `dict`, if it is one.
@@ -3596,23 +3422,12 @@ fn without<'v>(
 pub struct Knobs {
     pub kv: Option<Dtype>,
     pub compute: Option<Dtype>,
-    /// The precision a leaf weight (`linear`, `embed`, `expert_bank`) that
-    /// states none is held at, by its name; one not named computes at
-    /// `compute`.
+    /// What a leaf weight (`linear`, `embed`, `expert_bank`) is stored at, by
+    /// its name; one not named is stored plain.
     pub precisions: BTreeMap<String, crate::Precision>,
     /// The parts the deployment serves; `None` serves every part the model
     /// has. A part not served is cut: its field of the state is `None`.
     pub parts: Option<BTreeSet<String>>,
-    /// The dtype the deployment imports its weights to: a leaf weight
-    /// stating no dtype, and none `precisions` names, is held at its
-    /// group's dtype as the model's `precisions(target)` states it, else at
-    /// this.
-    pub weights: Option<Dtype>,
-    /// The precision each group of weights (`linear(..., group = ...)`)
-    /// quantizes its activations to; a group not named reads them as they
-    /// are, so none named quantizes none. `None` leaves it to the model
-    /// (`program(..., acts = ...)`). Every group named is one the model declares.
-    pub act: Option<BTreeMap<String, poem_ir::ActQuant>>,
     /// The model cut to its first so many layers: its state's `layers`
     /// that many long, fewer than the model's depth.
     pub layers: Option<u32>,
@@ -3622,54 +3437,22 @@ pub struct Knobs {
     pub yarn: Option<u32>,
 }
 
-/// The activations' quantization a model states of what it stores, set
-/// while it is traced or imported, and cleared after.
-struct Facts;
-
-impl Facts {
-    fn set(acts: BTreeMap<String, poem_ir::ActQuant>) -> Facts {
-        crate::star::layout::FACT_ACT.with(|a| *a.borrow_mut() = acts);
-        crate::star::layout::FACT_ACTED.with(|a| a.borrow_mut().clear());
-        Facts
-    }
-}
-
-impl Drop for Facts {
-    fn drop(&mut self) {
-        crate::star::layout::FACT_ACT.with(|a| a.borrow_mut().clear());
-        crate::star::layout::FACT_ACTED.with(|a| a.borrow_mut().clear());
-    }
-}
-
 /// The dtypes a program's declarations read, set while it is evaluated or
 /// traced, and the ones before restored after.
 struct Held {
     compute: Option<Dtype>,
     precisions: BTreeMap<String, crate::Precision>,
-    act: BTreeMap<String, poem_ir::ActQuant>,
-    target: Option<Dtype>,
-    policy: BTreeMap<String, crate::Precision>,
     stretch: Option<u32>,
     stretched: bool,
 }
 
 impl Held {
     fn set(knobs: &Knobs) -> Held {
-        Held::with(knobs, BTreeMap::new())
-    }
-
-    /// [`Held::set`], each group of weights under `knobs`' target held at
-    /// `policy`'s precision.
-    fn with(knobs: &Knobs, policy: BTreeMap<String, crate::Precision>) -> Held {
         let compute = knobs.compute.unwrap_or(Dtype::Bf16);
         Held {
             compute: crate::star::layout::COMPUTE.with(|c| c.replace(Some(compute))),
             precisions: crate::star::layout::PRECISIONS
                 .with(|p| p.replace(knobs.precisions.clone())),
-            act: crate::star::layout::ACT
-                .with(|a| a.replace(knobs.act.clone().unwrap_or_default())),
-            target: crate::star::layout::TARGET.with(|t| t.replace(knobs.weights)),
-            policy: crate::star::layout::POLICY.with(|p| p.replace(policy)),
             stretch: crate::star::layout::STRETCH.with(|s| s.replace(knobs.yarn)),
             stretched: crate::star::layout::STRETCHED.with(|s| s.replace(false)),
         }
@@ -3681,9 +3464,6 @@ impl Drop for Held {
         crate::star::layout::COMPUTE.with(|c| c.set(self.compute));
         crate::star::layout::PRECISIONS
             .with(|p| *p.borrow_mut() = std::mem::take(&mut self.precisions));
-        crate::star::layout::ACT.with(|a| *a.borrow_mut() = std::mem::take(&mut self.act));
-        crate::star::layout::TARGET.with(|t| t.set(self.target));
-        crate::star::layout::POLICY.with(|p| *p.borrow_mut() = std::mem::take(&mut self.policy));
         crate::star::layout::STRETCH.with(|s| s.set(self.stretch));
         crate::star::layout::STRETCHED.with(|s| s.set(self.stretched));
     }
@@ -3853,7 +3633,7 @@ fn importer_in(importers: &std::path::Path, entry: &str) -> Option<std::path::Pa
 /// (`load("../models/qwen35.poem", "config")`). Where `models` is not the
 /// directory beside the importer's, the two are held together in memory,
 /// so an importer reads the family it is handed.
-fn imported_by(file: &std::path::Path, models: &Source) -> anyhow::Result<OwnedFrozenValue> {
+fn imported_by(file: &std::path::Path, models: &Source) -> anyhow::Result<Importer> {
     let file = file
         .canonicalize()
         .map_err(|why| anyhow::anyhow!("the importer {file:?}: {why}"))?;
@@ -3885,9 +3665,13 @@ fn imported_by(file: &std::path::Path, models: &Source) -> anyhow::Result<OwnedF
     let key = source.resolve(None, &format!("importers/{name}"))?;
     let mut library = Evaluated::default();
     library.freeze(".", &key, &source, Stage::Declare, &mut Vec::new())?;
-    library.modules[&key]
-        .get("checkpoints")
-        .map_err(|_| anyhow::anyhow!("the importer {file:?} defines no `checkpoints(b, s, m)`"))
+    let module = &library.modules[&key];
+    Ok(Importer {
+        checkpoints: module.get("checkpoints").map_err(|_| {
+            anyhow::anyhow!("the importer {file:?} defines no `checkpoints(b, s, m)`")
+        })?,
+        stored: module.get("precisions").ok(),
+    })
 }
 
 /// `model`, a program's model, holding `args` (`m.args`): what its importer
@@ -3908,8 +3692,6 @@ fn with_args<'v>(model: Value<'v>, args: &Args, heap: Heap<'v>) -> Value<'v> {
         media: m.media.to_value(),
         exclusive: m.exclusive.to_value(),
         drafting: m.drafting.to_value(),
-        precisions: m.precisions.to_value(),
-        acts: m.acts.to_value(),
         meta: m.meta.to_value(),
         args: heap.alloc(AllocDict(dict)),
     })

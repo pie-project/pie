@@ -182,3 +182,11 @@ def checkpoints(b, s, m):
     b.passes_over("te.")
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
     return checkpoints_of(config(**m.args))
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "dit.**": target,
+        "dit.*_pad_mod": compute(target),
+        "te.embed": target,
+    }

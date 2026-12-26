@@ -6,11 +6,6 @@
 # (`memory.attend`) and a ConvNeXt memory encoder (`memory.encode`), read from
 # Hugging Face's `Sam2VideoModel` safetensors.
 #
-# Its weights state no dtype but the convolutions' (bf16, f32 biases), the
-# upscalers' biases and the fuser's layer scale (f32): the deployment's
-# precisions hold the rest. The attention and MLP projections whose widths
-# tile by 64 are the group `proj`; the narrower ones and the small heads
-# (`dense`) are held at the compute dtype whatever the import's target.
 # It is given pixels, prompts and memories; it states no media.
 
 load("./lib/elemwise.poem", "add_bias", "relu", "residual_add")
@@ -21,9 +16,9 @@ TWO_PI = 6.283185307179586
 
 def mlp3(in_dim, hidden_dim, out_dim):
     s = struct(
-        proj_in = linear(in_dim, hidden_dim, bias = True, group = "dense"),
-        mid = linear(hidden_dim, hidden_dim, bias = True, group = "dense"),
-        proj_out = linear(hidden_dim, out_dim, bias = True, group = "dense"),
+        proj_in = linear(in_dim, hidden_dim, bias = True),
+        mid = linear(hidden_dim, hidden_dim, bias = True),
+        proj_out = linear(hidden_dim, out_dim, bias = True),
     )
 
     def forward(s, x):
@@ -33,7 +28,7 @@ def mlp3(in_dim, hidden_dim, out_dim):
 
 def conv_transpose_2d(in_ch, out_ch, factor):
     s = struct(
-        proj = linear(in_ch, out_ch * factor * factor, dtype.bf16),
+        proj = linear(in_ch, out_ch * factor * factor),
         bias = weight([out_ch], dtype.f32),
     )
 
@@ -50,10 +45,10 @@ def two_way_attn(in_dim, inner_dim, heads):
     hd = inner_dim // heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(in_dim, inner_dim, bias = True, group = "proj"),
-        k = linear(in_dim, inner_dim, bias = True, group = "proj"),
-        v = linear(in_dim, inner_dim, bias = True, group = "proj"),
-        o = linear(inner_dim, in_dim, bias = True, group = "proj"),
+        q = linear(in_dim, inner_dim, bias = True),
+        k = linear(in_dim, inner_dim, bias = True),
+        v = linear(in_dim, inner_dim, bias = True),
+        o = linear(inner_dim, in_dim, bias = True),
     )
 
     def forward(s, q_in, k_in, v_in, qg, kg):
@@ -82,8 +77,8 @@ def two_way_layer(c, first):
         ln1 = layernorm(d, eps = c.dec_eps),
         t2i = two_way_attn(d, inner, c.dec_heads),
         ln2 = layernorm(d, eps = c.dec_eps),
-        mlp_in = linear(d, c.dec_mlp, bias = True, group = "proj"),
-        mlp_out = linear(c.dec_mlp, d, bias = True, group = "proj"),
+        mlp_in = linear(d, c.dec_mlp, bias = True),
+        mlp_out = linear(c.dec_mlp, d, bias = True),
         ln3 = layernorm(d, eps = c.dec_eps),
         i2t = two_way_attn(d, inner, c.dec_heads),
         ln4 = layernorm(d, eps = c.dec_eps),
@@ -217,18 +212,18 @@ def memory_attn_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(d, eps = c.mem_eps),
-        self_q = linear(d, d, bias = True, group = "proj"),
-        self_k = linear(d, d, bias = True, group = "proj"),
-        self_v = linear(d, d, bias = True, group = "proj"),
-        self_o = linear(d, d, bias = True, group = "proj"),
+        self_q = linear(d, d, bias = True),
+        self_k = linear(d, d, bias = True),
+        self_v = linear(d, d, bias = True),
+        self_o = linear(d, d, bias = True),
         ln2 = layernorm(d, eps = c.mem_eps),
-        cross_q = linear(d, d, bias = True, group = "proj"),
-        cross_k = linear(kv_d, d, bias = True, group = "proj"),
-        cross_v = linear(kv_d, d, bias = True, group = "proj"),
-        cross_o = linear(d, d, bias = True, group = "proj"),
+        cross_q = linear(d, d, bias = True),
+        cross_k = linear(kv_d, d, bias = True),
+        cross_v = linear(kv_d, d, bias = True),
+        cross_o = linear(d, d, bias = True),
         ln3 = layernorm(d, eps = c.mem_eps),
-        linear1 = linear(d, c.mem_ffn, bias = True, group = "proj"),
-        linear2 = linear(c.mem_ffn, d, bias = True, group = "proj"),
+        linear1 = linear(d, c.mem_ffn, bias = True),
+        linear2 = linear(c.mem_ffn, d, bias = True),
     )
 
     def turned(x, at):
@@ -282,7 +277,7 @@ def memory_attention(c):
         layers = [memory_attn_layer(c) for _ in range(c.mem_layers)],
         norm = layernorm(d, eps = c.mem_eps),
         ages = weight([c.mem_frames, kv_d]),
-        pointer_age = linear(d, kv_d, bias = True, group = "dense"),
+        pointer_age = linear(d, kv_d, bias = True),
         absent_cell = weight([kv_d], dtype.f32),
         absent_pointer = weight([d // kv_d, kv_d]),
     )
@@ -379,8 +374,6 @@ def hiera_block(in_dim, out_dim, heads, eps, plan):
     hd = out_dim // heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     down = in_dim != out_dim
-    in_group = "proj" if (in_dim % 64 == 0 and out_dim % 64 == 0) else "dense"
-    out_group = "proj" if (out_dim % 64 == 0) else "dense"
     w = plan.window
     if plan.pool and (plan.side % 2 != 0 or w % 2 != 0 or not down):
         fail("a pooling Hiera block halves an even side and window, and widens: side {}, window {}, {} -> {}".format(plan.side, w, in_dim, out_dim))
@@ -388,12 +381,12 @@ def hiera_block(in_dim, out_dim, heads, eps, plan):
     pooled = window_share(plan.side // 2, w // 2) if plan.pool else share
     s = struct(
         ln1 = layernorm(in_dim, eps = eps),
-        proj = linear(in_dim, out_dim, bias = True, group = in_group) if down else None,
-        qkv = linear(in_dim, 3 * out_dim, bias = True, group = in_group),
-        attn_proj = linear(out_dim, out_dim, bias = True, group = out_group),
+        proj = linear(in_dim, out_dim, bias = True) if down else None,
+        qkv = linear(in_dim, 3 * out_dim, bias = True),
+        attn_proj = linear(out_dim, out_dim, bias = True),
         ln2 = layernorm(out_dim, eps = eps),
-        fc1 = linear(out_dim, 4 * out_dim, bias = True, group = out_group),
-        fc2 = linear(4 * out_dim, out_dim, bias = True, group = out_group),
+        fc1 = linear(out_dim, 4 * out_dim, bias = True),
+        fc2 = linear(4 * out_dim, out_dim, bias = True),
     )
 
     def forward(s, x, grid):
@@ -519,8 +512,8 @@ def fuser_block(dim, inter, eps):
     s = struct(
         dw = conv3d(1, dim, 49, dtype.bf16, bias = dtype.f32),
         ln = layernorm(dim, eps = eps),
-        pw1 = linear(dim, inter, bias = True, group = "dense"),
-        pw2 = linear(inter, dim, bias = True, group = "dense"),
+        pw1 = linear(dim, inter, bias = True),
+        pw2 = linear(inter, dim, bias = True),
         scale = weight([dim], dtype.f32),
     )
 
@@ -588,13 +581,9 @@ def sam2(c):
         s.mask_up(reading("mask.upscale"))
         s.mem_enc(reading("memory.encode"))
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     return program(
         s,
         forward,
-        precisions = precisions,
         # A frame's cells beside every memory they read, in one fire: the
         # cells of `mem_frames` frames and the quarters of `mem_pointers`
         # object pointers.

@@ -33,8 +33,7 @@ pub struct ImportOptions {
     /// that reads the checkpoint, as it is stored.
     pub spec: Option<SpecTarget>,
     /// The target the program's weights are imported to (`--precision`):
-    /// each group at the dtype the model's `precisions(target)` states, else
-    /// at it. None named, each weight as the release stores it.
+    /// each as its family's importer lays it out there. None named, each weight as the release stores it.
     pub precision: Option<poem::Dtype>,
     pub out: Option<PathBuf>,
     pub dry_run: bool,
@@ -3219,90 +3218,6 @@ def model():
         assert_eq!(carried(), tokenizer::canonical::OBJECTS.len());
     }
 
-    /// A program declaring a projection at a quantized dtype is imported as
-    /// it declares it: a release's bf16 projection lands as a u4g64 plane,
-    /// for no deployment. Qwen 3.5's `dtype` declares its trunk's so.
-    #[test]
-    fn a_projection_declared_u4g64_is_imported_to_a_u4g64_plane() {
-        let declared = poem_compiler::catalog::parse(
-            "qwen35(layers=4,size=d0p8b,trunk_dtype=u4g64)-bf16-kv-bf16",
-        )
-        .expect("qwen35 takes a dtype")
-        .declared_weights()
-        .expect("declared");
-        let at = |name: &str| {
-            declared
-                .iter()
-                .find(|w| w.name == name)
-                .unwrap_or_else(|| panic!("`{name}` is declared"))
-                .dtype
-        };
-        assert_eq!(at("layers.3.attn.o_proj"), poem::Dtype::U4g64);
-        assert_eq!(at("layers.0.mlp.gate_up"), poem::Dtype::U4g64);
-        assert_eq!(at("layers.0.mlp.down"), poem::Dtype::U4g64);
-        assert_eq!(at("embed"), poem::Dtype::Bf16);
-
-        let _served = SERVED
-            .lock()
-            .expect("another import test failed while serving its program");
-        let home = tempfile::tempdir().expect("home");
-        let entry = home.path().join("tiny_u4.poem");
-        std::fs::write(
-            &entry,
-            r#"
-def forward(s, inputs):
-    output("logits", s.head(s.embed(inputs.tokens())))
-
-def checkpoints(b, s):
-    b.read(s.embed, "embed.weight")
-    b.read(s.head, "head.weight")
-
-def model():
-    return program(
-    struct(embed = embed(64, 64), head = linear(64, 64, dtype.u4g64), layers = [1]),
-    forward,
-    checkpoints = checkpoints,
-)
-"#,
-        )
-        .expect("entry");
-        let snapshot = home.path().join("snapshot");
-        std::fs::create_dir_all(&snapshot).expect("snapshot");
-        let header = r#"{"embed.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[0,8192]},"head.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[8192,16384]}}"#;
-        let mut file = (header.len() as u64).to_le_bytes().to_vec();
-        file.extend_from_slice(header.as_bytes());
-        file.extend(std::iter::repeat_n(0u8, 16384));
-        std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
-        let artifact = home.path().join("tiny_u4.zt");
-        run(
-            ImportOptions {
-                source: snapshot.to_string_lossy().into_owned(),
-                spec: Some(SpecTarget {
-                    arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
-                    importer: None,
-                }),
-                out: Some(artifact.clone()),
-                force: true,
-                ..ImportOptions::default()
-            },
-            &mut NoopObserver,
-        )
-        .unwrap_or_else(|why| panic!("{why:#}"));
-        let src = checkpoint::file::snapshot::open(&artifact).expect("open");
-        let formats = poem_compiler::catalog::artifact_formats(&src).expect("formats");
-        assert_eq!(
-            formats.get("head"),
-            Some(&poem::Dtype::U4g64),
-            "{formats:?}"
-        );
-        assert_eq!(
-            formats.get("embed"),
-            Some(&poem::Dtype::Bf16),
-            "{formats:?}"
-        );
-        runtime::catalog::clear_program();
-    }
-
     /// `--delete-source` keeps the source where the artifact does not load
     /// on this machine and the user named no platform it is for; naming one
     /// is the user's word that the artifact is for another machine.
@@ -3548,14 +3463,13 @@ def model():
         a_weight_of_each_block_format_is_served_from_its_artifact_as_it_was_stored(home.path());
     }
 
-    /// `--precision` imports each group at the dtype the model's
-    /// `precisions(target)` states, else at the target: a release's bf16
-    /// projection lands as u4g64 planes, its table and head wide. A target
+    /// `--precision` imports a layer's product at the target, its table and
+    /// head wide: a release's bf16 projection lands as u4g64 planes. A target
     /// a weight cannot be held at is refused by the weight's name before an
     /// artifact is written, with the targets the model takes; a weight the
     /// release stores quantized is kept as stored.
     #[test]
-    fn an_import_at_a_precision_lays_each_group_as_the_model_states() {
+    fn an_import_at_a_precision_lays_a_layer_s_product_there() {
         use poem::Dtype;
         let _served = SERVED
             .lock()
@@ -3572,25 +3486,21 @@ def model():
 load("./lib/checkpoints.poem", "read_weight", "told")
 
 def forward(s, inputs):
-    output("logits", s.head(s.proj(s.embed(inputs.tokens()))))
+    output("logits", ops.linear.lm_head(s.layers[0](s.embed(inputs.tokens())), s.head))
 
 def read(b, s):
     read_weight(b, s.embed, "embed.weight")
-    read_weight(b, s.proj, "proj.weight", quantized = "read")
+    read_weight(b, s.layers[0], "proj.weight", quantized = "read")
     read_weight(b, s.head, "head.weight")
 
 def checkpoints(b, s):
     return [checkpoint("hf", told = told, recognizes = lambda ckpt: has("proj.weight"), extra = read)]
 
 def model():
-    def precisions(target):
-        return {{"table": compute(target), "head": compute(target)}}
-
     return program(
-    struct(embed = embed(64, {k}, group = "table"), proj = linear({k}, 128, group = "proj"), head = linear(128, 64, group = "head"), layers = [1]),
+    struct(embed = embed(64, {k}), layers = [linear({k}, 128)], head = linear(128, 64)),
     forward,
     checkpoints = checkpoints,
-    precisions = precisions,
 )
 "#
                 ),
@@ -3647,21 +3557,21 @@ def model():
         };
 
         // The projection at u4g64, its codes and each group's scale and
-        // offset; the table and the head at bf16, as the model states.
+        // offset; the table and the head at bf16.
         let artifact = home.join("held.zt");
         import(&entry(256), &release("wide", &wide(256)), &artifact)
             .unwrap_or_else(|why| panic!("{why:#}"));
         let stated = formats(&artifact);
-        assert_eq!(stated["proj"], Dtype::U4g64, "{stated:?}");
+        assert_eq!(stated["layers.0"], Dtype::U4g64, "{stated:?}");
         assert_eq!(stated["embed"], Dtype::Bf16, "{stated:?}");
         assert_eq!(stated["head"], Dtype::Bf16, "{stated:?}");
         let metadata = parse_metadata(&artifact).expect("metadata");
         let bytes = |name: &str| metadata.tensor_by_name(name).map(|t| t.span_bytes);
-        assert_eq!(bytes("proj"), Some(128 * 256 / 2));
+        assert_eq!(bytes("layers.0"), Some(128 * 256 / 2));
         assert_eq!(bytes("embed"), Some(64 * 256 * 2));
         let factors: u64 = metadata
             .weights()
-            .filter(|t| t.name.starts_with("proj."))
+            .filter(|t| t.name.starts_with("layers.0."))
             .map(|t| t.span_bytes)
             .sum();
         assert_eq!(factors, 2 * 128 * (256 / 64) * 2);
@@ -3675,7 +3585,7 @@ def model():
         let why = format!("{why:#}");
         for named in [
             "--precision u4g64",
-            "`proj` contracts over 96",
+            "`layers.0` contracts over 96",
             "it takes",
             "u4g32",
         ] {
@@ -3690,7 +3600,7 @@ def model():
         let kept = home.join("kept.zt");
         import(&entry(256), &release("fp8", &fp8), &kept).unwrap_or_else(|why| panic!("{why:#}"));
         let stated = formats(&kept);
-        assert_eq!(stated["proj"], Dtype::E4m3tile128, "{stated:?}");
+        assert_eq!(stated["layers.0"], Dtype::E4m3tile128, "{stated:?}");
         assert_eq!(stated["head"], Dtype::Bf16, "{stated:?}");
         runtime::catalog::clear_program();
     }
@@ -3719,12 +3629,14 @@ def read(b, s):
 def checkpoints(b, s):
     return [checkpoint("hf", told = told, recognizes = lambda ckpt: has("proj.weight"), extra = read)]
 
-def model():
+def dtype_of(word):
+    return getattr(dtype, word) if word != None else None
+
+def model(dtype = None):
     return program(
-    struct(embed = embed(64, 256), proj = linear(256, 128, group = "proj"), head = linear(128, 64), layers = [1]),
+    struct(embed = embed(64, 256), proj = linear(256, 128, dtype_of(dtype)), head = linear(128, 64), layers = [1]),
     forward,
     checkpoints = checkpoints,
-    acts = [dtype.fp8b128a8, dtype.fp8b32a8g32, dtype.mxfp8a8g32],
 )
 "#,
         )
@@ -3818,8 +3730,16 @@ def model():
             let src = checkpoint::file::snapshot::open(&artifact).expect("open");
             let stated = poem_compiler::catalog::artifact_formats(&src).expect("formats");
             assert_eq!(stated["proj"], format);
+            // (by the arguments the import read off the release)
+            let args = runtime::catalog::served_program()
+                .expect("the import served its program")
+                .program()
+                .program
+                .args()
+                .clone();
+            assert_eq!(args.get("dtype").is_some(), format != Dtype::Nvfp4);
             let served = runtime::catalog::serve_program(
-                &runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
+                &runtime::arch::Arch::new(&entry.to_string_lossy(), args),
                 &artifact,
                 Some(Platform::Cuda),
                 &[],

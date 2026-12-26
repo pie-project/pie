@@ -67,15 +67,15 @@ def _attention_fields(ch, eps, groups):
     if groups != None:
         return dict(
             norm = group_norm(ch, groups, eps),
-            q = linear(ch, ch, dtype.bf16, bias = True),
-            k = linear(ch, ch, dtype.bf16, bias = True),
-            v = linear(ch, ch, dtype.bf16, bias = True),
-            out = linear(ch, ch, dtype.bf16, bias = True),
+            q = linear(ch, ch, bias = True),
+            k = linear(ch, ch, bias = True),
+            v = linear(ch, ch, bias = True),
+            out = linear(ch, ch, bias = True),
         )
     return dict(
         norm = rmsnorm(ch, dtype.f32, eps = eps),
-        to_qkv = linear(ch, 3 * ch, dtype.bf16, bias = True),
-        proj = linear(ch, ch, dtype.bf16, bias = True),
+        to_qkv = linear(ch, 3 * ch, bias = True),
+        proj = linear(ch, ch, bias = True),
     )
 
 def _attended(s, x, grid, ch, groups, frames):

@@ -62,12 +62,12 @@ def residual_block(dim_in, dim, stride):
     every = stride[0] * stride[1]
     s = struct(
         conv1 = grouped_conv(dim, 1, stride),
-        point1 = linear(dim, dim, dtype.bf16, bias = dtype.f32),
+        point1 = linear(dim, dim, bias = dtype.f32),
         norm1 = batch_norm(dim),
         conv2 = grouped_conv(dim, each, (1, 1)),
-        point2 = linear(dim, dim, dtype.bf16, bias = dtype.f32),
+        point2 = linear(dim, dim, bias = dtype.f32),
         norm2 = batch_norm(dim),
-        shortcut = linear(dim_in, dim, dtype.bf16) if stride != (1, 1) or each > 1 else None,
+        shortcut = linear(dim_in, dim) if stride != (1, 1) or each > 1 else None,
         shortcut_norm = batch_norm(dim) if stride != (1, 1) or each > 1 else None,
     )
 
@@ -92,9 +92,9 @@ def residual_block(dim_in, dim, stride):
 def soft_experts(hidden, experts):
     """Every expert's projection, activated and mixed by a softmax gate."""
     s = struct(
-        gate = linear(hidden, experts, dtype.bf16),
-        experts = linear(hidden, experts * hidden, dtype.bf16),
-        out = linear(hidden, hidden, dtype.bf16, bias = dtype.f32),
+        gate = linear(hidden, experts),
+        experts = linear(hidden, experts * hidden),
+        out = linear(hidden, hidden, bias = dtype.f32),
     )
 
     def forward(s, x):
@@ -113,13 +113,13 @@ def frame_layer(c):
     """A post-norm transformer layer in which every frame reads every other."""
     hd = c.hidden // c.heads
     s = struct(
-        q = linear(c.hidden, c.hidden, dtype.bf16, bias = dtype.f32),
-        k = linear(c.hidden, c.hidden, dtype.bf16, bias = dtype.f32),
-        v = linear(c.hidden, c.hidden, dtype.bf16, bias = dtype.f32),
-        o = linear(c.hidden, c.hidden, dtype.bf16, bias = dtype.f32),
-        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        q = linear(c.hidden, c.hidden, bias = dtype.f32),
+        k = linear(c.hidden, c.hidden, bias = dtype.f32),
+        v = linear(c.hidden, c.hidden, bias = dtype.f32),
+        o = linear(c.hidden, c.hidden, bias = dtype.f32),
+        attn_norm = layernorm(c.hidden, eps = c.eps),
         mlp = soft_experts(c.hidden, c.experts),
-        mlp_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        mlp_norm = layernorm(c.hidden, eps = c.eps),
     )
 
     def forward(s, y, grid):
@@ -151,15 +151,15 @@ def mect_block(c, dim_in, spec):
             residual_block(dim_in if i == 0 else inner, inner, (frame_stride, band_stride) if i == 0 else (1, 1))
             for i in range(count)
         ],
-        reduce = linear(inner, dim, dtype.bf16, bias = dtype.f32) if expansion > 1 else None,
+        reduce = linear(inner, dim, bias = dtype.f32) if expansion > 1 else None,
         reduce_norm = batch_norm(dim) if expansion > 1 else None,
-        down = linear(wide(c), c.hidden, dtype.bf16, bias = dtype.f32),
-        down_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        down = linear(wide(c), c.hidden, bias = dtype.f32),
+        down_norm = layernorm(c.hidden, eps = c.eps),
         pos = conv3d(1, c.hidden, c.pos_taps, dtype.bf16, bias = dtype.f32),
         pos_norm = batch_norm(c.hidden),
-        pos_out = linear(c.hidden, c.hidden, dtype.bf16, bias = dtype.f32),
+        pos_out = linear(c.hidden, c.hidden, bias = dtype.f32),
         layer = frame_layer(c),
-        up = linear(c.hidden, wide(c), dtype.bf16, bias = dtype.f32),
+        up = linear(c.hidden, wide(c), bias = dtype.f32),
     )
     along = conv([1, c.pos_taps, 1], [1, 1, 1], [0, c.pos_taps // 2, 0], depthwise = True)
 
@@ -196,10 +196,10 @@ def mect(c):
         stages = stages,
         # Each stage's share of a channel, a softmax over the stages.
         shares = [weight([wide(c)], dtype.f32) for _ in stages],
-        score1 = linear(wide(c), c.bottleneck, dtype.bf16, bias = dtype.f32),
-        score2 = linear(c.bottleneck, wide(c), dtype.bf16, bias = dtype.f32),
+        score1 = linear(wide(c), c.bottleneck, bias = dtype.f32),
+        score2 = linear(c.bottleneck, wide(c), bias = dtype.f32),
         pooled_norm = batch_norm(2 * wide(c)),
-        voice = linear(2 * wide(c), c.embed, dtype.bf16),
+        voice = linear(2 * wide(c), c.embed),
     )
 
     def forward(s, clip, pooled):

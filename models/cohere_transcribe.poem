@@ -15,11 +15,6 @@
 # kernel, stride and padding over the frames), and the decoder's prompt, as
 # the release's `build_prompt` writes it with punctuation and no inverse
 # normalization.
-#
-# The encoder's and decoder's projections are the group `proj`; the
-# subsampler's and the encoder's own projections, the token table and the
-# head `dense`, which an import to a quantized target keeps at the compute
-# dtype.
 
 load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows", "token_positions")
 load(
@@ -95,19 +90,19 @@ def decoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, eps = c.eps),
-        self_q = linear(dim, dim, bias = True, group = "proj"),
-        self_k = linear(dim, dim, bias = True, group = "proj"),
-        self_v = linear(dim, dim, bias = True, group = "proj"),
-        self_o = linear(dim, dim, bias = True, group = "proj"),
+        self_q = linear(dim, dim, bias = True),
+        self_k = linear(dim, dim, bias = True),
+        self_v = linear(dim, dim, bias = True),
+        self_o = linear(dim, dim, bias = True),
         kv = state([tokens, 2, c.dec_heads, hd], getattr(c, "kv", None)),
         ln2 = layernorm(dim, eps = c.eps),
-        cross_q = linear(dim, dim, bias = True, group = "proj"),
-        cross_k = linear(dim, dim, bias = True, group = "proj"),
-        cross_v = linear(dim, dim, bias = True, group = "proj"),
-        cross_o = linear(dim, dim, bias = True, group = "proj"),
+        cross_q = linear(dim, dim, bias = True),
+        cross_k = linear(dim, dim, bias = True),
+        cross_v = linear(dim, dim, bias = True),
+        cross_o = linear(dim, dim, bias = True),
         ln3 = layernorm(dim, eps = c.eps),
-        ff1 = linear(dim, c.dec_ffn, bias = True, group = "proj"),
-        ff2 = linear(c.dec_ffn, dim, bias = True, group = "proj"),
+        ff1 = linear(dim, c.dec_ffn, bias = True),
+        ff2 = linear(c.dec_ffn, dim, bias = True),
     )
 
     def forward(s, y, dec_arm, mem_arm, mem, first, last):
@@ -132,12 +127,12 @@ def decoder_layer(c):
 def decoder(c):
     dim = c.dec_dim
     s = struct(
-        tok_embed = embed(c.vocab, dim, group = "dense"),
+        tok_embed = embed(c.vocab, dim),
         pos_embed = weight([c.max_pos, dim]),
         emb_norm = layernorm(dim, eps = c.eps),
         layers = [decoder_layer(c) for _ in range(c.dec_layers)],
         final_norm = layernorm(dim, eps = c.eps),
-        head = linear(dim, c.vocab, bias = True, group = "dense"),
+        head = linear(dim, c.vocab, bias = True),
     )
 
     def forward(s, arm):
@@ -175,9 +170,6 @@ def cohere_transcribe(c):
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     prompt = [
         "<|startofcontext|>",
         "<|startoftranscript|>",
@@ -213,7 +205,7 @@ def cohere_transcribe(c):
             "default_language": "en",
         },
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

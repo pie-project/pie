@@ -3,12 +3,10 @@
 # attention (MLA) with YaRN rotary scaling, dense SwiGLU first layers, then
 # sigmoid-routed SwiGLU experts with a correction bias beside one shared
 # expert; DeepSeek-V3.2's lightning indexer (DSA) on every layer where
-# `c.index_heads` states one. Its projections, dense MLPs, shared expert
-# and indexer projections are the group `proj`, its routed banks `experts`:
-# the deployment's precisions hold them. The table, the head, the router,
-# the norms and the latent's up-projection are bf16 whatever it deploys.
-# Its latent rows are kept at the deployment's kv dtype; on an e4m3 kv as
-# one fp8 row a token, the indexers' keys bf16.
+# `c.index_heads` states one. The table, the head, the router, the norms and
+# the latent's up-projection are bf16 whatever it deploys. Its latent rows are
+# kept at the deployment's kv dtype; on an e4m3 kv as one fp8 row a token, the
+# indexers' keys bf16.
 #
 # `def model(size, ...)` is the program its arguments name (`-a size=r1`); a
 # release is read onto it by importers/deepseek3.poem.
@@ -75,10 +73,10 @@ def indexer(c, keys):
     index_width = c.index_heads * c.index_head_dim
     rope_dim = c.qk_rope_head_dim
     s = struct(
-        q_proj = linear(c.q_lora_rank, index_width, group = "proj"),
-        k_proj = linear(c.hidden, c.index_head_dim, group = "proj"),
-        weights_proj = linear(c.hidden, c.index_heads, dtype.bf16),
-        k_norm = layernorm(c.index_head_dim, dtype.bf16, eps = c.norm_eps),
+        q_proj = linear(c.q_lora_rank, index_width, dtype = c.dtype),
+        k_proj = linear(c.hidden, c.index_head_dim, dtype = c.dtype),
+        weights_proj = linear(c.hidden, c.index_heads),
+        k_norm = layernorm(c.index_head_dim, eps = c.norm_eps),
         keys = keys,
     )
 
@@ -102,13 +100,13 @@ def attention(c, kv, ix = None):
     rope_dim = c.qk_rope_head_dim
     sm_scale = f32((1.0 / f32(sqrt(qk_head_dim))) * c.attn_mscale * c.attn_mscale)
     s = struct(
-        q_a_proj = linear(c.hidden, c.q_lora_rank, group = "proj"),
-        q_a_norm = rmsnorm(c.q_lora_rank, dtype.bf16, eps = c.norm_eps),
-        q_b_proj = linear(c.q_lora_rank, c.heads * qk_head_dim, group = "proj"),
-        kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, group = "proj"),
-        kv_a_norm = rmsnorm(c.kv_lora_rank, dtype.bf16, eps = c.norm_eps),
-        kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim), dtype.bf16),
-        o_proj = linear(v_width, c.hidden, group = "proj"),
+        q_a_proj = linear(c.hidden, c.q_lora_rank, dtype = c.dtype),
+        q_a_norm = rmsnorm(c.q_lora_rank, eps = c.norm_eps),
+        q_b_proj = linear(c.q_lora_rank, c.heads * qk_head_dim, dtype = c.dtype),
+        kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, dtype = c.dtype),
+        kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
+        kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim)),
+        o_proj = linear(v_width, c.hidden, dtype = c.dtype),
         kv = kv,
         indexer = ix,
     )
@@ -162,26 +160,24 @@ def decoder_layer(l, c, experts):
     keys = state([tokens, c.index_head_dim], dtype.bf16 if getattr(c, "kv", None) == dtype.e4m3 else None) if index(c) else None
     ix = indexer(c, keys) if keys != None else None
     mlp = (
-        swiglu(c.hidden, c.dense_inter, group = "proj")
+        swiglu(c.hidden, c.dense_inter, dtype = c.dtype)
         if l < c.dense_layers
         else moe(
             c.hidden,
             c.moe_inter,
             experts,
             min(c.top_k, experts),
-            None,
-            router_dt = dtype.bf16,
             score = routing.sigmoid(renormalize = True, scaling = c.scaling),
             bias = True,
             groups = held_groups(c.groups, experts, min(c.top_k, experts)),
-            shared = swiglu(c.hidden, c.shared_inter, group = "proj"),
-            group = "experts",
+            shared = swiglu(c.hidden, c.shared_inter, dtype = c.dtype),
+            dtype = c.dtype,
         )
     )
     s = struct(
-        attn_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         attn = attention(c, latent, ix = ix),
-        mlp_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = mlp,
         lora = residual_lora(c.hidden),
     )
@@ -214,10 +210,10 @@ def deepseek3(c, layers = None, experts = None, kv_dtype = None):
     layers = layers or c.layers
     experts = experts or c.experts
     s = struct(
-        embed = embed(c.vocab, c.hidden, dtype.bf16),
-        head = linear(c.hidden, c.vocab, dtype.bf16),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c, experts) for l in range(layers)],
-        final_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = tokenizer,
     )
 
@@ -238,9 +234,6 @@ def deepseek3(c, layers = None, experts = None, kv_dtype = None):
     return program(
         s,
         forward,
-        # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
-        # config states (`activation_scheme: dynamic`).
-        acts = [dtype.e4m3tile128a8],
         meta = published(c),
     )
 
@@ -307,14 +300,14 @@ SAMPLING = {
     "v3p2": {"top_p": 0.95},
 }
 
-def config(size = "v3", layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "v3", layers = None, experts = None, kv_dtype = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("DeepSeek-V3", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
+    return sized("DeepSeek-V3", SIZES, size, layers = layers, dtype = dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
 
-def model(size = "v3", layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "v3", layers = None, experts = None, kv_dtype = None, dtype = None, **overrides):
     """DeepSeek-V3 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given; its latent rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return deepseek3(config(size = size, layers = layers, **overrides), experts = experts, kv_dtype = kv_dtype)
+    return deepseek3(config(size = size, layers = layers, dtype = dtype, **overrides), experts = experts, kv_dtype = kv_dtype)

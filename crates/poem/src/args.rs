@@ -82,6 +82,15 @@ impl fmt::Display for Arg {
 /// arguments do not.
 pub const KV_DTYPE: &str = "kv_dtype";
 
+/// The argument naming the precision a model's products compute in.
+pub const DTYPE: &str = "dtype";
+
+/// The one naming its routed experts', where a release may hold them in codes
+/// of their own.
+pub const EXPERTS_DTYPE: &str = "experts_dtype";
+
+pub const DTYPES: [&str; 2] = [DTYPE, EXPERTS_DTYPE];
+
 /// The arguments of one program, by name.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Args(BTreeMap<String, Arg>);

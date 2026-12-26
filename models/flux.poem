@@ -1,21 +1,17 @@
 # FLUX.1 as a program: `def model(size, kv_dtype)` is the program its
-# arguments name (`-a size=dev`), `flux(c)` the model of dimensions
-# `c`. Black Forest Labs' rectified-flow image DiT ([dev], [schnell]):
-# double-stream then single-stream MMDiT blocks, CLIP-L and T5-XXL text
-# encoders, and the 16-channel AutoencoderKL VAE. Its readings: `text` (T5),
-# `clip`, `denoise`, `vae.decode`, `vae.encode` and `schedule`, the flow
-# schedule it samples under (its `c.steps` sigmas at its shift, resampled to
-# the steps asked). Its blocks' attention and MLP linears are the group
-# `blocks`, their modulation `modulation`, the rest of its DiT's and its
-# encoders' projections and tables `proj`; the VAE states its own dtypes.
+# arguments name (`-a size=dev`), `flux(c)` the model of dimensions `c`. Black
+# Forest Labs' rectified-flow image DiT ([dev], [schnell]): double-stream then
+# single-stream MMDiT blocks, CLIP-L and T5-XXL text encoders, and the
+# 16-channel AutoencoderKL VAE. Its readings: `text` (T5), `clip`, `denoise`,
+# `vae.decode`, `vae.encode` and `schedule`, the flow schedule it samples
+# under (its `c.steps` sigmas at its shift, resampled to the steps asked).
 # Read from a diffusers pipeline or BFL's (ComfyUI's) single file.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
-load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas", "resolution_shifted_flow_sigmas")
-load("./lib/sizes.poem", "default_voxels", "sized", "published")
+load("./lib/sizes.poem", "dtype_named", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding", "t5_encoder")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 load("./lib/vae.poem", "vae")
@@ -23,8 +19,8 @@ load("./lib/vae.poem", "vae")
 def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep, pooled CLIP vector, or guidance."""
     s = struct(
-        linear_1 = linear(in_dim, dim, group = "proj", bias = True),
-        linear_2 = linear(dim, dim, group = "proj", bias = True),
+        linear_1 = linear(in_dim, dim, bias = True),
+        linear_2 = linear(dim, dim, bias = True),
     )
 
     def forward(s, x):
@@ -36,15 +32,15 @@ def stream_side(dim, head_dim, inter, rope_dims, rope_theta, eps):
     """One stream (image or text) of a FLUX.1 double-stream MMDiT block."""
     thetas = [rope_theta] * 4
     s = struct(
-        mod = linear(dim, 6 * dim, group = "modulation", bias = True),
-        q = linear(dim, dim, group = "blocks", bias = True),
-        k = linear(dim, dim, group = "blocks", bias = True),
-        v = linear(dim, dim, group = "blocks", bias = True),
+        mod = linear(dim, 6 * dim, bias = True),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        out = linear(dim, dim, group = "blocks", bias = True),
-        ff_in = linear(dim, inter, group = "blocks", bias = True),
-        ff_out = linear(inter, dim, group = "blocks", bias = True),
+        out = linear(dim, dim, bias = True),
+        ff_in = linear(dim, inter, bias = True),
+        ff_out = linear(inter, dim, bias = True),
     )
 
     def forward(s, x, stemb, positions):
@@ -94,15 +90,15 @@ def single_block(c):
     thetas = [c.rope_theta] * 4
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        mod = linear(dim, 3 * dim, group = "modulation", bias = True),
-        q = linear(dim, dim, group = "blocks", bias = True),
-        k = linear(dim, dim, group = "blocks", bias = True),
-        v = linear(dim, dim, group = "blocks", bias = True),
+        mod = linear(dim, 3 * dim, bias = True),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
         q_norm = rmsnorm_head(hd, eps = eps),
         k_norm = rmsnorm_head(hd, eps = eps),
-        mlp_in = linear(dim, c.inter, group = "blocks", bias = True),
-        out_attn = linear(dim, dim, group = "blocks", bias = True),
-        out_mlp = linear(c.inter, dim, group = "blocks"),
+        mlp_in = linear(dim, c.inter, bias = True),
+        out_attn = linear(dim, dim, bias = True),
+        out_mlp = linear(c.inter, dim),
     )
 
     def forward(s, x, stemb, positions):
@@ -124,15 +120,15 @@ def denoiser(c):
     in_ch = c.latent_ch * c.patch * c.patch
     patch = [1, c.patch, c.patch]
     s = struct(
-        x_embed = linear(in_ch, dim, group = "proj", bias = True),
-        context_embed = linear(c.context_in, dim, group = "proj", bias = True),
+        x_embed = linear(in_ch, dim, bias = True),
+        context_embed = linear(c.context_in, dim, bias = True),
         t_embed = embedder(256, dim),
         vec_embed = embedder(c.pooled_in, dim),
         g_embed = embedder(256, dim) if c.guidance_embeds else None,
         double = [double_block(c) for _ in range(c.double_blocks)],
         single = [single_block(c) for _ in range(c.single_blocks)],
-        norm_out = linear(dim, 2 * dim, group = "proj", bias = True),
-        proj_out = linear(dim, in_ch, group = "proj", bias = True),
+        norm_out = linear(dim, 2 * dim, bias = True),
+        proj_out = linear(dim, in_ch, bias = True),
     )
 
     def forward(s, arm):
@@ -226,22 +222,11 @@ def flux(c, kv = dtype.bf16):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
-    # Imported to a target, the double- and single-stream blocks' attention
-    # and MLP linears are held at it, their modulation at 8 bits under a
-    # narrower target; the embedders, the final layer, both text encoders and
-    # the VAE stay wide. BFL's own FP8 and NVFP4 exports of [dev] are gated
-    # and unread here: the set is FLUX.2's exports' (its blocks laid as
-    # these), the modulation, which there is shared and wide, held at 8 bits
-    # as for P-Image, ours.
-    def precisions(target):
-        return {"proj": compute(target), "modulation": at_least_8_bits(target)}
-
     # A prompt is T5's rows, cut or padded to the release's length, and
     # CLIP-L's pooled at its end of text: each read in its own tokenizer.
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c, {
             # The largest picture it serves, in pixels, and the documentation
             # that states it.
@@ -411,4 +396,4 @@ def config(size = "dev", kv_dtype = None, **overrides):
 def model(size = "dev", kv_dtype = None, **overrides):
     """FLUX.1 of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return flux(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return flux(config(size = size, **overrides), kv = dtype_named(kv_dtype or "bf16"))

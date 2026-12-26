@@ -3,12 +3,11 @@
 # conditioning rows (the voice's speaker row, a Perceiver's 32 rows over the
 # voice's prompt tokens, and its exaggeration row), drawn under classifier-
 # free guidance; S3Gen turns the tokens, behind the voice's prompt tokens,
-# into a mel by a Conformer encoder and a causal UNet-Transformer flow-matching
-# estimator, and HiFT, a neural-source-filter vocoder, turns the mel into
-# audio. Each stage is its own reading; the voice a release ships
+# into a mel by a Conformer encoder and a causal UNet-Transformer
+# flow-matching estimator, and HiFT, a neural-source-filter vocoder, turns the
+# mel into audio. Each stage is its own reading; the voice a release ships
 # (`conds.pt`) is held as model data and read out by `voice`. Each clip input
-# comes at its own dtype: S3Gen's codes as i32, its features as f32. T3's
-# projections state no dtype: the deployment's precisions hold them.
+# comes at its own dtype: S3Gen's codes as i32, its features as f32.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -119,14 +118,14 @@ def t3_cond_enc(c):
     hd = dim // c.perceiver_heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        spkr_enc = linear(c.t3_spk_dim, dim, dtype.bf16, bias = True),
-        emotion_adv = linear(1, dim, dtype.bf16),
-        pre_query = weight([c.perceiver_queries, dim], dtype.bf16),
-        norm = layernorm(dim, dtype.bf16, eps = c.eps),
-        to_q = linear(dim, dim, dtype.bf16, bias = True),
-        to_k = linear(dim, dim, dtype.bf16, bias = True),
-        to_v = linear(dim, dim, dtype.bf16, bias = True),
-        proj_out = linear(dim, dim, dtype.bf16, bias = True),
+        spkr_enc = linear(c.t3_spk_dim, dim, bias = True),
+        emotion_adv = linear(1, dim),
+        pre_query = weight([c.perceiver_queries, dim]),
+        norm = layernorm(dim, eps = c.eps),
+        to_q = linear(dim, dim, bias = True),
+        to_k = linear(dim, dim, bias = True),
+        to_v = linear(dim, dim, bias = True),
+        proj_out = linear(dim, dim, bias = True),
     )
 
     def forward(s, arm, t3):
@@ -190,13 +189,13 @@ def llama_layer(c, dt, kv_dt):
 
 def t3_backbone(c, dt, kv_dt):
     s = struct(
-        text_emb = embed(c.text_vocab, c.hidden, dtype.bf16),
-        text_pos = weight([c.text_max_pos, c.hidden], dtype.bf16),
-        speech_emb = embed(c.vocab, c.hidden, dtype.bf16),
-        speech_pos = weight([c.speech_max_pos, c.hidden], dtype.bf16),
+        text_emb = embed(c.text_vocab, c.hidden),
+        text_pos = weight([c.text_max_pos, c.hidden]),
+        speech_emb = embed(c.vocab, c.hidden),
+        speech_pos = weight([c.speech_max_pos, c.hidden]),
         layers = [llama_layer(c, dt, kv_dt) for _ in range(c.layers)],
         norm = rmsnorm(c.hidden, eps = c.eps),
-        speech_head = linear(c.hidden, c.vocab, dtype.bf16),
+        speech_head = linear(c.hidden, c.vocab),
     )
 
     def forward(s, arm):
@@ -242,17 +241,17 @@ def flow_enc_layer(c):
     dim = c.flow_enc_dim
     hd = dim // c.flow_enc_heads
     s = struct(
-        norm_mha = layernorm(dim, dtype.bf16, eps = 1e-12),
-        q = linear(dim, dim, dtype.bf16, bias = True),
-        k = linear(dim, dim, dtype.bf16, bias = True),
-        v = linear(dim, dim, dtype.bf16, bias = True),
-        out = linear(dim, dim, dtype.bf16, bias = True),
-        rel_k = linear(dim, dim, dtype.bf16),
+        norm_mha = layernorm(dim, eps = 1e-12),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        out = linear(dim, dim, bias = True),
+        rel_k = linear(dim, dim),
         bias_u = weight([c.flow_enc_heads, hd], dtype.f32),
         bias_v = weight([c.flow_enc_heads, hd], dtype.f32),
-        norm_ff = layernorm(dim, dtype.bf16, eps = 1e-12),
-        w1 = linear(dim, c.flow_enc_ffn, dtype.bf16, bias = True),
-        w2 = linear(c.flow_enc_ffn, dim, dtype.bf16, bias = True),
+        norm_ff = layernorm(dim, eps = 1e-12),
+        w1 = linear(dim, c.flow_enc_ffn, bias = True),
+        w2 = linear(c.flow_enc_ffn, dim, bias = True),
     )
 
     def forward(s, y, grid):
@@ -267,18 +266,18 @@ def s3gen_encoder(c):
     dim = c.flow_enc_dim
     xscale = f32(sqrt(dim))
     s = struct(
-        input_embed = embed(c.s3_vocab, dim, dtype.bf16),
-        embed_lin = linear(dim, dim, dtype.bf16, bias = True),
-        embed_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        input_embed = embed(c.s3_vocab, dim),
+        embed_lin = linear(dim, dim, bias = True),
+        embed_norm = layernorm(dim, eps = c.eps),
         pre_conv1 = conv3d(dim, dim, c.lookahead + 1, dtype.bf16, bias = dtype.f32),
         pre_conv2 = conv3d(dim, dim, 3, dtype.bf16, bias = dtype.f32),
         encoders = [flow_enc_layer(c) for _ in range(c.flow_enc_layers)],
         up_conv = conv3d(dim, dim, 5, dtype.bf16, bias = dtype.f32),
-        up_lin = linear(dim, dim, dtype.bf16, bias = True),
-        up_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        up_lin = linear(dim, dim, bias = True),
+        up_norm = layernorm(dim, eps = c.eps),
         up_encoders = [flow_enc_layer(c) for _ in range(c.flow_up_layers)],
-        after_norm = layernorm(dim, dtype.bf16, eps = c.eps),
-        encoder_proj = linear(dim, c.mel_bins, dtype.bf16, bias = True),
+        after_norm = layernorm(dim, eps = c.eps),
+        encoder_proj = linear(dim, c.mel_bins, bias = True),
     )
 
     def forward(s, arm):
@@ -307,7 +306,7 @@ def s3gen_encoder(c):
 def causal_block(in_ch, out_ch):
     s = struct(
         conv = conv3d(in_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
-        norm = layernorm(out_ch, dtype.bf16, eps = 1e-5),
+        norm = layernorm(out_ch, eps = 1e-5),
     )
 
     def forward(s, x, grid):
@@ -318,7 +317,7 @@ def causal_block(in_ch, out_ch):
 def cfm_resblock(in_ch, out_ch, time_dim):
     s = struct(
         block1 = causal_block(in_ch, out_ch),
-        time_mlp = linear(time_dim, out_ch, dtype.bf16, bias = True),
+        time_mlp = linear(time_dim, out_ch, bias = True),
         block2 = causal_block(out_ch, out_ch),
         res_conv = conv3d(in_ch, out_ch, 1, dtype.bf16, bias = dtype.f32),
     )
@@ -334,14 +333,14 @@ def cfm_tf_block(c):
     dim = c.cfm_dim
     inner = c.cfm_heads * c.cfm_head_dim
     s = struct(
-        norm1 = layernorm(dim, dtype.bf16, eps = 1e-5),
-        q = linear(dim, inner, dtype.bf16),
-        k = linear(dim, inner, dtype.bf16),
-        v = linear(dim, inner, dtype.bf16),
-        out = linear(inner, dim, dtype.bf16, bias = True),
-        norm3 = layernorm(dim, dtype.bf16, eps = 1e-5),
-        ff1 = linear(dim, c.cfm_ffn, dtype.bf16, bias = True),
-        ff2 = linear(c.cfm_ffn, dim, dtype.bf16, bias = True),
+        norm1 = layernorm(dim, eps = 1e-5),
+        q = linear(dim, inner),
+        k = linear(dim, inner),
+        v = linear(dim, inner),
+        out = linear(inner, dim, bias = True),
+        norm3 = layernorm(dim, eps = 1e-5),
+        ff1 = linear(dim, c.cfm_ffn, bias = True),
+        ff2 = linear(c.cfm_ffn, dim, bias = True),
     )
 
     def forward(s, y, grid):
@@ -379,9 +378,9 @@ def timestep_embedding(t, dim, scale):
 def s3gen_cfm(c):
     mel = c.mel_bins
     s = struct(
-        spk_affine = linear(c.flow_spk_dim, mel, dtype.bf16, bias = True),
-        time_fc1 = linear(c.cfm_time_in, c.cfm_time_dim, dtype.bf16, bias = True),
-        time_fc2 = linear(c.cfm_time_dim, c.cfm_time_dim, dtype.bf16, bias = True),
+        spk_affine = linear(c.flow_spk_dim, mel, bias = True),
+        time_fc1 = linear(c.cfm_time_in, c.cfm_time_dim, bias = True),
+        time_fc2 = linear(c.cfm_time_dim, c.cfm_time_dim, bias = True),
         down = cfm_stage(4 * mel, c),
         down_conv = conv3d(c.cfm_dim, c.cfm_dim, 3, dtype.bf16, bias = dtype.f32),
         mids = [cfm_stage(c.cfm_dim, c) for _ in range(c.cfm_mid_blocks)],
@@ -449,7 +448,7 @@ def hift_f0(c):
     and a linear's magnitude."""
     s = struct(
         convs = [conv3d(c.mel_bins if i == 0 else c.f0_ch, c.f0_ch, 3, dtype.bf16, bias = dtype.f32) for i in range(c.f0_layers)],
-        classifier = linear(c.f0_ch, 1, dtype.bf16, bias = True),
+        classifier = linear(c.f0_ch, 1, bias = True),
     )
 
     def forward(s, arm):
@@ -542,8 +541,6 @@ def hift_vocoder(c):
 def chatterbox(c, kv_dt = None):
     """The model of dimensions `c`, T3's kv rows kept at `kv_dt`, the
     deployment's kv dtype where None."""
-    # The weights stating no dtype the deployment's precisions hold; its kv
-    # rows are kept at its kv dtype.
     dt = None
     s = struct(
         tokenizer = TOKENIZER,

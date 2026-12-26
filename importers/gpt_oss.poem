@@ -183,3 +183,14 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_release(b, s, MLX_CODES),
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "head": target,
+        "layers.*.mlp.router.w": dtype.u8g64 if target in [dtype.u4g32, dtype.u4g64] else target,
+        "layers.*.mlp.gate": dtype.mxfp4,
+        "layers.*.mlp.up": dtype.mxfp4,
+        "layers.*.mlp.down": dtype.mxfp4,
+    }

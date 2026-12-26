@@ -5,10 +5,8 @@
 # routed SiTU experts in a latent subspace `c.moe_latent` wide, the
 # residual stream carried as AttnRes blocks.
 #
-# Its routed banks state no dtype: they are the group `experts`, held at
-# the deployment's precision (the release's compressed-tensors MXFP4, or
-# bf16). Every other weight is bf16 whatever it deploys. Its latent rows and indexer keys are kept at
-# the deployment's kv dtype.
+# Every other weight is bf16 whatever it deploys. Its latent rows and indexer
+# keys are kept at the deployment's kv dtype.
 #
 # `def model(size, ...)` is the program its arguments name (`-a
 # size=k3p1_pro`); a release is read onto it by importers/kimi_k3.poem.
@@ -34,8 +32,8 @@ KIMI_TOKENIZER = tokenizer.byte_bpe(vocab = KIMI_VOCAB, split = KIMI_SPLIT_REGEX
 def res_blend(hidden, eps):
     """AttnRes softmax residual blend across closed blocks and the running prefix."""
     s = struct(
-        norm = weight([hidden], dtype.bf16),
-        proj = weight([1, hidden], dtype.bf16),
+        norm = weight([hidden]),
+        proj = weight([1, hidden]),
     )
 
     def forward(s, prefix, blocks):
@@ -47,18 +45,18 @@ def kda_mixer(c):
     """KDA linear-attention mixer over a short causal conv and f32 delta-rule state."""
     width = c.kda_heads * c.kda_head_dim
     s = struct(
-        q = linear(c.hidden, width, dtype.bf16),
-        k = linear(c.hidden, width, dtype.bf16),
-        v = linear(c.hidden, width, dtype.bf16),
+        q = linear(c.hidden, width),
+        k = linear(c.hidden, width),
+        v = linear(c.hidden, width),
         conv = causal_conv(3 * width, c.kda_conv_kernel, dtype.bf16),
-        f_a = linear(c.hidden, c.kda_f_rank, dtype.bf16),
-        f_b = linear(c.kda_f_rank, width, dtype.bf16),
-        gate = linear(c.hidden, width, dtype.bf16),
-        b = linear(c.hidden, c.kda_heads, dtype.bf16),
+        f_a = linear(c.hidden, c.kda_f_rank),
+        f_b = linear(c.kda_f_rank, width),
+        gate = linear(c.hidden, width),
+        b = linear(c.hidden, c.kda_heads),
         dt_bias = weight([c.kda_heads, c.kda_head_dim], dtype.f32),
         a_log = weight([c.kda_heads], dtype.f32),
         o_norm = weight([c.kda_head_dim], dtype.f32),
-        o_proj = linear(width, c.hidden, dtype.bf16),
+        o_proj = linear(width, c.hidden),
         conv_state = state([c.kda_conv_kernel, 3 * width], dtype.bf16),
         delta_state = state([c.kda_heads, c.kda_head_dim, c.kda_head_dim], dtype.f32),
     )
@@ -90,10 +88,10 @@ def dsa_indexer(c, keys):
     """NoPE lightning indexer picking `index_top_k` keys for Kimi-K3.1 MLA layers."""
     index_width = c.index_heads * c.index_head_dim
     s = struct(
-        q_proj = linear(c.q_lora_rank, index_width, dtype.bf16),
-        k_proj = linear(c.hidden, c.index_head_dim, dtype.bf16),
-        weights_proj = linear(c.hidden, c.index_heads, dtype.bf16),
-        k_norm = layernorm(c.index_head_dim, dtype.bf16, eps = c.norm_eps),
+        q_proj = linear(c.q_lora_rank, index_width),
+        k_proj = linear(c.hidden, c.index_head_dim),
+        weights_proj = linear(c.hidden, c.index_heads),
+        k_norm = layernorm(c.index_head_dim, eps = c.norm_eps),
         keys = keys,
     )
 
@@ -115,14 +113,14 @@ def mla_mixer(c, kv, ix = None):
     v_width = c.mla_heads * c.v_head_dim
     sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
     s = struct(
-        q_a_proj = linear(c.hidden, c.q_lora_rank, dtype.bf16),
+        q_a_proj = linear(c.hidden, c.q_lora_rank),
         q_a_norm = rmsnorm(c.q_lora_rank, eps = c.norm_eps),
-        q_b_proj = linear(c.q_lora_rank, c.mla_heads * qk_head_dim, dtype.bf16),
-        kv_a_proj = linear(c.hidden, c.kv_lora_rank + c.qk_rope_head_dim, dtype.bf16),
+        q_b_proj = linear(c.q_lora_rank, c.mla_heads * qk_head_dim),
+        kv_a_proj = linear(c.hidden, c.kv_lora_rank + c.qk_rope_head_dim),
         kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
-        kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim), dtype.bf16),
-        gate = linear(c.hidden, v_width, dtype.bf16),
-        o_proj = linear(v_width, c.hidden, dtype.bf16),
+        kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim)),
+        gate = linear(c.hidden, v_width),
+        o_proj = linear(v_width, c.hidden),
         kv = kv,
         indexer = ix,
     )
@@ -157,9 +155,9 @@ def mla_mixer(c, kv, ix = None):
 def situ_mlp(hidden, inter, beta, up_cap):
     """Dense SiTU feed-forward block (`s.gate`, `s.up`, `s.down`)."""
     s = struct(
-        gate = linear(hidden, inter, dtype.bf16),
-        up = linear(hidden, inter, dtype.bf16),
-        down = linear(inter, hidden, dtype.bf16),
+        gate = linear(hidden, inter),
+        up = linear(hidden, inter),
+        down = linear(inter, hidden),
     )
 
     def forward(s, x):
@@ -171,9 +169,9 @@ def situ_mlp(hidden, inter, beta, up_cap):
 def moe_latent(hidden, latent_dim, eps):
     """Latent projection pair wrapping routed experts (`down`, `norm`, `up`)."""
     s = struct(
-        down = linear(hidden, latent_dim, dtype.bf16),
-        norm = rmsnorm(latent_dim, dtype.bf16, eps = eps),
-        up = linear(latent_dim, hidden, dtype.bf16),
+        down = linear(hidden, latent_dim),
+        norm = rmsnorm(latent_dim, eps = eps),
+        up = linear(latent_dim, hidden),
     )
 
     def forward(s, x, routed_fn):
@@ -184,11 +182,11 @@ def moe_latent(hidden, latent_dim, eps):
 def moe_mlp(c, num_experts, top_k):
     """Routed SiTU MoE in a latent subspace beside a shared SiTU expert."""
     s = struct(
-        router = linear(c.hidden, num_experts, dtype.bf16),
+        router = linear(c.hidden, num_experts),
         bias = weight([num_experts], dtype.f32),
-        gate = expert_bank(num_experts, c.moe_inter, c.moe_latent, group = "experts"),
-        up = expert_bank(num_experts, c.moe_inter, c.moe_latent, group = "experts"),
-        down = expert_bank(num_experts, c.moe_latent, c.moe_inter, group = "experts"),
+        gate = expert_bank(num_experts, c.moe_inter, c.moe_latent),
+        up = expert_bank(num_experts, c.moe_inter, c.moe_latent),
+        down = expert_bank(num_experts, c.moe_latent, c.moe_inter),
         latent = moe_latent(c.hidden, c.moe_latent, c.norm_eps),
         shared = situ_mlp(c.hidden, c.shared_inter, c.situ_beta, c.situ_cap),
     )
@@ -235,8 +233,8 @@ def decoder_layer(l, c, is_mla, num_experts, top_k):
         res_blend = res_blend(c.hidden, c.norm_eps) if l > 0 else None,
         mlp_res = res_blend(c.hidden, c.norm_eps),
         mixer = mixer,
-        mixer_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
-        mlp_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = mlp,
         lora = residual_lora(c.hidden),
     )
@@ -282,13 +280,13 @@ def kimi_k3(c, layers = None, experts = None):
     has_mla = any([is_mla(l) for l in range(num_layers)])
 
     s = struct(
-        embed = embed(c.vocab, c.hidden, dtype.bf16),
-        head = linear(c.hidden, c.vocab, dtype.bf16),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [
             decoder_layer(l, c, is_mla(l), num_experts, top_k)
             for l in range(num_layers)
         ],
-        final_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         output_res = res_blend(c.hidden, c.norm_eps),
         tokenizer = KIMI_TOKENIZER,
     )

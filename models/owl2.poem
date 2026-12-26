@@ -1,15 +1,10 @@
 # OWLv2 as a program: `model(size)` is the model of a size (`SIZES`),
-# `owl2(c)` that of dimensions `c`; importers/owl2.poem reads its releases.
-# An open-vocabulary object detector: a causal CLIP text encoder embedding
-# the class queries (the `text` reading), and a CLIP ViT backbone over a
-# still's patches and the class token with class-token feature fusion and
-# per-patch class, box and objectness heads (the `detect` reading: a lane
-# carries the still as its clip and reads one row a patch, then the class
-# token's row). Its weights state no dtype: the deployment's precisions hold
-# them; its text encoder's kv rows are kept at the deployment's kv dtype. A
-# deployment imports its weights to the dtype its `weights` knob states: the
-# encoders' projections (the group `proj`); the tables, embeddings and heads
-# (the group `dense`) at the compute dtype.
+# `owl2(c)` that of dimensions `c`; importers/owl2.poem reads its releases. An
+# open-vocabulary object detector: a causal CLIP text encoder embedding the
+# class queries (the `text` reading), and a CLIP ViT backbone over a still's
+# patches and the class token with class-token feature fusion and per-patch
+# class, box and objectness heads (the `detect` reading: a lane carries the
+# still as its clip and reads one row a patch, then the class token's row).
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -46,14 +41,14 @@ def text_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        out = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        out = linear(dim, dim, bias = True),
         kv = state([tokens, 2, c.t_heads, hd]),
         norm2 = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.t_inter, bias = True, group = "proj"),
-        fc2 = linear(c.t_inter, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.t_inter, bias = True),
+        fc2 = linear(c.t_inter, dim, bias = True),
     )
 
     def forward(s, y, arm):
@@ -68,11 +63,11 @@ def text_layer(c):
 def text_encoder(c):
     """CLIP text encoder producing projected query embeddings for open-vocabulary classes."""
     s = struct(
-        tok_embed = embed(c.vocab, c.t_hidden, group = "dense"),
+        tok_embed = embed(c.vocab, c.t_hidden),
         pos_embed = weight([c.t_max_pos, c.t_hidden]),
         layers = [text_layer(c) for _ in range(c.t_layers)],
         final_ln = layernorm(c.t_hidden, eps = c.eps),
-        text_proj = linear(c.t_hidden, c.proj_dim, group = "dense"),
+        text_proj = linear(c.t_hidden, c.proj_dim),
         logit_scale = weight([1], dtype.f32),
     )
 
@@ -97,13 +92,13 @@ def vision_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        out = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        out = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.v_inter, bias = True, group = "proj"),
-        fc2 = linear(c.v_inter, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.v_inter, bias = True),
+        fc2 = linear(c.v_inter, dim, bias = True),
     )
 
     def forward(s, y, g):
@@ -139,7 +134,7 @@ def detection_tower(c):
     by the encoded class token."""
     vh = c.v_hidden
     n_pos = c.grid_side * c.grid_side + 1
-    dense = lambda i, o: linear(i, o, bias = True, group = "dense")
+    dense = lambda i, o: linear(i, o, bias = True)
     s = struct(
         stem = patch_stem(c),
         class_embed = weight([vh]),
@@ -147,7 +142,7 @@ def detection_tower(c):
         pre_ln = layernorm(vh, eps = c.eps),
         layers = [vision_layer(c) for _ in range(c.v_layers)],
         post_ln = layernorm(vh, eps = c.eps),
-        visual_proj = linear(vh, c.proj_dim, group = "dense"),
+        visual_proj = linear(vh, c.proj_dim),
         det_ln = layernorm(vh, eps = c.eps),
         class_dense = dense(vh, c.proj_dim),
         class_scale = dense(vh, 1),
@@ -228,11 +223,6 @@ def owl2(c):
         s.text(inputs.on(fact.switch("reading", "text")))
         s.vision(inputs.on(fact.switch("reading", "detect")))
 
-    # Imported to `target`: the encoders' projections at it, the tables,
-    # embeddings and heads at the compute dtype.
-    def precisions(target):
-        return {"dense": compute(target)}
-
     # What a detector guest runs by: the still it reads (padded square
     # with `pad`, resized to `size`, normalized), the readings, and the
     # outputs it reads. The context it serves: the rows of the text
@@ -257,7 +247,7 @@ def owl2(c):
             },
         },
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # The sizes `model(size)` names, each the dimensions `owl2(c)` is made of.
 SIZES = {

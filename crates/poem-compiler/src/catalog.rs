@@ -78,6 +78,7 @@ impl Deployment {
     ) -> Result<Deployment, Refused> {
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
+        let program = computing(program, src).map_err(|e| said(&e.0))?;
         let parts = program
             .serving_parts(src, None, drafter)
             .map_err(|e| said(&e))?;
@@ -92,10 +93,7 @@ impl Deployment {
             .filter(|p| !weightless.contains(*p))
             .cloned()
             .partition(|p| drafters.contains(p));
-        // Its weights named with their activations' quantization, as the
-        // model computes over what it stores (`model(..., acts = ...)`):
-        // the program applies it, given no `act` knob.
-        let stored = stated_weights(&program, &precisions).map_err(|e| said(&e))?;
+        let stored = stored_weights(&precisions);
         let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);
         let knobs = Knobs {
             kv: Some(kv),
@@ -121,12 +119,10 @@ impl Deployment {
 
     /// The program `program` importing `src` to the target `target`, under
     /// `name`: each weight the release stores at a plain float laid out as
-    /// the model's `precisions(target)` states its group, else at `target`;
-    /// each it stores quantized held as stored, and returned by its name
-    /// with the precision it is held at, for the import to say so. A model
-    /// stating no `precisions(target)`, a target no import writes, or one a
-    /// weight cannot be held at (its contraction no whole number of the
-    /// target's groups, or its own quantized dtype stated) is refused by
+    /// [`Program::laid`] says; each it stores quantized held as stored, and
+    /// returned by its name with the precision it is held at, for the import
+    /// to say so. A target no import writes, or one a weight cannot be held at
+    /// (its contraction no whole number of the target's groups), is refused by
     /// name, with the targets the model takes.
     pub fn of_program_at(
         program: Program,
@@ -136,6 +132,7 @@ impl Deployment {
     ) -> Result<(Deployment, BTreeMap<String, poem::Precision>), Refused> {
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
+        let program = computing(program, src).map_err(|e| said(&e.0))?;
         let parts = program
             .serving_parts(src, None, None)
             .map_err(|e| said(&e))?;
@@ -148,21 +145,13 @@ impl Deployment {
             .filter(|(_, p)| poem::compute_dtype(p.dtype) != Some(p.dtype))
             .collect();
         let kv = program.kv().unwrap_or(Dtype::Bf16);
-        let knobs = |at: Dtype| Knobs {
+        let knobs = Knobs {
             kv: Some(kv),
-            weights: Some(at),
             precisions: kept.clone(),
             parts: Some(parts.clone()),
             ..Knobs::default()
         };
         let refused = |at: Dtype| -> Result<Option<String>, Refused> {
-            if !program.states_precisions() {
-                return Ok(Some(
-                    "the model states no `precisions(target)`, so it is imported as its \
-                     release stores it"
-                        .to_string(),
-                ));
-            }
             if poem::compute_dtype(at) == Some(at) {
                 return Ok(Some(format!(
                     "{} is no quantized target: without `--precision` each weight lands as \
@@ -173,22 +162,17 @@ impl Deployment {
             if !poem::import::encoded_on_import(at) {
                 return Ok(Some(format!("no import writes a weight at {}", word(at))));
             }
-            let knobs = knobs(at);
-            if let Some(why) = program.ungrouped(&knobs).map_err(|e| said(&e))? {
-                return Ok(Some(why));
-            }
-            program.contradicted(&knobs).map_err(|e| said(&e))
+            Ok(program.laid(at, &knobs).err().map(|why| format!("{why:#}")))
         };
         if let Some(why) = refused(target)? {
-            let taken = if program.states_precisions() {
-                takes(refused)?
-            } else {
-                "it takes none".to_string()
-            };
+            let taken = takes(refused)?;
             return Err(said(&format!("no {} target: {why}; {taken}", word(target))));
         }
-        let knobs = knobs(target);
-        let mut weights = stated_weights(&program, &kept).map_err(|e| said(&e))?;
+        let knobs = Knobs {
+            precisions: program.laid(target, &knobs).map_err(|e| said(&e))?,
+            ..knobs
+        };
+        let mut weights = stored_weights(&kept);
         weights.push(poem::Precision::of(target));
         weights.dedup();
         let digest = program.digest().map_err(|e| said(&e))?;
@@ -289,7 +273,6 @@ impl Deployment {
             // weights' dtypes do not move: at a nominal target.
             let nominal = Knobs {
                 kv: Some(kv),
-                weights: Some(Dtype::Bf16),
                 parts: Some(serving.clone()),
                 ..Knobs::default()
             };
@@ -305,7 +288,7 @@ impl Deployment {
             let axes = |name: &str| src.tensor(name).map_or(0, |tensor| tensor.shape().len());
             let read = canonical_reads(formats, &tables, axes, platform, unread);
             let precisions = program.artifact_precisions(&read, &joins);
-            let stored = stated_weights(&program, &precisions).map_err(|e| said(&e))?;
+            let stored = stored_weights(&precisions);
             let knobs = Knobs {
                 kv: Some(kv),
                 precisions,
@@ -359,8 +342,7 @@ impl Deployment {
     }
 
     /// The program `program` imported to `deploy`'s target, its one dtype
-    /// (each group laid out as the model's `precisions(target)` states, its
-    /// activations as the model computes over them): its parts and drafter
+    /// (each weight laid out as [`Program::laid`] says): its parts and drafter
     /// `deploy`'s, else, naming no drafter, drafting by itself where it can;
     /// its kv and ranks `deploy`'s; under its entry's stem. A part, precision or kv the program
     /// cannot lay out is refused by name, never defaulted. Its layers, if
@@ -413,7 +395,6 @@ impl Deployment {
         }
         let knobs = |parts: BTreeSet<String>| Knobs {
             kv: Some(deploy.kv),
-            weights: Some(target.dtype),
             parts: Some(parts),
             layers: deploy.layers,
             yarn: deploy.yarn,
@@ -441,19 +422,10 @@ impl Deployment {
             }
         }
         // A grouped target holds every weight it quantizes in whole groups:
-        // one with a weight contracting over less is no target of the program.
-        // A weight the program declares at a quantized dtype is held at it: a
-        // target that would quantize it otherwise is no target of it either.
-        // Either is refused with the targets the program takes.
+        // one with a weight contracting over less is no target of the program,
+        // and refused with the targets it takes.
         let held = |at: Dtype| -> Result<Option<String>, Refused> {
-            let knobs = Knobs {
-                weights: Some(at),
-                ..knobs.clone()
-            };
-            if let Some(why) = program.ungrouped(&knobs).map_err(|e| said(&e))? {
-                return Ok(Some(why));
-            }
-            program.contradicted(&knobs).map_err(|e| said(&e))
+            Ok(program.laid(at, &knobs).err().map(|why| format!("{why:#}")))
         };
         if let Some(why) = held(target.dtype)? {
             let taken = takes(|at| {
@@ -473,26 +445,11 @@ impl Deployment {
             )));
         }
         let digest = program.digest().map_err(|e| said(&e))?;
-        let served =
-            Deployment::of_served(program, &name, knobs, deploy, digest).map_err(|e| said(&e.0))?;
-        // Its activations as the target states them: the model's to state.
-        if let Some(act) = target.act {
-            let s = served.program();
-            let acted = s
-                .program
-                .target_acts(&s.knobs)
-                .map_err(|e| said(&e))?
-                .into_values()
-                .any(|a| a == act);
-            if !acted {
-                return Err(said(&format!(
-                    "the model computes over {:?} at no {act:?}: it states how it computes \
-                     over what it holds (`model(..., acts = ...)`)",
-                    target.dtype
-                )));
-            }
-        }
-        Ok(served)
+        let knobs = Knobs {
+            precisions: program.laid(target.dtype, &knobs).map_err(|e| said(&e))?,
+            ..knobs
+        };
+        Deployment::of_served(program, &name, knobs, deploy, digest).map_err(|e| said(&e.0))
     }
 
     /// The program `program` served under `name` by `knobs`, deployed as
@@ -648,7 +605,7 @@ impl Deployment {
         let mut why = format!("`{op}` lands f16 rows, and the platform has no f16 kernels");
         let said: Vec<String> = (self.served.program.arguments())
             .filter(|(name, value)| {
-                name.ends_with("_dtype") && matches!(value, poem::Arg::Str(said) if said == "f16")
+                name.ends_with("dtype") && matches!(value, poem::Arg::Str(said) if said == "f16")
             })
             .map(|(name, _)| format!("-a {name}=bf16"))
             .collect();
@@ -817,31 +774,27 @@ fn trunk_parts<'a>(program: &'a Program, drafters: &'a [String]) -> impl Iterato
         .filter(move |p| !drafters.iter().any(|d| d == p) && !weightless.contains(*p))
 }
 
-/// The precisions a deployment of `program` serving its weights at
-/// `precisions` lists: each with its activations' quantization, as the model
-/// computes over what it holds (`model(..., acts = ...)`), once each, in the
-/// order its name spells them.
-fn stated_weights(
-    program: &Program,
-    precisions: &BTreeMap<String, poem::Precision>,
-) -> Result<Vec<poem::Precision>, String> {
-    let act = program
-        .stored_acts(precisions)
-        .map_err(|e| format!("{e:#}"))?;
-    let groups = program.groups();
-    let mut stored: Vec<poem::Precision> = precisions
-        .iter()
-        .map(|(weight, p)| poem::Precision {
-            act: groups
-                .get(weight)
-                .and_then(|g| act.get(g).copied())
-                .filter(|a| poem::Precision::pairs(p.dtype, *a)),
-            ..*p
-        })
-        .collect();
+/// `program` with the precisions the release `src` computes its products in
+/// stated ([`Program::computing`]).
+fn computing(program: Program, src: &ztensor::Source) -> Result<Program, Refused> {
+    let said = |why| Refused(format!("{why:#}"));
+    let told = program.computing(src).map_err(said)?;
+    if told.is_empty() {
+        return Ok(program);
+    }
+    let args = (told.iter()).fold(program.args().clone(), |args, (key, value)| {
+        args.with(key, value.clone())
+    });
+    program.with_args(&args).map_err(said)
+}
+
+/// What a deployment storing its weights at `precisions` lists: each once, in
+/// the order its name spells them.
+fn stored_weights(precisions: &BTreeMap<String, poem::Precision>) -> Vec<poem::Precision> {
+    let mut stored: Vec<poem::Precision> = precisions.values().copied().collect();
     stored.sort_by_key(|p| poem::star::precision_word(*p));
     stored.dedup();
-    Ok(stored)
+    stored
 }
 
 /// The still a served program reads, where it reads one.
@@ -1559,7 +1512,6 @@ mod canonical_reads_tests {
         let program = program();
         let nominal = Knobs {
             kv: Some(Dtype::Bf16),
-            weights: Some(Dtype::Bf16),
             ..Knobs::default()
         };
         let traced = program.trace("probe", platform, &nominal).expect("traces");

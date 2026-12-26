@@ -1,17 +1,14 @@
 # Muse Glimmer: `def model(size, layers, kv_dtype)` is the program its
 # arguments name (`-a size=1p5_30b`), `muse_glimmer(c)` the model of
-# dimensions `c`; `layers`, a miniature's depth, reads the first layers of
-# the whole model's checkpoint.
-# A dense decoder of sliding-window layers with a full-attention (and
-# unrotated) layer every `c.full_every`-th, gated attention and sandwich
-# norms. Where `c.vision`, a ViT of learned and 2D-rotary positions,
-# windowed and full attention, merging 2x2 patches into a GELU adapter (the
-# part `vision`), writes each still's rows over its placeholder tokens. Its
-# weights state no dtype: the deployment's precisions hold them, each
-# projection in the group `proj`, the table `table`, the head `head` and the
-# tower `tower` (imported at the compute dtype). Its kv rows are kept at the
-# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by importers/muse_glimmer.poem.
+# dimensions `c`; `layers`, a miniature's depth, reads the first layers of the
+# whole model's checkpoint. A dense decoder of sliding-window layers with a
+# full-attention (and unrotated) layer every `c.full_every`-th, gated
+# attention and sandwich norms. Where `c.vision`, a ViT of learned and
+# 2D-rotary positions, windowed and full attention, merging 2x2 patches into a
+# GELU adapter (the part `vision`), writes each still's rows over its
+# placeholder tokens. Its kv rows are kept at the `kv_dtype` it is given, else
+# at the deployment's kv dtype. A release is read onto it by
+# importers/muse_glimmer.poem.
 
 load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
@@ -46,13 +43,13 @@ def vision_block(v):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(th, eps = v.eps),
-        q = linear(th, th, bias = True, group = "tower"),
-        k = linear(th, th, bias = True, group = "tower"),
-        v = linear(th, th, bias = True, group = "tower"),
-        proj = linear(th, th, bias = True, group = "tower"),
+        q = linear(th, th, bias = True),
+        k = linear(th, th, bias = True),
+        v = linear(th, th, bias = True),
+        proj = linear(th, th, bias = True),
         norm2 = layernorm(th, eps = v.eps),
-        fc1 = linear(th, v.inter, bias = True, group = "tower"),
-        fc2 = linear(v.inter, th, bias = True, group = "tower"),
+        fc1 = linear(th, v.inter, bias = True),
+        fc2 = linear(v.inter, th, bias = True),
     )
 
     # Each head turned over its whole width, its first half's quarters by the
@@ -104,15 +101,15 @@ def vision_tower(v, out):
     table = v.grid_side * v.grid_side
     merged = MERGE * MERGE * th
     s = struct(
-        patch_embed = linear(3 * TEMPORAL * PATCH * PATCH, th, group = "tower"),
+        patch_embed = linear(3 * TEMPORAL * PATCH * PATCH, th),
         pos_embed = weight([table, th]),
         ln_pre = layernorm(th, eps = v.eps),
         blocks = [vision_block(v) for _ in range(v.depth)],
         ln_post = layernorm(th, eps = v.eps),
         # Its input a merged block's four patches side by side, row by row.
-        fc1 = linear(merged, v.adapter, group = "tower"),
-        fc2 = linear(v.adapter, v.adapter, group = "tower"),
-        projection = linear(v.adapter, out, group = "tower"),
+        fc1 = linear(merged, v.adapter),
+        fc2 = linear(v.adapter, v.adapter),
+        projection = linear(v.adapter, out),
     )
 
     def forward(s, inputs):
@@ -147,17 +144,17 @@ def layer(l, c):
     kv_w = c.kv_heads * c.head_dim
     sm_scale = f32(f32(c.qk_scale) / f32(sqrt(c.head_dim)))
     s = struct(
-        q = linear(c.hidden, q_w, group = "proj"),
-        k = linear(c.hidden, kv_w, group = "proj"),
-        v = linear(c.hidden, kv_w, group = "proj"),
-        gate = linear(c.hidden, q_w, group = "proj"),
-        o_proj = lora(linear(q_w, c.hidden, group = "proj")),
+        q = linear(c.hidden, q_w),
+        k = linear(c.hidden, kv_w),
+        v = linear(c.hidden, kv_w),
+        gate = linear(c.hidden, q_w),
+        o_proj = lora(linear(q_w, c.hidden)),
         kv = state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None)),
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         post_attn_norm = rmsnorm(c.hidden, eps = c.post_norm_eps, plus_one = True),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.post_norm_eps, plus_one = True),
-        mlp = swiglu(c.hidden, c.inter, group = "proj"),
+        mlp = swiglu(c.hidden, c.inter),
     )
 
     def forward(s, y, inputs, positions, windows):
@@ -188,8 +185,8 @@ def muse_glimmer(c):
     vision = getattr(c, "vision", None)
     s = struct(
         tokenizer = MUSE_GLIMMER_TOKENIZER,
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        lm_head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        lm_head = linear(c.hidden, c.vocab),
         layers = [layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tower = vision_tower(vision, c.hidden) if vision != None else None,
@@ -217,7 +214,6 @@ def muse_glimmer(c):
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
         meta = published(c),
-        precisions = lambda target: {"tower": compute(target)},
     )
 
 # The trunk both releases share: a dense decoder, sliding-window layers with

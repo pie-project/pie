@@ -4,15 +4,12 @@
 # classification head, read from Hugging Face `ViTForImageClassification`
 # safetensors.
 #
-# Its weights state no dtype but the stem's: the deployment's precisions hold
-# them. The encoder's projections are the group `proj`; the classifier is
-# the group `head`, held at the compute dtype whatever the import's target.
-# It sees a picture in one reading: given its pixels in [-1, 1], which is
-# the release's normalization exactly (mean and std 0.5 each channel), it
-# writes the CLS row after the final LayerNorm (`embeddings`, the row the
-# release's classifier reads) and the class logits. Its `meta` states the
-# size a picture is read at and the filter it is resampled by, as the
-# release's processor sizes it.
+# It sees a picture in one reading: given its pixels in [-1, 1], which is the
+# release's normalization exactly (mean and std 0.5 each channel), it writes
+# the CLS row after the final LayerNorm (`embeddings`, the row the release's
+# classifier reads) and the class logits. Its `meta` states the size a picture
+# is read at and the filter it is resampled by, as the release's processor
+# sizes it.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/imagenet.poem", "CLASSES_1K")
@@ -36,13 +33,13 @@ def vit_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        o = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.inter, bias = True, group = "proj"),
-        fc2 = linear(c.inter, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.inter, bias = True),
+        fc2 = linear(c.inter, dim, bias = True),
     )
 
     def forward(s, y, g):
@@ -71,7 +68,7 @@ def vit_encoder(c, layers):
         pos_embed = weight([max_pos, c.hidden]),
         layers = [vit_layer(c) for _ in range(layers)],
         layernorm = layernorm(c.hidden, eps = c.eps),
-        classifier = linear(c.hidden, c.num_classes, bias = True, group = "head"),
+        classifier = linear(c.hidden, c.num_classes, bias = True),
     )
 
     def forward(s, arm, y, tgrid):
@@ -122,9 +119,6 @@ def vit(c, layers = None):
         v, vgrid = s.stem(x, arm.grid())
         s.encoder(arm, ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid), tgrid)
 
-    def precisions(target):
-        return {"head": compute(target)}
-
     # How a picture is sized: stretched to the release's square, bilinear
     # (`ViTImageProcessor`'s defaults, which every size's processor keeps);
     # a lane reads its CLS row past its patches.
@@ -148,7 +142,6 @@ def vit(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = meta,
     )
 

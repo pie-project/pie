@@ -16,12 +16,9 @@
 # that encoding and the `pose` it gives (translation, quaternion, the FoV
 # rectified).
 #
-# Its weights state no dtype but the convolutions' (bf16, f32 biases): the
-# deployment's precisions hold the rest. The ViT blocks' projections are
-# the group `proj`; the heads, the tracker and the patch embedding
-# (`dense`) are held at the compute dtype whatever the import's target. It is
-# given pixels and track state; it states no media. `track` is one iteration of
-# the tracker, its samples of the maps and its embeddings the guest's.
+# It is given pixels and track state; it states no media. `track` is one
+# iteration of the tracker, its samples of the maps and its embeddings the
+# guest's.
 
 load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "relu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
@@ -58,14 +55,14 @@ def agg_block(dim, heads, qk_norm, use_rope, theta, eps):
     thetas = [theta] * 4
     s = struct(
         norm1 = layernorm(dim, eps = eps),
-        qkv = linear(dim, 3 * dim, bias = True, group = "proj"),
+        qkv = linear(dim, 3 * dim, bias = True),
         q_norm = layernorm_head(hd, eps) if qk_norm else None,
         k_norm = layernorm_head(hd, eps) if qk_norm else None,
-        proj = linear(dim, dim, bias = True, group = "proj"),
+        proj = linear(dim, dim, bias = True),
         ls1 = weight([dim]),
         norm2 = layernorm(dim, eps = eps),
-        fc1 = linear(dim, 4 * dim, bias = True, group = "proj"),
-        fc2 = linear(4 * dim, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, 4 * dim, bias = True),
+        fc2 = linear(4 * dim, dim, bias = True),
         ls2 = weight([dim]),
     )
 
@@ -100,7 +97,7 @@ def patch_stem(c):
     patch = [1, c.patch_size, c.patch_size]
     patch_w = 3 * c.patch_size * c.patch_size
     s = struct(
-        patch_proj = linear(patch_w, c.embed_dim, bias = True, group = "dense"),
+        patch_proj = linear(patch_w, c.embed_dim, bias = True),
     )
 
     def forward(s, arm):
@@ -213,16 +210,16 @@ def camera_head(c, cam_layers):
     s = struct(
         token_norm = layernorm(dim, eps = c.eps),
         empty_pose = weight([9]),
-        embed_pose = linear(9, dim, bias = True, group = "dense"),
-        pose_mod = linear(dim, 3 * dim, bias = True, group = "dense"),
+        embed_pose = linear(9, dim, bias = True),
+        pose_mod = linear(dim, 3 * dim, bias = True),
         adaln_norm = layernorm(None, eps = c.dino_eps),
         trunk = [
             agg_block(dim, c.cam_heads, False, False, c.rope_theta, c.eps)
             for _ in range(cam_layers)
         ],
         trunk_norm = layernorm(dim, eps = c.eps),
-        pose_fc1 = linear(dim, dim // 2, bias = True, group = "dense"),
-        pose_fc2 = linear(dim // 2, 9, bias = True, group = "dense"),
+        pose_fc1 = linear(dim, dim // 2, bias = True),
+        pose_fc2 = linear(dim // 2, 9, bias = True),
     )
 
     def forward(s, arm):
@@ -312,13 +309,13 @@ def dpt_head(in_dim, stage_dims, feat_dim, mid1, mid2, out_ch, act, pos_embed, d
     up = patch // down_ratio
     s = struct(
         norm = layernorm(in_dim, eps = eps),
-        proj0 = linear(in_dim, stage_dims[0], bias = True, group = "dense"),
-        proj1 = linear(in_dim, stage_dims[1], bias = True, group = "dense"),
-        proj2 = linear(in_dim, stage_dims[2], bias = True, group = "dense"),
-        proj3 = linear(in_dim, stage_dims[3], bias = True, group = "dense"),
-        up0 = linear(stage_dims[0], stage_dims[0] * 16, group = "dense"),
+        proj0 = linear(in_dim, stage_dims[0], bias = True),
+        proj1 = linear(in_dim, stage_dims[1], bias = True),
+        proj2 = linear(in_dim, stage_dims[2], bias = True),
+        proj3 = linear(in_dim, stage_dims[3], bias = True),
+        up0 = linear(stage_dims[0], stage_dims[0] * 16),
         up0_bias = weight([stage_dims[0]]),
-        up1 = linear(stage_dims[1], stage_dims[1] * 4, group = "dense"),
+        up1 = linear(stage_dims[1], stage_dims[1] * 4),
         up1_bias = weight([stage_dims[1]]),
         down3 = conv3d(stage_dims[3], stage_dims[3], 9, dtype.bf16, bias = dtype.f32),
         rn1 = conv3d(stage_dims[0], feat_dim, 9, dtype.bf16, bias = False),
@@ -466,11 +463,11 @@ def tracker_self_block(dim, heads, eps):
     input."""
     s = struct(
         norm1 = layernorm(dim, eps = eps),
-        qkv = linear(dim, 3 * dim, bias = True, group = "dense"),
-        out = linear(dim, dim, bias = True, group = "dense"),
+        qkv = linear(dim, 3 * dim, bias = True),
+        out = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = eps),
-        fc1 = linear(dim, 4 * dim, bias = True, group = "dense"),
-        fc2 = linear(4 * dim, dim, bias = True, group = "dense"),
+        fc1 = linear(dim, 4 * dim, bias = True),
+        fc2 = linear(4 * dim, dim, bias = True),
     )
 
     def forward(s, y, grid, window, unread = None):
@@ -490,12 +487,12 @@ def tracker_cross_block(dim, heads, eps):
     s = struct(
         norm1 = layernorm(dim, eps = eps),
         norm_ctx = layernorm(dim, eps = eps),
-        q = linear(dim, dim, bias = True, group = "dense"),
-        kv = linear(dim, 2 * dim, bias = True, group = "dense"),
-        out = linear(dim, dim, bias = True, group = "dense"),
+        q = linear(dim, dim, bias = True),
+        kv = linear(dim, 2 * dim, bias = True),
+        out = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = eps),
-        fc1 = linear(dim, 4 * dim, bias = True, group = "dense"),
-        fc2 = linear(4 * dim, dim, bias = True, group = "dense"),
+        fc1 = linear(dim, 4 * dim, bias = True),
+        fc2 = linear(4 * dim, dim, bias = True),
     )
 
     def forward(s, y, grid, unread):
@@ -527,15 +524,15 @@ def point_tracker(c, track_layers):
         # The maps', read by `track_feat`.
         fmap_norm = layernorm(tf, eps = eps),
         ffeat_norm = layernorm(tf, eps = eps),
-        ffeat_updater = linear(tf, tf, bias = True, group = "dense"),
-        corr_fc1 = linear(c.track_corr_in, td, bias = True, group = "dense"),
-        corr_fc2 = linear(td, tf, bias = True, group = "dense"),
-        conf_pred = linear(tf, 1, bias = True, group = "dense"),
-        vis_pred = linear(tf, 1, bias = True, group = "dense"),
+        ffeat_updater = linear(tf, tf, bias = True),
+        corr_fc1 = linear(c.track_corr_in, td, bias = True),
+        corr_fc2 = linear(td, tf, bias = True),
+        conf_pred = linear(tf, 1, bias = True),
+        vis_pred = linear(tf, 1, bias = True),
         query_ref_token = weight([2, c.track_in]),
         virtual_tracks = weight([c.track_virtual, td]),
         input_norm = layernorm(c.track_in, eps = eps),
-        input_transform = linear(c.track_in, td, bias = True, group = "dense"),
+        input_transform = linear(c.track_in, td, bias = True),
         time_blocks = [tracker_self_block(td, c.track_heads, eps) for _ in range(track_layers)],
         # Named as the release names them, the row that reads first: a point's
         # of the virtual tracks (`p2v`), a virtual track's of the points.
@@ -543,7 +540,7 @@ def point_tracker(c, track_layers):
         sv_blocks = [tracker_self_block(td, c.track_heads, eps) for _ in range(track_layers)],
         v2p_blocks = [tracker_cross_block(td, c.track_heads, eps) for _ in range(track_layers)],
         output_norm = layernorm(td, eps = eps),
-        flow_head = linear(td, c.track_flow_out, bias = True, group = "dense"),
+        flow_head = linear(td, c.track_flow_out, bias = True),
     )
 
     def forward(s, arm):
@@ -609,9 +606,6 @@ def vggt(c, layers = None):
         s.track_feat(reading("track_feat"), s.tracker.fmap_norm)
         s.tracker(reading("track"))
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     # How one picture is read, as the release's `pad` preprocessing does:
     # aspect kept, its longer side the frame's, padded square with white,
     # its pixels in [0, 1] (the program normalizes them). It is its scene's
@@ -674,7 +668,6 @@ def vggt(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = meta,
     )
 

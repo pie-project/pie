@@ -238,7 +238,6 @@ pub fn fixture_deployed(
     let trace = match program {
         Some(program) => {
             let knobs = poem::star::Knobs {
-                weights: Some(Dtype::Bf16),
                 kv: Some(deploy.kv),
                 layers: deploy.layers,
                 ..poem::star::Knobs::default()

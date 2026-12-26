@@ -7,10 +7,6 @@
 # bidirectional relative bias. It emits `"embeddings"`: each lane's rows pooled
 # as `c.pooling` states (the release's sentence-transformers pooling), then
 # L2-normalized, one row a lane.
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection; the group `table` the token table, which an
-# import keeps at the compute dtype whatever its target.
 
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
@@ -44,10 +40,10 @@ def bidirectional_attention(c, relative):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     pos_len = c.max_pos - c.pos_offset
     s = struct(
-        q = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        k = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        v = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        o = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        q = linear(c.hidden, c.hidden, bias = True),
+        k = linear(c.hidden, c.hidden, bias = True),
+        v = linear(c.hidden, c.hidden, bias = True),
+        o = linear(c.hidden, c.hidden, bias = True),
         kv = None if relative else state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
     )
 
@@ -77,10 +73,10 @@ def bidirectional_attention(c, relative):
 def encoder_layer(c, relative):
     s = struct(
         attn = bidirectional_attention(c, relative),
-        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
-        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
-        ffn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        attn_norm = layernorm(c.hidden, eps = c.eps),
+        fc1 = linear(c.hidden, c.inter, bias = True),
+        fc2 = linear(c.inter, c.hidden, bias = True),
+        ffn_norm = layernorm(c.hidden, eps = c.eps),
     )
 
     def forward(s, y, inputs, rows, rel_table):
@@ -97,10 +93,10 @@ def bert(c, layers = None):
     relative = getattr(c, "rel_buckets", 0) > 0
     pos_len = c.max_pos - c.pos_offset
     s = struct(
-        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        word_embed = embed(c.vocab, c.hidden),
         pos_embed = weight([pos_len, c.hidden]),
         tok_type_bias = weight([c.hidden]) if getattr(c, "token_type", True) else None,
-        emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        emb_norm = layernorm(c.hidden, eps = c.eps),
         rel_bias = weight([c.rel_buckets, c.heads]) if relative else None,
         layers = [encoder_layer(c, relative) for _ in range(layers)],
         tokenizer = getattr(c, "tokenizer", None) or BERT_TOKENIZER,
@@ -123,11 +119,6 @@ def bert(c, layers = None):
             y = layer(y, inputs, rows, rel_table)
         output("embeddings", pooled_embedding(y, inputs, c.pooling))
 
-    # Imported to `target`: the table at the compute dtype, the projections at
-    # the target.
-    def precisions(target):
-        return {"table": compute(target)}
-
     # The context it serves: the rows of its learned position table, which
     # are the tokens its release reads (its specials among them). Its
     # config's `max_position_embeddings` counts the offset's rows past them
@@ -137,7 +128,6 @@ def bert(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
         # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
         meta = {"context": pos_len},
     )

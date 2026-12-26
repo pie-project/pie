@@ -13,7 +13,7 @@ def causal_conv1d(c_out, c_in, taps, dilation = 1, depthwise = False):
     ahead of the first."""
     per = 1 if depthwise else c_in
     s = struct(
-        w = weight([c_out, per * taps], dtype.bf16),
+        w = weight([c_out, per * taps]),
         bias = weight([c_out], dtype.f32),
     )
 

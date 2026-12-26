@@ -1,21 +1,16 @@
 # The LiquidAI LFM2 MoE family: `def model(size, layers, experts, kv_dtype)`
 # is the program its arguments name (`-a size=24b_a2b`), `lfm2_moe(c)` the
-# model of dimensions `c`. A hybrid
-# of gated short convolutions (in_proj -> B, C, x; `C * conv(B * x)`, a
-# depthwise causal conv with no activation) and full GQA attention (its q
-# and k RMS-normed per head, rotated in full), each layer pre-normed; leading
-# dense SwiGLU layers, then sigmoid-routed SwiGLU MoE (the pick biased, the
-# picked scores renormalized), no shared expert; the head tied to the table.
-# Its weights state no dtype but the conv taps (bf16, as stored): the
-# deployment's precisions hold them, or its `weights` knob. The routed
-# experts are the group `experts`, the router `router`, the convolutions'
-# projections and the dense MLPs `proj`, the table `table`. Its kv rows are
-# kept at the `kv_dtype` it is given, else at the deployment's kv dtype. A
-# release is read onto it by importers/lfm2_moe.poem.
+# model of dimensions `c`. A hybrid of gated short convolutions (in_proj -> B,
+# C, x; `C * conv(B * x)`, a depthwise causal conv with no activation) and
+# full GQA attention (its q and k RMS-normed per head, rotated in full), each
+# layer pre-normed; leading dense SwiGLU layers, then sigmoid-routed SwiGLU
+# MoE (the pick biased, the picked scores renormalized), no shared expert; the
+# head tied to the table. Its kv rows are kept at the `kv_dtype` it is given,
+# else at the deployment's kv dtype. A release is read onto it by
+# importers/lfm2_moe.poem.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
-load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "LLAMA3_SPLIT_REGEX")
 
@@ -63,10 +58,10 @@ lfm2_tokenizer = lambda **stated: tokenizer.byte_bpe(
 def short_conv(c):
     h = c.hidden
     s = struct(
-        in_proj = linear(h, 3 * h, group = "proj"),
+        in_proj = linear(h, 3 * h),
         # A few taps a channel: read as stored, whatever the projections are.
-        w = weight([h, c.conv_width], dtype.bf16),
-        out_proj = linear(h, h, group = "proj"),
+        w = weight([h, c.conv_width]),
+        out_proj = linear(h, h),
         state = state([c.conv_width, h], dtype.bf16),
     )
 
@@ -86,8 +81,7 @@ def decoder_layer(l, c, n_experts, top_k):
         op_norm = rmsnorm(c.hidden, eps = c.eps),
         attn = (
             attention(
-                c.hidden, c.q_heads, c.kv_heads, c.head_dim, None,
-                state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None)),
+                c.hidden, c.q_heads, c.kv_heads, c.head_dim, state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None)),
                 c.theta,
                 eps = c.eps,
                 qk_norm = "head",
@@ -99,14 +93,11 @@ def decoder_layer(l, c, n_experts, top_k):
         conv = None if is_attn else short_conv(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         mlp = (
-            swiglu(c.hidden, c.dense_inter, group = "proj")
+            swiglu(c.hidden, c.dense_inter)
             if l < c.dense_layers
             else moe(
-                c.hidden, c.moe_inter, n_experts, top_k, None,
-                score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+                c.hidden, c.moe_inter, n_experts, top_k, score = routing.sigmoid(renormalize = True, scaling = c.scaling),
                 bias = True,
-                group = "experts",
-                router_group = "router",
             )
         ),
     )
@@ -127,7 +118,7 @@ def lfm2_moe(c, layers = None, experts = None):
     experts = experts or c.experts
     top_k = min(c.top_k, experts)
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [decoder_layer(l, c, experts, top_k) for l in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
@@ -141,18 +132,7 @@ def lfm2_moe(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 
-    # Imported to a target, every projection, the experts' among them, is held
-    # at it, as LiquidAI's own MLX export of 24B-A2B lays it (4-bit affine,
-    # groups of 64); the router stays wide, as there, and the table (the
-    # head tied to it), which that export holds at 6 bits, is held at 8 under
-    # a narrower target.
-    def precisions(target):
-        held = {"table": at_least_8_bits(target)}
-        if c.dense_layers < layers:
-            held["router"] = compute(target)
-        return held
-
-    return program(s, forward, precisions = precisions, meta = published(c))
+    return program(s, forward, meta = published(c))
 
 # The sizes of the releases, each its dimensions.
 SIZES = {

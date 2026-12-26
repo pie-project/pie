@@ -201,3 +201,11 @@ def checkpoints(b, s, m):
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tiktoken.model"])
     return checkpoints_of(config(**m.args))
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": dtype.bf16,
+        "head": dtype.bf16,
+        "layers.**": dtype.bf16,
+    }

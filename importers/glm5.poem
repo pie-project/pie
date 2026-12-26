@@ -129,3 +129,16 @@ def checkpoints(b, s, m):
         states = computes(c.theta, c.norm_eps),
         extra = lambda b, s: read(b, s, c, root, struct(layers = cuts_layers(m), experts = cuts_experts(m))),
     )]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": dtype.bf16,
+        "head": dtype.bf16,
+        "**.indexer.weights_proj": dtype.bf16,
+        "**.attn.kv_b_proj": dtype.bf16,
+        "**.mlp.router": dtype.bf16,
+        "mtp.fc_*": dtype.bf16,
+        "damp.**": dtype.bf16,
+        "tower.**": dtype.bf16,
+    }

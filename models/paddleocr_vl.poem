@@ -1,13 +1,10 @@
-# PaddleOCR-VL (`PaddlePaddle/PaddleOCR-VL-1.8`) as a family:
-# `def model(size, ...)` is the program its arguments name (`-a size=1p8`),
-# `paddleocr_vl(c)` the model of dimensions `c`. A 27-layer NaViT-style
-# SigLIP vision encoder with 2D RoPE and bilinear position embeddings and a
-# 2x2 `mlp_AR` projector (the part `vision`) feeds an 18-layer ERNIE-4.5
-# M-RoPE GQA decoder. Its weights state no dtype: the deployment's
-# precisions hold them; imported to a target, the table, the head and the
-# tower stay at the compute dtype. Its kv rows are kept at the `kv_dtype` it
-# is given, else at the deployment's kv dtype. A release is read onto it by
-# `importers/paddleocr_vl.poem`.
+# PaddleOCR-VL (`PaddlePaddle/PaddleOCR-VL-1.8`) as a family: `def model(size,
+# ...)` is the program its arguments name (`-a size=1p8`), `paddleocr_vl(c)`
+# the model of dimensions `c`. A 27-layer NaViT-style SigLIP vision encoder
+# with 2D RoPE and bilinear position embeddings and a 2x2 `mlp_AR` projector
+# (the part `vision`) feeds an 18-layer ERNIE-4.5 M-RoPE GQA decoder. Its kv
+# rows are kept at the `kv_dtype` it is given, else at the deployment's kv
+# dtype. A release is read onto it by `importers/paddleocr_vl.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -65,13 +62,13 @@ def vision_block(th, ti, heads, eps):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(th, eps = eps),
-        q_proj = linear(th, th, bias = True, group = "tower"),
-        k_proj = linear(th, th, bias = True, group = "tower"),
-        v_proj = linear(th, th, bias = True, group = "tower"),
-        out_proj = linear(th, th, bias = True, group = "tower"),
+        q_proj = linear(th, th, bias = True),
+        k_proj = linear(th, th, bias = True),
+        v_proj = linear(th, th, bias = True),
+        out_proj = linear(th, th, bias = True),
         norm2 = layernorm(th, eps = eps),
-        fc1 = linear(th, ti, bias = True, group = "tower"),
-        fc2 = linear(ti, th, bias = True, group = "tower"),
+        fc1 = linear(th, ti, bias = True),
+        fc2 = linear(ti, th, bias = True),
     )
 
     def forward(s, y, grid, segments):
@@ -96,13 +93,13 @@ def vision_tower(v, out_dim):
     positions = v.grid_side * v.grid_side
     merged = MERGE * MERGE * th
     s = struct(
-        patch_embed = linear(patch_w, th, bias = True, group = "tower"),
+        patch_embed = linear(patch_w, th, bias = True),
         pos_embed = weight([positions, th]),
         blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
         post_norm = layernorm(th, eps = v.eps),
         pre_norm = layernorm(th, eps = v.proj_eps),
-        linear_1 = linear(merged, merged, bias = True, group = "tower"),
-        linear_2 = linear(merged, out_dim, bias = True, group = "tower"),
+        linear_1 = linear(merged, merged, bias = True),
+        linear_2 = linear(merged, out_dim, bias = True),
     )
 
     def forward(s, inputs):
@@ -162,8 +159,8 @@ def paddleocr_vl(c):
     """The PaddleOCR-VL model of dimensions `c`, `layers` deep (`c.layers`
     if none), its vision tower the part `vision`."""
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tower = vision_tower(c.vision, c.hidden),
@@ -183,17 +180,11 @@ def paddleocr_vl(c):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`: the trunk's projections at the target, the rest at
-    # the compute dtype.
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target), "tower": compute(target)}
-
     return program(
         s,
         forward,
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
-        precisions = precisions,
         meta = published(c),
     )
 

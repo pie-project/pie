@@ -7,6 +7,7 @@
 load("../models/qwen36_bonsai.poem", "config")
 load("./lib/codec.poem", "held", "read_expr", "read_fused", "read_tensor", "spelled", "notes_leaf", "told")
 load("./lib/gguf.poem", "v_head_order")
+load("./lib/stored.poem", "at_least_8_bits")
 
 # How a Ternary-Bonsai checkpoint is read: Prism's GGUF, its three rotation
 # sign diagonals decoded from `prism.hadamard.sign_{widths,values}`; or the
@@ -230,3 +231,11 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_mlx(b, s),
         ),
     ]
+
+def precisions(target, m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "head": at_least_8_bits(target) if config(**m.args).plain_ends else target,
+        "layers.*.gdn.in_a": compute(target),
+        "layers.*.gdn.in_b": compute(target),
+    }

@@ -65,7 +65,7 @@ impl Model {
             if word == "kv" {
                 break;
             }
-            weights.push(precision_of(word)?);
+            weights.push(dtype_of(word)?.into());
         }
         let kv = dtype_of(words.next()?)?;
         let mut count = |prefix: char| {

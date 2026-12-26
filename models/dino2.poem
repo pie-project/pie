@@ -5,10 +5,6 @@
 # MLP, read from Hugging Face `Dinov2Model` / `Dinov2WithRegistersModel`
 # safetensors.
 #
-# Its weights state no dtype but the stem's and the LayerScales': the
-# deployment's precisions hold them, the encoder's projections the group
-# `proj`.
-#
 # A lane carries a picture as its clip, handed in [-1, 1] and normalized as
 # the release's processor normalizes it: its rows are the picture's
 # patches, then the register rows and the CLS row it makes (`patches_plus`).
@@ -43,8 +39,8 @@ def patch_stem(c):
 def dinov2_mlp(c):
     if c.use_swiglu:
         s = struct(
-            weights_in = linear(c.hidden, 2 * c.inter, bias = True, group = "proj"),
-            weights_out = linear(c.inter, c.hidden, bias = True, group = "proj"),
+            weights_in = linear(c.hidden, 2 * c.inter, bias = True),
+            weights_out = linear(c.inter, c.hidden, bias = True),
         )
 
         def forward(s, x):
@@ -54,8 +50,8 @@ def dinov2_mlp(c):
         return module(s, forward)
 
     s = struct(
-        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
-        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
+        fc1 = linear(c.hidden, c.inter, bias = True),
+        fc2 = linear(c.inter, c.hidden, bias = True),
     )
 
     def forward(s, x):
@@ -69,10 +65,10 @@ def dinov2_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        o = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         ls1 = weight([dim], dtype.f32),
         norm2 = layernorm(dim, eps = c.eps),
         mlp = dinov2_mlp(c),

@@ -6,13 +6,8 @@
 # and unrotated), sublayer outputs normed and joined to the stream through a
 # residual gate, and a mixture of experts at a pooled width.
 #
-# Its weights state no dtype: the deployment's precisions hold them. Groups:
-# `table` (the embedding), `head`, `proj` (every dense projection), `router`,
-# `experts` (the routed banks) and `dense` (the banks of the layers
-# `c.dense_experts` names, which a release keeps bf16). A deployment
-# quantizes the activations of `experts` by its `act` knob. Its kv rows are
-# kept at the `kv_dtype` it is given, else at the deployment's kv dtype. A
-# release is read onto it by importers/muse_spark.poem.
+# Its kv rows are kept at the `kv_dtype` it is given, else at the deployment's
+# kv dtype. A release is read onto it by importers/muse_spark.poem.
 
 load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/mlp.poem", "gating", "glu")
@@ -22,20 +17,23 @@ load("./lib/peft.poem", "lora")
 load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "MUSE_SPARK_TOKENIZER")
 
-def pooled_moe(c, experts, bank):
+# For the functions whose own `dtype` hides the dtypes' names.
+F32 = dtype.f32
+
+def pooled_moe(c, experts, dtype):
     """The routed experts at the pooled width: routed on the row, the row
     pooled down and normed, each route's output normed under its scale, the
     routes weighed and summed, and the sum unpooled."""
     s = struct(
-        router = linear(c.hidden, experts, group = "router"),
-        router_bias = weight([experts], dtype.f32),
-        pool = linear(c.hidden, c.pooled, group = "proj"),
+        router = linear(c.hidden, experts),
+        router_bias = weight([experts], F32),
+        pool = linear(c.hidden, c.pooled),
         pool_norm = rmsnorm(c.pooled, eps = c.norm_eps, plus_one = True),
-        gate = expert_bank(experts, c.inter, c.pooled, group = bank),
-        up = expert_bank(experts, c.inter, c.pooled, group = bank),
-        down = expert_bank(experts, c.pooled, c.inter, group = bank),
+        gate = expert_bank(experts, c.inter, c.pooled, dtype = dtype),
+        up = expert_bank(experts, c.inter, c.pooled, dtype = dtype),
+        down = expert_bank(experts, c.pooled, c.inter, dtype = dtype),
         expert_scale = weight([c.pooled]),
-        unpool = linear(c.pooled, c.hidden, group = "proj"),
+        unpool = linear(c.pooled, c.hidden),
     )
 
     def forward(s, x):
@@ -60,14 +58,13 @@ def decoder_layer(l, c, experts):
     hd = c.head_dim
     q_w, kv_w = c.q_heads * hd, c.kv_heads * hd
     sm_scale = f32(f32(c.qk_scale) / f32(sqrt(hd)))
-    bank = "dense" if l in c.dense_experts else "experts"
     s = struct(
         # q, k, v and the output gate `g`, each a projection of the normed row.
-        q = linear(c.hidden, q_w, group = "proj"),
-        k = linear(c.hidden, kv_w, group = "proj"),
-        v = linear(c.hidden, kv_w, group = "proj"),
-        g = linear(c.hidden, q_w, group = "proj"),
-        o_proj = lora(linear(q_w, c.hidden, group = "proj")),
+        q = linear(c.hidden, q_w),
+        k = linear(c.hidden, kv_w),
+        v = linear(c.hidden, kv_w),
+        g = linear(c.hidden, q_w),
+        o_proj = lora(linear(q_w, c.hidden)),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         attn_gate = weight([c.hidden], dtype.f32),
@@ -75,7 +72,7 @@ def decoder_layer(l, c, experts):
         # `1 + w` as stored bf16: the scale a post norm's input takes.
         post_ffw_scale = weight([c.hidden]),
         ffw_gate = weight([c.hidden], dtype.f32),
-        mlp = pooled_moe(c, experts, bank),
+        mlp = pooled_moe(c, experts, None if l in c.dense_experts else c.experts_dtype),
     )
 
     def forward(s, carried, inputs, positions, windows, next_norm, next_plus_one):
@@ -108,8 +105,8 @@ def muse_spark(c):
     """The Muse Spark model of dimensions `c`."""
     s = struct(
         tokenizer = MUSE_SPARK_TOKENIZER,
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        lm_head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        lm_head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c, c.experts) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
@@ -131,21 +128,9 @@ def muse_spark(c):
         x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
 
-    # Imported to `target`: the router at the compute dtype; under mlx's 4-bit
-    # codes the head bf16 too (mlx-lm casts the head's input to the head
-    # weight's dtype).
-    def precisions(target):
-        held = {"router": compute(target)}
-        if target == dtype.u4g64:
-            held["head"] = compute(target)
-        return held
-
     return program(
         s,
         forward,
-        precisions = precisions,
-        # Over an NVFP4 export's routed experts, NVFP4 activations.
-        acts = {"experts": dtype.nvfp4a4},
     )
 
 # The sizes of the release, each its dimensions.
@@ -175,16 +160,16 @@ SIZES = {
     ),
 }
 
-def config(size = "open", layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "open", layers = None, experts = None, kv_dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("Muse Spark", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **fields)
+    return sized("Muse Spark", SIZES, size, layers = layers, kv_dtype = kv_dtype, experts_dtype = experts_dtype, overrides = overrides, **fields)
 
-def model(size = "open", layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "open", layers = None, experts = None, kv_dtype = None, experts_dtype = None, **overrides):
     """Muse Spark of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     the release's first: `layers = 4, experts = 16`); its kv rows at the
     dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return muse_spark(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))
+    return muse_spark(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, experts_dtype = experts_dtype, **overrides))

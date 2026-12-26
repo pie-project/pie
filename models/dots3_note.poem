@@ -1,16 +1,12 @@
-# Dots3 NOTE as a program (the text half of the released model):
-# `def model(size, layers, experts)` is the program its arguments name,
+# Dots3 NOTE as a program (the text half of the released model): `def
+# model(size, layers, experts)` is the program its arguments name,
 # `dots3_note(c)` the model of dimensions `c`, each size's in `SIZES`; a
-# release is read onto it by importers/dots3_note.poem. Latent attention (MLA) with
-# interleaved rope and a sigmoid gate a head, full layers (`c.full`, ranked
-# by a lightning indexer) between windowed sliding ones (`c.sliding`), a
-# leading dense SwiGLU MLP, then sigmoid-routed SwiGLU experts beside a
-# shared one. Its weights state no dtype: the deployment's precisions hold
-# them; its latent rows and index keys are kept at the deployment's kv
-# dtype. A deployment imports its weights to the dtype its `weights` knob
-# states, the router (the group `router`) kept at the compute dtype. A
-# miniature (`layers`, `experts`) reads the first layers and experts of the
-# whole model's checkpoint.
+# release is read onto it by importers/dots3_note.poem. Latent attention (MLA)
+# with interleaved rope and a sigmoid gate a head, full layers (`c.full`,
+# ranked by a lightning indexer) between windowed sliding ones (`c.sliding`),
+# a leading dense SwiGLU MLP, then sigmoid-routed SwiGLU experts beside a
+# shared one. A miniature (`layers`, `experts`) reads the first layers and
+# experts of the whole model's checkpoint.
 
 load("./lib/attn.poem", "attend_mla", "index_rope")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
@@ -120,9 +116,9 @@ def indexer(c, a):
     index_width = c.index_heads * c.index_head_dim
     rope_dim = a.qk_rope_head_dim
     s = struct(
-        q_proj = linear(a.q_lora_rank, index_width, group = "proj"),
-        k_proj = linear(c.hidden, c.index_head_dim, group = "proj"),
-        weights_proj = linear(c.hidden, c.index_heads, group = "proj"),
+        q_proj = linear(a.q_lora_rank, index_width),
+        k_proj = linear(c.hidden, c.index_head_dim),
+        weights_proj = linear(c.hidden, c.index_heads),
         k_norm = layernorm(c.index_head_dim, eps = c.index_norm_eps),
         keys = state([tokens, c.index_head_dim]),
     )
@@ -149,15 +145,15 @@ def attention(c, a, window = None, ix = None):
     sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
     rope_dim = a.qk_rope_head_dim
     s = struct(
-        q_a_proj = linear(c.hidden, a.q_lora_rank, group = "proj"),
+        q_a_proj = linear(c.hidden, a.q_lora_rank),
         q_a_norm = rmsnorm(a.q_lora_rank, eps = c.norm_eps),
-        q_b_proj = linear(a.q_lora_rank, a.heads * qk_head_dim, group = "proj"),
-        kv_a_proj = linear(c.hidden, a.kv_lora_rank + rope_dim, group = "proj"),
+        q_b_proj = linear(a.q_lora_rank, a.heads * qk_head_dim),
+        kv_a_proj = linear(c.hidden, a.kv_lora_rank + rope_dim),
         kv_a_norm = rmsnorm(a.kv_lora_rank, eps = c.norm_eps),
         k_pe_norm = rmsnorm(rope_dim, eps = c.norm_eps),
-        kv_b_proj = linear(a.kv_lora_rank, a.heads * (a.qk_nope_head_dim + a.v_head_dim), group = "proj"),
-        gate = linear(c.hidden, a.heads, group = "proj"),
-        o_proj = linear(v_width, c.hidden, group = "proj"),
+        kv_b_proj = linear(a.kv_lora_rank, a.heads * (a.qk_nope_head_dim + a.v_head_dim)),
+        gate = linear(c.hidden, a.heads),
+        o_proj = linear(v_width, c.hidden),
         kv = state([tokens, [a.kv_lora_rank, rope_dim]]),
         indexer = ix,
     )
@@ -203,19 +199,16 @@ def decoder_layer(l, c):
     else:
         attn = attention(c, c.sliding, window = c.window)
     mlp = (
-        swiglu(c.hidden, c.dense_inter, group = "proj")
+        swiglu(c.hidden, c.dense_inter)
         if l < c.dense_layers
         else moe(
             c.hidden,
             c.moe_inter,
             c.experts,
             c.top_k,
-            None,
             score = routing.sigmoid(renormalize = True, scaling = c.scaling),
             bias = True,
-            shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
-            group = "experts",
-            router_group = "router",
+            shared = swiglu(c.hidden, c.shared_inter),
         )
     )
     s = struct(
@@ -237,8 +230,8 @@ def decoder_layer(l, c):
 def dots3_note(c):
     """The Dots3 NOTE text model of dimensions `c`."""
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = TOKENIZER,
@@ -251,14 +244,9 @@ def dots3_note(c):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`: the router at the compute dtype.
-    def precisions(target):
-        return {"router": compute(target)}
-
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c),
     )
 

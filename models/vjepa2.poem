@@ -4,11 +4,7 @@
 # table tiled), and a narrow masked-latent predictor with learned mask tokens,
 # read from Hugging Face `VJEPA2Model` safetensors.
 #
-# Its weights state no dtype: the deployment's precisions hold them. The
-# blocks' projections are the group `proj`; the patch embedding and the
-# predictor's in and out projections are `dense`, held at the compute dtype
-# whatever the import's target. It is given video voxels; it states
-# no media.
+# It is given video voxels; it states no media.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
@@ -20,13 +16,13 @@ def vit_block(dim, head_dim, inter, rope_dims, rotary_dim, theta, eps):
     thetas = [theta] * 4
     s = struct(
         norm1 = layernorm(dim, eps = eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        proj = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        proj = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = eps),
-        fc1 = linear(dim, inter, bias = True, group = "proj"),
-        fc2 = linear(inter, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, inter, bias = True),
+        fc2 = linear(inter, dim, bias = True),
     )
 
     def forward(s, y, positions, g):
@@ -51,7 +47,7 @@ def video_encoder(c, n_layers):
     patch = [c.tubelet_size, c.patch_size, c.patch_size]
     patch_w = c.in_chans * c.tubelet_size * c.patch_size * c.patch_size
     s = struct(
-        patch_embed = linear(patch_w, c.hidden, bias = True, group = "dense"),
+        patch_embed = linear(patch_w, c.hidden, bias = True),
         layers = [
             vit_block(c.hidden, c.head_dim, c.inter, c.rope_dims, c.rotary_dim, c.rope_theta, c.eps)
             for _ in range(n_layers)
@@ -84,7 +80,7 @@ def latent_predictor(c, n_layers):
     answers beside the rest."""
     s = struct(
         mask_tokens = weight([c.pred_mask_tokens, c.pred_hidden]),
-        in_proj = linear(c.hidden, c.pred_hidden, bias = True, group = "dense"),
+        in_proj = linear(c.hidden, c.pred_hidden, bias = True),
         layers = [
             vit_block(
                 c.pred_hidden,
@@ -98,7 +94,7 @@ def latent_predictor(c, n_layers):
             for _ in range(n_layers)
         ],
         norm = layernorm(c.pred_hidden, eps = c.eps),
-        out_proj = linear(c.pred_hidden, c.hidden, bias = True, group = "dense"),
+        out_proj = linear(c.pred_hidden, c.hidden, bias = True),
     )
 
     def forward(s, arm):
@@ -128,9 +124,6 @@ def vjepa2(c, layers = None):
         s.encoder(inputs.on(fact.switch("reading", "encode")))
         s.predictor(inputs.on(fact.switch("reading", "predict")))
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     # How a clip is read, as the release's processor does: each frame's
     # shorter side scaled to 256/224 of the model's, then its square cut from
     # the center; `encode` writes a row a token, by time, row and column.
@@ -159,7 +152,6 @@ def vjepa2(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = meta,
     )
 

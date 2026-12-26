@@ -1,15 +1,10 @@
-# Inkling: `def model(size, layers, experts, packed, kv_dtype)` is the program its
-# arguments name (`-a size=small`), `inkling(c)` the model of dimensions
-# `c`. Attention with a relative
-# bias over a local window, every `c.global_every`th layer over a longer
-# reach; short convolutions on its keys, values and both residual branches;
-# leading dense layers, then routed experts with sink experts always taken.
-# Its weights state no dtype: the deployment's precisions hold them; its kv
-# rows are kept at the `kv_dtype` it is given, else at the deployment's kv
-# dtype. A deployment importing to
-# 4-bit codes lays them on the MLPs (the group `mlp`: dense, routed and
-# shared) alone, the rest at the compute dtype. A miniature reads the first
-# layers and experts of the whole model's checkpoint.
+# Inkling: `def model(size, layers, experts, packed, kv_dtype)` is the program
+# its arguments name (`-a size=small`), `inkling(c)` the model of dimensions
+# `c`. Attention with a relative bias over a local window, every
+# `c.global_every`th layer over a longer reach; short convolutions on its
+# keys, values and both residual branches; leading dense layers, then routed
+# experts with sink experts always taken. A miniature reads the first layers
+# and experts of the whole model's checkpoint.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
@@ -69,9 +64,9 @@ def short_conv(channels, width):
 def dense_mlp(c):
     iw = c.dense_inter
     s = struct(
-        gate = linear(c.hidden, iw, group = "mlp"),
-        up = linear(c.hidden, iw, group = "mlp"),
-        down = linear(iw, c.hidden, group = "mlp"),
+        gate = linear(c.hidden, iw),
+        up = linear(c.hidden, iw),
+        down = linear(iw, c.hidden),
         scale = weight([1]),
     )
 
@@ -86,12 +81,12 @@ def moe_mlp(c):
     mi = c.moe_inter
     fan = c.top_k + c.sink
     s = struct(
-        router = linear(c.hidden, bank, group = "router"),
+        router = linear(c.hidden, bank),
         bias = weight([c.experts], dtype.f32),
         scale = weight([1], dtype.f32),
         # Each expert's gate rows, then its up rows.
-        gate_up = expert_bank(bank, 2 * mi, c.hidden, None, group = "mlp"),
-        down = expert_bank(bank, c.hidden, mi, None, group = "mlp"),
+        gate_up = expert_bank(bank, 2 * mi, c.hidden),
+        down = expert_bank(bank, c.hidden, mi),
     )
 
     def forward(s, x):
@@ -123,11 +118,11 @@ def decoder_layer(l, c):
     kv_w = kv_heads * hd
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        q_proj = linear(c.hidden, q_w, group = "proj"),
-        k_proj = linear(c.hidden, kv_w, group = "proj"),
-        v_proj = linear(c.hidden, kv_w, group = "proj"),
-        r_proj = linear(c.hidden, r_w, group = "proj"),
-        o_proj = lora(linear(q_w, c.hidden, group = "proj")),
+        q_proj = linear(c.hidden, q_w),
+        k_proj = linear(c.hidden, kv_w),
+        v_proj = linear(c.hidden, kv_w),
+        r_proj = linear(c.hidden, r_w),
+        o_proj = lora(linear(q_w, c.hidden)),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps),
         rel_proj = weight([c.d_rel, extent]),
@@ -182,12 +177,12 @@ def packed_moe(c):
     them: the sinks, bf16, are dense MLPs of their own, each times its share."""
     mi = c.moe_inter
     s = struct(
-        router = linear(c.hidden, c.experts + c.sink, group = "router"),
+        router = linear(c.hidden, c.experts + c.sink),
         bias = weight([c.experts], dtype.f32),
         scale = weight([1], dtype.f32),
-        gate_up = expert_bank(c.experts, 2 * mi, c.hidden, dtype.nvfp4, group = "experts"),
-        down = expert_bank(c.experts, c.hidden, mi, dtype.nvfp4, group = "experts"),
-        sinks = [swiglu(c.hidden, mi, group = "mlp") for _ in range(c.sink)],
+        gate_up = expert_bank(c.experts, 2 * mi, c.hidden),
+        down = expert_bank(c.experts, c.hidden, mi),
+        sinks = [swiglu(c.hidden, mi) for _ in range(c.sink)],
     )
 
     def forward(s, x):
@@ -216,11 +211,11 @@ def inkling(c):
     ]
 
     s = struct(
-        embed = embed(c.embed_vocab, c.hidden, group = "table"),
+        embed = embed(c.embed_vocab, c.hidden),
         embed_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         layers = [decoder_layer(l, c) for l in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        unembed = linear(c.hidden, c.vocab, group = "head"),
+        unembed = linear(c.hidden, c.vocab),
         tokenizer = TOKENIZER,
     )
 
@@ -237,20 +232,9 @@ def inkling(c):
         x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.unembed))
 
-    # Imported to `target`: 4-bit codes on the MLPs (dense, routed and shared)
-    # alone; attention, the router and the tables at the compute dtype.
-    def precisions(target):
-        if target in [dtype.u4g64]:
-            held = compute(target)
-            stated = {"proj": held, "router": held, "table": held, "head": held}
-            # Packed banks keep the format they are declared in.
-            return dict(stated, experts = held) if c.packed else stated
-        return {}
-
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c),
     )
 

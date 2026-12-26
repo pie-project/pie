@@ -1,13 +1,10 @@
 # The GPT-NeoX / Pythia family as a program: `model(size)` is GPT-NeoX or
 # Pythia of a size (`SIZES`), `gpt_neox(c)` the model of dimensions `c`.
 # Pre-LayerNorm parallel residual blocks (`y + attn(ln1(y)) + mlp(ln2(y))`),
-# partial RoPE, an exact-GELU MLP and an untied head (`embed_out`). Its
-# projections (the group `proj`), its table (`table`) and its head (`head`)
-# state no dtype: the deployment's precisions hold them, or its `weights`
-# knob as `precisions(target)` lays them out. Its norms and biases compute in
-# the deployment's compute dtype; its kv rows are kept at the deployment's kv
-# dtype, or at `c.kv` where it states one. Read from Hugging Face
-# safetensors by `importers/gpt_neox.poem`.
+# partial RoPE, an exact-GELU MLP and an untied head (`embed_out`). Its norms
+# and biases compute in the deployment's compute dtype; its kv rows are kept
+# at the deployment's kv dtype, or at `c.kv` where it states one. Read from
+# Hugging Face safetensors by `importers/gpt_neox.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -28,8 +25,8 @@ def neox_attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        qkv = linear(c.hidden, 3 * c.hidden, bias = True, group = "proj"),
-        dense = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        qkv = linear(c.hidden, 3 * c.hidden, bias = True),
+        dense = linear(c.hidden, c.hidden, bias = True),
         kv = state([tokens, 2, c.heads, hd], getattr(c, "kv", None)),
     )
 
@@ -44,8 +41,8 @@ def neox_attention(c):
 
 def neox_mlp(c):
     s = struct(
-        dense_h_to_4h = linear(c.hidden, c.inter, bias = True, group = "proj"),
-        dense_4h_to_h = linear(c.inter, c.hidden, bias = True, group = "proj"),
+        dense_h_to_4h = linear(c.hidden, c.inter, bias = True),
+        dense_4h_to_h = linear(c.inter, c.hidden, bias = True),
     )
 
     def forward(s, x):
@@ -72,10 +69,10 @@ def gpt_neox(c, layers = None):
     """The GPT-NeoX model of dimensions `c`, `layers` deep (`c.layers` if none)."""
     layers = layers or c.layers
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [decoder_layer(c) for _ in range(layers)],
         final_layer_norm = layernorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        head = linear(c.hidden, c.vocab),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
     )
 
@@ -87,14 +84,9 @@ def gpt_neox(c, layers = None):
         x = ops.gather.rows(s.final_layer_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`: its table and head stay at the compute dtype.
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target)}
-
     return program(
         s,
         forward,
-        precisions = precisions,
     )
 
 # The sizes: GPT-NeoX-20B (`EleutherAI/gpt-neox-20b`); Pythia

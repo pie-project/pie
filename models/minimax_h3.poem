@@ -1,26 +1,21 @@
 # MiniMax H3 as a program: `minimax_h3(c)` is the model of dimensions `c`,
-# each size's in `SIZES`. FL2VA, a joint video-and-audio diffusion transformer,
-# or Image, its audio-disabled image transformer (`c.has_audio`), each with
-# the Qwen3-VL text encoder. Its readings:
-# `text` (the encoder's), `denoise` and `schedule`, the flow schedule it
-# samples under: FL2VA's video grid at a static shift of 12, Image's six
-# pinned sigmas resampled to the steps asked, and the audio and reference
-# streams each on a grid of their own shift. Its denoiser blocks' attention
-# projections and feed-forwards are the group `blocks`, their modulation
-# `modulation`, its encoder's layers' projections `text`, the rest of its
-# projections and the encoder's table `proj`, its VAE's `vae`.
-# Its video VAE's decoder, the `vae.decode` reading, is a ViT over every
-# latent voxel of a run of `vae_clip` latent frames and the registers it
-# appends, the clip's last repeated past its end (`latent.decode_frames`),
-# its first `vae_pre_pad` pixel frames dropped. Its release decodes a clip in
-# such runs every chunk, cross-faded (`latent.decode_clip_chunks`), and a
-# frame in blended tiles (`latent.decode_tile`); the meta states both for a
-# caller to read the clip by.
-# FL2VA's sound decoder, the `sound.decode` reading on the `audio` stream, is
-# its audio VAE's: a 1x1 convolution in and BigVGAN v2's generator, each
-# stereo track decoded alone as its release decodes it, at 32 kHz.
-# `def model(size)` is the program its argument names (`-a size=image`); a
-# release is read onto it by importers/minimax_h3.poem.
+# each size's in `SIZES`. FL2VA, a joint video-and-audio diffusion
+# transformer, or Image, its audio-disabled image transformer (`c.has_audio`),
+# each with the Qwen3-VL text encoder. Its readings: `text` (the encoder's),
+# `denoise` and `schedule`, the flow schedule it samples under: FL2VA's video
+# grid at a static shift of 12, Image's six pinned sigmas resampled to the
+# steps asked, and the audio and reference streams each on a grid of their own
+# shift. Its video VAE's decoder, the `vae.decode` reading, is a ViT over
+# every latent voxel of a run of `vae_clip` latent frames and the registers it
+# appends, the clip's last repeated past its end (`latent.decode_frames`), its
+# first `vae_pre_pad` pixel frames dropped. Its release decodes a clip in such
+# runs every chunk, cross-faded (`latent.decode_clip_chunks`), and a frame in
+# blended tiles (`latent.decode_tile`); the meta states both for a caller to
+# read the clip by. FL2VA's sound decoder, the `sound.decode` reading on the
+# `audio` stream, is its audio VAE's: a 1x1 convolution in and BigVGAN v2's
+# generator, each stereo track decoded alone as its release decodes it, at 32
+# kHz. `def model(size)` is the program its argument names (`-a size=image`);
+# a release is read onto it by importers/minimax_h3.poem.
 
 load("./lib/bigvgan.poem", "aa_generator")
 load("./lib/conditioned.poem", "held", "modulating_lanes")
@@ -28,7 +23,6 @@ load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_per_head", "standardize")
-load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "stream_flow_sigmas")
 load("./lib/sizes.poem", "amended", "default_voxels", "published", "sized")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
@@ -65,14 +59,14 @@ def qwen3_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, sections, eps
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, q_heads * head_dim, group = "text"),
-        k = linear(hidden, kv_heads * head_dim, group = "text"),
-        v = linear(hidden, kv_heads * head_dim, group = "text"),
-        o = linear(q_heads * head_dim, hidden, group = "text"),
+        q = linear(hidden, q_heads * head_dim),
+        k = linear(hidden, kv_heads * head_dim),
+        v = linear(hidden, kv_heads * head_dim),
+        o = linear(q_heads * head_dim, hidden),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
         mlp_norm = rmsnorm(hidden, eps = eps),
-        mlp = swiglu(hidden, inter, group = "text"),
+        mlp = swiglu(hidden, inter),
         kv = state([tokens, 2, kv_heads, head_dim]),
     )
 
@@ -102,7 +96,7 @@ def qwen3_encoder(c):
         # An edit's picture up to four times as long as its 1024 pixels short
         # is read whole, 16 a side a patch.
         tower = vision_tower(c.te_vision, c.te_hidden, rows = most(4 * 64 * 64) if c.temporal_compression == 1 else None),
-        embed = embed(c.te_vocab, c.te_hidden, group = "proj"),
+        embed = embed(c.te_vocab, c.te_hidden),
         layers = [
             qwen3_layer(
                 c.te_hidden,
@@ -144,17 +138,17 @@ def qwen3_encoder(c):
 
     return module(s, forward)
 
-def dit_attention(c, group = "proj"):
+def dit_attention(c):
     hd = c.head_dim
     inner = c.heads * hd
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     rope_dims = [2 * c.rope_freqs, 2 * c.rope_freqs, 2 * c.rope_freqs, 0]
     rotary_dim = 6 * c.rope_freqs
     s = struct(
-        qkv = linear(c.dim, 3 * inner, group = group),
+        qkv = linear(c.dim, 3 * inner),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
-        out = linear(inner, c.dim, group = group),
+        out = linear(inner, c.dim),
     )
 
     def forward(s, x, g, positions):
@@ -178,10 +172,10 @@ def dit_attention(c, group = "proj"):
 
     return module(s, forward)
 
-def dit_mlp(c, group = "proj"):
+def dit_mlp(c):
     s = struct(
-        fc1 = linear(c.dim, 2 * c.inter, group = group),
-        fc2 = linear(c.inter, c.dim, group = group),
+        fc1 = linear(c.dim, 2 * c.inter),
+        fc2 = linear(c.inter, c.dim),
     )
 
     def forward(s, x):
@@ -209,9 +203,9 @@ def denoiser_block(c):
     s = struct(
         norm1 = rmsnorm(c.dim, eps = c.eps),
         norm2 = rmsnorm(c.dim, eps = c.eps),
-        attn = dit_attention(c, group = "blocks"),
-        mlp = dit_mlp(c, group = "blocks"),
-        adaln = [linear(c.t_dim, 6 * c.dim, group = "modulation", bias = True) for _ in range(3 if c.has_audio else 2)],
+        attn = dit_attention(c),
+        mlp = dit_mlp(c),
+        adaln = [linear(c.t_dim, 6 * c.dim, bias = True) for _ in range(3 if c.has_audio else 2)],
     )
 
     def forward(s, x, stemb, lanes, joint, positions):
@@ -323,20 +317,20 @@ def rope_positions(c):
 def denoiser(c):
     video_features = c.latent_channels * c.patch[0] * c.patch[1] * c.patch[2]
     s = struct(
-        video_patch = linear(video_features, c.dim, group = "proj", bias = True),
-        audio_patch = linear(c.audio_channels, c.dim, group = "proj", bias = True) if c.has_audio else None,
-        condition = linear(c.text_dim, c.dim, group = "proj", bias = True),
-        t_in = linear(c.t_freq, c.t_hidden, group = "proj", bias = True),
-        t_out = linear(c.t_hidden, c.t_dim, group = "proj", bias = True),
+        video_patch = linear(video_features, c.dim, bias = True),
+        audio_patch = linear(c.audio_channels, c.dim, bias = True) if c.has_audio else None,
+        condition = linear(c.text_dim, c.dim, bias = True),
+        t_in = linear(c.t_freq, c.t_hidden, bias = True),
+        t_out = linear(c.t_hidden, c.t_dim, bias = True),
         refine = [refiner_block(c) for _ in range(c.refiners)],
         refine_norm = rmsnorm(c.dim, eps = c.eps),
         blocks = [denoiser_block(c) for _ in range(c.blocks)],
         final_norm = rmsnorm(c.dim, eps = c.eps),
-        final_adaln = linear(c.t_dim, 2 * c.dim, group = "proj", bias = True),
+        final_adaln = linear(c.t_dim, 2 * c.dim, bias = True),
         # (one a step where its release was distilled so)
-        video_out = linear(c.dim, video_features, group = "proj", bias = True) if c.pinned_sigmas == None else None,
-        step_out = [linear(c.dim, video_features, group = "proj", bias = True) for _ in (c.pinned_sigmas or [])],
-        audio_out = linear(c.dim, c.audio_channels, group = "proj", bias = True) if c.has_audio else None,
+        video_out = linear(c.dim, video_features, bias = True) if c.pinned_sigmas == None else None,
+        step_out = [linear(c.dim, video_features, bias = True) for _ in (c.pinned_sigmas or [])],
+        audio_out = linear(c.dim, c.audio_channels, bias = True) if c.has_audio else None,
         rope = rope_positions(c),
     )
 
@@ -431,14 +425,14 @@ def vae_block(c):
     inner = dim * c.vae_ffn_mult
     s = struct(
         norm1 = rmsnorm(dim, dtype.f32, eps = c.vae_eps),
-        q = linear(dim, dim, group = "vae", bias = True),
-        k = linear(dim, dim, group = "vae", bias = True),
-        v = linear(dim, dim, group = "vae", bias = True),
-        out = linear(dim, dim, group = "vae", bias = True),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        out = linear(dim, dim, bias = True),
         scale1 = weight([dim], dtype.f32),
         norm2 = rmsnorm(dim, dtype.f32, eps = c.vae_eps),
-        fc1 = linear(dim, 2 * inner, group = "vae", bias = True),
-        fc2 = linear(inner, dim, group = "vae", bias = True),
+        fc1 = linear(dim, 2 * inner, bias = True),
+        fc2 = linear(inner, dim, bias = True),
         scale2 = weight([dim], dtype.f32),
         # q and k are normed per head without a gain.
         unit = weight([c.vae_head_dim], dtype.f32, values = [1.0] * c.vae_head_dim),
@@ -491,7 +485,7 @@ def vae_decoder(c):
         registers = weight([c.vae_registers, dim], dtype.f32),
         blocks = [vae_block(c) for _ in range(c.vae_layers)],
         norm_out = layernorm(dim, dtype.f32, eps = c.vae_eps),
-        proj_out = linear(dim, 3 * r[0] * r[1] * r[2], group = "vae", bias = True),
+        proj_out = linear(dim, 3 * r[0] * r[1] * r[2], bias = True),
         # The reference's pixels are ImageNet-standardized; `pixels` are in
         # [-1, 1]: `2 (x std + mean) - 1`.
         pixel_bias = weight([3], values = [f32(-(2.0 * m - 1.0) / (2.0 * sd)) for m, sd in zip(PIXEL_MEAN, PIXEL_STD)]),
@@ -650,22 +644,11 @@ def minimax_h3(c):
         pixels()
         s.enc(reading("vae.encode"))
 
-    # Imported to a target, the denoiser blocks' attention projections and
-    # feed-forwards and the Qwen3-VL text encoder's layers' projections are
-    # held at it; the blocks' modulation (which scales and shifts whole
-    # layers) at 8 bits under a narrower target; the token refiner, the
-    # patch, condition, timestep and final projections, the encoder's table
-    # and the VAE wide. MiniMax publishes no quantized export of H3: the set
-    # is ours, P-Image's, whose transformer this is.
-    def precisions(target):
-        return {"proj": compute(target), "tower": compute(target), "modulation": at_least_8_bits(target), "vae": compute(target)}
-
     return program(
         s,
         forward,
         parts = {"vision": "te.tower"},
         media = {"vision": IMAGE},
-        precisions = precisions,
         meta = published(c, {
             # Its releases read the prompt's ids whole and unpadded, one
             # sequence under an all-ones mask: FL2VA's uncut (diffusers@64e6f041

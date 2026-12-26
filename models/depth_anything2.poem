@@ -5,10 +5,7 @@
 # 3-conv head emitting non-negative `depth`, read from Hugging Face
 # `DepthAnythingForDepthEstimation` safetensors.
 #
-# Its weights state no dtype but the stem's, the LayerScales' and the neck's
-# and head's (bf16 convolutions beside f32 biases): the deployment's
-# precisions hold the backbone's, its projections the group `proj`. It is
-# given pixels; it states no media.
+# It is given pixels; it states no media.
 
 load("./lib/elemwise.poem", "add_bias", "relu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
@@ -18,7 +15,7 @@ load("./lib/sizes.poem", "sized")
 def conv_transpose_2d(in_ch, out_ch, factor):
     """Exact non-overlapping ConvTranspose2d (`k == stride == factor`) via linear + pixel_shuffle."""
     s = struct(
-        proj = linear(in_ch, out_ch * factor * factor, dtype.bf16),
+        proj = linear(in_ch, out_ch * factor * factor),
         bias = weight([out_ch], dtype.f32),
     )
 
@@ -142,14 +139,14 @@ def dinov2_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        o = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         ls1 = weight([dim], dtype.f32),
         norm2 = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.inter, bias = True, group = "proj"),
-        fc2 = linear(c.inter, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.inter, bias = True),
+        fc2 = linear(c.inter, dim, bias = True),
         ls2 = weight([dim], dtype.f32),
     )
 

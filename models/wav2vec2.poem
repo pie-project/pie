@@ -9,10 +9,6 @@
 # encoder (WavLM's with a T5-style relative bucket bias, `c.rel_buckets`, which
 # each layer gates by its queries), and, where `c.has_ctc_head`, a CTC head. Two readings: `audio.conv` over a
 # clip's samples and `encode`.
-#
-# The encoder's projections are the group `proj`; the feature projection and
-# the CTC head `dense`, which an import to a quantized target keeps at the
-# compute dtype.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
@@ -60,7 +56,7 @@ def feature_frontend(c):
         gn0_w = gn0_w,
         gn0_b = gn0_b,
         feat_norm = layernorm(c.conv_dims[-1], eps = c.eps),
-        feat_proj = linear(c.conv_dims[-1], c.hidden, bias = True, group = "dense"),
+        feat_proj = linear(c.conv_dims[-1], c.hidden, bias = True),
         pos_conv = grouped_pos_conv(c.hidden, c.conv_pos_groups, c.conv_pos_kernel),
     )
 
@@ -109,13 +105,13 @@ def encoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        out = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        out = linear(dim, dim, bias = True),
         ln2 = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
-        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.ffn, bias = True),
+        fc2 = linear(c.ffn, dim, bias = True),
         gate = bias_gate(c.heads, hd) if c.rel_buckets > 0 else None,
     )
 
@@ -162,7 +158,7 @@ def speech_encoder(c):
         enc_norm = layernorm(c.hidden, eps = c.eps),
         rel_bias = weight([c.rel_buckets, c.heads]) if c.rel_buckets > 0 else None,
         layers = [encoder_layer(c) for _ in range(c.layers)],
-        ctc_head = linear(c.hidden, c.vocab, bias = True, group = "dense") if c.has_ctc_head else None,
+        ctc_head = linear(c.hidden, c.vocab, bias = True) if c.has_ctc_head else None,
     )
 
     def forward(s, arm):
@@ -202,9 +198,6 @@ def wav2vec2(c):
         s.frontend(reading("audio.conv"))
         s.encoder(reading("encode"))
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     # The clip's samples, normalized over it as Wav2Vec2FeatureExtractor
     # does (`(x - mean) / sqrt(var + 1e-7)`), along the grid's depth, and
     # the feature encoder's convolutions over them (unpadded); where it has
@@ -234,7 +227,7 @@ def wav2vec2(c):
                 {"reading": "encode", "input": "features", "output": "hidden"},
             ],
         }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # The character vocabulary (`vocab.json`) of the English CTC heads, by id:
 # `<pad>` the blank, `<s>`, `</s>` and `<unk>` spelling nothing, `|` the word

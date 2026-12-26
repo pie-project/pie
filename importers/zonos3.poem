@@ -425,7 +425,8 @@ def read_host(b, h, dims, mixer):
         return
     names = [name + ".codes" for name, _ in dims.voices]
     if not b.reads_weights:
-        read_expr(b, h.voices, names, None, part = "codec")
+        b.reads_leaf(h.voices, names, yields = dtype.bf16)
+        b.reads_part("codec", names)
         return
     held = "zonos3.voices"
     codes = lambda name: src(name).transmute([shape(name)[0], h.voices.shape[1]], raw(dtype.u8))
@@ -574,3 +575,15 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_native(b, s, dims),
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    wide = compute(target) if target == dtype.u4g64 else target
+    return {
+        "embed": wide,
+        "head": wide,
+        "layers.*.mixer.gate": wide,
+        "layers.*.mlp.latent_*": wide,
+        "layers.*.mlp.router": wide,
+        "codec.stages.**": target,
+    }

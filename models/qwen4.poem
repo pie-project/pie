@@ -1,17 +1,15 @@
 # Qwen 4, and Qwen 3.8 Flash Next (`Qwen/Qwen3.8-Flash-Next`), its graph at
 # widths of its own: `def model(size, layers, experts, yarn)` is the program
-# its arguments name (`-a size=35b_a3b`, `-a size=3p8_flash_next`),
-# `qwen4(c)` the model of dimensions `c`. Hyper-connected streams over gated delta-net
-# layers with a full attention every fourth (its keys picked by a
-# block-sparse indexer), routed experts beside a shared one at every layer,
-# an n-gram embedding (PLE) at one layer; a multi-token draft head (the part
-# `mtp`) and a vision tower (the part `vision`). Its weights state no dtype:
-# the deployment's precisions hold them, each group as `precisions(target)`
-# lays it out. How a release is read onto it (Transformers' safetensors,
-# ModelOpt's NVFP4 export of them, mlx_lm's and mlx_vlm's conversions, and
-# mlx-community's later ones) is `importers/qwen4.poem`. The indexer's
-# projection, four heads scored as one selection, stays whole across
-# tensor-parallel ranks.
+# its arguments name (`-a size=35b_a3b`, `-a size=3p8_flash_next`), `qwen4(c)`
+# the model of dimensions `c`. Hyper-connected streams over gated delta-net
+# layers with a full attention every fourth (its keys picked by a block-sparse
+# indexer), routed experts beside a shared one at every layer, an n-gram
+# embedding (PLE) at one layer; a multi-token draft head (the part `mtp`) and
+# a vision tower (the part `vision`). How a release is read onto it
+# (Transformers' safetensors, ModelOpt's NVFP4 export of them, mlx_lm's and
+# mlx_vlm's conversions, and mlx-community's later ones) is
+# `importers/qwen4.poem`. The indexer's projection, four heads scored as one
+# selection, stays whole across tensor-parallel ranks.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "ple_gate", "residual_add")
@@ -49,9 +47,9 @@ def hc_mixer(c, injects = False):
     inv_streams = f32(1.0 / f32(c.streams))
     s = struct(
         norm = grouped_rmsnorm(sh, c.hidden, c.norm_eps),
-        down = linear(sh, c.lowrank, group = "proj"),
-        up = linear(c.lowrank, sh, group = "proj"),
-        inject = linear(sh, c.streams, group = "inject") if injects else None,
+        down = linear(sh, c.lowrank),
+        up = linear(c.lowrank, sh),
+        inject = linear(sh, c.streams) if injects else None,
     )
 
     def forward(s, y, fn = None):
@@ -70,7 +68,7 @@ def qsa_indexer(c, keys):
     q_width = c.index_heads * hd
     top_k = c.index_budget // c.index_ratio
     s = struct(
-        qk_proj = linear(c.hidden, q_width + hd, group = "proj"),
+        qk_proj = linear(c.hidden, q_width + hd),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         k_norm = rmsnorm(hd, eps = c.norm_eps, plus_one = True),
         keys = keys,
@@ -103,10 +101,10 @@ def gated_attn(c, kv, rope_cfg):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, group = "proj"),
-        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd),
+        k_proj = linear(c.hidden, c.kv_heads * hd),
+        v_proj = linear(c.hidden, c.kv_heads * hd),
+        o_proj = linear(c.q_heads * hd, c.hidden),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         kv = kv,
@@ -151,15 +149,15 @@ def gdn_mixer(c, conv_state, delta_state):
     v_w = c.v_heads * c.v_dim
     qkv_width = 2 * k_w + v_w
     s = struct(
-        in_qkv = linear(c.hidden, qkv_width, group = "proj"),
-        in_z = linear(c.hidden, v_w, group = "proj"),
-        in_b = linear(c.hidden, c.v_heads, group = "gdn_ba"),
-        in_a = linear(c.hidden, c.v_heads, group = "gdn_ba"),
+        in_qkv = linear(c.hidden, qkv_width),
+        in_z = linear(c.hidden, v_w),
+        in_b = linear(c.hidden, c.v_heads),
+        in_a = linear(c.hidden, c.v_heads),
         conv = causal_conv(qkv_width, c.conv_kernel),
         dt_bias = weight([c.v_heads]),
         a_log = weight([c.v_heads], dtype.f32),
         norm = weight([c.v_dim], dtype.f32),
-        out_proj = linear(v_w, c.hidden, group = "proj"),
+        out_proj = linear(v_w, c.hidden),
         conv_state = conv_state,
         delta_state = delta_state,
     )
@@ -179,9 +177,9 @@ def gdn_mixer(c, conv_state, delta_state):
 
     return module(s, forward)
 
-def decoder_block(c, attn, indexer, gdn, num_experts, experts_group):
+def decoder_block(c, attn, indexer, gdn, num_experts, experts_dtype = None):
     """Hyper-connected decoder layer: attention (with optional indexer) or
-    GDN, plus routed MoE, its banks in `experts_group`."""
+    GDN, plus routed MoE."""
     s = struct(
         attn = attn,
         indexer = indexer,
@@ -189,11 +187,9 @@ def decoder_block(c, attn, indexer, gdn, num_experts, experts_group):
         attn_res = hc_mixer(c, injects = True),
         mlp_res = hc_mixer(c, injects = True),
         mlp = moe(
-            c.hidden, c.inter, num_experts, c.top_k, None,
-            shared = swiglu(c.hidden, c.shared_inter, group = "proj"),
+            c.hidden, c.inter, num_experts, c.top_k, shared = swiglu(c.hidden, c.shared_inter),
             shared_gate = True,
-            group = experts_group,
-            router_group = "gate",
+            dtype = experts_dtype,
         ),
     )
 
@@ -263,9 +259,9 @@ def ple_embedding(c):
         # Read only by the n-gram gather, a few rows a token: the compiler
         # infers so, and a card whose profile says so serves it from pinned
         # host memory. Declared a table, a leaf weight a group holds.
-        table = embed(padded, c.hidden // heads, group = "table"),
-        key_proj = linear(c.hidden, sh, group = "proj"),
-        value_proj = linear(c.hidden, c.hidden, group = "proj"),
+        table = embed(padded, c.hidden // heads),
+        key_proj = linear(c.hidden, sh),
+        value_proj = linear(c.hidden, c.hidden),
         norm_key = grouped_rmsnorm(sh, c.hidden, c.norm_eps),
         norm_query = grouped_rmsnorm(sh, c.hidden, c.norm_eps),
         norm_conv = grouped_rmsnorm(sh, c.hidden, c.norm_eps),
@@ -310,9 +306,9 @@ def mtp_head(c, num_experts, kv, rope_cfg):
     s = struct(
         norm_embed = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         norm_hidden = grouped_rmsnorm(sh, c.hidden, c.norm_eps),
-        fc_embed = linear(c.hidden, c.hidden, group = "mtp_fc"),
-        fc_hidden = linear(c.hidden, sh, group = "mtp_fc"),
-        block = decoder_block(c, gated_attn(c, kv, rope_cfg), None, None, num_experts, "proj"),
+        fc_embed = linear(c.hidden, c.hidden),
+        fc_hidden = linear(c.hidden, sh),
+        block = decoder_block(c, gated_attn(c, kv, rope_cfg), None, None, num_experts),
         mixer = hc_mixer(c),
     )
 
@@ -356,11 +352,11 @@ def tower_block(c):
     sm_scale = f32(1.0 / f32(sqrt(d)))
     s = struct(
         norm1 = layernorm(th, eps = c.vision_norm_eps),
-        qkv = linear(th, 3 * th, bias = True, group = "tower"),
-        proj = linear(th, th, bias = True, group = "tower"),
+        qkv = linear(th, 3 * th, bias = True),
+        proj = linear(th, th, bias = True),
         norm2 = layernorm(th, eps = c.vision_norm_eps),
-        fc1 = linear(th, ti, bias = True, group = "tower"),
-        fc2 = linear(ti, th, bias = True, group = "tower"),
+        fc1 = linear(th, ti, bias = True),
+        fc2 = linear(ti, th, bias = True),
     )
 
     def forward(s, y, segments, grid):
@@ -380,8 +376,8 @@ def tower_merger(c):
     merged = merge * merge * th
     s = struct(
         norm = layernorm(th, eps = c.vision_norm_eps),
-        fc1 = linear(merged, merged, bias = True, group = "tower"),
-        fc2 = linear(merged, c.hidden, bias = True, group = "tower"),
+        fc1 = linear(merged, merged, bias = True),
+        fc2 = linear(merged, c.hidden, bias = True),
     )
 
     def forward(s, y):
@@ -413,7 +409,7 @@ def vision_tower(c):
     grid_side = c.vision_grid_side
     positions = grid_side * grid_side
     s = struct(
-        patch_embed = linear(patch_width, th, bias = True, group = "tower"),
+        patch_embed = linear(patch_width, th, bias = True),
         pos_embed = weight([positions, th]),
         blocks = [tower_block(c) for _ in range(c.vision_depth)],
         merger = tower_merger(c),
@@ -453,17 +449,17 @@ def qwen4(c, yarn = None):
 
     def make_layer(l):
         if l % c.attn_every == c.attn_every - 1:
-            return decoder_block(c, gated_attn(c, attn_kv(), rope_cfg), qsa_indexer(c, index_keys()), None, num_experts, "experts")
+            return decoder_block(c, gated_attn(c, attn_kv(), rope_cfg), qsa_indexer(c, index_keys()), None, num_experts, c.experts_dtype)
         # The convolution's last taps over the q, k and v channels, and the
         # recurrence's state a value head.
         qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim
         conv_state = state([c.conv_kernel, qkv], dtype.bf16)
         delta_state = state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16)
-        return decoder_block(c, None, None, gdn_mixer(c, conv_state, delta_state), num_experts, "experts")
+        return decoder_block(c, None, None, gdn_mixer(c, conv_state, delta_state), num_experts, c.experts_dtype)
 
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "embed"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [make_layer(l) for l in range(num_layers)],
         mixer = hc_mixer(c),
         mtp = mtp_head(c, num_experts, attn_kv(), rope_cfg),
@@ -497,54 +493,13 @@ def qwen4(c, yarn = None):
 
         output("logits", logits)
 
-    # Imported to `target`: mlx-community's 4-bit release (`u4g32`) every
-    # projection, the hyper-connections' and the beta/alpha ones, the
-    # embedding, head and n-gram table at it; otherwise the projections,
-    # embedding and head 8-bit under 4-bit experts (at the compute dtype
-    # else), the n-gram table 4-bit in 32s, the injections and the beta/alpha
-    # projections at the compute dtype. The router, the shared expert's gate,
-    # the MTP head's input projections and the tower always at the compute
-    # dtype.
-    def precisions(target):
-        dense = compute(target)
-        if target == dtype.u4g32:
-            return {
-                "embed": target,
-                "head": target,
-                "proj": target,
-                "inject": target,
-                "gdn_ba": target,
-                "experts": target,
-                "table": target,
-                "gate": dense,
-                "tower": dense,
-                "mtp_fc": dense,
-            }
-        proj = dtype.u8g64 if target == dtype.u4g64 else dense
-        return {
-            "embed": proj,
-            "head": proj,
-            "proj": proj,
-            "inject": dense,
-            "gdn_ba": dense,
-            "experts": target,
-            "table": dtype.u4g32 if target == dtype.u4g64 else target,
-            "gate": dense,
-            "tower": dense,
-            "mtp_fc": dense,
-        }
-
     return program(
         s,
         forward,
         drafting = ["mtp"],
         parts = {"mtp": "mtp", "vision": "tower"},
         media = {"vision": image(c)},
-        precisions = precisions,
         meta = published(c, {"draft": {"depth": c.draft_depth}}),
-        # Over an FP8 release's routed experts, e4m3 activations in 1x128
-        # blocks; over an NVFP4 export's, NVFP4 ones, as each config states.
-        acts = {"experts": [dtype.e4m3tile128a8, dtype.nvfp4a4]},
     )
 
 # Qwen 4 35B-A3B's dimensions (`Qwen/Qwen4-35B-A3B`).
@@ -670,17 +625,17 @@ FORMATS = {"3p8_flash_next": "qwen38"}
 # (`generation_config.json`).
 SAMPLING = {"top_p": 0.95, "top_k": 20}
 
-def config(size = "35b_a3b", layers = None, experts = None, yarn = None, **overrides):
+def config(size = "35b_a3b", layers = None, experts = None, yarn = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     family = getattr(SIZES[size], "family", "Qwen 4") if size in SIZES else "Qwen 4"
     fields = {"experts": experts} if experts != None else {}
-    return sized(family, SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), **fields)
+    return sized(family, SIZES, size, layers = layers, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), **fields)
 
-def model(size = "35b_a3b", layers = None, experts = None, yarn = None, **overrides):
+def model(size = "35b_a3b", layers = None, experts = None, yarn = None, experts_dtype = None, **overrides):
     """Qwen 4 of the size `size` names (`SIZES`), `layers` deep and `experts`
     routed experts wide where they are given (a miniature reading its
     checkpoint's first layers and experts); its context stretched `yarn`
     times where a factor is given."""
-    return qwen4(config(size = size, layers = layers, experts = experts, yarn = yarn, **overrides), yarn = yarn)
+    return qwen4(config(size = size, layers = layers, experts = experts, yarn = yarn, experts_dtype = experts_dtype, **overrides), yarn = yarn)

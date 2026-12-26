@@ -1,15 +1,12 @@
 # The Gemma 3 family: `def model(size, layers, vision, kv_dtype)` is the
 # program its arguments name (`-a size=4b`), `gemma3(c)` the model of
-# dimensions `c`. 5:1 sliding and global
-# GQA with plus-one per-head q/k RMSNorms scaled by `query_pre_attn_scalar`,
-# the global layers' RoPE linearly scaled where `c.rope_factor` states it,
-# four plus-one RMSNorms a layer, a GeGLU-tanh MLP, tied embeddings scaled by
-# `sqrt(hidden)`; and, where `c.vision` states one, a SigLIP vision tower
-# pooled 4x4 into the trunk (the part `vision`). Its weights state no dtype:
-# the deployment's precisions hold them, the trunk's projections the group
-# `proj`, the table `table`, the tower's `tower` (both at the compute dtype under
-# an import). Its kv rows are kept at the `kv_dtype` it is given, else at the
-# deployment's kv dtype. `importers/gemma3.poem` reads a release onto it.
+# dimensions `c`. 5:1 sliding and global GQA with plus-one per-head q/k
+# RMSNorms scaled by `query_pre_attn_scalar`, the global layers' RoPE linearly
+# scaled where `c.rope_factor` states it, four plus-one RMSNorms a layer, a
+# GeGLU-tanh MLP, tied embeddings scaled by `sqrt(hidden)`; and, where
+# `c.vision` states one, a SigLIP vision tower pooled 4x4 into the trunk (the
+# part `vision`). Its kv rows are kept at the `kv_dtype` it is given, else at
+# the deployment's kv dtype. `importers/gemma3.poem` reads a release onto it.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -70,10 +67,10 @@ def attention(c, is_global, kv):
     theta = c.theta_global if is_global else c.theta_local
     sm_scale = f32(1.0 / f32(sqrt(c.query_pre_attn_scalar)))
     s = struct(
-        q = linear(c.hidden, q_w, group = "proj"),
-        k = linear(c.hidden, kv_w, group = "proj"),
-        v = linear(c.hidden, kv_w, group = "proj"),
-        o = linear(q_w, c.hidden, group = "proj"),
+        q = linear(c.hidden, q_w),
+        k = linear(c.hidden, kv_w),
+        v = linear(c.hidden, kv_w),
+        o = linear(q_w, c.hidden),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         kv = kv,
@@ -111,7 +108,7 @@ def decoder_layer(c, is_global, kv):
         attn = attention(c, is_global, kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        mlp = geglu(c.hidden, c.inter, group = "proj"),
+        mlp = geglu(c.hidden, c.inter),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         lora = residual_lora(c.hidden),
     )
@@ -132,13 +129,13 @@ def vision_block(t):
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         norm1 = layernorm(th, eps = t.norm_eps),
-        q_proj = linear(th, th, bias = True, group = "tower"),
-        k_proj = linear(th, th, bias = True, group = "tower"),
-        v_proj = linear(th, th, bias = True, group = "tower"),
-        out_proj = linear(th, th, bias = True, group = "tower"),
+        q_proj = linear(th, th, bias = True),
+        k_proj = linear(th, th, bias = True),
+        v_proj = linear(th, th, bias = True),
+        out_proj = linear(th, th, bias = True),
         norm2 = layernorm(th, eps = t.norm_eps),
-        fc1 = linear(th, ti, bias = True, group = "tower"),
-        fc2 = linear(ti, th, bias = True, group = "tower"),
+        fc1 = linear(th, ti, bias = True),
+        fc2 = linear(ti, th, bias = True),
     )
 
     def forward(s, y, segments):
@@ -156,12 +153,12 @@ def vision_tower(c, t):
     grid_side = t.image_size // t.patch
     positions = grid_side * grid_side
     s = struct(
-        patch_embed = linear(patch_width, th, bias = True, group = "tower"),
+        patch_embed = linear(patch_width, th, bias = True),
         pos_embed = weight([positions, th]),
         blocks = [vision_block(t) for _ in range(t.depth)],
         post_norm = layernorm(th, eps = t.norm_eps),
         mm_soft_emb_norm = rmsnorm(th, eps = c.norm_eps, plus_one = True),
-        mm_proj = linear(th, c.hidden, group = "tower"),
+        mm_proj = linear(th, c.hidden),
     )
 
     def forward(s, inputs):
@@ -186,7 +183,7 @@ def gemma3(c):
     full_at = lambda l: l % c.full_every == c.full_every - 1
     kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))
     fields = dict(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [decoder_layer(c, full_at(l), kv()) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
@@ -218,18 +215,9 @@ def gemma3(c):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 
-    # Imported to `target`: the projections at the target, the table and the
-    # tower at the compute dtype.
-    def precisions(target):
-        held = {"table": compute(target)}
-        if t != None:
-            held["tower"] = compute(target)
-        return held
-
     return program(
         s,
         forward,
-        precisions = precisions,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
         meta = published(c, {"context": context} if context != None else {}),

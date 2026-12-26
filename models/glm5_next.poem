@@ -5,17 +5,10 @@
 # `c.streams` hyper-connected streams; its vision tower, the part `vision`,
 # and its MTP draft head, the part `mtp`.
 #
-# Its projections state no dtype: the deployment's precisions hold them,
-# each declared in a group: `proj` (the latent attentions' projections and
-# the dense and shared MLPs), `side` (the KDA mixers' projections, the
-# latents' up-projections and the indexers'), `experts` (the routed banks),
-# `draft` (the draft head's banks) and `table` (the table and the head).
-# Imported to the release's FP8, `side` and `table` hold bf16; to another
-# target, the table and head hold mlx's u4g64 (bf16 at bf16). The routers,
-# the pooled keys' gate, the convolutions, the hyper-connection mixes, the
-# draft head's own projections and the tower are fixed. Its latent rows
-# are kept at the deployment's kv dtype, as one fp8 row a token on an e4m3
-# kv, the index keys bf16 there.
+# The routers, the pooled keys' gate, the convolutions, the hyper-connection
+# mixes, the draft head's own projections and the tower are fixed. Its latent
+# rows are kept at the deployment's kv dtype, as one fp8 row a token on an
+# e4m3 kv, the index keys bf16 there.
 #
 # `def model(size, ...)` is the program its arguments name
 # (`-a size=v5p3_flash`); a release is read onto it by importers/glm5_next.poem.
@@ -54,7 +47,7 @@ def hc_mix(c):
 def kda_mixer(c):
     """KDA linear-attention mixer over a short causal conv and f32 delta-rule state."""
     width = c.kda_heads * c.kda_head_dim
-    side = lambda i, o: linear(i, o, group = "side")
+    side = lambda i, o: linear(i, o, dtype = c.dtype)
     s = struct(
         q = side(c.hidden, width),
         k = side(c.hidden, width),
@@ -101,12 +94,12 @@ def dsa_indexer(c, keys):
     """Pooling key indexer selecting top-k pooled key blocks for DSA attention."""
     index_width = c.index_heads * c.index_head_dim
     s = struct(
-        wq_b = linear(c.q_lora_rank, index_width, group = "side"),
-        wk = linear(c.hidden, c.index_head_dim, group = "side"),
-        weights_proj = linear(c.hidden, c.index_heads, group = "side"),
+        wq_b = linear(c.q_lora_rank, index_width, dtype = c.dtype),
+        wk = linear(c.hidden, c.index_head_dim, dtype = c.dtype),
+        weights_proj = linear(c.hidden, c.index_heads, dtype = c.dtype),
         k_norm = layernorm(c.index_head_dim, eps = c.norm_eps),
         kpool_ape = weight([c.index_kpool, c.index_head_dim], dtype.f32),
-        kpool_gate = linear(c.hidden, c.index_head_dim, ACT),
+        kpool_gate = linear(c.hidden, c.index_head_dim),
         keys = keys,
     )
 
@@ -173,13 +166,13 @@ def mla_mixer(c):
     v_width = c.mla_heads * c.v_head_dim
     sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
     s = struct(
-        q_a_proj = linear(c.hidden, c.q_lora_rank, group = "proj"),
+        q_a_proj = linear(c.hidden, c.q_lora_rank, dtype = c.dtype),
         q_a_norm = rmsnorm(c.q_lora_rank, eps = c.norm_eps),
-        q_b_proj = linear(c.q_lora_rank, c.mla_heads * qk_head_dim, group = "proj"),
-        kv_a_proj = linear(c.hidden, c.kv_lora_rank + c.qk_rope_head_dim, group = "proj"),
+        q_b_proj = linear(c.q_lora_rank, c.mla_heads * qk_head_dim, dtype = c.dtype),
+        kv_a_proj = linear(c.hidden, c.kv_lora_rank + c.qk_rope_head_dim, dtype = c.dtype),
         kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
-        kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim), group = "side"),
-        o_proj = linear(v_width, c.hidden, group = "proj"),
+        kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim)),
+        o_proj = linear(v_width, c.hidden, dtype = c.dtype),
         kv = latent(c),
         indexer = dsa_indexer(c, index_keys(c)),
     )
@@ -220,12 +213,12 @@ def mla_mixer(c):
 
     return module(s, forward)
 
-def clamped_swiglu(hidden, inter, limit):
-    """Clamped SwiGLU feed-forward block (`s.gate`, `s.up`, `s.down`) in `proj`."""
+def clamped_swiglu(hidden, inter, limit, dtype = None):
+    """Clamped SwiGLU feed-forward block (`s.gate`, `s.up`, `s.down`)."""
     s = struct(
-        gate = linear(hidden, inter, group = "proj"),
-        up = linear(hidden, inter, group = "proj"),
-        down = linear(inter, hidden, group = "proj"),
+        gate = linear(hidden, inter, dtype = dtype),
+        up = linear(hidden, inter, dtype = dtype),
+        down = linear(inter, hidden, dtype = dtype),
     )
 
     def forward(s, x, _hint = None):
@@ -233,22 +226,20 @@ def clamped_swiglu(hidden, inter, limit):
 
     return module(s, forward)
 
-def moe_mlp(c, experts, banks):
-    """Routed clamped-SwiGLU MoE (routed in f32), its banks the group
-    `banks`, beside a shared clamped-SwiGLU expert."""
+def moe_mlp(c, experts):
+    """Routed clamped-SwiGLU MoE (routed in f32) beside a shared
+    clamped-SwiGLU expert."""
     return moe(
         c.hidden,
         c.moe_inter,
         experts,
         min(c.top_k, experts),
-        None,
-        router_dt = ACT,
         router_f32 = True,
         score = routing.sigmoid(renormalize = c.moe_renorm, scaling = c.moe_scaling),
         bias = True,
         limit = c.swiglu_limit,
-        shared = clamped_swiglu(c.hidden, c.shared_inter, c.swiglu_limit),
-        group = banks,
+        shared = clamped_swiglu(c.hidden, c.shared_inter, c.swiglu_limit, dtype = c.dtype),
+        dtype = c.experts_dtype,
     )
 
 def decoder_layer(l, c, experts):
@@ -261,9 +252,9 @@ def decoder_layer(l, c, experts):
         mlp_mix = hc_mix(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = (
-            clamped_swiglu(c.hidden, c.dense_inter, c.swiglu_limit)
+            clamped_swiglu(c.hidden, c.dense_inter, c.swiglu_limit, dtype = c.dtype)
             if l < c.dense_layers
-            else moe_mlp(c, experts, "experts")
+            else moe_mlp(c, experts)
         ),
         lora = residual_lora(c.hidden),
     )
@@ -300,9 +291,8 @@ def mtp_head(c, experts):
     return mtp(
         c,
         mla_mixer(c),
-        moe_mlp(c, experts, "draft"),
+        moe_mlp(c, experts),
         lambda: rmsnorm(c.hidden, eps = c.norm_eps),
-        dtype = dtype.bf16,
         attend = lambda attn, x, rows, positions: attn(x, rows, positions, prefill_only = True),
         picks = 1,
     )
@@ -316,8 +306,8 @@ def glm5_next(c):
     drafts = "mtp" in c.drafters
     fields = dict(
         # mlx stores its table and head at four bits; the release, unquantized.
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "table"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c, c.experts) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = GLM5_TOKENIZER,
@@ -369,27 +359,15 @@ def glm5_next(c):
             drafter(inputs, y, logits, s.embed, s.head, positions = positions)
         output("logits", logits)
 
-    # Imported to `target`: under the release's FP8 the KDA, latent up- and
-    # indexer projections, the table and the head bf16; else the table and
-    # head mlx's u4g64 (bf16 at bf16).
-    def precisions(target):
-        if target in [dtype.e4m3tile128, dtype.e4m3tile128a8]:
-            return {"side": dtype.bf16, "table": dtype.bf16}
-        return {"table": dtype.bf16 if target == dtype.bf16 else dtype.u4g64}
-
     return program(
         s,
         forward,
         drafting = ["mtp"],
         parts = parts,
         media = media,
-        precisions = precisions,
         # Whether it takes pictures: a program built without its tower
         # takes none.
         meta = published(c, dict({"draft": {"depth": 1}} if drafts else {}, vision = c.vision)),
-        # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
-        # config states.
-        acts = [dtype.e4m3tile128a8, dtype.mxfp4a8],
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -454,19 +432,19 @@ FORMATS = {"v5p3_flash": "glm53_flash"}
 # (`generation_config.json`).
 SAMPLING = {"top_p": 0.95}
 
-def config(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
+def config(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
     if not vision:
         fields["vision"] = False
-    return sized("GLM-5.3-Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), **fields)
+    return sized("GLM-5.3-Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), **fields)
 
-def model(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
+def model(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """GLM-5.3-Flash of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a cut reading its
     checkpoint's first layers and experts), with its tower unless `vision`
     is false; its latent rows at the dtype `kv_dtype` names (`"e4m3"`), the
     deployment's where none."""
-    return glm5_next(config(size = size, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, **overrides))
+    return glm5_next(config(size = size, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, **overrides))

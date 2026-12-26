@@ -14,8 +14,6 @@
 # themselves, along the stem's first axis (`grid`), through its
 # convolutions (`convs`, kernel, stride and padding over the samples), and
 # the decoder's prompt.
-#
-# Its projections are the group `proj`, its token table `table`.
 
 load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows")
 load("./lib/elemwise.poem", "residual_add")
@@ -76,13 +74,13 @@ def encoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, eps = c.eps, bias = False),
-        q = linear(dim, dim, group = "proj"),
-        k = linear(dim, dim, group = "proj"),
-        v = linear(dim, dim, group = "proj"),
-        out = linear(dim, dim, group = "proj"),
+        q = linear(dim, dim),
+        k = linear(dim, dim),
+        v = linear(dim, dim),
+        out = linear(dim, dim),
         ln2 = layernorm(dim, eps = c.eps, bias = False),
-        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
-        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.ffn, bias = True),
+        fc2 = linear(c.ffn, dim, bias = True),
     )
 
     def forward(s, y, positions, g):
@@ -129,19 +127,19 @@ def decoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, eps = c.eps, bias = False),
-        self_q = linear(dim, dim, group = "proj"),
-        self_k = linear(dim, dim, group = "proj"),
-        self_v = linear(dim, dim, group = "proj"),
-        self_o = linear(dim, dim, group = "proj"),
+        self_q = linear(dim, dim),
+        self_k = linear(dim, dim),
+        self_v = linear(dim, dim),
+        self_o = linear(dim, dim),
         kv = state([tokens, 2, c.heads, hd], getattr(c, "kv", None)),
         ln2 = layernorm(dim, eps = c.eps, bias = False),
-        cross_q = linear(dim, dim, group = "proj"),
-        cross_k = linear(dim, dim, group = "proj"),
-        cross_v = linear(dim, dim, group = "proj"),
-        cross_o = linear(dim, dim, group = "proj"),
+        cross_q = linear(dim, dim),
+        cross_k = linear(dim, dim),
+        cross_v = linear(dim, dim),
+        cross_o = linear(dim, dim),
         ln3 = layernorm(dim, eps = c.eps, bias = False),
-        fc1 = linear(dim, 2 * c.ffn, bias = True, group = "proj"),
-        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, 2 * c.ffn, bias = True),
+        fc2 = linear(c.ffn, dim, bias = True),
     )
 
     def forward(s, y, dec_arm, mem_arm, positions, mem, first, last):
@@ -169,7 +167,7 @@ def decoder_layer(c):
 def moonshine_decoder(c):
     dim = c.d_model
     s = struct(
-        tok_embed = embed(c.vocab, dim, group = "table"),
+        tok_embed = embed(c.vocab, dim),
         layers = [decoder_layer(c) for _ in range(c.dec_layers)],
         final_norm = layernorm(dim, eps = c.eps, bias = False),
     )
@@ -207,9 +205,6 @@ def moonshine(c):
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
 
-    def precisions(target):
-        return {"table": compute(target)}
-
     # Its release's generate, as its model card writes it:
     # `token_limit_factor = 6.5 / sampling_rate`, `max_length =
     # int(seq_lens * token_limit_factor)`, the prompt counted.
@@ -239,7 +234,7 @@ def moonshine(c):
             "default_language": "en",
         },
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

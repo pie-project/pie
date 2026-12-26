@@ -197,3 +197,16 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read(b, s, c, reader(False), cuts_layers(m)),
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    # mlx's codes, whatever the target quantizes to.
+    ends = dtype.u4g64 if target != compute(target) else target
+    return {
+        "embed": ends,
+        "head": ends,
+        "**.indexer.kpool_gate": dtype.bf16,
+        "**.mlp.router": dtype.bf16,
+        "mtp.fc_*": dtype.bf16,
+        "tower.**": dtype.bf16,
+    }

@@ -2,12 +2,9 @@
 # `gpt2(c)` the model of dimensions `c`. Pre-LayerNorm causal multi-head
 # attention with learned absolute position embeddings (`wpe`), a tanh-GELU
 # MLP, a final LayerNorm, and the head tied to the token embedding (`wte`).
-# Its projections (the group `proj`) and its table (`table`) state no dtype:
-# the deployment's precisions hold them, or its `weights` knob as
-# `precisions(target)` lays them out. Its norms, biases and position table
-# compute in the deployment's compute dtype; its kv rows are kept at the
-# deployment's kv dtype, or at `c.kv` where it states one. Read from Hugging
-# Face safetensors by `importers/gpt2.poem`.
+# Its norms, biases and position table compute in the deployment's compute
+# dtype; its kv rows are kept at the deployment's kv dtype, or at `c.kv` where
+# it states one. Read from Hugging Face safetensors by `importers/gpt2.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -26,8 +23,8 @@ TOKENIZER = tokenizer.byte_bpe(
 def gpt2_attention(c):
     sm_scale = f32(1.0 / f32(sqrt(c.head_dim)))
     s = struct(
-        c_attn = linear(c.hidden, 3 * c.hidden, bias = True, group = "proj"),
-        c_proj = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        c_attn = linear(c.hidden, 3 * c.hidden, bias = True),
+        c_proj = linear(c.hidden, c.hidden, bias = True),
         kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
     )
 
@@ -41,8 +38,8 @@ def gpt2_attention(c):
 
 def gpt2_mlp(c):
     s = struct(
-        c_fc = linear(c.hidden, c.inter, bias = True, group = "proj"),
-        c_proj = linear(c.inter, c.hidden, bias = True, group = "proj"),
+        c_fc = linear(c.hidden, c.inter, bias = True),
+        c_proj = linear(c.inter, c.hidden, bias = True),
     )
 
     def forward(s, x):
@@ -68,7 +65,7 @@ def gpt2(c, layers = None):
     """The GPT-2 model of dimensions `c`, `layers` deep (`c.layers` if none)."""
     layers = layers or c.layers
     s = struct(
-        wte = embed(c.vocab, c.hidden, group = "table"),
+        wte = embed(c.vocab, c.hidden),
         wpe = weight([c.max_position, c.hidden]),
         layers = [decoder_layer(c) for _ in range(layers)],
         ln_f = layernorm(c.hidden, eps = c.eps),
@@ -83,14 +80,9 @@ def gpt2(c, layers = None):
         x = ops.gather.rows(s.ln_f(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.wte))
 
-    # Imported to `target`: its table stays at the compute dtype.
-    def precisions(target):
-        return {"table": compute(target)}
-
     return program(
         s,
         forward,
-        precisions = precisions,
         # The context it serves: the rows of its position table.
         meta = {"context": c.max_position},
     )

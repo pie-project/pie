@@ -164,3 +164,10 @@ def checkpoints(b, s, m):
         recognizes = lambda checkpoint: has("model.language_model.layers.0.post_attention_residual_gate.gate"),
         extra = lambda b, s: read_spark(b, s, c, cuts_experts(m)),
     )]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "lm_head": compute(target) if target == dtype.u4g64 else target,
+    }

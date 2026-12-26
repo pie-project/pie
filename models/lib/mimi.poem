@@ -1,10 +1,8 @@
-# Kyutai's Mimi codec (`load("//lib/mimi.poem", ...)`): the SEANet encoder
-# and decoder, the frame-rate down- and upsampling, the encoder's and
-# decoder's transformers and the split residual quantizer, each a reading of
-# its own, as Transformers' `MimiModel` computes them. A program serving the
-# codec alone and one carrying it beside a speech model both build it here.
-# Its transformers' projections are the group `proj`, its quantizer's tables
-# and projections `dense`.
+# Kyutai's Mimi codec (`load("//lib/mimi.poem", ...)`): the SEANet encoder and
+# decoder, the frame-rate down- and upsampling, the encoder's and decoder's
+# transformers and the split residual quantizer, each a reading of its own, as
+# Transformers' `MimiModel` computes them. A program serving the codec alone
+# and one carrying it beside a speech model both build it here.
 
 load("//lib/elemwise.poem", "elu", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
@@ -173,14 +171,14 @@ def mimi_tf_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = layernorm(dim, eps = c.eps),
-        q = linear(dim, c.heads * hd, group = "proj"),
-        k = linear(dim, c.kv_heads * hd, group = "proj"),
-        v = linear(dim, c.kv_heads * hd, group = "proj"),
-        o = linear(c.heads * hd, dim, group = "proj"),
+        q = linear(dim, c.heads * hd),
+        k = linear(dim, c.kv_heads * hd),
+        v = linear(dim, c.kv_heads * hd),
+        o = linear(c.heads * hd, dim),
         attn_scale = weight([dim], dtype.f32),
         mlp_norm = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.inter, group = "proj"),
-        fc2 = linear(c.inter, dim, group = "proj"),
+        fc1 = linear(dim, c.inter),
+        fc2 = linear(c.inter, dim),
         mlp_scale = weight([dim], dtype.f32),
         kv = state([tokens, 2, c.kv_heads, hd]),
     )
@@ -219,12 +217,12 @@ def mimi_quantizer(c):
     n_books = c.semantic_books + c.acoustic_books
     size = c.codebook_size
     s = struct(
-        sem_in = linear(c.hidden, c.codebook_dim, group = "dense"),
-        ac_in = linear(c.hidden, c.codebook_dim, group = "dense"),
+        sem_in = linear(c.hidden, c.codebook_dim),
+        ac_in = linear(c.hidden, c.codebook_dim),
         # Each book's codes, and each code's squared norm of its row as held.
-        books = [embed(size, c.codebook_dim, group = "dense") for _ in range(n_books)],
+        books = [embed(size, c.codebook_dim) for _ in range(n_books)],
         norms = [weight([size], dtype.f32) for _ in range(n_books)],
-        out_proj = linear(c.codebook_dim, 2 * c.hidden, group = "dense"),
+        out_proj = linear(c.codebook_dim, 2 * c.hidden),
     )
 
     def forward(s, enc_arm, dec_arm):

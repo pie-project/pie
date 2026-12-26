@@ -1,17 +1,12 @@
-# The gpt-oss family: `def model(size, drafter, layers, experts, kv_dtype)`
-# is the program its arguments name (`-a size=20b`), `gpt_oss(c)` the model
-# of dimensions `c`. Biased GQA with
-# learned sinks over YaRN rope, windowed on even layers; softmax-routed
-# experts with per-expert biases and a clamped SwiGLU-alpha; and, where
-# `drafter = "dflash"` asks for one, a DFlash block drafter (the part `dflash`, its
-# weights under `aux.`). Its weights state no dtype: the projections (the
-# group `proj`), the table (`table`), the head (`head`), the router
-# (`router`), the routed experts (`experts`) and the drafter (`drafter`)
-# take the deployment's precisions, or its `weights` knob as
-# `precisions(target)` lays them out (the router 8-bit under 4-bit codes,
-# the experts MXFP4 as every release stores them). Its norms, biases and sinks compute in the deployment's compute
-# dtype; its kv rows are kept at the `kv_dtype` it is given, else at the
-# deployment's kv dtype. A release is read onto it by importers/gpt_oss.poem.
+# The gpt-oss family: `def model(size, drafter, layers, experts, kv_dtype)` is
+# the program its arguments name (`-a size=20b`), `gpt_oss(c)` the model of
+# dimensions `c`. Biased GQA with learned sinks over YaRN rope, windowed on
+# even layers; softmax-routed experts with per-expert biases and a clamped
+# SwiGLU-alpha; and, where `drafter = "dflash"` asks for one, a DFlash block
+# drafter (the part `dflash`, its weights under `aux.`). Its norms, biases and
+# sinks compute in the deployment's compute dtype; its kv rows are kept at the
+# `kv_dtype` it is given, else at the deployment's kv dtype. A release is read
+# onto it by importers/gpt_oss.poem.
 
 load("./lib/attn.poem", "attend")
 load("./lib/drafters.poem", "dflash")
@@ -58,10 +53,10 @@ def attention(c, windowed):
         attention_factor = c.yarn_attention_factor,
     )
     s = struct(
-        q = linear(c.hidden, q_w, bias = True, group = "proj"),
-        k = linear(c.hidden, kv_w, bias = True, group = "proj"),
-        v = linear(c.hidden, kv_w, bias = True, group = "proj"),
-        o_proj = lora(linear(q_w, c.hidden, bias = True, group = "proj")),
+        q = linear(c.hidden, q_w, bias = True),
+        k = linear(c.hidden, kv_w, bias = True),
+        v = linear(c.hidden, kv_w, bias = True),
+        o_proj = lora(linear(q_w, c.hidden, bias = True)),
         sinks = weight([c.q_heads]),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
@@ -89,12 +84,12 @@ def moe(c, experts):
     """Softmax-routed experts with per-expert biases and clamped SwiGLU-alpha."""
     iw = c.inter
     s = struct(
-        router = linear(c.hidden, experts, bias = True, group = "router"),
-        gate = expert_bank(experts, iw, c.hidden, dtype.mxfp4, group = "experts"),
+        router = linear(c.hidden, experts, bias = True),
+        gate = expert_bank(experts, iw, c.hidden),
         gate_bias = weight([experts, iw]),
-        up = expert_bank(experts, iw, c.hidden, dtype.mxfp4, group = "experts"),
+        up = expert_bank(experts, iw, c.hidden),
         up_bias = weight([experts, iw]),
-        down = expert_bank(experts, c.hidden, iw, dtype.mxfp4, group = "experts"),
+        down = expert_bank(experts, c.hidden, iw),
         down_bias = weight([experts, c.hidden]),
     )
 
@@ -131,11 +126,11 @@ def gpt_oss(c):
     `c.dflash` states one."""
     d = getattr(c, "dflash", None)
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c, c.experts) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        dflash = dflash(c, d, group = "drafter", bias = True) if d != None else None,
+        dflash = dflash(c, d, bias = True) if d != None else None,
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
     )
 
@@ -180,18 +175,11 @@ def gpt_oss(c):
             output("mtp.drafts", ops.sampling.argmax([dlogits]))
         output("logits", logits)
 
-    # Imported to `target`: the router 8-bit under 4-bit codes; the experts
-    # MXFP4 whatever the target.
-    def precisions(target):
-        four = target in [dtype.u4g64, dtype.u4g32]
-        return {"router": dtype.u8g64 if four else target, "experts": dtype.mxfp4}
-
     return program(
         s,
         forward,
         drafting = ["dflash"],
         parts = {"dflash": "dflash"} if d != None else {},
-        precisions = precisions,
     )
 
 # The trunk every size shares but its depth and experts.

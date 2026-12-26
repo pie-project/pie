@@ -84,15 +84,13 @@ fn input_scales(r: &Recorder, w: &Weight, quant: ActQuant) -> Option<ValueId> {
         .then(|| r.weight_plane(w, poem_ir::INPUT_SCALES))
 }
 
-/// `w` is read by `op`, which multiplies activations as they are: a
-/// quantization its model states of what it stores is a product's, not
-/// this one's.
+/// `w` is read by `op`, which multiplies activations as they are: it
+/// computes in a float.
 fn unquantized(w: &Weight, op: &str) {
-    let of_fact = || crate::star::of_fact(&w.name);
     assert!(
-        (w.act.is_none() || of_fact()) && w.dtype.fp8_blocks().is_none(),
+        w.act.is_none() && w.dtype.fp8_blocks().is_none(),
         "`{}` quantizes its activations, and {op} reads them at their own dtype; \
-         declare it at its stored dtype",
+         state no such `dtype` there",
         w.name,
     );
 }

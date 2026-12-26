@@ -1,13 +1,10 @@
 # The Pi0 family: `def model(size, ...)` is the program its arguments name
-# (`-a size=base`), `pi0(c)` the model of dimensions `c`. A PaliGemma backbone (a SigLIP vision encoder
-# with a linear projector, the part `vision`, feeding a Gemma decoder) and a
-# Gemma flow-matching action expert, layer by layer, attend jointly over one
-# paged KV cache to denoise action chunks. Its weights state no dtype: the
-# deployment's precisions hold them; imported to a target, the backbone's and
-# the expert's projections take it, and the table, the tower and the
-# policy's projections stay at the compute dtype. Its kv rows are kept at the
-# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by `importers/pi0.poem`.
+# (`-a size=base`), `pi0(c)` the model of dimensions `c`. A PaliGemma backbone
+# (a SigLIP vision encoder with a linear projector, the part `vision`, feeding
+# a Gemma decoder) and a Gemma flow-matching action expert, layer by layer,
+# attend jointly over one paged KV cache to denoise action chunks. Its kv rows
+# are kept at the `kv_dtype` it is given, else at the deployment's kv dtype. A
+# release is read onto it by `importers/pi0.poem`.
 
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
 load("./lib/nn.poem", "geglu", "layernorm", "rmsnorm")
@@ -55,13 +52,13 @@ def vision_block(t):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(th, eps = t.norm_eps),
-        q_proj = linear(th, th, bias = True, group = "tower"),
-        k_proj = linear(th, th, bias = True, group = "tower"),
-        v_proj = linear(th, th, bias = True, group = "tower"),
-        out_proj = linear(th, th, bias = True, group = "tower"),
+        q_proj = linear(th, th, bias = True),
+        k_proj = linear(th, th, bias = True),
+        v_proj = linear(th, th, bias = True),
+        out_proj = linear(th, th, bias = True),
         norm2 = layernorm(th, eps = t.norm_eps),
-        fc1 = linear(th, ti, bias = True, group = "tower"),
-        fc2 = linear(ti, th, bias = True, group = "tower"),
+        fc1 = linear(th, ti, bias = True),
+        fc2 = linear(ti, th, bias = True),
     )
 
     def forward(s, y, segments):
@@ -79,11 +76,11 @@ def vision_tower(c, t):
     grid_side = t.image_size // t.patch
     positions = grid_side * grid_side
     s = struct(
-        patch_embed = linear(patch_w, th, bias = True, group = "tower"),
+        patch_embed = linear(patch_w, th, bias = True),
         pos_embed = weight([positions, th]),
         blocks = [vision_block(t) for _ in range(t.depth)],
         post_norm = layernorm(th, eps = t.norm_eps),
-        mm_proj = linear(th, c.hidden, bias = True, group = "tower"),
+        mm_proj = linear(th, c.hidden, bias = True),
     )
 
     def forward(s, arm):
@@ -150,16 +147,16 @@ def pi0(c):
     """The Pi0 policy of dimensions `c`, its vision tower the part `vision`."""
     eh = c.expert_hidden
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         tower = vision_tower(c, c.vision),
-        state_proj = linear(c.state_dim, eh, bias = True, group = "policy"),
-        action_in_proj = linear(c.action_dim, eh, bias = True, group = "policy"),
-        action_time_mlp_in = linear(2 * eh, eh, bias = True, group = "policy"),
-        action_time_mlp_out = linear(eh, eh, bias = True, group = "policy"),
+        state_proj = linear(c.state_dim, eh, bias = True),
+        action_in_proj = linear(c.action_dim, eh, bias = True),
+        action_time_mlp_in = linear(2 * eh, eh, bias = True),
+        action_time_mlp_out = linear(eh, eh, bias = True),
         layers = [joint_layer(c) for _ in range(c.layers)],
         vlm_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         exp_norm = rmsnorm(eh, eps = c.eps, plus_one = True),
-        action_out_proj = linear(eh, c.action_dim, bias = True, group = "policy"),
+        action_out_proj = linear(eh, c.action_dim, bias = True),
         tokenizer = TOKENIZER,
     )
 
@@ -199,19 +196,11 @@ def pi0(c):
         x_act = ops.gather.rows(s.exp_norm(y_act), act_arm.readout_rows())
         output("velocity", s.action_out_proj(x_act))
 
-    # Imported to `target`: the backbone's and the expert's projections at the
-    # target; the table, the tower and the policy's projections at the compute
-    # dtype.
-    def precisions(target):
-        dense = compute(target)
-        return {"table": dense, "tower": dense, "policy": dense}
-
     return program(
         s,
         forward,
         parts = {"vision": "tower"},
         media = {"vision": image(c.vision)},
-        precisions = precisions,
         # Its prefix reads itself both ways, so one fire holds it: the
         # `cameras` pictures the release reads and the task.
         #

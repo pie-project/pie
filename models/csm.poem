@@ -1,9 +1,7 @@
 # CSM as a program: `model(size)` is the model of the size `size` names
 # (`SIZES`). A Llama backbone over text and summed audio codebooks, a Llama
 # depth decoder reading out the later codebooks through a bank of heads, and
-# the Mimi codec, each its own reading. The stacks' projections state no
-# dtype: the deployment's precisions hold them. The codec's quantizer tables
-# and projections, the group `dense`, stay at the compute dtype.
+# the Mimi codec, each its own reading.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
@@ -44,7 +42,7 @@ def llama_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, dt, kv_d
     kv = state([tokens, 2, kv_heads, head_dim], kv_dt)
     s = struct(
         attn_norm = rmsnorm(hidden, eps = eps),
-        attn = attention(hidden, q_heads, kv_heads, head_dim, dt, kv, theta, eps = eps, scores = False),
+        attn = attention(hidden, q_heads, kv_heads, head_dim, kv, theta, eps = eps, scores = False, dtype = dt),
         mlp_norm = rmsnorm(hidden, eps = eps),
         mlp = swiglu(hidden, inter, dt),
     )
@@ -73,8 +71,6 @@ def llama_stack(n_layers, hidden, q_heads, kv_heads, head_dim, inter, theta, eps
 def csm(c, kv_dt = None):
     """The model of dimensions `c`, its kv rows kept at `kv_dt`, the
     deployment's kv dtype where None."""
-    # The weights stating no dtype the deployment's precisions hold; its kv
-    # rows are kept at its kv dtype.
     dt = None
     n_audio_codes = c.num_codebooks * c.vocab + 1
 
@@ -106,14 +102,14 @@ def csm(c, kv_dt = None):
         tokenizer = TOKENIZER,
         # The text's rows, then one of zeros (`text_vocab`): the token of a
         # row that is a frame's codes alone, as the release embeds a frame.
-        text_embed = embed(c.text_vocab + 1, c.hidden, dtype.bf16),
-        audio_embed = embed(n_audio_codes, c.hidden, dtype.bf16),
+        text_embed = embed(c.text_vocab + 1, c.hidden),
+        audio_embed = embed(n_audio_codes, c.hidden),
         backbone = llama_stack(c.layers, c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, dt, kv_dt, back_rope),
-        lm_head = linear(c.hidden, c.vocab, dtype.bf16),
-        depth_proj = linear(c.hidden, c.depth_hidden, dtype.bf16),
+        lm_head = linear(c.hidden, c.vocab),
+        depth_proj = linear(c.hidden, c.depth_hidden),
         depth = llama_stack(c.depth_layers, c.depth_hidden, c.depth_q_heads, c.depth_kv_heads, c.depth_head_dim, c.depth_inter, c.depth_theta, c.depth_eps, dt, kv_dt, depth_rope),
-        books_head = expert_bank(c.depth_heads, c.vocab, c.depth_hidden, dtype.bf16),
-        route = embed(n_audio_codes, c.depth_heads, dtype.bf16, values = route_values),
+        books_head = expert_bank(c.depth_heads, c.vocab, c.depth_hidden),
+        route = embed(n_audio_codes, c.depth_heads, values = route_values),
         codec = mimi_codec(c.codec, MAX_FRAMES),
     )
 
@@ -169,9 +165,6 @@ def csm(c, kv_dt = None):
             reading("codec.decode"),
         )
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     # What a guest that speaks through it reads: the audio's rate and a
     # frame's samples, the codec's books, the turn the backbone reads (the
     # release's chat template: `<|begin_of_text|>[speaker]text<|end_of_text|>`),
@@ -196,7 +189,7 @@ def csm(c, kv_dt = None):
         "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.0},
         "depth": {"sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.0}},
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

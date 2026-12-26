@@ -171,3 +171,14 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read(b, s),
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    talker = dtype.u8g64 if target == dtype.u4g64 else target
+    return {
+        "codec.**": compute(target),
+        "talker.**": talker,
+        "text_*.**": talker,
+        "text_embed": talker,
+        "pred_proj.w": target,
+    }

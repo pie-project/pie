@@ -1,0 +1,9 @@
+# What an importer's `precisions(target, m)` holds a weight at, beside its target.
+
+def at_least_8_bits(target):
+    """`target` where its elements are coded in 8 bits or more, else u8g64:
+    a weight that takes no narrower code than 8 bits (a modulation that
+    scales whole layers, a table a release holds above 4)."""
+    if target == None:
+        return None
+    return target if bits(target) >= 8 else dtype.u8g64

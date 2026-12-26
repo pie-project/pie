@@ -5,9 +5,8 @@
 # canvas rides the language model's KV lane, so the guest states its rows and
 # every row's `positions` itself. Its readings: `text`, `denoise`, `image.in`,
 # `image.out` and `schedule`, the flow schedule it samples under (a static
-# shift of `c.flow_shift`). Groups: `proj` (every dense projection, the table
-# and the head), `experts` (the routed banks) and `router`. The router
-# computes; `proj` stays at bf16 and only the experts import to the target.
+# shift of `c.flow_shift`). The router computes; `proj` stays at bf16 and only
+# the experts import to the target.
 
 load("./lib/elemwise.poem", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
@@ -36,7 +35,7 @@ def resblock(c_in, c_out, emb):
     s = struct(
         norm_in = group_norm(c_in, NORM_GROUPS, NORM_EPS),
         conv_in = conv3d(c_in, c_out, 9, bias = dtype.f32),
-        emb = linear(emb, 2 * c_out, group = "proj", bias = True),
+        emb = linear(emb, 2 * c_out, bias = True),
         norm_out = group_norm(c_out, NORM_GROUPS, NORM_EPS),
         conv_out = conv3d(c_out, c_out, 9, bias = dtype.f32),
         skip = conv3d(c_in, c_out, 1, bias = dtype.f32) if c_in != c_out else None,
@@ -57,8 +56,8 @@ def resblock(c_in, c_out, emb):
 
 def embedder(freq_dim, hidden, out):
     s = struct(
-        mlp_in = linear(freq_dim, hidden, group = "proj", bias = True),
-        mlp_out = linear(hidden, out, group = "proj", bias = True),
+        mlp_in = linear(freq_dim, hidden, bias = True),
+        mlp_out = linear(hidden, out, bias = True),
     )
 
     def forward(s, t_freq):
@@ -68,10 +67,10 @@ def embedder(freq_dim, hidden, out):
 
 def moe(c):
     s = struct(
-        router = linear(c.hidden, c.experts, group = "router"),
-        experts_gate_up = expert_bank(c.experts, 2 * c.moe_inter, c.hidden, group = "experts"),
-        experts_down = expert_bank(c.experts, c.hidden, c.moe_inter, group = "experts"),
-        shared = swiglu(c.hidden, c.shared_inter, group = "proj"),
+        router = linear(c.hidden, c.experts),
+        experts_gate_up = expert_bank(c.experts, 2 * c.moe_inter, c.hidden),
+        experts_down = expert_bank(c.experts, c.hidden, c.moe_inter),
+        shared = swiglu(c.hidden, c.shared_inter),
     )
 
     def forward(s, x):
@@ -94,10 +93,10 @@ def trunk_layer(c, kv_dtype):
     rope_dims = [hd // 2, hd // 2, 0, 0]
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.eps),
-        qkv = linear(hidden, q_w + 2 * kv_w, group = "proj"),
+        qkv = linear(hidden, q_w + 2 * kv_w),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
-        o_proj = linear(q_w, hidden, group = "proj"),
+        o_proj = linear(q_w, hidden),
         kv = state([tokens, 2, c.kv_heads, hd], kv_dtype),
         mlp_norm = rmsnorm(hidden, eps = c.eps),
         mlp = moe(c),
@@ -129,7 +128,7 @@ def canvas_embed(c):
     s = struct(
         timestep_emb = embedder(c.t_freq_dim, c.hidden, 2 * c.hidden),
         # A column of ones over one of minus ones, spreading a special token's flag into its two halves.
-        ones = linear(1, 2 * c.hidden, group = "proj", values = [1.0] * c.hidden + [-1.0] * c.hidden),
+        ones = linear(1, 2 * c.hidden, values = [1.0] * c.hidden + [-1.0] * c.hidden),
     )
 
     def forward(s, arm):
@@ -153,11 +152,11 @@ def canvas_embed(c):
 
 def trunk(c, kv_dtype):
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "proj"),
+        embed = embed(c.vocab, c.hidden),
         canvas = canvas_embed(c),
         layers = [trunk_layer(c, kv_dtype) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, group = "proj"),
+        head = linear(c.hidden, c.vocab),
     )
 
     def forward(s, all):
@@ -271,15 +270,9 @@ def hunyuan3_image(c, kv = None):
         trunk_rows = inputs.on(~fact.switch("reading", "image.in") & ~fact.switch("reading", "image.out") & ~fact.switch("reading", "schedule"))
         s.trunk(trunk_rows)
 
-    def precisions(target):
-        # The router computes. The release keeps every dense projection at
-        # bf16; only its routed experts import to the target.
-        return {"router": compute(target), "proj": dtype.bf16}
-
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = {
             # Its release writes the prompt into its chat unpadded and uncut
             # (HunyuanImage-3.0@6e9113a6, hunyuan_image_3/

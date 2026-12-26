@@ -57,3 +57,6 @@ def checkpoints(b, s, m):
         layout("mlx", "language_model.model."),
     ]
 
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"embed": target}

@@ -105,3 +105,14 @@ def checkpoints(b, s, m):
         ),
         extra = read,
     )]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    ends = dtype.u8g64 if target == dtype.u4g64 else compute(target)
+    return {
+        "embed": ends,
+        "head": ends,
+        "layers.**": dtype.u8g64 if target == dtype.u4g64 else target,
+        "layers.*.indexer.**": compute(target) if target == dtype.u4g64 else target,
+        "layers.*.mlp.router": compute(target),
+    }

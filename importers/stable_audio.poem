@@ -296,3 +296,7 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_tools(b, s),
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"te.embed": target}

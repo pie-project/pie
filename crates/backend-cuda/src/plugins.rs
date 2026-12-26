@@ -8007,7 +8007,7 @@ mod sm_tma_safeguards {
 
         for name in [
             "deepseek4(experts=16,layers=5,size=v4_flash)-bf16-kv-bf16",
-            "deepseek4(experts=16,layers=5,size=v4_flash)-fp8b128a8-mxfp4a8-kv-e4m3@proj=fp8b128a8,experts=mxfp4a8",
+            "deepseek4(experts=16,layers=5,size=v4_flash,dtype=fp8b128a8,experts_dtype=mxfp4a8)-bf16-fp8b128-mxfp4-kv-e4m3@layers.*.attn.q_*=fp8b128,layers.*.attn.kv_down=fp8b128,layers.*.attn.o_up=fp8b128,layers.*.attn.indexer.wq_b=fp8b128,layers.*.mlp.shared.*=fp8b128,experts=mxfp4",
             "deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         ] {

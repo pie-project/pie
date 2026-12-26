@@ -92,15 +92,11 @@ fn traced() -> Trace {
     let mut knobs = poem::star::Knobs {
         kv: Some(Dtype::Bf16),
         compute: Some(Dtype::Bf16),
-        act: Some(Default::default()),
         ..poem::star::Knobs::default()
     };
-    for (weight, group) in program.groups() {
-        if group == "experts" {
-            knobs
-                .precisions
-                .insert(weight.clone(), poem::Precision::of(Dtype::Mxfp4));
-        }
+    for weight in program.named("experts") {
+        let stored = poem::Precision::of(Dtype::Mxfp4);
+        knobs.precisions.insert(weight, stored);
     }
     let trace = program
         .trace(ROW, Platform::Cuda, &knobs)

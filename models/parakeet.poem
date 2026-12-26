@@ -7,10 +7,6 @@
 # BatchNorm), a 2-layer LSTM TDT prediction network and an additive ReLU
 # joint head scoring the vocabulary and the duration classes. Three
 # readings: `audio.conv` over a clip's log-mel, `audio.encode` and `decode`.
-#
-# The conformer projections are the group `proj`; the subsampler's and the
-# encoder's own projections and the prediction network `dense`, which an
-# import to a quantized target keeps at the compute dtype.
 
 load(
     "./lib/conformer.poem",
@@ -48,9 +44,6 @@ def parakeet(c):
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     # The release's log-mel, each band normalized; its greedy TDT reading of
     # the joint: the blank, the durations scored past the tokens, and at
     # most `max_symbols_per_step` tokens a frame.
@@ -58,7 +51,7 @@ def parakeet(c):
         "audio": nemo_hearing(c.mels, normalized = True, seconds = c.largest),
         "transducer": {"blank": c.vocab - 1, "durations": c.durations, "max_symbols": 10},
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

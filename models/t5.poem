@@ -6,10 +6,6 @@
 # memory and an untied head. One program reads both halves: `switch("reading",
 # ["encode", "decode"])`, the decoder given the memory as its `"memory"`
 # stream's input rows.
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection; `table` the shared token table and `head` the
-# LM head, at the compute dtype whatever an import's target.
 
 load("./lib/attn.poem", "attend_memory", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "residual_add")
@@ -99,21 +95,21 @@ def t5_decoder_layer(c):
     inner = c.heads * c.d_kv
     s = struct(
         self_norm = rmsnorm(c.d_model, eps = c.eps),
-        self_q = linear(c.d_model, inner, group = "proj"),
-        self_k = linear(c.d_model, inner, group = "proj"),
-        self_v = linear(c.d_model, inner, group = "proj"),
-        self_o = linear(inner, c.d_model, group = "proj"),
+        self_q = linear(c.d_model, inner),
+        self_k = linear(c.d_model, inner),
+        self_v = linear(c.d_model, inner),
+        self_o = linear(inner, c.d_model),
         rel_bias = weight([c.rel_buckets, c.heads]) if c.per_layer_bias else None,
         kv = state([tokens, 2, c.heads, c.d_kv], getattr(c, "kv", None)),
         cross_norm = rmsnorm(c.d_model, eps = c.eps),
-        cross_q = linear(c.d_model, inner, group = "proj"),
-        cross_k = linear(c.d_model, inner, group = "proj"),
-        cross_v = linear(c.d_model, inner, group = "proj"),
-        cross_o = linear(inner, c.d_model, group = "proj"),
+        cross_q = linear(c.d_model, inner),
+        cross_k = linear(c.d_model, inner),
+        cross_v = linear(c.d_model, inner),
+        cross_o = linear(inner, c.d_model),
         ffn_norm = rmsnorm(c.d_model, eps = c.eps),
-        wi_0 = linear(c.d_model, c.d_ff, group = "proj"),
-        wi_1 = linear(c.d_model, c.d_ff, group = "proj"),
-        wo = linear(c.d_ff, c.d_model, group = "proj"),
+        wi_0 = linear(c.d_model, c.d_ff),
+        wi_1 = linear(c.d_model, c.d_ff),
+        wo = linear(c.d_ff, c.d_model),
     )
 
     def forward(s, y, dec_arm, mem_arm, mem, first, last, shared_bias):
@@ -153,7 +149,7 @@ def t5_decoder(c, n_layers):
         rel_bias = None if c.per_layer_bias else weight([c.rel_buckets, c.heads]),
         layers = [t5_decoder_layer(c) for _ in range(n_layers)],
         final_norm = rmsnorm(c.d_model, eps = c.eps),
-        lm_head = linear(c.d_model, c.vocab, group = "head"),
+        lm_head = linear(c.d_model, c.vocab),
     )
 
     def forward(s, arm, shared):
@@ -181,7 +177,7 @@ def t5(c, layers = None):
     """The T5 model of dimensions `c`, its encoder and decoder each `layers`
     deep (`c.layers` and `c.dec_layers` if none)."""
     s = struct(
-        shared = embed(c.vocab, c.d_model, group = "table"),
+        shared = embed(c.vocab, c.d_model),
         encoder = t5_encoder(c, layers or c.layers),
         decoder = t5_decoder(c, layers or c.dec_layers),
         tokenizer = getattr(c, "tokenizer", None) or T5_TOKENIZER,
@@ -193,9 +189,6 @@ def t5(c, layers = None):
         s.encoder(inputs.on(fact.switch("reading", "encode")), s.shared)
         s.decoder(inputs.on(fact.switch("reading", "decode")), s.shared)
 
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target)}
-
     # The decoder opens on `<pad>`, the release's `decoder_start_token_id`. A
     # lane holds the encoder's rows (the memory) and then the decoder's
     # tokens, each at most the `max_len` its bias table reaches. The memory's
@@ -203,7 +196,6 @@ def t5(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = {"decoder_start": [0], "context": 2 * c.max_len, "fire_rows": c.max_len},
     )
 

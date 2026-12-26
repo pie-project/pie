@@ -481,3 +481,20 @@ def checkpoints(b, s, m):
     # their own too.
     ends = {"intellect4": [1, 128016], "v4": 1}.get(c.format)
     return flash_checkpoints(b, s, cut, dict(states, **{"generation_config.eos_token_id": ends}))
+
+def precisions(target, m):
+    """What of the family is stored otherwise than an import stores it."""
+    if config(**m.args).variant == "v41":
+        held = ["weights_proj", "wk"]
+        return dict(
+            {"layers.*.attn.pool.compressor.**": compute(target)},
+            **{"layers.*.attn.indexer." + name: compute(target) for name in held}
+        )
+    return {
+        "embed": target,
+        "head": target,
+        # The draft layer as released, its experts MXFP4.
+        "mtp.**": dtype.bf16,
+        "mtp.block.mlp.gate_up.*": dtype.mxfp4,
+        "mtp.block.mlp.down": dtype.mxfp4,
+    }

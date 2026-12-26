@@ -67,3 +67,13 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, m):
+    """What of the family is stored otherwise than an import stores it."""
+    # A width the codes' groups of 64 do not tile stays as it is.
+    c = config(**m.args)
+    return {
+        "{}.layers.*.fc*.w".format(tower): compute(target)
+        for tower, inter in [("text", c.t_inter), ("vision", c.v_inter)]
+        if inter % 64 != 0
+    }

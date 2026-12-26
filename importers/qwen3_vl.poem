@@ -217,3 +217,11 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_mlx(b, s, c),
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    ends = target if target == dtype.u4g64 else compute(target)
+    return {
+        "embed": ends,
+        "head": ends,
+    }

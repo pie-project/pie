@@ -646,3 +646,17 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, c, True, packed, cuts_experts(m)),
         ),
     ]
+
+def precisions(target, m):
+    """What of the family is stored otherwise than an import stores it."""
+    rules = {
+        "embed": target,
+        "unembed": target,
+        "layers.*.gates.**": compute(target),
+    }
+    c = config(**m.args)
+    if c.packed:
+        for l in range(c.layers):
+            for name in ["gate_up", "down"]:
+                rules["layers.{}.mlp.{}".format(l, name)] = packed_experts(c, l)
+    return rules

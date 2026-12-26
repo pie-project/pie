@@ -5,9 +5,7 @@
 # 0, conditioned on a sinusoidal timestep embedding and, where it has one,
 # an added micro-conditioning embedding.
 #
-# Its projections and transformer weights are the group `proj`; its
-# convolutions hold bf16 taps beside an f32 bias. Each field is named as the
-# importers read it.
+# Each field is named as the importers read it.
 
 load("//lib/elemwise.poem", "copy", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
@@ -18,8 +16,8 @@ load("//lib/vae.poem", "group_norm")
 def embedder(in_dim, out_dim):
     """Two-layer SiLU embedder for timestep or micro-conditioning embeddings."""
     s = struct(
-        linear_1 = linear(in_dim, out_dim, group = "proj", bias = True),
-        linear_2 = linear(out_dim, out_dim, group = "proj", bias = True),
+        linear_1 = linear(in_dim, out_dim, bias = True),
+        linear_2 = linear(out_dim, out_dim, bias = True),
     )
 
     def forward(s, x):
@@ -34,7 +32,7 @@ def unet_resnet(c_in, c_out, time_dim, groups, eps):
     s = struct(
         norm1 = group_norm(c_in, groups, eps),
         conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
-        time_proj = linear(time_dim, c_out, group = "proj", bias = True),
+        time_proj = linear(time_dim, c_out, bias = True),
         norm2 = group_norm(c_out, groups, eps),
         conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
         shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
@@ -56,18 +54,18 @@ def transformer_block(ch, head_dim, context_dim, eps):
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         norm1 = layernorm(ch, eps = eps),
-        attn1_q = linear(ch, ch, group = "proj"),
-        attn1_k = linear(ch, ch, group = "proj"),
-        attn1_v = linear(ch, ch, group = "proj"),
-        attn1_out = linear(ch, ch, group = "proj", bias = True),
+        attn1_q = linear(ch, ch),
+        attn1_k = linear(ch, ch),
+        attn1_v = linear(ch, ch),
+        attn1_out = linear(ch, ch, bias = True),
         norm2 = layernorm(ch, eps = eps),
-        attn2_q = linear(ch, ch, group = "proj"),
-        attn2_k = linear(context_dim, ch, group = "proj"),
-        attn2_v = linear(context_dim, ch, group = "proj"),
-        attn2_out = linear(ch, ch, group = "proj", bias = True),
+        attn2_q = linear(ch, ch),
+        attn2_k = linear(context_dim, ch),
+        attn2_v = linear(context_dim, ch),
+        attn2_out = linear(ch, ch, bias = True),
         norm3 = layernorm(ch, eps = eps),
-        ff_in = linear(ch, 2 * inter, group = "proj", bias = True),
-        ff_out = linear(inter, ch, group = "proj", bias = True),
+        ff_in = linear(ch, 2 * inter, bias = True),
+        ff_out = linear(inter, ch, bias = True),
     )
 
     def forward(s, x, kv_ctx, at):
@@ -89,9 +87,9 @@ def spatial_transformer(ch, depth, head_dim, context_dim, groups, eps):
     `proj_out` (the 1x1 projections held as linears) and its residual."""
     s = struct(
         norm = group_norm(ch, groups, 1e-6),
-        proj_in = linear(ch, ch, group = "proj", bias = True),
+        proj_in = linear(ch, ch, bias = True),
         blocks = [transformer_block(ch, head_dim, context_dim, eps) for _ in range(depth)],
-        proj_out = linear(ch, ch, group = "proj", bias = True),
+        proj_out = linear(ch, ch, bias = True),
     )
 
     def forward(s, x, grid, kvs, at):

@@ -7,10 +7,6 @@
 # one) or learned ones offset past the padding id, its MLP SwiGLU, packed GeGLU
 # or exact GELU as `c.mlp_kind` states. It emits `"embeddings"`: each lane's
 # rows pooled as `c.pooling` states, then L2-normalized, one row a lane.
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection; `table` the token table, at the compute dtype
-# whatever an import's target.
 
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm", "swiglu")
@@ -40,8 +36,8 @@ XLMR_TOKENIZER = tokenizer.unigram(
 def geglu_packed_mlp(hidden, inter, down_bias):
     """GTE packed `[up | gate]` GeGLU MLP with exact erf GELU."""
     s = struct(
-        up_gate = linear(hidden, 2 * inter, group = "proj"),
-        down = linear(inter, hidden, bias = down_bias, group = "proj"),
+        up_gate = linear(hidden, 2 * inter),
+        down = linear(inter, hidden, bias = down_bias),
     )
 
     def forward(s, x):
@@ -54,8 +50,8 @@ def geglu_packed_mlp(hidden, inter, down_bias):
 def gelu_mlp(hidden, inter, down_bias):
     """Standard two-layer exact-GELU feed-forward block."""
     s = struct(
-        fc1 = linear(hidden, inter, bias = True, group = "proj"),
-        fc2 = linear(inter, hidden, bias = down_bias, group = "proj"),
+        fc1 = linear(hidden, inter, bias = True),
+        fc2 = linear(inter, hidden, bias = down_bias),
     )
 
     def forward(s, x):
@@ -69,16 +65,16 @@ def bidirectional_attention(c):
     kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None))
     if c.qkv_packed:
         s = struct(
-            qkv = linear(c.hidden, 3 * c.hidden, bias = c.qkv_bias, group = "proj"),
-            o = linear(c.hidden, c.hidden, bias = c.qkv_bias, group = "proj"),
+            qkv = linear(c.hidden, 3 * c.hidden, bias = c.qkv_bias),
+            o = linear(c.hidden, c.hidden, bias = c.qkv_bias),
             kv = kv,
         )
     else:
         s = struct(
-            q = linear(c.hidden, c.hidden, bias = c.qkv_bias, group = "proj"),
-            k = linear(c.hidden, c.hidden, bias = c.qkv_bias, group = "proj"),
-            v = linear(c.hidden, c.hidden, bias = c.qkv_bias, group = "proj"),
-            o = linear(c.hidden, c.hidden, bias = c.qkv_bias, group = "proj"),
+            q = linear(c.hidden, c.hidden, bias = c.qkv_bias),
+            k = linear(c.hidden, c.hidden, bias = c.qkv_bias),
+            v = linear(c.hidden, c.hidden, bias = c.qkv_bias),
+            o = linear(c.hidden, c.hidden, bias = c.qkv_bias),
             kv = kv,
         )
 
@@ -99,7 +95,7 @@ def bidirectional_attention(c):
 
 def encoder_layer(c):
     if c.mlp_kind == "swiglu":
-        mlp = swiglu(c.hidden, c.inter, bias = c.down_bias, group = "proj")
+        mlp = swiglu(c.hidden, c.inter, bias = c.down_bias)
     elif c.mlp_kind == "geglu_packed":
         mlp = geglu_packed_mlp(c.hidden, c.inter, c.down_bias)
     elif c.mlp_kind == "gelu":
@@ -109,9 +105,9 @@ def encoder_layer(c):
 
     s = struct(
         attn = bidirectional_attention(c),
-        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        attn_norm = layernorm(c.hidden, eps = c.eps),
         mlp = mlp,
-        mlp_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        mlp_norm = layernorm(c.hidden, eps = c.eps),
     )
 
     def forward(s, y, inputs, positions, scaling):
@@ -125,10 +121,10 @@ def nomic_embed(c):
     pos_len = c.max_pos - c.pos_offset
     rope_cfg = {"rope_type": "linear", "factor": c.rope_factor} if (c.rotary and c.rope_factor > 0.0) else None
     s = struct(
-        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        word_embed = embed(c.vocab, c.hidden),
         pos_embed = None if c.rotary else weight([pos_len, c.hidden]),
         tok_type_bias = weight([c.hidden]),
-        emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        emb_norm = layernorm(c.hidden, eps = c.eps),
         layers = [encoder_layer(c) for _ in range(c.layers)],
         tokenizer = getattr(c, "tokenizer", None) or BERT_TOKENIZER,
     )
@@ -144,9 +140,6 @@ def nomic_embed(c):
             y = layer(y, inputs, positions, scaling)
         output("embeddings", pooled_embedding(y, inputs, c.pooling))
 
-    def precisions(target):
-        return {"table": compute(target)}
-
     # The context it serves, where it has a table: the rows of its learned position table, which
     # are the tokens its release reads (its specials among them). Its
     # config's `max_position_embeddings` counts the offset's rows past them
@@ -157,7 +150,6 @@ def nomic_embed(c):
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = meta,
     )
 

@@ -2,10 +2,7 @@
 # names (`SIZES`). A Qwen3.5-style MoE trunk (3:1 GDN and gated GQA, routed
 # experts beside a sigmoid-gated shared one) and the 10-codebook MTP audio
 # decoder, the part `audio`, and the codec that makes its codes sound, the
-# part `codec`; a deployment may serve without either. The attentions' and
-# recurrences' projections are the group `proj`, the routed
-# banks `experts`, the rest `dense`: under 4-bit or FP8 targets the dense
-# group stays at the compute dtype.
+# part `codec`; a deployment may serve without either.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
@@ -47,10 +44,10 @@ def gated_attn(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, group = "proj"),
-        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, dtype = c.dtype),
+        k_proj = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        v_proj = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        o_proj = linear(c.q_heads * hd, c.hidden, dtype = c.dtype),
         q_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
@@ -73,15 +70,15 @@ def gdn(c):
     v_w = c.v_heads * c.v_dim
     qkv = 2 * k_w + v_w
     s = struct(
-        in_qkv = linear(c.hidden, qkv, group = "proj"),
-        in_z = linear(c.hidden, v_w, group = "proj"),
-        in_b = linear(c.hidden, c.v_heads, group = "dense"),
-        in_a = linear(c.hidden, c.v_heads, group = "dense"),
+        in_qkv = linear(c.hidden, qkv, dtype = c.dtype),
+        in_z = linear(c.hidden, v_w, dtype = c.dtype),
+        in_b = linear(c.hidden, c.v_heads),
+        in_a = linear(c.hidden, c.v_heads),
         conv = causal_conv(qkv, c.conv_kernel),
         dt_bias = weight([c.v_heads]),
         a_log = weight([c.v_heads], dtype.f32),
         norm = weight([c.v_dim], dtype.f32),
-        out_proj = linear(v_w, c.hidden, group = "proj"),
+        out_proj = linear(v_w, c.hidden, dtype = c.dtype),
         conv_state = state([c.conv_kernel, qkv], dtype.bf16),
         delta_state = state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
     )
@@ -103,12 +100,10 @@ def decoder_layer(l, c):
         mixer = gated_attn(c) if is_attn else gdn(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         mlp = moe(
-            c.hidden, c.moe_inter, c.experts, min(c.top_k, c.experts), None,
-            router_f32 = True,
-            shared = swiglu(c.hidden, c.shared_inter, group = "dense"),
+            c.hidden, c.moe_inter, c.experts, min(c.top_k, c.experts), router_f32 = True,
+            shared = swiglu(c.hidden, c.shared_inter),
             shared_gate = True,
-            group = "experts",
-            router_group = "dense",
+            dtype = c.dtype,
         ),
         # A request's adapter, held only where the audio part is cut.
         lora = unless_part("audio", residual_lora(c.hidden)),
@@ -131,15 +126,15 @@ def audio_mtp_layer(c):
     kv_w = c.kv_heads * hd
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        cb_embed = embed(a.cb_vocab, c.hidden, dtype.bf16),
+        cb_embed = embed(a.cb_vocab, c.hidden),
         enorm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         hnorm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
-        eh_proj = linear(2 * c.hidden, c.hidden, dtype.bf16),
+        eh_proj = linear(2 * c.hidden, c.hidden),
         attn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
-        wqkv = linear(c.hidden, 2 * q_w + 2 * kv_w, dtype.bf16),
+        wqkv = linear(c.hidden, 2 * q_w + 2 * kv_w),
         q_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
-        wo = linear(q_w, c.hidden, dtype.bf16),
+        wo = linear(q_w, c.hidden),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
         ffn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         ffn = swiglu(c.hidden, a.inter, dtype.bf16),
@@ -174,10 +169,10 @@ def audio_mtp_layer(c):
 def audio_decoder(c):
     a = c.audio
     s = struct(
-        codebook_embeddings = embed(a.codebooks * a.cb_vocab, c.hidden, dtype.bf16),
+        codebook_embeddings = embed(a.codebooks * a.cb_vocab, c.hidden),
         shared = [audio_mtp_layer(c) for _ in range(a.shared_layers)],
         mtp = [audio_mtp_layer(c) for _ in range(a.mtp_layers)],
-        heads = [linear(c.hidden, a.cb_vocab, dtype.bf16) for _ in range(a.mtp_layers)],
+        heads = [linear(c.hidden, a.cb_vocab) for _ in range(a.mtp_layers)],
     )
 
     def first(s, arm, h, code, weight, positions):
@@ -262,10 +257,10 @@ def codec_frames(k):
     side, `project`, its bias the books' own summed."""
     dense = dtype.bf16
     s = struct(
-        books = [embed(size, k.code_dim, dense) for size in k.books],
-        project = linear(len(k.books) * k.code_dim, k.hidden, dense, bias = dense),
+        books = [embed(size, k.code_dim) for size in k.books],
+        project = linear(len(k.books) * k.code_dim, k.hidden, bias = True),
         layers = [stream_layer(k, dense) for _ in range(k.layers)],
-        norm = rmsnorm(k.hidden, dense, eps = k.eps),
+        norm = rmsnorm(k.hidden, eps = k.eps),
     )
 
     def forward(s, arm):
@@ -311,8 +306,8 @@ def fish_drama3(c):
     """The Fish Drama-3 model of dimensions `c`."""
     s = struct(
         tokenizer = TOKENIZER,
-        embed = embed(c.vocab, c.hidden, group = "dense"),
-        head = linear(c.hidden, c.vocab, group = "dense"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         audio_dec = audio_decoder(c),
@@ -348,21 +343,11 @@ def fish_drama3(c):
         if s.audio_dec != None:
             output("hidden", x)
 
-    # Imported to `target`: under 4-bit or FP8 codes the dense group stays at
-    # the compute dtype.
-    def precisions(target):
-        quantized = target in [dtype.u4g64, dtype.e4m3tile128a8, dtype.e4m3tile128]
-        return {"dense": compute(target) if quantized else target}
-
     return program(
         s,
         forward,
         parts = {"audio": "audio_dec", "codec": "codec"},
-        precisions = precisions,
         meta = speech_meta(c),
-        # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
-        # config states (`activation_scheme: dynamic`).
-        acts = [dtype.e4m3tile128a8],
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -419,16 +404,16 @@ SIZES = {
     ),
 }
 
-def config(size = "35b_a3b", layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "35b_a3b", layers = None, experts = None, kv_dtype = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Fish Drama-3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    c = sized("Fish Drama-3", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides)
     return amended(c, experts = experts) if experts != None else c
 
-def model(size = "35b_a3b", layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "35b_a3b", layers = None, experts = None, kv_dtype = None, dtype = None, **overrides):
     """Fish Drama-3 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts); its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return fish_drama3(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))
+    return fish_drama3(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, dtype = dtype, **overrides))

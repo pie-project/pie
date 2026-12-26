@@ -1,27 +1,17 @@
-# Qwen 3 MoE: `def model(size, layers, experts)` is the program its
-# arguments name (`-a size=30b_a3b`), `qwen3_moe(c)` the model of dimensions
-# `c`. Full attention in every layer, its q and k RMS-normed per head, its
-# output projection LoRA-adapted, and a routed MLP of softmax-picked experts
-# with no shared expert. Its weights state no dtype: the deployment's
-# precisions hold them. How a release is read onto it (Transformers'
-# safetensors as released, Qwen's block FP8, ModelOpt's NVFP4, mlx_lm's
-# conversion) is `importers/qwen3_moe.poem`. A deployment quantizes the
-# activations of the groups `proj` (the attentions' projections) and
-# `experts` (the routed banks) by its `act` knob, and imports its weights to
-# the dtype its `weights` knob states, each group as `precisions(target)`
-# lays it out. A miniature (`layers`, `experts`) reads the first layers and
-# experts of the whole model's checkpoint.
+# Qwen 3 MoE: `def model(size, layers, experts)` is the program its arguments
+# name (`-a size=30b_a3b`), `qwen3_moe(c)` the model of dimensions `c`. Full
+# attention in every layer, its q and k RMS-normed per head, its output
+# projection LoRA-adapted, and a routed MLP of softmax-picked experts with no
+# shared expert. How a release is read onto it (Transformers' safetensors as
+# released, Qwen's block FP8, ModelOpt's NVFP4, mlx_lm's conversion) is
+# `importers/qwen3_moe.poem`. A miniature (`layers`, `experts`) reads the
+# first layers and experts of the whole model's checkpoint.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "attention", "rmsnorm")
 load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER")
-
-# The dtypes a release keeps its planes at, its tables at the compute dtype
-# beside them: Qwen's block FP8 and ModelOpt's NVFP4. A target is a stored
-# dtype (the `act` knob quantizes activations apart).
-RELEASED = [dtype.e4m3tile128, dtype.nvfp4]
 
 def layer(c, n_experts):
     """Pre-norm layer: GQA with per-head q/k norms, then routed experts."""
@@ -32,19 +22,18 @@ def layer(c, n_experts):
             c.q_heads,
             c.kv_heads,
             c.head_dim,
-            None,
             state([tokens, 2, c.kv_heads, c.head_dim]),
             c.theta,
             eps = c.eps,
             qk_norm = "head",
             adapted = True,
-            group = "proj",
+            dtype = c.dtype,
         ),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        router = linear(c.hidden, n_experts, group = "router"),
-        gate = expert_bank(n_experts, c.inter, c.hidden, group = "experts"),
-        up = expert_bank(n_experts, c.inter, c.hidden, group = "experts"),
-        down = expert_bank(n_experts, c.hidden, c.inter, group = "experts"),
+        router = linear(c.hidden, n_experts),
+        gate = expert_bank(n_experts, c.inter, c.hidden, dtype = c.experts_dtype),
+        up = expert_bank(n_experts, c.inter, c.hidden, dtype = c.experts_dtype),
+        down = expert_bank(n_experts, c.hidden, c.inter, dtype = c.experts_dtype),
     )
 
     def forward(s, y, inputs, positions):
@@ -67,8 +56,8 @@ def qwen3_moe(c, experts = None):
     (`c.experts` if none: a miniature reads its checkpoint's first ones)."""
     n_experts = experts or c.experts
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [layer(c, n_experts) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tokenizer = getattr(c, "tokenizer", None) or QWEN3_TOKENIZER,
@@ -82,20 +71,9 @@ def qwen3_moe(c, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`: the table and the head at `target`, or at the
-    # compute dtype under a release's own quantization; the router at the
-    # compute dtype.
-    def precisions(target):
-        table = compute(target) if target in RELEASED else target
-        return {"table": table, "head": table, "router": compute(target)}
-
     return program(
         s,
         forward,
-        precisions = precisions,
-        # Over the FP8 releases, e4m3 activations in 1x128 blocks; over an NVFP4
-        # export's routed experts, NVFP4 ones, its attention's bf16.
-        acts = {"proj": dtype.e4m3tile128a8, "experts": [dtype.e4m3tile128a8, dtype.nvfp4a4]},
         meta = published(c),
     )
 
@@ -144,14 +122,14 @@ SAMPLING = {
     "coder_480b_a35b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
 }
 
-def config(size = "30b_a3b", layers = None, experts = None, **overrides):
+def config(size = "30b_a3b", layers = None, experts = None, dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 3 MoE", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
+    return sized("Qwen 3 MoE", SIZES, size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
 
-def model(size = "30b_a3b", layers = None, experts = None, **overrides):
+def model(size = "30b_a3b", layers = None, experts = None, dtype = None, experts_dtype = None, **overrides):
     """Qwen 3 MoE of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts: `layers=4, experts=16`)."""
-    return qwen3_moe(config(size = size, layers = layers, **overrides), experts = experts)
+    return qwen3_moe(config(size = size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, **overrides), experts = experts)

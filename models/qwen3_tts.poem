@@ -1,11 +1,9 @@
 # The Qwen3-TTS family (12 Hz): `def model(size, ...)` is the program its
-# arguments name (`-a size=1p7b`), `qwen3_tts(c)` the model of dimensions
-# `c`, read onto by `importers/qwen3_tts.poem`. The talker (a dense Qwen3
-# stack over text and summed codec codes), the code predictor reading out
-# the later codebooks through a bank of heads, and the speech tokenizer's
-# codec (quantizer, prenet, decoder), each its own reading. The talker's
-# weights are the group `talker`, the predictor's `predictor`; the codec
-# table and the talker's head (`dense`) stay at the compute dtype.
+# arguments name (`-a size=1p7b`), `qwen3_tts(c)` the model of dimensions `c`,
+# read onto by `importers/qwen3_tts.poem`. The talker (a dense Qwen3 stack
+# over text and summed codec codes), the code predictor reading out the later
+# codebooks through a bank of heads, and the speech tokenizer's codec
+# (quantizer, prenet, decoder), each its own reading.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -39,18 +37,18 @@ TOKENIZER = tokenizer.byte_bpe(
 # tokenizer's codec split into independent quantizer, prenet, and decoder
 # modules.
 
-def stack_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, banks):
+def stack_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps):
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, q_heads * head_dim, group = banks),
-        k = linear(hidden, kv_heads * head_dim, group = banks),
-        v = linear(hidden, kv_heads * head_dim, group = banks),
-        o = linear(q_heads * head_dim, hidden, group = banks),
+        q = linear(hidden, q_heads * head_dim),
+        k = linear(hidden, kv_heads * head_dim),
+        v = linear(hidden, kv_heads * head_dim),
+        o = linear(q_heads * head_dim, hidden),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
         mlp_norm = rmsnorm(hidden, eps = eps),
-        mlp = swiglu(hidden, inter, group = banks),
+        mlp = swiglu(hidden, inter),
         kv = state([tokens, 2, kv_heads, head_dim], dtype.bf16),
     )
 
@@ -67,11 +65,11 @@ def stack_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, banks):
 
     return module(s, forward)
 
-def qwen3_stack(n_layers, hidden, q_heads, kv_heads, head_dim, inter, theta, eps, banks):
+def qwen3_stack(n_layers, hidden, q_heads, kv_heads, head_dim, inter, theta, eps):
     """A dense Qwen3 stack: pre-norm attention with q and k normed per head,
     a SwiGLU MLP, and the stack's final norm."""
     s = struct(
-        layers = [stack_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, banks) for _ in range(n_layers)],
+        layers = [stack_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps) for _ in range(n_layers)],
         norm = rmsnorm(hidden, eps = eps),
     )
 
@@ -83,13 +81,13 @@ def qwen3_stack(n_layers, hidden, q_heads, kv_heads, head_dim, inter, theta, eps
 
     return module(s, forward)
 
-def codec_quantizer(c, dense):
+def codec_quantizer(c):
     """Each code's row of its book, projected both ways: the first book's
     projection, then the other books'. A frame's latent is its first code's
     first half plus the sum of the other codes' second halves."""
     s = struct(
-        codes = embed(c.codec_books * c.codec_book, c.codec_dim, dense),
-        project = linear(c.codec_dim, 2 * c.codec_latent, dense),
+        codes = embed(c.codec_books * c.codec_book, c.codec_dim),
+        project = linear(c.codec_dim, 2 * c.codec_latent),
     )
 
     def forward(s, arm):
@@ -113,11 +111,11 @@ def codec_prenet(c, dense):
         eps = c.codec_eps,
     )
     s = struct(
-        pre = linear(3 * c.codec_latent, c.codec_pre, dense, bias = dense),
-        input = linear(c.codec_pre, c.codec_hidden, dense, bias = dense),
+        pre = linear(3 * c.codec_latent, c.codec_pre, bias = True),
+        input = linear(c.codec_pre, c.codec_hidden, bias = True),
         layers = [stream_layer(stream, dense) for _ in range(c.codec_layers)],
-        norm = rmsnorm(c.codec_hidden, dense, eps = c.codec_eps),
-        output = linear(c.codec_hidden, c.codec_pre, dense, bias = dense),
+        norm = rmsnorm(c.codec_hidden, eps = c.codec_eps),
+        output = linear(c.codec_hidden, c.codec_pre, bias = True),
     )
 
     def forward(s, arm):
@@ -147,7 +145,7 @@ def codec(c):
     upsampling waveform decoder passes."""
     dense = dtype.bf16
     s = struct(
-        quantizer = codec_quantizer(c, dense),
+        quantizer = codec_quantizer(c),
         prenet = codec_prenet(c, dense),
         decoder = snake_decoder(
             c.codec_pre,
@@ -169,7 +167,6 @@ def codec(c):
 
 def qwen3_tts(c):
     """The Qwen3-TTS model of dimensions `c`."""
-    banks, per_book = "talker", "predictor"
     n_codes = c.talker_codes + c.pred_books * c.book_size + 1
 
     # Each code's row of the head that reads out the book after its own, a
@@ -185,17 +182,17 @@ def qwen3_tts(c):
 
     s = struct(
         tokenizer = TOKENIZER,
-        text_embed = embed(c.vocab, c.text_width, group = banks),
-        text_fc1 = linear(c.text_width, c.text_width, bias = True, group = banks),
-        text_fc2 = linear(c.text_width, c.hidden, bias = True, group = banks),
+        text_embed = embed(c.vocab, c.text_width),
+        text_fc1 = linear(c.text_width, c.text_width, bias = True),
+        text_fc2 = linear(c.text_width, c.hidden, bias = True),
         # Dense: the talker sums a frame's codes off it by their weights.
-        codec_embed = embed(n_codes, c.hidden, group = "dense"),
-        pred_proj = linear(c.hidden, c.pred_hidden, bias = True, group = per_book) if c.hidden != c.pred_hidden else None,
-        talker = qwen3_stack(c.layers, c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, banks),
-        predictor = qwen3_stack(c.pred_layers, c.pred_hidden, c.pred_q_heads, c.pred_kv_heads, c.pred_head_dim, c.pred_inter, c.pred_theta, c.pred_eps, per_book),
-        talker_head = linear(c.hidden, c.talker_codes, group = "dense"),
-        books_head = expert_bank(c.pred_heads, c.book_size, c.pred_hidden, group = per_book),
-        route = embed(n_codes, c.pred_heads, dtype.bf16, values = route_values),
+        codec_embed = embed(n_codes, c.hidden),
+        pred_proj = linear(c.hidden, c.pred_hidden, bias = True) if c.hidden != c.pred_hidden else None,
+        talker = qwen3_stack(c.layers, c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps),
+        predictor = qwen3_stack(c.pred_layers, c.pred_hidden, c.pred_q_heads, c.pred_kv_heads, c.pred_head_dim, c.pred_inter, c.pred_theta, c.pred_eps),
+        talker_head = linear(c.hidden, c.talker_codes),
+        books_head = expert_bank(c.pred_heads, c.book_size, c.pred_hidden),
+        route = embed(n_codes, c.pred_heads, values = route_values),
         codec = codec(c),
     )
 
@@ -237,14 +234,6 @@ def qwen3_tts(c):
         said = ops.gather.concat_cols([s.talker_head(ty), ty])
         output("hidden", said)
         return said
-
-    # Imported to `target`: the predictor at it, the codec table and the
-    # talker's head at the compute dtype, and under 4-bit codes the talker at
-    # 8 (it runs once a frame, the predictor fifteen times).
-    def precisions(target):
-        if target == dtype.u4g64:
-            return {"dense": compute(target), "talker": dtype.u8g64}
-        return {"dense": compute(target)}
 
     # What the guest that speaks through it reads: the codec's control codes
     # (the release's `talker_config.codec_*_id`), the audio's rate and a
@@ -310,7 +299,7 @@ def qwen3_tts(c):
         "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.05},
         "book_sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.0},
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

@@ -3,21 +3,17 @@
 # Conv1d positional embedder (`input_embed.*`), and an AdaLN-Zero DiT
 # flow-matching transformer (`transformer_blocks.*`) with 1D RoPE and
 # bidirectional self-attention predicting mel velocity, and its Vocos mel
-# vocoder (`models/lib/vocos.poem`), each its own reading.
-# The text embedder and the DiT compute in f16, as the release's
-# `load_checkpoint` casts the whole CFM to fp16 on CUDA
-# (`f5_tts/infer/utils_infer.py`), or, for an engine with no f16 kernels, in
-# bf16 (`compute_dtype`). Its weights and biases state no dtype of their own:
-# an import stores them at the one the program computes in, and a deployment
-# serves them as stored.
-# The vocoder is its own reading.
+# vocoder (`models/lib/vocos.poem`), each its own reading. The text embedder
+# and the DiT compute in f16, as the release's `load_checkpoint` casts the
+# whole CFM to fp16 on CUDA (`f5_tts/infer/utils_infer.py`), or, for an engine
+# with no f16 kernels, in bf16 (`dtype`). The vocoder is its own reading.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/audio_schedules.poem", "epss_sway_times")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "dtype_named", "sized")
 load("./lib/vocos.poem", "vocos")
 
 # F5-TTS's tokenizer, its `vocab.txt` read by character (`list_str_to_idx`):
@@ -365,15 +361,15 @@ SIZES = {
     ),
 }
 
-def config(size = "base", compute_dtype = "f16", **overrides):
+def config(size = "base", dtype = "f16", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    if compute_dtype not in ["f16", "bf16"]:
-        fail("F5-TTS computes in f16 or bf16, not {}".format(compute_dtype))
-    return sized("F5-TTS", SIZES, size, overrides = overrides, compute = getattr(dtype, compute_dtype))
+    if dtype not in ["f16", "bf16"]:
+        fail("F5-TTS computes in f16 or bf16, not {}".format(dtype))
+    return sized("F5-TTS", SIZES, size, overrides = overrides, compute = dtype_named(dtype))
 
-def model(size = "base", compute_dtype = "f16", **overrides):
+def model(size = "base", dtype = "f16", **overrides):
     """F5-TTS of the size `size` names (`SIZES`), computing at the dtype
-    `compute_dtype` names: `"f16"`, as released, or `"bf16"`."""
-    return f5_tts(config(size = size, compute_dtype = compute_dtype, **overrides))
+    `dtype` names: `"f16"`, as released, or `"bf16"`."""
+    return f5_tts(config(size = size, dtype = dtype, **overrides))

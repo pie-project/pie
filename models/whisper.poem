@@ -16,9 +16,7 @@
 # names the clip's language or, unsaid, lets the model name it, whether it
 # is transcribed or translated into English, and how segments are timed.
 #
-# Its projections are the group `proj`, its token table `table`, which an
-# import to a quantized target keeps at the compute dtype. Norms, the stem
-# and the position tables always compute.
+# Norms, the stem and the position tables always compute.
 
 load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "residual_add")
@@ -206,13 +204,13 @@ def encoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        out = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim),
+        v = linear(dim, dim, bias = True),
+        out = linear(dim, dim, bias = True),
         ln2 = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
-        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.ffn, bias = True),
+        fc2 = linear(c.ffn, dim, bias = True),
     )
 
     def forward(s, y, g):
@@ -257,19 +255,19 @@ def decoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, eps = c.eps),
-        self_q = linear(dim, dim, bias = True, group = "proj"),
-        self_k = linear(dim, dim, group = "proj"),
-        self_v = linear(dim, dim, bias = True, group = "proj"),
-        self_o = linear(dim, dim, bias = True, group = "proj"),
+        self_q = linear(dim, dim, bias = True),
+        self_k = linear(dim, dim),
+        self_v = linear(dim, dim, bias = True),
+        self_o = linear(dim, dim, bias = True),
         kv = state([tokens, 2, c.heads, hd], getattr(c, "kv", None)),
         ln2 = layernorm(dim, eps = c.eps),
-        cross_q = linear(dim, dim, bias = True, group = "proj"),
-        cross_k = linear(dim, dim, group = "proj"),
-        cross_v = linear(dim, dim, bias = True, group = "proj"),
-        cross_o = linear(dim, dim, bias = True, group = "proj"),
+        cross_q = linear(dim, dim, bias = True),
+        cross_k = linear(dim, dim),
+        cross_v = linear(dim, dim, bias = True),
+        cross_o = linear(dim, dim, bias = True),
         ln3 = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
-        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.ffn, bias = True),
+        fc2 = linear(c.ffn, dim, bias = True),
     )
 
     def forward(s, y, dec_arm, mem_arm, mem, first, last):
@@ -295,7 +293,7 @@ def decoder_layer(c):
 def whisper_decoder(c):
     dim = c.d_model
     s = struct(
-        tok_embed = embed(c.vocab, dim, group = "table"),
+        tok_embed = embed(c.vocab, dim),
         pos_embed = weight([c.max_tgt, dim]),
         layers = [decoder_layer(c) for _ in range(c.dec_layers)],
         final_norm = layernorm(dim, eps = c.eps),
@@ -337,10 +335,6 @@ def whisper(c):
         s.conv(reading("audio.conv"))
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
-
-    # Imported to `target`: the token table (the head with it) computes.
-    def precisions(target):
-        return {"table": compute(target)}
 
     prompt = ["<|startoftranscript|>", "{language}", "{task}", "<|notimestamps|>"]
     tasks = {"transcribe": "<|transcribe|>"}
@@ -395,7 +389,7 @@ def whisper(c):
             "languages": {code: {"token": "<|%s|>" % code, "name": name} for code, name in languages(c.tokenizer_vocab)},
         },
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

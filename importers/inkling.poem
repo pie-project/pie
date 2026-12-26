@@ -152,3 +152,20 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, c, cuts_experts(m)),
         ),
     ]
+
+def precisions(target, m):
+    """What of the family is stored otherwise than an import stores it."""
+    wide = compute(target) if target == dtype.u4g64 else target
+    rules = {
+        "embed": wide,
+        "unembed": wide,
+        "layers.**": wide,
+        "layers.*.mlp.**": target,
+        "layers.*.mlp.router": wide,
+    }
+    c = config(**m.args)
+    if c.packed:
+        for l in range(c.packed_from, c.layers):
+            for name in ["gate_up", "down"]:
+                rules["layers.{}.mlp.{}".format(l, name)] = dtype.nvfp4
+    return rules

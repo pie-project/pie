@@ -150,9 +150,6 @@ pub(crate) struct DeferredLeaf {
     pub(crate) as_linear: bool,
     #[allocative(skip)]
     pub(crate) turn: Option<Box<crate::Turn>>,
-    /// The group a deployment's activation knob (`Knobs::act`) names this
-    /// weight by, if any.
-    pub(crate) group: Option<String>,
 }
 
 starlark_simple_value!(DeferredLeaf);
@@ -217,67 +214,33 @@ fn deferred_leaf_methods(builder: &mut MethodsBuilder) {
 }
 
 impl DeferredLeaf {
-    /// Materialize this descriptor into a [`Weight`] at its resolved canonical `name`.
+    /// Materialize this descriptor into a [`Weight`] at its resolved canonical
+    /// `name`: stored as its deployment holds it, computed at the dtype it
+    /// states. A weight stored plain is computed plain, whatever quantization
+    /// it states.
     pub(crate) fn materialize(&self, name: String) -> anyhow::Result<Weight> {
-        let stated = match self.dtype {
-            Some(p) => p,
-            None => {
-                let grouped = || {
-                    self.group.as_ref().and_then(|g| {
-                        crate::star::layout::POLICY.with(|p| p.borrow().get(g).copied())
-                    })
-                };
-                let target = || {
-                    crate::star::layout::TARGET
-                        .with(Cell::get)
-                        .map(Precision::of)
-                };
-                match crate::star::layout::PRECISIONS
-                    .with(|p| p.borrow().get(&name).copied())
-                    .or_else(grouped)
-                    .or_else(target)
-                {
-                    Some(p) => p,
-                    None => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "`{name}` states no dtype and its deployment computes in none"
-                        )
-                    })?),
+        let compute = |dtype| crate::compute_dtype(dtype) == Some(dtype);
+        let stored = crate::star::layout::PRECISIONS
+            .with(|p| p.borrow().get(&name).map(|p| p.dtype))
+            .filter(|&dtype| !compute(dtype));
+        let stated = match (stored, self.dtype) {
+            (Some(dtype), Some(at)) if at.act.is_some() => {
+                if at.dtype != dtype {
+                    anyhow::bail!(
+                        "`{name}` is stored {}, and its `dtype` is {}, which multiplies {} codes",
+                        crate::star::values::word(dtype),
+                        crate::star::values::precision_word(at),
+                        crate::star::values::word(at.dtype),
+                    );
                 }
+                at
             }
+            (Some(dtype), _) => Precision::of(dtype),
+            (None, Some(at)) if at.act.is_none() => at,
+            (None, _) => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {
+                anyhow::anyhow!("`{name}` states no dtype and its deployment computes in none")
+            })?),
         };
-        let mut stated = stated;
-        // A group's activations' quantization pairs with the members whose
-        // dtype it forms an acted pair with (`Precision::ACTED`): a member
-        // held at its compute dtype (a release's bf16 projection beside FP8
-        // ones), or quantized with no product against it (NVFP4 under e4m3
-        // activations), reads its activations as they are.
-        let dtype = stated.dtype;
-        let pairs = |act: &poem_ir::ActQuant| crate::Precision::pairs(dtype, *act);
-        if let Some(act) = self
-            .group
-            .as_ref()
-            .and_then(|g| crate::star::layout::ACT.with(|a| a.borrow().get(g).copied()))
-            .filter(pairs)
-        {
-            if stated.act.is_some() {
-                anyhow::bail!(
-                    "`{name}` states its activations' quantization, and the knob `act` states it \
-                     for its group `{}` too",
-                    self.group.as_deref().unwrap_or_default()
-                );
-            }
-            stated.act = Some(act);
-        } else if stated.act.is_none()
-            && let Some(act) = self
-                .group
-                .as_ref()
-                .and_then(|g| crate::star::layout::FACT_ACT.with(|a| a.borrow().get(g).copied()))
-                .filter(pairs)
-        {
-            stated.act = Some(act);
-            crate::star::layout::FACT_ACTED.with(|a| a.borrow_mut().insert(name.clone()));
-        }
         let shape = self.kind.shape();
         if let Some(values) = &self.values {
             let held: u64 = shape.iter().product();
@@ -668,6 +631,25 @@ fn parse_turn<'v>(turn: NoneOr<Value<'v>>) -> anyhow::Result<Option<Box<crate::T
     })))
 }
 
+/// The precision a leaf states its op computes in: a float, or a
+/// quantization of its activations (`dtype.e4m3tile128a8`). What it is stored
+/// at is its deployment's to say.
+fn computed(dtype: NoneOr<Value<'_>>) -> anyhow::Result<Option<Precision>> {
+    let Some(dtype) = dtype.into_option().filter(|d| !d.is_none()) else {
+        return Ok(None);
+    };
+    let at = precision(dtype)?;
+    if at.act.is_none() && crate::compute_dtype(at.dtype) != Some(at.dtype) {
+        anyhow::bail!(
+            "`dtype` is the precision an op computes in (`dtype.bf16`, `dtype.f32`, or one \
+             quantizing its activations, `dtype.e4m3tile128a8`); `dtype.{}` is one a weight is \
+             stored at, which its checkpoint says",
+            crate::star::values::word(at.dtype)
+        );
+    }
+    Ok(Some(at))
+}
+
 fn parse_bias<'v>(bias: NoneOr<Value<'v>>) -> anyhow::Result<Option<Option<Precision>>> {
     let Some(v) = bias.into_option().filter(|v| !v.is_none()) else {
         return Ok(None);
@@ -726,19 +708,15 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     fn linear<'v>(
         #[starlark(require = pos)] in_dim: u64,
         #[starlark(require = pos)] out_dim: u64,
-        #[starlark(require = pos, default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] bias: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] turn: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] values: NoneOr<
             UnpackList<UnpackFloat>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] group: NoneOr<String>,
     ) -> anyhow::Result<DeferredLeaf> {
         require_declare("linear")?;
-        let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
-            Some(d) => Some(precision(d)?),
-            None => None,
-        };
+        let dtype = computed(dtype)?;
         let bias = parse_bias(bias)?;
         let turn = parse_turn(turn)?;
         let values = values
@@ -752,7 +730,6 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             values,
             as_linear: false,
             turn,
-            group: group.into_option(),
         })
     }
 
@@ -762,18 +739,14 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     fn embed<'v>(
         #[starlark(require = pos)] vocab: u64,
         #[starlark(require = pos)] hidden: u64,
-        #[starlark(require = pos, default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] turn: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] values: NoneOr<
             UnpackList<UnpackFloat>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] group: NoneOr<String>,
     ) -> anyhow::Result<DeferredLeaf> {
         require_declare("embed")?;
-        let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
-            Some(d) => Some(precision(d)?),
-            None => None,
-        };
+        let dtype = computed(dtype)?;
         let turn = parse_turn(turn)?;
         let values = values
             .into_option()
@@ -786,7 +759,6 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             values,
             as_linear: false,
             turn,
-            group: group.into_option(),
         })
     }
 
@@ -796,15 +768,11 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] experts: u64,
         #[starlark(require = pos)] out_dim: u64,
         #[starlark(require = pos)] in_dim: u64,
-        #[starlark(require = pos, default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] turn: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] group: NoneOr<String>,
     ) -> anyhow::Result<DeferredLeaf> {
         require_declare("expert_bank")?;
-        let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
-            Some(d) => Some(precision(d)?),
-            None => None,
-        };
+        let dtype = computed(dtype)?;
         let turn = parse_turn(turn)?;
         Ok(DeferredLeaf {
             leaf_id: next_leaf_id(),
@@ -818,7 +786,6 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             values: None,
             as_linear: false,
             turn,
-            group: group.into_option(),
         })
     }
 }

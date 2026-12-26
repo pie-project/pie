@@ -5,23 +5,22 @@
 # blocks, a Qwen3-VL text encoder read at its taps, and the AutoencoderKLFlux2
 # VAE. Its readings: `text`, `denoise`, `vae.decode`, `vae.encode` and
 # `schedule`, the flow schedule it samples under (a static shift of
-# `c.shift`). Its DiT's and text encoder's projections and table are the group
-# `proj`, held at the deployment's precision; the VAE states its own dtypes.
-# Read from a diffusers pipeline (`dit.`, `te.`, `vae.`) or a bare transformer.
+# `c.shift`). Read from a diffusers pipeline (`dit.`, `te.`, `vae.`) or a bare
+# transformer.
 
 load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "default_voxels", "sized", "published")
+load("./lib/sizes.poem", "dtype_named", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
 def embedder(dim):
     s = struct(
-        linear_1 = linear(256, dim, group = "proj"),
-        linear_2 = linear(dim, dim, group = "proj"),
+        linear_1 = linear(256, dim),
+        linear_2 = linear(dim, dim),
     )
 
     def forward(s, x):
@@ -35,14 +34,14 @@ def parallel_stream(dim, head_dim, inter, theta):
     rope_dims = [32, 32, 32, 32]
     thetas = [theta] * 4
     s = struct(
-        q = linear(dim, dim, group = "proj"),
-        k = linear(dim, dim, group = "proj"),
-        v = linear(dim, dim, group = "proj"),
+        q = linear(dim, dim),
+        k = linear(dim, dim),
+        v = linear(dim, dim),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        out = linear(dim, dim, group = "proj"),
-        ff_in = linear(dim, 2 * inter, group = "proj"),
-        ff_out = linear(inter, dim, group = "proj"),
+        out = linear(dim, dim),
+        ff_in = linear(dim, 2 * inter),
+        ff_out = linear(inter, dim),
     )
 
     def forward(s, x, mod, lanes, positions, attention):
@@ -85,21 +84,21 @@ def denoiser(c):
     eps = 1e-6
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        x_embed_img = linear(in_ch, dim, group = "proj"),
-        x_embed_cond = linear(in_ch, dim, group = "proj"),
-        context_embed = linear(c.context_in, dim, group = "proj"),
+        x_embed_img = linear(in_ch, dim),
+        x_embed_cond = linear(in_ch, dim),
+        context_embed = linear(c.context_in, dim),
         t_embed = embedder(dim),
         t_target_embed = embedder(dim) if c.flow_map else None,
-        early_mod_img = linear(dim, 3 * dim, group = "proj"),
-        early_mod_cond = linear(dim, 3 * dim, group = "proj"),
-        early_mod_txt = linear(dim, 3 * dim, group = "proj"),
-        single_mod_img = linear(dim, 3 * dim, group = "proj"),
-        single_mod_cond = linear(dim, 3 * dim, group = "proj"),
-        single_mod_txt = linear(dim, 3 * dim, group = "proj"),
+        early_mod_img = linear(dim, 3 * dim),
+        early_mod_cond = linear(dim, 3 * dim),
+        early_mod_txt = linear(dim, 3 * dim),
+        single_mod_img = linear(dim, 3 * dim),
+        single_mod_cond = linear(dim, 3 * dim),
+        single_mod_txt = linear(dim, 3 * dim),
         early = [early_block(c) for _ in range(c.double_blocks)],
         single = [parallel_stream(dim, hd, c.inter, c.rope_theta) for _ in range(c.single_blocks)],
-        norm_out = linear(dim, 2 * dim, group = "proj"),
-        proj_out = linear(dim, in_ch, group = "proj"),
+        norm_out = linear(dim, 2 * dim),
+        proj_out = linear(dim, in_ch),
     )
 
     def forward(s, arm):
@@ -217,14 +216,14 @@ def qwen3_layer(c, kv):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.te_eps),
-        q = linear(hidden, q_w, group = "proj"),
-        k = linear(hidden, kv_w, group = "proj"),
-        v = linear(hidden, kv_w, group = "proj"),
-        o = linear(q_w, hidden, group = "proj"),
+        q = linear(hidden, q_w),
+        k = linear(hidden, kv_w),
+        v = linear(hidden, kv_w),
+        o = linear(q_w, hidden),
         q_norm = rmsnorm_head(hd, eps = c.te_eps),
         k_norm = rmsnorm_head(hd, eps = c.te_eps),
         mlp_norm = rmsnorm(hidden, eps = c.te_eps),
-        mlp = swiglu(hidden, inter, group = "proj"),
+        mlp = swiglu(hidden, inter),
         kv = state([tokens, 2, c.te_kv_heads, hd], kv),
     )
 
@@ -246,7 +245,7 @@ def text_encoder(c, kv):
     taps = c.te_taps
     n_layers = taps[-1]
     s = struct(
-        embed = embed(c.te_vocab, c.te_hidden, group = "proj"),
+        embed = embed(c.te_vocab, c.te_hidden),
         layers = [qwen3_layer(c, kv) for _ in range(n_layers)],
     )
 
@@ -457,4 +456,4 @@ def config(size = "klein", kv_dtype = None, **overrides):
 def model(size = "klein", kv_dtype = None, **overrides):
     """FLUX.3 of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return flux3(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return flux3(config(size = size, **overrides), kv = dtype_named(kv_dtype or "bf16"))

@@ -208,3 +208,11 @@ def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"])
     b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt"])
     return checkpoints_of(c)
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "te1.embed": target,
+        "te2.**": target,
+        "unet.**": target,
+    }

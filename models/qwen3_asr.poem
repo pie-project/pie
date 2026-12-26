@@ -6,9 +6,6 @@
 # that reads the encoder's rows in place of its audio tokens' embeddings (the
 # stream `audio`). Three readings: `audio.conv`, `audio.encode` and `text`.
 # The log-mel and the encoder's chunking are its caller's.
-#
-# The thinker's projections are the group `proj`, its table `table` and its
-# head `head`; the audio tower's `tower`, which always computes.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
@@ -92,14 +89,14 @@ def tower_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = layernorm(w, eps = c.audio_eps),
-        q = linear(w, w, bias = True, group = "tower"),
-        k = linear(w, w, bias = True, group = "tower"),
-        v = linear(w, w, bias = True, group = "tower"),
-        out = [linear(hd, w, group = "tower") for _ in range(n_heads)],
+        q = linear(w, w, bias = True),
+        k = linear(w, w, bias = True),
+        v = linear(w, w, bias = True),
+        out = [linear(hd, w) for _ in range(n_heads)],
         out_bias = weight([w]),
         mlp_norm = layernorm(w, eps = c.audio_eps),
-        fc1 = linear(w, c.audio_inter, bias = True, group = "tower"),
-        fc2 = linear(c.audio_inter, w, bias = True, group = "tower"),
+        fc1 = linear(w, c.audio_inter, bias = True),
+        fc2 = linear(c.audio_inter, w, bias = True),
     )
 
     def split_heads(x):
@@ -149,7 +146,7 @@ def audio_convolver(c, together = 1):
         conv1 = strided_conv(c.audio_channels, 1),
         conv2 = strided_conv(c.audio_channels, c.audio_channels),
         conv3 = strided_conv(c.audio_channels, c.audio_channels),
-        conv_out = linear(c.audio_channels * c.audio_bands, c.audio_width, group = "tower"),
+        conv_out = linear(c.audio_channels * c.audio_bands, c.audio_width),
     )
 
     def forward(s, arm):
@@ -172,8 +169,8 @@ def audio_encoder(c):
     s = struct(
         layers = [tower_layer(c) for _ in range(c.audio_layers)],
         norm_out = layernorm(w, eps = c.audio_eps),
-        proj1 = linear(w, w, bias = True, group = "tower"),
-        proj2 = linear(w, c.audio_out, bias = True, group = "tower"),
+        proj1 = linear(w, w, bias = True),
+        proj2 = linear(w, c.audio_out, bias = True),
     )
 
     def forward(s, arm):
@@ -205,14 +202,14 @@ def thinker_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.eps),
-        q = linear(hidden, c.q_heads * hd, group = "proj"),
-        k = linear(hidden, c.kv_heads * hd, group = "proj"),
-        v = linear(hidden, c.kv_heads * hd, group = "proj"),
-        o = linear(c.q_heads * hd, hidden, group = "proj"),
+        q = linear(hidden, c.q_heads * hd),
+        k = linear(hidden, c.kv_heads * hd),
+        v = linear(hidden, c.kv_heads * hd),
+        o = linear(c.q_heads * hd, hidden),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
         mlp_norm = rmsnorm(hidden, eps = c.eps),
-        mlp = swiglu(hidden, inter, group = "proj"),
+        mlp = swiglu(hidden, inter),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
 
@@ -233,10 +230,10 @@ def thinker(c):
     """The dense Qwen3 the transcript is written by: pre-norm attention with
     q and k normed per head, a SwiGLU MLP, the final norm and its head."""
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [thinker_layer(c) for _ in range(c.layers)],
         norm = rmsnorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        head = linear(c.hidden, c.vocab),
     )
 
     def forward(s, arm):
@@ -272,10 +269,6 @@ def qwen3_asr(c):
         s.audio.encoder(reading("audio.encode"))
         return s.text(reading("text"))
 
-    # Imported to `target`: the audio tower always computes.
-    def precisions(target):
-        return {"tower": compute(target)}
-
     # What a clip is heard by and its transcription spelled with:
     # Whisper's log-mel (the host computes it from `audio`), the encoder's
     # chunks and attention windows, and the chat turn a clip sits in, its
@@ -308,7 +301,7 @@ def qwen3_asr(c):
             "languages": LANGUAGES,
         },
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

@@ -6,11 +6,7 @@
 # each emitting L2-normalized `embeddings`, read from Hugging Face `CLIPModel`
 # safetensors. Its tokenizer is CLIP's byte-level BPE.
 #
-# Its weights state no dtype but the stem's: the deployment's precisions
-# hold them. The encoders' projections are the group `proj`; the token
-# table (`table`) and both output projections (`head`) are held at the
-# compute dtype whatever the import's target. Its kv rows are kept at the
-# deployment's kv dtype.
+# Its kv rows are kept at the deployment's kv dtype.
 #
 # `vision` takes a picture as its lane's clip, handed in [-1, 1] and
 # normalized as the release's processor normalizes it: its rows are the
@@ -51,13 +47,13 @@ def clip_text_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        o = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         ln2 = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.t_inter, bias = True, group = "proj"),
-        fc2 = linear(c.t_inter, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.t_inter, bias = True),
+        fc2 = linear(c.t_inter, dim, bias = True),
         kv = state([tokens, 2, c.t_heads, hd], getattr(c, "kv", None)),
     )
 
@@ -72,11 +68,11 @@ def clip_text_layer(c):
 
 def clip_text_encoder(c, n_layers):
     s = struct(
-        tok_embed = embed(c.vocab, c.t_hidden, group = "table"),
+        tok_embed = embed(c.vocab, c.t_hidden),
         pos_embed = weight([c.max_pos, c.t_hidden]),
         layers = [clip_text_layer(c) for _ in range(n_layers)],
         final_ln = layernorm(c.t_hidden, eps = c.eps),
-        text_proj = linear(c.t_hidden, c.proj_dim, group = "head"),
+        text_proj = linear(c.t_hidden, c.proj_dim),
     )
 
     def forward(s, arm):
@@ -111,13 +107,13 @@ def clip_vision_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        o = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         ln2 = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.v_inter, bias = True, group = "proj"),
-        fc2 = linear(c.v_inter, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.v_inter, bias = True),
+        fc2 = linear(c.v_inter, dim, bias = True),
     )
 
     def forward(s, y, g):
@@ -147,7 +143,7 @@ def clip_vision_encoder(c, n_layers):
         pre_ln = layernorm(c.v_hidden, eps = c.eps),
         layers = [clip_vision_layer(c) for _ in range(n_layers)],
         post_ln = layernorm(c.v_hidden, eps = c.eps),
-        visual_proj = linear(c.v_hidden, c.proj_dim, group = "head"),
+        visual_proj = linear(c.v_hidden, c.proj_dim),
     )
 
     def forward(s, arm):
@@ -200,9 +196,6 @@ def clip(c, layers = None):
         s.text(reading("text"))
         s.vision(reading("vision"))
 
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target)}
-
     # The context it serves: the rows of the text encoder's position table,
     # past which the release refuses a text.
     # How a picture is sized: scaled, aspect kept, to the release's side,
@@ -222,7 +215,6 @@ def clip(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c, meta),
     )
 

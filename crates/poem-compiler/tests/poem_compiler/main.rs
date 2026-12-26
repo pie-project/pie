@@ -1,7 +1,6 @@
 //! poem-compiler's integration tests, one binary: each module was a test file.
 
 mod a_comfy_mxfp8_release_lands_its_tiled_exponents_in_row_order;
-mod a_declared_dtype_refuses_a_target_quantizing_it_otherwise;
 mod a_family_held_in_memory_is_read_by_its_importer;
 mod a_float_lane_reads_out_through_a_plane_only_where_its_program_carves_one;
 mod a_fold_and_the_next_pre_mix_land_as_one_op;
@@ -41,7 +40,7 @@ mod drama3_s_codebook_tower_reads_its_heads_and_turns_in_halves;
 mod each_program_the_latent_driver_serves_gives_it_what_it_reads;
 mod every_entry_opens;
 mod every_models_lib_helper_anchors_to_its_cover;
-mod every_precision_entry_names_the_dtype_a_target_states;
+mod every_path_an_importer_departs_by_names_a_weight;
 mod every_rank_plans_its_share_of_each_plane;
 mod f5_tts_computes_its_cfm_in_f16_as_its_release_deploys;
 mod f5_tts_embeds_its_characters_as_tokens_and_bakes;

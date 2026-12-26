@@ -182,3 +182,11 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_release(b, s, c),
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "gaussians.**": compute(target),
+        "generator.**": target,
+        "structure.**": compute(target),
+    }

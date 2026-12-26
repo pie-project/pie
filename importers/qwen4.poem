@@ -381,3 +381,24 @@ def checkpoints(b, s, m):
         )
 
     return [format(layout) for layout in LAYOUTS]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    # Quantized to 4 bits the experts take them, the rest 8; u4g32 is the
+    # conversion holding everything but the gates of its scores at it.
+    gates = target if target == dtype.u4g32 else compute(target)
+    dense = dtype.u8g64 if target == dtype.u4g64 else gates
+    return {
+        "**": dense,
+        "**.router": compute(target),
+        "**.shared_gate": compute(target),
+        "**.inject": gates,
+        "**.gdn.in_a": gates,
+        "**.gdn.in_b": gates,
+        "mtp.fc_*": compute(target),
+        "tower.**": compute(target),
+        "mtp.block.mlp.gate": dense,
+        "mtp.block.mlp.up": dense,
+        "mtp.block.mlp.down": dense,
+        "ple.table": dtype.u4g32 if target == dtype.u4g64 else target,
+    }

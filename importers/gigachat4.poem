@@ -174,3 +174,16 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "layers.**": compute(target),
+        "layers.*.mixer.in_qkv": target,
+        "layers.*.mixer.in_z": target,
+        "layers.*.mixer.indexer.q_proj": target,
+        "layers.*.mixer.kv_a_proj": target,
+        "layers.*.mixer.kv_b_proj": dtype.bf16,
+        "layers.*.mixer.o*_proj": target,
+        "layers.*.mixer.q_*_proj": target,
+    }

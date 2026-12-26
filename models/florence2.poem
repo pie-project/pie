@@ -15,11 +15,8 @@
 # - `decode`: BART's decoder over its own rows, the encoder's rows the
 #   `"memory"` stream's input, one attention group.
 #
-# Its weights state no dtype: the deployment's precisions hold them;
-# imported to a target, the table and the tower stay at the compute dtype.
-# Its kv rows are kept at the `kv_dtype` it is given, else at the
-# deployment's kv dtype. A release is read onto it by
-# `importers/florence2.poem`.
+# Its kv rows are kept at the `kv_dtype` it is given, else at the deployment's
+# kv dtype. A release is read onto it by `importers/florence2.poem`.
 
 load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
@@ -87,8 +84,8 @@ def depthwise_residual(dim):
 def attention_parts(dim, eps):
     return dict(
         norm = layernorm(dim, eps = eps),
-        qkv = linear(dim, 3 * dim, bias = True, group = "tower"),
-        proj = linear(dim, dim, bias = True, group = "tower"),
+        qkv = linear(dim, 3 * dim, bias = True),
+        proj = linear(dim, dim, bias = True),
     )
 
 def window_attention(dim, heads, eps, side, window):
@@ -126,8 +123,8 @@ def davit_block(dim, attention, eps):
         attn = attention,
         conv2 = depthwise_residual(dim),
         ffn_norm = layernorm(dim, eps = eps),
-        fc1 = linear(dim, 4 * dim, bias = True, group = "tower"),
-        fc2 = linear(4 * dim, dim, bias = True, group = "tower"),
+        fc1 = linear(dim, 4 * dim, bias = True),
+        fc2 = linear(4 * dim, dim, bias = True),
     )
 
     def forward(s, x, grid):
@@ -176,7 +173,7 @@ def vision_tower(v, out_dim):
         # its rows place anywhere
         pos_embed = weight([1, last * side * side]),
         time_embed = weight([last]),
-        image_proj = linear(last, out_dim, group = "tower"),
+        image_proj = linear(last, out_dim),
         image_proj_norm = layernorm(out_dim, eps = v.eps),
     )
 
@@ -324,7 +321,7 @@ def florence2(c, layers = None):
     `layers` deep each (theirs if none), its vision tower the part
     `vision`."""
     s = struct(
-        shared = embed(c.vocab, c.d_model, group = "table"),
+        shared = embed(c.vocab, c.d_model),
         tower = vision_tower(c.vision, c.d_model),
         encoder = bart_encoder(c, layers or c.enc_layers),
         decoder = bart_decoder(c, layers or c.dec_layers),
@@ -340,16 +337,10 @@ def florence2(c, layers = None):
         s.encoder(reading("encode"), s.shared)
         s.decoder(reading("decode"), s.shared)
 
-    # Imported to `target`: the encoder's and decoder's projections at the
-    # target; the table and the tower at the compute dtype.
-    def precisions(target):
-        return {"table": compute(target), "tower": compute(target)}
-
     return program(
         s,
         forward,
         parts = {"vision": "tower"},
-        precisions = precisions,
         # The first id of the tokens the processor adds past the tokenizer's
         # vocabulary (`<od>`, then the locations and the rest of its tasks'),
         # and the context it serves: a lane holds the encoder's rows (a

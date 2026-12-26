@@ -21,12 +21,8 @@
 # residual stream (`"residual"`, as Unlimited-OCR's package serves it) or on
 # the attention's output projection (`"o_proj"`, as Unlimited-SVG's does).
 #
-# Its weights state no dtype: the deployment's precisions hold them;
-# imported to a target, the attention and dense projections and the routed
-# experts take it, and the table, the head, the router, the shared experts
-# and the tower stay at the compute dtype. Its kv rows are kept at the
-# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by `importers/unlimited_ocr.poem`.
+# Its kv rows are kept at the `kv_dtype` it is given, else at the deployment's
+# kv dtype. A release is read onto it by `importers/unlimited_ocr.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -270,13 +266,13 @@ def sam_block(v, window):
     rel = 2 * (v.sam_window if window else v.grid) - 1
     s = struct(
         norm1 = layernorm(dim, eps = v.sam_eps),
-        qkv = linear(dim, 3 * dim, bias = True, group = "tower"),
-        rel_h = linear(dim, heads * rel, group = "tower"),
-        rel_w = linear(dim, heads * rel, group = "tower"),
-        out = linear(dim, dim, bias = True, group = "tower"),
+        qkv = linear(dim, 3 * dim, bias = True),
+        rel_h = linear(dim, heads * rel),
+        rel_w = linear(dim, heads * rel),
+        out = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = v.sam_eps),
-        fc1 = linear(dim, v.sam_inter, bias = True, group = "tower"),
-        fc2 = linear(v.sam_inter, dim, bias = True, group = "tower"),
+        fc1 = linear(dim, v.sam_inter, bias = True),
+        fc2 = linear(v.sam_inter, dim, bias = True),
         k_bias = weight([dim]) if window else None,
         v_bias = weight([dim]) if window else None,
     )
@@ -357,11 +353,11 @@ def clip_block(v):
     hd = dim // heads
     s = struct(
         norm1 = layernorm(dim, eps = v.clip_eps),
-        qkv = linear(dim, 3 * dim, bias = True, group = "tower"),
-        out = linear(dim, dim, bias = True, group = "tower"),
+        qkv = linear(dim, 3 * dim, bias = True),
+        out = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = v.clip_eps),
-        fc1 = linear(dim, v.clip_inter, bias = True, group = "tower"),
-        fc2 = linear(v.clip_inter, dim, bias = True, group = "tower"),
+        fc1 = linear(dim, v.clip_inter, bias = True),
+        fc2 = linear(v.clip_inter, dim, bias = True),
     )
 
     def forward(s, y, g, segments):
@@ -384,20 +380,20 @@ def vision_tower(v, out_dim):
     # Each table a whole view's `cells` rows, then a tile's.
     tables = cells + tile * tile
     s = struct(
-        patch_embed = linear(patch_w, dim, bias = True, group = "tower"),
+        patch_embed = linear(patch_w, dim, bias = True),
         sam_pos = weight([tables, dim]),
         sam_blocks = [sam_block(v, i not in v.sam_global) for i in range(v.sam_depth)],
-        neck0 = linear(dim, neck, group = "tower"),
+        neck0 = linear(dim, neck),
         neck1 = layernorm(neck, eps = v.sam_eps),
-        neck2 = linear(9 * neck, neck, group = "tower"),
+        neck2 = linear(9 * neck, neck),
         neck3 = layernorm(neck, eps = v.sam_eps),
-        net2 = linear(9 * neck, v.sam_down[0], group = "tower"),
-        net3 = linear(9 * v.sam_down[0], v.sam_down[1], group = "tower"),
+        net2 = linear(9 * neck, v.sam_down[0]),
+        net3 = linear(9 * v.sam_down[0], v.sam_down[1]),
         cls = weight([width]),
         clip_pos = weight([tables, width]),
         pre_norm = layernorm(width, eps = v.clip_eps),
         clip_blocks = [clip_block(v) for _ in range(v.clip_depth)],
-        projector = linear(v.sam_down[1] + width, out_dim, bias = True, group = "tower"),
+        projector = linear(v.sam_down[1] + width, out_dim, bias = True),
         # The rows the tower reads no patch for: the one closing each row of
         # blocks, the one closing the still.
         newline = weight([out_dim]),
@@ -492,11 +488,11 @@ def routed_moe(c, experts, top_k):
     weighted by those probabilities as they stand (not renormalized over
     the picked), plus the shared experts."""
     s = struct(
-        router = linear(c.hidden, experts, group = "router"),
-        gate = expert_bank(experts, c.moe_inter, c.hidden, None, group = "experts"),
-        up = expert_bank(experts, c.moe_inter, c.hidden, None, group = "experts"),
-        down = expert_bank(experts, c.hidden, c.moe_inter, None, group = "experts"),
-        shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
+        router = linear(c.hidden, experts),
+        gate = expert_bank(experts, c.moe_inter, c.hidden),
+        up = expert_bank(experts, c.moe_inter, c.hidden),
+        down = expert_bank(experts, c.hidden, c.moe_inter),
+        shared = swiglu(c.hidden, c.shared_inter),
     )
 
     def forward(s, x):
@@ -541,8 +537,8 @@ def unlimited_ocr(c):
     n_experts = c.experts
     top_k = min(c.top_k, n_experts)
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c, n_experts, top_k) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tower = vision_tower(c.vision, c.hidden),
@@ -566,19 +562,11 @@ def unlimited_ocr(c):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`: the attention and dense projections and the routed
-    # experts at the target; the table, the head, the router, the shared
-    # experts and the tower at the compute dtype.
-    def precisions(target):
-        dense = compute(target)
-        return {"table": dense, "head": dense, "router": dense, "shared": dense, "tower": dense}
-
     return program(
         s,
         forward,
         parts = {"vision": "tower"},
         media = {"vision": image(c.vision)},
-        precisions = precisions,
         meta = published(c),
     )
 

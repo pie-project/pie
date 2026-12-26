@@ -5,11 +5,8 @@
 # `vae.decode`, `vae.encode` and `schedule`, its epsilon-prediction DDPM
 # schedule (scaled-linear betas, timesteps spaced `leading`) as a flow the
 # guest steps (`epsilon_sigmas`; its `denoise` reads out the velocity of the
-# noise it predicts). A prompt is CLIP-L's final rows, padded to its 77
-# tokens (`meta["conditions"]`). Its UNet's
-# and text encoder's projections and table are the group `proj`, held at the
-# deployment's precision; its convolutions and the VAE state their own dtypes.
-# Read from a diffusers pipeline or a bare UNet.
+# noise it predicts). A prompt is CLIP-L's final rows, padded to its 77 tokens
+# (`meta["conditions"]`). Read from a diffusers pipeline or a bare UNet.
 
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")

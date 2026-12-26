@@ -1,13 +1,11 @@
 # The Gemma 2 family: `def model(size, layers, kv_dtype)` is the program its
-# arguments name (`-a size=9b`), `gemma2(c)` the model of dimensions `c`. Alternating local
-# sliding-window and global GQA scaled by `query_pre_attn_scalar`, four
-# plus-one RMSNorms a layer, plain RoPE, a GeGLU-tanh MLP, tied embeddings
-# scaled by `sqrt(hidden)`, and the final logits softcapped. Its weights state
-# no dtype: the deployment's precisions hold them, the attentions' and MLPs'
-# projections the group `proj`, the table the group `table` (at the
-# compute dtype under an import). Its kv rows are kept at the `kv_dtype` it
-# is given, else at the deployment's kv dtype. `importers/gemma2.poem` reads
-# a release onto it.
+# arguments name (`-a size=9b`), `gemma2(c)` the model of dimensions `c`.
+# Alternating local sliding-window and global GQA scaled by
+# `query_pre_attn_scalar`, four plus-one RMSNorms a layer, plain RoPE, a
+# GeGLU-tanh MLP, tied embeddings scaled by `sqrt(hidden)`, and the final
+# logits softcapped. Its kv rows are kept at the `kv_dtype` it is given, else
+# at the deployment's kv dtype. `importers/gemma2.poem` reads a release onto
+# it.
 
 load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/elemwise.poem", "residual_add")
@@ -44,10 +42,10 @@ def attention(c, is_global, kv):
     win = None if is_global else c.window
     sm_scale = f32(1.0 / f32(sqrt(c.query_pre_attn_scalar)))
     s = struct(
-        q = linear(c.hidden, q_w, group = "proj"),
-        k = linear(c.hidden, kv_w, group = "proj"),
-        v = linear(c.hidden, kv_w, group = "proj"),
-        o = linear(q_w, c.hidden, group = "proj"),
+        q = linear(c.hidden, q_w),
+        k = linear(c.hidden, kv_w),
+        v = linear(c.hidden, kv_w),
+        o = linear(q_w, c.hidden),
         kv = kv,
     )
 
@@ -78,7 +76,7 @@ def decoder_layer(c, is_global, kv):
         attn = attention(c, is_global, kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        mlp = geglu(c.hidden, c.inter, group = "proj"),
+        mlp = geglu(c.hidden, c.inter),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
     )
 
@@ -94,7 +92,7 @@ def gemma2(c):
     """The Gemma 2 model of dimensions `c`."""
     kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [decoder_layer(c, l % 2 == 1, kv()) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
@@ -109,15 +107,9 @@ def gemma2(c):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.embed), c.softcap))
 
-    # Imported to `target`: the projections at the target, the table at the
-    # compute dtype.
-    def precisions(target):
-        return {"table": compute(target)}
-
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c),
     )
 

@@ -1,23 +1,9 @@
 # ERNIE-5.5 Flash as a program: `model(size)` is ERNIE-5.5 Flash of a size
 # (`SIZES`), `ernie5(c)` the model of dimensions `c`. Four-stream Sinkhorn
-# hyper-connections around hybrid compressed-pool sliding-128 attention
-# (VHA) and gated MLA with a DSA lightning indexer (the layers
-# `c.mla_layers`), a leading dense SiTU layer, then latent SiTU MoE beside a
-# shared SiTU expert, read from Hugging Face safetensors by
-# `importers/ernie5.poem`. Its weights state no dtype: the deployment's
-# precisions hold them; its kv rows, pooled entries and index keys are kept
-# at the `kv_dtype` it is given, else at the deployment's kv dtype. Groups: the projections (`proj`, the
-# dense and shared SiTU MLPs among them), the routed experts (`experts`),
-# and the rest (`dense`: tables, router, the compressor's and the indexer's
-# keys). The latent up-projection and the grouped output state bf16: no
-# product of theirs reads a release's block FP8.
-# Each import target lays out one recipe:
-#
-# - `bf16`: every weight bf16;
-# - `mxfp4`: the experts MXFP4, the rest at the compute dtype;
-# - `e4m3tile128a8`: the projections block FP8, the experts MXFP4;
-# - `fp8b128a8`: the projections FP8 (e8m0 block scales), the experts
-#   MXFP4, both quantizing their activations.
+# hyper-connections around hybrid compressed-pool sliding-128 attention (VHA)
+# and gated MLA with a DSA lightning indexer (the layers `c.mla_layers`), a
+# leading dense SiTU layer, then latent SiTU MoE beside a shared SiTU expert,
+# read from Hugging Face safetensors by `importers/ernie5.poem`.
 
 load("./lib/attn.poem", "attend_mla", "index_rope", "merge_lse", "sink")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
@@ -108,8 +94,8 @@ def pool_compressor(c):
     ratio = c.pool_ratio
     dim = c.kv_latent
     s = struct(
-        wkv = linear(c.hidden, dim, group = "dense"),
-        wgate = linear(c.hidden, dim, group = "dense"),
+        wkv = linear(c.hidden, dim),
+        wgate = linear(c.hidden, dim),
         ape = weight([ratio, dim], dtype.f32),
         norm = rmsnorm(dim, eps = c.norm_eps),
     )
@@ -136,14 +122,14 @@ def vha_attention(c):
     sm_scale = f32(1.0 / f32(sqrt(c.head_dim)))
     ratio = c.pool_ratio
     s = struct(
-        q_down = linear(c.hidden, c.q_lora, group = "proj"),
+        q_down = linear(c.hidden, c.q_lora, dtype = c.dtype),
         q_norm = rmsnorm(c.q_lora, eps = c.norm_eps),
-        q_up = linear(c.q_lora, q_w, group = "proj"),
-        kv_down = linear(c.hidden, c.kv_latent, group = "proj"),
+        q_up = linear(c.q_lora, q_w, dtype = c.dtype),
+        kv_down = linear(c.hidden, c.kv_latent, dtype = c.dtype),
         kv_norm = rmsnorm(c.kv_latent, eps = c.norm_eps),
-        gate = linear(c.q_lora, o_out, group = "proj"),
-        o_down = linear(o_in, o_out, dtype.bf16),
-        o_up = linear(o_out, c.hidden, group = "proj"),
+        gate = linear(c.q_lora, o_out, dtype = c.dtype),
+        o_down = linear(o_in, o_out),
+        o_up = linear(o_out, c.hidden, dtype = c.dtype),
         sink = weight([c.heads], dtype.f32),
         vha_u = weight([c.heads, c.vha_rank]) if c.vha_rank else None,
         vha_v = weight([c.heads, c.vha_rank]) if c.vha_rank else None,
@@ -195,9 +181,9 @@ def vha_attention(c):
 def dsa_indexer(c, keys):
     idx_w = c.index_heads * c.index_head_dim
     s = struct(
-        q_proj = linear(c.mla_q_lora, idx_w, group = "proj"),
-        k_proj = linear(c.hidden, c.index_head_dim, group = "dense"),
-        weights_proj = linear(c.hidden, c.index_heads, group = "dense"),
+        q_proj = linear(c.mla_q_lora, idx_w, dtype = c.dtype),
+        k_proj = linear(c.hidden, c.index_head_dim),
+        weights_proj = linear(c.hidden, c.index_heads),
         k_norm = layernorm(c.index_head_dim, eps = c.norm_eps),
         keys = keys,
     )
@@ -219,14 +205,14 @@ def mla_attention(c):
     v_width = c.mla_heads * c.mla_v_dim
     sm_scale = f32(1.0 / f32(sqrt(qk_dim)))
     s = struct(
-        q_a_proj = linear(c.hidden, c.mla_q_lora, group = "proj"),
+        q_a_proj = linear(c.hidden, c.mla_q_lora, dtype = c.dtype),
         q_a_norm = rmsnorm(c.mla_q_lora, eps = c.norm_eps),
-        q_b_proj = linear(c.mla_q_lora, c.mla_heads * qk_dim, group = "proj"),
-        kv_a_proj = linear(c.hidden, c.mla_kv_lora + c.mla_qk_rope, group = "proj"),
+        q_b_proj = linear(c.mla_q_lora, c.mla_heads * qk_dim, dtype = c.dtype),
+        kv_a_proj = linear(c.hidden, c.mla_kv_lora + c.mla_qk_rope, dtype = c.dtype),
         kv_a_norm = rmsnorm(c.mla_kv_lora, eps = c.norm_eps),
-        kv_b_proj = linear(c.mla_kv_lora, c.mla_heads * (c.mla_qk_nope + c.mla_v_dim), dtype.bf16),
-        gate = linear(c.mla_q_lora, v_width, group = "proj"),
-        o_proj = linear(v_width, c.hidden, group = "proj"),
+        kv_b_proj = linear(c.mla_kv_lora, c.mla_heads * (c.mla_qk_nope + c.mla_v_dim)),
+        gate = linear(c.mla_q_lora, v_width, dtype = c.dtype),
+        o_proj = linear(v_width, c.hidden, dtype = c.dtype),
         sink = weight([c.mla_heads]),
         vha_u = weight([c.mla_heads, c.vha_rank]) if c.vha_rank else None,
         vha_v = weight([c.mla_heads, c.vha_rank]) if c.vha_rank else None,
@@ -257,11 +243,11 @@ def mla_attention(c):
 
     return module(s, forward)
 
-def situ_mlp(hidden, inter, beta, cap):
+def situ_mlp(hidden, inter, beta, cap, dtype = None):
     s = struct(
-        gate = linear(hidden, inter, group = "proj"),
-        up = linear(hidden, inter, group = "proj"),
-        down = linear(inter, hidden, group = "proj"),
+        gate = linear(hidden, inter, dtype = dtype),
+        up = linear(hidden, inter, dtype = dtype),
+        down = linear(inter, hidden, dtype = dtype),
     )
 
     def forward(s, x):
@@ -289,17 +275,17 @@ def split_route(x, routers, bias, gain, experts, top_k, scaling):
 
 def latent_moe(c, top_k):
     s = struct(
-        router = linear(c.hidden, c.experts, group = "dense"),
-        router_1 = linear(c.hidden, c.experts, group = "dense") if c.split_routing else None,
+        router = linear(c.hidden, c.experts),
+        router_1 = linear(c.hidden, c.experts) if c.split_routing else None,
         bias = weight([c.experts], dtype.f32),
         gain = weight([c.experts], dtype.f32) if c.learned_scaling else None,
-        fc1_latent = linear(c.hidden, c.moe_latent, group = "proj"),
+        fc1_latent = linear(c.hidden, c.moe_latent, dtype = c.dtype),
         latent_norm = rmsnorm(c.moe_latent, eps = c.norm_eps),
-        fc2_latent = linear(c.moe_latent, c.hidden, group = "proj"),
-        gate = expert_bank(c.experts, c.moe_inter, c.moe_latent, None, group = "experts"),
-        up = expert_bank(c.experts, c.moe_inter, c.moe_latent, None, group = "experts"),
-        down = expert_bank(c.experts, c.moe_latent, c.moe_inter, None, group = "experts"),
-        shared = situ_mlp(c.hidden, c.shared_inter, c.situ_beta, c.situ_cap),
+        fc2_latent = linear(c.moe_latent, c.hidden, dtype = c.dtype),
+        gate = expert_bank(c.experts, c.moe_inter, c.moe_latent, dtype = c.experts_dtype),
+        up = expert_bank(c.experts, c.moe_inter, c.moe_latent, dtype = c.experts_dtype),
+        down = expert_bank(c.experts, c.moe_latent, c.moe_inter, dtype = c.experts_dtype),
+        shared = situ_mlp(c.hidden, c.shared_inter, c.situ_beta, c.situ_cap, dtype = c.dtype),
     )
 
     def forward(s, x):
@@ -333,7 +319,7 @@ def decoder_layer(l, c, top_k):
         mlp_hc = hc_gate(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = (
-            situ_mlp(c.hidden, c.dense_inter, c.situ_beta, c.situ_cap)
+            situ_mlp(c.hidden, c.dense_inter, c.situ_beta, c.situ_cap, dtype = c.dtype)
             if l < c.dense_layers
             else latent_moe(c, top_k)
         ),
@@ -378,8 +364,8 @@ def ernie5(c):
     top_k = min(c.top_k, c.experts)
 
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "dense"),
-        head = linear(c.hidden, c.vocab, group = "dense"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         multimax_ranges = weight([4], dtype.f32) if c.multimax else None,
         multimax_ts = weight([4], dtype.f32) if c.multimax else None,
         layers = [decoder_layer(l, c, top_k) for l in range(c.layers)],
@@ -401,25 +387,9 @@ def ernie5(c):
             logits = multimax(logits, s.multimax_ranges, s.multimax_ts)
         output("logits", logits)
 
-    # Imported to `target`, each by its recipe (above):
-    # what is not `dense` (and, under MXFP4, the projections too) at the
-    # compute dtype, the experts MXFP4 under an FP8 target (what quantizes
-    # its activations is the deployment's `act`, by group).
-    def precisions(target):
-        held = compute(target)
-        if target == dtype.mxfp4:
-            return {"proj": held, "dense": held}
-        if target in [dtype.e4m3tile128, dtype.fp8b128]:
-            return {"dense": held, "experts": dtype.mxfp4}
-        return {"dense": held}
-
     return program(
         s,
         forward,
-        precisions = precisions,
-        # Over the release's FP8 and its MXFP4 experts, e4m3 activations in 1x128
-        # blocks, as its config states.
-        acts = [dtype.fp8b128a8, dtype.e4m3tile128a8, dtype.mxfp4a8],
         meta = published(c),
     )
 
@@ -479,17 +449,17 @@ SIZES = {
 # (`generation_config.json`).
 SAMPLING = {"top_p": 0.95}
 
-def config(size = "flash", layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "flash", layers = None, experts = None, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "ernie", **fields)
+    return sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = "ernie", **fields)
 
-def model(size = "flash", layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "flash", layers = None, experts = None, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """ERNIE-5.5 Flash of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts), its kv rows, pooled entries
     and index keys at the dtype `kv_dtype` names (`"e4m3"`), the
     deployment's where none."""
-    return ernie5(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))
+    return ernie5(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, **overrides))

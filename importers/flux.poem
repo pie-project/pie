@@ -5,6 +5,7 @@
 load("./lib/codec.poem", "told")
 load("../models/flux.poem", "config")
 load("./lib/staged.poem", "via")
+load("./lib/stored.poem", "at_least_8_bits")
 
 def checkpoints_of(c):
 
@@ -264,3 +265,12 @@ def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"])
     b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/tokenizer.json"])
     return checkpoints_of(c)
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "clip.**": compute(target),
+        "dit.double.*.*.mod.w": at_least_8_bits(target),
+        "dit.single.*.mod.w": at_least_8_bits(target),
+        "te.**": compute(target),
+    }

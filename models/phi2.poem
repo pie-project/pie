@@ -1,12 +1,8 @@
-# The Phi-2 family as a program: `model(size)` is Phi-2 of a size
-# (`SIZES`), `phi2(c)` the model of dimensions `c`. Parallel attention and
-# GELU-tanh MLP blocks sharing one `input_layernorm`, biased Q/K/V/O, MLP
-# and LM head projections, partial RoPE (`c.rotary_dim` of each head's
-# dims), read from Hugging Face safetensors by `importers/phi2.poem`. Its
-# weights state no dtype: the
-# deployment's precisions hold them. A deployment importing its weights to
-# one dtype (its `weights` knob) keeps the table and the head as
-# `precisions(target)` lays them out.
+# The Phi-2 family as a program: `model(size)` is Phi-2 of a size (`SIZES`),
+# `phi2(c)` the model of dimensions `c`. Parallel attention and GELU-tanh MLP
+# blocks sharing one `input_layernorm`, biased Q/K/V/O, MLP and LM head
+# projections, partial RoPE (`c.rotary_dim` of each head's dims), read from
+# Hugging Face safetensors by `importers/phi2.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
@@ -76,10 +72,10 @@ def decoder_layer(c):
 def phi2(c):
     """The Phi-2 model of dimensions `c`."""
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [decoder_layer(c) for _ in range(c.layers)],
         final_layernorm = layernorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, bias = True, group = "head"),
+        head = linear(c.hidden, c.vocab, bias = True),
         tokenizer = TOKENIZER,
     )
 
@@ -91,15 +87,9 @@ def phi2(c):
         x = ops.gather.rows(s.final_layernorm(y), inputs.readout_rows())
         output("logits", add_bias(s.head.bias, ops.linear.lm_head(x, s.head.w)))
 
-    # Imported to `target`: the table and the head at the target's compute
-    # dtype.
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target)}
-
     return program(
         s,
         forward,
-        precisions = precisions,
     )
 
 # The sizes: Phi-2 (`microsoft/phi-2`), 32 parallel blocks, 32 of each

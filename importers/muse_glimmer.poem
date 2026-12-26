@@ -132,3 +132,10 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_glimmer(b, s, "language_model.model.", "language_model.lm_head.weight"),
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "lm_head": target,
+    }

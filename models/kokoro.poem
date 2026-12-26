@@ -1,12 +1,10 @@
 # Kokoro as a program: `model(size)` is the model of the size `size` names
 # (`SIZES`). StyleTTS2-based 24kHz TTS over phonemes: a shared-layer ALBERT
 # phoneme encoder (PL-BERT), a Conv1d + BiLSTM text encoder, a
-# style-conditioned BiLSTM duration and prosody predictor (AdaIN F0 and
-# energy stacks) and an iSTFTNet decoder excited by a harmonic-plus-noise
-# source, each step its own reading; the release's voices are a table of
-# style rows. The ALBERT layer's projections state no dtype: the
-# deployment's precisions hold them. The rest computes in bf16 or f32 as
-# declared.
+# style-conditioned BiLSTM duration and prosody predictor (AdaIN F0 and energy
+# stacks) and an iSTFTNet decoder excited by a harmonic-plus-noise source,
+# each step its own reading; the release's voices are a table of style rows.
+# The rest computes in bf16 or f32 as declared.
 #
 # A guest speaks it by its meta's `durations` (`META`): the phonemes
 # read through `plbert`, the text encoder (`text_conv`, then `lstm.text`) and
@@ -76,7 +74,7 @@ def adain1d(ch, style_dim, eps):
     then `(1 + gamma) · x + beta` of the style."""
     s = struct(
         norm = instance_norm(ch, eps),
-        fc = linear(style_dim, 2 * ch, dtype.bf16, bias = True),
+        fc = linear(style_dim, 2 * ch, bias = True),
     )
 
     def forward(s, x, style, grid):
@@ -138,20 +136,20 @@ def plbert_text(c):
         k = linear(dim, dim, bias = True),
         v = linear(dim, dim, bias = True),
         o = linear(dim, dim, bias = True),
-        attn_norm = layernorm(dim, dtype.bf16, eps = c.bert_eps),
+        attn_norm = layernorm(dim, eps = c.bert_eps),
         ff1 = linear(dim, c.plbert_ffn, bias = True),
         ff2 = linear(c.plbert_ffn, dim, bias = True),
-        ff_norm = layernorm(dim, dtype.bf16, eps = c.bert_eps),
+        ff_norm = layernorm(dim, eps = c.bert_eps),
     )
     s = struct(
-        word_embed = embed(c.vocab, c.plbert_emb, dtype.bf16),
-        pos_embed = weight([c.max_pos, c.plbert_emb], dtype.bf16),
-        tok_type_bias = weight([c.plbert_emb], dtype.bf16),
-        emb_norm = layernorm(c.plbert_emb, dtype.bf16, eps = c.bert_eps),
-        emb_proj = linear(c.plbert_emb, dim, dtype.bf16, bias = True),
+        word_embed = embed(c.vocab, c.plbert_emb),
+        pos_embed = weight([c.max_pos, c.plbert_emb]),
+        tok_type_bias = weight([c.plbert_emb]),
+        emb_norm = layernorm(c.plbert_emb, eps = c.bert_eps),
+        emb_proj = linear(c.plbert_emb, dim, bias = True),
         layer = layer,
-        bert_proj = linear(dim, c.hidden, dtype.bf16, bias = True),
-        text_embed = embed(c.vocab, c.hidden, dtype.bf16),
+        bert_proj = linear(dim, c.hidden, bias = True),
+        text_embed = embed(c.vocab, c.hidden),
     )
 
     def albert(l, y, g):
@@ -191,7 +189,7 @@ def text_cnn(c):
     k_shape = conv([c.text_kernel, 1, 1], [1, 1, 1], [c.text_kernel // 2, 0, 0])
     s = struct(
         convs = [conv3d(c.hidden, c.hidden, c.text_kernel, dtype.bf16, bias = dtype.f32) for _ in range(c.text_conv_layers)],
-        norms = [layernorm(c.hidden, dtype.bf16, eps = c.eps) for _ in range(c.text_conv_layers)],
+        norms = [layernorm(c.hidden, eps = c.eps) for _ in range(c.text_conv_layers)],
     )
 
     def forward(s, arm):
@@ -212,11 +210,11 @@ def lstm_step(c, in_dim, norm):
     half = c.hidden // 2
     width = in_dim + (c.style_dim if norm != "none" else 0)
     s = struct(
-        fwd_ih = linear(width, 4 * half, dtype.bf16, bias = True),
-        fwd_hh = linear(half, 4 * half, dtype.bf16, bias = True),
-        bwd_ih = linear(width, 4 * half, dtype.bf16, bias = True),
-        bwd_hh = linear(half, 4 * half, dtype.bf16, bias = True),
-        ada = linear(c.style_dim, 2 * in_dim, dtype.bf16, bias = True) if norm == "ada" else None,
+        fwd_ih = linear(width, 4 * half, bias = True),
+        fwd_hh = linear(half, 4 * half, bias = True),
+        bwd_ih = linear(width, 4 * half, bias = True),
+        bwd_hh = linear(half, 4 * half, bias = True),
+        ada = linear(c.style_dim, 2 * in_dim, bias = True) if norm == "ada" else None,
     )
 
     def cell(ih, hh, x, h, cp):
@@ -251,7 +249,7 @@ def lstm_step(c, in_dim, norm):
 def duration_head(c):
     """Each phoneme's duration logits (`max_dur` a row) of the duration
     LSTM's rows: the host sums their sigmoids."""
-    s = struct(proj = linear(c.hidden, c.max_dur, dtype.bf16, bias = True))
+    s = struct(proj = linear(c.hidden, c.max_dur, bias = True))
 
     def forward(s, arm):
         output("durations", s.proj(arm.input("x", dtype.bf16, "row", c.hidden)).cast(dtype.f32))
@@ -262,7 +260,7 @@ def voice_table(c):
     """The style row (`style_dim` for the decoder, then `style_dim` for the
     prosody predictor) the token id names: voice `v`'s row for `n`
     phonemes is `v · voice_rows + n - 1`."""
-    s = struct(table = embed(len(VOICES) * c.voice_rows, 2 * c.style_dim, dtype.bf16))
+    s = struct(table = embed(len(VOICES) * c.voice_rows, 2 * c.style_dim))
 
     def forward(s, arm):
         output("style", s.table(arm.tokens()).cast(dtype.f32))

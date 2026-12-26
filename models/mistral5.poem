@@ -1,24 +1,19 @@
 # The Mistral 5 family (`mistral5`): `def model(size, layers, experts,
-# kv_dtype)` is the program its arguments name (`-a size=nano`),
-# `mistral5(c)` the model of dimensions `c`. Each token is carried by
-# `c.streams` residual streams: a block reads them (a sigmoid-weighted sum,
-# RMS-normed) into one mixer, Gated DeltaProduct (`M`, a gated delta rule of
-# `c.householder` updates a token over a SiLU causal conv, its output
-# RMS-normed a head under a SiLU gate) or NoPE multi-query attention over the
-# keys a lightning indexer picks (`*`), and writes its output back (each
-# stream kept by a learned retention, the output added at a learned gain);
-# the mixer may be followed by a feed-forward the block reads and writes the
-# same way, a dense clamped relu2 MLP (`-`) or a shortcut MoE (`E`): a shared
-# clamped relu2 expert on the streams after the mixer, and relu2 experts
-# routed by, and reading a latent squeeze of, a read of the streams before
-# it. `c.pattern` lays the blocks out, a mixer and the feed-forward after it;
-# `c.layers` is how many blocks. Pixtral's tower reads stills (the part
-# `vision`). Its weights state no dtype but the routed experts' (MXFP4, as
-# released): the projections (`proj`), the shared experts and dense MLPs
-# (`mlp`), the table (`table`) and the head (`head`) take the deployment's
-# precisions, the table, the head and the tower at the compute dtype of the
-# target an import names (`precisions(target)`). Read from Mistral's
-# consolidated safetensors by `importers/mistral5.poem`.
+# kv_dtype)` is the program its arguments name (`-a size=nano`), `mistral5(c)`
+# the model of dimensions `c`. Each token is carried by `c.streams` residual
+# streams: a block reads them (a sigmoid-weighted sum, RMS-normed) into one
+# mixer, Gated DeltaProduct (`M`, a gated delta rule of `c.householder`
+# updates a token over a SiLU causal conv, its output RMS-normed a head under
+# a SiLU gate) or NoPE multi-query attention over the keys a lightning indexer
+# picks (`*`), and writes its output back (each stream kept by a learned
+# retention, the output added at a learned gain); the mixer may be followed by
+# a feed-forward the block reads and writes the same way, a dense clamped
+# relu2 MLP (`-`) or a shortcut MoE (`E`): a shared clamped relu2 expert on
+# the streams after the mixer, and relu2 experts routed by, and reading a
+# latent squeeze of, a read of the streams before it. `c.pattern` lays the
+# blocks out, a mixer and the feed-forward after it; `c.layers` is how many
+# blocks. Pixtral's tower reads stills (the part `vision`). Read from
+# Mistral's consolidated safetensors by `importers/mistral5.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/nn.poem", "causal_conv", "layernorm", "rmsnorm")
@@ -137,11 +132,11 @@ def clamped_relu2(x, cap):
     r = t.max(fill_like(t, 0.0))
     return (r * r).cast(x.dtype)
 
-def relu2_mlp(c, inter, group):
+def relu2_mlp(c, inter):
     """A two-matrix clamped relu2 MLP."""
     s = struct(
-        up = linear(c.hidden, inter, group = group),
-        down = linear(inter, c.hidden, group = group),
+        up = linear(c.hidden, inter, dtype = c.dtype),
+        down = linear(inter, c.hidden, dtype = c.dtype),
     )
 
     def forward(s, x):
@@ -157,13 +152,13 @@ def routed_experts(c, experts, top_k):
     and lifted back."""
     s = struct(
         # The router computes in f32 over bf16 weights.
-        router = linear(c.hidden, experts, dtype.bf16),
+        router = linear(c.hidden, experts),
         bias = weight([experts], dtype.f32),
-        down_latent = linear(c.hidden, c.latent, group = "proj"),
-        up = expert_bank(experts, c.moe_inter, c.latent, dtype.mxfp4, group = "experts"),
-        down = expert_bank(experts, c.latent, c.moe_inter, dtype.mxfp4, group = "experts"),
+        down_latent = linear(c.hidden, c.latent, dtype = c.dtype),
+        up = expert_bank(experts, c.moe_inter, c.latent),
+        down = expert_bank(experts, c.latent, c.moe_inter),
         latent_norm = rmsnorm(c.latent, eps = c.norm_eps),
-        up_latent = linear(c.latent, c.hidden, group = "proj"),
+        up_latent = linear(c.latent, c.hidden, dtype = c.dtype),
     )
 
     def forward(s, x):
@@ -191,18 +186,18 @@ def gdp_mixer(c):
     hk, hv, n = c.gdp_heads * c.gdp_k_dim, c.gdp_heads * c.gdp_v_dim, c.householder
     width = hk + n * hk + n * hv
     s = struct(
-        q = linear(c.hidden, hk, group = "proj"),
-        k = linear(c.hidden, n * hk, group = "proj"),
-        v = linear(c.hidden, n * hv, group = "proj"),
-        gate = linear(c.hidden, hv, group = "proj"),
+        q = linear(c.hidden, hk, dtype = c.dtype),
+        k = linear(c.hidden, n * hk, dtype = c.dtype),
+        v = linear(c.hidden, n * hv, dtype = c.dtype),
+        gate = linear(c.hidden, hv, dtype = c.dtype),
         # The decay and beta projections stay bf16, as released.
-        decay = linear(c.hidden, c.gdp_heads, dtype.bf16),
-        beta = linear(c.hidden, n * c.gdp_heads, dtype.bf16),
+        decay = linear(c.hidden, c.gdp_heads),
+        beta = linear(c.hidden, n * c.gdp_heads),
         conv = causal_conv(width, c.conv_kernel),
         a_log = weight([c.gdp_heads], dtype.f32),
         dt_bias = weight([c.gdp_heads], dtype.f32),
         norm = weight([hv]),
-        o = linear(hv, c.hidden, group = "proj"),
+        o = linear(hv, c.hidden, dtype = c.dtype),
         conv_state = state([c.conv_kernel, width], dtype.bf16),
         delta_state = state([c.gdp_heads, c.gdp_k_dim, c.gdp_v_dim], dtype.f32),
     )
@@ -232,11 +227,11 @@ def indexer(c, keys):
     w_h relu(q_h · k)`, NoPE, its query read LayerNormed again."""
     hd = c.index_head_dim
     s = struct(
-        q_norm = layernorm(c.hidden, dtype.bf16, eps = c.index_eps),
-        q = linear(c.hidden, c.index_heads * hd, group = "proj"),
-        k = linear(c.hidden, hd, dtype.bf16),
-        k_norm = layernorm(hd, dtype.bf16, eps = c.index_eps),
-        weights = linear(c.hidden, c.index_heads, dtype.bf16),
+        q_norm = layernorm(c.hidden, eps = c.index_eps),
+        q = linear(c.hidden, c.index_heads * hd, dtype = c.dtype),
+        k = linear(c.hidden, hd),
+        k_norm = layernorm(hd, eps = c.index_eps),
+        weights = linear(c.hidden, c.index_heads),
         keys = keys,
     )
 
@@ -254,10 +249,10 @@ def sparse_attention(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     kv = getattr(c, "kv", None)
     s = struct(
-        q = linear(c.hidden, c.heads * hd, group = "proj"),
-        k = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        v = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        o = linear(c.heads * hd, c.hidden, group = "proj"),
+        q = linear(c.hidden, c.heads * hd, dtype = c.dtype),
+        k = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        v = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        o = linear(c.heads * hd, c.hidden, dtype = c.dtype),
         kv = state([tokens, 2, c.kv_heads, hd], kv),
         indexer = indexer(c, state([tokens, c.index_head_dim], None)),
     )
@@ -281,11 +276,11 @@ def block(c, kind, ffn, experts, top_k):
         attn = sparse_attention(c) if kind == "*" else None,
         ffn_port = stream_port(c) if ffn != None else None,
         ffn_norm = rmsnorm(c.hidden, eps = c.norm_eps) if ffn != None else None,
-        mlp = relu2_mlp(c, c.inter, "mlp") if ffn == "-" else None,
+        mlp = relu2_mlp(c, c.inter) if ffn == "-" else None,
         shortcut = stream_read(c) if ffn == "E" else None,
         shortcut_norm = rmsnorm(c.hidden, eps = c.norm_eps) if ffn == "E" else None,
         routed = routed_experts(c, experts, top_k) if ffn == "E" else None,
-        shared = relu2_mlp(c, c.shared_inter, "mlp") if ffn == "E" else None,
+        shared = relu2_mlp(c, c.shared_inter) if ffn == "E" else None,
     )
 
     def forward(s, streams, inputs):
@@ -312,8 +307,8 @@ def mistral5(c):
     top_k = min(c.top_k, c.experts)
     laid = blocks(c.pattern)[:c.layers]
     fields = dict(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         blocks = [block(c, kind, ffn, c.experts, top_k) for kind, ffn in laid],
         readout = stream_read(c),
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
@@ -337,21 +332,11 @@ def mistral5(c):
         x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    def precisions(target):
-        held = {"table": compute(target), "head": compute(target)}
-        if t != None:
-            held["tower"] = compute(target)
-        return held
-
     return program(
         s,
         forward,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
-        precisions = precisions,
-        # Over the release's MXFP4 experts, e4m3 activations a 32 of each
-        # row, as the release serves them.
-        acts = [dtype.mxfp4a8g32],
         meta = published(c),
     )
 
@@ -445,17 +430,17 @@ SIZES = {
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"flash": "v15", "nano": "v15"}
 
-def config(size = "nano", layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "nano", layers = None, experts = None, kv_dtype = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("Mistral 5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size), **fields)
+    return sized("Mistral 5", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, format = FORMATS.get(size), **fields)
 
-def model(size = "nano", layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "nano", layers = None, experts = None, kv_dtype = None, dtype = None, **overrides):
     """Mistral 5 of the size `size` names (`SIZES`), its first `layers`
     blocks and first `experts` routed experts where they are given (a
     miniature reading its checkpoint's first blocks and experts); its kv
     rows at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where
     none."""
-    return mistral5(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))
+    return mistral5(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, dtype = dtype, **overrides))

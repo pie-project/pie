@@ -7,12 +7,6 @@
 # Its tokenizer is the one `c.tokenizer` states: Gemma's BPE for SigLIP 2, a
 # SentencePiece unigram for SigLIP.
 #
-# Its weights state no dtype: the deployment's precisions hold them. The
-# encoders' projections are the group `proj`, or `dense` where their width
-# is no multiple of 64; the patch embedding, the pooling head and the text
-# head are `dense` and the token table `table`, both held at the compute
-# dtype whatever the import's target.
-#
 # Its vision reading is given a picture's pixels in [-1, 1], which is the
 # release's normalization exactly (mean and std 0.5 each channel); its
 # `meta` states the size a picture is read at and the filter it is
@@ -61,18 +55,15 @@ SIGLIP_TOKENIZER = tokenizer.unigram(
 
 def siglip_layer(dim, inter, hd, eps):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
-    # A width the 64-wide codes do not tile computes as it is.
-    attn = "proj" if dim % 64 == 0 else "dense"
-    ffn = "proj" if dim % 64 == 0 and inter % 64 == 0 else "dense"
     s = struct(
         ln1 = layernorm(dim, eps = eps),
-        q = linear(dim, dim, bias = True, group = attn),
-        k = linear(dim, dim, bias = True, group = attn),
-        v = linear(dim, dim, bias = True, group = attn),
-        o = linear(dim, dim, bias = True, group = attn),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         ln2 = layernorm(dim, eps = eps),
-        fc1 = linear(dim, inter, bias = True, group = ffn),
-        fc2 = linear(inter, dim, bias = True, group = ffn),
+        fc1 = linear(dim, inter, bias = True),
+        fc2 = linear(inter, dim, bias = True),
     )
 
     def forward(s, y, perm, segs):
@@ -97,13 +88,13 @@ def map_head(dim, inter, hd, eps):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         probe = weight([dim]),
-        q = linear(dim, dim, bias = True, group = "dense"),
-        k = linear(dim, dim, bias = True, group = "dense"),
-        v = linear(dim, dim, bias = True, group = "dense"),
-        o = linear(dim, dim, bias = True, group = "dense"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         ln = layernorm(dim, eps = eps),
-        fc1 = linear(dim, inter, bias = True, group = "dense"),
-        fc2 = linear(inter, dim, bias = True, group = "dense"),
+        fc1 = linear(dim, inter, bias = True),
+        fc2 = linear(inter, dim, bias = True),
     )
 
     def forward(s, y, perm, segs):
@@ -129,7 +120,7 @@ def vision_encoder(c, n_layers):
     positions = c.grid_side * c.grid_side
     patch = [1, c.patch, c.patch]
     s = struct(
-        patch_embed = linear(patch_w, c.v_hidden, bias = True, group = "dense"),
+        patch_embed = linear(patch_w, c.v_hidden, bias = True),
         pos_embed = weight([positions, c.v_hidden]),
         layers = [
             siglip_layer(c.v_hidden, c.v_inter, c.v_head_dim, c.eps)
@@ -165,14 +156,14 @@ def vision_encoder(c, n_layers):
 
 def text_encoder(c, n_layers):
     s = struct(
-        tok_embed = embed(c.vocab, c.t_hidden, group = "table"),
+        tok_embed = embed(c.vocab, c.t_hidden),
         pos_embed = weight([c.max_pos, c.t_hidden]),
         layers = [
             siglip_layer(c.t_hidden, c.t_inter, c.t_head_dim, c.eps)
             for _ in range(n_layers)
         ],
         final_ln = layernorm(c.t_hidden, eps = c.eps),
-        head = linear(c.t_hidden, c.proj_dim, bias = True, group = "dense"),
+        head = linear(c.t_hidden, c.proj_dim, bias = True),
     )
 
     def forward(s, arm):
@@ -210,9 +201,6 @@ def siglip2(c, layers = None):
         s.text(reading("text"))
         s.vision(reading("vision"))
 
-    def precisions(target):
-        return {"table": compute(target), "dense": compute(target)}
-
     # The context it serves: the rows of the text encoder's position table,
     # past which the release refuses a text. Its config states no length. A
     # text shorter is padded to the whole of it, as the towers were trained.
@@ -229,7 +217,6 @@ def siglip2(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c, meta),
     )
 

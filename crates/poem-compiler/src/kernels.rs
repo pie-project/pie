@@ -3691,7 +3691,7 @@ kernel(
             "qwen3(size=0p6b)-bf16-kv-bf16",
             "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
             "gemma4(size=e2b)-bf16-kv-bf16",
-            "gpt_oss(drafter=dflash,size=20b)-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
+            "gpt_oss(drafter=dflash,size=20b)-u4g64-mxfp4-kv-bf16@experts=mxfp4",
             "gpt_oss(size=20b)-bf16-kv-bf16",
             "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
         ];

@@ -1,15 +1,12 @@
-# FLUX.2: `def model(size)` is the program its argument names
-# (`-a size=klein_4b`), `flux2(c)` the model of dimensions `c`, its
-# tokenizer and the turn its text encoder reads a prompt in.
-# Black Forest Labs' double- then single-stream DiT, a text encoder read at
-# its taps (Qwen3 for [klein], Mistral Small 3.1 for [dev]) and the
-# AutoencoderKLFlux2 VAE. Its readings: `text`, `denoise`, `vae.decode`,
-# `vae.encode` and `schedule`, the flow schedule it samples under (shifted by
-# the latent's size and the step count). Its blocks' linears are the group
-# `blocks` (the text stream's attention `text_attention`), its text encoder's
-# layers' projections `text`, the rest of its projections and tables `proj`;
-# the VAE states its own dtypes. How a diffusers pipeline
-# (`dit.`, `te.`, `vae.`) is read onto it is `importers/flux2.poem`.
+# FLUX.2: `def model(size)` is the program its argument names (`-a
+# size=klein_4b`), `flux2(c)` the model of dimensions `c`, its tokenizer and
+# the turn its text encoder reads a prompt in. Black Forest Labs' double- then
+# single-stream DiT, a text encoder read at its taps (Qwen3 for [klein],
+# Mistral Small 3.1 for [dev]) and the AutoencoderKLFlux2 VAE. Its readings:
+# `text`, `denoise`, `vae.decode`, `vae.encode` and `schedule`, the flow
+# schedule it samples under (shifted by the latent's size and the step count).
+# How a diffusers pipeline (`dit.`, `te.`, `vae.`) is read onto it is
+# `importers/flux2.poem`.
 
 load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
@@ -23,8 +20,8 @@ load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block"
 def embedder(dim):
     """Two-layer SiLU timestep or guidance embedder."""
     s = struct(
-        linear_1 = linear(256, dim, group = "proj"),
-        linear_2 = linear(dim, dim, group = "proj"),
+        linear_1 = linear(256, dim),
+        linear_2 = linear(dim, dim),
     )
 
     def forward(s, x):
@@ -32,19 +29,18 @@ def embedder(dim):
 
     return module(s, forward)
 
-def stream_attn(dim, head_dim, group):
-    """One stream's QKV projection, per-head Q/K RMSNorm, 4-axis RoPE, and output projection, its
-    projections of the group `group`."""
+def stream_attn(dim, head_dim):
+    """One stream's QKV projection, per-head Q/K RMSNorm, 4-axis RoPE, and output projection."""
     eps = 1e-6
     rope_dims = [32, 32, 32, 32]
     thetas = [2000.0] * 4
     s = struct(
-        q = linear(dim, dim, group = group),
-        k = linear(dim, dim, group = group),
-        v = linear(dim, dim, group = group),
+        q = linear(dim, dim),
+        k = linear(dim, dim),
+        v = linear(dim, dim),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        out = linear(dim, dim, group = group),
+        out = linear(dim, dim),
     )
 
     def forward(s, x, scale_shift, lanes, positions):
@@ -59,8 +55,8 @@ def gated_ffn(dim, inter):
     """Modulated SwiGLU feed-forward sublayer with fused gate/up projection."""
     eps = 1e-6
     s = struct(
-        linear_in = linear(dim, 2 * inter, group = "blocks"),
-        linear_out = linear(inter, dim, group = "blocks"),
+        linear_in = linear(dim, 2 * inter),
+        linear_out = linear(inter, dim),
     )
 
     def forward(s, x, scale_shift, gate, lanes):
@@ -70,11 +66,10 @@ def gated_ffn(dim, inter):
 
     return module(s, forward)
 
-def stream_side(dim, head_dim, inter, attn_group):
-    """One modality side (image or text) of a FLUX.2 double-stream block, its attention's
-    projections of the group `attn_group`, its feed-forward's of `blocks`."""
+def stream_side(dim, head_dim, inter):
+    """One modality side (image or text) of a FLUX.2 double-stream block."""
     s = struct(
-        attn = stream_attn(dim, head_dim, attn_group),
+        attn = stream_attn(dim, head_dim),
         ff = gated_ffn(dim, inter),
     )
 
@@ -87,8 +82,8 @@ def stream_side(dim, head_dim, inter, attn_group):
 def double_block(c):
     """FLUX.2 double-stream block with joint text-image attention and per-stream FFNs."""
     s = struct(
-        img = stream_side(c.dim, c.head_dim, c.inter, "blocks"),
-        txt = stream_side(c.dim, c.head_dim, c.inter, "text_attention"),
+        img = stream_side(c.dim, c.head_dim, c.inter),
+        txt = stream_side(c.dim, c.head_dim, c.inter),
     )
 
     def forward(s, carried, mod_txt, mod_img, lanes_txt, lanes_img, pos_txt, pos_img, text, attention):
@@ -112,11 +107,11 @@ def single_block(c):
     rope_dims = [32, 32, 32, 32]
     thetas = [2000.0] * 4
     s = struct(
-        in_proj = linear(dim, 3 * dim + 2 * inter, group = "blocks"),
+        in_proj = linear(dim, 3 * dim + 2 * inter),
         q_norm = rmsnorm_head(hd, eps = eps),
         k_norm = rmsnorm_head(hd, eps = eps),
-        out_attn = linear(dim, dim, group = "blocks"),
-        out_mlp = linear(inter, dim, group = "blocks"),
+        out_attn = linear(dim, dim),
+        out_mlp = linear(inter, dim),
     )
 
     def forward(s, x, mod_single, lanes, positions, attention):
@@ -154,17 +149,17 @@ def denoiser(c):
     sm_scale = 0.08838835
     s = struct(
         reference_shift = weight([1], dtype.f32, values = [float(ref_stride)]),
-        x_embed = linear(in_ch, dim, group = "proj"),
-        context_embed = linear(c.context_in, dim, group = "proj") if not c.te_project else None,
+        x_embed = linear(in_ch, dim),
+        context_embed = linear(c.context_in, dim) if not c.te_project else None,
         t_embed = embedder(dim),
         g_embed = embedder(dim) if c.guidance_embeds else None,
-        mod_img = linear(dim, 6 * dim, group = "proj"),
-        mod_txt = linear(dim, 6 * dim, group = "proj"),
-        mod_single = linear(dim, 3 * dim, group = "proj"),
+        mod_img = linear(dim, 6 * dim),
+        mod_txt = linear(dim, 6 * dim),
+        mod_single = linear(dim, 3 * dim),
         double = [double_block(c) for _ in range(c.double_blocks)],
         single = [single_block(c) for _ in range(c.single_blocks)],
-        norm_out = linear(dim, 2 * dim, group = "proj"),
-        proj_out = linear(dim, in_ch, group = "proj"),
+        norm_out = linear(dim, 2 * dim),
+        proj_out = linear(dim, in_ch),
     )
 
     def forward(s, arm):
@@ -278,14 +273,14 @@ def qwen3_layer(c, kv):
     theta = c.te_theta
     s = struct(
         attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, q_w, group = "text"),
-        k = linear(hidden, kv_w, group = "text"),
-        v = linear(hidden, kv_w, group = "text"),
-        o = linear(q_w, hidden, group = "text"),
+        q = linear(hidden, q_w),
+        k = linear(hidden, kv_w),
+        v = linear(hidden, kv_w),
+        o = linear(q_w, hidden),
         q_norm = rmsnorm_head(hd, eps = eps) if c.te_qk_norm else None,
         k_norm = rmsnorm_head(hd, eps = eps) if c.te_qk_norm else None,
         mlp_norm = rmsnorm(hidden, eps = eps),
-        mlp = swiglu(hidden, inter, group = "text"),
+        mlp = swiglu(hidden, inter),
         kv = state([tokens, 2, c.te_kv_heads, hd], kv),
     )
 
@@ -308,9 +303,9 @@ def text_encoder(c, kv):
     taps = c.te_taps
     n_layers = taps[-1]
     s = struct(
-        embed = embed(c.te_vocab, c.te_hidden, group = "proj"),
+        embed = embed(c.te_vocab, c.te_hidden),
         layers = [qwen3_layer(c, kv) for _ in range(n_layers)],
-        proj = [linear(c.te_hidden, c.dim, group = "proj") for _ in range(len(taps))] if c.te_project else None,
+        proj = [linear(c.te_hidden, c.dim) for _ in range(len(taps))] if c.te_project else None,
     )
 
     def forward(s, arm):
@@ -500,18 +495,7 @@ def flux2(c):
     }
     if c.text:
         meta["text"] = c.text
-    # Imported to a target, the double- and single-stream blocks' linears are
-    # held at it, as Black Forest Labs' own NVFP4 exports quantize them
-    # (every one for [klein]; for [dev] all but the text stream's attention,
-    # which its size holds wide, `wide`); the modulation, the embedders, the
-    # final layer and the VAE stay wide, as there. The makers quantize no text
-    # encoder: [klein]'s Qwen3 stays wide, [dev]'s Mistral Small 3.1 24B
-    # layers' projections (the group `text`, its table wide) are held at the
-    # target too, our choice: wide, it alone fills a 46 GB card.
-    def precisions(target):
-        return {group: compute(target) for group in ["proj"] + c.wide}
-
-    return program(s, forward, precisions = precisions, meta = published(c, meta))
+    return program(s, forward, meta = published(c, meta))
 
 # How each release reads a prompt: padded out to 512 rows on the right,
 # each pad its tokenizer's `pad` token, the pads' keys masked in its text
@@ -557,10 +541,6 @@ SIZES = {
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
         largest = 2048 * 2048,
         largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
-        # The groups imported to a target leaves wide beside `proj`: its
-        # text encoder (BFL's FLUX.2-klein NVFP4 exports quantize every
-        # block linear).
-        wide = ["text"],
         layers = 27,
         vocab = 151936,
         dim = 3072,
@@ -614,10 +594,6 @@ SIZES = {
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
         largest = 2048 * 2048,
         largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
-        # The groups imported to a target leaves wide beside `proj`: its
-        # text encoder (BFL's FLUX.2-klein NVFP4 exports quantize every
-        # block linear).
-        wide = ["text"],
         layers = 27,
         vocab = 151936,
         dim = 4096,
@@ -663,9 +639,6 @@ SIZES = {
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
         largest = 2048 * 2048,
         largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
-        # The groups imported to a target leaves wide beside `proj`: its
-        # text stream's attention, as BFL's FLUX.2-dev NVFP4 export does.
-        wide = ["text_attention"],
         layers = 30,
         vocab = 131072,
         dim = 6144,

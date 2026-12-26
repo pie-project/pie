@@ -2,8 +2,7 @@
 # (`SIZES`). A MiniCPM causal base LM with an FSQ bottleneck and stop head, a
 # residual acoustic LM, a local feature encoder and a local DiT flow-matching
 # estimator, each its own reading, and the audio VAE's causal decoder from
-# latent frames to the waveform. Their projections state no dtype: the
-# deployment's precisions hold them.
+# latent frames to the waveform.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -192,8 +191,8 @@ def time_embedding(t, dim):
 
 def time_mlp(dim):
     s = struct(
-        linear_1 = linear(dim, dim, dtype.bf16, bias = True),
-        linear_2 = linear(dim, dim, dtype.bf16, bias = True),
+        linear_1 = linear(dim, dim, bias = True),
+        linear_2 = linear(dim, dim, bias = True),
     )
 
     def forward(s, t):
@@ -216,15 +215,15 @@ def base_lm(c, dt, kv_dt):
     flow's conditioning (`mu`) and whether speech stops (`stop_logits`)."""
     scaling = rope_of(c)
     s = struct(
-        embed = embed(c.vocab, c.hidden, dtype.bf16),
-        enc_to_lm = linear(c.dit_dim, c.hidden, dtype.bf16, bias = True),
+        embed = embed(c.vocab, c.hidden),
+        enc_to_lm = linear(c.dit_dim, c.hidden, bias = True),
         layers = [causal_gqa_layer(c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, dt, kv_dt, scaling, True) for _ in range(c.layers)],
         norm = rmsnorm(c.hidden, eps = c.eps),
-        fsq_in = linear(c.hidden, c.fsq_dim, dtype.bf16, bias = True),
-        fsq_out = linear(c.fsq_dim, c.hidden, dtype.bf16, bias = True),
-        stop_proj = linear(c.hidden, c.hidden, dtype.bf16, bias = True),
-        stop_head = linear(c.hidden, 2, dtype.bf16),
-        lm_to_dit = linear(c.hidden, c.dit_dim, dtype.bf16, bias = True),
+        fsq_in = linear(c.hidden, c.fsq_dim, bias = True),
+        fsq_out = linear(c.fsq_dim, c.hidden, bias = True),
+        stop_proj = linear(c.hidden, c.hidden, bias = True),
+        stop_head = linear(c.hidden, 2),
+        lm_to_dit = linear(c.hidden, c.dit_dim, bias = True),
     )
 
     def forward(s, arm):
@@ -252,10 +251,10 @@ def residual_lm(c, dt, kv_dt):
     `audio_hidden`): each read-out row its half of the flow's conditioning
     (`mu`)."""
     s = struct(
-        fusion = linear(2 * c.hidden, c.hidden, dtype.bf16, bias = True),
+        fusion = linear(2 * c.hidden, c.hidden, bias = True),
         layers = [causal_gqa_layer(c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, dt, kv_dt, None, False) for _ in range(c.res_layers)],
         norm = rmsnorm(c.hidden, eps = c.eps),
-        res_to_dit = linear(c.hidden, c.dit_dim, dtype.bf16, bias = True),
+        res_to_dit = linear(c.hidden, c.dit_dim, bias = True),
     )
 
     def forward(s, arm):
@@ -276,8 +275,8 @@ def feat_encoder(c, dt):
     out (`audio_feat`)."""
     scaling = rope_of(c)
     s = struct(
-        in_proj = linear(c.feat_dim, c.dit_dim, dtype.bf16, bias = True),
-        special_token = weight([c.dit_dim], dtype.bf16),
+        in_proj = linear(c.feat_dim, c.dit_dim, bias = True),
+        special_token = weight([c.dit_dim]),
         layers = [bidir_gqa_layer(c.dit_dim, c.dit_heads, c.dit_kv_heads, c.dit_head_dim, c.dit_ffn, c.theta, c.eps, dt, scaling) for _ in range(c.enc_layers)],
         norm = rmsnorm(c.dit_dim, eps = c.eps),
     )
@@ -309,13 +308,13 @@ def feat_decoder(c, dt):
     rows' velocity (`velocity`)."""
     scaling = rope_of(c)
     s = struct(
-        in_proj = linear(c.feat_dim, c.dit_dim, dtype.bf16, bias = True),
-        cond_proj = linear(c.feat_dim, c.dit_dim, dtype.bf16, bias = True),
+        in_proj = linear(c.feat_dim, c.dit_dim, bias = True),
+        cond_proj = linear(c.feat_dim, c.dit_dim, bias = True),
         time_mlp = time_mlp(c.dit_dim),
         delta_time_mlp = time_mlp(c.dit_dim),
         layers = [bidir_gqa_layer(c.dit_dim, c.dit_heads, c.dit_kv_heads, c.dit_head_dim, c.dit_ffn, c.theta, c.eps, dt, scaling) for _ in range(c.dit_layers)],
         norm = rmsnorm(c.dit_dim, eps = c.eps),
-        out_proj = linear(c.dit_dim, c.feat_dim, dtype.bf16, bias = True),
+        out_proj = linear(c.dit_dim, c.feat_dim, bias = True),
     )
 
     def forward(s, arm):
@@ -422,8 +421,6 @@ def vae_decoder(c):
 def voxcpm2(c, kv_dt = None):
     """The model of dimensions `c`, its kv rows kept at `kv_dt`, the
     deployment's kv dtype where None."""
-    # The weights stating no dtype the deployment's precisions hold; its kv
-    # rows are kept at its kv dtype.
     dt = None
     s = struct(
         tokenizer = TOKENIZER,

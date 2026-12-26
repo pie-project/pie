@@ -1,23 +1,17 @@
 # The Qwen 3.5 family, and the releases built as it is (Qwen 3.6, Qwen 3.8,
-# Qwen3-Next and Ornith 1.5, each sizes of its own): `def model(size,
-# drafter, ...)` is the program its arguments name (`-a size=d4b`,
-# `-a size=3p6_27b`), `qwen35(c)` the model of dimensions `c`. Its weights
-# state no dtype, unless `trunk_dtype` declares the trunk's projections and
-# experts at one: the deployment's precisions hold the rest. Its kv rows are kept at the
+# Qwen3-Next and Ornith 1.5, each sizes of its own): `def model(size, drafter,
+# ...)` is the program its arguments name (`-a size=d4b`, `-a size=3p6_27b`),
+# `qwen35(c)` the model of dimensions `c`. Its kv rows are kept at the
 # `kv_dtype` it is given, else at the deployment's kv dtype.
 #
 # Served so far: the trunk (gated attention every `attn_every` layers,
 # gated-delta recurrences between, each followed by a dense MLP or, where
 # `c.routed`, routed experts beside a shared one), the vision tower (the part
-# `vision`, where `c.vision` states one), and the one drafter `drafter`
-# names: self-drafting where a dense one ends in an attention (`self`), the
-# MTP or EAGLE draft head (`mtp`, `eagle`, where `c.drafters` names them) or
-# a DFlash-family block drafter (`c.dflash.name`, where `c.dflash` states
-# one), each a part; read from its releases by `importers/qwen35.poem`. A
-# deployment quantizes the activations of the groups `proj` (the attentions'
-# and recurrences' projections) and `experts` (the routed banks) by its `act`
-# knob, and imports its weights to the dtype its `weights` knob states, each
-# group as `precisions(target)` lays it out.
+# `vision`, where `c.vision` states one), and the one drafter `drafter` names:
+# self-drafting where a dense one ends in an attention (`self`), the MTP or
+# EAGLE draft head (`mtp`, `eagle`, where `c.drafters` names them) or a
+# DFlash-family block drafter (`c.dflash.name`, where `c.dflash` states one),
+# each a part; read from its releases by `importers/qwen35.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/drafters.poem", "dflash", "mtp")
@@ -43,11 +37,11 @@ def vision_block(th, ti, heads):
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         norm1 = layernorm(th, eps = 1e-6),
-        qkv = linear(th, 3 * th, bias = True, group = "tower"),
-        proj = linear(th, th, bias = True, group = "tower"),
+        qkv = linear(th, 3 * th, bias = True),
+        proj = linear(th, th, bias = True),
         norm2 = layernorm(th, eps = 1e-6),
-        fc1 = linear(th, ti, bias = True, group = "tower"),
-        fc2 = linear(ti, th, bias = True, group = "tower"),
+        fc1 = linear(th, ti, bias = True),
+        fc2 = linear(ti, th, bias = True),
     )
 
     def forward(s, y, grid, segments):
@@ -71,8 +65,8 @@ def vision_merger(th, out):
     merged = MERGE * MERGE * th
     s = struct(
         norm = layernorm(th, eps = 1e-6),
-        fc1 = linear(merged, merged, bias = True, group = "tower"),
-        fc2 = linear(merged, out, bias = True, group = "tower"),
+        fc1 = linear(merged, merged, bias = True),
+        fc2 = linear(merged, out, bias = True),
     )
 
     def forward(s, y):
@@ -87,7 +81,7 @@ def vision_tower(v, out):
     patch_width = 3 * TEMPORAL * PATCH * PATCH
     positions = GRID_SIDE * GRID_SIDE
     s = struct(
-        patch_embed = linear(patch_width, th, bias = True, group = "tower"),
+        patch_embed = linear(patch_width, th, bias = True),
         pos_embed = weight([positions, th]),
         blocks = [vision_block(th, v.inter, v.heads) for _ in range(v.depth)],
         merger = vision_merger(th, out),
@@ -126,10 +120,10 @@ def gated_attn(c, kv):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, trunk_dtype_of(c), group = "proj"),
-        k_proj = linear(c.hidden, c.kv_heads * hd, trunk_dtype_of(c), group = "proj"),
-        v_proj = linear(c.hidden, c.kv_heads * hd, trunk_dtype_of(c), group = "proj"),
-        o_proj = linear(c.q_heads * hd, c.hidden, trunk_dtype_of(c), group = "proj"),
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, dtype = c.dtype),
+        k_proj = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        v_proj = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        o_proj = linear(c.q_heads * hd, c.hidden, dtype = c.dtype),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         kv = kv,
@@ -170,15 +164,15 @@ def gdn(c, conv_state, delta_state):
     v_w = c.v_heads * c.v_dim
     qkv = 2 * k_w + v_w
     s = struct(
-        in_qkv = linear(c.hidden, qkv, trunk_dtype_of(c), group = "proj"),
-        in_z = linear(c.hidden, v_w, trunk_dtype_of(c), group = "proj"),
-        in_b = linear(c.hidden, c.v_heads, group = "ba"),
-        in_a = linear(c.hidden, c.v_heads, group = "ba"),
+        in_qkv = linear(c.hidden, qkv, dtype = c.dtype),
+        in_z = linear(c.hidden, v_w, dtype = c.dtype),
+        in_b = linear(c.hidden, c.v_heads),
+        in_a = linear(c.hidden, c.v_heads),
         conv = causal_conv(qkv, c.conv_kernel),
         dt_bias = weight([c.v_heads]),
         a_log = weight([c.v_heads], dtype.f32),
         norm = weight([c.v_dim], dtype.f32),
-        out_proj = linear(v_w, c.hidden, trunk_dtype_of(c), group = "proj"),
+        out_proj = linear(v_w, c.hidden, dtype = c.dtype),
         conv_state = conv_state,
         delta_state = delta_state,
     )
@@ -205,11 +199,9 @@ def routed_mlp(c):
         c.inter,
         c.experts,
         min(c.top_k, c.experts),
-        trunk_dtype_of(c),
-        shared = swiglu(c.hidden, c.shared_inter, trunk_dtype_of(c), group = "shared"),
+        shared = swiglu(c.hidden, c.shared_inter, dtype = c.dtype),
         shared_gate = True,
-        group = "experts",
-        router_group = "router",
+        dtype = c.experts_dtype,
     )
 
 def decoder_layer(l, c):
@@ -226,7 +218,7 @@ def decoder_layer(l, c):
         ),
         mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        mlp = routed_mlp(c) if routed(c) else swiglu(c.hidden, c.inter, trunk_dtype_of(c)),
+        mlp = routed_mlp(c) if routed(c) else swiglu(c.hidden, c.inter),
         lora = residual_lora(c.hidden) if getattr(c, "adapted", True) else None,
     )
 
@@ -255,8 +247,8 @@ def mtp_head(c, eagle = False):
     trunk's where `c.mtp_routed`."""
     norm = lambda: rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True)
     kv = state([tokens, 2, c.kv_heads, c.head_dim], kv_of(c))
-    mlp = routed_mlp(c) if getattr(c, "mtp_routed", False) else swiglu(c.hidden, c.inter, trunk_dtype_of(c))
-    return mtp(c, gated_attn(c, kv), mlp, norm, eagle = eagle, dtype = trunk_dtype_of(c))
+    mlp = routed_mlp(c) if getattr(c, "mtp_routed", False) else swiglu(c.hidden, c.inter)
+    return mtp(c, gated_attn(c, kv), mlp, norm, eagle = eagle)
 
 # How a Qwen 3.5 checkpoint is laid out: Hugging Face safetensors (multimodal
 # or text-only) and MLX (norms stored less one).
@@ -268,11 +260,6 @@ def dflash_variants(c):
     if stated == None:
         return []
     return stated if type(stated) == "list" else [stated]
-
-def trunk_dtype_of(c):
-    """The dtype `c` declares its trunk's projections and experts at (`model(trunk_dtype
-    = ...)`), None where they are held as released."""
-    return getattr(c, "trunk_dtype", None)
 
 def drafters_of(c, layers):
     """The drafters a model of dimensions `c`, `layers` deep, may serve, by
@@ -309,8 +296,8 @@ def qwen35(c, layers = None, drafters = None):
     # program, its weights under `dflash.`.
     variants = [v for v in dflash_variants(c) if v.name in drafters]
     fields = dict(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = None if c.tied else linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c) for l in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
     )
@@ -419,23 +406,6 @@ def qwen35(c, layers = None, drafters = None):
         fail("the block drafters {} draft blocks unalike: name one by `drafter`".format([v.name for v in variants]))
     if shapes:
         draft["block"] = shapes[0]
-    # Imported to `target`: under FP8 the table, the head, the router and the
-    # recurrences' beta and alpha stay at the compute dtype; under 4-bit
-    # codes, the router 8-bit; the tower always at the compute dtype.
-    def precisions(target):
-        fp8 = target in [dtype.e4m3tile128, dtype.e4m3tile128a8]
-        table = compute(target) if fp8 else target
-        held = {"table": table}
-        if c.attn_every != 1:
-            held["ba"] = compute(target) if fp8 else target
-        if not c.tied:
-            held["head"] = table
-        if routed(c):
-            held["router"] = dtype.u8g64 if target == dtype.u4g64 else table
-        if sees:
-            held["tower"] = compute(target)
-        return held
-
     acts = {"proj": dtype.e4m3tile128a8}
     if routed(c):
         acts["experts"] = [dtype.e4m3tile128a8, dtype.nvfp4a4]
@@ -448,12 +418,6 @@ def qwen35(c, layers = None, drafters = None):
         parts = parts,
         media = media,
         exclusive = [drafters] if len(drafters) > 1 or (named and drafters) else [],
-        precisions = precisions,
-        # How a product computes over what a release stores: over block FP8,
-        # e4m3 activations in 1x128 blocks (W8A8, as vLLM serves Qwen's FP8
-        # releases); over ModelOpt's NVFP4, the routed experts' NVFP4 (W4A4),
-        # the shared expert's NVFP4 reading bf16.
-        acts = acts,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions: Qwen
@@ -926,7 +890,7 @@ SAMPLING = {
     "ornith1p5_397b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
 }
 
-def config(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, trunk_dtype = None, rotate_kv = False, **overrides):
+def config(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, rotate_kv = False, dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
@@ -936,25 +900,19 @@ def config(size = "d0p8b", drafter = None, layers = None, experts = None, vision
         fields["experts"] = experts
     if not vision:
         fields["vision"] = None
-    if trunk_dtype != None:
-        fields["trunk_dtype"] = getattr(dtype, trunk_dtype)
     if rotate_kv:
         fields["rotate_kv"] = True
-    c = sized(family, SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size, "qwen35"), **fields)
+    c = sized(family, SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size, "qwen35"), **fields)
     if experts != None and not routed(c):
         fail("{} `{}` routes no experts: `experts` is a routed size's".format(family, size))
     return amended(c, drafters = [d for d in [drafter] if d in ["mtp", "eagle"]])
 
-def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, trunk_dtype = None, rotate_kv = False, **overrides):
+def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, rotate_kv = False, dtype = None, experts_dtype = None, **overrides):
     """The size `size` names (`SIZES`), with the one drafter `drafter` names
     of those it may serve (`drafters_of`), or none; `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts); its vision tower unless
     `vision` is false; its kv rows at the dtype `kv_dtype` names (`"e4m3"`),
-    the deployment's where none; its trunk's projections and experts declared
-    at the dtype `trunk_dtype` names (`"u4g64"`), and so imported to it, as
-    released where none (its projections, MLPs and routed experts alone, the
-    table and head left wide, where `--precision` lays every group as
-    `precisions(target)` states); its attentions' K and V cached turned by a
+    the deployment's where none; its attentions' K and V cached turned by a
     Hadamard where `rotate_kv`."""
-    return qwen35(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, trunk_dtype = trunk_dtype, rotate_kv = rotate_kv, **overrides), drafters = [drafter] if drafter != None else [])
+    return qwen35(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, rotate_kv = rotate_kv, dtype = dtype, experts_dtype = experts_dtype, **overrides), drafters = [drafter] if drafter != None else [])

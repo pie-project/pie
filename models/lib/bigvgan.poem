@@ -74,7 +74,7 @@ def aa_filters(ch):
     half = AA_TAPS // AA_RATIO
     s = struct(
         up = polyphase(ch, AA_RATIO, half, [(half // 2, half // 2 - 1), (half // 2 - 1, half // 2)], dtype.bf16),
-        down = weight([ch, AA_TAPS], dtype.bf16),
+        down = weight([ch, AA_TAPS]),
     )
     down = conv([AA_TAPS, 1, 1], [AA_RATIO, 1, 1], [AA_TAPS // 2 - 1, 0, 0], pad_back = [AA_TAPS // 2, 0, 0], time_pad = "replicate", depthwise = True)
 

@@ -43,7 +43,12 @@ fn source(dir: &std::path::Path) -> (Source, std::path::PathBuf) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let importers = dir.join("importers");
     std::fs::create_dir_all(importers.join("lib")).unwrap();
-    for file in ["sd35.poem", "lib/staged.poem", "lib/codec.poem"] {
+    for file in [
+        "sd35.poem",
+        "lib/staged.poem",
+        "lib/codec.poem",
+        "lib/stored.poem",
+    ] {
         std::fs::copy(root.join("importers").join(file), importers.join(file)).unwrap();
     }
     let importer = importers.join("probe.poem");

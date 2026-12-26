@@ -4,10 +4,6 @@
 # decoder transformers with LayerScale, a 2x causal convolution downsampler
 # and a depthwise transposed-convolution upsampler, and a split RVQ (semantic
 # and acoustic codebooks). Eight readings, one a stage, each fired in turn.
-#
-# The transformers' projections are the group `proj`; the quantizer's
-# projections and codebooks `dense`, which an import to a quantized target
-# keeps at the compute dtype.
 
 load("./lib/mimi.poem", "MIMI_24KHZ", "mimi_fields", "mimi_forward", "mimi_frame_samples")
 load("./lib/sizes.poem", "sized")
@@ -45,9 +41,6 @@ def mimi(c):
             reading("audio.decode"),
         )
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     # What a guest that codes through it reads: the audio's rate, a code
     # frame's samples, and the codebooks (each one's codes, and the books
     # of each group of the split quantizer: a group's codes decode into its
@@ -59,7 +52,7 @@ def mimi(c):
         "frame_samples": mimi_frame_samples(c),
         "codebooks": {"size": c.codebook_size, "groups": [c.semantic_books, c.acoustic_books]},
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

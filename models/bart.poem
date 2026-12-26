@@ -6,10 +6,6 @@
 # encoder's memory and the shared table as its head. One program reads both
 # halves: `switch("reading", ["encode", "decode"])`, the decoder given the
 # memory as its `"memory"` stream's input rows.
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection; `table` the shared token table, at the compute
-# dtype whatever an import's target.
 
 load("./lib/attn.poem", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "residual_add")
@@ -32,13 +28,13 @@ def bart_encoder_layer(c):
     hd = dim // c.heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        o = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         self_attn_ln = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
-        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.ffn, bias = True),
+        fc2 = linear(c.ffn, dim, bias = True),
         final_ln = layernorm(dim, eps = c.eps),
     )
 
@@ -73,19 +69,19 @@ def bart_decoder_layer(c):
     hd = dim // c.heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        self_q = linear(dim, dim, bias = True, group = "proj"),
-        self_k = linear(dim, dim, bias = True, group = "proj"),
-        self_v = linear(dim, dim, bias = True, group = "proj"),
-        self_o = linear(dim, dim, bias = True, group = "proj"),
+        self_q = linear(dim, dim, bias = True),
+        self_k = linear(dim, dim, bias = True),
+        self_v = linear(dim, dim, bias = True),
+        self_o = linear(dim, dim, bias = True),
         kv = state([tokens, 2, c.heads, hd], getattr(c, "kv", None)),
         self_attn_ln = layernorm(dim, eps = c.eps),
-        cross_q = linear(dim, dim, bias = True, group = "proj"),
-        cross_k = linear(dim, dim, bias = True, group = "proj"),
-        cross_v = linear(dim, dim, bias = True, group = "proj"),
-        cross_o = linear(dim, dim, bias = True, group = "proj"),
+        cross_q = linear(dim, dim, bias = True),
+        cross_k = linear(dim, dim, bias = True),
+        cross_v = linear(dim, dim, bias = True),
+        cross_o = linear(dim, dim, bias = True),
         cross_attn_ln = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
-        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.ffn, bias = True),
+        fc2 = linear(c.ffn, dim, bias = True),
         final_ln = layernorm(dim, eps = c.eps),
     )
 
@@ -133,7 +129,7 @@ def bart(c, layers = None):
     """The BART model of dimensions `c`, its encoder and decoder each `layers`
     deep (`c.enc_layers` and `c.dec_layers` if none)."""
     s = struct(
-        shared = embed(c.vocab, c.d_model, group = "table"),
+        shared = embed(c.vocab, c.d_model),
         encoder = bart_encoder(c, layers or c.enc_layers),
         decoder = bart_decoder(c, layers or c.dec_layers),
         tokenizer = TOKENIZER,
@@ -146,9 +142,6 @@ def bart(c, layers = None):
         s.encoder(reading("encode"), s.shared)
         s.decoder(reading("decode"), s.shared)
 
-    def precisions(target):
-        return {"table": compute(target)}
-
     # The decoder opens on `</s>`, the release's `decoder_start_token_id`,
     # then `<s>`, its `forced_bos_token_id`. The context it serves: a lane
     # holds the encoder's rows (the memory) and then the decoder's tokens,
@@ -157,7 +150,6 @@ def bart(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = {"decoder_start": [2, 0], "context": 2 * c.max_pos, "fire_rows": c.max_pos, "positions": c.max_pos},
     )
 

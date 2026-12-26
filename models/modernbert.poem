@@ -7,11 +7,6 @@
 # (each lane's rows pooled as `c.pooling` states, then L2-normalized) and,
 # where the part `mlm` is served (its masked-LM head, `head`), the masked-token
 # `"logits"` at the rows read out.
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection of the encoder; `table` the token table and
-# `head` the MLM head's dense, both at the compute dtype whatever an import's
-# target.
 
 load("./lib/attn.poem", "two_sided")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
@@ -40,8 +35,8 @@ TOKENIZER = tokenizer.byte_bpe(
 def modernbert_mlp(hidden, inter):
     """ModernBERT GeGLU MLP (`Wi` projects to `[input | gate]`, exact GELU)."""
     s = struct(
-        wi = linear(hidden, 2 * inter, group = "proj"),
-        wo = linear(inter, hidden, group = "proj"),
+        wi = linear(hidden, 2 * inter),
+        wo = linear(inter, hidden),
     )
 
     def forward(s, x):
@@ -58,8 +53,8 @@ def modernbert_attention(c, is_global):
     theta = c.global_theta if is_global else c.local_theta
     window, ahead = (None, None) if is_global else two_sided(c.local_window)
     s = struct(
-        wqkv = linear(c.hidden, 3 * c.hidden, group = "proj"),
-        wo = linear(c.hidden, c.hidden, group = "proj"),
+        wqkv = linear(c.hidden, 3 * c.hidden),
+        wo = linear(c.hidden, c.hidden),
         kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
     )
 
@@ -77,9 +72,9 @@ def encoder_layer(c, idx):
     """Pre-LN ModernBERT block (layer 0 omits `attn_norm` because `emb_norm` precedes it)."""
     is_global = (idx % c.global_every) == 0
     s = struct(
-        attn_norm = None if idx == 0 else layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        attn_norm = None if idx == 0 else layernorm(c.hidden, eps = c.eps, bias = False),
         attn = modernbert_attention(c, is_global),
-        mlp_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        mlp_norm = layernorm(c.hidden, eps = c.eps, bias = False),
         mlp = modernbert_mlp(c.hidden, c.inter),
     )
 
@@ -93,8 +88,8 @@ def encoder_layer(c, idx):
 def mlm_head(c):
     """ModernBERT masked-LM prediction head (`head.dense -> gelu -> head.norm -> tied decoder + bias`)."""
     s = struct(
-        dense = linear(c.hidden, c.hidden, group = "head"),
-        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        dense = linear(c.hidden, c.hidden),
+        norm = layernorm(c.hidden, eps = c.eps, bias = False),
         decoder_bias = weight([c.vocab]),
     )
 
@@ -107,10 +102,10 @@ def mlm_head(c):
 def modernbert(c):
     """The ModernBERT encoder of dimensions `c`, its MLM head the part `mlm`."""
     s = struct(
-        tok_embed = embed(c.vocab, c.hidden, group = "table"),
-        emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        tok_embed = embed(c.vocab, c.hidden),
+        emb_norm = layernorm(c.hidden, eps = c.eps, bias = False),
         layers = [encoder_layer(c, i) for i in range(c.layers)],
-        final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        final_norm = layernorm(c.hidden, eps = c.eps, bias = False),
         head = mlm_head(c),
         tokenizer = TOKENIZER,
     )
@@ -126,14 +121,10 @@ def modernbert(c):
             output("logits", s.head(ops.gather.rows(y, inputs.readout_rows()), s.tok_embed))
         output("embeddings", pooled_embedding(y, inputs, c.pooling))
 
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target)}
-
     return program(
         s,
         forward,
         parts = {"mlm": "head"},
-        precisions = precisions,
         # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
     )
 

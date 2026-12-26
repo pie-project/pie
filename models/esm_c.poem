@@ -8,11 +8,6 @@
 # its untied sequence head (`dense -> GELU -> LayerNorm -> linear`). It emits
 # the head's `"logits"` and the final hidden `"embeddings"` at the rows read
 # out.
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection of the encoder; `table` the token table and
-# `head` the sequence head's projections, at the compute dtype whatever an
-# import's target.
 
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
@@ -33,11 +28,11 @@ def bidirectional_attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        qkv = linear(c.hidden, 3 * c.hidden, group = "proj"),
-        q_ln = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
-        k_ln = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
-        o = linear(c.hidden, c.hidden, group = "proj"),
+        norm = layernorm(c.hidden, eps = c.eps),
+        qkv = linear(c.hidden, 3 * c.hidden),
+        q_ln = layernorm(c.hidden, eps = c.eps, bias = False),
+        k_ln = layernorm(c.hidden, eps = c.eps, bias = False),
+        o = linear(c.hidden, c.hidden),
         kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
     )
 
@@ -54,9 +49,9 @@ def bidirectional_attention(c):
 
 def swiglu_packed(c):
     s = struct(
-        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        gate_up = linear(c.hidden, 2 * c.inter, group = "proj"),
-        down = linear(c.inter, c.hidden, group = "proj"),
+        norm = layernorm(c.hidden, eps = c.eps),
+        gate_up = linear(c.hidden, 2 * c.inter),
+        down = linear(c.inter, c.hidden),
     )
 
     def forward(s, x):
@@ -90,9 +85,9 @@ def encoder_layer(c):
 
 def sequence_head(c):
     s = struct(
-        dense = linear(c.hidden, c.hidden, bias = True, group = "head"),
-        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        out = linear(c.hidden, c.vocab, bias = True, group = "head"),
+        dense = linear(c.hidden, c.hidden, bias = True),
+        norm = layernorm(c.hidden, eps = c.eps),
+        out = linear(c.hidden, c.vocab, bias = True),
     )
 
     def forward(s, x):
@@ -105,9 +100,9 @@ def esm_c(c, layers = None):
     """The ESM-C model of dimensions `c`, `layers` deep (`c.layers` if none)."""
     layers = layers or c.layers
     s = struct(
-        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        word_embed = embed(c.vocab, c.hidden),
         layers = [encoder_layer(c) for _ in range(layers)],
-        final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        final_norm = layernorm(c.hidden, eps = c.eps, bias = False),
         head = sequence_head(c),
         tokenizer = TOKENIZER,
     )
@@ -122,10 +117,7 @@ def esm_c(c, layers = None):
         output("logits", s.head(x))
         output("embeddings", x)
 
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target)}
-
-    return program(s, forward, precisions = precisions)
+    return program(s, forward)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

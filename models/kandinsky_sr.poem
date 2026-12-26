@@ -3,10 +3,8 @@
 # `c`. A baked-modulation one-step image super-resolution DiT
 # (`kandinskylab/Kandinsky-ImageSR-2.0`) with FLUX.1's AutoencoderKL VAE. Its
 # readings: `denoise`, `vae.decode`, `vae.encode` and `schedule`, the flow
-# schedule it samples under at its static shift (`c.shift`, none). Its DiT's
-# projections are the group `proj`, held at the deployment's precision; the
-# VAE states its own dtypes.
-# Read from a diffusers pipeline (`dit.` and `vae.`) or a bare transformer.
+# schedule it samples under at its static shift (`c.shift`, none). Read from a
+# diffusers pipeline (`dit.` and `vae.`) or a bare transformer.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add")
 load("./lib/nn.poem", "rmsnorm_head")
@@ -20,16 +18,16 @@ def sr_block(c):
     hd = c.head_dim
     thetas = [c.rope_theta] * 4
     s = struct(
-        mod_table = weight([c.n_baked, 6 * dim], dtype.bf16),
+        mod_table = weight([c.n_baked, 6 * dim]),
         xattn_bias = weight([c.n_baked, dim], dtype.f32),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
         q_norm = rmsnorm_head(hd, eps = c.qk_eps),
         k_norm = rmsnorm_head(hd, eps = c.qk_eps),
-        out = linear(dim, dim, bias = True, group = "proj"),
-        ff_in = linear(dim, c.ff_dim, group = "proj"),
-        ff_out = linear(c.ff_dim, dim, group = "proj"),
+        out = linear(dim, dim, bias = True),
+        ff_in = linear(dim, c.ff_dim),
+        ff_out = linear(c.ff_dim, dim),
     )
 
     def forward(s, x, step_id, lanes, positions, attention):
@@ -65,10 +63,10 @@ def denoiser(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         time_table = weight([c.n_baked, c.time_dim], dtype.f32),
-        vis_in = linear(in_ch, dim, bias = True, group = "proj"),
+        vis_in = linear(in_ch, dim, bias = True),
         blocks = [sr_block(c) for _ in range(c.layers)],
         out_mod = linear(c.time_dim, 2 * dim, dtype.f32, bias = True),
-        out_proj = linear(dim, in_ch, bias = True, group = "proj"),
+        out_proj = linear(dim, in_ch, bias = True),
     )
 
     def forward(s, arm):

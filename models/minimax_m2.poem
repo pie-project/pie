@@ -2,11 +2,8 @@
 # `minimax_m2(c)` is the model of dimensions `c`, each size's in `SIZES`. Full
 # grouped-query attention, its q and k RMS-normed across all their heads, a
 # quarter of each head rotated; every layer routed experts picked by a biased
-# sigmoid, no shared expert. Its weights state no dtype: the deployment's
-# precisions hold them, each declared in a group: `proj` (the attentions'
-# projections), `experts` (the routed banks), `router`, `table` and `head`.
-# Its kv rows are kept at the `kv_dtype` it is given, else at the
-# deployment's kv dtype, e4m3 where it states none.
+# sigmoid, no shared expert. Its kv rows are kept at the `kv_dtype` it is
+# given, else at the deployment's kv dtype, e4m3 where it states none.
 #
 # `def model(size, ...)` is the program its arguments name (`-a size=m2p7`); a
 # release is read onto it by importers/minimax_m2.poem.
@@ -37,20 +34,19 @@ def layer(c, experts):
             c.q_heads,
             c.kv_heads,
             c.head_dim,
-            None,
             state([tokens, 2, c.kv_heads, c.head_dim]),
             c.theta,
             eps = c.eps,
             rotary_dim = c.rotary_dim,
             qk_norm = "width",
-            group = "proj",
+            dtype = c.dtype,
         ),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        router = linear(c.hidden, experts, group = "router"),
+        router = linear(c.hidden, experts),
         bias = weight([experts], dtype.f32),
-        gate = expert_bank(experts, c.inter, c.hidden, None, group = "experts"),
-        up = expert_bank(experts, c.inter, c.hidden, None, group = "experts"),
-        down = expert_bank(experts, c.hidden, c.inter, None, group = "experts"),
+        gate = expert_bank(experts, c.inter, c.hidden, dtype = c.experts_dtype),
+        up = expert_bank(experts, c.inter, c.hidden, dtype = c.experts_dtype),
+        down = expert_bank(experts, c.hidden, c.inter, dtype = c.experts_dtype),
     )
 
     def forward(s, y, inputs, positions):
@@ -80,8 +76,8 @@ def minimax_m2(c, experts = None, kv_dtype = None):
     its kv rows at the dtype `kv_dtype` names."""
     experts = experts or c.experts
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [layer(c, experts) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tokenizer = TOKENIZER,
@@ -95,19 +91,10 @@ def minimax_m2(c, experts = None, kv_dtype = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`: the table, the head and the router at the compute
-    # dtype.
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target), "router": compute(target)}
-
     return program(
         s,
         forward,
-        precisions = precisions,
         kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.e4m3,
-        # Over the release's block FP8, e4m3 activations in 1x128 blocks; over an
-        # NVFP4 export's experts, NVFP4 ones, as its config states.
-        acts = {"proj": dtype.e4m3tile128a8, "experts": [dtype.e4m3tile128a8, dtype.nvfp4a4]},
         meta = published(c),
     )
 
@@ -143,15 +130,15 @@ FORMATS = {"m2p5": "m25", "m2p7": "m27"}
 # (`generation_config.json`).
 SAMPLING = {"top_p": 0.95, "top_k": 40}
 
-def config(size = "m2p5", layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "m2p5", layers = None, experts = None, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniMax-M2", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size))
+    return sized("MiniMax-M2", SIZES, size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size))
 
-def model(size = "m2p5", layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "m2p5", layers = None, experts = None, kv_dtype = None, dtype = None, experts_dtype = None, **overrides):
     """MiniMax-M2 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts); its kv rows at the dtype
     `kv_dtype` names (`"bf16"`), e4m3 where none."""
-    return minimax_m2(config(size = size, layers = layers, **overrides), experts = experts, kv_dtype = kv_dtype)
+    return minimax_m2(config(size = size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, **overrides), experts = experts, kv_dtype = kv_dtype)

@@ -1,27 +1,19 @@
 # Tencent Hy4 as a program: `def model(size, ...)` is the program its
 # arguments name (`-a size=preview`), `hunyuan4(c)` the model of dimensions
 # `c`, each size's in `SIZES`; a release is read onto it by
-# importers/hunyuan4.poem. Four-stream
-# hyper-connections around gated latent attention with per-head sinks (a
-# lightning indexer ranking keys at the first layer and every fourth from
-# the second, the layers between reading the last ranking), a dense layer
-# then routed clamped-SwiGLU experts beside a shared one; where `c.drafters`
-# names `mtp` (`drafter = "mtp"`), a multi-token draft head (the part `mtp`).
-# Hy4.1-flash (`c.engram_layers`) has most layers read a sliding window at
-# heads of their own, the rest rank keys pooled four tokens each; its experts
-# run in a latent width, a norm closes each sublayer, and Engram memories, rows
-# hashed from the last tokens' n-grams, are added to the streams ahead of
-# four layers; its vision tower, a SigLIP2 ViT (`c.vision`), is the part
-# `vision`, a picture's rows turned by three axes. Its weights state
-# no dtype: the deployment's precisions hold them. Its latent rows and index
-# keys are kept at the deployment's kv dtype, under an e4m3 kv the latent as
-# vLLM's fp8 rows and the index keys bf16. Groups: the projections and the
-# shared and dense MLPs (`proj`); the tables, the latent up-projection, the
-# attention gate and the indexer's weights (`dense`); the routed experts
-# (`experts`) and the draft head's (`draft_experts`); Engram's tables
-# (`table`); the router (`router`), the tower (`tower`)
-# and the draft head's input projections (`fusion`), always at the compute
-# dtype.
+# importers/hunyuan4.poem. Four-stream hyper-connections around gated latent
+# attention with per-head sinks (a lightning indexer ranking keys at the first
+# layer and every fourth from the second, the layers between reading the last
+# ranking), a dense layer then routed clamped-SwiGLU experts beside a shared
+# one; where `c.drafters` names `mtp` (`drafter = "mtp"`), a multi-token draft
+# head (the part `mtp`). Hy4.1-flash (`c.engram_layers`) has most layers read
+# a sliding window at heads of their own, the rest rank keys pooled four
+# tokens each; its experts run in a latent width, a norm closes each sublayer,
+# and Engram memories, rows hashed from the last tokens' n-grams, are added to
+# the streams ahead of four layers; its vision tower, a SigLIP2 ViT
+# (`c.vision`), is the part `vision`, a picture's rows turned by three axes.
+# Its latent rows and index keys are kept at the deployment's kv dtype, under
+# an e4m3 kv the latent as vLLM's fp8 rows and the index keys bf16.
 
 load("./lib/attn.poem", "attend_mla", "axes_rope", "index_rope", "pair_axes", "rope_pictured")
 load("./lib/drafters.poem", "mtp")
@@ -176,9 +168,9 @@ def indexer(c, keys):
     index_width = c.index_heads * c.index_head_dim
     rope_dim = c.qk_rope_head_dim
     s = struct(
-        wq_b = linear(c.q_lora_rank, index_width, group = "proj"),
-        wk = linear(c.hidden, c.index_head_dim, group = "proj"),
-        weights_proj = linear(c.hidden, c.index_heads, group = "dense"),
+        wq_b = linear(c.q_lora_rank, index_width, dtype = c.dtype),
+        wk = linear(c.hidden, c.index_head_dim, dtype = c.dtype),
+        weights_proj = linear(c.hidden, c.index_heads),
         k_norm = layernorm(c.index_head_dim, eps = c.index_norm_eps),
         keys = keys,
     )
@@ -228,12 +220,12 @@ def pooled_indexer(c, keys):
     hd = c.index_head_dim
     turn = rotary.last(c.qk_rope_head_dim, interleaved = True)
     s = struct(
-        wq_b = linear(c.q_lora_rank, c.index_heads * hd, group = "proj"),
-        wk = linear(c.hidden, hd, group = "proj"),
-        weights_proj = linear(c.hidden, c.index_heads, group = "dense"),
+        wq_b = linear(c.q_lora_rank, c.index_heads * hd, dtype = c.dtype),
+        wk = linear(c.hidden, hd, dtype = c.dtype),
+        weights_proj = linear(c.hidden, c.index_heads),
         k_norm = rmsnorm(hd, eps = c.norm_eps),
-        value = linear(hd, hd, group = "dense"),
-        gate = linear(hd, hd, group = "dense"),
+        value = linear(hd, hd),
+        gate = linear(hd, hd),
         ape = weight([c.index_ratio, hd], dtype.f32),
         pooled_norm = rmsnorm(hd, eps = c.norm_eps),
         keys = keys,
@@ -288,15 +280,15 @@ def attention(c, kv, ix = None, adapted = False, window = None):
     v_width = c.heads * c.v_head_dim
     sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
     rope_dim = c.qk_rope_head_dim
-    o_proj = linear(v_width, c.hidden, group = "proj")
+    o_proj = linear(v_width, c.hidden, dtype = c.dtype)
     s = struct(
-        q_a_proj = linear(c.hidden, c.q_lora_rank, group = "proj"),
+        q_a_proj = linear(c.hidden, c.q_lora_rank, dtype = c.dtype),
         q_a_norm = rmsnorm(c.q_lora_rank, eps = c.norm_eps),
-        q_b_proj = linear(c.q_lora_rank, c.heads * qk_head_dim, group = "proj"),
-        kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, group = "proj"),
+        q_b_proj = linear(c.q_lora_rank, c.heads * qk_head_dim, dtype = c.dtype),
+        kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, dtype = c.dtype),
         kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
-        kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim), group = "dense"),
-        gate = linear(c.hidden, v_width, group = "dense"),
+        kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim)),
+        gate = linear(c.hidden, v_width),
         sink = weight([c.heads], dtype.f32),
         o_proj = lora(o_proj) if adapted else o_proj,
         after = rmsnorm(c.hidden, eps = c.norm_eps) if c.closes else None,
@@ -349,18 +341,15 @@ def attention(c, kv, ix = None, adapted = False, window = None):
 
     return module(s, forward)
 
-def hy4_moe(c, banks):
-    """Routed clamped-SwiGLU experts (stacked `gate_up`, in the group
-    `banks`) behind a biased sigmoid router, beside a shared expert."""
+def hy4_moe(c):
+    """Routed clamped-SwiGLU experts (stacked `gate_up`) behind a biased sigmoid router, beside a shared expert."""
     return moe(
-        c.hidden, c.moe_inter, c.experts, c.top_k, None,
-        score = routing.sigmoid(renormalize = c.renorm, scaling = c.scaling),
+        c.hidden, c.moe_inter, c.experts, c.top_k, score = routing.sigmoid(renormalize = c.renorm, scaling = c.scaling),
         bias = True,
         packed = True,
         limit = c.swiglu_limit,
-        shared = swiglu(c.hidden, c.shared_inter, group = "proj"),
-        group = banks,
-        router_group = "router",
+        shared = swiglu(c.hidden, c.shared_inter, dtype = c.dtype),
+        dtype = c.dtype,
     )
 
 def latent_moe(c):
@@ -368,13 +357,13 @@ def latent_moe(c):
     shared expert beside them reading the row whole, and the norm that closes
     them."""
     s = struct(
-        router = linear(c.hidden, c.experts, group = "router"),
+        router = linear(c.hidden, c.experts),
         bias = weight([c.experts], dtype.f32),
-        down_latent = linear(c.hidden, c.latent, group = "proj"),
-        up_latent = linear(c.latent, c.hidden, group = "proj"),
-        gate_up = expert_bank(c.experts, 2 * c.moe_inter, c.latent, group = "experts"),
-        down = expert_bank(c.experts, c.latent, c.moe_inter, group = "experts"),
-        shared = swiglu(c.hidden, c.shared_inter, group = "proj"),
+        down_latent = linear(c.hidden, c.latent, dtype = c.dtype),
+        up_latent = linear(c.latent, c.hidden, dtype = c.dtype),
+        gate_up = expert_bank(c.experts, 2 * c.moe_inter, c.latent, dtype = c.dtype),
+        down = expert_bank(c.experts, c.latent, c.moe_inter, dtype = c.dtype),
+        shared = swiglu(c.hidden, c.shared_inter, dtype = c.dtype),
         after = rmsnorm(c.hidden, eps = c.norm_eps),
     )
 
@@ -397,7 +386,7 @@ def latent_moe(c):
 def closed_mlp(c):
     """A dense layer's SwiGLU MLP and the norm that closes it."""
     s = struct(
-        mlp = swiglu(c.hidden, c.dense_inter, group = "proj"),
+        mlp = swiglu(c.hidden, c.dense_inter, dtype = c.dtype),
         after = rmsnorm(c.hidden, eps = c.norm_eps),
     )
 
@@ -436,10 +425,10 @@ def engram_memory(c, l):
     heads = (c.engram_ngram - 1) * c.engram_heads
     s = struct(
         # A few rows a token, gathered where the table is held.
-        table = embed(hashes.rows, hd, group = "table"),
+        table = embed(hashes.rows, hd),
         row_norm = weight([heads, hd]),
-        value = linear(heads * hd, c.hidden, group = "proj", bias = True),
-        key = linear(heads * hd, c.streams * c.hidden, group = "proj", bias = True),
+        value = linear(heads * hd, c.hidden, bias = True, dtype = c.dtype),
+        key = linear(heads * hd, c.streams * c.hidden, bias = True, dtype = c.dtype),
         key_norm = weight([c.streams, c.hidden]),
         query_norm = weight([c.streams, c.hidden]),
         gamma = weight([c.hidden]),
@@ -484,7 +473,7 @@ def decoder_layer(l, c, kv, keys):
             c = amended(c, heads = c.window_heads, theta = c.window_theta)
     else:
         ix = indexer(c, keys) if keys != None else None
-        mlp = swiglu(c.hidden, c.dense_inter, group = "proj") if l < c.dense_layers else hy4_moe(c, "experts")
+        mlp = swiglu(c.hidden, c.dense_inter, dtype = c.dtype) if l < c.dense_layers else hy4_moe(c)
     s = struct(
         engram = engram_memory(c, l) if l in (c.engram_layers or []) else None,
         attn_mix = hc_mix(c),
@@ -520,11 +509,10 @@ def mtp_drafter(c, kv, keys):
     return mtp(
         c,
         attention(c, kv, ix = indexer(c, keys)),
-        hy4_moe(c, "draft_experts"),
+        hy4_moe(c),
         norm,
         attend = attend,
         picks = 1,
-        group = "fusion",
     )
 
 # The block drafter (DFly 2.1): the anchor token and masks through a few
@@ -556,14 +544,14 @@ def block_dfly(c, d):
     s = struct(
         fuse_token = norm(),
         fuse_row = norm(),
-        fuse = linear(2 * c.hidden, c.hidden, group = "fusion"),
+        fuse = linear(2 * c.hidden, c.hidden),
         gates = [weight([c.hidden]) for _ in range(3)],
         layers = [
             struct(
                 attn_norm = norm(),
                 attn = attention(c, None),
                 mlp_norm = norm(),
-                mlp = swiglu(c.hidden, d.inter, group = "proj"),
+                mlp = swiglu(c.hidden, d.inter, dtype = c.dtype),
             )
             for _ in d.targets
         ],
@@ -571,10 +559,10 @@ def block_dfly(c, d):
         # The correction of a row's logits.
         fix_row = norm(),
         fix_token = norm(),
-        fix_gate = linear(2 * c.hidden, c.hidden, group = "fusion"),
-        fix_up = linear(2 * c.hidden, c.hidden, group = "fusion"),
-        fix_down = linear(c.hidden, d.rank, group = "fusion"),
-        fix_out = linear(d.rank, c.vocab, group = "fusion"),
+        fix_gate = linear(2 * c.hidden, c.hidden),
+        fix_up = linear(2 * c.hidden, c.hidden),
+        fix_down = linear(c.hidden, d.rank),
+        fix_out = linear(d.rank, c.vocab),
         fix_scale = weight([d.block]),
         held = state([tokens, 2, held_heads, hd], dtype.bf16),
     )
@@ -665,13 +653,13 @@ def vision_block(v):
     hd = th // v.heads
     s = struct(
         norm1 = layernorm(th, eps = v.eps),
-        q_proj = linear(th, th, bias = True, group = "tower"),
-        k_proj = linear(th, th, bias = True, group = "tower"),
-        v_proj = linear(th, th, bias = True, group = "tower"),
-        o_proj = linear(th, th, bias = True, group = "tower"),
+        q_proj = linear(th, th, bias = True),
+        k_proj = linear(th, th, bias = True),
+        v_proj = linear(th, th, bias = True),
+        o_proj = linear(th, th, bias = True),
         norm2 = layernorm(th, eps = v.eps),
-        fc1 = linear(th, v.inter, bias = True, group = "tower"),
-        fc2 = linear(v.inter, th, bias = True, group = "tower"),
+        fc1 = linear(th, v.inter, bias = True),
+        fc2 = linear(v.inter, th, bias = True),
     )
 
     def forward(s, y, segments):
@@ -707,12 +695,12 @@ def vision_tower(v, out):
     patch_width = 3 * v.patch * v.patch
     merged = v.merge * v.merge * th
     s = struct(
-        patch_embed = linear(patch_width, th, bias = True, group = "tower"),
+        patch_embed = linear(patch_width, th, bias = True),
         pos_embed = weight([v.grid_side * v.grid_side, th]),
         blocks = [vision_block(v) for _ in range(v.depth)],
         norm = rmsnorm(th, eps = v.eps),
-        fc1 = linear(merged, merged, bias = True, group = "tower"),
-        fc2 = linear(merged, out, bias = True, group = "tower"),
+        fc1 = linear(merged, merged, bias = True),
+        fc2 = linear(merged, out, bias = True),
         newline = weight([out]),
     )
 
@@ -753,8 +741,8 @@ def hunyuan4(c):
 
     remembers = [l for l in c.engram_layers or [] if l < c.layers]
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "dense"),
-        head = linear(c.hidden, c.vocab, group = "dense"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         hc_head = hc_head(c),
         layers = [decoder_layer(l, c, latent(), index_keys() if ranks(l) else None) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
@@ -827,27 +815,6 @@ def hunyuan4(c):
     if blocks:
         draft = {"block": {"rows": c.dfly.block, "mask_token": c.dfly.mask_token, "proposals_from": 0}}
 
-    # Imported to `target`, each by its recipe: the
-    # router and the draft head's input projections at the compute dtype;
-    # under MXFP8 (the FP8 release as it ships) the `dense` group too; the
-    # routed experts at what `c.experts_under` states for the target, if it
-    # does (Hy4-preview's 2-bit experts under 4-bit codes).
-    def precisions(target):
-        held = compute(target)
-        laid = {"router": held}
-        if remembers:
-            laid["table"] = held
-        if c.vision != None:
-            laid["tower"] = held
-        if drafts or blocks:
-            laid["fusion"] = held
-        if target == dtype.mxfp8:
-            laid["dense"] = held
-        experts = getattr(c, "experts_under", {}).get(target)
-        if experts != None:
-            laid["experts"] = experts
-        return laid
-
     return program(
         s,
         forward,
@@ -858,21 +825,17 @@ def hunyuan4(c):
             if held
         },
         media = {"vision": image(c.vision)} if c.vision != None else {},
-        precisions = precisions,
         # Whether it takes pictures: a program built without its tower takes
         # none.
         meta = published(c, dict({"draft": draft} if draft else {}, vision = c.vision != None)),
-        # Over MXFP8, e4m3 activations in blocks of 32, as the FP8 release's config
-        # states.
-        acts = [dtype.mxfp8a8g32],
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Tencent Hy4-preview (tencent/Hy4-preview): 78 layers of gated latent
     # attention over four hyper-connected streams; one dense layer, then 256
-    # routed experts, eight a token, beside a shared one; its MTP draft head the
-    # part `mtp`. Imported to 4-bit codes, its routed experts are 2-bit ones.
+    # routed experts, eight a token, beside a shared one; its MTP draft head
+    # the part `mtp`.
     "preview": struct(
         drafters = ["mtp"],
         layers = 78,
@@ -902,7 +865,6 @@ SIZES = {
         scaling = 2.827,
         swiglu_limit = 10.0,
         norm_eps = 1e-5,
-        experts_under = {dtype.u4g64: dtype.u2g64},
         interleaved = False,
         closes = False,
         engram_layers = None,
@@ -979,12 +941,12 @@ SIZES = {
 # (`generation_config.json`).
 SAMPLING = {"temperature": 0.9}
 
-def config(size = "preview", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
+def config(size = "preview", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     stated = {"experts": experts} if experts != None else {}
-    c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, **stated)
+    c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, sampling = SAMPLING, **stated)
     if drafter != None and drafter not in c.drafters:
         fail("Hy4 `{}` drafts by {}, not `{}`".format(size, c.drafters, drafter))
     if not vision:
@@ -997,7 +959,7 @@ def config(size = "preview", drafter = None, layers = None, experts = None, visi
         c = amended(c, dfly = amended(c.dfly, targets = c.dfly_targets))
     return c
 
-def model(size = "preview", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
+def model(size = "preview", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None, **overrides):
     """Hy4 of the size `size` names (`SIZES`), with its MTP draft head where
     `drafter` names it (`"mtp"`), none where it names none; `layers` deep
     and `experts` routed experts wide where they are given (a miniature
@@ -1005,4 +967,4 @@ def model(size = "preview", drafter = None, layers = None, experts = None, visio
     layers = 6, experts = 16`), with the tower of a size that has one unless
     `vision` is false; its latent rows at the dtype `kv_dtype`
     names (`"e4m3"`), the deployment's where none."""
-    return hunyuan4(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, **overrides))
+    return hunyuan4(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, dtype = dtype, **overrides))

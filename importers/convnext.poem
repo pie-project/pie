@@ -95,3 +95,13 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, ""),
         ),
     ]
+
+def precisions(target, m):
+    """What of the family is stored otherwise than an import stores it."""
+    # A width the codes' groups of 64 do not tile stays as it is.
+    dims = config(**m.args).dims
+    return {
+        "backbone.stages.{}.**".format(i): compute(target)
+        for i, dim in enumerate(dims)
+        if dim % 64 != 0
+    }

@@ -7,11 +7,6 @@
 # `"embeddings"` at the rows read out. Where the release states
 # `token_dropout`, its embeddings are rescaled by each lane's masked share
 # (`drop_masked`).
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection of the encoder; `table` the token table and
-# `head` the masked-LM head's dense, at the compute dtype whatever an
-# import's target.
 
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
@@ -33,10 +28,10 @@ def bidirectional_attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        k = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        v = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        o = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        q = linear(c.hidden, c.hidden, bias = True),
+        k = linear(c.hidden, c.hidden, bias = True),
+        v = linear(c.hidden, c.hidden, bias = True),
+        o = linear(c.hidden, c.hidden, bias = True),
     )
 
     def forward(s, x, g, positions):
@@ -55,11 +50,11 @@ def bidirectional_attention(c):
 
 def encoder_layer(c):
     s = struct(
-        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        attn_norm = layernorm(c.hidden, eps = c.eps),
         attn = bidirectional_attention(c),
-        ffn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
-        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
+        ffn_norm = layernorm(c.hidden, eps = c.eps),
+        fc1 = linear(c.hidden, c.inter, bias = True),
+        fc2 = linear(c.inter, c.hidden, bias = True),
     )
 
     def forward(s, y, g, positions):
@@ -93,8 +88,8 @@ def drop_masked(y, ids, inputs):
 
 def mlm_head(c):
     s = struct(
-        dense = linear(c.hidden, c.hidden, bias = True, group = "head"),
-        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        dense = linear(c.hidden, c.hidden, bias = True),
+        norm = layernorm(c.hidden, eps = c.eps),
         bias = weight([c.vocab]),
     )
 
@@ -108,9 +103,9 @@ def esm2(c, layers = None):
     """The ESM-2 model of dimensions `c`, `layers` deep (`c.layers` if none)."""
     layers = layers or c.layers
     s = struct(
-        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        word_embed = embed(c.vocab, c.hidden),
         layers = [encoder_layer(c) for _ in range(layers)],
-        final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        final_norm = layernorm(c.hidden, eps = c.eps),
         lm_head = mlm_head(c),
         tokenizer = TOKENIZER,
     )
@@ -129,10 +124,7 @@ def esm2(c, layers = None):
         output("logits", s.lm_head(x, s.word_embed))
         output("embeddings", x)
 
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target)}
-
-    return program(s, forward, precisions = precisions)
+    return program(s, forward)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

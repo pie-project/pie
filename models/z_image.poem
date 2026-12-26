@@ -1,20 +1,17 @@
 # Z-Image as a program: `def model(size, kv_dtype)` is the program its
 # arguments name (`-a size=turbo`), `z_image(c)` the model of dimensions `c`;
 # `tap`, for tests alone, reads the denoiser out at the value it names. The
-# single-stream Z-Image DiT, with its Qwen3 4B text encoder and its FLUX
-# VAE. Its readings: `text`, `denoise`, `vae.decode`, `vae.encode` and
-# `schedule`, the flow schedule it samples under (Z-Image Turbo's
-# eight sigmas at its shift, resampled to the steps asked). Its DiT's and
-# text encoder's projections and table are the group `proj`, held at the
-# deployment's precision; the pad tokens' one-column tables, the group `pad`,
-# compute; the VAE states its own dtypes. `importers/z_image.poem` reads a
+# single-stream Z-Image DiT, with its Qwen3 4B text encoder and its FLUX VAE.
+# Its readings: `text`, `denoise`, `vae.decode`, `vae.encode` and `schedule`,
+# the flow schedule it samples under (Z-Image Turbo's eight sigmas at its
+# shift, resampled to the steps asked). `importers/z_image.poem` reads a
 # release onto it.
 
 load("./lib/elemwise.poem", "add_bias", "clamp", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "default_voxels", "sized", "published")
+load("./lib/sizes.poem", "dtype_named", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
@@ -107,14 +104,14 @@ def qwen3_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, kv_dtype
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, q_heads * head_dim, group = "proj"),
-        k = linear(hidden, kv_heads * head_dim, group = "proj"),
-        v = linear(hidden, kv_heads * head_dim, group = "proj"),
-        o = linear(q_heads * head_dim, hidden, group = "proj"),
+        q = linear(hidden, q_heads * head_dim),
+        k = linear(hidden, kv_heads * head_dim),
+        v = linear(hidden, kv_heads * head_dim),
+        o = linear(q_heads * head_dim, hidden),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
         mlp_norm = rmsnorm(hidden, eps = eps),
-        mlp = swiglu(hidden, inter, group = "proj"),
+        mlp = swiglu(hidden, inter),
         kv = state([tokens, 2, kv_heads, head_dim], kv_dtype),
     )
 
@@ -134,7 +131,7 @@ def qwen3_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, kv_dtype
 
 def qwen3_encoder(c, kv):
     s = struct(
-        embed = embed(c.te_vocab, c.te_hidden, group = "proj"),
+        embed = embed(c.te_vocab, c.te_hidden),
         layers = [
             qwen3_layer(
                 c.te_hidden,
@@ -168,12 +165,12 @@ def dit_attention(c):
     dim, hd = c.dim, c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(dim, dim, group = "proj"),
-        k = linear(dim, dim, group = "proj"),
-        v = linear(dim, dim, group = "proj"),
+        q = linear(dim, dim),
+        k = linear(dim, dim),
+        v = linear(dim, dim),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
-        out = linear(dim, dim, group = "proj"),
+        out = linear(dim, dim),
     )
 
     def forward(s, h, g, at):
@@ -204,13 +201,13 @@ def dit_attention(c):
 def dit_block(c, modulated):
     dim, inter = c.dim, c.inter
     s = struct(
-        ada = linear(c.adaln_dim, 4 * dim, group = "proj", bias = True) if modulated else None,
+        ada = linear(c.adaln_dim, 4 * dim, bias = True) if modulated else None,
         attn_norm1 = rmsnorm(dim, eps = c.eps),
         attn_norm2 = rmsnorm(dim, eps = c.eps),
         ffn_norm1 = rmsnorm(dim, eps = c.eps),
         ffn_norm2 = rmsnorm(dim, eps = c.eps),
         attn = dit_attention(c),
-        mlp = swiglu(dim, inter, group = "proj"),
+        mlp = swiglu(dim, inter),
     )
 
     def forward(s, x, mods, g, tap):
@@ -256,13 +253,13 @@ def denoiser(c, tap):
     patch_box = [1, c.patch, c.patch]
     padded_rows = multiple_of(32)
     s = struct(
-        x_embed = linear(patch_features, dim, group = "proj", bias = True),
+        x_embed = linear(patch_features, dim, bias = True),
         cap_norm = rmsnorm(c.cap_width, eps = c.eps),
-        cap_embed = linear(c.cap_width, dim, group = "proj", bias = True),
-        cap_pad_mod = linear(1, 2 * dim, group = "pad"),
-        x_pad_mod = linear(1, 2 * dim, group = "pad"),
-        t_mlp0 = linear(c.t_freq_dim, c.t_mid, group = "proj", bias = True),
-        t_mlp1 = linear(c.t_mid, c.adaln_dim, group = "proj", bias = True),
+        cap_embed = linear(c.cap_width, dim, bias = True),
+        cap_pad_mod = linear(1, 2 * dim),
+        x_pad_mod = linear(1, 2 * dim),
+        t_mlp0 = linear(c.t_freq_dim, c.t_mid, bias = True),
+        t_mlp1 = linear(c.t_mid, c.adaln_dim, bias = True),
         t_flip = weight([1], dtype.f32, values = [c.t_flip]),
         one = weight([1], dtype.f32, values = [1.0]),
         # Every rope position is offset by the origin 1 down the time axis.
@@ -270,9 +267,9 @@ def denoiser(c, tap):
         noise_refiner = [dit_block(c, True) for _ in range(c.refiner_layers)],
         context_refiner = [dit_block(c, False) for _ in range(c.refiner_layers)],
         layers = [dit_block(c, True) for _ in range(c.joint_layers)],
-        final_ada = linear(c.adaln_dim, dim, group = "proj", bias = True),
+        final_ada = linear(c.adaln_dim, dim, bias = True),
         final_norm = layernorm(eps = c.final_ln_eps),
-        final_linear = linear(dim, patch_features, group = "proj", bias = True),
+        final_linear = linear(dim, patch_features, bias = True),
     )
 
     def forward(s, arm):
@@ -447,8 +444,6 @@ def z_image(c, tap = "", kv = dtype.bf16):
     return program(
         s,
         forward,
-        # The pad tokens' one-column tables compute: no target's groups span them.
-        precisions = lambda target: {"pad": compute(target)},
         meta = published(c, {
             # Its release cuts the prompt at 512 tokens (diffusers@64e6f041
             # pipelines/z_image/pipeline_z_image.py:207, :229-235) and pads
@@ -577,4 +572,4 @@ def config(size = "turbo", kv_dtype = None, **overrides):
 def model(size = "turbo", kv_dtype = None, **overrides):
     """Z-Image of the size `size` names (`SIZES`), its text encoder's kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return z_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return z_image(config(size = size, **overrides), kv = dtype_named(kv_dtype or "bf16"))

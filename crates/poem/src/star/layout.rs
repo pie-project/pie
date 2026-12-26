@@ -8,6 +8,7 @@ use starlark::environment::GlobalsBuilder;
 use starlark::values::float::UnpackFloat;
 use starlark::values::list::ListRef;
 use starlark::values::list::UnpackList;
+use starlark::values::none::NoneOr;
 use starlark::values::structs::AllocStruct;
 use starlark::values::tuple::UnpackTuple;
 use starlark::values::{Heap, Value};
@@ -21,41 +22,14 @@ thread_local! {
     /// The dtype the deployment whose layout runs computes in: its first
     /// stated dtype's (`compute`), a weight's where it states none.
     pub(crate) static COMPUTE: Cell<Option<Dtype>> = const { Cell::new(None) };
-    /// The precision each leaf weight that states none is held at, by its
-    /// name: a program's, as its deployment states it.
+    /// What each leaf weight is stored at, by its name; one not named is
+    /// stored plain.
     pub(crate) static PRECISIONS: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
-    /// The precision each group of weights quantizes its activations to,
-    /// by the group's name: a program's, as its deployment states it.
-    pub(crate) static ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
-    /// The quantization of the activations each group of weights reads, by
-    /// the group's name, as the model computes over what its checkpoint
-    /// stores (`program(..., acts = ...)`), where no `act` knob is given.
-    pub(crate) static FACT_ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
-    /// The weights whose activations' quantization is `FACT_ACT`'s, by
-    /// name: a product reading one at its own dtype (a head) reads it so.
-    pub(crate) static FACT_ACTED: std::cell::RefCell<std::collections::BTreeSet<String>> =
-        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
-    /// The dtype a deployment imports its weights to, where it states one: a
-    /// leaf weight stating no dtype, none named by `PRECISIONS`, its group's
-    /// by `POLICY`, is held at it.
-    pub(crate) static TARGET: Cell<Option<Dtype>> = const { Cell::new(None) };
-    /// The precision each group of weights is held at under `TARGET`, as the
-    /// model's `precisions(target)` states it.
-    pub(crate) static POLICY: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     /// The factor the deployment stretches its model's rope by (YaRN), and
     /// whether a rope the model states took it (`stretched(native)`).
     pub(crate) static STRETCH: Cell<Option<u32>> = const { Cell::new(None) };
     pub(crate) static STRETCHED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Whether the weight `name`'s activations' quantization is the one its
-/// model states of what it stores, not a knob's.
-pub(crate) fn of_fact(name: &str) -> bool {
-    FACT_ACTED.with(|a| a.borrow().contains(name))
 }
 
 #[starlark_module]
@@ -185,16 +159,26 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
     }
 
     /// The bits each element of a bank stored as `dtype` is coded in (`4`
-    /// for `u4g64` or `nvfp4`, `16` for `bf16`), its scales not counted.
+    /// for `u4g64` or `nvfp4`, `16` for `bf16`), its scales not counted; a
+    /// code of a fraction of a bit more counts it whole (`2` for `ptq1_0`).
     fn bits<'v>(#[starlark(require = pos)] dtype: Value<'v>) -> anyhow::Result<i32> {
-        Ok(precision(dtype)?.dtype.bits() as i32)
+        let dtype = precision(dtype)?.dtype;
+        let (bits, elements) = (dtype.repr().code().rate())
+            .ok_or_else(|| anyhow::anyhow!("`{dtype}` codes its elements by a table"))?;
+        Ok(bits.div_ceil(elements) as i32)
     }
 
-    /// The dtype a bank stored as `dtype` computes in.
-    fn compute<'v>(#[starlark(require = pos)] dtype: Value<'v>) -> anyhow::Result<DtypeValue> {
+    /// The dtype a bank stored as `dtype` computes in; `None` of `None`, the
+    /// target of an import that keeps what its release stores.
+    fn compute<'v>(
+        #[starlark(require = pos)] dtype: Value<'v>,
+    ) -> anyhow::Result<NoneOr<DtypeValue>> {
+        if dtype.is_none() {
+            return Ok(NoneOr::None);
+        }
         let stated = precision(dtype)?;
         crate::compute_dtype(stated.dtype)
-            .map(DtypeValue)
+            .map(|dtype| NoneOr::Other(DtypeValue(dtype)))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "`{}` is no representation a bank is stored in",

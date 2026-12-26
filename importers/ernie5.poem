@@ -139,3 +139,18 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    # Under MXFP4 the experts alone take it, as released.
+    dense = compute(target) if target == dtype.mxfp4 else target
+    return {
+        "layers.*.attn.**": dense,
+        "layers.*.mlp.**": dense,
+        "layers.*.attn.compressor.**": compute(target),
+        "layers.*.attn.indexer.k_proj": compute(target),
+        "layers.*.attn.indexer.weights_proj": compute(target),
+        "layers.*.attn.kv_b_proj": dtype.bf16,
+        "layers.*.attn.o_down": dtype.bf16,
+        "layers.*.mlp.router*": compute(target),
+    }

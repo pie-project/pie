@@ -163,7 +163,7 @@ fn every_rank_lands_of_a_joined_artifact_what_it_lands_of_the_legs() {
 /// where they lie.
 #[test]
 fn a_join_of_mixed_formats_is_read_as_it_lies() {
-    let mix = format!("{QWEN}-bf16-u4g32-u8g64-kv-bf16@proj=u4g32,.attn.v=u8g64");
+    let mix = format!("{QWEN}-bf16-u4g32-u8g64-kv-bf16@layers.**=u4g32,layers.*.attn.v=u8g64");
     let made = deployment(&mix);
     let s = made.program();
     let joins = made.stored_joins();

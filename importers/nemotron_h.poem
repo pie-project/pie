@@ -128,3 +128,16 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_release(b, s, c, True),
         ),
     ]
+
+def precisions(target, m):
+    """What of the family is stored otherwise than an import stores it."""
+    c = config(**m.args)
+    rules = {"embed": target, "head": target, "layers.*.moe.router": dtype.bf16}
+    # Nano's release quantizes neither its attention nor the Mamba-2 ahead of
+    # each, nor its table; its 4-bit conversions quantize them all.
+    if c.experts > 0 and getattr(c, "latent", None) == None and target != dtype.u4g64:
+        rules.update({"embed": compute(target), "head": compute(target)})
+        for l in range(c.layers):
+            if "*" in c.pattern[l:l + 2]:
+                rules["layers.{}.**".format(l)] = compute(target)
+    return rules

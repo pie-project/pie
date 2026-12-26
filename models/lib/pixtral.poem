@@ -31,12 +31,12 @@ def pixtral_block(t):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = rmsnorm(th, eps = t.norm_eps),
-        q = linear(th, t.heads * hd, group = "tower"),
-        k = linear(th, t.heads * hd, group = "tower"),
-        v = linear(th, t.heads * hd, group = "tower"),
-        o = linear(t.heads * hd, th, group = "tower"),
+        q = linear(th, t.heads * hd),
+        k = linear(th, t.heads * hd),
+        v = linear(th, t.heads * hd),
+        o = linear(t.heads * hd, th),
         ffn_norm = rmsnorm(th, eps = t.norm_eps),
-        mlp = swiglu(th, t.inter, group = "tower"),
+        mlp = swiglu(th, t.inter),
     )
 
     def forward(s, y, at):
@@ -63,13 +63,13 @@ def vision_tower(c, t):
     patch_width = 3 * t.patch * t.patch
     merged_width = t.merge * t.merge * th
     s = struct(
-        patch_conv = linear(patch_width, th, group = "tower"),
+        patch_conv = linear(patch_width, th),
         ln_pre = rmsnorm(th, eps = t.norm_eps),
         blocks = [pixtral_block(t) for _ in range(t.depth)],
         proj_norm = rmsnorm(th, eps = c.norm_eps),
-        merger = linear(merged_width, th, group = "tower"),
-        linear_1 = linear(th, c.hidden, group = "tower"),
-        linear_2 = linear(c.hidden, c.hidden, group = "tower"),
+        merger = linear(merged_width, th),
+        linear_1 = linear(th, c.hidden),
+        linear_2 = linear(c.hidden, c.hidden),
     )
 
     def forward(s, inputs):

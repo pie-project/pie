@@ -14,10 +14,6 @@
 # scores of the alignment vocabulary (`words`, a CTC head over one of its
 # layers), and each log-mel frame's row of another (`near`), which `align`
 # reads beside the log-mel to score a word's start and end at every frame.
-#
-# The projections are the group `proj`; the subsampler's and the encoder's
-# own projections, the token table and the alignment heads `dense`, which an
-# import to a quantized target keeps at the compute dtype.
 
 load("./cohere_transcribe.poem", "LANGUAGES", "NAMES", _FIRST_SPECIALS = "SPECIALS")
 load("./lib/attn.poem", "attend_memory", "memory_rows")
@@ -44,17 +40,17 @@ def encoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm_ff1 = rmsnorm(dim, eps = c.eps),
-        ff1 = swiglu(dim, c.enc_ffn, bias = True, group = "proj"),
+        ff1 = swiglu(dim, c.enc_ffn, bias = True),
         norm_attn = rmsnorm(dim, eps = c.eps),
-        q = linear(dim, dim, group = "proj"),
-        k = linear(dim, dim, group = "proj"),
-        v = linear(dim, dim, group = "proj"),
+        q = linear(dim, dim),
+        k = linear(dim, dim),
+        v = linear(dim, dim),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
-        out = linear(dim, dim, bias = True, group = "proj"),
+        out = linear(dim, dim, bias = True),
         conv = conformer_conv(dim, c.conv_kernel, c.eps, True, "batch", False, before = rmsnorm),
         norm_ff2 = rmsnorm(dim, eps = c.eps),
-        ff2 = swiglu(dim, c.enc_ffn, bias = True, group = "proj"),
+        ff2 = swiglu(dim, c.enc_ffn, bias = True),
     )
 
     def forward(s, y, clip):
@@ -83,11 +79,11 @@ def encoder(c):
     s = struct(
         layers = [encoder_layer(c) for _ in range(c.enc_layers)],
         norm = rmsnorm(c.enc_dim, eps = c.eps),
-        proj = linear(c.enc_dim, c.dec_dim, group = "dense"),
-        words = linear(c.enc_dim, c.align_classes, bias = True, group = "dense"),
+        proj = linear(c.enc_dim, c.dec_dim),
+        words = linear(c.enc_dim, c.align_classes, bias = True),
         # A row's frames' rows side by side: one projection's, each frame's
         # offset its bias.
-        near = linear(c.enc_dim, c.align_dim, bias = True, group = "dense"),
+        near = linear(c.enc_dim, c.align_dim, bias = True),
         near_at = weight([SPAN * c.align_dim]),
     )
 
@@ -119,7 +115,7 @@ def edge_block(c, dilation):
     s = struct(
         norm = group_norm(dim, 1, 1e-5),
         conv = conv3d(dim, dim, taps, bias = dtype.f32),
-        out = linear(dim, dim, bias = True, group = "dense"),
+        out = linear(dim, dim, bias = True),
     )
 
     def forward(s, x, grid):
@@ -136,7 +132,7 @@ def edges(c):
     s = struct(
         mel = conv3d(c.mels, dim, taps, bias = dtype.f32),
         blocks = [edge_block(c, d) for d in c.align_dilations],
-        out = linear(dim, 2, bias = True, group = "dense"),
+        out = linear(dim, 2, bias = True),
     )
 
     def forward(s, mel, arm):
@@ -158,10 +154,10 @@ def decoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         self_norm = rmsnorm(dim, eps = c.eps),
-        self_q = linear(dim, wide, group = "proj"),
-        self_k = linear(dim, c.kv_heads * hd, group = "proj"),
-        self_v = linear(dim, c.kv_heads * hd, group = "proj"),
-        self_o = linear(wide, dim, group = "proj"),
+        self_q = linear(dim, wide),
+        self_k = linear(dim, c.kv_heads * hd),
+        self_v = linear(dim, c.kv_heads * hd),
+        self_o = linear(wide, dim),
         self_q_norm = rmsnorm_head(hd, eps = c.eps),
         self_k_norm = rmsnorm_head(hd, eps = c.eps),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
@@ -169,14 +165,14 @@ def decoder_layer(c):
         # than the tokens' own, so a kv of their own at the same slots.
         xkv = state([tokens, 2, c.dec_heads, hd], getattr(c, "kv", None)),
         cross_norm = rmsnorm(dim, eps = c.eps),
-        cross_q = linear(dim, wide, group = "proj"),
-        cross_k = linear(dim, wide, group = "proj"),
-        cross_v = linear(dim, wide, group = "proj"),
-        cross_o = linear(wide, dim, group = "proj"),
+        cross_q = linear(dim, wide),
+        cross_k = linear(dim, wide),
+        cross_v = linear(dim, wide),
+        cross_o = linear(wide, dim),
         cross_q_norm = rmsnorm_head(hd, eps = c.eps),
         cross_k_norm = rmsnorm_head(hd, eps = c.eps),
         ffn_norm = rmsnorm(dim, eps = c.eps),
-        ffn = swiglu(dim, c.dec_ffn, group = "proj"),
+        ffn = swiglu(dim, c.dec_ffn),
     )
 
     def forward(s, y, dec_arm, mem_arm, positions, mem, first, last):
@@ -200,7 +196,7 @@ def decoder_layer(c):
 
 def decoder(c):
     s = struct(
-        tok_embed = embed(c.vocab, c.dec_dim, group = "dense"),
+        tok_embed = embed(c.vocab, c.dec_dim),
         layers = [decoder_layer(c) for _ in range(c.dec_layers)],
         norm = rmsnorm(c.dec_dim, eps = c.eps),
     )
@@ -239,9 +235,6 @@ def cohere_transcribe2(c):
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
         s.edges(reading("align.mel"), reading("align"))
-
-    def precisions(target):
-        return {"dense": compute(target)}
 
     # The release's `chat_template.jinja`, past the decoder's start: the
     # piece of a lone space, which no text encodes to, so its id.
@@ -283,7 +276,7 @@ def cohere_transcribe2(c):
             "shortest": 6,
         },
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

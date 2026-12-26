@@ -6,8 +6,7 @@
 # transformer over the song's latent frames, one a music token; `vae.decode`,
 # a convolutional decoder over time and frequency whose bins the host's
 # inverse STFT turns into 48 kHz stereo; and `schedule`. Its meta states the
-# prompts, the draws and the lengths of its release (`song`). The trunks'
-# projections state no dtype: the deployment's precisions hold them.
+# prompts, the draws and the lengths of its release (`song`).
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
@@ -128,7 +127,7 @@ def composer(c):
     first, last = c.loop
     visits = list(range(first)) + list(range(first, last)) * c.depth + list(range(last, c.layers))
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [layer(c, l) for l in range(c.layers)],
         boundary = loop_boundary(c),
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
@@ -155,7 +154,7 @@ def composer(c):
 
 def encoder(c):
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [layer(c, l) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         states = [held(c, l) for l in range(c.layers)],
@@ -408,7 +407,7 @@ def decoder(c):
 
 def ace_music(c):
     """The model of dimensions `c`."""
-    trunk = lambda t: amended(c.trunk, kv = getattr(c, "kv", None), **t)
+    trunk = lambda t: amended(c.trunk, dtype = c.dtype, experts_dtype = c.experts_dtype, kv = getattr(c, "kv", None), **t)
     d = c.decoder
     s = struct(
         composer = composer(trunk(c.composer)),
@@ -431,14 +430,9 @@ def ace_music(c):
         s.dit(reading("denoise"))
         s.decoder(reading("vae.decode"))
 
-    def precisions(target):
-        held = compute(target) if target in [dtype.e4m3tile128, dtype.e4m3tile128a8] else target
-        return {"table": held, "ba": held}
-
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c, {
             "latent": {
                 "channels": d.latent_dim,

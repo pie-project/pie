@@ -497,3 +497,13 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_gguf(b, s, c),
         ),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    scores = dtype.u8g64 if target == dtype.u4g64 else target
+    return {
+        "embed": target,
+        "head": target,
+        "layers.*.mlp.router": scores,
+        "layers.*.mlp.shared_gate": scores,
+    }

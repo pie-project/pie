@@ -65,3 +65,11 @@ def checkpoints(b, s, m):
         ),
         gguf("llama", lambda b, s: read_decoder(b, s, plain, heads = [c.q_heads, c.kv_heads]), states = states),
     ]
+
+def precisions(target, _m):
+    """What of the family is stored otherwise than an import stores it."""
+    ends = compute(target) if target == dtype.nvfp4 else target
+    return {
+        "embed": ends,
+        "head": ends,
+    }
