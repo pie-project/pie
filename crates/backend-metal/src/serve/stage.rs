@@ -3132,7 +3132,7 @@ impl Shell {
             let run = run.with_tp_rank(self.tp_rank);
             let mut run = run
                 .with_regions(self.compiled.template())
-                .with_packing_rowed(&self.packing_rowed);
+                .with_laid(&self.laid);
             // Every configure the walk misses (each shape a fire meets
             // first) shares one evaluator, made at the first.
             poem::star::pattern::configure_scope(|| {

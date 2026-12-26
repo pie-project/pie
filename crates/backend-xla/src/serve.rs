@@ -34,7 +34,9 @@ use checkpoint::contract::ModelContract;
 use engine::fire::Masking;
 use poem_compiler::{Budget, Budgets, CompiledModel, FireRows, compile_axes};
 use poem_exec::feeds::classes_running;
-use poem_exec::fire::{At, Cursor, Filter, FireDescriptor, Lane as FireLane, compose_axes, walk};
+use poem_exec::fire::{
+    At, Cursor, Filter, FireDescriptor, Lane as FireLane, compose_axes, reach, walk,
+};
 use poem_ir::{Dtype, Trace, ValueId};
 
 use crate::device::Device;
@@ -547,12 +549,9 @@ pub struct Shell {
     gather_shapes: std::collections::BTreeSet<(u32, u32)>,
     /// The readout rings the load laid (`fixed_readouts`), by ring index.
     readout_specs: Vec<FixedReadout>,
-    /// Token-declared values on a readout-rowed path (`crate::rows`), and
-    /// a readout-rowed value that tells their rows.
-    readout_rowed: (std::sync::Arc<Vec<bool>>, Option<ValueId>),
-    /// Per value of the trace: a selection's packing table, or made of
-    /// them alone ([`poem_ir::packing_rowed`]).
-    packing_rowed: std::sync::Arc<Vec<bool>>,
+    /// How the trace's values lie by row, and a value of the rows read out,
+    /// telling how many a program lays.
+    laid: (std::sync::Arc<reach::Rows>, Option<ValueId>),
     /// Each readout output a lane may read every row of: the values its
     /// readout program reads (the final hidden rows), which a fire with
     /// prompt rows returns beside its planes (`crate::rows::readout_slice`).
@@ -1523,11 +1522,10 @@ impl Shell {
             nodes.sort_unstable();
             (entries, (nodes, covered))
         };
-        let readout_rowed = (
-            std::sync::Arc::new(crate::rows::readout_rowed(&boot.trace)),
+        let laid = (
+            std::sync::Arc::new(reach::Rows::of(&boot.trace)),
             crate::rows::readout_probe(&boot.trace),
         );
-        let packing_rowed = std::sync::Arc::new(poem_ir::packing_rowed(&boot.trace));
         let lane_classes = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &exports);
         let classes_where = |holds: fn(&poem_ir::LaneClass) -> bool| {
             let classes = lane_classes.classes.iter().enumerate();
@@ -1616,8 +1614,7 @@ impl Shell {
             gathers: std::collections::HashMap::new(),
             gather_shapes: std::collections::BTreeSet::new(),
             readout_specs: readout_specs.clone(),
-            readout_rowed,
-            packing_rowed,
+            laid,
             readout_entries,
             readout_slice,
             readout_refused,
@@ -4052,28 +4049,16 @@ impl Shell {
         }
 
         // Each window's readouts (its lanes'), as the walk cuts them
-        // (`Run::readout_span`): a window short of every lane cuts its
+        // (`Run::read_out`): a window short of every lane cuts its
         // readout-rowed values to them, so they reach the text; a window over
         // all of them cuts nothing, whatever their count (a draft block's six
         // lanes or nine at one lane rung read out alike, one program).
-        let readout_spans: Vec<Option<(u32, u32)>> = windows
-            .all()
-            .iter()
-            .map(|w| {
-                let at = |lane: u32| {
-                    readout_indptr
-                        .get(lane as usize)
-                        .or(readout_indptr.last())
-                        .copied()
-                        .unwrap_or(0)
-                };
-                let (first, end) = (
-                    at(w.span.lane_offset),
-                    at(w.span.lane_offset + w.span.lanes),
-                );
-                let all = readout_indptr.last().copied().unwrap_or(0);
-                (first > 0 || end < all).then_some((first, end - first))
-            })
+        let read_out = reach::Readouts {
+            bounds: &readout_indptr,
+            every: u32::MAX,
+        };
+        let readout_spans: Vec<(u32, u32)> = (windows.all().iter())
+            .map(|w| read_out.of(w.tokens.lane_offset, w.tokens.lanes))
             .collect();
         let bindings = FireBindings {
             tokens: tokens_t,
@@ -5034,8 +5019,7 @@ impl Shell {
                 &windows,
                 &place,
             )
-            .with_readout_rowed(&self.readout_rowed)
-            .with_packing_rowed(&self.packing_rowed)
+            .with_laid(&self.laid)
             .with_streamed(self.fire_streamed.clone())
             .with_shard(self.shard_rank, self.shard_world, self.host_comm.is_some());
             let mut only = vec![false; self.trace.nodes.len()];
@@ -5321,8 +5305,7 @@ impl Shell {
             )
             .with_compressor(self.pools.compressors())
             .with_rs(rs)
-            .with_readout_rowed(&self.readout_rowed)
-            .with_packing_rowed(&self.packing_rowed)
+            .with_laid(&self.laid)
             .with_probes(self.probes.clone())
             .with_head_norms(Self::head_norms(&self.trace))
             .with_streamed(self.fire_streamed.clone())

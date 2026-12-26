@@ -8,7 +8,7 @@
 
 use crate::emit::Ctx;
 use crate::handle::{Bank, DecodePlan, KvPool, PrefillPlan, RaggedTensor, RecurrentPool, Tensor};
-use poem_exec::fire::At;
+use poem_exec::fire::{At, reach};
 use poem_ir::{Def, Dim, Dtype, GeomKind, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
 
 use crate::store::{CachePool, CacheTable};
@@ -230,13 +230,9 @@ pub struct Run<'c> {
     /// the projection landing one keeps the heads' sums of squares for it.
     head_norms: Vec<(ValueId, u32)>,
 
-    /// Token-declared values on a readout-rowed path, cut to the readout
-    /// rows (`crate::rows`), and a readout-rowed value telling them.
-    readout_rowed: (std::sync::Arc<Vec<bool>>, Option<ValueId>),
-
-    /// Per value: a selection's packing table, or made of them alone
-    /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
-    packing_rowed: std::sync::Arc<Vec<bool>>,
+    /// How the values lie by row, which a window cuts them by, and a value
+    /// of the rows read out, telling how many this program lays.
+    laid: (std::sync::Arc<reach::Rows>, Option<ValueId>),
 
     /// Index selections that list every key their rows see, and the ratio
     /// they were ranked at: the index pool's page bound holds no more keys
@@ -316,8 +312,7 @@ impl<'c> Run<'c> {
             probes: Vec::new(),
             probed: std::cell::RefCell::new(Vec::new()),
             head_norms: Vec::new(),
-            readout_rowed: (std::sync::Arc::new(Vec::new()), None),
-            packing_rowed: std::sync::Arc::new(Vec::new()),
+            laid: (std::sync::Arc::default(), None),
             full_selections: Vec::new(),
             appended: Vec::new(),
             group_routes: Vec::new(),
@@ -545,22 +540,10 @@ impl<'c> Run<'c> {
             .map(|e| e.1)
     }
 
-    /// Cuts the token-declared values of a readout-rowed path to the
-    /// fire's readout rows (see `crate::rows`).
+    /// How the trace's values lie by row, and a value of the rows read out.
     #[must_use]
-    pub fn with_readout_rowed(
-        mut self,
-        rowed: &(std::sync::Arc<Vec<bool>>, Option<ValueId>),
-    ) -> Self {
-        self.readout_rowed = (std::sync::Arc::clone(&rowed.0), rowed.1);
-        self
-    }
-
-    /// Leaves whole a selection's packing tables, and what is made of them
-    /// alone ([`poem_ir::packing_rowed`]).
-    #[must_use]
-    pub fn with_packing_rowed(mut self, rowed: &std::sync::Arc<Vec<bool>>) -> Self {
-        self.packing_rowed = std::sync::Arc::clone(rowed);
+    pub fn with_laid(mut self, laid: &(std::sync::Arc<reach::Rows>, Option<ValueId>)) -> Self {
+        self.laid = (std::sync::Arc::clone(&laid.0), laid.1);
         self
     }
 
@@ -723,61 +706,19 @@ impl<'c> Run<'c> {
     }
 
     fn cut(&self, id: ValueId, handle: Tensor) -> Tensor {
-        let at = id.0 as usize;
-        // A selection's packing tables are indexed by group, or by the
-        // selection's own lanes in packing order, never by the fire's lanes:
-        // a window's lane offset slices neither them nor what is made of
-        // them alone (a group's bounds scaled to a coarser grid).
-        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask))
-            || self.packing_rowed.get(at).copied().unwrap_or(false)
-        {
-            return handle;
+        match (self.laid.0).cut(self.values, id, self.window(), self.read_out()) {
+            Some((skip, keep)) => self.slice(handle, skip, keep),
+            None => handle,
         }
-        let Ty::Tensor { shape, .. } = &self.values[at].ty else {
-            return handle;
-        };
-        if self.readout_rowed.0.get(at).copied().unwrap_or(false)
-            && let Some(probe) = self.readout_rowed.1
-        {
-            let (first, readouts) = self.readout_span().unwrap_or((0, self.whole(probe).rows));
-            match shape.first() {
-                Some(Dim::Tokens) => return self.slice(handle, first, readouts),
-                Some(Dim::TokensTimes(k)) => {
-                    return self.slice(handle, first * k, readouts * k);
-                }
-                _ => {}
-            }
+    }
+
+    /// The fire's readouts; a window whose lanes hold every one cuts
+    /// nothing, whatever their count.
+    fn read_out(&self) -> reach::Readouts<'_> {
+        reach::Readouts {
+            bounds: &self.fire.readout_indptr,
+            every: (self.laid.1).map_or(u32::MAX, |probe| self.whole(probe).rows),
         }
-        let seated = self.window();
-        let window = seated.tokens;
-        let patch = seated.patch;
-        let voxel = seated.voxel;
-        let (skip, keep) = match shape.first() {
-            Some(Dim::Tokens) => (window.row_offset, window.rows),
-            Some(Dim::TokensTimes(k)) => (window.row_offset * k, window.rows * k),
-            Some(Dim::Lanes) => (window.lane_offset, window.lanes),
-            Some(Dim::LanesPlus(k)) => (window.lane_offset, window.lanes + k),
-            Some(Dim::Readouts) => match self.readout_span() {
-                Some(span) => span,
-                None => return handle,
-            },
-            Some(Dim::Const(_)) | None => return handle,
-            // A capturing fire is refused before a value of either is cut.
-            Some(Dim::Capturing | Dim::ContextTimes(_) | Dim::ContextPages) => return handle,
-            Some(Dim::Patches) => (patch.row_offset, patch.rows),
-            Some(Dim::Images) => (patch.lane_offset, patch.lanes),
-            Some(Dim::ImagesPlus(k)) => (patch.lane_offset, patch.lanes + k),
-            Some(Dim::Voxels) => (voxel.row_offset, voxel.rows),
-            Some(&Dim::VoxelsScaled(n, d)) => {
-                poem_ir::value::scaled_span(n, d, voxel.row_offset, voxel.rows)
-            }
-            Some(Dim::Clips) => (voxel.lane_offset, voxel.lanes),
-            Some(Dim::ClipsPlus(k)) => (voxel.lane_offset, voxel.lanes + k),
-            Some(&Dim::Ragged { num, den, .. }) => {
-                poem_ir::value::scaled_span(num, den, window.row_offset, window.rows)
-            }
-        };
-        self.slice(handle, skip, keep)
     }
 
     /// `mask`'s bits, or the fire's when a non-causal prefill states none.
@@ -789,28 +730,16 @@ impl<'c> Run<'c> {
         self.cut(id, self.whole(id))
     }
 
-    /// This window's readouts, `(first, count)` in the fire's, when its
-    /// lanes hold fewer than all of them; `None` when they hold every one.
-    fn readout_span(&self) -> Option<(u32, u32)> {
-        let indptr = &self.fire.readout_indptr;
-        let span = self.window().tokens;
-        let at = |lane: u32| {
-            indptr
-                .get(lane as usize)
-                .or(indptr.last())
-                .copied()
-                .unwrap_or(0)
-        };
-        let (first, end) = (at(span.lane_offset), at(span.lane_offset + span.lanes));
-        let all = indptr.last().copied().unwrap_or(0);
-        (first > 0 || end < all).then_some((first, end - first))
-    }
-
     /// The fire's readout rows this window's lanes read out.
     pub(crate) fn readouts(&self) -> Tensor {
         let rows = self.fire.readout_rows;
-        self.readout_span()
-            .map_or(rows, |(first, count)| self.slice(rows, first, count))
+        let read_out = reach::Readouts {
+            every: rows.rows,
+            ..self.read_out()
+        };
+        let span = self.window().tokens;
+        let (first, count) = read_out.of(span.lane_offset, span.lanes);
+        self.slice(rows, first, count)
     }
 
     /// Whether `id`'s rows are the fire's readouts rather than its tokens.
@@ -851,17 +780,9 @@ impl<'c> Run<'c> {
         self.tensor(id)
     }
 
-    /// The row `grid` addresses `rows`' row 0 at: the window's first row for the fire's
-    /// fire-wide grids, 0 for a grid an op derived.
+    /// The row `grid` addresses `rows`' first at ([`reach::grid_base`]).
     pub(crate) fn grid_base(&self, grid: ValueId, rows: ValueId) -> u32 {
-        if !matches!(
-            self.values[grid.0 as usize].def,
-            Def::Input(RuntimeInput::Grid | RuntimeInput::TokenGrid { .. })
-        ) {
-            return 0;
-        }
-        let at = |t: Tensor| self.handles.locate(t.buf).map_or(0, |(_, row)| row);
-        at(self.tensor(rows)).saturating_sub(at(self.whole(rows)))
+        reach::grid_base(self.values, grid, rows, self.window())
     }
 
     fn whole(&self, id: ValueId) -> Tensor {

@@ -364,7 +364,7 @@ impl Run<'_> {
                     self.ctx(),
                     self.tensor(*request_of_token),
                     &pool,
-                    last_page_len,
+                    poem_exec::fire::reach::ByFireLane::whole(last_page_len),
                     self.tensor(*ends),
                 )
             }

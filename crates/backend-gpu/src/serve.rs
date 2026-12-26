@@ -1532,12 +1532,8 @@ pub struct Shell<B: Serve> {
 
     pub handles: Handles<B>,
     trace: Trace,
-    /// Per value of `trace`: a selection's packing table, or made of them
-    /// alone ([`poem_ir::packing_rowed`]).
-    packing_rowed: Vec<bool>,
-    /// The values declared over tokens whose rows are those read out
-    /// ([`poem_ir::readout_rowed`]).
-    readout_rowed: Vec<bool>,
+    /// How `trace`'s values lie by row.
+    laid: poem_exec::fire::reach::Rows,
     compiled: CompiledModel,
 
     budgets: Budgets,
@@ -3793,8 +3789,7 @@ impl<B: Serve> Shell<B> {
             pipelines,
             asks,
             handles,
-            packing_rowed: poem_ir::packing_rowed(&boot.trace),
-            readout_rowed: poem_ir::readout_rowed(&boot.trace),
+            laid: poem_exec::fire::reach::Rows::of(&boot.trace),
             trace: boot.trace,
             compiled,
             budgets,
@@ -10237,8 +10232,7 @@ impl<B: Serve> Shell<B> {
                 self.weights.gathered(),
                 self.weights.host(),
             )
-            .with_packing_rowed(&self.packing_rowed)
-            .with_readout_rowed(&self.readout_rowed)
+            .with_laid(&self.laid)
             .with_stages(!dry && !self.arming)
             .with_cache(
                 &self.row_caches,

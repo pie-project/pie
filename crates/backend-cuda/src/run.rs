@@ -8,6 +8,7 @@ use crate::kernels_cuda::linear::lora::Segments;
 use crate::kernels_cuda::linear::moe::ExpertTable;
 use crate::kernels_cuda::{Ctx, KvPool, Pad, RaggedTensor, RecurrentPool, Tensor};
 use poem_exec::fire::MaskSpan;
+use poem_exec::fire::reach::ByFireLane;
 use poem_ir::{Def, Dim, GeomKind, Node, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
 
 use crate::dispatch::copy::CopyPlan;
@@ -758,6 +759,10 @@ pub struct Run<'c> {
     /// ([`poem_ir::packing_rowed`]); a class window leaves these whole.
     packing_rowed: &'c [bool],
 
+    /// Per value: the patches one row of it is made of
+    /// ([`poem_ir::Trace::patch_folds`]).
+    patch_folds: &'c [u32],
+
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: &'c crate::synth::Regions,
 
@@ -858,6 +863,7 @@ impl<'c> Run<'c> {
             expert: &[],
             readout_rowed: (&[], None),
             packing_rowed: &[],
+            patch_folds: &[],
             regions: &crate::synth::NONE,
             packs: None,
             resolving_builtins: false,
@@ -964,6 +970,16 @@ impl<'c> Run<'c> {
     pub fn packing_rowed(mut self, held: &'c [bool]) -> Self {
         self.packing_rowed = held;
         self
+    }
+
+    #[must_use]
+    pub fn patch_folds(mut self, held: &'c [u32]) -> Self {
+        self.patch_folds = held;
+        self
+    }
+
+    fn fold(&self, id: ValueId) -> u32 {
+        (self.patch_folds.get(id.0 as usize)).map_or(1, |&fold| fold.max(1))
     }
 
     #[must_use]
@@ -2182,7 +2198,11 @@ impl<'c> Run<'c> {
             Dim::Const(_) => return handle,
             Dim::Tokens => readout_cut(1).unwrap_or_else(|| row(1)),
             Dim::TokensTimes(k) => readout_cut(k).unwrap_or_else(|| row(k)),
-            Dim::Patches => row(1),
+            // A merged row stands at its patches' over the merge.
+            Dim::Patches => {
+                let (first, rows) = row(1);
+                poem_ir::value::scaled_span(1, self.fold(id), first, rows)
+            }
             Dim::Readouts => {
                 // During whole-fire / armed-body walks (where the synthetic
                 // arming fire carries fewer live readouts than the carved
@@ -2648,7 +2668,15 @@ impl<'c> Run<'c> {
             return Ok(0);
         };
         let fire_rows = match input {
-            RuntimeInput::PatchSegments | RuntimeInput::RunSegments => true,
+            RuntimeInput::PatchSegments | RuntimeInput::RunSegments => {
+                if self.fold(rows) > 1 {
+                    return Err(format!(
+                        "the fire's {input:?} counts patches, and a row here is {} of them",
+                        self.fold(rows)
+                    ));
+                }
+                true
+            }
             RuntimeInput::Geometry { kind } => match kind {
                 GeomKind::GroupIndptr { .. }
                 | GeomKind::GroupIndptrAt { .. }
@@ -3278,19 +3306,19 @@ impl<'c> Run<'c> {
 
     /// `id`'s pool with the whole fire's page tables, indexed by the fire's own
     /// request ids (`request_of_token`); `None` where the region reads gathered seats.
-    pub(crate) fn pool_whole(&self, id: ValueId) -> Option<KvPool> {
+    pub(crate) fn pool_whole(&self, id: ValueId) -> Option<ByFireLane<KvPool>> {
         if self.window().gathered.is_some() {
             return None;
         }
         let pool = self.pool(id);
-        Some(match self.cache(id) {
+        Some(ByFireLane::whole(match self.cache(id) {
             CachePool::Kv { pool: whole, .. } => KvPool {
                 page_indptr: whole.page_indptr,
                 last_page_lens: whole.last_page_lens,
                 ..pool
             },
             CachePool::Recurrent(_) => pool,
-        })
+        }))
     }
 
     /// Returns `(kv_table_id, pool)` if `id` is a paged KV cache value, using

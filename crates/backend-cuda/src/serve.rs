@@ -217,6 +217,9 @@ pub struct Shell {
     /// Per value: a selection's packing table, or made of them alone
     /// ([`poem_ir::packing_rowed`]).
     packing_rowed: Vec<bool>,
+    /// The patches one row of each value is made of
+    /// ([`poem_ir::Trace::patch_folds`]).
+    patch_folds: Vec<u32>,
     /// Where a fire's capturing lanes write their readers' rows: `None`
     /// where the trace captures none (`crate::scores`).
     capture: Option<crate::scores::CaptureLayout>,
