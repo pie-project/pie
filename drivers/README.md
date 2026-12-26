@@ -109,7 +109,8 @@ args = { instructions = "You are Ann.", references = { ann = { audio = "<base64 
   text input and transcripts of the user are refused by name.
 - `instructions` and `voice` are read as the conversation begins: at the first
   audio, or at a `response.create`, which has the model speak first.
-- A model whose meta states `period_ms` is served on time beside other
+- A model whose meta states the frame it hears (`duplex.frame_samples`, or a
+  detector's `turns.frames` hops, at `audio.rate`) is served on time beside other
   requests: a prompt that shares the card with any goes in pieces the load
   timed to a sixth of the period (alone, it goes as wide as ever).
 - Ours, not the release's: a response opens at the first frame with text and

@@ -443,7 +443,6 @@ def haru(c):
 DUPLEX = {
     # A frame each 133 1/3 ms, a row each: an hour of them (`max_frames`)
     # after the longest voice (180 s) and a card.
-    "period_ms": 400.0 / 3.0,
     "context": 28500,
     "audio": {"rate": 24000, "features": "samples"},
     "duplex": {
