@@ -354,9 +354,9 @@ def florence2(c, layers = None):
         # vocabulary (`<od>`, then the locations and the rest of its tasks'),
         # and the context it serves: a lane holds the encoder's rows (a
         # picture's and its prompt's, the memory) and then the decoder's
-        # tokens, each at most the `max_pos` its position tables index. The
-        # memory's pass holds its rows in one fire.
-        meta = {"added_from": 50265, "context": 2 * c.max_pos, "fire_rows": c.max_pos},
+        # tokens, each at most the `max_pos` its position tables index
+        # (`positions`). The memory's pass holds its rows in one fire.
+        meta = {"added_from": 50265, "context": 2 * c.max_pos, "fire_rows": c.max_pos, "positions": c.max_pos},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

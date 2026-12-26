@@ -37,6 +37,9 @@ pub struct Attending {
     keeps: bool,
     /// The memory's lane binds ids (none it reads) where its class embeds.
     memory_embeds: bool,
+    /// The rows its learned position tables hold (the meta's `positions`),
+    /// where it reads one: a text's, and a decode's tokens'.
+    positions: Option<usize>,
 }
 
 impl Attending {
@@ -60,6 +63,10 @@ impl Attending {
             width: input.width,
             keeps,
             memory_embeds: lane.embeds,
+            positions: model::meta_value()
+                .ok()
+                .and_then(|meta| meta.get("positions")?.as_u64())
+                .map(|rows| rows as usize),
         })
     }
 
@@ -83,6 +90,24 @@ impl Attending {
     /// answers as a 400 ([`crate::ApiError`]).
     pub fn room(&self, rows: usize, tokens: usize) -> std::result::Result<usize, String> {
         room(rows, tokens, model::max_pass_rows() as usize, self.keeps)
+    }
+
+    /// The most tokens a decode opening on `opening` tokens writes over a
+    /// memory of `rows` rows: what the lane's context leaves past the memory
+    /// and the opening, and what the learned table leaves past the opening.
+    ///
+    /// # Errors
+    ///
+    /// The memory is longer than the table a text is read by, or the memory
+    /// and the opening fill the context. The refusal leads with the code a
+    /// chat route answers as a 400 ([`crate::ApiError`]).
+    pub fn answer_room(&self, rows: usize, opening: usize) -> std::result::Result<usize, String> {
+        answer_bound(
+            model::max_sequence_tokens() as usize,
+            self.positions,
+            rows,
+            opening,
+        )
     }
 
     /// `rows`, row-major, seated as the memory of a decode of at most
@@ -412,6 +437,34 @@ fn room(
     ))
 }
 
+/// [`Attending::answer_room`] in a context of `context` rows (0: none bounds
+/// it) and a learned table of `positions` rows, where one is read.
+fn answer_bound(
+    context: usize,
+    positions: Option<usize>,
+    rows: usize,
+    opening: usize,
+) -> std::result::Result<usize, String> {
+    if let Some(most) = positions.filter(|&most| rows > most) {
+        return Err(format!(
+            "[context_length_exceeded] the text is {rows} tokens, past the {most} this model \
+             reads; send fewer tokens"
+        ));
+    }
+    // The last token written is fed by none.
+    let in_context = match context {
+        0 => usize::MAX,
+        _ => context.checked_sub(rows + opening).ok_or_else(|| {
+            format!(
+                "[context_length_exceeded] the memory is {rows} rows and the decoder opens on \
+                 {opening} tokens, past the {context} one sequence holds on this engine"
+            )
+        })? + 1,
+    };
+    let in_table = positions.map_or(usize::MAX, |most| most.saturating_sub(opening) + 1);
+    Ok(in_context.min(in_table))
+}
+
 /// The likeliest of `row`, the first of a tie.
 fn argmax(row: &[f32]) -> u32 {
     let mut best = 0;
@@ -425,7 +478,21 @@ fn argmax(row: &[f32]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::room;
+    use super::{answer_bound, room};
+
+    /// BART's context of twice its table (1024), a memory of 600 rows: the
+    /// answer stops where the table does, not where the context would; a
+    /// text past the table, or a memory that fills the context, is refused.
+    #[test]
+    fn an_answer_stops_at_the_smaller_of_its_context_and_its_table() {
+        assert_eq!(answer_bound(2048, Some(1024), 600, 2), Ok(1023));
+        assert_eq!(answer_bound(1500, Some(1024), 600, 2), Ok(899));
+        assert_eq!(answer_bound(0, None, 600, 2), Ok(usize::MAX));
+        let text = answer_bound(2048, Some(1024), 1025, 2).unwrap_err();
+        assert!(text.contains("text is 1025 tokens") && text.contains("1024"), "{text}");
+        let full = answer_bound(600, None, 600, 2).unwrap_err();
+        assert!(full.starts_with("[context_length_exceeded] the memory is 600 rows"), "{full}");
+    }
 
     #[test]
     fn a_memory_past_what_one_fire_holds_is_refused_naming_the_most() {
