@@ -29,6 +29,9 @@ const WIDTHS: [u32; 4] = [64, 128, 256, 512];
 /// 32 with 16 lanes a row alone (a lane holds a pair of dims).
 const SPAN_WIDTHS: [u32; 4] = [32, 64, 128, 256];
 
+/// The head width a biased walk is instantiated at.
+const BIASED_WIDTHS: [u32; 1] = [128];
+
 /// The workgroup width the split fold is built at.
 const FOLD_GROUP: u32 = 256;
 
@@ -116,6 +119,54 @@ fn width_kind(widths: &[u32], head_dim: u32) -> String {
         head_dim.to_string()
     } else {
         "any".to_string()
+    }
+}
+
+/// A learned bias on each row's scores by its keys' distance behind it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bias {
+    /// `extent` f32 a head a row, in the queries' rows.
+    pub rows: Tensor,
+    /// The distances the bias covers; a key past them takes none.
+    pub extent: u32,
+    /// Past this many keys a row's biased scores grow by `log_alpha` times
+    /// the log of how far past; 0 for never.
+    pub log_floor: u32,
+    pub log_alpha: f32,
+}
+
+impl Bias {
+    fn plane(&self, op: &'static str, shape: &Shape) -> Result<ArgValue, Error> {
+        if shape.told.is_some() {
+            return Err(refuse(
+                op,
+                format!("a biased walk runs at head widths {BIASED_WIDTHS:?} alone"),
+            ));
+        }
+        let end = u64::from(shape.row0) + u64::from(shape.rows);
+        let width = u64::from(shape.q_heads) * u64::from(self.extent);
+        if self.rows.dtype != Dtype::F32
+            || u64::from(self.rows.width) != width
+            || end > u64::from(self.rows.rows)
+        {
+            return Err(refuse(
+                op,
+                format!(
+                    "the relative bias is {} x {} {:?}, and it holds {} f32 a head a row \
+                     ({end} x {width})",
+                    self.rows.rows, self.rows.width, self.rows.dtype, self.extent
+                ),
+            ));
+        }
+        Ok(self.rows.arg())
+    }
+
+    fn params(&self, op: &'static str) -> Result<[ArgValue; 3], Error> {
+        Ok([
+            stated(op, nonzero(op, "the relative bias's extent", self.extent)?)?.arg(),
+            (self.log_floor as f32).arg(),
+            self.log_alpha.arg(),
+        ])
     }
 }
 
@@ -378,6 +429,11 @@ fn lse_plane(op: &'static str, lse: Tensor, shape: &Shape) -> Result<ArgValue, E
     Ok(lse.arg_mut())
 }
 
+/// `_rel` where a bias joins the scores.
+fn bias_kind(bias: Option<Bias>) -> &'static str {
+    if bias.is_some() { "_rel" } else { "" }
+}
+
 /// The kind a decode's walk of a row's keys is instantiated under: whole or
 /// split into ranges, landing the row's LSE or not.
 fn walk_kind(split: bool, lse: bool) -> &'static str {
@@ -456,7 +512,8 @@ fn decode_entry(
 /// Each query row (one a token) attends its request's cached keys, causal,
 /// one workgroup a (head, row); with `lse`, the row's base-2 LSE lands too.
 /// With `split`, rows too few to fill the device split their keys into
-/// ranges, each landing a partial the fold then weighs by its LSE.
+/// ranges, each landing a partial the fold then weighs by its LSE. A biased
+/// row walks its keys whole.
 pub fn decode(
     ctx: &Ctx<'_>,
     tactic: Tactic,
@@ -464,6 +521,7 @@ pub fn decode(
     tables: &Tables,
     pool: &KvPool,
     window: Option<u32>,
+    bias: Option<Bias>,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
@@ -471,8 +529,14 @@ pub fn decode(
     split: Option<Split>,
 ) -> Result<(), Error> {
     const OP: &str = "attn.decode";
-    let shape = shape(OP, q, tables, pool, window, &WIDTHS, head_dim)?;
-    if let Some(names) = ctx.naming() {
+    let widths: &[u32] = if bias.is_some() {
+        &BIASED_WIDTHS
+    } else {
+        &WIDTHS
+    };
+    let shape = shape(OP, q, tables, pool, window, widths, head_dim)?;
+    let split = split.filter(|_| bias.is_none());
+    if let Some(names) = ctx.naming().filter(|_| bias.is_none()) {
         // The rows and the keys a fire holds say whether it splits: where
         // the planes are there to split into, either walk, then the fold.
         let [whole, ranges] = decode_kernels(
@@ -505,14 +569,25 @@ pub fn decode(
     if let Some(lse) = lse {
         extra.push(lse_plane(OP, lse, &shape)?);
     }
+    if let Some(bias) = bias {
+        extra.push(bias.plane(OP, &shape)?);
+    }
     let fire = decode_entry(
         ctx.target(),
         OP,
         tactic,
-        &format!("{}{}", walk_kind(false, lse.is_some()), ring_kind(pool)),
+        &format!(
+            "decode{}{}{}",
+            bias_kind(bias),
+            if lse.is_some() { "_lse" } else { "" },
+            ring_kind(pool)
+        ),
         head_dim,
     )?;
     let mut args = args(OP, q, pool, tables, &shape, sm_scale, o, &extra)?;
+    if let Some(bias) = bias {
+        args.extend(bias.params(OP)?);
+    }
     args.extend(ring_params(OP, pool)?);
     ctx.fire(fire.groups([shape.q_heads, shape.rows, 1]), &args)
 }
@@ -676,21 +751,33 @@ pub fn prefill(
     pool: &KvPool,
     window: Option<u32>,
     reach: Reach,
+    bias: Option<Bias>,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
     lse: Option<Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "attn.prefill";
-    let widths = match reach {
-        Reach::Causal => &WIDTHS,
-        Reach::Span { .. } | Reach::Last { .. } => &SPAN_WIDTHS,
+    let widths: &[u32] = match (reach, bias) {
+        (Reach::Causal, None) => &WIDTHS,
+        (Reach::Causal, Some(_)) => &BIASED_WIDTHS,
+        (Reach::Span { .. } | Reach::Last { .. }, None) => &SPAN_WIDTHS,
+        (Reach::Span { .. } | Reach::Last { .. }, Some(_)) => {
+            return Err(refuse(
+                OP,
+                "a relative bias counts back from a row, and this one reads past its own key"
+                    .to_string(),
+            ));
+        }
     };
     let shape = shape(OP, q, tables, pool, window, widths, head_dim)?;
     let mut extra = match lse {
         Some(lse) => vec![lse_plane(OP, lse, &shape)?],
         None => Vec::new(),
     };
+    if let Some(bias) = bias {
+        extra.push(bias.plane(OP, &shape)?);
+    }
     let ahead = match reach {
         Reach::Causal => None,
         Reach::Span { rows, .. } | Reach::Last { rows } => {
@@ -721,7 +808,7 @@ pub fn prefill(
         }
     };
     let (lanes, tile) = match (tactic.tile_lanes, tactic.tile_rows) {
-        _ if head_dim < 64 => (16, 16),
+        _ if head_dim < 64 || bias.is_some() => (16, 16),
         (..=16, _) => (16, 16),
         (_, 32..) => (32, 32),
         (_, 16..=31) => (32, 16),
@@ -737,12 +824,13 @@ pub fn prefill(
             .iter()
             .all(|&buf| buf == crate::kernels_slang::ABSENT);
     let name = format!(
-        "attn_sdpa_{}{}{}{}{}_bf16_d_{}",
-        match (reach, lse) {
-            (Reach::Span { .. } | Reach::Last { .. }, _) => "tiled_span",
-            (Reach::Causal, Some(_)) => "tiled_lse",
-            (Reach::Causal, None) => "tiled",
+        "attn_sdpa_tiled{}{}{}{}{}{}{}_bf16_d_{}",
+        match reach {
+            Reach::Span { .. } | Reach::Last { .. } => "_span",
+            Reach::Causal => "",
         },
+        bias_kind(bias),
+        if lse.is_some() { "_lse" } else { "" },
         ring_kind(pool),
         if lanes == 32 { "" } else { "_l16" },
         if tile == 32 {
@@ -787,6 +875,9 @@ pub fn prefill(
         let mut args = args.clone();
         args.push(stated(OP, first)?.arg());
         args.extend(ahead.iter().flatten().map(|word| word.arg()));
+        if let Some(bias) = bias {
+            args.extend(bias.params(OP)?);
+        }
         args.extend_from_slice(&ring);
         ctx.fire(
             Fire::at(SDPA, entry)
@@ -956,6 +1047,7 @@ mod tests {
                 &pool,
                 None,
                 Reach::Causal,
+                None,
                 head_dim,
                 1.0,
                 o,

@@ -185,6 +185,7 @@ impl<B: GpuApi> Run<'_, B> {
         sm_scale: f32,
         o: crate::kernels_slang::Tensor,
         lse: Option<crate::kernels_slang::Tensor>,
+        bias: Option<sdpa::Bias>,
     ) -> Result<(), crate::kernels_slang::Error> {
         const OP: &str = "attn.prefill";
         let tables = self.tables_over(q, self.prefill_tables(plan, mask));
@@ -203,6 +204,7 @@ impl<B: GpuApi> Run<'_, B> {
                 &pool,
                 window,
                 sdpa::Reach::Causal,
+                bias,
                 head_dim,
                 sm_scale,
                 o,
@@ -211,7 +213,7 @@ impl<B: GpuApi> Run<'_, B> {
         };
         let walked = || {
             sdpa::decode(
-                self.ctx, tactic, q, &tables, &pool, window, head_dim, sm_scale, o, lse, None,
+                self.ctx, tactic, q, &tables, &pool, window, bias, head_dim, sm_scale, o, lse, None,
             )
         };
         // Which of the two a fire takes is its rows a request; a naming
@@ -261,6 +263,7 @@ impl<B: GpuApi> Run<'_, B> {
             pool,
             window,
             reach,
+            None,
             head_dim,
             sm_scale,
             o,
@@ -281,6 +284,7 @@ impl<B: GpuApi> Run<'_, B> {
         sm_scale: f32,
         o: poem_ir::ValueId,
         lse: Option<poem_ir::ValueId>,
+        bias: Option<sdpa::Bias>,
     ) -> Result<(), crate::kernels_slang::Error> {
         sdpa::decode(
             self.ctx,
@@ -289,6 +293,7 @@ impl<B: GpuApi> Run<'_, B> {
             &self.tables_over(q, self.decode_tables("attn.decode", plan, mask)?),
             self.pool(cache),
             window,
+            bias,
             head_dim,
             sm_scale,
             self.attended(o),
@@ -621,7 +626,7 @@ impl<B: GpuApi> Run<'_, B> {
                 rel: None,
                 lse: None,
             } if self.is_decode_plan(*plan) => self.decode_attention(
-                *q, *plan, *mask, *cache, *window, *head_dim, *sm_scale, *o, None,
+                *q, *plan, *mask, *cache, *window, *head_dim, *sm_scale, *o, None, None,
             ),
 
             Attn::Paged {
@@ -656,6 +661,7 @@ impl<B: GpuApi> Run<'_, B> {
                 *kv_heads,
                 *sm_scale,
                 self.attended(*o),
+                None,
                 None,
             ),
 
@@ -955,6 +961,53 @@ impl<B: GpuApi> Run<'_, B> {
                 self.attended(*o),
             ),
             Attn::Paged {
+                ceiling: None,
+                ahead: None,
+                q,
+                plan,
+                cache,
+                window,
+                head_dim,
+                kv_heads,
+                sm_scale,
+                o,
+                lse,
+                // This backend splits no prompt's rows, so a replay floor stays 0.
+                floor: _,
+                mask,
+                selection: None,
+                bias: Some(bias),
+                causal: true,
+                selected: None,
+                rel: Some(rel),
+            } => {
+                let bias = Some(sdpa::Bias {
+                    rows: self.attended(*bias),
+                    extent: rel.extent,
+                    log_floor: rel.log_floor,
+                    log_alpha: rel.log_alpha,
+                });
+                if self.is_decode_plan(*plan) {
+                    self.decode_attention(
+                        *q, *plan, *mask, *cache, *window, *head_dim, *sm_scale, *o, *lse, bias,
+                    )
+                } else {
+                    self.prefill_attention(
+                        *q,
+                        *plan,
+                        mask.map(|mask| self.tensor(mask)),
+                        *cache,
+                        *window,
+                        *head_dim,
+                        *kv_heads,
+                        *sm_scale,
+                        self.attended(*o),
+                        lse.map(|lse| self.attended(lse)),
+                        bias,
+                    )
+                }
+            }
+            Attn::Paged {
                 selection: None,
                 bias: Some(_),
                 lse: None,
@@ -989,6 +1042,7 @@ impl<B: GpuApi> Run<'_, B> {
                 *sm_scale,
                 *o,
                 Some(*lse),
+                None,
             ),
             Attn::Paged {
                 ceiling: None,
@@ -1021,6 +1075,7 @@ impl<B: GpuApi> Run<'_, B> {
                 *sm_scale,
                 self.attended(*o),
                 Some(self.attended(*lse)),
+                None,
             ),
             Attn::KvAppend {
                 k,

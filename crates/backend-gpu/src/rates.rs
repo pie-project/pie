@@ -3477,6 +3477,7 @@ fn attention<B: Serve, T: Tactics + ?Sized>(
                 pool,
                 None,
                 crate::kernels_slang::attn::sdpa::Reach::Causal,
+                None,
                 s.head_dim,
                 scale,
                 o,
@@ -3484,7 +3485,7 @@ fn attention<B: Serve, T: Tactics + ?Sized>(
             )
         } else {
             crate::kernels_slang::attn::sdpa::decode(
-                sink, tactic, q, &tables, pool, None, s.head_dim, scale, o, None, None,
+                sink, tactic, q, &tables, pool, None, None, s.head_dim, scale, o, None, None,
             )
         }
         .map_err(fault("rates: attention"))
