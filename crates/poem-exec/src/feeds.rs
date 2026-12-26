@@ -897,6 +897,76 @@ pub fn voxel_rows(trace: &Trace, compiled: &CompiledModel, feeds: &Feeds) -> Vec
         .collect()
 }
 
+/// A voxel input of an exact count of rows a lane, past what a fire of a
+/// class reading it carries ([`exact_past`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExactPast {
+    pub input: String,
+    /// The voxel rows a lane of the class always brings.
+    pub needs: u64,
+    /// The voxel rows a fire of the class carries.
+    pub holds: u64,
+}
+
+/// Whether a request can be served from its tokens alone: a class reads
+/// them, no voxels and no guest input of rows, and writes an output itself
+/// (a text side beside a picture's tower). A class that only feeds another
+/// one's rows writes none.
+#[must_use]
+pub fn serves_text(trace: &Trace, compiled: &CompiledModel) -> bool {
+    let fed: Vec<ClassSet> = (Feeds::of(trace, compiled).inputs.into_iter())
+        .filter(|(seat, _)| !seat.per_lane())
+        .map(|(_, readers)| readers)
+        .collect();
+    let writes: Vec<ClassSet> = (trace.outputs.iter())
+        .map(|output| computing_classes(trace, compiled, output.value))
+        .collect();
+    (lane_classes(trace, compiled, &[])
+        .classes
+        .iter()
+        .enumerate())
+    .any(|(at, class)| {
+        class.embeds
+            && class.voxel_rows.is_none()
+            && !fed.iter().any(|readers| readers.contains(at))
+            && writes.iter().any(|classes| classes.contains(at))
+    })
+}
+
+/// The first class whose fires carry fewer voxel rows than one lane of it
+/// always brings: an input it reads states an exact count (patches, each its
+/// grid's volume of voxels, where it reads a token grid), so no request of
+/// the class can ever fit. A `most` is no such count: a smaller clip fits.
+#[must_use]
+pub fn exact_past(trace: &Trace, compiled: &CompiledModel) -> Option<ExactPast> {
+    let classes = lane_classes(trace, compiled, &[]).classes;
+    voxel_needs(trace, compiled).into_iter().find_map(|need| {
+        let class = classes.get(need.class)?;
+        let holds = class.voxel_rows?;
+        let volume = class
+            .patch
+            .map_or(1, |p| p.iter().map(|&n| u64::from(n)).product());
+        (need.read.iter())
+            .filter_map(|&id| {
+                let input = trace.inputs.get(id as usize)?;
+                let rows = match input.rows? {
+                    poem_ir::RowCount::Exact(n)
+                    | poem_ir::RowCount::PatchesPlus {
+                        patches: Some(n), ..
+                    } => u64::from(n) * volume,
+                    _ => return None,
+                };
+                Some((input.name.clone(), rows))
+            })
+            .find(|&(_, needs)| needs > holds)
+            .map(|(input, needs)| ExactPast {
+                input,
+                needs,
+                holds,
+            })
+    })
+}
+
 /// A host payload of `voxels` voxels for the voxel input `id`, laid at that
 /// input's element, with the input.
 ///
