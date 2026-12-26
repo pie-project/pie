@@ -14,9 +14,11 @@ impl<B: GpuApi> DispatchGather for Run<'_, B> {
                 | Gather::SplitHeads { .. }
                 | Gather::ConcatCols { .. }
         ) {
-            return self.gather(op).map_err(crate::error::kernel);
+            let done = self.gather(op).map_err(crate::error::kernel);
+            return crate::zz::note(op, done);
         }
-        self.op_in_runs(op, |run| run.gather(op))
+        let done = self.op_in_runs(op, |run| run.gather(op));
+        crate::zz::note(op, done)
     }
 }
 

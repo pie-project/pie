@@ -443,6 +443,14 @@ fn load_booted(
     Some(
         Shell::load(Boot {
             runahead,
+            patches: backend_gpu::api::patch_ladder(
+                &fixture.trace,
+                &engine::load::Budgets {
+                    max_lanes: SEATS,
+                    max_tokens: context,
+                    ..engine::load::Budgets::default()
+                },
+            ),
             ..boot(fixture, page, context, device, residency)
         })
         .unwrap_or_else(|why| panic!("the shell loads: {why}")),
@@ -1313,4 +1321,268 @@ fn a_masked_fire_after_a_partial_fold_admits_the_committed_keys() {
             .contains(&format!("will read {}", buffer + u64::from(ROWS))),
         "{refused}"
     );
+}
+
+/// TEMP: a header of `trace`'s planes, their bytes a hole.
+fn zz_sparse(path: &Path, trace: &Trace) {
+    let mut header = serde_json::Map::new();
+    let mut at = 0u64;
+    let mut planes: Vec<_> = trace.params.iter().collect();
+    planes.sort_by(|a, b| a.name.cmp(&b.name));
+    for param in planes {
+        let shape = poem::Weight::of_plane(param).shape;
+        let (dtype, bytes) = match param.dtype {
+            Dtype::Bf16 => ("BF16", 2),
+            Dtype::F32 => ("F32", 4),
+            Dtype::F16 => ("F16", 2),
+            Dtype::I64 => ("I64", 8),
+            Dtype::I32 => ("I32", 4),
+            Dtype::U8 => ("U8", 1),
+            Dtype::E4m3 => ("F8_E4M3", 1),
+            Dtype::E8m0 => ("F8_E8M0", 1),
+            other => panic!("ZZ plane `{}` is {other:?}", param.name),
+        };
+        let end = at + shape.iter().product::<u64>() * bytes;
+        header.insert(param.name.clone(), serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [at, end]}));
+        at = end;
+    }
+    let text = serde_json::Value::Object(header).to_string();
+    let mut file = std::fs::File::create(path).unwrap();
+    std::io::Write::write_all(&mut file, &(text.len() as u64).to_le_bytes()).unwrap();
+    std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+    file.set_len(8 + text.len() as u64 + at).unwrap();
+}
+
+/// TEMP
+fn zz_shapes(trace: &Trace, text: &str) -> String {
+    let mut form = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("ValueId(") {
+        form.push_str(&rest[..at]);
+        rest = &rest[at + 8..];
+        let end = rest.find(')').unwrap();
+        let id: usize = rest[..end].parse().unwrap();
+        rest = &rest[end + 1..];
+        form.push_str(&match trace.values.get(id).map(|v| &v.ty) {
+            Some(poem_ir::Ty::Tensor { shape, dtype }) => format!(
+                "<{dtype:?} {}>",
+                shape.iter().map(|d| match d { poem_ir::Dim::Const(n) => n.to_string(), _ => "*".into() }).collect::<Vec<_>>().join("x")
+            ),
+            _ => "<struct>".into(),
+        });
+    }
+    form.push_str(rest);
+    form
+}
+
+/// TEMP: what each shipped program meets here, dry.
+#[test]
+fn zz_dry_matrix() {
+    use backend_gpu::zz::ROOM;
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering::Relaxed;
+    let Ok(out) = std::env::var("ZZ_OUT") else { return };
+    let only = std::env::var("ZZ_ONLY").ok();
+    let done = std::fs::read_to_string(&out).unwrap_or_default();
+    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(out).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let device = crate::gpu::device_boot();
+    let Some(residency) = allowed(&device, engine::load::Residency::default()) else { return };
+    ROOM.store(true, Relaxed);
+    let source = poem::star::Source::dir(poem_compiler::catalog::models_dir());
+    let quiet = std::panic::take_hook();
+    let last = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let held = last.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!("{info}\n{}", std::backtrace::Backtrace::force_capture());
+        *held.lock().unwrap() = info.to_string()
+    }));
+    // `entry|size|k=v,k=v|noring,real` a line, else every entry's every size.
+    let lines: Vec<String> = std::env::var("ZZ_KEYS").ok().map(|p| std::fs::read_to_string(p).unwrap().lines().map(str::to_string).collect()).unwrap_or_default();
+    let listed = !lines.is_empty();
+    let all: Vec<String> = if listed { lines } else { poem_compiler::catalog::entries().to_vec() };
+    for line in &all {
+        let cells: Vec<&str> = line.split('|').collect();
+        let entry = cells[0];
+        let (cut, modes) = (cells.get(2).copied().unwrap_or(""), cells.get(3).copied().unwrap_or(""));
+        if only.as_ref().is_some_and(|only| !only.split(',').any(|o| o == entry)) { continue; }
+        let Ok(family) = poem::star::Program::open(&source, &format!("{entry}.poem")) else { continue };
+        let mut sizes: Vec<Option<String>> = family.sizes().into_iter().map(Some).collect();
+        if sizes.is_empty() { sizes.push(None); }
+        if listed { sizes = vec![(cells[1] != "-").then(|| cells[1].to_string())]; }
+        for size in sizes {
+            let key = if listed { line.clone() } else { format!("{entry}|{}|", size.as_deref().unwrap_or("-")) };
+            if done.contains(&format!("\"key\":\"{key}\"")) { continue; }
+            let started = std::time::Instant::now();
+            let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> serde_json::Value {
+                let args = size.as_ref().map(|s| poem::Args::new().with("size", poem::Arg::Str(s.as_str().into()))).unwrap_or_default();
+                let args = cut.split(',').filter(|kv| !kv.is_empty()).fold(args, |args, kv| {
+                    let (k, v) = kv.split_once('=').unwrap();
+                    args.with(k, v.parse().map_or_else(|_| poem::Arg::Str(v.into()), poem::Arg::Int))
+                });
+                let program = match family.with_args(&args) { Ok(p) => p, Err(e) => return serde_json::json!({"program": format!("{e:#}")}) };
+                if modes.contains("real") {
+                    let name = format!("zz-{}", key.replace(['|', '=', ',', '/'], "-"));
+                    let trace = match program.trace(&name, backend::PLATFORM, &poem::star::Knobs { weights: Some(Dtype::Bf16), kv: Some(Dtype::Bf16), ..Default::default() }) { Ok(t) => t, Err(e) => return serde_json::json!({"program": format!("{e:#}")}) };
+                    drop(trace);
+                    return zz_ask(&fixture_in(Some(&program), &name, None, ""), &device, &residency, &last);
+                }
+                let mut trace = match poem_compiler::catalog::Deployment::of_target(program, poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)).map_err(|e| e.0).and_then(|d| d.try_trace(backend::PLATFORM).map_err(|e| e.0)) {
+                    Ok(t) => t, Err(e) => return serde_json::json!({"program": e}),
+                };
+                if modes.contains("noring") {
+                    for row in &mut trace.caches {
+                        if let poem_ir::CacheRow::Kv { window, .. } = row { *window = None; }
+                    }
+                }
+                let container = dir.path().join("zz.safetensors");
+                zz_sparse(&container, &trace);
+                let src = checkpoint::file::snapshot::open(&container).unwrap();
+                let contract = match poem::import::own_contract(&src, &trace.params, 1, backend::PLATFORM) { Ok(c) => c, Err(e) => return serde_json::json!({"program": format!("contract: {e}")}) };
+                let fixture = Fixture { trace, contract, container };
+                zz_ask(&fixture, &device, &residency, &last)
+            }));
+            let mut row = row.unwrap_or_else(|_| serde_json::json!({"program": format!("panics: {}", last.lock().unwrap())}));
+            row["key"] = key.into();
+            row["ms"] = (started.elapsed().as_millis() as u64).into();
+            writeln!(out, "{row}").unwrap();
+        }
+    }
+    std::panic::set_hook(quiet);
+}
+
+/// TEMP
+fn zz_ask(fixture: &Fixture, device: &DeviceBoot, residency: &engine::load::Residency, last: &std::sync::Mutex<String>) -> serde_json::Value {
+    use backend_gpu::zz::{ON, SEEN};
+    use std::sync::atomic::Ordering::Relaxed;
+                let clips = !poem_exec::feeds::voxel_inputs(&fixture.trace).is_empty();
+                let make = || Boot {
+                    budget: Budget::new(SEATS, 256),
+                    patches: fixture.trace.patches.is_some().then(|| poem_compiler::PatchLadder::new(4096, SEATS)),
+                    voxels: clips.then(|| poem_compiler::VoxelLadder::new(8192, SEATS)),
+                    ..boot(fixture, PAGE, 4096, device, residency.clone())
+                };
+                let ask = |collect: bool| -> serde_json::Value {
+                    ON.store(collect, Relaxed);
+                    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Shell::zz_dry(make(), !collect)));
+                    ON.store(false, Relaxed);
+                    let mut row = match got {
+                        Ok(Ok(asks)) => serde_json::json!({"load": "stands", "unservable": asks.unservable.iter().map(|u| (u.class, u.why.clone())).collect::<Vec<_>>()}),
+                        Ok(Err(why)) => serde_json::json!({"load": "refused", "why": why.to_string()}),
+                        Err(_) => serde_json::json!({"load": "panics", "why": last.lock().unwrap().clone()}),
+                    };
+                    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    row["ops"] = seen.iter().map(|((op, why), n)| serde_json::json!([zz_shapes(&fixture.trace, op), why, n])).collect::<Vec<_>>().into();
+                    row
+                };
+                let classes = fixture.trace.facts.clone();
+                serde_json::json!({"real": ask(false), "all": ask(true), "facts": format!("{classes:?}").chars().take(1500).collect::<String>()})
+}
+
+#[path = "zz_ringed.rs"]
+mod zz_ringed;
+
+/// TEMP: the other families' answers, dumped.
+#[test]
+fn zz_others() {
+    if std::env::var_os(backend::LOGITS).is_none() {
+        return;
+    }
+    let ringed = zz_ringed::RINGED.map(|(family, args)| (family, args, "ringed"));
+    let others = zz_ringed::OTHERS;
+    for (family, args, kind) in (ringed.into_iter().chain(others)).chain([zz_ringed::FLOORED]) {
+        if std::env::var("ZZ_ONLY").is_ok_and(|only| only != format!("{family}-{kind}")) {
+            continue;
+        }
+        let run = std::panic::AssertUnwindSafe(|| {
+            let tag = format!("{family}-{kind}");
+            let fixture = fixture_in(Some(&zz_ringed::narrowed(family, args)), &tag, None, "");
+            let mut shell = load(&fixture, CONTEXT).expect("a device");
+            shell.open(0).expect("the slot opens");
+            shell.open(1).expect("the slot opens");
+            let mut rows = Vec::new();
+            let mut at = [0u32; 2];
+            let (mut held, mut whole) = ([Vec::new(), Vec::new()], Vec::new());
+            for fire in past_the_ring() {
+                let lanes: Vec<Seated<'_>> = (fire.iter())
+                    .map(|(slot, tokens)| {
+                        let from = &mut at[*slot as usize];
+                        let lane = seat(&fixture.trace, *slot, *from, tokens);
+                        *from += tokens.len() as u32;
+                        lane
+                    })
+                    .collect();
+                rows.extend(shell.fire_seated(&lanes).expect("the fire lands"));
+                for (slot, tokens) in &fire {
+                    held[*slot as usize].extend_from_slice(tokens);
+                    let tokens = &held[*slot as usize];
+                    shell.open(3).expect("the slot opens");
+                    let word = word(&fixture.trace, tokens.len() as u32);
+                    let lane = [Lane { slot: 3, word, tokens }];
+                    whole.extend(shell.fire(&lane).expect("the prefix lands"));
+                }
+            }
+            dump(&tag, &rows);
+            dump(&format!("{tag}-fresh"), &whole);
+        });
+        println!("zz {family}-{kind} {}", if std::panic::catch_unwind(run).is_ok() { "landed" } else { "FAILED" });
+    }
+}
+
+/// TEMP: rows filled where a picture marks them, dumped.
+#[test]
+fn zz_marks() {
+    use zz_ringed::MARKED;
+    if std::env::var_os(backend::LOGITS).is_none() {
+        return;
+    }
+    let deploy = poem::star::Deploy {
+        parts: vec!["vision".to_string()],
+        ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
+    };
+    let fixture = fixture_deployed(None, MARKED, &deploy, "-marks");
+    let device = crate::gpu::device_boot();
+    let residency = allowed(&device, engine::load::Residency::default()).expect("a device");
+    let mut shell = Shell::load(Boot {
+        budget: Budget::new(SEATS, 512),
+        patches: Some(poem_compiler::PatchLadder::new(4096, SEATS)),
+        ..boot(&fixture, PAGE, 512, &device, residency)
+    })
+    .unwrap_or_else(|why| panic!("the shell loads: {why}"));
+    for slot in 0..SEATS {
+        shell.open(slot).expect("the slot opens");
+    }
+    let mut rows = Vec::new();
+    for fire in zz_ringed::pictured() {
+        let media: Vec<_> = (fire.iter().enumerate())
+            .filter_map(|(lane, (_, _, still))| still.as_ref().map(|still| (lane, still)))
+            .map(|(lane, still)| backend_gpu::serve::Media {
+                lane: lane as u32,
+                rows: &[4096],
+                patches: &still.patches,
+                routes: &still.routes,
+                positions: &still.positions,
+                grids: &[1, 64, 64],
+                token_positions: &[],
+                marks: &still.marks,
+                ends: &[],
+                runs: &[],
+                places: &[],
+            })
+            .collect();
+        let seated: Vec<Seated<'_>> = (fire.iter())
+            .map(|(slot, tokens, still)| {
+                Seated::of(Lane {
+                    slot: *slot,
+                    word: fixture.trace.facts.word(
+                        &poem::Request::new(tokens.len() as u32, false).with_media(still.is_some()),
+                    ),
+                    tokens,
+                })
+            })
+            .collect();
+        rows.extend(shell.zz_media(&seated, &media).expect("the fire lands"));
+    }
+    dump("marks", &rows);
 }

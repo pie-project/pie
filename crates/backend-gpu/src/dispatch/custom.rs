@@ -524,7 +524,8 @@ impl<B: GpuApi> Run<'_, B> {
 
 impl<B: GpuApi> poem_exec::DispatchConv for Run<'_, B> {
     fn dispatch(&mut self, op: &poem_ir::Conv) -> Result<(), KernelError> {
-        self.conv(op).map_err(crate::error::kernel)
+        let done = self.conv(op).map_err(crate::error::kernel);
+        crate::zz::note(op, done)
     }
 }
 

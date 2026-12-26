@@ -9,6 +9,7 @@ pub type Instant = std::time::Instant;
 #[cfg(target_arch = "wasm32")]
 pub type Instant = web_std::time::Instant;
 
+pub mod zz;
 pub mod adapter;
 pub mod api;
 pub mod arena;
