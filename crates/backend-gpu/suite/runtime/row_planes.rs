@@ -96,7 +96,7 @@ fn row_plane_lanes_past_the_ceiling_beside_a_readout_lane_each_read_out_theirs()
         lanes.push(vec![
             ("float", (0..20).map(|k| (k * 3 + 2) % VOCAB).collect()),
             ("text", vec![4, 9, 13]),
-            ("float", (0..20).map(|k| (k * 5 + 1) % VOCAB).collect()),
+            ("every", (0..20).map(|k| (k * 5 + 1) % VOCAB).collect()),
             ("named", (0..6).map(|k| (k * 7 + 3) % VOCAB).collect()),
         ]);
     });
@@ -104,8 +104,8 @@ fn row_plane_lanes_past_the_ceiling_beside_a_readout_lane_each_read_out_theirs()
 
 /// `model` loaded with a readouts ceiling of 16 rows under fires of 64
 /// tokens, and each fire `fires` names served: its lanes (`reading`,
-/// tokens) each read back bit for bit, a `float` lane every row of its
-/// tokens' table rows, a `text` lane its last, a `named` lane (a `float`
+/// tokens) each read back bit for bit, a `float` lane (an `every`
+/// lane, which names them) every row of its tokens' table rows, a `text` lane its last, a `named` lane (a `float`
 /// lane naming rows 5 and 1) those.
 fn served(
     model: &impl ForwardHybrid,
@@ -182,6 +182,8 @@ fn served(
     let lane = |slot: u32, reading: &str, tokens: Vec<u32>| {
         let (reading, readout) = match reading {
             "named" => ("float", Readout::Rows(vec![5, 1])),
+            // Every row by name, as the runtime states an encoder's pass.
+            "every" => ("float", Readout::Rows((0..tokens.len() as u32).collect())),
             reading => (reading, Readout::Last),
         };
         Lane {
@@ -225,7 +227,7 @@ fn served(
         for (at, (reading, tokens)) in lanes.iter().enumerate() {
             let got: Vec<u32> = readouts[at].values.iter().map(|v| v.to_bits()).collect();
             let want = match *reading {
-                "float" => bits_of(tokens),
+                "float" | "every" => bits_of(tokens),
                 "named" => bits_of(&[tokens[5], tokens[1]]),
                 _ => bits_of(&tokens[tokens.len() - 1..]),
             };

@@ -2,7 +2,9 @@
 //! A lane whose class runs past another class's rows reads out its own rows:
 //! two decodes fired behind a kv-less lane of another reading (an audio
 //! tower's pass, say) each answer what they answer alone, not the row their
-//! readout index names in their class's window.
+//! readout index names in their class's window. That lane reads out its every
+//! row by name, more than the readouts ceiling bounds the decodes' plane by,
+//! as an encoder's pass beside another request's decode does.
 
 use std::path::Path;
 
@@ -107,9 +109,19 @@ fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) {
             .facts
             .word(&Request::new(rows, false).switched("reading", reading))
     };
-    let float = [11u32];
+    let float: Vec<u32> = (0..20).map(|t| (t * 5 + 3) % VOCAB).collect();
+    let every: Vec<u32> = (0..float.len() as u32).collect();
+    let floats = || Seated {
+        kv_less: true,
+        readout: Some(&every),
+        ..Seated::of(Lane {
+            slot: 0,
+            word: word("float", float.len() as u32),
+            tokens: &float,
+        })
+    };
     // `(slot, tokens, held)` a text lane, behind a kv-less float lane where
-    // `behind`; each text lane's last row.
+    // `behind`; the float lane's every row there, then each text lane's last.
     let fire = |shell: &mut Shell, lanes: &[(u32, &[u32], u32)], behind: bool| {
         let mut seated: Vec<Seated<'_>> = lanes
             .iter()
@@ -124,24 +136,15 @@ fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) {
             })
             .collect();
         if behind {
-            seated.insert(
-                0,
-                Seated {
-                    kv_less: true,
-                    ..Seated::of(Lane {
-                        slot: 0,
-                        word: word("float", 1),
-                        tokens: &float,
-                    })
-                },
-            );
+            seated.insert(0, floats());
         }
-        let want: Vec<Readout> = seated.iter().map(|_| Readout::Last).collect();
-        let mut rows = shell.fire_rows(&seated, &want).expect("the fire serves");
-        if behind {
-            rows.remove(0);
-        }
-        rows
+        let want: Vec<Readout> = (seated.iter())
+            .map(|lane| {
+                lane.readout
+                    .map_or(Readout::Last, |rows| Readout::Rows(rows.to_vec()))
+            })
+            .collect();
+        shell.fire_rows(&seated, &want).expect("the fire serves")
     };
     for slot in 0..SLOTS {
         shell.open(slot).expect("a slot opens");
@@ -165,7 +168,15 @@ fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) {
         apart > 0.0,
         "{graphs:?}: the two decodes answer alike ({apart}), so a swapped row would not be seen"
     );
-    let behind = fire(&mut shell, &[(0, &one, PROMPT), (1, &other, PROMPT)], true);
+    let rows = fire(&mut shell, &[], true).swap_remove(0);
+    let mut behind = fire(&mut shell, &[(0, &one, PROMPT), (1, &other, PROMPT)], true);
+    let beside = behind.remove(0);
+    assert_eq!(rows.len(), float.len() * WIDTH as usize, "{graphs:?}");
+    let off = worst(&rows, &beside);
+    assert!(
+        off <= 1e-3,
+        "{graphs:?}: the rows of a lane beside two decodes stand {off} from its own alone"
+    );
     for (lane, (alone, behind)) in alone.iter().zip(&behind).enumerate() {
         let off = worst(alone, behind);
         eprintln!("{graphs:?} behind lane {lane}: {off} (apart {apart})");

@@ -1023,6 +1023,31 @@ pub struct LaneClasses {
     pub classes: Vec<LaneClass>,
 }
 
+impl LaneClass {
+    /// Whether a lane of it reads its rows where they lie
+    /// ([`rows_lie_in_place`]).
+    #[must_use]
+    pub fn rows_in_place(&self) -> bool {
+        rows_lie_in_place(&self.outputs)
+    }
+}
+
+/// Whether a class writing `outputs` is read at its own rows: it writes a
+/// row or voxel output, and none over the fire's readout rows. No kernel
+/// gathers the rows a lane of it names, so an engine's table of readout rows
+/// holds none of them, and only the fire's tokens bound them.
+#[must_use]
+pub fn rows_lie_in_place<'a>(outputs: impl IntoIterator<Item = &'a OutputDecl>) -> bool {
+    let mut rows = false;
+    for output in outputs {
+        if output.readout {
+            return false;
+        }
+        rows |= output.axis != InputAxis::Lane;
+    }
+    rows
+}
+
 impl LaneClasses {
     #[must_use]
     pub fn of(&self, word: u64) -> Option<&LaneClass> {

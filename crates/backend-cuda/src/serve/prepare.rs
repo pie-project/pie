@@ -961,20 +961,29 @@ impl Shell {
                     .find(|row| row.source as usize == source)
                     .map_or(0, |row| row.rows);
                 let stated = lanes.get(source).and_then(|seated| seated.readout);
+                if let Some(&row) = stated.and_then(|rows| rows.iter().find(|&&row| row >= owned)) {
+                    return Err(Fault::Ceiling {
+                        what: "rows in the lane a readout names",
+                        need: u64::from(row) + 1,
+                        have: u64::from(owned),
+                    });
+                }
+                // A lane read at its own rows (`Enqueue::readback`) takes
+                // its last row alone here, however many it names: nothing
+                // gathers them, and beside another request's lane of a
+                // readout plane they would pass its ceiling.
+                let class = (composition.lanes().iter())
+                    .find(|row| row.source as usize == source)
+                    .map_or(0, |row| row.class as usize);
                 let wanted: Vec<u32> = match stated {
-                    Some(rows) if !rows.is_empty() => rows.to_vec(),
+                    Some(rows) if !rows.is_empty() && !self.exports.rows_in_place(class) => {
+                        rows.to_vec()
+                    }
                     _ => vec![owned.saturating_sub(1)],
                 };
                 readout_first[source] = readout_rows.len() as u32;
                 readout_count[source] = wanted.len() as u32;
                 for row in wanted {
-                    if row >= owned {
-                        return Err(Fault::Ceiling {
-                            what: "rows in the lane a readout names",
-                            need: u64::from(row) + 1,
-                            have: u64::from(owned),
-                        });
-                    }
                     readout_rows.push(i32::try_from(row_offset + row).unwrap_or(0));
                 }
                 readout_indptr.push(readout_rows.len() as u32);
@@ -2686,9 +2695,10 @@ impl Shell {
         // A class reading out readout rows reads its lanes' last rows; a
         // drafter's verify (a class no plain request lands) reads one out a
         // row it checks, up to the readouts a lane takes; one reading a row
-        // output reads every row of its rung, as the eager ceiling above
-        // lets it. Every readout names one of the fire's rows,
-        // so the rows read out never pass its bucket: the rungs summed over
+        // output beside one over the readout rows reads every row of its
+        // rung, as the eager ceiling above lets it. Every readout names one
+        // of the fire's rows, so the rows read out never pass its bucket:
+        // the rungs summed over
         // the classes do (a mixed bucket-256 fire's two classes rung 256
         // each), and the carve a fire of the bucket takes (the forked arena,
         // an activation rung) holds no more readout rows than its tokens.
@@ -2710,7 +2720,13 @@ impl Shell {
             .iter()
             .map(|&(class, rung)| {
                 let reads = match self.exports.readback(class as usize) {
-                    Some(out) if !out.decl.readout => BodyReads::Rows,
+                    Some(out) if !out.decl.readout => {
+                        if self.exports.rows_in_place(class as usize) {
+                            BodyReads::Last
+                        } else {
+                            BodyReads::Rows
+                        }
+                    }
                     None if !self.exports.reads_readout_rows() => BodyReads::Rows,
                     _ if !self.landing[class as usize]
                         .iter()

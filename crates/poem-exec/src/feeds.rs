@@ -299,6 +299,17 @@ pub struct ClassOutput {
     pub classes: ClassSet,
 }
 
+/// Whether a lane of `class` is read at its own rows
+/// ([`poem_ir::rows_lie_in_place`]).
+#[must_use]
+pub fn rows_in_place(outputs: &[ClassOutput], class: usize) -> bool {
+    poem_ir::rows_lie_in_place(
+        (outputs.iter())
+            .filter(|out| out.classes.contains(class))
+            .map(|out| &out.decl),
+    )
+}
+
 /// Every output by the classes writing it. Classes writing the same values
 /// of a name share one; a name written at several layers stacks them. A
 /// width the load states is read at its `context` (the keys a lane of the

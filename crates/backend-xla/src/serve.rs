@@ -3611,14 +3611,15 @@ impl Shell {
         let mask = inputs.raw(handles, Dtype::U8, rows, columns, mask_bytes);
         let mask_enabled = inputs.raw(handles, Dtype::U8, rows, 1, enabled_bytes);
 
+        let in_place = |class: usize| poem_exec::feeds::rows_in_place(&self.exports, class);
         let (mut readout_rows, readout_layout, readout_indptr) =
-            readout_table(&composition, lanes, real)?;
+            readout_table(&composition, lanes, real, &in_place)?;
         // Every lane's readout rows as its submitter asked, the readout
         // program's pick (the store's rows, in lane order) and each lane's
         // place in it.
         let full_table = if every_row {
             let store = self.readout_store_rows().unwrap_or(0);
-            let (full_rows, full_layout, _) = readout_table(&composition, &full, real)?;
+            let (full_rows, full_layout, _) = readout_table(&composition, &full, real, &in_place)?;
             let mut pick: Vec<i32> = Vec::new();
             let mut placed = vec![(0u32, 0u32); real];
             for (source, &(first, count)) in full_layout.iter().enumerate().take(real) {
@@ -3638,7 +3639,7 @@ impl Shell {
             if let Some(&last) = pick.last() {
                 pick.resize(store as usize, last);
             }
-            Some((full_rows, full_layout, placed, pick))
+            Some((full_layout, placed, pick))
         } else {
             None
         };
@@ -4421,7 +4422,7 @@ impl Shell {
         // A fire with a lane reading every row reads its readout rows again
         // from the hidden rows its forward returned: the readout program's
         // planes are the fire's.
-        if let Some((_, _, _, pick)) = &full_table {
+        if let Some((_, _, pick)) = &full_table {
             let uncovered = (planes.iter()).find(|plane| {
                 self.exports[plane.export].decl.readout
                     && !self.readout_slice.1.contains(&plane.export)
@@ -4491,20 +4492,22 @@ impl Shell {
             Vec::new()
         };
         let kept = match &full_table {
-            Some((full_rows, full_layout, placed, _)) => self.kept(
+            Some((full_layout, placed, _)) => self.kept(
                 &composition,
+                &full,
                 &planes,
                 buffers,
-                (full_rows, full_layout, placed),
+                (full_layout, placed),
                 &pixels,
                 real,
                 Vec::new(),
             ),
             None => self.kept(
                 &composition,
+                lanes,
                 &planes,
                 buffers,
-                (&readout_rows, &readout_layout, &plane_layout),
+                (&readout_layout, &plane_layout),
                 &pixels,
                 real,
                 host,
@@ -4754,9 +4757,10 @@ impl Shell {
     fn kept(
         &self,
         composition: &poem_exec::fire::Composition,
+        lanes: &[Seated<'_>],
         planes: &[PlaneShape],
         buffers: Vec<std::sync::Arc<crate::pjrt::Buffer>>,
-        (readout_rows, readout_layout, plane_layout): (&[i32], &[(u32, u32)], &[(u32, u32)]),
+        (readout_layout, plane_layout): (&[(u32, u32)], &[(u32, u32)]),
         pixels: &[Pixels],
         real: usize,
         host: Vec<(HostTable, crate::pjrt::Buffer)>,
@@ -4773,7 +4777,7 @@ impl Shell {
             if source >= real {
                 continue;
             }
-            let (first, count) = readout_layout[source];
+            let (_, count) = readout_layout[source];
             let (on_plane, _) = plane_layout[source];
             for (p, plane) in planes.iter().enumerate() {
                 let out = &self.exports[plane.export];
@@ -4804,11 +4808,15 @@ impl Shell {
             readback[source] = read.and_then(|p| {
                 let seat = seats[source][p]?;
                 let out = &self.exports[planes[p].export];
+                // A row output's rows where they lie: those the lane names,
+                // else its last.
                 let rows: Vec<u32> = if out.decl.axis == InputAxis::Row && !out.decl.readout {
-                    readout_rows[first as usize..(first + count) as usize]
-                        .iter()
-                        .map(|&row| row as u32)
-                        .collect()
+                    match lanes.get(source).and_then(|seated| seated.readout) {
+                        Some(named) if !named.is_empty() => {
+                            named.iter().map(|&at| row.row_offset + at).collect()
+                        }
+                        _ => vec![(row.row_offset + row.rows).saturating_sub(1)],
+                    }
                 } else {
                     (seat.first..seat.first + seat.count).collect()
                 };
@@ -5742,11 +5750,14 @@ struct HostTable {
 /// The token rows whose logits come back, per real lane where its rows
 /// sit in that list, and where each of the fire's lanes' rows start in it
 /// (then their end). Padding lanes read their last row so the table is as
-/// long as the fire's lanes (its length is part of the program).
+/// long as the fire's lanes (its length is part of the program), and so does
+/// a lane of a class `in_place` holds of, however many rows it names: they
+/// are read where they lie (`Shell::kept`).
 fn readout_table(
     composition: &poem_exec::fire::Composition,
     lanes: &[Seated<'_>],
     real: usize,
+    in_place: &dyn Fn(usize) -> bool,
 ) -> Result<ReadoutTable> {
     let mut table: Vec<i32> = Vec::with_capacity(composition.lanes().len());
     let mut layout: Vec<(u32, u32)> = vec![(0, 0); real];
@@ -5769,7 +5780,11 @@ fn readout_table(
                         });
                     }
                 }
-                list.iter().map(|&at| row.row_offset + at).collect()
+                if in_place(row.class as usize) {
+                    vec![row.row_offset + row.rows - 1]
+                } else {
+                    list.iter().map(|&at| row.row_offset + at).collect()
+                }
             }
             _ => vec![row.row_offset + row.rows - 1],
         };

@@ -1934,30 +1934,39 @@ impl Shell {
         let mut readout_count: Vec<u32>;
         let mut readout_indptr = vec![0u32];
         let readout_rows: Vec<i32> = {
-            let mut placed: Vec<(u32, u32, usize)> = composition
+            let mut placed: Vec<(u32, u32, usize, usize)> = composition
                 .lanes()
                 .iter()
-                .map(|row| (row.row_offset, row.rows, row.source as usize))
+                .map(|row| {
+                    let class = row.class as usize;
+                    (row.row_offset, row.rows, row.source as usize, class)
+                })
                 .collect();
             placed.sort_unstable();
             let mut table = Vec::with_capacity(placed.len());
             readout_first = vec![0u32; lanes.len()];
             readout_count = vec![0u32; lanes.len()];
-            for (row_offset, owned, source) in placed {
-                let wanted: Vec<u32> = match lanes.get(source).and_then(|seated| seated.readout) {
-                    Some(rows) if !rows.is_empty() => rows.to_vec(),
+            for (row_offset, owned, source, class) in placed {
+                let stated = lanes.get(source).and_then(|seated| seated.readout);
+                if let Some(&row) = stated.and_then(|rows| rows.iter().find(|&&row| row >= owned)) {
+                    return Err(Fault::Ceiling {
+                        what: "rows in the lane a readout names",
+                        need: u64::from(row) + 1,
+                        have: u64::from(owned),
+                    });
+                }
+                // A lane read at its own rows (`readback_row`, `row_of`)
+                // takes its last row alone here, however many it names:
+                // nothing gathers them, and beside another request's lane of
+                // a readout plane they would pass its ceiling.
+                let in_place = poem_exec::feeds::rows_in_place(&self.outputs, class);
+                let wanted: Vec<u32> = match stated {
+                    Some(rows) if !rows.is_empty() && !in_place => rows.to_vec(),
                     _ => vec![owned.saturating_sub(1)],
                 };
                 readout_first[source] = table.len() as u32;
                 readout_count[source] = wanted.len() as u32;
                 for row in wanted {
-                    if row >= owned {
-                        return Err(Fault::Ceiling {
-                            what: "rows in the lane a readout names",
-                            need: u64::from(row) + 1,
-                            have: u64::from(owned),
-                        });
-                    }
                     table.push(i32::try_from(row_offset + row).unwrap_or(0));
                 }
                 readout_indptr.push(table.len() as u32);

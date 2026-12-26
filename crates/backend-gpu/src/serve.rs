@@ -10263,15 +10263,29 @@ fn readout_table<B: Serve>(
             continue;
         }
         let named = lanes.get(source).and_then(|seated| seated.readout);
-        // A row plane's every row (no rows named) is read where it lies, as
-        // a voxel plane's are: one run of the plane, no rows of the table,
-        // which holds the rows read out through the readout planes (the
-        // rows a head carved at the readouts ceiling gathers).
-        if plane.seam == Kind::Rows && named.is_none_or(<[u32]>::is_empty) {
+        if let Some(&at) = named.and_then(|list| list.iter().find(|&&at| at >= owned)) {
+            return Err(Fault::Ceiling {
+                what: "rows in the lane a readout names",
+                need: u64::from(at) + 1,
+                have: u64::from(owned),
+            });
+        }
+        // A row plane's every row (no rows named), or the one run of them a
+        // lane names, is read where it lies, as a voxel plane's are: no rows
+        // of the table, which holds the rows read out through the readout
+        // planes (the rows a head carved at the readouts ceiling gathers).
+        let run = match named {
+            None | Some([]) => Some((0, owned)),
+            Some(list) => {
+                let next = |pair: &[u32]| pair[1] == pair[0].wrapping_add(1);
+                (list.windows(2).all(next)).then_some((list[0], list.len() as u32))
+            }
+        };
+        if let (Kind::Rows, Some((from, count))) = (plane.seam, run) {
             layout[source] = placed(
                 ReadSpan {
                     own: true,
-                    ..span_of(host, first, owned, 0, true, row.source)
+                    ..span_of(host, first + from, count, 0, true, row.source)
                 },
                 &mut at,
                 hosts,
@@ -10281,18 +10295,7 @@ fn readout_table<B: Serve>(
             continue;
         }
         let picks: Vec<u32> = match named {
-            Some(list) if !list.is_empty() => {
-                for &at in list {
-                    if at >= owned {
-                        return Err(Fault::Ceiling {
-                            what: "rows in the lane a readout names",
-                            need: u64::from(at) + 1,
-                            have: u64::from(owned),
-                        });
-                    }
-                }
-                list.iter().map(|&at| first + at).collect()
-            }
+            Some(list) if !list.is_empty() => list.iter().map(|&at| first + at).collect(),
             _ if plane.seam != Kind::Readout => (first..first + owned).collect(),
             _ => vec![first + owned - 1],
         };
