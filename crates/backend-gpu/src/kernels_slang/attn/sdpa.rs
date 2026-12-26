@@ -29,8 +29,8 @@ const WIDTHS: [u32; 4] = [64, 128, 256, 512];
 /// 32 with 16 lanes a row alone (a lane holds a pair of dims).
 const SPAN_WIDTHS: [u32; 4] = [32, 64, 128, 256];
 
-/// The head width a biased walk is instantiated at.
-const BIASED_WIDTHS: [u32; 1] = [128];
+/// The head widths a biased walk is instantiated at.
+const BIASED_WIDTHS: [u32; 2] = [64, 128];
 
 /// The workgroup width the split fold is built at.
 const FOLD_GROUP: u32 = 256;

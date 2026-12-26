@@ -408,7 +408,7 @@ fn paged_attention_answers_the_reference() {
                 log_floor: LOG_FLOOR,
                 log_alpha: LOG_ALPHA,
             };
-            let forms: &[Form] = if prefilling && hd == 128 {
+            let forms: &[Form] = if prefilling && matches!(hd, 64 | 128) {
                 &[
                     Form::Tiled,
                     Form::Decode,
