@@ -301,7 +301,7 @@ fn snapshots_of(trace: &poem_ir::Trace, device: &crate::device::Context) -> u32 
     })
 }
 
-pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
+pub(super) fn bake(boot: &mut Boot<'_>, short: u64, plans: &Plans) -> Result<Baked> {
     // A load lays its own buffers from its first, whatever this thread
     // served before: a second load on a thread that served (a worker
     // loading another model) measures its rates (`rates::ensure`) and binds
@@ -775,7 +775,7 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
     // ledger asks, once at each rows it is asked at; and the side streams'
     // arena, the same at each top past their rows, once at each rows.
     let stated_asks = room::Asked::default();
-    let carves = poem_compiler::Carves::default();
+    let carves = &plans.carves;
     // The slot shapes of a pool at a context: laid once each, a fire's rows
     // moving none ([`crate::store::Shapes`]).
     type ShapesAt = std::collections::HashMap<u32, std::sync::Arc<crate::store::Shapes>>;
@@ -860,9 +860,9 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
      -> std::result::Result<(u64, u32, u64, u64), String> {
         let budget = budget_at(tokens);
         let budgets = budgets_at(&budget, voxels);
-        let compiled =
-            poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, &carves)
-                .map_err(|e| e.to_string())?;
+        let compiled = plans.compiled(&budgets, &profile, || {
+            poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, carves)
+        })?;
         let arena = compiled.arena_bytes();
         let scratch = if net {
             net::voxel_scratch(&boot.trace, &compiled, &budgets, &packs)
@@ -1018,12 +1018,16 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
         Ok(match voxels.as_ref() {
             Some(ladder) if derive_voxels => {
                 let budgets = budgets_at(&budget_at(tokens), &voxels);
-                let plan = poem_compiler::compile_axes_remembering(
-                    &boot.trace,
-                    &budgets,
-                    &profile,
-                    &carves,
-                )?;
+                let plan = plans
+                    .compiled(&budgets, &profile, || {
+                        poem_compiler::compile_axes_remembering(
+                            &boot.trace,
+                            &budgets,
+                            &profile,
+                            carves,
+                        )
+                    })
+                    .map_err(|why| Fault::Unbound { what: why })?;
                 let needs = poem_exec::feeds::voxel_needs(&boot.trace, &plan);
                 let classes = poem_exec::feeds::lane_classes(&boot.trace, &plan, &[]);
                 let uncut = uncut_tokens(&classes, boot.context);
@@ -2766,7 +2770,7 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
             Some(&poem_compiler::ClassOrder::Identity),
         )?
     } else {
-        poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, &carves)?
+        poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, carves)?
     };
     if boot.voxels.is_some() {
         let rows: Vec<String> = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &[])
@@ -2976,13 +2980,15 @@ impl Shell {
     /// group of ranks is not: each would fit apart.
     pub fn stage(boot: Boot<'_>) -> Result<Staged> {
         let alone = boot.world.size == 1 && boot.expert.size <= 1;
+        // (a fit laid again lays its plans again: each is the same)
+        let plans = Plans::default();
         let mut held = 0u64;
         for _ in 0..REFITS {
             if boot.voxels.is_none() || !alone {
                 break;
             }
             let mut short = 0u64;
-            match Self::staged(boot.clone(), held, &mut short) {
+            match Self::staged(boot.clone(), held, &mut short, &plans) {
                 Err(why @ (Fault::Residency(_) | Fault::Card(_))) if short > 0 => {
                     held = held.saturating_add(short);
                     tracing::warn!(
@@ -2996,12 +3002,12 @@ impl Shell {
                 staged => return staged,
             }
         }
-        Self::staged(boot, held, &mut 0)
+        Self::staged(boot, held, &mut 0, &plans)
     }
 
     /// [`Shell::stage`] once, its fit in `held` bytes less than the card
     /// has; `short` is what its pool lacked of the card, where that refused it.
-    fn staged(boot: Boot<'_>, held: u64, short: &mut u64) -> Result<Staged> {
+    fn staged(boot: Boot<'_>, held: u64, short: &mut u64, plans: &Plans) -> Result<Staged> {
         let mut boot = boot;
         poem_exec::admit(&boot.trace, SERVES)?;
         let rules = boot.steps.clone();
@@ -3030,7 +3036,7 @@ impl Shell {
             timed_at_open,
             desugared_single_token,
             desugared_lane_tokens,
-        } = bake(&mut boot, held)?;
+        } = bake(&mut boot, held, plans)?;
         // What shapes this deployment's bodies, beside the engine build
         // the record's key carries ([`super::measured`]).
         let bodies_shape = super::measured::bodies_shape(
@@ -5077,6 +5083,54 @@ fn uniform_seat(
     })
 }
 
+/// The plans a load's fits compile, each remembered by the budgets it is
+/// compiled at and shared by every fit of the load: the compile reads the
+/// trace, the budgets, the device profile and the carves, and a load's trace
+/// is its own, so a fire of the same budgets on the same profile is the same
+/// plan whatever run, room or fit asks it. The carves (the side streams' arenas)
+/// are kept with them for the same reason. A plan being compiled is waited
+/// for, not compiled twice.
+#[derive(Default)]
+pub(super) struct Plans {
+    compiled: std::sync::Mutex<Vec<((Budgets, DeviceProfile), PlanCell)>>,
+    pub(super) carves: poem_compiler::Carves,
+}
+
+type PlanCell =
+    std::sync::Arc<std::sync::OnceLock<std::result::Result<std::sync::Arc<CompiledModel>, String>>>;
+
+impl Plans {
+    /// The plan at `budgets` on `profile`, compiled by `compile` the first
+    /// time it is asked.
+    pub(super) fn compiled<E: std::fmt::Display>(
+        &self,
+        budgets: &Budgets,
+        profile: &DeviceProfile,
+        compile: impl FnOnce() -> std::result::Result<CompiledModel, E>,
+    ) -> std::result::Result<std::sync::Arc<CompiledModel>, String> {
+        let cell = {
+            let mut compiled = self.compiled.lock().expect("the fit's plans poisoned");
+            match compiled
+                .iter()
+                .find(|((at, on), _)| at == budgets && on == profile)
+            {
+                Some((_, cell)) => cell.clone(),
+                None => {
+                    let cell = PlanCell::default();
+                    compiled.push(((budgets.clone(), profile.clone()), cell.clone()));
+                    cell
+                }
+            }
+        };
+        cell.get_or_init(|| {
+            compile()
+                .map(std::sync::Arc::new)
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+    }
+}
+
 /// What one fire's working set is laid of in a load's fit: its tokens, its
 /// voxel ladder (every field of it), whether the uniform fit's scratch is
 /// counted, and the run its products' slab is laid at.
@@ -5971,6 +6025,45 @@ pub(super) fn activation_rungs(
         }
     }
     Ok(rungs)
+}
+
+#[cfg(test)]
+mod plan_memo_tests {
+    use super::Plans;
+    use poem_compiler::{Budget, Budgets, DeviceProfile};
+
+    /// A load's second round of trials (another run, or the fit laid again
+    /// after its pool came up short) compiles nothing anew: a plan is
+    /// compiled once at each budgets and profile, and every later ask of
+    /// them takes the same answer; other budgets compile their own.
+    #[test]
+    fn a_second_round_compiles_nothing_anew() {
+        let plans = Plans::default();
+        let profile = DeviceProfile::default();
+        let compiles = std::cell::Cell::new(0);
+        let ask = |tokens: u32| {
+            plans
+                .compiled(&Budgets::of(Budget::new(8, tokens)), &profile, || {
+                    compiles.set(compiles.get() + 1);
+                    Err::<poem_compiler::CompiledModel, _>(format!("plan at {tokens}"))
+                })
+                .unwrap_err()
+        };
+        let first: Vec<String> = [512, 1024, 512].map(ask).into();
+        assert_eq!(compiles.get(), 2, "two budgets, two compiles");
+        let second: Vec<String> = [512, 1024, 512].map(ask).into();
+        assert_eq!(compiles.get(), 2, "a second round compiles nothing");
+        assert_eq!(first, second, "and takes the same answers");
+        let other = DeviceProfile {
+            sms: profile.sms + 1,
+            ..DeviceProfile::default()
+        };
+        let _ = plans.compiled(&Budgets::of(Budget::new(8, 512)), &other, || {
+            compiles.set(compiles.get() + 1);
+            Err::<poem_compiler::CompiledModel, _>("another device")
+        });
+        assert_eq!(compiles.get(), 3, "another profile compiles its own");
+    }
 }
 
 #[cfg(test)]
