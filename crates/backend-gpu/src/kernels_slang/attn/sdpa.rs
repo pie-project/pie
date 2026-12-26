@@ -8,6 +8,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use dtype::Dtype;
+use poem_ir::Blocks;
 
 use crate::kernels_slang::encode::{
     Arg, ArgValue, Ctx, Fire, Grid, Target, Tier, instantiated, nonzero, refuse, stated,
@@ -695,7 +696,8 @@ fn fold_kernel(lse: bool) -> Fire {
 
 /// Each query row attends the key blocks `selection` names (block ids
 /// `ratio` keys wide, `selection.width` a row, a negative id or one past the
-/// row's whole blocks skipped) and then its open block, causal.
+/// row's whole blocks skipped) and then its open block, causal; `per_head`,
+/// each kv head its own run of them, the open block among them.
 pub fn selected(
     ctx: &Ctx<'_>,
     tactic: Tactic,
@@ -704,7 +706,7 @@ pub fn selected(
     pool: &KvPool,
     head_dim: u32,
     sm_scale: f32,
-    ratio: u32,
+    blocks: Blocks,
     selection: Tensor,
     o: Tensor,
 ) -> Result<(), Error> {
@@ -725,8 +727,18 @@ pub fn selected(
             ),
         ));
     }
-    let ratio = nonzero(OP, "the block width this reader expands", ratio)?;
-    let top_k = nonzero(OP, "the selection budget", selection.width)?;
+    let ratio = nonzero(OP, "the block width this reader expands", blocks.ratio)?;
+    let runs = if blocks.per_head { shape.kv_heads } else { 1 };
+    if !selection.width.is_multiple_of(runs) {
+        return Err(refuse(
+            OP,
+            format!(
+                "a {}-wide selection is no whole run for each of {runs} kv heads",
+                selection.width
+            ),
+        ));
+    }
+    let top_k = nonzero(OP, "the selection budget", selection.width / runs)?;
     if u64::from(selection.rows) < u64::from(shape.row0) + u64::from(shape.rows) {
         return Err(refuse(
             OP,
@@ -740,7 +752,11 @@ pub fn selected(
     }
     let fire = decode_entry(ctx.target(), OP, tactic, "selected", head_dim)?;
     let mut args = args(OP, q, pool, tables, &shape, sm_scale, o, &[selection.arg()])?;
-    args.extend([stated(OP, top_k)?.arg(), stated(OP, ratio)?.arg()]);
+    args.extend([
+        stated(OP, top_k)?.arg(),
+        stated(OP, ratio)?.arg(),
+        i32::from(blocks.per_head).arg(),
+    ]);
     ctx.fire(fire.groups([shape.q_heads, shape.rows, 1]), &args)
 }
 
