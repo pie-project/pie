@@ -1209,8 +1209,8 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 ..
             }) if self.fire.geometry.is_empty() => self.fire.tables.request_of_token,
             Def::Input(RuntimeInput::Grid) => self.voxel_seat(at).grid,
-            // Each voxel input its own rectangle, as wide as the widest
-            // voxel input row; each read at its own width and element.
+            // Each voxel input its own rectangle, at its own rows, width and
+            // element.
             Def::Input(RuntimeInput::Guest {
                 id,
                 axis: poem_ir::InputAxis::Voxel,

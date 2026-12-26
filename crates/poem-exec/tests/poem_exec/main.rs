@@ -10,6 +10,7 @@ mod a_naming_clip_is_whole_on_its_group_grids;
 mod a_pass_pooling_whole_lanes_is_never_cut;
 mod a_token_pass_no_fire_cuts_is_stated;
 mod a_whole_pass_s_length_is_each_of_its_statings;
+mod each_voxel_input_is_laid_at_its_readers_rows;
 mod every_attention_reads_its_plan_at_one_reading;
 mod every_paged_attention_over_a_kv_row_states_its_reading;
 mod every_voxel_class_reads_what_its_program_states;
