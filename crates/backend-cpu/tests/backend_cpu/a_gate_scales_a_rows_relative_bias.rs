@@ -5,7 +5,7 @@
 use crate::common::bf16;
 use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
-use poem::ops::{attn, elemwise};
+use poem::ops::{attn, elemwise, gather};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight};
 use poem_compiler::testing;
 use poem_ir::InputAxis;
@@ -28,6 +28,11 @@ impl ForwardHybrid for Gated {
     fn forward(&self, inputs: Input) {
         let x = inputs.input("x", Dtype::Bf16, InputAxis::Row, C as u32, None);
         let gate = inputs.input("gate", Dtype::F32, InputAxis::Row, HEADS as u32, None);
+        let perm = inputs.row_permutation();
+        let (x, gate) = (
+            gather::pack_rows(&x, &perm),
+            gather::pack_rows(&gate, &perm),
+        );
         let table = elemwise::relative_bucket_bias(
             inputs.recorder(),
             &Weight::sym("bias", [BUCKETS as u64, HEADS as u64], Dtype::F32),
@@ -39,7 +44,7 @@ impl ForwardHybrid for Gated {
         let at = inputs.lane_indptr();
         let mask = attn::relative_bias(&table, MAX_LEN as u32, Some(&gate)).unwrap();
         let o = attn::ragged(&x, &x, &x, &at, &at, D as u32, 0.5, mask).unwrap();
-        poem::output("y", &o, None);
+        poem::output("y", &gather::unpack_rows(&o, &perm), None);
     }
 }
 
