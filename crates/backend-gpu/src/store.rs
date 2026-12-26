@@ -569,10 +569,10 @@ fn rings_of(recipe: &ChunkRecipe) -> Result<Vec<(RowId, RingRun)>> {
     let Some(windowed) = &recipe.windowed else {
         return Ok(Vec::new());
     };
-    let plain = poem_compiler::chunk::plain_rings(&windowed.layers, crate::chunks::RING_ALIGN);
+    let plain = crate::chunks::rings(&windowed.layers);
     if plain.region != windowed.region {
         return Err(disagree(
-            "lays a ring region other than this shell's plain per-layer rings".to_string(),
+            "lays a ring region other than this shell's own".to_string(),
         ));
     }
     if windowed.ring_shape.is_some() {
