@@ -194,6 +194,9 @@ impl ReadOut {
 pub struct RowPlan {
     /// Each row's lane, by its place in the fire.
     pub lanes: Vec<u32>,
+    /// Whether each lane states where its rows are written: lanes that do may
+    /// share pages, each kept off the other's rows by its mask.
+    pub placed: Vec<bool>,
     /// None for a padding row.
     pub index: Vec<Option<CacheIndex>>,
     pub position: Vec<Position>,
@@ -294,6 +297,13 @@ impl RowPlan {
                 Memory::Padding { .. } | Memory::Nothing => 0,
             };
             let padding = matches!(stated.memory, Memory::Padding { .. });
+            plan.placed.push(matches!(
+                stated.memory,
+                Memory::Kept {
+                    writes: Writes::Stated { .. } | Writes::Device,
+                    ..
+                }
+            ));
             if ![0, row.rows as usize].contains(&stated.positions.len()) {
                 return Err(Refused::Positions {
                     lane: row.source,
@@ -489,7 +499,8 @@ impl RowPlan {
 
     /// Holds the plan to what its lanes keep: each row lies below what its
     /// lane keeps, in a page the lane holds; no two rows are written to one
-    /// cell, and none to a cell another lane kept before the fire.
+    /// cell, and none to a cell another lane kept before the fire, unless that
+    /// lane places its own rows.
     ///
     /// # Errors
     ///
@@ -521,7 +532,9 @@ impl RowPlan {
                     written.entry(page).or_default().push((offset, lane));
                 }
             }
-            for (lane, bounds) in table.bounds.windows(2).enumerate() {
+            for (lane, bounds) in
+                (table.bounds.windows(2).enumerate()).filter(|(lane, _)| !self.placed[*lane])
+            {
                 let own = self.lanes.iter().filter(|&&of| of as usize == lane).count() as u32;
                 let before = table.kept[lane].saturating_sub(own);
                 let pages = &table.pages[bounds[0] as usize..bounds[1] as usize];

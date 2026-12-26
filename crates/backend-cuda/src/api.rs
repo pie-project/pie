@@ -364,6 +364,7 @@ pub(crate) fn fault(fault: Fault) -> Error {
         Fault::Straddled { .. } | Fault::Recipe(_) => Error::Load(fault.to_string()),
         Fault::Mask { .. }
         | Fault::MaskRows { .. }
+        | Fault::Positions { .. }
         | Fault::Maskless { .. }
         | Fault::MaskUnread { .. } => Error::Invalid(fault.to_string()),
         Fault::Adapterless { .. }

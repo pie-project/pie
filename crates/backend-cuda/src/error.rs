@@ -96,6 +96,12 @@ pub enum Fault {
         rows: u32,
     },
 
+    Positions {
+        lane: u32,
+        stated: u64,
+        rows: u64,
+    },
+
     Maskless {
         lane: u32,
     },
@@ -221,6 +227,7 @@ impl Fault {
             Self::PatchPayload { lane, .. }
             | Self::Mask { lane, .. }
             | Self::MaskRows { lane, .. }
+            | Self::Positions { lane, .. }
             | Self::Maskless { lane, .. }
             | Self::MaskUnread { lane, .. }
             | Self::Adapterless { lane, .. }
@@ -345,6 +352,11 @@ impl fmt::Display for Fault {
                 "lane {lane} states {stated} per-row masks and this fire feeds it \
                  {rows} token rows; `Masking::Rows` is one restriction PER query row \
                  and a row with none of its own has no mask this shell may invent"
+            ),
+            Self::Positions { lane, stated, rows } => write!(
+                f,
+                "lane {lane} states {stated} token positions and feeds {rows} tokens; a \
+                 stated run is parallel to the lane's tokens or it is not stated at all"
             ),
             Self::Maskless { lane } => write!(
                 f,
@@ -578,6 +590,17 @@ impl From<eta_exec::Error> for Fault {
 impl From<engine::ports::PortError> for Fault {
     fn from(error: engine::ports::PortError) -> Fault {
         Fault::program("program::ports", error.0)
+    }
+}
+
+impl From<poem_exec::fire::rows::Refused> for Fault {
+    fn from(refused: poem_exec::fire::rows::Refused) -> Fault {
+        use poem_exec::fire::rows::Refused;
+        match refused {
+            Refused::Positions { lane, stated, rows } => Fault::Positions { lane, stated, rows },
+            Refused::Misstated(why) => Fault::program("serve::prepare", why),
+            Refused::Held(fault) => fault.into(),
+        }
     }
 }
 
