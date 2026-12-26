@@ -59,16 +59,16 @@ impl PromptTemplate {
     #[must_use]
     pub fn pieces(&self, prompt: &str) -> Pieces {
         let mut pieces = Pieces::new();
-        self.write(&mut pieces, prompt);
+        self.write(&mut pieces, prompt, |_| ());
         pieces
     }
 
-    /// Writes [`pieces`](PromptTemplate::pieces) after what `pieces` holds.
-    pub fn write(&self, pieces: &mut Pieces, prompt: &str) {
-        pieces
-            .control(&self.before)
-            .data(prompt)
-            .control(&self.after);
+    /// Writes [`pieces`](PromptTemplate::pieces) after what `pieces` holds,
+    /// what `ahead` writes (an edit's pictures) before the prompt's text.
+    pub fn write(&self, pieces: &mut Pieces, prompt: &str, ahead: impl FnOnce(&mut Pieces)) {
+        pieces.control(&self.before);
+        ahead(pieces);
+        pieces.data(prompt).control(&self.after);
     }
 
     /// The tokens the text encoder reads, in those its model states as roles:

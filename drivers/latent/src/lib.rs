@@ -50,6 +50,7 @@ mod reference;
 mod restore;
 mod sampler;
 mod start;
+mod stored;
 mod tile;
 mod video;
 
@@ -124,6 +125,9 @@ struct Encoded {
     hidden: Channel,
     length: Channel,
     beside: Vec<(String, Channel)>,
+    /// Its rows, and those of them each picture's run takes (`from..to`).
+    rows: u32,
+    runs: Vec<(u32, u32)>,
 }
 
 /// Each prompt [`Encoded`]: one text pass, a lane and group a prompt, each read in
@@ -221,6 +225,8 @@ fn encode(
                     (name.clone(), ch)
                 })
                 .collect(),
+            rows,
+            runs: Vec::new(),
         });
     }
     let all = indptr[prompts.len()];
@@ -351,7 +357,9 @@ fn encode_seen(
         }) if *template == PromptTemplate::default() => Some(tokens),
         Some(_) => return Err("an edit's text is read with its pictures whole, not cut".into()),
     };
-    if model::text_pad()?.is_some() || template.drop > 0 {
+    // (a stored sequence leaves its template's own rows out itself)
+    let stored = stored::reading(&inferlet::meta::meta_value()?).is_some();
+    if model::text_pad()?.is_some() || (template.drop > 0 && !stored) {
         return Err("an edit's text is read with its pictures whole, not padded".into());
     }
     let tok = model::text_tokenizer()?;
@@ -433,6 +441,10 @@ fn encode_seen(
         length: Channel::from([rows as f32]),
         beside: (text.beside.into_iter().map(|(name, _)| name))
             .zip(whole[1..].iter().copied())
+            .collect(),
+        rows,
+        runs: (encoded.media.iter().zip(&seen.stills))
+            .map(|(&at, still)| (at, at + still.token_count()))
             .collect(),
     })
 }
@@ -1255,7 +1267,9 @@ async fn serve_image(
     (req.width, req.height) = picture_size(&req, stated);
     // Each picture the request edits, laid out as the model reads it.
     let meta = inferlet::meta::meta_value().map_err(ApiError::openai_server)?;
-    let from = start::asked(&req, &form, &meta, reference::lane_of_model().is_ok())
+    // (one that edits where it is asked to says so, whatever it could draw over)
+    let reads = reference::lane_of_model().is_ok() || meta.pointer("/reference/argument").is_some();
+    let from = start::asked(&req, &form, &meta, reads)
         .await
         .map_err(Failed::into_error)?;
     let pictures = if req.references.is_empty() || from.is_some() {
@@ -1420,6 +1434,7 @@ async fn generate(
     // answers the picture's window of it.
     let window = pictures.window.filter(|_| !req.sized);
     let seen = pictures.seen.as_ref();
+    let canvas = pictures.canvas;
     let pictures = &pictures.frames;
     let images = req.n as usize;
     let space = model::latent()?.ok_or("this model states no latent space")?;
@@ -1427,9 +1442,9 @@ async fn generate(
         return Err("this model makes video; images/generations makes pictures".into());
     }
     let (sc, c) = (space.spatial_compression, space.channels);
-    // An edit that names no size is its first picture's.
-    let (width, height) = match pictures.first() {
-        Some(first) if !req.sized => (first.width(), first.height()),
+    // An edit that names no size is one of its pictures'.
+    let (width, height) = match pictures.get(canvas) {
+        Some(picture) if !req.sized => (picture.width(), picture.height()),
         _ => (req.width, req.height),
     };
     let meta = inferlet::meta::meta_value()?;
@@ -1608,14 +1623,71 @@ async fn generate(
         .collect();
     // (sent once the picture is known to fit beside what they make)
     let mut fires = sampler::Fires::default();
-    let made = sampler::prompt_fires(
-        (&pipe, &mut fires),
-        &streams,
-        template,
-        &texts,
-        seen,
-        &mut trace,
-    )?;
+    // An edit whose sequence the model reads over a state: each prompt's
+    // text, its references' latents (`(height, width)`) and the slots both
+    // take before the picture drawn.
+    let edit = seen.and_then(|_| stored::reading(&meta));
+    let sequence = match seen.zip(edit) {
+        None => None,
+        Some((seen, reading)) => {
+            let context = lane(reading, "context")?;
+            let input = (context.inputs.iter())
+                .find(|i| i.name == "context")
+                .ok_or("a stored sequence reads no `context`")?;
+            let prompts = &texts[..1 + usize::from(cfg && !zeros)];
+            let encoded = (prompts.iter())
+                .map(|text| encode_seen(&mut fires, input, &[], template, text, seen, &mut trace))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let sides: Vec<(u32, u32)> = (pictures.iter())
+                .map(|p| (p.height() / sc, p.width() / sc))
+                .collect();
+            // (a picture is read at one size, whatever is sent)
+            let seats = |stream: &str| -> std::result::Result<Option<u32>, Failed> {
+                Ok((lane(reading, stream)?.inputs.iter())
+                    .find(|i| i.name == "latents")
+                    .and_then(|i| i.rows.and_then(model::RowCount::most)))
+            };
+            let most = seats(reference::STREAM)?;
+            // (a size named past what an edit draws is the request's to fix)
+            if let Some(most) = seats("latents")? {
+                images::voxels_fit(reading, lw * lh, most, None)?;
+            }
+            let widest = sides.iter().map(|(h, w)| h * w).max().unwrap_or(0);
+            if let Some(most) = most.filter(|&most| widest > most) {
+                return Err(ApiError::openai(
+                    format!(
+                        "this model reads a picture as {widest} latents, and this deployment \
+                         seats at most {most} of one: {MORE_MEMORY}"
+                    ),
+                    Some("image"),
+                )
+                .into());
+            }
+            streams.retain(|s| s.sample.is_some());
+            for stream in &mut streams {
+                stream.decl = lane(reading, &stream.name)?;
+            }
+            Some((encoded, sides))
+        }
+    };
+    let slots = sequence.as_ref().map_or(0, |(encoded, sides)| {
+        (encoded
+            .iter()
+            .map(|e| stored::slots(e, template.drop, sides)))
+        .max()
+        .unwrap_or(0)
+    });
+    let made = match &sequence {
+        None => sampler::prompt_fires(
+            (&pipe, &mut fires),
+            &streams,
+            template,
+            &texts,
+            seen,
+            &mut trace,
+        )?,
+        Some(_) => texts.iter().map(|_| BTreeMap::new()).collect(),
+    };
     let (mut made, zeroed) = beside_zeros(made, zeros);
     // (the picture's `[height, width]`, and how many pictures its edit
     // reads, where the denoiser reads them)
@@ -1630,7 +1702,7 @@ async fn generate(
     // the `reference` stream: a picture a lane in every picture's group.
     // (its latent a stand-in until the edit is known to be drawn: encoding
     // a large one takes a fire a tile)
-    if !pictures.is_empty() {
+    if !pictures.is_empty() && sequence.is_none() {
         let ref_lane = reference::lane_of_model()?;
         for (k, picture) in pictures.iter().enumerate() {
             let latent = Channel::new(
@@ -1685,6 +1757,14 @@ async fn generate(
         if let Some(refused) = decode_refusal(tiling, one_fire, 1, w * h) {
             return Ok(Some(refused));
         }
+        if let Some((_, sides)) = &sequence {
+            let each = sides.iter().map(|(h, w)| h * w).max().unwrap_or(0);
+            let seat = model::max_sequence_tokens();
+            let read = (sides.len() as u32, each);
+            if let Some(refused) = stored::refusal(slots, w * h, seat, read) {
+                return Ok(Some(refused));
+            }
+        }
         shape(streams, [1, h, w, c]);
         let d = sampler::Denoise {
             streams,
@@ -1700,6 +1780,8 @@ async fn generate(
             zeroed: Vec::new(),
             noised: Vec::new(),
             from: None,
+            edit,
+            stored: Vec::new(),
         };
         for reading in &readings {
             if let Some(refused) = sampler::refusal(&d, reading)? {
@@ -1715,7 +1797,15 @@ async fn generate(
     // refused for its pictures: the largest square reference that is drawn
     // beside it, and the largest picture beside a reference as large as the
     // model stages one ([`reference_refusal`]).
-    if refusal.is_some() && !pictures.is_empty() {
+    if let Some((_, sides)) = &sequence
+        && refusal.is_some()
+    {
+        // (its references are read at one size whatever is sent: fewer of
+        // them, or a longer sequence, is what draws it)
+        let each = sides.iter().map(|(h, w)| h * w).max().unwrap_or(0);
+        let seat = model::max_sequence_tokens();
+        refusal = stored::refusal(slots, lw * lh, seat, (sides.len() as u32, each)).or(refusal);
+    } else if refusal.is_some() && !pictures.is_empty() {
         let layout = reference::Layout::of(meta.get(reference::STREAM), sc)?;
         let staged: Vec<(u32, u32)> = pictures.iter().map(|p| (p.width(), p.height())).collect();
         let stated = largest_reference(layout);
@@ -1832,6 +1922,36 @@ async fn generate(
             drawn: *drawn,
         }),
     };
+    // Each prompt's sequence is read once: every picture drawn of it goes on
+    // from a fork.
+    let mut read = Vec::new();
+    if let Some((encoded, sides)) = &sequence {
+        let mut latents = Vec::with_capacity(pictures.len());
+        for picture in pictures {
+            latents.push(reference::encode(&pipe, picture).await?);
+        }
+        let sequences = (encoded.iter())
+            .map(|e| {
+                stored::read(
+                    &pipe,
+                    edit.unwrap_or("edit"),
+                    e,
+                    template.drop,
+                    &latents,
+                    sides,
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for _ in 0..images {
+            for sequence in &sequences {
+                read.push(stored::Stored {
+                    set: sequence.set.fork(&pipe)?,
+                    slots: sequence.slots,
+                    position: sequence.position,
+                });
+            }
+        }
+    }
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -1848,16 +1968,19 @@ async fn generate(
             zeroed,
             noised,
             from,
+            edit,
+            stored: read,
         },
     )
     .await?;
     if let Some(trace) = &mut trace {
         trace.passes.extend(denoised.readings);
     }
+    let at = (streams.iter().position(|s| s.name == "latents")).ok_or("a picture's stream")?;
     let xs: Vec<Channel> = denoised
         .samples
         .iter()
-        .map(|item| item[1].ok_or("a picture's latent"))
+        .map(|item| item.get(at).copied().flatten().ok_or("a picture's latent"))
         .collect::<std::result::Result<_, _>>()?;
 
     // The decoder's pixels are RGB, or RGB and an alpha ([`drawn`]).

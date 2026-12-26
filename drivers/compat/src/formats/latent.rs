@@ -64,15 +64,16 @@ const FORMATS: &[(&str, (&str, u32))] = &[
 ];
 
 /// How a release writes the pictures its text encoder reads before an
-/// edit's prompt: each `label` (`{}` its place, from 1), then its run of
-/// `pad` between `open` and `close`; and `opening` before a prompt that
-/// begins with none of `opened`.
+/// edit's prompt, within its template: each `label` (`{}` its place, from
+/// 1), then its run of `pad` between `open` and `close`, `between` two of
+/// them; and `opening` before a prompt that begins with none of `opened`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Seen {
     pub label: &'static str,
     pub open: &'static str,
     pub pad: &'static str,
     pub close: &'static str,
+    pub between: &'static str,
     pub opening: &'static str,
     pub opened: &'static [&'static str],
 }
@@ -87,6 +88,7 @@ const SEEN: &[(&str, Seen)] = &[
             open: "<|vision_start|>",
             pad: "<|image_pad|>",
             close: "<|vision_end|>",
+            between: "",
             opening: "",
             opened: &[],
         },
@@ -100,6 +102,7 @@ const SEEN: &[(&str, Seen)] = &[
             open: "<|vision_start|>",
             pad: "<|image_pad|>",
             close: "<|vision_end|>",
+            between: "",
             opening: "",
             opened: &[],
         },
@@ -112,8 +115,23 @@ const SEEN: &[(&str, Seen)] = &[
             open: "<|vision_start|>",
             pad: "<|image_pad|>",
             close: "<|vision_end|>",
+            between: "",
             opening: "Edit <Picture 1>. ",
             opened: &["Edit <Picture 1>.", "subject_definitions:"],
+        },
+    ),
+    // diffusers 0.43.0 pipelines/qwenimage21/pipeline_qwenimage21.py:214-218,
+    // :256-266
+    (
+        "qwen_image",
+        Seen {
+            label: "<image{}>",
+            open: "<|vision_start|>",
+            pad: "<|image_pad|>",
+            close: "<|vision_end|>",
+            between: " ",
+            opening: "",
+            opened: &[],
         },
     ),
 ];
