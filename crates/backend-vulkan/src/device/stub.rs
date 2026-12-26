@@ -259,6 +259,7 @@ pub struct Fill {
     pub image: Image,
     pub cuts: usize,
     pub picks: u64,
+    pub windowed: bool,
     pub room_pasts: Vec<u64>,
 }
 
