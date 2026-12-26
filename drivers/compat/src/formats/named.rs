@@ -218,6 +218,7 @@ impl Format {
             Family::Glm(v) => v.vision.clone(),
             Family::Inkling(f) => f.vision.clone(),
             Family::Turns(t) => t.vision.clone(),
+            Family::Inst(v) => v.vision.clone(),
             _ => None,
         }
     }
