@@ -15,7 +15,7 @@ use crate::{ChatRequest, Effort, Message, Part, ResponseFormat, Role};
 use inferlet::date::ymd;
 use inferlet::media::Filter;
 use inferlet::pieces::{Pieces, Span};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::borrow::Cow;
 
 /// The tokens that end a turn (the release's `generation_config.json`):
@@ -625,31 +625,9 @@ fn recipients(tools: &[String]) -> String {
     out
 }
 
-/// The calls a message to a tool makes, each argument JSON where it reads
-/// as JSON, else its text.
+/// The calls a message to a tool makes, each argument's text.
 pub fn calls(text: &str) -> Option<Vec<(String, String)>> {
-    let calls = crate::tools::xml::read(text, &SHAPE)?;
-    Some(
-        calls
-            .into_iter()
-            .map(|(name, arguments)| {
-                let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&arguments) else {
-                    return (name, arguments);
-                };
-                let arguments: Map<String, Value> = arguments
-                    .into_iter()
-                    .map(|(key, value)| match value {
-                        Value::String(text) => (
-                            key,
-                            serde_json::from_str(&text).unwrap_or(Value::String(text)),
-                        ),
-                        other => (key, other),
-                    })
-                    .collect();
-                (name, Value::Object(arguments).to_string())
-            })
-            .collect(),
-    )
+    crate::tools::xml::read(text, &SHAPE)
 }
 
 #[cfg(test)]
