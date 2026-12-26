@@ -88,29 +88,10 @@ impl FireRequest {
     }
 
     /// The rows the fire reads out through the engine's table of readout
-    /// rows: a lane's last row, the rows it names, or none. A lane whose
-    /// class (of `classes`; none known, every lane is counted) is read at
-    /// its own rows ([`poem_ir::LaneClass::rows_in_place`]) takes one at
-    /// most, however many it names, where they are one run: an engine reads
-    /// them where they lie.
+    /// rows ([`::engine::Lane::table_rows`]).
     #[must_use]
-    pub fn readouts(&self, classes: Option<&poem_ir::LaneClasses>) -> usize {
-        let in_place = |lane: &FireLane, rows: &[u32]| {
-            rows.windows(2)
-                .all(|pair| pair[1] == pair[0].wrapping_add(1))
-                && classes
-                    .and_then(|classes| classes.of(lane.word))
-                    .is_some_and(poem_ir::LaneClass::rows_in_place)
-        };
-        self.lanes
-            .iter()
-            .map(|lane| match &lane.readout {
-                engine::fire::Readout::Last => 1,
-                engine::fire::Readout::Rows(rows) if in_place(lane, rows) => 1,
-                engine::fire::Readout::Rows(rows) => rows.len(),
-                engine::fire::Readout::None => 0,
-            })
-            .sum()
+    pub fn readouts(&self) -> usize {
+        self.lanes.iter().map(|lane| lane.table_rows()).sum()
     }
 
     /// The rows the fire's sequence lanes read out: [`Self::readouts`]
@@ -123,11 +104,7 @@ impl FireRequest {
         self.lanes
             .iter()
             .filter(|lane| !lane.kv_less)
-            .map(|lane| match &lane.readout {
-                engine::fire::Readout::Last => 1,
-                engine::fire::Readout::Rows(rows) => rows.len(),
-                engine::fire::Readout::None => 0,
-            })
+            .map(|lane| lane.table_rows())
             .sum()
     }
 

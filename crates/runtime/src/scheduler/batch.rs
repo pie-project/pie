@@ -116,8 +116,7 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         .map(|v| usize::try_from(v.voxels()).unwrap_or(usize::MAX))
         .fold(0usize, usize::saturating_add);
     // Admission refused a voxel lane of no class (`admit_pass_voxels`).
-    let model = crate::model::registered();
-    let voxel_ceiling = (model.as_ref())
+    let voxel_ceiling = crate::model::registered()
         .and_then(|model| {
             crate::pipeline::fire::voxel_ceiling(&req.request, model.classes())
                 .ok()
@@ -132,9 +131,7 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         replayed_rows: req.request.replayed as usize,
         page_refs: req.request.pages().count(),
         readouts: req.request.sequence_readouts(),
-        plane_readouts: req
-            .request
-            .readouts(model.as_ref().map(|model| model.classes())),
+        plane_readouts: req.request.readouts(),
         images,
         patch_rows,
         clips,

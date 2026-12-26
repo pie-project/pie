@@ -24,7 +24,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::chunk::{ChunkFacts, SlotRole};
-use crate::fire::{Lane, Readout, RsVerb};
+use crate::fire::{Lane, RsVerb};
 
 /// The step builder's rules, the runtime's: what kinds of step it forms and
 /// how a lane's recurrent rows may come to a step. The engine computes
@@ -444,11 +444,7 @@ impl StepComposition {
         }
         self.attachments = self.attachments.union(Attachments::of(lane));
         if !lane.kv_less {
-            let read = match &lane.readout {
-                Readout::Last => 1,
-                Readout::Rows(rows) => u32::try_from(rows.len()).unwrap_or(u32::MAX),
-                Readout::None => 0,
-            };
+            let read = u32::try_from(lane.table_rows()).unwrap_or(u32::MAX);
             self.readout_rows = self.readout_rows.saturating_add(read);
         }
         if matches!(lane.rs, RsVerb::Buffer { .. }) {
@@ -1074,6 +1070,7 @@ pub fn check_on() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fire::Readout;
 
     fn facts(rungs: &[u32], buffers: bool) -> StepFacts {
         StepFacts {
@@ -1142,6 +1139,21 @@ mod tests {
         adapted.adapter = Some(1);
         let gap = set.holds(&StepComposition::of(&[adapted])).unwrap_err();
         assert!(gap.to_string().contains("carrying adapter"), "{gap}");
+    }
+
+    /// A text encoder's lane, its every row read where it lies, takes one of
+    /// the rows a fire gathers, though it keeps a kv; rows named apart take
+    /// each its own.
+    #[test]
+    fn a_lane_read_at_its_own_rows_takes_one_readout_row() {
+        let mut encoder = lane(3004, false);
+        encoder.readout = Readout::Rows((0..3004).collect());
+        let read = |lane: &Lane| StepComposition::of([lane]).readout_rows;
+        assert_eq!(read(&encoder), 3004);
+        encoder.rows_in_place = true;
+        assert_eq!(read(&encoder), 1);
+        encoder.readout = Readout::Rows(vec![0, 2]);
+        assert_eq!(read(&encoder), 2);
     }
 
     #[test]

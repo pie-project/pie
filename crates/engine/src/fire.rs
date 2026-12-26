@@ -373,6 +373,11 @@ pub struct Lane {
     /// The lane takes no seat; the state it carries, if any, is the record its fixed table names.
     #[serde(default)]
     pub kv_less: bool,
+    /// The lane's class is read at its own rows
+    /// (`poem_ir::LaneClass::rows_in_place`): its rows, where they are one
+    /// run, are read where they lie ([`Self::table_rows`]).
+    #[serde(default)]
+    pub rows_in_place: bool,
     /// An engine that cannot report says nothing, and the step is plainly
     /// committed.
     #[serde(default)]
@@ -451,6 +456,25 @@ pub struct InputFeed {
 }
 
 impl Lane {
+    /// The rows the lane takes of the engine's table of readout rows: its
+    /// last, those it names, or none; one of a run read where it lies.
+    #[must_use]
+    pub fn table_rows(&self) -> usize {
+        match &self.readout {
+            Readout::Last => 1,
+            Readout::Rows(rows)
+                if self.rows_in_place
+                    && rows
+                        .windows(2)
+                        .all(|pair| pair[1] == pair[0].wrapping_add(1)) =>
+            {
+                rows.len().min(1)
+            }
+            Readout::Rows(rows) => rows.len(),
+            Readout::None => 0,
+        }
+    }
+
     #[must_use]
     pub fn decode(slot: u32, word: u64, token: u32, held: u32) -> Lane {
         Lane {
