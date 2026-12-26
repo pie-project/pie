@@ -3,8 +3,11 @@
 //! voxels, of what the window's lanes read out, or of a tower's merged
 //! patches; and where the fire's own tables count those rows from.
 
-use poem_ir::{Def, Dim, GeomKind, RowAxis, RuntimeInput, Trace, Ty, ValueDecl, ValueId};
+use poem_ir::{
+    ClassTable, Def, Dim, GeomKind, RowAxis, RuntimeInput, Trace, Ty, ValueDecl, ValueId,
+};
 
+use super::clips::{ClipRows, ClipStarts};
 use super::window::Window;
 
 /// A table its readers look up by their lane's number in the whole fire
@@ -59,6 +62,7 @@ pub struct Rows {
     readouts: Vec<bool>,
     /// The patches one row of the value is made of ([`Trace::patch_folds`]).
     folds: Vec<u32>,
+    clips: ClipRows,
 }
 
 /// A program whose values lie as they are declared.
@@ -66,16 +70,24 @@ pub static DECLARED: Rows = Rows {
     packed: Vec::new(),
     readouts: Vec::new(),
     folds: Vec::new(),
+    clips: ClipRows::none(),
 };
 
 impl Rows {
     #[must_use]
-    pub fn of(trace: &Trace) -> Rows {
+    pub fn of(trace: &Trace, classes: &ClassTable) -> Rows {
         Rows {
             packed: poem_ir::packing_rowed(trace),
             readouts: poem_ir::readout_rowed(trace),
             folds: trace.patch_folds(),
+            clips: ClipRows::of(trace, classes),
         }
+    }
+
+    /// How its values lie clip by clip.
+    #[must_use]
+    pub fn clips(&self) -> &ClipRows {
+        &self.clips
     }
 
     /// The patches a row of value `id` is made of.
@@ -93,6 +105,7 @@ impl Rows {
         id: ValueId,
         window: &Window,
         read_out: Readouts<'_>,
+        clips: &ClipStarts,
     ) -> Option<(u32, u32)> {
         let at = id.0 as usize;
         let decl = values.get(at)?;
@@ -119,14 +132,15 @@ impl Rows {
             Dim::Tokens if of_readouts => read(),
             Dim::TokensTimes(k) if of_readouts => times(read(), k),
             Dim::Readouts => read(),
-            Dim::Tokens | Dim::Voxels => (span.row_offset, span.rows),
+            Dim::Tokens => (span.row_offset, span.rows),
             Dim::TokensTimes(k) => times((span.row_offset, span.rows), k),
             // A clip's image holds whole merges, so its merged rows start at
             // a whole one too.
             Dim::Patches => {
                 poem_ir::value::scaled_span(1, self.fold(id), span.row_offset, span.rows)
             }
-            Dim::VoxelsScaled(num, den) | Dim::Ragged { num, den, .. } => {
+            Dim::Voxels | Dim::VoxelsScaled(..) => self.clips.span((id, dim), span, clips),
+            Dim::Ragged { num, den, .. } => {
                 poem_ir::value::scaled_span(num, den, span.row_offset, span.rows)
             }
             Dim::Lanes | Dim::Images | Dim::Clips => lanes(0),
@@ -151,6 +165,7 @@ impl Rows {
         (segments, rows): (ValueId, ValueId),
         window: &Window,
         read_out: Readouts<'_>,
+        clips: &ClipStarts,
     ) -> Result<u32, String> {
         let Def::Input(input) = &values[segments.0 as usize].def else {
             return Ok(0);
@@ -180,27 +195,55 @@ impl Rows {
             return Err("a copied window's rows stand where the fire's bounds do not count".into());
         }
         Ok(self
-            .cut(values, rows, window, read_out)
+            .cut(values, rows, window, read_out, clips)
             .map_or(0, |(first, _)| first))
     }
-}
 
-/// The row `grid` addresses `rows`' first in `window` at: the fire's grids
-/// address the fire's rows, one an op made its window's own.
-#[must_use]
-pub fn grid_base(values: &[ValueDecl], grid: ValueId, rows: ValueId, window: &Window) -> u32 {
-    let of_fire = matches!(
-        values[grid.0 as usize].def,
-        Def::Input(RuntimeInput::Grid | RuntimeInput::TokenGrid { .. })
-    );
-    let Ty::Tensor { shape, .. } = &values[rows.0 as usize].ty else {
-        return 0;
-    };
-    match shape.first() {
-        _ if !of_fire || window.copied.is_some() => 0,
-        Some(Dim::Tokens) => window.tokens.row_offset,
-        Some(Dim::Voxels) => window.voxel.row_offset,
-        _ => 0,
+    /// The row `grid` counts `rows`' first in `window` at. A grid, the
+    /// fire's or one an op made, counts the rows of the plane it boxes; a
+    /// token grid counts the fire's token rows.
+    ///
+    /// # Errors
+    ///
+    /// Where a token grid is read beside rows it does not count, past the
+    /// first of them.
+    pub fn grid_base(
+        &self,
+        values: &[ValueDecl],
+        (grid, rows): (ValueId, ValueId),
+        window: &Window,
+        clips: &ClipStarts,
+    ) -> Result<u32, String> {
+        if !matches!(
+            values[grid.0 as usize].def,
+            Def::Input(RuntimeInput::TokenGrid { .. })
+        ) {
+            // (a copied window reads its voxels, and their grids, whole)
+            return Ok(if window.copied.is_some() {
+                0
+            } else {
+                self.clips.grid_first(grid, window.voxel, clips)
+            });
+        }
+        let dim = match &values[rows.0 as usize].ty {
+            Ty::Tensor { shape, .. } => shape.first().copied(),
+            Ty::Struct(_) => None,
+        };
+        let first = match dim.and_then(Dim::axis) {
+            _ if window.copied.is_some() => {
+                return Err("a copied window's rows stand where no token grid counts".into());
+            }
+            Some(RowAxis::Tokens) => window.tokens.row_offset,
+            Some(RowAxis::Patches) => window.patch.row_offset,
+            Some(RowAxis::Voxels) => window.voxel.row_offset,
+            None => 0,
+        };
+        if first > 0 && dim != Some(Dim::Tokens) {
+            return Err(format!(
+                "a token grid counts token rows, and rows of {dim:?} start past the fire's first"
+            ));
+        }
+        Ok(first)
     }
 }
 
@@ -241,7 +284,8 @@ mod tests {
             bounds: &[0, 4, 5, 7],
             every: 7,
         };
-        rows.cut(&values, ValueId(0), &window(), read_out)
+        let clips = ClipStarts::default();
+        rows.cut(&values, ValueId(0), &window(), read_out, &clips)
     }
 
     #[test]

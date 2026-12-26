@@ -140,7 +140,7 @@ impl Run<'_> {
                     *sm_scale,
                     *chunks,
                     o_y.landing(),
-                    self.grid_base(*grid, *q),
+                    self.grid_base(*grid, *q)?,
                 )?;
                 l.land(o_y, v)
             }),
@@ -165,7 +165,7 @@ impl Run<'_> {
                     grid_v,
                     *head_dim,
                     o_y.landing(),
-                    self.grid_base(*grid, *q),
+                    self.grid_base(*grid, *q)?,
                 )?;
                 l.land(o_y, v)
             }),
@@ -192,7 +192,7 @@ impl Run<'_> {
                     *how,
                     *sm_scale,
                     o_y.landing(),
-                    self.grid_base(*grid, *q),
+                    self.grid_base(*grid, *q)?,
                 )?;
                 l.land(o_y, v)
             }),

@@ -104,6 +104,8 @@ pub struct PixelsSeat {
 #[derive(Debug, Default)]
 pub struct Staged {
     pub bindings: DitBindings,
+    /// The fire's clips' boxes, as its grid states them.
+    pub clip_boxes: Vec<i32>,
     /// Each record piece's table of the clips' slots.
     pub clip_slots: Vec<Tensor>,
     pub lands: Vec<Land>,
@@ -268,6 +270,7 @@ impl Dit {
         if composition.voxel_rows() > 0 {
             let (tables, pixels) = self.stage_voxels(composition, feeds)?;
             staged.bindings.grid = Some(inputs.i32s(handles, &tables.grid, 4));
+            staged.clip_boxes = tables.grid;
             if !tables.token_grid.is_empty() {
                 staged.bindings.token_grid = Some(inputs.i32s(handles, &tables.token_grid, 4));
             }

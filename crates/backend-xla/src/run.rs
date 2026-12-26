@@ -140,6 +140,9 @@ pub struct FireBindings {
     /// lanes'.
     pub readout_indptr: Vec<u32>,
 
+    /// Where each clip's rows start in every value they make.
+    pub clip_starts: poem_exec::fire::clips::ClipStarts,
+
     /// The readout rows the fire's planes take, where its padding lanes'
     /// rows are left out (a fire whose lanes read more than their last row,
     /// padded): each plane row's index in `readout_rows`. `None`: the
@@ -706,7 +709,8 @@ impl<'c> Run<'c> {
     }
 
     fn cut(&self, id: ValueId, handle: Tensor) -> Tensor {
-        match (self.laid.0).cut(self.values, id, self.window(), self.read_out()) {
+        let clips = &self.fire.clip_starts;
+        match (self.laid.0).cut(self.values, id, self.window(), self.read_out(), clips) {
             Some((skip, keep)) => self.slice(handle, skip, keep),
             None => handle,
         }
@@ -780,9 +784,16 @@ impl<'c> Run<'c> {
         self.tensor(id)
     }
 
-    /// The row `grid` addresses `rows`' first at ([`reach::grid_base`]).
-    pub(crate) fn grid_base(&self, grid: ValueId, rows: ValueId) -> u32 {
-        reach::grid_base(self.values, grid, rows, self.window())
+    /// The row `grid` counts `rows`' first at ([`reach::Rows::grid_base`]).
+    pub(crate) fn grid_base(
+        &self,
+        grid: ValueId,
+        rows: ValueId,
+    ) -> std::result::Result<u32, crate::lower::stablehlo::Error> {
+        let clips = &self.fire.clip_starts;
+        (self.laid.0)
+            .grid_base(self.values, (grid, rows), self.window(), clips)
+            .map_err(|why| crate::lower::stablehlo::error::refuse("a clip's grid", why))
     }
 
     fn whole(&self, id: ValueId) -> Tensor {

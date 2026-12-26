@@ -1523,7 +1523,7 @@ impl Shell {
             (entries, (nodes, covered))
         };
         let laid = (
-            std::sync::Arc::new(reach::Rows::of(&boot.trace)),
+            std::sync::Arc::new(reach::Rows::of(&boot.trace, &compiled.classes)),
             crate::rows::readout_probe(&boot.trace),
         );
         let lane_classes = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &exports);
@@ -3861,10 +3861,11 @@ impl Shell {
             .collect();
         let crate::dit::Staged {
             bindings: dit_bindings,
+            clip_boxes,
             clip_slots,
             lands,
             pixels: pixels_seat,
-            key: dit_key,
+            key: mut dit_key,
         } = self.dit.stage(
             &composition,
             &feeds,
@@ -4060,6 +4061,12 @@ impl Shell {
         let readout_spans: Vec<(u32, u32)> = (windows.all().iter())
             .map(|w| read_out.of(w.tokens.lane_offset, w.tokens.lanes))
             .collect();
+        let clip_starts = self.laid.0.clips().starts(&clip_boxes, composition.lanes());
+        // (a clip's rows past its convolutions are its box's, which the
+        // voxels it was fed do not tell)
+        if !clip_starts.is_empty() {
+            dit_key.push_str(&format!("{clip_starts:?}"));
+        }
         let bindings = FireBindings {
             tokens: tokens_t,
             token_words,
@@ -4068,6 +4075,7 @@ impl Shell {
             cache_rows: cache_rows_t,
             readout_rows: readout_t,
             readout_indptr,
+            clip_starts: clip_starts.clone(),
             readout_pick,
             adapter_routes: adapter_t,
             adapter_planes,
@@ -4342,7 +4350,7 @@ impl Shell {
                         lanes,
                         &planes,
                         Vec::new(),
-                        (&readout_layout, &plane_layout),
+                        (&readout_layout, &plane_layout, &clip_starts),
                         &[],
                         real,
                         Vec::new(),
@@ -4539,7 +4547,7 @@ impl Shell {
                 &full,
                 &planes,
                 buffers,
-                (full_layout, placed),
+                (full_layout, placed, &clip_starts),
                 &pixels,
                 real,
                 Vec::new(),
@@ -4549,7 +4557,7 @@ impl Shell {
                 lanes,
                 &planes,
                 buffers,
-                (&readout_layout, &plane_layout),
+                (&readout_layout, &plane_layout, &clip_starts),
                 &pixels,
                 real,
                 host,
@@ -4802,7 +4810,11 @@ impl Shell {
         lanes: &[Seated<'_>],
         planes: &[PlaneShape],
         buffers: Vec<std::sync::Arc<crate::pjrt::Buffer>>,
-        (readout_layout, plane_layout): (&[(u32, u32)], &[(u32, u32)]),
+        (readout_layout, plane_layout, clip_starts): (
+            &[(u32, u32)],
+            &[(u32, u32)],
+            &poem_exec::fire::clips::ClipStarts,
+        ),
         pixels: &[Pixels],
         real: usize,
         host: Vec<(HostTable, crate::pjrt::Buffer)>,
@@ -4839,10 +4851,12 @@ impl Shell {
                         first: at as u32,
                         count: 1,
                     },
-                    InputAxis::Voxel => Seat {
-                        first: row.voxel_offset,
-                        count: row.voxels,
-                    },
+                    InputAxis::Voxel => {
+                        let (values, id) = (&self.trace.values, out.values[0]);
+                        let clips = self.laid.0.clips();
+                        let (first, count) = clips.lane_rows(values, id, row, clip_starts);
+                        Seat { first, count }
+                    }
                 });
             }
             let read = (self.readback.get(row.class as usize).copied().flatten())
@@ -4978,6 +4992,7 @@ impl Shell {
             cache_rows: none,
             readout_rows: pick_t,
             readout_indptr: vec![0, store],
+            clip_starts: Default::default(),
             readout_pick: None,
             adapter_routes: None,
             adapter_planes: None,

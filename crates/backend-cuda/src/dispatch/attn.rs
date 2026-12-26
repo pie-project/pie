@@ -159,7 +159,7 @@ impl Run<'_> {
                                 poem_ir::BoundAttr::Bool(aligned16),
                             ],
                             crate::plugins::PrimitiveMeta {
-                                grid_bases: [self.grid_base(*grid, *q), 0],
+                                grid_bases: [self.grid_base(*grid, *q)?, 0],
                                 unwindowed: true,
                                 live_rows: q_t.rows,
                                 ..Default::default()
@@ -180,7 +180,7 @@ impl Run<'_> {
                         *how,
                         *sm_scale,
                         &mut self.tensor(*o),
-                        self.grid_base(*grid, *q),
+                        self.grid_base(*grid, *q)?,
                     )
                 }
                 #[cfg(not(feature = "rocm"))]
@@ -211,7 +211,7 @@ impl Run<'_> {
                         OP,
                         &call,
                         crate::plugins::PrimitiveMeta {
-                            grid_bases: [self.grid_base(*grid, *q), 0],
+                            grid_bases: [self.grid_base(*grid, *q)?, 0],
                             unwindowed: true,
                             live_rows: q_t.rows,
                             ..Default::default()
@@ -251,7 +251,7 @@ impl Run<'_> {
                             OP,
                             &call,
                             crate::plugins::PrimitiveMeta {
-                                grid_bases: [self.grid_base(*grid, *q), 0],
+                                grid_bases: [self.grid_base(*grid, *q)?, 0],
                                 unwindowed: true,
                                 live_rows: q_t.rows,
                                 ..Default::default()

@@ -3545,6 +3545,7 @@ impl Shell {
         let readout_rowed = crate::run::readout_rowed(&boot.trace, &compiled.arena);
         let packing_rowed = poem_ir::packing_rowed(&boot.trace);
         let patch_folds = boot.trace.patch_folds();
+        let clip_rows = poem_exec::fire::clips::ClipRows::of(&boot.trace, &compiled.classes);
         let grid_makers = crate::voxels::grid_makers(&boot.trace);
         let mut shell = Shell {
             ring_runs,
@@ -3623,6 +3624,7 @@ impl Shell {
             readout_rowed,
             packing_rowed,
             patch_folds,
+            clip_rows,
             capture,
             // Lent at the stand-in span until laid, as the readout rows
             // are: the size-only walk stages into it and copies nothing.

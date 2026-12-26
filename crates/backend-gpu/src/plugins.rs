@@ -1459,10 +1459,12 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
         LaunchArg::GridBase { index } => {
             let base = match index {
                 0 => match find_in("grid").or_else(|| find_in("tgrid")) {
-                    Some(g) => find_in("x")
-                        .or_else(|| find_in("q"))
-                        .or_else(|| find_out("y"))
-                        .map_or(0, |d| run.grid_base(g, d)),
+                    Some(g) => {
+                        let rows = (find_in("x").or_else(|| find_in("q")))
+                            .or_else(|| find_out("y"))
+                            .unwrap_or(g);
+                        run.grid_base(g, rows).map_err(crate::error::kernel)?
+                    }
                     // A segment table counts `q`'s rows (the dispatch
                     // refused one it cannot place).
                     None => match (find_in("segments"), find_in("q")) {
@@ -1470,11 +1472,16 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
                         _ => 0,
                     },
                 },
-                1 => find_in("y_grid")
-                    .or_else(|| find_out("y_grid"))
-                    .or_else(|| find_in("tgrid"))
-                    .and_then(|g| find_out("y").map(|d| run.grid_base(g, d)))
-                    .unwrap_or(0),
+                1 => {
+                    let grid = (find_in("y_grid").or_else(|| find_out("y_grid")))
+                        .or_else(|| find_in("tgrid"))
+                        // (a grid rule's own table)
+                        .or_else(|| find_out("y").filter(|_| call.symbol == "conv.grid"));
+                    match (grid, find_out("y")) {
+                        (Some(g), Some(d)) => run.grid_base(g, d).map_err(crate::error::kernel)?,
+                        _ => 0,
+                    }
+                }
                 _ => 0,
             };
             out.push(ArgValue::U32(base));

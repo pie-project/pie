@@ -494,7 +494,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *chunks,
                     table,
                     self.tensor(*o),
-                    self.grid_base(*grid, *q),
+                    self.grid_base(*grid, *q)?,
                 )
             }
             Attn::Channel {
@@ -523,7 +523,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *head_dim,
                     weights,
                     self.tensor(*o),
-                    self.grid_base(*grid, *q),
+                    self.grid_base(*grid, *q)?,
                 )
             }
             Attn::Voxel {
@@ -571,7 +571,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *segment,
                     *sm_scale,
                     self.tensor(*o),
-                    self.grid_base(*grid, *q),
+                    self.grid_base(*grid, *q)?,
                 )
             }
             Attn::Plan {

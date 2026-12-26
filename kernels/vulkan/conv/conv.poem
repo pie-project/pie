@@ -40,6 +40,7 @@ def _vk_conv_grid(call, dev):
             i32_val(call.attr("d2", 0)),
             i32_val(call.attr("flag", 0)),
             i32_val(clips),
+            GRID_BASE(1),
         ],
     )
 

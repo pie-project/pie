@@ -125,6 +125,8 @@ pub struct FireBindings {
     pub readout_rows: Tensor,
 
     pub readout_indptr: Vec<u32>,
+    /// Where each clip's rows start in every value they make.
+    pub clip_starts: poem_exec::fire::clips::ClipStarts,
 
     pub nan_flags: Option<Tensor>,
 
@@ -241,6 +243,7 @@ impl FireBindings {
             adapter_routes: Some(ints(1)),
             readout_rows: ints(1),
             readout_indptr: vec![0, 1],
+            clip_starts: Default::default(),
             nan_flags: None,
             patches,
             patch_segments: Some(ints(2)),
@@ -2392,7 +2395,13 @@ impl<'c> Run<'c> {
         if self.window()?.gathered.is_some() {
             return self.compacted(id, handle);
         }
-        let cut = (self.laid).cut(self.values, id, self.window()?, self.read_out());
+        let cut = (self.laid).cut(
+            self.values,
+            id,
+            self.window()?,
+            self.read_out(),
+            &self.fire.clip_starts,
+        );
         match cut {
             Some((skip, keep)) => self.slice(handle, skip, keep),
             None => Ok(handle),
@@ -2509,17 +2518,28 @@ impl<'c> Run<'c> {
     pub(crate) fn segments_base(&self, segments: ValueId, rows: ValueId) -> Ran<u32> {
         let asked = (segments, rows);
         (self.laid)
-            .segments_base(self.values, asked, self.window()?, self.read_out())
+            .segments_base(
+                self.values,
+                asked,
+                self.window()?,
+                self.read_out(),
+                &self.fire.clip_starts,
+            )
             .map_err(|detail| crate::kernels_metal::Error::Backend {
                 op: "attn.dense",
                 detail,
             })
     }
 
-    /// The row `grid` addresses `rows`' first at ([`reach::grid_base`]).
+    /// The row `grid` counts `rows`' first at ([`reach::Rows::grid_base`]).
     pub(crate) fn grid_base(&self, grid: ValueId, rows: ValueId) -> Ran<u32> {
-        let window = self.window()?;
-        Ok(reach::grid_base(self.values, grid, rows, window))
+        let clips = &self.fire.clip_starts;
+        (self.laid)
+            .grid_base(self.values, (grid, rows), self.window()?, clips)
+            .map_err(|detail| crate::kernels_metal::Error::Backend {
+                op: "a clip's grid",
+                detail,
+            })
     }
 
     /// Whether `id`, a value the trace computes, holds an arena slot: one

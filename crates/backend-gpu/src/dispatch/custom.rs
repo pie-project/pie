@@ -678,6 +678,7 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::GridRule::AvgDown { factor } => rule::GridRule::AvgDown { factor },
                     },
                     self.tensor(*y),
+                    self.grid_base(*y, *y)?,
                 )
             }
             Conv::Conv3d {
@@ -747,7 +748,7 @@ impl<B: GpuApi> Run<'_, B> {
                     },
                     self.tensor(*y_grid),
                     self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                     kept.as_ref(),
                 )?;
                 kept.map_or(Ok(()), |state| {
@@ -757,7 +758,7 @@ impl<B: GpuApi> Run<'_, B> {
                         self.tensor(*grid),
                         pad[0],
                         &state,
-                        self.grid_base(*grid, *x),
+                        self.grid_base(*grid, *x)?,
                     )
                 })
             }
@@ -805,7 +806,7 @@ impl<B: GpuApi> Run<'_, B> {
                     partials,
                     stats,
                     self.tensor(*y),
-                    self.grid_base(*grid, *x),
+                    self.grid_base(*grid, *x)?,
                 )
             }
             Conv::Upsample {
@@ -837,7 +838,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *keep_first_frame,
                     self.tensor(*y_grid),
                     self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )
             }
             Conv::PixelShuffle {
@@ -869,7 +870,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *trim_t,
                     self.tensor(*y_grid),
                     self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )
             }
             Conv::PixelUnshuffle {
@@ -898,7 +899,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *r,
                     self.tensor(*y_grid),
                     self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )
             }
             Conv::AvgDown {
@@ -930,7 +931,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *group,
                     self.tensor(*y_grid),
                     self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )
             }
             Conv::Patchify {
@@ -959,7 +960,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *p,
                     self.tensor(*tgrid),
                     self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*tgrid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*tgrid, *y)?],
                 )
             }
             Conv::Unpatchify {
@@ -990,7 +991,7 @@ impl<B: GpuApi> Run<'_, B> {
                     0,
                     self.tensor(*grid),
                     self.tensor(*y),
-                    [self.grid_base(*tgrid, *x), self.grid_base(*grid, *y)],
+                    [self.grid_base(*tgrid, *x)?, self.grid_base(*grid, *y)?],
                 )
             }
             Conv::Cells {
@@ -1013,7 +1014,7 @@ impl<B: GpuApi> Run<'_, B> {
                     self.tensor(*positions),
                     *axis,
                     self.tensor(*y),
-                    self.grid_base(*tgrid, *y),
+                    self.grid_base(*tgrid, *y)?,
                 )
             }
             Conv::MaxDown {
@@ -1029,7 +1030,7 @@ impl<B: GpuApi> Run<'_, B> {
                 *factor,
                 self.tensor(*y_grid),
                 self.tensor(*y),
-                [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
             ),
             Conv::ResizeBilinear {
                 x,
@@ -1044,7 +1045,7 @@ impl<B: GpuApi> Run<'_, B> {
                 *align_corners,
                 self.tensor(*y_grid),
                 self.tensor(*y),
-                [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
             ),
             Conv::CacheStore {
                 x,
@@ -1058,7 +1059,7 @@ impl<B: GpuApi> Run<'_, B> {
                 self.tensor(*grid),
                 *frames,
                 &self.kept_frames(*state).ok_or_else(no_records)?,
-                self.grid_base(*grid, *x),
+                self.grid_base(*grid, *x)?,
             ),
             Conv::Windows {
                 x,
@@ -1066,45 +1067,23 @@ impl<B: GpuApi> Run<'_, B> {
                 tiling,
                 y,
                 indptr,
-            } => {
-                self.whole_windows(op.name(), *grid, *y)?;
-                windows::windows(
-                    ctx,
-                    self.tensor(*x),
-                    self.tensor(*grid),
-                    tiling.size,
-                    self.tensor(*y),
-                    self.tensor(*indptr),
-                    self.grid_base(*grid, *x),
-                )
-            }
-            Conv::Unwindows { x, grid, tiling, y } => {
-                self.whole_windows(op.name(), *grid, *x)?;
-                windows::unwindows(
-                    ctx,
-                    self.tensor(*x),
-                    self.tensor(*grid),
-                    tiling.size,
-                    self.tensor(*y),
-                    self.grid_base(*grid, *y),
-                )
-            }
-        }
-    }
-}
-
-impl<B: GpuApi> Run<'_, B> {
-    /// Window-major `rows` start at the first clip's: a cut of them is no
-    /// window of a fire-wide grid's.
-    fn whole_windows(
-        &self,
-        op: &'static str,
-        grid: poem_ir::ValueId,
-        rows: poem_ir::ValueId,
-    ) -> Result<(), crate::kernels_slang::Error> {
-        match self.grid_base(grid, rows) {
-            0 => Ok(()),
-            _ => Err(crate::kernels_slang::Error::Unsupported { op }),
+            } => windows::windows(
+                ctx,
+                self.tensor(*x),
+                self.tensor(*grid),
+                tiling.size,
+                self.tensor(*y),
+                self.tensor(*indptr),
+                self.grid_base(*grid, *x)?,
+            ),
+            Conv::Unwindows { x, grid, tiling, y } => windows::unwindows(
+                ctx,
+                self.tensor(*x),
+                self.tensor(*grid),
+                tiling.size,
+                self.tensor(*y),
+                self.grid_base(*grid, *y)?,
+            ),
         }
     }
 }

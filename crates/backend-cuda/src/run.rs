@@ -428,6 +428,9 @@ pub struct FireBindings {
     /// used to slice `Dim::Readouts` tensors over windowed lane spans.
     pub readout_indptr: Vec<u32>,
 
+    /// Where each clip's rows start in every value they make.
+    pub clip_starts: poem_exec::fire::clips::ClipStarts,
+
     pub patches: Option<Tensor>,
     pub patch_segments: Option<Tensor>,
     pub patch_routes: Option<Tensor>,
@@ -763,6 +766,9 @@ pub struct Run<'c> {
     /// ([`poem_ir::Trace::patch_folds`]).
     patch_folds: &'c [u32],
 
+    /// How each value lies clip by clip.
+    clip_rows: &'c poem_exec::fire::clips::ClipRows,
+
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: &'c crate::synth::Regions,
 
@@ -864,6 +870,7 @@ impl<'c> Run<'c> {
             readout_rowed: (&[], None),
             packing_rowed: &[],
             patch_folds: &[],
+            clip_rows: &poem_exec::fire::clips::DECLARED,
             regions: &crate::synth::NONE,
             packs: None,
             resolving_builtins: false,
@@ -975,6 +982,12 @@ impl<'c> Run<'c> {
     #[must_use]
     pub fn patch_folds(mut self, held: &'c [u32]) -> Self {
         self.patch_folds = held;
+        self
+    }
+
+    #[must_use]
+    pub fn clip_rows(mut self, held: &'c poem_exec::fire::clips::ClipRows) -> Self {
+        self.clip_rows = held;
         self
     }
 
@@ -2234,9 +2247,8 @@ impl<'c> Run<'c> {
             Dim::LanesPlus(k) => lane(k),
             Dim::Images => lane(0),
             Dim::ImagesPlus(k) => lane(k),
-            Dim::Voxels => row(1),
-            Dim::VoxelsScaled(n, d) => {
-                poem_ir::value::scaled_span(n, d, span.row_offset, span.rows)
+            Dim::Voxels | Dim::VoxelsScaled(..) => {
+                (self.clip_rows).span((id, dim), span, &self.fire.clip_starts)
             }
             Dim::Clips => lane(0),
             Dim::ClipsPlus(k) => lane(k),
@@ -2705,11 +2717,35 @@ impl<'c> Run<'c> {
         Ok(self.row_base(rows))
     }
 
-    /// Fire-wide grids address `rows` from [`Self::row_base`]; op-derived grids from 0.
-    pub(crate) fn grid_base(&self, grid: ValueId, rows: ValueId) -> u32 {
-        match self.values[grid.0 as usize].def {
-            Def::Input(RuntimeInput::Grid | RuntimeInput::TokenGrid { .. }) => self.row_base(rows),
-            _ => 0,
+    /// The row `grid` counts `rows`' first at: a grid, the fire's or one an
+    /// op made, counts the rows of the plane it boxes; a token grid the
+    /// fire's token rows.
+    pub(crate) fn grid_base(
+        &self,
+        grid: ValueId,
+        rows: ValueId,
+    ) -> Result<u32, crate::kernels_cuda::Error> {
+        let decl = &self.values[grid.0 as usize];
+        if !matches!(decl.def, Def::Input(RuntimeInput::TokenGrid { .. })) {
+            // (a copied window reads its voxels, and their grids, whole)
+            if self.window().gathered.is_some() {
+                return Ok(0);
+            }
+            let voxels = self.window().on(poem_ir::RowAxis::Voxels);
+            return Ok((self.clip_rows).grid_first(grid, voxels, &self.fire.clip_starts));
+        }
+        let of_tokens = matches!(
+            &self.values[rows.0 as usize].ty,
+            Ty::Tensor { shape, .. } if shape.first() == Some(&Dim::Tokens)
+        );
+        match self.row_base(rows) {
+            base if base == 0 || of_tokens => Ok(base),
+            _ => Err(crate::kernels_cuda::Error::Backend {
+                op: "a clip's grid",
+                detail: "a token grid counts token rows, and it is read beside others past the \
+                         fire's first"
+                    .to_owned(),
+            }),
         }
     }
 

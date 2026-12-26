@@ -206,6 +206,9 @@ pub struct FireBindings {
     /// their end: `lanes + 1` entries.
     pub readout_indptr: Vec<u32>,
 
+    /// Where each clip's rows start in every value they make.
+    pub clip_starts: poem_exec::fire::clips::ClipStarts,
+
     /// The rows a value over the readouts is laid at in this fire.
     pub readouts: u32,
 
@@ -762,7 +765,13 @@ impl<'c, B: GpuApi> Run<'c, B> {
     /// The rows of value `id` a window of the fire's own rows cuts, its
     /// first and its count; `None` where it binds the value whole.
     fn span_of(&self, id: ValueId) -> Option<(u32, u32)> {
-        let span = (self.laid).cut(self.values, id, self.window(), self.read_out())?;
+        let span = (self.laid).cut(
+            self.values,
+            id,
+            self.window(),
+            self.read_out(),
+            &self.fire.clip_starts,
+        )?;
         let voxels = match &self.values[id.0 as usize].ty {
             Ty::Tensor { shape, .. } => shape.first().and_then(|dim| dim.voxel_scale()),
             Ty::Struct(_) => None,
@@ -1037,12 +1046,23 @@ impl<'c, B: GpuApi> Run<'c, B> {
             (segments, rows),
             self.window(),
             self.read_out(),
+            &self.fire.clip_starts,
         )
     }
 
-    /// The row `grid` addresses `rows`' first at ([`reach::grid_base`]).
-    pub fn grid_base(&self, grid: ValueId, rows: ValueId) -> u32 {
-        reach::grid_base(self.values, grid, rows, self.window())
+    /// The row `grid` counts `rows`' first at ([`reach::Rows::grid_base`]).
+    pub fn grid_base(
+        &self,
+        grid: ValueId,
+        rows: ValueId,
+    ) -> Result<u32, crate::kernels_slang::Error> {
+        let clips = &self.fire.clip_starts;
+        (self.laid)
+            .grid_base(self.values, (grid, rows), self.window(), clips)
+            .map_err(|detail| crate::kernels_slang::Error::Backend {
+                op: "a clip's grid",
+                detail,
+            })
     }
 
     fn whole(&self, id: ValueId) -> Tensor {

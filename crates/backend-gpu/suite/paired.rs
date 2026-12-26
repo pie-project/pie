@@ -436,7 +436,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
         budgets: Budgets {
             max_lanes: LANES,
             max_tokens: ROWS,
-            buckets: vec![16, ROWS],
+            buckets: vec![ROWS],
             page_size: PAGE,
             max_context: CONTEXT,
             slots: 2 * LANES,

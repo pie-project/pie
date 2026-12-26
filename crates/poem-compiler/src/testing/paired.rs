@@ -72,6 +72,9 @@ pub struct Case {
     shared: fn(&Class) -> Vec<Value>,
     /// What the case compares, a row a token row each.
     body: fn(&Class) -> Vec<Value>,
+    /// Where the classes' rows meet again before they are token rows: what
+    /// the case compares, made over both classes' parts laid together.
+    after: Option<fn(&Class) -> Vec<Value>>,
 }
 
 /// How a case's program is laid out.
@@ -189,6 +192,9 @@ impl Class {
     }
 }
 
+/// A plane halved along both its sides.
+const HALVES: conv::ConvShape = conv::ConvShape::conv2d([3, 3], [2, 2], [1, 1]);
+
 /// The keys behind a drafted block's last that its rows read.
 const SUNK: u32 = 8;
 
@@ -285,6 +291,7 @@ const TOKENS: Case = Case {
     states: none,
     shared: |_| Vec::new(),
     body: |_| Vec::new(),
+    after: None,
 };
 
 pub const CASES: &[Case] = &[
@@ -930,6 +937,44 @@ pub const CASES: &[Case] = &[
         },
         ..TOKENS
     },
+    // A stride of two makes a quarter of a clip's voxels and its rows are
+    // carved at nine sixteenths: where the second class's lie is no share of
+    // the first's voxels, and one grid boxes both once they are merged.
+    Case {
+        name: "a strided conv3d a class, merged and normed on one grid",
+        brings: Brings::Clip,
+        body: |c| {
+            let taps = c.weight("taps", &[8, 8 * 9], Dtype::Bf16);
+            vec![conv::conv3d(&c.clip(8), &c.inputs.grid(), &taps, None, HALVES, None).0]
+        },
+        after: Some(|c| {
+            let (x, grid) = (&c.shared[0], c.inputs.grid());
+            let coarse = conv::grid(&grid, HALVES.rule());
+            let gain = c.weight("gain", &[8], Dtype::F32);
+            let shift = c.weight("shift", &[8], Dtype::F32);
+            let normed = conv::group_norm(x, &coarse, 2, &gain, &shift, 1e-6, false);
+            [x, &normed]
+                .map(|y| c.rows(&conv::resize_bilinear(y, &coarse, &grid, false)))
+                .to_vec()
+        }),
+        ..TOKENS
+    },
+    // A clip no token row reads, before the clip of a class whose rows do:
+    // the second's is still found at its own place in the token grid.
+    Case {
+        name: "a clip of no token rows before one of some",
+        brings: Brings::Clip,
+        body: |c| {
+            let y = elemwise::silu(&c.clip(16));
+            if c.name == CLASSES[0] {
+                let plane = elemwise::cast(&y, Dtype::F32);
+                poem::output("plane", &plane, Some(&c.inputs.grid()));
+                return vec![elemwise::cast(&c.row("x", 16 * 4), Dtype::F32)];
+            }
+            vec![c.rows(&y)]
+        },
+        ..TOKENS
+    },
     Case {
         name: "planes resampled, shuffled and pooled",
         brings: Brings::Clip,
@@ -1080,14 +1125,16 @@ impl ForwardHybrid for Program<'_> {
         });
         let arms = CLASSES.map(|name| {
             let of = || fact::switch_is("class", name);
-            let parts = (self.case.body)(&Class {
+            (self.case.body)(&Class {
                 inputs: inputs.on(of()),
                 name,
                 shared: shared.iter().map(|value| value.on(of())).collect(),
                 fire: fire.clone(),
-            });
+            })
+        });
+        // The part's own type: a cast here would lie beside its op.
+        let kept = |parts: Vec<Value>| -> Value {
             let kept: Vec<Value> = match self.laid {
-                // The part's own type: a cast here would lie beside its op.
                 Laid::Alone(part) => vec![parts[part].clone()],
                 Laid::Apart => (parts.iter())
                     .map(|part| elemwise::cast(part, Dtype::F32))
@@ -1098,8 +1145,23 @@ impl ForwardHybrid for Program<'_> {
                 [one] => one.clone(),
                 parts => gather::concat_cols(&parts.iter().collect::<Vec<_>>()),
             }
-        });
-        let rows = elemwise::cast(&Value::merge(arms.to_vec()), Dtype::F32);
+        };
+        let rows = match self.case.after {
+            None => Value::merge(arms.map(kept).to_vec()),
+            Some(after) => {
+                let [one, two] = &arms;
+                let met = one.iter().zip(two);
+                kept(after(&Class {
+                    inputs: inputs.clone(),
+                    name: "met",
+                    shared: met
+                        .map(|(one, two)| Value::merge(vec![one.clone(), two.clone()]))
+                        .collect(),
+                    fire: None,
+                }))
+            }
+        };
+        let rows = elemwise::cast(&rows, Dtype::F32);
         poem::output(
             "logits",
             &gather::gather_rows(&rows, &inputs.readout_rows()),

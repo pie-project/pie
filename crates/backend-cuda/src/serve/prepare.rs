@@ -1234,6 +1234,7 @@ impl Shell {
             };
             crate::voxels::Tables::of(&store.seat(), composition.lanes(), &shots_of, &fed)?
         };
+        let clip_starts = (self.clip_rows).starts(&voxel_tables.grid, composition.lanes());
 
         // The patch rows the fire launches over, the padded ones inert.
         let patch_rows = super::launched_rows(
@@ -2992,6 +2993,7 @@ impl Shell {
             readout_indptr,
             descriptor,
             patch_payload,
+            clip_starts,
             voxel_tables,
             patch_segments,
             patch_routes,

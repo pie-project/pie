@@ -1195,33 +1195,8 @@ struct PixelPlane {
     /// The element it lands as: bf16 or f32.
     dtype: Dtype,
     classes: poem_ir::ClassSet,
-    chain: Option<Vec<poem_ir::GridRule>>,
     /// Its first byte in an arm's seat ([`pixel_seats`]).
     at: u64,
-}
-
-fn grid_chain(trace: &Trace, mut at: ValueId) -> Option<Vec<poem_ir::GridRule>> {
-    let mut rules = Vec::new();
-    loop {
-        if matches!(
-            trace.values.get(at.0 as usize).map(|decl| &decl.def),
-            Some(poem_ir::Def::Input(RuntimeInput::Grid))
-        ) {
-            rules.reverse();
-            return Some(rules);
-        }
-        let (grid, rule) = trace.nodes.iter().find_map(|node| match &node.op {
-            poem_ir::Operation::Conv(poem_ir::Conv::Grid { grid, rule, y }) if *y == at => {
-                Some((*grid, *rule))
-            }
-            _ => None,
-        })?;
-        if rules.len() > trace.nodes.len() {
-            return None;
-        }
-        rules.push(rule);
-        at = grid;
-    }
 }
 
 struct ReadoutPlane {
@@ -2504,7 +2479,7 @@ impl<B: Serve> Shell<B> {
                         continue;
                     }
                     let rect = rect_of(output.values[0], name)?;
-                    if let Some(grid) = output.grid {
+                    if output.grid.is_some() {
                         if !matches!(rect.dtype, Dtype::Bf16 | Dtype::F32) {
                             return Err(Fault::Unbound {
                                 what: format!(
@@ -2521,7 +2496,6 @@ impl<B: Serve> Shell<B> {
                             output.classes.clone(),
                             (u64::from(rect.rows) * u64::from(rect.width) * elem(rect.dtype))
                                 .next_multiple_of(4),
-                            grid_chain(&boot.trace, grid),
                             rect.dtype,
                         ));
                         continue;
@@ -3789,7 +3763,7 @@ impl<B: Serve> Shell<B> {
             pipelines,
             asks,
             handles,
-            laid: poem_exec::fire::reach::Rows::of(&boot.trace),
+            laid: poem_exec::fire::reach::Rows::of(&boot.trace, &compiled.classes),
             trace: boot.trace,
             compiled,
             budgets,
@@ -3846,13 +3820,12 @@ impl<B: Serve> Shell<B> {
                 .into_iter()
                 .zip(pixel_at)
                 .map(
-                    |((plane, output, width, classes, _, chain, dtype), at)| PixelPlane {
+                    |((plane, output, width, classes, _, dtype), at)| PixelPlane {
                         plane,
                         output,
                         width,
                         dtype,
                         classes,
-                        chain,
                         at,
                     },
                 )
@@ -7482,9 +7455,8 @@ impl<B: Serve> Shell<B> {
         Ok(rects)
     }
 
-    /// The pixel planes the fire writes and each lane's span of them. A
-    /// lane's clips start where a plane's `conv.grid` chain, replayed over
-    /// the fire's grid, puts its first clip.
+    /// The pixel planes the fire writes and each lane's span of them: the
+    /// rows its clips make there.
     pub fn pixel_spans(&self, p: &Prepared<'_, B>) -> Result<Vec<PixelSpans>> {
         (self.pixel_rects(p)?.into_iter())
             .map(|(_, rows, plane)| self.plane_spans(p, rows, plane))
@@ -7493,46 +7465,26 @@ impl<B: Serve> Shell<B> {
 
     fn plane_spans(&self, p: &Prepared<'_, B>, rows: u32, plane: usize) -> Result<PixelSpans> {
         let pixels = &self.pixels[plane];
-        let table = match &pixels.chain {
-            Some(chain) => {
-                let mut table = p.voxel_grid.clone();
-                for rule in chain {
-                    table = rule.apply(&table).ok_or_else(|| Fault::Program {
-                        at: "serve::pixels",
-                        why: format!("a clip's box does not map through {rule:?}"),
-                    })?;
-                }
-                Some(table)
-            }
-            None => None,
-        };
-        let clips: u32 = p.rows.iter().map(|row| row.clips).sum();
         let mut spans = vec![(0u64, 0u32); p.lanes.len()];
         for row in &p.rows {
             if row.clips == 0 || !pixels.classes.contains(row.class as usize) {
                 continue;
             }
-            let (first, count) = match &table {
-                Some(table) => {
-                    let boxes = table.as_chunks::<4>().0;
-                    let first = row.clip_offset as usize;
-                    let Some(owned) = boxes.get(first..first + row.clips as usize) else {
-                        continue;
-                    };
-                    let count: u64 = owned
-                        .iter()
-                        .map(|clip| {
-                            u64::try_from(clip[0]).unwrap_or(0)
-                                * u64::try_from(clip[1]).unwrap_or(0)
-                                * u64::try_from(clip[2]).unwrap_or(0)
-                        })
-                        .sum();
-                    (u64::try_from(owned[0][3]).unwrap_or(0), count)
-                }
-                // Unwalked, a lane holding every clip owns the whole plane.
-                None if row.clips == clips => (0, u64::from(rows)),
-                None => continue,
-            };
+            let starts = &p.bindings.clip_starts;
+            let (first, count) =
+                self.laid
+                    .clips()
+                    .lane_rows(&self.trace.values, pixels.plane, row, starts);
+            let (first, count) = (u64::from(first), u64::from(count));
+            if count == 0 {
+                return Err(Fault::Program {
+                    at: "serve::pixels",
+                    why: format!(
+                        "lane {}'s clips have boxes its grids do not map",
+                        row.source
+                    ),
+                });
+            }
             if first + count > u64::from(rows) {
                 return Err(Fault::Program {
                     at: "serve::pixels",
@@ -8277,7 +8229,6 @@ impl<B: Serve> Shell<B> {
                 ),
             })
             .collect();
-        let mut voxel_grid: Vec<i32> = Vec::new();
         let mut voxel_slots: Vec<i32> = Vec::new();
         let mut voxel_token_grid: Vec<i32> = Vec::new();
         let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
@@ -8286,6 +8237,22 @@ impl<B: Serve> Shell<B> {
         let descriptor = FireDescriptor::of(&composition);
         let rows = composition.rows();
         let lane_count = composition.lane_count();
+        // The lanes that carry clips, in the order their voxels lie, which
+        // need not be their tokens': a clip's row of the fire's tables is
+        // where its class's window counts it.
+        let mut clipped: Vec<_> = (composition.lanes().iter().enumerate())
+            .filter_map(|(lane, row)| Some((lane, row, clips_of[row.source as usize]?)))
+            .collect();
+        clipped.sort_by_key(|(_, row, _)| row.clip_offset);
+        let mut voxel_grid: Vec<i32> = Vec::new();
+        for (_, row, tile) in &clipped {
+            let mut offset = row.voxel_offset;
+            for &[t, h, w] in tile.boxes {
+                voxel_grid.extend_from_slice(&[t, h, w, offset].map(|n| narrow(u64::from(n))));
+                offset = offset.saturating_add(t.saturating_mul(h).saturating_mul(w));
+            }
+        }
+        let clip_starts = self.laid.clips().starts(&voxel_grid, composition.lanes());
 
         // A seat-addressed lane writes the seats' runs, which the weight
         // cache's slots must not share (they hold rows a fire reads).
@@ -8977,6 +8944,12 @@ impl<B: Serve> Shell<B> {
             &scored,
             |class| self.readout_for(class),
             |plane| self.gathers_readout && self.readouts[plane].seam == Kind::Readout,
+            |plane, row| {
+                let value = self.readouts[plane].values[0];
+                self.laid
+                    .clips()
+                    .lane_rows(&self.trace.values, value, row, &clip_starts)
+            },
         )?;
         // (a load's own fires read out one row a lane, and answer none)
         for (row, read) in composition.lanes().iter().zip(readout_indptr.windows(2)) {
@@ -9518,30 +9491,22 @@ impl<B: Serve> Shell<B> {
                 self.voxel_seat.is_some(),
                 "a clip fire is refused without a voxel seat"
             );
-            // (a clip's row of the grids where its class's window counts it: in
-            // the order its voxels lie, which need not be its tokens')
-            let mut laid: Vec<_> = composition.lanes().iter().zip(&own_records).collect();
-            laid.sort_by_key(|(row, _)| row.clip_offset);
-            for (row, record) in laid {
-                let Some(tile) = clips_of[row.source as usize] else {
-                    continue;
-                };
+            let tokened = self.token_patches.iter().any(Option::is_some);
+            for &(lane, row, tile) in &clipped {
+                let record = &own_records[lane];
                 let patch = self.token_patches[row.class as usize];
-                let mut offset = row.voxel_offset;
                 let mut token_row = row.row_offset;
                 for boxed in tile.boxes {
-                    voxel_grid.extend_from_slice(&[
-                        narrow(u64::from(boxed[0])),
-                        narrow(u64::from(boxed[1])),
-                        narrow(u64::from(boxed[2])),
-                        narrow(u64::from(offset)),
-                    ]);
                     voxel_slots.extend_from_slice(record);
-                    offset = offset
-                        .saturating_add(boxed[0].saturating_mul(boxed[1]).saturating_mul(boxed[2]));
-                    if let Some(p) = patch {
-                        token_row = token_cell(&mut voxel_token_grid, *boxed, p, token_row)
-                            .ok_or_else(|| token_refusal(row.source))?;
+                    match patch {
+                        Some(p) => {
+                            token_row = token_cell(&mut voxel_token_grid, *boxed, p, token_row)
+                                .ok_or_else(|| token_refusal(row.source))?;
+                        }
+                        // (a clip of no token rows keeps its place among
+                        // those that have some)
+                        None if tokened => voxel_token_grid.extend([0; 4]),
+                        None => {}
                     }
                 }
                 if patch.is_some() && token_row > row.row_offset + row.rows {
@@ -9798,6 +9763,7 @@ impl<B: Serve> Shell<B> {
             rotations: bound.rotations,
             readout_rows: bound.readout_rows,
             readout_indptr,
+            clip_starts,
             readouts: u32::try_from(readouts).unwrap_or(u32::MAX),
 
             adapter_routes: bound.adapter_routes,
@@ -9925,7 +9891,6 @@ impl<B: Serve> Shell<B> {
                 .map(|row| row.class as usize)
                 .collect(),
             rows: composition.lanes().to_vec(),
-            voxel_grid,
             arm,
             readout_rows,
             readout_layout,
@@ -10373,8 +10338,6 @@ pub struct Prepared<'a, B: Serve> {
     merge_lands: Vec<MergeLand>,
     classes: Vec<usize>,
     rows: Vec<LaneRow>,
-    voxel_grid: Vec<i32>,
-
     pub arm: usize,
     readout_rows: Vec<i32>,
     readout_layout: Vec<ReadSpan>,
@@ -10482,6 +10445,7 @@ fn readout_table<B: Serve>(
     scored: &Scored,
     host_of: impl Fn(usize) -> Option<usize>,
     gathered: impl Fn(usize) -> bool,
+    voxels_of: impl Fn(usize, &LaneRow) -> (u32, u32),
 ) -> Result<ReadoutTable> {
     let span_of = |plane: usize, first: u32, rows: u32, at: u64, direct: bool, lane: u32| {
         let read = &planes[plane];
@@ -10545,7 +10509,7 @@ fn readout_table<B: Serve>(
             })
         });
         let (first, owned) = if plane.voxels {
-            (row.voxel_offset, row.voxels)
+            voxels_of(host, row)
         } else {
             (row.row_offset, row.rows)
         };
@@ -10675,7 +10639,10 @@ fn readout_table<B: Serve>(
                     };
                     (first, 1, true)
                 }
-                Kind::Rows if plane.voxels => (row.voxel_offset, row.voxels, true),
+                Kind::Rows if plane.voxels => {
+                    let (first, rows) = voxels_of(index, row);
+                    (first, rows, true)
+                }
                 Kind::Rows => (row.row_offset, row.rows, true),
             };
             if rows == 0 {
