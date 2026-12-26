@@ -19,6 +19,7 @@ use eta_ir::registry::{GeometryClass, PortMask, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -302,11 +303,7 @@ fn a_faulted_epilogue_faults_its_own_lanes() {
         .find(|writes| writes.tag == 10)
         .expect("the sound lane reports its writes");
     assert_eq!(wrote.tokens, tokens[0], "the sound lane's tokens land");
-    let off = got[0]
-        .iter()
-        .zip(&want[0])
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let off = testing::worst(&got[0], &want[0]);
     assert!(
         off <= 1e-2,
         "the sound lane answers {off} away from the plain fire"

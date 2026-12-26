@@ -10,6 +10,7 @@ use poem::{
     trace_hybrid,
 };
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -137,14 +138,6 @@ fn rows(
     out.remove(0)
 }
 
-fn worst(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max)
-}
-
 // A wide class's lane stating no mask attends every key, as one stating the whole extent does.
 #[test]
 fn a_wide_class_attends_every_key_without_a_mask_every_case() {
@@ -179,19 +172,19 @@ fn a_wide_class_attends_every_key_without_a_mask(graphs: Graphs) {
     );
     let causal = rows(&graph, &path, graphs, Request::new(ROWS, false), None);
 
-    let off = worst(&wide, &want);
+    let off = testing::worst(&wide, &want);
     assert!(
         off <= 1e-2,
         "{graphs:?}: the wide lane answers {off} away from the lane stating its whole extent"
     );
     let vocab = VOCAB as usize;
     assert!(
-        worst(&causal[..vocab], &wide[..vocab]) > 1e-2,
+        testing::worst(&causal[..vocab], &wide[..vocab]) > 1e-2,
         "the first row of a causal lane reads itself alone, and the wide one every row"
     );
     let last = (ROWS as usize - 1) * vocab;
     assert!(
-        worst(&causal[last..], &wide[last..]) <= 1e-2,
+        testing::worst(&causal[last..], &wide[last..]) <= 1e-2,
         "the last row reads every row either way"
     );
 }

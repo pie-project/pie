@@ -10,6 +10,7 @@ use crate::backend::{self, Boot, Clips, Lane, Seated, Shell};
 use poem::ops::attn;
 use poem::ops::conv::{self, ConvShape};
 use poem::{Dtype, ForwardHybrid, Input, StateRows, Weight, trace_hybrid};
+use poem_compiler::testing;
 use poem_compiler::{Budget, VoxelLadder};
 
 const C_IN: usize = 8;
@@ -474,11 +475,7 @@ fn a_conv_decoder_fires_over_a_voxel_input() {
             .get(at..at + want.len())
             .unwrap_or_else(|| panic!("lane {lane}: the plane stops at {}", plane.len()));
         at += want.len();
-        let worst = got
-            .iter()
-            .zip(&want)
-            .map(|(g, w)| (g - w).abs())
-            .fold(0f32, f32::max);
+        let worst = testing::worst(&got, &want);
         let mean = got
             .iter()
             .zip(&want)

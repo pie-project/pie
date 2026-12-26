@@ -10,6 +10,7 @@ use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::{Mask, Masking, Readout};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Trace, Weight, ops};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 128;
 const WIDTH: u64 = 128;
@@ -218,11 +219,6 @@ fn written(
     out
 }
 
-fn worst(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    (a.iter().zip(b)).fold(0f32, |worst, (a, b)| worst.max((a - b).abs()))
-}
-
 const NEAR: f32 = 1e-4;
 
 // Two lanes, the first with two pictures and text between, one of them longer
@@ -268,12 +264,12 @@ fn a_picture_reads_on_to_its_last_row_within_its_window() {
             let want = written(&weights, head_dim as usize, tokens, fires, &|i, j| {
                 j <= last(i) && i < j + window
             });
-            let off = worst(got, &want).max(worst(replayed, &want));
+            let off = testing::worst(got, &want).max(testing::worst(replayed, &want));
             assert!(off <= NEAR, "{micro:?} {fires:?}: the device is {off} away");
             let causal = written(&weights, head_dim as usize, tokens, fires, &|i, j| {
                 j <= i && i < j + window
             });
-            let apart = worst(got, &causal);
+            let apart = testing::worst(got, &causal);
             assert!(
                 !tokens.iter().any(|&t| t >= PICTURE) || apart > 5.0 * NEAR,
                 "{micro:?}: reading causally is only {apart} away"

@@ -15,6 +15,7 @@ use backend_cuda::serve::{Clips, Seated};
 use backend_cuda::{Boot, Graphs, Knobs, Lane, Recording, Shell};
 use poem::ops::{attn, conv};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, trace_hybrid};
+use poem_compiler::testing;
 use poem_compiler::{Budget, VoxelLadder};
 use poem_ir::{InputAxis, RaggedMask};
 
@@ -189,11 +190,7 @@ fn a_windowed_attention_pools_its_queries() {
                 want.len(),
                 "pool {pool}, lane {lane}: its rows, cropped"
             );
-            let worst = got
-                .iter()
-                .zip(&want)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+            let worst = testing::worst(got, &want);
             eprintln!("pool {pool}, lane {lane}: max |delta| {worst:.3e}");
             assert!(
                 worst < 2e-2,

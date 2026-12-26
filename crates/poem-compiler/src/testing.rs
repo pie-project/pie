@@ -408,3 +408,35 @@ pub fn sweep_over<'a, T: Send>(
         .filter_map(|slot| slot.into_inner().expect("sweep slot"))
         .collect()
 }
+
+/// The largest difference of `got` from `want`, values of one length. A
+/// maximum passes a NaN over, so a value of either that is not finite
+/// panics by its index.
+///
+/// # Panics
+///
+/// On values of unlike lengths, or one that is not finite.
+#[must_use]
+#[track_caller]
+pub fn worst(got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len(), "values of one length");
+    let mut worst = 0f32;
+    for (at, (got, want)) in got.iter().zip(want).enumerate() {
+        assert!(
+            got.is_finite() && want.is_finite(),
+            "value {at} is {got} against {want}"
+        );
+        worst = worst.max((got - want).abs());
+    }
+    worst
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[should_panic(expected = "value 1 is NaN against 2")]
+    fn a_nan_is_no_small_difference() {
+        assert_eq!(super::worst(&[1.0, 2.5], &[1.0, 2.0]), 0.5);
+        let _ = super::worst(&[1.0, f32::NAN], &[1.0, 2.0]);
+    }
+}

@@ -15,6 +15,7 @@ use poem::{
     Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, fact, ops, trace_hybrid,
 };
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -71,14 +72,6 @@ impl ForwardHybrid for Micro {
         let h = ops::gather::gather_rows(&h, &text.readout_rows());
         poem::output("logits", &ops::linear::lm_head(&h, &table), None);
     }
-}
-
-fn worst(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "one row of logits each");
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max)
 }
 
 fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) {
@@ -163,7 +156,7 @@ fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) {
         fire(&mut shell, &[(2, &one, PROMPT)], false).swap_remove(0),
         fire(&mut shell, &[(3, &other, PROMPT)], false).swap_remove(0),
     ];
-    let apart = worst(&alone[0], &alone[1]);
+    let apart = testing::worst(&alone[0], &alone[1]);
     assert!(
         apart > 0.0,
         "{graphs:?}: the two decodes answer alike ({apart}), so a swapped row would not be seen"
@@ -172,13 +165,13 @@ fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) {
     let mut behind = fire(&mut shell, &[(0, &one, PROMPT), (1, &other, PROMPT)], true);
     let beside = behind.remove(0);
     assert_eq!(rows.len(), float.len() * WIDTH as usize, "{graphs:?}");
-    let off = worst(&rows, &beside);
+    let off = testing::worst(&rows, &beside);
     assert!(
         off <= 1e-3,
         "{graphs:?}: the rows of a lane beside two decodes stand {off} from its own alone"
     );
     for (lane, (alone, behind)) in alone.iter().zip(&behind).enumerate() {
-        let off = worst(alone, behind);
+        let off = testing::worst(alone, behind);
         eprintln!("{graphs:?} behind lane {lane}: {off} (apart {apart})");
         assert!(
             off <= apart * 0.1,

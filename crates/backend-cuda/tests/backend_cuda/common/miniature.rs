@@ -9,12 +9,13 @@ use backend_cuda::Shell;
 use backend_cuda::{Lane, Seated};
 #[cfg(feature = "cuda")]
 use engine::fire::{FoldLen, Lineage, RsVerb};
-#[cfg(feature = "cuda")]
 use poem::Request;
 use poem::star::{Deploy, Program, Source};
 use poem::{Dtype, Platform};
 use poem_compiler::Budget;
 use poem_compiler::catalog::Deployment;
+#[cfg(feature = "cuda")]
+use poem_compiler::testing;
 use poem_ir::Trace;
 
 use super::{contract_of, fnv};
@@ -191,11 +192,7 @@ pub fn finite(out: &[Vec<f32>]) {
 pub fn drift(got: &[f32], want: &[f32]) -> f32 {
     assert_eq!(got.len(), want.len(), "one row of logits each");
     let scale = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
-    got.iter()
-        .zip(want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max)
-        / scale
+    testing::worst(got, want) / scale
 }
 
 /// The decoded tokens a lane steps through: none a prompt holds.

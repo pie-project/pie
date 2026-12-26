@@ -7,6 +7,7 @@ use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
 use poem::ops::{attn, elemwise};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight};
+use poem_compiler::testing;
 use poem_ir::InputAxis;
 
 const HEADS: usize = 2;
@@ -102,8 +103,7 @@ fn a_gate_scales_a_rows_relative_bias() {
             }
         }
     }
-    assert_eq!(got.len(), want.len());
-    let worst = (got.iter().zip(&want)).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    let worst = testing::worst(&got, &want);
     // (bf16 rows: the attention's output rounds)
     assert!(worst < 1e-2, "max |delta| {worst}");
 }

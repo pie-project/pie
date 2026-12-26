@@ -12,6 +12,7 @@ use checkpoint::contract::ModelContract;
 use engine::chunk::Evacuation;
 use poem::{Dtype, Request};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::Trace;
 
 pub const PAGE: u32 = 16;
@@ -984,10 +985,7 @@ pub fn near(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) {
     for (at, (got, want)) in got.iter().zip(want).enumerate() {
         assert_eq!(got.len(), want.len(), "{what}: row {at}'s logits");
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-3);
-        let err = got
-            .iter()
-            .zip(want)
-            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let err = testing::worst(&got, want);
         worst = worst.max(err / scale);
         assert!(
             err <= scale / 64.0,

@@ -26,6 +26,7 @@ use poem::{
     Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Trace, Weight, ops, trace_hybrid,
 };
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -264,14 +265,6 @@ fn floats(at: u64, count: u32) -> Vec<f32> {
         .collect()
 }
 
-fn apart(got: &[f32], want: &[f32]) -> f32 {
-    assert_eq!(got.len(), want.len(), "rows of one width");
-    got.iter()
-        .zip(want)
-        .map(|(g, w)| (g - w).abs())
-        .fold(0.0, f32::max)
-}
-
 #[test]
 fn the_score_rows_are_the_oracles() {
     if !crate::common::require_device() {
@@ -344,7 +337,7 @@ fn the_score_rows_are_the_oracles() {
         .fire_media(&seated, &attached, &[])
         .expect("the mixed fire lands");
     for slot in (0..LANES).filter(|&slot| slot != CAPTURING) {
-        let off = apart(&mixed[slot as usize], &alone[slot as usize]);
+        let off = testing::worst(&mixed[slot as usize], &alone[slot as usize]);
         assert!(
             off <= 1e-2,
             "plain lane {slot} beside a capturing one answers {off} away from it in a fire of \
@@ -381,7 +374,10 @@ fn the_score_rows_are_the_oracles() {
     };
     let (want_keys, want_pages) = (oracle_row("attn.scores"), oracle_row("attn.scores.pages"));
     let mass: f32 = keys.iter().sum();
-    let (keys_apart, pages_apart) = (apart(&keys, &want_keys), apart(&page_rows, &want_pages));
+    let (keys_apart, pages_apart) = (
+        testing::worst(&keys, &want_keys),
+        testing::worst(&page_rows, &want_pages),
+    );
     eprintln!(
         "the row against the oracle: keys {keys_apart:e}, pages {pages_apart:e} apart at most, a \
          row of mass {mass} (the layers' count, {LAYERS})"

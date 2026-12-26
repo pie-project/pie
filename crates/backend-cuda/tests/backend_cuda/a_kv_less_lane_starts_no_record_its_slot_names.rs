@@ -12,6 +12,7 @@ use engine::frame::Shell as FrameShell;
 use poem::star::{Program, Source};
 use poem::{Platform, Request};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 use crate::common_encoder::{Weights, contract_for};
 
@@ -93,14 +94,6 @@ fn fire(shell: &mut Shell, lanes: &[Seated<'_>]) -> Vec<Vec<f32>> {
     std::mem::take(&mut settled.logits)
 }
 
-fn worst(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "one row of logits each");
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max)
-}
-
 /// How far the seated lane's decode beside a kv-less lane lands from its
 /// twin's alone, and how far a decode that never heard the prompt does.
 fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) -> (f32, f32) {
@@ -135,7 +128,10 @@ fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) -> (f32, f32) {
     let beside = fire(&mut shell, &[seated(0, &STEP, PROMPT), kv_less]);
     let alone = fire(&mut shell, &[seated(1, &STEP, PROMPT)]);
     let unheard = fire(&mut shell, &[seated(2, &STEP, 0)]);
-    (worst(&beside[0], &alone[0]), worst(&unheard[0], &alone[0]))
+    (
+        testing::worst(&beside[0], &alone[0]),
+        testing::worst(&unheard[0], &alone[0]),
+    )
 }
 
 #[test]
