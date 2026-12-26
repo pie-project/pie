@@ -5920,8 +5920,13 @@ mod main_seat_tests {
         let lanes =
             poem_compiler::testing::over_traced(&formats, poem_ir::Platform::Cuda, |row, trace| {
                 let ladder = poem_compiler::VoxelLadder::of(trace, Some(65536), None, 4)?;
-                let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, context))
-                    .with_voxels(ladder.clone());
+                let mut budgets =
+                    poem_compiler::Budgets::of(poem_compiler::Budget::new(4, context))
+                        .with_voxels(ladder.clone());
+                // (an edit's text encoder sees its pictures: P-Image's, H3's)
+                if let Some(patches) = crate::tune::patches(trace, 4) {
+                    budgets = budgets.with_patches(patches);
+                }
                 let plan = poem_compiler::compile_axes(
                     trace,
                     &budgets,
