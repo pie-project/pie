@@ -2385,6 +2385,7 @@ impl<B: Host> Gpu<B> {
                 grids: &row.grids,
                 token_positions: &row.token_positions,
                 ends: &row.ends,
+                marks: &row.marks,
                 runs: &row.runs,
                 places: &row.places,
             })
