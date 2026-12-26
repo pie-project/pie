@@ -230,6 +230,25 @@ fn row_table_bytes(plan: &LaunchStagePlan, rows: u32) -> u64 {
     (reads * u64::from(rows.max(1)) * 8).max(8)
 }
 
+/// The readout rows a grouped stage of `plan` indexes a lane, at most `rows`:
+/// none, and so one entry, where no output it reads is a plane of them (a
+/// prologue's, whose program may state a clip's voxels as its rows).
+fn indexed_rows(plan: &LaunchStagePlan, rows: u32) -> u32 {
+    let mut result = 0usize;
+    let plane = plan.ops.iter().any(|op| {
+        let at = result;
+        result += op.result_count as usize;
+        op.tag == tags::OUTPUT && plan.value_types.get(at).is_some_and(is_readout_plane)
+    });
+    if plane { rows.max(1) } else { 1 }
+}
+
+/// Whether a value is a plane of the readout's rows.
+fn is_readout_plane(value: &eta_ir::artifact::LaunchPlanValue) -> bool {
+    use eta_compiler::plan::{Dimension, SymbolicExtent};
+    value.axes.first() == Some(&Dimension::Symbolic(SymbolicExtent::SampledRows))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelShape {
     pub capacity: u32,
@@ -700,7 +719,8 @@ impl Grouped {
         let lane_scratch = tables.take(LaneScratch::bytes(GROUPED_LANES))?;
 
         let row_meta = tables.take((GROUPED_LANES as u64) * size_of::<RowMeta>() as u64)?;
-        let row_indices = tables.take(u64::from(rows_bound.max(1)) * size_of::<u32>() as u64)?;
+        let row_indices =
+            tables.take(u64::from(indexed_rows(plan, rows_bound)) * size_of::<u32>() as u64)?;
 
         let scratch_layout = layout_of(plan, regions, descriptors).map_err(|why| {
             Fault::program(
@@ -1260,7 +1280,7 @@ impl Prepared {
                 u64::from(GROUPED_LANES) * size_of::<u32>() as u64,
                 LaneScratch::bytes(GROUPED_LANES),
                 u64::from(GROUPED_LANES) * size_of::<RowMeta>() as u64,
-                u64::from(rows.max(1)) * size_of::<u32>() as u64,
+                u64::from(indexed_rows(plan, rows)) * size_of::<u32>() as u64,
             ]);
             sizes.extend(plan.fused.iter().map(|_| size_of::<GroupLayout>() as u64));
         }
@@ -1343,10 +1363,7 @@ impl Prepared {
                 let plane = plan
                     .value_types
                     .get(record.o0 as usize)
-                    .and_then(|value| value.axes.first())
-                    == Some(&eta_compiler::plan::Dimension::Symbolic(
-                        eta_compiler::plan::SymbolicExtent::SampledRows,
-                    ));
+                    .is_some_and(is_readout_plane);
                 // The first output whose readout rows the stage reads is the
                 // plane its kernels bind; another's are read at its seat.
                 let read = if plane && readout.is_none_or(|first| first == slot) {
@@ -2309,7 +2326,7 @@ impl Batch {
                 values * size_of::<u32>() as u64,
                 (plan.channel_bindings.len() * size_of::<u32>()) as u64,
             ),
-            rows.max(1),
+            indexed_rows(plan, rows),
             ((plan.output_pitch as usize).max(1) * size_of::<OutputSeat>()) as u64,
             plan.fused.len(),
         ))
