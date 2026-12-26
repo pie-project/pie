@@ -1493,6 +1493,7 @@ impl Program {
                 .as_ref()
                 .map(|latent| latent.default)
                 .filter(|&default| Some(default) < traced.facts.fire_rows);
+            traced.facts.default_fire = latent.as_ref().map(|latent| latent.fire);
             traced.facts.cut_rows = latent.map_or(Vec::new(), |latent| latent.cuts);
             traced.facts.picture_ceilings = traced.values.iter().any(|decl| {
                 matches!(

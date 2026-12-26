@@ -90,6 +90,8 @@ pub fn latent_rows(meta: &str, patch: Option<u64>, lanes: u32) -> Option<LatentR
             multiple * multiple
         }
     };
+    // (and the latents of a token)
+    let voxels = side("spatial_compression").map_or(1, |sc| (token / (sc * sc)).max(1));
     let tokens = |pixels: u64| pixels / token;
     let of_text = |key| meta.get("text").and_then(|text| text.get(key));
     let text = match of_text("max_tokens") {
@@ -104,6 +106,15 @@ pub fn latent_rows(meta: &str, patch: Option<u64>, lanes: u32) -> Option<LatentR
     let side = |key| size.get(key).and_then(Value::as_u64);
     let drawn = side("width")? * side("height")?;
     let laid = |rows: u64| u32::try_from(rows + text).ok();
+    let fire = |patches: u64, streams: u64| {
+        Some(poem_ir::DefaultFire {
+            lanes: guided_lanes(&meta),
+            patches: u32::try_from(patches).ok()?,
+            voxels: u32::try_from(patches * voxels).ok()?,
+            text: u32::try_from(text).ok()?,
+            streams: u32::try_from(streams).ok()?,
+        })
+    };
     if clip {
         let of =
             |frames| tokens(drawn) * latent_frames(latent, frames) + stream_rows(latent, frames);
@@ -120,6 +131,10 @@ pub fn latent_rows(meta: &str, patch: Option<u64>, lanes: u32) -> Option<LatentR
             default: laid(of(least))?,
             most: laid(of(most))?,
             cuts: cuts?,
+            fire: fire(
+                tokens(drawn) * latent_frames(latent, most),
+                stream_rows(latent, most),
+            )?,
         });
     }
     let default = tokens(drawn);
@@ -150,6 +165,7 @@ pub fn latent_rows(meta: &str, patch: Option<u64>, lanes: u32) -> Option<LatentR
         default: laid(default)?,
         most: laid(most)?.checked_mul(lanes.max(1))?,
         cuts: Vec::new(),
+        fire: fire(default, 0)?,
     })
 }
 
@@ -233,6 +249,33 @@ pub struct LatentRows {
     pub most: u32,
     /// A clip's at every length between the two, ascending.
     pub cuts: Vec<u32>,
+    /// What the default size fires together, a clip's at its default frames.
+    pub fire: poem_ir::DefaultFire,
+}
+
+/// The lanes a request naming no guidance fires beside one another: two
+/// where its driver sends a negative with the prompt, else one. A latent
+/// space guided free of a classifier (`latent.guidance` `cfg`) does past a
+/// guidance of 1, any expert's (`sampling.guidance`, a number or one an
+/// expert); one whose denoiser reads the guidance (`embedded`), or that
+/// samples without, does not. A flow stating its `sampling.form` does at any
+/// weight but its form's none: 0 for `push` and `blend`, 1 for
+/// `from_uncond`.
+fn guided_lanes(meta: &serde_json::Value) -> u32 {
+    use serde_json::Value;
+    let any = |guided: &dyn Fn(f64) -> bool| match meta.pointer("/sampling/guidance") {
+        Some(Value::Array(each)) => each.iter().filter_map(Value::as_f64).any(guided),
+        Some(at) => at.as_f64().is_some_and(guided),
+        None => false,
+    };
+    let text = |at: &str| meta.pointer(at).and_then(Value::as_str);
+    let pair = match (text("/latent/guidance"), text("/sampling/form")) {
+        (Some("cfg"), _) => any(&|guidance| guidance > 1.0),
+        (_, Some("push" | "blend")) => any(&|guidance| guidance != 0.0),
+        (_, Some("from_uncond")) => any(&|guidance| guidance != 1.0),
+        _ => false,
+    };
+    1 + u32::from(pair)
 }
 
 fn stated(meta: &str, key: &str) -> Option<i64> {
@@ -252,25 +295,25 @@ mod tests {
                 "text": {{"max_tokens": 512}}, "sampling": {{"size": {{"width": 1024, "height": 1024}}}}{extra}}}"#
             )
         };
-        let still = |default, most| {
-            Some(super::LatentRows {
-                default,
-                most,
-                cuts: Vec::new(),
-            })
+        let still = |default: u32, most: u32| Some((default, most));
+        // (a lane of it at its default size is its default pass)
+        let latent_rows = |meta: &str, patch, lanes| {
+            let rows = super::latent_rows(meta, patch, lanes)?;
+            assert_eq!(rows.fire.lane(), rows.default);
+            Some((rows.default, rows.most))
         };
-        assert_eq!(super::latent_rows(&meta(""), None, 1), still(4608, 4608));
+        assert_eq!(latent_rows(&meta(""), None, 1), still(4608, 4608));
         assert_eq!(
-            super::latent_rows(&meta(r#", "largest": {"pixels": 4194304}"#), None, 1),
+            latent_rows(&meta(r#", "largest": {"pixels": 4194304}"#), None, 1),
             still(4608, 16384 + 512)
         );
         assert_eq!(
-            super::latent_rows(&meta(r#", "reference": {"max_pixels": 1048576}"#), None, 1),
+            latent_rows(&meta(r#", "reference": {"max_pixels": 1048576}"#), None, 1),
             still(4608, 4096 + 4096 + 512)
         );
         let video = r#"{"latent": {"size_multiple": 16, "temporal_compression": 4}, "sampling": {"size": {"width": 1024, "height": 1024}}}"#;
-        assert_eq!(super::latent_rows(video, None, 1), None);
-        assert_eq!(super::latent_rows("{}", None, 1), None);
+        assert_eq!(latent_rows(video, None, 1), None);
+        assert_eq!(latent_rows("{}", None, 1), None);
         // SD 3.5's: CLIP-L and CLIP-G side by side (77 rows), then T5's
         // 256; the pooled CLIPs a lane's input
         let joint = r#"{"latent": {"size_multiple": 16, "temporal_compression": 1},
@@ -278,28 +321,22 @@ mod tests {
             "conditions": [
                 {"input": "context", "blocks": [[{"tokens": 77, "rows": "all"}, {"tokens": 77, "rows": "all"}], [{"tokens": 256}]]},
                 {"input": "pooled", "blocks": [[{"tokens": 77, "rows": "end"}, {"tokens": 77, "rows": "end"}]]}]}"#;
-        assert_eq!(
-            super::latent_rows(joint, None, 1),
-            still(4096 + 333, 4096 + 333)
-        );
+        assert_eq!(latent_rows(joint, None, 1), still(4096 + 333, 4096 + 333));
         // A UNet's tokens are its latents (a patch of one), whatever side its
         // downsampling asks of a picture: SD 1.5's 512² beside CLIP's 77
         let unet = r#"{"latent": {"spatial_compression": 8, "size_multiple": 64, "temporal_compression": 1},
             "sampling": {"size": {"width": 512, "height": 512}},
             "conditions": [{"input": "context", "blocks": [[{"tokens": 77}]]}]}"#;
-        assert_eq!(
-            super::latent_rows(unet, Some(1), 1),
-            still(4096 + 77, 4096 + 77)
-        );
+        assert_eq!(latent_rows(unet, Some(1), 1), still(4096 + 77, 4096 + 77));
         // (its guided pair one pass at its most, one lane its default)
         assert_eq!(
-            super::latent_rows(unet, Some(1), 2),
+            latent_rows(unet, Some(1), 2),
             still(4096 + 77, 2 * (4096 + 77))
         );
         // The largest a release is made for, beside the largest it refuses
         // past
         assert_eq!(
-            super::latent_rows(
+            latent_rows(
                 &meta(r#", "largest": {"pixels": 37748736}, "made_for": {"pixels": 2097152}"#),
                 None,
                 1
@@ -307,14 +344,41 @@ mod tests {
             still(4608, 8192 + 512)
         );
         // and a DiT's patch of 2x2 latents
-        assert_eq!(super::latent_rows(&meta(""), Some(4), 1), still(4608, 4608));
+        assert_eq!(latent_rows(&meta(""), Some(4), 1), still(4608, 4608));
         // (a text of no stated bound: one row, past the picture's alone)
         let unbounded = r#"{"latent": {"size_multiple": 16, "temporal_compression": 1},
             "text": {"max_tokens": "none"}, "sampling": {"size": {"width": 1024, "height": 1024}}}"#;
-        assert_eq!(super::latent_rows(unbounded, None, 1), still(4097, 4097));
+        assert_eq!(latent_rows(unbounded, None, 1), still(4097, 4097));
         // (no default size: no pass a fire top must hold is stated)
         let sizeless = r#"{"latent": {"size_multiple": 16, "temporal_compression": 1}, "largest": {"pixels": 1048576}}"#;
-        assert_eq!(super::latent_rows(sizeless, None, 1), None);
+        assert_eq!(latent_rows(sizeless, None, 1), None);
+    }
+
+    /// A guided request is a pair of lanes; one its denoiser reads the
+    /// guidance of, or sampled at 1, is one.
+    #[test]
+    fn a_guided_default_fires_its_pair() {
+        let lanes = |form: &str, sampled: &str| {
+            let meta = format!(
+                r#"{{"latent": {{"spatial_compression": 8, "temporal_compression": 1, "guidance": "{form}"}},
+                "sampling": {{"size": {{"width": 1024, "height": 1024}}, "guidance": {sampled}}},
+                "conditions": [{{"input": "context", "blocks": [[{{"tokens": 77}}]]}}]}}"#
+            );
+            let fire = super::latent_rows(&meta, Some(4), 1).expect("a still").fire;
+            (fire.lanes, fire.lane(), fire.voxels)
+        };
+        // 1024² at a patch of 2x2 latents, beside CLIP's 77
+        assert_eq!(lanes("cfg", "5.0"), (2, 4096 + 77, 16_384));
+        assert_eq!(lanes("cfg", "[1.0, 3.0]").0, 2);
+        assert_eq!(lanes("cfg", "1.0").0, 1);
+        assert_eq!(lanes("embedded", "6.0").0, 1);
+        let form = |form: &str, guidance: f64| {
+            super::guided_lanes(&serde_json::json!({
+                "sampling": {"form": form, "guidance": guidance}
+            }))
+        };
+        assert_eq!((form("push", 2.0), form("push", 0.0)), (2, 1));
+        assert_eq!((form("from_uncond", 2.0), form("from_uncond", 1.0)), (2, 1));
     }
 
     #[test]
@@ -328,7 +392,11 @@ mod tests {
         };
         let rows = |default, most| Some((default, most));
         let latent_rows = |meta: &str, patch, lanes| {
-            super::latent_rows(meta, patch, lanes).map(|rows| (rows.default, rows.most))
+            // (a lane of it at its default frames is its most)
+            super::latent_rows(meta, patch, lanes).map(|rows| {
+                assert_eq!(rows.fire.lane(), rows.most);
+                (rows.default, rows.most)
+            })
         };
         // (its shortest clip held, its default its most, whatever its largest)
         let every_fourth = r#""temporal_compression": 4, "first_frames": 1"#;

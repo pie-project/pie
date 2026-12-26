@@ -33,6 +33,14 @@ use super::{Boot, Golden, Released, Shell};
 /// The most rows one fire may take, as `engine.fire_rows` ranges.
 const MOST_FIRE_ROWS: u32 = 1 << 16;
 
+/// The most rows a voxel load's rungs run to: [`MOST_FIRE_ROWS`], or what one
+/// lane of the program's default size fires where that is more (a clip's
+/// patches, texts and sound, which no context chunks).
+fn most_voxel_rows(facts: &poem_ir::Facts) -> u32 {
+    let default = facts.default_fire.map_or(0, |fire| fire.lane());
+    MOST_FIRE_ROWS.max(default)
+}
+
 /// The least `max_forward_tokens` is served at when the card is short: one
 /// prefill chunk a frame, which serves, and under it the halving stops.
 const TOKENS_FLOOR: u32 = 1024;
@@ -414,7 +422,7 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
     let prompt_rows = if boot.trace.caches.is_empty() && boot.budget.max_tokens > 0 {
         boot.budget.max_tokens
     } else if boot.voxels.is_some() && boot.budget.max_tokens == 0 {
-        boot.context.max(MOST_FIRE_ROWS)
+        boot.context.max(most_voxel_rows(&boot.trace.facts))
     } else {
         boot.context
             .max(boot.trace.facts.fire_rows.unwrap_or(0))
@@ -443,7 +451,7 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
         && (voxel_floor || (boot.budget.max_tokens == 0 && engine.fire_rows > 0)))
         .then(|| {
             if voxel_floor {
-                engine.fire_rows.max(MOST_FIRE_ROWS)
+                (engine.fire_rows).max(most_voxel_rows(&boot.trace.facts))
             } else {
                 engine.fire_rows
             }
@@ -1109,6 +1117,7 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
     // states a default, or the load derives no voxels. Priced only where
     // the fits laid without it do not seat the default (`price_floor`): a
     // floor the room holds anyway costs the load nothing.
+    let default_fire = boot.trace.facts.default_fire;
     let states_floor = derive_voxels
         && boot
             .trace
@@ -1152,7 +1161,10 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
                 }
                 let text = match patches {
                     0 => 0,
-                    _ => lane_text(texts(&lengths).as_deref(), &passes, text, boot.context),
+                    _ => beside_patches(
+                        lane_text(texts(&lengths).as_deref(), &passes, text, boot.context),
+                        default_fire,
+                    ),
                 };
                 Some((
                     u32::try_from(rows).unwrap_or(u32::MAX),
@@ -1452,11 +1464,14 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
                 let tokens = *tokens;
                 let (classes, uncut, stated_lengths, _, passes, text, _) =
                     classes_at(asked_tokens)?;
-                let riding = lane_text(
-                    texts(&stated_lengths).as_deref(),
-                    &passes,
-                    text,
-                    boot.context,
+                let riding = beside_patches(
+                    lane_text(
+                        texts(&stated_lengths).as_deref(),
+                        &passes,
+                        text,
+                        boot.context,
+                    ),
+                    default_fire,
                 );
                 let patches = lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE);
                 let floor =
@@ -1704,11 +1719,9 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
     let unstated = ((stated_lengths.iter()).any(Option::is_none)
         && !(passes.iter()).any(|pass| pass.rows && pass.stated.is_some()))
         || text == Some(None);
-    let riding = std::sync::atomic::AtomicU64::new(lane_text(
-        lengths.as_deref(),
-        &passes,
-        text,
-        boot.context,
+    let riding = std::sync::atomic::AtomicU64::new(beside_patches(
+        lane_text(lengths.as_deref(), &passes, text, boot.context),
+        default_fire,
     ));
     let patches_of = |k: u64| lane_tokens(&fitted_classes, &boot.trace.inputs, k);
     let lane_tokens = |k: u64| match patches_of(k) {
@@ -1837,6 +1850,53 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
                         floor >> 20,
                     );
                     voxel_room.store(grown, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            // The default size of what the program draws is seated before
+            // anything grows: a lane of it fires whole (its patches, its
+            // texts and its sound together), a guided one beside its
+            // negative's where the card holds the pair, each class at the
+            // default's rows, or a tile. Where the configured share misses
+            // that, the room grows to it from the cache, which keeps one
+            // sequence as the pool backs it and what its fire's prompts take.
+            if let Some(fire) = default_fire
+                && let Some(share) = default_share(&fitted_classes, &boot.trace.inputs, fire)
+            {
+                let lane = u64::from(fire.patches)
+                    + riding.load(std::sync::atomic::Ordering::Relaxed);
+                let mut seated = false;
+                for lanes in (1..=u64::from(fire.lanes.max(1))).rev() {
+                    let rows = lane * lanes;
+                    let Some(&rung) = rungs.iter().find(|&&rung| u64::from(rung) >= rows) else {
+                        continue;
+                    };
+                    let needs = voxel_bytes(rung, ladder, &rows_of(&at_share(share), rung));
+                    let kept = floor_at(picture.unwrap_or(0), rung, rows)?.max(kept_at(rung)?);
+                    if needs > voxels_room() && needs > after_weights.saturating_sub(kept) {
+                        continue;
+                    }
+                    tracing::info!(
+                        "voxel fit: the program's default size is seated first: {lanes} of its \
+                         {} lanes fire together, {rows} rows beside a {rung}-token top, in {} \
+                         MiB; {} MiB are left the cache",
+                        fire.lanes,
+                        needs >> 20,
+                        after_weights.saturating_sub(needs) >> 20,
+                    );
+                    if needs > voxels_room() {
+                        voxel_room.store(needs, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    rungs.retain(|&at| at >= rung);
+                    seated = true;
+                    break;
+                }
+                if !seated {
+                    tracing::warn!(
+                        "voxel fit: this card does not seat the program's default size, {lane} \
+                         rows a lane: of the {} MiB past the weights one sequence keeps {} MiB",
+                        after_weights >> 20,
+                        kept_at(tokens)? >> 20,
+                    );
                 }
             }
             let (share, top) = share_and_top(&rungs, per_lane, &lane_tokens, |rung, k| {
@@ -2190,8 +2250,10 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
                     };
                     // (the uniform plan's lane carries its text whole beside its patches: the
                     // most its denoiser's input states, else the context)
-                    let text_rows =
-                        lane_text(lengths.as_deref(), &silent_passes, text, boot.context);
+                    let text_rows = beside_patches(
+                        lane_text(lengths.as_deref(), &silent_passes, text, boot.context),
+                        default_fire,
+                    );
                     let (voxels, slots, mut served) = served_of(
                         *tokens,
                         at,
@@ -5360,6 +5422,46 @@ fn picture_prompts(
     }
 }
 
+/// The rows a lane fires beside its patches: its `text` ([`lane_text`]), or
+/// what the default's reads in every stream where that is more, and its
+/// other streams' (a clip's sound), at the default's length.
+fn beside_patches(text: u64, fire: Option<poem_ir::DefaultFire>) -> u64 {
+    fire.map_or(text, |fire| {
+        text.max(u64::from(fire.text)) + u64::from(fire.streams)
+    })
+}
+
+/// The least share of the lanes' stated needs that seats the default size
+/// (`fire`): its voxels, of the most each input its patches are read of
+/// states, and of the most a class decoding an input of that name does. One
+/// read a tile or a run a fire needs no share of it.
+/// `None` where no class attends patches.
+fn default_share(
+    classes: &[VoxelClass],
+    inputs: &[poem_ir::GuestInput],
+    fire: poem_ir::DefaultFire,
+) -> Option<u64> {
+    use poem_exec::feeds::VoxelNeed;
+    let name = |id: usize| inputs.get(id).map(|input| input.name.as_str());
+    // (the inputs read as patches: the picture's, by name)
+    let patched: Vec<usize> = (classes.iter())
+        .filter(|c| matches!(c.need, Some(VoxelNeed::PerToken(..))))
+        .flat_map(|c| c.read.iter().copied())
+        .collect();
+    let picture = |id: usize| patched.iter().any(|&at| name(at) == name(id));
+    let share = |most: u64| (u64::from(fire.voxels) * LANE_SCALE).div_ceil(most.max(1));
+    let read = (patched.iter()).filter_map(|&id| {
+        let most = inputs.get(id)?.rows?.most()?;
+        Some(share(u64::from(most)))
+    });
+    let decoded = (classes.iter()).filter_map(|c| match c.need? {
+        VoxelNeed::PerLane(most, None) if c.read.iter().any(|&id| picture(id)) => Some(share(most)),
+        _ => None,
+    });
+    let least = read.chain(decoded).max().unwrap_or(1);
+    (!patched.is_empty()).then(|| least.clamp(1, LANE_SCALE))
+}
+
 /// The rows a picture's text stating no length rides at in a whole lane's
 /// fire beside its `patches`: the `context`'s, past which no text
 /// encoder's sequence runs, where a rung holding both `seats` a whole lane;
@@ -7083,6 +7185,53 @@ mod lane_share_tests {
             seats(sound - 1),
             [Some(6488), Some(109), Some(6488), Some(109)]
         );
+    }
+
+    /// A clip of 121 frames at 768x512 fires 8318 rows a lane: 6144
+    /// patches, its prompt's 1024 in two streams, 126 of sound. A prompt
+    /// counted once and no sound came to a 7513-token top, which fires none
+    /// of it; the lane's sum takes the 8934 rung, and its share seats the
+    /// default.
+    #[test]
+    fn a_lane_is_the_sum_of_all_it_fires_together() {
+        use super::{beside_patches, default_share, share_and_top};
+        let fire = poem_ir::DefaultFire {
+            lanes: 1,
+            patches: 6144,
+            voxels: 6144,
+            text: 2048,
+            streams: 126,
+        };
+        let beside = beside_patches(1024, Some(fire));
+        assert_eq!(u64::from(fire.patches) + beside, u64::from(fire.lane()));
+        let inputs = [poem_ir::GuestInput {
+            name: "latents".into(),
+            rows: Some(poem_ir::RowCount::Sized {
+                most: 29_700,
+                of: None,
+            }),
+            lanes: None,
+            default: None,
+            grid: None,
+        }];
+        let classes = [
+            class(VoxelNeed::PerToken(1, 1)),
+            class(VoxelNeed::PerLane(29_700, None)),
+        ];
+        let least = default_share(&classes, &inputs, fire).expect("a class of patches");
+        let seat = |share: u64| super::seat_of(29_700, share, LANE_SCALE, 0);
+        assert_eq!((seat(least), seat(least - 1)), (6144, 6143));
+        // (a room that holds the 8934 rung's fire and no wider one)
+        let fired = |beside: u64| {
+            let of = |k: u64| lane_tokens(&classes, &inputs, k) + beside;
+            let (share, top) = share_and_top(&[4096, 7513, 8934, 10_625], true, &of, |rung, _| {
+                rung <= 8934
+            });
+            (share >= least, top)
+        };
+        assert_eq!(fired(beside), (true, Some(8934)));
+        let short = |k: u64| lane_tokens(&classes, &inputs, k) + 1024;
+        assert!(short(least) <= 7513, "the rung a prompt counted once took");
     }
 
     /// A clip's audio rows go to its transcriber in one pass: qwen3_asr's

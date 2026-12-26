@@ -163,9 +163,40 @@ pub struct Facts {
     /// last; empty where no guest cuts it to a length.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut_rows: Vec<u32>,
+    /// What a request naming nothing but its prompt fires; `None` where the
+    /// model states no default size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_fire: Option<DefaultFire>,
     /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
     #[serde(default)]
     pub scalar_axes: Vec<ScalarAxis>,
+}
+
+/// What a still or a clip at its default size fires together
+/// ([`Facts::default_fire`]): the denoiser's lanes, a decode of the same
+/// request being one. A clip's length is the whole its release states, not
+/// the shortest a load may cut it to ([`Facts::default_rows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DefaultFire {
+    /// Its lanes: two where it is guided, its prompt's beside its negative's
+    /// (which fire apart where they do not fit together), else one.
+    pub lanes: u32,
+    /// A lane's picture, in tokens.
+    pub patches: u32,
+    /// The same in voxels of the input those tokens are patches of.
+    pub voxels: u32,
+    /// A lane's text, in every stream that reads it.
+    pub text: u32,
+    /// A lane's other streams (a clip's sound).
+    pub streams: u32,
+}
+
+impl DefaultFire {
+    /// The rows of one lane.
+    #[must_use]
+    pub fn lane(&self) -> u32 {
+        (self.patches.saturating_add(self.text)).saturating_add(self.streams)
+    }
 }
 
 impl Facts {
