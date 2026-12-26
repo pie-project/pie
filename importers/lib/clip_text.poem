@@ -49,9 +49,5 @@ def read_open_clip(reads, te, p):
     _biased(reads, te.final_norm, p + "ln_final")
     if te.text_proj != None:
         name = p + "text_projection"
-        if has(name):
-            rows, cols = te.text_proj.shape
-            reads.read_expr(te.text_proj, src(name).permute([cols, rows], [1, 0], stored(name)), names = name)
-        else:
-            # A trainer that saved it as a linear layer.
-            reads.read(te.text_proj, name + ".weight")
+        rows, cols = te.text_proj.shape
+        reads.read_expr(te.text_proj, src(name).permute([cols, rows], [1, 0], stored(name)), names = name)

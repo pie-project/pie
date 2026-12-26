@@ -3,7 +3,10 @@
 # which its single-file checkpoints are written (`input_blocks.1.0`). One
 # reader reads both: `read_unet` reads each weight by the name a spelling
 # (`diffusers_names`, `stability_names`) gives it, so a layout is its names and no reader
-# of its own.
+# of its own. The spellings count any U-Net's stages. The reader reads SDXL's:
+# one that embeds a size and pooled text (`add_embed`) and whose attention
+# projects by linears; SD 1.5's, with no such embedding and 1x1 convolutions
+# there, is still read by `importers/sd15.poem`.
 
 def diffusers_names(p):
     """diffusers' names, under the prefix `p`."""
