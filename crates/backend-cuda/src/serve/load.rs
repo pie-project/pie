@@ -568,6 +568,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // above folded into another op is read whole, and stays on the device.
     if !boot.knobs.dense_weights() {
         let streamed = crate::store::layout::streamed_rows(&boot.trace);
+        for at in crate::store::layout::rows_kept_whole(&boot.trace) {
+            let param = &boot.trace.params[at];
+            tracing::info!(
+                "table {} stays on the device, {} bytes: a table of as many rows is read whole",
+                param.name,
+                poem_compiler::chunk::weights::plane_bytes(param)
+            );
+        }
         match host_copy(boot, &streamed)? {
             HostCopy::Filed => {
                 boot.residency
