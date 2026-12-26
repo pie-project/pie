@@ -383,14 +383,8 @@ impl<B: GpuApi> Run<'_, B> {
                 self.attended(*y),
                 self.row_span(),
             ),
-            Ssm::DynConv { .. }
-            // A conv with each row's own taps (Inkling 2's dynamic conv): no
-            // kernel here reads them.
-            | Ssm::CausalConv1d {
-                coeff: Some(_), ..
-            }
-            // Nor one's bias a channel.
-            | Ssm::CausalConv1d { bias: Some(_), .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            // No kernel here reads a conv's bias a channel.
+            Ssm::DynConv { .. } | Ssm::CausalConv1d { bias: Some(_), .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Ssm::CausalConv1d {
                 x,
                 weight,
@@ -638,6 +632,7 @@ impl<B: GpuApi> Run<'_, B> {
                 x,
                 weight,
                 state,
+                coeff,
                 conv_width,
                 dilation,
                 epilogue,
@@ -645,7 +640,8 @@ impl<B: GpuApi> Run<'_, B> {
                 ..
             } => {
                 let is_step = self.is_step_window();
-                if is_step || self.rs_snapshots().is_none() {
+                let own = coeff.map(|coeff| self.attended(coeff));
+                if own.is_none() && (is_step || self.rs_snapshots().is_none()) {
                     let (lanes, csr_at) = if is_step {
                         (0u32, 0u32)
                     } else {
@@ -674,6 +670,7 @@ impl<B: GpuApi> Run<'_, B> {
                         ctx,
                         self.attended(*x),
                         self.slang_of(*weight),
+                        own,
                         &self.state_pool(*state),
                         *conv_width,
                         *dilation,
@@ -687,6 +684,7 @@ impl<B: GpuApi> Run<'_, B> {
                         self.attended(*x),
                         self.csr(),
                         self.slang_of(*weight),
+                        own,
                         &self.state_pool(*state),
                         *conv_width,
                         *dilation,
