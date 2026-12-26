@@ -3582,6 +3582,7 @@ fn scan<B: Serve>(
             s.v_heads,
             s.k_dim,
             s.v_dim,
+            1,
             y,
             crate::kernels_slang::ssm::RowSpan::whole(qkv),
         )

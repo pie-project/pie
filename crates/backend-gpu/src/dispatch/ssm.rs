@@ -347,14 +347,6 @@ impl<B: GpuApi> Run<'_, B> {
     fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_slang::Error> {
         let ctx = self.ctx;
         match op {
-            Ssm::GatedDelta { householder, .. } if *householder > 1 => {
-                Err(crate::kernels_slang::Error::Backend {
-                    op: "ssm.gated_delta",
-                    detail: format!(
-                        "{householder} updates a row (a gated delta product): this backend steps one"
-                    ),
-                })
-            }
             Ssm::Mamba2 {
                 xbc,
                 dt,
@@ -557,6 +549,7 @@ impl<B: GpuApi> Run<'_, B> {
                 v_heads,
                 k_dim,
                 v_dim,
+                householder,
                 y,
                 ..
             } if self.rs_extending().is_some() => {
@@ -565,7 +558,13 @@ impl<B: GpuApi> Run<'_, B> {
                 let (carry, keys) = self.carried(OP, &seat, *state, crate::rs::Role::Keys)?;
                 let (_, u) = self.carried(OP, &seat, *state, crate::rs::Role::U)?;
                 let ext_qkv = self.rs_ext_of(OP, &seat, *qkv)?;
-                let ext_gates = self.committed_gates(OP, &seat, *gates)?;
+                // A product's rows keep their gates themselves; one update's
+                // are formed again from the prep's.
+                let ext_gates = if *householder > 1 {
+                    self.rs_extend(OP, &seat, *gates)?
+                } else {
+                    self.committed_gates(OP, &seat, *gates)?
+                };
                 let ext_y = self.rs_out(OP, &seat, *y)?;
                 for (csr, committed, pool, row0) in self.committed_batches(&seat, *state) {
                     gdn_recurrent::gated_delta_committed(
@@ -581,6 +580,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *v_heads,
                         *k_dim,
                         *v_dim,
+                        *householder,
                         ext_y,
                         row0,
                         &carry,
@@ -704,11 +704,12 @@ impl<B: GpuApi> Run<'_, B> {
                 v_heads,
                 k_dim,
                 v_dim,
+                householder,
                 y,
                 ..
             } => {
                 let is_step = self.is_step_window();
-                if is_step || self.rs_snapshots().is_none() {
+                if *householder == 1 && (is_step || self.rs_snapshots().is_none()) {
                     let (lanes, csr_at) = if is_step {
                         (0u32, 0u32)
                     } else {
@@ -743,6 +744,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *v_heads,
                         *k_dim,
                         *v_dim,
+                        *householder,
                         self.attended(*y),
                         self.row_span(),
                     )
@@ -758,6 +760,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *v_heads,
                         *k_dim,
                         *v_dim,
+                        *householder,
                         self.attended(*y),
                         self.row_span(),
                     )
