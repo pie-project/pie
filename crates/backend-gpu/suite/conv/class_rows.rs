@@ -39,7 +39,7 @@ impl ForwardHybrid for WideAndGrown {
     fn forward(&self, inputs: Input) {
         inputs
             .recorder()
-            .declare_switch("reading", &["denoise", "decode"]);
+            .declare_switch("reading", &["denoise", "decode", "text"]);
         let arm = inputs.on(fact::switch_is("reading", "denoise"));
         let rows = made_for(LATENTS);
         let x = arm.input(

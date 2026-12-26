@@ -301,6 +301,11 @@ pub struct Run<'c, B: GpuApi> {
     /// ([`poem_ir::readout_rowed`]).
     readout_rowed: &'c [bool],
 
+    /// Per region and row axis: whether a fire starts the region's rows past
+    /// the fire's first ([`crate::Shell::walk_binds`]); none outside a
+    /// load's bind walk.
+    late: &'c [[bool; poem_ir::RowAxis::COUNT]],
+
     nodes: &'c [Node],
 
     weights: &'c WeightTable,
@@ -417,6 +422,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
             voxel_run: std::cell::Cell::new(None),
             packing_rowed: &[],
             readout_rowed: &[],
+            late: &[],
             nodes,
             weights,
             rows,
@@ -583,7 +589,8 @@ impl<'c, B: GpuApi> Run<'c, B> {
             }
         }
         let span = self.window().span;
-        self.slice(handle, span.row_offset, span.rows)
+        let cut = self.slice(handle, span.row_offset, span.rows);
+        self.late_on(poem_ir::RowAxis::Tokens, cut)
     }
 
     /// A row-shaped value as attention binds it: in a window of the fire's
@@ -749,7 +756,56 @@ impl<'c, B: GpuApi> Run<'c, B> {
         Tensor::new(cut, rows, handle.width, handle.dtype)
     }
 
+    /// Value `id` cut to the window's rows ([`Self::late_on`]).
     fn cut(&self, id: ValueId, handle: Tensor) -> Tensor {
+        let cut = self.cut_here(id, handle);
+        match self.axis_of(id) {
+            Some(axis) => self.late_on(axis, cut),
+            None => cut,
+        }
+    }
+
+    /// `cut`, the window's rows on `axis`: in a load's bind walk one that some
+    /// fire starts past its first row says so ([`Handles::late`]), its
+    /// kernel's form for that built whatever lane this fire has ahead.
+    fn late_on(&self, axis: poem_ir::RowAxis, cut: Tensor) -> Tensor {
+        let region = self.place.region.get() as usize;
+        let late = (self.late.get(region)).is_some_and(|late| late[axis as usize]);
+        if late && self.window().gathered.is_none() {
+            Tensor::new(self.handles.late(cut.buf), cut.rows, cut.width, cut.dtype)
+        } else {
+            cut
+        }
+    }
+
+    /// The row axis a window cuts value `id` on; `None` where it binds it
+    /// whole.
+    fn axis_of(&self, id: ValueId) -> Option<poem_ir::RowAxis> {
+        use poem_ir::RowAxis::{Patches, Tokens, Voxels};
+        let at = id.0 as usize;
+        let decl = &self.values[at];
+        let Ty::Tensor { shape, .. } = &decl.ty else {
+            return None;
+        };
+        if matches!(decl.def, Def::Input(RuntimeInput::Mask))
+            || self.packing_rowed.get(at).copied().unwrap_or(false)
+        {
+            return None;
+        }
+        match shape.first()? {
+            Dim::Tokens
+            | Dim::TokensTimes(_)
+            | Dim::Lanes
+            | Dim::LanesPlus(_)
+            | Dim::Readouts
+            | Dim::Ragged { .. } => Some(Tokens),
+            Dim::Patches | Dim::Images | Dim::ImagesPlus(_) => Some(Patches),
+            Dim::Voxels | Dim::VoxelsScaled(..) | Dim::Clips | Dim::ClipsPlus(_) => Some(Voxels),
+            Dim::Capturing | Dim::ContextTimes(_) | Dim::ContextPages | Dim::Const(_) => None,
+        }
+    }
+
+    fn cut_here(&self, id: ValueId, handle: Tensor) -> Tensor {
         let at = id.0 as usize;
 
         // The mask plane is whole in every window: its rows' entries say
@@ -1525,6 +1581,14 @@ impl<'c, B: GpuApi> Run<'c, B> {
         self
     }
 
+    /// The regions a fire starts past its first rows, by row axis: what a
+    /// load's bind walk builds each window for.
+    #[must_use]
+    pub(crate) fn with_late(mut self, late: &'c [[bool; poem_ir::RowAxis::COUNT]]) -> Self {
+        self.late = late;
+        self
+    }
+
     /// The values declared over tokens whose rows are those read out
     /// ([`poem_ir::readout_rowed`]).
     #[must_use]
@@ -1893,7 +1957,8 @@ impl<'c, B: GpuApi> Run<'c, B> {
         let slots = if seated.gathered.is_some() {
             slots
         } else {
-            self.slice(slots, seated.voxel.lane_offset, seated.voxel.lanes)
+            let cut = self.slice(slots, seated.voxel.lane_offset, seated.voxel.lanes);
+            self.late_on(poem_ir::RowAxis::Voxels, cut)
         };
         let pool = self.recurrent(id);
         Some(crate::kernels_slang::ssm::StatePool {
