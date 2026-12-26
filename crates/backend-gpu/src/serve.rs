@@ -13491,10 +13491,13 @@ impl<B: Serve> Shell<Named<B>> {
                     .collect();
                 for class in servable {
                     // A class whose lanes each carry a clip (or an image)
-                    // steps no more of them than the seat holds.
+                    // steps no more of them than the seat holds, nor more
+                    // than its voxels do.
                     let most = self.media_lanes(class).unwrap_or(u32::MAX);
-                    let step: Vec<(usize, u32)> =
-                        (0..lanes.clamp(1, most)).map(|_| (class, 1)).collect();
+                    let mut step = vec![(class, 1); lanes.clamp(1, most) as usize];
+                    while step.len() > 1 && !self.media_fit(&step) {
+                        step.pop();
+                    }
                     if let Some(refusal) = self.name_fire(&step, &mut found, None)? {
                         tracing::warn!(
                             class,
