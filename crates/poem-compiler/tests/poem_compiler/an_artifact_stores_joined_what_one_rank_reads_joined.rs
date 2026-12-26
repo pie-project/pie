@@ -130,6 +130,7 @@ fn every_rank_lands_of_a_joined_artifact_what_it_lands_of_the_legs() {
         let one = deployment(name);
         let joins = one.stored_joins();
         assert!(!joins.is_empty(), "{name} joins weights on one rank");
+        assert_eq!(joins, one.lowering(Platform::Cuda).joins, "{name}");
         let s = one.program();
         let weights = s.program.declared_weights(&s.knobs, &[]).expect("declared");
         let [apart, joined] = ["apart", "joined"].map(|kind| scratch(&format!("{at}_{kind}")));
