@@ -71,8 +71,17 @@ def video_encoder(c, n_layers):
 
     return module(s, forward)
 
+def clip_tokens(c):
+    """The tokens of the longest clip."""
+    side = c.image_size // c.patch_size
+    return c.frames_per_clip // c.tubelet_size * side * side
+
 def latent_predictor(c, n_layers):
-    """Narrow masked-latent ViT predictor mapping context + mask tokens to target latents."""
+    """A narrow ViT that predicts a clip's tokens from others of it. A row is
+    a token of the clip and its `[time, row, column, mask]` of `places`:
+    `mask` -1 for one given, its `context` as `encode` writes it, else the
+    mask token (of ten) that stands for one to predict, which `predicted`
+    answers beside the rest."""
     s = struct(
         mask_tokens = weight([c.pred_mask_tokens, c.pred_hidden]),
         in_proj = linear(c.hidden, c.pred_hidden, bias = True, group = "dense"),
@@ -93,16 +102,16 @@ def latent_predictor(c, n_layers):
     )
 
     def forward(s, arm):
-        positions = arm.input("positions", dtype.f32, "row", 3)
-        is_mask = arm.input("is_mask", dtype.f32, "row", 1)
-        ctx = s.in_proj(arm.input("context", dtype.bf16, "row", c.hidden))
-        msk = ops.gather.embed(arm.tokens(lanes = 1), s.mask_tokens, c.pred_mask_tokens)
-        y = is_mask.select(msk.cast(dtype.f32), ctx.cast(dtype.f32)).cast(dtype.bf16)
+        positions, mask = ops.gather.split_cols(arm.input("places", dtype.f32, "row", 4), 3)
+        # (a clip's tokens read one another in one pass, never cut)
+        context = arm.input("context", dtype.bf16, "row", c.hidden, rows = most(clip_tokens(c)))
+        ctx = s.in_proj(context)
+        msk = ops.gather.embed(mask.max(0.0).cast(dtype.i32), s.mask_tokens, c.pred_mask_tokens)
+        y = mask.ge(0.0).select(msk.cast(dtype.f32), ctx.cast(dtype.f32)).cast(dtype.bf16)
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         for blk in s.layers:
             y = blk(y, positions, g)
-        out = ops.gather.rows(s.out_proj(s.norm(y)), arm.readout_rows())
-        output("predicted", out)
+        output("predicted", s.out_proj(s.norm(y)))
 
     return module(s, forward)
 
@@ -140,9 +149,11 @@ def vjepa2(c, layers = None):
                 },
             },
             "steps": [{"reading": "encode", "input": "video", "output": "hidden"}],
+            # The mask token the release's code predicts with.
+            "predict": {"reading": "predict", "input": "context", "places": "places", "output": "predicted", "mask": 1},
         },
         # The rows of the longest clip, in one fire.
-        "fire_rows": c.frames_per_clip // c.tubelet_size * (c.image_size // c.patch_size) * (c.image_size // c.patch_size),
+        "fire_rows": clip_tokens(c),
     }
 
     return program(
