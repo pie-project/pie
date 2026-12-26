@@ -1459,6 +1459,17 @@ async fn generate(
     let latents = lane("denoise", "latents")?;
     let context = lane("denoise", "context")?;
     let vae = lane("vae.decode", "latents")?;
+    let alpha = vae
+        .outputs
+        .iter()
+        .any(|o| o.name == "pixels" && o.width == 4);
+    if req.background == images::Background::Transparent && !alpha {
+        return Err(ApiError::openai(
+            "this model draws no transparency: `background` is `opaque` or `auto`",
+            Some("background"),
+        )
+        .into());
+    }
     // A size past the latents a reading reads a lane is the request's to
     // fix. The bound is what this deployment seats (its input's `most`);
     // where the meta states the largest picture, its latents and source are
@@ -1817,12 +1828,16 @@ async fn generate(
         .map(|item| item[1].ok_or("a picture's latent"))
         .collect::<std::result::Result<_, _>>()?;
 
-    // The decoder's pixels are RGB, then any channel it reads out past them
-    // (an alpha), which a picture here leaves out.
+    // The decoder's pixels are RGB, or RGB and an alpha ([`drawn`]).
     let colours = (vae.outputs.iter().find(|o| o.name == "pixels")).map_or(0, |o| o.width);
     if colours < 3 {
         return Err(format!("`vae.decode` reads out {colours}-wide pixels, not RGB").into());
     }
+    // (a picture asked opaque is shown over white)
+    let shown = |picture: inferlet::frames::Frames| match req.background {
+        images::Background::Opaque => picture.over((255, 255, 255)),
+        _ => picture,
+    };
     let (appended, stateful) = decode_appended(vae.state)?;
     // (an edit naming no size answers its window, a canvas the size asked)
     let answered = |picture: media::Frames| -> std::result::Result<media::Frames, String> {
@@ -1845,7 +1860,11 @@ async fn generate(
                 &mut trace,
             )
             .await?;
-            pngs.push(answered(picture)?.encode(ImageFormat::Png, None)?.bytes());
+            pngs.push(
+                shown(answered(picture)?)
+                    .encode(ImageFormat::Png, None)?
+                    .bytes(),
+            );
             continue;
         }
         let (pixels, _held) =
@@ -1855,7 +1874,7 @@ async fn generate(
         }
         let picture = answered(pixels.take_frames(width, height, 1, 24.0)?)?;
         // The reply carries each PNG as base64 JSON, so it reads the bytes.
-        pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
+        pngs.push(shown(picture).encode(ImageFormat::Png, None)?.bytes());
     }
     pipe.close();
     let drawn = if canvas.is_some() {
@@ -1865,6 +1884,12 @@ async fn generate(
     };
     let size = window.map_or(drawn, |(_, _, w, h)| (w, h));
     Ok(Drawn { pngs, size, trace })
+}
+
+/// The colours a picture keeps of the `colours` a decoder reads out: RGB,
+/// and the alpha of one that reads out four.
+const fn drawn(colours: u32) -> u32 {
+    if colours == 4 { 4 } else { 3 }
 }
 
 /// A picture's latent `x` (`[1, lh, lw, c]`) decoded in one fire of
@@ -1897,11 +1922,12 @@ fn decode_whole(
         ));
     });
     let rows = lh * sc * lw * sc;
-    let pixels = Channel::new([rows, 3], dtype::f32);
+    let drawn = drawn(colours);
+    let pixels = Channel::new([rows, drawn], dtype::f32);
     pass.epilogue(move || {
         frame.take();
         let read = intrinsics::output_rows(0, "pixels", rows);
-        pixels.put(if colours == 3 {
+        pixels.put(if colours == drawn {
             read
         } else {
             transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
@@ -1928,12 +1954,13 @@ async fn decode_tiled(
 ) -> std::result::Result<inferlet::frames::Frames, Failed> {
     let sc = tiling.scale;
     let (height, width) = (lh * sc, lw * sc);
+    let drawn = drawn(colours);
     let mut picture = tile::Pixels {
         frames: 1,
         height: height as usize,
         width: width as usize,
-        colours: 3,
-        values: vec![0.0; (height * width * 3) as usize],
+        colours: drawn as usize,
+        values: vec![0.0; (height * width * drawn) as usize],
     };
     // As many tiles a fire as it seats, beside the rows each appends.
     let beside: u32 = appended.iter().map(|(_, n)| n).sum();
@@ -1962,7 +1989,7 @@ async fn decode_tiled(
                 outs.push((
                     k as u32 * per,
                     th * sc * tw * sc,
-                    Channel::new([th * sc * tw * sc, 3], dtype::f32),
+                    Channel::new([th * sc * tw * sc, drawn], dtype::f32),
                 ));
             }
             let seeds = parts.clone();
@@ -1982,7 +2009,7 @@ async fn decode_tiled(
                 }
                 for (lane, rows, pixels) in &reads {
                     let read = intrinsics::output_rows(*lane, "pixels", *rows);
-                    pixels.put(if colours == 3 {
+                    pixels.put(if colours == drawn {
                         read
                     } else {
                         transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
@@ -1995,12 +2022,12 @@ async fn decode_tiled(
             }
             for ((_, rows, pixels), (_, cells, [th, tw])) in outs.into_iter().zip(parts) {
                 let values = pixels.take_host::<Vec<f32>>().await?;
-                debug_assert_eq!(values.len(), (rows * 3) as usize);
+                debug_assert_eq!(values.len(), (rows * drawn) as usize);
                 decoded.push(tile::Pixels {
                     frames: 1,
                     height: (th * sc) as usize,
                     width: (tw * sc) as usize,
-                    colours: 3,
+                    colours: drawn as usize,
                     values,
                 });
                 pixels.release();

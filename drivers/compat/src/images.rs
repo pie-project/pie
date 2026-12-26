@@ -12,7 +12,7 @@
 //! nothing here hosts a file. `width` and `height` each stand in for their
 //! side of `size`, as on the clip route, a `size` saying otherwise refused.
 //! What asks for a picture this route does not draw is refused by name
-//! (`background: transparent`, `stream`, `partial_images`, a
+//! (`stream`, `partial_images`, a
 //! `output_compression` below 100, `input_fidelity: high`, and another
 //! API's `num_inference_steps` or `guidance_scale`); any other key it does
 //! not read passes, named in a log.
@@ -28,6 +28,16 @@ pub const MAX_IMAGES: u32 = 10;
 /// The size a request that names none (or `auto`) gets.
 pub const DEFAULT_SIZE: (u32, u32) = (1024, 1024);
 
+/// What a request asks behind its picture (`background`): whatever the model
+/// draws, no transparency, or transparency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Background {
+    #[default]
+    Auto,
+    Opaque,
+    Transparent,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageRequest {
     pub prompt: String,
@@ -42,6 +52,7 @@ pub struct ImageRequest {
     pub trace: bool,
     /// Whether the request names its `size` (`auto` names none).
     pub sized: bool,
+    pub background: Background,
     /// The pictures it edits, in order.
     pub references: Vec<Reference>,
     /// The keys it names that nothing here reads (a log names them, never
@@ -194,20 +205,18 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
             ));
         }
     }
-    only(
-        body,
-        "background",
-        &json!("auto"),
-        "a picture here is opaque",
-    )
-    .or_else(|_| {
-        only(
-            body,
-            "background",
-            &json!("opaque"),
-            "a picture here is opaque",
-        )
-    })?;
+    let background = match body.get("background") {
+        None | Some(Value::Null) => Background::Auto,
+        Some(Value::String(said)) if said == "auto" => Background::Auto,
+        Some(Value::String(said)) if said == "opaque" => Background::Opaque,
+        Some(Value::String(said)) if said == "transparent" => Background::Transparent,
+        Some(_) => {
+            return Err(invalid(
+                "`background` is `auto`, `opaque` or `transparent`",
+                "background",
+            ));
+        }
+    };
     only(
         body,
         "stream",
@@ -308,6 +317,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         guidance,
         trace,
         sized,
+        background,
         references,
         unread,
     })
@@ -703,8 +713,8 @@ mod tests {
             "guidance_scale"
         );
         for (key, served, not) in [
-            ("background", json!("opaque"), json!("transparent")),
-            ("background", json!("auto"), json!("transparent")),
+            ("background", json!("opaque"), json!("red")),
+            ("background", json!("transparent"), json!(true)),
             ("stream", json!(false), json!(true)),
             ("partial_images", json!(0), json!(2)),
             ("output_compression", json!(100), json!(80)),
