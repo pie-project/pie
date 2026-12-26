@@ -7,6 +7,18 @@ use poem_compiler::{Budget, catalog::Deployment};
 #[path = "../../../backend-gpu/suite/zz_ringed.rs"]
 mod ringed;
 
+/// The file of float planes the Vulkan suite wrote under `stem` and a digest.
+fn planes(dir: &std::path::Path, stem: &str) -> std::path::PathBuf {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(stem) && name.ends_with(".zt") && !name.ends_with(".serving.zt")
+        })
+        .unwrap_or_else(|| panic!("no planes `{stem}*`"))
+}
+
 #[test]
 fn zz_values() {
     if !crate::common::require_device() {
@@ -20,10 +32,13 @@ fn zz_values() {
         let run = std::panic::AssertUnwindSafe(|| {
             let program = ringed::narrowed(family, args);
             let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
-            let trace = Deployment::of_target(program, deploy)
+            // Its products apart, as the planes are written.
+            let mut trace = Deployment::of_target(program, deploy)
                 .unwrap_or_else(|why| panic!("{}", why.0))
-                .trace(Platform::Cuda);
-            let floats = fixtures.join(format!("{family}-{tag}-0.zt"));
+                .recorded(Platform::Cuda)
+                .unwrap_or_else(|why| panic!("{}", why.0));
+            poem_compiler::shard::infer::resolve(&mut trace, 1);
+            let floats = planes(&fixtures, &format!("{family}-{tag}-"));
             let artifact = dir.join(format!("{family}.serving.zt"));
             drop(std::fs::remove_file(&artifact));
             checkpoint::testkit::artifact::import(
@@ -119,7 +134,7 @@ fn zz_marks() {
     let model = ringed::MARKED;
     let trace = poem_compiler::catalog::traced(model, &deploy, model, Platform::Cuda)
         .unwrap_or_else(|why| panic!("{}", why.0));
-    let floats = fixtures.join(format!("{model}-marks-0.zt"));
+    let floats = planes(&fixtures, &format!("{model}-marks-"));
     let artifact = dir.join("marks.serving.zt");
     drop(std::fs::remove_file(&artifact));
     checkpoint::testkit::artifact::import(

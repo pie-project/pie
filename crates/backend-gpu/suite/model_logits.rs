@@ -443,6 +443,8 @@ fn load_booted(
     Some(
         Shell::load(Boot {
             runahead,
+            patches: (fixture.trace.patches.is_some())
+                .then(|| poem_compiler::PatchLadder::new(4096, SEATS)),
             ..boot(fixture, page, context, device, residency)
         })
         .unwrap_or_else(|why| panic!("the shell loads: {why}")),
@@ -685,15 +687,17 @@ fn a_ring_of_several_kv_rows_answers_as_the_full_rows_do() {
             shell.open(0).expect("the slot opens");
             shell.open(1).expect("the slot opens");
             let mut rows = Vec::new();
+            let mut at = [0u32; 2];
             for fire in past_the_ring() {
-                let lanes: Vec<Lane<'_>> = (fire.iter())
-                    .map(|(slot, tokens)| Lane {
-                        slot: *slot,
-                        word: word(&fixture.trace, tokens.len() as u32),
-                        tokens,
+                let lanes: Vec<Seated<'_>> = (fire.iter())
+                    .map(|(slot, tokens)| {
+                        let from = &mut at[*slot as usize];
+                        let lane = seat(&fixture.trace, *slot, *from, tokens);
+                        *from += tokens.len() as u32;
+                        lane
                     })
                     .collect();
-                rows.extend(shell.fire(&lanes).expect("the fire lands"));
+                rows.extend(shell.fire_seated(&lanes).expect("the fire lands"));
             }
             dump(&format!("{tag}{}", if full { "-full" } else { "" }), &rows);
             answers.push(rows);
@@ -1502,17 +1506,29 @@ fn zz_others() {
             shell.open(0).expect("the slot opens");
             shell.open(1).expect("the slot opens");
             let mut rows = Vec::new();
+            let mut at = [0u32; 2];
+            let (mut held, mut whole) = ([Vec::new(), Vec::new()], Vec::new());
             for fire in past_the_ring() {
-                let lanes: Vec<Lane<'_>> = (fire.iter())
-                    .map(|(slot, tokens)| Lane {
-                        slot: *slot,
-                        word: word(&fixture.trace, tokens.len() as u32),
-                        tokens,
+                let lanes: Vec<Seated<'_>> = (fire.iter())
+                    .map(|(slot, tokens)| {
+                        let from = &mut at[*slot as usize];
+                        let lane = seat(&fixture.trace, *slot, *from, tokens);
+                        *from += tokens.len() as u32;
+                        lane
                     })
                     .collect();
-                rows.extend(shell.fire(&lanes).expect("the fire lands"));
+                rows.extend(shell.fire_seated(&lanes).expect("the fire lands"));
+                for (slot, tokens) in &fire {
+                    held[*slot as usize].extend_from_slice(tokens);
+                    let tokens = &held[*slot as usize];
+                    shell.open(3).expect("the slot opens");
+                    let word = word(&fixture.trace, tokens.len() as u32);
+                    let lane = [Lane { slot: 3, word, tokens }];
+                    whole.extend(shell.fire(&lane).expect("the prefix lands"));
+                }
             }
             dump(&tag, &rows);
+            dump(&format!("{tag}-fresh"), &whole);
         });
         println!("zz {family} {}", if std::panic::catch_unwind(run).is_ok() { "landed" } else { "FAILED" });
     }
