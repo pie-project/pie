@@ -2777,7 +2777,8 @@ pub async fn pipeline_close<C: FireContext>(ctx: &mut C, this: Resource<Pipeline
 }
 
 /// The first row of guest input `input` among a lane's `feeds`, as the host
-/// stages it in one of `cells`; `None` where it is not staged on the host.
+/// holds it in one of `cells` (put, set or seeded); `None` where the host
+/// holds none of it.
 pub(crate) fn staged_row_value(
     cells: &crate::pipeline::channel::BoundCells,
     feeds: &[::engine::fire::InputFeed],
@@ -2787,7 +2788,11 @@ pub(crate) fn staged_row_value(
     let cell = cells
         .iter()
         .find(|cell| cell.lock().unwrap().global_id == feed.channel)?;
-    let bytes = crate::pipeline::channel::staged_put_bytes(cell)?;
+    // (put by the host, set over it, or seeded where it was made)
+    let bytes = crate::pipeline::channel::staged_put_bytes(cell).or_else(|| {
+        let cell = cell.lock().unwrap();
+        cell.front_override().or_else(|| cell.peek_seed().ok())
+    })?;
     let first: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
     u32::try_from(i32::from_le_bytes(first)).ok()
 }
