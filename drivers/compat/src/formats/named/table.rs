@@ -135,7 +135,15 @@ fn runs(format: &Format, req: &ChatRequest, time: u64) -> Result<Runs, String> {
     };
     let no_picture = |_: &[u8]| -> Result<Span, String> { unreachable!("no picture") };
     if let Some(encoded) = format.encoded_as_written(req, recording, &no_picture) {
-        return Ok(spelled(&encoded?.tokens));
+        let encoded = encoded?;
+        if format.name() == "qwen4/qwen4" {
+            let built = crate::formats::qwen4::prompt::build_with(req, recorded, |b| {
+                Ok((no_picture(b)?, ()))
+            })?;
+            assert_eq!(spelled(&encoded.tokens), spelled(&built.tokens));
+            assert_eq!((encoded.ends, encoded.media), (built.ends, built.at));
+        }
+        return Ok(spelled(&encoded.tokens));
     }
     let spans = vec![Vec::new(); req.messages.len()];
     let pieces = format.pieces(req, &spans, time)?;
@@ -367,6 +375,10 @@ fn table() -> String {
 
 #[test]
 fn the_sdk_ships_the_formats_as_written() {
+    let qwen4 = Format::asked(Some("qwen4")).unwrap();
+    assert_eq!(qwen4.vision(), Some(crate::vision::Vision::qwen()));
+    assert_eq!(qwen4.bos(), Bos::None);
+    assert_eq!(qwen4.stop_literals().0, ["<|im_end|>", "<|endoftext|>"]);
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/python/inferlet/src/inferlet/formats.json");
     let written = table();
