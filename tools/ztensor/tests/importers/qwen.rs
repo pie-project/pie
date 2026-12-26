@@ -369,3 +369,12 @@ fn qwen4_refuses_a_wider_release_no_cut_names() {
     });
     assert!(read.is_err(), "a 512-expert release read as 35b_a3b's 256");
 }
+
+/// Ornith 1.5's 9B and 35B-A3B are sizes of their own, in its chat format.
+#[test]
+fn ornith1p5_s_small_sizes_state_its_chat_format() {
+    for size in ["ornith1p5_9b", "ornith1p5_35b_a3b"] {
+        let meta = crate::common::program("qwen35.poem", &[&format!("size={size}")]).meta();
+        assert!(meta.contains("\"ornith15\""), "{size}: {meta}");
+    }
+}
