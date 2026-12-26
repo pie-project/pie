@@ -4076,57 +4076,18 @@ fn window_tables<'a>(
     ))
 }
 
-/// Per value: whether it is declared with `Dim::Tokens` or `Dim::TokensTimes(k)`
-/// on a purely readout-rowed path (e.g. an MoE inside an MTP head), paired with
-/// a seated `Dim::Readouts` probe value whose row count drives `Run::cut`.
+/// The values laid over the rows read out though declared over tokens
+/// ([`poem_ir::readout_rowed`]), paired with a seated `Dim::Readouts` probe
+/// value whose row count drives `Run::cut`.
 pub(crate) fn readout_rowed(
     trace: &poem_ir::Trace,
     arena: &poem_compiler::ArenaMap,
 ) -> (Vec<bool>, Option<ValueId>) {
-    use poem_ir::Operands;
-    let lead = |v: ValueId| -> Option<Dim> {
-        match &trace.values.get(v.0 as usize)?.ty {
-            Ty::Tensor { shape, .. } => shape.first().copied(),
-            Ty::Struct(_) => None,
-        }
-    };
-    let mut derived = vec![false; trace.values.len()];
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
-    for node in &trace.nodes {
-        inputs.clear();
-        outputs.clear();
-        node.op.inputs(&mut inputs);
-        node.op.outputs(&mut outputs);
-        let mut readouts = false;
-        let mut tokens = false;
-        for &v in &inputs {
-            if matches!(trace.values[v.0 as usize].def, Def::Weight(_)) {
-                continue;
-            }
-            match lead(v) {
-                Some(Dim::Readouts) => readouts = true,
-                Some(Dim::Tokens | Dim::TokensTimes(_)) if derived[v.0 as usize] => {
-                    readouts = true;
-                }
-                Some(Dim::Const(_)) | None => {}
-                Some(_) => tokens = true,
-            }
-        }
-        if !readouts || tokens {
-            continue;
-        }
-        for &v in &outputs {
-            if !inputs.contains(&v) && matches!(lead(v), Some(Dim::Tokens | Dim::TokensTimes(_))) {
-                derived[v.0 as usize] = true;
-            }
-        }
-    }
     let probe = trace.values.iter().enumerate().find_map(|(at, decl)| {
         let vid = ValueId(at as u32);
         (matches!(decl.def, Def::Op(_)) && arena.readout_ceiling_of(vid).is_some()).then_some(vid)
     });
-    (derived, probe)
+    (poem_ir::readout_rowed(trace), probe)
 }
 
 /// Slices a `Dim::Readouts` buffer over a windowed lane range `[lane_offset .. lane_offset + lanes]`
