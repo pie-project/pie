@@ -211,31 +211,12 @@ impl Run<'_> {
                     poem_ir::Dtype::U32 => Elem::U32,
                     _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
-                // An operand declared `[n]` runs along the columns: told by
-                // its declaration, not by its handle (`elemwise::spread`).
-                let along_columns = |v: ValueId| match &self.values()[v.0 as usize].ty {
-                    poem_ir::Ty::Tensor { shape, .. } => match shape.as_slice() {
-                        [poem_ir::Dim::Const(n)] => i64::try_from(*n).ok(),
-                        _ => None,
-                    },
-                    poem_ir::Ty::Struct(_) => None,
+                let mut operand = |v: poem_ir::ValueId, read| {
+                    let read = self.voxel_rows(l.f(), v, read, rows)?;
+                    let along = self.along_columns(v);
+                    elemwise::spread::spread(l.f(), read, rows, width, along, true, op.name())
                 };
-                let a = elemwise::spread::spread(
-                    l.f(),
-                    x_v,
-                    rows,
-                    width,
-                    along_columns(*x),
-                    op.name(),
-                )?;
-                let b = elemwise::spread::spread(
-                    l.f(),
-                    y_v,
-                    rows,
-                    width,
-                    along_columns(*y),
-                    op.name(),
-                )?;
+                let (a, b) = (operand(*x, x_v)?, operand(*y, y_v)?);
                 let res = match binary {
                     poem_ir::BinaryOp::Add => l.f().add(a, b)?,
                     poem_ir::BinaryOp::Sub => l.f().sub(a, b)?,
@@ -359,33 +340,12 @@ impl Run<'_> {
                     poem_ir::Dtype::F16 => Elem::F16,
                     _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
-                let bcast = |f: &mut crate::lower::stablehlo::hlo::Func,
-                             v: crate::lower::stablehlo::hlo::Val|
-                 -> Result<
-                    crate::lower::stablehlo::hlo::Val,
-                    crate::lower::stablehlo::Error,
-                > {
-                    let v = f.convert(v, Elem::F32);
-                    let d = f.dims(v).to_vec();
-                    if d == [rows, width] {
-                        Ok(v)
-                    } else if d == [rows, 1] {
-                        let s = f.reshape(v, &[rows])?;
-                        f.broadcast(s, &[rows, width], &[0]).map_err(Into::into)
-                    } else if d == [rows] {
-                        f.broadcast(v, &[rows, width], &[0]).map_err(Into::into)
-                    } else if d == [width] {
-                        f.broadcast(v, &[rows, width], &[1]).map_err(Into::into)
-                    } else if d == [1] || d == [1, 1] {
-                        let s = f.reshape(v, &[])?;
-                        f.splat(s, &[rows, width]).map_err(Into::into)
-                    } else {
-                        Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
-                    }
+                let mut operand = |v: poem_ir::ValueId, read| {
+                    let along = self.along_columns(v);
+                    elemwise::spread::spread(l.f(), read, rows, width, along, false, op.name())
                 };
-                let cf = bcast(l.f(), c_v)?;
-                let af = bcast(l.f(), a_v)?;
-                let bf = bcast(l.f(), b_v)?;
+                let cf = operand(*cond, c_v)?;
+                let (af, bf) = (operand(*a, a_v)?, operand(*b, b_v)?);
                 let zero = l.f().like_f(cf, 0.0);
                 let pred = l.f().compare(Cmp::Ne, cf, zero)?;
                 let res = l.f().select(pred, af, bf)?;
@@ -913,6 +873,42 @@ impl Run<'_> {
                     elemwise::norm::rmsnorm_grouped(l.f(), x_v, weight_v, group, m.eps, plus_one)?;
                 l.land(o_y, v)
             }),
+        }
+    }
+
+    /// An operand declared `[n]` runs along the columns: told by its
+    /// declaration, not by its handle (`elemwise::spread`).
+    fn along_columns(&self, v: poem_ir::ValueId) -> Option<i64> {
+        match &self.values()[v.0 as usize].ty {
+            poem_ir::Ty::Tensor { shape, .. } => match shape.as_slice() {
+                [poem_ir::Dim::Const(n)] => i64::try_from(*n).ok(),
+                _ => None,
+            },
+            poem_ir::Ty::Struct(_) => None,
+        }
+    }
+
+    /// `read`, the rows of `v`, as `rows` rows where they are a voxel
+    /// plane's: two planes of the same boxes are carved each by the most its
+    /// own ops may lay, and their clips' rows lie alike from the first.
+    fn voxel_rows(
+        &self,
+        f: &mut crate::lower::stablehlo::hlo::Func,
+        v: poem_ir::ValueId,
+        read: crate::lower::stablehlo::hlo::Val,
+        rows: i64,
+    ) -> Result<crate::lower::stablehlo::hlo::Val, crate::lower::stablehlo::Error> {
+        let voxels = matches!(
+            &self.values()[v.0 as usize].ty,
+            poem_ir::Ty::Tensor { shape, .. } if matches!(
+                shape.first(),
+                Some(poem_ir::Dim::Voxels | poem_ir::Dim::VoxelsScaled(..))
+            )
+        );
+        if voxels {
+            elemwise::spread::first_rows(f, read, rows)
+        } else {
+            Ok(read)
         }
     }
 
