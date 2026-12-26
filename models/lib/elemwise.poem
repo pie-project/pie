@@ -88,7 +88,7 @@ def ple_gate(key, query, value, streams):
 def modulate(x, m, lane_of_row, form):
     """AdaLN modulation (`"scale_shift"`, `"shift_scale"`, `"scale"`, or
     `"tanh_gate"`): the two halved forms name the order `m` holds its halves in."""
-    m_rows = ops.gather.rows(m, lane_of_row) if lane_of_row != None else m
+    m_rows = ops.gather.rows(m, lane_of_row) if lane_of_row != None else m.expand_as(x)
     xf = x.cast(dtype.f32)
     if form == "scale_shift" or form == "shift_scale":
         sc, sh = ops.gather.split_cols(m_rows, x.width)
@@ -105,8 +105,8 @@ def modulate(x, m, lane_of_row, form):
     return out.cast(x.dtype)
 
 def gated_residual_add(r_in, g, y, lane_of_row):
-    """Gated residual sum `r_in + g * y` (with optional per-lane broadcast of `g`)."""
-    g_rows = ops.gather.rows(g, lane_of_row) if lane_of_row != None else g
+    """Gated residual sum `r_in + g * y`, `g` a request's or a row's own."""
+    g_rows = ops.gather.rows(g, lane_of_row) if lane_of_row != None else g.expand_as(r_in)
     rf, gf, yf = r_in.cast(dtype.f32), g_rows.cast(dtype.f32), y.cast(dtype.f32)
     return (rf + gf * yf).cast(r_in.dtype)
 

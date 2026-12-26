@@ -557,6 +557,11 @@ impl Recorder {
         ValueId((p.values.len() - 1) as u32)
     }
 
+    /// The rows the model keeps, as its trace declares them.
+    pub(crate) fn caches(&self) -> Vec<CacheRow> {
+        self.inner.borrow().caches.clone()
+    }
+
     /// The patch token grid `id` cuts its clips by, where it is one.
     pub fn token_patch(&self, id: ValueId) -> Option<[u32; 3]> {
         match self.inner.borrow().values.get(id.0 as usize)?.def {

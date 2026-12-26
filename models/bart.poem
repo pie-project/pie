@@ -11,7 +11,7 @@
 # `proj` is every projection; `table` the shared token table, at the compute
 # dtype whatever an import's target.
 
-load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows", "token_positions")
+load("./lib/attn.poem", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
 load("./lib/sizes.poem", "amended", "sized")
@@ -42,18 +42,9 @@ def bart_encoder_layer(c):
         final_ln = layernorm(dim, eps = c.eps),
     )
 
-    def forward(s, y, g):
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(s.q(y), g.perm),
-            ops.gather.pack_rows(s.k(y), g.perm),
-            ops.gather.pack_rows(s.v(y), g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            unmasked(),
-        )
-        y = s.self_attn_ln(residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y))
+    def forward(s, y):
+        o = ops.attention(s.q(y), s.k(y), s.v(y), hd, sm_scale, within = "stream")
+        y = s.self_attn_ln(residual_add(s.o(o), y))
         return s.final_ln(residual_add(s.fc2(ops.elemwise.gelu(s.fc1(y), False)), y))
 
     return module(s, forward)
@@ -67,12 +58,11 @@ def bart_encoder(c, n_layers):
     )
 
     def forward(s, arm, shared):
-        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
         pos_idx = (arm.positions().cast(dtype.f32) + 2.0).cast(dtype.i32)
         pos = ops.gather.embed(pos_idx, s.pos_embed, pos_slots)
         y = s.emb_norm(residual_add(shared(arm.tokens(lanes = 1)), pos))
         for layer in s.layers:
-            y = layer(y, g)
+            y = layer(y)
         output("hidden", y)
         return y
 
@@ -99,17 +89,15 @@ def bart_decoder_layer(c):
         final_ln = layernorm(dim, eps = c.eps),
     )
 
-    def forward(s, y, dec_arm, mem_arm, mem, first, last):
-        # The memory's cross keys and values, once, at the lane's first slots.
-        ops.attn.kv_append(s.cross_k(mem), s.cross_v(mem), mem_arm.kv(s.kv), mem_arm.write_page(s.kv), mem_arm.write_offset(s.kv))
-
-        pages = dec_arm.kv(s.kv)
-        ops.attn.kv_append(s.self_k(y), s.self_v(y), pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
-        plan = ops.attn.plan(dec_arm, c.heads, c.heads, hd, None)
-        so = attend_tokens(s.self_q(y), plan, pages, c.heads, hd, sm_scale, first, dec_arm.whole_mask())
+    def forward(s, y, mem, first, last):
+        # The memory's cross keys and values, once, at the request's first
+        # slots, then the tokens' own: each reads its own part of them.
+        s.kv.append(s.cross_k(mem), s.cross_v(mem))
+        k, v = s.kv.append(s.self_k(y), s.self_v(y))
+        so = ops.attention(s.self_q(y), k, v, hd, sm_scale, floor = first, mask = True)
         y = s.self_attn_ln(residual_add(s.self_o(so), y))
 
-        co = attend_memory(s.cross_q(y), plan, pages, c.heads, hd, sm_scale, first, last)
+        co = ops.attention(s.cross_q(y), k, v, hd, sm_scale, floor = ops.elemwise.sub(first, first), ceiling = last)
         y = s.cross_attn_ln(residual_add(s.cross_o(co), y))
         return s.final_ln(residual_add(s.fc2(ops.elemwise.gelu(s.fc1(y), False)), y))
 
@@ -135,8 +123,8 @@ def bart_decoder(c, n_layers):
         pos = ops.gather.embed(pos_idx, s.pos_embed, pos_slots)
         y = s.emb_norm(residual_add(shared(dec_arm.tokens()), pos))
         for layer in s.layers:
-            y = layer(y, dec_arm, mem_arm, mem, first, last)
-        x = ops.gather.rows(y, dec_arm.readout_rows())
+            y = layer(y, mem, first, last)
+        x = y.read()
         output("logits", ops.linear.lm_head(x, shared))
 
     return module(s, forward)

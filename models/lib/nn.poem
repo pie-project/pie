@@ -1,7 +1,7 @@
 # Standard neural-network Leaf modules (`module(s, forward)`):
 # norms, gated MLPs, and convolutions over the pure primitives in `//lib/*.poem`.
 
-load("//lib/attn.poem", "attend")
+load("//lib/attn.poem", "attend_kept")
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/peft.poem", "lora")
 load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
@@ -239,8 +239,8 @@ def attention(
         if qk_norm != None:
             q, k = s.q_norm(q), s.k_norm(k)
         q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotation, k = k, scaling = scaling)
-        ops.attn.kv_append(k, v, s.kv)
-        o = attend(q, inputs, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True, scores = scores)
+        k, v = s.kv.append(k, v)
+        o = attend_kept(q, k, v, head_dim, sm_scale, mask = True, scores = scores)
         return s.o(o)
 
     return module(s, forward)
