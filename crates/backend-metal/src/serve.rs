@@ -364,6 +364,7 @@ pub struct Shell {
     /// The Neural Engine's share of the dense MLPs, when this load has one.
     ane: Option<crate::ane::Ane>,
     weights: Weights,
+    private_weight_buffers: u64,
     arena: Arena,
     /// The activation rung the runtime last set (`Engine::set_rung`): its
     /// carve and the live guests' terms are what the span backs.
@@ -2691,6 +2692,7 @@ impl PreparedLoad<'_> {
             compiled,
             budgets,
             ane,
+            private_weight_buffers: weights.private_bytes(),
             weights,
             rung: arena.current_tokens(),
             warming: false,
@@ -3141,6 +3143,7 @@ impl Shell {
                 self.handles.rebind(*handle, &empty)?;
                 freed += usize::from(self.weights.release_hosted(*param));
             }
+            self.private_weight_buffers = self.weights.private_bytes();
             tracing::info!(
                 tables = released
                     .iter()
@@ -3153,6 +3156,10 @@ impl Shell {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn private_weight_bytes(&self) -> Option<u64> {
+        Some(self.private_weight_buffers + self.pools.private_weight_bytes()?)
     }
 
     /// Puts the weights' own copies in the queue's residency set wherever a

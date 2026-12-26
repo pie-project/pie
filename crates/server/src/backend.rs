@@ -371,6 +371,14 @@ pub(crate) fn metal_boot_doc(
         toml::Value::String(profiles_path.display().to_string()),
         toml::Value::String(cache_dir.display().to_string()),
     ));
+    match std::env::var_os("PIE_WEIGHT_STATUS_FILE").map(std::ffi::OsString::into_string) {
+        Some(Ok(status)) => boot_doc.push_str(&format!(
+            "weight_status = {}\n",
+            toml::Value::String(status)
+        )),
+        Some(Err(status)) => tracing::warn!(?status, "PIE_WEIGHT_STATUS_FILE is not UTF-8"),
+        None => {}
+    }
     boot_doc
 }
 

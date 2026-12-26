@@ -5308,6 +5308,7 @@ impl<B: Serve> Shell<B> {
             staging: Vec::new(),
             resident,
             held: false,
+            ..engine::chunk::WeightResidency::default()
         })?;
         self.preseated = seated;
         Ok(())
