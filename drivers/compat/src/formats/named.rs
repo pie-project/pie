@@ -669,6 +669,11 @@ mod tests {
                 continue;
             }
             if !drivers.contains(driver.as_str()) {
+                // A driver of one format reads none, and its program
+                // states that driver's own.
+                if ["qwen4", "muse", "harmony"].contains(&driver.as_str()) {
+                    assert_eq!(meta["format"], driver.as_str(), "{program}");
+                }
                 continue;
             }
             let Some(format) = meta.get("format") else {

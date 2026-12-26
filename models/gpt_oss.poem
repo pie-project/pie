@@ -19,7 +19,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu", "moe_bias_sum")
 load("./lib/nn.poem", "rmsnorm")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "published", "sized")
 
 # The o200k_harmony tokenizer: byte-level BPE preferring whole tokens,
 # 199998 merges' tokens and the harmony format's added tokens after them, the
@@ -191,6 +191,7 @@ def gpt_oss(c):
         forward,
         drafting = ["dflash"],
         parts = {"dflash": "dflash"} if d != None else {},
+        meta = published(c),
         precisions = precisions,
     )
 
@@ -250,7 +251,7 @@ def config(size = "20b", drafter = None, layers = None, experts = None, kv_dtype
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     stated = {"experts": experts} if experts != None else {}
-    c = sized("gpt-oss", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
+    c = sized("gpt-oss", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "harmony", **stated)
     if drafter != None:
         offered = DRAFTERS.get(size, {})
         if drafter not in offered:
