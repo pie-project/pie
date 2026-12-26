@@ -84,3 +84,15 @@ Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
   7127592069c2fe01b041e174ba4345ef9b279671 (the submodule pin of that
   FlashAttention commit); its licence is
   `crates/backend-cuda/vendor/fa3/cutlass/LICENSE.txt`.
+
+--------------------------------------------------------------------------------
+CLIP
+https://github.com/openai/CLIP
+MIT License
+Copyright (c) 2021 OpenAI
+
+  Vendored: `importers/tokenizers/clip/` holds CLIP's byte-pair vocabulary,
+  its `clip/bpe_simple_vocab_16e6.txt.gz` as the `vocab.json` and
+  `merges.txt` a diffusers pipeline ships; a release of weights alone, which
+  holds no tokenizer, is imported with it. Its licence is
+  `importers/tokenizers/clip/LICENSE`.

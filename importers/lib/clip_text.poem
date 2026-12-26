@@ -1,0 +1,57 @@
+# A CLIP text encoder (`clip_encoder` of `models/lib/text_encoders.poem`)
+# read from a release, as either of the codebases its checkpoints are written
+# by names it: transformers (`read_clip`) or OpenCLIP (`read_open_clip`).
+
+def _biased(reads, proj, stem):
+    reads.read(proj.w, stem + ".weight")
+    reads.read(proj.bias, stem + ".bias")
+
+def read_clip(reads, te, p):
+    """The encoder `te` as transformers names it, under the prefix `p`."""
+    reads.read(te.embed, p + "text_model.embeddings.token_embedding.weight")
+    reads.read(te.pos_embed, p + "text_model.embeddings.position_embedding.weight")
+    for l, w in enumerate(te.layers):
+        bp = "{}text_model.encoder.layers.{}.".format(p, l)
+        _biased(reads, w.norm1, bp + "layer_norm1")
+        _biased(reads, w.q, bp + "self_attn.q_proj")
+        _biased(reads, w.k, bp + "self_attn.k_proj")
+        _biased(reads, w.v, bp + "self_attn.v_proj")
+        _biased(reads, w.o, bp + "self_attn.out_proj")
+        _biased(reads, w.norm2, bp + "layer_norm2")
+        _biased(reads, w.fc1, bp + "mlp.fc1")
+        _biased(reads, w.fc2, bp + "mlp.fc2")
+    _biased(reads, te.final_norm, p + "text_model.final_layer_norm")
+    if te.text_proj != None:
+        reads.read(te.text_proj, p + "text_projection.weight")
+
+def _rows(reads, proj, stem, start, length):
+    reads.read_over(proj.w, stem + "_weight", lambda e: e.slice(0, start, length))
+    reads.read_over(proj.bias, stem + "_bias", lambda e: e.slice(0, start, length))
+
+def read_open_clip(reads, te, p):
+    """The encoder `te` as OpenCLIP names it, under the prefix `p`. It keeps
+    a layer's query, key and value projections as one (`attn.in_proj_*`, their
+    rows in that order), and its text projection as the matrix a row is
+    multiplied into (`text_projection`): the transpose of a linear's weight."""
+    reads.read(te.embed, p + "token_embedding.weight")
+    reads.read(te.pos_embed, p + "positional_embedding")
+    for l, w in enumerate(te.layers):
+        bp = "{}transformer.resblocks.{}.".format(p, l)
+        width = w.q.w.shape[0]
+        _biased(reads, w.norm1, bp + "ln_1")
+        _rows(reads, w.q, bp + "attn.in_proj", 0, width)
+        _rows(reads, w.k, bp + "attn.in_proj", width, width)
+        _rows(reads, w.v, bp + "attn.in_proj", 2 * width, width)
+        _biased(reads, w.o, bp + "attn.out_proj")
+        _biased(reads, w.norm2, bp + "ln_2")
+        _biased(reads, w.fc1, bp + "mlp.c_fc")
+        _biased(reads, w.fc2, bp + "mlp.c_proj")
+    _biased(reads, te.final_norm, p + "ln_final")
+    if te.text_proj != None:
+        name = p + "text_projection"
+        if has(name):
+            rows, cols = te.text_proj.shape
+            reads.read_expr(te.text_proj, src(name).permute([cols, rows], [1, 0], stored(name)), names = name)
+        else:
+            # A trainer that saved it as a linear layer.
+            reads.read(te.text_proj, name + ".weight")

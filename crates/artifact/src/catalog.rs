@@ -471,7 +471,7 @@ fn held_entry(
 /// The directories of importers the held entries are read by, each the
 /// `importers/` beside a models directory: the overlay's, then the shipped
 /// one's. An entry is read by the first holding its importer.
-fn importers() -> Vec<PathBuf> {
+pub(crate) fn importers() -> Vec<PathBuf> {
     let overlay = OVERLAID
         .read()
         .expect("the catalog overlay lock poisoned")
