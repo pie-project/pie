@@ -169,13 +169,15 @@ def denoiser(c):
         # models/transformers/transformer_flux.py:725-727).
         t = arm.input("timestep", dtype.f32, "lane", 1)
         t = ((t.cast(dtype.bf16).cast(dtype.f32) / 1000.0).cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16).cast(dtype.f32)
-        temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0))
+        # (its release hands each sinusoid to its embedder in the weights'
+        # dtype, bf16, and the modulations read what they make)
+        temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0).cast(dtype.bf16))
         pooled = arm.input("pooled", dtype.bf16, "lane", c.pooled_in)
         temb = ops.elemwise.add(temb, s.vec_embed(pooled))
         if s.g_embed != None:
             g = arm.input("guidance", dtype.f32, "lane", 1)
             g = (g.cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16).cast(dtype.f32)
-            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True, 1.0)))
+            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True, 1.0).cast(dtype.bf16)))
         stemb = ops.elemwise.silu(temb)
 
         stemb_txt, stemb_img = stemb.on(text), stemb.on(~text)
