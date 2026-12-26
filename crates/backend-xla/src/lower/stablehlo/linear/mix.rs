@@ -1,7 +1,9 @@
 //! Products over an attention's heads: a mix across them, each output head a
 //! weighted sum of the input heads, and a product within each.
 
-use crate::lower::stablehlo::check::elem_of;
+use dtype::Dtype;
+
+use crate::lower::stablehlo::check::{elem_of, expect};
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Elem, Func, Val};
 use crate::lower::stablehlo::tensor::{Landing, Operand};
@@ -90,6 +92,10 @@ pub fn batched_matmul(
     let (h64, k64, n64) = (u64::from(heads), u64::from(k), u64::from(n));
     if heads == 0 || k == 0 || n == 0 {
         return Err(refuse(OP, "a product within no heads, or empty ones"));
+    }
+    // (a quantized weight's codes are no weights)
+    for t in [act, w] {
+        expect(OP, t, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     }
     if u64::from(act.width) != h64 * k64
         || w.elements() != h64 * n64 * k64
