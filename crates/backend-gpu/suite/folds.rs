@@ -7,8 +7,9 @@
 //!
 //! What a fire folds is told by numbers alone, so the test tells one wrong,
 //! on purpose: a row counted as folded that never was (the ring's cell holds
-//! an older row, the record lacks one), and one folded twice. A lane that
-//! answers the same then has read neither.
+//! an older row, the record lacks one). A lane that answers the same then has
+//! read neither. A row told unfolded that was folded shows nothing: an engine
+//! may know better where its record stands.
 //!
 //! Every engine's suite holds this file beside `paired.rs`.
 
@@ -22,13 +23,12 @@ use poem_compiler::testing::paired::{CASES, Case, Laid, VOCAB};
 
 use crate::paired::{BAR, Opened, Rig, mixed, open};
 
-/// The cases whose lanes fold, and whether a row folded twice is told: a
-/// ring takes it to the cell it lies in.
-const FOLDED: [(&str, bool); 4] = [
-    ("a windowed attention over its rings", false),
-    ("gated_delta", true),
-    ("kda", true),
-    ("mamba2", true),
+/// The cases whose lanes fold.
+const FOLDED: [&str; 4] = [
+    "a windowed attention over its rings",
+    "gated_delta",
+    "kda",
+    "mamba2",
 ];
 
 /// `(rows kept, rows dropped, rows left unfolded)` a fire: of the rows kept
@@ -48,6 +48,9 @@ const FIRES: &[(u32, u32, u32)] = &[
 ];
 /// The fire that is told wrong, one with rows unfolded before it to fold.
 const WRONG: usize = 4;
+/// How far a lane told wrong stands from one told right, of the largest value,
+/// to be seen: a Mamba-2 record's one row is 0.004 of it.
+const SEEN: f32 = 0.001;
 
 /// How far the fire at [`WRONG`] is told its lane is folded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +58,6 @@ enum Told {
     Right,
     /// A row further than it is.
     Further,
-    /// A row short of it.
-    Short,
 }
 
 /// Runs the lane over [`FIRES`] in slots `set`, folding every row as it is
@@ -82,21 +83,23 @@ fn answers<E: Engine>(
         };
         let stated = match told {
             Told::Further if at == WRONG => folded + 1,
-            Told::Short if at == WRONG => folded - 1,
             _ => folded,
         };
         let fold = FoldLen::Host(after - stated);
         let lineage = Lineage::Set;
         let set = &opened.sets[set];
-        // A buffer's table starts at the first row it still holds, or where
-        // the fire folds to, on a slot's first row.
-        let base = |tokens: u32| {
-            let first = if held > stated { stated } else { after };
+        // A buffer's table starts at the first row it still holds, on a slot's
+        // first row; a window's with none held where the fire folds to, a
+        // record's where the record stands, as every row is written to it.
+        let base = |role: SlotRole, tokens: u32| {
+            let written = held > stated || role == SlotRole::RsBuffer;
+            let first = if written { stated } else { after };
             first - first % tokens
         };
         let buffer = |role| set.buffers.iter().find(|(_, of, ..)| *of == role);
-        let slots = |(_, _, tokens, slots): &(_, _, u32, Vec<u32>)| {
-            slots[(base(*tokens) / tokens) as usize..end.div_ceil(*tokens) as usize].to_vec()
+        let slots = |(_, role, tokens, slots): &(_, SlotRole, u32, Vec<u32>)| {
+            let first = base(*role, *tokens) / tokens;
+            slots[first as usize..end.div_ceil(*tokens) as usize].to_vec()
         };
         let mut tables: Vec<_> = (set.lists.iter())
             .map(|(id, tokens, slots)| (*id, slots[..end.div_ceil(*tokens) as usize].to_vec()))
@@ -130,7 +133,7 @@ fn answers<E: Engine>(
             rs: match buffer(SlotRole::RsBuffer).filter(|_| !whole) {
                 Some(held) => RsVerb::Buffer {
                     pages: slots(held),
-                    base: base(held.2),
+                    base: base(SlotRole::RsBuffer, held.2),
                     folded: stated,
                     fold,
                     lineage,
@@ -138,7 +141,7 @@ fn answers<E: Engine>(
                 None => RsVerb::Fold,
             },
             window: opened.windowed.map(|page| WindowFold {
-                base: base(window.map_or(page, |held| held.2)),
+                base: base(SlotRole::WindowBuffer, window.map_or(page, |held| held.2)),
                 fold,
                 lineage,
             }),
@@ -168,9 +171,9 @@ fn answers<E: Engine>(
     Ok(out)
 }
 
-/// The first row of `got` that stands apart from `want`, by [`BAR`] of the
+/// The first row of `got` that stands apart from `want`, by `bar` of the
 /// largest value of its part.
-fn apart(widths: &[u32], got: &[Vec<f32>], want: &[Vec<f32>]) -> Option<String> {
+fn apart(widths: &[u32], got: &[Vec<f32>], want: &[Vec<f32>], bar: f32) -> Option<String> {
     let mut first = 0;
     for (part, &width) in widths.iter().enumerate() {
         let of = first..first + width as usize;
@@ -183,7 +186,7 @@ fn apart(widths: &[u32], got: &[Vec<f32>], want: &[Vec<f32>]) -> Option<String> 
                     0f32,
                     |m, v| if v.is_nan() { f32::INFINITY } else { m.max(v) },
                 );
-            if off > most * BAR {
+            if off > most * bar {
                 return Some(format!(
                     "part {part} row {row}: {off} off, the largest {most}"
                 ));
@@ -193,10 +196,10 @@ fn apart(widths: &[u32], got: &[Vec<f32>], want: &[Vec<f32>]) -> Option<String> 
     None
 }
 
-/// Folds every case's lane both ways and both wrong ones.
+/// Folds every case's lane both ways, and told wrong.
 pub fn fold_all<R: Rig>() {
     let mut wrong = Vec::new();
-    for (name, twice) in FOLDED {
+    for name in FOLDED {
         let case = (CASES.iter())
             .find(|case| case.name == name)
             .expect("a case");
@@ -215,23 +218,25 @@ pub fn fold_all<R: Rig>() {
                     continue;
                 }
             };
-            for (set, told) in [(1, Told::Right), (2, Told::Further), (3, Told::Short)] {
-                let widths = opened.widths.clone();
-                let off = answers(case, &mut opened, set, false, told)
-                    .map_or_else(Some, |got| apart(&widths, &got, &want));
-                eprintln!("{name} (way {way}), told {told:?}: {off:?}");
-                match (told, off) {
-                    (Told::Right, Some(off)) => {
-                        wrong.push(format!("{name} (way {way}): {off}"));
-                    }
-                    (Told::Further, None) => wrong.push(format!(
-                        "{name} (way {way}): a row counted as folded that never was goes unseen"
-                    )),
-                    (Told::Short, None) if twice => wrong.push(format!(
-                        "{name} (way {way}): a row folded twice goes unseen"
-                    )),
-                    _ => {}
+            let widths = opened.widths.clone();
+            let right = match answers(case, &mut opened, 1, false, Told::Right) {
+                Ok(right) => right,
+                Err(why) => {
+                    wrong.push(format!("{name} (way {way}): {why}"));
+                    continue;
                 }
+            };
+            if let Some(off) = apart(&widths, &right, &want, BAR) {
+                wrong.push(format!("{name} (way {way}): {off}"));
+            }
+            // Against the lane told right: the same kernels over the same rows.
+            let seen = answers(case, &mut opened, 2, false, Told::Further)
+                .map_or_else(Some, |got| apart(&widths, &got, &right, SEEN));
+            eprintln!("{name} (way {way}), a row it never folded: {seen:?}");
+            if seen.is_none() {
+                wrong.push(format!(
+                    "{name} (way {way}): a row counted as folded that never was goes unseen"
+                ));
             }
         }
     }

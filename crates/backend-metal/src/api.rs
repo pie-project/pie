@@ -2188,6 +2188,7 @@ impl Metal {
         // pool, so the runtime states them. A device-geometry lane's list
         // table is its working set's whole mapped table, which its ports'
         // page indexes translate through.
+        let pages_kv = shell.pool_layout().list.is_some();
         let mut pages_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
         let mut record_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
         let mut run_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
@@ -2292,7 +2293,9 @@ impl Metal {
                     group: lane.group,
                     inputs: &lane.inputs,
                     pages: pages_of[at].as_deref().unwrap_or(&[]),
-                    held: pages_of[at].is_some().then_some(lane.kv.held),
+                    // Stated with the lane's page list, or, on a load that holds no
+                    // pages, by its ledger alone.
+                    held: (pages_of[at].is_some() || !pages_kv).then_some(lane.kv.held),
                     folded: lane.kv.folded,
                     readable: lane.kv.readable,
                     set: lane.kv.set,

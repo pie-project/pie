@@ -2647,6 +2647,7 @@ impl<B: Host> Gpu<B> {
         // A lane names its kv pages and its record in its slot tables
         // (CONTRACT-BC 4): this engine states one shared pool, so the
         // runtime states them.
+        let pages_kv = shell.pool_layout().list.is_some();
         let mut pages_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
         let mut record_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
         let mut run_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
@@ -2764,7 +2765,9 @@ impl<B: Host> Gpu<B> {
                 held: match device[at].as_ref().and_then(|placed| placed.have) {
                     _ if sunk[at] => Some(0),
                     Some(have) => Some(have),
-                    None => pages_of[at].is_some().then_some(lane.kv.held),
+                    // Stated with the lane's page list, or, on a load that holds no
+                    // pages, by its ledger alone.
+                    None => (pages_of[at].is_some() || !pages_kv).then_some(lane.kv.held),
                 },
                 sunk: sunk[at],
                 folded: lane.kv.folded,

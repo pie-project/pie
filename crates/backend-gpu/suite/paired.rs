@@ -439,8 +439,11 @@ pub struct Opened<E> {
     /// The rows a page of the windowed layers holds, where the load keeps
     /// them in rings.
     pub windowed: Option<u32>,
+    // (the beams' test reads these two, which not every engine's suite holds)
+    #[allow(dead_code)]
     pub facts: ChunkFacts,
     /// The first of [`GUEST`] committed chunks no set's slots lie in.
+    #[allow(dead_code)]
     pub guest: u32,
     dir: std::path::PathBuf,
 }
