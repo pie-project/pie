@@ -160,8 +160,9 @@ pub struct Set {
 pub const GUEST: u32 = 2;
 
 /// `count` sets of `facts`' state shapes, each shape's slots from a chunk of
-/// its own on, and the first chunk past them.
-fn sets(facts: &ChunkFacts, count: u32) -> (Vec<Set>, u32) {
+/// its own on, and the first chunk past them; refused where they reach the
+/// chunks a fire's activation takes, which every fire writes over.
+fn sets(facts: &ChunkFacts, count: u32) -> Result<(Vec<Set>, u32), String> {
     let mut sets: Vec<Set> = (0..count)
         .map(|slot| Set {
             slot,
@@ -170,12 +171,12 @@ fn sets(facts: &ChunkFacts, count: u32) -> (Vec<Set>, u32) {
             buffers: Vec::new(),
         })
         .collect();
-    let mut chunk = facts
-        .reserved
-        .iter()
-        .map(|run| run.chunks)
-        .sum::<u32>()
-        .max(1);
+    // Past what the load holds itself: its reserved chunks, and those it
+    // seated its weights in.
+    let held = facts.reserved.iter().map(|run| run.chunks).sum::<u32>();
+    let mut chunk = (facts.weights.iter())
+        .filter_map(|shape| Some((shape.seated? + shape.count).div_ceil(shape.slots_per_chunk)))
+        .fold(held.max(1), u32::max);
     let state = |role| matches!(role, SlotRole::State | SlotRole::Ring);
     let buffer = |role| matches!(role, SlotRole::RsBuffer | SlotRole::WindowBuffer);
     let shapes = facts.shapes.iter();
@@ -200,7 +201,14 @@ fn sets(facts: &ChunkFacts, count: u32) -> (Vec<Set>, u32) {
         }
         chunk += (need * count).div_ceil(shape.slots_per_chunk);
     }
-    (sets, chunk)
+    let act = facts.act_chunks.last().map_or(0, |&(_, chunks)| chunks);
+    if chunk + GUEST + act > facts.total_chunks {
+        return Err(format!(
+            "{count} sets take {chunk} chunks, a guest {GUEST} and a fire {act}, of a pool of {}",
+            facts.total_chunks
+        ));
+    }
+    Ok((sets, chunk))
 }
 
 struct Fires<'a, R: Rig> {
@@ -489,6 +497,9 @@ pub fn open<R: Rig>(case: &Case, laid: Laid, way: usize) -> Result<Opened<R::Eng
         },
         residency: Residency {
             device: R::device(),
+            // (told it may stream them, an engine arms its bodies and takes
+            // its whole pool only as the runtime names its first residency)
+            weights_held: true,
             ..Residency::default()
         },
         ordinal: 0,
@@ -518,7 +529,7 @@ pub fn open<R: Rig>(case: &Case, laid: Laid, way: usize) -> Result<Opened<R::Eng
             0,
         ),
         Keeps::Kv | Keeps::Record => {
-            let (sets, guest) = sets(facts, 2 * LANES);
+            let (sets, guest) = sets(facts, 2 * LANES)?;
             let segments = (guest + GUEST).div_ceil(facts.segment_chunks.max(1));
             let pool = engine.pool().expect("the engine keeps a pool");
             pool.commit(segments.max(facts.segments.committed))
