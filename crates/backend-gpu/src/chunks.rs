@@ -69,11 +69,13 @@ pub fn recipe(
 
 /// What a ring's rows align to inside the record: a row of any kv head
 /// width starts on a word, and a ring at the record's row alignment.
-pub const RING_ALIGN: u64 = 256;
+const RING_ALIGN: u64 = 256;
 
 /// This backend's ring hook: the plain per-layer rings, each layer's W rows
 /// of its keys then as many of its values at [`RING_ALIGN`]
-/// (`crate::kernels_slang::Ring`), row `r` at place `r % W`.
+/// (`crate::kernels_slang::Ring`), row `r` at place `r % W`. Rings of unequal
+/// sizes are cut only between strides of the largest, none crossing one: a
+/// layer's kernel reads its keys, and its values, in one piece.
 pub struct Rings;
 
 impl poem_compiler::chunk::RingLayout for Rings {
@@ -82,8 +84,38 @@ impl poem_compiler::chunk::RingLayout for Rings {
         layers: &[poem_compiler::chunk::WindowedRow],
         _buffer: &poem_compiler::chunk::WindowBufferSlot<'_>,
     ) -> poem_compiler::chunk::RingRegion {
-        poem_compiler::chunk::plain_rings(layers, RING_ALIGN).region
+        rings(layers).region
     }
+}
+
+/// The rings of `layers` in this backend's region, and where each starts.
+pub(crate) fn rings(
+    layers: &[poem_compiler::chunk::WindowedRow],
+) -> poem_compiler::chunk::PlainRings {
+    whole_rings(poem_compiler::chunk::plain_rings(layers, RING_ALIGN))
+}
+
+/// `plain` with no layer's ring across a cut.
+fn whole_rings(mut plain: poem_compiler::chunk::PlainRings) -> poem_compiler::chunk::PlainRings {
+    let rings = plain.region.layer_bytes.clone();
+    let stride = rings.iter().copied().max().unwrap_or(0);
+    if rings.iter().all(|&bytes| bytes == stride) {
+        return plain;
+    }
+    let mut at = 0u64;
+    for (layer, &ring) in rings.iter().enumerate() {
+        plain.offsets[layer] = at;
+        // What the next ring would cross, or the last stride's rest, is the
+        // layer's own.
+        let end = at + ring;
+        let left = end.next_multiple_of(stride) - end;
+        let kept = (rings.get(layer + 1)).is_some_and(|&next| next <= left);
+        at = if kept { end } else { end + left };
+        plain.region.layer_bytes[layer] = at - plain.offsets[layer];
+    }
+    plain.region.atom = stride;
+    plain.region.bytes = at;
+    plain
 }
 
 impl<B: Serve> Shell<B> {
@@ -104,5 +136,28 @@ impl<B: Serve> Shell<B> {
             what: format!("the pool's chunk facts: {why}"),
         })?;
         Ok(facts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use poem_compiler::chunk::{PlainRings, RingPlacement, RingRegion};
+
+    /// Rings of 6, 2, 2, 4 and 1 strided by 6: each inside one stride, the
+    /// region whole strides, its shares its bytes.
+    #[test]
+    fn unequal_rings_cross_no_cut() {
+        let laid = super::whole_rings(PlainRings {
+            region: RingRegion {
+                bytes: 15,
+                atom: 1,
+                placement: RingPlacement::Aligned(1),
+                layer_bytes: vec![6, 2, 2, 4, 1],
+            },
+            offsets: vec![0, 6, 8, 10, 14],
+        });
+        assert_eq!(laid.offsets, [0, 6, 8, 12, 16]);
+        assert_eq!(laid.region.layer_bytes, [6, 2, 4, 4, 2]);
+        assert_eq!((laid.region.atom, laid.region.bytes), (6, 18));
     }
 }
