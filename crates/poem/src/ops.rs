@@ -14,6 +14,7 @@ pub mod conv;
 pub mod elemwise;
 pub mod gather;
 pub mod linear;
+pub mod rows;
 pub mod sampling;
 pub mod ssm;
 

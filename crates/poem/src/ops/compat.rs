@@ -684,7 +684,16 @@ pub(crate) mod attn {
             Value::merge(arms)
         };
         if scores {
-            capture_scores(q, inputs, kv, q_heads, kv_heads, head_dim, sm_scale, 32);
+            capture_scores(
+                q,
+                inputs,
+                inputs.kv(kv),
+                q_heads,
+                kv_heads,
+                head_dim,
+                sm_scale,
+                32,
+            );
         }
         o
     }

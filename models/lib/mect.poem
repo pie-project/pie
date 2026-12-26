@@ -122,9 +122,9 @@ def frame_layer(c):
         mlp_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
     )
 
-    def forward(s, y, csr):
+    def forward(s, y, grid):
         scale = f32(1.0 / f32(sqrt(hd)))
-        o = ops.attn.ragged(s.q(y), s.k(y), s.v(y), csr, csr, hd, scale, group_block_diagonal())
+        o = ops.attention(s.q(y), s.k(y), s.v(y), hd, scale, grid = grid)
         y = s.attn_norm(residual_add(s.o(o), y))
         return s.mlp_norm(residual_add(s.mlp(y), y))
 
@@ -163,7 +163,7 @@ def mect_block(c, dim_in, spec):
     )
     along = conv([1, c.pos_taps, 1], [1, 1, 1], [0, c.pos_taps // 2, 0], depthwise = True)
 
-    def forward(s, x, grid, frames, csrs):
+    def forward(s, x, grid, frames, strided):
         residual, _ = to_frames(x, grid, dim_in, bands_in)
         for block in s.convs:
             x, grid = block(x, grid)
@@ -172,7 +172,7 @@ def mect_block(c, dim_in, spec):
         x, at = to_frames(x, grid, dim, bands)
         y = s.down_norm(s.down(x))
         y = residual_add(s.pos_out(ops.elemwise.gelu(s.pos_norm(s.pos(y, at, along)[0]), False)), y)
-        x = residual_add(s.up(s.layer(y, csrs[frame_stride])), x)
+        x = residual_add(s.up(s.layer(y, strided[frame_stride])), x)
         if frame_stride > 1:
             x, _ = ops.conv.upsample_nearest(x, at, [1, frame_stride, 1], False)
         x = residual_add(x, residual)
@@ -209,14 +209,14 @@ def mect(c):
         frames = clip.grid()
         # A clip's rows where a block reads its frames alone, or in twos.
         _, halves = ops.conv.pixel_unshuffle(x, frames, [1, 2, 1])
-        csrs = {1: clip.group_indptr_at(frames), 2: clip.group_indptr_at(halves)}
+        strided = {1: frames, 2: halves}
         x, grid = ops.conv.pixel_shuffle(x, frames, [1, 1, c.mels])
         x, grid = s.stem(x, grid, conv([1, 3, 3], [1, 1, 1], [0, 1, 1]))
         x = s.stem_norm(x)
         total, by = None, None
         for blocks, specs, share in zip(s.stages, c.stages, s.shares):
             for block in blocks:
-                x, grid = block(x, grid, frames, csrs)
+                x, grid = block(x, grid, frames, strided)
             dim = specs[-1][1]
             each, _ = to_frames(x, grid, dim, wide(c) // dim)
             each = each.cast(dtype.f32)

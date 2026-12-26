@@ -6,7 +6,6 @@
 # Its transformers' projections are the group `proj`, its quantizer's tables
 # and projections `dense`.
 
-load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "elu", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
 
@@ -190,12 +189,8 @@ def mimi_tf_layer(c):
         x = s.attn_norm(y)
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, s.kv)
-        if ahead == None:
-            o = attend(q, arm, s.kv, c.heads, c.kv_heads, hd, sm_scale, window = c.window)
-        else:
-            plan = ops.attn.plan(arm, c.heads, c.kv_heads, hd, c.window)
-            o = ops.attn.paged(q, plan, arm.kv(s.kv), c.window, hd, c.kv_heads, sm_scale, causal = False, ahead = ahead)
+        k, v = s.kv.append(k, v)
+        o = ops.attention(q, k, v, hd, sm_scale, window = c.window, causal = ahead == None, ahead = ahead)
         ao = (s.o(o).cast(dtype.f32) * s.attn_scale).cast(y.dtype)
         y = residual_add(ao, y)
         m = s.fc2(ops.elemwise.gelu(s.fc1(s.mlp_norm(y)), False))
@@ -214,7 +209,7 @@ def mimi_transformer(c):
         y = arm.input("frames", dtype.bf16, "row", c.hidden)
         for layer in s.layers:
             y = layer(y, arm, positions)
-        y = ops.gather.rows(y, arm.readout_rows())
+        y = y.read()
         output("hidden", y)
         return y
 
@@ -241,7 +236,7 @@ def mimi_quantizer(c):
         found = []
         book = 0
         for proj, books in [(s.sem_in, c.semantic_books), (s.ac_in, c.acoustic_books)]:
-            left = ops.gather.rows(proj(e), enc_arm.readout_rows()).cast(dtype.f32)
+            left = proj(e).read().cast(dtype.f32)
             for _ in range(books):
                 near = ops.linear.matmul_f32(left, s.books[book]) * 2.0 - s.norms[book]
                 code = ops.sampling.argmax([near])
@@ -261,7 +256,7 @@ def mimi_quantizer(c):
             row = s.books[book](within.cast(dtype.i32)).cast(dtype.f32) * held
             e = row if e == None else e + row
         e = e.cast(dtype.bf16)
-        output("hidden", ops.gather.rows(s.out_proj(e), dec_arm.readout_rows()))
+        output("hidden", s.out_proj(e).read())
 
     return module(s, forward)
 

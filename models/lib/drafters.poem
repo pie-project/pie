@@ -95,8 +95,6 @@ def tapped_mtp(c, taps, kv, theta, eps, group, table = None, head = None, picks 
     )
 
     def forward(s, inputs, fused, logits, scaling = None):
-        input_draft = inputs.on(fact.drafts)
-        plan = ops.attn.plan(input_draft, c.q_heads, c.kv_heads, hd, None)
         positions = inputs.positions().on(fact.drafts)
         token = ops.sampling.argmax([logits.on(fact.drafts)])
         e = s.input_norm(s.embed(token))
@@ -105,11 +103,11 @@ def tapped_mtp(c, taps, kv, theta, eps, group, table = None, head = None, picks 
         k = residual_add(s.k_embed(e), s.k_hidden(h))
         v = residual_add(s.v_embed(e), s.v_hidden(h))
         q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k, scaling = scaling)
-        ops.attn.kv_append(k, v, s.kv)
-        o = ops.attn.paged(q, plan, s.kv, None, hd, c.kv_heads, sm_scale)
+        k, v = s.kv.append(k, v)
+        o = ops.attention(q, k, v, hd, sm_scale)
         r = residual_add(s.o(o), fused)
         r = residual_add(s.mlp(s.mlp_norm(r)), r)
-        proposal = ops.linear.lm_head(ops.gather.rows(s.norm(r), input_draft.readout_rows()), s.head)
+        proposal = ops.linear.lm_head(s.norm(r).read(), s.head)
         output("mtp.logits", proposal)
         output("mtp.drafts", ops.sampling.argmax([proposal] * picks))
 
@@ -150,16 +148,15 @@ def dflash_attention(hidden, d, norm_eps, kv, window, group = "proj", bias = Fal
             k, v = s.k_proj(x), s.v_proj(x)
             k = s.k_norm(k)
             k = ops.elemwise.rope(k, positions, hd, d.theta, rotary.partial(hd))
-            ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+            s.kv.append(k, v)
             return None
 
-        plan = ops.attn.plan(block_inputs, dq, dkv, hd, window)
         q, k, v = s.q_proj(x), s.k_proj(x), s.v_proj(x)
         q, k = s.q_norm(q), s.k_norm(k)
         q, k = ops.elemwise.rope(q, positions, hd, d.theta, rotary.partial(hd), k = k)
-        ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        k, v = s.kv.append(k, v)
         causal = window != None and not getattr(d, "bidirectional", False)
-        o = ops.attn.paged(q, plan, inputs.kv(s.kv), window, hd, dkv, sm_scale, causal = causal)
+        o = ops.attention(q, k, v, hd, sm_scale, window = window, causal = causal)
         return s.o_proj(o)
 
     return module(s, forward)
@@ -214,7 +211,7 @@ def dflash_selector(hidden, vocab, readout):
             unary = cand.cast(dtype.f32).eq(pad_token).select(float("-inf"), unary)
         hb = read.on(block_draft)
         hp = s.hidden_projection(hb) if s.hidden_projection != None else None
-        toks = ops.gather.rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
+        toks = inputs.tokens().read().on(block_draft)
         return ops.sampling.selector_walk(cand, unary, hp, toks, s.pred, s.succ, proposals_from)
 
     return module(s, forward)

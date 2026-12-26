@@ -23,6 +23,7 @@ use starlark::values::{Heap, NoSerialize, StarlarkValue, UnpackValue, Value as S
 use starlark_derive::{starlark_module, starlark_value};
 
 use crate::ops::elemwise as ew;
+use crate::ops::rows;
 use crate::star::values::{DtypeValue, PredicateValue, WeightValue, predicate};
 
 /// The DSL values a forward handles, by place.
@@ -408,6 +409,58 @@ fn value_methods(builder: &mut MethodsBuilder) {
         })
     }
 
+    /// This value, one a lane, at each row `of` is of that lane; itself
+    /// where it is at `of`'s rows already.
+    fn expand_as<'v>(
+        this: &ValueHandle,
+        #[starlark(require = pos)] of: Star<'v>,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        if let Some(of) = of.downcast_ref::<ValueHandle>() {
+            let of = held(*of);
+            return dsl("expand_as", || rows::expand_as(&x, &of)).map(hold);
+        }
+        let to = crate::star::bind::rows_of(of, "expand_as")?;
+        dsl("expand_as", || rows::expand(&x, &to)).map(hold)
+    }
+
+    /// The rows of this value its request asks to be read out.
+    fn read(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "read", rows::read)
+    }
+
+    /// One row a lane: this value's rows of the lane pooled, `"first"`,
+    /// `"last"` or `"mean"`.
+    fn pool<'v>(
+        this: &ValueHandle,
+        #[starlark(require = pos)] pooling: Star<'v>,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        let pooling = <crate::Pooling as crate::star::bind::Arg>::arg(Some(pooling))?;
+        dsl("pool", || rows::pool(&x, pooling)).map(hold)
+    }
+
+    /// This value with a picture's rows, `src`, where the request placed the
+    /// picture.
+    fn place(
+        this: &ValueHandle,
+        #[starlark(require = pos)] src: &ValueHandle,
+    ) -> anyhow::Result<ValueHandle> {
+        let (x, src) = (held(*this), held(*src));
+        dsl("place", || rows::place(&x, &src)).map(hold)
+    }
+
+    /// At each row of `to`, the first of this value's rows its request has;
+    /// zeros where it has none.
+    fn first<'v>(
+        this: &ValueHandle,
+        #[starlark(require = named)] to: Star<'v>,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        let to = crate::star::bind::rows_of(to, "first")?;
+        dsl("first", || rows::first(&x, &to)).map(hold)
+    }
+
     /// The rows of this value `fact` holds for.
     fn on(
         this: &ValueHandle,
@@ -739,6 +792,16 @@ fn input_methods(builder: &mut MethodsBuilder) {
         dsl("on", || i.on(p)).map(hold_input)
     }
 
+    /// At each row of `to`, how many of these rows its request has.
+    fn count<'v>(
+        this: &InputHandle,
+        #[starlark(require = named)] to: Star<'v>,
+    ) -> anyhow::Result<ValueHandle> {
+        let of = input_of(*this);
+        let to = crate::star::bind::rows_of(to, "count")?;
+        dsl("count", || rows::count(&of, &to)).map(hold)
+    }
+
     /// The rows parted by `cases`, as a value's are.
     fn partition<'v>(
         this: &InputHandle,
@@ -947,6 +1010,7 @@ pub(crate) fn ops(builder: &mut GlobalsBuilder) {
             ("gather", "slice"),
             ("gather", "transpose"),
             ("linear", "einsum"),
+            ("attn", "attention"),
         ] {
             if let Some(op) =
                 crate::star::bind::every_op().find(|op| op.module == module && op.name == name)

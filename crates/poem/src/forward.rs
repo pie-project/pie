@@ -160,6 +160,16 @@ impl Refine for Input {
 }
 
 impl Input {
+    /// The rows `x` is on.
+    pub(crate) fn of(x: &Value) -> Input {
+        let rec = x.rec().clone();
+        Input {
+            caches: StateRows { rows: rec.caches() },
+            rec,
+            over: x.cond(),
+        }
+    }
+
     #[must_use]
     pub fn recorder(&self) -> &Recorder {
         &self.rec

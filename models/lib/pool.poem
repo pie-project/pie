@@ -14,13 +14,10 @@ def pooled(y, inputs, pooling):
     """`y`'s token rows pooled to one row a lane, `[lanes, width]` in `y`'s dtype."""
     if pooling not in POOLINGS:
         fail("pooling is one of {}, not {}".format(sorted(POOLINGS.keys()), repr(pooling)))
-    rows = ops.gather.pack_rows(y, inputs.row_permutation())
-    return ops.gather.segment_pool(rows, inputs.lane_indptr(), POOLINGS[pooling]).cast(y.dtype)
+    return y.pool(POOLINGS[pooling]).cast(y.dtype)
 
 def pooled_embedding(y, inputs, pooling):
     """`y`'s token rows pooled to one L2-normalized row a lane, `[lanes, width]` in `y`'s dtype."""
     if pooling not in POOLINGS:
         fail("pooling is one of {}, not {}".format(sorted(POOLINGS.keys()), repr(pooling)))
-    rows = ops.gather.pack_rows(y, inputs.row_permutation())
-    x = ops.gather.segment_pool(rows, inputs.lane_indptr(), POOLINGS[pooling])
-    return l2_normalize(x).cast(y.dtype)
+    return l2_normalize(y.pool(POOLINGS[pooling])).cast(y.dtype)

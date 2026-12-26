@@ -232,16 +232,19 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
         {
             vec![Dim::TokensTimes(*k), Dim::Const(*wx)]
         }
-        // MTP readout-rowed / token-rowed residual add: keeps the first operand's rows (y).
+        // Token rows beside the rows read out, where they are the same rows:
+        // the first operand's are kept.
         (
             [rx @ (Dim::Tokens | Dim::Readouts), Dim::Const(wx)],
             [Dim::Tokens | Dim::Readouts, Dim::Const(wy)],
-        ) if wx == wy => {
+        ) if wx == wy && super::rows::read_whole(x, y) => {
             vec![*rx, Dim::Const(*wx)]
         }
-        // [rows, W] with [rows] (also [Readouts, W] with [Tokens] positions)
+        // [rows, W] with [rows]
         ([rx, Dim::Const(wx)], [ry]) | ([ry], [rx, Dim::Const(wx)])
-            if rx == ry || matches!((rx, ry), (Dim::Readouts, Dim::Tokens)) =>
+            if rx == ry
+                || (matches!((rx, ry), (Dim::Readouts, Dim::Tokens))
+                    && super::rows::read_whole(x, y)) =>
         {
             vec![*rx, Dim::Const(*wx)]
         }
@@ -279,6 +282,7 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
 }
 
 fn binary(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Value {
+    let (x, y) = &super::rows::beside(x, y);
     let r = x.rec();
     let z = r.fresh(broadcast_ty(x, y, op));
     r.push(
@@ -502,6 +506,9 @@ pub fn fill_any(like: &Value) -> Value {
 /// `cond != 0 ? when_true : when_false`, element by element (supports broadcasting).
 pub fn select(cond: &Value, when_true: &Value, when_false: &Value) -> Value {
     let r = when_true.rec();
+    let (when_true, when_false) = &super::rows::beside(when_true, when_false);
+    let (cond, when_true) = &super::rows::beside(cond, when_true);
+    let (cond, when_false) = &super::rows::beside(cond, when_false);
     let ab_ty = broadcast_ty(when_true, when_false, poem_ir::BinaryOp::Add);
     let out_ty = match (&ab_ty, cond.ty()) {
         (Ty::Tensor { shape: sab, dtype }, Ty::Tensor { shape: sc, .. }) => {

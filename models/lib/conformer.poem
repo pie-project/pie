@@ -253,7 +253,7 @@ def transducer_decoder(c, out_vocab):
             output("c{}".format(i), cn)
         joint = residual_add(enc, s.dec_proj(x))
         joint = joint.cast(dtype.f32).max(fill_like(joint, 0.0)).cast(joint.dtype)
-        joint = ops.gather.rows(joint, arm.readout_rows())
+        joint = joint.read()
         output("logits", s.joint_head(joint))
 
     return module(s, forward)

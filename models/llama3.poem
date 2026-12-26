@@ -133,7 +133,7 @@ def llama3(c, drafter = None):
             if d != None and l in MTP_TAPS:
                 part = d.fc[MTP_TAPS.index(l)](y.on(fact.drafts))
                 fused = part if fused == None else residual_add(part, fused)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        x = s.final_norm(y).read()
         logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
         if d != None:
             d(inputs, fused, logits)
