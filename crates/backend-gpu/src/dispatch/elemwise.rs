@@ -174,11 +174,7 @@ impl<B: GpuApi> Run<'_, B> {
                     poem_ir::UnaryOp::Silu => ("silu", 14),
                     poem_ir::UnaryOp::Gelu { tanh: false } => ("gelu", 15),
                     poem_ir::UnaryOp::Gelu { tanh: true } => ("gelu_tanh", 16),
-                    // No Slang kernel computes an arctangent yet: refused
-                    // by name.
-                    poem_ir::UnaryOp::Atan => {
-                        return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
-                    }
+                    poem_ir::UnaryOp::Atan => ("atan", 17),
                 };
                 if self.try_elemwise_primitive(
                     "elemwise.unary",

@@ -1474,7 +1474,7 @@ def _wgpu_flat_groups(n, allow_2d):
 _WGPU_UNARY_OPS = {
     "exp": 0, "log": 1, "recip": 2, "sin": 3, "cos": 4, "sqrt": 5, "rsqrt": 6,
     "tanh": 7, "erf": 8, "floor": 9, "neg": 10, "abs": 11, "sign": 12,
-    "sigmoid": 13, "silu": 14, "gelu": 15, "gelu_tanh": 16,
+    "sigmoid": 13, "silu": 14, "gelu": 15, "gelu_tanh": 16, "atan": 17,
 }
 
 _WGPU_BINARY_OPS = {
@@ -1489,7 +1489,7 @@ def _wgpu_dt_tag(dt):
         return "bf16"
     return None
 
-# P1. elemwise.unary (all 17 ops, out-of-place or in-place)
+# P1. elemwise.unary (all 18 ops, out-of-place or in-place)
 def _wgpu_elemwise_unary(call, dev):
     suf = _wgpu_dt_tag(call.dtype("x"))
     if suf == None or call.dtype("y") != call.dtype("x"):

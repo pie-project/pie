@@ -94,3 +94,50 @@ fn the_pointwise_kernels_answer_the_reference() {
         );
     }
 }
+
+/// `elemwise.unary`'s arctangent over negative, zero, small, turning and
+/// large values, out of place and in place, against the host's.
+#[test]
+fn the_unary_arctangent_answers_the_host_s() {
+    use backend_gpu::kernels_slang::elemwise::pointwise::unary_op;
+    const ATAN: u32 = 17;
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let mut xv = vec![0.0f32, f32::INFINITY, f32::NEG_INFINITY];
+    for v in [
+        1e-30f32, 1e-6, 1e-3, 0.03, 0.3, 0.41, 0.42, 0.7, 1.0, 1.5, 2.4, 2.5, 7.0, 80.0, 300.0,
+        5e4, 1e6, 1e30,
+    ] {
+        xv.extend([v, -v]);
+    }
+    let n = xv.len();
+    let (rows, width) = (3u32, 13u32);
+    assert_eq!(n, (rows * width) as usize, "an odd count of values");
+    let ft = |buf: u32| Tensor::new(buf, rows, width, Dtype::F32);
+    let bt = |buf: u32| Tensor::new(buf, rows, width, Dtype::Bf16);
+
+    let near = |got: &[f32], what: &str| {
+        for (g, x) in got.iter().zip(&xv) {
+            let want = x.atan();
+            let off = (f64::from(*g) - f64::from(want)).abs();
+            assert!(
+                off <= f64::from(want.abs()) * 5e-7,
+                "{what}: atan({x}) = {g}, the host's {want}"
+            );
+        }
+    };
+    let x = gpu.up_f32(&xv);
+    let y = gpu.up_f32(&vec![7.0; n]);
+    gpu.run(|k| unary_op(k, ATAN, ft(x), ft(y)));
+    near(&gpu.down_f32(y, n), "f32");
+    gpu.run(|k| unary_op(k, ATAN, ft(x), ft(x)));
+    near(&gpu.down_f32(x, n), "f32 in place");
+
+    let (x, xr) = gpu.up(&xv);
+    let (y, _) = gpu.up(&vec![7.0; n]);
+    gpu.run(|k| unary_op(k, ATAN, bt(x), bt(y)));
+    let want: Vec<f64> = xr.iter().map(|v| f64::from(*v).atan()).collect();
+    close(&gpu.down(y, n), &want, "atan bf16");
+}
