@@ -11742,6 +11742,12 @@ impl<B: Serve> NamingLane<B> {
     fn carries_media(&self) -> bool {
         self.media.is_some() || !self.boxes.is_empty()
     }
+
+    /// The token rows it brings: a clip's patches where they are more than
+    /// the rows its shape asked for ([`Shell::naming_lane`]).
+    fn rows(&self) -> u32 {
+        self.tokens.len() as u32
+    }
 }
 
 struct NamingMedia {
@@ -12163,6 +12169,14 @@ impl<B: Serve> Shell<B> {
                 tokens = tokens.saturating_mul(2);
             }
         }
+        // Each at the rows its lanes bring, the widest a fire of it takes;
+        // those that come out alike are walked once.
+        let least = self.least_rows();
+        let mut seen = std::collections::HashSet::new();
+        shapes = (shapes.into_iter())
+            .filter_map(|lanes| self.laid(lanes, &least, top))
+            .filter(|lanes| seen.insert(lanes.clone()))
+            .collect();
         // No fire holds more lanes than the load's cap (a cap of one lane
         // has no fire of two classes), nor more images or clips than the
         // artifact was baked for (a class's lane behind another's that
@@ -12653,7 +12667,6 @@ impl<B: Serve> Shell<B> {
                 bytes: 4,
             }
         };
-        let page = self.pools.paging().page_size.max(1);
         let depth = self.arms.depth();
         let mut recorded = 0u64;
         // The shapes whose walks recorded a family.
@@ -12833,10 +12846,10 @@ impl<B: Serve> Shell<B> {
                         if *flags & 2 != 0 {
                             lane.reads.extend(readable[class].iter().cloned());
                         }
-                        lane.by_ref = Some(self.pools.walk_refs(rows.div_ceil(page).max(1))?);
+                        self.borrow_pages(&mut lane)?;
                         if *carried != Buffering::None {
                             let carry = u32::from(rows == 1 && decoding[class]);
-                            self.rs_walk_lane(&mut lane, rows, carry)?;
+                            self.rs_walk_lane(&mut lane, carry)?;
                             // A tail-buffering prompt folds what its program
                             // accepted and buffers the rest (the lagged
                             // fold): all but its last row, its scans the
@@ -13005,22 +13018,7 @@ impl<B: Serve> Shell<B> {
         let owned = lanes
             .iter()
             .enumerate()
-            .map(|(at, &(class, rows))| {
-                let mut lane = self.naming_lane(class, rows)?;
-                match rs {
-                    Some(RsWalk::Buffer(carried)) => self.rs_walk_lane(&mut lane, rows, carried)?,
-                    Some(RsWalk::Snapshot) => lane.snapshots.push(self.walk_snapshot(at)?),
-                    None if lanes.len() > self.held.len() || self.past_seat(rows) => {
-                        // Refs the pool takes as any lane's: a bind-only fire
-                        // reads and writes none, and a load need lay no seat
-                        // runs ([`Pools::walk_refs`]).
-                        let page = self.pools.paging().page_size.max(1);
-                        lane.by_ref = Some(self.pools.walk_refs(rows.div_ceil(page).max(1))?);
-                    }
-                    None => {}
-                }
-                Ok(lane)
-            })
+            .map(|(at, &(class, rows))| self.walk_lane(at, class, rows, lanes.len(), rs))
             .collect::<Result<Vec<NamingLane<B>>>>()?;
 
         let (seated, media, clips) = lane_views(&owned);
@@ -13052,21 +13050,51 @@ impl<B: Serve> Shell<B> {
         Ok(arm)
     }
 
-    /// `lane` (of `rows` rows) as a load's walks make an rs lane: buffering
+    /// Lane `at` of a walk's fire of `lanes`, `rows` rows of `class`: on its
+    /// own seat, or on pages it borrows where the fire's lanes outnumber the
+    /// seats or its rows a seat's; buffering or landing its state as `rs`
+    /// states.
+    fn walk_lane(
+        &self,
+        at: usize,
+        class: usize,
+        rows: u32,
+        lanes: usize,
+        rs: Option<RsWalk>,
+    ) -> Result<NamingLane<B>> {
+        let mut lane = self.naming_lane(class, rows)?;
+        match rs {
+            Some(RsWalk::Buffer(carried)) => self.rs_walk_lane(&mut lane, carried)?,
+            Some(RsWalk::Snapshot) => lane.snapshots.push(self.walk_snapshot(at)?),
+            None if lanes > self.held.len() || self.past_seat(&lane) => {
+                self.borrow_pages(&mut lane)?;
+            }
+            None => {}
+        }
+        Ok(lane)
+    }
+
+    /// Names the pages `lane`'s rows lie on by refs the pool takes as any
+    /// lane's: a walk reads and writes none of them, and a load need lay no
+    /// seat runs ([`Pools::walk_refs`]).
+    fn borrow_pages(&self, lane: &mut NamingLane<B>) -> Result<()> {
+        let page = self.pools.paging().page_size.max(1);
+        let rows = lane.rows() + lane.carried;
+        lane.by_ref = Some(self.pools.walk_refs(rows.div_ceil(page).max(1))?);
+        Ok(())
+    }
+
+    /// `lane` as a load's walks make an rs lane: buffering
     /// its rows (`RsVerb::Buffer`, folded at 0) and carrying `carried` rows
     /// before them, which it replays from its buffer; its kv and rs pages
     /// named by ref, as a walk's lanes past the seats are (a walk reads and
     /// writes none of them), and a masked class's mask reaching the rows it
     /// carries too.
-    fn rs_walk_lane(&self, lane: &mut NamingLane<B>, rows: u32, carried: u32) -> Result<()> {
-        let page = self.pools.paging().page_size.max(1);
-        lane.by_ref = Some(
-            self.pools
-                .walk_refs((rows + carried).div_ceil(page).max(1))?,
-        );
+    fn rs_walk_lane(&self, lane: &mut NamingLane<B>, carried: u32) -> Result<()> {
         lane.carried = carried;
+        self.borrow_pages(lane)?;
+        let extent = lane.rows() + carried;
         if lane.mask.is_some() {
-            let extent = rows + carried;
             lane.mask = Some(Masking::Extent(engine::fire::Mask::new(
                 vec![0, extent],
                 u64::from(extent),
@@ -13074,9 +13102,7 @@ impl<B: Serve> Shell<B> {
         }
         let rs_page = self.rs_buffers.as_ref().map_or(1, |rs| rs.page_tokens());
         lane.rs = engine::fire::RsVerb::Buffer {
-            pages: self
-                .pools
-                .walk_rs_refs((rows + carried).div_ceil(rs_page).max(1))?,
+            pages: self.pools.walk_rs_refs(extent.div_ceil(rs_page).max(1))?,
             base: 0,
             folded: 0,
             fold: engine::fire::FoldLen::Host(0),
@@ -13128,6 +13154,69 @@ impl<B: Serve> Shell<B> {
             class,
             self.token_patches[class],
         )
+    }
+
+    /// The fewest token rows a naming lane of each class brings: those its
+    /// clip does.
+    fn least_rows(&self) -> Vec<u32> {
+        (0..self.compiled.classes.classes.len())
+            .map(|class| {
+                if self.voxel_seat.is_some() && self.carries_clip(class) {
+                    self.clip_rows(class, self.naming_box(class))
+                } else {
+                    1
+                }
+            })
+            .collect()
+    }
+
+    /// `lanes` as a walk fires them: each at the rows it brings, `least` of
+    /// its class at least; where they pass `top` rows together the longest
+    /// gives up rows, and where none has any to give, or they carry more
+    /// media than the seats take, the class of most lanes gives up one.
+    /// `None` where not even one lane fits.
+    fn laid(
+        &self,
+        mut lanes: Vec<(usize, u32)>,
+        least: &[u32],
+        top: u32,
+    ) -> Option<Vec<(usize, u32)>> {
+        for (class, rows) in &mut lanes {
+            *rows = (*rows).max(least[*class]);
+        }
+        loop {
+            let past = (lanes.iter().map(|&(_, rows)| u64::from(rows)).sum::<u64>())
+                .saturating_sub(u64::from(top));
+            if past == 0 && self.media_fit(&lanes) {
+                return Some(lanes);
+            }
+            let (class, rows) = (lanes.iter_mut())
+                .max_by_key(|(class, rows)| *rows - least[*class])
+                .map(|(class, rows)| (*class, rows))?;
+            let spare = *rows - least[class];
+            if past > 0 && spare > 0 {
+                *rows -= spare.min(u32::try_from(past).unwrap_or(u32::MAX));
+                continue;
+            }
+            if lanes.len() == 1 {
+                return None;
+            }
+            let mut held = vec![0u32; least.len()];
+            for &(class, _) in &lanes {
+                held[class] += 1;
+            }
+            let most = (0..lanes.len()).max_by_key(|&at| held[lanes[at].0])?;
+            lanes.remove(most);
+        }
+    }
+
+    /// The token rows `clip` brings a lane of `class`: its patches where they
+    /// are its rows, a clip grown to its grids more than one of them.
+    fn clip_rows(&self, class: usize, clip: [u32; 3]) -> u32 {
+        match self.token_patches[class] {
+            Some(p) if !p.contains(&0) => (0..3).map(|k| clip[k] / p[k]).product::<u32>().max(1),
+            _ => 1,
+        }
     }
 
     /// Whether a walk's fire of `lanes` holds no more images, no more clips
@@ -13224,18 +13313,7 @@ impl<B: Serve> Shell<B> {
             });
         let clip = self.voxel_seat.filter(|_| self.carries_clip(class));
         let boxes: Vec<[u32; 3]> = clip.iter().map(|_| self.naming_box(class)).collect();
-        // A clip whose patches are the class's token rows carries as many
-        // rows as its patches: a clip grown to its grids carries more than
-        // one.
-        let rows = match self.token_patches[class] {
-            Some(p) if !p.contains(&0) => {
-                let patches: u32 = (boxes.iter())
-                    .map(|b| (0..3).map(|k| b[k] / p[k]).product::<u32>())
-                    .sum();
-                rows.max(patches)
-            }
-            _ => rows,
-        };
+        let rows = (boxes.iter()).fold(rows, |rows, &clip| rows.max(self.clip_rows(class, clip)));
         let voxels: u64 = boxes
             .iter()
             .map(|b| u64::from(b[0]) * u64::from(b[1]) * u64::from(b[2]))
@@ -13339,9 +13417,9 @@ impl<B: Serve> Shell<B> {
             .collect()
     }
 
-    /// Whether a walk's lane of `rows` rows is longer than a seat holds.
-    fn past_seat(&self, rows: u32) -> bool {
-        (self.seat_rows()).is_some_and(|seat| u64::from(rows) > seat)
+    /// Whether a walk's `lane` is longer than a seat holds.
+    fn past_seat(&self, lane: &NamingLane<B>) -> bool {
+        (self.seat_rows()).is_some_and(|seat| u64::from(lane.rows()) > seat)
     }
 
     /// The rows one seat holds, where the pool pages them.
@@ -13437,17 +13515,7 @@ impl<B: Serve> Shell<Named<B>> {
         let owned = lanes
             .iter()
             .enumerate()
-            .map(|(at, &(class, rows))| {
-                let mut lane = self.naming_lane(class, rows)?;
-                match rs {
-                    Some(RsWalk::Buffer(carried)) => {
-                        self.rs_walk_lane(&mut lane, rows, carried)?;
-                    }
-                    Some(RsWalk::Snapshot) => lane.snapshots.push(self.walk_snapshot(at)?),
-                    None => {}
-                }
-                Ok(lane)
-            })
+            .map(|(at, &(class, rows))| self.walk_lane(at, class, rows, lanes.len(), rs))
             .collect::<Result<Vec<NamingLane<Named<B>>>>>()?;
         let (seated, media, clips) = lane_views(&owned);
         // Its seat-addressed lanes read the seats' runs: back their segments
@@ -13614,20 +13682,21 @@ impl<B: Serve> Shell<Named<B>> {
             // want) where a lane of the rung's rows walks them as a prompt.
             // At a rung of one row the fires above were these; the cuts
             // below hold such lanes only where their trio is servable.
+            let least = self.least_rows();
+            let widest = span.iter().copied().max().unwrap_or(1);
             if tokens > 1 {
                 let lanes = tokens.min(u32::try_from(self.held.len()).unwrap_or(u32::MAX));
                 let servable: Vec<usize> = (0..classes)
                     .filter(|&c| !unservable.iter().any(|held| held.class == c))
                     .collect();
                 for class in servable {
-                    // A class whose lanes each carry a clip (or an image)
-                    // steps no more of them than the seat holds, nor more
-                    // than its voxels do.
+                    // No more lanes than a fire of them takes: of the clips
+                    // (or images) they carry, and of the rows those bring.
                     let most = self.media_lanes(class).unwrap_or(u32::MAX);
-                    let mut step = vec![(class, 1); lanes.clamp(1, most) as usize];
-                    while step.len() > 1 && !self.media_fit(&step) {
-                        step.pop();
-                    }
+                    let step = vec![(class, 1); lanes.clamp(1, most) as usize];
+                    let Some(step) = self.laid(step, &least, widest) else {
+                        continue;
+                    };
                     if let Some(refusal) = self.name_fire(&step, &mut found, None)? {
                         if asked_for(class) {
                             tracing::warn!(
@@ -13651,7 +13720,11 @@ impl<B: Serve> Shell<Named<B>> {
                     .map(|class| unservable.iter().any(|held| held.class == class))
                     .collect();
                 for trio in self.cuts(&refused) {
-                    let lanes = trio.map(|class| (class, rows));
+                    let Some(lanes) =
+                        self.laid(trio.map(|class| (class, rows)).to_vec(), &least, widest)
+                    else {
+                        continue;
+                    };
                     if let Some(refusal) = self.name_fire(&lanes, &mut found, None)? {
                         mixes.push((trio, refusal));
                     }

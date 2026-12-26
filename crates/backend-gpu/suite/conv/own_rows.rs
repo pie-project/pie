@@ -139,15 +139,16 @@ pub(super) fn load(
 ) -> (Result<Shell, backend_gpu::Fault>, std::path::PathBuf) {
     // Two lanes in one fire: a load of no weight lays its fires to the
     // rows its budget states, not the fire top's one row and one lane.
-    load_to(trace, voxels, device, 16)
+    load_to(trace, voxels, device, 16, 4)
 }
 
-/// [`load`], its fires laid to `top` rows.
+/// [`load`], its fires laid to `top` rows, `seats` of them seated.
 fn load_to(
     trace: &Trace,
     voxels: VoxelLadder,
     device: &backend::DeviceBoot,
     top: u32,
+    seats: u32,
 ) -> (Result<Shell, backend_gpu::Fault>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "pie-{}-own-voxel-rows-{}-{}",
@@ -178,7 +179,7 @@ fn load_to(
         profile: None,
         page_size: 16,
         context: 64,
-        slots: 4,
+        slots: seats,
         runahead: engine::runahead::Runahead::F1,
         device,
         residency: engine::load::Residency {
@@ -345,8 +346,11 @@ fn a_ceiling_of_two_clips_loads_where_more_lanes_step() {
 }
 
 /// A text that keeps its keys and values beside a picture's pass, which
-/// takes no seat.
-struct TextAndPass;
+/// takes no seat and attends over its rows `side` to one each way: no clip
+/// of it is smaller.
+struct TextAndPass {
+    side: u32,
+}
 
 const HEAD: u32 = 64;
 
@@ -363,10 +367,15 @@ impl ForwardHybrid for TextAndPass {
             .recorder()
             .declare_switch("reading", &["paint", "text"]);
         let arm = inputs.on(fact::switch_is("reading", "paint"));
-        let x = arm.input("patches", Dtype::Bf16, InputAxis::Voxel, 4, None);
+        let x = arm.input("patches", Dtype::Bf16, InputAxis::Voxel, HEAD, None);
         let tokens = arm.token_grid([1, 1, 1]);
         let rows = conv::patchify(&x, &arm.grid(), [1, 1, 1], &tokens);
         poem::output("rows", &elemwise::add(&rows, &rows), Some(&tokens));
+        let side = [1, self.side, self.side];
+        let (x, grid) = conv::pixel_unshuffle(&x, &arm.grid(), side);
+        let x = gather::slice(&x, 0, HEAD);
+        let y = attn::dense(&x, &x, &x, &arm.group_indptr_at(&grid), HEAD, 0.125);
+        poem::output("coarse", &y, Some(&grid));
         let arm = inputs.on(fact::switch_is("reading", "text"));
         let x = arm.input("text", Dtype::Bf16, InputAxis::Row, HEAD, None);
         let (page, offset) = (arm.write_page("kv"), arm.write_offset("kv"));
@@ -386,10 +395,29 @@ fn a_fire_longer_than_every_seat_is_walked() {
     let Some(device) = device() else {
         return;
     };
-    let trace = trace_hybrid("text-and-pass", &TextAndPass, backend::PLATFORM);
-    let (shell, dir) = load_to(&trace, VoxelLadder::new(1024, 4), &device, 1024);
+    let trace = trace_hybrid("text-and-pass", &TextAndPass { side: 1 }, backend::PLATFORM);
+    let (shell, dir) = load_to(&trace, VoxelLadder::new(1024, 4), &device, 1024, 4);
     let _ = std::fs::remove_dir_all(&dir);
     let mut shell = shell.expect("the load comes up");
     assert_eq!(shell.budget().max_tokens, 1024);
     shell.walk_binds().expect("every fire shape binds");
+}
+
+/// A load whose least clip brings more rows than a shape of its walk asks
+/// for names and binds them all: four pages of them where lanes past the
+/// seats borrow theirs, more than a seat holds, and one lane a whole fire.
+#[test]
+fn a_clip_of_more_rows_than_its_shape_is_walked() {
+    let Some(device) = device() else {
+        return;
+    };
+    for (side, seats, top) in [(8, 2, 1024), (16, 4, 1024), (8, 2, 64)] {
+        let trace = trace_hybrid("wide-pass", &TextAndPass { side }, backend::PLATFORM);
+        let ladder = VoxelLadder::new(4 * side * side, 4);
+        let (shell, dir) = load_to(&trace, ladder, &device, top, seats);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut shell = shell.unwrap_or_else(|why| panic!("{side} a side to {top} rows: {why}"));
+        (shell.walk_binds())
+            .unwrap_or_else(|why| panic!("{side} a side to {top} rows binds: {why}"));
+    }
 }
