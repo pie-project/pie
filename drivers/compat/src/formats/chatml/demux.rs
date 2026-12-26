@@ -208,6 +208,11 @@ mod tests {
         let other = [tools[0].replacen("\"name\":\"f\"", "\"name\":\"other\"", 1)];
         let untyped = r#"{"a":"True","b":"False","c":"None","count":2,"year":1979,"list":"None","union":"None","nullable":"None","t":"True","f":"False","n":"None","both":"True","lower":true,"unknown":"True"}"#;
         let typed = r#"{"a":true,"b":false,"c":null,"count":2,"year":"1979","list":null,"union":null,"nullable":null,"t":"True","f":"False","n":"None","both":"True","lower":"true","unknown":"True"}"#;
+        let lfm = crate::formats::lfm::Variant {
+            format: crate::formats::lfm::Format::Lfm3,
+        };
+        let read = lfm.calls(&String::from_utf8_lossy(&LITERAL(6)), &tools);
+        assert_eq!(read, [("f".to_string(), typed.to_string())]);
         for (variant, tools, arguments) in [
             ("qwen35", &tools[..], typed),
             ("qwen35_small", &tools[..], typed),

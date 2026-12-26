@@ -274,6 +274,8 @@ impl Variant {
         let call = parse_call(span);
         call.map(|(name, arguments)| {
             let arguments = typed(&name, &arguments, tools);
+            let arguments = crate::formats::chatml::python_literals(tools, &name, &arguments)
+                .unwrap_or(arguments);
             (name, arguments)
         })
         .into_iter()
