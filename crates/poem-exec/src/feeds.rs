@@ -1398,10 +1398,12 @@ pub fn reflect_least(
 }
 
 /// The least clip a load names `class`'s kernels by: [`reflect_least`]'s,
-/// and where no token rows are its clip's (`patch` none) its planes grown
-/// until the bounds of every tiling the class runs (`conv.windows`) hold a
-/// window, so an attention over them is named, and it has rows past its
-/// first to bind a run from.
+/// its planes grown, a token patch at a time where token rows are its
+/// clip's, until the bounds of every tiling the class runs (`conv.windows`)
+/// hold a window, so an attention over them is named: a tower that halves
+/// its grid past its patch leaves less than a cell of one. Where no token
+/// rows are its clip's (`patch` none) it has rows past its first to bind a
+/// run from too.
 #[must_use]
 pub fn naming_clip(
     trace: &Trace,
@@ -1462,10 +1464,8 @@ fn least_named(
     class: usize,
     patch: Option<[u32; 3]>,
 ) -> [u32; 3] {
-    if let Some(patch) = patch {
-        return reflect_least(trace, classes, class, patch);
-    }
-    let mut extent = reflect_least(trace, classes, class, [1, 1, 1]);
+    let steps = patch.unwrap_or([1, 1, 1]).map(|step| step.max(1));
+    let mut extent = reflect_least(trace, classes, class, steps);
     let bounds: Vec<(u32, u32)> = (trace.nodes.iter())
         .filter(|node| runs(classes, class, node))
         .filter_map(|node| match &node.op {
@@ -1483,14 +1483,14 @@ fn least_named(
         .collect();
     for _ in 0..1 << 12 {
         let rows = extent.iter().product::<u32>();
-        if rows > 2
+        if (patch.is_some() || rows > 2)
             && (bounds.iter())
                 .all(|&(num, den)| poem_ir::value::scaled_span(num, den, 0, rows).1 >= 2)
         {
             break;
         }
         for axis in [1, 2] {
-            extent[axis] += 1;
+            extent[axis] += steps[axis];
         }
     }
     extent
