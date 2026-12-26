@@ -106,7 +106,13 @@ pub enum Ssm {
         #[output]
         y: ValueId,
     },
-    /// Kimi delta attention.
+    /// Kimi delta attention over the convolved rows `mixed` (`q`, `k`, then
+    /// `v`, each `heads * head_dim` wide): [`Ssm::GatedDelta`]'s rule at one
+    /// update a row, its `beta` the sigmoid of `b`, `norm_eps` the floor of
+    /// its L2 norms, and its decay a key column's own. With `z = f + dt_bias`
+    /// and `r = exp(a_log)` the head's rate, the decay is
+    /// `exp(gate_floor * sigmoid(r z))`, or `exp(-r softplus(z))` where
+    /// `gate_floor` is 0 (Kimi Linear's rule, and its bounded gate).
     Kda {
         #[input]
         mixed: ValueId,

@@ -7,7 +7,8 @@ use crate::value::ValueId;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
 #[op(group = "sampling")]
 pub enum Sampling {
-    /// Each row's argmax over the columns of `xs` laid end to end.
+    /// Each row's argmax over the columns of each of `xs`, a column of `y` an
+    /// `x`; of equals, the first.
     Argmax {
         #[input]
         xs: Vec<ValueId>,

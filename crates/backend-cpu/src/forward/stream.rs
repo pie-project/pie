@@ -1704,6 +1704,25 @@ impl Run<'_> {
                 }
                 self.put(*y, rows, out)
             }
+            Gather::NgramIds {
+                ids,
+                state,
+                eos,
+                mults,
+                primes,
+                offsets,
+                heads_per_ngram,
+                map,
+                ngram_ids,
+            } => self.ngram_ids(
+                *ids,
+                *state,
+                *eos as i32,
+                [mults, primes, offsets],
+                *heads_per_ngram as usize,
+                *map,
+                *ngram_ids,
+            ),
             _ => self.pictures(op),
         }
     }
@@ -1992,7 +2011,7 @@ impl Run<'_> {
                 let rows = qs.rows;
                 self.put(o, rows, out)
             }
-            _ => Err(format!("`{}` has no host forward", Operands::name(op))),
+            _ => self.latent(op),
         }
     }
 

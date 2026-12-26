@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use engine::fire::{StepMedia, run_segments};
-use poem_ir::{Gather, MropeForm, Operands, PixelOrder, RuntimeInput, Turn, ValueId};
+use poem_ir::{Gather, MropeForm, Operands, PixelOrder, RuntimeInput, Turn, ValueId, Yarn};
 
 use super::{Held, Run};
 
@@ -152,6 +152,20 @@ pub(super) struct Pair {
     pub axis: usize,
 }
 
+/// What YaRN multiplies the frequency of pair `i` of `dim` turned dims by: 1 where it turns
+/// `beta_fast` times or more over the trained positions, `1 / factor` where `beta_slow` or
+/// fewer, a ramp over the pairs between.
+fn stretched(yarn: Yarn, i: usize, dim: usize, theta: f32) -> f32 {
+    let pair = |turns: f32| {
+        let span = yarn.original_max_position as f32 / (turns * std::f32::consts::TAU);
+        dim as f32 * span.ln() / (2.0 * theta.ln())
+    };
+    let low = pair(yarn.beta_fast).floor().max(0.0);
+    let high = pair(yarn.beta_slow).ceil().min(dim as f32 - 1.0);
+    let past = ((i as f32 - low) / (high - low).max(0.001)).clamp(0.0, 1.0);
+    past / yarn.factor + 1.0 - past
+}
+
 /// The pairs `turn` turns of a head of `hd`, at `theta`'s frequencies or the ones `stated`.
 pub(super) fn pairs(
     turn: Turn,
@@ -227,6 +241,25 @@ pub(super) fn pairs(
                     })
                     .collect(),
             }
+        }
+        Turn::Last {
+            rotary_dim,
+            interleaved,
+            inverse,
+            yarn,
+        } => {
+            let (dim, first) = (rotary_dim as usize, hd - rotary_dim as usize);
+            let mut turned = flat(dim / 2, dim / 2, interleaved);
+            for (i, pair) in turned.iter_mut().enumerate() {
+                (pair.a, pair.b) = (pair.a + first, pair.b + first);
+                if let Some(yarn) = yarn.filter(|_| stated.is_none()) {
+                    pair.inv *= stretched(yarn, i, dim, theta);
+                }
+                if inverse {
+                    pair.inv = -pair.inv;
+                }
+            }
+            turned
         }
         other => return Err(format!("a rotary turn {other:?}")),
     })

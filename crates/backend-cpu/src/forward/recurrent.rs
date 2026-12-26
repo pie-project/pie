@@ -13,10 +13,10 @@ fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 
-/// `x` over its L2 norm, as the gated delta rule norms its queries and keys.
-fn l2normed(x: &[f32]) -> Vec<f32> {
+/// `x` over its L2 norm, `eps` added to its square.
+fn l2normed(x: &[f32], eps: f32) -> Vec<f32> {
     let square: f32 = x.iter().map(|v| v * v).sum();
-    x.iter().map(|v| v / (square + 1e-6).sqrt()).collect()
+    x.iter().map(|v| v / (square + eps).sqrt()).collect()
 }
 
 impl Run<'_> {
@@ -178,7 +178,7 @@ impl Run<'_> {
                                 .collect()
                         };
                         for u in 0..updates {
-                            let k = l2normed(&k[(of * updates + u) * kd..][..kd]);
+                            let k = l2normed(&k[(of * updates + u) * kd..][..kd], 1e-6);
                             let v = &v[(head * updates + u) * vd..][..vd];
                             let was = read(s, &k);
                             for (i, k) in k.iter().enumerate() {
@@ -188,8 +188,63 @@ impl Run<'_> {
                                 }
                             }
                         }
-                        let q = l2normed(&q[of * kd..][..kd]);
+                        let q = l2normed(&q[of * kd..][..kd], 1e-6);
                         out.extend(read(s, &q).iter().map(|o| o / (kd as f32).sqrt()));
+                    }
+                    out
+                })
+            }
+            Ssm::Kda {
+                mixed,
+                f,
+                b,
+                dt_bias,
+                a_log,
+                state,
+                heads,
+                head_dim,
+                norm_eps,
+                gate_floor,
+                y,
+            } => {
+                let (heads, d) = (heads as usize, head_dim as usize);
+                let plane = heads * d;
+                let [mixed, f, b, dt_bias, a_log] = [mixed, f, b, dt_bias, a_log]
+                    .map(|id| self.floats(id).map(|v| (v.rows, v.v.to_vec())));
+                let ((rows, mixed), f, b) = (mixed?, f?.1, b?.1);
+                let (dt_bias, a_log) = (dt_bias?.1, a_log?.1);
+                self.recur(y, state, [rows, plane * d, plane], |r, state| {
+                    let row = &mixed[r * 3 * plane..][..3 * plane];
+                    let mut out = Vec::with_capacity(plane);
+                    for h in 0..heads {
+                        let part = |i: usize| &row[i * plane + h * d..][..d];
+                        let (q, k) = (l2normed(part(0), norm_eps), l2normed(part(1), norm_eps));
+                        let beta = sigmoid(b[r * heads + h]);
+                        let rate = a_log[h].exp();
+                        let kept: Vec<f32> = (0..d)
+                            .map(|i| {
+                                let at = h * d + i;
+                                let gate = f[r * plane + at] + dt_bias[at];
+                                if gate_floor == 0.0 {
+                                    (-rate * softplus(gate)).exp()
+                                } else {
+                                    (gate_floor * sigmoid(rate * gate)).exp()
+                                }
+                            })
+                            .collect();
+                        for (cells, v) in
+                            state[h * d * d..][..d * d].chunks_exact_mut(d).zip(part(2))
+                        {
+                            for (cell, kept) in cells.iter_mut().zip(&kept) {
+                                *cell *= kept;
+                            }
+                            let read: f32 = cells.iter().zip(&k).map(|(s, k)| s * k).sum();
+                            for (cell, k) in cells.iter_mut().zip(&k) {
+                                *cell += k * beta * (v - read);
+                            }
+                            let read: f32 = cells.iter().zip(&q).map(|(s, q)| s * q).sum();
+                            out.push(read / (d as f32).sqrt());
+                        }
                     }
                     out
                 })
@@ -262,5 +317,61 @@ impl Run<'_> {
             }
             ref other => Err(format!("`{}` has no host forward", Operands::name(other))),
         }
+    }
+
+    /// Each row's n-gram hashes over its lane's ids, the lane's last ones its state.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ngram_ids(
+        &mut self,
+        ids: ValueId,
+        state: ValueId,
+        eos: i32,
+        [mults, primes, offsets]: [&[u64]; 3],
+        heads: usize,
+        map: Option<ValueId>,
+        y: ValueId,
+    ) -> Result<(), String> {
+        let Def::Cache(c) = self.trace.values[state.0 as usize].def else {
+            return Err("an n-gram over no state".into());
+        };
+        let map = self.opt_floats(map)?.map(|m| m.v.to_vec());
+        let of = |id: i32| -> Result<u64, String> {
+            let id = usize::try_from(id).map_err(|_| "a negative token id")?;
+            match &map {
+                None => Ok(id as u64),
+                Some(map) => (map.get(id).map(|&to| to as u64))
+                    .ok_or_else(|| format!("token {id} past its map")),
+            }
+        };
+        let ids = self.ints(ids)?.v.to_vec();
+        let back = mults.len() - 1;
+        let mut out = Vec::with_capacity(ids.len() * primes.len());
+        for (r, &id) in ids.iter().enumerate() {
+            let Some(seat) = self.seat(r) else {
+                out.extend(std::iter::repeat_n(-1, primes.len()));
+                continue;
+            };
+            let held = &mut self.seats[seat][c as usize].hist;
+            if self.positions[r] == 0 || held.len() != back {
+                *held = vec![eos as f32; back];
+            }
+            // The ids behind the row's own, newest first; past an end, ends.
+            let mut gram = vec![id];
+            for &before in held.iter().rev() {
+                let ended = gram.len() > 1 && gram[gram.len() - 1] == eos;
+                gram.push(if ended { eos } else { before as i32 });
+            }
+            held.push(id as f32);
+            held.remove(0);
+            for (head, (prime, offset)) in primes.iter().zip(offsets).enumerate() {
+                let mut mixed = 0;
+                for (&id, mult) in gram.iter().zip(mults).take(head / heads + 2) {
+                    mixed ^= of(id)?.wrapping_mul(*mult);
+                }
+                out.push((mixed % prime + offset) as i32);
+            }
+        }
+        self.put_ints(y, ids.len(), primes.len(), out);
+        Ok(())
     }
 }

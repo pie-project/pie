@@ -220,7 +220,13 @@ pub enum Gather {
         #[output(F32)]
         weights: ValueId,
     },
-    /// Each row's hashed n-gram ids over its lane's last ids, a step a row.
+    /// Each row's hashed n-gram ids over its lane's last ids: `n` is `mults`'
+    /// count, and for each order from 2 to `n` in turn, `heads_per_ngram`
+    /// heads. Head `h`, of the order `m`, is
+    /// `(mults[0] id_0 ^ .. ^ mults[m-1] id_{m-1}) % primes[h] + offsets[h]`,
+    /// `id_0` the row's own id and `id_k` the `k`th behind it, in unsigned 64
+    /// bits. The ids behind a lane's first, and those behind an `eos` behind
+    /// the row, read `eos` (Qwen 4's per-layer embeddings).
     NgramIds {
         #[input(I32)]
         ids: ValueId,

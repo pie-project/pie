@@ -229,6 +229,7 @@ pub enum Attn {
         #[input(I32)]
         write_offset: ValueId,
     },
+    /// [`Attn::Plan`] for latent attention.
     MlaPlan {
         #[input(I32)]
         kv_indptr: ValueId,
@@ -243,6 +244,10 @@ pub enum Attn {
         #[output]
         plan: ValueId,
     },
+    /// Each head's query taken to the latent its keys are made from:
+    /// `q_latent_h = W_kᵀ q_h`, so that `q_latent_h · c = q_h · (W_k c)`.
+    /// `kv_b` (out, in) lays a head's `nope_dim` rows of `W_k`, then its
+    /// `v_head_dim` of `W_v`, head after head.
     MlaAbsorbQ {
         #[input]
         q_nope: ValueId,
@@ -255,6 +260,8 @@ pub enum Attn {
         #[output]
         q_latent: ValueId,
     },
+    /// Each head's value from the latent it attended, `o_h = W_v c_h`, out of
+    /// the same `kv_b` as [`Attn::MlaAbsorbQ`]'s.
     MlaAbsorbOut {
         #[input]
         latent: ValueId,
@@ -286,6 +293,10 @@ pub enum Attn {
     /// KV cache (optional token `selection`, `window`, and per-row `lse`).
     /// Replaces split `Attn::MlaDecode`/`MlaPrefill`; backend regime dispatch
     /// chooses single-token decode vs. multi-token prefill execution.
+    ///
+    /// Head `h` scores key `j` as `sm_scale (q_h · kv_c_j + q_pe_h · k_pe_j)`
+    /// and lands the latents' mean under those scores' softmax: DeepSeek's
+    /// latent attention, its keys and values left unmade.
     MlaPaged {
         #[input]
         q: ValueId,
@@ -293,8 +304,8 @@ pub enum Attn {
         plan: ValueId,
         #[input]
         q_pe: ValueId,
-        /// The latent rows a query reads, where a selection picks them;
-        /// none reads its whole window.
+        /// The latent rows a query reads, by position, where a selection
+        /// picks them (-1 is none); none reads its whole window.
         #[input(I32)]
         selection: Option<ValueId>,
         #[input(CACHE)]
@@ -311,6 +322,10 @@ pub enum Attn {
         #[output(F32)]
         lse: Option<ValueId>,
     },
+    /// The `top_k` blocks of `ratio` keys each row reads, best first by
+    /// `score` over the blocks its position has closed (at `ratio` 1, the
+    /// keys up to its own), -1 where there are fewer. Of two that score
+    /// alike the first is picked.
     IndexTopk {
         #[input]
         q: ValueId,
@@ -327,6 +342,8 @@ pub enum Attn {
         #[output(I32)]
         selection: ValueId,
     },
+    /// The entry each row of `boundary_pos` closes: the plain mean, a column,
+    /// of the `ratio` keys that end at it (Qwen 4's indexer).
     IndexBlockMean {
         #[input(I32)]
         boundary_pos: ValueId,
@@ -344,8 +361,10 @@ pub enum Attn {
     /// `request_of_token`), whichever window the row runs in, and every
     /// reader of it (`attn.pool_kv_append`, `attn.pool_gather`,
     /// `attn.index_block_mean`) looks that lane up in the whole fire's page
-    /// tables. A row that closes no entry has `boundary_pos` -1, and no
-    /// reader looks its request up.
+    /// tables. `boundary_pos` is the row's own position, the entry's last,
+    /// and `boundary_rope` the entry's first, which its rotation turns by. A
+    /// row that closes no entry has `boundary_pos` -1, no reader looks its
+    /// request up, and what an op makes of it is unstated.
     PoolBoundary {
         #[input(I32)]
         positions: ValueId,
@@ -359,6 +378,8 @@ pub enum Attn {
         #[output(I32)]
         boundary_rope: ValueId,
     },
+    /// Each row's part in the pool's entries kept until they close: `kv`, and
+    /// the `score` that weighs it, column by column.
     PoolStateWrite {
         #[input]
         kv: ValueId,
@@ -373,6 +394,13 @@ pub enum Attn {
         head_dim: u32,
         ratio: u32,
     },
+    /// The entry each row of `boundary_pos` closes: a column at a time, the
+    /// rows `attn.pool_state_write` kept of the entry's `ratio` positions,
+    /// weighed by the softmax over them of `score + ape` (`ape` a row a
+    /// position of the block). Where the kept rows are two entries wide, the
+    /// block before counts through their first half and the entry's own
+    /// through their second, one softmax over both; the first entry has only
+    /// its own (DeepSeek-V4's overlapping compression).
     PoolGather {
         #[input(I32)]
         boundary_pos: ValueId,
@@ -387,6 +415,9 @@ pub enum Attn {
         #[output]
         entries: ValueId,
     },
+    /// Each closing row's entry kept in `pool` as the lane's entry
+    /// `boundary_pos / ratio`, `ratio` that of the `attn.pool_boundary` that
+    /// made `boundary_pos`.
     PoolKvAppend {
         #[input]
         entries: ValueId,
@@ -401,6 +432,10 @@ pub enum Attn {
         #[input(I32)]
         write_offset: ValueId,
     },
+    /// Attention of each row over the pool entries its position has closed,
+    /// or those of them `selection` picks: an entry is every head's key and
+    /// its value. A row with none lands zeros and an `lse` of `-inf`, so that
+    /// a merge by `lse` leaves it out.
     PoolLse {
         #[input]
         q: ValueId,
@@ -713,7 +748,8 @@ impl Attn {
 
 /// The blocks a selection reads, `ratio` keys each: one run every head
 /// shares, or (`per_head`) one run per kv head, each head's queries reading
-/// its own.
+/// its own. A row reads none past its position, and always the keys of the
+/// block its position has not closed, picked or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Blocks {
     pub ratio: u32,

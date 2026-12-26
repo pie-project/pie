@@ -145,11 +145,16 @@ pub enum Linear {
         #[output(F32)]
         weights: ValueId,
     },
+    /// What [`Linear::MatmulGrouped`] reads its planes by: for every row,
+    /// each of `groups` groups its own number.
     GroupRoutes {
         groups: u32,
         #[output(I32)]
         routes: ValueId,
     },
+    /// A block-diagonal product (DeepSeek-V4's `DeepseekV4GroupedLinear`):
+    /// `x` and the rows of `w` fall into `groups` equal runs, and run `g` of
+    /// `y` is run `g` of `w`'s rows times run `g` of `x`.
     MatmulGrouped {
         #[input]
         x: ValueId,
