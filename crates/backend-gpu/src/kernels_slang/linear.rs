@@ -2,6 +2,7 @@
 
 pub mod gemm;
 pub mod glu;
+pub mod heads;
 pub mod kquant;
 pub mod lora;
 pub mod moe;
