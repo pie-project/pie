@@ -210,6 +210,19 @@ pub fn act_x_wt(
     if m == 0 {
         return Ok(());
     }
+    // The activation's plane may hold more rows than the result's (a clip's
+    // input is laid at its ceiling, what is made of it at the fire's rows).
+    if u64::from(window.row0) + u64::from(m) > u64::from(act.rows) {
+        return Err(refuse(
+            op,
+            format!(
+                "the window's rows {}..{} pass the activation's {}",
+                window.row0,
+                u64::from(window.row0) + u64::from(m),
+                act.rows
+            ),
+        ));
+    }
     // A fire whose rows are its commands' own carries M so; one whose rows
     // vary within its body reads M from the fire block
     // (`linear/gemm.slang`'s kernels; the others carry their rows).
@@ -374,6 +387,10 @@ pub fn lane(
     y: Tensor,
 ) -> Result<(), Error> {
     let (m, n, k) = extent(op, act, w, y)?;
+    debug_assert_eq!(
+        act.rows, y.rows,
+        "the activation's rows are the rows the result lands"
+    );
     if m == 0 {
         return Ok(());
     }
@@ -428,9 +445,5 @@ pub(crate) fn extent(
             ),
         ));
     }
-    debug_assert_eq!(
-        act.rows, y.rows,
-        "the activation's rows are the rows the result lands"
-    );
     Ok((y.rows, y.width, act.width))
 }
