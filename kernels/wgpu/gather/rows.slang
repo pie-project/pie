@@ -15,6 +15,8 @@
 //   readout moves by values the host writes, under commands that stay.
 // - `PIE_GATHER`: `out[i] = in[rows[i]]`; `PIE_SCATTER`: `out[rows[i]] =
 //   in[i]`; `PIE_SCATTER_LIVE`: the same, skipping a negative row.
+//   `PIE_GATHER_HALVES`: the gather over rows of an odd count of 16-bit
+//   values, landed flat a word an invocation; a value past them is kept.
 // - `PIE_POOL`: bf16 rows averaged in blocks of `block` (a word a lane, two
 //   values).
 // - `PIE_SEGMENT_POOL`: one f32 row a lane of its seat's `bounds` (fire
@@ -189,6 +191,37 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #endif
     out_[uint(at) * pitch + c] = in_[i * pitch + c];
 #endif
+}
+
+#elif defined(PIE_GATHER_HALVES)
+
+[[vk::binding(0)]] StructuredBuffer<uint> in_;
+[[vk::binding(1)]] RWStructuredBuffer<uint> out_;
+[[vk::binding(2)]] StructuredBuffer<int> rows;
+
+struct Params {
+    uint pitch;
+    uint count;
+};
+PIE_PARAMS_FIRED(3, Params, params);
+
+uint gathered(uint at) {
+    uint i = at / params.pitch;
+    uint from = uint(rows[i]) * params.pitch + (at - i * params.pitch);
+    return (in_[from >> 1u] >> ((from & 1u) * 16u)) & 0xffffu;
+}
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint total = PIE_FIRE(count) * params.pitch;
+    uint lane = PIE_FLAT_LANE(gid);
+    uint lo = 2u * lane;
+    if (lo >= total) {
+        return;
+    }
+    uint high = lo + 1u < total ? gathered(lo + 1u) << 16u : out_[lane] & 0xffff0000u;
+    out_[lane] = gathered(lo) | high;
 }
 
 #elif defined(PIE_POOL)
@@ -498,6 +531,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate gather_rows_copy_runs_128_words PIE_COPY_RUNS=1 PIE_RUNS=128 PIE_GROUP_X=256
 // pie:instantiate gather_rows_copy_runs_1024_words PIE_COPY_RUNS=1 PIE_RUNS=1024 PIE_GROUP_X=256
 // pie:instantiate gather_rows_words PIE_GATHER=1 PIE_GROUP_X=256
+// pie:instantiate gather_rows_halves PIE_GATHER_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_scatter_words PIE_SCATTER=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_scatter_live_words PIE_SCATTER_LIVE=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_pool_bf16 PIE_POOL=1 PIE_GROUP_X=256
