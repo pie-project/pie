@@ -2084,6 +2084,16 @@ fn place(
     let mut wide: Vec<usize> = Vec::new();
     let mut blockers: Vec<(u64, u64)> = Vec::new();
     let mut bytes = 0u64;
+    if let Ok(solo) = std::env::var("ZZ_SOLO") {
+        let (from, to) = solo.split_once("..").expect("a..b");
+        let (from, to): (usize, usize) = (from.parse().unwrap(), to.parse().unwrap());
+        let last = columns.iter().map(|c| c.span.last).max().unwrap_or(0);
+        for column in &mut columns {
+            if column.members.iter().any(|(id, _)| (from..to).contains(id)) {
+                (column.span.first, column.span.last) = (0, last);
+            }
+        }
+    }
     for column in &columns {
         let reach = conc.reach(column.span);
         let b0 = (column.span.first / BUCKET) as usize;

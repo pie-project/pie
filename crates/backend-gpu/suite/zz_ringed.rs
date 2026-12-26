@@ -125,6 +125,8 @@ pub const FLOORED: (&str, &str, &str) = (
 
 /// `family` of the arguments `args` spells (`k=v,k=v`).
 pub fn narrowed(family: &str, args: &str) -> poem::star::Program {
+    let more = std::env::var("ZZ_MORE").map_or_else(|_| args.to_string(), |more| format!("{args},{more}"));
+    let args = more.as_str();
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let args = args.split(',').fold(poem::Args::new(), |args, arg| {
         let (key, value) = arg.trim().split_once('=').expect("an argument");

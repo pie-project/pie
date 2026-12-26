@@ -654,11 +654,21 @@ impl Sink<'_> {
             }
             let span = crate::device::ctx::Span::new(info.buffer, info.offset, extents[at]);
             let written = writes_at[at] || pipeline.writable.get(at).copied().unwrap_or(true);
+            if written && info.offset >= 2_069_180_672 {
+                LAST.with(|last| last.set(Some(info.buffer)));
+            }
             if written {
                 writes.push(span);
             } else {
                 reads.push(span);
             }
+        }
+        if let Some(to) = std::env::var_os("ZZ_LOG") {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(to).unwrap();
+            let r: Vec<_> = reads.iter().map(|s| format!("{s:?}")).collect();
+            let w: Vec<_> = writes.iter().map(|s| format!("{s:?}")).collect();
+            let _ = writeln!(file, "D|{key:?}|{}|{}|{pushed:?}", r.join(";"), w.join(";"));
         }
         let owed = self.frame.barrier_owed(reads, writes);
         if owed {
@@ -906,6 +916,7 @@ impl Sink<'_> {
                 Some(buffer) => d.cmd_dispatch_indirect(cmd, buffer, groups_place.1),
                 None => d.cmd_dispatch(cmd, groups[0], groups[1], groups[2]),
             }
+            snap(self.frame, d, cmd);
             if let Some((pool, at)) = timed {
                 d.cmd_write_timestamp(
                     cmd,
@@ -1045,4 +1056,51 @@ fn storage_view(at: usize, remaining: u64, extent: u64, limit: u64) -> Result<u6
          maxStorageBufferRange of {limit} bytes; the slab must be split to fit \
          the binding"
     ))
+}
+
+/// TEMP: the arena after each dispatch of one harness fire (`ZZ_SNAP=fire,at,len`).
+fn snap(frame: &Frame, d: &ash::Device, cmd: ash::vk::CommandBuffer) {
+    use ash::vk;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering::SeqCst;
+    static ARENA: Mutex<Option<vk::Buffer>> = Mutex::new(None);
+    static HELD: Mutex<Option<(crate::device::Buffer, u64)>> = Mutex::new(None);
+    const MOST: u64 = 100;
+    let Ok(asked) = std::env::var("ZZ_SNAP") else { return };
+    let asked: Vec<u64> = asked.split(',').map(|v| v.parse().unwrap()).collect();
+    let (fire, at, len) = (asked[0], asked[1], asked[2]);
+    let now = u64::from(backend_gpu::zz::FIRE.load(SeqCst));
+    if let Some(buffer) = LAST.with(std::cell::Cell::get) {
+        *ARENA.lock().unwrap() = Some(buffer);
+    }
+    let mut held = HELD.lock().unwrap();
+    if now == fire {
+        let Some(arena) = *ARENA.lock().unwrap() else { return };
+        let (host, n) = held.get_or_insert_with(|| {
+            let host = crate::device::Buffer::on(frame.core(), MOST * len, crate::device::Memory::Host, backend_gpu::Owner::fire("zz snap")).unwrap();
+            (host, 0)
+        });
+        if *n < MOST {
+            let all = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+            let stage = vk::PipelineStageFlags::ALL_COMMANDS;
+            // SAFETY: `cmd` is recording and both ranges lie in their buffers.
+            unsafe {
+                d.cmd_pipeline_barrier(cmd, stage, stage, vk::DependencyFlags::empty(), &all, &[], &[]);
+                d.cmd_copy_buffer(cmd, arena, host.slab().buffer, &[vk::BufferCopy::default().src_offset(at).dst_offset(*n * len).size(len)]);
+                d.cmd_pipeline_barrier(cmd, stage, stage, vk::DependencyFlags::empty(), &all, &[], &[]);
+            }
+            *n += 1;
+        }
+    } else if now != u64::from(u32::MAX) && now > fire
+        && let Some((host, n)) = held.take()
+    {
+        let mut bytes = vec![0u8; (n * len) as usize];
+        host.read(0, &mut bytes).unwrap();
+        std::fs::write("/root/scratch-vk/snap.bin", bytes).unwrap();
+        std::mem::forget(host);
+    }
+}
+
+thread_local! {
+    static LAST: std::cell::Cell<Option<ash::vk::Buffer>> = const { std::cell::Cell::new(None) };
 }

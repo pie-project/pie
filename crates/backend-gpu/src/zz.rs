@@ -20,3 +20,6 @@ pub fn note(
         done => done,
     }
 }
+
+/// The harness fire under way.
+pub static FIRE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);

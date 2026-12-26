@@ -405,14 +405,14 @@ impl<B: GpuApi> Run<'_, B> {
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
-                // Combined form (comb=true, i.e. !independent) only; independent runs on loop floor.
-                "fused.hc_gates" if !call.attr(0).as_bool() => {
+                "fused.hc_gates" => {
                     crate::kernels_slang::elemwise::hc::gates(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         self.tensor(call.req_in(1)),
                         self.tensor(call.req_in(2)),
                         self.tensor(call.req_in(3)),
+                        call.attr(0).as_bool(),
                         call.attr(1).as_u32(),
                         call.attr(2).as_f32(),
                         call.attr(3).as_f32(),

@@ -546,6 +546,7 @@ pattern_def(
     symbol = "fused.hc_collapse",
     patterns = [_pat_hc_collapse],
     ins = ["mixes", "streams", "scale", "base"],
+    attrs = ["streams", "hc_eps"],
     outs = ["y"],
     priority = 170,
 )
@@ -562,6 +563,7 @@ pattern_def(
     symbol = "fused.hc_gates",
     patterns = [_pat_hc_gates_combined, _pat_hc_gates_independent],
     ins = ["mixes", "streams", "scale", "base"],
+    attrs = ["independent", "streams", "gate_eps", "alpha", "sinkhorn"],
     outs = ["x", "post", "comb"],
     priority = 190,
 )
@@ -1298,7 +1300,8 @@ kernel(
 )
 
 def _wgpu_hc_gates_bf16(call, dev):
-    if not _wgpu_ok(dev, 7, 1024) or call.attr("independent", False):
+    independent = call.attr("independent", False)
+    if not _wgpu_ok(dev, 7, 1024):
         return None
     streams = call.attr("streams", 4)
     total = call.cols("streams")
@@ -1327,6 +1330,7 @@ def _wgpu_hc_gates_bf16(call, dev):
             call.attr("gate_eps", 1e-6),
             call.attr("alpha", 2.0),
             i32_val(call.attr("sinkhorn", 20)),
+            i32_val(0 if independent else 1),
         ],
     )
 

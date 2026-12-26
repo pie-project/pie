@@ -1631,13 +1631,36 @@ fn zz_others() {
         let run = std::panic::AssertUnwindSafe(|| {
             let tag = format!("{family}-{kind}");
             let fixture = fixture_in(Some(&zz_ringed::narrowed(family, args)), &tag, None, "");
+            if let Some(to) = std::env::var_os("ZZ_TRACE") {
+                let mut text = String::new();
+                for (n, node) in fixture.trace.nodes.iter().enumerate() {
+                    text += &format!("N{n} {:?}\n", node.op);
+                }
+                for (v, decl) in fixture.trace.values.iter().enumerate() {
+                    text += &format!("V{v} {:?}\n", decl.ty);
+                }
+                std::fs::write(to, text).unwrap();
+                return;
+            }
             let mut shell = load(&fixture, CONTEXT).expect("a device");
+            if std::env::var("ZZ_WAY").is_ok_and(|way| way.contains("walk")) {
+                shell.walk_every_fire();
+            }
             shell.open(0).expect("the slot opens");
             shell.open(1).expect("the slot opens");
             let mut rows = Vec::new();
             let mut at = [0u32; 2];
             let (mut held, mut whole) = ([Vec::new(), Vec::new()], Vec::new());
-            for fire in past_the_ring() {
+            for (n, fire) in past_the_ring().into_iter().enumerate() {
+                backend_gpu::zz::FIRE.store(n as u32, std::sync::atomic::Ordering::SeqCst);
+                if let Some(to) = std::env::var_os("ZZ_LOG") {
+                    use std::io::Write as _;
+                    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(to).unwrap();
+                    let _ = writeln!(file, "FIRE {n}");
+                    if n == 5 {
+                        break;
+                    }
+                }
                 let lanes: Vec<Seated<'_>> = (fire.iter())
                     .map(|(slot, tokens)| {
                         let from = &mut at[*slot as usize];
@@ -1646,7 +1669,22 @@ fn zz_others() {
                         lane
                     })
                     .collect();
-                rows.extend(shell.fire_seated(&lanes).expect("the fire lands"));
+                let way = std::env::var("ZZ_WAY").unwrap_or_default();
+                if way.contains("alone") {
+                    for lane in &lanes {
+                        rows.extend(shell.fire_seated(std::slice::from_ref(lane)).expect("the fire lands"));
+                    }
+                } else if way.contains("swapped") {
+                    let lanes: Vec<Seated<'_>> = lanes.iter().rev().copied().collect();
+                    let mut got = shell.fire_seated(&lanes).expect("the fire lands");
+                    got.reverse();
+                    rows.extend(got);
+                } else {
+                    rows.extend(shell.fire_seated(&lanes).expect("the fire lands"));
+                }
+                if way.contains("nofresh") {
+                    continue;
+                }
                 for (slot, tokens) in &fire {
                     held[*slot as usize].extend_from_slice(tokens);
                     let tokens = &held[*slot as usize];

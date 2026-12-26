@@ -2628,6 +2628,7 @@ const KEPT_SETS_PER_POOL: u32 = 64;
 const SETS_PER_BATCH: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Span {
     buffer: u64,
     start: u64,
@@ -3069,7 +3070,7 @@ impl Frame {
 
     pub(crate) fn barrier_owed(&self, reads: &[Span], writes: &[Span]) -> bool {
         let mut hazards = self.hazards.borrow_mut();
-        let owed = hazards.owed(reads, writes);
+        let owed = hazards.owed(reads, writes) || std::env::var_os("ZZ_BARRIER").is_some();
         if owed {
             hazards.cleared();
             hazards.barriers += 1;

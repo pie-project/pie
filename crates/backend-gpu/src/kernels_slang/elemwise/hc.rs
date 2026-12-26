@@ -112,6 +112,7 @@ pub fn gates(
     streams: Tensor,
     scale: Tensor,
     base: Tensor,
+    independent: bool,
     stream_count: u32,
     gate_eps: f32,
     alpha: f32,
@@ -142,14 +143,14 @@ pub fn gates(
         fan, stream_count,
         "the row's stream fan is the count the statement states"
     );
-    // The combined form's mix row: the pre and post logits and the
+    // A mix row: the pre and post logits, and of the combined form the
     // combine's M x M. Read at another width it is read past its row.
-    let mix = 2 * fan + fan * fan;
+    let mix = 2 * fan + if independent { 0 } else { fan * fan };
     if normed.width != mix {
         return Err(refuse(
             OP,
             format!(
-                "the combined gates of {fan} streams read a {mix}-wide mix row, and it is {} wide",
+                "the gates of {fan} streams read a {mix}-wide mix row, and it is {} wide",
                 normed.width
             ),
         ));
@@ -174,6 +175,7 @@ pub fn gates(
             gate_eps.arg(),
             alpha.arg(),
             stated(OP, sinkhorn)?.arg(),
+            i32::from(!independent).arg(),
         ],
     )
 }
