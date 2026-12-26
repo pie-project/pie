@@ -2114,6 +2114,7 @@ impl PreparedLoad<'_> {
                     }
                 })?;
             let asked = budgets.tokens.max_tokens;
+            tracing::info!(tokens = pick.tokens, lanes = pick.lanes, "the ruled top");
             tracing::debug!(act = ?act, ?pick, live, ?counts, "the rungs the top is chosen of");
             picked = Some(pick);
             if pick.tokens < asked || pick.lanes < budgets.tokens.max_lanes.min(asked) {
@@ -2147,6 +2148,14 @@ impl PreparedLoad<'_> {
                 }
                 .load();
             }
+        }
+        if let Some(pick) = picked {
+            let span = fire_bytes - ane_fire;
+            tracing::info!(
+                "{}: {}",
+                device.name(),
+                engine::load::line_of(&pick, pick.tokens, span, live, chip.tuned())
+            );
         }
         let room = |tables_chunks: u32| PoolRoom {
             rows: &rows,
@@ -2231,14 +2240,6 @@ impl PreparedLoad<'_> {
                 prepared,
             }
             .load();
-        }
-        if let Some(pick) = picked {
-            let span = fire_bytes - ane_fire;
-            tracing::info!(
-                "{}: {}",
-                device.name(),
-                engine::load::line_of(&pick, pick.tokens, span, live, chip.tuned())
-            );
         }
         // Each shape the pool cannot seat whole beside the seats (and the
         // shapes seated whole before it) is ring-filled: its atoms are
