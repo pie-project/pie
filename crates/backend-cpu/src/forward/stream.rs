@@ -4,7 +4,9 @@
 //! A node runs over every row and keeps only the rows of lanes whose word its guard holds: the
 //! others are NaN, or what an in-place op found there. A merge takes each row from its lane's
 //! arm. Every lane is one group, packed in lane order; a media lane's rows are its clip's
-//! voxels (or patches) in (t, h, w) order.
+//! voxels (or patches) in (t, h, w) order. Voxel rows alone are not every lane's: two readings
+//! take a clip through grids of their own, so a node reads and makes those of its own lanes'
+//! clips and no others ([`Run::cut`]).
 
 use poem_ir::{
     Attn, BinaryOp, Conv, Def, Dim, Dtype, Elemwise, Gather, GeomKind, InputAxis, Operands,
@@ -32,12 +34,33 @@ pub struct StreamStep<'a> {
     pub tokens: Vec<u32>,
 }
 
+/// How a stream step's lanes sit in their fire, where a step does not say.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Fire<'a> {
+    /// The rows' positions, each lane's counted from 0 where none are given:
+    /// a step given them continues its sequences, and one given none starts
+    /// them.
+    pub positions: Option<&'a [i32]>,
+    /// The token rows read out, else every row of the lanes that read any.
+    pub readout: Option<&'a [i32]>,
+    /// Each lane's group, whose lanes attend each other: a run of lanes each,
+    /// counted from 0. One group of every lane, else.
+    pub groups: Option<&'a [usize]>,
+    /// The sequence each lane appends to and reads, else its own, by its place.
+    pub seats: Option<&'a [usize]>,
+}
+
 /// Each row's lane, by the axis a value's rows run over.
 pub(super) struct RowLanes {
     pub words: Vec<u64>,
     pub token: Vec<usize>,
-    pub voxel: Vec<usize>,
+    /// Each lane's rows of its clip, none for a lane without one.
+    pub voxels: Vec<usize>,
     pub clip: Vec<usize>,
+    /// The rows read out.
+    pub readout: Vec<usize>,
+    /// Each lane's sequence ([`Fire::seats`]).
+    pub seats: Vec<usize>,
 }
 
 impl RowLanes {
@@ -49,8 +72,8 @@ impl RowLanes {
         match shape.first()? {
             Dim::Tokens => self.token.get(r).copied(),
             Dim::Lanes | Dim::LanesPlus(_) => (r < self.words.len()).then_some(r),
-            Dim::Voxels => self.voxel.get(r).copied(),
             Dim::Clips | Dim::ClipsPlus(_) => self.clip.get(r).copied(),
+            Dim::Readouts => self.readout.get(r).copied(),
             _ => None,
         }
     }
@@ -91,6 +114,15 @@ fn clips(grid: &[i32]) -> Vec<Clip> {
             off: c[3].max(0) as usize,
         })
         .collect()
+}
+
+/// Lays the clips of a grid over voxel rows end to end.
+fn offsets(grid: &mut [i32]) {
+    let mut first = 0;
+    for clip in grid.chunks_mut(4) {
+        clip[3] = first;
+        first += clip[..3].iter().map(|&n| n.max(0)).product::<i32>();
+    }
 }
 
 fn clip_of(clips: &[Clip], r: usize) -> Option<(usize, Clip)> {
@@ -167,18 +199,27 @@ impl Forward {
         readout: &[i32],
         positions: &[i32],
     ) -> Result<Vec<Output>, String> {
-        let given: Vec<Captured> = (self.trace.values.iter().enumerate())
-            .filter(|(_, decl)| matches!(decl.def, Def::Input(RuntimeInput::ReadoutRows)))
-            .map(|(id, _)| Captured {
-                node: usize::MAX,
-                input: true,
-                value: ValueId(id as u32),
-                rows: readout.len(),
-                width: 1,
-                values: Values::I32(readout.to_vec()),
-            })
-            .collect();
-        Ok(self.stream_run(step, &[], &given, None, Some(positions))?.0)
+        // (one sequence: the lanes that hold no kv sit beside it)
+        let seats = vec![0; step.lanes.len()];
+        self.stream_fire(
+            step,
+            &Fire {
+                positions: Some(positions),
+                readout: Some(readout),
+                groups: None,
+                seats: Some(&seats),
+            },
+        )
+    }
+
+    /// [`Forward::stream`], its lanes seated as `fire` says: several requests, each a group of
+    /// lanes, answer in one step what each answers alone.
+    pub fn stream_fire(
+        &mut self,
+        step: &StreamStep<'_>,
+        fire: &Fire<'_>,
+    ) -> Result<Vec<Output>, String> {
+        Ok(self.stream_run(step, &[], &[], None, fire)?.0)
     }
 
     /// [`Forward::stream`], capturing each of `nodes`' inputs and outputs: the op-level oracle.
@@ -188,7 +229,7 @@ impl Forward {
         step: &StreamStep<'_>,
         nodes: &[usize],
     ) -> Result<(Vec<Output>, Vec<Captured>), String> {
-        self.stream_run(step, nodes, &[], None, None)
+        self.stream_run(step, nodes, &[], None, &Fire::default())
     }
 
     /// The values `wanted` as one stream step makes them, running only the nodes they need, with
@@ -201,7 +242,7 @@ impl Forward {
         given: &[Captured],
         wanted: &[ValueId],
     ) -> Result<Vec<Captured>, String> {
-        let (_, mut caps) = self.stream_run(step, &[], given, Some(wanted), None)?;
+        let (_, mut caps) = self.stream_run(step, &[], given, Some(wanted), &Fire::default())?;
         caps.retain(|c| !c.input);
         Ok(caps)
     }
@@ -293,6 +334,41 @@ impl Forward {
         need
     }
 
+    /// Whether a node, or a merge, one of `words` runs reads `v`.
+    fn reads(&self, v: ValueId, words: &[u64]) -> bool {
+        let held = |g: &poem_ir::Guard| words.iter().any(|&w| g.holds(w));
+        let mut ins = Vec::new();
+        self.trace.nodes.iter().any(|node| {
+            ins.clear();
+            node.op.inputs(&mut ins);
+            ins.contains(&v) && held(&node.guard)
+        }) || self.trace.values.iter().any(|decl| match &decl.def {
+            Def::Merge(arms) => arms.iter().any(|(a, g)| *a == v && held(g)),
+            _ => false,
+        })
+    }
+
+    /// Every token row of the lanes whose words read any out.
+    fn read_rows(&self, words: &[u64], token: &[usize]) -> Vec<i32> {
+        let (mut ins, mut by) = (Vec::new(), Vec::new());
+        for node in &self.trace.nodes {
+            ins.clear();
+            node.op.inputs(&mut ins);
+            if ins.iter().any(|v| {
+                matches!(
+                    self.trace.values[v.0 as usize].def,
+                    Def::Input(RuntimeInput::ReadoutRows)
+                )
+            }) {
+                by.push(&node.guard);
+            }
+        }
+        (token.iter().enumerate())
+            .filter(|&(_, &l)| by.iter().any(|g| g.holds(words[l])))
+            .map(|(r, _)| r as i32)
+            .collect()
+    }
+
     /// A stream step: every node (`wanted` none), or only those `wanted` needs; `nodes`' values
     /// captured on the way.
     fn stream_run(
@@ -301,32 +377,68 @@ impl Forward {
         nodes: &[usize],
         given: &[Captured],
         wanted: Option<&[ValueId]>,
-        served: Option<&[i32]>,
+        fire: &Fire<'_>,
     ) -> Result<(Vec<Output>, Vec<Captured>), String> {
         let need = wanted.map(|w| self.slice(given, w));
         let mut captured: Vec<Captured> = Vec::new();
         let words: Vec<u64> = step.lanes.iter().map(|l| l.word).collect();
-        let (mut token, mut positions, mut voxel, mut clip) = (vec![], vec![], vec![], vec![]);
+        let (mut token, mut positions, mut clip) = (vec![], vec![], vec![]);
+        let mut voxels = vec![0; step.lanes.len()];
         let (mut grid, mut tgrid) = (Vec::new(), Vec::new());
         for (i, lane) in step.lanes.iter().enumerate() {
             if let Some([t, h, w]) = lane.clip {
-                grid.extend([t, h, w, voxel.len() as u32].map(|v| v as i32));
-                voxel.extend(std::iter::repeat_n(i, (t * h * w) as usize));
+                let first = voxels.iter().sum::<usize>() as u32;
+                grid.extend([t, h, w, first].map(|v| v as i32));
+                voxels[i] = (t * h * w) as usize;
                 clip.push(i);
                 tgrid.push((i, token.len()));
             }
             positions.extend(0..lane.rows as i32);
             token.extend(std::iter::repeat_n(i, lane.rows));
         }
+        let (n, lanes) = (token.len(), step.lanes.len());
+        let seats = match fire.seats {
+            Some(seats) if seats.len() == lanes => seats.to_vec(),
+            Some(seats) => return Err(format!("{} seats for {lanes} lanes", seats.len())),
+            None => (0..lanes).collect(),
+        };
+        let groups = match fire.groups {
+            Some(groups) if groups.len() == lanes && groups.is_sorted() => groups.to_vec(),
+            Some(groups) => return Err(format!("groups {groups:?} of {lanes} lanes")),
+            None => vec![0; lanes],
+        };
+        let readout = match fire.readout {
+            Some(rows) => rows.to_vec(),
+            None => self.read_rows(&words, &token),
+        };
         let rows = RowLanes {
+            readout: (readout.iter())
+                .map(|&r| usize::try_from(r).ok().and_then(|r| token.get(r).copied()))
+                .collect::<Option<_>>()
+                .ok_or_else(|| format!("rows {readout:?} read out of {n}"))?,
             words,
             token,
-            voxel,
+            voxels,
             clip,
+            seats,
         };
-        let (n, lanes) = (rows.token.len(), step.lanes.len());
+        // each group's bounds over the rows of the selected lanes, `at` a lane
+        let bounds = |select: poem_ir::Selection, at: &dyn Fn(usize) -> Result<i32, String>| {
+            let mut v = vec![0i32; lanes + 1];
+            for l in (0..lanes).filter(|&l| select.holds(rows.words[l])) {
+                v[groups[l] + 1] += at(l)?;
+            }
+            for g in 0..lanes {
+                v[g + 1] += v[g];
+            }
+            Ok::<_, String>(Some(Held::Ints {
+                rows: lanes + 1,
+                width: 1,
+                v,
+            }))
+        };
         let mut vals: Vec<Option<Held>> = self.weights.clone();
-        match served {
+        match fire.positions {
             // a served step continues its caches, its rows where the fire puts them
             Some(at) if at.len() == n => positions = at.to_vec(),
             Some(at) => {
@@ -334,11 +446,13 @@ impl Forward {
             }
             // a stream step holds no cache across steps: a prefill's pages are this step's rows
             None => {
-                for lane in &mut self.lanes {
-                    lane.k.clear();
-                    lane.v.clear();
-                }
+                self.seats.clear();
             }
+        }
+        let held = rows.seats.iter().max().map_or(1, |&s| s + 1);
+        if self.seats.len() < held {
+            let trace = &self.trace;
+            self.seats.resize_with(held, || super::empty(trace));
         }
         for (id, decl) in self.trace.values.iter().enumerate() {
             let Def::Input(input) = &decl.def else {
@@ -367,46 +481,30 @@ impl Forward {
                     sel.extend(rest);
                     ints(n, 1, sel)
                 }
-                // (one group, every lane's: the group indptr's below)
                 RuntimeInput::Geometry {
                     kind: GeomKind::GroupOfLane,
                     ..
-                } => ints(lanes, 1, vec![0; lanes]),
-                // one group: every selected lane
+                } => ints(lanes, 1, groups.iter().map(|&g| g as i32).collect()),
                 RuntimeInput::Geometry {
                     kind: GeomKind::GroupIndptr { select },
                     ..
-                } => {
-                    let packed = (rows.token.iter())
-                        .filter(|&&l| select.holds(rows.words[l]))
-                        .count() as i32;
-                    let mut v = vec![0, packed];
-                    v.resize(lanes + 1, packed);
-                    ints(lanes + 1, 1, v)
-                }
-                // one group: every selected lane's clip at the grid `down` divides
+                } => bounds(select, &|l| Ok(step.lanes[l].rows as i32))?,
+                // each selected lane's clip at the grid `down` divides
                 RuntimeInput::Geometry {
                     kind: GeomKind::GroupIndptrAt { select, down },
                     ..
-                } => {
-                    let mut packed = 0i32;
-                    for (l, lane) in step.lanes.iter().enumerate() {
-                        let Some(clip) = lane.clip.filter(|_| select.holds(rows.words[l])) else {
-                            continue;
-                        };
-                        if (0..3).any(|a| down[a] == 0 || clip[a] % down[a] != 0) {
-                            return Err(format!(
-                                "lane {l}'s clip of extent {clip:?} does not divide into the \
-                                 grid its model reads group bounds at, each extent divided by \
-                                 {down:?}"
-                            ));
-                        }
-                        packed += (0..3).map(|a| clip[a] / down[a]).product::<u32>() as i32;
+                } => bounds(select, &|l| {
+                    let Some(clip) = step.lanes[l].clip else {
+                        return Ok(0);
+                    };
+                    if (0..3).any(|a| down[a] == 0 || clip[a] % down[a] != 0) {
+                        return Err(format!(
+                            "lane {l}'s clip of extent {clip:?} does not divide into the grid \
+                             its model reads group bounds at, each extent divided by {down:?}"
+                        ));
                     }
-                    let mut v = vec![0, packed];
-                    v.resize(lanes + 1, packed);
-                    ints(lanes + 1, 1, v)
-                }
+                    Ok((0..3).map(|a| clip[a] / down[a]).product::<u32>() as i32)
+                })?,
                 // a group a selected lane: their rows packed in lane order
                 RuntimeInput::Geometry {
                     kind: GeomKind::LaneIndptr { select },
@@ -435,23 +533,31 @@ impl Forward {
                     ints(v.len() / 4, 4, v)
                 }
                 RuntimeInput::Guest {
-                    id, axis, width, ..
+                    id: guest,
+                    axis,
+                    width,
+                    ..
                 } => {
-                    let name = &self.trace.inputs[id as usize].name;
-                    let Some((_, v)) = step.inputs.iter().find(|(n, _)| n == name) else {
-                        continue;
-                    };
+                    let name = &self.trace.inputs[guest as usize].name;
                     let want = match axis {
                         InputAxis::Lane => lanes,
                         InputAxis::Row => n,
-                        InputAxis::Voxel => rows.voxel.len(),
+                        InputAxis::Voxel => rows.voxels.iter().sum(),
                     };
-                    if v.len() != want * width as usize {
+                    // (two readings may each read an input of one name, laid as its own)
+                    let mut named = step.inputs.iter().filter(|(n, _)| n == name).peekable();
+                    let Some((_, first)) = named.peek() else {
+                        continue;
+                    };
+                    let of = first.len();
+                    let Some((_, v)) = named.find(|(_, v)| v.len() == want * width as usize) else {
+                        if !self.reads(ValueId(id as u32), &rows.words) {
+                            continue;
+                        }
                         return Err(format!(
-                            "input `{name}`: {} values for {want} rows of {width}",
-                            v.len()
+                            "input `{name}`: {of} values for {want} rows of {width}"
                         ));
-                    }
+                    };
                     let whole =
                         matches!(&decl.ty, Ty::Tensor { dtype, .. } if *dtype == Dtype::I32);
                     if whole {
@@ -464,28 +570,19 @@ impl Forward {
                         })
                     }
                 }
-                // the rows read out: every row of the classes whose nodes read them out (a
-                // stream step reads out each of its rows)
-                RuntimeInput::ReadoutRows => {
-                    let me = poem_ir::ValueId(id as u32);
-                    let mut ins = Vec::new();
-                    let mut by = Vec::new();
-                    for node in &self.trace.nodes {
-                        ins.clear();
-                        poem_ir::Operands::inputs(&node.op, &mut ins);
-                        if ins.contains(&me) {
-                            by.push(node.guard.clone());
-                        }
-                    }
-                    let v: Vec<i32> = (rows.token.iter().enumerate())
-                        .filter(|&(_, &l)| by.iter().any(|g| g.holds(rows.words[l])))
-                        .map(|(r, _)| r as i32)
-                        .collect();
-                    ints(v.len(), 1, v)
-                }
+                RuntimeInput::ReadoutRows => ints(readout.len(), 1, readout.clone()),
+                // (no lane is adapted, and none carries a picture)
+                RuntimeInput::AdapterRoutes => ints(n, 1, vec![-1; n]),
+                RuntimeInput::PictureEnds => ints(n, 1, positions.clone()),
                 RuntimeInput::Mask | RuntimeInput::Geometry { .. } => Some(Held::Opaque),
                 _ => continue,
             };
+        }
+        let mut spans = vec![None; self.trace.values.len()];
+        for (span, decl) in spans.iter_mut().zip(&self.trace.values) {
+            if matches!(decl.def, Def::Input(_)) && of_voxels(&decl.ty) {
+                *span = Some(rows.voxels.clone());
+            }
         }
         for g in given {
             vals[g.value.0 as usize] = Some(match &g.values {
@@ -506,7 +603,7 @@ impl Forward {
             vals,
             word: 0,
             positions: &positions,
-            lanes: &mut self.lanes,
+            seats: &mut self.seats,
             group: self.group.as_ref(),
             mesh: self.mesh.as_ref(),
             placed: &self.placed,
@@ -516,6 +613,9 @@ impl Forward {
             exact: self.exact,
             f64_partials: std::collections::HashMap::new(),
             rows: Some(&rows),
+            live: vec![true; lanes],
+            packed: vec![None; self.trace.values.len()],
+            spans,
         };
         let (mut ins, mut outs, mut aliases) = (Vec::new(), Vec::new(), Vec::new());
         for (at, node) in self.trace.nodes.iter().enumerate() {
@@ -532,6 +632,8 @@ impl Forward {
                     run.materialize(into)?;
                     let kept = run.held(into).ok().cloned();
                     run.vals[out.0 as usize] = kept;
+                    run.packed[out.0 as usize] = run.packed[into.0 as usize];
+                    run.spans[out.0 as usize] = run.spans[into.0 as usize].clone();
                 }
                 continue;
             }
@@ -544,17 +646,24 @@ impl Forward {
                     captured.extend(run.captured(at, true, v));
                 }
             }
-            run.op(&node.op)
-                .map_err(|why| format!("node {at}: {why}"))?;
+            run.live.clone_from(&live);
             outs.clear();
             node.op.outputs(&mut outs);
-            // (a packed value's rows are in packed order, not its lanes': the rows a lane the
-            // node keeps from came in NaN already)
-            let packed = matches!(
-                &node.op,
-                poem_ir::Operation::Gather(Gather::PackRows { .. }) | poem_ir::Operation::Attn(_)
-            );
-            if !packed && !live.iter().all(|&l| l) {
+            let whole = run.cut(&ins);
+            run.op(&node.op)
+                .map_err(|why| format!("node {at}: {why}"))?;
+            for &o in &outs {
+                run.spans[o.0 as usize] = run.spanned(o, &ins);
+            }
+            for (v, held, span) in whole {
+                run.vals[v.0 as usize] = Some(held);
+                run.spans[v.0 as usize] = span;
+            }
+            let order = run.order(&node.op, &ins);
+            for &o in &outs {
+                run.packed[o.0 as usize] = order;
+            }
+            if !live.iter().all(|&l| l) {
                 for &o in &outs {
                     let into = aliases.iter().find(|(out, _)| *out == o).map(|&(_, i)| i);
                     run.keep(o, &live, into);
@@ -609,7 +718,178 @@ impl Forward {
     }
 }
 
+/// Whether a value's rows are voxels', each lane's as many as its clip's grid there holds.
+fn of_voxels(ty: &Ty) -> bool {
+    matches!(ty, Ty::Tensor { shape, .. }
+        if matches!(shape.first(), Some(Dim::Voxels | Dim::VoxelsScaled(..))))
+}
+
+/// The rows `take(lane)` names of each lane's in turn, `(held, its spans)`, laid end to end.
+fn joined<'a>(
+    lanes: usize,
+    take: impl Fn(usize) -> Option<(&'a Held, &'a [usize])>,
+) -> Option<(Held, Vec<usize>)> {
+    let (mut span, mut width) = (vec![0; lanes], 0);
+    let (mut floats, mut ints, mut whole) = (Vec::new(), Vec::new(), false);
+    for l in 0..lanes {
+        let Some((held, of)) = take(l) else {
+            continue;
+        };
+        let first = of[..l].iter().sum::<usize>();
+        let at = |w: usize| first * w..(first + of[l]) * w;
+        match held {
+            Held::Floats { width: w, v, .. } => {
+                floats.extend_from_slice(&v[at(*w)]);
+                width = *w;
+            }
+            Held::Ints { width: w, v, .. } => {
+                ints.extend_from_slice(&v[at(*w)]);
+                (width, whole) = (*w, true);
+            }
+            Held::Opaque => return None,
+        }
+        span[l] = of[l];
+    }
+    let rows = span.iter().sum();
+    let held = if whole {
+        Held::Ints {
+            rows,
+            width,
+            v: ints,
+        }
+    } else {
+        Held::Floats {
+            rows,
+            width,
+            v: std::sync::Arc::new(floats),
+        }
+    };
+    Some((held, span))
+}
+
 impl Run<'_> {
+    /// Whether `v` states the clips' grids, and whether over voxel rows (`Some(true)`) or the
+    /// token rows a latent's patches lie in.
+    fn grid_of(&self, v: ValueId) -> Option<bool> {
+        match &self.trace.values[v.0 as usize].def {
+            Def::Input(RuntimeInput::Grid) => Some(true),
+            Def::Input(RuntimeInput::TokenGrid { .. }) => Some(false),
+            Def::Op(n) => match &self.trace.nodes[*n as usize].op {
+                poem_ir::Operation::Conv(Conv::Grid { grid, .. }) => self.grid_of(*grid),
+                _ => None,
+            },
+            Def::Merge(arms) => self.grid_of(arms.first()?.0),
+            _ => None,
+        }
+    }
+
+    /// Cuts the voxel rows and the grids among `ins` to the lanes the op about to run runs for,
+    /// a clip of another lane an empty one. Returns what each cut one held.
+    fn cut(&mut self, ins: &[ValueId]) -> Vec<(ValueId, Held, Option<Vec<usize>>)> {
+        let mut whole = Vec::new();
+        let Some(rows) = self.rows else {
+            return whole;
+        };
+        if self.live.iter().all(|&l| l) {
+            return whole;
+        }
+        for &v in ins {
+            let at = v.0 as usize;
+            if whole.iter().any(|(o, ..)| *o == v) {
+                continue;
+            }
+            let Some(held) = &self.vals[at] else {
+                continue;
+            };
+            let cut =
+                if let (Some(over), Held::Ints { rows: n, width, v }) = (self.grid_of(v), held) {
+                    let mut v = v.clone();
+                    for (clip, &l) in v.chunks_mut(4).zip(&rows.clip) {
+                        if !self.live[l] {
+                            clip[..3].fill(0);
+                        }
+                    }
+                    if over {
+                        offsets(&mut v);
+                    }
+                    let (rows, width) = (*n, *width);
+                    (Held::Ints { rows, width, v }, None)
+                } else if let Some(span) = &self.spans[at] {
+                    let live = |l: usize| self.live[l].then_some((held, &span[..]));
+                    let Some((cut, span)) = joined(span.len(), live) else {
+                        continue;
+                    };
+                    (cut, Some(span))
+                } else {
+                    continue;
+                };
+            let held = self.vals[at].replace(cut.0);
+            let span = std::mem::replace(&mut self.spans[at], cut.1);
+            whole.extend(held.map(|held| (v, held, span)));
+        }
+        whole
+    }
+
+    /// The rows of each lane in `o`, which an op made of `ins`: those of the voxel rows or the
+    /// grid it read that hold as many.
+    fn spanned(&self, o: ValueId, ins: &[ValueId]) -> Option<Vec<usize>> {
+        if !of_voxels(&self.trace.values[o.0 as usize].ty) {
+            return None;
+        }
+        let made = match self.vals[o.0 as usize].as_ref()? {
+            Held::Floats { rows, .. } | Held::Ints { rows, .. } => *rows,
+            Held::Opaque => return None,
+        };
+        let rows = self.rows?;
+        ins.iter()
+            .filter_map(|&v| match self.grid_of(v) {
+                Some(true) => {
+                    let mut span = vec![0; rows.words.len()];
+                    for (clip, &l) in clips(self.ints(v).ok()?.v).iter().zip(&rows.clip) {
+                        span[l] = clip.rows();
+                    }
+                    Some(span)
+                }
+                Some(false) => None,
+                None => self.spans[v.0 as usize].clone(),
+            })
+            .find(|span| span.iter().sum::<usize>() == made)
+    }
+
+    /// The permutation the token rows `op` makes of `ins` lie in, where they are packed
+    /// ([`Gather::PackRows`]): the one the rows it reads lie in, a gather's rows its index's.
+    fn order(&self, op: &poem_ir::Operation, ins: &[ValueId]) -> Option<ValueId> {
+        let of = |v: ValueId| self.packed[v.0 as usize];
+        match op {
+            poem_ir::Operation::Gather(op) => match *op {
+                Gather::PackRows { perm, .. } => Some(perm),
+                Gather::UnpackRows { .. } => None,
+                Gather::Rows { rows, .. } => of(rows),
+                Gather::GroupRows { lanes, .. } | Gather::GroupFirst { lanes, .. } => of(lanes),
+                _ => ins.iter().find_map(|&v| of(v)),
+            },
+            poem_ir::Operation::Attn(Attn::Ragged { q, .. }) => of(*q),
+            _ => ins.iter().find_map(|&v| of(v)),
+        }
+    }
+
+    /// The lane row `r` of value `v` is of, if its rows are a lane's.
+    fn lane_of(&self, v: ValueId, r: usize) -> Option<usize> {
+        let ty = &self.trace.values[v.0 as usize].ty;
+        let tokens = matches!(ty, Ty::Tensor { shape, .. } if shape.first() == Some(&Dim::Tokens));
+        let r = match self.packed[v.0 as usize] {
+            Some(perm) if tokens => usize::try_from(*self.ints(perm).ok()?.v.get(r)?).ok()?,
+            _ => r,
+        };
+        self.rows?.lane(ty, r)
+    }
+
+    /// Whether row `r` of `v`, which the op running makes, is a lane's its guard keeps from:
+    /// what such a row reads is nothing's.
+    pub(super) fn dead(&self, v: ValueId, r: usize) -> bool {
+        self.lane_of(v, r).is_some_and(|l| !self.live[l])
+    }
+
     /// `v` as it is held now, node `at`'s input or output.
     fn captured(&self, at: usize, input: bool, v: ValueId) -> Option<Captured> {
         let (rows, width, values) = match self.held(v).ok()? {
@@ -641,21 +921,38 @@ impl Run<'_> {
         for &(a, _) in arms {
             self.materialize(a)?;
         }
+        if of_voxels(&self.trace.values[v.0 as usize].ty) {
+            let arm = |l: usize| {
+                let of = |a: &ValueId| {
+                    let held = self.vals[a.0 as usize].as_ref()?;
+                    Some((held, self.spans[a.0 as usize].as_deref()?))
+                };
+                (arms.iter())
+                    .filter(|(_, g)| g.holds(rows.words[l]))
+                    .find_map(|(a, _)| of(a))
+            };
+            let made = (0..rows.words.len()).any(|l| arm(l).is_some());
+            if let Some((held, span)) = made.then(|| joined(rows.words.len(), arm)).flatten() {
+                self.vals[v.0 as usize] = Some(held);
+                self.spans[v.0 as usize] = Some(span);
+            }
+            return Ok(());
+        }
+        self.packed[v.0 as usize] = arms.iter().find_map(|(a, _)| self.packed[a.0 as usize]);
         let held: Vec<Option<&Held>> = arms
             .iter()
             .map(|(a, _)| self.vals[a.0 as usize].as_ref())
             .collect();
-        let ty = &self.trace.values[v.0 as usize].ty;
         let Some(first) = held.iter().flatten().next() else {
             return Ok(());
         };
         let pick = |r: usize| {
-            let lane = rows.lane(ty, r);
+            let lane = self.lane_of(v, r);
             arms.iter()
                 .zip(&held)
                 .position(|((_, g), h)| h.is_some() && lane.is_none_or(|l| g.holds(rows.words[l])))
         };
-        let merged = match first {
+        let mut merged = match first {
             Held::Floats { rows: n, width, .. } => {
                 let (n, width) = (*n, *width);
                 let mut out = vec![f32::NAN; n * width];
@@ -690,6 +987,9 @@ impl Run<'_> {
             }
             Held::Opaque => Held::Opaque,
         };
+        if let (Some(true), Held::Ints { v, .. }) = (self.grid_of(v), &mut merged) {
+            offsets(v);
+        }
         self.vals[v.0 as usize] = Some(merged);
         Ok(())
     }
@@ -697,15 +997,34 @@ impl Run<'_> {
     /// Output `o` of a node only some lanes run: the other lanes' rows NaN, or what the node
     /// found in `into` where it writes in place.
     fn keep(&mut self, o: ValueId, live: &[bool], into: Option<ValueId>) {
-        let Some(rows) = self.rows else {
+        if of_voxels(&self.trace.values[o.0 as usize].ty) {
+            // The rows it made are its own lanes'; the others' stand as it found them.
+            let of = |v: ValueId| {
+                let held = self.vals[v.0 as usize].as_ref()?;
+                Some((held, self.spans[v.0 as usize].as_deref()?))
+            };
+            let kept = into.and_then(|i| {
+                of(o).and(of(i))?;
+                joined(live.len(), |l| if live[l] { of(o) } else { of(i) })
+            });
+            if let Some((held, span)) = kept {
+                self.vals[o.0 as usize] = Some(held);
+                self.spans[o.0 as usize] = Some(span);
+            }
             return;
-        };
-        let ty = &self.trace.values[o.0 as usize].ty;
+        }
         let found = into.and_then(|i| self.vals[i.0 as usize].clone());
+        let of = match &self.vals[o.0 as usize] {
+            Some(Held::Floats { rows, .. } | Held::Ints { rows, .. }) => *rows,
+            _ => return,
+        };
+        let dead: Vec<bool> = (0..of)
+            .map(|r| self.lane_of(o, r).is_some_and(|l| !live[l]))
+            .collect();
+        let dead = |r: usize| dead[r];
         let Some(held) = self.vals[o.0 as usize].as_mut() else {
             return;
         };
-        let dead = |r: usize| rows.lane(ty, r).is_some_and(|l| !live[l]);
         match held {
             Held::Floats { rows: n, width, v } => {
                 let v = std::sync::Arc::make_mut(v);
@@ -1635,12 +1954,19 @@ impl Run<'_> {
     #[allow(clippy::too_many_lines)]
     pub(super) fn conv(&mut self, op: &Conv) -> Result<(), String> {
         let n = self.rows.map_or(0, |r| r.token.len());
-        let voxels = self.rows.map_or(0, |r| r.voxel.len());
         let total = |g: &[Clip]| g.iter().map(|c| c.rows()).sum::<usize>();
         match *op {
             Conv::Grid { grid, rule, y } => {
                 let g = self.ints(grid)?;
-                let out = rule.apply(g.v).ok_or("a grid its rule does not map")?;
+                // (an empty clip is another lane's, which the rule need not map)
+                let mut out = vec![0; g.v.len()];
+                for (to, clip) in out.chunks_mut(4).zip(g.v.chunks(4)) {
+                    if clip[..3].iter().all(|&n| n > 0) {
+                        let y = rule.apply(clip).ok_or("a grid its rule does not map")?;
+                        to.copy_from_slice(&y);
+                    }
+                }
+                offsets(&mut out);
                 let clips_n = out.len() / 4;
                 self.put_ints(y, clips_n, 4, out);
                 Ok(())
@@ -1666,7 +1992,7 @@ impl Run<'_> {
                 let (xs, ws) = (self.floats(x)?, self.floats(w)?);
                 let b = self.opt_floats(bias)?;
                 let (ig, og) = (clips(self.ints(grid)?.v), clips(self.ints(y_grid)?.v));
-                for clip in &ig {
+                for clip in ig.iter().filter(|clip| clip.rows() > 0) {
                     let extent = [clip.t, clip.h, clip.w].map(|n| u32::try_from(n).unwrap_or(0));
                     if let Some(why) =
                         poem_ir::PadMode::refusal(pad_mode, pad, pad_back, causal_t, extent)
@@ -2097,6 +2423,7 @@ impl Run<'_> {
                 let (r1, r2, r3) = (p[0] as usize, p[1] as usize, p[2] as usize);
                 let r = r1 * r2 * r3;
                 let c = xs.width / r;
+                let voxels = total(&g);
                 let mut out = vec![0.0; voxels * c];
                 for row in 0..voxels {
                     let Some((l, og)) = clip_of(&g, row) else {
