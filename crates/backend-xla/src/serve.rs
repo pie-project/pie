@@ -3013,6 +3013,8 @@ impl Shell {
         let rings_named: Vec<Option<Vec<u32>>> = lanes.iter().map(ring_of).collect();
         let own_grains = self.pools.own_grains();
         let mut own_taken = 0usize;
+        // (a debug build's, held to one ring a record below)
+        let mut ring_lanes: Vec<(u64, poem_exec::fire::rings::Composed, u32)> = Vec::new();
         let mut ring_fills: Vec<(u32, u32)> = Vec::new();
         let mut ring_folds: Vec<(u32, u32)> = Vec::new();
         let widest = paging.window.map_or(0, |w| w.tokens);
@@ -3087,25 +3089,30 @@ impl Shell {
                         own_taken += 1;
                         Ok(page)
                     };
-                    let composed = ring::compose(
-                        &ring::RingLane {
-                            ring: &ring,
-                            buffer: &buffer,
+                    let laid = ring::lay(
+                        &poem_exec::fire::rings::Lane {
+                            ring: ring.len() as u32,
+                            slots: buffer.len() as u32,
                             base: fold.base,
                             have,
                             rows,
                             folded,
                             fold: fold_rows,
                             alone,
+                            snapshots: &[],
                         },
-                        paging.page_size,
-                        widest,
-                        0,
+                        (paging.page_size, widest),
+                        [&ring, &buffer],
                         &mut own,
-                    )?;
-                    ring_fills.extend(composed.fills);
-                    ring_folds.extend(composed.folds);
-                    composed.table
+                    )
+                    .map_err(|why| refuse(why.to_string()))?;
+                    ring_fills.extend(laid.fills);
+                    ring_folds.extend(laid.folds);
+                    if cfg!(debug_assertions) && seated.window_fold.is_some() {
+                        let record = ring_refs.first().copied().unwrap_or(0);
+                        ring_lanes.push((u64::from(record), laid.made, have));
+                    }
+                    laid.table
                 }
                 _ => Vec::new(),
             };
@@ -3202,6 +3209,11 @@ impl Shell {
             };
             replays.push((seated.lane.tokens.len() as u32, replayed));
         }
+        poem_exec::fire::rings::check(&ring_lanes, ring::window((paging.page_size, widest)))
+            .map_err(|why| Fault::Program {
+                at: "fire::rings",
+                why,
+            })?;
         // The fire's replay against its rung's, as the load stated it and the
         // runtime chose the rung by (`crate::rs::rung_replay`,
         // `engine::fire::rung_holds`): every lane's replayed rows lie in the

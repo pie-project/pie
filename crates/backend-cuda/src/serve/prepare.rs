@@ -1,5 +1,6 @@
 use engine::fire::{FoldLen, Masking, RsReset, RsVerb};
 use engine::frame::{Demand, Shell as FrameShell};
+use poem_exec::fire::rings;
 use poem_exec::fire::rows::{Memory, ReadOut, Reads, RowPlan, Stated, Writes, indices, ints};
 use poem_exec::fire::{FireDescriptor, Lane as FireLane, compose_axes_at};
 
@@ -1991,7 +1992,6 @@ impl Shell {
         let mut ring_buffers: Vec<u64> = Vec::new();
         let ringed = self.pools.ring_window();
         if let Some((window, page)) = ringed {
-            ring_work.page_bytes = self.pools.ring().map_or(0, |(_, ring)| ring.page_bytes);
             let planes = self.pools.ring_planes();
             let keys: Vec<u32> = seat_sources
                 .iter()
@@ -2029,6 +2029,14 @@ impl Shell {
                 });
             }
             let mut composed_tables: Vec<Vec<u32>> = Vec::with_capacity(seats.len());
+            let reading = rings::Window {
+                page,
+                rows: window,
+                // (a masked attention reads each row of a page)
+                whole_pages: true,
+            };
+            // (a debug build's, held to one ring a record below)
+            let mut ring_lanes: Vec<(u64, rings::Composed, u32)> = Vec::new();
             for (lane, seat) in seats.iter().enumerate() {
                 let seated = &lanes[seat_sources[lane]];
                 if kv_less_seats[lane] {
@@ -2099,20 +2107,21 @@ impl Shell {
                     .iter()
                     .map(|&(row, slot)| Ok((row, self.pools.ring_pages(slot)?)))
                     .collect::<Result<Vec<_>>>()?;
-                let snapshots: Vec<(u32, &[(i32, u64)])> = snap_rings
+                if snap_rings
                     .iter()
-                    .map(|(row, rings)| (*row, rings.as_slice()))
-                    .collect();
-                let pools = &self.pools;
-                let mut own = || {
-                    let at = own_next;
-                    own_next += 1;
-                    Ok((pools.own_page_id(at)?, pools.own_page_at(at)?))
-                };
-                let composed = super::ring::compose(
-                    &super::ring::RingLane {
-                        ring: &ring,
-                        buffer: &buffer,
+                    .any(|(_, rings)| rings.len() != ring.len())
+                {
+                    return Err(Fault::program(
+                        "serve::ring",
+                        "a snapshot's record holds another ring than its lane's",
+                    ));
+                }
+                let (snapshots, snap_rings): (Vec<u32>, Vec<Vec<(i32, u64)>>) =
+                    snap_rings.into_iter().unzip();
+                let made = rings::compose(
+                    &rings::Lane {
+                        ring: ring.len() as u32,
+                        slots: buffer.len() as u32,
                         base,
                         have: seat.have,
                         rows: seat.rows,
@@ -2121,36 +2130,51 @@ impl Shell {
                         alone,
                         snapshots: &snapshots,
                     },
-                    page,
-                    window,
+                    reading,
+                )
+                .map_err(|why| Fault::program("serve::ring", format!("lane {lane}: {why}")))?;
+                let own = (own_next..own_next + made.own)
+                    .map(|at| Ok((self.pools.own_page_id(at)?, self.pools.own_page_at(at)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                own_next += made.own;
+                let pages = super::ring::Pages {
+                    ring: &ring,
+                    slots: &buffer,
+                    own: &own,
                     null,
-                    &mut own,
-                )?;
-                self.ring_seen.direct += u64::from(composed.direct);
-                self.ring_seen.own += u64::from(composed.own);
-                self.ring_seen.read_then_folded += u64::from(composed.read_then_folded);
+                };
+                let direct = (made.table.iter().skip((seat.have / page) as usize))
+                    .filter(|at| matches!(at, rings::Page::Ring(_)))
+                    .count();
+                let over = (made.folds.iter()).filter(|run| made.table.contains(&run.to));
+                self.ring_seen.direct += direct as u64;
+                self.ring_seen.own += u64::from(made.own);
+                self.ring_seen.read_then_folded += over.count() as u64;
+                ring_work.fill(&made, &pages, &planes)?;
                 // The group's fold is its first lane's; the others read.
                 if first_fold {
-                    ring_work.add(&composed, &planes);
+                    ring_work.fold(&made, &pages, &snap_rings, &planes)?;
                     self.ring_seen.snapshots += snapshots.len() as u64;
-                } else {
+                } else if !snapshots.is_empty() {
                     // A record's ring work is its first lane's; another's
                     // snapshot would be dropped with the rest of its work.
                     // (The runtime snapshots a pass of one lane only.)
-                    if !snapshots.is_empty() {
-                        return Err(Fault::program(
-                            "serve::ring",
-                            format!(
-                                "lane {} snapshots the rings of a record another lane of the \
-                                 fire folds: a record's snapshots are its folding lane's",
-                                seat_sources[lane]
-                            ),
-                        ));
-                    }
-                    ring_work.fills.extend_from_slice(&composed.fills);
+                    return Err(Fault::program(
+                        "serve::ring",
+                        format!(
+                            "lane {} snapshots the rings of a record another lane of the fire \
+                             folds: a record's snapshots are its folding lane's",
+                            seat_sources[lane]
+                        ),
+                    ));
                 }
-                composed_tables.push(composed.table.iter().map(|&id| id as u32).collect());
+                let table = pages.table(&made)?;
+                if cfg!(debug_assertions) && stated {
+                    ring_lanes.push((u64::from(keys[lane]), made, seat.have));
+                }
+                composed_tables.push(table);
             }
+            rings::check(&ring_lanes, reading).map_err(|why| Fault::program("fire::rings", why))?;
             window_tables.push(composed_tables);
         }
         // The window buffer's pages this fire's tables name, backed as they

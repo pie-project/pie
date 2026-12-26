@@ -30,14 +30,11 @@ struct HostP2pSlot {
 }
 
 impl Shell {
-    /// A windowed lane's window table for this fire (/// `store::windowed`): its ring's pages below the buffer's base, its
-    /// window-buffer slots from it, and the fire's own rows past them: in
-    /// their ring rows where none of them overwrites a row a query of the
-    /// fire reads ([`crate::store::windowed::direct_allowed`]), else in pages
-    /// of the range's own-row chunks (`Shell::own_top`, the cursor
-    /// `Shell::own_used`), the one holding rows folded before the fire
-    /// filled from its ring page first. The fold the fire makes is planned
-    /// here and encoded after its forward.
+    /// A windowed lane's window table for this fire, laid by
+    /// [`rings::compose`] over its ring's pages, its window-buffer slots and
+    /// the pages it takes of the range's own-row chunks (`Shell::own_top`, the
+    /// cursor `Shell::own_used`). Its fills are encoded before the forward,
+    /// its fold after it.
     pub(super) fn windowed_pages(
         &mut self,
         k: usize,
@@ -100,106 +97,80 @@ impl Shell {
             .iter()
             .map(|&slot| self.pools.window_slot_offset(k, slot))
             .collect::<Result<_>>()?;
-        let end = have + rows;
-        let held = u64::from(fold.base) + buffer.len() as u64 * u64::from(page);
-        // The fire's own rows past the buffer: their ring rows, or own pages.
-        let direct = seated.rs_snapshots.is_empty()
-            && crate::store::windowed::direct_allowed(shared, rows, ring_rows, window);
-        // Rows of the fire no buffer slot holds: below the buffer's base (the
-        // rows it folds itself) or past its last slot.
-        let outside = have < fold.base || u64::from(end) > held;
-        let (own, own_at, own_page) = if direct || !outside {
-            (Vec::new(), Vec::new(), 0)
-        } else {
-            // From the fire's first row's page: a buffer slot's page reads
-            // the slot first ([`WindowedLane::page_of`]).
-            let own_page = have / page;
-            let count = end.div_ceil(page).saturating_sub(own_page);
-            let (first, chunks) = self.own_top;
-            // The region's pages, its last chunk the scratch page's
-            // (`own_row_chunks`): every fire's from the first, as the
-            // fire before has folded what it wrote there (queue order).
-            let pages = chunks.saturating_sub(1).saturating_mul(per_chunk);
-            let mut ids = Vec::with_capacity(count as usize);
-            let mut at = Vec::with_capacity(count as usize);
-            for _ in 0..count {
-                if self.own_used >= pages {
-                    return Err(refuse(format!(
-                        "a fire's windowed rows take more own-row pages than the {chunks} \
-                         chunk(s) the load reserved hold ({pages} pages)"
-                    )));
-                }
-                let slot = self.own_used;
-                self.own_used += 1;
-                self.own_reach = self.own_reach.max(slot / per_chunk + 1);
-                let (byte, id) =
-                    self.pools
-                        .window_slot_at(k, first + slot / per_chunk, slot % per_chunk)?;
-                ids.push(id);
-                at.push(byte);
-            }
-            (ids, at, own_page)
-        };
-        let lane = crate::store::windowed::WindowedLane {
-            page,
-            ring: &ring,
-            base: fold.base,
-            buffer: &buffer,
-            own: &own,
-            own_page,
-        };
-        let pages = lane.pages(end)?;
-        // The same lane over indices into `bytes`, for the fills and the fold.
-        let (r, b, o) = (
-            ring_at.len() as u32,
-            buffer_at.len() as u32,
-            own_at.len() as u32,
-        );
-        let ring_ix: Vec<u32> = (0..r).collect();
-        let buffer_ix: Vec<u32> = (r..r + b).collect();
-        let own_ix: Vec<u32> = (r + b..r + b + o).collect();
-        let bytes: Vec<u64> = ring_at
-            .iter()
-            .chain(&buffer_at)
-            .chain(&own_at)
-            .copied()
-            .collect();
-        let by_index = crate::store::windowed::WindowedLane {
-            page,
-            ring: &ring_ix,
-            base: fold.base,
-            buffer: &buffer_ix,
-            own: &own_ix,
-            own_page,
-        };
-        // An own-row page takes its ring page's rows whole: the fire writes
-        // its own rows over them after.
-        let mut fills: Vec<(u64, u64, u32, u32)> = by_index
-            .own_fills(seated.folded)
-            .into_iter()
-            .map(|(ring, own)| (bytes[ring as usize], bytes[own as usize], 0, page))
-            .collect();
-        // A buffer slot holding rows folded before the fire (its first, from
-        // `base` up to `folded`: rows a fire folded itself into the ring and
-        // wrote to no slot) takes those rows from its ring page, and those
-        // alone: its rows from `folded` on are unfolded, held in the slot only.
-        for (i, &slot_at) in buffer_at.iter().enumerate() {
-            let n = fold.base / page + u32::try_from(i).unwrap_or(u32::MAX);
-            let first = u64::from(n) * u64::from(page);
-            if first < u64::from(seated.folded) {
-                let rows = (u64::from(seated.folded) - first).min(u64::from(page));
-                fills.push((
-                    ring_at[n as usize % ring_at.len().max(1)],
-                    slot_at,
-                    0,
-                    u32::try_from(rows).unwrap_or(page),
-                ));
-            }
+        // A device-counted fold reads its count from the lane's `fold` port,
+        // as the recurrent state's does, bounded by the rows the lane holds.
+        let advance = match fold.fold {
+            engine::fire::FoldLen::Host(rows) => rows,
+            engine::fire::FoldLen::Device => port_fold.ok_or_else(|| {
+                refuse(
+                    "a lane states a device-counted window fold, and the program attached to \
+                     it resolved no `fold` port"
+                        .to_string(),
+                )
+            })?,
         }
-        if !fills.is_empty() {
-            self.window_fills.push((k, fills));
+        .min((have + rows).saturating_sub(seated.folded));
+        let snapshots: Vec<u32> = seated.rs_snapshots.iter().map(|snap| snap.row).collect();
+        let reading = rings::Window {
+            page,
+            rows: window,
+            // (every kernel bounds its reads by the window's rows)
+            whole_pages: false,
+        };
+        let made = rings::compose(
+            &rings::Lane {
+                ring: ring.len() as u32,
+                slots: buffer.len() as u32,
+                base: fold.base,
+                have,
+                rows,
+                folded: seated.folded,
+                fold: advance,
+                alone: !shared,
+                snapshots: &snapshots,
+            },
+            reading,
+        )
+        .map_err(|why| refuse(format!("lane in slot {}: {why}", seated.lane.slot)))?;
+        let (first, chunks) = self.own_top;
+        // The region's pages, its last chunk the scratch page's
+        // (`own_row_chunks`): every fire's from the first, as the fire before
+        // has folded what it wrote there (queue order).
+        let pages = chunks.saturating_sub(1).saturating_mul(per_chunk);
+        if self.own_used + made.own > pages {
+            return Err(refuse(format!(
+                "a fire's windowed rows take more own-row pages than the {chunks} chunk(s) the \
+                 load reserved hold ({pages} pages)"
+            )));
         }
-        for snap in seated.rs_snapshots {
+        let own = (self.own_used..self.own_used + made.own)
+            .map(|slot| {
+                self.pools
+                    .window_slot_at(k, first + slot / per_chunk, slot % per_chunk)
+            })
+            .collect::<Result<Vec<(u64, u32)>>>()?;
+        if made.own > 0 {
+            self.own_used += made.own;
+            self.own_reach = self.own_reach.max((self.own_used - 1) / per_chunk + 1);
+        }
+        // Each page's place in the pool, and its id (0 the null chunk's).
+        let at = |page: rings::Page| -> (u64, u32) {
+            match page {
+                rings::Page::Null => (0, 0),
+                rings::Page::Ring(at) => (ring_at[at as usize], ring[at as usize]),
+                rings::Page::Slot(at) => (buffer_at[at as usize], buffer[at as usize]),
+                rings::Page::Own(at) => own[at as usize],
+            }
+        };
+        let copies = |runs: &[rings::Run]| -> Vec<(u64, u64, u32, u32)> {
+            (runs.iter())
+                .map(|run| (at(run.from).0, at(run.to).0, run.first, run.rows))
+                .collect()
+        };
+        if !made.fills.is_empty() {
+            self.window_fills.push((k, copies(&made.fills)));
+        }
+        for (snap, runs) in seated.rs_snapshots.iter().zip(&made.snapshots) {
             let physical = self.pools.ring().expect("windowed pages have a ring");
             let pieces = snap
                 .fixed
@@ -215,64 +186,33 @@ impl Shell {
                 )));
             }
             self.pools.admit_ring_pieces(pieces)?;
-            let target = (0..r)
-                .map(|j| {
-                    let slot = pieces[(j / per_chunk) as usize] * per_chunk + j % per_chunk;
-                    self.pools.window_slot_offset(k, slot)
+            // (each lands on a ring page of the snapshot's record)
+            let landed = runs
+                .iter()
+                .map(|run| {
+                    let rings::Page::Ring(page) = run.to else {
+                        return Err(refuse(format!("a snapshot onto {:?}", run.to)));
+                    };
+                    let slot = pieces[(page / per_chunk) as usize] * per_chunk + page % per_chunk;
+                    let to = self.pools.window_slot_offset(k, slot)?;
+                    Ok((at(run.from).0, to, run.first, run.rows))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let first = r + b + o;
-            let destination: Vec<u32> = (first..first + r).collect();
-            let copies = by_index
-                .snapshot_copies(have + snap.row, &destination)?
-                .into_iter()
-                .map(|(src, dst, in_page, rows)| {
-                    (
-                        bytes[src as usize],
-                        target[(dst - first) as usize],
-                        in_page,
-                        rows,
-                    )
-                })
-                .collect();
-            self.window_snapshots.push((k, copies));
+            self.window_snapshots.push((k, landed));
         }
-        // A device-counted fold reads its count from the lane's `fold` port,
-        // as the recurrent state's does, bounded by the rows the lane holds.
-        let advance = match fold.fold {
-            engine::fire::FoldLen::Host(rows) => rows,
-            engine::fire::FoldLen::Device => port_fold.ok_or_else(|| {
-                refuse(
-                    "a lane states a device-counted window fold, and the program attached to \
-                     it resolved no `fold` port"
-                        .to_string(),
-                )
-            })?,
+        if !made.folds.is_empty() {
+            self.window_folds.push((k, copies(&made.folds)));
         }
-        .min(end.saturating_sub(seated.folded));
-        if u64::from(end) > held && u64::from(seated.folded) + u64::from(advance) < u64::from(end) {
-            tracing::warn!(
-                "windowed: lane in slot {} keeps rows past its buffer unfolded: have {have} rows \
-                 {rows} folded {} advance {advance} base {} buffer {} pages of {page}",
-                seated.lane.slot,
-                seated.folded,
-                fold.base,
-                buffer.len()
-            );
+        let table = made.table.iter().map(|&page| at(page).1).collect();
+        if cfg!(debug_assertions)
+            && let Some(&[_, cow]) = seated.ring.and_then(|pieces| pieces.first())
+        {
+            let record = (k as u64) << 32 | u64::from(cow);
+            self.window_lanes.push((record, made, have));
+            rings::check(&self.window_lanes, reading)
+                .map_err(|why| Fault::program("fire::rings", why))?;
         }
-        if advance > 0 {
-            let copies: Vec<(u64, u64, u32, u32)> = by_index
-                .fold_copies(seated.folded, seated.folded + advance)?
-                .into_iter()
-                .map(|(source, ring, first, rows)| {
-                    (bytes[source as usize], bytes[ring as usize], first, rows)
-                })
-                .collect();
-            if !copies.is_empty() {
-                self.window_folds.push((k, copies));
-            }
-        }
-        Ok(pages)
+        Ok(table)
     }
 
     pub(super) fn encode_epilogues(
@@ -856,6 +796,7 @@ impl Shell {
             }
         }
         self.window_fills.clear();
+        self.window_lanes.clear();
         self.window_folds.clear();
         self.window_snapshots.clear();
         let window_tables: Vec<Vec<Vec<u32>>> = vec![Vec::with_capacity(lanes.len()); window_lists];

@@ -11,6 +11,7 @@ pub mod fallback;
 pub mod packing;
 pub mod pieces;
 pub mod reach;
+pub mod rings;
 pub mod rows;
 pub mod sink;
 pub mod walk;

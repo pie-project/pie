@@ -6,6 +6,7 @@ use checkpoint::contract::ModelContract;
 use poem_compiler::{
     Budget, Budgets, CompiledModel, DeviceProfile, FireRows, PatchLadder, compile_axes,
 };
+use poem_exec::fire::rings;
 use poem_exec::fire::rows::{Cell, Memory, Reads, RowPlan, Stated, Writes, indices, ints};
 use poem_exec::fire::{
     At, Composition, Cursor, Filter, FireDescriptor, Lane as FireLane, compose_axes, fallback, walk,
@@ -411,6 +412,9 @@ pub struct Shell {
     /// forward.
     #[allow(clippy::type_complexity)]
     window_fills: Vec<(usize, Vec<(u64, u64, u32, u32)>)>,
+    /// The fire's windowed lanes so far, by the record each writes: a debug
+    /// build's, held to one ring a record.
+    window_lanes: Vec<(u64, rings::Composed, u32)>,
     /// Own-row pages this fire's lanes took of `Shell::own_top`.
     own_used: u32,
     /// The own-row chunks this fire's pages lie in, from the first: what
@@ -1170,7 +1174,7 @@ fn rs_rooms(
         .collect()
 }
 
-/// A windowed load's own-row pages (`store::windowed`): a fire's own rows
+/// A windowed load's own-row pages (`rings::compose`): a fire's own rows
 /// past what its ring keeps for its queries lie in window-slot pages at the
 /// range's very top, whole chunks every rung's carve holds, so the page grid
 /// runs from each chunk's start. As many as the chosen rung's rows take, two
@@ -2731,6 +2735,7 @@ impl PreparedLoad<'_> {
             window_folds: Vec::new(),
             window_snapshots: Vec::new(),
             window_fills: Vec::new(),
+            window_lanes: Vec::new(),
             own_used: 0,
             own_reach: 0,
             ring_shared: std::collections::HashSet::new(),

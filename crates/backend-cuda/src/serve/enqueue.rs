@@ -156,16 +156,9 @@ impl Shell {
             .as_ref()
             .map(|buffers| buffers.scratch(&self.pools));
         let tapping = self.tapping(p.lanes)?;
-        // A windowed fire's own-row pages start as their ring pages: one
-        // launch of every page's copy.
-        let fills: Vec<(u64, u64, u64)> = p
-            .ring_work
-            .fills
-            .iter()
-            .map(|&(to, from)| (to, from, p.ring_work.page_bytes))
-            .chain(p.ring_work.refills.iter().copied())
-            .collect();
-        self.copy_ring_runs(&fills)?;
+        // The folded rows a windowed fire's own pages and slots start with, from
+        // their ring pages: one launch of every copy.
+        self.copy_ring_runs(&p.ring_work.fills)?;
         let pad = self.pads();
         let mut fire = FireCtx {
             live: &self.live,

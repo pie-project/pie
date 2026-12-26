@@ -699,7 +699,7 @@ impl Layout {
             // copies after the forward.
             snapshots_per_lane: true,
             // A lane's table reads its ring pages for its rows `[0, end)`
-            // alone (`store::windowed::WindowedLane::pages`), and its folds,
+            // alone (`poem_exec::fire::rings`), and its folds,
             // fills and snapshot copies stay within them: a record's ring
             // holds the pieces its rows reach, the rest padding no fire
             // touches.

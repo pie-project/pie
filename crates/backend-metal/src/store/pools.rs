@@ -1520,7 +1520,7 @@ impl Pools {
         Ok(())
     }
 
-    /// A windowed fold's copies in `frame` (`store::windowed`):
+    /// A windowed fold's copies in `frame`:
     /// each `(source slot's byte, ring slot's byte, first row, rows)` of window
     /// table `k`'s slot shape copies those rows of every windowed layer's keys
     /// and values from the source slot to the ring slot, at the same rows.
