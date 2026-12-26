@@ -221,7 +221,7 @@ pub(crate) struct Paged {
 }
 
 /// The `attn.paged` call a plain paged attention binds (`Attn::Paged` with
-/// no selection, bias, floor, blocks, relative bias or log-sum-exp out):
+/// no selection, bias, blocks, relative bias or log-sum-exp out):
 /// what its dispatch hands the pack and what a load asks the pack's
 /// `configure` the scratch of, one call for both. `None` for any other op.
 pub(crate) fn paged_call(op: &Attn, at: Paged) -> Option<BoundCall> {
@@ -239,7 +239,7 @@ pub(crate) fn paged_call(op: &Attn, at: Paged) -> Option<BoundCall> {
         causal,
         selection: None,
         bias: None,
-        floor: None,
+        floor,
         selected: None,
         rel: None,
         ..
@@ -250,7 +250,7 @@ pub(crate) fn paged_call(op: &Attn, at: Paged) -> Option<BoundCall> {
     Some(BoundCall {
         symbol: "attn.paged".to_owned(),
         alt: 0,
-        ins: vec![Some(*q), Some(*cache), None, *ceiling].into(),
+        ins: vec![Some(*q), Some(*cache), None, *ceiling, *floor].into(),
         outs: vec![Some(*o), None].into(),
         attrs: vec![
             BoundAttr::U32(*head_dim),
