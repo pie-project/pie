@@ -1337,6 +1337,16 @@ impl<'c, B: GpuApi> Run<'c, B> {
         )
     }
 
+    pub fn distances(&self, rows: u32, width: u32) -> Option<Tensor> {
+        Some(
+            self.scratch
+                .distances(self.handles, rows, width)?
+                .unwrap_or_else(|fault| {
+                    panic!("the distances this load reserved do not mint: {fault}")
+                }),
+        )
+    }
+
     /// The fire's voxel handles: a fire with no clip carries them where its
     /// token rows read the token grid (one clip of no rows), and one whose
     /// lane reads a clip's own grid or rows is refused before it is staged
