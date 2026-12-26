@@ -33,8 +33,8 @@ TOKENIZER = tokenizer.byte_bpe(
         "[PAD]": 50283,
         "[MASK]": 50284,
     },
-    # The tokens its release's post-processor wraps a text in.
-    roles = {"bos": "[CLS]", "eos": "[SEP]"},
+    # The tokens its release's post-processor wraps a text in, and a blank.
+    roles = {"bos": "[CLS]", "eos": "[SEP]", "mask": "[MASK]"},
 )
 
 def modernbert_mlp(hidden, inter):
