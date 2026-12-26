@@ -79,7 +79,11 @@ impl Facts {
             name: device.name().to_string(),
             max_buffer: device.max_buffer(),
             cores: device.cores(),
-            capacity: if crate::zz::ROOM.load(std::sync::atomic::Ordering::Relaxed) { 1 << 45 } else { device.capacity() },
+            capacity: if crate::zz::ROOM.load(std::sync::atomic::Ordering::Relaxed) {
+                1 << 45
+            } else {
+                device.capacity()
+            },
             outside: device.outside().saturating_add(device.books().device()),
             memory: device.memory(),
             table_align: B::table_align(device),

@@ -41,7 +41,7 @@ pub const RINGED: [(&str, &str); 3] = [
 
 /// Families whose forms no ringed one reaches: biased attention and sinks,
 /// block picks a head, grouped routes, picks read back as tokens.
-pub const OTHERS: [(&str, &str, &str); 9] = [
+pub const OTHERS: [(&str, &str, &str); 11] = [
     (
         "muse_spark",
         "size=open,layers=4,experts=16,top_k=16,window=32,hidden=1024,q_heads=16,kv_heads=4,\
@@ -98,6 +98,20 @@ pub const OTHERS: [(&str, &str, &str); 9] = [
         "size=m3,layers=4,dense_layers=1,experts=16,top_k=16,hidden=1024,q_heads=8,vocab=2048,\
          dense_inter=1024,inter=256,shared_inter=256,index_block=128,index_top_k=16",
         "wide",
+    ),
+    // Every key picked.
+    (
+        "glm5_next",
+        "size=v5p3_flash,vision=false,layers=4,dense_layers=1,experts=16,top_k=16,hidden=1024,\
+         vocab=2048,index_top_k=160,dense_inter=1024,moe_inter=256,shared_inter=256",
+        "all",
+    ),
+    // The form that reads no picture: its positions are its tokens'.
+    (
+        "hunyuan4",
+        "size=v4p1_flash,vision=false,layers=12,experts=16,top_k=16,window=32,hidden=1024,vocab=2048,\
+         dense_inter=1024,latent=256,moe_inter=256,shared_inter=256,engram_base_vocab=20000",
+        "text",
     ),
 ];
 
