@@ -138,3 +138,25 @@ fn a_video_program_s_readings_fire() {
         fire(&mut shell, &trace, lanes).unwrap_or_else(|why| panic!("{:?}: {why}", lanes[0].0));
     }
 }
+
+/// Two streams each cut and lay their own clips: the second's token rows
+/// were cut where its voxels begin, past them all.
+#[test]
+fn a_second_stream_s_clips_are_laid_from_its_own_rows() {
+    let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
+    let target = poem_compiler::catalog::target("minimax_h3(size=image)", deploy).unwrap();
+    let trace = target.try_trace(Platform::Xla).unwrap();
+    let mut shell = load(trace.clone());
+    let [context, latents, reference]: [&[_]; 3] = ["context", "latents", "reference"]
+        .map(|stream| [("reading", "denoise"), ("stream", stream)])
+        .map(|switches| &*Vec::leak(switches.to_vec()));
+    let picture = Some([1, 32, 32]);
+    for (first, second) in [(latents, reference), (reference, latents)] {
+        let lanes: &[Fired<'_>] = &[
+            (context, 8, None),
+            (first, 256, picture),
+            (second, 256, picture),
+        ];
+        fire(&mut shell, &trace, lanes).unwrap();
+    }
+}
