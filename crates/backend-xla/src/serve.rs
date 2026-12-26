@@ -1050,6 +1050,41 @@ impl Shell {
             rs_layout.as_deref(),
             target,
         )?;
+        let patch_seat = boot.patches.as_ref().and_then(|ladder| {
+            boot.trace.values.iter().find_map(|decl| {
+                let (
+                    poem_ir::Def::Input(poem_ir::RuntimeInput::Patches),
+                    poem_ir::Ty::Tensor { shape, dtype },
+                ) = (&decl.def, &decl.ty)
+                else {
+                    return None;
+                };
+                let width: u64 = shape
+                    .iter()
+                    .skip(1)
+                    .map(|dim| match dim {
+                        poem_ir::Dim::Const(n) => *n,
+                        _ => 1,
+                    })
+                    .product();
+                Some(PatchSeat {
+                    width: u32::try_from(width).unwrap_or(u32::MAX),
+                    row_bytes: width * poem_compiler::arena::elem_bytes(*dtype).unwrap_or(0),
+                    dtype: *dtype,
+                    images: ladder.max_images,
+                })
+            })
+        });
+        let reads = |which: &[poem_ir::RuntimeInput]| {
+            (boot.trace.values.iter())
+                .any(|v| matches!(&v.def, poem_ir::Def::Input(input) if which.contains(input)))
+        };
+        let states_marks = reads(&[poem_ir::RuntimeInput::ImageMarks]);
+        let states_ends = reads(&[poem_ir::RuntimeInput::PictureEnds]);
+        let states_places = reads(&[
+            poem_ir::RuntimeInput::PatchPlaces,
+            poem_ir::RuntimeInput::RunSegments,
+        ]);
         // The staging slab is pool bytes past the pages, as the null and
         // sink are: counted before the pages are fit. It holds a fire's
         // inputs and a maintenance program's index list, a chunk's worth of
@@ -1070,6 +1105,25 @@ impl Shell {
         )
         .unwrap_or(u32::MAX);
         let mut staging = staging;
+        let readout_exports = class_outputs(&boot, &compiled)?;
+        let lane_classes = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &readout_exports);
+        // What the pictures and clips a fire admits stage, past its tokens'.
+        let media_rows = if sized {
+            let ladder = boot.patches.as_ref().zip(patch_seat);
+            size::media_rows(&size::Media {
+                patches: ladder.map(|(ladder, seat)| (ladder, seat.row_bytes, states_places)),
+                inputs: &dit.feeds().decls(&boot.trace, &compiled),
+                classes: &lane_classes,
+                clips: budgets.max_clips(),
+                pieces: boot.trace.caches.len(),
+            })
+        } else {
+            0
+        };
+        staging.rows = staging.rows.saturating_add(media_rows);
+        for (_, rows) in &mut staging.rungs {
+            *rows = rows.saturating_add(media_rows);
+        }
         staging.rows = staging.rows.max(listed_rows);
         let slab = crate::store::slab_bytes(
             &boot.trace,
@@ -1093,14 +1147,10 @@ impl Shell {
         // (`clips::landed`). Nothing is laid per fire.
         let readout_cap =
             poem_exec::fire::rung_of(&budgets.tokens.buckets, budgets.tokens.max_lanes);
-        let readout_exports = class_outputs(&boot, &compiled)?;
         let top_tokens = budgets.tokens.buckets.last().copied().unwrap_or(0);
-        let class_voxels: Vec<_> =
-            poem_exec::feeds::lane_classes(&boot.trace, &compiled, &readout_exports)
-                .classes
-                .iter()
-                .map(|class| class.voxel_rows)
-                .collect();
+        let class_voxels: Vec<_> = (lane_classes.classes.iter())
+            .map(|class| class.voxel_rows)
+            .collect();
         let readout_specs = fixed_readouts(
             &boot.trace,
             &readout_exports,
@@ -1122,6 +1172,7 @@ impl Shell {
                 * crate::store::layout::ROW_BYTES
                 * u64::from(staging.slots),
             rungs: staging.rungs.clone(),
+            media_rows,
             // The bulk ring's pinned host bytes, once the pool lays it.
             bulk_bytes: 0,
             maintenance: (0, 0.0),
@@ -1381,31 +1432,6 @@ impl Shell {
                     .next_back()
             })
             .collect();
-        let patch_seat = boot.patches.as_ref().and_then(|ladder| {
-            boot.trace.values.iter().find_map(|decl| {
-                let (
-                    poem_ir::Def::Input(poem_ir::RuntimeInput::Patches),
-                    poem_ir::Ty::Tensor { shape, dtype },
-                ) = (&decl.def, &decl.ty)
-                else {
-                    return None;
-                };
-                let width: u64 = shape
-                    .iter()
-                    .skip(1)
-                    .map(|dim| match dim {
-                        poem_ir::Dim::Const(n) => *n,
-                        _ => 1,
-                    })
-                    .product();
-                Some(PatchSeat {
-                    width: u32::try_from(width).unwrap_or(u32::MAX),
-                    row_bytes: width * poem_compiler::arena::elem_bytes(*dtype).unwrap_or(0),
-                    dtype: *dtype,
-                    images: ladder.max_images,
-                })
-            })
-        });
         let patch_fold = boot.trace.patch_fold();
         let drops_patch_rows = boot.trace.nodes.iter().any(|node| {
             matches!(
@@ -1414,16 +1440,6 @@ impl Shell {
             )
         });
         let states_mrope = declared_width(&boot.trace, poem_ir::RuntimeInput::MropePositions) > 0;
-        let reads = |which: &[poem_ir::RuntimeInput]| {
-            (boot.trace.values.iter())
-                .any(|v| matches!(&v.def, poem_ir::Def::Input(input) if which.contains(input)))
-        };
-        let states_marks = reads(&[poem_ir::RuntimeInput::ImageMarks]);
-        let states_ends = reads(&[poem_ir::RuntimeInput::PictureEnds]);
-        let states_places = reads(&[
-            poem_ir::RuntimeInput::PatchPlaces,
-            poem_ir::RuntimeInput::RunSegments,
-        ]);
 
         let gathers_readout = boot.trace.values.iter().any(|decl| {
             matches!(
@@ -5830,6 +5846,8 @@ pub struct StagingFacts {
     pub ring_bytes: u64,
     /// `(rung tokens, rows)` each rung's fires stage.
     pub rungs: Vec<(u32, u32)>,
+    /// Of the slab's rows, those laid for a fire's pictures and clips.
+    pub media_rows: u32,
     /// The bulk ring's pinned host bytes (slots of a chunk each): what a
     /// maintenance program lands comes from there, nothing beside the
     /// pool on the device.

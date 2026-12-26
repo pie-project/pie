@@ -29,6 +29,10 @@
 //! mask, `Shell::masked_words`), not the warm ladder's: the ladder holds
 //! no wide or corrected fire. A real fire past its slab is refused by name
 //! (`crate::store::stage::Ring::write`), the proof none does.
+//!
+//! No synthetic fire carries a picture or a clip: what the most of them a
+//! fire admits stage is counted ([`media_rows`]) and laid past every rung's
+//! own, as a picture's fire may run at any.
 
 use engine::fire::{FoldLen, Mask, Masking, RsVerb};
 use poem_ir::Request;
@@ -301,4 +305,59 @@ impl Shell {
         self.fire_full(&seated)?;
         Ok(self.sizing.unwrap_or(0))
     }
+}
+
+/// What a load's pictures and clips are admitted by.
+pub(super) struct Media<'a> {
+    /// The pictures' ladder and a patch row's bytes, and whether the plan
+    /// reads where a run's stills are placed.
+    pub patches: Option<(&'a poem_compiler::PatchLadder, u64, bool)>,
+    /// The voxel inputs, and each class's own voxel rows
+    /// (`poem_ir::LaneClass::voxel_rows`, `super::clips::held`).
+    pub inputs: &'a [poem_ir::InputDecl],
+    pub classes: &'a poem_ir::LaneClasses,
+    /// The clips a fire carries at most.
+    pub clips: u32,
+    /// The record's pieces: a table of the clips' slots each.
+    pub pieces: usize,
+}
+
+/// The pool rows the most pictures or clips one fire admits stage beside its
+/// tokens' inputs. A fire of several voxel classes carries no more voxels
+/// than the least of them seats, and each input its lanes read lays a row a
+/// voxel of the fire: taking the classes by the voxels they seat, the most
+/// is some first few's.
+pub(super) fn media_rows(media: &Media<'_>) -> u32 {
+    let words = |bytes: u64| bytes.div_ceil(4);
+    let mut most = 0u64;
+    if let Some((ladder, row_bytes, places)) = media.patches {
+        let (rows, images) = (u64::from(ladder.max_patches), u64::from(ladder.max_images));
+        // The payload, each row's route and position, each image's bound and
+        // grid, and each row's place and the runs' bounds.
+        most = words(rows * row_bytes) + 4 * rows + 4 * images + 1;
+        if places {
+            most += 4 * rows + images + 1;
+        }
+    }
+    let mut classes: Vec<(u64, &poem_ir::LaneClass)> = (media.classes.classes.iter())
+        .filter_map(|class| Some((class.voxel_rows?, class)))
+        .collect();
+    classes.sort_by_key(|(seats, _)| std::cmp::Reverse(*seats));
+    let mut inputs: Vec<(usize, u64)> = Vec::new();
+    for (voxels, class) in classes {
+        for (at, input) in media.inputs.iter().enumerate() {
+            let read = input.axis == poem_ir::InputAxis::Voxel
+                && class.words.iter().any(|&word| input.read_by(word));
+            if read && !inputs.iter().any(|&(held, _)| held == at) {
+                let elem = poem_compiler::arena::elem_bytes(input.dtype).unwrap_or(0);
+                inputs.push((at, u64::from(input.width) * elem));
+            }
+        }
+        // Each clip's box, its tokens' and its slots.
+        let tables = u64::from(media.clips) * (8 + media.pieces as u64);
+        let laid: u64 = inputs.iter().map(|(_, row)| words(voxels * row)).sum();
+        most = most.max(laid + tables);
+    }
+    let rows = most.div_ceil(crate::inputs::ROW_WORDS as u64);
+    u32::try_from(rows.next_multiple_of(u64::from(crate::inputs::TILE_ROWS))).unwrap_or(u32::MAX)
 }
