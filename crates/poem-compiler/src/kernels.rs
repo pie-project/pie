@@ -7,9 +7,8 @@
 //! On native targets, user drop-ins under `$PIE_HOME/kernels/<target>/` are
 //! parsed once at startup and overlaid on top (restart-only activation; no file-watcher).
 
-#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use poem_ir::{KernelSpec, PatternSpec};
 
@@ -236,7 +235,8 @@ pub fn load_catalog(target: &str) -> CompiledCatalog {
     load_catalog_with_overlay(target, configured.as_deref())
 }
 
-/// Builds a [`CompiledCatalog`] for `target` with an optional explicit `kernels_dir` overlay.
+/// Loads a [`CompiledCatalog`] for `target`, sharing compiled shapes when no
+/// explicit `kernels_dir` overlay is given.
 #[must_use]
 pub fn load_catalog_with_overlay(
     target: &str,
@@ -244,6 +244,15 @@ pub fn load_catalog_with_overlay(
 ) -> CompiledCatalog {
     if reference_floor_enabled() {
         return empty_catalog();
+    }
+    if kernels_dir.is_none() {
+        static CATALOGS: LazyLock<Mutex<BTreeMap<String, CompiledCatalog>>> =
+            LazyLock::new(Default::default);
+        let mut held = CATALOGS.lock().expect("kernel catalog lock poisoned");
+        return held
+            .entry(target.to_owned())
+            .or_insert_with(|| builtin_catalog(target))
+            .clone();
     }
     #[cfg(not(all(feature = "star", not(target_arch = "wasm32"))))]
     {

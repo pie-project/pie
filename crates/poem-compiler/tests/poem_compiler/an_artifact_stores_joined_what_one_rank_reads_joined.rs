@@ -130,11 +130,16 @@ fn every_rank_lands_of_a_joined_artifact_what_it_lands_of_the_legs() {
         let one = deployment(name);
         let joins = one.stored_joins();
         assert!(!joins.is_empty(), "{name} joins weights on one rank");
+        assert_eq!(joins, one.lowering(Platform::Cuda).joins, "{name}");
         let s = one.program();
         let weights = s.program.declared_weights(&s.knobs, &[]).expect("declared");
         let [apart, joined] = ["apart", "joined"].map(|kind| scratch(&format!("{at}_{kind}")));
         write(&apart, &weights, &[]);
         write(&joined, &weights, &joins);
+        let apart_src = ztensor::Source::open(apart.join("model.zt")).expect("the legs open");
+        let joined_src = ztensor::Source::open(joined.join("model.zt")).expect("the join opens");
+        assert!(one.held_apart(&apart_src).is_some(), "{name}");
+        assert!(one.held_apart(&joined_src).is_none(), "{name}");
 
         for (tp, word) in [(1, ""), (2, "-tp2"), (4, "-tp4")] {
             let d = deployment(&with(name, word));
