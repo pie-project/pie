@@ -444,11 +444,7 @@ impl<B: GpuApi> Run<'_, B> {
             ),
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
-            Linear::MoeRoute {
-                score: poem_ir::RouteScore::SigmoidSink { .. },
-                ..
-            }
-            | Linear::Matmul {
+            Linear::Matmul {
                 quant: Some(_),
                 logits: false,
                 ..
@@ -468,10 +464,29 @@ impl<B: GpuApi> Run<'_, B> {
             Linear::Matmul { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
-            // A pick limited to its best groups of experts no kernel here takes.
             Linear::MoeRoute {
-                groups: Some(_), ..
-            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+                logits,
+                bias: Some(bias),
+                scale: Some(gain),
+                experts,
+                top_k,
+                routes,
+                weights,
+                score: poem_ir::RouteScore::SigmoidSink { sink, scaling },
+                groups: None,
+                ..
+            } => crate::kernels_slang::linear::moe::route::topk_sigmoid_sink(
+                self.ctx,
+                self.tensor(*logits),
+                self.tensor(*bias),
+                self.tensor(*gain),
+                *experts,
+                *top_k,
+                *sink,
+                *scaling,
+                self.tensor(*routes),
+                self.tensor(*weights),
+            ),
             Linear::MoeRoute {
                 logits,
                 experts,
@@ -556,21 +571,24 @@ impl<B: GpuApi> Run<'_, B> {
                         scaling,
                         ..
                     },
+                groups,
                 ..
             } => {
-                if self.try_linear_primitive(
-                    "linear.moe_route",
-                    vec![Some(*logits), *bias, None, None, None],
-                    vec![Some(*routes), Some(*weights)],
-                    vec![
-                        poem_ir::BoundAttr::Str("sigmoid".into()),
-                        poem_ir::BoundAttr::U32(*experts),
-                        poem_ir::BoundAttr::U32(*top_k),
-                        poem_ir::BoundAttr::Bool(*renormalize),
-                        poem_ir::BoundAttr::F32(*scaling),
-                        poem_ir::BoundAttr::U32(0),
-                    ],
-                )? {
+                if groups.is_none()
+                    && self.try_linear_primitive(
+                        "linear.moe_route",
+                        vec![Some(*logits), *bias, None, None, None],
+                        vec![Some(*routes), Some(*weights)],
+                        vec![
+                            poem_ir::BoundAttr::Str("sigmoid".into()),
+                            poem_ir::BoundAttr::U32(*experts),
+                            poem_ir::BoundAttr::U32(*top_k),
+                            poem_ir::BoundAttr::Bool(*renormalize),
+                            poem_ir::BoundAttr::F32(*scaling),
+                            poem_ir::BoundAttr::U32(0),
+                        ],
+                    )?
+                {
                     return Ok(());
                 }
                 match bias {
@@ -582,6 +600,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *top_k,
                         *renormalize,
                         *scaling,
+                        *groups,
                         self.tensor(*routes),
                         self.tensor(*weights),
                     ),
@@ -592,6 +611,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *top_k,
                         *renormalize,
                         *scaling,
+                        *groups,
                         self.tensor(*routes),
                         self.tensor(*weights),
                     ),
@@ -647,21 +667,24 @@ impl<B: GpuApi> Run<'_, B> {
                         scaling,
                         ..
                     },
+                groups,
                 ..
             } => {
-                if self.try_linear_primitive(
-                    "linear.moe_route",
-                    vec![Some(*logits), Some(*bias), None, None, None],
-                    vec![Some(*routes), Some(*weights)],
-                    vec![
-                        poem_ir::BoundAttr::Str("sqrt_softplus".into()),
-                        poem_ir::BoundAttr::U32(*experts),
-                        poem_ir::BoundAttr::U32(*top_k),
-                        poem_ir::BoundAttr::Bool(*renormalize),
-                        poem_ir::BoundAttr::F32(*scaling),
-                        poem_ir::BoundAttr::U32(0),
-                    ],
-                )? {
+                if groups.is_none()
+                    && self.try_linear_primitive(
+                        "linear.moe_route",
+                        vec![Some(*logits), Some(*bias), None, None, None],
+                        vec![Some(*routes), Some(*weights)],
+                        vec![
+                            poem_ir::BoundAttr::Str("sqrt_softplus".into()),
+                            poem_ir::BoundAttr::U32(*experts),
+                            poem_ir::BoundAttr::U32(*top_k),
+                            poem_ir::BoundAttr::Bool(*renormalize),
+                            poem_ir::BoundAttr::F32(*scaling),
+                            poem_ir::BoundAttr::U32(0),
+                        ],
+                    )?
+                {
                     return Ok(());
                 }
                 crate::kernels_slang::linear::moe::route::topk_sqrt_softplus(
@@ -672,6 +695,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *top_k,
                     *renormalize,
                     *scaling,
+                    *groups,
                     self.tensor(*routes),
                     self.tensor(*weights),
                 )
