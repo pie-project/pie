@@ -141,3 +141,70 @@ fn the_unary_arctangent_answers_the_host_s() {
     let want: Vec<f64> = xr.iter().map(|v| f64::from(*v).atan()).collect();
     close(&gpu.down(y, n), &want, "atan bf16");
 }
+
+/// `elemwise.binary` over i32 rows is whole-number arithmetic: sums and
+/// products past 2^24, which an f32 rounds, negatives and the widest ones,
+/// row against row, against one row, one column and one number, a value
+/// against itself (a floor of zeros), and in place.
+#[test]
+fn a_binary_op_of_i32_rows_is_of_whole_numbers() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    use backend_gpu::kernels_slang::elemwise::pointwise::binary_broadcast;
+    type Op = (u32, fn(i32, i32) -> i32);
+    let ops: [Op; 5] = [
+        (0, i32::wrapping_add),
+        (1, i32::wrapping_sub),
+        (2, i32::wrapping_mul),
+        (5, i32::max),
+        (6, i32::min),
+    ];
+    let at = |k: usize, scale: i32| {
+        let edges = [0, -1, 16_777_217, -16_777_219, i32::MAX, i32::MIN + 1];
+        (edges.get(k).copied()).unwrap_or((k as i32 * 7_919 - 40_000) * scale)
+    };
+    for (rows, width) in [(9usize, 1usize), (5, 6), (3, 7)] {
+        let n = rows * width;
+        let xv: Vec<i32> = (0..n).map(|k| at(k, 1_001)).collect();
+        let x = gpu.up_i32(&xv);
+        let int = |buf: u32, rows: usize, width: usize| {
+            Tensor::new(buf, rows as u32, width as u32, Dtype::I32)
+        };
+        for (y_rows, y_width) in [(rows, width), (1, width), (rows, 1), (1, 1)] {
+            let yv: Vec<i32> = (0..y_rows * y_width).map(|k| at(k + 2, -13)).collect();
+            let y = gpu.up_i32(&yv);
+            for (code, op) in ops {
+                let want: Vec<i32> = (0..n)
+                    .map(|k| {
+                        let row = if y_rows == 1 { 0 } else { k / width };
+                        let col = if y_width == 1 { 0 } else { k % width };
+                        op(xv[k], yv[row * y_width + col])
+                    })
+                    .collect();
+                let fires = |gpu: &mut Gpu, x: u32, z: u32| {
+                    gpu.run(|k| {
+                        let (yr, yw) = (y_rows as u32, y_width as u32);
+                        let (xt, yt) = (int(x, rows, width), int(y, y_rows, y_width));
+                        let (r, w, z) = (rows as u32, width as u32, int(z, rows, width));
+                        binary_broadcast(k, code, xt, r, w, false, yt, yr, yw, false, z)
+                    });
+                    let got = gpu.down_u32(z, n);
+                    got.into_iter().map(|v| v as i32).collect::<Vec<_>>()
+                };
+                let shape = format!("op {code}, {rows} x {width} by {y_rows} x {y_width}");
+                let z = gpu.up_i32(&vec![7; n]);
+                assert_eq!(fires(&mut gpu, x, z), want, "{shape}");
+                let own = gpu.up_i32(&xv);
+                assert_eq!(fires(&mut gpu, own, own), want, "{shape}, in place");
+            }
+        }
+        let z = gpu.up_i32(&vec![7; n]);
+        gpu.run(|k| {
+            let (r, w, xt) = (rows as u32, width as u32, int(x, rows, width));
+            binary_broadcast(k, 1, xt, r, w, false, xt, r, w, false, int(z, rows, width))
+        });
+        assert_eq!(gpu.down_u32(z, n), vec![0; n], "a floor of zeros");
+    }
+}
