@@ -1,5 +1,6 @@
 extern crate self as poem_ir;
 
+pub mod arms;
 pub mod canon;
 pub mod check;
 pub mod cover;

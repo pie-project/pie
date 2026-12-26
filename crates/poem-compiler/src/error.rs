@@ -1,4 +1,4 @@
-use poem_ir::{ClassFault, Trace, ValueId};
+use poem_ir::{ClassFault, Operands as _, Trace, ValueId};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Error {
@@ -36,6 +36,18 @@ pub enum Error {
         kind: Share,
         holds: ValueId,
         shares: ValueId,
+    },
+    #[error(
+        "{reader} reads v{} after node {node} ({op}) wrote v{} over its rows, {how}: the plan \
+         lays both in one column", .value.0, .over.0
+    )]
+    Overwritten {
+        value: ValueId,
+        reader: String,
+        over: ValueId,
+        node: u32,
+        op: &'static str,
+        how: &'static str,
     },
     #[error(
         "merge v{} lands arm v{} in place, and node {} writes v{} into that \
@@ -199,5 +211,31 @@ fn rule(kind: &Share) -> &'static str {
     match kind {
         Share::InPlace => "the op writes through it in place",
         Share::MergeArm => "it is an arm of that merge",
+    }
+}
+
+impl Error {
+    /// The refusal of a plan that has `read` read what another value was
+    /// written over.
+    pub(crate) fn overwritten(
+        trace: &poem_ir::Trace,
+        read: &crate::overwrite::Overwritten,
+    ) -> Error {
+        use crate::overwrite::Reader;
+        let name = |node: u32| trace.nodes[node as usize].op.name();
+        Error::Overwritten {
+            value: read.value,
+            reader: match &read.by {
+                Reader::Node(node) => format!("node {node} ({})", name(*node)),
+                Reader::Output(output) => format!("output `{output}`"),
+            },
+            over: read.over,
+            node: read.node,
+            op: name(read.node),
+            how: match read.in_place {
+                true => "in place",
+                false => "landing in the rows they share",
+            },
+        }
     }
 }
