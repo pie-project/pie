@@ -126,3 +126,70 @@ fn a_row_with_no_gain_and_a_grouped_row_answer_the_host() {
     assert_close(&b.read_f32(plain), &host(group, &|c| ws[c]), 1e-2, 1e-2);
     assert_close(&b.read_f32(one), &host(group, &|c| 1.0 + ws[c]), 1e-2, 1e-2);
 }
+
+/// Rows held in f32 or f16 run as the half rows do: the norms' and the
+/// biases' answer is the host's, to their own element.
+#[test]
+fn a_row_of_another_float_answers_the_host() {
+    use backend_xla::lower::stablehlo::hlo::f16_bits;
+    use dtype::Dtype::{F16, F32};
+    let (rows, width) = (5u32, 96u32);
+    let n = (rows * width) as usize;
+    let [xs, ys] = [21, 22].map(|seed| data(n, seed));
+    let [ws, bs] = [23, 24].map(|seed| data(width as usize, seed));
+    let mut b = Bench::new();
+    let [x, y] = [&xs, &ys].map(|v| b.f32(rows, width, v));
+    let [w, bias] = [&ws, &bs].map(|v| b.f32(1, width, v));
+    let halves = xs.iter().flat_map(|&v| f16_bits(v).to_le_bytes()).collect();
+    let half = b.raw(F16, rows, width, halves);
+    let half_out = b.zeros(F16, rows, width);
+    let [sum, standard, normed, biased] = [(); 4].map(|()| b.zeros(F32, rows, width));
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let [x, y, w, bias, half] = [
+                    l.read(x)?,
+                    l.read(y)?,
+                    l.read(w)?,
+                    l.read(bias)?,
+                    l.read(half)?,
+                ];
+                let v = norm::residual_add(l.f(), x, y)?;
+                l.land(sum, v)?;
+                let v = norm::standardize(l.f(), bias, w, x)?;
+                l.land(standard, v)?;
+                let v = norm::rmsnorm(l.f(), x, w, 1e-6)?;
+                l.land(normed, v)?;
+                let v = norm::add_bias(l.f(), bias, half)?;
+                l.land(half_out, v)
+            })?;
+            backend_xla::lower::lower(ctx, |l| {
+                let v = l.read(half_out)?.f32(l.f());
+                l.land(biased, v)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let col = |i: usize| i % width as usize;
+    let host = |at: &dyn Fn(usize) -> f32| (0..n).map(at).collect::<Vec<f32>>();
+    assert_close(&b.read_f32(sum), &host(&|i| xs[i] + ys[i]), 1e-6, 1e-6);
+    let want = host(&|i| (xs[i] - bs[col(i)]) * ws[col(i)]);
+    assert_close(&b.read_f32(standard), &want, 1e-6, 1e-6);
+    let want: Vec<f32> = (xs.chunks(width as usize))
+        .flat_map(|row| {
+            let mean = row.iter().map(|v| v * v).sum::<f32>() / width as f32;
+            let inv = 1.0 / (mean + 1e-6).sqrt();
+            row.iter().zip(&ws).map(move |(v, w)| v * inv * w)
+        })
+        .collect();
+    assert_close(&b.read_f32(normed), &want, 1e-5, 1e-5);
+    // (a half holds eleven bits: far past bf16's eight)
+    assert_close(
+        &b.read_f32(biased),
+        &host(&|i| xs[i] + bs[col(i)]),
+        1e-3,
+        1e-3,
+    );
+}
