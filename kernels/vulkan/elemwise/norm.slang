@@ -118,13 +118,22 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
 // A gated RMS norm over f32 rows, one workgroup a `vd`-wide head:
 // `y = x / rms(x) * w * gate(z)`, the gate `z * sigmoid(z)` (SiLU) or, with
-// `PIE_SIGMOID`, `sigmoid(z)`. The rows and the weight are f32, the gate and
-// the landing bf16 two a word, so a head is an even number wide.
+// `PIE_SIGMOID`, `sigmoid(z)`; with `PIE_UNSCALED` no weight `w`. The rows
+// and the weight are f32, the gate and the landing bf16 two a word, so a head
+// is an even number wide.
 
 [[vk::binding(0)]] StructuredBuffer<float> x;
 [[vk::binding(1)]] StructuredBuffer<uint> z;
+#if defined(PIE_UNSCALED)
+[[vk::binding(2)]] RWStructuredBuffer<uint> y;
+#define PIE_PARAMS_AT 3
+#define WEIGHT(i) 1.0
+#else
 [[vk::binding(2)]] StructuredBuffer<float> w;
 [[vk::binding(3)]] RWStructuredBuffer<uint> y;
+#define PIE_PARAMS_AT 4
+#define WEIGHT(i) w[i]
+#endif
 
 struct Params {
     float eps;
@@ -135,7 +144,7 @@ struct Params {
     // once whatever window a fire cuts): the fire's data.
     uint first;
 };
-PIE_PARAMS_FIRED(4, Params, params);
+PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 
 float gate(float zr) {
     float e = 1.0 / (1.0 + exp(-abs(zr)));
@@ -161,8 +170,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     float inv = pie_inv_rms(acc, lid, vd, params.eps);
     for (uint i = 2u * lid; i < vd; i += 2u * uint(PIE_GROUP_X)) {
         uint word = z[(base + i) >> 1];
-        float lo = (x[base + i] * inv) * w[i] * gate(bf16_to_f32(word & 0xffffu));
-        float hi = (x[base + i + 1u] * inv) * w[i + 1u] * gate(bf16_to_f32(word >> 16));
+        float lo = (x[base + i] * inv) * WEIGHT(i) * gate(bf16_to_f32(word & 0xffffu));
+        float hi = (x[base + i + 1u] * inv) * WEIGHT(i + 1u) * gate(bf16_to_f32(word >> 16));
         y[(base + i) >> 1] = pack_bf16(lo, hi);
     }
 }
@@ -353,6 +362,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate elemwise_norm_rms_unscaled_bf16 PIE_RMS=1 PIE_GROUP_X=256 N_READS=4 PIE_UNSCALED=1
 // pie:instantiate elemwise_norm_gated_rms_bf16 PIE_GATED_RMS=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_norm_gated_rms_sigmoid_bf16 PIE_GATED_RMS=1 PIE_GROUP_X=256 PIE_SIGMOID=1
+// pie:instantiate elemwise_norm_gated_rms_unscaled_bf16 PIE_GATED_RMS=1 PIE_GROUP_X=256 PIE_UNSCALED=1
+// pie:instantiate elemwise_norm_gated_rms_unscaled_sigmoid_bf16 PIE_GATED_RMS=1 PIE_GROUP_X=256 PIE_UNSCALED=1 PIE_SIGMOID=1
 // pie:instantiate elemwise_norm_layernorm_bf16 PIE_LAYERNORM=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_norm_layernorm_unscaled_bf16 PIE_LAYERNORM=1 PIE_GROUP_X=256 PIE_UNSCALED=1
 // pie:instantiate elemwise_norm_layernorm_unscaled_f32 PIE_LAYERNORM=1 PIE_GROUP_X=256 PIE_UNSCALED=1 PIE_ACT_F32=1

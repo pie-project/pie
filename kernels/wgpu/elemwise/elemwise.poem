@@ -882,23 +882,25 @@ kernel(
 )
 
 def _wgpu_rmsnorm_gated_bf16(call, dev):
-    if not _wgpu_ok(dev, 4, 1024) or not call.has("weight"):
+    if not _wgpu_ok(dev, 4, 1024):
         return None
-    if call.dtype("x") != dtype.f32 or call.dtype("weight") != dtype.f32:
+    weighted = call.has("weight")
+    if call.dtype("x") != dtype.f32 or (weighted and call.dtype("weight") != dtype.f32):
         return None
     w = call.cols("x")
     vd = call.attr("head_dim", w)
     if vd <= 0 or w % vd != 0 or vd % 2 != 0:
         return None
     heads = w // vd
-    entry = "elemwise_norm_gated_rms_sigmoid_bf16" if call.attr("act", "silu") == "sigmoid" else "elemwise_norm_gated_rms_bf16"
+    entry = "elemwise_norm_gated_rms" + ("" if weighted else "_unscaled")
+    entry += "_sigmoid_bf16" if call.attr("act", "silu") == "sigmoid" else "_bf16"
     return launch(
         source = "elemwise/norm.slang",
         entry = entry,
         grid = [call.bucket_rows * heads, 1, 1],
         block = [256, 1, 1],
         smem = 1024,
-        args = [IN("x"), IN("gate"), IN("weight", offset = False), OUT("y"), call.attr("eps", 1e-5), vd, heads, WINDOW],
+        args = [IN("x"), IN("gate")] + ([IN("weight", offset = False)] if weighted else []) + [OUT("y"), call.attr("eps", 1e-5), vd, heads, WINDOW],
     )
 
 kernel(

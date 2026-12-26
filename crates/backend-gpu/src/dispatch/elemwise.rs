@@ -1039,11 +1039,7 @@ impl<B: GpuApi> Run<'_, B> {
         &self,
         m: &poem_ir::RmsnormGatedMatch,
     ) -> Result<(), crate::kernels_slang::Error> {
-        let Some(weight) = m.weight else {
-            return Err(crate::kernels_slang::Error::Unsupported {
-                op: "elemwise.rmsnorm_gated",
-            });
-        };
+        let weight = m.weight.map(|weight| self.tensor(weight));
         let x = self.attended(m.x);
         if matches!(m.act, poem_ir::GateActivation::Sigmoid)
             && x.dtype == poem_ir::Dtype::F32
@@ -1054,7 +1050,7 @@ impl<B: GpuApi> Run<'_, B> {
                 self.ctx,
                 x,
                 self.attended(m.gate),
-                self.tensor(weight),
+                weight,
                 x.width / m.head_dim,
                 m.eps,
                 self.attended(m.y),
@@ -1065,7 +1061,7 @@ impl<B: GpuApi> Run<'_, B> {
             self.ctx,
             x,
             self.attended(m.gate),
-            self.tensor(weight),
+            weight,
             m.head_dim,
             m.eps,
             matches!(m.act, poem_ir::GateActivation::Sigmoid),
