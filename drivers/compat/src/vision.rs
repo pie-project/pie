@@ -489,6 +489,25 @@ impl Vision {
         )
     }
 
+    /// Hy4.1's: 16-pixel patches in 2 x 2 blocks, each row of blocks closed
+    /// by one more of the pad.
+    #[must_use]
+    pub fn hunyuan4() -> Vision {
+        Vision::marked(
+            Frame::Smart {
+                factor: 32,
+                min_pixels: 4096,
+                max_pixels: 4_194_304,
+                min_side: None,
+            },
+            (
+                "<｜hy_image▁start:opensource｜>",
+                "<｜hy_image▁pad:opensource｜>",
+                "<｜hy_image▁end:opensource｜>",
+            ),
+        )
+    }
+
     /// Inkling 2's: as it is, on a canvas of whole 40-pixel blocks, a token
     /// each, at its top left; its tower reads a class row.
     #[must_use]

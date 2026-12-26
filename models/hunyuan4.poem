@@ -11,18 +11,19 @@
 # heads of their own, the rest rank keys pooled four tokens each; its experts
 # run in a latent width, a norm closes each sublayer, and Engram memories, rows
 # hashed from the last tokens' n-grams, are added to the streams ahead of
-# four layers. Its weights state
+# four layers; its vision tower, a SigLIP2 ViT (`c.vision`), is the part
+# `vision`, a picture's rows turned by three axes. Its weights state
 # no dtype: the deployment's precisions hold them. Its latent rows and index
 # keys are kept at the deployment's kv dtype, under an e4m3 kv the latent as
 # vLLM's fp8 rows and the index keys bf16. Groups: the projections and the
 # shared and dense MLPs (`proj`); the tables, the latent up-projection, the
 # attention gate and the indexer's weights (`dense`); the routed experts
 # (`experts`) and the draft head's (`draft_experts`); Engram's tables
-# (`table`); the router (`router`)
+# (`table`); the router (`router`), the tower (`tower`)
 # and the draft head's input projections (`fusion`), always at the compute
 # dtype.
 
-load("./lib/attn.poem", "attend_mla", "index_rope")
+load("./lib/attn.poem", "attend_mla", "axes_rope", "index_rope", "pair_axes", "rope_pictured")
 load("./lib/drafters.poem", "mtp")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "ple_gate", "residual_add")
 load(
@@ -191,6 +192,29 @@ def indexer(c, keys):
 
     return module(s, forward)
 
+def rows_seen(c, axes, starts, inputs):
+    """Where the rows of a model that takes pictures stand, a picture's three
+    positions a row moving those behind it back from their slots: `slots`,
+    each row's in its lane's keys; `starts`, the `(t, h, w)` its key group's
+    first token turns by, `start` its `t`, `apart` where the three differ."""
+    positions = inputs.positions()
+    # A lane's last row knows its slot, and the lane's rows lie alike far
+    # from theirs.
+    behind = iota_like(positions, 1) * 0.0 + inputs.picture_ends().cast(dtype.f32) - positions.cast(dtype.f32)
+    last = ops.gather.segment_pool(ops.gather.pack_rows(behind, inputs.row_permutation()), inputs.lane_indptr(), "last")
+    slots = (positions.cast(dtype.f32) + ops.gather.rows(last, inputs.request_of_token())).cast(dtype.i32)
+    # Each position in digits a bf16 state holds exactly, taken as the
+    # group's first row of the window left them.
+    at = inputs.mrope_positions().cast(dtype.f32)
+    base = 128.0
+    low, rest = at % base, (at * (1.0 / base)).floor()
+    digits = ops.gather.concat_cols([low, rest % base, (rest * (1.0 / base)).floor()]).cast(dtype.bf16)
+    held = ops.ssm.short_conv(digits, starts.taps, inputs.state(starts.state), c.index_ratio)
+    low, mid, high = ops.gather.split_cols(held.cast(dtype.f32) - digits.cast(dtype.f32), [3, 3, 3])
+    first = (high * base + mid) * base + low
+    t, h, w = ops.gather.split_cols(first, [1, 1, 1])
+    return struct(axes = axes, slots = slots, starts = first, start = t.cast(dtype.i32), apart = (t.ne(h) + t.ne(w)).min(1.0))
+
 def pooled_indexer(c, keys):
     """Lightning indexer over keys pooled `index_ratio` tokens each, a gate a
     channel weighing them: the tokens of the groups it ranks first, and of the
@@ -209,17 +233,26 @@ def pooled_indexer(c, keys):
         keys = keys,
     )
 
-    def forward(s, x, q_a, inputs, positions):
+    def forward(s, x, q_a, inputs, positions, seen = None):
         cached = inputs.kv(s.keys)
         write_page = inputs.write_page(s.keys)
         write_offset = inputs.write_offset(s.keys)
+        slots = seen.slots if seen != None else positions
         k = s.k_norm(s.wk(x))
         ops.attn.pool_state_write(s.value(k), s.gate(k), cached, write_page, write_offset, hd, c.index_ratio)
-        bpos, breq, first = ops.attn.pool_boundary(positions, inputs.row_valid(), c.index_ratio)
+        bpos, breq, first = ops.attn.pool_boundary(slots, inputs.row_valid(), c.index_ratio)
         pooled = s.pooled_norm(ops.attn.pool_gather(bpos, breq, cached, s.ape, hd, c.index_ratio, dtype.bf16))
-        pooled = ops.elemwise.rope(pooled, first, hd, c.theta, turn)
+        if seen == None:
+            pooled = ops.elemwise.rope(pooled, first, hd, c.theta, turn)
+        else:
+            apart = axes_rope(pooled, seen.starts, 1, hd, hd - c.qk_rope_head_dim, c.theta, seen.axes)
+            pooled = seen.apart.select(apart, ops.elemwise.rope(pooled, seen.start, hd, c.theta, turn))
         ops.attn.pool_kv_append(pooled, bpos, breq, cached, write_page, write_offset)
-        q = ops.elemwise.rope(s.wq_b(q_a), positions, hd, c.theta, turn)
+        q = rope_pictured(
+            s.wq_b(q_a), inputs, positions, c.index_heads, hd, hd - c.qk_rope_head_dim, c.theta,
+            seen.axes if seen != None else None,
+            lambda q, at: ops.elemwise.rope(q, at, hd, c.theta, turn),
+        )
         # The row's own group is always read, closed or not, and the budget's
         # other groups are the first of those before it: the first `groups` of
         # all the closed ones where its own is among them, else one fewer and
@@ -227,7 +260,7 @@ def pooled_indexer(c, keys):
         groups, ratio = c.index_top_k // c.index_ratio, c.index_ratio
         weights = s.weights_proj(x)
         ranked = lambda n: ops.attn.index_topk(q, weights, cached, c.index_heads, hd, n, ratio, "pooled").cast(dtype.f32)
-        at = positions.cast(dtype.f32)
+        at = slots.cast(dtype.f32)
         own = (at * (1.0 / ratio)).floor()
         first = ranked(groups)
         held = first.eq(own).max_row()
@@ -266,7 +299,11 @@ def attention(c, kv, ix = None, adapted = False, window = None):
     )
     turn = rotary.last(rope_dim, interleaved = True) if c.interleaved else rotary.partial(rope_dim)
 
-    def forward(s, x, inputs, positions, selection = None, prefill_only = False):
+    def turned(x, inputs, positions, heads, seen):
+        text = lambda x, at: ops.elemwise.rope(x, at, rope_dim, c.theta, turn)
+        return rope_pictured(x, inputs, positions, heads, rope_dim, 0, c.theta, seen.axes if seen != None else None, text)
+
+    def forward(s, x, inputs, positions, selection = None, prefill_only = False, seen = None):
         pages = inputs.kv(s.kv)
         write_page = inputs.write_page(s.kv)
         write_offset = inputs.write_offset(s.kv)
@@ -276,7 +313,7 @@ def attention(c, kv, ix = None, adapted = False, window = None):
         kv_a = s.kv_a_proj(x)
 
         if s.indexer != None:
-            selection = s.indexer(x, q_a, inputs, positions)
+            selection = s.indexer(x, q_a, inputs, positions, **({"seen": seen} if seen != None else {}))
         elif window != None:
             selection = None
         elif selection == None:
@@ -284,11 +321,11 @@ def attention(c, kv, ix = None, adapted = False, window = None):
 
         kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, c.kv_lora_rank)
         kv_c = s.kv_a_norm(kv_c_raw)
-        k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, turn)
+        k_pe = turned(k_pe_raw, inputs, positions, 1, seen)
         ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
 
         q_nope, q_pe = ops.attn.mla_split_q_b(q_b, c.heads, c.qk_nope_head_dim, rope_dim)
-        q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, turn)
+        q_pe = turned(q_pe, inputs, positions, c.heads, seen)
         q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
 
         # The picked keys, the sinks folded in once over both kinds of lane.
@@ -402,7 +439,7 @@ def engram_memory(c, l):
         ids_state = state([c.engram_ngram - 1], dtype.i32),
     )
 
-    def forward(s, streams, ids, inputs, token_map):
+    def forward(s, streams, ids, inputs, token_map, pictured = None):
         grams = ops.gather.ngram_ids(
             ids,
             inputs.state(s.ids_state),
@@ -420,7 +457,9 @@ def engram_memory(c, l):
         value = rmsnorm_no_scale(s.value(e), c.hidden, F32_EPS).cast(dtype.f32) * s.gamma
         gated = ple_gate(key, query, value, c.streams)
         scaled = value.gather_cols(iota_like(streams, c.streams * c.hidden) % c.hidden) * s.scales
-        return (streams.cast(dtype.f32) + gated + scaled).cast(streams.dtype)
+        out = (streams.cast(dtype.f32) + gated + scaled).cast(streams.dtype)
+        # A picture's rows remember nothing.
+        return pictured.select(streams, out) if pictured != None else out
 
     return module(s, forward)
 
@@ -447,13 +486,13 @@ def decoder_layer(l, c, kv, keys):
         mlp = mlp,
     )
 
-    def forward(s, carried, inputs, positions, token_map = None):
+    def forward(s, carried, inputs, positions, token_map = None, seen = None, pictured = None):
         streams, selection = carried
         if s.engram != None:
-            streams = s.engram(streams, inputs.tokens(), inputs, token_map)
+            streams = s.engram(streams, inputs.tokens(), inputs, token_map, pictured)
         x, post_mix, comb_mix = s.attn_mix(streams)
         x = s.attn_norm(x)
-        o, selection = s.attn(x, inputs, positions, selection)
+        o, selection = s.attn(x, inputs, positions, selection, seen = seen)
         streams = hc_fold(o, streams, post_mix, comb_mix)
 
         x, post_mix, comb_mix = s.mlp_mix(streams)
@@ -479,6 +518,88 @@ def mtp_drafter(c, kv, keys):
         group = "fusion",
     )
 
+def vision_block(v):
+    """A pre-norm ViT block; its patches turn by nothing."""
+    th = v.hidden
+    hd = th // v.heads
+    s = struct(
+        norm1 = layernorm(th, eps = v.eps),
+        q_proj = linear(th, th, bias = True, group = "tower"),
+        k_proj = linear(th, th, bias = True, group = "tower"),
+        v_proj = linear(th, th, bias = True, group = "tower"),
+        o_proj = linear(th, th, bias = True, group = "tower"),
+        norm2 = layernorm(th, eps = v.eps),
+        fc1 = linear(th, v.inter, bias = True, group = "tower"),
+        fc2 = linear(v.inter, th, bias = True, group = "tower"),
+    )
+
+    def forward(s, y, segments):
+        n = s.norm1(y)
+        o = ops.attn.dense(s.q_proj(n), s.k_proj(n), s.v_proj(n), segments, hd, f32(1.0 / f32(sqrt(hd))))
+        y = residual_add(s.o_proj(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+    return module(s, forward)
+
+def table_taps(grid, grids, segments, side):
+    """The bilinear taps of each patch into a `side` x `side` table read at
+    `(size + 0.1) / side` of its size, as the release states the scale: the
+    patches' centres lie a little off the grid's."""
+    _, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+    # Each still's sides, off where a table finer than any still is tapped.
+    fine = 1024.0
+    ids, weights = ops.gather.grid_taps(grid, grids, segments, "centered", int(fine))
+    first, _ = ops.gather.split_cols(ids.cast(dtype.f32), [1, 3])
+    _, w01, w10, w11 = ops.gather.split_cols(weights, [1, 1, 1, 1])
+    tapped_row = (first * (1.0 / fine)).floor()
+
+    def taps(at, tapped):
+        size = ((at + 0.5) * fine / (tapped + 0.5) + 0.5).floor()
+        src = ((at + 0.5) * float(side) / (size + 0.1) - 0.5).max(0.0).min(float(side - 1))
+        low = src.floor()
+        return low, (low + 1.0).min(float(side - 1)), src - low
+
+    y0, y1, fy = taps(row, tapped_row + w10 + w11)
+    x0, x1, fx = taps(col, first - tapped_row * fine + w01 + w11)
+    gy, gx = fy * -1.0 + 1.0, fx * -1.0 + 1.0
+    at = ops.gather.concat_cols([y * float(side) + x for y in [y0, y1] for x in [x0, x1]])
+    return at.cast(dtype.i32), ops.gather.concat_cols([gy * gx, gy * fx, fy * gx, fy * fx])
+
+def vision_tower(v, out):
+    """SigLIP2's ViT, its patches merged two by two to the trunk's width; the
+    row that closes each row of a still's blocks its `newline`."""
+    th = v.hidden
+    patch_width = 3 * v.patch * v.patch
+    merged = v.merge * v.merge * th
+    s = struct(
+        patch_embed = linear(patch_width, th, bias = True, group = "tower"),
+        pos_embed = weight([v.grid_side * v.grid_side, th]),
+        blocks = [vision_block(v) for _ in range(v.depth)],
+        norm = rmsnorm(th, eps = v.eps),
+        fc1 = linear(merged, merged, bias = True, group = "tower"),
+        fc2 = linear(merged, out, bias = True, group = "tower"),
+        newline = weight([out]),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(patch_width), HALF, HALF, "chw", 1)
+        segments = inputs.patch_segments()
+        ids, weights = table_taps(inputs.patch_positions(), inputs.image_grids(), segments, v.grid_side)
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, v.grid_side * v.grid_side), s.patch_embed(x))
+        for b in s.blocks:
+            y = b(y, segments)
+        y = ops.gather.merge_rows(s.norm(y), v.merge)
+        return s.fc2(ops.elemwise.gelu(s.fc1(y), False))
+
+    return module(s, forward)
+
+HALF = [0.5, 0.5, 0.5]
+
+def image(v):
+    """How a still is cut: into 16x16 patches in 2x2 blocks, a token each and
+    one more after each row of them, all placed by M-RoPE."""
+    return media.image(patch = v.patch, block = v.merge, mrope = True, mean = HALF, std = HALF, row_end = 1)
+
 # The weights and forward of Hy4.
 
 def hunyuan4(c):
@@ -502,16 +623,31 @@ def hunyuan4(c):
         mtp = mtp_drafter(c, latent(), index_keys()) if drafts else None,
         # Each token's id among those whose text reads alike: Engram hashes it.
         token_map = weight([c.vocab], dtype.i64) if remembers else None,
+        tower = vision_tower(c.vision, c.hidden) if c.vision != None else None,
+        # The positions of the last tokens, as a pooled key's group begins.
+        starts = struct(
+            taps = weight([9, c.index_ratio]),
+            state = state([c.index_ratio, 9], dtype.bf16),
+        ) if c.vision != None else None,
         tokenizer = getattr(c, "tokenizer", TOKENIZER),
     )
 
     def forward(s, inputs):
         positions = inputs.positions()
-        streams = hc_expand(s.embed(inputs.tokens()), c.streams)
+        # The tower runs ahead of the trunk that reads its rows.
+        towered = s.tower(inputs) if s.tower != None else None
+        y = s.embed(inputs.tokens())
+        seen, pictured = None, None
+        if towered != None:
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), y.on(fact.media)).everywhere()
+            y = inputs.image_marks().cast(dtype.f32).eq(1.0).select(s.tower.newline, y)
+            pictured = inputs.tokens().cast(dtype.f32).eq(float(c.image_token))
+            seen = rows_seen(c, pair_axes(c.mrope_sections), s.starts, inputs)
+        streams = hc_expand(y, c.streams)
 
         carried = (streams, None)
         for layer in s.layers:
-            carried = layer(carried, inputs, positions, s.token_map)
+            carried = layer(carried, inputs, positions, s.token_map, seen, pictured)
         streams, _ = carried
 
         y = s.hc_head(streams)
@@ -533,6 +669,8 @@ def hunyuan4(c):
         laid = {"router": held}
         if remembers:
             laid["table"] = held
+        if c.vision != None:
+            laid["tower"] = held
         if drafts:
             laid["fusion"] = held
         if target == dtype.mxfp8:
@@ -546,9 +684,12 @@ def hunyuan4(c):
         s,
         forward,
         drafting = ["mtp"],
-        parts = {"mtp": "mtp"} if drafts else {},
+        parts = dict({"mtp": "mtp"} if drafts else {}, **({"vision": "tower"} if c.vision != None else {})),
+        media = {"vision": image(c.vision)} if c.vision != None else {},
         precisions = precisions,
-        meta = published(c, {"draft": {"depth": 1}} if drafts else {}),
+        # Whether it takes pictures: a program built without its tower takes
+        # none.
+        meta = published(c, dict({"draft": {"depth": 1}} if drafts else {}, vision = c.vision != None)),
         # Over MXFP8, e4m3 activations in blocks of 32, as the FP8 release's config
         # states.
         acts = [dtype.mxfp8a8g32],
@@ -593,12 +734,13 @@ SIZES = {
         interleaved = False,
         closes = False,
         engram_layers = None,
+        vision = None,
     ),
     # Tencent Hy4.1-flash (tencent/Hy4.1-flash): 42 layers, the first, the
     # second and every fourth after it over the whole context, the others over
     # 512 rows; one dense layer, then 512 experts of a 1536-wide latent,
-    # sixteen a token; Engram memories ahead of four. Its tower and its draft
-    # layers are not read.
+    # sixteen a token; Engram memories ahead of four. Its draft layers are not
+    # read.
     "v4p1_flash": struct(
         drafters = [],
         layers = 42,
@@ -642,6 +784,18 @@ SIZES = {
         engram_base_vocab = 10312000,
         engram_compressed_vocab = 92620,
         engram_pad = 120002,
+        mrope_sections = [12, 10, 10],
+        image_token = 120120,
+        vision = struct(
+            depth = 27,
+            hidden = 1152,
+            heads = 16,
+            inter = 4304,
+            patch = 16,
+            merge = 2,
+            grid_side = 128,
+            eps = 1e-5,
+        ),
     ),
 }
 
@@ -649,7 +803,7 @@ SIZES = {
 # (`generation_config.json`).
 SAMPLING = {"temperature": 0.9}
 
-def config(size = "preview", drafter = None, layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "preview", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
@@ -657,13 +811,16 @@ def config(size = "preview", drafter = None, layers = None, experts = None, kv_d
     c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, **stated)
     if drafter != None and drafter not in c.drafters:
         fail("Hy4 `{}` drafts by {}, not `{}`".format(size, c.drafters, drafter))
+    if not vision:
+        c = amended(c, vision = None)
     return amended(c, drafters = [drafter] if drafter != None else [])
 
-def model(size = "preview", drafter = None, layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "preview", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
     """Hy4 of the size `size` names (`SIZES`), with its MTP draft head where
     `drafter` names it (`"mtp"`), none where it names none; `layers` deep
     and `experts` routed experts wide where they are given (a miniature
     reading its checkpoint's first layers and experts: `size = "preview",
-    layers = 6, experts = 16`); its latent rows at the dtype `kv_dtype`
+    layers = 6, experts = 16`), with the tower of a size that has one unless
+    `vision` is false; its latent rows at the dtype `kv_dtype`
     names (`"e4m3"`), the deployment's where none."""
-    return hunyuan4(config(size = size, drafter = drafter, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))
+    return hunyuan4(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, **overrides))

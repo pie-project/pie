@@ -2,11 +2,15 @@
 //! `<｜hy_start…｜>{role}<｜hy_middle…｜>…<｜hy_end…｜>`, a system turn always,
 //! which holds the tools and says whether to think, each past assistant turn
 //! with a thinking block, a call as its name and then its arguments' keys
-//! and values, and a turn's results in one `tool` turn.
+//! and values, and a turn's results in one `tool` turn. A model whose meta
+//! states `vision` (Hy4.1) takes pictures in a user's message and a tool's
+//! result; its route's `args` may turn them off (`vision = false`).
 
-use crate::{ChatRequest, Message, Role, Thinking, ToolCall};
+use crate::args::Args;
+use crate::vision::Vision;
+use crate::{ChatRequest, Message, Part, Role, Thinking, ToolCall};
 use inferlet::demux::{CallList, Opens, TurnCalls};
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Pieces, Span};
 use serde_json::{Map, Value};
 
 /// The literals of the tokens that end the model's turn (the release's
@@ -31,23 +35,6 @@ const VALUE_END: &str = "</arg_value:opensource>";
 const TOOLS_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
 const TOOLS_TAIL: &str = "\n</tools>\n\nFor function call returns, you should first print <tool_calls:opensource>\nFor each function call, you should return object like:\n<tool_call:opensource>{function-name}<arg_key:opensource>{arg-key-1}</arg_key:opensource><arg_value:opensource>{arg-value-1}</arg_value:opensource><arg_key:opensource>{arg-key-2}</arg_key:opensource><arg_value:opensource>{arg-value-2}</arg_value:opensource>...</tool_call:opensource>\nAt the end of function call returns, you should print </tool_calls:opensource>";
 
-/// Refuses what a route states in `args`: this driver reads
-/// nothing there, its releases all writing one template.
-pub fn check_args(args: &Value) -> Result<(), String> {
-    match args {
-        Value::Null => Ok(()),
-        Value::Object(args) => match args.keys().next() {
-            None => Ok(()),
-            Some(key) => Err(format!(
-                "the Hunyuan driver reads nothing from `args`, not `{key}`"
-            )),
-        },
-        other => Err(format!(
-            "the Hunyuan driver's `args` is a table, not {other}"
-        )),
-    }
-}
-
 /// Whether the template writes a cue: it writes none past an assistant's
 /// message.
 fn cues(req: &ChatRequest) -> bool {
@@ -61,10 +48,16 @@ pub fn cue_opens(req: &ChatRequest) -> bool {
     req.thinking != Thinking::Disabled && cues(req)
 }
 
-/// The conversation and the cue.
-pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
-    if req.messages.iter().any(|m| !m.images.is_empty()) {
-        return Err("the Hunyuan driver serves language models, which take no pictures".into());
+/// The tokens a picture's encoded bytes stand as, asked for as it is written.
+pub type See<'a> = dyn FnMut(&[u8]) -> Result<Span, String> + 'a;
+
+/// The conversation and the cue, each picture as `see` gives it, asked for
+/// in the order they stand in the prompt.
+pub fn write(req: &ChatRequest, see: &mut See<'_>) -> Result<Pieces, String> {
+    let unseen =
+        |m: &Message| !m.images.is_empty() && matches!(m.role, Role::System | Role::Assistant);
+    if req.messages.iter().any(unseen) {
+        return Err("this model takes pictures in a user's message or a tool's result".into());
     }
     let off = req.thinking == Thinking::Disabled;
     let mut p = Pieces::new();
@@ -95,7 +88,7 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
             }
             Role::User => {
                 turn(&mut p, "user");
-                p.data(&m.content);
+                content(&mut p, m, see)?;
             }
             Role::Assistant => {
                 turn(&mut p, "assistant");
@@ -117,9 +110,9 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
                     None => &[],
                 };
                 for m in in_call_order(&run, called) {
-                    p.control("<tool_response:opensource>")
-                        .data(&m.content)
-                        .control("</tool_response:opensource>");
+                    p.control("<tool_response:opensource>");
+                    content(&mut p, m, see)?;
+                    p.control("</tool_response:opensource>");
                 }
                 at += run.len() - 1;
             }
@@ -135,6 +128,22 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
         }
     }
     Ok(p)
+}
+
+/// A message's texts and pictures, in the order it holds them.
+fn content(p: &mut Pieces, m: &Message, see: &mut See<'_>) -> Result<(), String> {
+    if m.images.is_empty() {
+        p.data(&m.content);
+        return Ok(());
+    }
+    for part in &m.parts {
+        match part {
+            Part::Text(text) => p.data(text),
+            Part::Image(i) => p.span(see(&m.images[*i])?),
+            Part::Audio(_) => p,
+        };
+    }
+    Ok(())
 }
 
 fn turn(p: &mut Pieces, role: &str) {
@@ -358,15 +367,29 @@ fn tojson(value: &Value) -> String {
 }
 
 /// The release's one template, as a [`crate::tagged`] driver serves it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Template;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Template {
+    /// How the model reads a picture, where it takes any.
+    pub vision: Option<Vision>,
+}
 
 impl crate::tagged::Family for Template {
     const DRIVER: &'static str = "Hunyuan";
     const STOPS: &'static [&'static str] = &STOPS;
+    const PICTURED: bool = true;
 
-    fn stated(_model: &Value, args: &Value) -> Result<Self, String> {
-        check_args(args).map(|()| Self)
+    fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("Hunyuan", model, args)?;
+        let sees = args.model_flag("vision")?.unwrap_or(false);
+        let mut vision = sees;
+        args.flag("vision", &mut vision)?;
+        args.finish()?;
+        if vision && !sees {
+            return Err("`args.vision` may only turn off pictures the model takes, and this model takes none".into());
+        }
+        Ok(Self {
+            vision: vision.then(Vision::hunyuan4),
+        })
     }
 
     fn think(&self) -> Option<(&'static str, &'static str)> {
@@ -380,9 +403,12 @@ impl crate::tagged::Family for Template {
     fn write(
         &self,
         req: &ChatRequest,
-        _images: &mut Vec<inferlet::media::Picture>,
+        images: &mut Vec<inferlet::media::Picture>,
     ) -> Result<Pieces, String> {
-        write(req)
+        let vision = self.vision.as_ref();
+        write(req, &mut |bytes| {
+            crate::prompt::picture(vision, bytes, images)
+        })
     }
 
     fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String> {

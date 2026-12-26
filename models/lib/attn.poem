@@ -68,6 +68,53 @@ def index_rope(q, positions, heads, head_dim, rope_dim, theta):
     turned = odd.select(qc + ms, qc - ms)
     return in_head.lt(rope_dim).select(turned, qf).cast(q.dtype)
 
+def pair_axes(sections):
+    """Which axis of a picture's `(t, h, w)` position turns each rotary pair:
+    the three in turn, `sections` pairs each, one whose pairs are spent
+    passed over for the next."""
+    left, axes = list(sections), []
+    for pair in range(left[0] + left[1] + left[2]):
+        axis = [a for a in [(pair + d) % 3 for d in range(3)] if left[a] > 0][0]
+        left[axis] -= 1
+        axes.append(axis)
+    return axes
+
+def axes_rope(x, at, heads, head_dim, first, theta, axes):
+    """Interleaved RoPE over the `2 len(axes)` channels of each of `heads`
+    heads from its channel `first` on, each pair by the column of `at`
+    (`[rows, 3]`) `axes` names."""
+    rope_dim = 2 * len(axes)
+    cols = iota_like(x, heads * head_dim)
+    turned = cols % head_dim - float(first)
+    pair = (turned / 2.0).floor()
+    odd = cols % 2.0
+    axis = pair % 3.0
+    for p, a in enumerate(axes):
+        if a != p % 3:
+            axis = pair.eq(float(p)).select(fill_like(axis, float(a)), axis)
+    inside = turned.ge(0.0) * turned.lt(float(rope_dim))
+    # A channel that does not turn reads any column.
+    axis = inside.select(axis, fill_like(axis, 0.0))
+    ang = at.cast(dtype.f32).gather_cols(axis) * fill_like(x, theta).pow(pair * (-2.0 / rope_dim))
+    mate = odd.select(cols - 1.0, cols + 1.0)
+    xf = x.cast(dtype.f32)
+    c, s = xf * ang.cos(), xf.gather_cols(mate) * ang.sin()
+    return inside.select(odd.select(c + s, c - s), xf).cast(x.dtype)
+
+def rope_pictured(x, inputs, positions, heads, head_dim, first, theta, axes, text):
+    """`x`'s heads turned as `text(x, positions)` turns them; with `axes`
+    (`pair_axes`), the rows of a lane with a picture by their `(t, h, w)`
+    instead (`axes_rope`), a text lane keeping its kernels."""
+    if axes == None:
+        return text(x, positions)
+    (seen,), read = x.partition([fact.media])
+    arms = []
+    if seen.possible():
+        arms.append(axes_rope(seen, inputs.on(fact.media).mrope_positions(), heads, head_dim, first, theta, axes))
+    if read.possible():
+        arms.append(text(read, positions.on(~fact.media)))
+    return arms[0] if len(arms) == 1 else merge(arms)
+
 def index_layernorm_rope(k, positions, norm, eps, bias, rope_dim, theta):
     """LayerNorm followed by single-head interleaved indexer RoPE."""
     normed = layernorm(k, norm, bias, eps)
