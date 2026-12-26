@@ -478,7 +478,7 @@ impl<B: GpuApi> Run<'_, B> {
                     self.layernorm_op(&m).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
-                "fused.rmsnorm_gated" if call.opt_in(2).is_some() => {
+                "fused.rmsnorm_gated" => {
                     let act = match call.attr(2).as_str() {
                         "silu" => poem_ir::GateActivation::Silu,
                         "sigmoid" => poem_ir::GateActivation::Sigmoid,
