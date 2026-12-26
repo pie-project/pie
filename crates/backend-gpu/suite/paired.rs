@@ -55,6 +55,9 @@ pub trait Rig {
     /// The parts (a case's name holds it, its place) that must have been
     /// launched as a kept body holds them behind another class's rows.
     const LATE: &'static [(&'static str, usize)] = &[];
+    /// Whether the engine keeps the row each record stands at, whatever a lane
+    /// states: a row told unfolded is then not folded twice.
+    const KEEPS_FOLDS: bool = true;
     /// Whether the last fire launched some class's rows, behind another's,
     /// as a kept body holds them.
     fn late(_engine: &mut Self::Engine) -> bool {

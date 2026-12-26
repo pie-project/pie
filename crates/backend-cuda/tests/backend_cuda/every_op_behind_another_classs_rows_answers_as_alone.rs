@@ -19,6 +19,8 @@ impl Rig for Cuda {
     const PLATFORM: poem::Platform = poem::Platform::Cuda;
     const WAYS: usize = WAYS.len();
     const PATHS: &'static [Ran] = &[Ran::Plain, Ran::Bodied, Ran::Replayed];
+    /// It does for the folds a device counts alone.
+    const KEEPS_FOLDS: bool = false;
 
     fn open(way: usize) -> Self::Engine {
         HITS.set(0);

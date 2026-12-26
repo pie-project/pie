@@ -412,57 +412,6 @@ pub(crate) fn seat_routed(
     }
 }
 
-#[cfg(test)]
-mod seat_tests {
-    use super::{At, ExpertFill, LastFill, ShapeId, ValueId, seat_routed};
-
-    /// A fill that seats every expert but `drops`.
-    struct Fill {
-        drops: Option<i32>,
-    }
-
-    impl ExpertFill for Fill {
-        fn experts(&self, _: usize) -> Option<u32> {
-            Some(8)
-        }
-        fn fill(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
-            Ok(())
-        }
-        fn unseated(&self, _: usize, experts: &[i32]) -> Option<i32> {
-            experts.iter().copied().find(|e| Some(*e) == self.drops)
-        }
-        fn vacant(&self, _: usize) -> Option<u64> {
-            None
-        }
-        fn rows(&self, _: usize) -> Option<(u64, ShapeId)> {
-            None
-        }
-        fn fill_rows(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_routed_expert_left_without_a_slot_is_refused_by_name() {
-        assert!(seat_routed(&Fill { drops: None }, 7, &[1, 3, 6]).is_ok());
-        let refused = seat_routed(&Fill { drops: Some(3) }, 7, &[1, 3, 6]).unwrap_err();
-        assert!(
-            refused.contains("param 7") && refused.contains("expert 3"),
-            "{refused}"
-        );
-        // An expert the fire does not route to is not asked after.
-        assert!(seat_routed(&Fill { drops: Some(4) }, 7, &[1, 3, 6]).is_ok());
-
-        let last = LastFill::default();
-        let place = At::new();
-        let ids = ValueId(3);
-        for cache in [ShapeId(7), ShapeId(8)] {
-            assert!(!last.seen(&place, ids, Some(cache)));
-            assert!(last.seen(&place, ids, Some(cache)));
-        }
-    }
-}
-
 type FillKey = (ValueId, Option<ShapeId>, u32, u32);
 
 #[derive(Default)]
@@ -3517,5 +3466,56 @@ impl<'c> Run<'c> {
                 )));
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::{At, ExpertFill, LastFill, ShapeId, ValueId, seat_routed};
+
+    /// A fill that seats every expert but `drops`.
+    struct Fill {
+        drops: Option<i32>,
+    }
+
+    impl ExpertFill for Fill {
+        fn experts(&self, _: usize) -> Option<u32> {
+            Some(8)
+        }
+        fn fill(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn unseated(&self, _: usize, experts: &[i32]) -> Option<i32> {
+            experts.iter().copied().find(|e| Some(*e) == self.drops)
+        }
+        fn vacant(&self, _: usize) -> Option<u64> {
+            None
+        }
+        fn rows(&self, _: usize) -> Option<(u64, ShapeId)> {
+            None
+        }
+        fn fill_rows(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_routed_expert_left_without_a_slot_is_refused_by_name() {
+        assert!(seat_routed(&Fill { drops: None }, 7, &[1, 3, 6]).is_ok());
+        let refused = seat_routed(&Fill { drops: Some(3) }, 7, &[1, 3, 6]).unwrap_err();
+        assert!(
+            refused.contains("param 7") && refused.contains("expert 3"),
+            "{refused}"
+        );
+        // An expert the fire does not route to is not asked after.
+        assert!(seat_routed(&Fill { drops: Some(4) }, 7, &[1, 3, 6]).is_ok());
+
+        let last = LastFill::default();
+        let place = At::new();
+        let ids = ValueId(3);
+        for cache in [ShapeId(7), ShapeId(8)] {
+            assert!(!last.seen(&place, ids, Some(cache)));
+            assert!(last.seen(&place, ids, Some(cache)));
+        }
     }
 }

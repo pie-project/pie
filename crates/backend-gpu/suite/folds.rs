@@ -8,8 +8,8 @@
 //! What a fire folds is told by numbers alone, so the test tells one wrong,
 //! on purpose: a row counted as folded that never was (the ring's cell holds
 //! an older row, the record lacks one). A lane that answers the same then has
-//! read neither. A row told unfolded that was folded shows nothing: an engine
-//! may know better where its record stands.
+//! read neither. A record is told a row short too, which folds one twice, but
+//! for an engine that knows better where its records stand.
 //!
 //! Every engine's suite holds this file beside `paired.rs`.
 
@@ -58,6 +58,8 @@ enum Told {
     Right,
     /// A row further than it is.
     Further,
+    /// A row short of it.
+    Short,
 }
 
 /// Runs the lane over [`FIRES`] in slots `set`, folding every row as it is
@@ -83,6 +85,7 @@ fn answers<E: Engine>(
         };
         let stated = match told {
             Told::Further if at == WRONG => folded + 1,
+            Told::Short if at == WRONG => folded - 1,
             _ => folded,
         };
         let fold = FoldLen::Host(after - stated);
@@ -229,14 +232,20 @@ pub fn fold_all<R: Rig>() {
             if let Some(off) = apart(&widths, &right, &want, BAR) {
                 wrong.push(format!("{name} (way {way}): {off}"));
             }
-            // Against the lane told right: the same kernels over the same rows.
-            let seen = answers(case, &mut opened, 2, false, Told::Further)
-                .map_or_else(Some, |got| apart(&widths, &got, &right, SEEN));
-            eprintln!("{name} (way {way}), a row it never folded: {seen:?}");
-            if seen.is_none() {
-                wrong.push(format!(
-                    "{name} (way {way}): a row counted as folded that never was goes unseen"
-                ));
+            // (a ring takes a row told twice to the cell it lies in)
+            let record = case.name != FOLDED[0] && !R::KEEPS_FOLDS;
+            let wrongs = [
+                (2, Told::Further, "counted as folded that never was", true),
+                (3, Told::Short, "folded twice", record),
+            ];
+            for (set, told, what, _) in wrongs.into_iter().filter(|(.., asked)| *asked) {
+                // Against the lane told right: the same kernels over the same rows.
+                let seen = answers(case, &mut opened, set, false, told)
+                    .map_or_else(Some, |got| apart(&widths, &got, &right, SEEN));
+                eprintln!("{name} (way {way}), a row {what}: {seen:?}");
+                if seen.is_none() {
+                    wrong.push(format!("{name} (way {way}): a row {what} goes unseen"));
+                }
             }
         }
     }

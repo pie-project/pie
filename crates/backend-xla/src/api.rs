@@ -1817,7 +1817,7 @@ impl Xla {
                         }
                         Some(after - rows as u32)
                     }
-                    () => holds_kv(lane, kv_shape).then_some(lane.kv.held),
+                    () => states_held(lane, kv_shape).then_some(lane.kv.held),
                 };
                 if let Some(have) = have {
                     ports
@@ -2503,7 +2503,7 @@ impl Xla {
                     Some(DeviceLane {
                         have: Some(have), ..
                     }) => Some(*have),
-                    _ => holds_kv(lane, kv_shape).then_some(lane.kv.held),
+                    _ => states_held(lane, kv_shape).then_some(lane.kv.held),
                 },
                 folded: lane.kv.folded,
                 mask: device[at]
@@ -2782,6 +2782,12 @@ fn record_key(lane: &engine::fire::Lane) -> Option<(u64, u64)> {
 fn holds_kv(lane: &engine::fire::Lane, kv: Option<engine::chunk::ShapeId>) -> bool {
     kv.and_then(|id| table_of(lane, id))
         .is_some_and(|table| !table.is_empty())
+}
+
+/// Whether the runtime states the rows the lane holds: with its page list, or,
+/// on a load that holds no pages, by its ledger alone.
+fn states_held(lane: &engine::fire::Lane, kv: Option<engine::chunk::ShapeId>) -> bool {
+    kv.is_none() || holds_kv(lane, kv)
 }
 
 engine::impl_device_driver_for_engine!([] Xla);
