@@ -93,9 +93,8 @@ fn shell(trace: poem::Trace, path: &Path, lanes: u32) -> Shell {
 }
 
 /// The adapter a program's `lora` sink binds: its planes seeded into the
-/// channels the sink reads, landed as the engine's bind lands them. The
-/// load states no adapter capacity.
-fn bind_through_a_sink(shell: &mut Shell) -> u32 {
+/// channels the sink reads, a bank's each.
+fn planes_of_a_sink(shell: &Shell) -> Vec<(String, Vec<u8>)> {
     let chan = |shape| ChannelDecl {
         shape,
         dtype: ChanDType::Concrete(eta_ir::types::Dtype::F32),
@@ -135,13 +134,18 @@ fn bind_through_a_sink(shell: &mut Shell) -> u32 {
     let seeds = [plane(RANK * WIDTH, 7, 0.5), plane(WIDTH * RANK, 13, 0.5)];
     let seats = shell.bank_seats();
     let site = sink.site().expect("the sink names one site or none");
-    let built: Vec<(String, Vec<u8>)> = sink
-        .planes
+    sink.planes
         .iter()
         .flat_map(|(role, channel)| {
             planes_of(*role, site, &seeds[*channel as usize], &seats).expect("a plane fits")
         })
-        .collect();
+        .collect()
+}
+
+/// [`planes_of_a_sink`], landed as the engine's bind lands them. The load
+/// states no adapter capacity.
+fn bind_through_a_sink(shell: &mut Shell) -> u32 {
+    let built = planes_of_a_sink(shell);
     let planes: Vec<AdapterPlane<'_>> = built
         .iter()
         .map(|(bank, bytes)| AdapterPlane { bank, bytes })
@@ -317,4 +321,93 @@ fn argmax(row: &[f32]) -> u32 {
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1))
         .map_or(0, |(at, _)| at as u32)
+}
+
+/// An adapter landed in the pool answers as it did after an evacuation
+/// moves its planes and another owner writes over the place they left.
+#[test]
+fn a_landed_adapter_follows_its_planes_through_an_evacuation() {
+    if !crate::common::require_device() {
+        return;
+    }
+    let trace = trace_hybrid("adapter-moved-micro", &Micro, Platform::Cuda);
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let path = Weights::random(&trace, 4111).write(dir.path());
+    let mut shell = shell(trace.clone(), &path, 1);
+    let facts = shell.chunk_facts().expect("the chunk facts");
+    let segments = facts.segments.committed.max(1);
+    shell
+        .commit_segments(segments)
+        .expect("the first segment commits");
+    // The last two chunks of state backed: the adapter's, and a free one.
+    let backed = (segments * facts.segment_chunks).min(facts.state_chunks() + 1);
+    let (lies, onto) = (backed - 2, backed - 1);
+    let shape = facts
+        .shapes
+        .iter()
+        .find(|shape| shape.role == engine::chunk::SlotRole::Adapter)
+        .expect("the load states the adapter's shape");
+    let planes = planes_of_a_sink(&shell);
+    let first = lies * shape.slots_per_chunk;
+    let slots: Vec<u32> = (first..first + planes.len() as u32).collect();
+    let bytes = planes[0].1.len();
+    let adapter = shell
+        .land_adapter(engine::InstanceId(1), &slots, planes, Vec::new())
+        .expect("the adapter lands");
+
+    let prompt: Vec<u32> = (0..PROMPT).map(|t| (t * 7 + 11) % VOCAB).collect();
+    let per = 256 / PAGE;
+    let fire = |shell: &mut Shell, slot: u32| -> Vec<f32> {
+        shell.open(slot).expect("a slot opens");
+        let pages: Vec<u32> = (slot * per..(slot + 1) * per).collect();
+        let seated = Seated {
+            pages: &pages,
+            held: Some(0),
+            adapter: Some(adapter),
+            ..Seated::of(Lane {
+                slot,
+                word: trace.facts.word(&Request::new(PROMPT, false).adapted(true)),
+                tokens: &prompt,
+            })
+        };
+        shell
+            .fire_rows(&[seated], &[Readout::Last])
+            .expect("the fire serves")
+            .swap_remove(0)
+    };
+    let places = |shell: &Shell| -> Vec<u64> {
+        slots
+            .iter()
+            .map(|slot| {
+                shell
+                    .guest_span(
+                        engine::chunk::SlotRole::Adapter,
+                        std::slice::from_ref(slot),
+                        bytes as u64,
+                    )
+                    .expect("a plane's slot spans")
+            })
+            .collect()
+    };
+
+    let before = fire(&mut shell, 0);
+    let left = places(&shell);
+    shell
+        .evacuate(&engine::chunk::Evacuation {
+            moves: vec![(lies, onto)],
+        })
+        .expect("the adapter's chunk moves");
+    assert_ne!(places(&shell), left, "the planes moved");
+    // bf16 ones.
+    let other = [0x80u8, 0x3f].repeat(bytes / 2);
+    for at in left {
+        backend_cuda::device::alloc::stage_raw(shell.stream(), at, &other)
+            .expect("another owner writes the place left");
+    }
+    let after = fire(&mut shell, 1);
+    let (worst, span) = worst(&after, &before);
+    assert!(
+        worst <= span * 1e-2,
+        "the adapted prompt answers otherwise after the move ({worst} of {span})"
+    );
 }

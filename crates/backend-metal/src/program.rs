@@ -2893,6 +2893,142 @@ mod tests {
         }
     }
 
+    /// A captured score row a pass was seated on is read where an
+    /// evacuation left it, its old place another owner's by then.
+    #[test]
+    fn a_kept_score_seat_follows_its_row_through_an_evacuation() {
+        use eta_compiler::codegen::program::{Backend, emit_program};
+        use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
+        use eta_ir::op::Op;
+        use eta_ir::registry::{Axis, OutputDecl};
+        use eta_ir::types::{Dtype, Shape};
+
+        use crate::store::layout::INSTANCE;
+        const WIDTH: u32 = 5;
+        let Ok(context) = Context::bind() else {
+            eprintln!("no device: skipping");
+            return;
+        };
+        let container = TraceContainer {
+            names: vec!["attn.scores".into()],
+            channels: vec![ChannelDecl {
+                shape: Shape::vector(1),
+                dtype: ChanDType::Concrete(Dtype::F32),
+                capacity: 2,
+                host_role: HostRole::Reader,
+                seeded: false,
+            }],
+            stages: vec![StageProgram {
+                stage: Attach::Epilogue,
+                ops: vec![
+                    Op::Output {
+                        index: 0,
+                        lane: 0,
+                        shape: Shape::matrix(1, WIDTH),
+                        dtype: Dtype::F32,
+                    },
+                    Op::ReduceSum(0),
+                    Op::ChanPut { chan: 0, value: 1 },
+                ],
+            }],
+            ..Default::default()
+        };
+        let scores = OutputDecl {
+            name: "attn.scores".into(),
+            axis: Axis::Lane,
+            width: WIDTH,
+            dtype: Dtype::F32,
+            layers: 0,
+            readout: false,
+        };
+        let bound = eta_ir::validate::bind(container, vec![vec![scores]], Default::default())
+            .expect("it binds");
+        let stages = eta_compiler::plan::compile_bound(&bound);
+        let registration = ProgramRegistration {
+            program_hash: bound.hash,
+            emitted_kernels: emit_program(Backend::Metal, &stages, &bound),
+            emitter_version: Backend::Metal.emitter_version(),
+            launch: eta_compiler::codegen::launch::build(&bound, &stages),
+            ..Default::default()
+        };
+        let mut pools = Pools::guests_only(&context, CHUNK, GUEST_CHUNKS).expect("a pool");
+        let mut plane = Plane::new();
+        plane.set_flight(1, 1, 1);
+        plane.set_capture(u64::from(WIDTH) * 4);
+        let program = plane.register(&context, &registration).expect("compiles");
+        let facts = plane.facts(program, &pools).expect("the program's facts");
+        let (instance, rings) = slots_for(&pools, &facts, 0);
+        let id = plane
+            .bind_placed(
+                &context,
+                program,
+                &[],
+                Extents {
+                    sampled_rows: 1,
+                    ..Extents::default()
+                },
+                GeometryClass::Host,
+                PortMask::NONE,
+                &[ChannelId(1)],
+                session::Pooled {
+                    pools: &pools,
+                    chunks: None,
+                    instance: &instance,
+                    rings: &rings,
+                },
+            )
+            .expect("binds");
+        let (buffer, offset) = plane.capture_row(id).expect("bound").expect("its rows");
+        let per_chunk = pools.slots_per_chunk(INSTANCE).expect("an instance shape");
+        let slot_bytes = pools.slot_bytes(INSTANCE).expect("an instance shape");
+        let (_, from, _) = (pools.span_runs(INSTANCE, instance[0], 0, 4)).expect("a span");
+        let slot = instance[0] + ((offset - from) / slot_bytes) as u32;
+        let at = (offset - from) % slot_bytes;
+        let row: Vec<u8> = (1..=WIDTH).flat_map(|x| (x as f32).to_le_bytes()).collect();
+        held::Held::in_slot(&pools, INSTANCE, slot, at, row.len() as u64)
+            .and_then(|mut held| held.write(0, &row))
+            .expect("the captured row");
+        plane
+            .bind_output(
+                id,
+                "attn.scores",
+                0,
+                &buffer,
+                offset,
+                Dtype::F32,
+                WIDTH,
+                WIDTH,
+                1,
+            )
+            .expect("the row seats");
+        let read = |plane: &mut Plane| {
+            let fired = plane.fire(&context, id, Attach::Epilogue).expect("fires");
+            assert_eq!(fired, Fired::Committed);
+            let instance = plane.instance_mut(id).expect("the instance");
+            instance.take(0).expect("a channel").expect("a cell")
+        };
+        let before = read(&mut plane);
+        assert_eq!(before, 15f32.to_le_bytes());
+
+        let (lies, onto) = (slot / per_chunk, GUEST_CHUNKS - 1);
+        let mut frame = context.frame().expect("a Metal frame");
+        pools
+            .evacuate(
+                &mut frame,
+                &engine::chunk::Evacuation {
+                    moves: vec![(lies, onto)],
+                },
+            )
+            .expect("the chunk moves");
+        frame.commit().expect("the copy lands");
+        plane.rebind(&pools).expect("the plane follows");
+        // The chunk that lay there takes the place left, its rows zeroed.
+        let displaced = onto * per_chunk + slot % per_chunk;
+        held::Held::in_slot(&pools, INSTANCE, displaced, at, row.len() as u64)
+            .expect("another owner's room");
+        assert_eq!(read(&mut plane), before, "the seat read the place left");
+    }
+
     fn slots_for(
         pools: &crate::store::Pools,
         facts: &engine::ProgramFacts,
