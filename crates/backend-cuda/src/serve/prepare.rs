@@ -192,6 +192,20 @@ fn fold_held(
     }
 }
 
+/// The pages of a lane's rs buffer its fire names, of `tokens` rows each:
+/// from the one its first replayed or own row lies in through its last. Its
+/// kernels read their addresses with no bound of their own.
+fn buffer_pages(
+    reads: &[std::ops::Range<u32>],
+    own: std::ops::Range<u32>,
+    tokens: u32,
+) -> std::ops::Range<usize> {
+    let spans = || reads.iter().chain(std::iter::once(&own));
+    let first = spans().map(|span| span.start).min().unwrap_or(0) / tokens;
+    let end = spans().map(|span| span.end).max().unwrap_or(0);
+    first as usize..end.div_ceil(tokens).max(first + 1) as usize
+}
+
 fn narrow(n: u64) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
 }
@@ -2313,25 +2327,16 @@ impl Shell {
                 } else {
                     let tokens = buffers.page_tokens().max(1);
                     let reads = &rs_reads[fire_lane];
-                    let first = reads
-                        .iter()
-                        .map(|span| span.start)
-                        .chain([*at])
-                        .min()
-                        .unwrap_or(0);
-                    let reach = reads
-                        .iter()
-                        .map(|span| span.end)
-                        .chain([*at + row.rows])
-                        .max()
-                        .unwrap_or(0)
-                        .div_ceil(tokens)
-                        .max(1) as usize;
-                    let from = (first / tokens) as usize;
+                    let named = buffer_pages(reads, *at..*at + row.rows, tokens);
+                    let from = named.start;
                     let slots = pages
+                        .get(named.clone())
+                        .ok_or(Fault::Ceiling {
+                            what: "rs buffer pages a lane's rows lie in",
+                            need: named.end as u64,
+                            have: pages.len() as u64,
+                        })?
                         .iter()
-                        .take(reach)
-                        .skip(from)
                         .map(|&page| buffers.slot(&self.pools, page))
                         .collect::<Result<Vec<u64>>>()?;
                     let page_off = lane_pages.len() as u32;
@@ -3240,10 +3245,23 @@ fn pad_adapter_routes(adapter_routes: &mut Vec<i32>, carve_rows: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        MediaFireShape, fold_cell, fold_held, is_stated_eager_group, is_stated_eager_media,
-        readout_extent,
+        MediaFireShape, buffer_pages, fold_cell, fold_held, is_stated_eager_group,
+        is_stated_eager_media, readout_extent,
     };
     use crate::record::RsBody;
+
+    /// A lane names every page its replayed and own rows lie in, so a buffer
+    /// stated a page short is refused where its pages are taken.
+    #[test]
+    fn a_buffer_a_page_short_of_its_lane_s_rows_is_refused() {
+        // Sixteen rows replayed and sixteen of its own, across pages of 16.
+        let replayed = 20..36;
+        let named = buffer_pages(std::slice::from_ref(&replayed), 36..52, 16);
+        assert_eq!(named, 1..4);
+        assert!([7u32, 8, 9, 10].get(named.clone()).is_some());
+        assert!([7u32, 8, 9].get(named).is_none());
+        assert_eq!(buffer_pages(&[], 0..1, 16), 0..1);
+    }
 
     /// A diffusion transformer's denoise fire (its caption lane beside its
     /// latents lane, one attention group) is stated eager at load, since no
