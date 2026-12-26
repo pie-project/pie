@@ -3141,8 +3141,13 @@ impl<B: Serve> Shell<B> {
             let uncarried = poem_exec::feeds::classes_running(&boot.trace, &compiled, |op| {
                 matches!(
                     op,
-                    poem_ir::Operation::Ssm(poem_ir::Ssm::Kda { .. })
-                        | poem_ir::Operation::Gather(poem_ir::Gather::NgramIds { .. })
+                    poem_ir::Operation::Ssm(
+                        poem_ir::Ssm::Kda { .. }
+                            | poem_ir::Ssm::GatedDelta {
+                                householder: 2..,
+                                ..
+                            }
+                    ) | poem_ir::Operation::Gather(poem_ir::Gather::NgramIds { .. })
                 )
             });
             let mut carrying = poem_ir::ClassSet::default();
