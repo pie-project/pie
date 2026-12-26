@@ -534,8 +534,18 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // `op`: 0=add, 1=sub, 2=mul, 3=div, 4=mod, 5=max, 6=min, 7=pow,
 //       8=gt, 9=ge, 10=eq, 11=ne, 12=lt, 13=le.
 // `flags`: bit 0 = x_is_weight, bit 1 = y_is_weight, bit 2 = same (y aliases x).
+// `PIE_I32`: whole numbers, as an f32 holds none past 2^24: ops 0, 1, 2, 5, 6.
 
-#ifdef PIE_X_F32
+#ifdef PIE_I32
+#define PIE_NUM int
+#else
+#define PIE_NUM float
+#endif
+
+#ifdef PIE_I32
+[[vk::binding(0)]] StructuredBuffer<int> x;
+int read_x(uint idx) { return x[idx]; }
+#elif defined(PIE_X_F32)
 [[vk::binding(0)]] StructuredBuffer<float> x;
 float read_x(uint idx) { return x[idx]; }
 #else
@@ -543,7 +553,10 @@ float read_x(uint idx) { return x[idx]; }
 float read_x(uint idx) { return bf16_at(x, idx); }
 #endif
 
-#ifdef PIE_Y_F32
+#ifdef PIE_I32
+[[vk::binding(1)]] StructuredBuffer<int> y;
+int read_y(uint idx) { return y[idx]; }
+#elif defined(PIE_Y_F32)
 [[vk::binding(1)]] StructuredBuffer<float> y;
 float read_y(uint idx) { return y[idx]; }
 #else
@@ -551,7 +564,13 @@ float read_y(uint idx) { return y[idx]; }
 float read_y(uint idx) { return bf16_at(y, idx); }
 #endif
 
-#ifdef PIE_Z_F32
+#ifdef PIE_I32
+[[vk::binding(2)]] RWStructuredBuffer<int> z;
+void put_z(uint i, bool both, int2 v) {
+    z[i] = v.x;
+    if (both) { z[i + 1u] = v.y; }
+}
+#elif defined(PIE_Z_F32)
 [[vk::binding(2)]] RWStructuredBuffer<float> z;
 void put_z(uint i, bool both, float2 v) {
     z[i] = v.x;
@@ -595,6 +614,17 @@ uint bcast_idx(uint row, uint col, uint out_w, uint in_rows, uint in_w, bool is_
     return r * in_w + c;
 }
 
+#ifdef PIE_I32
+int apply_binary(uint op, int a, int b) {
+    switch (op) {
+        case 0u: return a + b;
+        case 1u: return a - b;
+        case 2u: return a * b;
+        case 5u: return max(a, b);
+        default: return min(a, b);
+    }
+}
+#else
 float apply_binary(uint op, float a, float b) {
     switch (op) {
         case 0u: return a + b;
@@ -623,8 +653,9 @@ float apply_binary(uint op, float a, float b) {
         default: return a <= b ? 1.0 : 0.0;
     }
 }
+#endif
 
-float eval_at(uint idx) {
+PIE_NUM eval_at(uint idx) {
     uint row = idx / params.out_w;
     uint col = idx % params.out_w;
     bool xw = (params.flags & 1u) != 0u;
@@ -632,8 +663,8 @@ float eval_at(uint idx) {
     bool same = (params.flags & 4u) != 0u;
     // An operand's rows are a row count of the fire's (or a weight's 1):
     // fire data, so a body recorded at one length replays another.
-    float a = read_x(bcast_idx(row, col, params.out_w, PIE_FIRE(x_rows), params.x_w, xw));
-    float b = same ? a : read_y(bcast_idx(row, col, params.out_w, PIE_FIRE(y_rows), params.y_w, yw));
+    PIE_NUM a = read_x(bcast_idx(row, col, params.out_w, PIE_FIRE(x_rows), params.x_w, xw));
+    PIE_NUM b = same ? a : read_y(bcast_idx(row, col, params.out_w, PIE_FIRE(y_rows), params.y_w, yw));
     return apply_binary(params.op, a, b);
 }
 
@@ -646,9 +677,9 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
     bool both = i + 1u < n;
-    float v0 = eval_at(i);
-    float v1 = both ? eval_at(i + 1u) : 0.0;
-    put_z(i, both, float2(v0, v1));
+    PIE_NUM v0 = eval_at(i);
+    PIE_NUM v1 = both ? eval_at(i + 1u) : PIE_NUM(0);
+    put_z(i, both, vector<PIE_NUM, 2>(v0, v1));
 }
 
 #elif defined(PIE_UNARY_OP)
@@ -1132,6 +1163,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate elemwise_pointwise_binary_broadcast_f32_f32_bf16 PIE_BINARY_BROADCAST=1 PIE_GROUP_X=256 PIE_X_F32=1 PIE_Y_F32=1
 // pie:instantiate elemwise_pointwise_binary_broadcast_f32_bf16_bf16 PIE_BINARY_BROADCAST=1 PIE_GROUP_X=256 PIE_X_F32=1
 // pie:instantiate elemwise_pointwise_binary_broadcast_bf16_f32_bf16 PIE_BINARY_BROADCAST=1 PIE_GROUP_X=256 PIE_Y_F32=1
+// pie:instantiate elemwise_pointwise_binary_broadcast_i32_i32_i32 PIE_BINARY_BROADCAST=1 PIE_GROUP_X=256 PIE_I32=1
 // pie:instantiate elemwise_pointwise_unary_op_f32 PIE_UNARY_OP=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_unary_op_bf16 PIE_UNARY_OP=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_select_f32_f32 PIE_SELECT=1 PIE_GROUP_X=256 PIE_COND_F32=1 PIE_ACT_F32=1

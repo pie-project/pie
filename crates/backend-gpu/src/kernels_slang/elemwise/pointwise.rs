@@ -348,7 +348,8 @@ pub fn sigmoid_mul(ctx: &Ctx<'_>, gate: Tensor, x: Tensor) -> Result<(), Error> 
     )
 }
 
-/// General 2D broadcast binary op across all 14 `BinaryOp`s and mixed f32/bf16 dtypes.
+/// General 2D broadcast binary op across all 14 `BinaryOp`s and mixed f32/bf16
+/// dtypes, and add, sub, mul, max and min of i32 rows.
 /// `op`: `0=add, 1=sub, 2=mul, 3=div, 4=mod, 5=max, 6=min, 7=pow,
 /// 8=gt, 9=ge, 10=eq, 11=ne, 12=lt, 13=le`.
 #[allow(clippy::too_many_arguments)]
@@ -382,6 +383,10 @@ pub fn binary_broadcast(
         }
         (Dtype::Bf16, Dtype::F32, Dtype::Bf16) => {
             "elemwise_pointwise_binary_broadcast_bf16_f32_bf16"
+        }
+        // (whole numbers: add, sub, mul, max and min)
+        (Dtype::I32, Dtype::I32, Dtype::I32) if matches!(op, 0..=2 | 5 | 6) => {
+            "elemwise_pointwise_binary_broadcast_i32_i32_i32"
         }
         (xd, yd, zd) => return Err(refuse(OP, format!("{xd:?} op({op}) {yd:?} into {zd:?}"))),
     };

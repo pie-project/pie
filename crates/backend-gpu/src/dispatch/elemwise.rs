@@ -271,7 +271,8 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
-                let same_shape_dtype = xt.dtype == zt.dtype
+                let same_shape_dtype = xt.dtype != poem_ir::Dtype::I32
+                    && xt.dtype == zt.dtype
                     && yt.dtype == zt.dtype
                     && xr == zt.rows
                     && xw == zt.width
