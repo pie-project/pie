@@ -310,6 +310,8 @@ fn a_flipped_byte_is_named_by_its_object_and_its_block() {
         "{why}"
     );
     assert!(why.contains("xxh3"), "{why}");
+    let refused = artifact.verify_blocks(&[("layer.0.expert_down_bank", 1)]);
+    assert_eq!(refused.unwrap_err().to_string(), why);
 
     // A load that reads the block whole is refused; one that takes a part of
     // it, or none, is not.
