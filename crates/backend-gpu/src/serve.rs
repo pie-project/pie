@@ -11,9 +11,7 @@ use checkpoint::contract::ModelContract;
 use poem_compiler::{
     Budget, Budgets, CompiledModel, DeviceProfile, FireRows, PatchLadder, compile_axes,
 };
-use poem_exec::fire::rows::{
-    CacheIndex, Cell, Memory, PageTable, ReadOut, Reads, RowPlan, Stated, Writes, ints,
-};
+use poem_exec::fire::rows::{Cell, Memory, ReadOut, Reads, RowPlan, Stated, Writes, indices, ints};
 use poem_exec::fire::{
     At, Composition, Cursor, Filter, FireDescriptor, Lane as FireLane, LaneRow, compose_axes,
     fallback, walk,
@@ -8985,7 +8983,7 @@ impl<B: Serve> Shell<B> {
             geometries.push(match paged {
                 crate::store::Paged::List => {
                     let table = listed.next().expect("a table of the plan for each list");
-                    staged(&plan, table)?
+                    plan.geometry(table)?
                 }
                 // The window buffer's table as the ring kernels read it: each
                 // lane's buffer slots of its carried rows, then its fire
@@ -9035,19 +9033,8 @@ impl<B: Serve> Shell<B> {
         // What bounds a row's reads is its place in its lane's memory. What
         // the rotary ops turn it by is the position its lane states, which
         // with triples rides a table of its own.
-        let index = |held: &[Option<CacheIndex>]| -> Vec<i32> {
-            (held.iter())
-                .map(|index| narrow(u64::from(index.map_or(0, |index| index.0))))
-                .collect()
-        };
-        let positions = index(&plan.index);
-        let rotations: Vec<i32> = if self.states_mrope {
-            positions.clone()
-        } else {
-            (plan.position.iter())
-                .map(|position| narrow(u64::from(position.0)))
-                .collect()
-        };
+        let positions = indices(&plan.index)?;
+        let rotations = plan.turns(self.states_mrope)?;
         let request_of_token = ints(&plan.lanes, "lanes")?;
         // Each row's first key and the end of its lane's.
         let spans: Vec<i32> = if self.wide.is_empty() {
@@ -9061,7 +9048,7 @@ impl<B: Serve> Shell<B> {
                 .collect()
         };
         let lasts = match self.states_ends {
-            true => index(&plan.last),
+            true => indices(&plan.last)?,
             false => Vec::new(),
         };
         let pages = geometries
@@ -10396,33 +10383,6 @@ pub struct Landed {
 
 /// The output a capturing lane's page row reads out (`poem`'s finish).
 pub const SCORE_PAGES: &str = "attn.scores.pages";
-
-/// `table` of `plan` as the kernels read it. A row the device places holds the
-/// page its lane's own has there until then; one written nowhere none, at the
-/// row it reads as.
-fn staged(plan: &RowPlan, table: &PageTable) -> Result<kv::Geometry> {
-    let [write_page, write_offset] = table.written(|row, cell| {
-        let lane = plan.lanes[row] as usize;
-        let index = plan.index[row].map_or(0, |index| index.0);
-        let (page, offset) = (index / table.page_size, index % table.page_size);
-        match cell {
-            Cell::Device { offset } => {
-                let held = table.pages[(table.bounds[lane] + page) as usize];
-                [held as i32, offset as i32]
-            }
-            _ if table.kept[lane] == 0 => [-1, -1],
-            _ => [-1, offset as i32],
-        }
-    })?;
-    Ok(kv::Geometry {
-        indptr: ints(&table.bounds, "kv page bounds")?,
-        indices: ints(&table.pages, "kv pages")?,
-        last_page_len: ints(&table.last_page, "a page's rows")?,
-        kv_len: ints(&table.kept, "kv rows")?,
-        write_page,
-        write_offset,
-    })
-}
 
 /// Each lane's host span (at its index) and then a span of every other
 /// output its program reads, `read_out` the table the host spans pick from.

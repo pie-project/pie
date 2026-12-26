@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{Composition, LaneRow};
+use crate::store::kv::Geometry;
 use crate::store::{Fault, Result};
 
 /// A row's place in its lane's memory, counted from the first row the lane
@@ -220,6 +221,18 @@ fn int(n: u32, what: &'static str) -> Result<i32> {
     })
 }
 
+/// Rows of their lanes' memory as the kernels' tables hold them; a padding
+/// row's is the first.
+///
+/// # Errors
+///
+/// One past an int.
+pub fn indices(held: &[Option<CacheIndex>]) -> Result<Vec<i32>> {
+    (held.iter())
+        .map(|index| int(index.map_or(0, |index| index.0), "a row's place"))
+        .collect()
+}
+
 impl PageTable {
     /// Each row's page and its offset there, as two tables; a row that is
     /// written nowhere, or where the device says, holds `none`'s.
@@ -426,6 +439,52 @@ impl RowPlan {
             }
         }
         Ok(())
+    }
+
+    /// What the rotary ops turn each row by: its position, or, where the fire
+    /// states triples in a table of their own, its place in its lane.
+    ///
+    /// # Errors
+    ///
+    /// One past an int.
+    pub fn turns(&self, triples: bool) -> Result<Vec<i32>> {
+        if triples {
+            return indices(&self.index);
+        }
+        (self.position.iter())
+            .map(|position| int(position.0, "a row's position"))
+            .collect()
+    }
+
+    /// `table`, one of the plan's, as the kernels read it. A row the device
+    /// places holds the page its lane's own has there until then; one written
+    /// nowhere none, at the row it reads as.
+    ///
+    /// # Errors
+    ///
+    /// A number past an int.
+    pub fn geometry(&self, table: &PageTable) -> Result<Geometry> {
+        let [write_page, write_offset] = table.written(|row, cell| {
+            let lane = self.lanes[row] as usize;
+            let index = self.index[row].map_or(0, |index| index.0);
+            let (page, offset) = (index / table.page_size, index % table.page_size);
+            match cell {
+                Cell::Device { offset } => {
+                    let held = table.pages[(table.bounds[lane] + page) as usize];
+                    [held as i32, offset as i32]
+                }
+                _ if table.kept[lane] == 0 => [-1, -1],
+                _ => [-1, offset as i32],
+            }
+        })?;
+        Ok(Geometry {
+            indptr: ints(&table.bounds, "kv page bounds")?,
+            indices: ints(&table.pages, "kv pages")?,
+            last_page_len: ints(&table.last_page, "a page's rows")?,
+            kv_len: ints(&table.kept, "kv rows")?,
+            write_page,
+            write_offset,
+        })
     }
 
     /// Holds the plan to what its lanes keep: each row lies below what its
