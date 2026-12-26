@@ -154,6 +154,7 @@ pub async fn generate(
     let space = inferlet::model::latent()?.ok_or("this model states no latent space")?;
     let audio = inferlet::model::audio()?
         .ok_or("this model's latent decodes to no audio: its meta states no `audio`")?;
+    let peak = compat::peak::stated(inferlet::model::meta_value()?.get("audio"), "audio")?;
     let stated = sampling()?;
     let (stated_steps, stated_guidance) = (stated.steps, stated.guidance);
     let steps = req
@@ -306,6 +307,9 @@ pub async fn generate(
         if let Some(master) = &chunk.master {
             master.level(&mut samples, audio.channels as usize, audio.sample_rate);
         }
+        if let Some(peak) = peak {
+            compat::peak::to_peak(&mut samples, peak);
+        }
         return Ok(Clip {
             samples,
             rate: audio.sample_rate,
@@ -336,6 +340,9 @@ pub async fn generate(
     let mut samples: Vec<f32> = wave.take_host().await?;
     pipe.close();
     samples.truncate((wanted * ch) as usize);
+    if let Some(peak) = peak {
+        compat::peak::to_peak(&mut samples, peak);
+    }
     Ok(Clip {
         samples,
         rate: audio.sample_rate,

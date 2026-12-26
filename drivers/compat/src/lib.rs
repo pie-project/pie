@@ -57,6 +57,7 @@ pub mod look;
 pub mod models;
 pub mod multipart;
 mod openai;
+pub mod peak;
 pub mod prompt;
 pub mod reply;
 pub mod request;
