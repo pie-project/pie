@@ -270,6 +270,7 @@ template of its own.
 | `modernbert(size=large)` | `driver = "embed.wasm"` | |
 | `moondream2` | `driver = "turns.wasm"` | A last user message opening on `<\|md_reserved_0\|>detect<\|md_reserved_1\|> <object>` or `<\|md_reserved_0\|>point<\|md_reserved_1\|> <object>` is answered as boxes or points in the picture's pixels (`places`), as the release reads a task: that message and its picture alone (earlier turns unread; a system message is refused, as in a chat), greedily, at most 50 places within `max_tokens`. |
 | `moonshine` | `driver = "asr.wasm"` (`/v1/audio/transcriptions`) | |
+| `muse_glimmer(size=30b)` | `driver = "muse.wasm"` | |
 | `muse_glimmer(size=1p5_30b)` | `driver = "muse.wasm"` | |
 | `nanbeige4` | `driver = "chatml.wasm"` | |
 | `nemotron_asr` | `driver = "asr.wasm"` (`/v1/audio/transcriptions`) | |
@@ -373,5 +374,5 @@ Known gaps against the release templates:
 - `mistral5`: `reasoning_effort` `minimal` and `xhigh` read as `low` and `max`,
   which the release refuses; a JSON `response_format` is held only once the
   model closes a `[THINK]` block.
-- `muse_glimmer(size=1p5_30b)`: no video; a forced `tool_choice` is refused,
+- `muse_glimmer`: no video; a forced `tool_choice` is refused,
   and a chat's `response_format` document is stated, not grammar-held.

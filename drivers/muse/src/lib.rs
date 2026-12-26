@@ -1,4 +1,4 @@
-//! The muse driver: Muse Glimmer 1.5 chat over the OpenAI, Anthropic and
+//! The muse driver: Muse Glimmer chat over the OpenAI, Anthropic and
 //! Gemini APIs.
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
@@ -36,18 +36,23 @@ struct Model {
     stops: Vec<u32>,
     bos: u32,
     vision: Vision,
+    write: template::Write,
     /// The day the system message states.
     time: u64,
 }
 
 impl Model {
     fn load(args: &serde_json::Value, time: u64) -> Result<Self, String> {
-        template::read_args(args)?;
-        Self::find(inferlet::tokenizer::token_id, time)
+        let write = template::stated(&inferlet::meta::meta_value()?, args)?;
+        Self::find(inferlet::tokenizer::token_id, write, time)
     }
 
     /// Its tokens found by their literals through `id`.
-    fn find(id: impl Fn(&str) -> Option<u32>, time: u64) -> Result<Self, String> {
+    fn find(
+        id: impl Fn(&str) -> Option<u32>,
+        write: template::Write,
+        time: u64,
+    ) -> Result<Self, String> {
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -65,6 +70,7 @@ impl Model {
             stops: STOPS.iter().map(|s| id(s)).collect::<Result<_, _>>()?,
             bos: id(BOS)?,
             vision: template::vision(),
+            write,
             time,
         })
     }
@@ -106,7 +112,7 @@ impl Model {
             |raw: &str| compat::prompt::after_bos(raw, Some(self.bos), inferlet::model::encode);
         let prompt = compat::prompt::build(req, text, |images| {
             let spans = compat::prompt::pictures(Some(&self.vision), req, images)?;
-            template::write(req, self.time, &spans)
+            (self.write)(req, self.time, &spans)
         })
         .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
