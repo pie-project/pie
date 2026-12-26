@@ -79,6 +79,8 @@ pub struct Slots {
     /// The run seat-addressed lanes take: its first chunk and its slots.
     pub seat_chunk: u32,
     pub seat_slots: u32,
+    /// A seat past the run takes the first's again ([`Layout::share_seats`]).
+    pub seats_shared: bool,
 }
 
 impl Slots {
@@ -89,6 +91,7 @@ impl Slots {
             per_chunk: u32::try_from(chunk_bytes / slot_bytes).unwrap_or(u32::MAX),
             seat_chunk: 0,
             seat_slots: 0,
+            seats_shared: false,
         })
     }
 
@@ -100,6 +103,11 @@ impl Slots {
 
     /// The slot ref seat-addressed id `id` stands for.
     pub fn seat_ref(&self, id: u32) -> Result<u32> {
+        let id = if self.seats_shared {
+            id.checked_rem(self.seat_slots).unwrap_or(id)
+        } else {
+            id
+        };
         if id >= self.seat_slots {
             return Err(Fault::Ceiling {
                 what: "seat-addressed slots of a pool shape",
@@ -228,6 +236,7 @@ impl Layout {
                 per_chunk: beside.per_chunk,
                 seat_chunk: 1 + self.seat_chunks(),
                 seat_slots: beside.seat_slots,
+                seats_shared: false,
             });
         }
         self
@@ -297,6 +306,22 @@ impl Layout {
     #[must_use]
     pub fn seat_chunks(&self) -> u32 {
         self.shapes().map(Slots::seat_chunks).sum()
+    }
+
+    /// This layout for a load that alone addresses its seats, by fires whose
+    /// state nobody reads: a seat past those laid takes their runs again.
+    #[must_use]
+    pub fn share_seats(mut self) -> Layout {
+        let shapes = [
+            &mut self.list,
+            &mut self.fixed,
+            &mut self.buffer,
+            &mut self.rs,
+        ];
+        for slots in shapes.into_iter().flatten() {
+            slots.seats_shared = true;
+        }
+        self
     }
 
     /// Refused by name where the seats' runs (past the null chunk) pass the
@@ -531,6 +556,12 @@ mod tests {
                 shape.seat_ref(shape.seat_slots),
                 Err(Fault::Ceiling { .. })
             ));
+        }
+        // Shared, a seat past those laid stands on their runs.
+        let shared = lay(1).share_seats();
+        for shape in shared.shapes().filter(|shape| shape.seat_slots > 0) {
+            let past = shape.seat_ref(2 * shape.seat_slots + 1).unwrap();
+            assert_eq!(past, shape.seat_ref(1).unwrap());
         }
     }
 

@@ -3590,33 +3590,48 @@ impl<B: Serve> Shell<B> {
         // a direct caller's). Every seat's runs lie below the activation
         // span, so the widest such fire names no chunk past the state the
         // pool holds; a pool that cannot hold them refuses the load by name.
-        let layout = crate::store::layout::Layout::new(
-            chunk,
-            total,
-            segment_chunks,
-            page_size,
-            [rows.list_bytes, rows.fixed_bytes],
-            rows.pieces,
-            boot.slots,
-            asked.pages_per_slot,
-        )?
-        // A load windowed in every kv row pages its lanes by a kv list of
-        // no bytes beside the rings.
-        .paged_beside_rings(poem_compiler::chunk::BesideRings::of(
-            beside_rings,
-            u64::from(boot.slots) * u64::from(asked.pages_per_slot),
-            total,
-            boot.slots.saturating_mul(asked.pages_per_slot),
-        ))
-        .with_rs(rs_bytes, rs_tokens, asked.pages_per_slot)?
-        .with_guests(B::CHANNEL_CELLS)?;
-        let layout = match rows.buffer {
-            // No seat-addressed lane names a window-buffer slot (it folds
-            // every row it brings): the shape keeps no seat run.
-            Some(buffer) => layout.with_buffer(buffer.bytes, 0)?,
-            None => layout,
+        let laid = |seats: u32| -> Result<crate::store::layout::Layout> {
+            let layout = crate::store::layout::Layout::new(
+                chunk,
+                total,
+                segment_chunks,
+                page_size,
+                [rows.list_bytes, rows.fixed_bytes],
+                rows.pieces,
+                seats,
+                asked.pages_per_slot,
+            )?
+            // A load windowed in every kv row pages its lanes by a kv list of
+            // no bytes beside the rings.
+            .paged_beside_rings(poem_compiler::chunk::BesideRings::of(
+                beside_rings,
+                u64::from(seats) * u64::from(asked.pages_per_slot),
+                total,
+                seats.saturating_mul(asked.pages_per_slot),
+            ))
+            .with_rs(rs_bytes, rs_tokens, asked.pages_per_slot)?
+            .with_guests(B::CHANNEL_CELLS)?;
+            match rows.buffer {
+                // No seat-addressed lane names a window-buffer slot (it folds
+                // every row it brings): the shape keeps no seat run.
+                Some(buffer) => layout.with_buffer(buffer.bytes, 0),
+                None => Ok(layout),
+            }
         };
-        layout.seats_within(total.saturating_sub(act_chunks.last().map_or(0, |&(_, c)| c)))?;
+        // A served load's own fires alone address seats, and nobody reads
+        // their state: it lays the seats its state holds, and those past them
+        // share. A pool of 8 GiB would else bound the context by three seats'.
+        let state = total.saturating_sub(act_chunks.last().map_or(0, |&(_, c)| c));
+        let mut layout = laid(boot.slots)?;
+        if unplaced {
+            for seats in (1..boot.slots).rev() {
+                if layout.seats_within(state).is_ok() {
+                    break;
+                }
+                layout = laid(seats)?.share_seats();
+            }
+        }
+        layout.seats_within(state)?;
         let pages =
             u64::from(layout.list.map_or(0, |list| list.per_chunk)) * u64::from(total - unindexed);
         let slots = boot.slots;
