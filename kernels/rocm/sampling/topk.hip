@@ -130,7 +130,7 @@ __global__ __launch_bounds__(1024) void argmax_rows(const T* __restrict__ x, i32
                                                     int depth, int column, const u32* __restrict__ win) {
     const Window window{win};
     if (!window.live(blockIdx.x)) return;
-    const long long row = blockIdx.x;
+    const long long row = window.plane(blockIdx.x);
     const T* src = x + row * width;
 
     float best = neg_inf();
@@ -215,7 +215,7 @@ __global__ __launch_bounds__(1024) void topk_rows(const T* __restrict__ x, float
     static_assert(K <= kWave && (K & (K - 1)) == 0, "a wavefront's sorted keys hold the K best of its threads");
     const Window window{win};
     if (!window.live(blockIdx.x)) return;
-    const long long row = blockIdx.x;
+    const long long row = window.plane(blockIdx.x);
     const T* src = x + row * width;
     const int n = blockDim.x, t = threadIdx.x, l = lane(), w = t / kWave;
     constexpr int PER = 16 / sizeof(T);

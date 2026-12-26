@@ -4,7 +4,8 @@
 //! tower's pass, say) each answer what they answer alone, not the row their
 //! readout index names in their class's window. That lane reads out its every
 //! row by name, more than the readouts ceiling bounds the decodes' plane by,
-//! as an encoder's pass beside another request's decode does.
+//! as an encoder's pass beside another request's decode does. What the
+//! decodes rank over their own token rows feeds what they read out.
 
 use std::path::Path;
 
@@ -17,7 +18,7 @@ use poem::{
 use poem_compiler::Budget;
 use poem_compiler::testing;
 
-const VOCAB: u32 = 64;
+const VOCAB: u32 = 128;
 const WIDTH: u64 = 128;
 const HEAD_DIM: u32 = 64;
 const HEADS: u32 = 2;
@@ -69,6 +70,10 @@ impl ForwardHybrid for Micro {
             false, false,
         );
         let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
+        let picked = ops::gather::embed(&ops::sampling::argmax(&[&h]), &table, VOCAB);
+        let (best, _) = ops::sampling::top_k(&h, 8);
+        let best = ops::linear::matmul(&ops::elemwise::cast(&best, Dtype::Bf16), &w("b", WIDTH, 8));
+        let h = ops::elemwise::residual_add(&best, &ops::elemwise::residual_add(&picked, &h));
         let h = ops::gather::gather_rows(&h, &text.readout_rows());
         poem::output("logits", &ops::linear::lm_head(&h, &table), None);
     }
