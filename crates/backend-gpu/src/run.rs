@@ -1067,6 +1067,12 @@ impl<'c, B: GpuApi> Run<'c, B> {
         }
     }
 
+    /// [`Self::tensor`] as a kernel that moves 16-bit values by halves binds
+    /// it ([`Self::halves`]).
+    pub fn led(&self, id: ValueId) -> crate::kernels_slang::gather::rows::Led {
+        self.halves(id, self.tensor(id)).into()
+    }
+
     /// `dst = src` ahead of an arm that then updates `dst` in place. A `dst` the
     /// planner seated over `src` already holds it, and copying a view onto itself
     /// binds it twice writable, which WebGPU refuses.

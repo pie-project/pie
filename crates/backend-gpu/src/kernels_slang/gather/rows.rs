@@ -216,8 +216,53 @@ pub fn copy_runs(
     Ok(())
 }
 
+/// Rows as a kernel that moves 16-bit values by halves binds them: `lead`
+/// halves of another window before their first value in the word the binding
+/// starts at ([`crate::run::Run::halves`]), which only rows of odd width have.
+#[derive(Clone, Copy, Debug)]
+pub struct Led {
+    pub rows: Tensor,
+    pub lead: u32,
+}
+
+impl From<Tensor> for Led {
+    fn from(rows: Tensor) -> Led {
+        Led { rows, lead: 0 }
+    }
+}
+
+impl From<(Tensor, u32)> for Led {
+    fn from((rows, lead): (Tensor, u32)) -> Led {
+        Led { rows, lead }
+    }
+}
+
+/// `of`'s rows where a move of whole words takes them.
+fn from_a_word(op: &'static str, of: Led) -> Result<Tensor, Error> {
+    match of.lead {
+        0 => Ok(of.rows),
+        lead => Err(refuse(
+            op,
+            format!("{lead} halves before rows that move by whole words"),
+        )),
+    }
+}
+
+/// The launch of a kernel that lands `values` 16-bit values a word an
+/// invocation: a word more where they start inside one, on every launch, as a
+/// recording serves rows that start either way.
+fn by_halves(op: &'static str, values: u64) -> Result<Grid, Error> {
+    let lanes = u32::try_from(values / 2 + 1).map_err(|_| {
+        refuse(
+            op,
+            format!("{values} values is more than one launch addresses"),
+        )
+    })?;
+    Ok(crate::kernels_slang::encode::flat_grid(lanes))
+}
+
 /// Rows moved between the fire-wide rectangle and a compacted one by an i32
-/// row map: `args` are (read, written).
+/// row map: `read` and `written` are those two, one way or the other.
 fn move_rows(
     ctx: &Ctx<'_>,
     op: &'static str,
@@ -225,7 +270,7 @@ fn move_rows(
     wide: Tensor,
     tight: Tensor,
     index: Tensor,
-    args: [Tensor; 2],
+    (read, written): (Tensor, Led),
 ) -> Result<(), Error> {
     if index.dtype != Dtype::I32 {
         return Err(refuse(
@@ -258,30 +303,25 @@ fn move_rows(
     // would share words between its rows.
     if halves(tight.dtype) && width % 2 == 1 && entry == "gather_rows_words" {
         let total = u64::from(rows) * u64::from(width);
-        let lanes = u32::try_from(total.div_ceil(2)).map_err(|_| {
-            refuse(
-                op,
-                format!("{total} values is more than one launch addresses"),
-            )
-        })?;
         return ctx.fire(
-            Fire::at(ROWS, "gather_rows_halves")
-                .apply(crate::kernels_slang::encode::flat_grid(lanes)),
+            Fire::at(ROWS, "gather_rows_halves").apply(by_halves(op, total)?),
             &[
-                args[0].arg(),
-                args[1].arg_mut(),
+                read.arg(),
+                written.rows.arg_mut(),
                 index.arg(),
                 width.arg(),
                 rows.arg(),
+                written.lead.arg(),
             ],
         );
     }
+    let written = from_a_word(op, written)?;
     let pitch = words(op, "row this copy moves", tight.dtype, width)?;
     ctx.fire(
         Fire::at(ROWS, entry).apply(grid(op, pitch, rows)?),
         &[
-            args[0].arg(),
-            args[1].arg_mut(),
+            read.arg(),
+            written.arg_mut(),
             index.arg(),
             pitch.arg(),
             rows.arg(),
@@ -290,15 +330,21 @@ fn move_rows(
 }
 
 /// `tight[i] = wide[index[i]]`.
-pub fn gather_rows(ctx: &Ctx<'_>, wide: Tensor, index: Tensor, tight: Tensor) -> Result<(), Error> {
+pub fn gather_rows(
+    ctx: &Ctx<'_>,
+    wide: Tensor,
+    index: Tensor,
+    tight: impl Into<Led>,
+) -> Result<(), Error> {
+    let tight = tight.into();
     move_rows(
         ctx,
         "gather.rows",
         "gather_rows_words",
         wide,
-        tight,
+        tight.rows,
         index,
-        [wide, tight],
+        (wide, tight),
     )
 }
 
@@ -316,7 +362,7 @@ pub fn scatter_rows(
         wide,
         tight,
         index,
-        [tight, wide],
+        (tight, wide.into()),
     )
 }
 
@@ -334,7 +380,7 @@ pub fn scatter_live_rows(
         y,
         src,
         routes,
-        [src, y],
+        (src, y.into()),
     )
 }
 
@@ -513,8 +559,16 @@ pub fn merge_rows(ctx: &Ctx<'_>, x: Tensor, side: u32, y: Tensor) -> Result<(), 
 }
 
 /// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
-pub fn slice(ctx: &Ctx<'_>, x: Tensor, offset: u32, width: u32, y: Tensor) -> Result<(), Error> {
+pub fn slice(
+    ctx: &Ctx<'_>,
+    x: impl Into<Led>,
+    offset: u32,
+    width: u32,
+    y: impl Into<Led>,
+) -> Result<(), Error> {
     const OP: &str = "gather.slice";
+    let (from, to) = (x.into(), y.into());
+    let (x, y) = (from.rows, to.rows);
     nonzero(OP, "slice width", width)?;
     debug_assert_eq!(
         y.width, width,
@@ -531,8 +585,10 @@ pub fn slice(ctx: &Ctx<'_>, x: Tensor, offset: u32, width: u32, y: Tensor) -> Re
         ));
     }
     if halves(x.dtype) && (offset % 2 == 1 || width % 2 == 1 || x.width % 2 == 1) {
-        return take_halves(ctx, OP, x, offset, y, 0);
+        return take_halves(ctx, OP, from, offset, to);
     }
+    from_a_word(OP, from)?;
+    from_a_word(OP, to)?;
     let slice = words(OP, "slice", x.dtype, width)?;
     let start = words(OP, "slice offset", x.dtype, offset)?;
     let stride = words(OP, "row", x.dtype, x.width)?;
@@ -548,16 +604,15 @@ fn halves(dtype: Dtype) -> bool {
 }
 
 /// The columns of each row of `x` from `offset` on that `y` holds, 16-bit
-/// values: what no move of whole words cuts. `lead` is the halves of another
-/// window before `y`'s first value in the word its binding starts at.
-fn take_halves(
-    ctx: &Ctx<'_>,
-    op: &'static str,
-    x: Tensor,
-    offset: u32,
-    y: Tensor,
-    lead: u32,
-) -> Result<(), Error> {
+/// values: what no move of whole words cuts.
+fn take_halves(ctx: &Ctx<'_>, op: &'static str, x: Led, offset: u32, y: Led) -> Result<(), Error> {
+    let (
+        Led {
+            rows: x,
+            lead: from,
+        },
+        Led { rows: y, lead },
+    ) = (x, y);
     if y.dtype != x.dtype || x.rows < y.rows {
         return Err(refuse(
             op,
@@ -568,41 +623,40 @@ fn take_halves(
     if total == 0 {
         return Ok(());
     }
-    // (a word more where `y` starts inside one, on every launch: a recording
-    // serves rows that start either way)
-    let lanes = u32::try_from(total / 2 + 1).map_err(|_| {
-        refuse(
-            op,
-            format!("{total} values is more than one launch addresses"),
-        )
-    })?;
     ctx.fire(
-        Fire::at(ROWS, "gather_rows_take_halves")
-            .apply(crate::kernels_slang::encode::flat_grid(lanes)),
+        Fire::at(ROWS, "gather_rows_take_halves").apply(by_halves(op, total)?),
         &[
             x.arg(),
             y.arg_mut(),
             y.rows.arg(),
             y.width.arg(),
-            offset.arg(),
+            (from + offset).arg(),
             x.width.arg(),
             lead.arg(),
         ],
     )
 }
 
-/// `y = x`, 16-bit rows of odd width, each bound with the halves of another
-/// window before its first value ([`crate::run::Run::halves`]).
-pub fn copy_halves(ctx: &Ctx<'_>, x: (Tensor, u32), y: (Tensor, u32)) -> Result<(), Error> {
+/// `y = x`, 16-bit rows of odd width, either from inside a word.
+pub fn copy_halves(ctx: &Ctx<'_>, x: impl Into<Led>, y: impl Into<Led>) -> Result<(), Error> {
     const OP: &str = "gather.copy";
-    if x.0.width != y.0.width || !halves(x.0.dtype) {
+    let (x, y) = (x.into(), y.into());
+    if x.rows.width != y.rows.width || !halves(x.rows.dtype) {
         return Err(refuse(OP, "a copy by halves keeps its 16-bit rows' width"));
     }
-    take_halves(ctx, OP, x.0, x.1, y.0, y.1)
+    take_halves(ctx, OP, x, 0, y)
 }
 
-pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error> {
+pub fn concat_cols<X: Into<Led> + Copy>(
+    ctx: &Ctx<'_>,
+    xs: &[X],
+    y: impl Into<Led>,
+) -> Result<(), Error> {
     const OP: &str = "gather.concat_cols";
+    let parts: Vec<Led> = xs.iter().map(|&x| x.into()).collect();
+    let xs: Vec<Tensor> = parts.iter().map(|x| x.rows).collect();
+    let to = y.into();
+    let y = to.rows;
     let total: u32 = xs.iter().map(|x| x.width).sum();
     if total != y.width || xs.iter().any(|x| x.dtype != y.dtype || x.rows < y.rows) {
         return Err(refuse(
@@ -618,24 +672,17 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
     // (of one row or of two) an invocation, keeping the other part's half.
     let mut odd = y.width % 2 == 1;
     let mut at = 0u32;
-    for x in xs {
+    for x in &xs {
         odd |= x.width % 2 == 1 || at % 2 == 1;
         at += x.width;
     }
     if halves(y.dtype) && odd {
         let total = u64::from(y.rows) * u64::from(y.width);
-        let lanes = u32::try_from(total.div_ceil(2)).map_err(|_| {
-            refuse(
-                OP,
-                format!("{total} values is more than one launch addresses"),
-            )
-        })?;
         let mut at = 0u32;
-        for x in xs {
+        for Led { rows: x, lead } in parts {
             if x.width > 0 {
                 ctx.fire(
-                    Fire::at(ROWS, "gather_rows_place_halves")
-                        .apply(crate::kernels_slang::encode::flat_grid(lanes)),
+                    Fire::at(ROWS, "gather_rows_place_halves").apply(by_halves(OP, total)?),
                     &[
                         x.arg(),
                         y.arg_mut(),
@@ -643,12 +690,17 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
                         y.width.arg(),
                         at.arg(),
                         x.width.arg(),
+                        lead.arg(),
+                        to.lead.arg(),
                     ],
                 )?;
             }
             at += x.width;
         }
         return Ok(());
+    }
+    for part in parts.into_iter().chain([to]) {
+        from_a_word(OP, part)?;
     }
     let stride = words(OP, "output row", y.dtype, y.width)?;
     let mut at = 0u32;
@@ -675,12 +727,14 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
 /// Each row of `x` cut into its first `width` columns and the rest.
 pub fn split_rows(
     ctx: &Ctx<'_>,
-    x: Tensor,
+    x: impl Into<Led>,
     width: u32,
-    left: Tensor,
-    right: Tensor,
+    left: impl Into<Led>,
+    right: impl Into<Led>,
 ) -> Result<(), Error> {
     const OP: &str = "gather.split_rows";
+    let (from, near, far) = (x.into(), left.into(), right.into());
+    let (x, left, right) = (from.rows, near.rows, far.rows);
     // Either half may be empty, the row it cuts not.
     nonzero(OP, "the row this cut halves", x.width)?;
     debug_assert_eq!(
@@ -697,8 +751,11 @@ pub fn split_rows(
         ));
     }
     if halves(x.dtype) && (left.width % 2 == 1 || right.width % 2 == 1) {
-        take_halves(ctx, OP, x, 0, left, 0)?;
-        return take_halves(ctx, OP, x, width, right, 0);
+        take_halves(ctx, OP, from, 0, near)?;
+        return take_halves(ctx, OP, from, width, far);
+    }
+    for part in [from, near, far] {
+        from_a_word(OP, part)?;
     }
     let lw = words(OP, "left half", x.dtype, left.width)?;
     let rw = words(OP, "right half", x.dtype, right.width)?;
@@ -789,12 +846,14 @@ const TRANSPOSE: &str = "gather/transpose.slang";
 /// as CUDA lays them; bits unchanged, 16- or 32-bit elements.
 pub fn transpose(
     ctx: &Ctx<'_>,
-    x: Tensor,
+    x: impl Into<Led>,
     dims: &[u32],
     perm: &[u8],
-    y: Tensor,
+    y: impl Into<Led>,
 ) -> Result<(), Error> {
     const OP: &str = "gather.transpose";
+    let (from, to) = (x.into(), y.into());
+    let (x, y) = (from.rows, to.rows);
     let rank = dims.len();
     if rank > 4 || perm.len() != rank {
         return Err(refuse(
@@ -847,19 +906,21 @@ pub fn transpose(
         out_strides[4 - rank + a] = strides[usize::from(p)];
     }
     let total = u64::from(y.rows) * u64::from(y.width);
-    let lanes = if entry == "gather_transpose_halves" {
-        total.div_ceil(2)
+    let grid = if entry == "gather_transpose_halves" {
+        by_halves(OP, total)?
     } else {
-        total
+        from_a_word(OP, from)?;
+        from_a_word(OP, to)?;
+        let lanes = u32::try_from(total).map_err(|_| {
+            refuse(
+                OP,
+                format!("{total} elements is more than one launch addresses"),
+            )
+        })?;
+        crate::kernels_slang::encode::flat_grid(lanes)
     };
-    let lanes = u32::try_from(lanes).map_err(|_| {
-        refuse(
-            OP,
-            format!("{total} elements is more than one launch addresses"),
-        )
-    })?;
     ctx.fire(
-        Fire::at(TRANSPOSE, entry).apply(crate::kernels_slang::encode::flat_grid(lanes)),
+        Fire::at(TRANSPOSE, entry).apply(grid),
         &[
             x.arg(),
             y.arg_mut(),
@@ -873,6 +934,8 @@ pub fn transpose(
             out_strides[1].arg(),
             out_strides[2].arg(),
             out_strides[3].arg(),
+            from.lead.arg(),
+            to.lead.arg(),
         ],
     )
 }

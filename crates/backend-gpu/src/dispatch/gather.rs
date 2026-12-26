@@ -372,10 +372,10 @@ impl<B: GpuApi> Run<'_, B> {
                         }
                         crate::kernels_slang::gather::rows::split_rows(
                             self.ctx,
-                            src,
+                            self.led(*x),
                             *w0,
-                            self.tensor(*left),
-                            self.tensor(*right),
+                            self.led(*left),
+                            self.led(*right),
                         )
                     }
                     ([q_width, kv_width, kv_width2], [q, k, v])
@@ -404,10 +404,10 @@ impl<B: GpuApi> Run<'_, B> {
                         for (&w, &out) in widths.iter().zip(outs.iter()) {
                             crate::kernels_slang::gather::rows::slice(
                                 self.ctx,
-                                src,
+                                self.led(*x),
                                 offset,
                                 w,
-                                self.tensor(out),
+                                self.led(out),
                             )?;
                             offset += w;
                         }
@@ -549,8 +549,8 @@ impl<B: GpuApi> Run<'_, B> {
                         );
                     }
                 }
-                let xs: Vec<_> = xs.iter().map(|x| self.tensor(*x)).collect();
-                crate::kernels_slang::gather::rows::concat_cols(self.ctx, &xs, self.tensor(*y))
+                let xs: Vec<_> = xs.iter().map(|x| self.led(*x)).collect();
+                crate::kernels_slang::gather::rows::concat_cols(self.ctx, &xs, self.led(*y))
             }
             Gather::SplitQkvPadded {
                 packed,
@@ -752,7 +752,7 @@ impl<B: GpuApi> Run<'_, B> {
                     self.ctx,
                     self.uncut(*x),
                     self.tensor(*rows),
-                    self.tensor(*y),
+                    self.led(*y),
                 )
             }
             Gather::Slice {
@@ -774,19 +774,19 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 crate::kernels_slang::gather::rows::slice(
                     self.ctx,
-                    self.tensor(*x),
+                    self.led(*x),
                     *offset,
                     *width,
-                    self.tensor(*y),
+                    self.led(*y),
                 )
             }
             Gather::Transpose { x, dims, perm, y } => {
                 crate::kernels_slang::gather::rows::transpose(
                     self.ctx,
-                    self.tensor(*x),
+                    self.led(*x),
                     dims,
                     perm,
-                    self.tensor(*y),
+                    self.led(*y),
                 )
             }
             Gather::CodebookLut { .. } => {
