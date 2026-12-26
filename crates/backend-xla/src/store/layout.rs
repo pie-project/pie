@@ -232,8 +232,14 @@ fn paced<'a>(
     unit: u64,
 ) -> Result<Vec<Option<(u32, u32, Dtype)>>> {
     let mut lists_grain = lcm(TILE_BYTES, unit.max(1));
-    for plane in lists.flat_map(|shape| &shape.planes) {
-        lists_grain = lcm(lists_grain, plane.run);
+    for shape in lists {
+        for plane in &shape.planes {
+            lists_grain = lcm(lists_grain, plane.run);
+        }
+        // (a chunk is whole pages of a ring, as it is whole runs)
+        if matches!(shape.kind, Kind::Ring { .. }) {
+            lists_grain = lcm(lists_grain, shape.slot_bytes);
+        }
     }
     let mut blocks = Vec::new();
     for (at, state) in rows.state.iter().enumerate() {
