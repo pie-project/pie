@@ -4,8 +4,11 @@
 #![allow(clippy::too_many_arguments)]
 
 use dtype::Dtype;
+use poem_ir::RouteGroups;
 
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse};
+use crate::kernels_slang::encode::{
+    Arg, ArgValue, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse,
+};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
 
@@ -17,6 +20,9 @@ const ROUTE_GROUP: [u32; 3] = [256, 1, 1];
 const ROUTER_MAX_EXPERTS: u32 = 1024;
 
 const ROUTER_MAX_TOP_K: u32 = 16;
+
+/// The groups of experts a router ranks in shared memory.
+const ROUTER_MAX_GROUPS: u32 = 64;
 
 const SOFTMAX_OVER_SELECTED: u32 = 0;
 
@@ -72,6 +78,27 @@ fn ranked(
         ));
     }
     router_grid(op, logits.rows)
+}
+
+/// The scalars a sigmoid pick ends with: its groups and how many of them it
+/// keeps (none, 0 and 0), then the experts past the ranked ones it takes.
+fn pick_params(
+    op: &'static str,
+    experts: u32,
+    groups: Option<RouteGroups>,
+    sinks: u32,
+) -> Result<[ArgValue; 3], Error> {
+    let (count, kept) = groups.map_or((0, 0), |g| (g.count, g.kept));
+    if count > ROUTER_MAX_GROUPS || (count > 0 && !experts.is_multiple_of(count)) {
+        return Err(refuse(
+            op,
+            format!(
+                "{experts} experts in {count} groups, and this router ranks at most \
+                 {ROUTER_MAX_GROUPS} equal ones"
+            ),
+        ));
+    }
+    Ok([count.arg(), kept.arg(), sinks.arg()])
 }
 
 pub fn topk_softmax(
@@ -143,12 +170,14 @@ pub fn topk_sigmoid(
     top_k: u32,
     renormalize: bool,
     scaling: f32,
+    groups: Option<RouteGroups>,
     routes: Tensor,
     weights: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "linear.moe_route";
     let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "linear_moe_route_topk_sigmoid_bf16", F32 => "linear_moe_route_topk_sigmoid_f32" });
     let grid = ranked(OP, logits, experts, top_k, routes, weights)?;
+    let grouped = pick_params(OP, experts, groups, 0)?;
     ctx.fire(
         Fire::at(ROUTE, entry).apply(grid),
         &[
@@ -159,6 +188,9 @@ pub fn topk_sigmoid(
             top_k.arg(),
             u32::from(renormalize).arg(),
             scaling.arg(),
+            grouped[0],
+            grouped[1],
+            grouped[2],
         ],
     )
 }
@@ -173,6 +205,7 @@ fn biased_router(
     top_k: u32,
     renormalize: bool,
     scaling: f32,
+    groups: Option<RouteGroups>,
     routes: Tensor,
     weights: Tensor,
 ) -> Result<(), Error> {
@@ -182,6 +215,7 @@ fn biased_router(
         "`{op}` reads an f32 correction bias"
     );
     let grid = ranked(op, logits, experts, top_k, routes, weights)?;
+    let grouped = pick_params(op, experts, groups, 0)?;
     ctx.fire(
         Fire::at(ROUTE, entry).apply(grid),
         &[
@@ -193,6 +227,9 @@ fn biased_router(
             top_k.arg(),
             u32::from(renormalize).arg(),
             scaling.arg(),
+            grouped[0],
+            grouped[1],
+            grouped[2],
         ],
     )
 }
@@ -205,6 +242,7 @@ pub fn topk_sigmoid_biased(
     top_k: u32,
     renormalize: bool,
     scaling: f32,
+    groups: Option<RouteGroups>,
     routes: Tensor,
     weights: Tensor,
 ) -> Result<(), Error> {
@@ -220,6 +258,7 @@ pub fn topk_sigmoid_biased(
         top_k,
         renormalize,
         scaling,
+        groups,
         routes,
         weights,
     )
@@ -233,6 +272,7 @@ pub fn topk_sqrt_softplus(
     top_k: u32,
     renormalize: bool,
     scaling: f32,
+    groups: Option<RouteGroups>,
     routes: Tensor,
     weights: Tensor,
 ) -> Result<(), Error> {
@@ -248,6 +288,7 @@ pub fn topk_sqrt_softplus(
         top_k,
         renormalize,
         scaling,
+        groups,
         routes,
         weights,
     )
@@ -265,7 +306,58 @@ pub fn predict_route(
     const OP: &str = "linear.moe_route";
     let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "linear_moe_route_topk_sqrt_softplus_bf16", F32 => "linear_moe_route_topk_sqrt_softplus_f32" });
     biased_router(
-        ctx, OP, entry, logits, bias, experts, top_k, false, 1.0, routes, weights,
+        ctx, OP, entry, logits, bias, experts, top_k, false, 1.0, None, routes, weights,
+    )
+}
+
+/// The `top_k` best of `experts` by sigmoid score and `bias`, then the `sink`
+/// experts past them, each weighing its score over the taken scores' sum
+/// times `scaling` and the layer's one learned `gain`.
+pub fn topk_sigmoid_sink(
+    ctx: &Ctx<'_>,
+    logits: Tensor,
+    bias: Tensor,
+    gain: Tensor,
+    experts: u32,
+    top_k: u32,
+    sink: u32,
+    scaling: f32,
+    routes: Tensor,
+    weights: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "linear.moe_route";
+    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "linear_moe_route_topk_sigmoid_sink_bf16", F32 => "linear_moe_route_topk_sigmoid_sink_f32" });
+    let slots = top_k.saturating_add(sink);
+    let stated = u64::from(logits.width) == u64::from(experts) + u64::from(sink)
+        && (bias.dtype, gain.dtype) == (Dtype::F32, Dtype::F32)
+        && (routes.width, weights.width) == (slots, slots);
+    if !stated || experts > ROUTER_MAX_EXPERTS || !(1..=experts).contains(&top_k) {
+        return Err(refuse(
+            OP,
+            format!(
+                "{top_k} of {experts} experts and {sink} sinks over rows of {}, their f32 bias \
+                 and gain {:?} and {:?}, landing {} a row",
+                logits.width, bias.dtype, gain.dtype, routes.width
+            ),
+        ));
+    }
+    let taken = pick_params(OP, experts, None, sink)?;
+    ctx.fire(
+        Fire::at(ROUTE, entry).apply(router_grid(OP, logits.rows)?),
+        &[
+            logits.arg(),
+            bias.arg(),
+            routes.arg_mut(),
+            weights.arg_mut(),
+            gain.arg(),
+            experts.arg(),
+            top_k.arg(),
+            1u32.arg(),
+            scaling.arg(),
+            taken[0],
+            taken[1],
+            taken[2],
+        ],
     )
 }
 
