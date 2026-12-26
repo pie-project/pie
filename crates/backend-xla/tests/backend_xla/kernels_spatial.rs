@@ -726,6 +726,87 @@ fn a_row_scores_the_keys_of_its_clip_by_their_distance() {
     }
 }
 
+/// The same past one chunk of queries, as a clip of sound takes: fifteen
+/// hundred rows of sixteen heads score in three, each with its own span of
+/// the distances.
+#[test]
+fn a_long_clip_scores_its_distances_through_several_chunks() {
+    use attn::rel_pos::{Rel, attention};
+    const BASE: f32 = 10_000.0;
+    let (heads, d, scale) = (16usize, 2usize, 0.5f32);
+    let (c, rows, held) = (heads * d, 1500usize, 1490usize);
+    // The scores of the whole clip take three times the 64 MiB a chunk holds.
+    assert_eq!((rows * rows * heads * 4).div_ceil(64 << 20), 3);
+    let [q, k, v] = [61, 62, 63].map(|seed| data(rows * c, seed));
+    let proj = data(c * c, 64);
+    let [u, w] = [65, 66].map(|seed| data(c, seed));
+    // `far[r + held - 1]`: the projection of distance `r`'s sinusoid.
+    let far: Vec<Vec<f64>> = (0..2 * held - 1)
+        .map(|at| {
+            let r = at as f64 - (held - 1) as f64;
+            let wave = |i: usize| {
+                let angle = r / f64::from(BASE).powf((i / 2 * 2) as f64 / c as f64);
+                if i % 2 == 0 { angle.sin() } else { angle.cos() }
+            };
+            (proj.chunks(c))
+                .map(|row| (0..c).map(|i| f64::from(row[i]) * wave(i)).sum())
+                .collect()
+        })
+        .collect();
+    let mut b = Bench::new();
+    let [qt, kt, vt] = [&q, &k, &v].map(|x| b.bf16(rows as u32, c as u32, x));
+    let pt = b.bf16(c as u32, c as u32, &proj);
+    let [ut, wt] = [&u, &w].map(|x| b.f32(heads as u32, d as u32, x));
+    let grid = b.i32(1, 4, &[held as i32, 1, 1, 0]);
+    let o = b.zeros(dtype::Dtype::Bf16, rows as u32, c as u32);
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let (qv, kv, vv) = (l.read(qt)?, l.read(kt)?, l.read(vt)?);
+                let gv = l.read(grid)?;
+                let rel = Rel {
+                    proj: l.read(pt)?,
+                    u: l.read(ut)?,
+                    v: l.read(wt)?,
+                    base: BASE,
+                };
+                let (heads, to) = (heads as u32, o.landing());
+                let y = attention(l.f(), qv, kv, vv, gv, rel, heads, scale, None, to, 0)?;
+                l.land(o, y)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let mut want = vec![0.0f32; rows * c];
+    for i in 0..held {
+        for h in 0..heads {
+            let cols = h * d..(h + 1) * d;
+            let score = |j: usize| -> f64 {
+                let far = &far[i + held - 1 - j];
+                let sum: f64 = (cols.clone())
+                    .map(|x| {
+                        let q = f64::from(q[i * c + x]);
+                        (q + f64::from(u[x])) * f64::from(k[j * c + x])
+                            + (q + f64::from(w[x])) * far[x]
+                    })
+                    .sum();
+                (sum * f64::from(scale)).exp()
+            };
+            let scores: Vec<f64> = (0..held).map(score).collect();
+            let sum: f64 = scores.iter().sum();
+            for x in cols.clone() {
+                let mixed: f64 = (scores.iter().enumerate())
+                    .map(|(j, s)| s * f64::from(v[j * c + x]))
+                    .sum();
+                want[i * c + x] = round_bf16((mixed / sum) as f32);
+            }
+        }
+    }
+    assert_close(&b.read_f32(o), &want, 1e-3, 8e-3);
+}
+
 /// Planes resized to a larger and a smaller extent, and one row to one, the
 /// corners aligned and not: the host's bilinear answer, a row of no clip zero.
 #[test]
