@@ -281,8 +281,30 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
     Ty::Tensor { shape, dtype }
 }
 
+/// Refuses a row read wider than it is (`spread`, `tiled`) but beside one of
+/// `operands` that is as wide: what lands is as wide as the widest of them is
+/// computed, not as one is said to be read.
+fn read_beside(operands: &[&Value]) {
+    // (a token's one number, `[rows]`, is one column)
+    let columns = |v: &Value| match v.ty() {
+        Ty::Tensor { shape, .. } if matches!(shape.last(), Some(Dim::Const(_))) => v.width(),
+        _ => 1,
+    };
+    for wide in operands.iter().filter(|v| v.widened_from().is_some()) {
+        let as_it_is = |v: &&Value| v.widened_from().is_none() && columns(v) == columns(wide);
+        assert!(
+            operands.iter().copied().any(|v| as_it_is(&v)),
+            "a row read as {} columns, by `spread` or `tiled`, lies beside none of {}: {:?}",
+            columns(wide),
+            columns(wide),
+            operands.iter().map(|v| columns(v)).collect::<Vec<_>>()
+        );
+    }
+}
+
 fn binary(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Value {
     let (x, y) = &super::rows::beside(x, y);
+    read_beside(&[x, y]);
     let r = x.rec();
     let z = r.fresh(broadcast_ty(x, y, op));
     r.push(
@@ -509,6 +531,7 @@ pub fn select(cond: &Value, when_true: &Value, when_false: &Value) -> Value {
     let (when_true, when_false) = &super::rows::beside(when_true, when_false);
     let (cond, when_true) = &super::rows::beside(cond, when_true);
     let (cond, when_false) = &super::rows::beside(cond, when_false);
+    read_beside(&[cond, when_true, when_false]);
     let ab_ty = broadcast_ty(when_true, when_false, poem_ir::BinaryOp::Add);
     let out_ty = match (&ab_ty, cond.ty()) {
         (Ty::Tensor { shape: sab, dtype }, Ty::Tensor { shape: sc, .. }) => {

@@ -220,6 +220,17 @@ fn weight_methods(builder: &mut MethodsBuilder) {
         })
     }
 
+    /// The weight's row beside one `n` times as wide, over and over
+    /// (`a b a b`).
+    fn tiled(
+        this: &WeightValue,
+        #[starlark(require = pos)] n: u32,
+    ) -> anyhow::Result<crate::star::forward::ValueHandle> {
+        let w = crate::star::forward::lift_weight(&this.0)?;
+        crate::star::forward::dsl("tiled", || crate::ops::rows::tiled(&w, n))
+            .map(crate::star::forward::hold)
+    }
+
     /// The weight is cut along its last axis between ranks.
     fn rows(this: &WeightValue) -> anyhow::Result<WeightValue> {
         crate::star::forward::dsl("rows", || WeightValue::new(this.0.clone().rows()))

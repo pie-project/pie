@@ -43,14 +43,14 @@ def _hc_gates_inner(normed, streams, scale, base, stream_count, gate_eps, alpha,
         s2 = scale_row.gather_cols(fill_like(normed, 2.0))
         comb_idx = mm_idx + fill_like(normed, 2 * m)
         comb_logits = normed.gather_cols(comb_idx) * s2 + base_row.gather_cols(comb_idx)
-        ce = (comb_logits - comb_logits.max_head(m)).exp()
-        c = ce / ce.sum_head(m) + eps_v
+        ce = (comb_logits - comb_logits.max_head(m).spread(m)).exp()
+        c = ce / ce.sum_head(m).spread(m) + eps_v
 
         def col_norm(cur):
             return cur / (cur.sum_stride(m) + eps_v).gather_cols(col_j)
 
         def row_norm(cur):
-            return cur / (cur.sum_head(m) + eps_v)
+            return cur / (cur.sum_head(m) + eps_v).spread(m)
 
         c = col_norm(c)
         iters = sinkhorn if sinkhorn > 1 else 1
@@ -58,7 +58,7 @@ def _hc_gates_inner(normed, streams, scale, base, stream_count, gate_eps, alpha,
             c = col_norm(row_norm(c))
         post_mix = post_scaled
         comb_mix = c
-    x = (streams.cast(dtype.f32) * pre).sum_stride(h).cast(streams.dtype)
+    x = (streams.cast(dtype.f32) * pre.spread(h)).sum_stride(h).cast(streams.dtype)
     return (x, post_mix, comb_mix)
 
 def hc_gates(normed, streams, scale, base, stream_count, gate_eps, alpha, sinkhorn):
@@ -74,7 +74,7 @@ def hc_collapse(mixes, streams, scale, base, stream_count, hc_eps):
     h = streams.width // stream_count
     logits = mixes * scale + base
     g = logits.sigmoid() + fill_like(logits, hc_eps)
-    return (streams.cast(dtype.f32) * g).sum_stride(h).cast(streams.dtype)
+    return (streams.cast(dtype.f32) * g.spread(h)).sum_stride(h).cast(streams.dtype)
 
 def hc_fold(x, streams, post_mix, comb_mix):
     """Folds sublayer output `x` back into `streams` via `post_mix` and `comb_mix`."""
@@ -90,10 +90,15 @@ def hc_fold(x, streams, post_mix, comb_mix):
         acc = acc + comb_mix.gather_cols(fill_like(streams, i * m) + j) * sf.gather_cols(fill_like(streams, i * h) + k)
     return acc.cast(streams.dtype)
 
+def _by_channel(gates, wide, h):
+    """`gates` beside a row `wide`, of streams `h` channels each: a channel's
+    own as they are, a stream's beside each of its channels."""
+    return gates if gates.width == wide else gates.spread(h)
+
 def hc_mix(gates, normed, streams):
     """Weighted average of `streams` normed streams gated by `sigmoid(gates)`."""
     h = normed.width // streams
-    s = (normed.cast(dtype.f32) * gates.cast(dtype.f32).sigmoid()).sum_stride(h)
+    s = (normed.cast(dtype.f32) * _by_channel(gates.cast(dtype.f32).sigmoid(), normed.width, h)).sum_stride(h)
     return (s * (1.0 / streams)).cast(normed.dtype)
 
 def hc_inject(o, gates, streams, hyper):
@@ -101,4 +106,4 @@ def hc_inject(o, gates, streams, hyper):
     h = o.width
     o_rep = o.gather_cols(iota_like(hyper, h * streams) % h)
     g = (gates.cast(dtype.f32) * (1.0 / streams)).sigmoid() * 2.0
-    return (hyper.cast(dtype.f32) + o_rep.cast(dtype.f32) * g).cast(hyper.dtype)
+    return (hyper.cast(dtype.f32) + o_rep.cast(dtype.f32) * _by_channel(g, hyper.width, h)).cast(hyper.dtype)

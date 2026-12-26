@@ -70,6 +70,28 @@ pub(crate) fn beside(x: &Value, y: &Value) -> (Value, Value) {
     }
 }
 
+/// `x` beside a row `n` times as wide, each column of it beside `n` in turn:
+/// a head's own number beside the head's channels (`a a b b`).
+pub fn spread(x: &Value, n: u32) -> Value {
+    assert!(
+        x.rec().is_pattern() || !matches!(x.rows(), Dim::Const(_)),
+        "`spread` reads a row's columns each beside {n} of another's; a weight's row is `tiled`"
+    );
+    x.widened(n)
+}
+
+/// `x`, a weight's row, beside a row `n` times as wide, over and over: a
+/// head's channels beside each head (`a b a b`).
+pub fn tiled(x: &Value, n: u32) -> Value {
+    assert!(
+        x.rec().is_pattern()
+            || matches!(x.shape(), [Dim::Const(_)] | [Dim::Const(1), Dim::Const(_)]),
+        "`tiled` reads a weight's row over and over, not {:?}: a value's columns are `spread`",
+        x.ty()
+    );
+    x.widened(n)
+}
+
 /// Whether every row of `x`'s and `y`'s lanes is read out, so that a lane's
 /// token rows and the rows read out are the same ones: a lane that drafts
 /// reads out each row it brings, the row the head drafts after.
