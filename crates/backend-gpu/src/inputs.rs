@@ -302,6 +302,7 @@ pub struct VoxelHandles {
     pub payloads: Vec<(u32, Tensor)>,
     pub grid: Tensor,
     pub token_grid: Option<Tensor>,
+    /// Each clip's lane's record, its pieces a row.
     pub slots: Tensor,
 }
 
@@ -836,7 +837,7 @@ impl Laid {
             } else {
                 0
             },
-            slots: take(seat.clips * 4),
+            slots: take(seat.clips * u64::from(pieces) * 4),
             seat,
         });
         let capture = capture.then(|| {
@@ -1666,7 +1667,11 @@ impl<B: GpuApi> Inputs<B> {
                         (staged.token_grid.len() / 4) as u64,
                         if seat.token_grid { seat.clips } else { 0 },
                     ),
-                    ("voxel clip slots", staged.slots.len() as u64, seat.clips),
+                    (
+                        "voxel clip slots",
+                        staged.slots.len() as u64,
+                        clips * u64::from(self.laid.pieces),
+                    ),
                 ] {
                     if have > ceiling {
                         return Err(Fault::Ceiling {
@@ -1726,7 +1731,7 @@ impl<B: GpuApi> Inputs<B> {
                     slots: Tensor::new(
                         handles.bind(&self.store, at.slots, self.laid.room(at.slots)?)?,
                         clips32,
-                        1,
+                        self.laid.pieces,
                         Dtype::I32,
                     ),
                 })
