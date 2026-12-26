@@ -2211,8 +2211,10 @@ impl<B: Serve> Shell<B> {
         // A load that skips measuring (`[engine] measure = false`) with no
         // roofline stated serves by the estimate's static half: the dense
         // matmul takes the profile path's kernel a rung, and the fire top is
-        // a decode fire of the load's lanes; each said by name.
-        let skipping = B::measuring(boot.device) == engine::rates::Measuring::Skip;
+        // a decode fire of the load's lanes; each said by name. So does one
+        // whose measuring failed (`crate::rates::resolve_at_load`).
+        let skipping = B::measuring(boot.device) == engine::rates::Measuring::Skip
+            || !tuning.profile().tuned().skipped.is_empty();
         let unweighed = skipping && !rated;
         if unweighed {
             tracing::info!(
