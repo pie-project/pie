@@ -1323,7 +1323,11 @@ impl Plane {
     }
 
     /// Whether `instance`'s pass can be recorded to land later: one stage,
-    /// its device half built, not poisoned.
+    /// its device half built, not poisoned, and no pass airborne on any of
+    /// its channels. A deferred pass resolves its takes and lays its puts
+    /// when it is recorded, at the submit; a pass airborne on a channel it
+    /// shares (another program's, run when its frame lands) has not yet
+    /// put what this one takes, nor taken what this one puts.
     #[cfg(feature = "wgpu")]
     #[must_use]
     pub fn defers(&self, instance: InstanceId) -> bool {
@@ -1332,7 +1336,18 @@ impl Plane {
                 seat.plan.package.plans.len() == 1
                     && !seat.poisoned.load(Ordering::Acquire)
                     && seat.gate.airborne() == 0
+                    && !seat
+                        .channels
+                        .iter()
+                        .any(|&channel| self.airborne_on(channel))
             })
+    }
+
+    /// Whether a pass of any instance holding `channel` is airborne.
+    #[cfg(feature = "wgpu")]
+    fn airborne_on(&self, channel: ChannelId) -> bool {
+        (self.instances.values())
+            .any(|seat| seat.gate.airborne() > 0 && seat.channels.contains(&channel))
     }
 
     /// The device cell holding lane `lane_at`'s one token, where the device
