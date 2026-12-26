@@ -535,7 +535,7 @@ def gemma4(c):
         warns = pictureless(c),
         parts = parts,
         media = media,
-        exclusive = [drafters] if len(drafters) > 1 else [],
+        exclusive = [drafters] if drafters else [],
         meta = published(c, ({"draft": draft} if draft else {}) | ({"picture": PICTURE, "video": VIDEO} if t != None else {}) | ({"audio": hearing(a)} if a != None else {})),
     )
 
