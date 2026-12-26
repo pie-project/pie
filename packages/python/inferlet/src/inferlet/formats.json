@@ -10524,6 +10524,357 @@
         }
       }
     },
+    "qwen4/qwen4": {
+      "bos": null,
+      "stops": [
+        "<|im_end|>",
+        "<|endoftext|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to high."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to high."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to off."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ],
+              [
+                {
+                  "control": "</think>"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to high."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to high."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to off."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ],
+              [
+                {
+                  "control": "</think>"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "turns/falcon": {
       "bos": {
         "role": "bos"
