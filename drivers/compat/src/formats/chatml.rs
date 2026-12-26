@@ -197,10 +197,12 @@ const FORMATS: &[Named] = &[
     ("qwen38", qwen38),
     ("qwen38_max", || Variant {
         always_thinks: true,
+        vision: None,
         ..qwen38()
     }),
     ("ornith15", || Variant {
         preserve_thinking: true,
+        vision: Some(Vision::qwen()),
         ..qwen35()
     }),
     ("nanbeige43", || Variant {
@@ -235,6 +237,7 @@ fn qwen38() -> Variant {
     Variant {
         preserve_thinking: true,
         reasoning_effort: true,
+        vision: Some(Vision::qwen()),
         ..qwen35()
     }
 }
@@ -1015,6 +1018,14 @@ mod tests {
         };
         let model = |format: &str| json!({ "format": format });
         assert_eq!(Variant::stated(&model("qwen35"), &json!({})), Ok(pictured));
+        for format in ["qwen38", "ornith15"] {
+            let variant = Variant::stated(&model(format), &json!({})).unwrap();
+            assert_eq!(variant.vision, Some(Vision::qwen()), "{format}");
+        }
+        for format in ["qwen38_max", "nanbeige43", "qwen3"] {
+            let variant = Variant::stated(&model(format), &json!({})).unwrap();
+            assert_eq!(variant.vision, None, "{format}");
+        }
         let over = json!({"reasoning_effort": false, "trims": true});
         assert_eq!(
             Variant::stated(&model("qwen38"), &over),

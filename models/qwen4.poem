@@ -664,7 +664,7 @@ SIZES = {
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"3p8_flash_next": "qwen38"}
+FORMATS = {"35b_a3b": "qwen4", "3p8_flash_next": "qwen38"}
 
 # What the release samples by where a request says nothing
 # (`generation_config.json`).

@@ -325,6 +325,12 @@ mod tests {
         assert!(build(&req, &t).is_ok());
         req.thinking = Thinking::Disabled;
         assert!(build(&req, &t).is_err());
+        req.thinking = Thinking::ModelDefault;
+        req.messages[0].push_image(vec![7]);
+        assert_eq!(
+            build(&req, &t).err().unwrap(),
+            "this model reads no pictures"
+        );
     }
 
     /// Messages that say nothing of thinking are answered without by a model

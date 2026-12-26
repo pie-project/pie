@@ -14,7 +14,8 @@ use serde_json::json;
 use crate::prompt;
 
 use super::{
-    chatml, deepseek, gemma, glm, inkling, inst, invoke, lfm, llama, minimax, nemotron, turns,
+    chatml, deepseek, gemma, glm, inkling, inst, invoke, lfm, llama, minimax, nemotron, qwen4,
+    turns,
 };
 
 /// Every chat format, `<driver>/<format>`.
@@ -77,6 +78,7 @@ pub const NAMES: &[&str] = &[
     "nemotron/super",
     "nemotron/ultra",
     "nemotron/cascade3",
+    "qwen4/qwen4",
     "turns/falcon",
     "turns/granite_docling",
     "turns/moondream2",
@@ -141,6 +143,7 @@ enum Family {
     Llama(llama::Variant),
     Minimax(minimax::Variant),
     Nemotron(nemotron::Variant),
+    Qwen4,
     Turns(turns::Template),
 }
 
@@ -177,6 +180,7 @@ impl Format {
             "llama" => Family::Llama(llama::Variant::stated(&model, &args)?),
             "minimax" => Family::Minimax(minimax::Variant::stated(&model, &args)?),
             "nemotron" => Family::Nemotron(nemotron::Variant::stated(&model, &args)?),
+            "qwen4" => Family::Qwen4,
             "turns" => {
                 let template = turns::Template::stated(&model, &args)?;
                 if template.chat.is_none() {
@@ -217,6 +221,7 @@ impl Format {
             Family::Gemma(v) => v.vision.clone(),
             Family::Glm(v) => v.vision.clone(),
             Family::Turns(t) => t.vision.clone(),
+            Family::Qwen4 => Some(crate::vision::Vision::qwen()),
             _ => None,
         }
     }
@@ -233,7 +238,7 @@ impl Format {
     pub fn stop_literals(&self) -> (Vec<&str>, Vec<&str>) {
         let all = |stops: &[&'static str]| (stops.to_vec(), Vec::new());
         match &self.family {
-            Family::Chatml(_) => all(&CHATML_STOPS),
+            Family::Chatml(_) | Family::Qwen4 => all(&CHATML_STOPS),
             Family::Deepseek(_) => (vec![DEEPSEEK_END_OF_SENTENCE], vec![DEEPSEEK_END_OF_TURN]),
             Family::Turns(t) => {
                 let stated = t.stop.iter().chain(&t.end);
@@ -297,6 +302,7 @@ impl Format {
             Family::Glm(_) | Family::Inkling(_) | Family::Minimax(_) | Family::Nemotron(_) => {
                 Bos::None
             }
+            Family::Qwen4 => Bos::None,
         }
     }
 
@@ -388,7 +394,7 @@ impl Format {
     }
 
     /// `req` encoded by a template that encodes as it writes (ChatML's,
-    /// DeepSeek's) over `tokenizer`; `None` for one that writes pieces
+    /// DeepSeek's, Qwen 4's) over `tokenizer`; `None` for one that writes pieces
     /// ([`Format::pieces`]).
     fn encoded_as_written(
         &self,
@@ -426,6 +432,14 @@ impl Format {
         match &self.family {
             Family::Chatml(variant) => Some(chatml(variant)),
             Family::Deepseek(variant) => Some(deepseek(variant)),
+            Family::Qwen4 => Some(
+                qwen4::prompt::build_with(req, tokenizer().marked, |bytes| Ok((see(bytes)?, ())))
+                    .map(|built| Encoded {
+                        tokens: built.tokens,
+                        ends: built.ends,
+                        media: built.at,
+                    }),
+            ),
             _ => None,
         }
     }
@@ -443,7 +457,7 @@ impl Format {
         time: u64,
     ) -> Result<Pieces, String> {
         Ok(match &self.family {
-            Family::Chatml(_) | Family::Deepseek(_) => {
+            Family::Chatml(_) | Family::Deepseek(_) | Family::Qwen4 => {
                 return Err(format!(
                     "`{}`'s template encodes as it writes: render it (`Format::render`)",
                     self.name
@@ -655,6 +669,11 @@ mod tests {
                 continue;
             }
             if !drivers.contains(driver.as_str()) {
+                // A driver of one format reads none, and its program
+                // states that driver's own.
+                if ["qwen4", "muse", "harmony"].contains(&driver.as_str()) {
+                    assert_eq!(meta["format"], driver.as_str(), "{program}");
+                }
                 continue;
             }
             let Some(format) = meta.get("format") else {
