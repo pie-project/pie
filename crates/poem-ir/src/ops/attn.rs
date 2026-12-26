@@ -185,7 +185,8 @@ pub enum Attn {
     /// query rows and over every query head, added to `into` (an earlier
     /// layer's, the same row) or, with none, to a zeroed row: one row a
     /// capturing lane ([`crate::Dim::Capturing`]). The last layer's is the
-    /// mass summed over the layers, a key.
+    /// mass summed over the layers, a key. The rows are the fire's own: the
+    /// last piece of a cut prompt holds them all (`OutputDecl::tail`).
     ScoreCapture {
         #[input]
         q: ValueId,

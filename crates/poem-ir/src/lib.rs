@@ -14,6 +14,7 @@ pub mod lane;
 pub mod operands;
 pub mod ops;
 pub mod packing;
+pub mod reads;
 pub mod regime;
 pub mod request;
 pub mod residency;
@@ -59,6 +60,7 @@ pub use ops::{
 };
 pub use packing::{packing_rowed, readout_rowed};
 pub use poem_ir_macros::Op;
+pub use reads::{Bound, Reading, Whole};
 pub use regime::{
     PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,
 };

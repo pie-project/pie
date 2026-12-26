@@ -666,14 +666,16 @@ pub(crate) static OPS: &[Op] = &[
 
 pub(crate) static INPUTS: &[Op] = &[
     // (`lanes`, the lanes one pass that is never cut carries of it,
-    // `grid`, the `[h, w]` every picture of it is, and `default`, the
-    // voxels a lane reads at the default size its meta publishes, are the
+    // `grid`, the `[h, w]` every picture of it is, `default`, the voxels a
+    // lane reads at the default size its meta publishes, and `behind`, that
+    // each row's value is a slot of its lane's cache behind it, are the
     // package's to state or not, past the rows)
     Op {
         module: "inputs",
         name: "input",
         params: &[
             "inputs", "name", "dtype", "axis", "width", "rows", "lanes", "grid", "default",
+            "behind",
         ],
         call: |a, heap| {
             let inputs: Input = a.next()?;
@@ -685,6 +687,7 @@ pub(crate) static INPUTS: &[Op] = &[
             let lanes: Option<u32> = a.next()?;
             let grid: Option<[u32; 2]> = a.next()?;
             let default: Option<u32> = a.next()?;
+            let behind: Option<bool> = a.next()?;
             result(
                 heap,
                 dsl("inputs.input", || {
@@ -694,6 +697,7 @@ pub(crate) static INPUTS: &[Op] = &[
                         default,
                         lanes,
                         grid,
+                        behind: behind.unwrap_or(false),
                     };
                     inputs.input_passed(stated, dtype, axis, width)
                 })?,

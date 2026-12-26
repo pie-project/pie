@@ -39,6 +39,7 @@ fn guest(trace: &mut Trace, id: u32, width: u64) -> RuntimeInput {
         lanes: None,
         default: None,
         grid: None,
+        behind: false,
     });
     RuntimeInput::Guest {
         id,
