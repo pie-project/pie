@@ -2661,6 +2661,12 @@ mod told {
         told_within(&mut told, &crate::top::bounded(&baked, asked.max_tokens));
         assert_eq!(told.max_tokens, asked.max_tokens);
         assert_eq!(told.max_lanes, asked.max_lanes);
+
+        let mut served = crate::top::bounded(&baked, asked.max_tokens);
+        served.max_lanes = 64;
+        told_within(&mut told, &served);
+        assert_eq!(told.max_tokens, asked.max_tokens);
+        assert_eq!(told.max_lanes, served.max_lanes);
     }
 }
 

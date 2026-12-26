@@ -902,6 +902,32 @@ mod tests {
     }
 
     #[test]
+    fn a_top_lifted_for_a_still_keeps_the_picks_lanes() {
+        let rungs = [rung(64, 1), rung(128, 2), rung(512, 3)];
+        let pick = TopRung {
+            tokens: 64,
+            lanes: 64,
+            span_bytes: MIB,
+            why: TopWhy::OnlyFeasible,
+        };
+        assert_eq!(holding_top(&rungs, pick, &Facts::default()), Ok(pick));
+        let facts = |picture_rows, fire_rows| Facts {
+            picture_rows,
+            fire_rows,
+            ..Facts::default()
+        };
+        for picture_rows in [None, Some(280)] {
+            let held = holding_top(&rungs, pick, &facts(picture_rows, Some(256))).unwrap();
+            assert_eq!((held.tokens, held.lanes), (512, rungs[2].lanes));
+        }
+        let held = [None, Some(128)].map(|fire_rows| {
+            let top = holding_top(&rungs, pick, &facts(Some(280), fire_rows)).unwrap();
+            (top.tokens, top.lanes)
+        });
+        assert_eq!(held, [(512, 64), (512, 128)]);
+    }
+
+    #[test]
     fn a_top_holds_the_model_s_uncut_fire_or_the_most_the_load_has_room_for() {
         let mut rungs = vec![rung(512, 2), rung(1024, 4), rung(1026, 5)];
         let facts = Facts {
