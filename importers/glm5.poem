@@ -9,6 +9,7 @@
 
 load("../models/glm5.poem", "config")
 load("./lib/codec.poem", "bank", "cuts_experts", "cuts_layers", "layer_after", "dequantized", "kept", "land", "read_cut", "read_tensor", "read_weight", "notes_leaf", "told")
+load("./lib/glm_vision.poem", "read_tower")
 load("./lib/rope.poem", "computes")
 
 def named(a, at):
@@ -89,7 +90,7 @@ def read_mtp(b, s, root, hidden, cut):
     read_moe(b, at, m.mlp, cut.experts, part = "mtp")
     t(m.norm.w, "shared_head.norm.weight")
 
-def read(b, s, root, cut):
+def read(b, s, c, root, cut):
     read_tensor(b, s.embed, root + "embed_tokens.weight")
     read_tensor(b, s.final_norm.w, root + "norm.weight")
     read_tensor(b, s.head, "lm_head.weight")
@@ -109,6 +110,8 @@ def read(b, s, root, cut):
             read_weight(b, f.gate, at("mlp.gate_proj.weight"), quantized = "widen")
             read_weight(b, f.up, at("mlp.up_proj.weight"), quantized = "widen")
             read_weight(b, f.down, at("mlp.down_proj.weight"), quantized = "widen")
+    if hasattr(s, "tower"):
+        read_tower(b, s.tower, c)
     read_mtp(b, s, root, s.final_norm.w.shape[0], cut)
 
 def checkpoints(b, s, m):
@@ -124,5 +127,5 @@ def checkpoints(b, s, m):
         # DeepSeek-V3.2 stores the same names, and GLM-5 the same names
         # at GLM-5.3's extents: the configuration tells them.
         states = computes(c.theta, c.norm_eps),
-        extra = lambda b, s: read(b, s, root, struct(layers = cuts_layers(m), experts = cuts_experts(m))),
+        extra = lambda b, s: read(b, s, c, root, struct(layers = cuts_layers(m), experts = cuts_experts(m))),
     )]
