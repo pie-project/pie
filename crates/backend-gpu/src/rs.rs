@@ -417,14 +417,24 @@ impl Layout {
                 Operation::Gather(Gather::NgramIds { ids, state, .. }) => {
                     // Its own rows' table ids land where the fire's land
                     // (`gather.ngram_ids_committed`): no extended region.
-                    plane(
-                        &mut layout,
-                        cache_of(trace, *state)?,
-                        Role::Ids,
-                        *ids,
-                        at,
-                        None,
-                    )?;
+                    // Windows over the same ids (Hy4.1's memories) buffer
+                    // them once.
+                    let cache = cache_of(trace, *state)?;
+                    let held = layout
+                        .by_role
+                        .get(&(cache, Role::Ids))
+                        .copied()
+                        .or_else(|| {
+                            let held = layout.in_of.get(&ids.0).copied();
+                            held.filter(|&held| layout.planes[held].role == Role::Ids)
+                        });
+                    if let Some(held) = held {
+                        layout.in_of.insert(ids.0, held);
+                        layout.by_role.insert((cache, Role::Ids), held);
+                        live(&mut layout.plane_life[held], at);
+                    } else {
+                        plane(&mut layout, cache, Role::Ids, *ids, at, None)?;
+                    }
                 }
                 _ => {}
             }
