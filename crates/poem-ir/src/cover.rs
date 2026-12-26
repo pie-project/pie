@@ -1163,7 +1163,6 @@ mod tests {
             facts: Default::default(),
             inputs: vec![],
             covers: vec![],
-            cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
             whole_tokens: Vec::new(),

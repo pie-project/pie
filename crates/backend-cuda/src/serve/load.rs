@@ -547,19 +547,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         rates.cached_gbps,
         !no_kernels,
     )?;
-    // Zero-Cliff Weight Materialization Gate & O(1) CoverHint verification (Poem v3.5 §5.2).
+    // Zero-Cliff Weight Materialization Gate (Poem v3.5 §5.2).
     let zc = poem_compiler::zero_cliff::enforce_zero_cliff(
         &boot.trace,
         poem_compiler::zero_cliff::ZeroCliffPolicy::default(),
     )?;
-    if !zc.load_time_evals.is_empty() || !boot.trace.cover_hints.is_empty() {
-        let hints = poem_compiler::zero_cliff::verify_cover_hints(&boot.trace);
+    if !zc.load_time_evals.is_empty() {
         tracing::info!(
             load_time_evals = zc.load_time_evals.len(),
             covered_weight_nodes = zc.covered_weight_nodes,
-            hints_matched = hints.matched,
-            hints_missed = hints.missed.len(),
-            "zero-cliff weight gate & CoverHint verification complete"
+            "zero-cliff weight gate complete"
         );
     }
     // The tables the weight cache streams by their rows keep their copy on

@@ -200,7 +200,6 @@ mod tests {
             facts: crate::Facts::default(),
             inputs: vec![],
             covers: vec![],
-            cover_hints: vec![],
             banks: vec![],
             ragged_axes: vec![],
             drafting: Default::default(),

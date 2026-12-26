@@ -418,15 +418,6 @@ pub struct RaggedAxisDecl {
     pub name: String,
 }
 
-/// Provenance hint emitted by a Stage-0 scheme `module` tagging its contiguous
-/// node span with an expected `.piepack` Cover role for $O(1)$ anchoring and
-/// pinpoint miss diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct CoverHint {
-    pub role: String,
-    pub nodes: core::ops::Range<u32>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Trace {
     pub name: String,
@@ -448,9 +439,6 @@ pub struct Trace {
     /// (Poem 3.0 Axiom 1; empty when unannotated).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covers: Vec<crate::cover::Cover>,
-    /// Provenance hints attached by Stage-0 scheme modules (Poem v3.5 §5.2).
-    #[serde(default)]
-    pub cover_hints: Vec<CoverHint>,
     /// Multi-slot indexed banks referenced by [`Def::Bank`] (Poem v3.5 §3).
     #[serde(default)]
     pub banks: Vec<BankDecl>,

@@ -628,7 +628,6 @@ mod tests {
                     drafter: None,
                     inputs: Vec::new(),
                     covers: Vec::new(),
-                    cover_hints: Vec::new(),
                     banks: Vec::new(),
                     drafting: Default::default(),
                     whole_tokens: Vec::new(),

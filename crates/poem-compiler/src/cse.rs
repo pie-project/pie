@@ -235,7 +235,7 @@ pub fn pure_cse(trace: &mut Trace) -> usize {
         }
     }
 
-    // Compact dead nodes and remap Cover / CoverHint / Def::Op indices.
+    // Compact dead nodes and remap Cover / Def::Op indices.
     let mut remap = vec![0u32; trace.nodes.len() + 1];
     let mut next = 0u32;
     let mut kept = Vec::with_capacity(trace.nodes.len());
@@ -261,9 +261,6 @@ pub fn pure_cse(trace: &mut Trace) -> usize {
     }
     for cover in &mut trace.covers {
         cover.span = remap[cover.span.start as usize]..remap[cover.span.end as usize];
-    }
-    for hint in &mut trace.cover_hints {
-        hint.nodes = remap[hint.nodes.start as usize]..remap[hint.nodes.end as usize];
     }
     removed
 }

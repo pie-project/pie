@@ -124,7 +124,6 @@ impl Recorder {
                 facts: poem_ir::Facts::default(),
                 inputs: Vec::new(),
                 covers: Vec::new(),
-                cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting,
                 whole_tokens: Vec::new(),

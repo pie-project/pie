@@ -248,7 +248,7 @@ fn validate_recovered_blocks(
 /// 2. Falls back to weight/cache name inference ONLY for synthetic mixer-free
 ///    traces where `partition_trunk` recovers 0 blocks (never guesses on real
 ///    models with a block-count mismatch).
-/// 3. Keeps atomic M9 RMSNorm spans and `cover_hints`/`covers` whole inside a
+/// 3. Keeps atomic M9 RMSNorm spans and `covers` whole inside a
 ///    single block so PP cuts never split them across stages.
 fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
     let param_layer: Vec<Option<u32>> = trace
@@ -390,7 +390,7 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
         total = max_layer.map_or(0, |m| m + 1);
     }
 
-    // Keep atomic M9 RMSNorm spans (and cover_hints / covers whose weight names
+    // Keep atomic M9 RMSNorm spans (and covers whose weight names
     // a layer or post-trunk weight) whole inside that block's layer so PP cuts
     // never split `Cast..Rsqrt..Mul(xf, r)` onto Stage s-1 while `Mul(_, w)` runs
     // on Stage s.
@@ -427,13 +427,6 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
         }
     };
 
-    for hint in &trace.cover_hints {
-        assign_atomic_span(
-            hint.nodes.start as usize,
-            hint.nodes.end as usize,
-            &mut layers,
-        );
-    }
     // Where no residual block is recovered (DeepSeek-V4's hyper-connected
     // streams fold through mixes, not a skip add) the layers above follow
     // the weights read, which split what runs as one kernel: a single-pass
@@ -1296,9 +1289,6 @@ struct StageBuilder<'a> {
     new_values: Vec<ValueDecl>,
     val_map: BTreeMap<ValueId, ValueId>,
     new_nodes: Vec<Node>,
-    /// Maps each original node index in `whole.nodes` emitted as a local node
-    /// of this stage to its new index in `new_nodes` (for shifting `cover_hints`).
-    node_map: Vec<Option<u32>>,
     cloned_struct_nodes: BTreeSet<usize>,
 }
 
@@ -1348,7 +1338,6 @@ impl<'a> StageBuilder<'a> {
             new_values: Vec::new(),
             val_map: BTreeMap::new(),
             new_nodes: Vec::new(),
-            node_map: vec![None; whole.nodes.len()],
             cloned_struct_nodes: BTreeSet::new(),
         }
     }
@@ -1460,7 +1449,7 @@ impl<'a> StageBuilder<'a> {
         Ok(())
     }
 
-    fn emit_node(&mut self, orig: &Node) -> u32 {
+    fn emit_node(&mut self, orig: &Node) {
         let mut outs = Vec::new();
         orig.op.outputs(&mut outs);
         let new_node_id = self.new_nodes.len() as u32;
@@ -1477,7 +1466,6 @@ impl<'a> StageBuilder<'a> {
             op: remapped_op,
             guard: orig.guard.clone(),
         });
-        new_node_id
     }
 }
 
@@ -1543,8 +1531,7 @@ fn extract_stage_trace(
         for &v in &ins {
             let _ = b.import_value(v)?;
         }
-        let new_id = b.emit_node(orig);
-        b.node_map[i] = Some(new_id);
+        b.emit_node(orig);
     }
 
     // 3. Emit outgoing Collective::Send nodes to stage + 1 in canonical tag order.
@@ -1592,43 +1579,6 @@ fn extract_stage_trace(
         });
     }
 
-    // 5. Shift cover_hints that lie fully and contiguously inside this stage;
-    //    drop any hint crossing a stage boundary.
-    let mut new_cover_hints = Vec::new();
-    for hint in &whole.cover_hints {
-        if hint.nodes.is_empty() {
-            continue;
-        }
-        let mut mapped_start: Option<u32> = None;
-        let mut expected_next: u32 = 0;
-        let mut intact = true;
-        for orig_idx in hint.nodes.start..hint.nodes.end {
-            let Some(new_idx) = b.node_map.get(orig_idx as usize).copied().flatten() else {
-                intact = false;
-                break;
-            };
-            match mapped_start {
-                None => {
-                    mapped_start = Some(new_idx);
-                    expected_next = new_idx + 1;
-                }
-                Some(_) if new_idx == expected_next => {
-                    expected_next += 1;
-                }
-                Some(_) => {
-                    intact = false;
-                    break;
-                }
-            }
-        }
-        if intact && let Some(start) = mapped_start {
-            new_cover_hints.push(poem_ir::CoverHint {
-                role: hint.role.clone(),
-                nodes: start..expected_next,
-            });
-        }
-    }
-
     let mut stage_trace = Trace {
         name: format!("{}-pp{stage}of{pp_size}", whole.name),
         platform: whole.platform,
@@ -1646,11 +1596,10 @@ fn extract_stage_trace(
         whole_tokens: whole.whole_tokens.clone(),
         patches: whole.patches,
         ragged_axes: whole.ragged_axes.clone(),
-        cover_hints: new_cover_hints,
         covers: Vec::new(),
     };
 
-    // 6. Re-run cover matching per projected stage when the whole trace had
+    // 5. Re-run cover matching per projected stage when the whole trace had
     //    covers attached, then verify laminar cover invariants on every stage.
     if rematch_covers {
         let catalog = crate::kernels::load_catalog(platform_target(whole.platform));
@@ -1719,22 +1668,17 @@ mod tests {
     }
 
     #[test]
-    fn project_filters_banks_shifts_cover_hints_and_rematches_covers() {
+    fn project_filters_banks_and_rematches_covers() {
         let dep = crate::catalog::deployment("gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16")
             .expect("gemma4 mini in catalog");
         let whole_raw = dep.recorded(Platform::Cuda).unwrap();
-        // Attach platform covers on the whole trace and inject a cross-stage hint
-        // (spanning node 0 to the final node) plus a single-node stage-0 hint.
+        // Attach platform covers on the whole trace.
         let cat = crate::kernels::builtin_catalog("cuda");
         let mut whole = crate::fuse::select::annotate_specs(whole_raw, &cat, &BTreeMap::new());
         assert!(
             !whole.covers.is_empty(),
             "whole trace must have covers before PP projection"
         );
-        whole.cover_hints.push(poem_ir::CoverHint {
-            role: "cross_stage_should_drop".into(),
-            nodes: 0..(whole.nodes.len() as u32),
-        });
         // Add an unreferenced bank; projected stages must drop unreferenced banks.
         whole.banks.push(poem_ir::BankDecl {
             name: "unused.bank".into(),
@@ -1750,14 +1694,6 @@ mod tests {
             assert!(
                 !proj.trace.banks.iter().any(|b| b.name == "unused.bank"),
                 "stage {s} must drop unreferenced bank"
-            );
-            assert!(
-                !proj
-                    .trace
-                    .cover_hints
-                    .iter()
-                    .any(|h| h.role == "cross_stage_should_drop"),
-                "stage {s} must drop cross-stage cover_hint"
             );
             assert!(
                 !proj.trace.covers.is_empty(),

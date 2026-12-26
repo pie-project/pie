@@ -1557,7 +1557,6 @@ pub(crate) mod tests {
                 whole_tokens: Vec::new(),
                 patches: None,
                 ragged_axes: Vec::new(),
-                cover_hints: Vec::new(),
                 covers: Vec::new(),
                 values: Vec::new(),
                 nodes: Vec::new(),

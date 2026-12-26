@@ -99,15 +99,6 @@ fn copied(trace: &Trace, arm: ValueId, merge: usize, guard: &Guard) -> Trace {
             *at += 1;
         }
     }
-    for hint in &mut trace.cover_hints {
-        // (a hint the copy falls inside spans it too)
-        if hint.nodes.start >= node {
-            hint.nodes.start += 1;
-        }
-        if hint.nodes.end > node {
-            hint.nodes.end += 1;
-        }
-    }
     let ty = trace.values[arm.0 as usize].ty.clone();
     let def = Def::Op(node);
     (trace.values).insert(copy.0 as usize, ValueDecl { def, ty });

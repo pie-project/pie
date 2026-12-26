@@ -1,5 +1,4 @@
-//! Zero-Cliff Weight Materialization Gate & O(1) Provenance `CoverHint`
-//! Structural Verification (Poem v3.5 §5.2).
+//! Zero-Cliff Weight Materialization Gate (Poem v3.5 §5.2).
 //!
 //! Hard Zero-Cliff Invariant: any subgraph depending solely on `Def::Weight`
 //! (such as weight unpacking, bit-unpacking, codebook LUT lookup, or weight
@@ -13,8 +12,7 @@
 //! is unconditionally rejected at compile time with
 //! [`Error::UncoveredWeightMaterialization`].
 
-use std::collections::{BTreeSet, HashMap};
-use std::ops::Range;
+use std::collections::BTreeSet;
 
 use poem_ir::{Def, Elemwise, Gather, Operands, Operation, Trace, Ty, ValueId};
 
@@ -288,67 +286,12 @@ pub fn enforce_cover_safety_gates(
     Ok(())
 }
 
-/// Diagnostic emitted when a Stage-0 provenance [`poem_ir::CoverHint`] was not
-/// claimed by any `.piepack` Cover.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissedCoverHint {
-    pub role: String,
-    pub nodes: Range<u32>,
-    pub reason: String,
-}
-
-/// Summary of O(1) structural verification for every [`poem_ir::CoverHint`] on a `Trace`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CoverHintReport {
-    pub matched: usize,
-    pub missed: Vec<MissedCoverHint>,
-}
-
-/// Verifies every Stage-0 provenance [`poem_ir::CoverHint`] against `trace.covers`
-/// in O(1) per hint (exact span match or enclosing cover lookup).
-#[must_use]
-pub fn verify_cover_hints(trace: &Trace) -> CoverHintReport {
-    let mut exact: HashMap<(u32, u32), &poem_ir::Cover> =
-        HashMap::with_capacity(trace.covers.len());
-    for cover in &trace.covers {
-        exact.insert((cover.span.start, cover.span.end), cover);
-    }
-    let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
-
-    let mut report = CoverHintReport::default();
-    for hint in &trace.cover_hints {
-        if exact.contains_key(&(hint.nodes.start, hint.nodes.end)) {
-            report.matched += 1;
-            continue;
-        }
-        // Also accept an enclosing cover spanning the entire hint range.
-        let enclosed = (hint.nodes.start as usize) < cover_of.len()
-            && cover_of[hint.nodes.start as usize].is_some_and(|cid| {
-                let c = &trace.covers[cid.0 as usize];
-                c.span.start <= hint.nodes.start && c.span.end >= hint.nodes.end
-            });
-        if enclosed {
-            report.matched += 1;
-        } else {
-            report.missed.push(MissedCoverHint {
-                role: hint.role.clone(),
-                nodes: hint.nodes.clone(),
-                reason: format!(
-                    "expected `.piepack` Cover for role `{}` over nodes {}..{}, but span was unclaimed",
-                    hint.role, hint.nodes.start, hint.nodes.end
-                ),
-            });
-        }
-    }
-    report
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use poem_ir::{
-        Cover, CoverHint, Def, Dim, Dtype, Elemwise, Gather, Guard, Node, Operation, Param,
-        ParamLayout, Platform, Realization, Split, Trace, Ty, ValueDecl, ValueId,
+        Cover, Def, Dim, Dtype, Elemwise, Gather, Guard, Node, Operation, Param, ParamLayout,
+        Platform, Realization, Split, Trace, Ty, ValueDecl, ValueId,
     };
 
     fn weight_unpack_trace(with_cover: bool, feed_embed: bool) -> Trace {
@@ -467,10 +410,6 @@ mod tests {
             facts: poem_ir::Facts::default(),
             inputs: Vec::new(),
             covers,
-            cover_hints: vec![CoverHint {
-                role: "awq.linear".into(),
-                nodes: 0..2,
-            }],
             banks: Vec::new(),
             drafting: Default::default(),
             whole_tokens: Vec::new(),
@@ -495,20 +434,12 @@ mod tests {
             ),
             "expected UncoveredWeightMaterialization, got {err:?}"
         );
-        // Pinpoint CoverHint miss diagnostic!
-        let hints = verify_cover_hints(&uncovered);
-        assert_eq!(hints.matched, 0);
-        assert_eq!(hints.missed.len(), 1);
-        assert_eq!(hints.missed[0].role, "awq.linear");
 
-        // 2. Covered weight-unpacking projection -> ALLOWED + CoverHint matched!
+        // 2. Covered weight-unpacking projection -> ALLOWED!
         let covered = weight_unpack_trace(true, false);
         let rep = enforce_zero_cliff(&covered, ZeroCliffPolicy::default()).unwrap();
         assert_eq!(rep.covered_weight_nodes, 1);
         assert!(rep.load_time_evals.is_empty());
-        let hints_ok = verify_cover_hints(&covered);
-        assert_eq!(hints_ok.matched, 1);
-        assert!(hints_ok.missed.is_empty());
 
         // 3. Embedding consumer -> automatically scheduled as load-time const-eval (0 runtime passes)!
         let embed_trace = weight_unpack_trace(false, true);
