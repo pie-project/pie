@@ -11,6 +11,9 @@ use checkpoint::contract::ModelContract;
 use poem_compiler::{
     Budget, Budgets, CompiledModel, DeviceProfile, FireRows, PatchLadder, compile_axes,
 };
+use poem_exec::fire::rows::{
+    CacheIndex, Cell, Memory, PageTable, Reads, RowPlan, Stated, Writes, ints,
+};
 use poem_exec::fire::{
     At, Composition, Cursor, Filter, FireDescriptor, Lane as FireLane, LaneRow, compose_axes,
     fallback, walk,
@@ -1212,6 +1215,22 @@ struct ReadoutPlane {
     /// row for each of a fire's capturing lanes (the page rows, each of
     /// those that read pages) and none for the others ([`Scored`]).
     captured: Option<crate::arena::Grain>,
+}
+
+impl ReadoutPlane {
+    /// The one run of a lane's `owned` rows, `named` or every one, that is
+    /// read where it lies: a row plane's, not a readout plane's, whose rows
+    /// go through the table.
+    fn run(&self, named: Option<&[u32]>, owned: u32) -> Option<(u32, u32)> {
+        let run = match named {
+            None | Some([]) => Some((0, owned)),
+            Some(list) => {
+                let next = |pair: &[u32]| pair[1] == pair[0].wrapping_add(1);
+                (list.windows(2).all(next)).then_some((list[0], list.len() as u32))
+            }
+        };
+        run.filter(|_| self.seam == Kind::Rows)
+    }
 }
 
 impl ReadoutPlane {
@@ -9108,6 +9127,99 @@ impl<B: Serve> Shell<B> {
             }
         }
         let geometries = geometries;
+        // STEP 3, BOTH WAYS: the plan beside what this function worked out.
+        {
+            let placed: Vec<Option<[Vec<u32>; 2]>> = (composition.lanes().iter())
+                .map(|row| {
+                    let own = row.row_offset as usize..(row.row_offset + row.rows) as usize;
+                    let own: Option<Vec<(i32, i32)>> = writes[own].iter().copied().collect();
+                    let own = own.filter(|own| !own.is_empty())?;
+                    Some([
+                        own.iter().map(|&(page, _)| page as u32).collect(),
+                        own.iter().map(|&(_, offset)| offset as u32).collect(),
+                    ])
+                })
+                .collect();
+            let plan = self.row_plan(
+                &composition,
+                lanes,
+                &media_of,
+                &seats,
+                &tables,
+                &placed,
+                &beam_of,
+                &paging,
+            )?;
+            let same = |what: &str, new: &[i32], old: &[i32]| {
+                assert!(
+                    new == old,
+                    "step 3: {what}: the plan {new:?}, the engine {old:?}"
+                );
+            };
+            let index = |held: &[Option<CacheIndex>]| -> Vec<i32> {
+                held.iter()
+                    .map(|at| at.map_or(-1, |at| at.0 as i32))
+                    .collect()
+            };
+            same("cache rows", &index(&plan.index), &positions);
+            let stated: Vec<i32> = plan.position.iter().map(|p| p.0 as i32).collect();
+            same("positions", &stated, &stated_rows);
+            same("lanes", &ints(&plan.lanes, "lanes")?, &request_of_token);
+            if self.states_ends {
+                same("last keys", &index(&plan.last), &lasts);
+            }
+            if self.states_mrope {
+                for row in composition.lanes() {
+                    let old = media_of[row.source as usize]
+                        .map(|shot| shot.token_positions)
+                        .filter(|stream| !stream.is_empty());
+                    let own = row.row_offset as usize..(row.row_offset + row.rows) as usize;
+                    let new: Vec<i32> = plan.triple[own].iter().flat_map(|t| t.0).collect();
+                    if let Some(old) = old {
+                        same("position triples", &new, old);
+                    }
+                }
+            }
+            let listed = (geometries.iter().zip(self.pools.tables()))
+                .filter(|(_, paged)| **paged == crate::store::Paged::List)
+                .map(|(geometry, _)| geometry);
+            assert_eq!(plan.tables.len(), listed.clone().count(), "step 3: tables");
+            for (table, old) in plan.tables.iter().zip(listed) {
+                let new = staged(&plan, table)?;
+                same("page bounds", &new.indptr, &old.indptr);
+                same("pages", &new.indices, &old.indices);
+                same("last pages", &new.last_page_len, &old.last_page_len);
+                same("kept", &new.kv_len, &old.kv_len);
+                for (at, lane) in plan.lanes.iter().enumerate() {
+                    // (a refused lane's rows went to the null page, which no
+                    // table names; they are written nowhere now)
+                    let row = &composition.lanes()[*lane as usize];
+                    if !lanes[row.source as usize].sunk {
+                        same(
+                            "write page",
+                            &new.write_page[at..=at],
+                            &old.write_page[at..=at],
+                        );
+                        same(
+                            "write row",
+                            &new.write_offset[at..=at],
+                            &old.write_offset[at..=at],
+                        );
+                    }
+                }
+            }
+            same(
+                "readout rows",
+                &ints(&plan.read_out.rows, "")?,
+                &readout_rows,
+            );
+            assert_eq!(plan.read_out.bounds, readout_indptr, "step 3: readouts");
+            tracing::info!(
+                rows,
+                lanes = lane_count,
+                "step 3: the plan and the engine agree"
+            );
+        }
         let pages = geometries
             .first()
             .map_or(0, |geometry| geometry.indices.len() as u32);
@@ -10460,6 +10572,33 @@ pub struct Landed {
 /// The output a capturing lane's page row reads out (`poem`'s finish).
 pub const SCORE_PAGES: &str = "attn.scores.pages";
 
+/// `table` of `plan` as the kernels read it. A row the device places holds the
+/// page its lane's own has there until then; one written nowhere none, at the
+/// row it reads as.
+fn staged(plan: &RowPlan, table: &PageTable) -> Result<kv::Geometry> {
+    let [write_page, write_offset] = table.written(|row, cell| {
+        let lane = plan.lanes[row] as usize;
+        let index = plan.index[row].map_or(0, |index| index.0);
+        let (page, offset) = (index / table.page_size, index % table.page_size);
+        match cell {
+            Cell::Device { offset } => {
+                let held = table.pages[(table.bounds[lane] + page) as usize];
+                [held as i32, offset as i32]
+            }
+            _ if table.kept[lane] == 0 => [-1, -1],
+            _ => [-1, offset as i32],
+        }
+    })?;
+    Ok(kv::Geometry {
+        indptr: ints(&table.bounds, "kv page bounds")?,
+        indices: ints(&table.pages, "kv pages")?,
+        last_page_len: ints(&table.last_page, "a page's rows")?,
+        kv_len: ints(&table.kept, "kv rows")?,
+        write_page,
+        write_offset,
+    })
+}
+
 /// The table's rows, where each placed lane's start among them (and their
 /// end), and the spans.
 type ReadoutTable = (Vec<i32>, Vec<u32>, Vec<ReadSpan>);
@@ -10567,18 +10706,10 @@ fn readout_table<B: Serve>(
                 have: u64::from(owned),
             });
         }
-        // A row plane's every row (no rows named), or the one run of them a
-        // lane names, is read where it lies, as a voxel plane's are: no rows
-        // of the table, which holds the rows read out through the readout
-        // planes (the rows a head carved at the readouts ceiling gathers).
-        let run = match named {
-            None | Some([]) => Some((0, owned)),
-            Some(list) => {
-                let next = |pair: &[u32]| pair[1] == pair[0].wrapping_add(1);
-                (list.windows(2).all(next)).then_some((list[0], list.len() as u32))
-            }
-        };
-        if let (Kind::Rows, Some((from, count))) = (plane.seam, run) {
+        // Rows read where they lie, as a voxel plane's are, are no rows of
+        // the table, which holds those read out through the readout planes
+        // (the rows a head carved at the readouts ceiling gathers).
+        if let Some((from, count)) = plane.run(named, owned) {
             layout[source] = placed(
                 ReadSpan {
                     own: true,
@@ -11405,6 +11536,95 @@ fn worded(span: &mut ReadSpan, copies: Vec<SpanCopy>) -> Vec<SpanCopy> {
 }
 
 impl<B: Serve> Shell<B> {
+    /// What a lane of `row` naming the rows `named` puts into the fire's
+    /// readout table: nothing where its plane is read where it lies
+    /// ([`ReadoutPlane::run`], a voxel plane's rows), else the rows named, or
+    /// its last.
+    fn reads_out<'r>(&self, row: &LaneRow, named: Option<&'r [u32]>) -> Reads<'r> {
+        let plane = (self.readout_for(row.class as usize)).map(|host| &self.readouts[host]);
+        match (plane, named) {
+            (None, _) => Reads::Nothing,
+            (Some(plane), _) if plane.voxels => Reads::Nothing,
+            (Some(plane), named) if plane.run(named, row.rows).is_some() => Reads::Nothing,
+            (_, Some(named)) if !named.is_empty() => Reads::Named(named),
+            (Some(plane), _) if plane.seam != Kind::Readout => Reads::Every,
+            _ => Reads::Last,
+        }
+    }
+
+    /// The fire's rows and pages: what its lanes state, `tables` their pages
+    /// in the pool and `placed` the cells those that place their rows state.
+    #[allow(clippy::too_many_arguments)]
+    fn row_plan(
+        &self,
+        composition: &Composition,
+        lanes: &[Seated<'_, B>],
+        media: &[Option<&Media<'_>>],
+        seats: &[Seat],
+        tables: &[std::borrow::Cow<'_, [u32]>],
+        placed: &[Option<[Vec<u32>; 2]>],
+        beams: &[Option<usize>],
+        paging: &Paging,
+    ) -> Result<RowPlan> {
+        // (a load that pages nothing by its list lays its lanes' runs there)
+        let runs = (seats.iter().zip(tables))
+            .map(|(seat, table)| match table.is_empty() && !seat.kv_less {
+                true => paging.run(seat.slot, seat.have + seat.rows),
+                false => Ok(Vec::new()),
+            })
+            .collect::<std::result::Result<Vec<Vec<u32>>, _>>()?;
+        let listed = (self.pools.tables().iter())
+            .filter(|&&paged| paged == crate::store::Paged::List)
+            .count();
+        let held: Vec<Vec<&[u32]>> = (tables.iter().zip(&runs))
+            .map(|(table, run)| {
+                let pages: &[u32] = if table.is_empty() { run } else { table };
+                vec![pages; listed]
+            })
+            .collect();
+        let page_sizes = vec![paging.page_size; listed];
+        let plan = RowPlan::of(composition, &page_sizes, |at, row| {
+            let source = row.source as usize;
+            let seated = &lanes[source];
+            let writes = match &placed[at] {
+                _ if seated.pad || seated.sunk => Writes::Nowhere,
+                _ if beams.get(source).copied().flatten().is_some() => Writes::Device,
+                Some([pages, offsets]) => Writes::Stated {
+                    pages,
+                    offsets,
+                    of: &tables[at],
+                    page_size: paging.page_size,
+                },
+                None => Writes::Behind,
+            };
+            let shot = media.get(source).copied().flatten();
+            Stated {
+                memory: if seated.kv_less {
+                    Memory::Nothing
+                } else {
+                    Memory::Kept {
+                        have: seats[at].have,
+                        pages: &held[at],
+                        writes,
+                    }
+                },
+                positions: seated.positions,
+                triples: shot
+                    .filter(|_| self.states_mrope)
+                    .map_or(&[][..], |shot| shot.token_positions),
+                ends: shot
+                    .filter(|_| self.states_ends)
+                    .map_or(&[][..], |shot| shot.ends),
+                reads: self.reads_out(row, seated.readout),
+            }
+        })?;
+        // (the lanes a load walks name stand-in pages, one set for them all)
+        if cfg!(debug_assertions) && self.serving && !self.arming {
+            (plan.check()).map_err(|why| program("fire::rows", why))?;
+        }
+        Ok(plan)
+    }
+
     /// The explicit write descriptor, `(page, offset)` in the kv list, of
     /// each of lane `source`'s `rows` rows its program lands at `slots` of
     /// its working set, whose pages `seated.pages` names.
