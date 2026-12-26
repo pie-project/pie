@@ -758,9 +758,11 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     causal = 1 if causal_bool else 0
     # The keys a row reads past its own, where not causal and bounded there.
     ahead = call.attr("ahead", -1)
-    # Each row's last key, where a causal row reads on past its own to it.
+    # Each row's last key outright (below its own or past it), and its first.
     ceiled = call.has("ceiling")
     ceiling_arg = IN("ceiling", offset = False) if ceiled else NULL_PTR
+    floored = call.has("floor")
+    floor_arg = IN("floor", offset = False) if floored else NULL_PTR
     sm_scale = call.attr("sm_scale", 0.0)
     softcap = call.attr("softcap", 0.0)
     max_lanes = max(call.attr("max_lanes", max(call.bucket_rows, 256)), 1)
@@ -794,7 +796,9 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # -----------------------------------------------------------------------
     # 1. DECODE PATH: `decode_gqa_sm80` (with cluster + PDL), then FA2 decode
     # -----------------------------------------------------------------------
-    if is_decode and fa2_hd_ok:
+    # (rows bounded below take the general split-KV plan, which bounds each
+    # row's keys on both sides: `paged.cu`)
+    if is_decode and fa2_hd_ok and not floored:
         # 1a. Tensor-core GQA decode (`decode_gqa_sm80.cu`) when enabled by profile.
         gqa_on = call.tuning("decode_gqa", False)
         gqa_min_group = max(call.tuning("decode_gqa_min_group", 1), 1)
@@ -1116,7 +1120,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # -----------------------------------------------------------------------
     # 2. PREFILL PATH (and wide-group decode > 16): SM100a tcgen05, then FA2
     # -----------------------------------------------------------------------
-    if fa2_hd_ok:
+    if fa2_hd_ok and not floored:
         # (SM100's, FA3's and SM90's prefills have no bound ahead of a row)
         if not is_decode and ahead < 0 and not ceiled:
             tc5_pass = _try_prefill_sm100(
@@ -1320,13 +1324,13 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     eff_scale = sm_scale if sm_scale > 0.0 else 0.08838835
 
     prep = launch(
-        key = "paged_attn_plan_w{}_c{}_a{}_r{}".format(window_len, causal, ahead, 1 if ceiled else 0),
+        key = "paged_attn_plan_w{}_c{}_a{}_r{}_f{}".format(window_len, causal, ahead, 1 if ceiled else 0, 1 if floored else 0),
         source = "paged.cu",
         entry = "pie_paged_step_prepare",
         grid = [1, 1, 1],
         block = [256, 1, 1],
         plan_bytes = plan_bytes,
-        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR, ceiling_arg],
+        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR, ceiling_arg, floor_arg],
     )
     work = launch(
         source = "paged.cu",
