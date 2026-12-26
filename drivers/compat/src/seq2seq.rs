@@ -334,16 +334,15 @@ impl Seated {
             &Channel::from_shaped([k, 1], vec![n as i32 - 1; k as usize]),
         )?;
         pass.readout(&Channel::from([k - 1]))?;
-        // A token's position is its count, for the learned table; its slot is
-        // past the memory's.
-        let positions = Channel::from_iter(from..to);
+        // A token's slot, and its position, are past the memory's rows; its
+        // program counts its own for a learned table.
         let slots = Channel::from_iter(n + from..n + to);
         let kv_len = Channel::from([n + to]);
         let fold = Channel::from([n + to]);
         pass.state(
             &[&self.ws],
             StateGeometry {
-                positions: Some(&positions),
+                positions: Some(&slots),
                 slots: Some(&slots),
                 kv_len: Some(&kv_len),
                 fold: Fold::Count(&fold),
@@ -408,8 +407,8 @@ fn room(
         return Ok(usize::MAX);
     }
     Err(format!(
-        "[context_length_exceeded] the prompt is {rows} tokens, past the {most} one fire of \
-         this engine holds; send fewer tokens"
+        "[context_length_exceeded] the memory is {rows} rows and the decoder opens on \
+         {tokens} tokens; one fire of this engine holds {most}"
     ))
 }
 
@@ -435,7 +434,7 @@ mod tests {
         let why = room(1025, 2, 1024, true).unwrap_err();
         assert!(why.starts_with("[context_length_exceeded] "), "{why}");
         assert!(
-            why.contains("1025") && why.contains("past the 1024"),
+            why.contains("memory is 1025 rows") && why.contains("holds 1024"),
             "{why}"
         );
     }

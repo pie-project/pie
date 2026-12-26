@@ -21,7 +21,7 @@
 # deployment's kv dtype. A release is read onto it by
 # `importers/florence2.poem`.
 
-load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows")
+load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/norm.poem", "pixels_normalized")
@@ -310,7 +310,7 @@ def bart_decoder(c, n_layers):
         first, last = memory_rows(dec_arm)
 
         y = shared(dec_arm.tokens())
-        pos = ops.gather.embed(dec_arm.positions(), s.pos_embed, c.max_pos)
+        pos = ops.gather.embed(token_positions(dec_arm, first), s.pos_embed, c.max_pos)
         y = s.emb_norm(residual_add(y, pos))
         for layer in s.layers:
             y = layer(y, dec_arm, mem_arm, mem, first, last)

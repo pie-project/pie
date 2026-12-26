@@ -1,7 +1,7 @@
 # Attention primitives shared across decoder families:
 # paged attention (`attend`, `attend_mla`, `merge_lse`, `logit_softcap`),
 # an encoder-decoder's memory held in its decoder's kv (`memory_rows`,
-# `attend_tokens`, `attend_memory`)
+# `token_positions`, `attend_tokens`, `attend_memory`)
 # and MLA/indexer helpers (`mla_latents`, `mla_latents_rope`,
 # `index_layernorm_rope`, `index_rope`).
 
@@ -209,6 +209,11 @@ def memory_rows(arm):
     slots `0..first` (its `memory` stream's pass, `ops.attn.kv_append` of its
     cross projections), and its tokens' own after them."""
     return (arm.input("memory_rows", dtype.i32, "row", 1), arm.input("memory_last", dtype.i32, "row", 1))
+
+def token_positions(arm, first):
+    """A token row's own count, for a learned position table: its position
+    (its kv slot, past the memory's `first` rows) less `first`."""
+    return (arm.positions().cast(dtype.f32) - first.cast(dtype.f32)).cast(dtype.i32)
 
 def attend_tokens(q, p, pages, heads, head_dim, sm_scale, first, mask = None):
     """A token row's self-attention over the lane's tokens alone, by the plan
