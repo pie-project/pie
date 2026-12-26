@@ -506,11 +506,7 @@ impl Run<'_> {
                             RopeForm::Neox => elemwise::act::RopeForm::Neox,
                             RopeForm::Split => elemwise::act::RopeForm::Split,
                             RopeForm::SplitLadder => elemwise::act::RopeForm::SplitLadder,
-                            RopeForm::InterleavedTiled => {
-                                return Err(crate::lower::stablehlo::Error::Unsupported {
-                                    op: "elemwise.rope_axes",
-                                });
-                            }
+                            RopeForm::InterleavedTiled => elemwise::act::RopeForm::InterleavedTiled,
                         },
                         *rotary_dim,
                         *head_dim,

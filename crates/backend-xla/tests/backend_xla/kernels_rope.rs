@@ -257,3 +257,62 @@ fn a_stated_table_turns_its_own_pairs_at_its_own_frequencies() {
         assert_close(&b.read_f32(k), &want_k, 1e-2, 1e-2);
     }
 }
+
+/// Three axes of unequal widths over a head's prefix, its tail left alone:
+/// adjacent pairs turned at one angle (interleaved), and each column at the
+/// angle of its place in half its axis (tiled), a pair's two apart.
+#[test]
+fn axial_pairs_turn_at_one_angle_or_each_at_its_own() {
+    use backend_xla::lower::stablehlo::elemwise::act::{RopeForm, rope_axes};
+    let (rows, heads, hd, rotary) = (5usize, 3usize, 64usize, 60u32);
+    let (dims, thetas) = ([20u32, 24, 16, 0], [10000f32, 5000.0, 100.0, 0.0]);
+    let width = heads * hd;
+    let xs = data(rows * width, 9);
+    let pos: Vec<f32> = (0..rows * 3).map(|i| (i * 7 % 23) as f32).collect();
+    let mut b = Bench::new();
+    let p = b.f32(rows as u32, 3, &pos);
+    let planes = [RopeForm::Interleaved, RopeForm::InterleavedTiled]
+        .map(|form| (form, b.bf16(rows as u32, width as u32, &xs)));
+    if !b
+        .run(|ctx| {
+            for (form, x) in planes {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (x_v, p_v) = (l.read(x)?, l.read(p)?);
+                    let (rot, hd, o) = (rotary, hd as u32, x.landing());
+                    let v = rope_axes(l.f(), x_v, p_v, dims, thetas, form, rot, hd, o)?;
+                    l.land(x, v)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    for (form, x) in planes {
+        let mut want = xs.clone();
+        for (row, chunk) in want.chunks_mut(width).enumerate() {
+            for head in chunk.chunks_mut(hd) {
+                let mut first = 0;
+                for axis in 0..3 {
+                    let block = dims[axis] as usize;
+                    let angle = |k: usize| {
+                        let step = match form {
+                            RopeForm::Interleaved => k / 2,
+                            _ => k % (block / 2),
+                        };
+                        pos[row * 3 + axis] * inv_freq(thetas[axis], step, dims[axis])
+                    };
+                    for k in (0..block).step_by(2) {
+                        let (lo, hi) = (first + k, first + k + 1);
+                        let (a, z) = (head[lo], head[hi]);
+                        head[lo] = a * angle(k).cos() - z * angle(k).sin();
+                        head[hi] = z * angle(k + 1).cos() + a * angle(k + 1).sin();
+                    }
+                    first += block;
+                }
+            }
+        }
+        assert_close(&b.read_f32(x), &want, 1e-2, 1e-2);
+    }
+}
