@@ -1989,6 +1989,7 @@ mod tests {
             wide: false,
             voxel_rows: None,
             positions: None,
+            positions_less: None,
             whole: None,
             outputs: outputs
                 .iter()

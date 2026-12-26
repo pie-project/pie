@@ -199,6 +199,7 @@ fn a_pass_of_voxels_past_its_class_is_refused_as_never_fitting() {
             patch: None,
             voxel_rows: Some(1000),
             positions: None,
+            positions_less: None,
             whole: None,
         }],
     };
@@ -250,6 +251,7 @@ fn a_lane_past_its_position_table_is_refused_by_its_length() {
         patch: None,
         voxel_rows: None,
         positions,
+        positions_less: None,
         whole: None,
     };
     let classes = poem_ir::LaneClasses {
@@ -264,7 +266,7 @@ fn a_lane_past_its_position_table_is_refused_by_its_length() {
             lanes: vec![lane],
             ..crate::engine::FireRequest::default()
         };
-        admit_pass_positions(&req, &classes, |at| req.lanes[at].kv.held)
+        admit_pass_positions(&req, &classes, |at| req.lanes[at].kv.held, |_, _| None)
     };
     assert_eq!(pass(2, 0, 1500, Vec::new()), Ok(()));
     assert_eq!(pass(1, 0, 448, Vec::new()), Ok(()));
@@ -313,7 +315,7 @@ fn a_program_s_lanes_are_held_to_the_tables_they_read() {
                 lanes: vec![lane],
                 ..crate::engine::FireRequest::default()
             };
-            admit_pass_positions(&req, &classes, |_| 0)
+            admit_pass_positions(&req, &classes, |_| 0, |_, _| None)
         };
         assert_eq!(pass(tabled, rows), Ok(()), "{stem}");
         assert_eq!(pass(free, rows.max(511) + 1), Ok(()), "{stem}");

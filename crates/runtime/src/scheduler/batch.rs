@@ -1223,6 +1223,7 @@ mod tests {
                 patch: None,
                 voxel_rows: Some(rows),
                 positions: None,
+                positions_less: None,
                 whole: None,
             }],
         };

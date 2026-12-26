@@ -435,10 +435,12 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
     // too. Positions the device computes the host does not see, and the
     // context alone holds them.
     if !states_positions
-        && let Err(refusal) =
-            super::admit_pass_positions(&req, crate::model::model().classes(), |lane| {
-                pass_lanes.places[lane].folded
-            })
+        && let Err(refusal) = super::admit_pass_positions(
+            &req,
+            crate::model::model().classes(),
+            |lane| pass_lanes.places[lane].folded,
+            |at, input| super::staged_row_value(&cells, &req.lanes[at].inputs, input),
+        )
     {
         record_submit_failure(ctx, &fwd, &pipeline_failure, &refusal);
         return Ok(Err(refusal));
