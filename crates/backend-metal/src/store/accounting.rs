@@ -108,8 +108,8 @@ impl Accounting {
              the load{budget}, leaving {capacity}; the weights that stay in device memory take \
              {weights} (every dense plane{streamable}) and one fire's activations, staged \
              inputs, readout and kernel scratch take {fire} (sized by the widest fire), leaving \
-             {pool} bytes for the kv pool, which needs {minimum}, one sequence at the declared \
-             context. On Apple Silicon a GPU-touched Shared page is WIRED and the pager never \
+             {pool} bytes for the kv pool, which needs {minimum} for one sequence: its kv at the \
+             declared context and its recurrent state. On Apple Silicon a GPU-touched Shared page is WIRED and the pager never \
              evicts it, so this is a hard bound: serve a quantized deployment of the model (its \
              dense weights in fewer bytes), lower `[engine] max_context`, or raise \
              `[engine.memory] budget_device` where it is stated.",

@@ -1223,35 +1223,41 @@ impl Engine for Metal {
                 }
                 Err(other) => {
                     let mut error = fault(other);
-                    // The budget its least takes: fitted voxel rows are at
-                    // their floor here, and the pool ends on whole segments.
                     if let Error::DoesNotFit {
                         needed,
                         room,
                         detail,
                     } = &mut error
-                        && let Some(budget) = residency.device.budget
                     {
-                        let least = budget
-                            + needed.saturating_sub(*room)
-                            + crate::store::pool::SEGMENT_BYTES;
-                        detail.push_str(&format!("; a budget of {least} bytes holds it"));
-                    }
-                    if let Error::DoesNotFit { detail, .. } = &mut error
-                        && memory.system_wide
-                        && memory.used > 0
-                    {
-                        let used = memory.used;
-                        let left = crate::store::accounting::capacity(
+                        let free = crate::store::accounting::capacity(
                             memory.working_set,
-                            used,
-                            residency.device.budget,
+                            memory.used,
+                            None,
                         );
-                        *detail = format!(
-                            "At startup, {used} bytes of graphics memory were in use, leaving \
-                             {left} bytes for this load. If other apps are using the GPU, try \
-                             again when they are idle. {detail}"
-                        );
+                        match residency.device.budget {
+                            // The budget its least takes: fitted voxel rows
+                            // are at their floor here, and the pool ends on
+                            // whole segments.
+                            Some(budget) if budget <= free => {
+                                let least = budget
+                                    + needed.saturating_sub(*room)
+                                    + crate::store::pool::SEGMENT_BYTES;
+                                *detail = format!(
+                                    "`[engine.memory] budget_device` holds this load to {budget} \
+                                     bytes: {detail} A budget of {least} bytes holds it, and \
+                                     {free} are free."
+                                );
+                            }
+                            _ if memory.system_wide && memory.used > 0 => {
+                                *detail = format!(
+                                    "At startup, {} bytes of graphics memory were in use, leaving \
+                                     {free} bytes for this load. If other apps are using the GPU, \
+                                     try again when they are idle. {detail}",
+                                    memory.used
+                                );
+                            }
+                            _ => {}
+                        }
                     }
                     return Err(error);
                 }
