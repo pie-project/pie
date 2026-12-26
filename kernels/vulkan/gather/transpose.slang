@@ -10,7 +10,7 @@
 // ends mid-word.
 //
 // - `PIE_HALF`: 16-bit elements, a word of the output (two of them) an
-//   invocation; the last word's other half, past the tensor, is kept.
+//   invocation; a half past the tensor, or before it, is kept.
 // - else 32-bit elements, one an invocation.
 
 [[vk::binding(0)]] StructuredBuffer<uint> x;
@@ -27,6 +27,10 @@ struct Params {
     uint s1;
     uint s2;
     uint s3;
+    // The halves of another window before `x`'s first value in its first
+    // word, and before `y`'s in its (`PIE_HALF`).
+    uint from;
+    uint lead;
 };
 PIE_PARAMS_FIRED(2, Params, params);
 
@@ -44,7 +48,8 @@ uint source(uint at) {
 }
 
 #if defined(PIE_HALF)
-uint half_at(uint at) {
+uint half_at(uint i) {
+    uint at = PIE_FIRE(from) + source(i);
     return (x[at >> 1u] >> ((at & 1u) * 16u)) & 0xffffu;
 }
 #endif
@@ -57,16 +62,17 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint total = PIE_FIRE(rows) * params.width;
     uint lane = PIE_FLAT_LANE(gid);
 #if defined(PIE_HALF)
+    uint lead = PIE_FIRE(lead);
     uint lo = 2u * lane;
-    if (lo >= total) {
+    if (lo >= lead + total) {
         return;
     }
-    uint low = half_at(source(lo));
-    if (lo + 1u < total) {
-        y[lane] = low | (half_at(source(lo + 1u)) << 16u);
-    } else {
-        y[lane] = (y[lane] & 0xffff0000u) | low;
-    }
+    bool ours_lo = lo >= lead;
+    bool ours_hi = lo + 1u < lead + total;
+    uint was = (ours_lo && ours_hi) ? 0u : y[lane];
+    uint low = ours_lo ? half_at(lo - lead) : (was & 0xffffu);
+    uint high = ours_hi ? half_at(lo + 1u - lead) : (was >> 16u);
+    y[lane] = low | (high << 16u);
 #else
     if (lane >= total) {
         return;

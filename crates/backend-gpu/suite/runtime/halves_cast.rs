@@ -5,7 +5,7 @@
 //! their rows f32 to bf16 and back; the bf16 plane is also read whole after
 //! both landed, so a value of either class the other's cast tore shows. So
 //! too where rows of nine columns take a bias between the casts, in place or
-//! beside the rows it read.
+//! beside the rows it read, and where they are cut, joined, turned and picked.
 
 use engine::Engine;
 use engine::fire::{FrameSubmission, Lane, Readout, Step, StepVoxels};
@@ -100,6 +100,59 @@ impl ForwardHybrid for Biased {
 fn bias(s: usize) -> Vec<f32> {
     (0..COLUMNS)
         .map(|c| bf(0.31 * c as f32 - 0.9 + s as f32))
+        .collect()
+}
+
+/// Each class's rows of nine bf16 columns cut, joined, turned and picked:
+/// `[r[1..6], r[4..9], r[0..4], transposed 3 x 3]`, 23 columns.
+struct Moved;
+
+const MOVED: usize = 23;
+
+impl ForwardHybrid for Moved {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        inputs.recorder().declare_switch("stream", &STREAMS);
+        let read = STREAMS.map(|stream| {
+            let own = inputs.on(fact::switch_is("stream", stream));
+            let x = own.input(stream, Dtype::F32, InputAxis::Voxel, COLUMNS, None);
+            let one = [1, 1, 1];
+            let rows = conv::patchify(&x, &own.grid(), one, &own.token_grid(one));
+            let halves = elemwise::cast(&rows, Dtype::Bf16);
+            let slice = gather::slice(&halves, 1, 5);
+            let parts = gather::split_cols(&halves, &[4, 5]);
+            let turned = gather::transpose(&gather::reshape(&halves, &[3, 3]), &[1, 0]);
+            let turned = gather::reshape(&turned, &[u64::from(COLUMNS)]);
+            gather::concat_cols(&[&slice, &parts[1], &parts[0], &turned])
+        });
+        let picked = gather::gather_rows(&Value::merge(read.to_vec()), &inputs.readout_rows());
+        poem::output("logits", &elemwise::cast(&picked, Dtype::F32), None);
+    }
+}
+
+/// Each lane's rows as [`Moved`] answers them.
+fn want_moved(front: u32) -> Vec<Vec<f32>> {
+    [front, BACK]
+        .iter()
+        .enumerate()
+        .map(|(s, &rows)| {
+            (0..rows)
+                .flat_map(|r| {
+                    let held = |c: u32| bf(value(s, r * COLUMNS + c));
+                    let row: Vec<f32> = (1..6)
+                        .chain(4..9)
+                        .chain(0..4)
+                        .chain((0..3).flat_map(|c| (0..3).map(move |r| 3 * r + c)))
+                        .map(held)
+                        .collect();
+                    assert_eq!(row.len(), MOVED);
+                    row
+                })
+                .collect()
+        })
         .collect()
 }
 
@@ -270,37 +323,53 @@ fn want_biased(front: u32, beside: bool) -> Vec<Vec<f32>> {
         .collect()
 }
 
+/// `model`'s fires behind each count of [`FRONT`], walked and then served
+/// from the bodies the load arms, against `want`'s.
+fn answers(
+    tag: &str,
+    model: &impl ForwardHybrid,
+    planes: std::collections::BTreeMap<String, (Vec<u64>, Vec<f32>)>,
+    want: impl Fn(u32) -> Vec<Vec<f32>>,
+) {
+    let boot = crate::gpu::device_boot();
+    let Some(Loaded {
+        mut engine,
+        trace,
+        dir,
+        ..
+    }) = loaded_over(tag, model, planes, 2, None, boot, 1)
+    else {
+        return;
+    };
+    let check = |engine: &mut crate::backend::Engine, front: u32, how: &str| {
+        let (got, offset) = fire(engine, &trace, front, COLUMNS);
+        assert_eq!(offset, front, "the back lane's first row");
+        assert_eq!(got, want(front), "{tag}, {how} behind {front} rows");
+    };
+    check(&mut engine, FRONT[0], "walked");
+    let shell = engine.shell_mut().expect("loaded");
+    shell.record_bodies(None).expect("the load arms its bodies");
+    shell.serving = true;
+    for front in FRONT {
+        check(&mut engine, front, "served");
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_bias_lands_on_rows_that_start_inside_a_word() {
-    for beside in [false, true] {
+    for (tag, beside) in [("bias-within", false), ("bias-beside", true)] {
         let planes = (STREAMS.iter().enumerate())
             .map(|(s, name)| ((*name).to_string(), (vec![u64::from(COLUMNS)], bias(s))))
             .collect();
-        let tag = if beside { "bias-beside" } else { "bias-within" };
-        let boot = crate::gpu::device_boot();
-        let Some(Loaded {
-            mut engine,
-            trace,
-            dir,
-            ..
-        }) = loaded_over(tag, &Biased { beside }, planes, 2, None, boot, 1)
-        else {
-            return;
-        };
-        let check = |engine: &mut crate::backend::Engine, front: u32, how: &str| {
-            let (got, offset) = fire(engine, &trace, front, COLUMNS);
-            assert_eq!(offset, front, "the back lane's first row");
-            let want = want_biased(front, beside);
-            assert_eq!(got, want, "{how} behind {front} rows, beside: {beside}");
-        };
-        check(&mut engine, FRONT[0], "walked");
-        let shell = engine.shell_mut().expect("loaded");
-        shell.record_bodies(None).expect("the load arms its bodies");
-        shell.serving = true;
-        for front in FRONT {
-            check(&mut engine, front, "served");
-        }
-        drop(engine);
-        let _ = std::fs::remove_dir_all(&dir);
+        answers(tag, &Biased { beside }, planes, |front| {
+            want_biased(front, beside)
+        });
     }
+}
+
+#[test]
+fn rows_that_start_inside_a_word_are_cut_joined_turned_and_picked() {
+    answers("moved", &Moved, super::outputs::planes(), want_moved);
 }

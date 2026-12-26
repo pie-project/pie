@@ -202,6 +202,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 struct Params {
     uint pitch;
     uint count;
+    // The halves of another window before `out_`'s first in its first word.
+    uint lead;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
@@ -214,14 +216,19 @@ uint gathered(uint at) {
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
-    uint total = PIE_FIRE(count) * params.pitch;
+    uint lead = PIE_FIRE(lead);
+    uint end = lead + PIE_FIRE(count) * params.pitch;
     uint lane = PIE_FLAT_LANE(gid);
     uint lo = 2u * lane;
-    if (lo >= total) {
+    if (lo >= end) {
         return;
     }
-    uint high = lo + 1u < total ? gathered(lo + 1u) << 16u : out_[lane] & 0xffff0000u;
-    out_[lane] = gathered(lo) | high;
+    bool ours_lo = lo >= lead;
+    bool ours_hi = lo + 1u < end;
+    uint was = (ours_lo && ours_hi) ? 0u : out_[lane];
+    uint low = ours_lo ? gathered(lo - lead) : (was & 0xffffu);
+    uint high = ours_hi ? gathered(lo + 1u - lead) : (was >> 16u);
+    out_[lane] = low | (high << 16u);
 }
 
 #elif defined(PIE_POOL)
@@ -388,6 +395,10 @@ struct Params {
     uint width;
     uint offset;
     uint part;
+    // The halves of another window before the part's first value in its
+    // first word, and before `y`'s in its.
+    uint from;
+    uint lead;
 };
 PIE_PARAMS_FIRED(2, Params, params);
 
@@ -407,7 +418,7 @@ bool placed(uint at, uint total, out uint from) {
     if (col < params.offset || col - params.offset >= params.part) {
         return false;
     }
-    from = row * params.part + (col - params.offset);
+    from = PIE_FIRE(from) + row * params.part + (col - params.offset);
     return true;
 }
 
@@ -417,15 +428,17 @@ void main(uint3 gid : SV_DispatchThreadID) {
     // The rows are a fire's: read from the fire block, so a recording
     // serves every row count.
     uint total = PIE_FIRE(rows) * params.width;
+    uint lead = PIE_FIRE(lead);
     uint lane = PIE_FLAT_LANE(gid);
     uint lo = 2u * lane;
-    if (lo >= total) {
+    if (lo >= lead + total) {
         return;
     }
+    // (before the first value `lo - lead` wraps past every total)
     uint from_lo;
     uint from_hi;
-    bool ours_lo = placed(lo, total, from_lo);
-    bool ours_hi = placed(lo + 1u, total, from_hi);
+    bool ours_lo = placed(lo - lead, total, from_lo);
+    bool ours_hi = placed(lo + 1u - lead, total, from_hi);
     if (!ours_lo && !ours_hi) {
         return;
     }
