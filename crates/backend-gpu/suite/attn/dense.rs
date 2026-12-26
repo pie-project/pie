@@ -2,7 +2,8 @@
 //! (another lane's, whose memory the output may be) and lands zero for a
 //! row whose segment has no keys: the ragged form tiled (bf16 at 64), the
 //! scalar one (bf16 at 32, f32 at 64), under a relative bias of T5's buckets
-//! and under one its rows gate, and the bidirectional one.
+//! and under one its rows gate, and the bidirectional one, tiled and (at 40)
+//! scalar.
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::attn::dense;
@@ -83,7 +84,12 @@ fn a_row_of_no_segment_is_left_as_it_was() {
         ("biased", Dtype::Bf16, 64),
         ("gated", Dtype::Bf16, 64),
         ("gated", Dtype::F32, 32),
+        ("ragged", Dtype::Bf16, 72),
         ("dense", Dtype::Bf16, 64),
+        ("dense", Dtype::Bf16, 72),
+        ("dense", Dtype::Bf16, 80),
+        ("dense", Dtype::Bf16, 96),
+        ("dense", Dtype::Bf16, 40),
     ] {
         let what = format!("{form} {dtype:?} at {d}");
         let ragged = form != "dense";
