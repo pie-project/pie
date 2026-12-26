@@ -80,6 +80,7 @@ fn trunk_and_decoder() -> Trace {
         lanes: None,
         default: None,
         grid: None,
+        behind: false,
     });
     let latent = b.value(
         Def::Input(RuntimeInput::Guest {

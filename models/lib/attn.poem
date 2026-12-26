@@ -187,7 +187,7 @@ def memory_rows(arm):
     memory's last slot. A lane's kv holds its memory's keys and values at
     slots `0..first` (its `memory` stream's pass, `ops.attn.kv_append` of its
     cross projections), and its tokens' own after them."""
-    return (arm.input("memory_rows", dtype.i32, "row", 1), arm.input("memory_last", dtype.i32, "row", 1))
+    return (arm.input("memory_rows", dtype.i32, "row", 1), arm.input("memory_last", dtype.i32, "row", 1, behind = True))
 
 def token_positions(arm, first):
     """A token row's own count, for a learned position table: its position

@@ -6421,6 +6421,7 @@ mod main_seat_tests {
             lanes: None,
             default: None,
             grid: None,
+            behind: false,
         };
         let haru = [input(poem_ir::RowCount::Most(4096))];
         assert!(super::takes_token_top(38968, 4113, &haru));
@@ -6503,6 +6504,7 @@ mod lane_share_tests {
             lanes: None,
             default: None,
             grid: None,
+            behind: false,
         }];
         let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
         // a token costs 1000 bytes, a decoded voxel 100
@@ -6850,6 +6852,7 @@ mod lane_share_tests {
                 lanes: None,
                 default: None,
                 grid: None,
+                behind: false,
             },
             poem_ir::GuestInput {
                 name: "context".into(),
@@ -6857,6 +6860,7 @@ mod lane_share_tests {
                 lanes: None,
                 default: None,
                 grid: None,
+                behind: false,
             },
         ];
         assert!(seated_inputs(&inputs, LANE_SCALE, LANE_SCALE, 0).is_empty());
@@ -6891,6 +6895,7 @@ mod lane_share_tests {
             lanes: None,
             default: None,
             grid: None,
+            behind: false,
         };
         let seated = |k: u64| {
             let seated = seated_inputs(std::slice::from_ref(&input), k, k, 0);
@@ -6960,6 +6965,7 @@ mod lane_share_tests {
                 lanes: None,
                 default: None,
                 grid: None,
+                behind: false,
             }];
             let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
             // a token costs 1000 bytes, a decoded voxel 4000
@@ -7050,6 +7056,7 @@ mod lane_share_tests {
             lanes: None,
             default: None,
             grid: None,
+            behind: false,
         };
         let frame = poem_ir::RowCount::Tiled {
             most: 3520,

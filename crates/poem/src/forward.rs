@@ -554,6 +554,7 @@ impl Input {
             lanes: None,
             default: None,
             grid: None,
+            behind: false,
         };
         self.input_passed(stated, dtype, axis, width)
     }
@@ -576,10 +577,15 @@ impl Input {
             default,
             lanes,
             grid,
+            behind,
         } = stated;
         assert!(
             matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::I32),
             "input `{name}` is f32, bf16 or i32, not {dtype:?}"
+        );
+        assert!(
+            !behind || (dtype == Dtype::I32 && axis == InputAxis::Row && width == 1),
+            "input `{name}` states a slot behind each row, and is no i32 a row"
         );
         assert!(lanes != Some(0), "input `{name}`'s pass carries no lane");
         assert!(width > 0, "input `{name}` is zero wide");

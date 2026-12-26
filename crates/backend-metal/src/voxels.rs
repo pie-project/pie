@@ -378,6 +378,7 @@ mod tests {
             name: String::new(),
             default: None,
             grid: None,
+            behind: false,
         };
         let tiled = |most| RowCount::Tiled { most, tile: 300 };
         let run = |most| RowCount::Sized {

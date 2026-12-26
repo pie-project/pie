@@ -779,6 +779,11 @@ pub struct GuestInput {
     /// by the input's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<[u32; 2]>,
+    /// Each row's value is a slot of its lane's cache behind the row (the
+    /// last of an encoder's memory): an attention up to it reads no row
+    /// after its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub behind: bool,
 }
 
 /// Its `Debug` text leaves out a `default` it does not state, so a trace
@@ -791,13 +796,18 @@ impl std::fmt::Debug for GuestInput {
             default,
             lanes,
             grid,
+            behind,
         } = self;
         let mut s = f.debug_struct("GuestInput");
         s.field("name", name).field("rows", rows);
         if let Some(default) = default {
             s.field("default", default);
         }
-        s.field("lanes", lanes).field("grid", grid).finish()
+        s.field("lanes", lanes).field("grid", grid);
+        if *behind {
+            s.field("behind", behind);
+        }
+        s.finish()
     }
 }
 

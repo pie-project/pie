@@ -814,6 +814,7 @@ mod tests {
             lanes: None,
             default,
             grid: None,
+            behind: false,
         };
         // denoise (classes 0, 1) and decode (class 2), and an edit's encode
         // stating no default
@@ -897,6 +898,7 @@ mod tests {
             lanes: None,
             default: None,
             grid: None,
+            behind: false,
         };
         let inputs = [
             input(RowCount::Most(65536)),
