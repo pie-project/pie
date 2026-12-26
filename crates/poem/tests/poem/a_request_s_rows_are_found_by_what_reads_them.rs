@@ -94,6 +94,18 @@ fn rows_that_do_not_meet_are_refused_by_name() {
         ),
         ("    out = s.slab.append(x)", "one slab a sequence"),
         (
+            "    out = ops.attn.dense(x, x, x, inputs.lane_indptr(), 64, 1.0)",
+            "count them packed",
+        ),
+        (
+            "    y = x + x.pool(\"mean\").expand_as(x)\n    out = ops.attn.dense(y, y, y, inputs.lane_indptr(), 64, 1.0)",
+            "count them packed",
+        ),
+        (
+            "    a = fact.switch(\"stream\", \"a\")\n    y = merge([ops.gather.pack_rows(x, inputs.row_permutation()).on(a), x.on(~a)])\n    out = ops.attn.dense(y, y, y, inputs.lane_indptr(), 64, 1.0)",
+            "packed rows beside rows where they lie",
+        ),
+        (
             "    out = ops.attention(x, x, x, 64, 1.0, window = 4)",
             "only an attention over kept rows",
         ),

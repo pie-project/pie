@@ -70,6 +70,9 @@ pub struct Recorder {
     /// The dtype each weight's products compute in (their activations'),
     /// by the weight's name: a weight is read dequantized to one.
     computes: Rc<RefCell<std::collections::HashMap<String, Dtype>>>,
+
+    /// How the values' token rows lie, the fire's order or packed.
+    orders: Rc<RefCell<crate::order::Orders>>,
 }
 
 /// [`Recorder::firsts`]: the values read so far, and the first of each
@@ -135,6 +138,7 @@ impl Recorder {
             firsts: Rc::default(),
             numbers: Rc::default(),
             computes: Rc::default(),
+            orders: Rc::default(),
         }
     }
 
@@ -267,6 +271,10 @@ impl Recorder {
         };
         let mut outs = Vec::new();
         op.outputs(&mut outs);
+        if !self.pattern {
+            let trace = self.inner.borrow();
+            self.orders.borrow_mut().land(&trace, &op, &outs);
+        }
         let mut p = self.inner.borrow_mut();
         let index = p.nodes.len() as u32;
         for id in outs {

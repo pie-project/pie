@@ -6,6 +6,7 @@ pub mod import;
 pub mod meta;
 pub mod numpy;
 pub mod ops;
+mod order;
 pub mod pattern;
 mod record;
 pub mod rope;
