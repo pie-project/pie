@@ -385,8 +385,9 @@ pub(crate) fn ceiling_budgets() -> LoadBudgets {
     }
 }
 
-/// The sequence layout, resident weight bytes and streamable weight bytes; a
-/// weight `contract` computes rather than reads is resident.
+/// The sequence layout, resident weight bytes (what a load derives beside the
+/// weights it stores too) and streamable weight bytes; a weight `contract`
+/// computes rather than reads is resident.
 pub(crate) fn load_demand(
     trace: &Trace,
     budgets: &LoadBudgets,
@@ -394,6 +395,7 @@ pub(crate) fn load_demand(
     contract: Option<&checkpoint::contract::ModelContract>,
 ) -> crate::error::Result<(crate::store::Rows, u64, u64)> {
     let planes = crate::weights::plane_bytes(trace)?;
+    let derived = crate::weights::derived_bytes(trace);
     let recipe = crate::chunks::recipe(
         trace,
         &poem_compiler::Budgets::of(bake_budgets(budgets, trace)),
@@ -405,14 +407,29 @@ pub(crate) fn load_demand(
         let whole = planes
             .iter()
             .map(|plane| plane.next_multiple_of(crate::weights::ALIGN))
-            .sum();
+            .sum::<u64>()
+            + derived;
         return Ok((rows, whole, 0));
     }
     let (held, streamable) =
         crate::store::streamed::resident_demand(trace, &recipe, &planes, |at| {
             contract.is_some_and(|contract| !contract.reads_as_stored(&trace.params[at].name))
         });
-    Ok((rows, held, streamable))
+    Ok((rows, held + derived, streamable))
+}
+
+/// `trace` with its kernels fused as a load on this device fuses them.
+fn fused_as_loaded(
+    trace: &Trace,
+    profiles: Option<&std::path::Path>,
+) -> crate::error::Result<Trace> {
+    let device = crate::device::Context::bind()?;
+    let facts = crate::chip::measured(&device, crate::chip::perf_cores());
+    let (chip, _) = crate::chip::resolve_keyed(device.name(), &facts, profiles);
+    Ok(crate::serve::fused(
+        trace.clone(),
+        &crate::serve::kernels(&chip),
+    ))
 }
 
 /// What one sequence of `context` tokens takes of the pool.
@@ -1030,16 +1047,27 @@ impl Engine for Metal {
         // The weights and one sequence alone are past the device: no narrower
         // fire helps, so none is tried.
         let narrows = fire_admission(0).is_ok();
+        // The trace as the load lays its fires, its kernels fused: what the
+        // fit prices.
+        let fired = fused_as_loaded(&trace, self.boot.profiles.as_deref()).map_err(fault)?;
+        let snapshots = crate::rs::snapshots(&trace) > 0;
+        let own_rows = |tokens: &Budget| {
+            let (rung, lanes) = (tokens.max_tokens, tokens.max_lanes);
+            u64::from(crate::serve::own_row_chunks(&rows, rung, lanes, snapshots))
+                * rows.chunk_bytes
+        };
         let mut shell = loop {
             let (mut prepared, patch_rows, voxels) = loop {
                 // What a fire may lay beside the weights and one sequence:
                 // the frame caches a load fits (no stated slots) take the
                 // other half, and the span lies in one buffer.
                 let beside = accounting(weights, 0).pool.saturating_sub(kv_pool.get());
-                let room = if slots == 0 { beside / 2 } else { beside };
+                // (a token-id table held whole takes the pool's room too)
+                let shared = beside - streamable.min(beside / 2);
+                let room = if slots == 0 { shared / 2 } else { shared };
                 let room = room.min(most_voxels);
                 let (mut fitted, voxels) = crate::voxels::fit(
-                    &trace,
+                    &fired,
                     poem_compiler::Budgets {
                         tokens: bake_budgets(&budgets, &trace),
                         patches: patch_ladder(&trace, &budgets),
@@ -1055,6 +1083,7 @@ impl Engine for Metal {
                     beside / 4,
                     u64::from(frames_in_flight.max(1)),
                     MIN_FITTED_FORWARD_TOKENS,
+                    own_rows,
                 )
                 .map_err(fault)?;
                 budgets.max_tokens = fitted.tokens.max_tokens;
@@ -1152,8 +1181,10 @@ impl Engine for Metal {
                     })
                     | Fault::DoesNotFit { needed, room, .. },
                 ) if narrows && voxels > 0 && voxels <= most_voxels => {
-                    // A segment more: the span ends on a whole one.
-                    let lacked = needed.saturating_sub(room) + crate::store::pool::SEGMENT_BYTES;
+                    // Two segments more: the span and the pool each end on
+                    // a whole one.
+                    let lacked =
+                        needed.saturating_sub(room) + 2 * crate::store::pool::SEGMENT_BYTES;
                     most_voxels = voxels.saturating_sub(lacked);
                     tracing::warn!(lacked, "the voxel rows cut to leave the state its room");
                 }

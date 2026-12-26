@@ -73,6 +73,13 @@ impl Accounting {
         self
     }
 
+    /// The bytes the weights and the fire take past the capacity, which
+    /// `pool` (0 there) does not say.
+    #[must_use]
+    pub fn past(&self) -> u64 {
+        (self.weights.saturating_add(self.fire)).saturating_sub(self.capacity)
+    }
+
     /// Refuses a load whose dense weights and fire leave the kv pool less
     /// than it needs. Dense weights always live in device memory, so the
     /// refusal names their bytes and the remedies.

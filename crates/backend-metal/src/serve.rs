@@ -824,17 +824,9 @@ impl Shell {
         for (shape, costs) in gdn_costs {
             tuning.set_gdn_costs(shape, costs);
         }
-        let catalog = if poem_compiler::kernels::reference_floor_enabled() {
-            poem_compiler::kernels::empty_catalog()
-        } else {
-            poem_compiler::fuse::flags::on(&chip, &crate::catalog())
-        };
+        let catalog = kernels(&chip);
         let boot = Boot {
-            trace: poem_compiler::fuse::select::annotate_specs(
-                boot.trace,
-                &catalog,
-                &std::collections::BTreeMap::new(),
-            ),
+            trace: fused(boot.trace, &catalog),
             ..boot
         };
         // A weight the deployment stores interleaved for its gated unit is
@@ -896,6 +888,23 @@ impl Shell {
             prepared: budgets,
         })
     }
+}
+
+/// The fused kernels a load under `chip` runs.
+pub(crate) fn kernels(chip: &profile::Profile) -> poem_compiler::fuse::select::CompiledCatalog {
+    if poem_compiler::kernels::reference_floor_enabled() {
+        poem_compiler::kernels::empty_catalog()
+    } else {
+        poem_compiler::fuse::flags::on(chip, &crate::catalog())
+    }
+}
+
+/// `trace` with what `catalog` fuses of it fused.
+pub(crate) fn fused(
+    trace: poem_ir::Trace,
+    catalog: &poem_compiler::fuse::select::CompiledCatalog,
+) -> poem_ir::Trace {
+    poem_compiler::fuse::select::annotate_specs(trace, catalog, &std::collections::BTreeMap::new())
 }
 
 /// Sets each cache's floor to the one `recipe` states for its shape: the
@@ -1178,7 +1187,12 @@ fn rs_rooms(
 /// over the pool they share, so a fire's fills land after the fold of the
 /// fire before it has read the pages, as a ring's fold lands before the
 /// next fire reads the ring. Staging the next fire writes none of them.
-fn own_row_chunks(rows: &crate::store::Rows, tokens: u32, max_lanes: u32, snapshots: bool) -> u32 {
+pub(crate) fn own_row_chunks(
+    rows: &crate::store::Rows,
+    tokens: u32,
+    max_lanes: u32,
+    snapshots: bool,
+) -> u32 {
     match (&rows.ring, rows.windows.first()) {
         (Some(_), Some(window)) if window.bytes > 0 => {
             let page = window.tokens.max(1);
@@ -2176,8 +2190,15 @@ impl PreparedLoad<'_> {
             .filter(|cache| cache.fileless().is_some())
             .map(|cache| u64::from(cache.shape.count) * cache.shape.slot_bytes)
             .sum();
+        let past = boot.kv_budget.map_or_else(|| accounting(0).past(), |_| 0);
         let (mut paging, mut pool_bytes, mut layout) =
             room(tables_chunks).lay().map_err(|fault| match fault {
+                // The weights and the fire alone are past the device: the
+                // state lacks what they take of it too.
+                Fault::FitShort(short) if past > 0 => Fault::FitShort(engine::chunk::FitShort {
+                    least: short.least + whole_bytes + past,
+                    ..short
+                }),
                 Fault::FitShort(short) if whole_bytes > 0 => Fault::DoesNotFit {
                     needed: short.least + whole_bytes,
                     room: short.room,

@@ -205,6 +205,28 @@ pub fn state_seats(inputs: &mut [poem_ir::GuestInput], seats: &[(u32, u64)]) {
     }
 }
 
+/// The fewest lanes a clip's load narrows its fires to.
+const FEWEST_CLIP_LANES: u32 = 32;
+
+/// What the program that reads a fire's widest voxel output back holds of the
+/// pool beside the fire: a readout row's addresses, a set of them each of two,
+/// and four f32 cells (its value, its pair's place, its channel's two).
+fn read_back(trace: &Trace, plan: &CompiledModel) -> u64 {
+    use poem_compiler::RowExpr;
+    let rows = poem_compiler::arena::value_rows(trace, &plan.classes, &plan.voxel_growth);
+    (trace.outputs.iter())
+        .filter_map(|output| {
+            let Some(RowExpr::Voxels(n, d)) = rows[output.value.0 as usize] else {
+                return None;
+            };
+            let width = trace.values[output.value.0 as usize].ty.static_width()?;
+            let rows = u64::from(plan.max_voxels) * u64::from(n) / u64::from(d.max(1));
+            Some(rows.saturating_mul(2 * 8 + 4 * 4 * width))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// `budgets` with its unstated voxel ceiling fitted to `room`: a class whose
 /// tokens are patches of its voxels at the patches a fire of the token top
 /// covers, one whose input states a lane's rows at one lane whole (more
@@ -213,7 +235,9 @@ pub fn state_seats(inputs: &mut [poem_ir::GuestInput], seats: &[(u32, u64)]) {
 /// the most. With the bytes the fitted rows take, 0 where none were fitted. A class that states
 /// nothing is sized to half the room: nothing says what it needs, and the
 /// rest is the cache's. One its program lets be read in tiles takes `tiled`
-/// bytes at most, and never less than a tile.
+/// bytes at most, and never less than a tile. `beside` is what a fire of a
+/// top lays in the room beside its arena, whatever its voxel rows.
+#[allow(clippy::too_many_arguments)]
 pub fn fit(
     trace: &Trace,
     mut budgets: Budgets,
@@ -222,10 +246,12 @@ pub fn fit(
     tiled: u64,
     frames: u64,
     least: u32,
+    beside: impl Fn(&poem_compiler::Budget) -> u64,
 ) -> Result<(Budgets, u64)> {
     let Some(ladder) = budgets.voxels.clone().filter(|l| l.max_voxels == 0) else {
         return Ok((budgets, 0));
     };
+    let carves = poem_compiler::arena::Carves::default();
     let floor = ladder.max_clips.max(1);
     let plan = poem_compiler::compile_axes(
         trace,
@@ -242,17 +268,24 @@ pub fn fit(
         let grown = (rows * u64::from(n)).div_ceil(u64::from(d.max(1)));
         u32::try_from(grown).unwrap_or(u32::MAX).max(1)
     };
+    let lanes = std::cell::Cell::new(budgets.tokens.max_lanes);
     let bytes = |tokens: u32, at: VoxelLadder| {
+        let mut tokens = crate::top::bounded(&budgets.tokens, tokens);
+        tokens.max_lanes = tokens.max_lanes.min(lanes.get());
         let at = Budgets {
-            tokens: crate::top::bounded(&budgets.tokens, tokens),
+            tokens,
             voxels: Some(at),
             ..budgets.clone()
         };
-        poem_compiler::compile_axes(trace, &at, profile).map_or(u64::MAX, |plan| {
+        let plan = poem_compiler::compile_axes_remembering(trace, &at, profile, &carves);
+        plan.map_or(u64::MAX, |plan| {
             let staged: u64 = (clip_rows(trace, &plan).iter())
                 .map(|clip| clip.bytes().next_multiple_of(256))
                 .sum();
-            plan.arena.bytes.saturating_add(staged * frames)
+            (plan.arena.bytes)
+                .saturating_add(staged * frames)
+                .saturating_add(read_back(trace, &plan))
+                .saturating_add(beside(&at.tokens))
         })
     };
     // The rows each class read in tiles is held between: a tile, and what
@@ -277,15 +310,29 @@ pub fn fit(
             Some((tile, cap))
         })
         .collect();
+    // The need of the class whose tokens are patches of what each class that
+    // states a clip's rows reads: a decode seats no more of a clip than one
+    // fire denoises.
+    let denoised: Vec<Option<VoxelNeed>> = (needs.iter())
+        .map(|class| {
+            matches!(class.need, Some(VoxelNeed::PerLane(..))).then_some(())?;
+            (needs.iter())
+                .filter(|other| other.input == class.input)
+                .find_map(|other| other.need.filter(|n| matches!(n, VoxelNeed::PerToken(..))))
+        })
+        .collect();
     // Each class's widest voxel value rows: its need of a fire of `tokens`,
     // `scale` of it, grown; `unstated` for a class that states none.
     let rows = |tokens: u32, scale: f64, unstated: u32| {
         let mut rows = vec![0u32; plan.classes.classes.len()];
-        for (class, tiles) in needs.iter().zip(&tiles) {
+        for ((class, tiles), denoised) in needs.iter().zip(&tiles).zip(&denoised) {
             let scaled = |rows: u32| ((f64::from(rows) * scale) as u32).max(1);
             rows[class.class] = match (class.need, tiles) {
                 (_, &Some((tile, cap))) => scaled(cap).max(tile),
-                (Some(need), None) => scaled(grown(class.class, need.voxels(tokens, 1))),
+                (Some(need), None) => {
+                    let most = denoised.map_or(u64::MAX, |need| need.voxels(tokens, 1));
+                    scaled(grown(class.class, need.voxels(tokens, 1).min(most)))
+                }
                 (None, None) => unstated,
             };
         }
@@ -293,7 +340,20 @@ pub fn fit(
     };
     // (the room is no less than the tiles take: the rest share it)
     let room = room.max(bytes(least, rows(least, 0.0, floor)));
-    let mut rungs = vec![budgets.tokens.max_tokens];
+    // Where the widest fire does not lie in the room with the rows it needs,
+    // its lanes halve first, if they are what takes it (a windowed text
+    // encoder's own pages): a clip's fire holds few.
+    let widest = budgets.tokens.max_tokens;
+    let narrowed = poem_compiler::Budget {
+        max_lanes: lanes.get().min(FEWEST_CLIP_LANES),
+        ..budgets.tokens.clone()
+    };
+    if beside(&narrowed) < beside(&budgets.tokens) {
+        while lanes.get() > narrowed.max_lanes && bytes(widest, rows(widest, 1.0, floor)) > room {
+            lanes.set((lanes.get() / 2).max(narrowed.max_lanes));
+        }
+    }
+    let mut rungs = vec![widest];
     while let Some(next) = rungs
         .last()
         .map(|top| top / 2)
@@ -319,6 +379,18 @@ pub fn fit(
             (top, scale) = (wider, at);
         }
     }
+    // Rows held whole with room left: as wide a top between this rung and the
+    // next as still holds its own.
+    if scale >= 1.0 && top < widest {
+        let mut step = top / 2;
+        for _ in 0..3 {
+            let wider = (top + step).min(widest);
+            if bytes(wider, rows(wider, 1.0, floor)) <= room {
+                top = wider;
+            }
+            step /= 2;
+        }
+    }
     let unstated = if silent {
         poem_compiler::voxels_within(room / 2, floor, |n| bytes(top, rows(top, scale, n)))
     } else {
@@ -333,9 +405,11 @@ pub fn fit(
         room,
         "the voxel rows each class is seated at"
     );
+    let lanes = lanes.get();
     if top < budgets.tokens.max_tokens {
         budgets.tokens = crate::top::bounded(&budgets.tokens, top);
     }
+    budgets.tokens.max_lanes = budgets.tokens.max_lanes.min(lanes);
     budgets.voxels = Some(fitted);
     Ok((budgets, taken))
 }
@@ -410,7 +484,8 @@ mod tests {
                 ..Budgets::of(poem_compiler::Budget::new(1, 4096))
             };
             let profile = DeviceProfile::default();
-            let (fitted, _) = fit(&trace, budgets, &profile, 100 * GB, tiled, 1, 512).unwrap();
+            let (fitted, _) =
+                fit(&trace, budgets, &profile, 100 * GB, tiled, 1, 512, |_| 0).unwrap();
             fitted.voxels.unwrap().class_rows
         };
         let (whole, cut, least) = (seated(100 * GB), seated(4 * GB), seated(0));

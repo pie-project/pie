@@ -1152,6 +1152,32 @@ fn decoded_at_load(trace: &Trace) -> std::collections::BTreeSet<usize> {
     wanted
 }
 
+/// The bytes a load of `trace` lays beside the weights it stores: those it
+/// decodes to bf16, and the convolutions it relabels.
+pub(crate) fn derived_bytes(trace: &Trace) -> u64 {
+    let relabelled = (trace.params.iter().enumerate())
+        .filter(|(_, param)| matches!(param.layout, poem_ir::ParamLayout::ConvTapsMajor { .. }))
+        .map(|(at, _)| at);
+    let decoded = (decoded_at_load(trace).into_iter()).filter(|&at| {
+        matches!(
+            trace.params[at].dtype,
+            Dtype::U8g64
+                | Dtype::U8g32
+                | Dtype::U4g64
+                | Dtype::U4g32
+                | Dtype::U2g32
+                | Dtype::U2g64
+                | Dtype::U2g128
+        )
+    });
+    (relabelled.chain(decoded))
+        .map(|at| {
+            let (rows, width) = rectangle(&trace.params[at].shape);
+            rows.saturating_mul(width).saturating_mul(2)
+        })
+        .sum()
+}
+
 /// The rows and columns of `param`, a quantized weight the load decodes to
 /// bf16: a two-axis affine bank, the only form `decode_affine` reads.
 fn decodable(param: &poem_ir::Param, bank: &crate::kernels_metal::Bank) -> Result<(usize, usize)> {
