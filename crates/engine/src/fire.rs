@@ -1686,9 +1686,15 @@ impl Step {
     /// in a channel the next pass embeds) reach the embed unchecked, which
     /// reads row 0 for one past its table.
     pub fn refuse_out_of_range_tokens(&self, vocab: u32) -> Result<()> {
+        self.refuse_lanes(|lane| crate::ports::out_of_range(&lane.tokens, vocab))
+    }
+
+    /// Refuses each lane `why` says a refusal of, with every lane of the
+    /// attachment it is of, its instance named, or itself alone.
+    pub fn refuse_lanes(&self, why: impl Fn(&Lane) -> Option<String>) -> Result<()> {
         let mut faults: Vec<crate::LaneFault> = Vec::new();
         for (at, lane) in self.lanes.iter().enumerate() {
-            let Some(what) = crate::ports::out_of_range(&lane.tokens, vocab) else {
+            let Some(what) = why(lane) else {
                 continue;
             };
             let at = u32::try_from(at).unwrap_or(u32::MAX);
