@@ -728,8 +728,9 @@ pub fn select_with(
 }
 
 /// Routes laid out by expert on the device, as the grouped [`tc5`] GEMM
-/// reads them: route `r` at row `pos[r]` of `rows` (negative: dropped, or
-/// past the context's live window, whose rows are left alone). A fire of
+/// reads them: route `r`, counted from the context's live window's first, at
+/// row `pos[r]` of `rows` (negative: dropped, or past the window, whose rows
+/// are left alone). A fire of
 /// [`MASKED_FIRE`] routes or fewer is masked, each expert `m_max` = its
 /// route count of rows (its count of them live) -- or of tokens or fewer
 /// when `distinct` (no token names an expert twice: `m_max` = its tokens);
@@ -1206,17 +1207,18 @@ pub(crate) fn scatter_f32(
 }
 
 /// `grouped[pos[r]] = x[r / div]` for each of `count` routes (a dropped one
-/// lands nowhere): bf16 activations in the layout's rows.
+/// lands nowhere): bf16 activations in the layout's rows, `x` holding `per`
+/// rows a token and read from the context's live window.
 pub(crate) fn scatter_rows(
     ctx: &Ctx,
     op: &'static str,
     x: Tensor,
-    div: u32,
+    (div, per): (u32, u32),
     pos: u64,
     count: u32,
     grouped: u64,
 ) -> Result<(), Error> {
-    scatter_rows_as(ctx, op, x, div, pos, count, grouped, false)
+    scatter_rows_as(ctx, op, x, (div, per), pos, count, grouped, false)
 }
 
 /// [`scatter_rows`], the grouped rows landing as fp16 where `f16`.
@@ -1225,7 +1227,7 @@ pub(crate) fn scatter_rows_as(
     ctx: &Ctx,
     op: &'static str,
     x: Tensor,
-    div: u32,
+    (div, per): (u32, u32),
     pos: u64,
     count: u32,
     grouped: u64,
@@ -1265,6 +1267,8 @@ pub(crate) fn scatter_rows_as(
             int(count)?,
             int(x.width)?,
             int(div)?,
+            int(per)?,
+            ctx.stage(),
         ],
     )
 }
@@ -1336,4 +1340,92 @@ pub fn rmsnorm_act_quant_e4m3(
         ],
     )?;
     Ok(true)
+}
+
+#[cfg(all(test, feature = "cuda", feature = "device"))]
+mod tests {
+    use super::*;
+
+    /// A layout made under a staged window that starts past the planes'
+    /// first row holds the window's own routes: rows scattered to it and
+    /// gathered back land each live route's own, and no other row.
+    #[test]
+    #[ignore = "it fires on a CUDA card: run it with `--ignored` where one is"]
+    fn a_layout_behind_other_rows_holds_its_own_routes() {
+        const PLANE: usize = 16;
+        const TOP: usize = 2;
+        const K: usize = 16;
+        const EXPERTS: u32 = 5;
+        // The launch's rows, the live ones and the first of them.
+        const RUNG: u32 = 4;
+        const LIVE: usize = 3;
+        const FIRST: usize = 9;
+        let device = crate::device::Context::bind(0, None).expect("a device context");
+        let ctx = device.ctx();
+        let buffer = |bytes: &[u8]| {
+            let mut b = crate::device::Buffer::zeroed(bytes.len()).expect("a buffer");
+            b.write(0, bytes).expect("it is written");
+            b
+        };
+        let halves = |f: &dyn Fn(usize) -> f32, n: usize| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| ((f(i).to_bits() >> 16) as u16).to_le_bytes())
+                .collect()
+        };
+        let routes: Vec<u8> = (0..PLANE * TOP)
+            .flat_map(|r| ((r * 3 % EXPERTS as usize) as i32).to_le_bytes())
+            .collect();
+        let routes = buffer(&routes);
+        // Each row one value, its number.
+        let x = buffer(&halves(&|i| (i / K) as f32, PLANE * K));
+        let y = buffer(&halves(&|_| -1.0, PLANE * TOP * K));
+        let win: Vec<u8> = [LIVE as u32, FIRST as u32, 1, 1]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let win = buffer(&win);
+        let count = RUNG * TOP as u32;
+        ctx.arm_stage(win.ptr());
+        let fires = || {
+            let layout = lay_out(
+                ctx,
+                "test",
+                Tensor::new(routes.ptr(), RUNG, TOP as u32, Dtype::I32),
+                EXPERTS,
+                gemm_sm100::GROUP_ALIGN,
+                true,
+            )
+            .expect("the routes are laid out");
+            let bytes = layout.rows as usize * K * 2;
+            let grouped = ctx.scratch_stream("test", GROUPED_Y, bytes).expect("rows") as u64;
+            let from = Tensor::new(x.ptr(), RUNG, K as u32, Dtype::Bf16);
+            scatter_rows(
+                ctx,
+                "test",
+                from,
+                (TOP as u32, 1),
+                layout.pos,
+                count,
+                grouped,
+            )
+            .expect("the rows scatter");
+            let mut to = Tensor::new(y.ptr(), count, K as u32, Dtype::Bf16);
+            gather_back(ctx, "test", grouped, layout.pos, TOP as u32, &mut to)
+                .expect("the rows gather back");
+        };
+        // The slabs they take laid first, as a load lays them.
+        let _slabs = crate::sizing::laid(fires).expect("the slabs are laid");
+        fires();
+        ctx.disarm_stage();
+        device.synchronize().expect("the launches end");
+        let mut raw = vec![0u8; PLANE * TOP * K * 2];
+        y.read(0, &mut raw).expect("the rows are read");
+        for (i, two) in raw.as_chunks::<2>().0.iter().enumerate() {
+            let got = f32::from_bits(u32::from(u16::from_le_bytes(*two)) << 16);
+            let token = i / K / TOP;
+            let live = (FIRST..FIRST + LIVE).contains(&token);
+            let want = if live { token as f32 } else { -1.0 };
+            assert_eq!(got, want, "route {} of token {token}", i / K % TOP);
+        }
+    }
 }

@@ -103,15 +103,6 @@ pub fn emit_slang_for(
             ),
         ));
     }
-    // No Slang kernel computes an arctangent yet: refused by name, not
-    // read as some other op.
-    if region
-        .ops
-        .iter()
-        .any(|op| matches!(op, Op::Unary(Unary::Atan, _)))
-    {
-        return Err(refuse(OP, "no Slang kernel computes atan".to_string()));
-    }
     let (canonical, stem, specs) = region.hoist_spec_scalars();
     let region = &canonical;
     let types = region
@@ -192,6 +183,27 @@ pub fn emit_slang_for(
          \x20   return x < 0.0 ? -y : y;\n\
          }\n\n",
     );
+    if (region.ops.iter()).any(|op| matches!(op, Op::Unary(Unary::Atan, _))) {
+        // (`atan1` of elemwise/pointwise.slang)
+        s.push_str(
+            "float pie_atan(float v) {\n\
+             \x20   float a = abs(v);\n\
+             \x20   float base = 0.0;\n\
+             \x20   float x = a;\n\
+             \x20   if (a > 2.414213562373095) {\n\
+             \x20       base = 1.5707963267948966;\n\
+             \x20       x = -1.0 / a;\n\
+             \x20   } else if (a > 0.4142135623730950) {\n\
+             \x20       base = 0.7853981633974483;\n\
+             \x20       x = (a - 1.0) / (a + 1.0);\n\
+             \x20   }\n\
+             \x20   float z = x * x;\n\
+             \x20   float r = base + ((((8.05374449538e-2 * z - 1.38776856032e-1) * z\n\
+             \x20                      + 1.99777106478e-1) * z - 3.33329491539e-1) * z * x + x);\n\
+             \x20   return v < 0.0 ? -r : r;\n\
+             }\n\n",
+        );
+    }
 
     // Resource bindings
     let mut binding = 0usize;
@@ -480,7 +492,7 @@ fn emit_op_slang(
             Unary::Abs => format!("abs(v{a})"),
             Unary::Sign => format!("((v{a} > 0.0) ? 1.0 : ((v{a} < 0.0) ? -1.0 : 0.0))"),
             Unary::Not => format!("(!v{a})"),
-            Unary::Atan => unreachable!("refused before emission"),
+            Unary::Atan => format!("pie_atan(v{a})"),
         },
         Op::Binary(b, a, c) => match b {
             Binary::Add => format!("(v{a} + v{c})"),

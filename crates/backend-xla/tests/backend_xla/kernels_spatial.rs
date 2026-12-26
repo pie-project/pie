@@ -71,7 +71,7 @@ fn conv_ref(
     y_clips: &[Clip],
     y_rows: usize,
 ) -> Vec<f32> {
-    let [kt, kh, kw] = conv.held().map(|v| v as i32);
+    let [kt, kh, kw] = conv.k.map(|v| v as i32);
     let [dt, dh, dw] = conv.dilation.map(|v| v as i32);
     let [st, sh, sw] = conv.stride.map(|v| v as i32);
     let [pt, ph, pw] = conv.pad.map(|v| v as i32);
@@ -282,13 +282,13 @@ fn conv3d_answers_by_gather_and_by_convolution() {
     conv3d_answers(&cases, 8, 12);
 }
 
-/// Taps set apart, dense and a channel alone, `k` the extent they span: in a
+/// Taps set apart, dense and a channel alone: in a
 /// clip's frames behind a cache, and over an edge that repeats.
 #[test]
 fn a_conv_spreads_its_taps_and_convolves_a_channel_alone() {
     let cases = [
         Conv3d {
-            k: [3, 5, 3],
+            k: [2, 3, 3],
             stride: [1, 1, 1],
             pad: [1, 2, 1],
             pad_back: [1, 2, 1],
@@ -298,7 +298,7 @@ fn a_conv_spreads_its_taps_and_convolves_a_channel_alone() {
             depthwise: false,
         },
         Conv3d {
-            k: [3, 1, 5],
+            k: [2, 1, 2],
             stride: [1, 1, 2],
             pad: [2, 0, 2],
             pad_back: [0, 0, 2],
@@ -448,6 +448,113 @@ fn a_conv_reflecting_its_pads_answers_what_torch_answers_by_gather_and_by_convol
     }
 }
 
+/// A causal convolution over two clips a fire, each fire's frames read behind
+/// the ones the fire before stored: the clips coded in two pieces answer as
+/// they do whole, each cache in its own slot of a slab of eight rows a slot,
+/// of one, and of one padded, and no other slot is written.
+#[test]
+fn a_stream_in_pieces_answers_as_its_clips_whole() {
+    const C: usize = 4;
+    const PLANE: usize = 6;
+    const FRAMES: usize = 2;
+    const SLOTS: usize = 5;
+    let conv = Conv3d {
+        k: [3, 1, 1],
+        stride: [1; 3],
+        pad: [2, 0, 0],
+        pad_back: [0; 3],
+        causal_t: true,
+        pad_mode: [PadMode::Zero; 3],
+        dilation: [1; 3],
+        depthwise: false,
+    };
+    let held = FRAMES * PLANE * C;
+    let w = data(C * 3 * C, 51);
+    // Two clips of seven and five frames.
+    let clips = [data(7 * PLANE * C, 52), data(5 * PLANE * C, 53)];
+    let seats = [3usize, 1];
+    let run = |pieces: [&[usize]; 2], per: usize, width: usize| -> Option<Vec<Vec<f32>>> {
+        let stride = per * width;
+        let mut slab = vec![9.0f32; SLOTS * stride];
+        for seat in seats {
+            slab[seat * stride..(seat + 1) * stride].fill(0.0);
+        }
+        let mut done = [0usize; 2];
+        let mut outs = vec![Vec::new(), Vec::new()];
+        for fire in 0..pieces[0].len() {
+            let frames = [pieces[0][fire], pieces[1][fire]];
+            let mut x = Vec::new();
+            let mut boxes: Vec<Clip> = Vec::new();
+            for (at, n) in frames.iter().enumerate() {
+                boxes.push([*n as i32, 2, 3, (x.len() / C) as i32]);
+                x.extend(&clips[at][done[at] * PLANE * C..(done[at] + n) * PLANE * C]);
+            }
+            let rows = x.len() / C;
+            let mut b = Bench::new();
+            let xt = b.bf16(rows as u32, C as u32, &x);
+            let wt = b.bf16(C as u32, 3 * C as u32, &w);
+            let grid = b.i32(2, 4, &flat(&boxes));
+            let slots = b.i32(2, 1, &seats.map(|seat| seat as i32));
+            let bank = b.bf16((SLOTS * per) as u32, width as u32, &slab);
+            let cache = b.zeros(dtype::Dtype::Bf16, (rows * FRAMES) as u32, C as u32);
+            let y = b.zeros(dtype::Dtype::Bf16, rows as u32, C as u32);
+            let ran = b
+                .run(|ctx| {
+                    backend_xla::lower::lower(ctx, |l| {
+                        let (xv, wv, g) = (l.read(xt)?, l.read(wt)?, l.read(grid)?);
+                        let (s, bv) = (l.read(slots)?, l.read(bank)?);
+                        let (per, frames) = (per as u32, FRAMES as u32);
+                        let (to, at) = (cache.landing(), y.landing());
+                        let kept = conv::cache::cache_gather(l.f(), bv, per, s, g, frames, to)?;
+                        l.land(cache, kept)?;
+                        let kept = l.read(cache)?;
+                        let v = conv::conv3d::conv3d(
+                            l.f(),
+                            xv,
+                            g,
+                            wv,
+                            None,
+                            conv,
+                            Some(kept),
+                            at,
+                            g,
+                            [0, 0],
+                        )?;
+                        l.land(y, v)?;
+                        let v =
+                            conv::cache::cache_store(l.f(), xv, kept, s, g, frames, bv, per, 0)?;
+                        l.land(bank, v)
+                    })
+                })
+                .unwrap();
+            if !ran {
+                return None;
+            }
+            slab = b.read_f32(bank);
+            let y = b.read_f32(y);
+            for (at, n) in frames.iter().enumerate() {
+                let first = boxes[at][3] as usize * C;
+                outs[at].extend(&y[first..first + n * PLANE * C]);
+                done[at] += n;
+            }
+        }
+        for slot in (0..SLOTS).filter(|slot| !seats.contains(slot)) {
+            let kept = &slab[slot * stride..(slot + 1) * stride];
+            assert!(kept.iter().all(|v| *v == 9.0), "slot {slot} is no clip's");
+        }
+        Some(outs)
+    };
+    let Some(whole) = run([&[7], &[5]], 1, held) else {
+        return;
+    };
+    for (per, width) in [(8, held / 8), (1, held), (1, held + 16)] {
+        let pieces = run([&[1, 6], &[4, 1]], per, width).unwrap();
+        for (got, want) in pieces.iter().zip(&whole) {
+            assert_close(got, want, 0.0, 0.0);
+        }
+    }
+}
+
 /// A channel attends its group's within its clip, over each clip's own rows:
 /// the host's answer, whichever order the clips lie in and whatever the rows
 /// of none hold.
@@ -505,6 +612,199 @@ fn a_channel_attends_its_group_within_its_clip() {
         }
         assert_close(&b.read_f32(o), &want, 1e-3, 8e-3);
     }
+}
+
+/// A row scores its clip's keys, or its chunks', by content and by distance:
+/// the host's answer, over clips of either order, a row of no clip zero.
+#[test]
+fn a_row_scores_the_keys_of_its_clip_by_their_distance() {
+    use attn::rel_pos::{Rel, attention};
+    use poem_ir::Chunks;
+    const BASE: f32 = 10_000.0;
+    let (heads, d, scale) = (2usize, 6usize, 0.4f32);
+    let c = heads * d;
+    let rows = 56usize;
+    let [q, k, v] = [31, 32, 33].map(|seed| data(rows * c, seed));
+    let proj = data(c * c, 34);
+    let [u, w] = [35, 36].map(|seed| data(c, seed));
+    // `rel(r)`: the projection of the sinusoid of distance `r`.
+    let rel = |r: i64| -> Vec<f64> {
+        let wave: Vec<f64> = (0..c)
+            .map(|i| {
+                let angle = r as f64 / f64::from(BASE).powf((i / 2 * 2) as f64 / c as f64);
+                if i % 2 == 0 { angle.sin() } else { angle.cos() }
+            })
+            .collect();
+        (proj.chunks(c))
+            .map(|row| row.iter().zip(&wave).map(|(a, b)| f64::from(*a) * b).sum())
+            .collect()
+    };
+    for (clips, chunks) in [
+        ([[35, 1, 1, 0], [18, 1, 1, 35], [0, 0, 0, 53]], None),
+        (
+            [[18, 1, 1, 0], [35, 1, 1, 18], [0, 0, 0, 53]],
+            Some(Chunks { size: 4, left: 2 }),
+        ),
+    ] {
+        let mut b = Bench::new();
+        let [qt, kt, vt] = [&q, &k, &v].map(|x| b.bf16(rows as u32, c as u32, x));
+        let pt = b.bf16(c as u32, c as u32, &proj);
+        let [ut, wt] = [&u, &w].map(|x| b.f32(heads as u32, d as u32, x));
+        let grid = b.i32(clips.len() as u32, 4, &flat(&clips));
+        let o = b.zeros(dtype::Dtype::Bf16, rows as u32, c as u32);
+        if !b
+            .run(|ctx| {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (qv, kv, vv) = (l.read(qt)?, l.read(kt)?, l.read(vt)?);
+                    let gv = l.read(grid)?;
+                    let rel = Rel {
+                        proj: l.read(pt)?,
+                        u: l.read(ut)?,
+                        v: l.read(wt)?,
+                        base: BASE,
+                    };
+                    let y = attention(
+                        l.f(),
+                        qv,
+                        kv,
+                        vv,
+                        gv,
+                        rel,
+                        heads as u32,
+                        scale,
+                        chunks,
+                        o.landing(),
+                        0,
+                    )?;
+                    l.land(o, y)
+                })
+            })
+            .unwrap()
+        {
+            return;
+        }
+        let mut want = vec![0.0f32; rows * c];
+        for [n, .., off] in clips {
+            for i in 0..n {
+                let (first, last) = match chunks {
+                    None => (0, n),
+                    Some(Chunks { size, left }) => {
+                        let (size, left) = (size as i32, left as i32);
+                        (
+                            (i / size - left).max(0) * size,
+                            ((i / size + 1) * size).min(n),
+                        )
+                    }
+                };
+                let row = (off + i) as usize * c;
+                for h in 0..heads {
+                    let scores: Vec<f64> = (first..last)
+                        .map(|j| {
+                            let (key, far) = ((off + j) as usize * c, rel(i64::from(i - j)));
+                            let sum: f64 = (h * d..(h + 1) * d)
+                                .map(|x| {
+                                    let q = f64::from(q[row + x]);
+                                    (q + f64::from(u[x])) * f64::from(k[key + x])
+                                        + (q + f64::from(w[x])) * far[x]
+                                })
+                                .sum();
+                            (sum * f64::from(scale)).exp()
+                        })
+                        .collect();
+                    let sum: f64 = scores.iter().sum();
+                    for x in h * d..(h + 1) * d {
+                        let mixed: f64 = (first..last)
+                            .zip(&scores)
+                            .map(|(j, s)| s * f64::from(v[(off + j) as usize * c + x]))
+                            .sum();
+                        want[row + x] = round_bf16((mixed / sum) as f32);
+                    }
+                }
+            }
+        }
+        assert_close(&b.read_f32(o), &want, 1e-3, 8e-3);
+    }
+}
+
+/// The same past one chunk of queries, as a clip of sound takes: fifteen
+/// hundred rows of sixteen heads score in three, each with its own span of
+/// the distances.
+#[test]
+fn a_long_clip_scores_its_distances_through_several_chunks() {
+    use attn::rel_pos::{Rel, attention};
+    const BASE: f32 = 10_000.0;
+    let (heads, d, scale) = (16usize, 2usize, 0.5f32);
+    let (c, rows, held) = (heads * d, 1500usize, 1490usize);
+    // The scores of the whole clip take three times the 64 MiB a chunk holds.
+    assert_eq!((rows * rows * heads * 4).div_ceil(64 << 20), 3);
+    let [q, k, v] = [61, 62, 63].map(|seed| data(rows * c, seed));
+    let proj = data(c * c, 64);
+    let [u, w] = [65, 66].map(|seed| data(c, seed));
+    // `far[r + held - 1]`: the projection of distance `r`'s sinusoid.
+    let far: Vec<Vec<f64>> = (0..2 * held - 1)
+        .map(|at| {
+            let r = at as f64 - (held - 1) as f64;
+            let wave = |i: usize| {
+                let angle = r / f64::from(BASE).powf((i / 2 * 2) as f64 / c as f64);
+                if i % 2 == 0 { angle.sin() } else { angle.cos() }
+            };
+            (proj.chunks(c))
+                .map(|row| (0..c).map(|i| f64::from(row[i]) * wave(i)).sum())
+                .collect()
+        })
+        .collect();
+    let mut b = Bench::new();
+    let [qt, kt, vt] = [&q, &k, &v].map(|x| b.bf16(rows as u32, c as u32, x));
+    let pt = b.bf16(c as u32, c as u32, &proj);
+    let [ut, wt] = [&u, &w].map(|x| b.f32(heads as u32, d as u32, x));
+    let grid = b.i32(1, 4, &[held as i32, 1, 1, 0]);
+    let o = b.zeros(dtype::Dtype::Bf16, rows as u32, c as u32);
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let (qv, kv, vv) = (l.read(qt)?, l.read(kt)?, l.read(vt)?);
+                let gv = l.read(grid)?;
+                let rel = Rel {
+                    proj: l.read(pt)?,
+                    u: l.read(ut)?,
+                    v: l.read(wt)?,
+                    base: BASE,
+                };
+                let (heads, to) = (heads as u32, o.landing());
+                let y = attention(l.f(), qv, kv, vv, gv, rel, heads, scale, None, to, 0)?;
+                l.land(o, y)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let mut want = vec![0.0f32; rows * c];
+    for i in 0..held {
+        for h in 0..heads {
+            let cols = h * d..(h + 1) * d;
+            let score = |j: usize| -> f64 {
+                let far = &far[i + held - 1 - j];
+                let sum: f64 = (cols.clone())
+                    .map(|x| {
+                        let q = f64::from(q[i * c + x]);
+                        (q + f64::from(u[x])) * f64::from(k[j * c + x])
+                            + (q + f64::from(w[x])) * far[x]
+                    })
+                    .sum();
+                (sum * f64::from(scale)).exp()
+            };
+            let scores: Vec<f64> = (0..held).map(score).collect();
+            let sum: f64 = scores.iter().sum();
+            for x in cols.clone() {
+                let mixed: f64 = (scores.iter().enumerate())
+                    .map(|(j, s)| s * f64::from(v[j * c + x]))
+                    .sum();
+                want[i * c + x] = round_bf16((mixed / sum) as f32);
+            }
+        }
+    }
+    assert_close(&b.read_f32(o), &want, 1e-3, 8e-3);
 }
 
 /// Planes resized to a larger and a smaller extent, and one row to one, the
@@ -694,4 +994,184 @@ fn a_plane_cut_into_windows_is_laid_back() {
             .collect();
         assert_close(&b.read_f32(*back), &raster, 0.0, 0.0);
     }
+}
+
+/// A convolution over f16 rows and weight, by gather and by convolution, and
+/// a clip's blocks shuffled in f32, there and back.
+#[test]
+fn a_convolution_of_halves_and_a_shuffle_of_full_rows_answer_the_host() {
+    use dtype::Dtype::{F16, F32};
+    let clips: Vec<Clip> = vec![[9, 1, 1, 0], [6, 1, 1, 9]];
+    let (rows, c_in, c_out) = (15usize, 4usize, 3usize);
+    let conv = Conv3d {
+        k: [7, 1, 1],
+        stride: [1, 1, 1],
+        pad: [3, 0, 0],
+        pad_back: [3, 0, 0],
+        causal_t: false,
+        pad_mode: [PadMode::Zero; 3],
+        dilation: [1, 1, 1],
+        depthwise: false,
+    };
+    let x = data(rows * c_in, 31);
+    let w: Vec<f32> = data(c_out * 7 * c_in, 32)
+        .iter()
+        .map(|v| round_bf16(v * 0.2))
+        .collect();
+    let mut b = Bench::new();
+    let grid = b.i32(2, 4, &flat(&clips));
+    let host = |v: &[Clip]| -> Vec<[u32; 4]> { v.iter().map(|c| c.map(|n| n as u32)).collect() };
+    let xt = b.bf16(rows as u32, c_in as u32, &x);
+    let wt = b.bf16(c_out as u32, 7 * c_in as u32, &w);
+    let xh = b.zeros(F16, rows as u32, c_in as u32);
+    let wh = b.zeros(F16, c_out as u32, 7 * c_in as u32);
+    let halves = [(); 2].map(|()| b.zeros(F16, rows as u32, c_out as u32));
+    let outs = [(); 2].map(|()| b.zeros(F32, rows as u32, c_out as u32));
+    // Blocks of 3 by 2 by 1, a third of each value past what a half holds.
+    let (packed, whole): (Vec<Clip>, Vec<Clip>) = (
+        vec![[2, 2, 3, 0], [1, 1, 2, 12]],
+        vec![[6, 4, 3, 0], [3, 2, 2, 72]],
+    );
+    let deep: Vec<f32> = data(14 * 12, 33).iter().map(|v| v / 3.0).collect();
+    let (pg, wg) = (b.i32(2, 4, &flat(&packed)), b.i32(2, 4, &flat(&whole)));
+    let deep_t = b.f32(14, 12, &deep);
+    let (wide, back) = (b.zeros(F32, 84, 2), b.zeros(F32, 14, 12));
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                for (from, to) in [(xt, xh), (wt, wh)] {
+                    let v = l.read(from)?.f32(l.f());
+                    l.land(to, v)?;
+                }
+                Ok(())
+            })?;
+            backend_xla::lower::lower(ctx, |l| {
+                let (g, x, w) = (l.read(grid)?, l.read(xh)?, l.read(wh)?);
+                let [y, yb] = halves;
+                let v =
+                    conv::conv3d::conv3d(l.f(), x, g, w, None, conv, None, y.landing(), g, [0, 0])?;
+                l.land(y, v)?;
+                let c = host(&clips);
+                let v = conv::conv3d::conv3d_boxed(
+                    l.f(),
+                    x,
+                    &c,
+                    w,
+                    None,
+                    conv,
+                    None,
+                    yb.landing(),
+                    &c,
+                )?;
+                l.land(yb, v)
+            })?;
+            backend_xla::lower::lower(ctx, |l| {
+                for (from, to) in halves.into_iter().zip(outs) {
+                    let v = l.read(from)?.f32(l.f());
+                    l.land(to, v)?;
+                }
+                let (x, pg, wg) = (l.read(deep_t)?, l.read(pg)?, l.read(wg)?);
+                let v = conv::resample::unpatchify(
+                    l.f(),
+                    x,
+                    pg,
+                    [3, 2, 1],
+                    wide.landing(),
+                    wg,
+                    [0, 0],
+                )?;
+                l.land(wide, v)
+            })?;
+            backend_xla::lower::lower(ctx, |l| {
+                let (x, pg, wg) = (l.read(wide)?, l.read(pg)?, l.read(wg)?);
+                let v =
+                    conv::resample::patchify(l.f(), x, wg, [3, 2, 1], back.landing(), pg, [0, 0])?;
+                l.land(back, v)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let none = vec![0.0; c_out];
+    let want = conv_ref(
+        &x, &clips, &w, &none, &conv, None, c_in, c_out, &clips, rows,
+    );
+    for y in outs {
+        assert_close(&b.read_f32(y), &want, 5e-3, 5e-3);
+    }
+    let mut shuffled = vec![0.0f32; 84 * 2];
+    for m in 0..84 {
+        let (l, og) = lane_of(&whole, m).unwrap();
+        let (t, h, w) = unravel(og, m - og[3]);
+        let row = ravel(packed[l], t / 3, h / 2, w) as usize;
+        for col in 0..2 {
+            let at = col * 6 + (t % 3 * 2 + h % 2) as usize;
+            shuffled[m as usize * 2 + col] = deep[row * 12 + at];
+        }
+    }
+    assert_close(&b.read_f32(wide), &shuffled, 0.0, 0.0);
+    assert_close(&b.read_f32(back), &deep, 0.0, 0.0);
+}
+
+/// A voxel attends its clip's, in bf16 and in f16: the host's answer, a row
+/// of no clip zero.
+#[test]
+fn a_voxel_attends_its_clip_in_either_half() {
+    use dtype::Dtype::{Bf16, F16, F32};
+    let (rows, c, scale) = (17usize, 6usize, 0.4f32);
+    let clips: [Clip; 2] = [[1, 2, 5, 0], [2, 1, 3, 10]];
+    let [q, k, v] = [41, 42, 43].map(|seed| data(rows * c, seed));
+    let mut b = Bench::new();
+    let (r, w) = (rows as u32, c as u32);
+    let grid = b.i32(2, 4, &flat(&clips));
+    let short = [&q, &k, &v].map(|x| b.bf16(r, w, x));
+    let half = [(); 3].map(|()| b.zeros(F16, r, w));
+    let (y, y_half, back) = (b.zeros(Bf16, r, w), b.zeros(F16, r, w), b.zeros(F32, r, w));
+    if !b
+        .run(|ctx| {
+            for (from, to) in short.into_iter().zip(half) {
+                backend_xla::lower::lower(ctx, |l| {
+                    let v = l.read(from)?.f32(l.f());
+                    l.land(to, v)
+                })?;
+            }
+            for ([q, k, v], o) in [(short, y), (half, y_half)] {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (q, k, v) = (l.read(q)?, l.read(k)?, l.read(v)?);
+                    let (g, segment) = (l.read(grid)?, poem_ir::VoxelSegment::Clip);
+                    let to = o.landing();
+                    let y = attn::voxel::attention(l.f(), q, k, v, g, segment, scale, to, 0)?;
+                    l.land(o, y)
+                })?;
+            }
+            backend_xla::lower::lower(ctx, |l| {
+                let v = l.read(y_half)?.f32(l.f());
+                l.land(back, v)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let mut want = vec![0.0f32; rows * c];
+    for clip in clips {
+        let held = clip[3] as usize..(clip[3] + clip[0] * clip[1] * clip[2]) as usize;
+        for row in held.clone() {
+            let score = |key: usize| -> f64 {
+                let dot: f32 = (0..c).map(|i| q[row * c + i] * k[key * c + i]).sum();
+                f64::from(dot * scale).exp()
+            };
+            let sum: f64 = held.clone().map(score).sum();
+            for i in 0..c {
+                let mixed: f64 = held
+                    .clone()
+                    .map(|key| score(key) * f64::from(v[key * c + i]))
+                    .sum();
+                want[row * c + i] = (mixed / sum) as f32;
+            }
+        }
+    }
+    assert_close(&b.read_f32(y), &want, 1e-3, 5e-3);
+    assert_close(&b.read_f32(back), &want, 5e-4, 1e-3);
 }

@@ -10,9 +10,11 @@ use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::{Segments, Tensor, words_of};
 
 pub mod conv1d;
+pub mod dyn_conv;
 pub mod gdn_prep;
 pub mod gdn_recurrent;
 pub mod kda;
+pub mod mamba2;
 
 /// A recurrent state pool: the bank of slots and the slots of each row.
 /// `bank` carries the row's geometry (its width is one record's elements);
@@ -306,7 +308,7 @@ pub struct Csr {
 impl Csr {
     /// The lanes the CSR spans, at least one, refused where its boundaries
     /// pass the table or are not i32.
-    fn lanes(&self, op: &'static str) -> Result<u32, Error> {
+    pub(crate) fn lanes(&self, op: &'static str) -> Result<u32, Error> {
         let lanes = csr_lanes(
             op,
             "window",

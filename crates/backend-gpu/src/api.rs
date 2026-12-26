@@ -301,6 +301,24 @@ impl<B: Host> Gpu<B> {
         }
     }
 
+    /// The lanes of `step` that land in a class the kernels refuse, each
+    /// told so ([`crate::naming::Unservable::told`]): a pass that reads
+    /// nothing out binds no program its bind could refuse.
+    fn unserved_lanes(&self, step: &Step) -> Option<Error> {
+        let unservable = &self.shell.as_ref()?.named().unservable;
+        if unservable.is_empty() {
+            return None;
+        }
+        let classes = &self.caps.as_ref()?.classes;
+        step.refuse_lanes(|lane| {
+            let word = lane.word & classes.mask;
+            let class = (classes.classes.iter()).position(|class| class.words.contains(&word))?;
+            let held = unservable.iter().find(|held| held.class == class)?;
+            Some(held.told())
+        })
+        .err()
+    }
+
     /// `step` held to the platform's bound on one submission, where the
     /// load states one (`crate::submit`): the shell told to walk it a layer
     /// at a time where it is past the bound whole, and its lanes' refusal,
@@ -1316,9 +1334,11 @@ where
             // The prompt scans land the state as of rows inside a lane, a
             // record a snapshot in pieces (CONTRACT-BC 16).
             rs_snapshots: shell.rs_snapshots(),
-            picture_row_cuts: false,
-            picture_ceilings: false,
-            bidirectional_attention: false,
+            // A fire routes the rows it holds of a picture, its tower input
+            // whole.
+            picture_row_cuts: true,
+            picture_ceilings: true,
+            bidirectional_attention: true,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),
             inputs: shell.inputs(),
@@ -1385,12 +1405,10 @@ where
                 bodies,
                 recorded = shell.recorded_serving(),
                 ms = started.elapsed().as_millis() as u64,
-                "the load's bodies armed before ready, on every arm, smallest first"
+                "the load's bodies armed before ready, on every arm, likeliest first"
             );
         }
-        if let Some(why) =
-            <B as crate::serve::Serve>::records_none(&shell.shelf).filter(|_| B::RECORDS)
-        {
+        if let Some(why) = <B as crate::serve::Serve>::records_none(&shell).filter(|_| B::RECORDS) {
             tracing::info!(
                 engine = B::KIND,
                 "{why}: every fire runs eager, stated at load, and none is recorded"
@@ -1430,16 +1448,24 @@ where
         shell.serving = true;
         <B as crate::serve::Serve>::serving(&mut shell).map_err(fault)?;
 
-        // What the allowance left: the set's tail from a shape on, stated
-        // eager at load by its index.
-        caps.steps.eager = shell.eager_shapes_from();
+        // What the arm walk left, stated eager at load by its index.
+        caps.steps.eager = shell.eager_shapes();
         if !caps.steps.eager.is_empty() {
             tracing::info!(
                 engine = B::KIND,
                 eager = caps.steps.eager.len(),
                 of = caps.steps.shapes.len(),
                 first = %caps.steps.shapes.shapes[caps.steps.eager[0] as usize],
-                "the step shapes past the bodies' allowance run eager, as stated"
+                "the step shapes the arm walk left a composition of run eager where it did, as stated"
+            );
+        }
+
+        for held in &shell.named().unservable {
+            tracing::warn!(
+                "this deployment is ready but cannot serve {}: {}; a request that needs it is \
+                 answered 501 with these words",
+                held.what,
+                held.why
             );
         }
 
@@ -2195,7 +2221,9 @@ where
                 return Err(error);
             }
             let step = rest.as_ref().unwrap_or(step);
-            if let Some(refused_lanes) = self.admit_step(step, at) {
+            if let Some(refused_lanes) =
+                (self.unserved_lanes(step)).or_else(|| self.admit_step(step, at))
+            {
                 self.hold_prologues(&refused_lanes);
                 if refused_lanes.stops_frame_at(index) {
                     refused = Some(refused_lanes);
@@ -2386,6 +2414,8 @@ impl<B: Host> Gpu<B> {
                 positions: &row.positions,
                 grids: &row.grids,
                 token_positions: &row.token_positions,
+                ends: &row.ends,
+                marks: &row.marks,
                 runs: &row.runs,
                 places: &row.places,
             })

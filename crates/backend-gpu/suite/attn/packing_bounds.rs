@@ -11,6 +11,7 @@ use poem::{
     Dtype, ForwardHybrid, Input, RaggedMask, Request, StateRows, Trace, Weight, fact, ops,
     trace_hybrid,
 };
+use poem_compiler::testing;
 use poem_compiler::{Budget, VoxelLadder};
 use poem_ir::InputAxis;
 
@@ -285,9 +286,7 @@ fn a_selections_group_bounds_and_what_is_made_of_them_are_not_sliced_by_its_lane
             got.len(),
             want.len()
         );
-        let worst = (got.iter().zip(&want))
-            .map(|(g, w)| (g - w).abs())
-            .fold(0f32, f32::max);
+        let worst = testing::worst(&got, &want);
         eprintln!(
             "made {made}: max |err| {worst:.4} over {} values",
             want.len()

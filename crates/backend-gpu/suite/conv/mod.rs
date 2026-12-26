@@ -1,7 +1,14 @@
 mod cells_without_a_clip;
+mod class_rows;
 mod clip_read_on_tokens;
 mod decoder;
+mod kept_frames;
+mod late_halves;
+mod own_rows;
 mod pads;
+mod planes;
 mod planes_of_two_elements;
 mod reflect;
+mod row_runs;
 mod two_inputs;
+mod windows;

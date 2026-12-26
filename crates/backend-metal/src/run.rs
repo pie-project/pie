@@ -2197,6 +2197,15 @@ impl<'c> Run<'c> {
         self.place.run.get()
     }
 
+    /// Whether `id`'s rows are a clip's voxels, or as many scaled.
+    pub(crate) fn voxel_shaped(&self, id: ValueId) -> bool {
+        matches!(
+            &self.values[id.0 as usize].ty,
+            Ty::Tensor { shape, .. }
+                if matches!(shape.first(), Some(Dim::Voxels | Dim::VoxelsScaled(..)))
+        )
+    }
+
     fn voxel_seat(&self, at: usize) -> Ran<&crate::inputs::VoxelHandles> {
         self.fire.voxels.as_ref().ok_or_else(|| {
             run_fault(format!(
@@ -3029,7 +3038,8 @@ impl<'c> Run<'c> {
     }
 
     /// Each lane's keys on its last page of cache row `cache`, as the cache's
-    /// own page table states them (the window's lanes).
+    /// own page table states them: the whole fire's, as a row names its lane
+    /// (`request_of_token`), or a gathered copy's own seats.
     pub(crate) fn last_page_lens(&self, cache: ValueId) -> Ran<Tensor> {
         let table = match self.values.get(cache.0 as usize).map(|v| &v.def) {
             Some(Def::Cache(row)) => self
@@ -3054,11 +3064,7 @@ impl<'c> Run<'c> {
                 .ok_or_else(|| {
                     run_fault(format!("the gathered window binds no page table {table}"))
                 }),
-            None => {
-                let lens = self.geometry_of(cache.0 as usize, GeomKind::LastPageLen, table)?;
-                let span = self.window()?.span;
-                self.slice(lens, span.lane_offset, span.lanes)
-            }
+            None => self.geometry_of(cache.0 as usize, GeomKind::LastPageLen, table),
         }
     }
 

@@ -87,6 +87,9 @@ class MemoryConfig:
     kv_device_tokens: Optional[int] = None
     # Pinned host bytes for suspended kv; omit for every seat at full context.
     budget_host: Optional[str] = None
+    # Pinned host bytes for routed experts vulkan reads in place ("0": none);
+    # omit for at most half of the host's free memory.
+    pinned_experts: Optional[str] = None
     # Disk bytes suspended kv spills to below the host (the only tier on metal
     # and vulkan); omit for the engine's default. The tier is always on.
     budget_disk: Optional[str] = None
@@ -106,6 +109,8 @@ class EngineConfig:
     tensor_parallel_size: Optional[int] = None
     # The longest sequence one lane holds; omit for the model's own context.
     max_context: Optional[int] = None
+    # The most patches of pictures one fire reads: a larger picture is scaled down.
+    max_patches: Optional[int] = None
     measure: Optional[bool] = None
     profile: Optional[str | os.PathLike[str]] = None
     kernels_dir: Optional[str | os.PathLike[str]] = None
@@ -186,6 +191,7 @@ class Config:
         engine: dict = {"type": e.type, "device": e.device}
         put(engine, "tensor_parallel_size", e.tensor_parallel_size)
         put(engine, "max_context", e.max_context)
+        put(engine, "max_patches", e.max_patches)
         put(engine, "measure", e.measure)
         put(engine, "profile", e.profile)
         put(engine, "kernels_dir", e.kernels_dir)

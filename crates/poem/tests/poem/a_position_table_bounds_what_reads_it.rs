@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use poem::Platform;
 use poem::star::{Knobs, Program, Source};
-use poem_ir::{Def, Gather, Operation, RuntimeInput};
+use poem_ir::{Def, Gather, Operands, Operation, RuntimeInput};
 use serde_json::Value as Json;
 
 fn models() -> PathBuf {
@@ -46,6 +46,20 @@ fn sized(entry: &str) -> Vec<(String, Program, Json)> {
         .collect()
 }
 
+/// Whether `ids` are computed from the lanes' positions (a decoder's own
+/// count, its position less the memory's rows, among them).
+fn from_positions(trace: &poem_ir::Trace, ids: poem_ir::ValueId) -> bool {
+    match &trace.values[ids.0 as usize].def {
+        Def::Input(input) => *input == RuntimeInput::Positions,
+        Def::Op(node) => {
+            let mut read = Vec::new();
+            trace.nodes[*node as usize].op.inputs(&mut read);
+            read.iter().any(|&v| from_positions(trace, v))
+        }
+        _ => false,
+    }
+}
+
 /// The rows of each table the trace reads at the lanes' positions.
 fn position_tables(program: &Program) -> Vec<u32> {
     let trace = program
@@ -53,9 +67,7 @@ fn position_tables(program: &Program) -> Vec<u32> {
         .unwrap_or_else(|e| panic!("{e:#}"));
     let mut tables: Vec<u32> = (trace.nodes.iter())
         .filter_map(|node| match &node.op {
-            Operation::Gather(Gather::Embed { ids, vocab, .. })
-                if trace.values[ids.0 as usize].def == Def::Input(RuntimeInput::Positions) =>
-            {
+            Operation::Gather(Gather::Embed { ids, vocab, .. }) if from_positions(&trace, *ids) => {
                 Some(*vocab)
             }
             _ => None,

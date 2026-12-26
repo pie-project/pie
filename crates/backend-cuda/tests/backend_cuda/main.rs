@@ -112,6 +112,7 @@ mod a_ring_page_id_reaches_its_address;
 #[cfg(feature = "cuda")]
 mod a_route_limited_to_its_best_groups_answers_the_host;
 mod a_row_placed_below_its_floor_is_refused;
+mod a_row_reads_from_its_floor_to_its_ceiling;
 mod a_scalar_beside_a_channel_weight_answers_the_host;
 mod a_second_load_on_a_serving_thread_lays_its_own;
 mod a_segment_pool_answers_the_host_reference;
@@ -124,7 +125,11 @@ mod a_small_ring_table_copies_what_a_large_one_does;
 mod a_softmax_route_over_f32_scores_answers_the_host;
 mod a_star_piepack_loads_without_rebuilding_rust;
 mod a_state_step_behind_another_class_keeps_to_its_own_lane;
+#[cfg(feature = "cuda")]
+mod a_state_two_readings_step_replays_its_rows_in_either;
 mod a_stated_group_mask_reads_only_the_rows_it_admits;
+#[cfg(feature = "cuda")]
+mod a_step_behind_a_prompt_reads_the_blocks_its_own_lane_picked;
 mod a_stored_k_quant_row_serves_as_stored;
 mod a_synthesized_region_serves_the_logits_of_its_ops;
 mod a_table_format_said_to_be_gathered_is_served_by_the_gather;

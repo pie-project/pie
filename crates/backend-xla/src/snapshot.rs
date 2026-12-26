@@ -51,11 +51,13 @@ pub struct Piece {
 /// `step` cut at its lanes' snapshot rows: the pieces before the last, each
 /// one lane alone, then the step itself with every snapshotting lane cut
 /// to its rows past its last snapshot. `records` are the load's fixed
-/// shapes, in order: a record is a slot of each a piece.
+/// shapes, in order: a record is a slot of each a piece. `page` is the rows
+/// a window-buffer slot holds.
 pub fn pieces(
     step: &Step,
     bits: Bits,
     records: &[engine::chunk::ShapeId],
+    page: u32,
 ) -> Result<Vec<Piece>, Fault> {
     let refuse = |lane: usize, why: &str| Fault::Program {
         at: "snapshot",
@@ -100,7 +102,7 @@ pub fn pieces(
         }
         let mut from = 0u32;
         for snap in &lane.rs_snapshots {
-            let mut piece = cut(lane, from, snap.row, bits);
+            let mut piece = cut(lane, from, snap.row, bits, page);
             piece.readout = Readout::None;
             let mut copies = Vec::new();
             for (shape, cows) in &own {
@@ -135,7 +137,7 @@ pub fn pieces(
             });
             from = snap.row;
         }
-        last.lanes[at] = cut(lane, from, lane.tokens.len() as u32, bits);
+        last.lanes[at] = cut(lane, from, lane.tokens.len() as u32, bits, page);
     }
     out.push(Piece {
         step: last,
@@ -145,7 +147,7 @@ pub fn pieces(
 }
 
 /// Rows `[from, to)` of `lane`, as a pass cut there would fire them.
-fn cut(lane: &Lane, from: u32, to: u32, bits: Bits) -> Lane {
+fn cut(lane: &Lane, from: u32, to: u32, bits: Bits, page: u32) -> Lane {
     let (a, b) = (from as usize, to as usize);
     let rows = to - from;
     let mut piece = lane.clone();
@@ -162,6 +164,14 @@ fn cut(lane: &Lane, from: u32, to: u32, bits: Bits) -> Lane {
     } else {
         lane.word & !bits.single
     };
+    // A snapshotting lane folds every row: its rings take each piece's, from
+    // where the piece before left them.
+    if let Some(window) = &mut piece.window {
+        piece.kv.folded = lane.kv.folded + from;
+        let after = piece.kv.folded + rows;
+        window.fold = engine::fire::FoldLen::Host(rows);
+        window.base = after - after % page.max(1);
+    }
     if from > 0 {
         piece.kv.held = lane.kv.held + from;
         piece.word &= !bits.fresh;

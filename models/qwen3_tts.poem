@@ -296,13 +296,16 @@ def qwen3_tts(c):
             "fr": {"name": "french", "id": 2061},
             "ru": {"name": "russian", "id": 2069},
         },
+        # The 1.7B follows a style told in words, in a user's turn ahead of
+        # the text (`qwen3_tts_model.py`, `generate_custom_voice`, which
+        # drops it for the 0.6B).
         "prompt": {
             "open": "<|im_start|>assistant\n",
             "close": "<|im_end|>\n<|im_start|>assistant\n",
             "pad": "<tts_pad>",
             "text_bos": "<tts_text_bos>",
             "text_eos": "<tts_text_eod>",
-        },
+        } | ({"instruct": ["<|im_start|>user\n", "<|im_end|>\n"]} if c.instructed else {}),
         "max_frames": MAX_FRAMES,
         "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.05},
         "book_sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.0},
@@ -313,6 +316,7 @@ def qwen3_tts(c):
 SIZES = {
     # Qwen3-TTS 0.6B (12 Hz): the talker, its code predictor and the codec decoder.
     "0p6b": struct(
+        instructed = False,
         layers = 28,
         vocab = 151936,
         text_width = 2048,
@@ -354,6 +358,7 @@ SIZES = {
     ),
     # Qwen3-TTS 1.7B (12 Hz).
     "1p7b": struct(
+        instructed = True,
         layers = 28,
         vocab = 151936,
         text_width = 2048,

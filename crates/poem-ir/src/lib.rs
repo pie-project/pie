@@ -1,5 +1,6 @@
 extern crate self as poem_ir;
 
+pub mod arms;
 pub mod canon;
 pub mod check;
 pub mod cover;
@@ -56,7 +57,7 @@ pub use ops::{
     Relative, RopeForm, RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, Turn,
     UnaryOp, VoxelSegment, Yarn,
 };
-pub use packing::packing_rowed;
+pub use packing::{packing_rowed, readout_rowed};
 pub use poem_ir_macros::Op;
 pub use regime::{
     PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,
@@ -66,6 +67,7 @@ pub use trace::{
     BankDecl, BankKind, BlockDrafter, CacheRow, CoverHint, ExpertSlots, GuestInput, InputDecl,
     KvRows, LaneClass, LaneClasses, Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement,
     Platform, RaggedAxisDecl, RowCount, Split, Trace, WholePass, WholeTokens, gate_up_row,
+    rows_lie_in_place,
 };
 pub use value::{
     AxisId, BIASES, Def, Dim, Dtype, GLOBAL_SCALES, GeomKind, INPUT_SCALES, InputAxis,

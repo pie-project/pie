@@ -68,24 +68,28 @@ pub fn components(dir: &Path) -> Result<Vec<Component>, Error> {
             dir.display()
         ))
     })?;
-    let text = std::fs::read_to_string(&index)
-        .map_err(|err| Error::Checkpoint(format!("cannot read {}: {err}", index.display())))?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
-        Error::Checkpoint(format!("{} is not valid JSON: {err}", index.display()))
-    })?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| Error::Checkpoint(format!("{} is not a JSON object", index.display())))?;
+    let object = object_of(&index)?;
+    // A repository holding a component twice, its maker's own layout beside
+    // diffusers', names diffusers' folder in its modular index.
+    let modular = dir.join(MODULAR_PIPELINE_INDEX);
+    let modular = if modular.is_file() {
+        object_of(&modular)?
+    } else {
+        serde_json::Map::new()
+    };
 
     let mut found = Vec::new();
-    for (folder, entry) in object {
+    for (folder, entry) in &object {
         let Some((library, class)) = pair(entry) else {
             continue;
         };
         if folder.starts_with('_') || is_weightless(folder) {
             continue;
         }
-        let component_dir = dir.join(folder);
+        let component_dir = (modular.get(folder).and_then(subfolder))
+            .map(|sub| dir.join(sub))
+            .filter(|sub| sub.is_dir())
+            .unwrap_or_else(|| dir.join(folder));
         if !component_dir.is_dir() {
             continue;
         }
@@ -105,6 +109,31 @@ pub fn components(dir: &Path) -> Result<Vec<Component>, Error> {
         });
     }
     Ok(found)
+}
+
+fn object_of(index: &Path) -> Result<serde_json::Map<String, serde_json::Value>, Error> {
+    let text = std::fs::read_to_string(index)
+        .map_err(|err| Error::Checkpoint(format!("cannot read {}: {err}", index.display())))?;
+    match serde_json::from_str(&text) {
+        Ok(serde_json::Value::Object(object)) => Ok(object),
+        Ok(_) => Err(Error::Checkpoint(format!(
+            "{} is not a JSON object",
+            index.display()
+        ))),
+        Err(err) => Err(Error::Checkpoint(format!(
+            "{} is not valid JSON: {err}",
+            index.display()
+        ))),
+    }
+}
+
+/// The folder a modular index's entry names, one directly under the
+/// pipeline's.
+fn subfolder(entry: &serde_json::Value) -> Option<&str> {
+    let named = entry.get(2)?.get("subfolder")?.as_str()?;
+    let mut parts = Path::new(named).components();
+    let plain = matches!(parts.next(), Some(std::path::Component::Normal(_)));
+    (plain && parts.next().is_none()).then_some(named)
 }
 
 fn pair(entry: &serde_json::Value) -> Option<(String, String)> {

@@ -82,6 +82,15 @@ pub struct Rules {
     reset_quiet_chunks: u32,
 }
 
+impl Rules {
+    /// These rules where a context holds `chunks` at the most: it starts
+    /// over by its last, and at a pause from its middle on.
+    fn within(&mut self, chunks: u32) {
+        self.hard_reset_chunks = self.hard_reset_chunks.min(chunks.max(1));
+        self.soft_reset_chunks = self.soft_reset_chunks.min(self.hard_reset_chunks / 2);
+    }
+}
+
 /// Where an event was last said, and since when it has been held.
 #[derive(Clone, Copy, Default)]
 struct Said {
@@ -317,8 +326,14 @@ impl Detector {
                 .cloned()
                 .ok_or_else(|| format!("this model detects no turns: its meta states no `{key}`"))
         };
-        let turns: Turns = serde_json::from_value(part("turns")?)
+        let mut turns: Turns = serde_json::from_value(part("turns")?)
             .map_err(|why| format!("the model's `meta.turns` does not read: {why}"))?;
+        // (a chunk is its slot, its rows between their marks and its state)
+        let chunk = turns.rows[1] - turns.rows[0] + 4;
+        match model::max_sequence_tokens() {
+            0 => {}
+            seat => turns.decode.within(seat / chunk),
+        }
         let ear: Ear = serde_json::from_value(part("audio")?)
             .map_err(|why| format!("the model's `meta.audio` does not read: {why}"))?;
         let mut labels = [0; 8];

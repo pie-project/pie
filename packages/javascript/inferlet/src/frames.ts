@@ -25,7 +25,7 @@ function wit<T>(what: string, f: () => T): T {
   }
 }
 
-/** How `resize` resamples: as Pillow does (`bilinear-no-antialias`: torch's bilinear). */
+/** How `resize` resamples: as Pillow does (`bilinear-no-antialias`: torch's bilinear; `bicubic-no-antialias`: OpenCV's cubic). */
 export type Filter = _frames.Filter;
 
 /** The kinds `encodeBounds` is asked of. */

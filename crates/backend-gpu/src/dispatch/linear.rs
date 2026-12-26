@@ -249,7 +249,16 @@ impl<B: GpuApi> Run<'_, B> {
                 quant: None,
                 logits: false,
                 ..
-            } if self.tensor(*act).dtype == poem_ir::Dtype::F32 && self.banked(*w).is_none() => {
+            } if [*act, *y]
+                .map(|v| self.tensor(v).dtype)
+                .contains(&poem_ir::Dtype::F32) =>
+            {
+                if self.banked(*w).is_some() {
+                    return Err(crate::kernels_slang::Error::Backend {
+                        op: "linear.matmul",
+                        detail: "a quantized weight reads bf16 rows and lands bf16".to_string(),
+                    });
+                }
                 if self.try_linear_primitive(
                     "linear.matmul",
                     vec![Some(*act), Some(*w)],
@@ -259,8 +268,9 @@ impl<B: GpuApi> Run<'_, B> {
                     return Ok(());
                 }
                 let (act_t, w_t, y_t) = (self.tensor(*act), self.tensor(*w), self.tensor(*y));
-                if w_t.dtype == poem_ir::Dtype::F32
-                    && y_t.dtype == poem_ir::Dtype::F32
+                if [act_t, w_t, y_t]
+                    .iter()
+                    .all(|t| t.dtype == poem_ir::Dtype::F32)
                     && let Some(m) =
                         (1..=8u32).find(|&m| w_t.rows == 2 * m + m * m || w_t.rows == m)
                 {
@@ -380,16 +390,61 @@ impl<B: GpuApi> Run<'_, B> {
                 }
             }
 
+            Linear::BatchedMatmul {
+                act,
+                w,
+                heads,
+                k,
+                n,
+                w_transposed,
+                y,
+            } => crate::kernels_slang::linear::heads::batched_matmul(
+                self.ctx,
+                self.tensor(*act),
+                self.tensor(*w),
+                *heads,
+                *k,
+                *n,
+                *w_transposed,
+                self.tensor(*y),
+            ),
+            Linear::MixHeads {
+                act,
+                w,
+                heads,
+                n,
+                d,
+                w_transposed,
+                y,
+            } => crate::kernels_slang::linear::heads::mix_heads(
+                self.ctx,
+                self.tensor(*act),
+                self.tensor(*w),
+                *heads,
+                *n,
+                *d,
+                *w_transposed,
+                self.tensor(*y),
+            ),
+            Linear::RelBias {
+                x,
+                w,
+                heads,
+                d_rel,
+                extent,
+                y,
+            } => crate::kernels_slang::linear::rel_bias::rel_bias(
+                self.ctx,
+                self.tensor(*x),
+                self.tensor(*w),
+                *heads,
+                *d_rel,
+                *extent,
+                self.tensor(*y),
+            ),
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
-            Linear::RelBias { .. }
-            | Linear::BatchedMatmul { .. }
-            | Linear::MixHeads { .. }
-            | Linear::MoeRoute {
-                score: poem_ir::RouteScore::SigmoidSink { .. },
-                ..
-            }
-            | Linear::Matmul {
+            Linear::Matmul {
                 quant: Some(_),
                 logits: false,
                 ..
@@ -409,10 +464,29 @@ impl<B: GpuApi> Run<'_, B> {
             Linear::Matmul { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
-            // A pick limited to its best groups of experts no kernel here takes.
             Linear::MoeRoute {
-                groups: Some(_), ..
-            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+                logits,
+                bias: Some(bias),
+                scale: Some(gain),
+                experts,
+                top_k,
+                routes,
+                weights,
+                score: poem_ir::RouteScore::SigmoidSink { sink, scaling },
+                groups: None,
+                ..
+            } => crate::kernels_slang::linear::moe::route::topk_sigmoid_sink(
+                self.ctx,
+                self.tensor(*logits),
+                self.tensor(*bias),
+                self.tensor(*gain),
+                *experts,
+                *top_k,
+                *sink,
+                *scaling,
+                self.tensor(*routes),
+                self.tensor(*weights),
+            ),
             Linear::MoeRoute {
                 logits,
                 experts,
@@ -433,6 +507,8 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::U32(*top_k),
                         poem_ir::BoundAttr::Bool(false),
                         poem_ir::BoundAttr::F32(1.0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                         poem_ir::BoundAttr::U32(0),
                     ],
                 )? {
@@ -468,6 +544,8 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::Bool(false),
                         poem_ir::BoundAttr::F32(1.0),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                     ],
                 )? {
                     return Ok(());
@@ -497,6 +575,7 @@ impl<B: GpuApi> Run<'_, B> {
                         scaling,
                         ..
                     },
+                groups,
                 ..
             } => {
                 if self.try_linear_primitive(
@@ -509,6 +588,8 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::U32(*top_k),
                         poem_ir::BoundAttr::Bool(*renormalize),
                         poem_ir::BoundAttr::F32(*scaling),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |groups| groups.count)),
                         poem_ir::BoundAttr::U32(0),
                     ],
                 )? {
@@ -523,6 +604,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *top_k,
                         *renormalize,
                         *scaling,
+                        *groups,
                         self.tensor(*routes),
                         self.tensor(*weights),
                     ),
@@ -533,6 +615,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *top_k,
                         *renormalize,
                         *scaling,
+                        *groups,
                         self.tensor(*routes),
                         self.tensor(*weights),
                     ),
@@ -558,6 +641,8 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::U32(*top_k),
                         poem_ir::BoundAttr::Bool(false),
                         poem_ir::BoundAttr::F32(1.0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                         poem_ir::BoundAttr::U32(0),
                     ],
                 )? {
@@ -588,6 +673,7 @@ impl<B: GpuApi> Run<'_, B> {
                         scaling,
                         ..
                     },
+                groups,
                 ..
             } => {
                 if self.try_linear_primitive(
@@ -601,6 +687,8 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::Bool(*renormalize),
                         poem_ir::BoundAttr::F32(*scaling),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |groups| groups.count)),
+                        poem_ir::BoundAttr::U32(0),
                     ],
                 )? {
                     return Ok(());
@@ -613,6 +701,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *top_k,
                     *renormalize,
                     *scaling,
+                    *groups,
                     self.tensor(*routes),
                     self.tensor(*weights),
                 )
@@ -646,6 +735,8 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::Bool(*renormalize),
                         poem_ir::BoundAttr::F32(*scaling),
                         poem_ir::BoundAttr::U32(*vocab),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                     ],
                 )? {
                     return Ok(());
@@ -716,16 +807,34 @@ impl<B: GpuApi> Run<'_, B> {
                 ..
             } => {
                 const OP: &str = "linear.indexed_matmul";
+                let pairs = self.route_pairs(*routes);
                 let routes = self.tensor(*routes);
-                match self.expert_table(OP, Some(*bank), None, routes)? {
-                    Some(table) => crate::kernels_slang::linear::moe::select::matmul_select_tabled(
+                for pass in 1..self.expert_passes(Some(*bank), None, pairs) {
+                    let Some((table, routes)) =
+                        self.expert_table(OP, Some(*bank), None, routes, (pairs, pass))?
+                    else {
+                        break;
+                    };
+                    select::matmul_select_tabled(
                         self.ctx,
                         self.tuning().routed_tier(self.tier()),
                         self.tensor(*x),
                         &table,
                         routes,
                         self.tensor(*y),
-                    ),
+                    )?;
+                }
+                match self.expert_table(OP, Some(*bank), None, routes, (pairs, 0))? {
+                    Some((table, routes)) => {
+                        crate::kernels_slang::linear::moe::select::matmul_select_tabled(
+                            self.ctx,
+                            self.tuning().routed_tier(self.tier()),
+                            self.tensor(*x),
+                            &table,
+                            routes,
+                            self.tensor(*y),
+                        )
+                    }
                     None => {
                         let bank_t = if self.is_adapter_bank(*bank) {
                             let t = self.tensor(*bank);
@@ -762,12 +871,19 @@ impl<B: GpuApi> Run<'_, B> {
             } if bias.is_some() != *quantized => {
                 const OP: &str = "linear.indexed_matmul";
                 let routed = self.tensor(*routes);
-                if let Some(table) = self.expert_table(OP, Some(*bank), *bias, routed)? {
+                let pairs = self.route_pairs(*routes);
+                let passes = self.expert_passes(Some(*bank), *bias, pairs);
+                for pass in 0..passes {
+                    let Some((table, routed)) =
+                        self.expert_table(OP, Some(*bank), *bias, routed, (pairs, pass))?
+                    else {
+                        break;
+                    };
                     let scheme = self.scheme(*bank);
                     let experts = self.experts(*routes);
                     let capacity = self.capacity(*y);
                     let (x, y) = (self.tensor(*x), self.tensor(*y));
-                    return self.routed(
+                    self.routed(
                         capacity,
                         y.rows,
                         experts,
@@ -784,6 +900,7 @@ impl<B: GpuApi> Run<'_, B> {
                                 scratch,
                                 y,
                                 batch,
+                                pass > 0,
                             )
                         },
                         || {
@@ -798,7 +915,10 @@ impl<B: GpuApi> Run<'_, B> {
                                 y,
                             )
                         },
-                    );
+                    )?;
+                    if pass + 1 == passes {
+                        return Ok(());
+                    }
                 }
                 let planes = self.planes(*bank);
                 let bias_plane = bias.map(|b| self.tensor(b));
@@ -949,6 +1069,13 @@ impl<B: GpuApi> Run<'_, B> {
 }
 
 impl<B: GpuApi> Run<'_, B> {
+    /// The most pairs a fire of this walk's commands routes
+    /// ([`Self::tactic_rows`]).
+    fn route_pairs(&self, routes: poem_ir::ValueId) -> u32 {
+        self.tactic_rows(routes)
+            .saturating_mul(self.tensor(routes).width)
+    }
+
     /// A routed matmul of `pairs` pairs: `batched` over sorted expert tiles
     /// at the device's tile rows, sort width and tier where the load
     /// reserved the routed scratch and the shape serves it (it answers

@@ -11,6 +11,11 @@
 //! to the request's `dimensions` where the deployment names how ([`Cut`],
 //! its `args`).
 //!
+//! A text's `outputs` ([`Output`]) are read beside its vector, by the same
+//! pass, a row a token ([`Read`]): the lexical weight of each of its tokens
+//! and the vector of each past the `bos` it is wrapped in, as BGE-M3's
+//! release reads them.
+//!
 //! The model's readings are told apart by their lanes ([`reading::Reading`]):
 //! texts and ids go to the one that reads tokens and writes `embeddings`, a
 //! picture (an `image_url` part) to the one whose only input is three
@@ -26,7 +31,7 @@
 
 mod reading;
 
-use compat::embeddings::{self, EmbeddingRequest, Input, Widths};
+use compat::embeddings::{self, Beside, EmbeddingRequest, Input, Lexical, Output, Widths};
 use compat::image::Picture;
 use compat::look::Look;
 use compat::rerank::{self, RerankRequest, Roles, Rule};
@@ -44,6 +49,14 @@ async fn serve(
     let incoming = Incoming::of(&req).await?;
     let meta = inferlet::meta::meta_value().map_err(ApiError::openai_server)?;
     let rule = Rule::of_meta(&meta).map_err(ApiError::openai_unservable)?;
+    if incoming.asks_options() {
+        // A ranker's prompt is its rule, and pictures are embedded whole; an
+        // embedder of text alone cuts it as its format states.
+        if rule.is_none() && !Reading::all().iter().any(Reading::sees) {
+            Cut::stated(&meta, &args).map_err(ApiError::openai_unservable)?;
+        }
+        return Ok(compat::served());
+    }
     if incoming.path.trim_end_matches('/') == RERANK {
         incoming.asks_for(RERANK)?;
         let Some(rule) = rule else {
@@ -109,6 +122,17 @@ async fn serve(
         }
         _ => None,
     };
+    for output in &req.outputs {
+        let name = output.name();
+        let why = if pictures {
+            format!("a picture has no `{name}`: `outputs` are a text's")
+        } else if text.is_none_or(|text| text.output(name).is_none()) {
+            format!("this model writes no `{name}` beside its vectors")
+        } else {
+            continue;
+        };
+        return Err(ApiError::openai(why, Some("outputs")).into());
+    }
     for reading in text.into_iter().chain(seeing) {
         let width = reading.width().unwrap_or(0);
         embeddings::dimensions_fit(req.dimensions, width, &cut.widths)?;
@@ -195,7 +219,7 @@ async fn serve(
                 if let Some(width) = req.dimensions {
                     embeddings::cut(&mut v, width as usize, cut.centered);
                 }
-                v
+                (v, Beside::default())
             }
             _ => vectors.next().unwrap_or_default(),
         };
@@ -356,46 +380,106 @@ fn batches(rows: &[usize], max: u32) -> Vec<std::ops::Range<usize>> {
 }
 
 /// The vector of each input of `ids` (`req`'s, each fitting the model),
-/// read out of `reading`'s `embeddings` and cut as `cut` says.
+/// read out of `reading`'s `embeddings` and cut as `cut` says, and beside it
+/// the `outputs` the request names.
 async fn embed(
     req: &EmbeddingRequest,
     cut: &Cut,
     reading: &Reading,
     ids: &[Vec<u32>],
-) -> Result<Vec<Vec<f32>>> {
-    let width = reading.width().unwrap_or(0);
-    let mut vectors = lanes(reading, "embeddings", width, ids).await?;
-    if let Some(width) = req.dimensions {
-        for v in &mut vectors {
-            embeddings::cut(v, width as usize, cut.centered);
+) -> Result<Vec<(Vec<f32>, Beside)>> {
+    let read = |output, each| Read {
+        output,
+        width: reading.output(output).unwrap_or(0),
+        each,
+    };
+    let reads: Vec<Read> = std::iter::once(read("embeddings", false))
+        .chain(req.outputs.iter().map(|output| read(output.name(), true)))
+        .collect();
+    let unread: Vec<u32> = (["bos", "eos", "pad", "unk"].into_iter())
+        .filter_map(model::role)
+        .collect();
+    let mut out = Vec::with_capacity(ids.len());
+    for (ids, rows) in ids.iter().zip(lanes(reading, &reads, ids).await?) {
+        let mut rows = rows.into_iter();
+        let mut vector = rows.next().unwrap_or_default();
+        if let Some(width) = req.dimensions {
+            embeddings::cut(&mut vector, width as usize, cut.centered);
         }
+        let mut beside = Beside::default();
+        for (output, rows) in req.outputs.iter().zip(rows) {
+            match output {
+                Output::Lexical => {
+                    let weights = embeddings::lexical(ids, &rows, &unread);
+                    let spelled = weights
+                        .into_iter()
+                        .map(|(id, weight)| {
+                            let token = model::decode(&[id]).map_err(|e| format!("{e:?}"))?;
+                            Ok(Lexical { id, token, weight })
+                        })
+                        .collect::<Result<_>>()?;
+                    beside.lexical = Some(spelled);
+                }
+                Output::Colbert => {
+                    // The row of the token a text opens with is no token's of it.
+                    let opens = usize::from(ids.first().copied() == model::role("bos"));
+                    let width = (rows.len() / ids.len().max(1)).max(1);
+                    let vectors = rows.chunks(width).skip(opens).map(<[f32]>::to_vec);
+                    beside.colbert = Some(vectors.collect());
+                }
+            }
+        }
+        out.push((vector, beside));
     }
-    Ok(vectors)
+    Ok(out)
 }
 
-/// One input's pass, submitted on `pipe`, and the channel its vector lands
+/// One output a pass is read by: `width` values a row, a row a token
+/// (`each`) or the lane's one.
+#[derive(Clone, Copy)]
+struct Read {
+    output: &'static str,
+    width: u32,
+    each: bool,
+}
+
+/// One input's pass, submitted on `pipe`, and the channels its `reads` land
 /// in: a pass dropped lets go of its channels, so it is kept until then.
 fn pass(
     ids: &[u32],
     reading: &Reading,
-    output: &'static str,
-    width: u32,
+    reads: &[Read],
     pipe: &Pipeline,
-) -> Result<(ForwardPass, Channel)> {
+) -> Result<(ForwardPass, Vec<Channel>)> {
     let pass = ForwardPass::new();
     pass.release_on_drop();
     switch(&pass, reading)?;
     let rows = ids.len() as u32;
     let tokens: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
     pass.embed(&Channel::from(tokens), &Channel::from([0u32, rows]))?;
-    pass.readout(&Channel::from([rows - 1]))?;
+    // An output a token is read at the rows read out.
+    if reads.iter().any(|read| read.each) {
+        pass.readout(&Channel::from_iter(0..rows))?;
+    } else {
+        pass.readout(&Channel::from([rows - 1]))?;
+    }
     if reading.lane.state {
         pass.state(&[&WorkingSet::new()], StateGeometry::default())?;
     }
-    let out = Channel::new([1, width], dtype::f32);
-    pass.epilogue(move || out.put(intrinsics::output_rows(0, output, 1)));
+    let outs: Vec<(Read, u32, Channel)> = (reads.iter())
+        .map(|&read| {
+            let rows = if read.each { rows } else { 1 };
+            (read, rows, Channel::new([rows, read.width], dtype::f32))
+        })
+        .collect();
+    let landing = outs.iter().map(|(_, _, out)| *out).collect();
+    pass.epilogue(move || {
+        for (read, rows, out) in &outs {
+            out.put(intrinsics::output_rows(0, read.output, *rows));
+        }
+    });
     pass.submit(pipe)?;
-    Ok((pass, out))
+    Ok((pass, landing))
 }
 
 /// The path a reranker serves.
@@ -453,13 +537,18 @@ async fn ranked(req: &RerankRequest, rule: &Rule) -> std::result::Result<Vec<f32
         })
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|why| ApiError::openai(why, Some("query")))?;
-    let rows = lanes(reading, output, width, &pairs)
+    let read = Read {
+        output,
+        width,
+        each: false,
+    };
+    let rows = lanes(reading, &[read], &pairs)
         .await
         .map_err(ApiError::openai_server)?;
     rows.iter()
         .enumerate()
-        .map(|(i, row)| {
-            rerank::score(&rule.score, row, words)
+        .map(|(i, rows)| {
+            rerank::score(&rule.score, &rows[0], words)
                 .map_err(|why| ApiError::openai_server(format!("document {i}: {why}")))
         })
         .collect()
@@ -483,14 +572,10 @@ fn word(
     }
 }
 
-/// The row `output` writes, `width` wide, of each pass of `ids` over
-/// `reading`, in order: the passes in groups ([`batches`]), one lane each.
-async fn lanes(
-    reading: &Reading,
-    output: &'static str,
-    width: u32,
-    ids: &[Vec<u32>],
-) -> Result<Vec<Vec<f32>>> {
+/// What each of `reads` holds, its rows one after another, of each pass of
+/// `ids` over `reading`, in order: the passes in groups ([`batches`]), one
+/// lane each.
+async fn lanes(reading: &Reading, reads: &[Read], ids: &[Vec<u32>]) -> Result<Vec<Vec<Vec<f32>>>> {
     let max = model::max_pass_rows().max(1);
     let rows: Vec<usize> = ids.iter().map(Vec::len).collect();
     let mut out = Vec::with_capacity(ids.len());
@@ -504,15 +589,18 @@ async fn lanes(
             .collect();
         let mut landing = Vec::with_capacity(group.len());
         for (ids, pipe) in &group {
-            let (pass, ch) = pass(ids, reading, output, width, pipe)?;
-            landing.push((pass, ch, pipe));
+            let (pass, chs) = pass(ids, reading, reads, pipe)?;
+            landing.push((pass, chs, pipe));
         }
-        for (pass, ch, pipe) in landing {
-            let row: Vec<f32> = ch.take_host().await?;
-            // Its channels go with it, the one just read among them.
+        for (pass, chs, pipe) in landing {
+            let mut rows: Vec<Vec<f32>> = Vec::with_capacity(chs.len());
+            for ch in chs {
+                rows.push(ch.take_host().await?);
+            }
+            // Its channels go with it, the ones just read among them.
             drop(pass);
             pipe.close();
-            out.push(row);
+            out.push(rows);
         }
     }
     Ok(out)

@@ -23,6 +23,13 @@ pub struct Vision {
     /// How a picture is cut into overlapping crops beside its whole, where
     /// the family reads one so.
     pub crops: Option<Crops>,
+    /// A picture's run holds a still of one block of this side beside it,
+    /// placed at no row, where the tower attends a class row with a
+    /// picture's patches: what that still shows is not read.
+    pub class: Option<u32>,
+    /// The tokens each row of a still's blocks is closed by, and its last
+    /// row, where the family's run closes them: the program leaves theirs.
+    pub closed: Option<(&'static str, &'static str)>,
 }
 
 /// A picture read whole and as at most `most` crops of `side` pixels
@@ -86,7 +93,8 @@ impl Crops {
 /// A page cut into `side`-pixel tiles on the grid of the nearest aspect, of
 /// `least..=most` tiles and at most `per_side` along a side (the
 /// processors' `get_optimal_tiled_canvas`): the page stretched to the grid,
-/// each tile cut from it.
+/// each tile cut from it. Or, `fitted`, on the grid it fills best with its
+/// aspect kept ([`Tiles::fitted`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tiles {
     pub side: u32,
@@ -95,6 +103,7 @@ pub struct Tiles {
     pub per_side: u32,
     /// A page whose longer side is this or less is not cut (0: every page).
     pub from: u32,
+    pub fitted: bool,
     pub spread: Option<Spread>,
     pub spelling: Spelling,
 }
@@ -125,6 +134,15 @@ pub enum Spelling {
     /// separator (Unlimited-OCR's). The newlines and the separator are the
     /// program's own rows, by mark.
     Mosaic,
+    /// Each tile's run of the pad, the first after `open`, closed by
+    /// `across` or, the last of its row, by `down`; then the whole page
+    /// stretched to one tile, spelled as the family spells a still. A page
+    /// of one tile is that tile alone, spelled so after `open`.
+    Separated {
+        open: &'static str,
+        across: &'static str,
+        down: &'static str,
+    },
 }
 
 /// Where a mosaic's stills land in its run ([`Spelling::Mosaic`]): each
@@ -201,6 +219,10 @@ pub enum Frame {
     /// of the least aspect error taken, a tie to the one first in the order
     /// Python's set of them iterates (Muse Glimmer's processor).
     Nearest { factor: u32, max_blocks: u64 },
+    /// The longer side down to `side` where it is over it, aspect kept, both
+    /// rounded to a pixel (a half to the even one), each then up to a
+    /// multiple of `factor`.
+    Longest { factor: u32, side: u32 },
     /// Aspect kept: the still scaled to lie within the canvas `canvas`
     /// frames for it, the rest of the canvas `pad`ded.
     Pad { canvas: Box<Frame>, pad: Pad },
@@ -281,6 +303,8 @@ impl Vision {
             suffix,
             tiles: None,
             crops: None,
+            class: None,
+            closed: None,
         }
     }
 
@@ -399,6 +423,7 @@ impl Vision {
                 most: 32,
                 per_side: 16,
                 from: 0,
+                fitted: false,
                 spread: Some(Spread {
                     most: 54,
                     under_scale: (3, 4),
@@ -436,6 +461,7 @@ impl Vision {
                 most: 32,
                 per_side: 32,
                 from: 640,
+                fitted: false,
                 spread: None,
                 spelling: Spelling::Mosaic,
             }),
@@ -484,6 +510,99 @@ impl Vision {
         )
     }
 
+    /// Hy4.1's: 16-pixel patches in 2 x 2 blocks, each row of blocks closed
+    /// by one more of the pad.
+    #[must_use]
+    pub fn hunyuan4() -> Vision {
+        Vision::marked(
+            Frame::Smart {
+                factor: 32,
+                min_pixels: 4096,
+                max_pixels: 4_194_304,
+                min_side: None,
+            },
+            (
+                "<｜hy_image▁start:opensource｜>",
+                "<｜hy_image▁pad:opensource｜>",
+                "<｜hy_image▁end:opensource｜>",
+            ),
+        )
+    }
+
+    /// Pixtral's (mistral-common's `ImageEncoder`): 14-pixel patches in 2 x 2
+    /// blocks, 1540 pixels a side at most, OpenCV's cubic resize.
+    #[must_use]
+    pub fn pixtral() -> Vision {
+        Vision {
+            filter: media::Filter::BicubicNoAntialias,
+            closed: Some(("[IMG_BREAK]", "[IMG_END]")),
+            ..Vision::marked(
+                Frame::Longest {
+                    factor: 28,
+                    side: 1540,
+                },
+                ("", "[IMG]", ""),
+            )
+        }
+    }
+
+    /// Llama 4's: up to 16 tiles of 336 pixels, of 14-pixel patches in 2 x 2
+    /// blocks, and past one the whole picture stretched to one more; its
+    /// tower reads a class row beside each.
+    #[must_use]
+    pub fn llama4() -> Vision {
+        Vision {
+            filter: media::Filter::Bilinear,
+            tiles: Some(Tiles {
+                side: 336,
+                least: 1,
+                most: 16,
+                per_side: 16,
+                from: 0,
+                fitted: true,
+                spread: None,
+                spelling: Spelling::Separated {
+                    open: "<|image_start|>",
+                    across: "<|tile_x_separator|>",
+                    down: "<|tile_y_separator|>",
+                },
+            }),
+            class: Some(28),
+            ..Vision::marked(
+                Frame::Fixed {
+                    height: 336,
+                    width: 336,
+                },
+                ("<|image|>", "<|patch|>", "<|image_end|>"),
+            )
+        }
+    }
+
+    /// Inkling 2's: as it is, on a canvas of whole 40-pixel blocks, a token
+    /// each, at its top left; its tower reads a class row.
+    #[must_use]
+    pub fn inkling2() -> Vision {
+        Vision {
+            class: Some(40),
+            ..Vision::marked(
+                Frame::Pad {
+                    canvas: Box::new(Frame::Ceil {
+                        factor: 40,
+                        min_pixels: 0,
+                        max_pixels: u64::from(u32::MAX),
+                    }),
+                    pad: Pad {
+                        enlarge_below: Some(0),
+                        place: Place::Start,
+                        fill: [0; 3],
+                        round: Round::Down,
+                    },
+                },
+                ("", "<|unused_200054|>", ""),
+            )
+        }
+    }
+
     /// The side of a fixed square `args.image_size` states, where it states
     /// one.
     ///
@@ -516,9 +635,53 @@ impl Vision {
     /// # Errors
     ///
     /// Bytes that are no picture, a still the frame refuses, markers the
-    /// model's tokenizer does not spell, or a family that cuts a page into
-    /// tiles ([`Vision::stills`]).
+    /// model's tokenizer does not spell, or a family that reads a picture as
+    /// more than its own still ([`Vision::read`], [`Vision::stills`]).
     pub fn picture(&self, bytes: &[u8]) -> Result<(Span, media::Image), String> {
+        if self.class.is_some() {
+            return Err("this model reads a picture beside a still of its class row".into());
+        }
+        self.one(bytes)
+    }
+
+    /// The picture of `bytes` as its run is bound: [`Vision::picture`], and
+    /// the still of its class row where the tower reads one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vision::picture`]'s.
+    pub fn read(&self, bytes: &[u8]) -> Result<(Span, media::Picture), String> {
+        let (span, image) = self.one(bytes)?;
+        Ok((span, self.classed(image)?))
+    }
+
+    /// `image` as a run of its own, beside it the still of its class row
+    /// where the tower reads one.
+    fn classed(&self, image: media::Image) -> Result<media::Picture, String> {
+        let Some(side) = self.class else {
+            return Ok(image.into());
+        };
+        let refused = |e| format!("image: {e}");
+        let blank = vec![0; (side * side * 3) as usize];
+        let blank = media::Frames::from_rgb8(&blank, side, side, 1, 0.0).map_err(refused)?;
+        let class = media::Image::from_frames(&blank).map_err(refused)?;
+        let laid = media::Lay::At(media::Strided {
+            offset: 0,
+            stride: image.grid().w,
+        });
+        let run = media::Stills {
+            rows: image.token_count(),
+            stills: vec![
+                (image, laid),
+                (class, media::Lay::Placed(media::Place { row: 0, col: 0 })),
+            ],
+            row_ends: Vec::new(),
+            ends: Vec::new(),
+        };
+        Ok(media::Picture::Stills(run))
+    }
+
+    fn one(&self, bytes: &[u8]) -> Result<(Span, media::Image), String> {
         if self.tiles.is_some() || self.crops.is_some() {
             return Err(
                 "this model reads a picture as tiles or crops, which this template does not write"
@@ -532,7 +695,9 @@ impl Vision {
     fn whole(&self, bytes: &[u8]) -> Result<(Span, media::Image), String> {
         let (frames, _) = self.frames(bytes)?;
         let image = media::Image::from_frames(&frames).map_err(|e| format!("image: {e}"))?;
-        let span = self.span(image.token_count(), inferlet::pieces::encode_marked)?;
+        let mut span = self.span(image.token_count(), inferlet::pieces::encode_marked)?;
+        let grid = image.grid();
+        self.close_rows(&mut span, (grid.h, grid.w), inferlet::pieces::encode_marked)?;
         Ok((span, image))
     }
 
@@ -567,8 +732,9 @@ impl Vision {
             return Ok(one(self.whole(bytes)?));
         };
         let side = tiles.side;
+        let (th, tw) = tiles.laid(h, w, columns, rows);
         let laid = page
-            .resize(columns * side, rows * side, self.filter)
+            .resize(tw, th, self.filter)
             .map_err(|e| format!("image: {e}"))?;
         let mut cut = Vec::new();
         for (row, column) in (0..rows).flat_map(|r| (0..columns).map(move |c| (r, c))) {
@@ -581,12 +747,22 @@ impl Vision {
         }
         let around = match &tiles.spelling {
             Spelling::Cells { around } => *around,
+            Spelling::Separated { .. } => "",
             Spelling::Mosaic => return self.mosaic(bytes, rows, columns, cut),
         };
         let mut stills = Vec::new();
         for (k, tile) in (0u32..).zip(cut) {
             let (row, column) = (k / columns, k % columns);
-            let (before, after) = Spelling::cell(around, row, column, rows, columns);
+            let (before, after) = match &tiles.spelling {
+                Spelling::Separated { .. } if rows * columns == 1 => {
+                    (tiles.spelling.before(0) + self.prefix, self.suffix.into())
+                }
+                Spelling::Separated { .. } => {
+                    let after = tiles.spelling.after(column + 1 == columns);
+                    (tiles.spelling.before(k), after.into())
+                }
+                _ => Spelling::cell(around, row, column, rows, columns),
+            };
             let span = spelled_span(
                 &before,
                 self.pad,
@@ -594,7 +770,7 @@ impl Vision {
                 &after,
                 inferlet::pieces::encode_marked,
             )?;
-            stills.push((span, tile.into()));
+            stills.push((span, self.classed(tile)?));
         }
         if rows * columns > 1 {
             let whole = page
@@ -602,7 +778,7 @@ impl Vision {
                 .map_err(|e| format!("image: {e}"))?;
             let whole = image(&whole)?;
             let span = self.span(whole.token_count(), inferlet::pieces::encode_marked)?;
-            stills.push((span, whole.into()));
+            stills.push((span, self.classed(whole)?));
         }
         Ok(stills)
     }
@@ -692,7 +868,12 @@ impl Vision {
     pub fn frames(&self, bytes: &[u8]) -> Result<(media::Frames, (u32, u32)), String> {
         let mut frames = decoded(bytes)?;
         let size = (frames.height(), frames.width());
-        let frame = self.frame.capped(inferlet::model::max_picture_blocks())?;
+        // The class row's block is one of those the engine reads.
+        let blocks = match (inferlet::model::max_picture_blocks(), self.class) {
+            (blocks, Some(_)) if blocks > 1 => blocks - 1,
+            (blocks, _) => blocks,
+        };
+        let frame = self.frame.capped(blocks)?;
         let laid = frame.laid(size.0, size.1)?;
         let (sh, sw) = laid.still;
         if (sh, sw) != (frames.height(), frames.width()) {
@@ -729,6 +910,32 @@ impl Vision {
         encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
     ) -> Result<Span, String> {
         spelled_span(self.prefix, self.pad, count, self.suffix, encode)
+    }
+
+    /// The last token of each row of a run of `grid` blocks as the family
+    /// closes it.
+    fn close_rows(
+        &self,
+        span: &mut Span,
+        (rows, columns): (u32, u32),
+        encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
+    ) -> Result<(), String> {
+        let Some((row_end, end)) = self.closed else {
+            return Ok(());
+        };
+        let one = |text| match encode(&[(Mark::Control, text)])?[..] {
+            [token] => Ok(token),
+            _ => Err(format!("this model's tokenizer has no token `{text}`")),
+        };
+        for row in 1..=rows {
+            let at = span.run + row * (columns + 1) - 1;
+            let token = span
+                .tokens
+                .get_mut(at as usize)
+                .ok_or("a picture's rows are not closed as this model's are")?;
+            *token = one(if row == rows { end } else { row_end })?;
+        }
+        Ok(())
     }
 }
 
@@ -780,11 +987,57 @@ impl Tiles {
         if h.max(w) <= self.from {
             return None;
         }
+        if self.fitted {
+            return Some(self.fitted(h, w));
+        }
         let most = self.budget(h, w);
         if most <= 1 {
             return Some((1, 1));
         }
         Some(self.canvas(h, w, self.least.min(most), most))
+    }
+
+    /// The grid an `h` x `w` page fills best, its aspect kept: of those it
+    /// is not shrunk on, the one it grows least on; else the one it shrinks
+    /// least on; of several, that of the fewest tiles.
+    #[allow(clippy::cast_precision_loss)]
+    fn fitted(&self, h: u32, w: u32) -> (u32, u32) {
+        // In the processor's single floats.
+        let scale = |gw: u32, gh: u32| {
+            ((gw * self.side) as f32 / w as f32).min((gh * self.side) as f32 / h as f32)
+        };
+        let grids = (1..=self.most)
+            .flat_map(|gw| (1..=self.most / gw).map(move |gh| (gw, gh)))
+            .map(|(gw, gh)| (scale(gw, gh), gw, gh));
+        let better = |a: &(f32, u32, u32), b: &(f32, u32, u32)| {
+            let by_scale = match (a.0 >= 1.0, b.0 >= 1.0) {
+                (true, true) => a.0.total_cmp(&b.0),
+                (false, false) => b.0.total_cmp(&a.0),
+                (grows, other) => other.cmp(&grows),
+            };
+            by_scale.then((a.1 * a.2).cmp(&(b.1 * b.2)))
+        };
+        grids.min_by(better).map_or((1, 1), |(_, gw, gh)| (gw, gh))
+    }
+
+    /// The `(height, width)` an `h` x `w` page is resized to on its grid:
+    /// all of it, or, `fitted`, its aspect kept, never past the page's own
+    /// side but up to one tile's.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn laid(&self, h: u32, w: u32, columns: u32, rows: u32) -> (u32, u32) {
+        let (th, tw) = (rows * self.side, columns * self.side);
+        if !self.fitted {
+            return (th, tw);
+        }
+        let (th, tw) = (h.max(self.side).min(th), w.max(self.side).min(tw));
+        let (down, across) = (f64::from(th) / f64::from(h), f64::from(tw) / f64::from(w));
+        let scaled =
+            |x: u32, by: f64, most: u32| ((f64::from(x) * by).floor() as u32).clamp(1, most);
+        if across < down {
+            (scaled(h, across, th), tw)
+        } else {
+            (th, scaled(w, down, tw))
+        }
     }
 
     /// The most tiles of an `h` x `w` page: a spread's, where it is one.
@@ -833,6 +1086,23 @@ impl Tiles {
 }
 
 impl Spelling {
+    /// What is written before the `k`th tile, where tiles are separated.
+    fn before(&self, k: u32) -> String {
+        match self {
+            Spelling::Separated { open, .. } if k == 0 => (*open).into(),
+            _ => String::new(),
+        }
+    }
+
+    /// What closes a tile, the `last` of its row, where they are separated.
+    fn after(&self, last: bool) -> &'static str {
+        match self {
+            Spelling::Separated { down, .. } if last => down,
+            Spelling::Separated { across, .. } => across,
+            _ => "",
+        }
+    }
+
     /// The text before and after the run of the tile at `row`, `column` of
     /// a `rows` x `columns` grid, each tile spelled `around` its cell
     /// ([`Spelling::Cells`]).
@@ -917,6 +1187,10 @@ impl Frame {
                 factor: *factor,
                 max_blocks: (*max_blocks).min(u64::from(blocks)),
             },
+            Frame::Longest { factor, side } => Frame::Longest {
+                factor: *factor,
+                side: (*side).min(blocks.isqrt() * factor),
+            },
             Frame::Fixed { .. } => self.clone(),
             Frame::Pad { canvas, pad } => Frame::Pad {
                 canvas: Box::new(canvas.capped(blocks)?),
@@ -959,12 +1233,31 @@ impl Frame {
             }
             Frame::Budget { factor, max_pixels } => budget(h, w, factor, max_pixels),
             Frame::Nearest { factor, max_blocks } => nearest(h, w, factor, max_blocks),
+            Frame::Longest { factor, side } => {
+                refuse_empty()?;
+                Ok(longest(h, w, factor, side))
+            }
             Frame::Fixed { height, width } => {
                 refuse_empty()?;
                 Ok((height, width))
             }
         }
     }
+}
+
+/// [`Frame::Longest`], in floats as the processor computes it.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn longest(h: u32, w: u32, factor: u32, side: u32) -> (u32, u32) {
+    let ratio = f64::from(h.max(w)) / f64::from(side);
+    let scaled = |x: u32| {
+        let x = if ratio > 1.0 {
+            ((f64::from(x) / ratio).round_ties_even() as u32).max(1)
+        } else {
+            x
+        };
+        x.next_multiple_of(factor)
+    };
+    (scaled(h), scaled(w))
 }
 
 /// `h` by `w` scaled up to `side` where one is under it, as PaddleOCR-VL's

@@ -368,14 +368,15 @@ fn unsupported(mut checked: Checked, reason: &str) -> Checked {
 
 /// What `trace`, `platform`'s, asks that no kernel of that engine runs, where
 /// a shared crate tells it: all of Metal's, and f16 rows on an engine that
-/// computes none. `None` says nothing of the rest.
-pub(crate) fn lacks_a_kernel(platform: Platform, trace: poem_ir::Trace) -> Option<String> {
+/// computes none. `trace` is `served`'s. `None` says nothing of the rest.
+pub(crate) fn lacks_a_kernel(
+    served: &runtime::catalog::Deployment,
+    platform: Platform,
+    trace: poem_ir::Trace,
+) -> Option<String> {
     let why = match platform {
         Platform::Metal => poem_exec::metal::admit(&poem_exec::metal::a16(trace)).err()?,
-        Platform::Vulkan | Platform::Wgpu | Platform::Xla => {
-            format!("`{}` lands f16 rows", trace.computes_f16()?)
-        }
-        Platform::Cuda | Platform::Cerebras => return None,
+        _ => served.lacks_f16(platform, &trace)?,
     };
     Some(format!("this model asks for what no kernel runs: {why}"))
 }
@@ -398,7 +399,7 @@ fn admitted(
         Ok(trace) => trace,
         Err(why) => return unsupported(ready, &why.0),
     };
-    if let Some(why) = lacks_a_kernel(platform, trace) {
+    if let Some(why) = lacks_a_kernel(served, platform, trace) {
         return unsupported(ready, &why);
     }
     let unchecked = match platform {

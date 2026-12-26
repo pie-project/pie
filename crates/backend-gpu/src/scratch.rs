@@ -99,6 +99,15 @@ pub struct Rooms {
 
     spatial: Option<Room>,
 
+    /// The softmaxes a channel attention lands: a row a (clip, channel), an
+    /// f32 a channel of its group.
+    channels: Option<Room>,
+    /// The distances a relative-position attention projects, a row each.
+    distances: Option<Room>,
+
+    /// A residual blend's running sum over candidates that are not stacked.
+    blend: Option<Room>,
+
     /// A score capture's normalisers: a maximum and an inverse sum for each
     /// (capturing lane, query head, observed row), a lane of the rung's
     /// fires a row.
@@ -205,18 +214,30 @@ impl Rooms {
             .nodes
             .iter()
             .filter_map(|node| match &node.op {
-                Operation::Attn(Attn::IndexTopk { selection, .. }) => of(*selection),
+                Operation::Attn(Attn::IndexTopk {
+                    selection,
+                    score,
+                    heads,
+                    ratio,
+                    ..
+                }) => {
+                    let keys = u64::from(paging.pages_per_slot) * u64::from(paging.page_size);
+                    // Each head's blocks, or a score a key.
+                    let scored = match score {
+                        poem_ir::IndexScore::BlockMax => {
+                            u64::from(*heads) * keys.div_ceil(u64::from(*ratio).max(1))
+                        }
+                        poem_ir::IndexScore::Pooled | poem_ir::IndexScore::PooledTokens => keys,
+                    };
+                    of(*selection).map(|rect| (u64::from(rect.rows), scored))
+                }
                 _ => None,
             })
-            .map(|rect| u64::from(rect.rows))
-            .max()
-            .filter(|rows| *rows > 0)
-            .and_then(|rows| {
-                let keys = u64::from(paging.pages_per_slot) * u64::from(paging.page_size);
-                (keys > 0).then(|| {
-                    let mut at = 0u64;
-                    Room::lay(&mut at, rows, keys, Dtype::F32)
-                })
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            .filter(|&(rows, scored)| rows > 0 && scored > 0)
+            .map(|(rows, scored)| {
+                let mut at = 0u64;
+                Room::lay(&mut at, rows, scored, Dtype::F32)
             });
 
         let split = trace
@@ -267,6 +288,44 @@ impl Rooms {
                 let mut at = 0u64;
                 Room::lay(&mut at, floats.div_ceil(4).max(1), 4, Dtype::F32)
             });
+
+        let channels = (trace.nodes.iter())
+            .filter_map(|node| match &node.op {
+                Operation::Attn(Attn::Channel { q, head_dim, .. }) => {
+                    Some(u64::from(of(*q)?.width) * u64::from(*head_dim))
+                }
+                _ => None,
+            })
+            .max()
+            .map(|floats| {
+                let clips = u64::from(budgets.max_clips().max(1));
+                Room::lay(&mut 0, clips, floats, Dtype::F32)
+            });
+
+        let blend = (trace.covers.iter())
+            .flat_map(|cover| &cover.candidates)
+            .filter_map(|cand| cand.call.as_ref())
+            // (a prefix, a norm, a projection, then two blocks or more)
+            .filter(|call| call.symbol == "fused.res_blend" && call.ins.len() > 4)
+            .filter_map(|call| of(call.outs.first().copied().flatten()?))
+            .map(|rect| (u64::from(rect.rows), u64::from(rect.width)))
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            .map(|(rows, width)| {
+                let head = u64::from(crate::kernels_slang::elemwise::blend::HEAD);
+                Room::lay(&mut 0, rows, width + head, Dtype::F32)
+            });
+
+        let distances = (trace.nodes.iter())
+            .filter_map(|node| match &node.op {
+                Operation::Attn(Attn::RelPos { q, chunks, .. }) => {
+                    let rect = of(*q)?;
+                    let rows = crate::kernels_slang::attn::rel_pos::table_rows(rect.rows, *chunks);
+                    Some((u64::from(rows), u64::from(rect.width)))
+                }
+                _ => None,
+            })
+            .max_by_key(|(rows, width)| rows * width)
+            .map(|(rows, width)| Room::lay(&mut 0, rows, width, Dtype::F32));
 
         let score = trace
             .nodes
@@ -324,6 +383,9 @@ impl Rooms {
             .max(index.map_or(0, |r| r.at + r.bytes()))
             .max(split.map_or(0, |r| r.part_lse.at + r.part_lse.bytes()))
             .max(spatial.map_or(0, |r| r.at + r.bytes()))
+            .max(channels.map_or(0, |r| r.at + r.bytes()))
+            .max(blend.map_or(0, |r| r.at + r.bytes()))
+            .max(distances.map_or(0, |r| r.at + r.bytes()))
             .max(score.map_or(0, |r| r.at + r.bytes()))
             .max(logits.map_or(0, |r| r.at + r.bytes()));
 
@@ -340,6 +402,9 @@ impl Rooms {
             index,
             split,
             spatial,
+            channels,
+            blend,
+            distances,
             score,
             logits,
             copy,
@@ -440,6 +505,45 @@ impl<'a, B: GpuApi> FireScratch<'a, B> {
         Some((|| {
             Ok((self.bind(handles, partials)?, self.bind(handles, stats)?))
         })())
+    }
+
+    /// The softmaxes of `rows` (clip, channel) rows over groups of `dim`;
+    /// `None` where the load reserved no room for them.
+    pub fn channel_weights(
+        &self,
+        handles: &Handles<B>,
+        rows: u32,
+        dim: u32,
+    ) -> Option<Result<Tensor>> {
+        self.cut_room(handles, self.rooms.channels?, rows, dim)
+    }
+
+    /// The running sum of a blend of `rows` rows, `width` f32 each; `None`
+    /// where the load reserved no room for it.
+    pub fn blend_run(&self, handles: &Handles<B>, rows: u32, width: u32) -> Option<Result<Tensor>> {
+        self.cut_room(handles, self.rooms.blend?, rows, width)
+    }
+
+    /// `rows` rows of `width` at the start of `room`; `None` past its end.
+    fn cut_room(
+        &self,
+        handles: &Handles<B>,
+        room: Room,
+        rows: u32,
+        width: u32,
+    ) -> Option<Result<Tensor>> {
+        let cut = Room {
+            rows,
+            width,
+            ..room
+        };
+        (cut.bytes() <= room.bytes()).then(|| self.bind(handles, cut))
+    }
+
+    /// The table of `rows` distances of a `width`-wide relative-position
+    /// attention; `None` where the load reserved no room for them.
+    pub fn distances(&self, handles: &Handles<B>, rows: u32, width: u32) -> Option<Result<Tensor>> {
+        self.cut_room(handles, self.rooms.distances?, rows, width)
     }
 
     #[must_use]

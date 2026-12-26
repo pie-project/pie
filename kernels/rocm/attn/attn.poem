@@ -262,6 +262,13 @@ def _rocm_paged_attn(call, dev):
     is_decode = call.attr("is_decode", call.bucket_rows == 1)
     hnd_layout = call.attr("hnd_layout", False)
     has_mask = call.attr("has_mask", False)
+    # Each row's last key outright (below its own or past it), and its first:
+    # the scalar kernels' alone (a stated mask's bits still say which of the
+    # keys between them a row reads).
+    ceiled = call.has("ceiling")
+    floored = call.has("floor")
+    if ceiled and not causal_bool:
+        return None
     group = qh // kvh
     hnd_str = "true" if hnd_layout else "false"
     mask_str = "true" if has_mask else "false"
@@ -276,6 +283,8 @@ def _rocm_paged_attn(call, dev):
         and softcap == 0.0
         and not call.has("sinks")
         and k_stride == v_stride
+        and not ceiled
+        and not floored
     )
     if mfma_eligible and is_decode and group <= 16:
         sm_count = max(dev.sm_count, 1)
@@ -392,19 +401,21 @@ def _rocm_paged_attn(call, dev):
         )
         return plan(step_prepare = prep, passes = [work], scratch_bytes = 0)
 
-    # Scalar fallback (`paged_k1.hip`) for softcap, sinks, or unsupported geometry.
+    # Scalar fallback (`paged_k1.hip`) for softcap, sinks, a ceiling, a floor, or unsupported geometry.
     max_work_items = max(call.bucket_rows + max_lanes, call.bucket_rows * 4)
-    max_splits = 16
+    # (a whole prefill of bounded rows is one split a row: sixteen would lay
+    # sixteen partials a row it never fills)
+    max_splits = 1 if (ceiled or floored) and call.bucket_rows > 16 else 16
     plan_bytes = 16 + max_work_items * 32
     scratch_bytes = (call.bucket_rows * qh * max_splits * (hd + 1)) * 4
     prep = launch(
-        key = "rocm_paged_attn_plan_w{}_c{}_a{}".format(window_len, causal, ahead),
+        key = "rocm_paged_attn_plan_w{}_c{}_a{}_r{}_f{}".format(window_len, causal, ahead, 1 if ceiled else 0, 1 if floored else 0),
         source = "paged_k1.hip",
         entry = "pie_paged_step_prepare",
         grid = [1, 1, 1],
         block = [256, 1, 1],
         plan_bytes = plan_bytes,
-        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR],
+        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR, IN("ceiling", offset = False) if ceiled else NULL_PTR, IN("floor", offset = False) if floored else NULL_PTR],
     )
     work = launch(
         source = "paged_k1.hip",
@@ -1053,6 +1064,94 @@ kernel(
     attrs = ["seg_frames", "sm_scale", "q_rows", "lanes", "aligned16"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _rocm_voxel_attn),
+    ],
+)
+
+# 3b. attn.rel_pos (Transformer-XL relative-position attention over voxel clips)
+def _rocm_rel_pos_attn(call, dev):
+    for slot in ["q", "k", "v", "rel_k", "o"]:
+        if call.dtype(slot) != dtype.bf16:
+            return None
+    if call.dtype("bias_u") != dtype.f32 or call.dtype("bias_v") != dtype.f32:
+        return None
+    if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
+        return None
+    heads = call.attr("heads", 0)
+    width = call.cols("q")
+    q_rows = call.attr("q_rows", 0)
+    lanes = call.attr("lanes", 0)
+    if heads <= 0 or width <= 0 or width % heads != 0 or q_rows <= 0 or lanes <= 0:
+        return None
+    head_dim = width // heads
+    if head_dim % 32 != 0 or head_dim > 256:
+        return None
+    for slot in ["k", "v", "o"]:
+        if call.cols(slot) != width or call.rows(slot) != q_rows:
+            return None
+    if call.cols("rel_k") != width or call.rows("rel_k") != width:
+        return None
+    # The farthest a key lies from its query: a clip's rows, at most the
+    # fire's; by chunks, the query's chunk and the `left` chunks before it.
+    chunk = call.attr("chunk", 0)
+    left = call.attr("left", 0)
+    reach = q_rows
+    if chunk > 0 and chunk * (left + 1) < reach:
+        reach = chunk * (left + 1)
+    span = 2 * reach - 1
+    table_bytes = (span * width * 4 + 15) // 16 * 16
+    base = call.attr("base", 10000.0)
+    if base <= 1.0:
+        return None
+    scale_log2 = call.attr("sm_scale", 0.0) * 1.4426950408889634
+    p_pe = launch(
+        source = "rocm/attn/rel_pos.hip",
+        entry = "::pie::attn::rel_pos::sinusoids",
+        grid = [span, 1, 1],
+        block = [128, 1, 1],
+        args = [SCRATCH, i32_val(span), i32_val(width), f32_val(base)],
+    )
+    p_proj = launch(
+        source = "rocm/attn/rel_pos.hip",
+        entry = "::pie::attn::rel_pos::project",
+        grid = [_cdiv(span, 64), _cdiv(width, 64), 1],
+        block = [256, 1, 1],
+        args = [SCRATCH, IN("rel_k", offset = False), SCRATCH_AT(table_bytes), i32_val(span), i32_val(width)],
+    )
+    p_attn = launch(
+        source = "rocm/attn/rel_pos.hip",
+        entry = "::pie::attn::rel_pos::attention<{}>".format(head_dim),
+        grid = [_cdiv(q_rows, 4), heads, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("q", offset = False),
+            IN("k", offset = False),
+            IN("v", offset = False),
+            IN("grid", offset = False),
+            IN("bias_u", offset = False),
+            IN("bias_v", offset = False),
+            SCRATCH_AT(table_bytes),
+            OUT("o", offset = False),
+            i32_val(lanes),
+            i32_val(q_rows),
+            i32_val(reach),
+            i32_val(heads),
+            i32_val(chunk),
+            i32_val(left),
+            GRID_BASE(0),
+            f32_val(scale_log2),
+        ],
+    )
+    return plan(passes = [p_pe, p_proj, p_attn], scratch_bytes = 2 * table_bytes)
+
+kernel(
+    "attn.rel_pos",
+    target = "rocm",
+    stage = "pre",
+    ins = ["q", "k", "v", "grid", "rel_k", "bias_u", "bias_v"],
+    outs = ["o"],
+    attrs = ["heads", "sm_scale", "base", "chunk", "left", "q_rows", "lanes"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _rocm_rel_pos_attn),
     ],
 )
 

@@ -120,6 +120,8 @@ fn a_tiled_decode_states_its_tile() {
         ("krea2-bf16-kv-bf16", 32 * 32),
         ("z_image-bf16-kv-bf16", 128 * 128),
         ("wan2-bf16-kv-bf16", 32 * 32),
+        // (a run of 7 latent frames of a 256-pixel tile, 16 pixels a latent)
+        ("minimax_h3-bf16-kv-bf16", 7 * 16 * 16),
     ] {
         let classes = needs(name);
         let tiles: Vec<u64> = (classes.iter())
@@ -158,7 +160,7 @@ fn silent_voxel_inputs(trace: &poem_ir::Trace) -> Vec<String> {
 /// Families whose programs still read a voxel input stating nothing: each
 /// branch stating one takes it off. A family not listed reads none, and a
 /// listed one still does.
-const SILENT: &[&str] = &["flux3", "minimax_h3"];
+const SILENT: &[&str] = &["flux3"];
 
 /// Every voxel input a program reads states the most a lane reads of it,
 /// or that its release states none (`rows = unbounded()`): none is bound
@@ -325,6 +327,30 @@ fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
         }
     }
     found
+}
+
+/// MiniMax H3's decode reads, a lane, the latents of the largest clip its
+/// release generates, 15 s (345 frames, 102 latent frames) on its 768x1344
+/// canvas of 48x84 latents, a run of one tile a fire; its denoiser, which
+/// attends their patches (and its frames'), reads them a token at a time, 2x2 a patch.
+#[test]
+fn a_clip_decode_reads_its_largest_clip_a_run_a_fire() {
+    let classes = needs("minimax_h3-bf16-kv-bf16");
+    let of = |input: &str| -> Vec<VoxelNeed> {
+        (classes.iter())
+            .filter(|(at, _)| at == input)
+            .filter_map(|(_, need)| *need)
+            .collect()
+    };
+    let latents = of("latents");
+    assert!(
+        latents.contains(&VoxelNeed::Tiled {
+            most: 102 * 48 * 84,
+            tile: 7 * 16 * 16,
+        }),
+        "{classes:?}"
+    );
+    assert!(latents.contains(&VoxelNeed::PerToken(4, 1)), "{classes:?}");
 }
 
 /// A clip model's VAE reads, a lane, the latents and pixels of the largest

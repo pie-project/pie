@@ -105,12 +105,11 @@ fn depth_anything2_reads_each_patch_at_its_own_position() {
     // a non-square grid, fewer patches than the table holds, and a wider one
     for (gh, gw) in [(2, 5), (4, 8)] {
         let (got, want) = (patches(&trace, gh, gw), release(gh, gw));
-        let worst = (got.iter().zip(&want))
-            .map(|(a, b)| (a - b).abs() / b.abs().max(1.0))
-            .fold(0f32, f32::max);
-        assert!(
-            worst <= 1.0 / 128.0,
-            "{gh} x {gw}: a patch {worst} from its row and column's resized position"
-        );
+        for (at, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (got - want).abs() <= want.abs().max(1.0) / 128.0,
+                "{gh} x {gw}: value {at} is {got}, its row and column's resized position {want}"
+            );
+        }
     }
 }

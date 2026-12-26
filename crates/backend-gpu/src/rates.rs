@@ -3470,11 +3470,22 @@ fn attention<B: Serve, T: Tactics + ?Sized>(
         next.set(next.get() + 1);
         if tiled {
             crate::kernels_slang::attn::sdpa::prefill(
-                sink, tactic, q, &tables, pool, None, s.head_dim, scale, o, None,
+                sink,
+                tactic,
+                q,
+                &tables,
+                pool,
+                None,
+                crate::kernels_slang::attn::sdpa::Reach::Causal,
+                None,
+                s.head_dim,
+                scale,
+                o,
+                None,
             )
         } else {
             crate::kernels_slang::attn::sdpa::decode(
-                sink, tactic, q, &tables, pool, None, s.head_dim, scale, o, None, None,
+                sink, tactic, q, &tables, pool, None, None, s.head_dim, scale, o, None, None,
             )
         }
         .map_err(fault("rates: attention"))
@@ -3553,6 +3564,7 @@ fn scan<B: Serve>(
             raw,
             csr,
             weight,
+            None,
             conv_state,
             s.conv_width,
             1,
@@ -3572,6 +3584,7 @@ fn scan<B: Serve>(
             s.v_heads,
             s.k_dim,
             s.v_dim,
+            1,
             y,
             crate::kernels_slang::ssm::RowSpan::whole(qkv),
         )

@@ -448,6 +448,7 @@ mod tests {
 
     fn request(max_tokens: usize, draft_length: usize) -> Input {
         Input {
+            format: None,
             prompt: String::new(),
             prompt_tokens: None,
             max_tokens,

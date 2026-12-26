@@ -1,14 +1,38 @@
 //! A transcript as OpenAI answers it, in each `response_format`, and the
 //! events of a streamed one.
 //!
-//! A transcript is one segment spanning the clip, so `srt`, `vtt` and
-//! `verbose_json` carry one cue: what is known, never an invented split.
+//! `srt`, `vtt` and `verbose_json` carry a cue for each segment the model
+//! timed. The transcript of one that times none is one segment spanning the
+//! clip: what is known, never an invented split.
 //! `verbose_json` times each word too where it is asked and the model does
 //! ([`crate::align`]).
 
 use crate::align::Word;
 use crate::request::{Format, Task};
 use serde_json::json;
+
+/// A run of a transcript, the seconds of the clip it is spoken from and to,
+/// and how the model wrote it, where it says.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Segment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub tokens: Vec<u32>,
+    /// The second its window opens at.
+    pub seek: f64,
+    pub temperature: f32,
+    pub written: Option<Written>,
+}
+
+/// How likely and how repetitive a window's transcript is, and how likely
+/// the window is to hold no speech.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Written {
+    pub avg_logprob: f64,
+    pub compression_ratio: f64,
+    pub no_speech_prob: f64,
+}
 
 /// What the model heard.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -26,6 +50,43 @@ pub struct Transcript {
     pub segments: bool,
     /// Its words' times, where they are asked.
     pub words: Option<Vec<Word>>,
+    /// The segments the model timed.
+    pub cues: Vec<Segment>,
+}
+
+impl Transcript {
+    /// Its segments: those the model timed, else one spanning the clip.
+    fn segments(&self) -> Vec<Segment> {
+        if !self.cues.is_empty() || self.text.trim().is_empty() {
+            return self.cues.clone();
+        }
+        vec![Segment {
+            end: self.duration,
+            text: self.text.clone(),
+            tokens: self.tokens.clone(),
+            temperature: self.temperature,
+            ..Segment::default()
+        }]
+    }
+
+    /// Its cues as a subtitle file writes them, `numbered` or not, the
+    /// fraction of a second past `sep`.
+    fn subtitles(&self, sep: char, numbered: bool) -> String {
+        let mut out = String::new();
+        for (i, cue) in self.segments().iter().enumerate() {
+            if numbered {
+                out.push_str(&format!("{}\n", i + 1));
+            }
+            out.push_str(&format!(
+                "{} --> {}\n{}\n\n",
+                timestamp(cue.start, sep),
+                timestamp(cue.end, sep),
+                // An arrow in the text would read as a cue's times.
+                cue.text.trim().replace("-->", "->"),
+            ));
+        }
+        out
+    }
 }
 
 /// `seconds` as `HH:MM:SS<sep>mmm`.
@@ -54,47 +115,15 @@ pub fn body(task: Task, format: Format, t: &Transcript) -> (&'static str, Vec<u8
             "text/plain; charset=utf-8",
             format!("{text}\n").into_bytes(),
         ),
-        Format::Srt => (
-            "application/x-subrip",
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                format!(
-                    "1\n{} --> {}\n{text}\n\n",
-                    timestamp(0.0, ','),
-                    timestamp(t.duration, ',')
-                )
-                .into_bytes()
-            },
+        Format::Srt => ("application/x-subrip", t.subtitles(',', true).into_bytes()),
+        Format::Vtt => (
+            "text/vtt; charset=utf-8",
+            format!("WEBVTT\n\n{}", t.subtitles('.', false)).into_bytes(),
         ),
-        Format::Vtt => {
-            let mut out = String::from("WEBVTT\n\n");
-            if !text.is_empty() {
-                out.push_str(&format!(
-                    "{} --> {}\n{text}\n\n",
-                    timestamp(0.0, '.'),
-                    timestamp(t.duration, '.')
-                ));
-            }
-            ("text/vtt; charset=utf-8", out.into_bytes())
-        }
         Format::VerboseJson => {
             let language = match task {
                 Task::Translate => Some("english".to_string()),
                 Task::Transcribe => t.language.as_ref().map(|l| l.to_lowercase()),
-            };
-            let segments = if text.is_empty() {
-                vec![]
-            } else {
-                vec![json!({
-                    "id": 0,
-                    "seek": 0,
-                    "start": 0.0,
-                    "end": t.duration,
-                    "text": text,
-                    "tokens": t.tokens,
-                    "temperature": t.temperature,
-                })]
             };
             let mut body = json!({
                 "task": task.name(),
@@ -102,9 +131,9 @@ pub fn body(task: Task, format: Format, t: &Transcript) -> (&'static str, Vec<u8
                 "duration": t.duration,
                 "text": text,
             });
+            // Whole hundredths of a second: past them is float noise.
+            let hundredths = |s: f64| (s * 100.0).round() / 100.0;
             if let Some(words) = &t.words {
-                // Whole hundredths of a second: past them is float noise.
-                let hundredths = |s: f64| (s * 100.0).round() / 100.0;
                 body["words"] = (words.iter())
                     .map(|w| {
                         json!({
@@ -116,7 +145,25 @@ pub fn body(task: Task, format: Format, t: &Transcript) -> (&'static str, Vec<u8
                     .collect();
             }
             if t.segments {
-                body["segments"] = segments.into();
+                body["segments"] = (t.segments().iter().enumerate())
+                    .map(|(id, cue)| {
+                        let mut segment = json!({
+                            "id": id,
+                            "seek": (cue.seek * 100.0).round() as u64,
+                            "start": hundredths(cue.start),
+                            "end": hundredths(cue.end),
+                            "text": cue.text.trim(),
+                            "tokens": cue.tokens,
+                            "temperature": cue.temperature,
+                        });
+                        if let Some(w) = &cue.written {
+                            segment["avg_logprob"] = w.avg_logprob.into();
+                            segment["compression_ratio"] = w.compression_ratio.into();
+                            segment["no_speech_prob"] = w.no_speech_prob.into();
+                        }
+                        segment
+                    })
+                    .collect();
             }
             body["usage"] = usage(t);
             ("application/json", body.to_string().into_bytes())
@@ -225,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn subtitles_carry_one_cue_spanning_the_clip() {
+    fn subtitles_carry_the_models_cues_or_one_spanning_the_clip() {
         assert_eq!(
             text(Format::Srt),
             "1\n00:00:00,000 --> 01:02:05,500\nHello there.\n\n"
@@ -233,6 +280,22 @@ mod tests {
         assert_eq!(
             text(Format::Vtt),
             "WEBVTT\n\n00:00:00.000 --> 01:02:05.500\nHello there.\n\n"
+        );
+        // A model that times its segments has a cue each.
+        let cue = |start, end, text: &str| Segment {
+            start,
+            end,
+            text: text.into(),
+            ..Segment::default()
+        };
+        let timed = Transcript {
+            cues: vec![cue(0.0, 2.5, " Hello there."), cue(2.5, 4.0, " a --> b")],
+            ..heard()
+        };
+        assert_eq!(
+            body(Task::Transcribe, Format::Srt, &timed).1,
+            b"1\n00:00:00,000 --> 00:00:02,500\nHello there.\n\n\
+              2\n00:00:02,500 --> 00:00:04,000\na -> b\n\n"
         );
         let silent = Transcript::default();
         assert_eq!(body(Task::Transcribe, Format::Srt, &silent).1, b"");

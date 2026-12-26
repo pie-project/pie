@@ -398,7 +398,9 @@ enum Reads {
 /// recurrences and the lone convs (`poem_compiler::rs::buffered_convs`,
 /// `Feeds::Alone`, Qwen4's PLE conv) in node order. A recurrence buffers its
 /// conv's rows and the planes it reads beside them; a lone conv its own
-/// input. A layer's prompt and step forms pair in that order, at one width.
+/// input. A layer's prompt and step forms pair in that order, at one width,
+/// and several recurrences of one state (a trunk run by several readings)
+/// are one layer, the first's.
 /// Each n-gram window's ids follow them, an i32 a row (two elements).
 pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)>> {
     {
@@ -419,8 +421,47 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
         // The elements a token of each layer, prompt forms and step forms.
         let mut widths: Vec<u64> = Vec::new();
         let mut decode_widths: Vec<u64> = Vec::new();
-        let mut layers = 0u32;
-        let mut decode_layers = 0u32;
+        // The layer of each state, its prompt forms' and its step forms'.
+        let mut layer_of: [HashMap<u32, u32>; 2] = Default::default();
+        let state_of = |node: &poem_ir::Node| {
+            let (Operation::Ssm(Ssm::GatedDelta { state, .. })
+            | Operation::Ssm(Ssm::Kda { state, .. })
+            | Operation::Ssm(Ssm::Mamba2 { state, .. })
+            | Operation::Ssm(Ssm::CausalConv1d { state, .. })) = &node.op
+            else {
+                return None;
+            };
+            match trace.values.get(state.0 as usize).map(|v| &v.def) {
+                Some(Def::Cache(row)) => Some(*row),
+                _ => None,
+            }
+        };
+        // The layer `node` buffers `width` elements a token in.
+        let mut layer = |node: &poem_ir::Node, chunked: bool, width: u64| -> Result<u32> {
+            let widths = if chunked {
+                &mut widths
+            } else {
+                &mut decode_widths
+            };
+            let next = u32::try_from(widths.len()).unwrap_or(u32::MAX);
+            let layer = match state_of(node) {
+                Some(row) => *layer_of[usize::from(chunked)].entry(row).or_insert(next),
+                None => next,
+            };
+            match widths.get(layer as usize) {
+                None => widths.push(width),
+                Some(&held) if held == width => {}
+                Some(held) => {
+                    return Err(Fault::Unbound {
+                        what: format!(
+                            "a recurrent state one reading buffers {held} elements a token of \
+                             and another {width}: its rows are one run"
+                        ),
+                    });
+                }
+            }
+            Ok(layer)
+        };
         // CUDA replays Mamba-2, so a conv feeding its scan is buffered.
         let lone: HashMap<usize, (ValueId, bool)> = poem_compiler::rs::buffered_convs(trace, true)
             .filter(|conv| conv.feeds == poem_compiler::rs::Feeds::Alone)
@@ -430,7 +471,7 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
             if let Some(&(x, chunked)) = lone.get(&at) {
                 let width =
                     width_of(trace, x).ok_or_else(|| unsized_plane("a lone conv's rows", x))?;
-                let layer = if chunked { layers } else { decode_layers };
+                let layer = layer(node, chunked, width)?;
                 planes.insert(
                     x.0,
                     Plane {
@@ -439,13 +480,6 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                         width,
                     },
                 );
-                if chunked {
-                    widths.push(width);
-                    layers += 1;
-                } else {
-                    decode_widths.push(width);
-                    decode_layers += 1;
-                }
                 continue;
             }
             let chunked = !poem_compiler::regime::is_step_arm(trace, node);
@@ -616,20 +650,13 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                 );
             }
             let page = u64::from(paging);
-            let layer = if chunked { layers } else { decode_layers };
-            let mut here = 0u64;
-            for (what, id, _) in core::iter::once(("the conv's rows", x, None)).chain(others) {
-                let width = width_of(trace, id).ok_or_else(|| unsized_plane(what, id))?;
-                planes.insert(
-                    id.0,
-                    Plane {
-                        layer,
-                        at: page * here,
-                        width,
-                    },
-                );
-                here += width;
-            }
+            let read = core::iter::once(("the conv's rows", x, None))
+                .chain(others)
+                .map(|(what, id, _)| {
+                    let width = width_of(trace, id).ok_or_else(|| unsized_plane(what, id))?;
+                    Ok((id, width))
+                })
+                .collect::<Result<Vec<_>>>()?;
             // The keys and corrected values after them (a Mamba-2 layer's
             // `x | B`), as the recipe's rs row lays them (`rs_corrected`):
             // with the conv output they are read from, the channel they
@@ -649,6 +676,22 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                 } => (mixed, width, Some((y, width)), width),
                 Reads::Mamba2 { xbc, xb, .. } => (xbc, xb, None, 0),
             };
+            let whole = read.iter().map(|(_, width)| width).sum::<u64>()
+                + keys
+                + values.map_or(0, |(_, values)| 2 * values);
+            let layer = layer(node, chunked, whole)?;
+            let mut here = 0u64;
+            for (id, width) in read {
+                planes.insert(
+                    id.0,
+                    Plane {
+                        layer,
+                        at: page * here,
+                        width,
+                    },
+                );
+                here += width;
+            }
             let k = Plane {
                 layer,
                 at: page * here,
@@ -662,18 +705,10 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                     at: page * here,
                     width: 2 * values,
                 };
-                here += 2 * values;
                 corrected.insert(y.0, Corrected { k, u });
             }
-            if chunked {
-                widths.push(here);
-                layers += 1;
-            } else {
-                decode_widths.push(here);
-                decode_layers += 1;
-            }
         }
-        if decode_layers != 0 && decode_widths != widths {
+        if !decode_widths.is_empty() && decode_widths != widths {
             return Err(Fault::Unbound {
                 what: format!(
                     "the plan's step forms buffer {decode_widths:?} elements a token, layer by \

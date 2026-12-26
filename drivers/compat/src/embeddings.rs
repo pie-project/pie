@@ -13,6 +13,12 @@
 //! ahead of each text input (an embedder's instruction, `"query: "` or
 //! `"Instruct: …\nQuery:"`): the instruction comes from the request, never
 //! from the model's name.
+//!
+//! It may also name `outputs` a text has beside its vector, of a model that
+//! writes them: `"lexical_weights"`, how much each token of the text counts in
+//! a lexical match (`[{"id": …, "token": …, "weight": …}]`, in the text's
+//! order), and `"colbert"`, a vector for each of its tokens, written as
+//! `encoding_format` says. Each comes under its name beside `embedding`.
 
 use serde_json::{Map, Value, json};
 
@@ -37,12 +43,70 @@ pub enum Encoding {
     Base64,
 }
 
+/// What a request may ask of a text beside its vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Output {
+    /// A weight a token.
+    Lexical,
+    /// A vector a token.
+    Colbert,
+}
+
+impl Output {
+    pub const ALL: [Output; 2] = [Output::Lexical, Output::Colbert];
+
+    /// Its name in a request, a reply and a model's outputs.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Output::Lexical => "lexical_weights",
+            Output::Colbert => "colbert",
+        }
+    }
+}
+
+/// One token of a text's lexical weights: its id, its text and its weight.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lexical {
+    pub id: u32,
+    pub token: String,
+    pub weight: f32,
+}
+
+/// What an input's reply holds beside its vector: what the request asked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Beside {
+    pub lexical: Option<Vec<Lexical>>,
+    pub colbert: Option<Vec<Vec<f32>>>,
+}
+
+/// The lexical weights of a text of tokens `ids` weighing `weights`: each
+/// token's largest, where it is above 0, in the order it first counts; the
+/// ids `unread` (the ones a text is wrapped in or padded with, and the
+/// unknown one) weigh nothing.
+#[must_use]
+pub fn lexical(ids: &[u32], weights: &[f32], unread: &[u32]) -> Vec<(u32, f32)> {
+    let mut out: Vec<(u32, f32)> = Vec::new();
+    for (&id, &weight) in ids.iter().zip(weights) {
+        if weight.is_nan() || weight <= 0.0 || unread.contains(&id) {
+            continue;
+        }
+        match out.iter_mut().find(|(held, _)| *held == id) {
+            Some((_, held)) => *held = held.max(weight),
+            None => out.push((id, weight)),
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EmbeddingRequest {
     pub inputs: Vec<Input>,
     pub encoding: Encoding,
     pub dimensions: Option<u32>,
     pub prefix: Option<String>,
+    /// What each text has beside its vector, each once.
+    pub outputs: Vec<Output>,
 }
 
 fn invalid(message: impl Into<String>, param: &str) -> ApiError {
@@ -140,12 +204,31 @@ pub fn parse(body: &Value) -> Result<EmbeddingRequest, ApiError> {
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return Err(invalid("`prefix` must be a string", "prefix")),
     };
+    let mut outputs = match body.get("outputs") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(names)) => names.iter().map(output).collect::<Result<_, _>>()?,
+        Some(name) => vec![output(name)?],
+    };
+    outputs.sort_unstable();
+    outputs.dedup();
     Ok(EmbeddingRequest {
         inputs,
         encoding,
         dimensions,
         prefix,
+        outputs,
     })
+}
+
+fn output(name: &Value) -> Result<Output, ApiError> {
+    (Output::ALL.into_iter())
+        .find(|output| name == output.name())
+        .ok_or_else(|| {
+            invalid(
+                format!("`outputs` names `lexical_weights` and `colbert`, not {name}"),
+                "outputs",
+            )
+        })
 }
 
 /// The widths under its own a model trained its vectors to be cut to.
@@ -226,20 +309,45 @@ pub fn input_fits(index: usize, len: u32, seat: u32) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The reply: each vector at its input's index, and the tokens they took.
-pub fn body(model: &str, vectors: &[Vec<f32>], encoding: Encoding, tokens: u64) -> String {
+/// `v` as `encoding` writes a vector.
+fn written(v: &[f32], encoding: Encoding) -> Value {
+    match encoding {
+        Encoding::Float => json!(v),
+        Encoding::Base64 => {
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            Value::String(to_base64(&bytes))
+        }
+    }
+}
+
+/// The reply: each input's vector and what it has beside it, at the input's
+/// index, and the tokens they took.
+pub fn body(
+    model: &str,
+    vectors: &[(Vec<f32>, Beside)],
+    encoding: Encoding,
+    tokens: u64,
+) -> String {
     let data: Vec<Value> = vectors
         .iter()
         .enumerate()
-        .map(|(index, v)| {
-            let embedding = match encoding {
-                Encoding::Float => json!(v),
-                Encoding::Base64 => {
-                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    Value::String(to_base64(&bytes))
-                }
-            };
-            json!({"object": "embedding", "index": index, "embedding": embedding})
+        .map(|(index, (v, beside))| {
+            let mut one = Map::new();
+            one.insert("object".into(), json!("embedding"));
+            one.insert("index".into(), json!(index));
+            one.insert("embedding".into(), written(v, encoding));
+            if let Some(weights) = &beside.lexical {
+                let weights: Vec<Value> = weights
+                    .iter()
+                    .map(|w| json!({"id": w.id, "token": w.token, "weight": w.weight}))
+                    .collect();
+                one.insert(Output::Lexical.name().into(), Value::Array(weights));
+            }
+            if let Some(rows) = &beside.colbert {
+                let rows: Vec<Value> = rows.iter().map(|row| written(row, encoding)).collect();
+                one.insert(Output::Colbert.name().into(), Value::Array(rows));
+            }
+            Value::Object(one)
         })
         .collect();
     let mut out = Map::new();
@@ -272,6 +380,7 @@ mod tests {
             json!({"input": "x", "encoding_format": "f16"}),
             json!({"input": "x", "dimensions": 0}),
             json!({"input": "x", "prefix": 3}),
+            json!({"input": "x", "outputs": ["sparse"]}),
         ] {
             let e = parse(&body).unwrap_err();
             assert_eq!(e.status, 400, "{body}");
@@ -279,6 +388,13 @@ mod tests {
         assert!(parse(&json!({"input": vec!["a"; MAX_INPUTS + 1]})).is_err());
         assert_eq!(input_fits(2, 513, 512).unwrap_err().status, 400);
         assert!(input_fits(0, 513, 0).is_ok());
+    }
+
+    #[test]
+    fn a_token_weighs_its_most_and_what_wraps_a_text_nothing() {
+        let ids = [0, 7, 9, 7, 3, 8, 2];
+        let weights = [0.9, 0.2, 0.0, 0.5, 0.7, 0.1, 0.9];
+        assert_eq!(lexical(&ids, &weights, &[0, 2, 3]), [(7, 0.5), (8, 0.1)]);
     }
 
     #[test]

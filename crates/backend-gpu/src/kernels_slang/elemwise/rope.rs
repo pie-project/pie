@@ -785,6 +785,9 @@ pub enum RopeForm {
     Split,
     /// Axes cycling over every head's rotated channels after a centred pad.
     SplitLadder,
+    /// Adjacent channels, channel `k` of an axis at the angle of `k` modulo
+    /// half the axis's block.
+    InterleavedTiled,
 }
 
 impl RopeForm {
@@ -794,6 +797,7 @@ impl RopeForm {
             Self::Neox => 1,
             Self::Split => 2,
             Self::SplitLadder => 3,
+            Self::InterleavedTiled => 4,
         }
     }
 }

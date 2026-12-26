@@ -194,6 +194,11 @@ export function maxPassClips(): number {
   return _model.maxPassClips();
 }
 
+/** The voxel rows one pass of lanes of these `[name, value]` switches binds, across all its clips; 0 for a lane that reads none. */
+export function maxPassVoxels(switches: Array<[string, string]>): number {
+  return _model.maxPassVoxels(switches);
+}
+
 export type {
   InputAxis,
   InputDecl,

@@ -258,7 +258,7 @@ impl Guests {
         self,
         seat: &crate::device::Buffer,
         layout: &[backend_gpu::serve::ReadSpan],
-        pixels: Option<&crate::landing::Pixels>,
+        pixels: &[crate::landing::Pixels],
     ) -> Vec<Job> {
         let Guests {
             device,
@@ -285,8 +285,8 @@ impl Guests {
                                 .collect()
                         })
                         .collect();
-                    let pixels: Option<crate::landing::Pixels> =
-                        pixels.map(|(plane, output, dtype, all)| {
+                    let pixels: Vec<crate::landing::Pixels> = (pixels.iter())
+                        .map(|(plane, output, dtype, all)| {
                             let at = lane as usize;
                             let mine = all.get(at..(at + lanes).min(all.len()));
                             (
@@ -295,7 +295,8 @@ impl Guests {
                                 *dtype,
                                 mine.unwrap_or(&[]).to_vec(),
                             )
-                        });
+                        })
+                        .collect();
                     let seat = seat.clone();
                     let device = device.clone();
                     let widen = Arc::clone(&widen);
@@ -319,10 +320,12 @@ impl Guests {
                                         dtype: span.dtype,
                                     })
                                     .collect();
-                                if let Some((plane, output, dtype, spans)) = pixels.as_ref()
-                                    && let Some(&(at, width)) = spans.get(k)
-                                    && width > 0
-                                {
+                                for (plane, output, dtype, spans) in &pixels {
+                                    let Some(&(at, width)) =
+                                        spans.get(k).filter(|(_, width)| *width > 0)
+                                    else {
+                                        continue;
+                                    };
                                     seats.push(crate::guest::run::Readout {
                                         output,
                                         seat: plane,
@@ -1332,6 +1335,17 @@ impl Plane {
             })
     }
 
+    /// Waits until `instance`'s passes in the air have run, landed or
+    /// faulted (each lets its gate go as its frame's guests finish); an
+    /// instance closed meanwhile has none left to wait for.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn settle(&self, instance: InstanceId) -> Result<(), Refusal> {
+        match self.instances.get(&instance) {
+            Some(seat) => seat.gate.settle(instance),
+            None => Ok(()),
+        }
+    }
+
     /// The device cell holding lane `lane_at`'s one token, where the device
     /// keeps the instance's `embed_tokens` cell.
     #[cfg(feature = "wgpu")]
@@ -1511,16 +1525,16 @@ impl Plane {
             })?;
             let stride = backend_gpu::guest::session::step_stride(place.device.table_align());
             if let Some(library) = &self.library {
-                let room = library.outbox_bytes();
                 let reads = crate::guest::session::stage_read_bytes(&plan.package)
                     .map_err(|why| Refusal::Program(format!("program {}: {why}", program.0)))?;
                 for (stage, bytes) in reads.into_iter().enumerate() {
-                    if bytes > room {
-                        return Err(Refusal::Program(format!(
-                            "program {} stage {stage} reads back {bytes} bytes (its status and                              puts), past the {room} a guest thread's readback buffer holds",
+                    (library.outboxes().make_room(place.device, bytes)).map_err(|why| {
+                        Refusal::Program(format!(
+                            "program {} stage {stage} reads back {bytes} bytes (its status and \
+                             puts): {why}",
                             program.0
-                        )));
-                    }
+                        ))
+                    })?;
                 }
             }
             backend_gpu::guest::session::instance_table_sizes(
@@ -1828,8 +1842,8 @@ impl backend_gpu::program::Programs<crate::device::Api> for Plane {
         #[cfg(feature = "wgpu")]
         {
             // A frame's passes read back through a readback buffer of the
-            // shelf's, a chunk each (a program whose stage reads back more is
-            // refused at registration). The buffers, and the widen's table,
+            // shelf's, a chunk each (a program whose stage reads back more has
+            // one made at registration). The buffers, and the widen's table,
             // are the shelf's: reserved before the pool was sized.
             let (outboxes, table) = &place.shelf.guest;
             tracing::info!("after load phases: the guest library builds");

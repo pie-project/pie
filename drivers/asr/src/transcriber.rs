@@ -18,6 +18,7 @@
 //! short last chunk as a clip of its own; the windows likewise.
 
 use crate::format::unsent;
+use crate::request::Task;
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, one};
 use inferlet::media::Audio;
@@ -125,12 +126,27 @@ impl Transcriber {
 
     /// Whether the model times its transcripts' words.
     pub fn times_words(&self) -> bool {
-        matches!(self, Transcriber::Attended(a) if a.times_words())
+        match self {
+            Transcriber::Attended(a) => a.times_words(),
+            Transcriber::Ctc(_) | Transcriber::Transducer(_) => true,
+            Transcriber::Spliced(_) => false,
+        }
+    }
+
+    /// Whether the model writes English of speech in another language.
+    pub fn translates(&self) -> bool {
+        matches!(self, Transcriber::Attended(a) if a.translates())
+    }
+
+    /// Whether one [`transcribe`](Self::transcribe) hears all of a clip,
+    /// however long: a model timing its segments moves on by them.
+    pub fn follows(&self, wanted: Wanted<'_>) -> bool {
+        matches!(self, Transcriber::Attended(a) if a.follows(wanted))
     }
 
     /// The transcript of `clip`, as [`Spliced::transcribe`] writes it; a
-    /// decoder over memory reads no `context`, and a CTC head or a
-    /// transducer takes each step's best.
+    /// decoder over memory reads `context` where its prompt has a place for
+    /// it, and a CTC head or a transducer takes each step's best.
     pub async fn transcribe(
         &self,
         clip: &Audio,
@@ -146,7 +162,7 @@ impl Transcriber {
                     .await
             }
             Transcriber::Attended(a) => {
-                a.transcribe(clip, language, wanted, sampling, on_text)
+                a.transcribe(clip, language, context, wanted, sampling, on_text)
                     .await
             }
             Transcriber::Ctc(c) => c.transcribe(clip, on_text).await,
@@ -369,12 +385,15 @@ pub fn pass_chunks(
 }
 
 /// What the model heard: its language and transcript, and their tokens.
+#[derive(Clone, Debug, Default)]
 pub struct Heard {
     pub language: Option<String>,
     pub text: String,
     pub tokens: Vec<u32>,
     /// When each word is spoken, where it was asked ([`Wanted::words`]).
     pub words: Vec<crate::align::Word>,
+    /// Its segments, where the model times them.
+    pub segments: Vec<crate::format::Segment>,
     /// Whether a pass stopped for want of room ([`capped`]), not at its
     /// end: its transcript may stop short of its audio.
     pub capped: bool,
@@ -595,8 +614,8 @@ impl Spliced {
             language,
             text,
             tokens,
-            words: Vec::new(),
             capped,
+            ..Heard::default()
         })
     }
 }
@@ -608,6 +627,10 @@ pub struct Wanted<'a> {
     pub mode: Option<&'a str>,
     /// Whether its words are timed.
     pub words: bool,
+    /// Whether its segments are.
+    pub segments: bool,
+    /// What the clip is written as.
+    pub task: Task,
 }
 
 /// How the transcript's tokens are drawn.

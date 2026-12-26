@@ -6,6 +6,7 @@
 //! (FOLLOWUPS F65). Skipped without a PJRT plugin.
 
 use crate::common_llm::{Model, Refs, Seq, tokens};
+use poem_compiler::testing;
 
 const PROMPT: usize = 24;
 const LANES: u32 = 4;
@@ -60,11 +61,7 @@ fn answers_alone(name: &str) {
         for l in 0..LANES as usize {
             let lane = alone[l].lane(&model, &mut refs, vec![token(l)]);
             let by_itself = model.fire(vec![lane]);
-            let apart = by_itself[0]
-                .iter()
-                .zip(&together[l])
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
+            let apart = testing::worst(&by_itself[0], &together[l]);
             worst = worst.max(apart);
             assert!(
                 agrees(&by_itself[0], &together[l]),

@@ -128,8 +128,17 @@ PIE_POOL_VIEW_RO(key_pages, uint, params.k_origin)
 [[vk::binding(4)]] StructuredBuffer<uint> page_indptr;
 [[vk::binding(5)]] RWStructuredBuffer<uint> o;
 // The state planes, rows of the list slots they describe, in the chunk
-// pool's segments (as `PIE_STATE_WRITE` lays them).
-PIE_POOL_SEGMENTS(StructuredBuffer, uint, 6)
+// pool's segments (as `PIE_STATE_WRITE` lays them). Beside a windowed kv row
+// (`PIE_RING`) they lie as its rows do (`attn/sdpa.slang`'s `ring_lanes`):
+// a lane's folded rows in the ring in its record, the rest in its buffer's
+// slots and the fire's.
+#if defined(PIE_RING)
+[[vk::binding(6)]] StructuredBuffer<int> ring_lanes;
+#define PIE_STATE_AT 7
+#else
+#define PIE_STATE_AT 6
+#endif
+PIE_POOL_SEGMENTS(StructuredBuffer, uint, PIE_STATE_AT)
 
 struct Params {
     uint seg_words;
@@ -143,13 +152,22 @@ struct Params {
     int has_ape;
     int state_pitch;
     int rows;
+#if defined(PIE_RING)
+    uint ring_rows;
+    uint ring_piece;
+    uint ring_piece_score;
+    uint pieces;
+    uint ring_kv;
+    uint ring_score;
+    uint slot_stride;
+#endif
 };
-PIE_PARAMS_FIRED(10, Params, params);
+PIE_PARAMS_FIRED((PIE_STATE_AT + 4), Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 
-// The bf16 element `e` of the plane from word `origin` on.
-float state_at(uint origin, uint e) {
-    uint word = pie_pool_get(origin + (e >> 1));
+// The bf16 element `e` of the state row from word `row` on.
+float state_at(uint row, uint e) {
+    uint word = pie_pool_get(row + (e >> 1));
     return bf16_to_f32((e & 1u) != 0u ? (word >> 16) : (word & 0xffffu));
 }
 #else
@@ -168,6 +186,7 @@ struct Params {
     int head_dim;
     int page_size;
     int rows;
+    int pack;
 };
 PIE_PARAMS_FIRED(9, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -176,20 +195,68 @@ PIE_POOL_VIEW(comp_kv_pages, uint, params.k_origin)
 #endif
 
 #if defined(PIE_BLOCK_MEAN) || defined(PIE_STORE)
+// The positions a row of the pool stands for: the mean's keys lie one a
+// position, the entries a store packs one every `pack`.
+#if defined(PIE_STORE)
+#define PACK params.pack
+#else
+#define PACK 1
+#endif
 // The bf16 element position `pos` of request `req`'s `width`-wide pool row
 // starts at: its page, `page_stride` words a page, then the row in it.
 uint pool_row(int req, int pos, uint width) {
     uint page = page_indices[page_indptr[uint(req)] + uint(pos / params.page_size)];
-    return page * (2u * params.page_stride) + uint(pos % params.page_size) * width;
+    return page * (2u * params.page_stride) + uint(pos % params.page_size / PACK) * width;
 }
 #endif
 
 #if defined(PIE_GATHER)
-// The bf16 element position `pos` of request `req`'s state row starts at in
-// a state plane: its page, `page_stride` words a page, then the row in it.
-uint state_row(int req, int pos) {
+// The words request `req`'s projection and score rows start at, the row
+// `back` behind its row `bpos`: the row's page, `page_stride` words a page,
+// then the row in it. False where the request has no such row.
+bool state_row(int req, int bpos, int back, out uint kv, out uint score) {
+    int pos = bpos - back;
+    uint row_words = uint(params.state_pitch) >> 1;
+    kv = 0u;
+    score = 0u;
+#if defined(PIE_RING)
+    uint lane = (6u + params.pieces) * uint(req);
+    int folded = ring_lanes[lane];
+    int first = ring_lanes[lane + 2u];
+    if (pos < first) {
+        // Below the fire's rows, counted along the lane's lineage.
+        pos -= ring_lanes[lane + 4u];
+        if (pos >= folded) {
+            pos = ring_lanes[lane + 5u] + (pos - folded);
+        }
+    }
+    if (pos < 0) {
+        return false;
+    }
+    if (pos < folded) {
+        uint at = (uint(pos) % params.ring_rows) * row_words;
+        kv = uint(ring_lanes[lane + 6u + params.ring_piece]) * params.slot_stride + params.ring_kv + at;
+        score = uint(ring_lanes[lane + 6u + params.ring_piece_score]) * params.slot_stride
+            + params.ring_score + at;
+        return true;
+    }
+    int base = ring_lanes[lane + 1u];
+    if (pos >= first) {
+        // Past the buffer's whole pages, the fire's own.
+        int buffered = max(first - base + params.page_size - 1, 0) / params.page_size;
+        pos += buffered * params.page_size - first;
+    } else {
+        pos -= base;
+    }
+#endif
+    if (pos < 0) {
+        return false;
+    }
     uint page = page_indices[page_indptr[uint(req)] + uint(pos / params.page_size)];
-    return page * (2u * params.page_stride) + uint(pos % params.page_size) * uint(params.state_pitch);
+    uint at = page * params.page_stride + uint(pos % params.page_size) * row_words;
+    kv = params.kv_origin + at;
+    score = params.score_origin + at;
+    return true;
 }
 #endif
 
@@ -216,10 +283,10 @@ float block_value(int d, int bpos, int req) {
     float max_s = neg_inf();
     for (int i = 0; i < window; i++) {
         int pos = bpos + i - (window - 1);
-        if (pos >= 0) {
+        uint kv, score;
+        if (state_row(req, bpos, window - 1 - i, kv, score)) {
             uint col = uint((i >= params.ratio ? params.head_dim : 0) + d);
-            uint e = state_row(req, pos) + col;
-            float sc = state_at(params.score_origin, e);
+            float sc = state_at(score, col);
             if (params.has_ape != 0) {
                 sc += ape[uint(pos % params.ratio) * width + col];
             }
@@ -233,16 +300,16 @@ float block_value(int d, int bpos, int req) {
     float acc = 0.0;
     for (int i = 0; i < window; i++) {
         int pos = bpos + i - (window - 1);
-        if (pos >= 0) {
+        uint kv, score;
+        if (state_row(req, bpos, window - 1 - i, kv, score)) {
             uint col = uint((i >= params.ratio ? params.head_dim : 0) + d);
-            uint e = state_row(req, pos) + col;
-            float sc = state_at(params.score_origin, e);
+            float sc = state_at(score, col);
             if (params.has_ape != 0) {
                 sc += ape[uint(pos % params.ratio) * width + col];
             }
             float ex = exp(sc - max_s);
             sum_e += ex;
-            acc += ex * state_at(params.kv_origin, e);
+            acc += ex * state_at(kv, col);
         }
     }
     return sum_e > 0.0 ? acc / sum_e : 0.0;
@@ -303,6 +370,7 @@ struct Params {
 #endif
     int page_size;
     float scale;
+    int pack;
 };
 PIE_PARAMS_FIRED(PIE_AFTER + 10, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -311,10 +379,11 @@ PIE_POOL_VIEW_RO(comp_kv_pages, uint, params.k_origin)
 groupshared float pool_q[POOL_HEAD_MAX];
 groupshared int pool_visible;
 
-// The bf16 element position `pos` of request `req`'s pool row starts at.
+// The bf16 element position `pos` of request `req`'s pool row starts at, its
+// pages an entry every `pack` positions.
 uint pool_row(int req, int pos, uint width) {
     uint page = page_indices[page_indptr[uint(req)] + uint(pos / params.page_size)];
-    return page * (2u * params.page_stride) + uint(pos % params.page_size) * width;
+    return page * (2u * params.page_stride) + uint(pos % params.page_size / params.pack) * width;
 }
 
 // The pooled entry step `n` reads, or -1.
@@ -422,6 +491,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_pool_boundary PIE_BOUNDARY=1 PIE_GROUP_X=128
 // pie:instantiate attn_pool_state_write_bf16 PIE_STATE_WRITE=1 PIE_GROUP_X=256
 // pie:instantiate attn_pool_gather_bf16 PIE_GATHER=1 PIE_GROUP_X=256
+// pie:instantiate attn_pool_gather_ring_bf16 PIE_GATHER=1 PIE_GROUP_X=256 PIE_RING=1
 // pie:instantiate attn_pool_block_mean_bf16 PIE_BLOCK_MEAN=1 PIE_GROUP_X=256
 // pie:instantiate attn_pool_store_bf16 PIE_STORE=1 PIE_GROUP_X=256
 // pie:instantiate attn_pool_lse_bf16 PIE_GROUP_X=128

@@ -361,7 +361,34 @@ impl Run<'_> {
                 )?;
                 l.land(o_y, v)
             }),
-            // The forms no builder makes.
+            Linear::BatchedMatmul {
+                act,
+                w,
+                heads,
+                k,
+                n,
+                w_transposed,
+                y,
+            } if self.weight_param_of(*w).is_none() || self.banked(*w).is_none() => {
+                crate::lower::lower(self.ctx(), |l| {
+                    let act_v = l.read(self.tensor(*act))?;
+                    let w_v = l.read(self.tensor(*w))?;
+                    let o_y = self.tensor(*y);
+                    let v = linear::mix::batched_matmul(
+                        l.f(),
+                        act_v,
+                        w_v,
+                        *heads,
+                        *k,
+                        *n,
+                        *w_transposed,
+                        o_y.landing(),
+                    )?;
+                    l.land(o_y, v)
+                })
+            }
+            // The forms no builder makes, and a product within each head over a
+            // quantized weight, which no kernel here decodes.
             Linear::Matmul { .. } | Linear::BatchedMatmul { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }

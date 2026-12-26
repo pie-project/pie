@@ -412,7 +412,7 @@ fn rms_row(
     axis: u32,
     plus_one: bool,
 ) -> Result<Val, Error> {
-    expect(op, x, &[Dtype::Bf16])?;
+    expect(op, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     if u64::from(weight.rows) * u64::from(weight.width) != u64::from(axis) {
         return Err(refuse(
             op,
@@ -471,16 +471,17 @@ pub fn rmsnorm_per_head_plus_one(
 }
 
 /// Norms each `group`-wide run on its own, and gains the whole row by a
-/// row-wide `1 + w` bank (group `g` reads its own slice of it).
-pub fn rmsnorm_grouped_plus_one(
+/// row-wide bank, `w` or `1 + w` (group `g` reads its own slice of it).
+pub fn rmsnorm_grouped(
     f: &mut Func,
     x: Operand,
     weight: Operand,
     group: u32,
     eps: f32,
+    plus_one: bool,
 ) -> Result<Val, Error> {
     const OP: &str = "elemwise.rmsnorm";
-    expect(OP, x, &[Dtype::Bf16])?;
+    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     let bank = weight.width * weight.rows.max(1);
     if bank != x.width {
         return Err(refuse(
@@ -493,13 +494,19 @@ pub fn rmsnorm_grouped_plus_one(
     }
     let xv = x.f32(f);
     let n = inv_rms_rows(f, OP, xv, group, eps)?;
-    let g = gain(f, weight.val, i64::from(x.rows), i64::from(x.width), true)?;
+    let g = gain(
+        f,
+        weight.val,
+        i64::from(x.rows),
+        i64::from(x.width),
+        plus_one,
+    )?;
     Ok(f.mul(n, g)?)
 }
 
 pub fn rmsnorm_no_scale(f: &mut Func, x: Operand, head_dim: u32, eps: f32) -> Result<Val, Error> {
     const OP: &str = "elemwise.rmsnorm";
-    expect(OP, x, &[Dtype::Bf16])?;
+    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     if let Some(y) = heads_kernel(f, x.val, i64::from(head_dim), eps, None)? {
         return Ok(y);
     }
@@ -685,7 +692,7 @@ pub fn norm_gate(
 /// `y + x`, the new `y`.
 pub fn residual_add(f: &mut Func, x: Operand, y: Operand) -> Result<Val, Error> {
     const OP: &str = "elemwise.residual_add";
-    expect(OP, y, &[Dtype::Bf16])?;
+    expect(OP, y, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     let a = x.f32(f);
     let b = y.f32(f);
     Ok(f.add(a, b)?)
@@ -701,7 +708,7 @@ pub(crate) fn row_of(f: &mut Func, t: Operand, rows: u32, width: u32) -> Result<
 /// `out + bias` per column, the new `out`.
 pub fn add_bias(f: &mut Func, bias: Operand, out: Operand) -> Result<Val, Error> {
     const OP: &str = "elemwise.add_bias";
-    expect(OP, out, &[Dtype::Bf16, Dtype::F32])?;
+    expect(OP, out, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     if bias.elements() != u64::from(out.width) {
         return Err(refuse(OP, "the bias is not one value per column"));
     }
@@ -718,7 +725,7 @@ pub fn layernorm(
     eps: f32,
 ) -> Result<Val, Error> {
     const OP: &str = "elemwise.layernorm";
-    expect(OP, x, &[Dtype::Bf16])?;
+    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     let xv = x.f32(f);
     let n = centered(f, xv, eps)?;
     let w = row_of(f, weight, x.rows, x.width)?;
@@ -752,7 +759,7 @@ pub fn standardize(
     out: Operand,
 ) -> Result<Val, Error> {
     const OP: &str = "elemwise.standardize";
-    expect(OP, out, &[Dtype::Bf16])?;
+    expect(OP, out, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     for (what, plane) in [("bias", bias), ("scale", scale)] {
         if plane.elements() != u64::from(out.width) {
             return Err(refuse(
@@ -788,7 +795,7 @@ pub fn mul_scalar(f: &mut Func, s: f32, x: Operand) -> Result<Val, Error> {
 /// `silu(x * s)`, the new `x`.
 pub fn silu_scaled(f: &mut Func, s: f32, x: Operand) -> Result<Val, Error> {
     const OP: &str = "elemwise.binary";
-    expect(OP, x, &[Dtype::Bf16])?;
+    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     let v = x.f32(f);
     let v = f.scale(v, f64::from(s))?;
     Ok(f.silu(v)?)
@@ -797,7 +804,7 @@ pub fn silu_scaled(f: &mut Func, s: f32, x: Operand) -> Result<Val, Error> {
 /// `x * s[0]`, a device scalar; the new `x`.
 pub fn scale(f: &mut Func, s: Operand, x: Operand) -> Result<Val, Error> {
     const OP: &str = "elemwise.binary";
-    expect(OP, x, &[Dtype::Bf16])?;
+    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     let sv = s.f32(f);
     let n = f.ty(sv).elements();
     let sv = f.reshape(sv, &[n])?;

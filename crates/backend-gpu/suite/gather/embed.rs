@@ -261,3 +261,26 @@ fn the_embeddings_answer_the_reference() {
         );
     }
 }
+
+/// An f32 table of an odd width lands its rows as they are.
+#[test]
+fn an_f32_table_gathers_its_rows() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let (hidden, ids) = (33usize, [3usize, 0, 9]);
+    let rows = noise(6, VOCAB * hidden);
+    let table = Tensor::new(gpu.up_f32(&rows), VOCAB as u32, hidden as u32, Dtype::F32);
+    let at = gpu.up_i32(&ids.map(|id| id as i32));
+    let y = gpu.up_f32(&vec![0.0; ids.len() * hidden]);
+    let landed = Tensor::new(y, ids.len() as u32, hidden as u32, Dtype::F32);
+    let ids_t = Tensor::new(at, ids.len() as u32, 1, Dtype::I32);
+    gpu.run(|c| {
+        backend_gpu::kernels_slang::gather::embed::embed(c, ids_t, table, VOCAB as u32, landed)
+    });
+    let want: Vec<f32> = (ids.iter())
+        .flat_map(|id| rows[id * hidden..][..hidden].to_vec())
+        .collect();
+    assert_eq!(gpu.down_f32(y, want.len()), want);
+}

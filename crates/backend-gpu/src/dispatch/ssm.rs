@@ -1,5 +1,7 @@
 use crate::backend::{Buffer as _, GpuApi, Tactics as _};
-use crate::kernels_slang::ssm::{StatePool, conv1d, gdn_prep, gdn_recurrent, kda};
+use crate::kernels_slang::ssm::{
+    StatePool, conv1d, dyn_conv, gdn_prep, gdn_recurrent, kda, mamba2,
+};
 use crate::run::Run;
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm, ValueId};
@@ -347,31 +349,68 @@ impl<B: GpuApi> Run<'_, B> {
     fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_slang::Error> {
         let ctx = self.ctx;
         match op {
-            Ssm::GatedDelta { householder, .. } if *householder > 1 => {
-                Err(crate::kernels_slang::Error::Backend {
-                    op: "ssm.gated_delta",
-                    detail: format!(
-                        "{householder} updates a row (a gated delta product): this backend steps one"
-                    ),
-                })
+            Ssm::Mamba2 {
+                xbc,
+                dt,
+                z,
+                a_log,
+                dt_bias,
+                d,
+                norm,
+                eps,
+                state,
+                heads,
+                groups,
+                state_dim,
+                y,
+            } => mamba2::mamba2(
+                ctx,
+                mamba2::Rows {
+                    xbc: self.attended(*xbc),
+                    dt: self.attended(*dt),
+                    z: self.attended(*z),
+                },
+                (!self.is_step_window()).then(|| self.csr()),
+                mamba2::Mamba2 {
+                    a_log: self.slang_of(*a_log),
+                    dt_bias: self.slang_of(*dt_bias),
+                    d: self.slang_of(*d),
+                    norm: self.slang_of(*norm),
+                    eps: *eps,
+                    heads: *heads,
+                    groups: *groups,
+                },
+                &self.state_pool(*state),
+                *state_dim,
+                self.attended(*y),
+                self.row_span(),
+            ),
+            // No kernel here reads a conv's bias a channel.
+            Ssm::CausalConv1d { bias: Some(_), .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
-            Ssm::Mamba2 { .. }
-            | Ssm::DynConv { .. }
-            // A conv with each row's own taps (Inkling 2's dynamic conv): no
-            // kernel here reads them.
-            | Ssm::CausalConv1d {
-                coeff: Some(_), ..
-            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
-            Ssm::CausalConv1d {
-                epilogue: poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain,
-                ..
-            } if self.rs_carrying().is_some() || self.rs_extending().is_some() => {
-                Err(crate::kernels_slang::Error::Backend {
-                    op: op.name(),
-                    detail: "a short conv in a window that buffers its rows: no buffered form \
-                             of it is written"
-                        .to_string(),
-                })
+            Ssm::DynConv {
+                x,
+                coeff,
+                base,
+                side,
+                taps,
+                group,
+                y,
+            } => {
+                let ([x, coeff, y], span) = self.windowed([*x, *coeff, *y]);
+                dyn_conv::dyn_conv(
+                    ctx,
+                    x,
+                    self.csr(),
+                    coeff,
+                    self.tensor(*base),
+                    *side,
+                    *taps,
+                    *group,
+                    y,
+                    span,
+                )
             }
             Ssm::CausalConv1d {
                 x,
@@ -379,6 +418,7 @@ impl<B: GpuApi> Run<'_, B> {
                 state,
                 conv_width,
                 dilation,
+                epilogue,
                 y,
                 ..
             } if self.is_step_window()
@@ -419,6 +459,7 @@ impl<B: GpuApi> Run<'_, B> {
                     plane,
                     *conv_width,
                     *dilation,
+                    *epilogue,
                     self.attended(*y),
                     self.row_span(),
                 )
@@ -439,6 +480,7 @@ impl<B: GpuApi> Run<'_, B> {
                 state,
                 conv_width,
                 dilation,
+                epilogue,
                 y,
                 ..
             } if self
@@ -463,6 +505,7 @@ impl<B: GpuApi> Run<'_, B> {
                     &self.state_pool(*state),
                     *conv_width,
                     *dilation,
+                    *epilogue,
                     ext_y,
                 )?;
                 self.rs_land(OP, &seat, ext_y, *y)
@@ -527,6 +570,7 @@ impl<B: GpuApi> Run<'_, B> {
                 v_heads,
                 k_dim,
                 v_dim,
+                householder,
                 y,
                 ..
             } if self.rs_extending().is_some() => {
@@ -535,7 +579,13 @@ impl<B: GpuApi> Run<'_, B> {
                 let (carry, keys) = self.carried(OP, &seat, *state, crate::rs::Role::Keys)?;
                 let (_, u) = self.carried(OP, &seat, *state, crate::rs::Role::U)?;
                 let ext_qkv = self.rs_ext_of(OP, &seat, *qkv)?;
-                let ext_gates = self.committed_gates(OP, &seat, *gates)?;
+                // A product's rows keep their gates themselves; one update's
+                // are formed again from the prep's.
+                let ext_gates = if *householder > 1 {
+                    self.rs_extend(OP, &seat, *gates)?
+                } else {
+                    self.committed_gates(OP, &seat, *gates)?
+                };
                 let ext_y = self.rs_out(OP, &seat, *y)?;
                 for (csr, committed, pool, row0) in self.committed_batches(&seat, *state) {
                     gdn_recurrent::gated_delta_committed(
@@ -551,6 +601,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *v_heads,
                         *k_dim,
                         *v_dim,
+                        *householder,
                         ext_y,
                         row0,
                         &carry,
@@ -608,6 +659,7 @@ impl<B: GpuApi> Run<'_, B> {
                 x,
                 weight,
                 state,
+                coeff,
                 conv_width,
                 dilation,
                 epilogue,
@@ -615,7 +667,8 @@ impl<B: GpuApi> Run<'_, B> {
                 ..
             } => {
                 let is_step = self.is_step_window();
-                if is_step || self.rs_snapshots().is_none() {
+                let own = coeff.map(|coeff| self.attended(coeff));
+                if own.is_none() && (is_step || self.rs_snapshots().is_none()) {
                     let (lanes, csr_at) = if is_step {
                         (0u32, 0u32)
                     } else {
@@ -644,6 +697,7 @@ impl<B: GpuApi> Run<'_, B> {
                         ctx,
                         self.attended(*x),
                         self.slang_of(*weight),
+                        own,
                         &self.state_pool(*state),
                         *conv_width,
                         *dilation,
@@ -657,6 +711,7 @@ impl<B: GpuApi> Run<'_, B> {
                         self.attended(*x),
                         self.csr(),
                         self.slang_of(*weight),
+                        own,
                         &self.state_pool(*state),
                         *conv_width,
                         *dilation,
@@ -674,11 +729,12 @@ impl<B: GpuApi> Run<'_, B> {
                 v_heads,
                 k_dim,
                 v_dim,
+                householder,
                 y,
                 ..
             } => {
                 let is_step = self.is_step_window();
-                if is_step || self.rs_snapshots().is_none() {
+                if *householder == 1 && (is_step || self.rs_snapshots().is_none()) {
                     let (lanes, csr_at) = if is_step {
                         (0u32, 0u32)
                     } else {
@@ -713,6 +769,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *v_heads,
                         *k_dim,
                         *v_dim,
+                        *householder,
                         self.attended(*y),
                         self.row_span(),
                     )
@@ -728,6 +785,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *v_heads,
                         *k_dim,
                         *v_dim,
+                        *householder,
                         self.attended(*y),
                         self.row_span(),
                     )

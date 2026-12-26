@@ -374,6 +374,17 @@ pub const FIRE_CEILING: engine::load::FireCeiling = engine::load::FireCeiling {
 /// fit narrows it to the device's room.
 const UNBOUNDED_CLIP_TOKENS: u32 = 40_960;
 
+/// The next fire tried where one of `tokens` does not fit: half of it, and
+/// [`FIRE_CEILING`]'s own before any under it.
+pub(crate) fn halved(tokens: u32) -> u32 {
+    let half = tokens / 2;
+    if tokens > FIRE_CEILING.tokens {
+        half.max(FIRE_CEILING.tokens)
+    } else {
+        half
+    }
+}
+
 /// The budgets a load at [`FIRE_CEILING`] and no adapter seats starts from.
 pub(crate) fn ceiling_budgets() -> LoadBudgets {
     LoadBudgets {
@@ -385,8 +396,9 @@ pub(crate) fn ceiling_budgets() -> LoadBudgets {
     }
 }
 
-/// The sequence layout, resident weight bytes and streamable weight bytes; a
-/// weight `contract` computes rather than reads is resident.
+/// The sequence layout, resident weight bytes (what a load derives beside the
+/// weights it stores too) and streamable weight bytes; a weight `contract`
+/// computes rather than reads is resident.
 pub(crate) fn load_demand(
     trace: &Trace,
     budgets: &LoadBudgets,
@@ -394,6 +406,7 @@ pub(crate) fn load_demand(
     contract: Option<&checkpoint::contract::ModelContract>,
 ) -> crate::error::Result<(crate::store::Rows, u64, u64)> {
     let planes = crate::weights::plane_bytes(trace)?;
+    let derived = crate::weights::derived_bytes(trace);
     let recipe = crate::chunks::recipe(
         trace,
         &poem_compiler::Budgets::of(bake_budgets(budgets, trace)),
@@ -405,14 +418,29 @@ pub(crate) fn load_demand(
         let whole = planes
             .iter()
             .map(|plane| plane.next_multiple_of(crate::weights::ALIGN))
-            .sum();
+            .sum::<u64>()
+            + derived;
         return Ok((rows, whole, 0));
     }
     let (held, streamable) =
         crate::store::streamed::resident_demand(trace, &recipe, &planes, |at| {
             contract.is_some_and(|contract| !contract.reads_as_stored(&trace.params[at].name))
         });
-    Ok((rows, held, streamable))
+    Ok((rows, held + derived, streamable))
+}
+
+/// `trace` with its kernels fused as a load on this device fuses them.
+fn fused_as_loaded(
+    trace: &Trace,
+    profiles: Option<&std::path::Path>,
+) -> crate::error::Result<Trace> {
+    let device = crate::device::Context::bind()?;
+    let facts = crate::chip::measured(&device, crate::chip::perf_cores());
+    let (chip, _) = crate::chip::resolve_keyed(device.name(), &facts, profiles);
+    Ok(crate::serve::fused(
+        trace.clone(),
+        &crate::serve::kernels(&chip),
+    ))
 }
 
 /// What one sequence of `context` tokens takes of the pool.
@@ -989,12 +1017,13 @@ impl Engine for Metal {
         // a refused load serves nothing.
         let mut budgets = budgets;
         // A pass its program states is never cut (a guided pair at the
-        // largest picture) is one fire, and so is a picture of the one size
-        // its program reads: the top offered holds them, and narrows below
-        // as any other. A narrower fire asked is kept.
+        // largest picture, a still at its largest) is one fire, and so is a
+        // picture of the one size its program reads: the top offered holds
+        // them, and narrows below as any other. A narrower fire asked is kept.
         if budgets.max_tokens >= FIRE_CEILING.tokens {
-            let pass =
-                crate::voxels::uncut_pass(&trace.inputs).max(crate::voxels::whole_pictures(&trace));
+            let pass = crate::voxels::uncut_pass(&trace.inputs)
+                .max(trace.whole_pictures())
+                .max(u64::from(trace.facts.fire_rows.unwrap_or(0)));
             let pass = u32::try_from(pass).unwrap_or(u32::MAX);
             // A clip whose program states no most a lane is read whole too:
             // its fire is as wide as the room leaves, to this top.
@@ -1030,16 +1059,27 @@ impl Engine for Metal {
         // The weights and one sequence alone are past the device: no narrower
         // fire helps, so none is tried.
         let narrows = fire_admission(0).is_ok();
+        // The trace as the load lays its fires, its kernels fused: what the
+        // fit prices.
+        let fired = fused_as_loaded(&trace, self.boot.profiles.as_deref()).map_err(fault)?;
+        let snapshots = crate::rs::snapshots(&trace) > 0;
+        let own_rows = |tokens: &Budget| {
+            let (rung, lanes) = (tokens.max_tokens, tokens.max_lanes);
+            u64::from(crate::serve::own_row_chunks(&rows, rung, lanes, snapshots))
+                * rows.chunk_bytes
+        };
         let mut shell = loop {
             let (mut prepared, patch_rows, voxels) = loop {
                 // What a fire may lay beside the weights and one sequence:
                 // the frame caches a load fits (no stated slots) take the
                 // other half, and the span lies in one buffer.
                 let beside = accounting(weights, 0).pool.saturating_sub(kv_pool.get());
-                let room = if slots == 0 { beside / 2 } else { beside };
+                // (a token-id table held whole takes the pool's room too)
+                let shared = beside - streamable.min(beside / 2);
+                let room = if slots == 0 { shared / 2 } else { shared };
                 let room = room.min(most_voxels);
                 let (mut fitted, voxels) = crate::voxels::fit(
-                    &trace,
+                    &fired,
                     poem_compiler::Budgets {
                         tokens: bake_budgets(&budgets, &trace),
                         patches: patch_ladder(&trace, &budgets),
@@ -1055,6 +1095,7 @@ impl Engine for Metal {
                     beside / 4,
                     u64::from(frames_in_flight.max(1)),
                     MIN_FITTED_FORWARD_TOKENS,
+                    own_rows,
                 )
                 .map_err(fault)?;
                 budgets.max_tokens = fitted.tokens.max_tokens;
@@ -1092,7 +1133,7 @@ impl Engine for Metal {
                     measure: self.boot.measure,
                 };
                 let prepared = Shell::prepare(boot).map_err(fault)?;
-                let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
+                let narrower = halved(budgets.max_tokens).max(MIN_FITTED_FORWARD_TOKENS);
                 if narrower >= budgets.max_tokens
                     || fire_admission(prepared.arena_bytes()).is_ok()
                     || !narrows
@@ -1126,7 +1167,7 @@ impl Engine for Metal {
                     .with_partition(self.tp.0, self.tp.1),
             );
             prepared.set_ane_cache(self.boot.cache.clone());
-            let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
+            let narrower = halved(budgets.max_tokens).max(MIN_FITTED_FORWARD_TOKENS);
             match fire_admission(scratch).and_then(|()| prepared.load_for_runtime()) {
                 // The pool's lay shortened a fitted context by the chunks
                 // its tiles round to, and the load could not lay itself
@@ -1152,8 +1193,10 @@ impl Engine for Metal {
                     })
                     | Fault::DoesNotFit { needed, room, .. },
                 ) if narrows && voxels > 0 && voxels <= most_voxels => {
-                    // A segment more: the span ends on a whole one.
-                    let lacked = needed.saturating_sub(room) + crate::store::pool::SEGMENT_BYTES;
+                    // Two segments more: the span and the pool each end on
+                    // a whole one.
+                    let lacked =
+                        needed.saturating_sub(room) + 2 * crate::store::pool::SEGMENT_BYTES;
                     most_voxels = voxels.saturating_sub(lacked);
                     tracing::warn!(lacked, "the voxel rows cut to leave the state its room");
                 }
@@ -1193,35 +1236,41 @@ impl Engine for Metal {
                 }
                 Err(other) => {
                     let mut error = fault(other);
-                    // The budget its least takes: fitted voxel rows are at
-                    // their floor here, and the pool ends on whole segments.
                     if let Error::DoesNotFit {
                         needed,
                         room,
                         detail,
                     } = &mut error
-                        && let Some(budget) = residency.device.budget
                     {
-                        let least = budget
-                            + needed.saturating_sub(*room)
-                            + crate::store::pool::SEGMENT_BYTES;
-                        detail.push_str(&format!("; a budget of {least} bytes holds it"));
-                    }
-                    if let Error::DoesNotFit { detail, .. } = &mut error
-                        && memory.system_wide
-                        && memory.used > 0
-                    {
-                        let used = memory.used;
-                        let left = crate::store::accounting::capacity(
+                        let free = crate::store::accounting::capacity(
                             memory.working_set,
-                            used,
-                            residency.device.budget,
+                            memory.used,
+                            None,
                         );
-                        *detail = format!(
-                            "At startup, {used} bytes of graphics memory were in use, leaving \
-                             {left} bytes for this load. If other apps are using the GPU, try \
-                             again when they are idle. {detail}"
-                        );
+                        match residency.device.budget {
+                            // The budget its least takes: fitted voxel rows
+                            // are at their floor here, and the pool ends on
+                            // whole segments.
+                            Some(budget) if budget <= free => {
+                                let least = budget
+                                    + needed.saturating_sub(*room)
+                                    + crate::store::pool::SEGMENT_BYTES;
+                                *detail = format!(
+                                    "`[engine.memory] budget_device` holds this load to {budget} \
+                                     bytes: {detail} A budget of {least} bytes holds it, and \
+                                     {free} are free."
+                                );
+                            }
+                            _ if memory.system_wide && memory.used > 0 => {
+                                *detail = format!(
+                                    "At startup, {} bytes of graphics memory were in use, leaving \
+                                     {free} bytes for this load. If other apps are using the GPU, \
+                                     try again when they are idle. {detail}",
+                                    memory.used
+                                );
+                            }
+                            _ => {}
+                        }
                     }
                     return Err(error);
                 }

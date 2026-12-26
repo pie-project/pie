@@ -18,6 +18,7 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu", "window_geometry", "windowed_dense")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "lora")
+load("./lib/positions.poem", "still_sides")
 load("./lib/sizes.poem", "published", "sized")
 load("./lib/text_tokenizers.poem", "MUSE_GLIMMER_TOKENIZER")
 
@@ -72,6 +73,30 @@ def vision_block(v):
 
     return module(s, forward)
 
+def swapped_taps(grid, grids, segments, side):
+    """The taps of Muse Glimmer 30B's first release into its `side` x `side`
+    table: a still's patches, counted row by row, take the cells of a grid
+    whose height and width are exchanged, counted the same."""
+    _, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+    high, wide = still_sides(grid, grids, segments)
+    count = row * wide + col
+    i = ((count + 0.5) / high).floor()
+    j = count - i * high
+
+    # A centre's two cells along an axis of `size`, one past the table's
+    # edge weighing nothing.
+    def taps(at, size):
+        src = (at + 0.5) * float(side) / size - 0.5
+        low = src.floor()
+        far = src - low
+        near = (far * -1.0 + 1.0) * low.ge(0.0)
+        return low.max(0.0), (low + 1.0).min(float(side - 1)), near, far * low.lt(float(side - 1))
+
+    y0, y1, ny, fy = taps(i, wide)
+    x0, x1, nx, fx = taps(j, high)
+    at = ops.gather.concat_cols([y * float(side) + x for y in [y0, y1] for x in [x0, x1]])
+    return at.cast(dtype.i32), ops.gather.concat_cols([ny * nx, ny * fx, fy * nx, fy * fx])
+
 def vision_tower(v, out):
     """The tower of dimensions `v`, its merged rows projected to `out` and
     normed as the trunk's table is."""
@@ -98,7 +123,10 @@ def vision_tower(v, out):
 
         # The learned table resampled onto the still's grid at each patch's
         # centre, as `grid_sample` reads it.
-        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "centered", v.grid_side)
+        if v.swapped:
+            ids, weights = swapped_taps(grid, inputs.image_grids(), segments, v.grid_side)
+        else:
+            ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "centered", v.grid_side)
         y = s.ln_pre(residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, table), y))
 
         t, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
@@ -212,40 +240,43 @@ TRUNK = dict(
     post_norm_eps = 1e-8,
 )
 
+# Both releases' ViT: 50 layers whose every fourth and last attend the whole
+# still, the rest a 32-patch window.
+TOWER = dict(
+    depth = 50,
+    hidden = 1536,
+    heads = 16,
+    inter = 8960,
+    eps = 1e-5,
+    theta = 10000.0,
+    grid_side = 32,
+    window = 32,
+    full = [i for i in range(50) if i % 4 == 3] + [49],
+    adapter = 4096,
+    out_eps = 1e-5,
+)
+
 # The sizes of the release, each its dimensions.
 SIZES = {
-    # Muse Glimmer 30B, served as text.
-    "30b": struct(**TRUNK),
-    # Muse Glimmer 1.5 30B: the 30B trunk under a 50-layer ViT whose every
-    # fourth layer and last attend the whole still, the rest a 32-patch
-    # window, its position table read row-major.
-    "1p5_30b": struct(
-        vision = struct(
-            depth = 50,
-            hidden = 1536,
-            heads = 16,
-            inter = 8960,
-            eps = 1e-5,
-            theta = 10000.0,
-            grid_side = 32,
-            window = 32,
-            full = [i for i in range(50) if i % 4 == 3] + [49],
-            adapter = 4096,
-            out_eps = 1e-5,
-        ),
-        **TRUNK
-    ),
+    # Muse Glimmer 30B: its position table read as `swapped_taps` reads it.
+    "30b": struct(vision = struct(swapped = True, **TOWER), **TRUNK),
+    # Muse Glimmer 1.5 30B: its table read row-major.
+    "1p5_30b": struct(vision = struct(swapped = False, **TOWER), **TRUNK),
 }
 
 # What the release samples by where a request says nothing
 # (`generation_config.json`).
 SAMPLING = {"top_p": 0.95, "top_k": 64}
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats.
+FORMATS = {"30b": "glimmer", "1p5_30b": "glimmer15"}
+
 def config(size = "30b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Muse Glimmer", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING)
+    return sized("Muse Glimmer", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size))
 
 def model(size = "30b", layers = None, kv_dtype = None, **overrides):
     """Muse Glimmer of the size `size` names (`SIZES`), `layers` deep where

@@ -17,6 +17,7 @@
 use backend_cpu::Forward;
 use backend_cpu::forward::{Output, Values};
 use poem::Request;
+use poem_compiler::testing;
 use poem_ir::Trace;
 
 use crate::backend::{Lane, Seated, Shell};
@@ -466,13 +467,7 @@ fn the_score_rows_are_the_oracles() {
         }
     };
     let (want_keys, want_pages) = (floats(KEYS), floats(PAGES));
-    let most = |got: &[f32], want: &[f32]| -> f32 {
-        assert_eq!(got.len(), want.len());
-        got.iter()
-            .zip(want)
-            .map(|(g, w)| (g - w).abs())
-            .fold(0.0, f32::max)
-    };
+    let most = |got: &[f32], want: &[f32]| -> f32 { testing::worst(got, want) };
     let layers = trace
         .nodes
         .iter()

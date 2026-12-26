@@ -329,6 +329,7 @@ mod tests {
             assert_eq!(cut, out);
             let expected = tone(1_000.0, to);
             assert_eq!(out.len(), expected.len());
+            assert!(out.iter().all(|v| v.is_finite()));
             let inner = out.len() / 4..out.len() * 3 / 4;
             let off = |a: &[f32], b: &[f32]| {
                 let pairs = a[inner.clone()].iter().zip(&b[inner.clone()]);
@@ -411,6 +412,7 @@ mod tests {
         };
         let up = resample(&tone(16_000.0, 3201), 16_000, 24_000);
         assert_eq!(up.len(), 4802);
+        assert!(up.iter().all(|v| v.is_finite()));
         let want = tone(24_000.0, up.len());
         let mid = 1200..3600;
         let err = mid

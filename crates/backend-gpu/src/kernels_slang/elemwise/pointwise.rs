@@ -99,11 +99,14 @@ pub fn residual_add(ctx: &Ctx<'_>, x: Tensor, y: Tensor) -> Result<(), Error> {
 }
 
 /// `out[r, c] += bias[c]`; the bias rides the row's element, or is bf16
-/// under f32 rows.
-pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor) -> Result<(), Error> {
+/// under f32 rows. `lead` is the halves of another window before `out`'s
+/// first value in the word its binding starts at
+/// ([`crate::run::Run::halves`]), which rows of odd width alone have.
+pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor, lead: u32) -> Result<(), Error> {
     const OP: &str = "elemwise.add_bias";
     let entry = match (out.dtype, bias.dtype) {
         (Dtype::Bf16, Dtype::Bf16) => "elemwise_pointwise_add_bias_bf16",
+        (Dtype::Bf16, Dtype::F32) => "elemwise_pointwise_add_bias_bf16_f32",
         (Dtype::F32, Dtype::F32) => "elemwise_pointwise_add_bias_f32",
         (Dtype::F32, Dtype::Bf16) => "elemwise_pointwise_add_bias_f32_bf16",
         (row, bank) => return Err(refuse(OP, format!("a {bank:?} bias on a {row:?} row"))),
@@ -111,11 +114,30 @@ pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor) -> Result<(), Error> {
     let [width, rows, _] = elementwise_rows(OP, out.width, out.rows)?;
     // A bf16 row of odd width starts or ends mid-word: the rows land flat.
     if out.dtype == Dtype::Bf16 && !width.is_multiple_of(2) {
-        let (_, grid) = flat(OP, out)?;
+        let (n, _) = flat(OP, out)?;
+        // (a word more where the rows start inside one, on every launch: a
+        // recording serves rows that start either way)
+        let grid = crate::kernels_slang::encode::flat_grid(n / 2 + 1);
+        let entry = match bias.dtype {
+            Dtype::F32 => "elemwise_pointwise_add_bias_halves_bf16_f32",
+            _ => "elemwise_pointwise_add_bias_halves_bf16",
+        };
         return ctx.fire(
-            Fire::at(POINTWISE, "elemwise_pointwise_add_bias_halves_bf16").apply(grid),
-            &[out.arg_mut(), bias.arg(), rows.arg(), width.arg()],
+            Fire::at(POINTWISE, entry).apply(grid),
+            &[
+                out.arg_mut(),
+                bias.arg(),
+                rows.arg(),
+                width.arg(),
+                lead.arg(),
+            ],
         );
+    }
+    if lead != 0 {
+        return Err(refuse(
+            OP,
+            format!("{lead} halves before rows of {width}, which start at a word"),
+        ));
     }
     ctx.fire(
         Fire::at(POINTWISE, entry).apply(Grid::of([width.div_ceil(2), rows, 1], [GROUP, 1, 1])),
@@ -343,7 +365,8 @@ pub fn sigmoid_mul(ctx: &Ctx<'_>, gate: Tensor, x: Tensor) -> Result<(), Error> 
     )
 }
 
-/// General 2D broadcast binary op across all 14 `BinaryOp`s and mixed f32/bf16 dtypes.
+/// General 2D broadcast binary op across all 14 `BinaryOp`s and mixed f32/bf16
+/// dtypes, and add, sub, mul, max and min of i32 rows.
 /// `op`: `0=add, 1=sub, 2=mul, 3=div, 4=mod, 5=max, 6=min, 7=pow,
 /// 8=gt, 9=ge, 10=eq, 11=ne, 12=lt, 13=le`.
 #[allow(clippy::too_many_arguments)]
@@ -378,6 +401,10 @@ pub fn binary_broadcast(
         (Dtype::Bf16, Dtype::F32, Dtype::Bf16) => {
             "elemwise_pointwise_binary_broadcast_bf16_f32_bf16"
         }
+        // (whole numbers: add, sub, mul, max and min)
+        (Dtype::I32, Dtype::I32, Dtype::I32) if matches!(op, 0..=2 | 5 | 6) => {
+            "elemwise_pointwise_binary_broadcast_i32_i32_i32"
+        }
         (xd, yd, zd) => return Err(refuse(OP, format!("{xd:?} op({op}) {yd:?} into {zd:?}"))),
     };
     let (n, grid) = flat(OP, z)?;
@@ -401,9 +428,9 @@ pub fn binary_broadcast(
     )
 }
 
-/// Complete 17-op unary kernel (`0=exp, 1=log, 2=recip, 3=sin, 4=cos, 5=sqrt,
+/// Complete 18-op unary kernel (`0=exp, 1=log, 2=recip, 3=sin, 4=cos, 5=sqrt,
 /// 6=rsqrt, 7=tanh, 8=erf, 9=floor, 10=neg, 11=abs, 12=sign, 13=sigmoid,
-/// 14=silu, 15=gelu, 16=gelu_tanh`), supporting both out-of-place and in-place.
+/// 14=silu, 15=gelu, 16=gelu_tanh, 17=atan`), supporting both out-of-place and in-place.
 pub fn unary_op(ctx: &Ctx<'_>, op: u32, x: Tensor, y: Tensor) -> Result<(), Error> {
     const OP: &str = "elemwise.unary";
     if x.dtype != y.dtype {
@@ -427,7 +454,8 @@ pub fn unary_op(ctx: &Ctx<'_>, op: u32, x: Tensor, y: Tensor) -> Result<(), Erro
     )
 }
 
-/// 2D broadcast select: `out = (cond != 0) ? a : b`.
+/// 2D broadcast select: `out = (cond != 0) ? a : b`, each of `a` and `b` f32
+/// values or bf16 ones.
 pub fn select_broadcast(
     ctx: &Ctx<'_>,
     cond: Tensor,
@@ -436,7 +464,8 @@ pub fn select_broadcast(
     out: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.select";
-    if a.dtype != out.dtype || b.dtype != out.dtype {
+    let read = |t: Tensor| matches!(t.dtype, Dtype::F32 | Dtype::Bf16);
+    if !read(a) || !read(b) {
         return Err(refuse(
             OP,
             format!(
@@ -456,7 +485,11 @@ pub fn select_broadcast(
     let a_eq_cond = a == cond;
     let b_eq_cond = b == cond;
     let b_eq_a = !b_eq_cond && b == a;
-    let flags = u32::from(a_eq_cond) | (u32::from(b_eq_cond) << 1) | (u32::from(b_eq_a) << 2);
+    let flags = u32::from(a_eq_cond)
+        | (u32::from(b_eq_cond) << 1)
+        | (u32::from(b_eq_a) << 2)
+        | (u32::from(a.dtype == Dtype::F32) << 3)
+        | (u32::from(b.dtype == Dtype::F32) << 4);
     ctx.fire(
         Fire::at(POINTWISE, entry).apply(grid),
         &[

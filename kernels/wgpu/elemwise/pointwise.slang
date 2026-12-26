@@ -9,6 +9,15 @@
 #define PIE_FLAT_SPAN 8388608u
 #define PIE_FLAT_LANE(gid) ((gid).x + (gid).y * PIE_FLAT_SPAN)
 
+// `a / b`, exact where `b` divides `a` in whole numbers: a device's quotient
+// may stand a few ulps off, and one just under a whole number floors to the
+// one before it (Python's `//`).
+float quotient(float a, float b) {
+    float q = a / b;
+    float whole = round(q);
+    return whole * b == a ? whole : q;
+}
+
 // The floored remainder (Python's `%`): `a / b` rounded over a whole number
 // is a step off, which the remainder's range tells.
 float floored_mod(float a, float b) {
@@ -33,7 +42,7 @@ float2 combine(float2 a, float2 b) {
 #elif PIE_OP == 1
     return a * b;
 #elif PIE_OP == 2
-    return a / b;
+    return float2(quotient(a.x, b.x), quotient(a.y, b.y));
 #else
     return float2(floored_mod(a.x, b.x), floored_mod(a.y, b.y));
 #endif
@@ -90,7 +99,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #elif defined(PIE_ADD_BIAS)
 
 // `out[r, c] += bias[c]`, a pair of columns a lane and a row a grid row. The
-// bias rides the row's element, or is bf16 under f32 rows (`PIE_BIAS_BF16`).
+// bias rides the row's element, or is bf16 under f32 rows (`PIE_BIAS_BF16`) or
+// f32 under bf16 ones (`PIE_BIAS_F32`): the sum is rounded once.
 
 [[vk::binding(0)]] RWStructuredBuffer<PIE_ACT> out_;
 #ifdef PIE_BIAS_BF16
@@ -98,6 +108,12 @@ void main(uint3 gid : SV_DispatchThreadID) {
 
 float2 bias_pair(uint c, bool both) {
     return float2(bf16_at(bias, c), both ? bf16_at(bias, c + 1u) : 0.0);
+}
+#elif defined(PIE_BIAS_F32)
+[[vk::binding(1)]] StructuredBuffer<float> bias;
+
+float2 bias_pair(uint c, bool both) {
+    return float2(bias[c], both ? bias[c + 1u] : 0.0);
 }
 #else
 [[vk::binding(1)]] StructuredBuffer<PIE_ACT> bias;
@@ -128,31 +144,47 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #elif defined(PIE_ADD_BIAS_HALVES)
 
 // `out[r, c] += bias[c]` over bf16 rows of odd width, which start or end
-// mid-word: the rows read flat, a pair of values (of one row or of two) a
-// lane, each with its own column's bias.
+// mid-word: the rows read flat, a word of them (two values, of one row or of
+// two) a lane, each with its own column's bias (f32 at `PIE_BIAS_F32`). Rows
+// from an odd one start mid-word too: `out_` is bound from the word below,
+// its first `lead` (0 or 1) halves another window's, and a half that is none
+// of these rows' is kept (`PIE_CAST_HALVES` says why no two fires race it).
 
-[[vk::binding(0)]] RWStructuredBuffer<PIE_ACT> out_;
+[[vk::binding(0)]] RWStructuredBuffer<uint> out_;
+#ifdef PIE_BIAS_F32
+[[vk::binding(1)]] StructuredBuffer<float> bias;
+#define PIE_BIAS_AT(c_) bias[c_]
+#else
 [[vk::binding(1)]] StructuredBuffer<PIE_ACT> bias;
+#define PIE_BIAS_AT(c_) bf16_at(bias, c_)
+#endif
 
 struct Params {
     uint rows;
     uint width;
+    uint lead;
 };
 PIE_PARAMS_FIRED(2, Params, params);
+
+// The rows' value `at`, held in `half_`, with its column's bias.
+uint biased(uint half_, uint at) {
+    return f32_to_bf16(bf16_to_f32(half_) + PIE_BIAS_AT(at % params.width));
+}
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
-    uint n = PIE_FIRE(rows) * params.width;
-    uint i = 2u * PIE_FLAT_LANE(gid);
-    if (i >= n) {
+    uint w = PIE_FLAT_LANE(gid);
+    uint lead = PIE_FIRE(lead);
+    uint end = lead + PIE_FIRE(rows) * params.width;
+    uint h = 2u * w;
+    if (h >= end) {
         return;
     }
-    bool both = i + 1u < n;
-    uint c = i % params.width;
-    uint next = c + 1u < params.width ? c + 1u : 0u;
-    float2 add = float2(bf16_at(bias, c), bf16_at(bias, next));
-    pair_put(out_, i, both, pair_at(out_, i, both) + add);
+    uint was = out_[w];
+    uint lo = h >= lead ? biased(was & 0xffffu, h - lead) : (was & 0xffffu);
+    uint hi = h + 1u < end ? biased(was >> 16u, h + 1u - lead) : (was >> 16u);
+    out_[w] = lo | (hi << 16u);
 }
 
 #elif defined(PIE_SCALE)
@@ -521,8 +553,18 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // `op`: 0=add, 1=sub, 2=mul, 3=div, 4=mod, 5=max, 6=min, 7=pow,
 //       8=gt, 9=ge, 10=eq, 11=ne, 12=lt, 13=le.
 // `flags`: bit 0 = x_is_weight, bit 1 = y_is_weight, bit 2 = same (y aliases x).
+// `PIE_I32`: whole numbers, as an f32 holds none past 2^24: ops 0, 1, 2, 5, 6.
 
-#ifdef PIE_X_F32
+#ifdef PIE_I32
+#define PIE_NUM int
+#else
+#define PIE_NUM float
+#endif
+
+#ifdef PIE_I32
+[[vk::binding(0)]] StructuredBuffer<int> x;
+int read_x(uint idx) { return x[idx]; }
+#elif defined(PIE_X_F32)
 [[vk::binding(0)]] StructuredBuffer<float> x;
 float read_x(uint idx) { return x[idx]; }
 #else
@@ -530,7 +572,10 @@ float read_x(uint idx) { return x[idx]; }
 float read_x(uint idx) { return bf16_at(x, idx); }
 #endif
 
-#ifdef PIE_Y_F32
+#ifdef PIE_I32
+[[vk::binding(1)]] StructuredBuffer<int> y;
+int read_y(uint idx) { return y[idx]; }
+#elif defined(PIE_Y_F32)
 [[vk::binding(1)]] StructuredBuffer<float> y;
 float read_y(uint idx) { return y[idx]; }
 #else
@@ -538,7 +583,13 @@ float read_y(uint idx) { return y[idx]; }
 float read_y(uint idx) { return bf16_at(y, idx); }
 #endif
 
-#ifdef PIE_Z_F32
+#ifdef PIE_I32
+[[vk::binding(2)]] RWStructuredBuffer<int> z;
+void put_z(uint i, bool both, int2 v) {
+    z[i] = v.x;
+    if (both) { z[i + 1u] = v.y; }
+}
+#elif defined(PIE_Z_F32)
 [[vk::binding(2)]] RWStructuredBuffer<float> z;
 void put_z(uint i, bool both, float2 v) {
     z[i] = v.x;
@@ -582,12 +633,23 @@ uint bcast_idx(uint row, uint col, uint out_w, uint in_rows, uint in_w, bool is_
     return r * in_w + c;
 }
 
+#ifdef PIE_I32
+int apply_binary(uint op, int a, int b) {
+    switch (op) {
+        case 0u: return a + b;
+        case 1u: return a - b;
+        case 2u: return a * b;
+        case 5u: return max(a, b);
+        default: return min(a, b);
+    }
+}
+#else
 float apply_binary(uint op, float a, float b) {
     switch (op) {
         case 0u: return a + b;
         case 1u: return a - b;
         case 2u: return a * b;
-        case 3u: return a / b;
+        case 3u: return quotient(a, b);
         case 4u: return floored_mod(a, b);
         case 5u: return max(a, b);
         case 6u: return min(a, b);
@@ -610,15 +672,18 @@ float apply_binary(uint op, float a, float b) {
         default: return a <= b ? 1.0 : 0.0;
     }
 }
+#endif
 
-float eval_at(uint idx) {
+PIE_NUM eval_at(uint idx) {
     uint row = idx / params.out_w;
     uint col = idx % params.out_w;
     bool xw = (params.flags & 1u) != 0u;
     bool yw = (params.flags & 2u) != 0u;
     bool same = (params.flags & 4u) != 0u;
-    float a = read_x(bcast_idx(row, col, params.out_w, params.x_rows, params.x_w, xw));
-    float b = same ? a : read_y(bcast_idx(row, col, params.out_w, params.y_rows, params.y_w, yw));
+    // An operand's rows are a row count of the fire's (or a weight's 1):
+    // fire data, so a body recorded at one length replays another.
+    PIE_NUM a = read_x(bcast_idx(row, col, params.out_w, PIE_FIRE(x_rows), params.x_w, xw));
+    PIE_NUM b = same ? a : read_y(bcast_idx(row, col, params.out_w, PIE_FIRE(y_rows), params.y_w, yw));
     return apply_binary(params.op, a, b);
 }
 
@@ -631,17 +696,18 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
     bool both = i + 1u < n;
-    float v0 = eval_at(i);
-    float v1 = both ? eval_at(i + 1u) : 0.0;
-    put_z(i, both, float2(v0, v1));
+    PIE_NUM v0 = eval_at(i);
+    PIE_NUM v1 = both ? eval_at(i + 1u) : PIE_NUM(0);
+    put_z(i, both, vector<PIE_NUM, 2>(v0, v1));
 }
 
 #elif defined(PIE_UNARY_OP)
 
-// Complete 17-op unary kernel (out-of-place, or in-place when `in_place != 0`
+// Complete 18-op unary kernel (out-of-place, or in-place when `in_place != 0`
 // so WebGPU never binds the same buffer twice):
 // 0=exp, 1=log, 2=recip, 3=sin, 4=cos, 5=sqrt, 6=rsqrt, 7=tanh, 8=erf,
-// 9=floor, 10=neg, 11=abs, 12=sign, 13=sigmoid, 14=silu, 15=gelu, 16=gelu_tanh.
+// 9=floor, 10=neg, 11=abs, 12=sign, 13=sigmoid, 14=silu, 15=gelu, 16=gelu_tanh,
+// 17=atan.
 
 [[vk::binding(0)]] StructuredBuffer<PIE_ACT> x;
 [[vk::binding(1)]] RWStructuredBuffer<PIE_ACT> y;
@@ -670,6 +736,24 @@ float erf1(float v) {
     return v < 0.0 ? -r : r;
 }
 
+// (its own, as the driver's `atan` may be thousands of ulps off: Cephes'
+// `atanf`, within a few)
+float atan1(float v) {
+    float a = abs(v);
+    float base = 0.0;
+    float x = a;
+    if (a > 2.414213562373095) {
+        base = 1.5707963267948966;
+        x = -1.0 / a;
+    } else if (a > 0.4142135623730950) {
+        base = 0.7853981633974483;
+        x = (a - 1.0) / (a + 1.0);
+    }
+    float z = x * x;
+    float r = base + ((((8.05374449538e-2 * z - 1.38776856032e-1) * z + 1.99777106478e-1) * z - 3.33329491539e-1) * z * x + x);
+    return v < 0.0 ? -r : r;
+}
+
 float apply_unary(uint op, float v) {
     switch (op) {
         case 0u: return exp(v);
@@ -688,6 +772,7 @@ float apply_unary(uint op, float v) {
         case 13u: return stable_sigmoid1(v);
         case 14u: return v * stable_sigmoid1(v);
         case 15u: return 0.5 * v * (1.0 + erf1(v * 0.70710678118654752));
+        case 17u: return atan1(v);
         default: return 0.5 * v * (1.0 + stable_tanh1(0.7978845608028654 * (v + 0.044715 * v * v * v)));
     }
 }
@@ -710,7 +795,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #elif defined(PIE_SELECT)
 
 // 2D broadcast select: `out = (cond != 0.0) ? a : b`, a flat pair per lane.
-// `flags`: bit 0 = a_eq_cond, bit 1 = b_eq_cond, bit 2 = b_eq_a.
+// `flags`: bit 0 = a_eq_cond, bit 1 = b_eq_cond, bit 2 = b_eq_a, bits 3 and 4
+// = a's and b's values are f32 ones, else bf16, whatever the landing's.
 
 #ifdef PIE_COND_F32
 [[vk::binding(0)]] StructuredBuffer<float> cond;
@@ -720,8 +806,8 @@ float read_cond(uint idx) { return cond[idx]; }
 float read_cond(uint idx) { return bf16_at(cond, idx); }
 #endif
 
-[[vk::binding(1)]] StructuredBuffer<PIE_ACT> a_buf;
-[[vk::binding(2)]] StructuredBuffer<PIE_ACT> b_buf;
+[[vk::binding(1)]] StructuredBuffer<uint> a_buf;
+[[vk::binding(2)]] StructuredBuffer<uint> b_buf;
 [[vk::binding(3)]] RWStructuredBuffer<PIE_ACT> out_;
 
 struct Params {
@@ -743,22 +829,30 @@ uint sel_idx(uint row, uint col, uint out_w, uint in_rows, uint in_w) {
     return r * in_w + c;
 }
 
+float a_at(uint i) {
+    return (params.flags & 8u) != 0u ? asfloat(a_buf[i]) : bf16_at(a_buf, i);
+}
+
+float b_at(uint i) {
+    return (params.flags & 16u) != 0u ? asfloat(b_buf[i]) : bf16_at(b_buf, i);
+}
+
 float select_at(uint idx) {
     uint row = idx / params.out_w;
     uint col = idx % params.out_w;
-    float cv = read_cond(sel_idx(row, col, params.out_w, params.c_rows, params.c_w));
+    float cv = read_cond(sel_idx(row, col, params.out_w, PIE_FIRE(c_rows), params.c_w));
     if (cv != 0.0) {
-        uint ai = sel_idx(row, col, params.out_w, params.a_rows, params.a_w);
-        return (params.flags & 1u) != 0u ? read_cond(ai) : act_at(a_buf, ai);
+        uint ai = sel_idx(row, col, params.out_w, PIE_FIRE(a_rows), params.a_w);
+        return (params.flags & 1u) != 0u ? read_cond(ai) : a_at(ai);
     }
-    uint bi = sel_idx(row, col, params.out_w, params.b_rows, params.b_w);
+    uint bi = sel_idx(row, col, params.out_w, PIE_FIRE(b_rows), params.b_w);
     if ((params.flags & 2u) != 0u) {
         return read_cond(bi);
     }
     if ((params.flags & 4u) != 0u) {
-        return act_at(a_buf, bi);
+        return a_at(bi);
     }
-    return act_at(b_buf, bi);
+    return b_at(bi);
 }
 
 [shader("compute")]
@@ -1057,6 +1151,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate elemwise_pointwise_residual_add_f32 PIE_RESIDUAL_ADD=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_add_bias_bf16 PIE_ADD_BIAS=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_add_bias_halves_bf16 PIE_ADD_BIAS_HALVES=1 PIE_GROUP_X=256
+// pie:instantiate elemwise_pointwise_add_bias_bf16_f32 PIE_ADD_BIAS=1 PIE_GROUP_X=256 PIE_BIAS_F32=1
+// pie:instantiate elemwise_pointwise_add_bias_halves_bf16_f32 PIE_ADD_BIAS_HALVES=1 PIE_GROUP_X=256 PIE_BIAS_F32=1
 // pie:instantiate elemwise_pointwise_add_bias_f32 PIE_ADD_BIAS=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_add_bias_f32_bf16 PIE_ADD_BIAS=1 PIE_GROUP_X=256 PIE_ACT_F32=1 PIE_BIAS_BF16=1
 // pie:instantiate elemwise_pointwise_scale_bf16 PIE_SCALE=1 PIE_GROUP_X=256
@@ -1095,6 +1191,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate elemwise_pointwise_binary_broadcast_f32_f32_bf16 PIE_BINARY_BROADCAST=1 PIE_GROUP_X=256 PIE_X_F32=1 PIE_Y_F32=1
 // pie:instantiate elemwise_pointwise_binary_broadcast_f32_bf16_bf16 PIE_BINARY_BROADCAST=1 PIE_GROUP_X=256 PIE_X_F32=1
 // pie:instantiate elemwise_pointwise_binary_broadcast_bf16_f32_bf16 PIE_BINARY_BROADCAST=1 PIE_GROUP_X=256 PIE_Y_F32=1
+// pie:instantiate elemwise_pointwise_binary_broadcast_i32_i32_i32 PIE_BINARY_BROADCAST=1 PIE_GROUP_X=256 PIE_I32=1
 // pie:instantiate elemwise_pointwise_unary_op_f32 PIE_UNARY_OP=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_unary_op_bf16 PIE_UNARY_OP=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_select_f32_f32 PIE_SELECT=1 PIE_GROUP_X=256 PIE_COND_F32=1 PIE_ACT_F32=1

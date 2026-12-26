@@ -188,6 +188,16 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
                 };
                 one_attention(&mut attn, spec).map_err(refuse)?;
             }
+            Operation::Attn(Attn::Paged { floor, ceiling, .. })
+                if floor.is_some() || ceiling.is_some() =>
+            {
+                return Err(refuse(
+                    "attn.paged bounding its rows' keys by a floor or a ceiling (an \
+                     encoder-decoder's memory read from its kv, a picture's end): the stream's \
+                     attention reads every key of a row's own reach"
+                        .to_string(),
+                ));
+            }
             Operation::Attn(Attn::Paged {
                 q,
                 head_dim,

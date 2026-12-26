@@ -87,18 +87,11 @@ impl FireRequest {
             .max(self.pads_to as usize)
     }
 
-    /// The rows the fire reads out: a lane's last row, the rows it names,
-    /// or none.
+    /// The rows the fire reads out through the engine's table of readout
+    /// rows ([`::engine::Lane::table_rows`]).
     #[must_use]
     pub fn readouts(&self) -> usize {
-        self.lanes
-            .iter()
-            .map(|lane| match &lane.readout {
-                engine::fire::Readout::Last => 1,
-                engine::fire::Readout::Rows(rows) => rows.len(),
-                engine::fire::Readout::None => 0,
-            })
-            .sum()
+        self.lanes.iter().map(|lane| lane.table_rows()).sum()
     }
 
     /// The rows the fire's sequence lanes read out: [`Self::readouts`]
@@ -111,11 +104,7 @@ impl FireRequest {
         self.lanes
             .iter()
             .filter(|lane| !lane.kv_less)
-            .map(|lane| match &lane.readout {
-                engine::fire::Readout::Last => 1,
-                engine::fire::Readout::Rows(rows) => rows.len(),
-                engine::fire::Readout::None => 0,
-            })
+            .map(|lane| lane.table_rows())
             .sum()
     }
 

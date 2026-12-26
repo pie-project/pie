@@ -1,12 +1,15 @@
 # How a release of MiniMax H3 is read onto the program
 # `models/minimax_h3.poem` makes: a pipeline's components under `dit.`,
-# `te.` and `vae.`. Each weight is read under its canonical name, the path of its
+# `te.`, `vae.` and `avae.`. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
+load("./lib/bigvgan.poem", "read_aa_filters", "read_snake")
 load("./lib/codec.poem", "told")
 load("./lib/configured.poem", "configured_numbers", "read_configured")
 load("../models/minimax_h3.poem", "config")
-load("./lib/staged.poem", "via")
+load("./lib/staged.poem", "reads")
+load("./lib/vocoder.poem", "read_conv_transpose", "read_weight_normed")
+load("./qwen3_vl.poem", "read_tower")
 
 # How a MiniMax H3 release is laid out: a diffusers pipeline's components
 # under `dit.` and `te.`. Its q, k and v are apart where the program holds
@@ -94,6 +97,40 @@ def checkpoints_of(c, m):
         reads.read(v.norm_out.bias, at("decoder.norm_out.bias"))
         read_biased(reads, v.proj_out, at("decoder.proj_out"))
 
+    def read_encoder(reads, v, prefix):
+        at = lambda tail: prefix + tail
+
+        def whole(cv, stem):
+            name = stem + ".weight"
+            reads.read_over(cv.w, name, lambda e: e.transmute(cv.w.shape, stored(name)))
+            reads.read(cv.bias, stem + ".bias")
+
+        def normed(n, stem):
+            reads.read(n.w, stem + ".weight")
+            reads.read(n.bias, stem + ".bias")
+
+        whole(v.conv_in, at("encoder.conv_in"))
+        for i, (stage, halves) in enumerate(zip(v.down, v.strided)):
+            for j, r in enumerate(stage):
+                stem = at("encoder.down_blocks.{}.resnets.{}".format(i, j))
+                normed(r.norm1, stem + ".norm1")
+                whole(r.conv1, stem + ".conv1")
+                normed(r.norm2, stem + ".norm2")
+                whole(r.conv2, stem + ".conv2")
+                if r.shortcut != None:
+                    whole(r.shortcut, stem + ".conv_shortcut")
+            if halves != None:
+                whole(halves, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
+        normed(v.norm_out, at("encoder.norm_out"))
+        whole(v.conv_out, at("encoder.conv_out"))
+        # Its moments' means, the first half of what it makes.
+        n = c.latent_channels
+        name = at("quant_conv.weight")
+        reads.read_over(v.quant.w, name, lambda e: e.transmute([2 * n, 2 * n], stored(name)).slice(0, 0, n))
+        reads.read_over(v.quant.bias, at("quant_conv.bias"), lambda e: e.slice(0, 0, n))
+        read_configured(reads, v.norm_bias, configured_numbers(at("latents_mean"), n))
+        read_configured(reads, v.norm_scale, [1.0 / sd for sd in configured_numbers(at("latents_std"), n, past_zero = True)])
+
     def read_denorm(reads, v, prefix, n):
         """`v`'s denormalization of its latent's `n` channels, of the
         statistics its VAE's config at `prefix` states."""
@@ -102,7 +139,45 @@ def checkpoints_of(c, m):
         read_configured(reads, v.denorm_bias, [-mu / sd for mu, sd in zip(mean, std)])
         read_configured(reads, v.denorm_scale, std)
 
-    def read(reads, m, prefix):
+    def read_conv(b, reads, cv, stem, c_in, taps):
+        """`cv` from the weight-normed `Conv1d` at `stem` (`[out, c_in,
+        taps]`), and its bias where it holds one."""
+        read_weight_normed(b, cv.w, stem, [cv.w.shape[0], c_in, taps])
+        if cv.bias != None:
+            reads.read(cv.bias, stem + ".bias")
+
+    def read_sound(b, reads, d, prefix):
+        """The sound decoder `d` from the audio VAE at `prefix`: its
+        `dec_in_proj` (unnormed) and its BigVGAN decoder, each convolution
+        weight-normed (`weight_g`, `weight_v`), each AMP block's activations
+        alternating, a dilation's first then its second (`activations[::2]`,
+        `[1::2]`), and each width's anti-aliasing filters read from its first
+        block's first activation (each copy the one kaiser-sinc)."""
+        a = c.sound
+        at = lambda tail: prefix + tail
+        name = at("dec_in_proj.weight")
+        reads.read_over(d.dec_in_proj.w, name, lambda e: e.transmute(d.dec_in_proj.w.shape, stored(name)))
+        reads.read(d.dec_in_proj.bias, at("dec_in_proj.bias"))
+        read_denorm(reads, d, prefix, c.audio_channels)
+        g = d.decoder
+        read_conv(b, reads, g.conv_in, at("decoder.conv_pre"), a.latent_dim, 7)
+        per = len(a.res_kernels)
+        for i, (r, k) in enumerate(zip(a.factors, a.kernels)):
+            c_in = a.decoder_dim >> i
+            ch = c_in // 2
+            read_conv_transpose(b, g.ups[i], at("decoder.ups.{}.0".format(i)), c_in, ch, k, r, (k - r) // 2)
+            read_aa_filters(reads, g.filters[i], at("decoder.resblocks.{}.activations.0".format(per * i)), ch, 2, 12, down = "downsample.lowpass.filter")
+            for j, (rb, kernel) in enumerate(zip(g.resnets[i], a.res_kernels)):
+                stem = at("decoder.resblocks.{}".format(per * i + j))
+                for n in range(len(rb.convs1)):
+                    read_snake(reads, rb.acts1[n], "{}.activations.{}.act".format(stem, 2 * n))
+                    read_conv(b, reads, rb.convs1[n], "{}.convs1.{}".format(stem, n), ch, kernel)
+                    read_snake(reads, rb.acts2[n], "{}.activations.{}.act".format(stem, 2 * n + 1))
+                    read_conv(b, reads, rb.convs2[n], "{}.convs2.{}".format(stem, n), ch, kernel)
+        read_snake(reads, g.act_out, at("decoder.activation_post.act"))
+        read_conv(b, reads, g.conv_out, at("decoder.conv_post"), a.decoder_dim >> len(a.factors), 7)
+
+    def read(builder, reads, m, prefix):
         dit = m.dit
         at = lambda tail: prefix + tail
 
@@ -127,13 +202,19 @@ def checkpoints_of(c, m):
 
         reads.read(dit.final_norm.w, at("norm_out.norm.weight"))
         modulation(reads, dit.final_adaln, at("norm_out.linear"), adaln_order(2), c.dim)
-        read_biased(reads, dit.video_out, at("proj_out"))
+        if dit.video_out != None:
+            read_biased(reads, dit.video_out, at("proj_out"))
+        for i, head in enumerate(dit.step_out):
+            read_biased(reads, head, at("pdd_proj_out.{}".format(i)))
         if dit.audio_out != None:
             read_biased(reads, dit.audio_out, at("audio_proj_out"))
 
         read_te(reads, m.te, "te.model.language_model.")
-        if m.vae != None:
-            read_vae(reads, m.vae, "vae.")
+        read_tower(builder, m.te.tower, "te.model.visual.", False)
+        read_vae(reads, m.vae, "vae.")
+        read_encoder(reads, m.enc, "vae.")
+        if m.snd != None:
+            read_sound(builder, reads, m.snd, "avae.")
 
     has_audio = m.dit.audio_patch != None
     matches_audio = lambda p: has(p + "audio_proj_in.weight") if has_audio else (has(p + "proj_in.weight") and not has(p + "audio_proj_in.weight"))
@@ -141,7 +222,7 @@ def checkpoints_of(c, m):
         "hf",
         told = told,
         recognizes = lambda checkpoint: has_prefix("dit.") and matches_audio("dit."),
-        extra = via(lambda reads, m: read(reads, m, "dit.")),
+        extra = lambda builder, m: read(builder, reads(builder), m, "dit."),
     )]
 
 def checkpoints(b, s, m):

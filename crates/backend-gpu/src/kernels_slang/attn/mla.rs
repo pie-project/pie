@@ -16,7 +16,9 @@ const PREP_THREADS: u32 = 256;
 
 const LANES: u32 = 32;
 
-const MAX_CKV: u32 = 16 * LANES;
+const MAX_CKV: u32 = 32 * LANES;
+/// The widest latent the entries without `_wide` hold.
+const NARROW_CKV: u32 = 16 * LANES;
 const MAX_KPE: u32 = 4 * LANES;
 
 const ABSORB_GROUP: u32 = 64;
@@ -351,22 +353,23 @@ fn flash(
             "a selection reads keys by score, and a ring is a window's",
         ));
     }
-    let entry = match (selection, lse) {
-        (None, None) if ring => {
-            dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_ring_bf16" })
+    let wide = kv_lora_rank > NARROW_CKV;
+    let entry = dtype_dispatch!(op, q.dtype, {
+        Bf16 => match (selection.is_some(), lse.is_some(), wide) {
+            (false, false, false) if ring => "attn_mla_paged_ring_bf16",
+            (false, false, true) if ring => "attn_mla_paged_ring_wide_bf16",
+            (false, true, false) if ring => "attn_mla_paged_lse_ring_bf16",
+            (false, true, true) if ring => "attn_mla_paged_lse_ring_wide_bf16",
+            (false, false, false) => "attn_mla_paged_bf16",
+            (false, false, true) => "attn_mla_paged_wide_bf16",
+            (true, false, false) => "attn_mla_paged_selected_bf16",
+            (true, false, true) => "attn_mla_paged_selected_wide_bf16",
+            (false, true, false) => "attn_mla_paged_lse_bf16",
+            (false, true, true) => "attn_mla_paged_lse_wide_bf16",
+            (true, true, false) => "attn_mla_paged_selected_lse_bf16",
+            (true, true, true) => "attn_mla_paged_selected_lse_wide_bf16",
         }
-        (None, Some(_)) if ring => {
-            dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_lse_ring_bf16" })
-        }
-        (None, None) => dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_bf16" }),
-        (Some(_), None) => {
-            dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_selected_bf16" })
-        }
-        (None, Some(_)) => dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_lse_bf16" }),
-        (Some(_), Some(_)) => {
-            dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_selected_lse_bf16" })
-        }
-    };
+    });
     if pool.page_size <= 0 {
         return Err(refuse(op, "the kv page size is zero"));
     }

@@ -72,7 +72,7 @@ fn indexed_shards(snapshot_dir: &Path, index: &Path) -> Result<Vec<PathBuf>, Err
 
 /// `paths`, containers of one folder, parted into the release's own weight
 /// files (its `model.safetensors`, else the shards its index names, every
-/// one among them) and the rest beside them; `None` where the folder states
+/// one among them; the index's too where it names `model.safetensors` as one) and the rest beside them; `None` where the folder states
 /// no such files or `paths` hold nothing more.
 pub(crate) fn release_and_beside(paths: &[PathBuf]) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     let dir = paths.first()?.parent()?;
@@ -80,10 +80,11 @@ pub(crate) fn release_and_beside(paths: &[PathBuf]) -> Option<(Vec<PathBuf>, Vec
         return None;
     }
     let single = dir.join("model.safetensors");
-    let model = if single.is_file() {
-        vec![single]
-    } else {
-        indexed_shards(dir, &dir.join("model.safetensors.index.json")).ok()?
+    let shards = indexed_shards(dir, &dir.join("model.safetensors.index.json"));
+    let model = match shards {
+        Ok(shards) if !single.is_file() || shards.contains(&single) => shards,
+        _ if single.is_file() => vec![single],
+        _ => return None,
     };
     if !model.iter().all(|file| paths.contains(file)) || model.len() == paths.len() {
         return None;
@@ -98,7 +99,8 @@ pub(crate) fn release_and_beside(paths: &[PathBuf]) -> Option<(Vec<PathBuf>, Vec
 /// The shards a release's index names where it also ships the whole file
 /// (`model.safetensors`): the same weights twice, read from the whole file.
 /// An index that does not parse names no copy: the whole file is read as it
-/// is read beside no index.
+/// is read beside no index. Nor does one naming `model.safetensors` itself:
+/// that file is one shard of several there, not the whole.
 pub(crate) fn whole_copy(snapshot_dir: &Path) -> Vec<PathBuf> {
     let whole = snapshot_dir.join("model.safetensors");
     let index = snapshot_dir.join("model.safetensors.index.json");
@@ -106,7 +108,9 @@ pub(crate) fn whole_copy(snapshot_dir: &Path) -> Vec<PathBuf> {
         return Vec::new();
     }
     let mut shards = indexed_shards(snapshot_dir, &index).unwrap_or_default();
-    shards.retain(|shard| *shard != whole);
+    if shards.contains(&whole) {
+        shards.clear();
+    }
     shards
 }
 
@@ -361,7 +365,7 @@ pub fn parse_metadata(snapshot_dir: &Path) -> Result<Metadata, Error> {
 /// The metadata of the files `files` under `dir` alone: the checkpoint an
 /// import naming the files it reads reads ([`crate::file::snapshot::open_files`]).
 pub fn parse_metadata_files(dir: &Path, files: &[String]) -> Result<Metadata, Error> {
-    zt::parse_files(&crate::file::snapshot::named_files(dir, files)?)
+    zt::describe(&crate::file::snapshot::open_files(dir, files)?)
 }
 
 pub fn parse_groups(snapshot_dir: &Path) -> Result<Vec<(String, Vec<String>)>, Error> {

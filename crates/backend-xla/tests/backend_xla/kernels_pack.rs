@@ -76,6 +76,7 @@ impl Native {
         ) -> Result<(), backend_xla::lower::stablehlo::Error>,
     ) -> bool {
         let Some(client) = client() else {
+            eprintln!("skipped: the grouped kernels run on a TPU alone, and no plugin opens one");
             return false;
         };
         let tracer = Tracer {

@@ -435,10 +435,12 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
     // too. Positions the device computes the host does not see, and the
     // context alone holds them.
     if !states_positions
-        && let Err(refusal) =
-            super::admit_pass_positions(&req, crate::model::model().classes(), |lane| {
-                pass_lanes.places[lane].folded
-            })
+        && let Err(refusal) = super::admit_pass_positions(
+            &req,
+            crate::model::model().classes(),
+            |lane| pass_lanes.places[lane].folded,
+            |at, input| super::staged_row_value(&cells, &req.lanes[at].inputs, input),
+        )
     {
         record_submit_failure(ctx, &fwd, &pipeline_failure, &refusal);
         return Ok(Err(refusal));
@@ -602,6 +604,7 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
     if let Some(ask) = rung_ask {
         ask.until_settled(&completion);
     }
+    let reads = host_reads(&cells, &accesses);
     ticket_reservation.commit();
     advance_shadow(ctx, &fwd)?;
     // Rows that start at the folded length and are folded whole end there;
@@ -634,6 +637,7 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
             engine: ws.engine,
             fwd_rep,
             cells,
+            reads,
             failure: pipeline_failure,
             retired: None,
             lane: Some(quorum_pipeline_id),

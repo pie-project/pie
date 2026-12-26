@@ -2,7 +2,7 @@
 //! NVFP4 experts, each read whole from a release named as its published
 //! release names its tensors.
 
-use crate::common::{Dtype, Tensors, reads_whole};
+use crate::common::{Dtype, Tensors, reads_whole, reads_whole_without};
 
 #[test]
 fn gpt_oss_reads_a_release_whole() {
@@ -123,9 +123,10 @@ fn inkling2_reads_a_release_whole() {
             t.put_as(e("_outer_scale_denominator"), &[1], Dtype::F32);
         }
     }
-    reads_whole(
+    reads_whole_without(
         "inkling2.poem",
         &["experts=16", "layers=12", "size=mini"],
         &t.release(),
+        &["vision"],
     );
 }

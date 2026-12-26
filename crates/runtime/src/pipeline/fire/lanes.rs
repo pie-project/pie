@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// Stamps each lane's word: lane `at` of `req` is the pass's lane `of[at]`.
+/// Stamps each lane's word, and whether its class is read at its own rows:
+/// lane `at` of `req` is the pass's lane `of[at]`.
 /// `device_rows`, when given, are the rows each lane carries on the device:
 /// a pooled pass stages no host tokens, and its words still state its rows,
 /// so a single-token lane takes the decode branch.
@@ -17,6 +18,8 @@ pub(super) fn stamp_lane_words(
     let requests = lane_requests(req, switched, of, fire_wide_mask, device_rows);
     for (lane, request) in req.lanes.iter_mut().zip(&requests) {
         lane.word = model.word(request);
+        lane.rows_in_place =
+            (model.classes().of(lane.word)).is_some_and(poem_ir::LaneClass::rows_in_place);
     }
 }
 

@@ -107,6 +107,10 @@ interface model {
     // The voxel clips one fire binds, 0 for no bound.
     max-pass-clips: func() -> u32;
 
+    // The voxel rows one pass of lanes of these switches binds, across all
+    // its clips; 0 for a lane that reads none. Static.
+    max-pass-voxels: func(switches: list<tuple<string, string>>) -> result<u32, error>;
+
     // The most blocks (one token each) one picture's run may carry: the
     // engine's patch limit over a block's patches and, where no fire may
     // hold part of a picture, its widest fire. 0 when nothing bounds it.

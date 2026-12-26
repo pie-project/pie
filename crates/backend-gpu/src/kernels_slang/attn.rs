@@ -3,12 +3,15 @@
 use crate::kernels_slang::encode::{nonzero, refuse};
 use crate::kernels_slang::error::Error;
 
+pub mod channel;
 pub mod dense;
 pub mod index;
 pub mod kv_append;
+pub mod kv_ends;
 pub mod merge;
 pub mod mla;
 pub mod pool;
+pub mod rel_pos;
 pub mod ring;
 pub mod score;
 pub mod sdpa;

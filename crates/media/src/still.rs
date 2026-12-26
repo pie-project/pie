@@ -1,11 +1,80 @@
+use std::borrow::Cow;
+
 use image::{ExtendedColorType, ImageDecoder, ImageEncoder};
 
 const JPEG_QUALITY: u8 = 92;
 
-pub fn png(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+/// `rgb` with its `alpha`, a byte a pixel, interleaved as RGBA where it has
+/// one, and how an encoder is told it.
+fn coloured<'a>(rgb: &'a [u8], alpha: Option<&[u8]>) -> (Cow<'a, [u8]>, ExtendedColorType) {
+    match alpha {
+        None => (Cow::Borrowed(rgb), ExtendedColorType::Rgb8),
+        Some(alpha) => (Cow::Owned(rgba(rgb, alpha)), ExtendedColorType::Rgba8),
+    }
+}
+
+/// `rgb` and `alpha`, a byte a pixel, as RGBA.
+#[must_use]
+pub fn rgba(rgb: &[u8], alpha: &[u8]) -> Vec<u8> {
+    let pixels = rgb.as_chunks::<3>().0.iter().zip(alpha);
+    pixels.flat_map(|(&[r, g, b], &a)| [r, g, b, a]).collect()
+}
+
+/// `x · a / 255`, rounded, as Pillow multiplies two bytes.
+fn over_255(x: u8, a: u8) -> u8 {
+    let t = u32::from(x) * u32::from(a) + 128;
+    (((t >> 8) + t) >> 8) as u8
+}
+
+/// `rgb` set over the colour `fill` by its `alpha`, a byte a pixel, as
+/// Pillow's `paste` by a mask blends them.
+#[must_use]
+pub fn over(rgb: &[u8], alpha: &[u8], fill: [u8; 3]) -> Vec<u8> {
+    let pixels = rgb.as_chunks::<3>().0.iter().zip(alpha);
+    pixels
+        .flat_map(|(pixel, &a)| {
+            [0, 1, 2].map(|c| {
+                let t = u32::from(pixel[c]) * u32::from(a)
+                    + u32::from(fill[c]) * u32::from(255 - a)
+                    + 128;
+                (((t >> 8) + t) >> 8) as u8
+            })
+        })
+        .collect()
+}
+
+/// [`resize`] of a picture with an `alpha`, a byte a pixel, as Pillow
+/// resizes RGBA: the colours weighed by the alpha they show through, both
+/// resampled, and the colours read back out of it.
+#[allow(clippy::type_complexity)]
+pub fn resize_rgba(
+    rgb: &[u8],
+    alpha: &[u8],
+    (width, height): (u32, u32),
+    (target_width, target_height): (u32, u32),
+    filter: Filter,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let grey: Vec<u8> = alpha.iter().flat_map(|&a| [a; 3]).collect();
+    let weighed: Vec<u8> = (rgb.iter().zip(&grey))
+        .map(|(&x, &a)| over_255(x, a))
+        .collect();
+    let to = |plane: &[u8]| resize(plane, width, height, target_width, target_height, filter);
+    let (weighed, grey) = (to(&weighed)?, to(&grey)?);
+    let rgb = (weighed.iter().zip(&grey))
+        .map(|(&x, &a)| match a {
+            0 | 255 => x,
+            _ => (255 * u32::from(x) / u32::from(a)).min(255) as u8,
+        })
+        .collect();
+    let alpha = grey.as_chunks::<3>().0.iter().map(|&[a, ..]| a).collect();
+    Ok((rgb, alpha))
+}
+
+pub fn png(rgb: &[u8], alpha: Option<&[u8]>, width: u32, height: u32) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
+    let (pixels, colour) = coloured(rgb, alpha);
     image::codecs::png::PngEncoder::new(&mut out)
-        .write_image(rgb, width, height, ExtendedColorType::Rgb8)
+        .write_image(&pixels, width, height, colour)
         .map_err(|e| format!("png encode failed: {e}"))?;
     Ok(out)
 }
@@ -21,6 +90,26 @@ pub fn jpeg(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
 /// The picture `bytes` hold, as RGB, turned upright as its EXIF orientation
 /// says (JPEG, PNG `eXIf`, WebP): what `ImageOps.exif_transpose` makes of it.
 pub fn decode(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let rgb = upright(bytes)?.to_rgb8();
+    let (width, height) = (rgb.width(), rgb.height());
+    if width == 0 || height == 0 {
+        return Err(format!("the decoded picture is {width}x{height}"));
+    }
+    Ok((rgb.into_raw(), width, height))
+}
+
+/// The alpha of the picture [`decode`] reads of `bytes`, a byte a pixel,
+/// where one of them shows through.
+pub fn alpha(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let img = upright(bytes)?;
+    if !img.color().has_alpha() {
+        return Ok(None);
+    }
+    let alpha: Vec<u8> = img.to_rgba8().pixels().map(|p| p.0[3]).collect();
+    Ok(alpha.iter().any(|&a| a < 255).then_some(alpha))
+}
+
+fn upright(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     let failed =
         |e: image::ImageError| format!("still decode failed on {} bytes: {e}", bytes.len());
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -34,16 +123,11 @@ pub fn decode(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(failed)?;
     img.apply_orientation(orientation);
-    let rgb = img.to_rgb8();
-    let (width, height) = (rgb.width(), rgb.height());
-    if width == 0 || height == 0 {
-        return Err(format!("the decoded picture is {width}x{height}"));
-    }
-    Ok((rgb.into_raw(), width, height))
+    Ok(img)
 }
 
-/// How a picture's pixels are resampled. Every filter but
-/// [`Filter::BilinearNoAntialias`] is Pillow's: its weights over every
+/// How a picture's pixels are resampled. Every filter but the two
+/// `NoAntialias` ones is Pillow's: its weights over every
 /// source pixel a target one covers (so a shrunk picture is antialiased),
 /// held to 22 bits, a pass across and then one down, each rounded to bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +146,9 @@ pub enum Filter {
     /// however many it covers: what shrinks a picture without antialiasing
     /// (torch's `interpolate(mode = "bilinear")`).
     BilinearNoAntialias,
+    /// Cubic (a = -3/4) between the sixteen nearest, the edge repeated past
+    /// it (OpenCV's `INTER_CUBIC`).
+    BicubicNoAntialias,
 }
 
 impl Filter {
@@ -71,7 +158,7 @@ impl Filter {
         match self {
             Filter::Box => 0.5,
             Filter::Bilinear | Filter::Hamming | Filter::BilinearNoAntialias => 1.0,
-            Filter::Bicubic => 2.0,
+            Filter::Bicubic | Filter::BicubicNoAntialias => 2.0,
             Filter::Lanczos => 3.0,
         }
     }
@@ -101,8 +188,9 @@ impl Filter {
                     x.sin() / x * (0.54 + 0.46 * x.cos())
                 }
             }
-            Filter::Bicubic => {
-                let (a, x) = (-0.5, x.abs());
+            Filter::Bicubic | Filter::BicubicNoAntialias => {
+                let a = if self == Filter::Bicubic { -0.5 } else { -0.75 };
+                let x = x.abs();
                 if x < 1.0 {
                     ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
                 } else if x < 2.0 {
@@ -212,8 +300,18 @@ pub fn resize(
     if owed == 0 || target == 0 {
         return Ok(vec![0; target]);
     }
-    if filter == Filter::BilinearNoAntialias {
-        return Ok(unaliased(rgb, width, height, target_width, target_height));
+    if matches!(
+        filter,
+        Filter::BilinearNoAntialias | Filter::BicubicNoAntialias
+    ) {
+        return Ok(unaliased(
+            rgb,
+            width,
+            height,
+            target_width,
+            target_height,
+            filter,
+        ));
     }
     // Across, then down, each pass rounded to bytes, as Pillow resizes: what
     // overshoots at a hard edge is cut off before the second pass reads it.
@@ -254,23 +352,27 @@ pub fn resize(
     Ok(out)
 }
 
-/// [`Filter::BilinearNoAntialias`]: each target pixel between the four
-/// source pixels about its center.
+/// A `NoAntialias` filter: each target pixel between the source pixels
+/// about its center, two or four a side.
 fn unaliased(
     rgb: &[u8],
     width: u32,
     height: u32,
     target_width: u32,
     target_height: u32,
+    filter: Filter,
 ) -> Vec<u8> {
-    let (rows, cols) = (nearest(height, target_height), nearest(width, target_width));
+    let (rows, cols) = (
+        nearest(height, target_height, filter),
+        nearest(width, target_width, filter),
+    );
     let at = |y: usize, x: usize, c: usize| f32::from(rgb[(y * width as usize + x) * 3 + c]);
     let mut out = Vec::with_capacity(rows.len() * cols.len() * 3);
-    for &(y0, y1, fy) in &rows {
-        for &(x0, x1, fx) in &cols {
+    for row in &rows {
+        for col in &cols {
             for c in 0..3 {
-                let across = |y| at(y, x0, c) * (1.0 - fx) + at(y, x1, c) * fx;
-                let v = across(y0) * (1.0 - fy) + across(y1) * fy;
+                let across = |y| col.iter().map(|&(x, w)| at(y, x, c) * w).sum::<f32>();
+                let v: f32 = row.iter().map(|&(y, w)| across(y) * w).sum();
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 out.push(v.round().clamp(0.0, 255.0) as u8);
             }
@@ -381,26 +483,38 @@ pub fn mirror(
     Ok(out)
 }
 
-/// For each of `to` pixels along a side, the two of `from` about its center
-/// and how far it lies from the first to the second.
-fn nearest(from: u32, to: u32) -> Vec<(usize, usize, f32)> {
+/// For each of `to` pixels along a side, those of `from` about its center
+/// that `filter` reads, two or four, and each one's weight; past an edge,
+/// the edge's again.
+fn nearest(from: u32, to: u32, filter: Filter) -> Vec<Vec<(usize, f32)>> {
     let scale = f64::from(from) / f64::from(to);
+    #[allow(clippy::cast_possible_truncation)]
+    let reach = filter.support() as i64;
     (0..to)
         .map(|i| {
-            let center = ((f64::from(i) + 0.5) * scale - 0.5).max(0.0);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let first = (center as usize).min(from as usize - 1);
+            let center = (f64::from(i) + 0.5) * scale - 0.5;
             #[allow(clippy::cast_possible_truncation)]
-            let past = (center - first as f64) as f32;
-            (first, (first + 1).min(from as usize - 1), past)
+            let first = center.floor() as i64;
+            (first + 1 - reach..=first + reach)
+                .map(|x| {
+                    let held = x.clamp(0, i64::from(from) - 1);
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        clippy::cast_precision_loss
+                    )]
+                    (held as usize, filter.weight(center - x as f64) as f32)
+                })
+                .collect()
         })
         .collect()
 }
 
-pub fn webp(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+pub fn webp(rgb: &[u8], alpha: Option<&[u8]>, width: u32, height: u32) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
+    let (pixels, colour) = coloured(rgb, alpha);
     image::codecs::webp::WebPEncoder::new_lossless(&mut out)
-        .write_image(rgb, width, height, ExtendedColorType::Rgb8)
+        .write_image(&pixels, width, height, colour)
         .map_err(|e| format!("webp encode failed: {e}"))?;
     Ok(out)
 }
@@ -413,17 +527,39 @@ mod tests {
     fn still_every_case() {
         a_png_decodes_back_to_the_pixels_it_encoded();
         a_covering_resize_is_pillow_s_to_the_byte();
+        a_cubic_resize_without_antialiasing_is_opencv_s();
         a_crop_cuts_within_and_pads_past_the_picture();
         a_mirrored_canvas_reads_the_picture_as_numpy_pads_it();
         jpeg_and_webp_carry_the_same_picture();
         a_jpeg_decodes_to_the_bytes_pillow_reads();
         a_picture_turns_upright_as_its_exif_says();
+        a_picture_that_shows_through_is_resized_and_laid_over_as_pillow_does();
+    }
+
+    /// Pillow 13's `resize` of an RGBA picture, and its `paste` of one by its
+    /// own alpha over white; a png keeps the alpha, and an opaque picture
+    /// decodes to none.
+    fn a_picture_that_shows_through_is_resized_and_laid_over_as_pillow_does() {
+        let rgb: Vec<u8> = (0..72).map(|i| (i * 37 + 11) as u8).collect();
+        let alpha: Vec<u8> = (0..24).map(|i| (i * 53) as u8).collect();
+        let (sized, a) =
+            resize_rgba(&rgb, &alpha, (6, 4), (3, 2), Filter::Lanczos).expect("a picture");
+        assert_eq!(a, [64, 164, 83, 184, 112, 115]);
+        assert_eq!(sized[..9], [79, 119, 195, 160, 93, 113, 208, 193, 39]);
+        assert_eq!(sized[9..], [117, 160, 137, 93, 95, 134, 108, 95, 137]);
+        let white = over(&rgb, &alpha, [255; 3]);
+        assert_eq!(white[..9], [255, 255, 255, 227, 235, 243, 246, 155, 170]);
+        let bytes = png(&rgb, Some(&alpha), 6, 4).expect("a png");
+        assert_eq!(super::alpha(&bytes), Ok(Some(alpha)));
+        assert_eq!(decode(&bytes).map(|(back, ..)| back), Ok(rgb.clone()));
+        let opaque = png(&rgb, Some(&[255; 24]), 6, 4).expect("a png");
+        assert_eq!(super::alpha(&opaque), Ok(None));
     }
 
     fn a_png_decodes_back_to_the_pixels_it_encoded() {
         let (w, h) = (7u32, 5u32);
         let rgb = gradient(w, h);
-        let bytes = png(&rgb, w, h).expect("a gradient encodes");
+        let bytes = png(&rgb, None, w, h).expect("a gradient encodes");
         let (back, dw, dh) = decode(&bytes).expect("its own png decodes");
         assert_eq!((dw, dh), (w, h), "the extent survives the round trip");
         assert_eq!(back, rgb, "and so does every byte");
@@ -463,6 +599,23 @@ mod tests {
         ];
         assert_eq!(red(Filter::Bicubic), bicubic.map(Vec::from));
         assert_eq!(red(Filter::Lanczos), lanczos.map(Vec::from));
+    }
+
+    /// `cv2.resize` of a 5 x 7 pattern to 3 x 4, in floats, rounded after.
+    fn a_cubic_resize_without_antialiasing_is_opencv_s() {
+        let pattern: Vec<u8> = (0..5u32)
+            .flat_map(|y| (0..7u32).map(move |x| (y, x)))
+            .flat_map(|(y, x)| {
+                let third = if (x + y) % 5 == 0 { 255 } else { 0 };
+                [(x * 37 + y * 91) as u8, (x * x * 5 + y * 17) as u8, third]
+            })
+            .collect();
+        let want = [
+            34, 5, 112, 119, 28, 0, 186, 78, 77, 148, 168, 68, 210, 35, 0, 0, 57, 29, 68, 107, 29,
+            137, 197, 0, 80, 64, 68, 167, 87, 77, 69, 137, 0, 120, 227, 112,
+        ];
+        let got = resize(&pattern, 7, 5, 4, 3, Filter::BicubicNoAntialias).expect("resizes");
+        assert_eq!(got, want);
     }
 
     /// A window over a picture: what it covers is the picture's, what it
@@ -580,7 +733,7 @@ mod tests {
             &[&[2, 5], &[1, 4], &[0, 3]],
         ];
         let shades: Vec<u8> = (0..6u8).flat_map(|i| [i * 40; 3]).collect();
-        let plain = png(&shades, 3, 2).expect("six shades encode");
+        let plain = png(&shades, None, 3, 2).expect("six shades encode");
         for (k, want) in (1u8..).zip(upright) {
             // A big-endian TIFF of one entry: orientation, a short, `k`.
             let mut exif = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
@@ -625,7 +778,7 @@ mod tests {
         let back = image::load_from_memory(&j).expect("decode jpeg").to_rgb8();
         assert_eq!(back.dimensions(), (w, h));
 
-        let wp = webp(&src, w, h).expect("webp");
+        let wp = webp(&src, None, w, h).expect("webp");
         assert_eq!(&wp[..4], b"RIFF");
         assert_eq!(&wp[8..12], b"WEBP");
     }

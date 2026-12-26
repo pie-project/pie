@@ -1,7 +1,8 @@
 # P-Image as a program: `def model(size, kv_dtype)` is the program its
 # arguments name (`-a size=oss`), `p_image(c)` the model of dimensions
 # `c`. Pruna AI's 8-step image generation and multi-image editing
-# model: the MiniMax-H3 DiT backbone, a Qwen3-VL 4B text encoder read at its
+# model: the MiniMax-H3 DiT backbone, a Qwen3-VL 4B text encoder (its vision
+# tower, which reads the pictures of an edit, the part `vision`) read at its
 # taps through its text connector, and the AutoencoderKLPH3Image VAE (a 3D
 # ResNet encoder, a ViT decoder). Its readings: `text`, `denoise`,
 # `vae.decode`, `vae.encode` and `schedule`, the flow schedule it samples
@@ -12,6 +13,7 @@
 # own dtypes. Read from the
 # diffusers pipeline (`dit.`, `te.`, `tc.`, `vae.`) or a bare DiT.
 
+load("./lib/conditioned.poem", "held", "modulating_lanes")
 load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
@@ -21,6 +23,7 @@ load("./lib/schedules.poem", "SCHEDULE_WIDTH", "pinned_flow_sigmas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_resnet")
+load("./qwen3_vl.poem", "IMAGE", "seated", "seated_over", "vision_tower", QWEN3_VL = "SIZES")
 
 def dit_attention(c, group = "proj"):
     """Multi-head attention with per-head Q/K RMSNorm and 3-axis NeoX RoPE, its
@@ -114,31 +117,22 @@ def denoiser_block(c):
 
 def rope_positions(c):
     """MiniMax-H3 3-D RoPE positions: text on axis 0, spatial grids
-    aspect-normalised onto [0, 32) about 16; the audio rows, channel-major, a
-    tick each after the text rows, no height, each channel pinned to an edge
-    of the target's width grid (its first channel the first column, its
-    second the last)."""
+    aspect-normalised onto [0, 32) about 16; each reference picture a tick
+    after the text rows, in their order, then the target's origin; the audio
+    rows, channel-major, a tick each from that origin, no height, each
+    channel pinned to an edge of the target's width grid (its first channel
+    the first column, its second the last)."""
     grid_centre = 16.0
-    frame_ticks = 17.0 / 3.0
     rope_axes = 3
     patch = [1, c.patch, c.patch]
     s = struct(
-        four = weight([1], dtype.f32, values = [4.0]),
-        five = weight([1], dtype.f32, values = [5.0]),
-        minus_four = weight([1], dtype.f32, values = [-4.0]),
-        minus_span = weight([1], dtype.f32, values = [-5.0 / 3.0]),
         centre = weight([1], dtype.f32, values = [grid_centre]),
     )
 
-    def forward(s, arm, txt_in, img_in, aud_in):
+    def forward(s, arm, txt_in, img_in, aud_in, ref_in):
         def column(v, slot, total):
             tail = v if slot == 0 else ops.gather.split_cols(v, slot)[1]
             return tail if slot + 1 == total else ops.gather.split_cols(tail, 1)[0]
-
-        def frames_time(k):
-            five = add_bias(s.five, ops.elemwise.scale(0.0, copy(k)))
-            tail = ops.elemwise.mod(add_bias(s.four, copy(k)), five)
-            return ops.elemwise.add(ops.elemwise.scale(frame_ticks, copy(k)), add_bias(s.minus_four, tail))
 
         def grid_axis(cell, n, area):
             span = ops.elemwise.add(ops.elemwise.scale(2.0, copy(cell)), ops.elemwise.scale(-1.0, copy(n)))
@@ -156,14 +150,24 @@ def rope_positions(c):
             groups,
             lanes,
         )
-        v_frames = column(peer, 0, rope_axes)
         text_rows = ops.gather.group_rows(txt_in.group_indptr(), groups, lanes)
+
+        # Each lane's origin, the ticks past the text rows its input `read`
+        # states: a reference's place among them, their count for the rest.
+        def ticks_of(rows, read):
+            return ops.gather.rows(rows.input(read, dtype.f32, "lane", 1), rows.request_of_token())
+
+        t, v, a = [fact.switch("stream", name) for name in ["context", "latents", "audio"]]
+        origin = ops.elemwise.add(text_rows, merge([
+            ops.elemwise.scale(0.0, k).on(t),
+            ticks_of(img_in, "references"),
+            ticks_of(aud_in, "references"),
+            ticks_of(ref_in, "reference"),
+        ]))
         area = ops.elemwise.sqrt(ops.elemwise.mul(nh, nw))
         h = grid_axis(i, nh, area)
         w = grid_axis(j, nw, area)
-        img_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, frames_time(k)), h, w])
-        last = add_bias(s.minus_span, frames_time(v_frames))
-        ref_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, ops.elemwise.mul(k, last)), h, w])
+        img_rows = ops.gather.concat_cols([copy(origin), h, w])
 
         v_nh = column(peer, 1, rope_axes)
         v_nw = column(peer, 2, rope_axes)
@@ -173,14 +177,13 @@ def rope_positions(c):
         edge = ops.elemwise.add(ops.elemwise.mul(track, v_nw), ops.elemwise.scale(-1.0, copy(track)))
         a_w = grid_axis(edge, v_nw, ops.elemwise.sqrt(ops.elemwise.mul(v_nh, v_nw)))
         zero = ops.elemwise.scale(0.0, copy(k))
-        aud_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, tick), zero, a_w])
+        aud_rows = ops.gather.concat_cols([ops.elemwise.add(origin, tick), zero, a_w])
 
-        t, v, a = [fact.switch("stream", name) for name in ["context", "latents", "audio"]]
         computed = merge([
             cells.on(t),
             img_rows.on(~t).on(v),
             aud_rows.on(~t).on(~v).on(a),
-            ref_rows.on(~t).on(~v).on(~a),
+            img_rows.on(~t).on(~v).on(~a),
         ])
         given = fact.switch("positions", "given")
         return merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
@@ -219,15 +222,18 @@ def denoiser(c):
         aud_in, ref_in = rest_in.on(audio), rest_in.on(~audio)
 
         lanes = arm.request_of_token()
-        positions = s.rope_pos(arm, txt_in, img_in, aud_in)
+        positions = s.rope_pos(arm, txt_in, img_in, aud_in, ref_in)
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr(), mask = group_block_diagonal())
         geom = struct(perm = txt_in.row_permutation(), csr = txt_in.lane_indptr(), mask = unmasked())
 
-        t = arm.input("timestep", dtype.f32, "lane", 1)
+        # A reference is held at its own noise, or the step's where less.
+        t = held(arm.input("timestep", dtype.f32, "lane", 1), fact.switch("stream", "reference"), c.reference_noise)
         t_h3 = ops.elemwise.add(fill_like(t, 1.0), ops.elemwise.scale(-1.0, t))
         temb = s.t_out(ops.elemwise.silu(s.t_in(sinusoid(t_h3, c.t_freq, 10000.0, True, 1.0))))
-        stemb = ops.elemwise.silu(temb)
+        # (its release casts it to its modulation's bf16 past the activation:
+        # diffusers 0.43.0 models/transformers/transformer_minimax_h3.py:130)
+        stemb = ops.elemwise.silu(temb).cast(dtype.bf16)
         stemb_txt, stemb_rest = stemb.on(text), stemb.on(~text)
         stemb_audio, stemb_img = stemb_rest.on(audio), stemb_rest.on(~audio)
 
@@ -235,6 +241,7 @@ def denoiser(c):
         for b in s.refine:
             ctx = b(ctx, geom)
         txt = s.refine_norm(ctx)
+        pictured = txt_in.input("pictured", dtype.f32, "row", 1).eq(1.0)
 
         # A lane's latents, and a reference's: the largest picture's
         # (`c.largest`), a latent each `spatial_compression` pixels a side.
@@ -244,14 +251,17 @@ def denoiser(c):
         img_lat = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = latents_most, default = default_voxels(c.sampling, c.spatial_compression))
         img = s.proj_in(ops.conv.patchify(img_lat, img_grid, patch, img_tgrid))
 
-        ref_lat = ref_in.input("reference", dtype.bf16, "voxel", c.latent_ch, rows = latents_most)
+        ref_lat = ref_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = latents_most)
         ref = s.proj_in(ops.conv.patchify(ref_lat, ref_in.grid(), patch, ref_in.token_grid(patch)))
 
         aud = s.audio_in(aud_in.input("audio", dtype.bf16, "row", c.audio_channels))
 
         x = merge([txt, img, aud, ref])
+        # A prompt's rows that stand for its pictures are modulated as a
+        # picture's by the blocks, not by the final layer.
+        modulating = modulating_lanes(arm, text, img_in, pictured)
         for b in s.blocks:
-            x = b(x, stemb_txt, stemb_img, stemb_audio, lanes, joint, positions)
+            x = b(x, stemb_txt, stemb_img, stemb_audio, modulating, joint, positions)
 
         final_mod = s.final_adaln(stemb)
         h = modulate(s.final_norm(x), final_mod, lanes, "scale_shift")
@@ -262,6 +272,10 @@ def denoiser(c):
         return velocity
 
     return module(s, forward)
+
+# The ids a picture stands as in a prompt: `<|vision_start|>`, `<|vision_end|>`
+# and `<|image_pad|>`.
+PICTURE_TOKENS = [151652, 151653, 151655]
 
 def te_layer(c, kv):
     hidden = c.te_hidden
@@ -282,10 +296,11 @@ def te_layer(c, kv):
         kv = state([tokens, 2, c.te_kv_heads, hd], kv),
     )
 
-    def forward(s, y, arm, plan, positions):
+    def forward(s, y, arm, plan, positions, vision):
+        mode = rotary.mrope(c.te_mrope_sections, "interleaved", hd) if vision else rotary.full()
         pages = arm.kv(s.kv)
         x = s.attn_norm(y)
-        q, k = ops.elemwise.rope(s.q_norm(s.q(x)), positions, hd, c.te_theta, rotary.full(), k = s.k_norm(s.k(x)))
+        q, k = ops.elemwise.rope(s.q_norm(s.q(x)), positions, hd, c.te_theta, mode, k = s.k_norm(s.k(x)))
         ops.attn.kv_append(k, s.v(x), pages, arm.write_page(s.kv), arm.write_offset(s.kv))
         o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale)
         y = residual_add(s.o(o), y)
@@ -294,11 +309,15 @@ def te_layer(c, kv):
     return module(s, forward)
 
 def text_encoder(c, kv):
-    """Qwen3-VL 4B 5-tap text encoder with PH3ImageTextConnector projection."""
+    """Qwen3-VL 4B 5-tap text encoder with PH3ImageTextConnector projection,
+    its vision tower and DeepStack rows Qwen3-VL's own."""
     taps = c.te_taps
     n_layers = taps[-1]
     cat_dim = len(taps) * c.te_hidden
     s = struct(
+        # A fire reads one picture of an edit, within a fifth of its stated
+        # pixels, 16 a side a patch.
+        tower = vision_tower(c.te_vision, c.te_hidden, rows = most(c.reference_seen * 6 // 5 // 256)),
         embed = embed(c.te_vocab, c.te_hidden, dtype.bf16),
         layers = [te_layer(c, kv) for _ in range(n_layers)],
         norm = rmsnorm(c.te_hidden, eps = c.te_eps),
@@ -310,22 +329,37 @@ def text_encoder(c, kv):
         tc_sink = weight([c.text_dim], dtype.f32),
     )
 
-    def forward(s, arm):
+    def forward(s, arm, reading):
         plan = ops.attn.plan(arm, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None)
-        positions = arm.positions()
-        y = s.embed(arm.tokens())
+        vision = s.tower != None
+        positions = arm.mrope_positions() if vision else arm.positions()
+        ids = arm.tokens()
+        y = s.embed(ids)
+        towered, stacked = s.tower(arm) if vision else (None, [])
+        if vision:
+            y = seated(towered, arm, y, reading)
         rows = []
         for l, layer in enumerate(s.layers):
-            y = layer(y, arm, plan, positions)
+            y = layer(y, arm, plan, positions, vision)
+            if l < len(stacked):
+                y = seated_over(stacked[l], arm, y, reading)
             if l + 1 in taps:
                 rows.append(s.norm(y) if l + 1 == n_layers else y)
         cat = rows[0] if len(rows) == 1 else ops.gather.concat_cols(rows)
         proj = s.tc_proj(standardize(cat, s.tc_in_mean, s.tc_in_rstd))
         out = add_bias(s.tc_out_mean, (proj.cast(dtype.f32) * s.tc_out_std).cast(proj.dtype))
-        is_sink = ops.gather.reshape(positions.cast(dtype.f32).eq(0.0), [1])
+        is_sink = ops.gather.reshape(arm.positions().cast(dtype.f32).eq(0.0), [1])
         sink_row = fill_like(out.cast(dtype.f32), 0.0) + s.tc_sink
         out = is_sink.select(sink_row, out.cast(dtype.f32)).cast(out.dtype)
         output("hidden", out)
+
+        # The rows a picture stands in, its tokens and those that open and
+        # close it, are modulated as a picture's by the denoiser.
+        pictured = ops.elemwise.fill_width(out, 1, 0.0).cast(dtype.f32)
+        for id in PICTURE_TOKENS:
+            is_id = ops.gather.reshape(ids.cast(dtype.f32).eq(float(id)), [1])
+            pictured = is_id.select(fill_like(pictured, 1.0), pictured)
+        output("pictured", pictured)
         return out
 
     return module(s, forward)
@@ -520,7 +554,7 @@ def p_image(c, kv = dtype.bf16):
         reading = lambda name: inputs.on(fact.switch("reading", name))
         pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.pinned_sigmas, 1)
         dec_arm = reading("vae.decode")
-        s.te(reading("text"))
+        s.te(reading("text"), fact.switch("reading", "text"))
         dec_tokens = s.vae(dec_arm)
         # The decoder's registers are no stream of the denoiser's.
         s.dit(reading("denoise").on(~fact.switch("stream", "registers")))
@@ -536,11 +570,13 @@ def p_image(c, kv = dtype.bf16):
     # the set is ours. Wide, the modulation and the encoder leave a 46 GB
     # card too little room for the release's 2912² picture.
     def precisions(target):
-        return {"proj": compute(target), "modulation": at_least_8_bits(target)}
+        return {"proj": compute(target), "tower": compute(target), "modulation": at_least_8_bits(target)}
 
     return program(
         s,
         forward,
+        parts = {"vision": "te.tower"},
+        media = {"vision": IMAGE},
         precisions = precisions,
         meta = published(c, {
             # Its release reads the prompt's ids whole, uncut and unpadded,
@@ -553,11 +589,22 @@ def p_image(c, kv = dtype.bf16):
             # its makers' word, and a deployment serves past it what it holds)
             "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
             "sampling": c.sampling,
-            # An edit's text reads its pictures by its text encoder's vision
-            # tower (Qwen3-VL's), which this program's text encoder has not:
-            # an edit is refused until it reads them.
+            # How its release lays out an edit's pictures (diffusers 0.43.0
+            # modular_pipelines/p_h3_image): each kept at its size, or scaled
+            # into `min_pixels`..`max_pixels`, its sides rounded to the
+            # `multiple`; the first of an edit naming no size, whose canvas it
+            # makes, to `canvas_min_pixels` at least (before_encoder.py:30-68, :157-171);
+            # at most `most` of them. Its denoiser reads each with `noise` of
+            # it noise (before_denoise.py:665-680), and its text encoder at
+            # about `text.pixels`, its sides rounded to `text.multiple`.
             "reference": {
-                "refused": "editing a picture isn't supported for this model yet: its text encoder doesn't read pictures here",
+                "min_pixels": 1024 * 1024,
+                "max_pixels": 8 * 1024 * 1024,
+                "canvas_min_pixels": 4 * 1024 * 1024,
+                "multiple": c.spatial_compression * c.patch,
+                "most": c.reference_most,
+                "noise": c.reference_noise,
+                "text": {"pixels": c.reference_seen, "multiple": 32},
             },
             "latent": {
                 "channels": c.latent_ch,
@@ -637,6 +684,13 @@ SIZES = {
         rope_theta = 10000.0,
         eps = 1e-5,
         shift = 12.0,
+        # The sigma a reference picture's rows are held at: its release's
+        # `keyframe_noise_aug`, 0.999 of the picture (modular_pipeline.py:106-108).
+        reference_noise = 0.001,
+        # The most pictures an edit reads, and the pixels its text encoder
+        # reads each at (before_encoder.py:46, :100).
+        reference_most = 8,
+        reference_seen = 1000000,
         pinned_sigmas = [1.0, 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718],
         te_vocab = 151936,
         te_hidden = 2560,
@@ -645,6 +699,8 @@ SIZES = {
         te_head_dim = 128,
         te_inter = 9728,
         te_theta = 5000000.0,
+        te_mrope_sections = [24, 20, 20],
+        te_vision = QWEN3_VL["4b"].vision,
         te_eps = 1e-6,
         te_taps = [13, 19, 25, 31, 36],
         vae_dec_dim = 2048,
@@ -676,7 +732,7 @@ SIZES = {
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"oss": "plain"}
+FORMATS = {"oss": "p_image"}
 
 def config(size = "oss", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its

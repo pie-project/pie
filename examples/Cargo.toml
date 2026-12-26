@@ -14,6 +14,7 @@ members = [
     "entropy-adaptive-temperature",
     "eta-epsilon-sampling",
     "features",
+    "fill-in-the-blank",
     "forecast",
     "greenlist-watermarking",
     "json-schema-constrained-decoding",

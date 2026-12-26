@@ -493,23 +493,44 @@ impl Trace {
     /// less the offset the program adds to a position: BART's 2). A device
     /// reads a position past them as a wrong row, the table's first, and
     /// says nothing.
+    ///
+    /// A table read at a position less a row input of the guest's (an
+    /// encoder-decoder's token, at its position past the memory less the
+    /// memory's rows) holds a row for each such count instead
+    /// ([`Self::position_read_less`]).
     #[must_use]
     pub fn position_tables(&self) -> Vec<(usize, u32)> {
-        let tables = self.nodes.iter().enumerate();
-        tables
-            .filter_map(|(at, node)| match node.op {
-                Operation::Gather(crate::Gather::Embed { ids, vocab, .. }) => {
-                    let held = i64::from(vocab) - self.position_offset(ids)?;
-                    Some((at, u32::try_from(held).unwrap_or(0)))
-                }
-                _ => None,
-            })
+        self.position_reads()
+            .map(|(at, held, _)| (at, held))
             .collect()
     }
 
-    /// What `value` adds to its lane's positions; `None` where it is no
-    /// position moved by a constant.
-    fn position_offset(&self, value: ValueId) -> Option<i64> {
+    /// The guest input (by its entry of [`Self::inputs`]) each row's position
+    /// is read less of by the position table at node `at`, where it is read
+    /// so ([`Self::position_tables`]).
+    #[must_use]
+    pub fn position_read_less(&self, at: usize) -> Option<u32> {
+        self.position_reads()
+            .find(|&(table, ..)| table == at)
+            .and_then(|(.., less)| less)
+    }
+
+    fn position_reads(&self) -> impl Iterator<Item = (usize, u32, Option<u32>)> + '_ {
+        let tables = self.nodes.iter().enumerate();
+        tables.filter_map(|(at, node)| match node.op {
+            Operation::Gather(crate::Gather::Embed { ids, vocab, .. }) => {
+                let (offset, less) = self.position_offset(ids)?;
+                let held = i64::from(vocab) - offset;
+                Some((at, u32::try_from(held).unwrap_or(0), less))
+            }
+            _ => None,
+        })
+    }
+
+    /// What `value` adds to its lane's positions, and the guest row input it
+    /// takes from them, if one; `None` where it is no position moved by a
+    /// constant (and that input).
+    fn position_offset(&self, value: ValueId) -> Option<(i64, Option<u32>)> {
         use crate::{BinaryOp, Elemwise};
         let op = |value: ValueId| match self.values.get(value.0 as usize)?.def {
             Def::Op(node) => match &self.nodes.get(node as usize)?.op {
@@ -519,8 +540,24 @@ impl Trace {
             _ => None,
         };
         if let Def::Input(RuntimeInput::Positions) = self.values.get(value.0 as usize)?.def {
-            return Some(0);
+            return Some((0, None));
         }
+        // A guest's row input, through its casts.
+        let guest = |mut value: ValueId| loop {
+            match &self.values.get(value.0 as usize)?.def {
+                Def::Input(RuntimeInput::Guest {
+                    id,
+                    axis: crate::InputAxis::Row,
+                    width: 1,
+                    ..
+                }) => return Some(*id),
+                Def::Op(_) => match op(value)? {
+                    Elemwise::Cast { x, .. } => value = *x,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        };
         let constant = |value| match op(value)? {
             Elemwise::Fill { value, .. } => Some(*value as i64),
             _ => None,
@@ -533,9 +570,21 @@ impl Trace {
                 op: BinaryOp::Add,
                 ..
             } => {
-                let moved = |by, position| Some(constant(by)? + self.position_offset(position)?);
+                let moved = |by, position| {
+                    let (offset, less) = self.position_offset(position)?;
+                    Some((constant(by)? + offset, less))
+                };
                 moved(y, x).or_else(|| moved(x, y))
             }
+            Elemwise::Binary {
+                x,
+                y,
+                op: BinaryOp::Sub,
+                ..
+            } => match self.position_offset(x)? {
+                (offset, None) => Some((offset, Some(guest(y)?))),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -830,6 +879,122 @@ impl Trace {
     pub fn stated_patches(&self) -> Option<u32> {
         self.patches.and_then(RowCount::most)
     }
+
+    /// The voxels of a picture's one token, where a class reads a voxel
+    /// input of a stated default (a picture) beside a token grid: that
+    /// grid's patch (a DiT's 2x2 latents, a UNet's one), the widest such;
+    /// and the lanes that input states one pass carries (`lanes = k`: a
+    /// guided pair), 1 where it states none.
+    #[must_use]
+    pub fn picture_patch(&self) -> Option<(u64, u32)> {
+        use crate::Operands as _;
+        let mut pictures = Vec::new();
+        let mut cut = Vec::new();
+        for (at, decl) in self.values.iter().enumerate() {
+            let id = ValueId(at as u32);
+            match decl.def {
+                Def::Input(RuntimeInput::Guest { id: input, .. }) => {
+                    if let Some(input) = self.inputs.get(input as usize)
+                        && input.default.is_some()
+                    {
+                        pictures.push((id, input.lanes.unwrap_or(1).max(1)));
+                    }
+                }
+                Def::Input(RuntimeInput::TokenGrid { p }) => {
+                    cut.push((id, p.iter().copied().map(u64::from).product::<u64>()));
+                }
+                _ => {}
+            }
+        }
+        if pictures.is_empty() || cut.is_empty() {
+            return None;
+        }
+        let readers: Vec<(&Node, Vec<ValueId>)> = (self.nodes.iter())
+            .map(|node| {
+                let mut reads = Vec::new();
+                node.op.inputs(&mut reads);
+                (node, reads)
+            })
+            .collect();
+        let classes = crate::resolve_classes(self).map_or(Vec::new(), |table| table.classes);
+        (classes.iter().flat_map(|class| &class.words))
+            .filter_map(|&word| {
+                let read = |id: ValueId| {
+                    (readers.iter())
+                        .any(|(node, reads)| node.guard.holds(word) && reads.contains(&id))
+                };
+                let lanes = (pictures.iter())
+                    .filter(|(id, _)| read(*id))
+                    .map(|&(_, lanes)| lanes)
+                    .max()?;
+                let patch = (cut.iter())
+                    .filter(|(id, _)| read(*id))
+                    .map(|&(_, patch)| patch)
+                    .max()?;
+                Some((patch, lanes))
+            })
+            .max()
+    }
+
+    /// The token rows of one lane whose every voxel input states its
+    /// picture's one size (`grid = [h, w]`): the patches of those pictures,
+    /// together, and the rows the program makes past them
+    /// ([`RowCount::PatchesPlus`]: a class token). A fire that holds fewer
+    /// serves none of them; 0 where no such lane attends its patches.
+    #[must_use]
+    pub fn whole_pictures(&self) -> u64 {
+        use crate::Operands as _;
+        let mut sized = Vec::new();
+        let mut cut = Vec::new();
+        for (at, decl) in self.values.iter().enumerate() {
+            let id = ValueId(at as u32);
+            match decl.def {
+                Def::Input(RuntimeInput::Guest { id: input, .. }) => {
+                    let Some(input) = self.inputs.get(input as usize) else {
+                        continue;
+                    };
+                    let past = match input.rows {
+                        Some(RowCount::PatchesPlus { rows, .. }) => u64::from(rows),
+                        _ => 0,
+                    };
+                    if let Some([h, w]) = input.grid {
+                        sized.push((id, u64::from(h) * u64::from(w), past));
+                    }
+                }
+                Def::Input(RuntimeInput::TokenGrid { p }) => {
+                    cut.push((id, p.iter().copied().map(u64::from).product::<u64>()));
+                }
+                _ => {}
+            }
+        }
+        if sized.is_empty() || cut.is_empty() {
+            return 0;
+        }
+        let readers: Vec<(&Node, Vec<ValueId>)> = (self.nodes.iter())
+            .map(|node| {
+                let mut reads = Vec::new();
+                node.op.inputs(&mut reads);
+                (node, reads)
+            })
+            .collect();
+        // A trace whose readings do not resolve is refused by the compiler.
+        let classes = crate::resolve_classes(self).map_or(Vec::new(), |table| table.classes);
+        (classes.iter().flat_map(|class| &class.words))
+            .filter_map(|&word| {
+                let read = |id: ValueId| {
+                    (readers.iter())
+                        .any(|(node, reads)| node.guard.holds(word) && reads.contains(&id))
+                };
+                let patch = cut.iter().find(|(id, _)| read(*id))?.1;
+                let (voxels, past) = (sized.iter().filter(|(id, ..)| read(*id)))
+                    .fold((0, 0), |(voxels, past), (_, more, rows)| {
+                        (voxels + more, past.max(*rows))
+                    });
+                (voxels > 0).then(|| voxels.div_ceil(patch.max(1)) + past)
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 impl RowCount {
@@ -938,6 +1103,12 @@ pub struct LaneClass {
     /// tables ([`Trace::position_tables`]): the least of theirs.
     #[serde(default)]
     pub positions: Option<u32>,
+    /// The guest row input a lane's positions are read less of by the least
+    /// of those tables, where they are ([`Trace::position_read_less`]): its
+    /// rows hold that many positions past the input's value (an
+    /// encoder-decoder's tokens, past its memory's rows).
+    #[serde(default)]
+    pub positions_less: Option<u32>,
     /// The token pass of it no fire may cut, where its program states one
     /// (`Trace::whole_tokens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -961,6 +1132,31 @@ pub struct WholePass {
 pub struct LaneClasses {
     pub mask: u64,
     pub classes: Vec<LaneClass>,
+}
+
+impl LaneClass {
+    /// Whether a lane of it reads its rows where they lie
+    /// ([`rows_lie_in_place`]).
+    #[must_use]
+    pub fn rows_in_place(&self) -> bool {
+        rows_lie_in_place(&self.outputs)
+    }
+}
+
+/// Whether a class writing `outputs` is read at its own rows: it writes a
+/// row or voxel output, and none over the fire's readout rows. No kernel
+/// gathers the rows a lane of it names, so an engine's table of readout rows
+/// holds none of them, and only the fire's tokens bound them.
+#[must_use]
+pub fn rows_lie_in_place<'a>(outputs: impl IntoIterator<Item = &'a OutputDecl>) -> bool {
+    let mut rows = false;
+    for output in outputs {
+        if output.readout {
+            return false;
+        }
+        rows |= output.axis != InputAxis::Lane;
+    }
+    rows
 }
 
 impl LaneClasses {

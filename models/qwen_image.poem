@@ -18,6 +18,7 @@ load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "resolution_shifte
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "vae_mid", "vae_resnet")
+load("./qwen3_vl.poem", "IMAGE", "seated", "seated_over", "vision_tower", QWEN3_VL = "SIZES")
 
 def embedder(dim):
     s = struct(
@@ -30,7 +31,7 @@ def embedder(dim):
 
     return module(s, forward)
 
-def dit_block(c):
+def dit_block(c, kv):
     dim = c.dim
     hd = c.head_dim
     thetas = [c.rope_theta] * 4
@@ -44,13 +45,20 @@ def dit_block(c):
         mlp_gate = linear(dim, c.inter, group = "blocks"),
         mlp_up = linear(dim, c.inter, group = "blocks"),
         mlp_out = linear(c.inter, dim, group = "blocks"),
+        kv = state([tokens, 2, c.heads, hd], kv) if c.edit else None,
     )
 
-    def forward(s, x, a_scale, a_gate, m_scale, m_gate, lanes, positions, attention):
+    # (`rows`: those a later block, or the picture, reads; the others are
+    # keys alone)
+    def forward(s, x, a_scale, a_gate, m_scale, m_gate, lanes, positions, attention, rows = None):
         h = modulate(layernorm_no_scale(x, c.eps), a_scale, lanes, "scale")
-        q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
         k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
-        o = attention(q, k, s.v(h))
+        v = s.v(h)
+        if rows != None:
+            x, h, lanes, positions = x.on(rows), h.on(rows), lanes.on(rows), positions.on(rows)
+            a_gate, m_scale, m_gate = a_gate.on(rows), m_scale.on(rows), m_gate.on(rows)
+        q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
+        o = attention(q, k, v, s.kv)
         x = gated_residual_add(x, a_gate, s.out(o), lanes)
         mh = modulate(layernorm_no_scale(x, c.eps), m_scale, lanes, "scale")
         ff = s.mlp_out(glu(s.mlp_gate(mh), gating.swiglu(), up = s.mlp_up(mh)))
@@ -58,7 +66,7 @@ def dit_block(c):
 
     return module(s, forward)
 
-def denoiser(c):
+def denoiser(c, kv):
     dim = c.dim
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
@@ -70,13 +78,19 @@ def denoiser(c):
         txt_in_2 = linear(dim, dim, group = "proj"),
         t_embed = embedder(dim),
         modulation = linear(dim, 4 * dim, group = "proj"),
-        blocks = [dit_block(c) for _ in range(c.dit_layers)],
+        blocks = [dit_block(c, kv) for _ in range(c.dit_layers)],
         norm_out = linear(dim, dim, group = "proj"),
         proj_out = linear(dim, c.in_ch, group = "proj"),
     )
 
-    def forward(s, arm):
+    # A picture is drawn over its prompt in one fire, all rows together
+    # (`denoise`); an edit's sequence is read a pass at a time over one state
+    # (`edit`, `stored`), in its own order: its prompt's runs of text and its
+    # references where they stand between them, each read once, then the
+    # picture drawn, a step after another in the same slots.
+    def forward(s, arm, stored = False):
         text = fact.switch("stream", "context")
+        target = fact.switch("stream", "latents") if stored else ~text
         txt_in, img_in = arm.on(text), arm.on(~text)
         lanes = arm.request_of_token()
         given = fact.switch("positions", "given")
@@ -87,17 +101,26 @@ def denoiser(c):
         def cells(sub):
             return ops.gather.split_cols(ops.conv.cells(sub.token_grid(patch), sub.positions(), 0), 3)
 
+        # Stored, both sit where their pass places them (its positions), a
+        # picture's rows all at one place.
+        def column(sub):
+            return ops.gather.reshape(sub.positions().cast(dtype.f32) + 0.0, [1])
+
         place, _ = ops.gather.split_cols(cells(txt_in)[0], 1)
         text_cells = ops.gather.concat_cols([place, place, place])
         cell, size = cells(img_in)
         t_col, hw = ops.gather.split_cols(cell, 1)
         _, extent = ops.gather.split_cols(size, 1)
-        follow = ops.gather.group_rows(txt_in.group_indptr(), arm.group_of_lane(), lanes)
-        t_col = ops.elemwise.add(t_col, follow.on(~text))
+        if stored:
+            t_col = column(img_in)
+        else:
+            follow = ops.gather.group_rows(txt_in.group_indptr(), arm.group_of_lane(), lanes)
+            t_col = ops.elemwise.add(t_col, follow.on(~text))
         half = ops.elemwise.sub(extent, ops.elemwise.floor(ops.elemwise.scale(0.5, extent)))
         image_cells = ops.gather.concat_cols([t_col, ops.elemwise.sub(hw, half)])
-        computed = merge([text_cells, image_cells])
-        positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), computed.on(~given)])
+        positions = merge([text_cells, image_cells])
+        if not stored:
+            positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), positions.on(~given)])
 
         # A latents row attends every row of its group, the text rows
         # first, in the joint order its rope and sums read; a text row only
@@ -105,33 +128,52 @@ def denoiser(c):
         # mask its causal condition states), its lane's stated mask over
         # its group's text rows, the meta's `latent.context`: two
         # attentions, each row in one.
-        joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-        own = struct(perm = txt_in.row_permutation(), csr = txt_in.group_indptr())
-        seen = struct(perm = img_in.row_permutation(), csr = img_in.group_indptr())
+        def among():
+            joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+            own = struct(perm = txt_in.row_permutation(), csr = txt_in.group_indptr())
+            seen = struct(perm = img_in.row_permutation(), csr = img_in.group_indptr())
 
-        def attention(q, k, v):
-            pack = ops.gather.pack_rows
-            o_txt = ops.attn.ragged(
-                pack(q.on(text), own.perm),
-                pack(k.on(text), own.perm),
-                pack(v.on(text), own.perm),
-                own.csr,
-                own.csr,
-                hd,
-                sm_scale,
-                stated_group_mask(),
-            )
-            o_img = ops.attn.ragged(
-                pack(q.on(~text), seen.perm),
-                pack(k, joint.perm),
-                pack(v, joint.perm),
-                seen.csr,
-                joint.csr,
-                hd,
-                sm_scale,
-                group_block_diagonal(),
-            )
-            return merge([ops.gather.unpack_rows(o_txt, own.perm), ops.gather.unpack_rows(o_img, seen.perm)])
+            def attention(q, k, v, kv):
+                pack = ops.gather.pack_rows
+                o_txt = ops.attn.ragged(
+                    pack(q.on(text), own.perm),
+                    pack(k.on(text), own.perm),
+                    pack(v.on(text), own.perm),
+                    own.csr,
+                    own.csr,
+                    hd,
+                    sm_scale,
+                    stated_group_mask(),
+                )
+                o_img = ops.attn.ragged(
+                    pack(q.on(~text), seen.perm),
+                    pack(k, joint.perm),
+                    pack(v, joint.perm),
+                    seen.csr,
+                    joint.csr,
+                    hd,
+                    sm_scale,
+                    group_block_diagonal(),
+                )
+                return merge([ops.gather.unpack_rows(o_txt, own.perm), ops.gather.unpack_rows(o_img, seen.perm)])
+
+            return attention
+
+        # Stored, a row reads what its sequence's passes stored before it,
+        # and itself: a text row up to its own, a picture's rows one another.
+        # The last block's are read of the picture drawn alone.
+        def over(kinds):
+            plans = [(rows, causal, ops.attn.plan(arm.on(rows), c.heads, c.heads, hd, None)) for rows, causal in kinds]
+
+            def attention(q, k, v, kv):
+                pages = arm.kv(kv)
+                ops.attn.kv_append(k, v, pages, arm.write_page(kv), arm.write_offset(kv))
+                read = [ops.attn.paged(q.on(rows), plan, pages, None, hd, c.heads, sm_scale, causal = causal) for rows, causal, plan in plans]
+                return merge(read) if len(read) > 1 else read[0]
+
+            return attention
+
+        attention = over([(text, True), (~text, False)]) if stored else among()
 
         # Its release's pipeline hands the timestep over in the latents'
         # dtype, bf16, over 1000 in bf16, and its transformer multiplies it
@@ -140,9 +182,9 @@ def denoiser(c):
         # transformers/transformer_qwenimage21.py:152, 947).
         t = arm.input("timestep", dtype.f32, "lane", 1)
         t = (t.cast(dtype.bf16).cast(dtype.f32) / 1000.0).cast(dtype.bf16).cast(dtype.f32) * 1000.0
-        stemb = ops.elemwise.silu(s.t_embed(sinusoid(t.on(~text), 256, 10000.0, True, 1.0)))
-        # The text rows are modulated as at timestep 0, every step alike.
-        stemb_0 = ops.elemwise.silu(s.t_embed(sinusoid(fill_like(t.on(text), 0.0), 256, 10000.0, True, 1.0)))
+        stemb = ops.elemwise.silu(s.t_embed(sinusoid(t.on(target), 256, 10000.0, True, 1.0)))
+        # The text and the references are modulated as at timestep 0.
+        stemb_0 = ops.elemwise.silu(s.t_embed(sinusoid(fill_like(t.on(~target), 0.0), 256, 10000.0, True, 1.0)))
         mods = merge([s.modulation(stemb_0), s.modulation(stemb)])
         a_scale, rem = ops.gather.split_cols(mods, dim)
         a_gate, rem = ops.gather.split_cols(rem, dim)
@@ -151,17 +193,31 @@ def denoiser(c):
         out_scale = s.norm_out(stemb)
 
         txt = s.txt_in_2(ops.elemwise.gelu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in))), True))
-        # A lane's latents, packed 2x2: the largest picture's at most.
-        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch, rows = made_for(c.largest // 256), default = default_voxels(c.sampling, 16))
-        img = s.img_in(ops.conv.patchify(img_lat, img_in.grid(), patch, img_in.token_grid(patch)))
+        # A lane's latents, packed 2x2: the largest picture's at most; an
+        # edit's, the picture drawn and those it reads, of `reference_pixels`,
+        # which a load seats beside the largest drawn of a prompt alone.
+        def cut(sub, rows, default = None):
+            latents = sub.input("latents", dtype.bf16, "voxel", c.in_ch, rows = rows, default = default)
+            return ops.conv.patchify(latents, sub.grid(), patch, sub.token_grid(patch))
+
+        if stored:
+            whole = whole_reference(c) // 256
+            cells_in = cut(img_in, made_for(whole, tile = whole))
+        else:
+            cells_in = cut(img_in, made_for(c.largest // 256), default_voxels(c.sampling, 16))
+        img = s.img_in(cells_in)
 
         x = merge([txt, img])
-        for b in s.blocks:
+        for b in s.blocks[:-1]:
             x = b(x, a_scale, a_gate, m_scale, m_gate, lanes, positions, attention)
+        if stored:
+            x = s.blocks[-1](x, a_scale, a_gate, m_scale, m_gate, lanes, positions, over([(target, False)]), target)
+        else:
+            x = s.blocks[-1](x, a_scale, a_gate, m_scale, m_gate, lanes, positions, attention)
 
-        target = x.on(~text)
-        h = modulate(layernorm_no_scale(target, c.eps), out_scale, lanes.on(~text), "scale")
-        velocity = ops.conv.unpatchify(s.proj_out(h), img_in.token_grid(patch), patch, img_in.grid())
+        drawn = arm.on(target)
+        h = modulate(layernorm_no_scale(x.on(target), c.eps), out_scale, lanes.on(target), "scale")
+        velocity = ops.conv.unpatchify(s.proj_out(h), drawn.token_grid(patch), patch, drawn.grid())
         output("velocity", velocity)
         return velocity
 
@@ -186,10 +242,11 @@ def te_layer(c, kv):
         kv = state([tokens, 2, c.te_kv_heads, hd], kv),
     )
 
-    def forward(s, y, arm, plan, positions):
+    def forward(s, y, arm, plan, positions, vision):
+        mode = rotary.mrope(c.te_mrope_sections, "interleaved", hd) if vision else rotary.full()
         pages = arm.kv(s.kv)
         x = s.attn_norm(y)
-        q, k = ops.elemwise.rope(s.q_norm(s.q(x)), positions, hd, c.te_theta, rotary.full(), k = s.k_norm(s.k(x)))
+        q, k = ops.elemwise.rope(s.q_norm(s.q(x)), positions, hd, c.te_theta, mode, k = s.k_norm(s.k(x)))
         ops.attn.kv_append(k, s.v(x), pages, arm.write_page(s.kv), arm.write_offset(s.kv))
         o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale)
         y = residual_add(s.o(o), y)
@@ -198,17 +255,26 @@ def te_layer(c, kv):
     return module(s, forward)
 
 def text_encoder(c, kv):
+    """Qwen3-VL 8B, its vision tower and DeepStack rows Qwen3-VL's own."""
     s = struct(
+        # A fire reads one picture of an edit, 16 pixels a side a patch.
+        tower = vision_tower(c.te_vision, c.te_hidden, rows = most(c.reference_pixels * 6 // 5 // 256)) if c.edit else None,
         embed = embed(c.te_vocab, c.te_hidden, group = "proj"),
         layers = [te_layer(c, kv) for _ in range(c.te_layers)],
     )
 
-    def forward(s, arm):
+    def forward(s, arm, reading):
         plan = ops.attn.plan(arm, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None)
-        positions = arm.positions()
+        vision = s.tower != None
+        positions = arm.mrope_positions() if vision else arm.positions()
         y = s.embed(arm.tokens())
-        for layer in s.layers:
-            y = layer(y, arm, plan, positions)
+        towered, stacked = s.tower(arm) if vision else (None, [])
+        if vision:
+            y = seated(towered, arm, y, reading)
+        for l, layer in enumerate(s.layers):
+            y = layer(y, arm, plan, positions, vision)
+            if l < len(stacked):
+                y = seated_over(stacked[l], arm, y, reading)
         # Before the encoder's final norm: the rows the denoiser was trained on
         # (diffusers' `QwenImage21Pipeline` takes its norm out for the call).
         output("hidden", y)
@@ -224,6 +290,11 @@ def dup_up(x, grid, c_in, c_out, frames):
     cols = iota_like(x, 4 * c_out)
     at = ((cols // 4) * (4 * frames) + 4 * (frames - 1) + cols % 4) // repeats
     return ops.conv.pixel_shuffle(x.gather_cols(at), grid, [1, 2, 2])
+
+def whole_reference(c):
+    """The pixels an edit's picture is read at, at most: sides rounded to 32
+    pixels pass `reference_pixels` by 1/20, to a shape of 1:10."""
+    return c.reference_pixels // 16 * 17
 
 def vae(c):
     shape1 = conv([1, 1], [1, 1], [0, 0])
@@ -292,7 +363,10 @@ def vae(c):
         output("pixels", s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch, rows = made_for(c.largest, tile = c.vae_tile * c.vae_tile)), egrid, shape3)[0]
+        # An edit's pictures are read whole, as its release reads them: its
+        # encoder's attention spans the picture, and its own tiles of 512
+        # pixels put a latent 0.40 (relative) off the whole one's.
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch, rows = made_for(c.largest, tile = whole_reference(c) if c.edit else c.vae_tile * c.vae_tile)), egrid, shape3)[0]
         c_in = c.vae_enc_blocks[0]
         for stage, dnc, ch, frames in zip(s.enc_dn_res, s.enc_dn_conv, c.vae_enc_blocks, c.vae_enc_frames):
             skip, sgrid = eh, egrid
@@ -320,20 +394,22 @@ def qwen_image(c, kv = dtype.bf16):
         fail("plain MHA: heads * head_dim must equal dim")
     s = struct(
         tokenizer = QWEN3_TEXT_TOKENIZER,
-        dit = denoiser(c),
+        dit = denoiser(c, kv),
         te = text_encoder(c, kv),
         vae = vae(c),
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
-        switch("stream", ["context", "latents"])
+        switch("reading", ["text", "denoise"] + (["edit"] if c.edit else []) + ["vae.decode", "vae.encode", "schedule"])
+        switch("stream", ["context", "latents"] + (["reference"] if c.edit else []))
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # The release's resolution-dependent shift, a token a latent cell.
         resolution_shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 1, c.shift_seq, c.shift_range, TRAIN_STEPS, terminal = c.shift_terminal)
-        s.te(reading("text"))
+        s.te(reading("text"), fact.switch("reading", "text"))
         s.dit(reading("denoise"))
+        if c.edit:
+            s.dit(reading("edit"), stored = True)
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
     # Imported to a target, the blocks' attention projections and SwiGLU MLPs
@@ -342,11 +418,13 @@ def qwen_image(c, kv = dtype.bf16):
     # wide. Qwen publishes no quantized export of Qwen-Image: the set is
     # ours, the usual one.
     def precisions(target):
-        return {"proj": compute(target)}
+        return {"proj": compute(target)} | ({"tower": compute(target)} if c.edit else {})
 
     return program(
         s,
         forward,
+        parts = {"vision": "te.tower"} if c.edit else {},
+        media = {"vision": IMAGE} if c.edit else {},
         precisions = precisions,
         meta = published(c, {
             # Its release pads a batch's prompts to the longest, uncut
@@ -360,7 +438,27 @@ def qwen_image(c, kv = dtype.bf16):
             # (`enforced`: its release's code refuses a larger one; else it is
             # its makers' word, and a deployment serves past it what it holds)
             "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
-            "sampling": c.sampling,
+            # (`from_picture`: an edit starts from its picture noised to 0.6 of
+            # the steps where it names no `strength`, as diffusers'
+            # QwenImageImg2ImgPipeline draws: one naming none is read by references)
+            "sampling": dict(c.sampling, from_picture = {"strength": 0.6, "steps": "up"}),
+            # How its release lays out an edit's pictures (diffusers 0.43.0
+            # pipelines/qwenimage21/pipeline_qwenimage21.py:137-156, :602-690):
+            # each scaled to about `pixels`, its sides rounded to `multiple`,
+            # read so by its text encoder and its VAE alike; an edit of no
+            # size is drawn in its last one's shape.
+            "reference": {
+                "pixels": c.reference_pixels,
+                "multiple": 32,
+                # (its card's ten: one here, the most a whole model has drawn
+                # by; two at a megapixel pass the state a 44 GiB load leaves)
+                "most": 1,
+                "canvas": "last",
+                # Its denoiser reads them where they stand in the prompt, a
+                # pass each over one state, in a reading of its own.
+                "reading": "edit",
+                "text": {"pixels": c.reference_pixels, "multiple": 32},
+            } if c.edit else {"argument": "edit = true"},
             "latent": {
                 # The text rows attend only those before them.
                 "context": "causal",
@@ -403,6 +501,7 @@ SIZES = {
         # ratios its card lists (Qwen/Qwen-Image-2.1@d26bb61231c3
         # README.md:112-124).
         largest = 2400 * 1792,
+        reference_pixels = 1024 * 1024,
         largest_source = "Qwen/Qwen-Image-2.1@d26bb61231c3 README.md:112-124 (its largest listed size, 2400x1792)",
         layers = 36,
         vocab = 151936,
@@ -423,6 +522,8 @@ SIZES = {
         te_head_dim = 128,
         te_inter = 12288,
         te_theta = 5000000.0,
+        te_mrope_sections = [24, 20, 20],
+        te_vision = QWEN3_VL["8b"].vision,
         te_eps = 1e-6,
         te_layers = 36,
         vae_dec_blocks = [1152, 1152, 576, 288, 144],
@@ -473,13 +574,15 @@ SIZES = {
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"2p1": "qwen_image"}
 
-def config(size = "2p1", kv_dtype = None, **overrides):
+def config(size = "2p1", edit = False, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen-Image", SIZES, size, overrides = overrides, format = FORMATS.get(size))
+    return sized("Qwen-Image", SIZES, size, overrides = overrides, format = FORMATS.get(size), edit = edit)
 
-def model(size = "2p1", kv_dtype = None, **overrides):
+def model(size = "2p1", edit = False, kv_dtype = None, **overrides):
     """Qwen-Image of the size `size` names (`SIZES`), its text encoders' kv rows
-    at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return qwen_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    at the dtype `kv_dtype` names (`"e4m3"`), else at bf16. Where `edit`, it
+    edits pictures too, by the vision tower and the reading that take: a load
+    seats them beside the largest picture drawn of a prompt, so it is asked."""
+    return qwen_image(config(size = size, edit = edit, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

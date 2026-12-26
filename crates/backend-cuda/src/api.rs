@@ -1105,8 +1105,15 @@ impl Engine for Cuda {
             // whole: a model whose text reads its pictures causally
             // (`split_rows`) has them cut across fires.
             picture_row_cuts: true,
-            // (ROCm's packs know no ceiling)
-            picture_ceilings: cfg!(not(feature = "rocm")),
+            // (ROCm's one kernel that knows a ceiling reads whole bf16 pages)
+            picture_ceilings: cfg!(not(feature = "rocm"))
+                || shell.trace().caches.iter().all(|row| {
+                    !matches!(
+                        row,
+                        poem_ir::CacheRow::Kv { dtype, live, rows, .. }
+                            if *dtype != poem_ir::Dtype::Bf16 || live.is_some() || rows.is_some()
+                    )
+                }),
             bidirectional_attention: true,
             adapter_attachments: true,
             facts: shell.trace().facts.clone(),

@@ -568,6 +568,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // above folded into another op is read whole, and stays on the device.
     if !boot.knobs.dense_weights() {
         let streamed = crate::store::layout::streamed_rows(&boot.trace);
+        for at in crate::store::layout::rows_kept_whole(&boot.trace) {
+            let param = &boot.trace.params[at];
+            tracing::info!(
+                "table {} stays on the device, {} bytes: a table of as many rows is read whole",
+                param.name,
+                poem_compiler::chunk::weights::plane_bytes(param)
+            );
+        }
         match host_copy(boot, &streamed)? {
             HostCopy::Filed => {
                 boot.residency
@@ -5912,8 +5920,13 @@ mod main_seat_tests {
         let lanes =
             poem_compiler::testing::over_traced(&formats, poem_ir::Platform::Cuda, |row, trace| {
                 let ladder = poem_compiler::VoxelLadder::of(trace, Some(65536), None, 4)?;
-                let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, context))
-                    .with_voxels(ladder.clone());
+                let mut budgets =
+                    poem_compiler::Budgets::of(poem_compiler::Budget::new(4, context))
+                        .with_voxels(ladder.clone());
+                // (an edit's text encoder sees its pictures: P-Image's, H3's)
+                if let Some(patches) = crate::tune::patches(trace, 4) {
+                    budgets = budgets.with_patches(patches);
+                }
                 let plan = poem_compiler::compile_axes(
                     trace,
                     &budgets,
@@ -5974,10 +5987,10 @@ mod main_seat_tests {
         // z_image: 2048² is 128² patches; its prompt states no most (the
         // context), its driver admits 512
         assert_eq!(of("z_image"), (16384, 4096, 512));
-        // sam2: a picture of 1024² is 65536 patches; its mask decoder's
+        // sam2: a picture of 1024² is 4096 patches; its mask decoder's
         // `image` and `features` rows are read in a pass of their own, in no
         // fire of the patches, and ride beside none of them
-        assert_eq!((of("sam2").0, of("sam2").1), (65536, 0));
+        assert_eq!((of("sam2").0, of("sam2").1), (4096, 0));
         let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
         let needed = |lane: u64| {
             (rungs.iter())
@@ -5985,7 +5998,7 @@ mod main_seat_tests {
                 .copied()
         };
         assert_eq!(needed(16384 + 512), Some(32768));
-        // (sam2's whole lane is the widest top's, not past it)
+        // (a whole lane may be the widest top's, not past it)
         assert_eq!(needed(65536), Some(65536));
         for name in ["flux2", "krea2", "qwen_image", "z_image"] {
             assert!(of(name).0 > 0 && row(name).2.0, "{name}: {:?}", row(name));
@@ -6627,9 +6640,10 @@ mod lane_share_tests {
         );
         let met: Vec<_> = met.into_iter().flatten().collect();
         // (hunyuan_video's 720x1280 at 129 frames is 118800 patches a lane,
-        // which no fire takes whole: no card holds its `n`, and its seat is
-        // the share of the top its lane gets)
-        let past_top = ["hunyuan_video-"];
+        // and minimax_h3's 15 s at 768x1344 102816, which no fire takes
+        // whole: no card holds their `n`, and a seat is the share of the top
+        // a lane gets)
+        let past_top = ["hunyuan_video-", "minimax_h3-"];
         for (name, stated, lane, seated) in &met {
             let fires = *lane <= u64::from(super::MOST_FIRE_ROWS);
             assert_eq!(

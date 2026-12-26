@@ -7,6 +7,7 @@
 
 use backend_cpu::forward::{Output, Values};
 use backend_cpu::{Exchange, Forward, Group};
+use poem_compiler::testing;
 use poem_ir::{Request, Trace};
 
 fn fnv(name: &str) -> u64 {
@@ -123,9 +124,7 @@ fn same(got: &[f32], want: &[f32], what: &str) {
     let differ = (got.iter().zip(want))
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
-    let worst = (got.iter().zip(want))
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let worst = testing::worst(got, want);
     assert_eq!(
         differ, 0,
         "{what}: {differ} logits differ, worst by {worst} over a spread of {spread}"

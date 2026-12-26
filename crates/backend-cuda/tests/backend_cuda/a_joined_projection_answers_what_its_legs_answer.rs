@@ -27,6 +27,7 @@ use backend_cuda::{Lane, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Join, Platform, Request};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::Trace;
 
 /// A dense model whose package states q, k and v apart.
@@ -318,7 +319,7 @@ fn check(name: &str) {
         spread > 1e-3,
         "{name}: the logits are a rectangle nothing wrote"
     );
-    let worst = widest(&apart, &together);
+    let worst = testing::worst(&apart, &together);
     eprintln!(
         "{name}: {} joins, worst gap {worst} over a spread of {spread}",
         joins.len()
@@ -349,7 +350,7 @@ fn check(name: &str) {
     }
     // Past the spread's share: the legs again, off the skinny skeleton, an
     // order change of the kind the join's width makes.
-    let moved = widest(
+    let moved = testing::worst(
         &apart,
         &logits(
             &unjoined,
@@ -376,14 +377,6 @@ fn check(name: &str) {
 /// cuBLASLt's first algorithm for its shape: their sums in another order,
 /// as a join's width changes them, with nothing joined.
 const SKINNY_OFF: &str = "[kernel]\ngemm.skinny_rows = 0\n";
-
-/// The widest gap between two logit rows.
-fn widest(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max)
-}
 
 /// The rows that route their tokens to experts and whose step a last-bit
 /// difference routes apart from its legs'.

@@ -13,7 +13,8 @@
 //! `no_repeat_ngram_size`), until `</s>`. The answer is the task's, as the
 //! processor's `post_process_generation` reads it: a text, or for a
 //! detection task `{"bboxes": [[x0, y0, x1, y1], ...], "labels": [...]}`
-//! in the picture's own pixels, as JSON.
+//! in the picture's own pixels, as JSON (`quad_boxes` for lines of text with
+//! their corners, `polygons` for outlines: [`task::Answer`]).
 //!
 //! The route's args: `side`, the square a picture is stretched to (768 by
 //! default, the release's).
@@ -191,7 +192,7 @@ impl Florence {
     async fn answer(&self, ask: &Ask, max_tokens: usize) -> std::result::Result<Said, String> {
         let Tokens { end, bos, pad, .. } = self.tokens;
         let (prompt, answer) = task::prompt(&ask.text);
-        let mut text = model::encode(&prompt);
+        let mut text = task::ids(&prompt, self.tokens.added_from, model::encode);
         if text.first() != Some(&bos) {
             text.insert(0, bos);
         }
@@ -210,12 +211,12 @@ impl Florence {
         let mut tokens = vec![pad; run];
         tokens.extend_from_slice(&text);
 
-        // The encoder's rows fill a set of their own, the decoder's tokens
-        // another: a prompt past one is refused, an answer that fills one ends.
-        inferlet::step::prompt_fits(tokens.len())?;
+        // A lane holds the encoder's rows, then the decoder's tokens: a
+        // prompt past the table it is read by is refused, an answer stops
+        // where the context or the table does.
         let most = max_tokens
             .saturating_sub(1)
-            .min(inferlet::step::answer_room(2)?)
+            .min(self.attending.answer_room(tokens.len(), 2)?)
             .min(self.attending.room(tokens.len(), 2)?);
         let memory = self.encode(&tokens, &image, &pipe).await?;
         let seated = self.attending.seat(&memory, most as u32 + 2, pad)?;
@@ -280,6 +281,8 @@ impl Florence {
             suffix: "",
             tiles: None,
             crops: None,
+            class: None,
+            closed: None,
         };
         let (frames, (height, width)) = stretched.frames(bytes)?;
         Ok((frames, (width, height)))

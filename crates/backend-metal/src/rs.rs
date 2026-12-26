@@ -27,6 +27,11 @@ pub enum Role {
     Ids,
     KdaF,
     KdaB,
+    /// A KDA row's keys (the conv output's key heads, bf16, as convolved):
+    /// what a beam group's fold reads a buffered row's keys by.
+    KdaKeys,
+    /// A KDA row's corrected values `u` (f32): what a beam group's fold adds.
+    KdaU,
     /// A gated delta product's (several updates a row) gates (f32, each
     /// value head's log-decay, then its `householder` betas): what a
     /// replayed row is re-stepped by and a beam group's fold decays by.
@@ -38,7 +43,16 @@ pub enum Role {
     /// A gated delta product's row corrected values `u` (f32, `householder`
     /// a value head): what a beam group's fold adds.
     ProductU,
+    /// A Mamba-2 row's step sizes (bf16, a head each).
+    Mamba2Dt,
+    /// A Mamba-2 row's convolved `x | B` (bf16): what a beam group's fold
+    /// steps the state by.
+    Mamba2Xb,
 }
+
+/// Whether a Mamba-2 layer's rows are buffered and replayed, as the chunk
+/// plan lays them.
+const RS_MAMBA2: bool = poem_compiler::chunk::ChunkProfile::ON_DEVICE_METAL.rs_mamba2;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Plane {
@@ -111,19 +125,16 @@ pub fn scratch_rows(own: u32, carried: u32) -> u32 {
 #[must_use]
 pub fn compact(trace: &Trace) -> bool {
     use poem_ir::Operands;
-    let state = |id: &ValueId| {
-        matches!(
-            trace.values.get(id.0 as usize).map(|value| &value.def),
-            Some(Def::Cache(row))
-                if matches!(trace.caches.get(*row as usize), Some(poem_ir::CacheRow::State { .. }))
-        )
-    };
+    let buffered: std::collections::HashSet<u32> =
+        poem_compiler::rs::buffered_convs(trace, RS_MAMBA2)
+            .map(|conv| conv.y.0)
+            .collect();
     let mut reads = Vec::new();
     let mut any = false;
     let paged = trace.nodes.iter().all(|node| {
         reads.clear();
         node.op.inputs(&mut reads);
-        if !reads.iter().any(state) {
+        if !reads.iter().any(|id| reads_state(trace, id)) {
             return true;
         }
         any = true;
@@ -133,9 +144,9 @@ pub fn compact(trace: &Trace) -> bool {
                 bias: None,
                 conv_width,
                 dilation,
-                epilogue: poem_ir::ConvOut::Silu,
+                y,
                 ..
-            }) => row_of(trace, *x).is_ok_and(|(width, _, _)| {
+            }) if buffered.contains(&y.0) => row_of(trace, *x).is_ok_and(|(width, _, _)| {
                 crate::kernels_metal::ssm::causal_conv1d_verify_fits(width, *conv_width, *dilation)
             }),
             Operation::Ssm(Ssm::GatedDelta {
@@ -165,19 +176,12 @@ pub fn compact(trace: &Trace) -> bool {
 #[must_use]
 pub fn snapshots(trace: &Trace) -> u32 {
     use poem_ir::Operands;
-    let state = |id: &ValueId| {
-        matches!(
-            trace.values.get(id.0 as usize).map(|value| &value.def),
-            Some(Def::Cache(row))
-                if matches!(trace.caches.get(*row as usize), Some(poem_ir::CacheRow::State { .. }))
-        )
-    };
     let mut reads = Vec::new();
     let mut any = false;
     let lands = trace.nodes.iter().all(|node| {
         reads.clear();
         node.op.inputs(&mut reads);
-        if !reads.iter().any(state) {
+        if !reads.iter().any(|id| reads_state(trace, id)) {
             return true;
         }
         any = true;
@@ -211,6 +215,29 @@ pub fn snapshots(trace: &Trace) -> u32 {
     } else {
         0
     }
+}
+
+/// Whether every state of `trace` is a convolution's over a clip's frames,
+/// the last ones before the next: a clip is read from its first frame to its
+/// last by one lane, and no other goes on from where it is.
+#[must_use]
+pub fn clip_states(trace: &Trace) -> bool {
+    use poem_ir::Operands;
+    let mut reads = Vec::new();
+    trace.nodes.iter().all(|node| {
+        reads.clear();
+        node.op.inputs(&mut reads);
+        matches!(node.op, Operation::Conv(_)) || !reads.iter().any(|id| reads_state(trace, id))
+    })
+}
+
+/// Whether `id` is a state row.
+fn reads_state(trace: &Trace, id: &ValueId) -> bool {
+    matches!(
+        trace.values.get(id.0 as usize).map(|value| &value.def),
+        Some(Def::Cache(row))
+            if matches!(trace.caches.get(*row as usize), Some(poem_ir::CacheRow::State { .. }))
+    )
 }
 
 fn row_of(trace: &Trace, id: ValueId) -> Result<(u32, Dtype, u64)> {
@@ -335,10 +362,9 @@ impl Layout {
             };
 
         // The convs the rs buffer covers, by their output: the chunk plan's
-        // rule (`poem_compiler::rs::buffered_convs`), not a mirror of it. This
-        // engine replays no Mamba-2 layer, so a Mamba-2 conv commits with it.
+        // rule (`poem_compiler::rs::buffered_convs`), not a mirror of it.
         let deferred: std::collections::HashSet<u32> =
-            poem_compiler::rs::buffered_convs(trace, false)
+            poem_compiler::rs::buffered_convs(trace, RS_MAMBA2)
                 .map(|conv| conv.y.0)
                 .collect();
         for node in &trace.nodes {
@@ -410,7 +436,27 @@ impl Layout {
                         ));
                     }
                 }
+                Operation::Ssm(Ssm::Mamba2 {
+                    xbc,
+                    dt,
+                    groups,
+                    state_dim,
+                    state,
+                    ..
+                }) if deferred.contains(&xbc.0) => {
+                    let cache = cache_of(trace, *state)?;
+                    let xb = row_of(trace, *xbc)?.0 - groups * state_dim;
+                    plane(&mut layout, cache, Role::Mamba2Dt, *dt, None)?;
+                    plane(
+                        &mut layout,
+                        cache,
+                        Role::Mamba2Xb,
+                        *xbc,
+                        Some((xb, Dtype::Bf16, u64::from(xb) * 2)),
+                    )?;
+                }
                 Operation::Ssm(Ssm::Kda {
+                    mixed,
                     f,
                     b,
                     state,
@@ -422,6 +468,23 @@ impl Layout {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::KdaF, *f, None)?;
                     plane(&mut layout, cache, Role::KdaB, *b, None)?;
+                    if poem_compiler::chunk::ChunkProfile::ON_DEVICE_METAL.rs_corrected {
+                        let width = heads * head_dim;
+                        plane(
+                            &mut layout,
+                            cache,
+                            Role::KdaKeys,
+                            *mixed,
+                            Some((width, Dtype::Bf16, u64::from(width) * 2)),
+                        )?;
+                        plane(
+                            &mut layout,
+                            cache,
+                            Role::KdaU,
+                            *y,
+                            Some((width, Dtype::F32, u64::from(width) * 4)),
+                        )?;
+                    }
                     region(&mut layout, cache, "scan", *y)?;
                     layout.work_elems = layout
                         .work_elems
@@ -901,9 +964,11 @@ pub struct Seat {
 pub struct Convolved {
     pub x: ValueId,
     pub weight: Tensor,
+    pub bias: Option<Tensor>,
     pub state: ValueId,
     pub conv_width: u32,
     pub dilation: u32,
+    pub epilogue: poem_ir::ConvOut,
 }
 
 impl Seat {

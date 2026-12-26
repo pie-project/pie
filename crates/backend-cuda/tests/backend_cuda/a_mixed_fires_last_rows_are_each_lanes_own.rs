@@ -11,6 +11,7 @@ use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::Readout;
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -68,14 +69,6 @@ fn shell(trace: poem::Trace, path: &Path, graphs: Graphs) -> Shell {
     .expect("the shell loads")
 }
 
-fn worst(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max)
-}
-
 fn serve(graphs: Graphs) {
     let trace = trace_hybrid("row-readout-micro", &Micro, Platform::Cuda);
     let dir = tempfile::tempdir().expect("a scratch directory");
@@ -129,7 +122,7 @@ fn serve(graphs: Graphs) {
         fire(&mut shell, &[(5, &other, PROMPT)]).swap_remove(0),
     ];
     for (lane, (a, b)) in alone.iter().zip(&mixed).enumerate() {
-        let apart = worst(a, b);
+        let apart = testing::worst(a, b);
         eprintln!("{graphs:?} lane {lane}: worst {apart}");
         assert!(
             apart < 1e-3,

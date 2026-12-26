@@ -431,14 +431,12 @@ impl DispatchFused for Run<'_> {
                     } else {
                         let (x_t, y_t, out_t) =
                             (self.tensor(x), self.tensor(y), self.tensor(y_out));
-                        let (y_t, out_t) = if x_t.rows < y_t.rows {
-                            (
-                                self.handles().cut(y_t, 0, x_t.rows),
-                                self.handles().cut(out_t, 0, x_t.rows),
-                            )
-                        } else {
-                            (y_t, out_t)
-                        };
+                        // Two voxel values over the same clips may be laid at
+                        // different ceilings (a stride halves no more than its
+                        // clip's rows): past the shorter, neither holds a row.
+                        let rows = x_t.rows.min(y_t.rows);
+                        let [x_t, y_t, out_t] =
+                            [x_t, y_t, out_t].map(|t| self.handles().cut(t, 0, rows));
                         crate::lower::lower(self.ctx(), |l| {
                             let x_v = l.read(x_t)?;
                             let y_v = l.read(y_t)?;
@@ -1011,20 +1009,19 @@ impl Run<'_> {
         Ok(out)
     }
 
-    /// The refusal of a convolution's frame cache, whose place no kernel here
-    /// is told yet: a clip is staged the slot of its record's first piece,
-    /// whichever piece its cache lies in, and a slot of several pool rows is
-    /// read as one.
+    /// The fire's clip slot table, or a refusal naming `op`.
     fn clip_slot_table(
         &self,
         op: &'static str,
+        state: poem_ir::ValueId,
     ) -> Result<crate::handle::Tensor, crate::lower::stablehlo::Error> {
-        Err(crate::lower::stablehlo::Error::Backend {
-            op,
-            detail: "a convolution's frame cache (a streamed decode): XLA does not seat a clip's \
-                     own cache yet"
-                .to_string(),
-        })
+        self.clip_slots(state)
+            .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
+                op,
+                detail:
+                    "a frame cache needs the fire's clip slot table, which no lane of it staged"
+                        .to_string(),
+            })
     }
 
     /// backend-cuda's `dispatch/spatial.rs`, entry for entry. The lane tables
@@ -1102,7 +1099,7 @@ impl Run<'_> {
                 let frames = conv.pad[0];
                 let slab_pool = self.recurrent(*state);
                 let slab = slab_pool.state;
-                let slot_ids = self.clip_slot_table("conv.conv3d")?;
+                let slot_ids = self.clip_slot_table("conv.conv3d", *state)?;
                 let frame_cache = self.temp(x.rows.saturating_mul(frames), x.width, x.dtype);
                 crate::lower::lower(self.ctx(), |l| {
                     let grid_v = l.read(grid)?;
@@ -1112,6 +1109,7 @@ impl Run<'_> {
                     let v = conv::cache::cache_gather(
                         l.f(),
                         slab_v,
+                        slab_pool.per,
                         slot_ids_v,
                         grid_v,
                         frames,
@@ -1156,6 +1154,7 @@ impl Run<'_> {
                         grid_v,
                         frames,
                         slab_v,
+                        slab_pool.per,
                         bases[0],
                     )?;
                     l.land(o_slab, v)
@@ -1295,7 +1294,7 @@ impl Run<'_> {
                 let x = self.tensor(*x);
                 let slab_pool = self.recurrent(*cache);
                 let slab = slab_pool.state;
-                let slot_ids = self.clip_slot_table("conv.cache_store")?;
+                let slot_ids = self.clip_slot_table("conv.cache_store", *cache)?;
                 crate::lower::lower(self.ctx(), |l| {
                     let grid_v = l.read(self.tensor(*grid))?;
                     let slot_ids_v = l.read_slots(slot_ids, slab_pool.map)?;
@@ -1311,6 +1310,7 @@ impl Run<'_> {
                         grid_v,
                         *frames,
                         slab_v,
+                        slab_pool.per,
                         base,
                     )?;
                     l.land(o_slab, v)

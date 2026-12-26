@@ -12,7 +12,8 @@ def read_linear(b, w, stem, part = None):
 def read_hf(b, s, c, p):
     """A Transformers XLM-RoBERTa under the prefix `p` (`roberta.` for
     `XLMRobertaForSequenceClassification`, its classifier beside), and
-    BGE-M3's ColBERT and sparse projections merged in beside it."""
+    BGE-M3's ColBERT and sparse projections, each a file of its own beside
+    it."""
     read_weight(b, s.word_embed, p + "embeddings.word_embeddings.weight")
     pos = p + "embeddings.position_embeddings.weight"
     read_expr(b, s.pos_embed, pos, lambda: src(pos).slice(0, c.pos_offset, c.max_pos - c.pos_offset))
@@ -47,6 +48,9 @@ def checkpoints(b, s, m):
     under `roberta.`."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    if m.args.get("size") == "bge_m3":
+        # Its two heads are saved apart, each a `weight` and a `bias`.
+        b.read_files(["pytorch_model.bin", "colbert_linear.pt", "sparse_linear.pt"])
     states = {"layer_norm_eps": c.eps}
     return [
         checkpoint(

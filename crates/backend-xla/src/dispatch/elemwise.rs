@@ -211,31 +211,12 @@ impl Run<'_> {
                     poem_ir::Dtype::U32 => Elem::U32,
                     _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
-                // An operand declared `[n]` runs along the columns: told by
-                // its declaration, not by its handle (`elemwise::spread`).
-                let along_columns = |v: ValueId| match &self.values()[v.0 as usize].ty {
-                    poem_ir::Ty::Tensor { shape, .. } => match shape.as_slice() {
-                        [poem_ir::Dim::Const(n)] => i64::try_from(*n).ok(),
-                        _ => None,
-                    },
-                    poem_ir::Ty::Struct(_) => None,
+                let mut operand = |v: poem_ir::ValueId, read| {
+                    let read = self.voxel_rows(l.f(), v, read, rows)?;
+                    let along = self.along_columns(v);
+                    elemwise::spread::spread(l.f(), read, rows, width, along, true, op.name())
                 };
-                let a = elemwise::spread::spread(
-                    l.f(),
-                    x_v,
-                    rows,
-                    width,
-                    along_columns(*x),
-                    op.name(),
-                )?;
-                let b = elemwise::spread::spread(
-                    l.f(),
-                    y_v,
-                    rows,
-                    width,
-                    along_columns(*y),
-                    op.name(),
-                )?;
+                let (a, b) = (operand(*x, x_v)?, operand(*y, y_v)?);
                 let res = match binary {
                     poem_ir::BinaryOp::Add => l.f().add(a, b)?,
                     poem_ir::BinaryOp::Sub => l.f().sub(a, b)?,
@@ -305,11 +286,7 @@ impl Run<'_> {
                     poem_ir::UnaryOp::Tanh => f.tanh(xf),
                     poem_ir::UnaryOp::Erf => f.erf(xf)?,
                     poem_ir::UnaryOp::Floor => f.floor(xf),
-                    // No StableHLO lowering computes an arctangent yet:
-                    // refused by name.
-                    poem_ir::UnaryOp::Atan => {
-                        return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() });
-                    }
+                    poem_ir::UnaryOp::Atan => f.atan(xf)?,
                     poem_ir::UnaryOp::Neg => f.neg(xf),
                     poem_ir::UnaryOp::Abs => f.abs(xf),
                     poem_ir::UnaryOp::Sign => f.sign(xf),
@@ -359,33 +336,12 @@ impl Run<'_> {
                     poem_ir::Dtype::F16 => Elem::F16,
                     _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
-                let bcast = |f: &mut crate::lower::stablehlo::hlo::Func,
-                             v: crate::lower::stablehlo::hlo::Val|
-                 -> Result<
-                    crate::lower::stablehlo::hlo::Val,
-                    crate::lower::stablehlo::Error,
-                > {
-                    let v = f.convert(v, Elem::F32);
-                    let d = f.dims(v).to_vec();
-                    if d == [rows, width] {
-                        Ok(v)
-                    } else if d == [rows, 1] {
-                        let s = f.reshape(v, &[rows])?;
-                        f.broadcast(s, &[rows, width], &[0]).map_err(Into::into)
-                    } else if d == [rows] {
-                        f.broadcast(v, &[rows, width], &[0]).map_err(Into::into)
-                    } else if d == [width] {
-                        f.broadcast(v, &[rows, width], &[1]).map_err(Into::into)
-                    } else if d == [1] || d == [1, 1] {
-                        let s = f.reshape(v, &[])?;
-                        f.splat(s, &[rows, width]).map_err(Into::into)
-                    } else {
-                        Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
-                    }
+                let mut operand = |v: poem_ir::ValueId, read| {
+                    let along = self.along_columns(v);
+                    elemwise::spread::spread(l.f(), read, rows, width, along, false, op.name())
                 };
-                let cf = bcast(l.f(), c_v)?;
-                let af = bcast(l.f(), a_v)?;
-                let bf = bcast(l.f(), b_v)?;
+                let cf = operand(*cond, c_v)?;
+                let (af, bf) = (operand(*a, a_v)?, operand(*b, b_v)?);
                 let zero = l.f().like_f(cf, 0.0);
                 let pred = l.f().compare(Cmp::Ne, cf, zero)?;
                 let res = l.f().select(pred, af, bf)?;
@@ -546,11 +502,7 @@ impl Run<'_> {
                             RopeForm::Neox => elemwise::act::RopeForm::Neox,
                             RopeForm::Split => elemwise::act::RopeForm::Split,
                             RopeForm::SplitLadder => elemwise::act::RopeForm::SplitLadder,
-                            RopeForm::InterleavedTiled => {
-                                return Err(crate::lower::stablehlo::Error::Unsupported {
-                                    op: "elemwise.rope_axes",
-                                });
-                            }
+                            RopeForm::InterleavedTiled => elemwise::act::RopeForm::InterleavedTiled,
                         },
                         *rotary_dim,
                         *head_dim,
@@ -882,11 +834,18 @@ impl Run<'_> {
                     l.land(o_y, v)
                 })
             }
-            (NormWeight::None, NormAxis::Head(head_dim)) => crate::lower::lower(self.ctx(), |l| {
+            (NormWeight::None, axis) => crate::lower::lower(self.ctx(), |l| {
                 let x_t = self.tensor(m.x);
                 let x_v = l.read(x_t)?;
                 let o_y = self.tensor(m.y);
-                let v = match l.sums(x_t) {
+                // With no gain a group is a head, and a row one of its width.
+                // (Sums a kernel landed beside `x` are its heads'.)
+                let (head_dim, sums) = match axis {
+                    NormAxis::Head(head_dim) => (head_dim, l.sums(x_t)),
+                    NormAxis::Group(group) => (group, None),
+                    NormAxis::Row => (x_t.width, None),
+                };
+                let v = match sums {
                     Some(s) => {
                         elemwise::norm::rmsnorm_no_scale_from_sums(l.f(), x_v, s, head_dim, m.eps)?
                     }
@@ -894,24 +853,54 @@ impl Run<'_> {
                 };
                 l.land(o_y, v)
             }),
-            (NormWeight::PlusOne(weight), NormAxis::Group(group)) => {
-                crate::lower::lower(self.ctx(), |l| {
-                    let x_v = l.read(self.tensor(m.x))?;
-                    let weight_v = l.read(self.tensor(weight))?;
-                    let o_y = self.tensor(m.y);
-                    let v = elemwise::norm::rmsnorm_grouped_plus_one(
-                        l.f(),
-                        x_v,
-                        weight_v,
-                        group,
-                        m.eps,
-                    )?;
-                    l.land(o_y, v)
-                })
-            }
-            _ => Err(crate::lower::stablehlo::Error::Unsupported {
-                op: "fused.rmsnorm",
+            (
+                gain @ (NormWeight::Scale(weight) | NormWeight::PlusOne(weight)),
+                NormAxis::Group(group),
+            ) => crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(m.x))?;
+                let weight_v = l.read(self.tensor(weight))?;
+                let o_y = self.tensor(m.y);
+                let plus_one = matches!(gain, NormWeight::PlusOne(_));
+                let v =
+                    elemwise::norm::rmsnorm_grouped(l.f(), x_v, weight_v, group, m.eps, plus_one)?;
+                l.land(o_y, v)
             }),
+        }
+    }
+
+    /// An operand declared `[n]` runs along the columns: told by its
+    /// declaration, not by its handle (`elemwise::spread`).
+    fn along_columns(&self, v: poem_ir::ValueId) -> Option<i64> {
+        match &self.values()[v.0 as usize].ty {
+            poem_ir::Ty::Tensor { shape, .. } => match shape.as_slice() {
+                [poem_ir::Dim::Const(n)] => i64::try_from(*n).ok(),
+                _ => None,
+            },
+            poem_ir::Ty::Struct(_) => None,
+        }
+    }
+
+    /// `read`, the rows of `v`, as `rows` rows where they are a voxel
+    /// plane's: two planes of the same boxes are carved each by the most its
+    /// own ops may lay, and their clips' rows lie alike from the first.
+    fn voxel_rows(
+        &self,
+        f: &mut crate::lower::stablehlo::hlo::Func,
+        v: poem_ir::ValueId,
+        read: crate::lower::stablehlo::hlo::Val,
+        rows: i64,
+    ) -> Result<crate::lower::stablehlo::hlo::Val, crate::lower::stablehlo::Error> {
+        let voxels = matches!(
+            &self.values()[v.0 as usize].ty,
+            poem_ir::Ty::Tensor { shape, .. } if matches!(
+                shape.first(),
+                Some(poem_ir::Dim::Voxels | poem_ir::Dim::VoxelsScaled(..))
+            )
+        );
+        if voxels {
+            elemwise::spread::first_rows(f, read, rows)
+        } else {
+            Ok(read)
         }
     }
 

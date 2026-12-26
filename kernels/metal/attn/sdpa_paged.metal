@@ -705,7 +705,7 @@ template <
     bool KEY_PER_LANE,
     bool WITH_LSE,
     bool PACKED = false,
-    bool CEILED = false>
+    bool BOUNDED = false>
 inline void sdpa_paged_tiled_body(
     const device T* queries,
     const device T* k_pages,
@@ -726,7 +726,9 @@ inline void sdpa_paged_tiled_body(
     const int window,
     const device T* sinks,
     device float* lse,
-    // CEILED: each row's last key, read on to past its own.
+    // BOUNDED: each row's first key (null: none) and its last, outright (a
+    // null or a row's -1: its own).
+    const device int* floors,
     const device int* ceilings,
     const int n_rows,
     const int q_row_pitch,
@@ -805,11 +807,12 @@ inline void sdpa_paged_tiled_body(
   const int mask_word = live ? int((attention_mask_enabled[row] & 3u)) : 0;
   const bool wide     = window < 0 || mask_word == 2;
   const int  extent   = pie_window_extent(window);
-  const int my_start  = (extent > 0 && q_pos >= extent) ? (q_pos - extent + 1) : 0;
+  int my_start        = (extent > 0 && q_pos >= extent) ? (q_pos - extent + 1) : 0;
   const bool masked   = mask_word != 0;
   int q_last          = q_pos;
-  if constexpr (CEILED) {
-    if (live) q_last = max(q_pos, ceilings[row]);
+  if constexpr (BOUNDED) {
+    if (live && floors) my_start = max(my_start, floors[row]);
+    if (live && ceilings && ceilings[row] >= 0) q_last = ceilings[row];
   }
 
   U max_score = NEG_INF;
@@ -827,9 +830,14 @@ inline void sdpa_paged_tiled_body(
     int kp_lo = 0x7fffffff;
     for (int i = sub; i < sub_hi; i++) {
       const int p = position_ids[row_lo + i];
-      kp_hi = max(kp_hi, p);
-      if constexpr (CEILED) kp_hi = max(kp_hi, ceilings[row_lo + i]);
-      kp_lo = min(kp_lo, (extent_here > 0 && p >= extent_here) ? (p - extent_here + 1) : 0);
+      int first = (extent_here > 0 && p >= extent_here) ? (p - extent_here + 1) : 0;
+      int last = p;
+      if constexpr (BOUNDED) {
+        if (floors) first = max(first, floors[row_lo + i]);
+        if (ceilings && ceilings[row_lo + i] >= 0) last = ceilings[row_lo + i];
+      }
+      kp_hi = max(kp_hi, last);
+      kp_lo = min(kp_lo, first);
       wide_here = wide_here || (attention_mask_enabled[row_lo + i] & 3u) == 2;
     }
     const int page_base = int(kv_page_indptr[r]);
@@ -1038,15 +1046,16 @@ template <typename T, int D, int V = D, bool WITH_SINK = false, bool KEY_PER_LAN
       queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
       kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
       attention_mask, attention_mask_stride, attention_mask_enabled, window,
-      sinks, nullptr, nullptr, n_rows,
+      sinks, nullptr, nullptr, nullptr, n_rows,
       0, 0,
       ktile, vtile, qtile, ptile, cells, tid, tpg, simd_gid, simd_lid);
 }
 
-// The tiled read whose causal rows read on to a ceiling: a picture's rows to
-// its last one, the window behind each row as ever.
+// The tiled read whose causal rows state their bounds: a picture's rows read
+// on to its last one, an encoder-decoder's token its memory, or the tokens
+// past it alone; the window behind each row as ever.
 template <typename T, int D, int V = D, bool KEY_PER_LANE = false>
-[[kernel]] [[max_total_threads_per_threadgroup(1024)]] void sdpa_paged_ceiled(
+[[kernel]] [[max_total_threads_per_threadgroup(1024)]] void sdpa_paged_bounded(
     const device T* queries     [[buffer(0)]],
     const device T* k_pages     [[buffer(1)]],
     const device T* v_pages     [[buffer(2)]],
@@ -1063,12 +1072,15 @@ template <typename T, int D, int V = D, bool KEY_PER_LANE = false>
     const device uint& attention_mask_stride[[buffer(13)]],
     const device uint* attention_mask_enabled [[buffer(14)]],
     const constant int& window                 [[buffer(15)]],
-    const device int* ceilings                  [[buffer(16)]],
-    const constant int& n_rows                 [[buffer(17)]],
-    const constant ulong& k_page_stride [[buffer(18)]],
-    const constant ulong& v_page_stride [[buffer(19)]],
-    const constant ulong& k_offset [[buffer(20)]],
-    const constant ulong& v_offset [[buffer(21)]],
+    const device int* floors                    [[buffer(16)]],
+    const device int* ceilings                  [[buffer(17)]],
+    // (which are stated: bit 0 the floors, bit 1 the ceilings)
+    const constant uint& bounds                 [[buffer(23)]],
+    const constant int& n_rows                 [[buffer(18)]],
+    const constant ulong& k_page_stride [[buffer(19)]],
+    const constant ulong& v_page_stride [[buffer(20)]],
+    const constant ulong& k_offset [[buffer(21)]],
+    const constant ulong& v_offset [[buffer(22)]],
     uint3 tid       [[threadgroup_position_in_grid]],
     uint3 tpg       [[threadgroups_per_grid]],
     uint simd_gid   [[simdgroup_index_in_threadgroup]],
@@ -1082,7 +1094,8 @@ template <typename T, int D, int V = D, bool KEY_PER_LANE = false>
       queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
       kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
       attention_mask, attention_mask_stride, attention_mask_enabled, window,
-      nullptr, nullptr, ceilings, n_rows,
+      nullptr, nullptr, bounds & 1u ? floors : nullptr,
+      bounds & 2u ? ceilings : nullptr, n_rows,
       0, 0,
       ktile, vtile, qtile, ptile, cells, tid, tpg, simd_gid, simd_lid);
 }
@@ -1125,7 +1138,7 @@ template <typename T, int D, int V = D, bool KEY_PER_LANE = false>
       queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
       kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
       attention_mask, attention_mask_stride, attention_mask_enabled, window,
-      sinks, lse, nullptr, n_rows,
+      sinks, lse, nullptr, nullptr, n_rows,
       0, 0,
       ktile, vtile, qtile, ptile, cells, tid, tpg, simd_gid, simd_lid);
 }
@@ -1175,7 +1188,7 @@ template <typename T, int D, int V = D>
       queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
       kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
       attention_mask, attention_mask_stride, attention_mask_enabled, window,
-      sinks, nullptr, nullptr, n_rows,
+      sinks, nullptr, nullptr, nullptr, n_rows,
       0, 0,
       ktile, vtile, qtile, ptile, cells, tid, tpg, simd_gid, simd_lid);
 }
@@ -1223,7 +1236,7 @@ template <typename T, int D, int V = D>
       queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
       kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
       attention_mask, attention_mask_stride, attention_mask_enabled, window,
-      sinks, lse, nullptr, n_rows,
+      sinks, lse, nullptr, nullptr, n_rows,
       0, 0,
       ktile, vtile, qtile, ptile, cells, tid, tpg, simd_gid, simd_lid);
 }
@@ -1245,21 +1258,22 @@ instantiate_sdpa_tiled_impl("sdpa_paged_tiled", bfloat16, bfloat, 64, 64, false,
 instantiate_sdpa_tiled_impl("sdpa_paged_tiled", bfloat16, bfloat, 256, 256, false, false)
 instantiate_sdpa_tiled_impl("sdpa_paged_tiled", bfloat16, bfloat, 512, 512, false, false)
 
-#define instantiate_sdpa_ceiled(name, itype, d, kpl)                       \
-  template [[host_name("sdpa_paged_ceiled_" #name "_d_" #d)]]              \
-  [[kernel]] void sdpa_paged_ceiled<itype, d, d, kpl>(                     \
+#define instantiate_sdpa_bounded(name, itype, d, kpl)                       \
+  template [[host_name("sdpa_paged_bounded_" #name "_d_" #d)]]              \
+  [[kernel]] void sdpa_paged_bounded<itype, d, d, kpl>(                     \
       const device itype*, const device itype*, const device itype*,       \
       device itype*, const constant int&, const device int*,               \
       const device int*, const device uint*, const device uint*,           \
       const constant int&, const constant int&, const constant float&,     \
       const device uchar*, const device uint&, const device uint*,        \
-      const constant int&, const device int*, const constant int&,         \
+      const constant int&, const device int*, const device int*,           \
+      const constant uint&, const constant int&,                           \
       PIE_KV_LAYOUT_TYPES uint3, uint3, uint, uint);
 
-instantiate_sdpa_ceiled(bfloat16, bfloat, 64, true)
-instantiate_sdpa_ceiled(bfloat16, bfloat, 128, true)
-instantiate_sdpa_ceiled(bfloat16, bfloat, 256, false)
-instantiate_sdpa_ceiled(bfloat16, bfloat, 512, false)
+instantiate_sdpa_bounded(bfloat16, bfloat, 64, true)
+instantiate_sdpa_bounded(bfloat16, bfloat, 128, true)
+instantiate_sdpa_bounded(bfloat16, bfloat, 256, false)
+instantiate_sdpa_bounded(bfloat16, bfloat, 512, false)
 
 #define instantiate_sdpa_tiled_lse(fn, name, itype, d, v, kpl)             \
   template [[host_name(fn "_" #name "_d_" #d)]]                            \

@@ -4,7 +4,8 @@
 //! row's parts side by side), the value past an odd output's last kept,
 //! at output widths 1, 3, 15 and 14,965, parts of odd widths at odd
 //! columns, and 1, 2, 3 and 33 rows; and parts all one input (a fan) of
-//! odd width alike.
+//! odd width alike. And each part taken back out of the row: by a slice,
+//! and where there are two by a split.
 
 use crate::gpu::{Gpu, noise};
 use backend_gpu::kernels_slang::Tensor;
@@ -56,6 +57,37 @@ fn a_concat_at_odd_bf16_widths_lands_each_value_where_the_host_lays_it() {
             want.push(kept[n]);
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&got), bits(&want), "parts {parts:?}, {rows} rows");
+
+            use backend_gpu::kernels_slang::gather::rows::{slice, split_rows};
+            let fresh: Vec<Tensor> = (parts.iter().chain(parts))
+                .map(|&w| {
+                    let len = (rows * w + 1).next_multiple_of(2) as usize;
+                    Tensor::new(gpu.up(&vec![KEPT; len]).0, rows, w, Dtype::Bf16)
+                })
+                .collect();
+            let (sliced, split) = fresh.split_at(parts.len());
+            gpu.run(|c| {
+                let mut at = 0;
+                for &part in sliced {
+                    slice(c, y, at, part.width, part)?;
+                    at += part.width;
+                }
+                match split {
+                    [left, right] => split_rows(c, y, left.width, *left, *right),
+                    _ => Ok(()),
+                }
+            });
+            for (which, taken) in [("slice", sliced), ("split", split)] {
+                if which == "split" && parts.len() != 2 {
+                    continue;
+                }
+                for (part, (_, held)) in taken.iter().zip(&inputs) {
+                    let got = gpu.down(part.buf, held.len() + held.len() % 2);
+                    let mut want = held.clone();
+                    want.resize(got.len(), kept[n]);
+                    assert_eq!(bits(&got), bits(&want), "{which} of {parts:?}, {rows} rows");
+                }
+            }
         }
     }
     // A fan: every part one input of odd width, as a stream expansion

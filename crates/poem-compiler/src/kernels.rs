@@ -368,6 +368,92 @@ pub fn catalog_consensus_digest(target: &str, specs: &[KernelSpec]) -> [u8; 32] 
     *hasher.finalize().as_bytes()
 }
 
+/// What an engine states of a fused call by name beside its declared
+/// attributes: of a paged attention, its layout and its fire.
+const ENGINE_STATED: &[&str] = &[
+    "ahead",
+    "causal",
+    "has_mask",
+    "hnd_layout",
+    "is_decode",
+    "k_page_stride_elems",
+    "max_lanes",
+    "q_heads",
+    "softcap",
+    "v_page_stride_elems",
+];
+
+/// The attributes a fused kernel's launch reads by name that neither the
+/// kernel nor its pattern declares, a line each. Such a read answers its
+/// default whatever the op states: a cover's attributes are named by the
+/// declared list alone. Left out are the engine's own ([`ENGINE_STATED`], the
+/// kv pool's, a routed bank's) and those read by place.
+#[must_use]
+pub fn undeclared_attrs(patterns: &[PatternSpec], specs: &[KernelSpec]) -> Vec<String> {
+    let mut found = Vec::new();
+    for spec in specs {
+        let poem_ir::KernelImpl::PoemConfigure(launch) = &spec.impl_ else {
+            continue;
+        };
+        if !spec.symbol.starts_with("fused.") {
+            continue;
+        }
+        let source = launch.manifest_source.as_str();
+        let body_of = |name: &str| {
+            let (_, body) = source.split_once(format!("\ndef {name}(").as_str())?;
+            let ends = ["\nkernel(", "\ndef ", "\npattern_def("];
+            let end = ends.iter().filter_map(|end| body.find(end)).min();
+            Some(&body[..end.unwrap_or(body.len())])
+        };
+        // The launch's functions, and those they hand the call to.
+        let mut todo: Vec<&str> = (launch.variants.iter())
+            .map(|variant| variant.configure_fn.as_str())
+            .collect();
+        let mut read = std::collections::BTreeSet::<&str>::new();
+        let mut at = 0;
+        while let Some(&name) = todo.get(at) {
+            at += 1;
+            let Some(body) = body_of(name) else {
+                continue;
+            };
+            read.extend(body.split("call.attr(\"").skip(1).filter_map(|rest| {
+                let (name, rest) = rest.split_once('"')?;
+                rest.starts_with([',', ')']).then_some(name)
+            }));
+            for before in body.split("(call,").chain(body.split("(call)")) {
+                let called = before
+                    .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or_default();
+                if !called.is_empty() && !todo.contains(&called) {
+                    todo.push(called);
+                }
+            }
+        }
+        let declared = |name: &str| {
+            let mut stated = (spec.attrs.iter()).chain(
+                (patterns.iter().filter(|p| p.symbol == spec.symbol)).flat_map(|p| &p.attrs),
+            );
+            name.starts_with("kv_")
+                || name.ends_with("_streamed")
+                || name.ends_with("_scale_atoms")
+                || name.bytes().all(|b| b.is_ascii_digit())
+                || ENGINE_STATED.contains(&name)
+                || stated.any(|attr| attr == name)
+        };
+        let missing: Vec<&str> = read.into_iter().filter(|name| !declared(name)).collect();
+        if !missing.is_empty() {
+            found.push(format!(
+                "`{}` of `{}` reads the attributes {missing:?}, and neither it nor its pattern declares them",
+                spec.symbol, launch.manifest_path
+            ));
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// Overlays user drop-in `.poem` manifests from `dir` (`<target>/**/*.poem`)
 /// onto `(patterns, specs)` — user entries supersede built-ins on matching
 /// `(symbol, form)`.
@@ -489,7 +575,10 @@ pub fn try_overlay_user_dir(
             }
         }
     }
-    Ok(())
+    match undeclared_attrs(patterns, specs) {
+        found if found.is_empty() => Ok(()),
+        found => Err(found.join("; ")),
+    }
 }
 
 /// Resolves relative file paths in `spec.impl_` against `base_dir`, loads
@@ -2079,6 +2168,8 @@ mod tests {
                             .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
                         call.attrs.insert("experts".into(), BoundAttr::U32(64));
                         call.attrs.insert("top_k".into(), BoundAttr::U32(4));
+                        call.attrs.insert("groups".into(), BoundAttr::U32(0));
+                        call.attrs.insert("sinks".into(), BoundAttr::U32(0));
                     }
                     "linear.weighted_sum" => {
                         call.dtypes.remove("shared");

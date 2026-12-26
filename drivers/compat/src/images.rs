@@ -3,16 +3,17 @@
 //!
 //! An edit's pictures are its references: the files of its form (`image[]`,
 //! or `image`), or, in a JSON body, `images`, each `{"image_url": ...}`, a
-//! base64 `data:` URL or an http(s) one ([`Reference`]). A `mask` is
-//! refused: nothing here repaints a region. Beyond the API's own fields a request
-//! may name the sampler's `seed` (0 by default; picture `i` is seeded
+//! base64 `data:` URL or an http(s) one ([`Reference`]). `strength`, a
+//! fraction, starts the drawing from its picture noised that far instead, and
+//! `mask`, a picture like them, keeps to its transparent pixels what is drawn
+//! anew. Beyond the API's own fields a request may name the sampler's `seed` (0 by default; picture `i` is seeded
 //! `seed + i`), its `steps` and `guidance`, a `negative_prompt` (the empty
 //! one by default) the sampler guides away from, and `trace: true`, which returns
 //! what the sampler handed the host. `response_format: "url"` is refused:
 //! nothing here hosts a file. `width` and `height` each stand in for their
 //! side of `size`, as on the clip route, a `size` saying otherwise refused.
 //! What asks for a picture this route does not draw is refused by name
-//! (`background: transparent`, `stream`, `partial_images`, a
+//! (`stream`, `partial_images`, a
 //! `output_compression` below 100, `input_fidelity: high`, and another
 //! API's `num_inference_steps` or `guidance_scale`); any other key it does
 //! not read passes, named in a log.
@@ -28,6 +29,16 @@ pub const MAX_IMAGES: u32 = 10;
 /// The size a request that names none (or `auto`) gets.
 pub const DEFAULT_SIZE: (u32, u32) = (1024, 1024);
 
+/// What a request asks behind its picture (`background`): whatever the model
+/// draws, no transparency, or transparency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Background {
+    #[default]
+    Auto,
+    Opaque,
+    Transparent,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageRequest {
     pub prompt: String,
@@ -42,8 +53,14 @@ pub struct ImageRequest {
     pub trace: bool,
     /// Whether the request names its `size` (`auto` names none).
     pub sized: bool,
+    pub background: Background,
     /// The pictures it edits, in order.
     pub references: Vec<Reference>,
+    /// How far its picture is noised before the drawing goes on from it, in
+    /// (0, 1]: a picture so named is where the drawing starts, no reference.
+    pub strength: Option<f64>,
+    /// The picture whose transparent pixels say what is drawn anew.
+    pub mask: Option<Reference>,
     /// The keys it names that nothing here reads (a log names them, never
     /// their values, which may hold a user's text).
     pub unread: Vec<String>,
@@ -51,7 +68,8 @@ pub struct ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 24] = [
+const KEYS: [&str; 25] = [
+    "strength",
     "model",
     "prompt",
     "negative_prompt",
@@ -115,6 +133,55 @@ fn uint(body: &Map<String, Value>, key: &str) -> Result<Option<u32>, ApiError> {
     }
 }
 
+/// The clip or the sound `clip` names under `key` (`{"video_url": ...}`,
+/// `{"audio_url": ...}`), as [`named_picture`].
+pub fn named_clip(clip: &Value, key: &str, param: &str) -> Result<Reference, ApiError> {
+    let url = (clip.get(key).and_then(Value::as_str)).ok_or_else(|| {
+        invalid(
+            format!("`{param}` is `{{\"{key}\": ...}}`, a `data:` or http(s) URL"),
+            param,
+        )
+    })?;
+    crate::image::url(url)
+        .map(Reference::Picture)
+        .map_err(|why| invalid(why, param))
+}
+
+/// How much of what a request starts from is drawn anew (`strength`), a
+/// fraction above 0.
+pub fn strength(body: &Map<String, Value>) -> Result<Option<f64>, ApiError> {
+    match body.get("strength") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => (v.as_f64().filter(|s| *s > 0.0 && *s <= 1.0))
+            .map(Some)
+            .ok_or_else(|| {
+                invalid(
+                    "`strength` is a number above 0 and at most 1: how much is drawn anew",
+                    "strength",
+                )
+            }),
+    }
+}
+
+/// The picture `image` names (`{"image_url": ...}`), `what` the request
+/// calls it, a 400 naming `param` where it names none.
+pub fn named_picture(image: &Value, what: &str, param: &str) -> Result<Reference, ApiError> {
+    let url = match image.get("image_url") {
+        Some(Value::String(url)) => Some(url.as_str()),
+        Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
+        _ => None,
+    };
+    let url = url.ok_or_else(|| {
+        invalid(
+            format!("{what} is `{{\"image_url\": ...}}`, a `data:` or http(s) URL"),
+            param,
+        )
+    })?;
+    crate::image::url(url)
+        .map(Reference::Picture)
+        .map_err(|why| invalid(why, param))
+}
+
 /// `WIDTHxHEIGHT`, or `auto`.
 fn size(text: &str) -> Option<(u32, u32)> {
     if text == "auto" {
@@ -175,20 +242,18 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
             ));
         }
     }
-    only(
-        body,
-        "background",
-        &json!("auto"),
-        "a picture here is opaque",
-    )
-    .or_else(|_| {
-        only(
-            body,
-            "background",
-            &json!("opaque"),
-            "a picture here is opaque",
-        )
-    })?;
+    let background = match body.get("background") {
+        None | Some(Value::Null) => Background::Auto,
+        Some(Value::String(said)) if said == "auto" => Background::Auto,
+        Some(Value::String(said)) if said == "opaque" => Background::Opaque,
+        Some(Value::String(said)) if said == "transparent" => Background::Transparent,
+        Some(_) => {
+            return Err(invalid(
+                "`background` is `auto`, `opaque` or `transparent`",
+                "background",
+            ));
+        }
+    };
     only(
         body,
         "stream",
@@ -217,32 +282,15 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         .filter(|key| !KEYS.contains(&key.as_str()))
         .cloned()
         .collect();
-    if !matches!(body.get("mask"), None | Some(Value::Null)) {
-        return Err(invalid(
-            "a `mask` is not served: the pictures are references the prompt edits",
-            "mask",
-        ));
-    }
+    let mask = match body.get("mask") {
+        None | Some(Value::Null) => None,
+        Some(mask) => Some(named_picture(mask, "`mask`", "mask")?),
+    };
     let references = match body.get("images") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(images)) => images
             .iter()
-            .map(|image| {
-                let url = match image.get("image_url") {
-                    Some(Value::String(url)) => Some(url.as_str()),
-                    Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
-                    _ => None,
-                };
-                let url = url.ok_or_else(|| {
-                    invalid(
-                        "each of `images` is `{\"image_url\": ...}`, a `data:` or http(s) URL",
-                        "images",
-                    )
-                })?;
-                crate::image::url(url)
-                    .map(Reference::Picture)
-                    .map_err(|why| invalid(why, "images"))
-            })
+            .map(|image| named_picture(image, "each of `images`", "images"))
             .collect::<Result<_, _>>()?,
         Some(_) => return Err(invalid("`images` must be an array", "images")),
     };
@@ -304,14 +352,18 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         guidance,
         trace,
         sized,
+        background,
         references,
+        strength: strength(body)?,
+        mask,
         unread,
     })
 }
 
 /// The form fields read as numbers, as a JSON body states them.
-const NUMBERS: [&str; 8] = [
+const NUMBERS: [&str; 9] = [
     "n",
+    "strength",
     "seed",
     "steps",
     "guidance",
@@ -323,7 +375,8 @@ const NUMBERS: [&str; 8] = [
 
 /// An edit sent as `multipart/form-data` of `content_type`: its text fields
 /// read as [`parse`] reads a JSON body's (a number as a number, `trace` as a
-/// boolean), its files `image[]` (or `image`) its references, in order.
+/// boolean), its files `image[]` (or `image`) its references, in order, and
+/// `mask` its mask.
 pub fn parse_form<S: Source + ?Sized>(
     content_type: &str,
     body: &S,
@@ -331,6 +384,7 @@ pub fn parse_form<S: Source + ?Sized>(
     let form = Form::parse(content_type, body)?;
     let mut fields = Map::new();
     let mut references = Vec::new();
+    let mut mask = None;
     for part in &form.parts {
         match part.name.as_str() {
             "image" | "image[]" => {
@@ -340,10 +394,10 @@ pub fn parse_form<S: Source + ?Sized>(
                 references.push(Reference::Part(part.clone()));
             }
             "mask" => {
-                return Err(invalid(
-                    "a `mask` is not served: the pictures are references the prompt edits",
-                    "mask",
-                ));
+                if part.len == 0 {
+                    return Err(invalid("the `mask` of the form is empty", "mask"));
+                }
+                mask = Some(Reference::Part(part.clone()));
             }
             name => {
                 let text = form.text_of(part)?;
@@ -364,7 +418,7 @@ pub fn parse_form<S: Source + ?Sized>(
         }
     }
     let mut req = parse(&Value::Object(fields))?;
-    req.references = references;
+    (req.references, req.mask) = (references, mask);
     Ok(req)
 }
 
@@ -419,6 +473,22 @@ pub fn clips_fit(clips: u32, most: u32) -> Result<(), ApiError> {
                  pass: a larger memory budget serves it, as do fewer references where it has any"
             ),
             None,
+        ));
+    }
+    Ok(())
+}
+
+/// A 400 for a pass one group of which reads more voxel rows (its picture's
+/// latents and its references') than one fire of this deployment carries
+/// (`most`, `model.max-pass-voxels()`; 0: unbounded), naming both.
+pub fn pass_voxels_fit(voxels: u32, most: u32) -> Result<(), ApiError> {
+    if most > 0 && voxels > most {
+        return Err(invalid(
+            format!(
+                "this `size` denoises {voxels} latents in one pass; this deployment carries at \
+                 most {most}"
+            ),
+            "size",
         ));
     }
     Ok(())
@@ -639,6 +709,7 @@ mod tests {
             param(json!({"prompt": "x", "mask": {"image_url": "data:,"}})),
             "mask"
         );
+        assert_eq!(param(json!({"prompt": "x", "strength": 1.5})), "strength");
         assert_eq!(
             param(json!({"prompt": "x", "negative_prompt": 1})),
             "negative_prompt"
@@ -683,8 +754,8 @@ mod tests {
             "guidance_scale"
         );
         for (key, served, not) in [
-            ("background", json!("opaque"), json!("transparent")),
-            ("background", json!("auto"), json!("transparent")),
+            ("background", json!("opaque"), json!("red")),
+            ("background", json!("transparent"), json!(true)),
             ("stream", json!(false), json!(true)),
             ("partial_images", json!(0), json!(2)),
             ("output_compression", json!(100), json!(80)),
@@ -766,7 +837,7 @@ mod tests {
             "--b\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\n\r\nM\r\n",
             "--b--\r\n",
         );
-        let refused = parse_form("multipart/form-data; boundary=b", masked.as_bytes()).unwrap_err();
-        assert_eq!(refused.body["error"]["param"], "mask");
+        let req = parse_form("multipart/form-data; boundary=b", masked.as_bytes()).unwrap();
+        assert!(matches!(req.mask, Some(Reference::Part(part)) if part.len == 1));
     }
 }

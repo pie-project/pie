@@ -7,7 +7,8 @@
 # its field in the model's state.
 
 load("../models/glm5_next.poem", "config")
-load("./lib/codec.poem", "bank", "cuts_layers", "layer_after", "dequantized", "flattened", "kept", "land", "product", "read_expr", "read_tensor", "read_weight", "squeezed", "notes_leaf", "told")
+load("./lib/codec.poem", "bank", "cuts_layers", "layer_after", "dequantized", "kept", "land", "product", "read_expr", "read_tensor", "read_weight", "squeezed", "notes_leaf", "told")
+load("./lib/glm_vision.poem", "read_tower")
 load("./lib/rope.poem", "computes")
 
 # Reading a checkpoint: each weight from its tensor, as the release keeps it
@@ -114,58 +115,6 @@ def read_moe(b, r, n, f, part = None):
     leg(b, r, f.shared.up, n("mlp.shared_experts.up_proj.weight"), part)
     one(b, r, f.shared.down, n("mlp.shared_experts.down_proj.weight"), part)
 
-def read_tower(b, r, t, c):
-    v = lambda leaf: "model.visual." + leaf
-    part = "vision"
-    t_ = lambda w, name: read_tensor(b, w, v(name), part = part)
-    patch_width = 3 * c.vision_temporal * c.vision_patch * c.vision_patch
-    pe = v("patch_embed.proj.weight")
-    read_expr(b, t.patch_embed.w if t != None else None, pe, lambda: flattened(pe, [c.vision_hidden, patch_width], broadcast = True), part = part)
-    t_(t.patch_embed.bias if t != None else None, "patch_embed.proj.bias")
-    if t == None:
-        # Probed with the part cut: its first tensors name it.
-        return
-    for l, blk in enumerate(t.blocks):
-        n = lambda leaf: "blocks.{}.{}".format(l, leaf)
-        for w, name in [
-            (blk.norm1.w, "norm1.weight"),
-            (blk.qkv.w, "attn.qkv.weight"),
-            (blk.qkv.bias, "attn.qkv.bias"),
-            (blk.q_norm.w, "attn.q_norm.weight"),
-            (blk.k_norm.w, "attn.k_norm.weight"),
-            (blk.proj.w, "attn.proj.weight"),
-            (blk.proj.bias, "attn.proj.bias"),
-            (blk.norm2.w, "norm2.weight"),
-            (blk.gate, "mlp.gate_proj.weight"),
-            (blk.gate_bias, "mlp.gate_proj.bias"),
-            (blk.up, "mlp.up_proj.weight"),
-            (blk.up_bias, "mlp.up_proj.bias"),
-            (blk.down, "mlp.down_proj.weight"),
-            (blk.down_bias, "mlp.down_proj.bias"),
-        ]:
-            t_(w, n(name))
-    t_(t.post_norm.w, "post_layernorm.weight")
-    ds = v("downsample.weight")
-
-    def downsample():
-        vh, k = c.vision_hidden, c.vision_merge
-        out = t.downsample.w.shape[0]
-        flat = flattened(ds, [out, vh * k * k], broadcast = True)
-        return flat.gather(1, [ch * k * k + kk for kk in range(k * k) for ch in range(vh)])
-
-    read_expr(b, t.downsample.w, ds, downsample, part = part)
-    t_(t.downsample.bias, "downsample.bias")
-    mg = t.merger
-    for w, name in [
-        (mg.proj, "merger.proj.weight"),
-        (mg.norm.w, "merger.post_projection_norm.weight"),
-        (mg.norm.bias, "merger.post_projection_norm.bias"),
-        (mg.gate, "merger.gate_proj.weight"),
-        (mg.up, "merger.up_proj.weight"),
-        (mg.down, "merger.down_proj.weight"),
-    ]:
-        t_(w, name)
-
 def read_mtp(b, r, s, c, cut):
     """The draft head, the layer after the release's last, as the part
     `mtp`: its fused `eh_proj` cut in two."""
@@ -215,7 +164,7 @@ def read(b, s, c, r, cut):
             leg(b, r, w.mlp.up, n("mlp.up_proj.weight"))
             one(b, r, w.mlp.down, n("mlp.down_proj.weight"))
     if hasattr(s, "tower"):
-        read_tower(b, r, s.tower, c)
+        read_tower(b, s.tower, c)
     if hasattr(s, "mtp"):
         read_mtp(b, r, s, c, cut)
 

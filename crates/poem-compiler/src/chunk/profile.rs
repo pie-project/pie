@@ -126,7 +126,7 @@ impl ChunkProfile {
         layer_floor: true,
         tma_rows: false,
         state_f32: true,
-        rs_mamba2: false,
+        rs_mamba2: true,
         rs_corrected: true,
         rs_scalars: true,
         token_slot: None,

@@ -86,6 +86,37 @@ fn a_qwen4_miniature_s_ngram_window_reads_the_rows_a_lane_holds() {
     miniature::forks(&mut shell, &trace, TOLERANCE);
 }
 
+/// The miniature with its n-gram layer's conv a short one, its input added
+/// back (ZONOS3's vocoder has such convs beside a recurrence): its state
+/// waits for the rows a lane holds back as the SiLU conv's does.
+#[test]
+fn a_short_conv_beside_a_recurrence_waits_for_the_rows_a_lane_holds() {
+    if !crate::common::require_device() {
+        return;
+    }
+    let from = "\n# The chat format each size's release writes its prompts in";
+    let to = format!("\n{MICRO}{from}");
+    let trace = miniature::traced(
+        "qwen4.poem",
+        "qwen4(size=micro).poem",
+        &[
+            (from, to.as_str()),
+            (
+                "s.conv(normed, conv_state, dilation = c.ple_ngram)",
+                "ops.ssm.causal_conv1d(normed, s.conv.w, conv_state, c.ple_conv_kernel, residual = True)",
+            ),
+            (
+                "state([(c.ple_conv_kernel - 1) * c.ple_ngram + 1, sh]",
+                "state([c.ple_conv_kernel, sh]",
+            ),
+        ],
+        poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16),
+    );
+    let (mut shell, _scratch) = miniature::load(&trace, "qwen4-short-conv", 4);
+    miniature::speculates(&mut shell, &trace, TOLERANCE);
+    miniature::forks(&mut shell, &trace, TOLERANCE);
+}
+
 #[test]
 fn a_beam_group_s_fold_leaves_the_window_its_rows_make() {
     if !crate::common::require_device() {

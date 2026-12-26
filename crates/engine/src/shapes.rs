@@ -24,7 +24,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::chunk::{ChunkFacts, SlotRole};
-use crate::fire::{Lane, Readout, RsVerb};
+use crate::fire::{Lane, RsVerb};
 
 /// The step builder's rules, the runtime's: what kinds of step it forms and
 /// how a lane's recurrent rows may come to a step. The engine computes
@@ -264,7 +264,9 @@ impl std::fmt::Display for Attachments {
 /// and carried rows, padding up to it, so a buffered prompt or mixed shape's
 /// rows start at one whatever its rung (its carried rows may be what lifted
 /// it); a buffered decode lane carries none, so a buffered decode shape's
-/// rows are those past the buffered rung below, as a folded one's.
+/// rows are those past the buffered rung below, as a folded one's. A folding
+/// step whose wider lane carries rows (a windowed lane's) is held by the
+/// shape they lift it to, whose span says nothing of it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StepShape {
     pub rung: u32,
@@ -286,10 +288,10 @@ impl StepShape {
     pub fn holds(&self, step: &StepComposition) -> bool {
         self.kind == step.kind()
             && self.treatment == step.treatment
-            && self.rows.contains(step.rows)
+            && self.rows.contains(step.lifted(step.rows, self.rows))
             && self.decode_lanes.contains(step.decode_lanes)
             && self.prompt_lanes.contains(step.prompt_lanes)
-            && self.prompt_rows.contains(step.prompt_rows)
+            && (self.prompt_rows).contains(step.lifted(step.prompt_rows, self.prompt_rows))
             && self.readout_rows.contains(step.readout_rows)
             && (step.prompt_lanes == 0
                 || (self.lane_rows.contains(step.lane_rows.lo)
@@ -313,10 +315,14 @@ impl StepShape {
             ));
         }
         for (what, count, span) in [
-            ("rows", step.rows, self.rows),
+            ("rows", step.lifted(step.rows, self.rows), self.rows),
             ("decode lanes", step.decode_lanes, self.decode_lanes),
             ("prompt lanes", step.prompt_lanes, self.prompt_lanes),
-            ("prompt rows", step.prompt_rows, self.prompt_rows),
+            (
+                "prompt rows",
+                step.lifted(step.prompt_rows, self.prompt_rows),
+                self.prompt_rows,
+            ),
             ("readout rows", step.readout_rows, self.readout_rows),
         ] {
             if !span.contains(count) {
@@ -444,11 +450,7 @@ impl StepComposition {
         }
         self.attachments = self.attachments.union(Attachments::of(lane));
         if !lane.kv_less {
-            let read = match &lane.readout {
-                Readout::Last => 1,
-                Readout::Rows(rows) => u32::try_from(rows.len()).unwrap_or(u32::MAX),
-                Readout::None => 0,
-            };
+            let read = u32::try_from(lane.table_rows()).unwrap_or(u32::MAX);
             self.readout_rows = self.readout_rows.saturating_add(read);
         }
         if matches!(lane.rs, RsVerb::Buffer { .. }) {
@@ -497,6 +499,17 @@ impl StepComposition {
     #[must_use]
     pub fn floor(&self) -> u32 {
         self.rows.max(self.carried)
+    }
+
+    /// `rows` of the step as a shape of `span` counts them: a step whose
+    /// carried rows lift it past its own rung (a draft's round narrower than
+    /// what the last one kept) is no short of the shape it is lifted to.
+    fn lifted(&self, rows: u32, span: Span) -> u32 {
+        if self.carried > self.rows && self.carried >= span.lo {
+            rows.max(span.lo)
+        } else {
+            rows
+        }
     }
 }
 
@@ -1074,6 +1087,7 @@ pub fn check_on() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fire::Readout;
 
     fn facts(rungs: &[u32], buffers: bool) -> StepFacts {
         StepFacts {
@@ -1129,6 +1143,25 @@ mod tests {
         }
     }
 
+    /// A draft's round narrower than what the last one kept: rows that carry
+    /// more than themselves, as a windowed lane states them (its verb a
+    /// fold), run at the shape those lift them to, and a step that carries
+    /// none stays where its own rows put it.
+    #[test]
+    fn a_folding_lane_s_carried_rows_lift_it_to_a_stated_shape() {
+        let set = StepShapes::of(&StepRules::runtime(), &facts(&[2, 4, 8, 64], true));
+        for (rows, carried, rung) in [(2, 0, 2), (2, 4, 4), (4, 5, 8), (3, 7, 8), (2, 30, 64)] {
+            let mut lane = lane(rows, false);
+            lane.replay_stated = Some(crate::fire::LaneReplay {
+                replayed: carried,
+                one_run: true,
+            });
+            let step = StepComposition::of(&[lane]);
+            let at = set.holds(&step).unwrap_or_else(|gap| panic!("{gap}"));
+            assert_eq!(set.shapes[at].rung, rung, "{step}");
+        }
+    }
+
     /// A lane carrying an attachment the load does not serve is in no
     /// shape of the set.
     #[test]
@@ -1142,6 +1175,21 @@ mod tests {
         adapted.adapter = Some(1);
         let gap = set.holds(&StepComposition::of(&[adapted])).unwrap_err();
         assert!(gap.to_string().contains("carrying adapter"), "{gap}");
+    }
+
+    /// A text encoder's lane, its every row read where it lies, takes one of
+    /// the rows a fire gathers, though it keeps a kv; rows named apart take
+    /// each its own.
+    #[test]
+    fn a_lane_read_at_its_own_rows_takes_one_readout_row() {
+        let mut encoder = lane(3004, false);
+        encoder.readout = Readout::Rows((0..3004).collect());
+        let read = |lane: &Lane| StepComposition::of([lane]).readout_rows;
+        assert_eq!(read(&encoder), 3004);
+        encoder.rows_in_place = true;
+        assert_eq!(read(&encoder), 1);
+        encoder.readout = Readout::Rows(vec![0, 2]);
+        assert_eq!(read(&encoder), 2);
     }
 
     #[test]

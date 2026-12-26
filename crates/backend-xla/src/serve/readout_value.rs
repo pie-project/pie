@@ -12,7 +12,7 @@ use crate::bench::{Bench, round_bf16};
 use crate::trace::Source;
 
 /// Each parameter of `main` in `text`: its dims and element type.
-fn params_of(text: &str) -> Vec<(Vec<u32>, String)> {
+pub(super) fn params_of(text: &str) -> Vec<(Vec<u32>, String)> {
     let head = &text[text.find("@main(").expect("a main")..];
     let head = &head[..head.find(") ->").expect("a signature")];
     head.split("tensor<")
@@ -224,11 +224,8 @@ fn a_readout_program_reads_the_logits_the_host_s_forward_makes() {
             &got[i * vocab..(i + 1) * vocab],
             &logits[at * vocab..(at + 1) * vocab],
         );
-        let worst = (got.iter().zip(want))
-            .map(|(g, w)| (g - w).abs() / (1.0 + w.abs()))
-            .fold(0.0f32, f32::max);
         assert!(
-            worst < 3e-2,
+            (got.iter().zip(want)).all(|(g, w)| (g - w).abs() / (1.0 + w.abs()) < 3e-2),
             "readout row {i} (fire row {at}): got {:?}, want {:?}",
             &got[..6],
             &want[..6]

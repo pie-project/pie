@@ -26,6 +26,8 @@ pub struct ChannelCell {
     /// there cut or padded with `ROW_PAD` bytes to it.
     pub row_extent: bool,
     taken_seed: Option<Vec<u8>>,
+    /// The host put or set another value after its seed was taken.
+    past_seed: bool,
     endpoint: Option<Arc<ChannelEndpoint>>,
     declared_dtype: Option<ChanDType>,
     extern_name: Option<String>,
@@ -109,6 +111,7 @@ impl ChannelCell {
             seeded: false,
             row_extent: false,
             taken_seed: None,
+            past_seed: false,
             endpoint: None,
             declared_dtype: None,
             extern_name: None,
@@ -492,6 +495,7 @@ impl ChannelCell {
                         return Err(ChannelError::InFlight);
                     }
                     self.front_override = Some(native.to_vec());
+                    self.past_seed = true;
                     return Ok(());
                 }
                 return Err(ChannelError::Empty);
@@ -506,6 +510,7 @@ impl ChannelCell {
                 *front = native.to_vec();
             }
             self.front_override = Some(native.to_vec());
+            self.past_seed = true;
             return Ok(());
         }
 
@@ -598,6 +603,7 @@ impl ChannelCell {
         self.writer_tail += 1;
         store_word(words, binding.tail_word_index as usize, self.writer_tail);
         self.ring_host_copies.push_back(native.to_vec());
+        self.past_seed = true;
         Ok(())
     }
 
@@ -616,12 +622,6 @@ impl ChannelCell {
             }
         }
         Ok(())
-    }
-
-    /// Cells the device has published that the host has not taken, as of
-    /// the last `read` or `take`.
-    pub fn unread_len(&self) -> usize {
-        self.produced.len()
     }
 
     pub fn staged_len(&self) -> usize {
@@ -702,6 +702,16 @@ impl ChannelCell {
             .clone()
             .or_else(|| self.staged.front().cloned())
             .ok_or(ChannelError::MissingSeed)
+    }
+
+    /// The seed, where nothing has changed it since: no pass writes the
+    /// channel and the host has put and set nothing past it, so every fire
+    /// reads the value it was made with. `None` otherwise.
+    pub fn standing_seed(&self) -> Option<Vec<u8>> {
+        if self.past_seed || self.attachments.iter().any(|a| a.writes) {
+            return None;
+        }
+        self.peek_seed().ok()
     }
 
     pub fn commit_seed(&mut self) {
@@ -1048,6 +1058,7 @@ mod tests {
     fn channel_every_case() {
         writer_put_reader_take_roundtrip();
         packed_bool_mirror_decodes_to_native_bytes();
+        a_seed_stands_until_the_host_or_a_pass_writes_past_it();
     }
 
     fn writer_put_reader_take_roundtrip() {
@@ -1072,6 +1083,26 @@ mod tests {
             cells[1].lock().unwrap().take().unwrap_err(),
             ChannelError::Empty
         );
+    }
+
+    /// A row input made with its values is declared a writer's (the host may
+    /// set it later) and read by every fire at its seed until then.
+    fn a_seed_stands_until_the_host_or_a_pass_writes_past_it() {
+        let seeded = decl(Shape::vector(1), Dtype::I32, HostRole::Writer, true);
+        let made = |writes| {
+            let mut cell = ChannelCell::new(vec![1], Dtype::I32, 1);
+            cell.put_ref(&7i32.to_le_bytes()).unwrap();
+            cell.attach(1, &seeded, writes, None).unwrap();
+            cell.commit_seed();
+            cell
+        };
+        let mut cell = made(false);
+        assert_eq!(cell.standing_seed(), Some(7i32.to_le_bytes().to_vec()));
+        cell.capacity = 2;
+        let ring = crate::engine::channel::HostRing::new(4, 2).binding(engine::ChannelId(0));
+        cell.write_writer_ring(&ring, &9i32.to_le_bytes()).unwrap();
+        assert_eq!(cell.standing_seed(), None, "the host put another");
+        assert_eq!(made(true).standing_seed(), None, "a pass writes it");
     }
 
     fn packed_bool_mirror_decodes_to_native_bytes() {

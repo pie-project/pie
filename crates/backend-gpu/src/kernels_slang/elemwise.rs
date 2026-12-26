@@ -1,3 +1,4 @@
+pub mod blend;
 pub mod hc;
 pub mod hc_project;
 pub mod modulate;

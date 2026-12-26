@@ -59,6 +59,10 @@ pub struct PatchBindings {
     pub routes: Tensor,
     pub positions: Tensor,
     pub grids: Tensor,
+    /// Each patch row's place in its run's mosaic and the patch rows by run,
+    /// where the plan reads them.
+    pub places: Option<Tensor>,
+    pub run_segments: Option<Tensor>,
 }
 
 /// One packing of a fire's rows by attention group (`poem_exec::fire::pack`),
@@ -150,9 +154,17 @@ pub struct FireBindings {
 
     pub mrope_positions: Option<Tensor>,
 
-    /// The slot of each clip (voxel lane), i32, for the frame caches of
-    /// causal video convolutions; `None` when the fire stages no voxels.
-    pub clip_slots: Option<Tensor>,
+    /// Each token row's image mark, where the plan reads them.
+    pub image_marks: Option<Tensor>,
+
+    /// The last key each token row reads (`inputs.picture_ends()`), where the
+    /// plan reads them: a picture's rows its last row's, any other its own.
+    pub picture_ends: Option<Tensor>,
+
+    /// The slot of each clip (voxel lane), i32, of each record piece, for
+    /// the frame caches of causal video convolutions; none when the fire
+    /// stages no voxels.
+    pub clip_slots: Vec<Tensor>,
 
     pub patches: Option<PatchBindings>,
 
@@ -687,6 +699,14 @@ impl<'c> Run<'c> {
             .copied()
     }
 
+    /// The fire's table of the clips' slots of the record piece `state` lies
+    /// in, cut to this window's clips.
+    pub(crate) fn clip_slots(&self, state: ValueId) -> Option<Tensor> {
+        let voxel = self.window().voxel;
+        let slots = *self.fire.clip_slots.get(self.record_of(state))?;
+        Some(self.slice(slots, voxel.lane_offset, voxel.lanes))
+    }
+
     /// A fresh per-fire array of `rows × width` `dtype`, zeros until
     /// written: the scratch a GPU dispatch would carve from its arena.
     pub(crate) fn temp(&self, rows: u32, width: u32, dtype: Dtype) -> Tensor {
@@ -729,7 +749,7 @@ impl<'c> Run<'c> {
             }
         }
         let seated = self.window();
-        let window = seated.span;
+        let window = seated.tokens;
         let patch = seated.patch;
         let voxel = seated.voxel;
         let (skip, keep) = match shape.first() {
@@ -773,7 +793,7 @@ impl<'c> Run<'c> {
     /// lanes hold fewer than all of them; `None` when they hold every one.
     fn readout_span(&self) -> Option<(u32, u32)> {
         let indptr = &self.fire.readout_indptr;
-        let span = self.window().span;
+        let span = self.window().tokens;
         let at = |lane: u32| {
             indptr
                 .get(lane as usize)
@@ -849,9 +869,7 @@ impl<'c> Run<'c> {
         match &self.values[at].def {
             Def::Input(RuntimeInput::Tokens) => self.fire.tokens,
             Def::Input(RuntimeInput::ReadoutRows) => self.fire.readout_rows,
-            // (a text row's last key is its own; the runtime refuses this
-            // backend the pictures that read further)
-            Def::Input(RuntimeInput::Positions | RuntimeInput::PictureEnds) => self.fire.positions,
+            Def::Input(RuntimeInput::Positions) => self.fire.positions,
             Def::Input(RuntimeInput::Mask) => self.fire.tables.mask,
             Def::Input(RuntimeInput::AdapterRoutes) => {
                 self.fire.adapter_routes.unwrap_or_else(|| {
@@ -917,19 +935,19 @@ impl<'c> Run<'c> {
                     )
                 })
             }
-            Def::Input(RuntimeInput::ImageMarks) => unreachable!(
-                "value {at} reads this fire's image marks, which this backend does not stage: \
-                 its load admits no trace reading them (`poem_exec::admit`)"
-            ),
-            Def::Input(RuntimeInput::PatchPlaces | RuntimeInput::RunSegments) => unreachable!(
-                "value {at} reads this fire's patch places, which this backend does not stage: \
-                 its load admits no trace reading them (`poem_exec::admit`)"
-            ),
+            Def::Input(RuntimeInput::PictureEnds) => self.fire.picture_ends.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's picture ends, which it staged none of")
+            }),
+            Def::Input(RuntimeInput::ImageMarks) => self.fire.image_marks.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's image marks, which it staged none of")
+            }),
             Def::Input(
                 which @ (RuntimeInput::Patches
                 | RuntimeInput::PatchSegments
                 | RuntimeInput::PatchRoutes
                 | RuntimeInput::PatchPositions
+                | RuntimeInput::PatchPlaces
+                | RuntimeInput::RunSegments
                 | RuntimeInput::ImageGrids),
             ) => {
                 let seat = self.fire.patches.unwrap_or_else(|| {
@@ -940,6 +958,15 @@ impl<'c> Run<'c> {
                     RuntimeInput::PatchSegments => seat.segments,
                     RuntimeInput::PatchRoutes => seat.routes,
                     RuntimeInput::PatchPositions => seat.positions,
+                    RuntimeInput::PatchPlaces | RuntimeInput::RunSegments => {
+                        let held = match which {
+                            RuntimeInput::PatchPlaces => seat.places,
+                            _ => seat.run_segments,
+                        };
+                        held.unwrap_or_else(|| {
+                            panic!("value {at} reads {which:?}, which this fire staged none of")
+                        })
+                    }
                     _ => seat.grids,
                 }
             }

@@ -36,8 +36,9 @@ pub(crate) struct RequestCapacityUsage {
     /// fixed readout store holds them to. A float lane's rows land through
     /// the engine's readout landing and are not counted.
     pub(crate) readouts: usize,
-    /// The rows every lane of the request reads out, its float lanes' (an
-    /// encoder's, an embedding's every row) included
+    /// The rows every lane of the request reads out through the engine's
+    /// table of readout rows, its float lanes' included, and one of a lane
+    /// read at its own rows (an encoder's, an embedding's)
     /// ([`crate::engine::FireRequest::readouts`]): what a plane the program
     /// carves at its readouts ceiling holds one fire to,
     /// `max_plane_readouts`, as the load holds one fire's rows to
@@ -1222,6 +1223,7 @@ mod tests {
                 patch: None,
                 voxel_rows: Some(rows),
                 positions: None,
+                positions_less: None,
                 whole: None,
             }],
         };

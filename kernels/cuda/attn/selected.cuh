@@ -68,6 +68,14 @@ __global__ __launch_bounds__(W * 32) void sdpa_paged_selected_mma_kernel(
     if (win != nullptr && t >= static_cast<int>(win[0])) return;
     const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
     if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    // The tables are the fire's: the window's lanes start at `win[3]`, and its
+    // rows at that lane's first.
+    if (win != nullptr) {
+        qo_indptr += win[3];
+        kv_page_indptr += win[3];
+        kv_last_page_lens += win[3];
+    }
+    const int qo_base = static_cast<int>(qo_indptr[0]);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -86,11 +94,11 @@ __global__ __launch_bounds__(W * 32) void sdpa_paged_selected_mma_kernel(
     int lo = 0, hi = R - 1;
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
-        if (t < static_cast<int>(qo_indptr[mid + 1])) hi = mid; else lo = mid + 1;
+        if (t < static_cast<int>(qo_indptr[mid + 1]) - qo_base) hi = mid; else lo = mid + 1;
     }
     const int r = lo;
-    const int qo_lo = static_cast<int>(qo_indptr[r]);
-    const int new_tokens = static_cast<int>(qo_indptr[r + 1]) - qo_lo;
+    const int qo_lo = static_cast<int>(qo_indptr[r]) - qo_base;
+    const int new_tokens = static_cast<int>(qo_indptr[r + 1]) - qo_base - qo_lo;
     const int pages_first = static_cast<int>(kv_page_indptr[r]);
     const int num_pages = static_cast<int>(kv_page_indptr[r + 1]) - pages_first;
     const int kv_len = (num_pages - 1) * page_size + static_cast<int>(kv_last_page_lens[r]);
@@ -358,6 +366,14 @@ __global__ __launch_bounds__(Tile<D>::kThreads) void sdpa_paged_selected_tile_ke
     const int live = win != nullptr ? min(tokens, static_cast<int>(win[0])) : tokens;
     const int shift = win != nullptr ? static_cast<int>(win[1]) : 0;
     if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    // The tables are the fire's: the window's lanes start at `win[3]`, and its
+    // rows at that lane's first.
+    if (win != nullptr) {
+        qo_indptr += win[3];
+        kv_page_indptr += win[3];
+        kv_last_page_lens += win[3];
+    }
+    const int qo_base = static_cast<int>(qo_indptr[0]);
     const int t_first = static_cast<int>(blockIdx.x) * S::kRows;
     if (t_first >= live) return;
     const int t_last = min(t_first + S::kRows, live);
@@ -382,15 +398,15 @@ __global__ __launch_bounds__(Tile<D>::kThreads) void sdpa_paged_selected_tile_ke
             int lo = 0, hi = R - 1;
             while (lo < hi) {
                 const int mid = (lo + hi) >> 1;
-                if (t0 < static_cast<int>(qo_indptr[mid + 1])) hi = mid; else lo = mid + 1;
+                if (t0 < static_cast<int>(qo_indptr[mid + 1]) - qo_base) hi = mid; else lo = mid + 1;
             }
             g_req = lo;
-            g_end = min(t_last, static_cast<int>(qo_indptr[lo + 1]));
+            g_end = min(t_last, static_cast<int>(qo_indptr[lo + 1]) - qo_base);
         }
         __syncthreads();
         const int r = g_req, t1 = g_end, nrows = t1 - t0;
-        const int qo_lo = static_cast<int>(qo_indptr[r]);
-        const int new_tokens = static_cast<int>(qo_indptr[r + 1]) - qo_lo;
+        const int qo_lo = static_cast<int>(qo_indptr[r]) - qo_base;
+        const int new_tokens = static_cast<int>(qo_indptr[r + 1]) - qo_base - qo_lo;
         const int pages_first = static_cast<int>(kv_page_indptr[r]);
         const int num_pages = static_cast<int>(kv_page_indptr[r + 1]) - pages_first;
         const int kv_len = (num_pages - 1) * page_size + static_cast<int>(kv_last_page_lens[r]);

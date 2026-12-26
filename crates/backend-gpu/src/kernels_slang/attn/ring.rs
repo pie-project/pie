@@ -28,7 +28,7 @@ pub const LAYER_INTS: u32 = 10;
 /// it. A ring row lands at its index modulo the layer's ring rows, those
 /// `rows` or more below the lane's folded index after the fire
 /// (`Ring::lanes`' fourth int) dropped.
-pub fn fold(ctx: &Ctx<'_>, layers: &[&KvPool], jobs: Tensor, most: u32) -> Result<(), Error> {
+pub fn fold(ctx: &Ctx<'_>, layers: &[KvPool], jobs: Tensor, most: u32) -> Result<(), Error> {
     const OP: &str = "attn.ring_fold";
     let Some(first) = layers.first() else {
         return Ok(());

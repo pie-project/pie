@@ -3,20 +3,30 @@
 //! into the one it takes. A mapped buffer takes no part in a submission, so
 //! a frame's buffer is its own until every pass it carried has been read,
 //! and goes back to the pool then. A frame that finds none free waits for a
-//! frame ahead of it to land (each was submitted, so each lands).
+//! frame ahead of it to land (each was submitted, so each lands). A program
+//! one of whose stages reads back more than those hold has one buffer made
+//! that does, as it is registered ([`Pool::make_room`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use crate::device::Buffer;
+use crate::device::{Buffer, Context, Memory};
 use backend_gpu::error::{Fault, Result};
 
-/// The pool: buffers of `bytes` each, those free now.
+/// The pool: its free buffers, of `bytes` each and the one a wider stage
+/// asked for.
 #[derive(Debug)]
 pub struct Pool {
-    free: Mutex<Vec<Buffer>>,
+    state: Mutex<State>,
     given: Condvar,
     bytes: u64,
+}
+
+#[derive(Debug)]
+struct State {
+    free: Vec<Buffer>,
+    /// The bytes of the widest buffer.
+    widest: u64,
 }
 
 impl Pool {
@@ -25,19 +35,48 @@ impl Pool {
     pub fn new(buffers: Vec<Buffer>) -> Arc<Pool> {
         let bytes = buffers.iter().map(Buffer::bytes).min().unwrap_or(0);
         Arc::new(Pool {
-            free: Mutex::new(buffers),
+            state: Mutex::new(State {
+                free: buffers,
+                widest: bytes,
+            }),
             given: Condvar::new(),
             bytes,
         })
     }
 
-    /// The bytes one frame's passes read back at most.
-    #[must_use]
-    pub fn bytes(&self) -> u64 {
-        self.bytes
+    /// Makes a buffer of `bytes` where none holds them, in place of the wide
+    /// one it passes.
+    pub fn make_room(&self, device: &Context, bytes: u64) -> Result<()> {
+        if self.lock().widest >= bytes {
+            return Ok(());
+        }
+        let made = Buffer::with(
+            device,
+            bytes.next_multiple_of(4),
+            Memory::Readback,
+            backend_gpu::books::owners::GUEST,
+        )?;
+        let mut state = self.lock();
+        state.widest = state.widest.max(made.bytes());
+        self.put(&mut state, made);
+        self.given.notify_all();
+        Ok(())
     }
 
-    /// A free readback buffer, waited for where every one is held by a
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().expect("outbox pool lock poisoned")
+    }
+
+    /// `buffer` free, unless a wider one took its place.
+    fn put(&self, state: &mut State, buffer: Buffer) {
+        state.free.push(buffer);
+        let (base, widest) = (self.bytes, state.widest);
+        state
+            .free
+            .retain(|held| held.bytes() == base || held.bytes() == widest || widest == base);
+    }
+
+    /// The least free readback buffer of `need` bytes, waited for where every one is held by a
     /// frame not yet collected; in the tab, where no wait blocks the page's
     /// one thread, refused by name instead.
     #[cfg_attr(
@@ -47,10 +86,22 @@ impl Pool {
             reason = "the tab refuses where natively it waits and loops"
         )
     )]
-    pub fn take(self: &Arc<Self>) -> Result<Arc<Outbox>> {
-        let mut free = self.free.lock().expect("outbox pool lock poisoned");
+    pub fn take(self: &Arc<Self>, need: u64) -> Result<Arc<Outbox>> {
+        let mut state = self.lock();
+        if need > state.widest {
+            return Err(Fault::Ceiling {
+                what: "bytes one frame's guest passes read back",
+                need,
+                have: state.widest,
+            });
+        }
         loop {
-            if let Some(buffer) = free.pop() {
+            let least = (state.free.iter().enumerate())
+                .filter(|(_, held)| held.bytes() >= need)
+                .min_by_key(|(_, held)| held.bytes())
+                .map(|(at, _)| at);
+            if let Some(at) = least {
+                let buffer = state.free.swap_remove(at);
                 return Ok(Arc::new(Outbox {
                     buffer: Some(buffer),
                     pool: Arc::clone(self),
@@ -60,7 +111,7 @@ impl Pool {
             }
             #[cfg(target_arch = "wasm32")]
             {
-                drop(free);
+                drop(state);
                 return Err(Fault::Ceiling {
                     what: "free guest readback buffers (every one a frame not yet collected \
                            holds; the tab waits on none)",
@@ -70,16 +121,13 @@ impl Pool {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                free = self.given.wait(free).expect("outbox pool lock poisoned");
+                state = self.given.wait(state).expect("outbox pool lock poisoned");
             }
         }
     }
 
     fn give(&self, buffer: Buffer) {
-        self.free
-            .lock()
-            .expect("outbox pool lock poisoned")
-            .push(buffer);
+        self.put(&mut self.lock(), buffer);
         self.given.notify_all();
     }
 }
@@ -110,7 +158,7 @@ impl Outbox {
         let need = at + len;
         if need > self.buffer().bytes() {
             return Err(Fault::Ceiling {
-                what: "bytes one frame's guest passes read back (a readback buffer made at load)",
+                what: "bytes one frame's guest passes read back",
                 need,
                 have: self.buffer().bytes(),
             });

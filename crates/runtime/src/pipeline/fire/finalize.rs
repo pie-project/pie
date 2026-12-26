@@ -258,6 +258,7 @@ pub(super) async fn finalize_fire_await(fire: PendingFire) -> FinalizeOutcome {
         engine,
         fwd_rep,
         cells,
+        reads: _,
         failure,
         retired,
         lane: _,

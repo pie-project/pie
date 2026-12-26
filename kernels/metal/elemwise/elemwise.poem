@@ -839,7 +839,7 @@ def _metal_rmsnorm_bf16(call, dev):
     w = call.cols("x")
     axis_kind = call.attr("axis", "row")
     # `per_head` and `grouped` norm each `head_dim`-wide run of the row.
-    gd = call.attr("head_dim", call.attr("group_dim"))
+    gd = call.attr("head_dim")
     axis_size = w if (axis_kind == "row" or gd == None) else gd
     if axis_size <= 0 or w % axis_size != 0:
         return None
@@ -1033,24 +1033,22 @@ kernel(
 # fused.mul_rounded / fused.scale_rounded / fused.add_scaled_rounded: the
 # bf16 kernels compute in f32 and round once, as the casts around the f32 op
 # they replace do.
-def _metal_rounded(call, entry, ins, scalar):
+def _metal_rounded(call, entry, ins, scalars):
     w = call.cols("y")
     if w <= 0:
         return None
     g, b = _flat(w * _rows(call))
-    args = [IN(name) for name in ins] + [OUT("y")]
-    if scalar:
-        args.append(call.attr("s", 1.0))
+    args = [IN(name) for name in ins] + [OUT("y")] + scalars
     return launch(source = "pointwise.metal", entry = entry, grid = g, block = b, args = args)
 
 def _metal_mul_rounded(call, dev):
-    return _metal_rounded(call, "binary_mul_bfloat16", ["a", "b"], False)
+    return _metal_rounded(call, "binary_mul_bfloat16", ["a", "b"], [])
 
 def _metal_scale_rounded(call, dev):
-    return _metal_rounded(call, "mul_scalar_stated_bfloat16", ["x"], True)
+    return _metal_rounded(call, "mul_scalar_stated_bfloat16", ["x"], [call.attr("s", 1.0)])
 
 def _metal_add_scaled_rounded(call, dev):
-    return _metal_rounded(call, "add_scaled_stated_bfloat16", ["a", "b"], True)
+    return _metal_rounded(call, "add_scaled_stated_bfloat16", ["a", "b"], [call.attr("s", 1.0)])
 
 kernel(
     "fused.mul_rounded",

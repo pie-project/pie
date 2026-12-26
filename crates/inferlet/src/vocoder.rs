@@ -827,6 +827,7 @@ mod tests {
             assert_eq!(s.bins, stft.n_fft / 2 + 1);
             let y = stft.inverse(s.frames, &s.magnitude, &s.phase);
             assert_eq!(y.len(), x.len());
+            assert!(y.iter().all(|v| v.is_finite()));
             let worst = x
                 .iter()
                 .zip(&y)

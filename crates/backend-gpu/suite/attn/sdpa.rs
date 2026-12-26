@@ -7,7 +7,10 @@
 //! and 8 rows (16 lanes a row too, folded by shuffles where subgroups hold
 //! 16 lanes, 32 on WGSL), a request straddling a tile, and walked a row a
 //! workgroup (the few-rows arm), with and without its LSE, its second
-//! request masked past a boundary.
+//! request masked past a boundary; and that tile over keys each row states,
+//! past its own among them, or its last key alone; and the tile and the walk
+//! with a learned bias on the scores of the nearest keys, a late row's scores
+//! grown.
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::attn::sdpa;
@@ -75,6 +78,99 @@ fn causal(b: &Batch, window: Option<usize>) -> Vec<Vec<usize>> {
         .collect()
 }
 
+/// The keys `[first, end)` each row states: its request's every key, but for
+/// a few rows from past key 0 on, and one ending before its own.
+fn spans(b: &Batch) -> Vec<i32> {
+    (0..b.positions.len())
+        .flat_map(|r| {
+            let end = 1
+                + (b.owner.iter().zip(&b.positions))
+                    .filter(|&(owner, _)| *owner == b.owner[r])
+                    .map(|(_, &pos)| pos)
+                    .max()
+                    .unwrap();
+            match r % 7 {
+                3 => [5, end],
+                6 => [0, 3],
+                _ => [0, end],
+            }
+        })
+        .collect()
+}
+
+/// The keys a row stating `spans` reads: inside them, its window, `ahead`
+/// past its own where stated, and its mask.
+fn stated(b: &Batch, window: Option<usize>, ahead: Option<u32>) -> Vec<Vec<usize>> {
+    let spans = spans(b);
+    (0..b.positions.len())
+        .map(|r| {
+            let pos = b.positions[r] as usize;
+            let start = window.map_or(0, |w| (pos + 1).saturating_sub(w));
+            let end = (spans[2 * r + 1] as usize)
+                .min(ahead.map_or(usize::MAX, |ahead| pos + ahead as usize + 1));
+            (start.max(spans[2 * r] as usize)..end)
+                .filter(|&kp| {
+                    b.masks[r]
+                        .as_ref()
+                        .is_none_or(|(origin, m)| kp < *origin || m[kp - origin] != 0)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Each row's last key alone: its request's fifth past its own, its own
+/// (below 0) every third row, and every seventh one before its own.
+fn lasts(b: &Batch) -> Vec<i32> {
+    (spans(b).chunks(2).zip(&b.positions).enumerate())
+        .map(|(r, (span, &pos))| match r {
+            r if r % 3 == 0 => -1,
+            r if r % 7 == 1 && pos > 0 => pos - 1,
+            _ => (pos + 5).min(span[1].max(pos + 1) - 1),
+        })
+        .collect()
+}
+
+/// Each row's first key: three behind its own on every fourth row from the
+/// second, half its own on every fourth from the third, 0 on the rest.
+fn firsts(b: &Batch) -> Vec<i32> {
+    (b.positions.iter().enumerate())
+        .map(|(r, &pos)| match r % 4 {
+            1 => (pos - 3).max(0),
+            2 => pos / 2,
+            _ => 0,
+        })
+        .collect()
+}
+
+/// The keys a row stating `lasts` (and, with `first`, `firsts`) reads: its
+/// window's first, or its own first past it, to that last, through its mask.
+fn to_last(b: &Batch, window: Option<usize>) -> Vec<Vec<usize>> {
+    bounded(b, window, false)
+}
+
+fn bounded(b: &Batch, window: Option<usize>, first: bool) -> Vec<Vec<usize>> {
+    let firsts = firsts(b);
+    (lasts(b).iter().enumerate())
+        .map(|(r, &last)| {
+            let pos = b.positions[r] as usize;
+            let start = window.map_or(0, |w| (pos + 1).saturating_sub(w));
+            let start = if first {
+                start.max(firsts[r] as usize)
+            } else {
+                start
+            };
+            (start..=usize::try_from(last).unwrap_or(pos))
+                .filter(|&kp| {
+                    b.masks[r]
+                        .as_ref()
+                        .is_none_or(|(origin, m)| kp < *origin || m[kp - origin] != 0)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// The keys of the blocks `sel` names (a negative id or one past the row's
 /// whole blocks skipped), then the row's open block.
 fn selected(b: &Batch, sel: &[i32]) -> Vec<Vec<usize>> {
@@ -95,7 +191,15 @@ fn selected(b: &Batch, sel: &[i32]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// Each row's attention over `keys[r]`, and its base-2 LSE.
+/// The distances a biased form's bias covers, and the keys its scores grow
+/// past.
+const EXTENT: usize = 9;
+const LOG_FLOOR: u32 = 12;
+const LOG_ALPHA: f32 = 0.5;
+
+/// Each row's attention over `keys[r]`, and its base-2 LSE; `bias` is
+/// `EXTENT` a head a row.
+#[allow(clippy::too_many_arguments)]
 fn reference(
     b: &Batch,
     keys: &[Vec<usize>],
@@ -104,6 +208,7 @@ fn reference(
     v: &[f64],
     hd: usize,
     scale: f64,
+    bias: Option<&[f32]>,
 ) -> (Vec<f64>, Vec<f64>) {
     let rows = b.positions.len();
     let mut o = vec![0.0; rows * QH * hd];
@@ -116,11 +221,17 @@ fn reference(
             let s: Vec<f64> = keys[r]
                 .iter()
                 .map(|&kp| {
-                    qv.iter()
-                        .zip(&k[at(kp)..][..hd])
+                    let dot = (qv.iter().zip(&k[at(kp)..][..hd]))
                         .map(|(a, c)| a * c)
-                        .sum::<f64>()
-                        * scale
+                        .sum::<f64>();
+                    let Some(bias) = bias else {
+                        return dot * scale;
+                    };
+                    let pos = b.positions[r] as usize;
+                    let near = (bias[(r * QH + h) * EXTENT..][..EXTENT]).get(pos - kp);
+                    let past = ((pos + 1) as f64 / f64::from(LOG_FLOOR)).max(1.0);
+                    (dot * scale + near.map_or(0.0, |x| f64::from(*x)))
+                        * (1.0 + f64::from(LOG_ALPHA) * past.ln())
                 })
                 .collect();
             let top = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -132,7 +243,7 @@ fn reference(
                     .zip(&s)
                     .map(|(&kp, x)| (x - top).exp() * v[at(kp) + d])
                     .sum::<f64>()
-                    / z;
+                    / z.max(f64::MIN_POSITIVE);
             }
         }
     }
@@ -147,6 +258,15 @@ enum Form {
     Split,
     Selected,
     Tiled,
+    /// The walk and the tile with a relative bias.
+    BiasedDecode,
+    BiasedTiled,
+    /// The tile over stated keys, at most so many past a row's own.
+    Stated(Option<u32>),
+    /// The tile over each row's last key.
+    Last,
+    /// The tile over each row's first key and its last.
+    Bounds,
 }
 
 const SPLITS: usize = 8;
@@ -188,7 +308,9 @@ fn paged_attention_answers_the_reference() {
             .collect(),
     };
     let narrow = gpu.subgroup() < 32;
-    for hd in [64usize, 128] {
+    // Widths a kernel is instantiated at, and two it is told: 36 leaves a
+    // tile's upper lanes a pair short of the lower, 80 past a lane's one.
+    for hd in [32usize, 36, 64, 80, 128] {
         let scale = 1.0 / (hd as f64).sqrt();
         let one = gpu.one_segment();
         let ((keys, kr), (values, vr)) = gpu.up_planes(
@@ -273,8 +395,39 @@ fn paged_attention_answers_the_reference() {
                 part_lse: t(part_lse, SPLITS * rows, QH, Dtype::F32),
             };
 
-            let forms: &[Form] = if prefilling {
-                &[Form::Tiled, Form::Decode]
+            // Two i32 a row.
+            let sb = gpu.up_i32(&spans(batch));
+            let lb = gpu.up_i32(&lasts(batch));
+            let fb = gpu.up_i32(&firsts(batch));
+            let near: Vec<f32> = (0..rows * QH * EXTENT)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+                .collect();
+            let bias = sdpa::Bias {
+                rows: t(gpu.up_f32(&near), rows, QH * EXTENT, Dtype::F32),
+                extent: EXTENT as u32,
+                log_floor: LOG_FLOOR,
+                log_alpha: LOG_ALPHA,
+            };
+            let forms: &[Form] = if prefilling && matches!(hd, 64 | 128) {
+                &[
+                    Form::Tiled,
+                    Form::Decode,
+                    Form::Stated(None),
+                    Form::Stated(Some(4)),
+                    Form::Last,
+                    Form::Bounds,
+                    Form::BiasedTiled,
+                    Form::BiasedDecode,
+                ]
+            } else if prefilling {
+                &[
+                    Form::Tiled,
+                    Form::Decode,
+                    Form::Stated(None),
+                    Form::Stated(Some(4)),
+                    Form::Last,
+                    Form::Bounds,
+                ]
             } else {
                 &[Form::Decode, Form::Split, Form::Selected]
             };
@@ -286,13 +439,33 @@ fn paged_attention_answers_the_reference() {
                     }
                     let keys = match form {
                         Form::Selected => selected(batch, &selection),
+                        Form::Stated(ahead) => stated(batch, window, ahead),
+                        Form::Last => to_last(batch, window),
+                        Form::Bounds => bounded(batch, window, true),
                         _ => causal(batch, window),
                     };
-                    let (want_o, want_l) = reference(batch, &keys, &qr, &kr, &vr, hd, scale);
+                    let biased = matches!(form, Form::BiasedDecode | Form::BiasedTiled);
+                    let (want_o, want_l) = reference(
+                        batch,
+                        &keys,
+                        &qr,
+                        &kr,
+                        &vr,
+                        hd,
+                        scale,
+                        biased.then_some(&near),
+                    );
                     let win = window.map(|w| w as u32);
                     let shape = format!("{what} {form:?} d {hd} window {window:?}");
 
-                    let tactics: &[(bool, u32, u32, u32)] = if matches!(form, Form::Tiled) {
+                    let tactics: &[(bool, u32, u32, u32)] = if matches!(
+                        form,
+                        Form::Tiled
+                            | Form::BiasedTiled
+                            | Form::Stated(_)
+                            | Form::Last
+                            | Form::Bounds
+                    ) {
                         &[
                             (false, 256, 32, 32),
                             (false, 256, 16, 32),
@@ -335,7 +508,10 @@ fn paged_attention_answers_the_reference() {
                             split_min_keys: MIN_KEYS,
                             prefill_work: 0,
                         };
-                        let lses: &[bool] = if matches!(form, Form::Selected) {
+                        let lses: &[bool] = if matches!(
+                            form,
+                            Form::Selected | Form::Stated(_) | Form::Last | Form::Bounds
+                        ) {
                             &[false]
                         } else {
                             &[false, true]
@@ -351,13 +527,33 @@ fn paged_attention_answers_the_reference() {
                                  tables: &sdpa::Tables,
                                  ot: Tensor,
                                  lse: Option<Tensor>| match form {
-                                    Form::Tiled => sdpa::prefill(
+                                    Form::Tiled
+                                    | Form::BiasedTiled
+                                    | Form::Stated(_)
+                                    | Form::Last
+                                    | Form::Bounds => sdpa::prefill(
                                         c,
                                         tactic,
                                         qt,
                                         tables,
                                         &spool,
                                         win,
+                                        match form {
+                                            Form::Stated(ahead) => sdpa::Reach::Span {
+                                                rows: t(sb, rows, 2, Dtype::I32),
+                                                ahead,
+                                            },
+                                            Form::Last => sdpa::Reach::Bounds {
+                                                first: None,
+                                                last: Some(t(lb, rows, 1, Dtype::I32)),
+                                            },
+                                            Form::Bounds => sdpa::Reach::Bounds {
+                                                first: Some(t(fb, rows, 1, Dtype::I32)),
+                                                last: Some(t(lb, rows, 1, Dtype::I32)),
+                                            },
+                                            _ => sdpa::Reach::Causal,
+                                        },
+                                        biased.then_some(bias),
                                         hd as u32,
                                         scale as f32,
                                         ot,
@@ -371,23 +567,29 @@ fn paged_attention_answers_the_reference() {
                                         &spool,
                                         hd as u32,
                                         scale as f32,
-                                        RATIO as u32,
+                                        poem_ir::Blocks {
+                                            ratio: RATIO as u32,
+                                            per_head: false,
+                                        },
                                         t(sel, rows, TOP_K, Dtype::I32),
                                         ot,
                                     ),
-                                    Form::Decode | Form::Split => sdpa::decode(
-                                        c,
-                                        tactic,
-                                        qt,
-                                        tables,
-                                        &spool,
-                                        win,
-                                        hd as u32,
-                                        scale as f32,
-                                        ot,
-                                        lse,
-                                        matches!(form, Form::Split).then_some(split),
-                                    ),
+                                    Form::Decode | Form::BiasedDecode | Form::Split => {
+                                        sdpa::decode(
+                                            c,
+                                            tactic,
+                                            qt,
+                                            tables,
+                                            &spool,
+                                            win,
+                                            biased.then_some(bias),
+                                            hd as u32,
+                                            scale as f32,
+                                            ot,
+                                            lse,
+                                            matches!(form, Form::Split).then_some(split),
+                                        )
+                                    }
                                 };
                             let label = format!(
                                 "{shape} subgroup {subgroup} threads {threads} rows {tile} lanes {lanes} lse {with_lse}"

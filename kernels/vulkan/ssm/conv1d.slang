@@ -20,6 +20,10 @@
 // up to `PIE_RS_SNAPSHOTS` rows inside it in records of their own
 // (`prim/pool.slang`, CONTRACT-BC 16).
 //
+// `PIE_OWN` (a short conv's step and chunked walk): each row's own taps, a run
+// of `conv_width` for each of `groups` equal runs of channels, are added to
+// the weight's.
+//
 // Weights are `[channels, conv_width]`, the taps of channel `c` at
 // `c * conv_width`. The grid is (channel pairs, rows or requests).
 
@@ -45,7 +49,10 @@
 [[vk::binding(2)]] StructuredBuffer<uint> weight;
 [[vk::binding(3)]] StructuredBuffer<uint> slots;
 [[vk::binding(4)]] RWStructuredBuffer<uint> y;
-#if defined(PIE_SNAPS)
+#if defined(PIE_OWN)
+[[vk::binding(5)]] StructuredBuffer<uint> own_taps;
+#define SEGMENTS_AT 6
+#elif defined(PIE_SNAPS)
 [[vk::binding(5)]] StructuredBuffer<int> pie_snaps;
 #define SEGMENTS_AT 6
 #else
@@ -56,7 +63,12 @@
 [[vk::binding(1)]] StructuredBuffer<uint> weight;
 [[vk::binding(2)]] StructuredBuffer<uint> slots;
 [[vk::binding(3)]] RWStructuredBuffer<uint> y;
+#if defined(PIE_OWN)
+[[vk::binding(4)]] StructuredBuffer<uint> own_taps;
+#define SEGMENTS_AT 5
+#else
 #define SEGMENTS_AT 4
+#endif
 #endif
 // The history bank, in the chunk pool's segments (`prim/pool.slang`).
 PIE_POOL_SEGMENTS(RWStructuredBuffer, float, SEGMENTS_AT)
@@ -86,6 +98,9 @@ struct Params {
 #endif
 #if defined(PIE_SNAPS)
     int snap_lane0;
+#endif
+#if defined(PIE_OWN)
+    int groups;
 #endif
 };
 PIE_PARAMS_FIRED(PARAMS_AT, Params, params);
@@ -128,6 +143,19 @@ float silu(float z) {
 float2 x_at(uint row, uint chans, uint c) {
     uint word = x[((PIE_FIRE(row0) + row) * chans + c) >> 1];
     return float2(bf16_to_f32(word & 0xffffu), bf16_to_f32(word >> 16));
+}
+
+// Tap `k` of channels `c` and `c + 1` at row `row`.
+float2 tap_at(uint row, uint chans, uint c, int k) {
+    uint width = uint(params.conv_width);
+    float2 w = float2(bf16_at(weight, c * width + uint(k)), bf16_at(weight, (c + 1u) * width + uint(k)));
+#if defined(PIE_OWN)
+    uint groups = uint(params.groups);
+    uint each = chans / groups;
+    uint first = (PIE_FIRE(row0) + row) * groups * width + uint(k);
+    w += float2(bf16_at(own_taps, first + c / each * width), bf16_at(own_taps, first + (c + 1u) / each * width));
+#endif
+    return w;
 }
 
 void y_put(uint row, uint chans, uint c, float2 v) {
@@ -173,8 +201,6 @@ void walk(Column slab, int begin, int span, int keep, uint chans, uint c, int sn
     int width = params.conv_width;
     int dil = params.dilation;
     int hist = (width - 1) * dil + 1;
-    uint tap0 = c * uint(width);
-    uint tap1 = tap0 + uint(width);
     float2 past[HIST_MAX];
     past_load(slab, hist, past);
     for (int t = 0; t < span; t++) {
@@ -182,8 +208,7 @@ void walk(Column slab, int begin, int span, int keep, uint chans, uint c, int sn
         for (int k = 0; k < width; k++) {
             int src = t - (width - 1 - k) * dil;
             float2 tap = src < 0 ? past[hist + src] : x_at(uint(begin + src), chans, c);
-            float2 w = float2(bf16_at(weight, tap0 + uint(k)), bf16_at(weight, tap1 + uint(k)));
-            acc += tap * w;
+            acc += tap * tap_at(uint(begin + t), chans, c, k);
         }
         y_put(uint(begin + t), chans, c, acc);
     }
@@ -261,16 +286,12 @@ void main(uint3 gid : SV_DispatchThreadID) {
     Column slab = column(PIE_FIRE(row0) + r, chans, c);
     float2 past[HIST_MAX];
     past_load(slab, hist, past);
-    uint tap0 = c * uint(width);
-    uint tap1 = tap0 + uint(width);
     float2 fresh = x_at(r, chans, c);
     float2 acc = float2(0.0);
     for (int k = 0; k + 1 < width; k++) {
-        float2 w = float2(bf16_at(weight, tap0 + uint(k)), bf16_at(weight, tap1 + uint(k)));
-        acc += past[k * params.dilation + 1] * w;
+        acc += past[k * params.dilation + 1] * tap_at(r, chans, c, k);
     }
-    float2 last = float2(bf16_at(weight, tap0 + uint(width - 1)), bf16_at(weight, tap1 + uint(width - 1)));
-    acc += fresh * last;
+    acc += fresh * tap_at(r, chans, c, width - 1);
     y_put(r, chans, c, acc);
     for (int s = 0; s + 1 < hist; s++) {
         past_put(slab, s, past[s + 1]);
@@ -284,9 +305,17 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate ssm_conv1d_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1
 // pie:instantiate ssm_conv1d_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1
 // pie:instantiate ssm_conv1d_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1
+// pie:instantiate ssm_conv1d_short_add_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
+// pie:instantiate ssm_conv1d_short_add_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
+// pie:instantiate ssm_conv1d_short_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SHORT=1
+// pie:instantiate ssm_conv1d_short_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_SHORT=1
 // pie:instantiate ssm_conv1d_short_add_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_ADDS_INPUT=1
 // pie:instantiate ssm_conv1d_short_add_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
 // pie:instantiate ssm_conv1d_short_add_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
 // pie:instantiate ssm_conv1d_short_bf16 PIE_GROUP_X=128 PIE_SHORT=1
 // pie:instantiate ssm_conv1d_short_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1
 // pie:instantiate ssm_conv1d_short_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_SHORT=1
+// pie:instantiate ssm_conv1d_short_add_own_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_ADDS_INPUT=1 PIE_OWN=1
+// pie:instantiate ssm_conv1d_short_own_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_OWN=1
+// pie:instantiate ssm_conv1d_short_add_own_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1 PIE_OWN=1
+// pie:instantiate ssm_conv1d_short_own_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_OWN=1

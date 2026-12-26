@@ -22,29 +22,15 @@
 
 load("./lib/attn.poem", "attend_mla", "index_layernorm_rope", "index_rope", "mla_latents")
 load("./lib/drafters.poem", "mtp")
-load("./lib/elemwise.poem", "add_bias", "residual_add")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/glm_vision.poem", "image", "vision_tower")
 load("./lib/hyper.poem", "hc_expand", "hc_fold", "hc_gates", "hc_project", "hc_rmsnorm_f32")
-load("./lib/mlp.poem", "gating", "gelu_tanh", "glu")
-load("./lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm")
 load("./lib/norm.poem", "rmsnorm_gated_by")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "GLM5_TOKENIZER")
-
-# The tower's pixels, normalized as CLIP's.
-MEAN = [0.48145466, 0.4578275, 0.40821073]
-STD = [0.26862954, 0.26130258, 0.27577711]
-
-def image(c):
-    """How a still is cut: into `c.vision_patch`-pixel patches merged
-    `c.vision_merge` x `c.vision_merge`."""
-    return media.image(
-        patch = c.vision_patch,
-        block = c.vision_merge,
-        mrope = False,
-        mean = MEAN,
-        std = STD,
-    )
 
 # The dtype the layers compute at: every deployment's.
 ACT = dtype.bf16
@@ -321,95 +307,6 @@ def mtp_head(c, experts):
         picks = 1,
     )
 
-def tower_block(c):
-    """Vision transformer block with QK RMSNorm, 2D mRoPE, and clamped SwiGLU."""
-    vh = c.vision_hidden
-    head_dim = vh // c.vision_heads
-    inter = c.vision_inter
-    bf = dtype.bf16
-    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
-    s = struct(
-        norm1 = rmsnorm(vh, bf, eps = c.norm_eps),
-        qkv = linear(vh, 3 * vh, bf, bias = bf),
-        q_norm = rmsnorm_head(head_dim, bf, eps = c.norm_eps),
-        k_norm = rmsnorm_head(head_dim, bf, eps = c.norm_eps),
-        proj = linear(vh, vh, bf, bias = bf),
-        norm2 = rmsnorm(vh, bf, eps = c.norm_eps),
-        # Keep `gate`, `up`, and `down` unbiased so leg-joining preserves the
-        # canonical `tower.blocks.<i>.gate_up` and `tower.blocks.<i>.down` paths.
-        gate = linear(vh, inter, bf),
-        gate_bias = weight([inter], bf),
-        up = linear(vh, inter, bf),
-        up_bias = weight([inter], bf),
-        down = linear(inter, vh, bf),
-        down_bias = weight([vh], bf),
-    )
-
-    def forward(s, y, segments, grid):
-        n = s.norm1(y)
-        q, k, v = ops.gather.split_qkv(s.qkv(n), vh, vh)
-        q = s.q_norm(q)
-        k = s.k_norm(k)
-        q, k = ops.elemwise.rope(q, grid, head_dim, c.vision_theta, rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim), k = k)
-        o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
-        y = residual_add(s.proj(o), y)
-        n = s.norm2(y)
-        gate = add_bias(s.gate_bias, s.gate(n))
-        up = add_bias(s.up_bias, s.up(n))
-        a = glu(gate, gating.swiglu(), up = up, limit = c.swiglu_limit)
-        return residual_add(add_bias(s.down_bias, s.down(a)), y)
-
-    return module(s, forward)
-
-def tower_merger(c):
-    """Vision-to-language projection, LayerNorm + GeLU, and clamped SwiGLU."""
-    out = c.hidden
-    bf = dtype.bf16
-    s = struct(
-        proj = linear(out, out, bf),
-        norm = layernorm(out, bf, eps = c.norm_eps),
-        gate = linear(out, c.vision_merger_inter, bf),
-        up = linear(out, c.vision_merger_inter, bf),
-        down = linear(c.vision_merger_inter, out, bf),
-    )
-
-    def forward(s, y):
-        g = gelu_tanh(s.norm(s.proj(y)))
-        a = glu(s.gate(g), gating.swiglu(), up = s.up(g), limit = c.swiglu_limit)
-        return s.down(a)
-
-    return module(s, forward)
-
-def vision_tower(c):
-    """The vision tower: patch embed, ViT blocks, spatial merge, and merger:
-    the part `vision`."""
-    vh = c.vision_hidden
-    patch = c.vision_patch
-    temporal = c.vision_temporal
-    merge = c.vision_merge
-    bf = dtype.bf16
-    s = struct(
-        patch_embed = linear(3 * temporal * patch * patch, vh, bf, bias = bf),
-        blocks = [tower_block(c) for _ in range(c.vision_depth)],
-        post_norm = rmsnorm(vh, bf, eps = c.norm_eps),
-        downsample = linear(merge * merge * vh, c.hidden, bf, bias = bf),
-        merger = tower_merger(c),
-    )
-
-    def forward(s, inputs):
-        x = ops.gather.pixels(inputs.pixels(3 * patch * patch), MEAN, STD, "chw", temporal)
-        segments = inputs.patch_segments()
-        grid = inputs.patch_positions()
-        y = s.patch_embed(x)
-        for b in s.blocks:
-            y = b(y, segments, grid)
-        y = s.post_norm(y)
-        folded = ops.gather.merge_rows(y, merge)
-        y = s.downsample(folded)
-        return s.merger(y)
-
-    return module(s, forward)
-
 def glm5_next(c):
     """The GLM-5.3-Flash model of dimensions `c`: `c.layers` deep and
     `c.experts` routed experts wide (a cut reads its checkpoint's
@@ -428,7 +325,7 @@ def glm5_next(c):
     parts = {}
     media = {}
     if sees:
-        fields["tower"] = vision_tower(c)
+        fields["tower"] = vision_tower(c, limit = c.swiglu_limit)
         parts["vision"] = "tower"
         media["vision"] = image(c)
     if drafts:
