@@ -1485,13 +1485,15 @@ impl Program {
             );
             traced.facts.fire_rows = crate::meta::fire_rows(&meta)
                 .max(whole_pass(&traced))
-                .max(latent.map(|latent| latent.most));
+                .max(latent.as_ref().map(|latent| latent.most));
             // A still or a clip whose largest pass is past its default:
             // the default a fire top must hold (`Facts::default_pass`); a
             // pass of one size leaves it to `fire_rows`.
             traced.facts.default_rows = latent
+                .as_ref()
                 .map(|latent| latent.default)
                 .filter(|&default| Some(default) < traced.facts.fire_rows);
+            traced.facts.cut_rows = latent.map_or(Vec::new(), |latent| latent.cuts);
             traced.facts.picture_ceilings = traced.values.iter().any(|decl| {
                 matches!(
                     decl.def,

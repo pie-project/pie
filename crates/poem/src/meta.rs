@@ -110,9 +110,16 @@ pub fn latent_rows(meta: &str, patch: Option<u64>, lanes: u32) -> Option<LatentR
         let shortest = (sampling.get("least_frames"))
             .or_else(|| latent.get("first_frames"))
             .and_then(Value::as_u64);
+        let (least, most) = (shortest.unwrap_or(1), sampling.get("frames")?.as_u64()?);
+        let period = ["frame_period", "temporal_compression"]
+            .iter()
+            .find_map(|key| compression(key).filter(|&n| n > 0))?;
+        let lengths = (least..most).step_by(usize::try_from(period).ok()?);
+        let cuts: Option<Vec<u32>> = lengths.chain([most]).map(|n| laid(of(n))).collect();
         return Some(LatentRows {
-            default: laid(of(shortest.unwrap_or(1)))?,
-            most: laid(of(sampling.get("frames")?.as_u64()?))?,
+            default: laid(of(least))?,
+            most: laid(of(most))?,
+            cuts: cuts?,
         });
     }
     let default = tokens(drawn);
@@ -142,6 +149,7 @@ pub fn latent_rows(meta: &str, patch: Option<u64>, lanes: u32) -> Option<LatentR
     Some(LatentRows {
         default: laid(default)?,
         most: laid(most)?.checked_mul(lanes.max(1))?,
+        cuts: Vec::new(),
     })
 }
 
@@ -219,10 +227,12 @@ fn condition_rows(meta: &serde_json::Value) -> u64 {
 
 /// A still's or a clip's rows in one pass ([`latent_rows`]): of the one a
 /// load must hold, and of the widest it holds where it can.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LatentRows {
     pub default: u32,
     pub most: u32,
+    /// A clip's at every length between the two, ascending.
+    pub cuts: Vec<u32>,
 }
 
 fn stated(meta: &str, key: &str) -> Option<i64> {
@@ -242,7 +252,13 @@ mod tests {
                 "text": {{"max_tokens": 512}}, "sampling": {{"size": {{"width": 1024, "height": 1024}}}}{extra}}}"#
             )
         };
-        let still = |default, most| Some(super::LatentRows { default, most });
+        let still = |default, most| {
+            Some(super::LatentRows {
+                default,
+                most,
+                cuts: Vec::new(),
+            })
+        };
         assert_eq!(super::latent_rows(&meta(""), None, 1), still(4608, 4608));
         assert_eq!(
             super::latent_rows(&meta(r#", "largest": {"pixels": 4194304}"#), None, 1),
@@ -310,11 +326,14 @@ mod tests {
                 "sampling": {{"size": {{"width": 832, "height": 480}}{sampling}}}}}"#
             )
         };
-        let rows = |default, most| Some(super::LatentRows { default, most });
+        let rows = |default, most| Some((default, most));
+        let latent_rows = |meta: &str, patch, lanes| {
+            super::latent_rows(meta, patch, lanes).map(|rows| (rows.default, rows.most))
+        };
         // (its shortest clip held, its default its most, whatever its largest)
         let every_fourth = r#""temporal_compression": 4, "first_frames": 1"#;
         assert_eq!(
-            super::latent_rows(&clip(every_fourth, r#", "frames": 81"#), None, 1),
+            latent_rows(&clip(every_fourth, r#", "frames": 81"#), None, 1),
             rows(390 + 100, 390 * 21 + 100)
         );
         // MiniMax-H3's grid, 17n + 5 frames to 5n + 2, and its sound's two
@@ -323,26 +342,36 @@ mod tests {
             "frame_period": 17, "latent_period": 5, "fps": 24,
             "stream_rates": {"audio": 40}, "stream_channels": {"audio": 2}"#;
         assert_eq!(
-            super::latent_rows(
+            latent_rows(
                 &clip(by_periods, r#", "frames": 124, "least_frames": 22"#),
                 None,
                 1
             ),
             rows(390 * 7 + 2 * 37 + 100, 390 * 37 + 2 * 207 + 100)
         );
+        // its every length between, on its own grid
+        let cuts = super::latent_rows(
+            &clip(by_periods, r#", "frames": 73, "least_frames": 22"#),
+            None,
+            1,
+        );
+        assert_eq!(
+            cuts.expect("a clip").cuts,
+            [(7, 37), (12, 65), (17, 93), (22, 122)].map(|(l, sound)| 390 * l + 2 * sound + 100)
+        );
         // (a prompt two streams read lies in the pass twice)
         let twice = clip(every_fourth, r#", "frames": 81"#)
             .replace(r#""max_tokens": 100"#, r#""max_tokens": 100, "streams": 2"#);
         assert_eq!(
-            super::latent_rows(&twice, None, 1),
+            latent_rows(&twice, None, 1),
             rows(390 + 200, 390 * 21 + 200)
         );
         // (no default length: no pass is stated; nor a sound's, which
         // compresses time alone)
-        assert_eq!(super::latent_rows(&clip(every_fourth, ""), None, 1), None);
+        assert_eq!(latent_rows(&clip(every_fourth, ""), None, 1), None);
         let sound = r#"{"latent": {"spatial_compression": 1, "temporal_compression": 2048},
             "sampling": {"size": {"width": 832, "height": 480}, "frames": 17}}"#;
-        assert_eq!(super::latent_rows(sound, None, 1), None);
+        assert_eq!(latent_rows(sound, None, 1), None);
     }
 
     #[test]

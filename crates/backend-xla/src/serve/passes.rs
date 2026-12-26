@@ -4,7 +4,8 @@
 //!
 //! Each such pass has a rung of its own and none between: the one at the
 //! program's default sizes always, or the load warns by name; the widest it
-//! states where the load's room holds it. What a rung takes is what the
+//! states where the load's room holds it, else one of half of that, or a
+//! quarter, the first that fits ([`tries`]). What a rung takes is what the
 //! stage-only pass of the same load lays with it (`Shell::staging_of`): its
 //! arena and its staged inputs. A program that states no such pass, or none
 //! past the ladder, keeps its rungs.
@@ -47,6 +48,33 @@ fn rungs(facts: &Facts, top: u32, room: u32) -> Vec<Rung> {
     rungs
 }
 
+/// The rungs a load past `top` tries, in its order: those it must hold with
+/// the widest beside them, then with one of at most half of that, a quarter
+/// and so on while it lies `room` rows past the others, then alone. A pass a
+/// guest cuts to a length (`cuts`: its rows at each) is tried at one of
+/// those, that no rung holds rows no length takes.
+fn tries(wide: &[Rung], cuts: &[u32], top: u32, room: u32) -> Vec<Vec<Rung>> {
+    let musts: Vec<Rung> = wide.iter().copied().filter(|rung| rung.must).collect();
+    let floor = musts.last().map_or(top, |rung| rung.rows);
+    let mut tries = Vec::new();
+    if let Some(widest) = wide.iter().find(|rung| !rung.must) {
+        let (mut rows, mut half) = (widest.rows, widest.rows);
+        while rows > floor.saturating_add(room) {
+            tries.push([musts.as_slice(), &[Rung { rows, must: false }]].concat());
+            half /= 2;
+            let held = match cuts {
+                [] => Some(half),
+                cuts => cuts.iter().copied().filter(|&rows| rows <= half).max(),
+            };
+            rows = held.unwrap_or(0).next_multiple_of(STEP);
+        }
+    }
+    if !musts.is_empty() {
+        tries.push(musts);
+    }
+    tries
+}
+
 /// The rungs past its ladder a load of `boot` lays, and what its fires stage
 /// with them. `room`: the bytes its fires may work in, where a limit is
 /// stated or a device states one; with none, the widest pass is not laid,
@@ -57,21 +85,31 @@ pub(super) fn laid(
     pad: u32,
     room: Option<u64>,
 ) -> Result<(Staging, Vec<u32>)> {
-    let wide = rungs(&boot.trace.facts, boot.budget.max_tokens, pad);
-    let musts = wide.iter().filter(|rung| rung.must).count();
-    let most = if room.is_some() { wide.len() } else { musts };
-    for held in (1..=most).rev().map(|n| &wide[..n]) {
+    let (facts, top) = (&boot.trace.facts, boot.budget.max_tokens);
+    let mut wide = rungs(facts, top, pad);
+    if room.is_none() {
+        wide.retain(|rung| rung.must);
+    }
+    for held in tries(&wide, &facts.cut_rows, top, pad) {
         let rungs: Vec<u32> = held.iter().map(|rung| rung.rows).collect();
         let (staging, arena) = Shell::staging_of(boot, voxels.cloned(), &rungs)?;
         let takes = arena.saturating_add(u64::from(staging.rows) * ROW_BYTES);
         let last = held[held.len() - 1];
         match room.filter(|&room| takes > room) {
-            None => return Ok((staging, rungs)),
+            None => {
+                if facts.fire_rows.is_some_and(|most| most > last.rows) && room.is_some() {
+                    tracing::info!(
+                        rows = last.rows,
+                        "the widest pass its guests cannot cut that this load holds"
+                    );
+                }
+                return Ok((staging, rungs));
+            }
             Some(room) if !last.must => tracing::info!(
                 rows = last.rows,
                 takes_mib = takes >> 20,
                 room_mib = room >> 20,
-                "the model's widest pass its guests cannot cut has no room"
+                "a pass of these rows, which the model's guests cannot cut, has no room"
             ),
             Some(room) => tracing::warn!(
                 "the model's pass of {} rows at its default sizes, which its guests cannot \
@@ -119,6 +157,38 @@ mod tests {
         // Two that share their padding room are one.
         assert_eq!(of(Some(4500), Some(4608)), [(4608, true)]);
         assert_eq!(of(Some(4608), Some(4700)), [(4736, true)]);
+    }
+
+    /// A rung is a pass some guest asks: a picture's any size, a clip's its
+    /// rows at one of its lengths.
+    #[test]
+    fn a_pass_without_room_is_tried_at_half_of_it() {
+        let of = |facts: &Facts| -> Vec<Vec<u32>> {
+            (tries(&rungs(facts, 2608, 128), &facts.cut_rows, 2608, 128).iter())
+                .map(|held| held.iter().map(|rung| rung.rows).collect())
+                .collect()
+        };
+        assert_eq!(
+            of(&stated(Some(4608), Some(16_896))),
+            [vec![4608, 16_896], vec![4608, 8448], vec![4608]]
+        );
+        // Wan's 81 frames of 832 by 480, then 37: 10 latent frames, its
+        // grid's most in half the rows
+        let clip = Facts {
+            cut_rows: (5..=21).map(|latents| latents * 1560 + 512).collect(),
+            ..stated(Some(5 * 1560 + 512), Some(21 * 1560 + 512))
+        };
+        assert_eq!(
+            of(&clip),
+            [vec![8320, 33_280], vec![8320, 16_128], vec![8320]]
+        );
+        // and none where its next length lies in the ladder
+        let short = Facts {
+            cut_rows: vec![1000, 2000, 3000],
+            ..stated(Some(1000), Some(3000))
+        };
+        assert_eq!(of(&short), [vec![3072]]);
+        assert!(of(&stated(None, None)).is_empty());
     }
 
     /// FLUX.1 states two such passes: a load lays the rungs its room holds,
@@ -169,7 +239,12 @@ mod tests {
 
         boot.trace.facts.default_rows = Some(1024);
         assert_eq!(laid(&boot, Some(u64::MAX)).1, both[1..]);
-        assert!(laid(&boot, Some(takes)).1.is_empty());
+        // (halved until it fits: a half lies under the default's)
+        assert_eq!(
+            laid(&boot, Some(takes)).1,
+            [(both[1] / 2).next_multiple_of(STEP)]
+        );
+        assert!(laid(&boot, Some(1)).1.is_empty());
         assert!(laid(&boot, None).1.is_empty());
     }
 }
