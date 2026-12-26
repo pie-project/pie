@@ -876,12 +876,15 @@ SIZES = {
     ),
 }
 
+SIZES["bolt_e2b"] = SIZES["e2b"]
+SIZES["bolt_e4b"] = SIZES["e4b"]
+
 # The drafters a size may serve, by name, and the field each is.
 DRAFTERS = {"mtp": "assistant", "eagle": "eagle", "dflash": "dflash"}
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"12b": "gemma4", "26b_a4b": "gemma4", "31b": "gemma4", "e2b": "gemma4_e", "e4b": "gemma4_e"}
+FORMATS = {"12b": "gemma4", "26b_a4b": "gemma4", "31b": "gemma4", "e2b": "gemma4_e", "e4b": "gemma4_e", "bolt_e2b": "nemotron35_bolt", "bolt_e4b": "nemotron35_bolt"}
 
 # What the release samples by where a request says nothing
 # (`generation_config.json`).

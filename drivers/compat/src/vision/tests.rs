@@ -112,6 +112,7 @@ fn gemma4_lambda(h: u32, w: u32) -> Option<(u64, u64)> {
 fn a_still_is_framed_within_gemma_4_s_budget() {
     assert_eq!(frame_of("gemma4"), GEMMA4);
     assert_eq!(frame_of("gemma4_e"), GEMMA4);
+    assert_eq!(frame_of("nemotron35_bolt"), GEMMA4);
     // In budget: the aspect kept, each side a multiple of 48.
     assert_eq!(GEMMA4.size(480, 640).unwrap(), (672, 912));
     assert_eq!(GEMMA4.size(120, 200).unwrap(), (576, 1008));

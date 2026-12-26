@@ -282,35 +282,46 @@ def read_gguf(b, s, c):
             read(p.norm.w, "blk.{}.post_norm.weight".format(l))
             read(p.scalar, "blk.{}.layer_output_scale.weight".format(l))
 
+BOLT_LINE = "if role == 'model' and message.get('tool_calls')"
+
+def bolt_release():
+    template = text_attribute("chat_template")
+    if template == None:
+        template = text_attribute("tokenizer.chat_template")
+    return template != None and BOLT_LINE in template
+
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
+    bolt = c.format == "nemotron35_bolt"
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     states = {
         "text_config.rope_parameters.full_attention.rope_theta": c.theta_global,
         "text_config.rope_parameters.sliding_attention.rope_theta": c.theta_local,
         "text_config.rms_norm_eps": c.norm_eps,
+        "chat_template": wording(has = [BOLT_LINE]) if bolt else wording(lacks = [BOLT_LINE]),
     }
     return [
         checkpoint(
             "hf",
             told = told,
             states = states,
-            recognizes = lambda ckpt: has(HF.trunk + "layers.0.layer_scalar"),
+            recognizes = lambda ckpt: has(HF.trunk + "layers.0.layer_scalar") and bolt_release() == bolt,
             extra = lambda b, s: read_safetensors(b, s, c, HF, cuts_experts(m), "layers" in m.args),
         ),
         checkpoint(
             "mlx",
             told = told,
             states = states,
-            recognizes = lambda ckpt: has(MLX.trunk + "layers.0.layer_scalar"),
+            recognizes = lambda ckpt: has(MLX.trunk + "layers.0.layer_scalar") and bolt_release() == bolt,
             extra = lambda b, s: read_safetensors(b, s, c, MLX, cuts_experts(m), "layers" in m.args),
         ),
         checkpoint(
             "gguf",
             told = told,
-            recognizes = lambda ckpt: text_attribute("general.architecture") == "gemma4",
+            states = {"chat_template": states["chat_template"]},
+            recognizes = lambda ckpt: text_attribute("general.architecture") == "gemma4" and bolt_release() == bolt,
             extra = lambda b, s: read_gguf(b, s, c),
         ),
     ]

@@ -39,24 +39,28 @@ pub struct Variant {
     /// With thinking off the cue ends in a thought channel opened and
     /// closed (Gemma 4's 12B, 26B-A4B and 31B; not its E2B and E4B).
     pub thought_cue: bool,
+    /// Bolt writes an assistant's words ahead of its tool calls.
+    before_calls: bool,
     /// How the release reads a picture; `None` refuses one (Gemma 2).
     pub vision: Option<Vision>,
 }
 
 /// What a model's `format` names.
 const FORMATS: &[(&str, Variant)] = &[
-    ("gemma2", Variant::of(Format::Gemma2, false)),
-    ("gemma3", Variant::of(Format::Gemma3, false)),
-    ("gemma4", Variant::of(Format::Gemma4, true)),
+    ("gemma2", Variant::of(Format::Gemma2, false, false)),
+    ("gemma3", Variant::of(Format::Gemma3, false, false)),
+    ("gemma4", Variant::of(Format::Gemma4, true, false)),
     // Gemma 4's E2B and E4B.
-    ("gemma4_e", Variant::of(Format::Gemma4, false)),
+    ("gemma4_e", Variant::of(Format::Gemma4, false, false)),
+    ("nemotron35_bolt", Variant::of(Format::Gemma4, false, true)),
 ];
 
 impl Variant {
-    const fn of(format: Format, thought_cue: bool) -> Self {
+    const fn of(format: Format, thought_cue: bool, before_calls: bool) -> Self {
         Self {
             format,
             thought_cue,
+            before_calls,
             vision: None,
         }
     }
@@ -217,6 +221,10 @@ impl Variant {
                     .control("\n")
                     .control(CHANNEL_CLOSE);
             }
+            let before = self.before_calls && model && !m.tool_calls.is_empty();
+            if before {
+                message_content(&mut p, m, spans, skipped + at);
+            }
             for call in &m.tool_calls {
                 p.control(CALL_OPEN);
                 notation::call(&mut p, &call.name, &call.arguments)?;
@@ -247,25 +255,7 @@ impl Variant {
                     .control(QUOTE)
                     .control("}<tool_response|>");
             }
-            let mut empty = true;
-            for part in &m.parts {
-                match part {
-                    Part::Text(text) => {
-                        let text = if model {
-                            without_thoughts(text)
-                        } else {
-                            text.clone()
-                        };
-                        empty &= text.trim().is_empty();
-                        p.data(text.trim());
-                    }
-                    Part::Image(i) => {
-                        empty = false;
-                        p.span(span(spans, skipped + at, *i));
-                    }
-                    Part::Audio(_) => {}
-                }
-            }
+            let empty = before || message_content(&mut p, m, spans, skipped + at);
 
             // The model's turn goes on into its next message, and stays
             // open where the conversation ends on results.
@@ -354,6 +344,30 @@ fn role(m: &Message) -> &'static str {
 fn span(spans: &[Vec<Span>], at: usize, i: usize) -> Span {
     let span = spans.get(at).and_then(|message| message.get(i));
     span.cloned().unwrap_or_default()
+}
+
+/// A message's content in order, and whether it wrote nothing.
+fn message_content(p: &mut Pieces, m: &Message, spans: &[Vec<Span>], at: usize) -> bool {
+    let mut empty = true;
+    for part in &m.parts {
+        match part {
+            Part::Text(text) => {
+                let text = if m.role == Role::Assistant {
+                    without_thoughts(text)
+                } else {
+                    text.clone()
+                };
+                empty &= text.trim().is_empty();
+                p.data(text.trim());
+            }
+            Part::Image(i) => {
+                empty = false;
+                p.span(span(spans, at, *i));
+            }
+            Part::Audio(_) => {}
+        }
+    }
+    empty
 }
 
 /// Gemma 4's system text: its one part trimmed, or a space after each of
@@ -470,6 +484,32 @@ mod tests {
             format!("{quiet}<|turn>model\n<|channel>thought\n<channel|>")
         );
         assert_eq!(text(&req, "").0, format!("{quiet}<|turn>model\n"));
+    }
+
+    #[test]
+    fn bolt_writes_its_makers_turns() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!("gemma/bolt.json")).unwrap();
+        for case in cases {
+            let req =
+                crate::openai::chat::parse(case["request"].clone(), crate::chat::Pictures::User)
+                    .unwrap();
+            let name = case["name"].as_str().unwrap();
+            let gemma = variant("gemma4_e").write(&req, &[]).unwrap().0.text();
+            assert_eq!(gemma, case["gemma_e"].as_str().unwrap(), "{name}");
+            let (pieces, _) = variant("nemotron35_bolt").write(&req, &[]).unwrap();
+            let expected = case["bolt"].as_str().unwrap();
+            assert_eq!(pieces.text(), expected, "{name}");
+            if case["name"] == "quoted-mark" {
+                let marks = pieces.encode(|run| {
+                    let controls = run
+                        .iter()
+                        .filter(|(m, _)| *m == inferlet::pieces::Mark::Control);
+                    vec![1; controls.map(|(_, s)| s.matches(CALL_OPEN).count()).sum()]
+                });
+                assert_eq!(pieces.text().matches(CALL_OPEN).count(), 4);
+                assert_eq!(marks.tokens, [1]);
+            }
+        }
     }
 
     #[test]
