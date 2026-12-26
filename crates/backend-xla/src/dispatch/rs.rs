@@ -333,6 +333,7 @@ mod tests {
                             bank,
                             taps,
                             1,
+                            poem_ir::ConvOut::Silu,
                             to,
                         )?;
                         l.land(y, rows)?;
