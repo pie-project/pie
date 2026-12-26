@@ -34,6 +34,11 @@ export function maxPassRows(): number;
  */
 export function maxPassClips(): number;
 /**
+ * The voxel rows one pass of lanes of these switches binds, across all
+ * its clips; 0 for a lane that reads none. Static.
+ */
+export function maxPassVoxels(switches: Array<[string, string]>): number;
+/**
  * The most blocks (one token each) one picture's run may carry: the
  * engine's patch limit over a block's patches and, where no fire may
  * hold part of a picture, its widest fire. 0 when nothing bounds it.
