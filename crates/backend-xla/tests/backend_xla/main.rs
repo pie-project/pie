@@ -12,6 +12,7 @@ mod a_grouped_route_lowers;
 mod a_guest_reading_no_plane_is_refused_at_registration;
 mod a_head_mix_lowers;
 mod a_kv_row_of_no_whole_pool_rows_lays_padded;
+mod a_lane_folding_behind_its_rows_answers_as_one_folding_them_all;
 mod a_lane_that_keeps_no_state_names_no_record;
 mod a_load_stages_the_largest_media_it_admits;
 mod a_load_windowed_in_every_kv_row_pages_by_a_list_of_no_bytes;
@@ -33,9 +34,15 @@ mod an_output_less_run_fences_the_slot_it_read;
 mod common;
 mod common_dit;
 mod common_llm;
+#[path = "../../../backend-gpu/suite/folds.rs"]
+mod folds;
 mod independent_hyper_connection_gates_lower;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
+// (the folding test takes its cases, its sets and its load of these)
+#[allow(dead_code)]
+#[path = "../../../backend-gpu/suite/paired.rs"]
+mod paired;
 
 mod a_device_open_keeps_the_process_signal_handlers;
 mod a_double_block_fires_two_streams_through_the_engine;
