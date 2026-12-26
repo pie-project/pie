@@ -612,7 +612,7 @@ impl Run<'_> {
                 causal,
                 selection: None,
                 bias: None,
-                floor: None,
+                floor,
                 selected: None,
                 rel: None,
             } => {
@@ -634,6 +634,7 @@ impl Run<'_> {
                         || (span_rows > 0 && span_rows <= 16)
                         || ahead.is_some()
                         || ceiling.is_some()
+                        || floor.is_some()
                 };
                 #[cfg(not(feature = "rocm"))]
                 let use_poem_paged = true;
@@ -717,8 +718,13 @@ impl Run<'_> {
                         }
                     }
                 }
-                // (the arms below know no bound ahead of a row, nor a ceiling)
-                if self.is_device_planned(*plan) || ahead.is_some() || ceiling.is_some() {
+                // (the arms below know no bound ahead of a row, nor a ceiling or a
+                // floor)
+                if self.is_device_planned(*plan)
+                    || ahead.is_some()
+                    || ceiling.is_some()
+                    || floor.is_some()
+                {
                     return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
                 }
                 if self.is_decode_plan(*plan) {
