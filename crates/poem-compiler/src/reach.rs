@@ -3,7 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use poem_ir::{Along, Def, InputAxis, Operands, Reads, RuntimeInput, Trace, ValueId};
+use poem_ir::{
+    Along, Collective, Conv, Def, InputAxis, Operands, Operation, Reads, RuntimeInput, Trace,
+    ValueId,
+};
 
 /// How far one output reads along one axis of one input's clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +70,8 @@ struct Track {
     /// cell it is on with no state to do so.
     carried: bool,
     bare: Option<&'static str>,
+    /// The first op that reads blocks counted from the clip's end.
+    blocks: Option<&'static str>,
     whole: Option<&'static str>,
 }
 
@@ -75,6 +80,7 @@ const START: Track = Track {
     step: 1,
     carried: false,
     bare: None,
+    blocks: None,
     whole: None,
 };
 
@@ -101,6 +107,10 @@ impl Track {
                 num *= u64::from(stride);
                 self.carried = true;
             }
+            Along::Blocks { stride } => {
+                num *= u64::from(stride);
+                self.blocks = self.blocks.or(Some(by));
+            }
             Along::All => self.whole = self.whole.or(Some(by)),
         }
         let by = gcd(num, den).max(1);
@@ -116,6 +126,7 @@ impl Track {
             step: self.step / gcd(self.step, other.step) * other.step,
             carried: self.carried || other.carried,
             bare: self.bare.or(other.bare),
+            blocks: self.blocks.or(other.blocks),
             whole: self.whole.or(other.whole).or(apart),
         }
     }
@@ -123,14 +134,27 @@ impl Track {
 
 /// What a value holds of the input.
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a trace holds some thousands, each for one pass over it"
+)]
 enum Held {
     Nothing,
-    /// Where its rows stand, which a piece of the clip would number anew.
+    /// Where its rows stand, or rows beside the clip's: a piece of the clip
+    /// would number them anew, or need them cut with it.
     Place,
     Clip([Track; 3]),
 }
 
 impl Held {
+    /// Read whole, by `by`.
+    fn whole(self, by: &'static str) -> Held {
+        match self {
+            Held::Clip(tracks) => Held::Clip(tracks.map(|track| track.read(Along::All, by))),
+            other => other,
+        }
+    }
+
     fn join(self, other: Held, by: &'static str) -> Held {
         match (self, other) {
             (Held::Nothing, x) | (x, Held::Nothing) => x,
@@ -148,17 +172,27 @@ impl Held {
     }
 }
 
-/// Whether a runtime input tells rows their place in a clip, a lane or a fire.
-fn places(input: &RuntimeInput) -> bool {
+/// What a value given from outside holds of the clip on input `clip`. Rows
+/// told their place in a clip, a lane or a fire, and rows that lie beside the
+/// clip's (another input's, a token's), are as a place is: a piece of the
+/// clip would need theirs cut with it.
+fn given(def: &Def, clip: usize) -> Held {
+    let Def::Input(input) = def else {
+        return Held::Nothing;
+    };
     match input {
+        RuntimeInput::Guest { id, axis, .. } => match axis {
+            InputAxis::Voxel if *id as usize == clip => Held::Clip([START; 3]),
+            InputAxis::Voxel | InputAxis::Row => Held::Place,
+            InputAxis::Lane => Held::Nothing,
+        },
+        // (a lane's own)
+        RuntimeInput::Mask | RuntimeInput::AdapterRoutes => Held::Nothing,
         RuntimeInput::Tokens
-        | RuntimeInput::Mask
-        | RuntimeInput::AdapterRoutes
         | RuntimeInput::Patches
         | RuntimeInput::PatchRoutes
         | RuntimeInput::ImageMarks
-        | RuntimeInput::Guest { .. } => false,
-        RuntimeInput::Positions
+        | RuntimeInput::Positions
         | RuntimeInput::MropePositions
         | RuntimeInput::Geometry { .. }
         | RuntimeInput::ReadoutRows
@@ -170,8 +204,17 @@ fn places(input: &RuntimeInput) -> bool {
         | RuntimeInput::RunSegments
         | RuntimeInput::RowPermutation { .. }
         | RuntimeInput::Grid
-        | RuntimeInput::TokenGrid { .. } => true,
+        | RuntimeInput::TokenGrid { .. } => Held::Place,
     }
+}
+
+/// Whether `op` keeps in its cache the cells just before the ones it is on,
+/// which is what an axis [`Along::Carried`] says of it.
+fn carries(op: &Operation) -> bool {
+    matches!(
+        op,
+        Operation::Conv(Conv::Conv3d { .. } | Conv::CacheStore { .. }) | Operation::Ssm(_)
+    )
 }
 
 fn held(trace: &Trace, held_by: &[Held], v: ValueId, by: &'static str) -> Held {
@@ -219,12 +262,16 @@ fn before(along: Along, (from, to): (i64, i64)) -> (i64, i64) {
                 (to - 1 + skip).div_euclid(factor) + 1,
             )
         }
-        Along::Carried { stride } => (from * i64::from(stride), to * i64::from(stride)),
+        Along::Carried { stride } | Along::Blocks { stride } => {
+            (from * i64::from(stride), to * i64::from(stride))
+        }
         Along::All => (from, to),
     }
 }
 
-/// What each output of `trace` reads of each voxel input that reaches it.
+/// What each output of `trace` reads of each voxel input that reaches it in
+/// one fire. An output not named here may depend on the clip all the same: by
+/// a state an earlier fire left, or by what another stage of the model sent.
 #[must_use]
 pub fn reaches(trace: &Trace) -> Vec<Reach> {
     let reads: Vec<Vec<(ValueId, Reads)>> = trace.nodes.iter().map(|n| n.op.reads()).collect();
@@ -243,29 +290,45 @@ pub fn reaches(trace: &Trace) -> Vec<Reach> {
     }
     let mut found = Vec::new();
     for (&input, starts) in &clips {
-        let mut state: Vec<Held> = trace
-            .values
-            .iter()
-            .map(|value| match &value.def {
-                Def::Input(from) if places(from) => Held::Place,
-                _ => Held::Nothing,
-            })
+        let mut state: Vec<Held> = (trace.values.iter())
+            .map(|value| given(&value.def, input))
             .collect();
-        for &at in starts {
-            state[at] = Held::Clip([START; 3]);
-        }
+        // What each cache holds of the clip, as this fire writes it.
+        let mut kept = vec![Held::Nothing; trace.caches.len()];
         for (at, node) in trace.nodes.iter().enumerate() {
             let by = node.op.name();
             let mut all = Held::Nothing;
+            let mut caches = Vec::new();
             for &(v, reads) in &reads[at] {
-                let Some(axes) = reads.along() else { continue };
-                let from = match held(trace, &state, v, by) {
-                    Held::Clip(tracks) => {
+                if let Def::Cache(row) = trace.values[v.0 as usize].def {
+                    caches.push(row as usize);
+                    continue;
+                }
+                let from = held(trace, &state, v, by);
+                let from = match (from, reads.along()) {
+                    (Held::Clip(tracks), Some(axes)) => {
                         Held::Clip(std::array::from_fn(|at| tracks[at].read(axes[at], by)))
                     }
-                    from => from,
+                    // (said to hold no rows, and holds the clip's)
+                    (from @ Held::Clip(_), None) => from.whole(by),
+                    (_, None) => continue,
+                    (from, Some(_)) => from,
                 };
                 all = all.join(from, by);
+            }
+            for &row in &caches {
+                // What an op carries of the clip it is on is the past of its
+                // own cells; read any other way, a cache is read whole.
+                if !(carries(&node.op) && matches!(all, Held::Clip(_))) {
+                    all = all.join(kept[row].whole(by), by);
+                }
+            }
+            for &row in &caches {
+                kept[row] = kept[row].join(all, by);
+            }
+            // (what another stage sent may be of the clip)
+            if matches!(node.op, Operation::Collective(Collective::Recv { .. })) {
+                all = Held::Place;
             }
             for v in &made[at] {
                 state[v.0 as usize] = all;
@@ -286,6 +349,11 @@ pub fn reaches(trace: &Trace) -> Vec<Reach> {
                         Some(by) => Axis::Whole { by },
                         None => Axis::Carried { step: track.step },
                     };
+                }
+                // (passes of whole steps hold whole blocks; a piece of a clip
+                // of any length need not)
+                if let Some(by) = track.blocks {
+                    return Axis::Whole { by };
                 }
                 let own = own(track);
                 let (mut from, mut to) = own;
@@ -761,14 +829,81 @@ mod tests {
         };
         *held = Some(cache);
         assert_eq!(net.reach(y).axes[0], Axis::Carried { step: 2 });
-        // A place added to the cells is another in a piece.
-        let place = net.build.value(Def::Input(RuntimeInput::Positions), act(1));
-        let placed = net.add(y, place);
-        assert_eq!(
-            net.reach(placed).axes[1],
-            Axis::Whole {
-                by: "elemwise.binary"
-            }
-        );
+        // Blocks counted from the clip's end are whole ones in each of its
+        // passes, and need not be in a piece of any length.
+        let halved = |net: &mut Net, x| {
+            net.push(|grid, y| {
+                Operation::Conv(Conv::AvgDown {
+                    x,
+                    grid,
+                    factor: [2, 1, 1],
+                    group: 1,
+                    y_grid: grid,
+                    y,
+                })
+            })
+        };
+        let out = halved(&mut net, y);
+        assert_eq!(net.reach(out).axes[0], Axis::Carried { step: 4 });
+        let (mut net, x) = Net::new();
+        let out = halved(&mut net, x);
+        let by = "conv.avg_down";
+        assert_eq!(net.reach(out).axes[0], Axis::Whole { by });
+    }
+
+    /// What is not of the clip's own cells, or can't be told to be, is read
+    /// whole.
+    #[test]
+    fn what_lies_beside_a_clip_is_not_cut_with_it() {
+        // Rows added to its cells, and what another stage sent.
+        let row = RuntimeInput::Guest {
+            id: 1,
+            axis: InputAxis::Row,
+            width: 1,
+            dtype: Dtype::Bf16,
+        };
+        for beside in [
+            row,
+            RuntimeInput::Tokens,
+            RuntimeInput::ImageMarks,
+            RuntimeInput::PatchRoutes,
+            RuntimeInput::Positions,
+        ] {
+            let (mut net, x) = Net::new();
+            let beside = net.build.value(Def::Input(beside), act(1));
+            let out = net.add(x, beside);
+            let by = "elemwise.binary";
+            assert_eq!(net.reach(out).axes, [Axis::Whole { by }; 3]);
+        }
+        let (mut net, x) = Net::new();
+        let sent = net.push(|_, y| {
+            Operation::Collective(Collective::Recv {
+                comm: Default::default(),
+                src_stage: 0,
+                tag: 0,
+                y,
+            })
+        });
+        let out = net.add(x, sent);
+        let by = "elemwise.binary";
+        assert_eq!(net.reach(out).axes, [Axis::Whole { by }; 3]);
+        // An operand said to hold no rows that holds the clip's.
+        let (mut net, x) = Net::new();
+        let out = net.conv(x, [1, 1, 0, 0, 1], PadMode::Zero);
+        let Operation::Conv(Conv::Conv3d { w, .. }) = &mut net.build.trace.nodes[0].op else {
+            unreachable!()
+        };
+        *w = x;
+        let by = "conv.conv3d";
+        assert_eq!(net.reach(out).axes, [Axis::Whole { by }; 3]);
+        // Its rows appended to a cache that others' queries read.
+        let (mut net, x) = Net::new();
+        net.build.append(x, Guard::Always);
+        let at = net.build.input(1);
+        let q = net.build.value(Def::Input(RuntimeInput::Tokens), act(4));
+        let plan = net.build.prepare_over(at, Guard::Always);
+        let out = net.build.decode(q, plan, Guard::Always);
+        let by = "attn.paged";
+        assert_eq!(net.reach(out).axes, [Axis::Whole { by }; 3]);
     }
 }

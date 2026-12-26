@@ -6,8 +6,9 @@ use crate::value::ValueId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reads {
     /// The operand has no rows of its own to cut: a weight, a table, a grid,
-    /// a plan. (An elementwise operand of a lane's or a constant's extent is
-    /// told by its type.)
+    /// a plan, a cache. (An elementwise operand of a lane's or a constant's
+    /// extent is told by its type; what a cache holds of a clip, by its
+    /// writers: `poem_compiler::reach`.)
     Unrowed,
     /// The row's own, and no other.
     Own,
@@ -34,6 +35,9 @@ pub enum Along {
     Under { factor: u32, skip: u32 },
     /// `i * stride` on, and the cells before it from a state.
     Carried { stride: u32 },
+    /// A block of `stride` cells, the blocks counted from the clip's end: a
+    /// piece's fall as the clip's only where it holds whole ones.
+    Blocks { stride: u32 },
     /// Any of them.
     All,
 }

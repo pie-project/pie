@@ -269,9 +269,10 @@ impl GridRule {
                 factor: r[axis],
                 skip: if axis == 0 { trim_t } else { 0 },
             },
-            // Time is padded in front to whole blocks: where they begin
-            // hangs on the clip's length.
-            GridRule::AvgDown { factor } if axis == 0 && factor[0] > 1 => Along::All,
+            // (time is padded in front to whole blocks)
+            GridRule::AvgDown { factor } if axis == 0 && factor[0] > 1 => {
+                Along::Blocks { stride: factor[0] }
+            }
             GridRule::Unshuffle { r: factor } | GridRule::AvgDown { factor } => Along::Around {
                 behind: 0,
                 ahead: factor[axis].cast_signed() - 1,
