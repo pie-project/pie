@@ -284,8 +284,8 @@ impl FastDecodePass {
         let decode = ForwardPass::new();
         decode.embed(&token_in, &embed_indptr)?;
         decode.state(&[ws], StateGeometry::folding())?;
-        let token_out_ep = token_out.clone();
-        let grammar_mask_ep = grammar_mask.clone();
+        let token_out_ep = token_out;
+        let grammar_mask_ep = grammar_mask;
         decode.epilogue(move || {
             let packed = grammar_mask_ep.take();
             let allowed = mask_apply_packed(intrinsics::output(0, "logits"), &packed);
