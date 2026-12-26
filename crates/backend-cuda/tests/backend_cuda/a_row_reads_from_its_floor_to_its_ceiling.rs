@@ -25,7 +25,7 @@ const SHORT: u32 = 2;
 
 /// One attention layer whose rows read from a floor to a ceiling behind them,
 /// or, past a memory of `memory` rows, that memory, beside a causal read of
-/// every key.
+/// every key and one of the tokens past it.
 #[derive(Clone, Copy, Debug)]
 struct Micro {
     head_dim: u32,
@@ -75,20 +75,25 @@ impl ForwardHybrid for Micro {
             }
         };
         let (floor, ceiling) = (cast(&floor, Dtype::I32), cast(&ceiling, Dtype::I32));
+        // Past the memory, the tokens alone: a floor and no ceiling.
+        let own = self.memory.map(|rows| {
+            let past = ge(&p, &fill(&p, rows as f32));
+            cast(&select(&past, &fill(&p, rows as f32), &zero), Dtype::I32)
+        });
         let plan = ops::attn::plan(&inputs, HEADS, HEADS, self.head_dim, None);
-        let read = |bounds: Option<(&poem::Value, &poem::Value)>| {
+        let read = |floor: Option<&poem::Value>, ceiling: Option<&poem::Value>| {
             let opts = ops::attn::PagedOpts {
                 causal: true,
-                floor: bounds.map(|b| b.0),
-                ceiling: bounds.map(|b| b.1),
+                floor,
+                ceiling,
                 ..Default::default()
             };
             (ops::attn::paged(&q, &plan, pages, self.head_dim, HEADS, SM_SCALE, opts).unwrap()).0
         };
-        let bounded = read(Some((&floor, &ceiling)));
-        let a = match self.memory {
+        let bounded = read(Some(&floor), Some(&ceiling));
+        let a = match &own {
             None => bounded,
-            Some(_) => add(&read(None), &bounded),
+            Some(own) => add(&add(&read(None, None), &read(Some(own), None)), &bounded),
         };
         let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
         poem::output("logits", &ops::linear::lm_head(&h, &table), None);
@@ -312,11 +317,13 @@ fn a_lone_row_reads_its_memory_in_splits() {
                 let causal = |i: usize, j: usize| j <= i;
                 let bounded = |i: usize, j: usize| if i >= memory { j < memory } else { j <= i };
                 let (tokens, fires) = &lanes[0];
-                let reads: [&dyn Fn(usize, usize) -> bool; 2] = [&causal, &bounded];
+                let own = |i: usize, j: usize| j <= i && (i < memory || j >= memory);
+                let reads: [&dyn Fn(usize, usize) -> bool; 3] = [&causal, &own, &bounded];
                 let want = written(&weights, head_dim as usize, tokens, fires, &reads);
                 let off = worst(&got[0], &want).max(worst(&replayed[0], &want));
+                // (three reads' sum, under 1/8: twice the step)
                 assert!(
-                    off <= NEAR,
+                    off <= 2.0 * NEAR,
                     "{micro:?} steps of {step} {chip:?}: the device is {off} away"
                 );
             }
