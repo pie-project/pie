@@ -2197,6 +2197,15 @@ impl<'c> Run<'c> {
         self.place.run.get()
     }
 
+    /// Whether `id`'s rows are a clip's voxels, or as many scaled.
+    pub(crate) fn voxel_shaped(&self, id: ValueId) -> bool {
+        matches!(
+            &self.values[id.0 as usize].ty,
+            Ty::Tensor { shape, .. }
+                if matches!(shape.first(), Some(Dim::Voxels | Dim::VoxelsScaled(..)))
+        )
+    }
+
     fn voxel_seat(&self, at: usize) -> Ran<&crate::inputs::VoxelHandles> {
         self.fire.voxels.as_ref().ok_or_else(|| {
             run_fault(format!(

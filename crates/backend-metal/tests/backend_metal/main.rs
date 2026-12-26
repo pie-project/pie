@@ -61,6 +61,7 @@ mod a_streamed_table_lands_its_rows_side_by_side;
 mod a_ternary_decode_in_dot_answers_the_host_decoder;
 mod a_tiled_rope_turns_each_channel_at_its_own_angle;
 mod a_transpose_answers_the_host_reference;
+mod a_windowed_attention_pools_its_queries;
 mod an_airborne_pass_samples_its_own_row;
 mod an_arctangent_answers_the_host_s;
 mod an_attention_over_spans_answers_its_host_reference;
