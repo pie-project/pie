@@ -45,7 +45,10 @@ fn a_still_at_its_default_and_at_its_most_sizes_the_fire_top() {
         ("flux2", "klein_4b", 4096 + 512, 16384 + 512),
         // (its conditions' rows: CLIP-L and bigG side by side, 77, then
         // T5's 256)
-        ("sd35", "medium", 4096 + 333, 147456 + 333),
+        // (made for 2 megapixels, under the 6144² its code refuses past)
+        ("sd35", "medium", 4096 + 333, 8192 + 333),
+        // (made for 1 megapixel, its default: its pass at its default)
+        ("sd35", "large", 4096 + 333, 4096 + 333),
         // (its text states no bound: one row past the picture)
         ("qwen_image", "2p1", 4096 + 1, 16800 + 1),
         // (2048² in 32-pixel tokens beside its 4096 text tokens, its one
@@ -73,7 +76,7 @@ fn a_still_at_its_default_and_at_its_most_sizes_the_fire_top() {
     }
     // Every other still program's default picture is held, and its most is
     // no less.
-    for (file, size) in [("sd35", "large"), ("krea2", "12b"), ("flux", "dev")] {
+    for (file, size) in [("krea2", "12b"), ("flux", "dev")] {
         let args = poem::Args::parse([format!("size={size}").as_str()]).unwrap();
         let program = Program::open_with_args(&source, &format!("{file}.poem"), &args)
             .unwrap_or_else(|e| panic!("{file}: {e:#}"));

@@ -45,19 +45,19 @@ pub fn fire_rows(meta: &str) -> Option<u32> {
 /// The token rows `meta` (a model's meta, as JSON) has a denoiser read of
 /// a still in one pass, where its `latent` states stills
 /// (`temporal_compression` 1) and a default size: its default picture's
-/// (`sampling.size`), and the widest of that, its largest (`largest.pixels`)
-/// and its default with one reference at its most (`reference.max_pixels`,
-/// or `reference.short_edge.max` squared where only that bounds it).
-/// A picture's tokens are its pixels over a token's: `spatial_compression`
-/// squared a latent, times `patch`, the latents of a token the program's
-/// token grid cuts (a DiT's 2x2, a UNet's one); where it states no grid,
-/// its side's `size_multiple` squared. Each beside its text: its
-/// `max_tokens` where a number, one row where it states no bound (a picture
-/// never comes without a prompt), else its conditions' rows
-/// ([`condition_rows`]). Its default is one lane's rows, which no guest
-/// cuts; its most, as many lanes as its picture's input states one pass
-/// carries (a guided pair a UNet denoises together, which a guest may yet
-/// fire apart).
+/// (`sampling.size`), and the widest of that, the largest it is made for
+/// (`made_for.pixels`, where it states one beside the `largest` it refuses
+/// past; else `largest.pixels`) and its default with one reference at its
+/// most (`reference.max_pixels`, or `reference.short_edge.max` squared
+/// where only that bounds it). A picture's tokens are its pixels over a
+/// token's: `spatial_compression` squared a latent, times `patch`, the
+/// latents of a token the program's token grid cuts (a DiT's 2x2, a UNet's
+/// one); where it states no grid, its side's `size_multiple` squared. Each
+/// beside its text: its `max_tokens` where a number, one row where it
+/// states no bound (a picture never comes without a prompt), else its
+/// conditions' rows ([`condition_rows`]). Its default is one lane's rows;
+/// its most, as many lanes as its picture's input states one pass carries
+/// (a guided pair a UNet denoises together).
 #[must_use]
 pub fn still_rows(meta: &str, patch: Option<u64>, lanes: u32) -> Option<Still> {
     use serde_json::Value;
@@ -90,7 +90,12 @@ pub fn still_rows(meta: &str, patch: Option<u64>, lanes: u32) -> Option<Still> {
             .or_else(|| at.get("max_pixels"))
             .and_then(Value::as_u64)
     };
-    let largest = meta.get("largest").and_then(pixels).map(tokens);
+    // (the largest a release is made for, where it states one beside the
+    // largest it refuses past)
+    let largest = (meta.get("made_for").filter(|made| !made.is_null()))
+        .or_else(|| meta.get("largest"))
+        .and_then(pixels)
+        .map(tokens);
     // (a reference bounded by its short side alone: the square of it)
     let square = |at: &Value| {
         let side = at.get("short_edge")?.get("max")?.as_u64()?;
@@ -203,6 +208,16 @@ mod tests {
         assert_eq!(
             super::still_rows(unet, Some(1), 2),
             still(4096 + 77, 2 * (4096 + 77))
+        );
+        // The largest a release is made for, beside the largest it refuses
+        // past
+        assert_eq!(
+            super::still_rows(
+                &meta(r#", "largest": {"pixels": 37748736}, "made_for": {"pixels": 2097152}"#),
+                None,
+                1
+            ),
+            still(4608, 8192 + 512)
         );
         // and a DiT's patch of 2x2 latents
         assert_eq!(super::still_rows(&meta(""), Some(4), 1), still(4608, 4608));

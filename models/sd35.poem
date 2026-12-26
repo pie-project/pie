@@ -294,6 +294,9 @@ def sd35(c, kv = dtype.bf16):
         # (`enforced`: its release's code refuses a larger one; else it is
         # its makers' word, and a deployment serves past it what it holds)
         "largest": {"pixels": latents_read(c) * 8 * 8, "source": LARGEST_SOURCE, "enforced": True},
+        # And the largest it is made for, where its makers state one under
+        # that bound: what a fire top holds where a rung can.
+        "made_for": c.made_for,
         "sampling": c.sampling,
         "latent": {
             "channels": c.latent_ch,
@@ -363,6 +366,10 @@ SIZES = {
         # samples one (a guidance it leaves at 1, unguided, stated by none).
         # (and its size, 1024x1024: diffusers@64e6f04 pipelines/stable_diffusion_3/pipeline_stable_diffusion_3.py:224-228, 927-928, at its default sample size of 128)
         sampling = {"steps": 28, "guidance": 3.5, "size": {"width": 1024, "height": 1024}},
+        # (made for 1 megapixel: "ideal for professional use cases at 1
+        # megapixel resolution", Stability AI, "Introducing Stable Diffusion
+        # 3.5")
+        made_for = {"pixels": 1024 * 1024, "source": "Stability AI, Introducing Stable Diffusion 3.5: Large at 1 megapixel"},
         layers = 38,
         vocab = 32128,
         dim = 2432,
@@ -421,6 +428,10 @@ SIZES = {
         # SD3Transformer2DModel's default sample size of 128, models/transformers/
         # transformer_sd3.py:122; its release's own transformer config not read here)
         sampling = {"steps": 40, "guidance": 4.5, "size": {"width": 1024, "height": 1024}},
+        # (made for 2 megapixels at most: "capable of generating images
+        # ranging between 0.25 and 2 megapixel resolution", Stability's word
+        # quoted at `latents_read`)
+        made_for = {"pixels": 2 * 1024 * 1024, "source": "Stability AI, Introducing Stable Diffusion 3.5: Medium 0.25 to 2 megapixel"},
         layers = 24,
         vocab = 32128,
         dim = 1536,
