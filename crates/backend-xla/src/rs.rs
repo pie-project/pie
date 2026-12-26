@@ -427,3 +427,30 @@ pub struct Seat {
     /// Extended outputs landed by an earlier op of the current window.
     pub ext: std::cell::RefCell<HashMap<u32, crate::handle::Tensor>>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Haru with its audio part runs its trunk under four readings: each
+    /// state's rows lie in one plane a role, whichever reading's values they
+    /// are.
+    #[test]
+    fn every_reading_s_values_of_a_state_lie_in_one_plane() {
+        let deploy = poem::star::Deploy {
+            parts: vec!["audio".to_string()],
+            ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
+        };
+        let target = poem_compiler::catalog::target("haru", deploy).unwrap();
+        let trace = target.try_trace(poem::Platform::Xla).unwrap();
+        let layout = Layout::read(&trace).unwrap().unwrap();
+        let mut seen: Vec<(u32, Role)> = Vec::new();
+        for (at, plane) in layout.planes.iter().enumerate() {
+            assert!(!seen.contains(&(plane.cache, plane.role)), "{plane:?}");
+            seen.push((plane.cache, plane.role));
+            let values = layout.in_of.values().filter(|&&held| held == at).count();
+            assert_eq!(values, 4, "{plane:?}");
+        }
+        assert!(!layout.planes.is_empty());
+    }
+}
