@@ -677,13 +677,10 @@ pub fn decode_passes(
 /// How a clip's sound is decoded, as the model's latent states it
 /// (`latent.sound`): the sample of the denoiser's stream `stream` is fired
 /// through the reading `reading` (on that stream), which reads it out as
-/// `hop` rows of `output` a row of it, each `channels` samples, one a
-/// channel, at `rate` Hz; `fewer` rows less in all where its decoder makes
-/// them (a causal one's first latent row decodes to fewer samples than
-/// the rest), 0 where the meta states none. A stream of `tracks` channels
-/// (`latent.stream_channels`, by default one) holds a track's rows after
-/// another's, and `hop` and `fewer` count a track's: each track's latent
-/// row is a frame's (the decode reads `[rows / tracks, tracks, 1]`).
+/// rows of `output`, each `channels` samples, one a channel, at `rate` Hz.
+/// A stream of `tracks` channels (`latent.stream_channels`, by default one)
+/// holds a track's rows after another's: each track's latent row is a
+/// frame's (the decode reads `[rows / tracks, tracks, 1]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundDecode {
     pub stream: String,
@@ -691,8 +688,6 @@ pub struct SoundDecode {
     pub output: String,
     pub rate: u32,
     pub channels: u32,
-    pub hop: u32,
-    pub fewer: u32,
     pub tracks: u32,
 }
 
@@ -733,23 +728,8 @@ impl SoundDecode {
             output: text("output")?,
             rate: count("rate")?,
             channels: count("channels")?,
-            hop: count("hop")?,
-            fewer: match sound.get("fewer") {
-                None => 0,
-                Some(n) => (n.as_u64())
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| {
-                        format!("this model's `latent.sound` states `fewer` of {n}, not a count")
-                    })?,
-            },
             tracks,
         }))
-    }
-
-    /// The samples a channel its decode of `rows` latent rows reads out.
-    #[must_use]
-    pub fn samples(&self, rows: u32) -> u32 {
-        (rows * self.hop).saturating_sub(self.fewer)
     }
 
     /// A track's rows of the stream's `rows`, refused by name where its
@@ -1942,7 +1922,7 @@ mod tests {
         assert_eq!(SoundDecode::of(&json!({"latent": {}})), Ok(None));
         let stated = json!({"latent": {"sound": {
             "stream": "audio", "reading": "audio.decode", "output": "audio",
-            "rate": 24000, "channels": 2, "hop": 960,
+            "rate": 24000, "channels": 2,
         }}});
         assert_eq!(
             SoundDecode::of(&stated),
@@ -1952,28 +1932,10 @@ mod tests {
                 output: "audio".into(),
                 rate: 24000,
                 channels: 2,
-                hop: 960,
-                fewer: 0,
                 tracks: 1,
             }))
         );
-        // LTX-2's causal decoder: `4 L - 3` mel frames of 480 samples at
-        // 48 kHz, 1920 a latent row and 1440 fewer in all.
-        let mut causal = stated.clone();
-        causal["latent"]["sound"]["hop"] = json!(1920);
-        causal["latent"]["sound"]["fewer"] = json!(1440);
-        let causal = SoundDecode::of(&causal).unwrap().unwrap();
-        assert_eq!((causal.fewer, causal.samples(9)), (1440, 480 * (4 * 9 - 3)));
-        assert_eq!(
-            SoundDecode::of(&stated).unwrap().unwrap().samples(9),
-            9 * 960
-        );
-        for (key, bad) in [
-            ("reading", json!(null)),
-            ("rate", json!(0)),
-            ("hop", json!("x")),
-            ("fewer", json!(-1)),
-        ] {
+        for (key, bad) in [("reading", json!(null)), ("rate", json!(0))] {
             let mut meta = stated.clone();
             meta["latent"]["sound"][key] = bad;
             let why = SoundDecode::of(&meta).unwrap_err();
@@ -1983,8 +1945,8 @@ mod tests {
 
     /// A sound of a stream of several tracks (MiniMax H3's stereo: 40
     /// rows a second a track, the left's then the right's, each decoded
-    /// alone) is decoded a frame of its tracks a latent row: its samples
-    /// a track's rows' hops, each frame's rows the left's then the right's,
+    /// alone) is decoded a frame of its tracks a latent row: each frame's
+    /// rows the left's then the right's,
     /// never a track's row beside its own next; its rows refused by name
     /// where its tracks don't share them. A stream of one track (LTX-2's)
     /// reads as it did.
@@ -1995,7 +1957,7 @@ mod tests {
                 "stream_channels": channels,
                 "sound": {
                     "stream": "audio", "reading": "sound.decode", "output": "wave",
-                    "rate": 32000, "channels": 2, "hop": 800,
+                    "rate": 32000, "channels": 2,
                 },
             }})
         };
@@ -2004,7 +1966,6 @@ mod tests {
             .unwrap();
         assert_eq!(stereo.tracks, 2);
         assert_eq!(stereo.track_rows(80), Ok(40));
-        assert_eq!(stereo.samples(stereo.track_rows(80).unwrap()), 32000);
         let why = stereo.track_rows(81).unwrap_err();
         assert!(why.contains("`audio`") && why.contains("81"), "{why}");
         // Frame `t` reads the left's row `t`, then the right's (row
