@@ -901,10 +901,13 @@ SIZES = {
 SIZES["next_80b_a3b_thinking"] = SIZES["next_80b_a3b"]
 # Ornith-1.5 397B: Qwen 3.5 397B-A17B's configuration, its own release.
 SIZES["ornith1p5_397b"] = amended(SIZES["397b_a17b"], family = "Ornith 1.5")
+# Ornith-1.5 9B and 35B-A3B: Qwen 3.5 9B's and A3B's, their own releases.
+SIZES["ornith1p5_9b"] = amended(SIZES["d9b"], family = "Ornith 1.5")
+SIZES["ornith1p5_35b_a3b"] = amended(SIZES["a3b"], family = "Ornith 1.5")
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"3p8_27b": "qwen38", "3p8_max": "qwen38_max", "next_80b_a3b": "qwen3_instruct", "next_80b_a3b_thinking": "qwen3_thinking", "ornith1p5_397b": "ornith15", "d0p8b": "qwen35_small", "d2b": "qwen35_small"}
+FORMATS = {"3p8_27b": "qwen38", "3p8_max": "qwen38_max", "next_80b_a3b": "qwen3_instruct", "next_80b_a3b_thinking": "qwen3_thinking", "ornith1p5_397b": "ornith15", "ornith1p5_9b": "ornith15", "ornith1p5_35b_a3b": "ornith15", "d0p8b": "qwen35_small", "d2b": "qwen35_small"}
 
 # What each release samples by where a request says nothing
 # (`generation_config.json`), of the sizes whose release says.
@@ -924,6 +927,7 @@ SAMPLING = {
     "next_80b_a3b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
     "next_80b_a3b_thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
     "ornith1p5_397b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "ornith1p5_35b_a3b": {"top_p": 0.95, "top_k": 20},
 }
 
 def config(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, trunk_dtype = None, rotate_kv = False, **overrides):
