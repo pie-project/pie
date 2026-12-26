@@ -238,7 +238,7 @@ pub fn topk(
     if keys.page_size <= 0 {
         return Err(refuse(OP, "the index cache page size is zero"));
     }
-    pool_pitch(OP, keys, head_dim)?;
+    let pack = super::pool::packing(OP, keys, head_dim)?;
     if q.width != heads.saturating_mul(head_dim) {
         return Err(refuse(
             OP,
@@ -310,6 +310,7 @@ pub fn topk(
                 stated(OP, ratio)?.arg(),
                 i32::from(weighted).arg(),
                 i32::from(tokens).arg(),
+                pack.arg(),
             ],
         ]
         .concat(),
