@@ -13,6 +13,7 @@ impl Rig for Suite {
     const WAYS: usize = 1;
     /// Metal encodes every fire.
     const PATHS: &'static [Ran] = &[Ran::Plain];
+    const LACKS: &'static [&'static str] = &["elemwise.bit_unpack", "gather.codebook_lut"];
 
     fn open(_way: usize) -> Metal {
         Metal::new(DeviceBoot::default(), |trace, path| {

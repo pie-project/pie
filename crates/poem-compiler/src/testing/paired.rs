@@ -27,6 +27,8 @@ pub const SIDE: u32 = 4;
 pub const MERGE: u32 = 2;
 /// The positions one pool entry holds.
 const RATIO: u32 = 4;
+/// What a row's `top_k` keeps: the one count every engine has a kernel for.
+const TOP: u32 = 8;
 
 const W: u32 = 64;
 const HEAD: u32 = 32;
@@ -140,7 +142,7 @@ fn pooled(spec: &mut StateRows) {
 }
 
 fn latent(spec: &mut StateRows) {
-    spec.kv("kv", Dtype::Bf16, [u64::from(PLANE), 16], 0);
+    spec.kv("kv", Dtype::Bf16, [u64::from(PLANE), 32], 0);
 }
 
 fn full() -> Turn {
@@ -184,7 +186,7 @@ pub const CASES: &[Case] = &[
         body: |c| {
             let x = c.turned("a", W);
             let f = elemwise::cast(&x, Dtype::F32);
-            let at = sampling::top_k(&x, 4).1;
+            let at = sampling::top_k(&x, TOP).1;
             vec![
                 elemwise::silu(&x),
                 elemwise::gelu(&c.turned("b", W), true),
@@ -196,7 +198,7 @@ pub const CASES: &[Case] = &[
                     &f,
                     &elemwise::iota(&f, W),
                 ),
-                elemwise::peer(&f, &at),
+                elemwise::peer(&f, &elemwise::cast(&at, Dtype::F32)),
             ]
         },
         ..TOKENS
@@ -247,7 +249,7 @@ pub const CASES: &[Case] = &[
         name: "argmax, top_k, embed_weighted",
         body: |c| {
             let x = c.turned("a", VOCAB);
-            let (values, ids) = sampling::top_k(&x, 4);
+            let (values, ids) = sampling::top_k(&x, TOP);
             let best = sampling::argmax(&[&x]);
             let weights = elemwise::cast(&values, Dtype::F32);
             vec![
@@ -262,7 +264,7 @@ pub const CASES: &[Case] = &[
     Case {
         name: "codebook_lut, bit_unpack",
         body: |c| {
-            let bits = elemwise::cast(&sampling::top_k(&c.turned("a", W), 4).1, Dtype::U32);
+            let bits = elemwise::cast(&sampling::top_k(&c.turned("a", W), TOP).1, Dtype::U32);
             let codes = elemwise::bit_unpack(&bits, 4, false);
             let codes = elemwise::cast(&codes, Dtype::I32);
             let table = c.weight("codes", &[16], Dtype::F32);
@@ -384,15 +386,15 @@ pub const CASES: &[Case] = &[
         body: |c| {
             let i = &c.inputs;
             let logits = c.turned("a", VOCAB);
-            let (unary, cand) = sampling::top_k(&c.turned("b", VOCAB), 4);
+            let (unary, cand) = sampling::top_k(&c.turned("b", VOCAB), TOP);
             let ends = elemwise::cast(&column(&i.positions()), Dtype::I32);
             let (biased, picks) = sampling::markov_walk(
                 &logits,
                 &i.tokens(),
                 &i.positions(),
                 &ends,
-                &c.w("embed", VOCAB, 16),
-                &c.w("head", VOCAB, 16),
+                &c.w("embed", VOCAB, 256),
+                &c.w("head", VOCAB, 256),
                 4,
             );
             let pred = c.w("pred", VOCAB, 16);
@@ -403,7 +405,7 @@ pub const CASES: &[Case] = &[
         ..TOKENS
     },
     Case {
-        name: "kv_append, plan, paged, window_sink, kv_ends",
+        name: "kv_append, plan, paged",
         keeps: Keeps::Kv,
         states: kv,
         body: |c| {
@@ -416,18 +418,34 @@ pub const CASES: &[Case] = &[
                     false, false,
                 )
             };
+            vec![read(None), read(Some(5))]
+        },
+        ..TOKENS
+    },
+    // The one shape the engines have a kernel for: a plane both keys and
+    // values, 64 heads of 512.
+    Case {
+        name: "window_sink, kv_ends",
+        keeps: Keeps::Kv,
+        states: |spec| {
+            spec.kv("kv", Dtype::Bf16, [512], 512);
+        },
+        body: |c| {
+            let i = &c.inputs;
+            let (heads, head) = (64, 512);
+            c.append("kv", &c.turned("kv", head), None);
             let ends = attn::kv_ends(&i.request_of_token(), i.kv("kv"));
             let sunk = attn::window_sink(
-                &q,
+                &c.turned("q", heads * head),
                 &ends,
                 &i.request_of_token(),
                 i.kv("kv"),
-                &c.weight("sink", &[HEADS], Dtype::F32),
+                &c.weight("sink", &[heads], Dtype::F32),
                 8,
-                HEAD,
-                SCALE,
+                head,
+                1.0 / (head as f32).sqrt(),
             );
-            vec![read(None), read(Some(5)), ends, sunk]
+            vec![ends, sunk]
         },
         ..TOKENS
     },
@@ -488,8 +506,10 @@ pub const CASES: &[Case] = &[
             let keys = i.kv("keys");
             let (page, offset) = (i.write_page("keys"), i.write_offset("keys"));
             attn::pool_state_write(
-                &c.turned("kv", HEAD),
-                &c.turned("score", HEAD),
+                // At this ratio an entry gathers its own block and the one
+                // before it, each from a half of the columns.
+                &c.turned("kv", 2 * HEAD),
+                &c.turned("score", 2 * HEAD),
                 keys,
                 &page,
                 &offset,
@@ -533,7 +553,7 @@ pub const CASES: &[Case] = &[
         states: latent,
         body: |c| {
             let i = &c.inputs;
-            let (rank, rope, nope, wide) = (PLANE, 16, 16, 16);
+            let (rank, rope, nope, wide) = (PLANE, 32, 16, 16);
             let pages = i.kv("kv");
             attn::mla_kv_append(
                 &c.turned("c", rank),
@@ -639,23 +659,25 @@ pub const CASES: &[Case] = &[
         name: "mamba2",
         keeps: Keeps::Record,
         states: |spec| {
-            spec.state("state", [u64::from(HEADS), u64::from(HEAD), 16], Dtype::F32);
+            spec.state("state", [u64::from(HEADS), 64, 128], Dtype::F32);
         },
         body: |c| {
+            // The heads and the state the engines have a kernel for.
+            let (inner, state) = (HEADS * 64, 128);
             let head = |name: &str| c.weight(name, &[HEADS], Dtype::F32);
             vec![ssm::mamba2(
-                &c.turned("xbc", PLANE + 2 * 16),
+                &c.turned("xbc", inner + 2 * state),
                 &c.turned("dt", HEADS),
-                &c.turned("z", PLANE),
+                &c.turned("z", inner),
                 &head("a_log"),
                 &head("dt_bias"),
                 &head("d"),
-                &c.weight("norm", &[PLANE], Dtype::Bf16),
+                &c.weight("norm", &[inner], Dtype::Bf16),
                 1e-6,
                 c.inputs.state("state"),
                 HEADS,
                 1,
-                16,
+                state,
             )]
         },
         ..TOKENS
@@ -840,6 +862,13 @@ impl ForwardHybrid for Program<'_> {
 }
 
 impl Case {
+    /// Whether the case records the op named `op`.
+    #[must_use]
+    pub fn holds(&self, op: &str, platform: Platform) -> bool {
+        let (trace, _) = self.trace(platform);
+        trace.nodes.iter().any(|node| op_name(&node.op) == op)
+    }
+
     /// The case's program, and the columns of each part side by side in its
     /// rows.
     #[must_use]
