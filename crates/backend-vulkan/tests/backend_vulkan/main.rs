@@ -104,3 +104,4 @@ mod runtime;
 mod sampling;
 #[path = "../../../backend-gpu/suite/ssm/mod.rs"]
 mod ssm;
+mod zz_vk;
