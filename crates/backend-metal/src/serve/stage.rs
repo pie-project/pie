@@ -275,110 +275,6 @@ impl Shell {
         Ok(pages)
     }
 
-    /// Where lane `lane`'s voxels of grid output `out` start: the plane's
-    /// offset there, its width and dtype.
-    pub(super) fn grid_seat(
-        &self,
-        prepared: &Prepared<'_>,
-        lane: usize,
-        out: usize,
-    ) -> Result<(u64, u32, Dtype)> {
-        let value = self.outputs[out].values[0];
-        let (offset, width, dtype) = self.plane_row(prepared, value)?;
-        let rows = prepared.slots.0[value.0 as usize].map_or(0, |rect| rect.rows);
-        let first_clip: u32 = prepared
-            .composition
-            .lanes()
-            .iter()
-            .filter(|row| (row.source as usize) != lane)
-            .filter(|row| row.voxel_offset < Self::first_voxel(prepared, lane))
-            .map(|row| row.clips)
-            .sum();
-        let Some(chain) = self.grid_chains[out].as_ref() else {
-            if first_clip == 0 {
-                return Ok((offset, width, dtype));
-            }
-            return Err(Fault::Program {
-                at: "serve::enqueue",
-                why: format!(
-                    "lane {lane}'s pixels start past the plane's first row, and this load \
-                     could not walk the `conv.grid` chain from the port grid to the \
-                     plane's — so where they start is not a thing this fire can state"
-                ),
-            });
-        };
-        let mut table = prepared.voxel_grid.clone();
-        for rule in chain {
-            table = rule.apply(&table).ok_or_else(|| Fault::Program {
-                at: "serve::enqueue",
-                why: format!("a clip's box does not map through {rule:?}"),
-            })?;
-        }
-        let out_voxels: u64 = table
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|clip| {
-                u64::try_from(clip[0]).unwrap_or(0)
-                    * u64::try_from(clip[1]).unwrap_or(0)
-                    * u64::try_from(clip[2]).unwrap_or(0)
-            })
-            .sum();
-        // The carve sizes a plane past a downsampling rule at the port's
-        // rows, its voxels at their head.
-        if out_voxels > u64::from(rows) {
-            return Err(Fault::Program {
-                at: "serve::enqueue",
-                why: format!(
-                    "replaying this plane's `conv.grid` chain over the fire's own port \
-                     grid lands {out_voxels} voxels and the carve gave the plane {} rows; \
-                     the chain walked at load is not the one this fire runs",
-                    rows
-                ),
-            });
-        }
-        if first_clip == 0 {
-            return Ok((offset, width, dtype));
-        }
-        let at = table
-            .as_chunks::<4>()
-            .0
-            .get(first_clip as usize)
-            .map(|clip| clip[3])
-            .ok_or_else(|| Fault::Program {
-                at: "serve::enqueue",
-                why: format!(
-                    "lane {lane}'s first clip is {first_clip} and the output grid holds {}",
-                    table.len() / 4
-                ),
-            })?;
-        let element = poem_compiler::arena::elem_bytes(dtype).unwrap_or(0);
-        Ok((
-            offset + u64::try_from(at).unwrap_or(0) * u64::from(width) * element,
-            width,
-            dtype,
-        ))
-    }
-
-    /// The voxels lane `lane` holds.
-    pub(super) fn lane_voxels(prepared: &Prepared<'_>, lane: usize) -> u32 {
-        prepared
-            .composition
-            .lanes()
-            .iter()
-            .find(|row| row.source as usize == lane)
-            .map_or(0, |row| row.voxels)
-    }
-
-    pub(super) fn first_voxel(prepared: &Prepared<'_>, lane: usize) -> u32 {
-        prepared
-            .composition
-            .lanes()
-            .iter()
-            .find(|row| row.source as usize == lane)
-            .map_or(0, |row| row.voxel_offset)
-    }
-
     pub(super) fn encode_epilogues(
         &mut self,
         frame: &mut Frame,
@@ -635,26 +531,27 @@ impl Shell {
             // An output on a scaled voxel axis (a decoder's pixels) holds its
             // lane's voxels at its own scale.
             poem_ir::InputAxis::Voxel => {
-                let shape = match self.trace.values.get(output.values[0].0 as usize) {
-                    Some(poem_ir::ValueDecl {
-                        ty: poem_ir::Ty::Tensor { shape, .. },
-                        ..
-                    }) => shape.first(),
-                    _ => None,
-                };
-                let (num, den) = shape.and_then(|dim| dim.voxel_scale()).unwrap_or((1, 1));
-                let (first, held) = poem_ir::value::scaled_span(
-                    num,
-                    den,
-                    Self::first_voxel(prepared, at),
-                    Self::lane_voxels(prepared, at),
-                );
-                let seat = if output.grid.is_some() {
-                    self.grid_seat(prepared, at, out)?.0
-                } else {
-                    at_row(u64::from(first))
-                };
-                (seat, width, dtype, width, held)
+                let lane = (prepared.composition.lanes().iter())
+                    .find(|row| row.source as usize == at)
+                    .copied()
+                    .unwrap_or_default();
+                let starts = &prepared.bindings.clip_starts;
+                let value = output.values[0];
+                let (first, held) =
+                    self.laid
+                        .clips()
+                        .lane_rows(&self.trace.values, value, &lane, starts);
+                let laid = prepared.slots.0[value.0 as usize].map_or(0, |rect| rect.rows);
+                if first + held > laid || (held == 0 && lane.clips > 0) {
+                    return Err(Fault::Program {
+                        at: "serve::enqueue",
+                        why: format!(
+                            "lane {at}'s clips make {held} rows of output `{name}` from its \
+                             {first}th on, and its plane holds {laid}"
+                        ),
+                    });
+                }
+                (at_row(u64::from(first)), width, dtype, width, held)
             }
         })
     }
@@ -1330,9 +1227,11 @@ impl Shell {
         let mut windows = Windows::of(
             &self.trace,
             &self.compiled,
-            composition.classes(),
-            composition.patch_classes(),
-            composition.voxel_classes(),
+            poem_ir::PerAxis::new([
+                composition.classes(),
+                composition.patch_classes(),
+                composition.voxel_classes(),
+            ]),
             &indptr_host,
             crate::window::Copies {
                 bucket,
@@ -1342,6 +1241,7 @@ impl Shell {
                 rotations: &rotations,
                 request_of_token: &request_of_token,
             },
+            (self.warming || cfg!(debug_assertions)).then(|| composition.lanes()),
         )?;
         let boundaries = windows.packed();
 
@@ -1787,6 +1687,7 @@ impl Shell {
         let mut voxel_token_grid: Vec<i32> = Vec::new();
         let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
         let mut voxel_payloads: Vec<Vec<u8>> = vec![Vec::new(); voxel_ids.len()];
+        let tokened = self.token_patches.iter().any(Option::is_some);
         if composition.clips() > 0 {
             // (a clip's row of the grids where its class's window counts it: in
             // the order its voxels lie, which need not be its tokens')
@@ -1839,9 +1740,15 @@ impl Shell {
                     }
                     let voxels = boxed[0].saturating_mul(boxed[1]).saturating_mul(boxed[2]);
                     offset = offset.saturating_add(voxels);
-                    if let Some(p) = token_patch {
-                        token_row = token_cell(&mut voxel_token_grid, *boxed, p, token_row)
-                            .ok_or_else(|| token_refusal(row.source))?;
+                    match token_patch {
+                        Some(p) => {
+                            token_row = token_cell(&mut voxel_token_grid, *boxed, p, token_row)
+                                .ok_or_else(|| token_refusal(row.source))?;
+                        }
+                        // (a clip of no token rows keeps its place among
+                        // those that have some)
+                        None if tokened => voxel_token_grid.extend([0; 4]),
+                        None => {}
                     }
                 }
                 if token_patch.is_some() && token_row > row.row_offset + row.rows {
@@ -1892,6 +1799,8 @@ impl Shell {
                 .map(|&width| vec![0; width as usize])
                 .collect();
         }
+
+        let clip_starts = self.laid.clips().starts(&voxel_grid, composition.lanes());
 
         let (group_of_lane, packings) = if self.feeds.selections.is_empty() {
             (Vec::new(), Vec::new())
@@ -2093,6 +2002,39 @@ impl Shell {
             });
         }
         let slots = self.arena.fire_slots(&self.handles, fire)?;
+        if self.warming || cfg!(debug_assertions) {
+            use poem_exec::fire::{cells, reach::Readouts};
+            cells::Fire {
+                trace: &self.trace,
+                compiled: &self.compiled,
+                lanes: composition.lanes(),
+                laid: &self.laid,
+                read_out: Readouts {
+                    bounds: &readout_indptr,
+                    every: readout_indptr.last().copied().unwrap_or(0),
+                },
+                clips: &clip_starts,
+                place: &|id| {
+                    let slot = (*slots.0.get(id.0 as usize)?)?;
+                    Some(cells::Place {
+                        buffer: 0,
+                        first: self.handles.get(slot.buf)?.offset(),
+                        row_bytes: u64::from(slot.width)
+                            * poem_compiler::arena::elem_bytes(slot.dtype)?,
+                        rows: slot.rows,
+                    })
+                },
+                windows: &|region| {
+                    let runs = 0..windows.runs(region);
+                    runs.map(|run| &**windows.at(region, run)).collect()
+                },
+            }
+            .check()
+            .map_err(|why| Fault::Program {
+                at: "fire::cells",
+                why,
+            })?;
+        }
         // What the fire touches on the device: its rows of the carve, its
         // rung's planes, and the own-row chunks its windowed lanes took. The
         // rs scratch its kernels are handed is mapped once it is encoded.
@@ -2177,6 +2119,7 @@ impl Shell {
             adapter_routes: bound.adapter_routes,
             readout_rows: bound.readout_rows,
             readout_indptr,
+            clip_starts,
             nan_flags: match self.nan_flags.as_ref() {
                 Some(plane) => {
                     let words = self.trace.values.len() as u32 + 1;
@@ -2288,7 +2231,6 @@ impl Shell {
             composition,
             readout_first,
             readout_count,
-            voxel_grid,
             descriptor,
             seats,
             tables,
@@ -3129,7 +3071,7 @@ impl Shell {
             let run = run.with_tp_rank(self.tp_rank);
             let mut run = run
                 .with_regions(self.compiled.template())
-                .with_packing_rowed(&self.packing_rowed);
+                .with_laid(&self.laid);
             // Every configure the walk misses (each shape a fire meets
             // first) shares one evaluator, made at the first.
             poem::star::pattern::configure_scope(|| {

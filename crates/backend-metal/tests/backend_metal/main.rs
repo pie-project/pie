@@ -71,6 +71,7 @@ mod an_operator_declared_adapter_is_refused;
 mod buffered_rows_go_through_the_page_table;
 mod common;
 mod each_stream_s_clips_lie_in_their_own_boxes;
+mod every_op_behind_another_classs_rows_answers_as_alone;
 mod every_unit_compiles;
 mod kda_replays_its_buffered_rows;
 mod mamba2_replays_its_buffered_rows;
@@ -151,3 +152,6 @@ pub(crate) fn guest_places(
         .expect("the guest state's segments commit");
     places
 }
+#[cfg(target_vendor = "apple")]
+#[path = "../../../backend-gpu/suite/paired.rs"]
+mod paired;

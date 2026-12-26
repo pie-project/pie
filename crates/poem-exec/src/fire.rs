@@ -3,16 +3,21 @@ use std::fmt;
 #[cfg(test)]
 pub(crate) mod fixture;
 
+pub mod cells;
+pub mod clips;
 pub mod compose;
 pub mod descriptor;
 pub mod fallback;
 pub mod packing;
+pub mod reach;
+pub mod rows;
 pub mod sink;
 pub mod walk;
+pub mod window;
 
 pub use compose::{
-    AxisComposition, ClassWindow, Composition, Lane, LaneRow, MaskSpan, WindowTable, chunk_spans,
-    compose, compose_axes, compose_axes_at, pass_spans, rung_of,
+    AxisComposition, ClassWindow, Composition, Lane, LaneRow, MaskSpan, WindowTable, compose,
+    compose_axes, compose_axes_at, rung_of,
 };
 pub use descriptor::{
     ABI_VERSION, CLASS_BYTES, FireDescriptor, HEADER_BYTES, LANE_BYTES, MAGIC, PATCH_LANE_BYTES,

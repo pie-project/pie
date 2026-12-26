@@ -112,49 +112,10 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
         }
 
         let once = grouped || copy;
-        let mut passes = 1;
-        if !once && let Some(&cap) = descriptor.run_caps.get(index) {
-            let max_passes = descriptor.run_passes.get(index).copied().unwrap_or(0);
-            if max_passes > 1 {
-                passes = super::compose::pass_spans(&mut runs, cap, max_passes);
-            } else {
-                super::compose::chunk_spans(&mut runs, cap);
-            }
-        }
-        let tail_start = if passes > 1 {
-            region
-                .nodes
-                .clone()
-                .rfind(|&node| {
-                    trace.nodes.get(node as usize).is_some_and(|node| {
-                        matches!(
-                            node.op,
-                            Operation::Linear(
-                                poem_ir::Linear::IndexedMatmul {
-                                    bias: None,
-                                    quantized: false,
-                                    quant: None,
-                                    ..
-                                } | poem_ir::Linear::IndexedMatmul {
-                                    bias: None,
-                                    quantized: true,
-                                    quant: None,
-                                    ..
-                                } | poem_ir::Linear::IndexedMatmul {
-                                    bias: None,
-                                    quantized: true,
-                                    quant: Some(_),
-                                    ..
-                                }
-                            )
-                        )
-                    })
-                })
-                .map_or(region.nodes.end, |last| last + 1)
-        } else {
-            region.nodes.end
-        };
         let launches = if once { 1 } else { runs.len().max(1) };
+        // The arena lets a value go inside a region of one class, which
+        // reads it once.
+        debug_assert!(region.mask.iter().count() > 1 || launches == 1);
         for launch in 0..launches {
             sink.run(launch as u32, launches as u32);
             let rows = if once {
@@ -167,7 +128,6 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
                 trace,
                 compiled,
                 dispatch,
-                sink,
                 if root_at.is_empty() {
                     None
                 } else {
@@ -177,8 +137,6 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
                 region.nodes.clone(),
                 WalkCtx {
                     rows,
-                    passes,
-                    tail_start,
                     dispatches,
                     only: None,
                 },
@@ -207,8 +165,6 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
 #[derive(Clone, Copy)]
 struct WalkCtx<'a> {
     rows: u32,
-    passes: u32,
-    tail_start: u32,
     dispatches: bool,
     /// The nodes this walk runs, where it runs some alone
     /// ([`walk_nodes`]); `None`: every node of the span.
@@ -254,7 +210,6 @@ pub fn walk_nodes<D: Dispatch + Serve>(
         trace,
         compiled,
         dispatch,
-        &mut crate::fire::sink::EagerSink,
         if root_at.is_empty() {
             None
         } else {
@@ -264,8 +219,6 @@ pub fn walk_nodes<D: Dispatch + Serve>(
         0..end,
         WalkCtx {
             rows,
-            passes: 1,
-            tail_start: end,
             dispatches: true,
             only: Some(only),
         },
@@ -279,11 +232,10 @@ pub fn walk_nodes<D: Dispatch + Serve>(
 /// 1 launch; on `Ok(false)` execution descends recursively into `C.children`
 /// and uncovered primitive leaves.
 #[allow(clippy::too_many_arguments)]
-fn walk_span<D: Dispatch + Serve, S: Sink>(
+fn walk_span<D: Dispatch + Serve>(
     trace: &Trace,
     compiled: &CompiledModel,
     dispatch: &mut D,
-    sink: &mut S,
     root_at: Option<&[Option<poem_ir::CoverId>]>,
     child_covers: &[poem_ir::CoverId],
     range: std::ops::Range<u32>,
@@ -319,7 +271,6 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
                     trace,
                     compiled,
                     dispatch,
-                    sink,
                     None,
                     &cover.children,
                     cover.span.clone(),
@@ -338,9 +289,6 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
                             .is_some_and(|n| runs_bare(n) || received(compiled, n, outs))
                     });
                 if active {
-                    if ctx.passes > 1 {
-                        sink.tail(node_at >= ctx.tail_start);
-                    }
                     if crate::dispatch::DispatchFused::cover(dispatch, trace, cover, ctx.rows)? {
                         dispatch.probe_cover(cover);
                         dispatch.reached(cover.span.end);
@@ -352,7 +300,6 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
                         trace,
                         compiled,
                         dispatch,
-                        sink,
                         None,
                         &cover.children,
                         cover.span.clone(),
@@ -375,14 +322,12 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
         let marked = ctx
             .only
             .is_none_or(|only| only.get(node_at as usize).copied().unwrap_or(false));
-        if ctx.dispatches && marked {
-            if ctx.passes > 1 {
-                sink.tail(node_at >= ctx.tail_start);
-            }
-            if ctx.rows > 0 || runs_bare(node) || received(compiled, node, outs) {
-                dispatch.exec(node)?;
-                dispatch.reached(node_at + 1);
-            }
+        if ctx.dispatches
+            && marked
+            && (ctx.rows > 0 || runs_bare(node) || received(compiled, node, outs))
+        {
+            dispatch.exec(node)?;
+            dispatch.reached(node_at + 1);
         }
         node_at += 1;
     }

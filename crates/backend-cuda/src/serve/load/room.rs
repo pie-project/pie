@@ -1178,8 +1178,7 @@ fn slabs_at(
             // A region its fallback copies gathers its token rows into one
             // slab of its own, at the most a fire holds.
             let axis = compiled.axis_of(at);
-            if poem_exec::fire::fallback::answers(compiled, axis, region.nodes.clone())
-                .contains(&poem_compiler::Fallback::Copy)
+            if poem_exec::fire::fallback::ever_copies(compiled, axis, &region.mask)
                 && crate::window::copyable(trace, region)
             {
                 let slotted = |id: poem_ir::ValueId| {
@@ -1346,7 +1345,8 @@ pub(super) fn laid_against_ledger(
 /// [`voxel_slabs`]): each slab the walk took laid at the most the ledger
 /// counts of it, and each region's slab the ledger counts but no synthetic
 /// fire reached laid as well, so a fire the fit admits past the widest the
-/// walk fired finds its scratch laid rather than refused unplaced. A slab is
+/// walk fired finds its scratch laid rather than refused unplaced, in a walk
+/// that took none too. A slab is one of `arena`'s,
 /// keyed as its take keys it (`Ctx::scratch`, `scratch_stream`,
 /// `scratch_shared`): a region's by its index; a stream's by its stream,
 /// `streams[i]` the handle of stream `i` (the main stream first), or by the
@@ -1355,6 +1355,7 @@ pub(super) fn laid_against_ledger(
 pub(super) fn placed_at_ledger(
     placed: Vec<(crate::kernels_cuda::jit::SlabKey, usize)>,
     slabs: &std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64>,
+    arena: u32,
     streams: &[usize],
 ) -> Vec<(crate::kernels_cuda::jit::SlabKey, usize)> {
     use crate::dispatch::Laid;
@@ -1386,9 +1387,6 @@ pub(super) fn placed_at_ledger(
             };
         }
     }
-    let Some(arena) = placed.first().map(|(key, _)| key.arena) else {
-        return placed;
-    };
     let taken: std::collections::BTreeSet<(&'static str, Laid, u32)> = (placed.iter())
         .filter_map(|(key, _)| keyed(key).map(|(laid, at)| (key.name, laid, at)))
         .collect();
@@ -1792,7 +1790,7 @@ mod slab_tests {
             (key("ssm.gdn_chunk_g", SHARED_REGION, 0), 1000),
             (key("fallback.copy", 5, 0), 64),
         ];
-        let laid = super::placed_at_ledger(walked, &slabs, &[0xcafe, 0xbeef]);
+        let laid = super::placed_at_ledger(walked, &slabs, 7, &[0xcafe, 0xbeef]);
         assert_eq!(
             laid,
             vec![
@@ -1837,7 +1835,10 @@ mod slab_tests {
             (ANCHOR_PRODUCTS, Laid::Stream, 0),
             ANCHOR_WORKING_BYTES,
         )]);
-        let laid = super::placed_at_ledger(vec![(key(0xcafe), 256 << 20)], &slabs, &[0xcafe]);
+        let laid = super::placed_at_ledger(vec![(key(0xcafe), 256 << 20)], &slabs, 7, &[0xcafe]);
+        assert_eq!(laid, vec![(key(0xcafe), 16 << 20)]);
+        // (a walk that took no slab leaves it laid all the same)
+        let laid = super::placed_at_ledger(Vec::new(), &slabs, 7, &[0xcafe]);
         assert_eq!(laid, vec![(key(0xcafe), 16 << 20)]);
         assert!(super::laid_against_ledger(&laid, &slabs).is_empty());
     }

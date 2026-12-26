@@ -95,6 +95,8 @@ mod model_logits;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 mod outbox;
+#[path = "../../../backend-gpu/suite/paired.rs"]
+mod paired;
 #[path = "../../../backend-gpu/suite/runtime/mod.rs"]
 mod runtime;
 #[path = "../../../backend-gpu/suite/sampling/mod.rs"]

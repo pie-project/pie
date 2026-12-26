@@ -2152,19 +2152,6 @@ impl Metal {
         let id = FireId(self.next_fire);
         self.next_fire = self.next_fire.wrapping_add(1);
 
-        for (index, lane) in submission.lanes.iter().enumerate() {
-            let listed = matches!(lane.readout, Readout::Rows(_));
-            let served = attached.iter().any(|a| {
-                let first = a.lane as usize;
-                let count = a.lanes.max(1) as usize; // an attachment covers at least its first lane
-                index >= first && index < first + count && !a.adapter_only
-            });
-            // Guests attach on the shard that reads out alone.
-            if listed && !served && self.reads_out {
-                return Err(Error::unsupported("metal", "row-selected readout"));
-            }
-        }
-
         let sink = self.sink.clone();
         let mut lane_adapters: Vec<Option<u32>> = vec![None; submission.lanes.len()];
         if !self.adapters.is_empty() {
@@ -2177,6 +2164,7 @@ impl Metal {
                 }
             }
         }
+        let reads_out = self.reads_out;
         let shell = self.loaded_mut()?;
         let mut words: Vec<u64> = submission.lanes.iter().map(|lane| lane.word).collect();
         for (at, slot) in lane_adapters.iter().enumerate() {
@@ -2344,11 +2332,21 @@ impl Metal {
             })
             .collect::<EngineResult<Vec<_>>>()?;
 
-        let wants_host_rows = submission
-            .lanes
-            .iter()
-            .any(|lane| matches!(lane.readout, Readout::Last))
-            && attached.iter().all(|a| a.adapter_only);
+        // A lane's listed rows go to the guest attached to it, or else to the
+        // host. Guests attach on the shard that reads out alone.
+        let served = |index: usize| {
+            attached.iter().any(|a| {
+                let first = a.lane as usize;
+                let count = a.lanes.max(1) as usize; // an attachment covers at least its first lane
+                index >= first && index < first + count && !a.adapter_only
+            })
+        };
+        let lanes = || submission.lanes.iter().enumerate();
+        let listed = reads_out
+            && lanes().any(|(at, lane)| matches!(lane.readout, Readout::Rows(_)) && !served(at));
+        let wants_host_rows = listed
+            || lanes().any(|(_, lane)| matches!(lane.readout, Readout::Last))
+                && attached.iter().all(|a| a.adapter_only);
 
         let landed = {
             use engine::frame::Shell as FrameShell;

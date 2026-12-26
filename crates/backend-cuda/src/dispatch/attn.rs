@@ -159,7 +159,7 @@ impl Run<'_> {
                                 poem_ir::BoundAttr::Bool(aligned16),
                             ],
                             crate::plugins::PrimitiveMeta {
-                                grid_bases: [self.grid_base(*grid, *q), 0],
+                                grid_bases: [self.grid_base(*grid, *q)?, 0],
                                 unwindowed: true,
                                 live_rows: q_t.rows,
                                 ..Default::default()
@@ -180,7 +180,7 @@ impl Run<'_> {
                         *how,
                         *sm_scale,
                         &mut self.tensor(*o),
-                        self.grid_base(*grid, *q),
+                        self.grid_base(*grid, *q)?,
                     )
                 }
                 #[cfg(not(feature = "rocm"))]
@@ -211,7 +211,7 @@ impl Run<'_> {
                         OP,
                         &call,
                         crate::plugins::PrimitiveMeta {
-                            grid_bases: [self.grid_base(*grid, *q), 0],
+                            grid_bases: [self.grid_base(*grid, *q)?, 0],
                             unwindowed: true,
                             live_rows: q_t.rows,
                             ..Default::default()
@@ -251,7 +251,7 @@ impl Run<'_> {
                             OP,
                             &call,
                             crate::plugins::PrimitiveMeta {
-                                grid_bases: [self.grid_base(*grid, *q), 0],
+                                grid_bases: [self.grid_base(*grid, *q)?, 0],
                                 unwindowed: true,
                                 live_rows: q_t.rows,
                                 ..Default::default()
@@ -1519,12 +1519,13 @@ impl Run<'_> {
                 // Each row's request against the whole fire's tables, as
                 // the window that reads these ends does.
                 #[cfg_attr(not(feature = "rocm"), allow(unused_variables))]
-                let pool =
-                    self.pool_whole(*cache)
-                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                            op: "attn.kv_ends",
-                            detail: "a cache over gathered seats".to_string(),
-                        })?;
+                let pool = self
+                    .pool_whole(*cache)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                        op: "attn.kv_ends",
+                        detail: "a cache over gathered seats".to_string(),
+                    })?
+                    .get();
                 let req_t = self.tensor(*request_of_token);
                 let ends_t = self.tensor(*ends);
                 let rows = ends_t.rows.min(req_t.rows);
@@ -1577,12 +1578,13 @@ impl Run<'_> {
                 const OP: &str = "attn.window_sink";
                 // Each row reads its request's pages against the whole
                 // fire's tables, as DeepSeek's fused decode does.
-                let pool =
-                    self.pool_whole(*cache)
-                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                            op: OP,
-                            detail: "a window over gathered seats".to_string(),
-                        })?;
+                let pool = self
+                    .pool_whole(*cache)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                        op: OP,
+                        detail: "a window over gathered seats".to_string(),
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let o_t = self.tensor(*o);
@@ -1779,12 +1781,13 @@ impl Run<'_> {
             } => {
                 // `boundary_req` names a row's lane in the fire: its entries
                 // are looked up in the whole fire's tables.
-                let keys_pool =
-                    self.pool_whole(*keys)
-                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                            op: "attn.index_block_mean",
-                            detail: "a pool over gathered seats".to_string(),
-                        })?;
+                let keys_pool = self
+                    .pool_whole(*keys)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                        op: "attn.index_block_mean",
+                        detail: "a pool over gathered seats".to_string(),
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let bp_t = self.tensor(*boundary_pos);
@@ -1906,12 +1909,13 @@ impl Run<'_> {
                 let slabs = self.slabs(*pages);
                 // `boundary_req` names a row's lane in the fire: its entries
                 // are looked up in the whole fire's tables.
-                let pages_pool =
-                    self.pool_whole(*pages)
-                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                            op: "attn.pool_gather",
-                            detail: "a pool over gathered seats".to_string(),
-                        })?;
+                let pages_pool = self
+                    .pool_whole(*pages)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                        op: "attn.pool_gather",
+                        detail: "a pool over gathered seats".to_string(),
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let bp_t = self.tensor(*boundary_pos);
@@ -2032,12 +2036,13 @@ impl Run<'_> {
             } => {
                 // `boundary_req` names a row's lane in the fire: its entries
                 // are looked up in the whole fire's tables.
-                let pool =
-                    self.pool_whole(*into)
-                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                            op: "attn.pool_kv_append",
-                            detail: "a pool over gathered seats".to_string(),
-                        })?;
+                let pool = self
+                    .pool_whole(*into)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                        op: "attn.pool_kv_append",
+                        detail: "a pool over gathered seats".to_string(),
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let ent_t = self.tensor(*entries);
@@ -2110,12 +2115,13 @@ impl Run<'_> {
                 // fire's tables: `request_of_token` names a row's fire lane,
                 // wherever the window starts.
                 #[cfg_attr(not(feature = "rocm"), allow(unused_variables))]
-                let pool = self.pool_whole(*entries).ok_or_else(|| {
-                    crate::kernels_cuda::Error::Backend {
+                let pool = self
+                    .pool_whole(*entries)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                         op: "attn.pool_lse",
                         detail: "a pool over gathered seats".to_string(),
-                    }
-                })?;
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let o_t = self.tensor(*o);
@@ -2202,12 +2208,13 @@ impl Run<'_> {
                 // fire's tables: `request_of_token` names a row's fire lane,
                 // wherever the window starts.
                 #[cfg_attr(not(feature = "rocm"), allow(unused_variables))]
-                let pool = self.pool_whole(*entries).ok_or_else(|| {
-                    crate::kernels_cuda::Error::Backend {
+                let pool = self
+                    .pool_whole(*entries)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                         op: "attn.pool_lse",
                         detail: "a pool over gathered seats".to_string(),
-                    }
-                })?;
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let o_t = self.tensor(*o);

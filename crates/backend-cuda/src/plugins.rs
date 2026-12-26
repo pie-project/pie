@@ -6419,7 +6419,7 @@ fn resolve_kv_pool(
     match mode {
         KvPoolMode::Auto => Some((table, auto_pool)),
         KvPoolMode::Windowed => Some((table, run.pool(vid))),
-        KvPoolMode::Whole => run.pool_whole(vid).map(|p| (table, p)),
+        KvPoolMode::Whole => run.pool_whole(vid).map(|p| (table, p.get())),
     }
 }
 

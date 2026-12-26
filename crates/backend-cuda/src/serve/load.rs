@@ -3408,7 +3408,7 @@ impl Shell {
             paging,
             page_tables,
             &facts,
-            compiled.classes.classes.len(),
+            crate::window::most_spans(&compiled),
             compiled.template().len(),
             poem_exec::fire::max_runs(&compiled),
             poem_exec::fire::fragmentable(&compiled),
@@ -3544,6 +3544,8 @@ impl Shell {
         }
         let readout_rowed = crate::run::readout_rowed(&boot.trace, &compiled.arena);
         let packing_rowed = poem_ir::packing_rowed(&boot.trace);
+        let patch_folds = boot.trace.patch_folds();
+        let clip_rows = poem_exec::fire::clips::ClipRows::of(&boot.trace, &compiled.classes);
         let grid_makers = crate::voxels::grid_makers(&boot.trace);
         let mut shell = Shell {
             ring_runs,
@@ -3621,6 +3623,8 @@ impl Shell {
             readout_rows,
             readout_rowed,
             packing_rowed,
+            patch_folds,
+            clip_rows,
             capture,
             // Lent at the stand-in span until laid, as the readout rows
             // are: the size-only walk stages into it and copies nothing.
@@ -3935,7 +3939,8 @@ impl Shell {
                     );
                 }
                 let walked_slabs = placed.clone();
-                let laid = placed_at_ledger(placed, &slabs, &streams);
+                let arena = shell.device.ctx().slabs().id();
+                let laid = placed_at_ledger(placed, &slabs, arena, &streams);
                 // (a slab its kernel runs in pieces of is laid at its count,
                 // short of what the walk's fires asked: the only slab laid
                 // below its walk)

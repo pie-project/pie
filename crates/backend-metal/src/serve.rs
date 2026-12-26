@@ -356,9 +356,8 @@ pub struct Shell {
     trace: Trace,
     /// Per value of `trace`, the nodes that read it.
     readers: crate::run::Readers,
-    /// Per value of `trace`: a selection's packing table, or made of them
-    /// alone ([`poem_ir::packing_rowed`]).
-    packing_rowed: Vec<bool>,
+    /// How `trace`'s values lie by row.
+    laid: poem_exec::fire::reach::Rows,
     compiled: CompiledModel,
     budgets: Budgets,
     /// The Neural Engine's share of the dense MLPs, when this load has one.
@@ -387,8 +386,6 @@ pub struct Shell {
     /// The widest row a lane reads back, in bytes.
     readout_row_bytes: u64,
     outputs: Vec<poem_exec::feeds::ClassOutput>,
-    /// Each voxel output's walk from the port grid to its own.
-    grid_chains: Vec<Option<Vec<poem_ir::GridRule>>>,
     /// What a fire's clips are laid in windows by.
     tilings: Vec<crate::voxels::Tiled>,
     /// Where a capturing lane's score rows lie ([`CaptureLayout`]), when the
@@ -1748,10 +1745,6 @@ impl PreparedLoad<'_> {
         let outputs =
             poem_exec::feeds::class_outputs(&boot.trace, &compiled, boot.context, page_size)
                 .map_err(Fault::Recipe)?;
-        let grid_chains = outputs
-            .iter()
-            .map(|out| out.grid.and_then(grid_chain))
-            .collect();
         let tilings = crate::voxels::tilings(&boot.trace, &compiled, &grid_chain);
         // A pipeline stage ahead of the last reads nothing out: its fire's
         // product is the hidden state its `Collective::Send` hands on.
@@ -2706,7 +2699,7 @@ impl PreparedLoad<'_> {
             },
             handles,
             readers: crate::run::Readers::new(&boot.trace),
-            packing_rowed: poem_ir::packing_rowed(&boot.trace),
+            laid: poem_exec::fire::reach::Rows::of(&boot.trace, &compiled.classes),
             vocab: engine::ports::token_rows(&boot.trace),
             trace: boot.trace,
             compiled,
@@ -2729,7 +2722,6 @@ impl PreparedLoad<'_> {
             capture,
             last_capture: CaptureRows::default(),
             outputs,
-            grid_chains,
             tilings,
             arms: Arms::of(arms),
             airborne: Airborne::new(),
@@ -3966,7 +3958,6 @@ pub struct Prepared<'a> {
     composition: Composition,
     readout_first: Vec<u32>,
     readout_count: Vec<u32>,
-    voxel_grid: Vec<i32>,
     descriptor: FireDescriptor,
     seats: Vec<Seat>,
     tables: Vec<std::borrow::Cow<'a, [u32]>>,

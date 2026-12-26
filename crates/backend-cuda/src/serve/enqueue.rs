@@ -213,6 +213,8 @@ impl Shell {
             readout_rows: &mut self.readout_rows,
             readout_rowed: (&self.readout_rowed.0, self.readout_rowed.1),
             packing_rowed: &self.packing_rowed,
+            patch_folds: &self.patch_folds,
+            clip_rows: &self.clip_rows,
             capture: self.capture.as_mut(),
             budget: &self.budget,
             owed: &mut self.owed,
@@ -321,6 +323,8 @@ struct FireCtx<'a> {
     readout_rows: &'a mut Buffer,
     readout_rowed: (&'a [bool], Option<poem_ir::ValueId>),
     packing_rowed: &'a [bool],
+    patch_folds: &'a [u32],
+    clip_rows: &'a poem_exec::fire::clips::ClipRows,
     /// Where the fire's capturing lanes write their readers' rows.
     capture: Option<&'a mut crate::scores::CaptureLayout>,
     budget: &'a Budget,
@@ -998,6 +1002,7 @@ impl FireCtx<'_> {
             readout_rows: handles.readout_rows,
             readout_live: handles.readout_live,
             readout_indptr: p.readout_indptr.clone(),
+            clip_starts: p.clip_starts.clone(),
             patches: staged.patches.as_ref().map(|seats| seats.patches),
             patch_segments: staged.patches.as_ref().map(|seats| seats.segments),
             patch_routes: staged.patches.as_ref().map(|seats| seats.routes),
@@ -1133,6 +1138,8 @@ impl FireCtx<'_> {
         .expert(&self.compiled.expert)
         .readout_rowed(self.readout_rowed)
         .packing_rowed(self.packing_rowed)
+        .patch_folds(self.patch_folds)
+        .clip_rows(self.clip_rows)
         .regions(self.regions)
         .packs(self.packs)
         .resolving_builtins(self.size_bypass_packs)
@@ -1392,14 +1399,12 @@ impl FireCtx<'_> {
         let mut lane_class = vec![0usize; lane_count];
         let mut lane_row = vec![0u32; lane_count];
         let mut first_row = vec![0u32; lane_count];
-        let mut voxel_first = vec![0u32; lane_count];
         let mut lane_clips = vec![(0u32, 0u32); lane_count];
         for (at, row) in p.composition.lanes().iter().enumerate() {
             let source = row.source as usize;
             lane_class[source] = row.class as usize;
             lane_row[source] = u32::try_from(at).unwrap_or(u32::MAX);
             first_row[source] = row.row_offset;
-            voxel_first[source] = row.voxel_offset;
             lane_clips[source] = (row.clip_offset, row.clips);
         }
         // Each lane's rows of a plane: its readout indices where its output
@@ -1434,35 +1439,6 @@ impl FireCtx<'_> {
                     ),
                 })
             };
-        // A voxel output laid out by clips of its own starts each lane at its
-        // first clip's offset in that grid.
-        let grids: Vec<Option<Vec<i32>>> = self
-            .exports
-            .outputs
-            .iter()
-            .map(|out| {
-                out.grid.and_then(|grid| {
-                    crate::voxels::host_grid(
-                        self.trace,
-                        self.grid_makers,
-                        &p.voxel_tables.grid,
-                        grid,
-                    )
-                })
-            })
-            .collect();
-        let first_voxel = |out: usize, lane: usize| -> u32 {
-            match &grids[out] {
-                Some(table) => {
-                    let (first, _) = lane_clips[lane];
-                    table
-                        .get(first as usize * 4 + 3)
-                        .map_or(0, |&offset| u32::try_from(offset).unwrap_or(0))
-                }
-                None => voxel_first[lane],
-            }
-        };
-
         let mut lane_planes: Vec<Option<(String, crate::kernels_cuda::Tensor)>> =
             vec![None; lane_count];
         let mut names = vec![String::new(); lane_count];
@@ -1536,7 +1512,7 @@ impl FireCtx<'_> {
                 .seat_lanes(attached.instance, attached.lanes)?;
             for k in 0..attached.lanes {
                 let at = attached.lane as usize + k as usize;
-                for (index, out) in self.exports.outputs.iter().enumerate() {
+                for out in &self.exports.outputs {
                     if !out.classes.contains(lane_class[at])
                         || !reads
                             .iter()
@@ -1555,7 +1531,6 @@ impl FireCtx<'_> {
                         &|lane| rows_of(lane, out.decl.readout),
                         attached.lane as usize + attached.lanes as usize,
                         lane_row[at],
-                        first_voxel(index, at),
                     )?;
                 }
             }
@@ -1623,7 +1598,6 @@ impl FireCtx<'_> {
         rows_of: &dyn Fn(usize) -> Vec<u32>,
         end: usize,
         lane_row: u32,
-        first_voxel: u32,
     ) -> Result<()> {
         let name = &out.decl.name;
         // A capturing lane's rows are its reader's state, not the arena's:
@@ -1818,16 +1792,10 @@ impl FireCtx<'_> {
                 )
             }
             poem_ir::InputAxis::Voxel => {
-                // An output on a scaled voxel axis (a decoder's pixels) holds
-                // its lanes' voxels at its own scale, as the run slices it.
-                let (num, den) = match self.trace.values.get(out.values[0].0 as usize) {
-                    Some(poem_ir::ValueDecl {
-                        ty: poem_ir::Ty::Tensor { shape, .. },
-                        ..
-                    }) => shape.first().and_then(|dim| dim.voxel_scale()),
-                    _ => None,
-                }
-                .unwrap_or((1, 1));
+                let rows = |lane: usize| {
+                    let (values, row) = (&self.trace.values, lane_rows(lane));
+                    (self.clip_rows).lane_rows(values, out.values[0], &row, &p.clip_starts)
+                };
                 self.programs.bind_output(
                     instance,
                     name,
@@ -1836,16 +1804,8 @@ impl FireCtx<'_> {
                     storage,
                     width,
                     width,
-                    first_voxel,
-                    held(&|lane| {
-                        let row = lane_rows(lane);
-                        Some(poem_ir::value::scaled_span(
-                            num,
-                            den,
-                            row.voxel_offset,
-                            row.voxels,
-                        ))
-                    }),
+                    rows(at).0,
+                    held(&|lane| Some(rows(lane))),
                 )
             }
         }

@@ -800,6 +800,11 @@ pub enum ChunkError {
     Unsized { row: String, dtype: poem_ir::Dtype },
     #[error("a deferred-commit recurrence replays a plane of no constant width")]
     UnsizedRs,
+    #[error(
+        "the linear attention at node {node} reads rows no short conv lands, so it commits as it \
+         runs, beside states of this program a fold replays"
+    )]
+    Unreplayed { node: usize },
     #[error("{row:?} is {bytes} bytes that no piece may cut, past the {most}-byte binding")]
     Uncuttable { row: RowId, bytes: u64, most: u64 },
     #[error(

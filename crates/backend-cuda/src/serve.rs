@@ -217,6 +217,11 @@ pub struct Shell {
     /// Per value: a selection's packing table, or made of them alone
     /// ([`poem_ir::packing_rowed`]).
     packing_rowed: Vec<bool>,
+    /// The patches one row of each value is made of
+    /// ([`poem_ir::Trace::patch_folds`]).
+    patch_folds: Vec<u32>,
+    /// How each value lies clip by clip.
+    clip_rows: poem_exec::fire::clips::ClipRows,
     /// Where a fire's capturing lanes write their readers' rows: `None`
     /// where the trace captures none (`crate::scores`).
     capture: Option<crate::scores::CaptureLayout>,
@@ -2159,6 +2164,7 @@ pub struct Prepared<'a> {
     descriptor: FireDescriptor,
     patch_payload: Vec<u8>,
     voxel_tables: crate::voxels::Tables,
+    clip_starts: poem_exec::fire::clips::ClipStarts,
     patch_segments: Vec<i32>,
     patch_routes: Vec<i32>,
     patch_positions: Vec<i32>,

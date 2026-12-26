@@ -172,7 +172,8 @@ impl Layout {
             plane(&mut layout, cache, Role::ConvX, conv.x)?;
             region(&mut layout, cache, "conv", conv.y)?;
         }
-        for node in &trace.nodes {
+        let replayed = poem_compiler::rs::replayed(trace, true);
+        for (at, node) in trace.nodes.iter().enumerate() {
             match &node.op {
                 Operation::Ssm(Ssm::GatedDelta {
                     gates,
@@ -184,7 +185,7 @@ impl Layout {
                     householder,
                     y,
                     ..
-                }) => {
+                }) if replayed.contains(&at) => {
                     let cache = cache_of(trace, *state)?;
                     let _ = k_heads;
                     if *householder > 1 {
@@ -205,7 +206,7 @@ impl Layout {
                     head_dim,
                     y,
                     ..
-                }) => {
+                }) if replayed.contains(&at) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::KdaF, *f)?;
                     plane(&mut layout, cache, Role::KdaB, *b)?;
@@ -216,7 +217,7 @@ impl Layout {
                 }
                 Operation::Ssm(Ssm::Mamba2 {
                     dt, z, state, y, ..
-                }) => {
+                }) if replayed.contains(&at) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::M2Dt, *dt)?;
                     plane(&mut layout, cache, Role::M2Z, *z)?;
@@ -240,12 +241,10 @@ impl Layout {
             let Some((_, m)) = poem_ir::gdn_gates_of(trace, *gates) else {
                 continue;
             };
-            let cache = *gates_cache.get(&m.gates.0).ok_or_else(|| Fault::Unbound {
-                what: format!(
-                    "the gates value {} `ssm.gdn_gates` lands, which no delta scan reads",
-                    m.gates.0
-                ),
-            })?;
+            // (gates no replayed scan reads are formed and never buffered)
+            let Some(&cache) = gates_cache.get(&m.gates.0) else {
+                continue;
+            };
             plane(&mut layout, cache, Role::Ba, m.ba)?;
             region(&mut layout, cache, "gates", m.gates)?;
         }

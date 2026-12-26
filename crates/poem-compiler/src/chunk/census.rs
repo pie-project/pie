@@ -464,7 +464,14 @@ fn rs_rows(
         .collect();
     let by_y: HashMap<u32, crate::rs::BufferedConv> =
         buffered.iter().map(|conv| (conv.y.0, *conv)).collect();
-    let conv_x = |id: ValueId| by_y.get(&id.0).map(|conv| conv.x);
+    // (a recurrence both of whose readings one conv each feeds reads a merge)
+    let conv_x = |id: ValueId| {
+        let landed = |id: ValueId| by_y.get(&id.0).map(|conv| conv.x);
+        landed(id).or_else(|| match &trace.values.get(id.0 as usize)?.def {
+            Def::Merge(arms) => arms.iter().find_map(|(arm, _)| landed(*arm)),
+            _ => None,
+        })
+    };
     let cache = |id: ValueId| match trace.values.get(id.0 as usize).map(|d| &d.def) {
         Some(Def::Cache(row)) => Some(*row),
         _ => None,
@@ -596,6 +603,20 @@ fn rs_rows(
                 }
             }
             _ => {}
+        }
+    }
+    // A fold replays every state a fire advances or none: one that commits as
+    // it runs would stand past the rows a partial fold leaves out.
+    if !(recurrences.is_empty() && windows.is_empty()) {
+        let replayed = crate::rs::replayed(trace, rs_mamba2);
+        for (at, node) in trace.nodes.iter().enumerate() {
+            let scans = matches!(
+                &node.op,
+                Operation::Ssm(Ssm::GatedDelta { .. } | Ssm::Kda { .. })
+            );
+            if scans && !replayed.contains(&at) {
+                return Err(ChunkError::Unreplayed { node: at });
+            }
         }
     }
     let mut rows = Vec::new();

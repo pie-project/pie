@@ -9,7 +9,7 @@
 //! because the rule read "a conv that feeds a recurrence": it feeds a
 //! residual, so its state advanced on every buffered fire.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use poem_ir::{Def, Operation, Ssm, Trace, ValueId};
 
@@ -63,7 +63,8 @@ pub struct BufferedConv {
 /// The causal convs of `trace` the rs buffer covers, in node order: every
 /// one whose state is a cache row, except one that feeds a recurrence
 /// committing as it runs (a Mamba-2 scan where the backend does not replay
-/// Mamba-2, `rs_mamba2` false), whose conv then commits with it. A short conv
+/// Mamba-2, `rs_mamba2` false; a gated delta rule whose gates no gate prep
+/// lands), whose conv then commits with it. A short conv
 /// (`ConvOut::Residual`, `ConvOut::Plain`) is covered where the trace keeps
 /// an rs buffer without it, a SiLU conv's or an n-gram window's: a trace of
 /// short convs alone (LFM, Inkling) keeps none, and folds as it runs. A gated
@@ -84,8 +85,14 @@ pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = Bu
     for node in &trace.nodes {
         if let Operation::Ssm(op) = &node.op {
             match op {
-                Ssm::GatedDelta { qkv, .. } => {
-                    record_feed(*qkv, Some(Feeds::GatedDelta));
+                Ssm::GatedDelta {
+                    qkv,
+                    gates,
+                    householder,
+                    ..
+                } => {
+                    let formed = *householder > 1 || poem_ir::gdn_gates_of(trace, *gates).is_some();
+                    record_feed(*qkv, formed.then_some(Feeds::GatedDelta));
                 }
                 Ssm::Kda { mixed, .. } => {
                     record_feed(*mixed, Some(Feeds::Kda));
@@ -144,4 +151,63 @@ pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = Bu
         .filter_map(move |(node, n)| covered(node, n))
         .filter(move |(_, short)| buffers || !short)
         .map(|(conv, _)| conv)
+}
+
+/// The recurrences of `trace` the rs buffer replays, by their nodes: those a
+/// buffered conv feeds. A fold replays the conv's input through both, so one
+/// no conv feeds has no rows to replay and commits as it runs.
+#[must_use]
+pub fn replayed(trace: &Trace, rs_mamba2: bool) -> HashSet<usize> {
+    let landed: HashSet<ValueId> = buffered_convs(trace, rs_mamba2)
+        .map(|conv| conv.y)
+        .collect();
+    let fed = |id: &ValueId| {
+        landed.contains(id)
+            || matches!(
+                trace.values.get(id.0 as usize).map(|value| &value.def),
+                Some(Def::Merge(arms)) if arms.iter().any(|(arm, _)| landed.contains(arm))
+            )
+    };
+    let nodes = trace.nodes.iter().enumerate();
+    nodes
+        .filter(|(_, node)| match &node.op {
+            Operation::Ssm(
+                Ssm::GatedDelta { qkv: x, .. }
+                | Ssm::Kda { mixed: x, .. }
+                | Ssm::Mamba2 { xbc: x, .. },
+            ) => fed(x),
+            _ => false,
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::paired::{CASES, Laid};
+
+    /// A recurrence is replayed where a short conv lands its rows, in both
+    /// its readings, and nowhere else.
+    #[test]
+    fn a_recurrence_no_short_conv_feeds_commits_as_it_runs() {
+        let of = |name: &str| {
+            let case = CASES.iter().find(|case| case.name == name);
+            let case = case.expect("a case of the paired fire");
+            let (trace, _) = case.trace(poem_ir::Platform::Metal, Laid::Apart);
+            let scans = trace.nodes.iter().filter(|node| {
+                matches!(
+                    node.op,
+                    Operation::Ssm(Ssm::GatedDelta { .. } | Ssm::Kda { .. } | Ssm::Mamba2 { .. })
+                )
+            });
+            (scans.count(), replayed(&trace, true).len())
+        };
+        for name in ["gated_delta", "kda", "mamba2"] {
+            let (scans, held) = of(name);
+            assert!(scans > 0 && held == scans, "{name}: {held} of {scans}");
+        }
+        let (scans, held) = of("gated_delta, kda, mamba2 no short conv feeds");
+        assert!(scans > 0 && held == 0, "{held} of {scans}");
+    }
 }

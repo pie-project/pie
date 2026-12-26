@@ -147,13 +147,13 @@ pub fn kv_ends(
     ctx: &Ctx<'_>,
     request_of_token: Tensor,
     pool: &KvPool,
-    last_page_len: Tensor,
+    last_page_len: poem_exec::fire::reach::ByFireLane<Tensor>,
     ends: Tensor,
 ) -> Result<(), Error> {
     lower(ctx, |l| {
         let req = l.read(request_of_token)?;
         let ip = l.read(pool.page_indptr)?;
-        let lp = l.read(last_page_len)?;
+        let lp = l.read(last_page_len.get())?;
         let v = crate::lower::stablehlo::attn::replay::kv_ends(
             l.f(),
             req,

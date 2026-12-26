@@ -1260,7 +1260,7 @@ impl Inputs {
         paging: Paging,
         page_tables: usize,
         facts: &Facts,
-        classes: usize,
+        spans: usize,
         regions: usize,
         runs: u32,
         gathered: usize,
@@ -1287,7 +1287,7 @@ impl Inputs {
         let lanes = u64::from(crate::window::lane_capacity(budget.max_lanes));
         let pages = lanes * u64::from(paging.pages_per_slot);
         let window_slots = crate::window::Slots::new(
-            classes,
+            spans,
             lanes,
             runs,
             gathered,

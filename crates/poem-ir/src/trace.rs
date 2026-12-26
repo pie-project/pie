@@ -695,37 +695,53 @@ impl Trace {
     /// (DeepStack's mergers beside the last) fold the rows once, not again.
     #[must_use]
     pub fn patch_fold(&self) -> u32 {
+        self.patch_folds().into_iter().max().unwrap_or(1)
+    }
+
+    /// [`Self::patch_fold`] of each value: the patch rows one row of it is
+    /// made of, 1 where none is folded. The fire's routes are laid a merged
+    /// row each, at the most any value folds.
+    #[must_use]
+    pub fn patch_folds(&self) -> Vec<u32> {
         use crate::operands::Operands;
         use crate::ops::Gather;
-        let mut folded: std::collections::HashMap<ValueId, u32> = std::collections::HashMap::new();
+        let mut folds = vec![1u32; self.values.len()];
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
-        let mut most = 1u32;
         for node in &self.nodes {
             reads.clear();
             writes.clear();
             node.op.inputs(&mut reads);
-            let read = reads
-                .iter()
-                .filter_map(|v| folded.get(v))
-                .copied()
-                .max()
-                .unwrap_or(1);
+            let mut read = 1;
+            while let Some(value) = reads.pop() {
+                read = read.max(folds[value.0 as usize]);
+                if let Def::Merge(arms) = &self.values[value.0 as usize].def {
+                    reads.extend(arms.iter().map(|(arm, _)| *arm));
+                }
+            }
             let own = match &node.op {
                 Operation::Gather(
                     Gather::MergeRows { side, .. } | Gather::PoolRows { side, .. },
                 ) => side.saturating_mul(*side).max(1),
                 _ => 1,
             };
-            let fold = read.saturating_mul(own);
-            if fold > 1 {
-                node.op.outputs(&mut writes);
-                for value in &writes {
-                    folded.insert(*value, fold);
-                }
-                most = most.max(fold);
+            node.op.outputs(&mut writes);
+            for value in &writes {
+                let fold = &mut folds[value.0 as usize];
+                *fold = (*fold).max(read.saturating_mul(own));
             }
         }
-        most
+        let most = folds.iter().copied().max().unwrap_or(1);
+        for at in 0..self.values.len() {
+            folds[at] = match &self.values[at].def {
+                Def::Merge(arms) => {
+                    let of = arms.iter().map(|(arm, _)| folds[arm.0 as usize]);
+                    of.max().unwrap_or(1)
+                }
+                Def::Input(crate::RuntimeInput::PatchRoutes) => most,
+                _ => continue,
+            };
+        }
+        folds
     }
 
     /// Approximate decoder depth: the number of distinct sequence-mixer

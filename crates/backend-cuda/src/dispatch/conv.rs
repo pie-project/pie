@@ -136,6 +136,7 @@ impl Run<'_> {
     fn conv(&mut self, op: &Conv) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Conv::Grid { grid, rule: how, y } => {
+                let first = self.grid_base(*y, *y)?;
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.grid")
                 {
@@ -196,6 +197,7 @@ impl Run<'_> {
                         self,
                         &call,
                         crate::plugins::PrimitiveMeta {
+                            grid_bases: [0, first],
                             unwindowed: true,
                             ..Default::default()
                         },
@@ -217,6 +219,7 @@ impl Run<'_> {
                         self.tensor(*grid),
                         rule(*how),
                         &mut self.tensor(*y),
+                        first,
                     )
                 }
                 #[cfg(not(feature = "rocm"))]
@@ -247,7 +250,7 @@ impl Run<'_> {
                         op: "conv.conv3d (dilated or depthwise)",
                     });
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 if cache.is_none()
                     && let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.conv3d")
@@ -398,7 +401,7 @@ impl Run<'_> {
                 if self.tensor(*grid).rows == 0 || self.tensor(*y).rows == 0 {
                     return Ok(());
                 }
-                let base = self.grid_base(*grid, *x);
+                let base = self.grid_base(*grid, *x)?;
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.group_norm")
                 {
@@ -460,7 +463,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.upsample")
                 {
@@ -520,7 +523,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.pixel_shuffle")
                 {
@@ -579,7 +582,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.pixel_unshuffle")
                 {
@@ -638,7 +641,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.avg_down")
                 {
@@ -697,7 +700,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
                     .expect("the op binds a pack call");
                 self.voxel_primitive(&call, bases, "conv.resize_bilinear")
@@ -715,48 +718,27 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
                     .expect("the op binds a pack call");
                 self.voxel_primitive(&call, bases, "conv.max_down")
             }
-            Conv::Windows {
-                x,
-                grid,
-                tiling: _,
-                y,
-                indptr,
-            } => {
+            Conv::Windows { x, grid, y, .. } => {
                 if self.tensor(*grid).rows == 0 || self.tensor(*y).rows == 0 {
                     return Ok(());
                 }
-                // (window-major rows start at the first clip's: a cut of them is no window of
-                // a fire-wide grid's)
-                if self.grid_base(*grid, *y) != 0 || self.grid_base(*grid, *indptr) != 0 {
-                    return Err(crate::kernels_cuda::Error::Unsupported { op: "conv.windows" });
-                }
                 let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
                     .expect("the op binds a pack call");
-                let bases = [self.grid_base(*grid, *x), 0];
+                let bases = [self.grid_base(*grid, *x)?, 0];
                 self.voxel_primitive(&call, bases, "conv.windows")
             }
-            Conv::Unwindows {
-                x,
-                grid,
-                tiling: _,
-                y,
-            } => {
+            Conv::Unwindows { grid, y, .. } => {
                 if self.tensor(*grid).rows == 0 || self.tensor(*y).rows == 0 {
                     return Ok(());
                 }
-                if self.grid_base(*grid, *x) != 0 {
-                    return Err(crate::kernels_cuda::Error::Unsupported {
-                        op: "conv.unwindows",
-                    });
-                }
                 let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
                     .expect("the op binds a pack call");
-                let bases = [0, self.grid_base(*grid, *y)];
+                let bases = [0, self.grid_base(*grid, *y)?];
                 self.voxel_primitive(&call, bases, "conv.unwindows")
             }
             Conv::CacheStore {
@@ -766,7 +748,7 @@ impl Run<'_> {
                 cache,
                 x_out,
             } => {
-                let base = self.grid_base(*grid, *x);
+                let base = self.grid_base(*grid, *x)?;
                 let x_t = self.tensor(*x);
                 let grid_t = self.tensor(*grid);
                 let pool = self.recurrent(*cache);
@@ -845,7 +827,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*tgrid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*tgrid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.patchify")
                 {
@@ -912,7 +894,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*tgrid, *x), self.grid_base(*grid, *y)];
+                let bases = [self.grid_base(*tgrid, *x)?, self.grid_base(*grid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.unpatchify")
                 {
@@ -972,7 +954,7 @@ impl Run<'_> {
                 axis,
                 y,
             } => {
-                let base = self.grid_base(*tgrid, *y);
+                let base = self.grid_base(*tgrid, *y)?;
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.cells")
                 {

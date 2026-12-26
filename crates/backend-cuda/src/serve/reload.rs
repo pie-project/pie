@@ -12,6 +12,7 @@
 //!    [`Shell::rearm_bucket`].
 
 use poem_compiler::CompiledModel;
+use poem_exec::fire::clips::ClipRows;
 use poem_exec::reload::{
     LoadedPackState, ReloadPlan, param_layouts_of, schedule_hash, validate_reload,
 };
@@ -192,6 +193,8 @@ impl Shell {
             crate::voxels::grid_makers(&self.trace),
         );
         let old_compiled = std::mem::replace(&mut self.compiled, proposed_compiled);
+        let clip_rows = ClipRows::of(&self.trace, &self.compiled.classes);
+        let old_clip_rows = std::mem::replace(&mut self.clip_rows, clip_rows);
         let old_regions = std::mem::replace(&mut self.regions, proposed_regions);
         let old_exports = std::mem::replace(&mut self.exports, exports);
         let old_feeds = std::mem::replace(&mut self.feeds, feeds);
@@ -218,6 +221,7 @@ impl Shell {
                 self.voxel_blocks = old_voxel_blocks;
                 self.grid_makers = old_grid_makers;
                 self.compiled = old_compiled;
+                self.clip_rows = old_clip_rows;
                 self.regions = old_regions;
                 self.exports = old_exports;
                 self.feeds = old_feeds;

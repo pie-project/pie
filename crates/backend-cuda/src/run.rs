@@ -8,6 +8,7 @@ use crate::kernels_cuda::linear::lora::Segments;
 use crate::kernels_cuda::linear::moe::ExpertTable;
 use crate::kernels_cuda::{Ctx, KvPool, Pad, RaggedTensor, RecurrentPool, Tensor};
 use poem_exec::fire::MaskSpan;
+use poem_exec::fire::reach::ByFireLane;
 use poem_ir::{Def, Dim, GeomKind, Node, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
 
 use crate::dispatch::copy::CopyPlan;
@@ -427,6 +428,9 @@ pub struct FireBindings {
     /// used to slice `Dim::Readouts` tensors over windowed lane spans.
     pub readout_indptr: Vec<u32>,
 
+    /// Where each clip's rows start in every value they make.
+    pub clip_starts: poem_exec::fire::clips::ClipStarts,
+
     pub patches: Option<Tensor>,
     pub patch_segments: Option<Tensor>,
     pub patch_routes: Option<Tensor>,
@@ -758,6 +762,13 @@ pub struct Run<'c> {
     /// ([`poem_ir::packing_rowed`]); a class window leaves these whole.
     packing_rowed: &'c [bool],
 
+    /// Per value: the patches one row of it is made of
+    /// ([`poem_ir::Trace::patch_folds`]).
+    patch_folds: &'c [u32],
+
+    /// How each value lies clip by clip.
+    clip_rows: &'c poem_exec::fire::clips::ClipRows,
+
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: &'c crate::synth::Regions,
 
@@ -858,6 +869,8 @@ impl<'c> Run<'c> {
             expert: &[],
             readout_rowed: (&[], None),
             packing_rowed: &[],
+            patch_folds: &[],
+            clip_rows: &poem_exec::fire::clips::DECLARED,
             regions: &crate::synth::NONE,
             packs: None,
             resolving_builtins: false,
@@ -964,6 +977,22 @@ impl<'c> Run<'c> {
     pub fn packing_rowed(mut self, held: &'c [bool]) -> Self {
         self.packing_rowed = held;
         self
+    }
+
+    #[must_use]
+    pub fn patch_folds(mut self, held: &'c [u32]) -> Self {
+        self.patch_folds = held;
+        self
+    }
+
+    #[must_use]
+    pub fn clip_rows(mut self, held: &'c poem_exec::fire::clips::ClipRows) -> Self {
+        self.clip_rows = held;
+        self
+    }
+
+    fn fold(&self, id: ValueId) -> u32 {
+        (self.patch_folds.get(id.0 as usize)).map_or(1, |&fold| fold.max(1))
     }
 
     #[must_use]
@@ -2182,7 +2211,11 @@ impl<'c> Run<'c> {
             Dim::Const(_) => return handle,
             Dim::Tokens => readout_cut(1).unwrap_or_else(|| row(1)),
             Dim::TokensTimes(k) => readout_cut(k).unwrap_or_else(|| row(k)),
-            Dim::Patches => row(1),
+            // A merged row stands at its patches' over the merge.
+            Dim::Patches => {
+                let (first, rows) = row(1);
+                poem_ir::value::scaled_span(1, self.fold(id), first, rows)
+            }
             Dim::Readouts => {
                 // During whole-fire / armed-body walks (where the synthetic
                 // arming fire carries fewer live readouts than the carved
@@ -2214,9 +2247,8 @@ impl<'c> Run<'c> {
             Dim::LanesPlus(k) => lane(k),
             Dim::Images => lane(0),
             Dim::ImagesPlus(k) => lane(k),
-            Dim::Voxels => row(1),
-            Dim::VoxelsScaled(n, d) => {
-                poem_ir::value::scaled_span(n, d, span.row_offset, span.rows)
+            Dim::Voxels | Dim::VoxelsScaled(..) => {
+                (self.clip_rows).span((id, dim), span, &self.fire.clip_starts)
             }
             Dim::Clips => lane(0),
             Dim::ClipsPlus(k) => lane(k),
@@ -2648,7 +2680,15 @@ impl<'c> Run<'c> {
             return Ok(0);
         };
         let fire_rows = match input {
-            RuntimeInput::PatchSegments | RuntimeInput::RunSegments => true,
+            RuntimeInput::PatchSegments | RuntimeInput::RunSegments => {
+                if self.fold(rows) > 1 {
+                    return Err(format!(
+                        "the fire's {input:?} counts patches, and a row here is {} of them",
+                        self.fold(rows)
+                    ));
+                }
+                true
+            }
             RuntimeInput::Geometry { kind } => match kind {
                 GeomKind::GroupIndptr { .. }
                 | GeomKind::GroupIndptrAt { .. }
@@ -2677,11 +2717,35 @@ impl<'c> Run<'c> {
         Ok(self.row_base(rows))
     }
 
-    /// Fire-wide grids address `rows` from [`Self::row_base`]; op-derived grids from 0.
-    pub(crate) fn grid_base(&self, grid: ValueId, rows: ValueId) -> u32 {
-        match self.values[grid.0 as usize].def {
-            Def::Input(RuntimeInput::Grid | RuntimeInput::TokenGrid { .. }) => self.row_base(rows),
-            _ => 0,
+    /// The row `grid` counts `rows`' first at: a grid, the fire's or one an
+    /// op made, counts the rows of the plane it boxes; a token grid the
+    /// fire's token rows.
+    pub(crate) fn grid_base(
+        &self,
+        grid: ValueId,
+        rows: ValueId,
+    ) -> Result<u32, crate::kernels_cuda::Error> {
+        let decl = &self.values[grid.0 as usize];
+        if !matches!(decl.def, Def::Input(RuntimeInput::TokenGrid { .. })) {
+            // (a copied window reads its voxels, and their grids, whole)
+            if self.window().gathered.is_some() {
+                return Ok(0);
+            }
+            let voxels = self.window().on(poem_ir::RowAxis::Voxels);
+            return Ok((self.clip_rows).grid_first(grid, voxels, &self.fire.clip_starts));
+        }
+        let of_tokens = matches!(
+            &self.values[rows.0 as usize].ty,
+            Ty::Tensor { shape, .. } if shape.first() == Some(&Dim::Tokens)
+        );
+        match self.row_base(rows) {
+            base if base == 0 || of_tokens => Ok(base),
+            _ => Err(crate::kernels_cuda::Error::Backend {
+                op: "a clip's grid",
+                detail: "a token grid counts token rows, and it is read beside others past the \
+                         fire's first"
+                    .to_owned(),
+            }),
         }
     }
 
@@ -3278,19 +3342,19 @@ impl<'c> Run<'c> {
 
     /// `id`'s pool with the whole fire's page tables, indexed by the fire's own
     /// request ids (`request_of_token`); `None` where the region reads gathered seats.
-    pub(crate) fn pool_whole(&self, id: ValueId) -> Option<KvPool> {
+    pub(crate) fn pool_whole(&self, id: ValueId) -> Option<ByFireLane<KvPool>> {
         if self.window().gathered.is_some() {
             return None;
         }
         let pool = self.pool(id);
-        Some(match self.cache(id) {
+        Some(ByFireLane::whole(match self.cache(id) {
             CachePool::Kv { pool: whole, .. } => KvPool {
                 page_indptr: whole.page_indptr,
                 last_page_lens: whole.last_page_lens,
                 ..pool
             },
             CachePool::Recurrent(_) => pool,
-        })
+        }))
     }
 
     /// Returns `(kv_table_id, pool)` if `id` is a paged KV cache value, using

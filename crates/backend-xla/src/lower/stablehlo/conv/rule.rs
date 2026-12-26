@@ -8,8 +8,15 @@ use crate::lower::stablehlo::hlo::{Cmp, Elem, Func, Val};
 use crate::lower::stablehlo::tensor::{Landing, Operand};
 
 /// Derives the output lane table of `rule` from `grid`: each clip's box
-/// mapped, a box the rule cannot map zeroed, offsets packed in lane order.
-pub fn derive_grid(f: &mut Func, grid: Operand, rule: GridRule, y: Landing) -> Result<Val, Error> {
+/// mapped, a box the rule cannot map zeroed, offsets packed in lane order
+/// from row `first` of the plane.
+pub fn derive_grid(
+    f: &mut Func,
+    grid: Operand,
+    rule: GridRule,
+    y: Landing,
+    first: u32,
+) -> Result<Val, Error> {
     const OP: &str = "conv.grid";
     lane_pair(OP, grid, y)?;
     let g = grid.val;
@@ -98,7 +105,10 @@ pub fn derive_grid(f: &mut Func, grid: Operand, rule: GridRule, y: Landing) -> R
     let ow = f.select(ok, ow, zero)?;
     let vox = f.mul(ot, oh)?;
     let vox = f.mul(vox, ow)?;
-    let off = exclusive(f, vox)?;
+    let mut off = exclusive(f, vox)?;
+    if first > 0 {
+        off = add_k(f, off, i64::from(first))?;
+    }
     let mut cols = Vec::new();
     for c in [ot, oh, ow, off] {
         cols.push(f.reshape(c, &[lanes, 1])?);
