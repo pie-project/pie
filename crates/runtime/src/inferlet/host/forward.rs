@@ -2789,6 +2789,24 @@ mod tests {
         let err =
             crate::pipeline::fire::admit_pass_media(&req, &run(true), &limits, true).unwrap_err();
         assert!(err.contains("8192") && err.contains("4096"), "{err}");
+
+        // Runs of their own (a page's tiles) are cut between: more stills
+        // in all than a fire holds, none of them more than one fire's.
+        let tiles: Vec<_> = (0..20)
+            .map(|i| crate::pipeline::media::BoundRun {
+                lane: 0,
+                anchor: 4 + 32 * i,
+                rows: 32,
+                run: crate::pipeline::media::Run::one(Arc::clone(&huge)),
+            })
+            .collect();
+        crate::pipeline::fire::admit_pass_media(&req, &tiles, &limits, false)
+            .expect("each tile fits a fire");
+        let mut two = req.clone();
+        two.lanes.push(two.lanes[0].clone());
+        let err =
+            crate::pipeline::fire::admit_pass_media(&two, &tiles, &limits, false).unwrap_err();
+        assert!(err.contains("20 images"), "{err}");
     }
 
     /// A decoder's memory lane (no kv, no tokens) rides a pass whose other
