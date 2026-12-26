@@ -731,6 +731,9 @@ pub struct Media<'a> {
     /// reads to (`RuntimeInput::PictureEnds`).
     pub ends: &'a [[i32; 2]],
 
+    /// Each of the lane's rows, its image mark; empty where none is marked.
+    pub marks: &'a [i32],
+
     /// Each span, its run of the lane; empty, each its own.
     pub runs: &'a [u32],
 
@@ -1584,6 +1587,9 @@ pub struct Shell<B: Serve> {
     /// The trace reads each row's last key.
     states_ends: bool,
 
+    /// The trace reads each row's image mark.
+    states_marks: bool,
+
     /// The token patch each class cuts its clips by, where it reads one.
     token_patches: Vec<Option<[u32; 3]>>,
 
@@ -1653,6 +1659,7 @@ const SERVES: &[poem_exec::Feature] = &[
     poem_exec::Feature::ChannelAttn,
     poem_exec::Feature::SegmentPool,
     poem_exec::Feature::PatchPlaces,
+    poem_exec::Feature::ImageMarks,
 ];
 
 impl<B: Serve> Shell<B> {
@@ -3357,6 +3364,9 @@ impl<B: Serve> Shell<B> {
             .iter()
             .any(|decl| matches!(&decl.def, poem_ir::Def::Input(RuntimeInput::ReadoutRows)));
 
+        let states_marks = (boot.trace.values.iter())
+            .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::ImageMarks)));
+
         let patch_fold = patch_fold(&boot.trace);
 
         let drops_patch_rows = boot
@@ -3790,6 +3800,7 @@ impl<B: Serve> Shell<B> {
             patch_fold,
             drops_patch_rows,
             states_mrope,
+            states_marks,
             token_patches,
             clip_reads,
             gathers_readout,
@@ -8165,6 +8176,15 @@ impl<B: Serve> Shell<B> {
                 });
             }
 
+            if !shot.marks.is_empty() && shot.marks.len() as u64 != rows_here {
+                return Err(Fault::PatchPayload {
+                    lane: shot.lane,
+                    what: "image marks",
+                    have: shot.marks.len() as u64,
+                    want: rows_here,
+                });
+            }
+
             let drop = self.drops_patch_rows;
             let rows_here32 = lane_rows[at];
             if let Some((j, &route)) = shot.routes.iter().enumerate().find(|&(_, &route)| {
@@ -9204,6 +9224,17 @@ impl<B: Serve> Shell<B> {
             }
         }
 
+        // Each row's image mark: 0 but where its lane's media marks it.
+        let image_marks = self.states_marks.then(|| {
+            let mut image_marks = vec![0i32; rows as usize];
+            for row in composition.lanes() {
+                let marks = media_of[row.source as usize].map_or(&[][..], |shot| shot.marks);
+                let at = row.row_offset as usize;
+                image_marks[at..at + marks.len()].copy_from_slice(marks);
+            }
+            image_marks
+        });
+
         let mut mrope_positions: Vec<i32> = Vec::new();
         if self.states_mrope {
             mrope_positions = vec![0i32; rows as usize * 3];
@@ -9566,6 +9597,7 @@ impl<B: Serve> Shell<B> {
                     .then_some((fold_table.as_slice(), fold_slots.as_slice())),
                 request_of_token: &request_of_token,
                 adapter_routes: any_adapter.then_some(adapter_routes.as_slice()),
+                image_marks: image_marks.as_deref(),
                 page_tables: &geometries,
                 mask: staged.as_ref(),
                 spans: &spans,
@@ -9749,6 +9781,7 @@ impl<B: Serve> Shell<B> {
             readout_rows: bound.readout_rows,
 
             adapter_routes: bound.adapter_routes,
+            image_marks: bound.image_marks,
 
             patches: patch_seats.map(|seats| seats.patches),
             patch_segments: patch_seats.map(|seats| seats.segments),
@@ -11788,6 +11821,7 @@ fn lane_views<B: Serve>(
                 grids: &shot.grids,
                 token_positions: &[],
                 ends: &[],
+                marks: &[],
                 runs: &[],
                 places: &[],
             })

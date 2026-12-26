@@ -1604,7 +1604,8 @@ kernel(
 def _vk_elemwise_select(call, dev):
     ct = _vk_dt_tag(call.dtype("cond"))
     ot = _vk_dt_tag(call.dtype("y"))
-    if ct == None or ot == None or call.dtype("a") != call.dtype("y") or call.dtype("b") != call.dtype("y"):
+    at, bt = _vk_dt_tag(call.dtype("a")), _vk_dt_tag(call.dtype("b"))
+    if None in [ct, ot, at, bt]:
         return None
     rows = call.rows("y")
     width = call.cols("y")
@@ -1615,6 +1616,7 @@ def _vk_elemwise_select(call, dev):
     b_eq_c = call.attr("b_eq_cond", False)
     b_eq_a = call.attr("b_eq_a", False)
     flags = (1 if a_eq_c else 0) | ((1 if b_eq_c else 0) << 1) | ((1 if b_eq_a else 0) << 2)
+    flags |= ((1 if at == "f32" else 0) << 3) | ((1 if bt == "f32" else 0) << 4)
     return launch(
         source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_select_{}_{}".format(ct, ot),
