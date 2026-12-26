@@ -194,6 +194,9 @@ impl ReadOut {
 pub struct RowPlan {
     /// Each row's lane, by its place in the fire.
     pub lanes: Vec<u32>,
+    /// Whether each lane states where its rows are written: lanes that do may
+    /// share pages, each kept off the other's rows by its mask.
+    pub placed: Vec<bool>,
     /// None for a padding row.
     pub index: Vec<Option<CacheIndex>>,
     pub position: Vec<Position>,
@@ -294,6 +297,13 @@ impl RowPlan {
                 Memory::Padding { .. } | Memory::Nothing => 0,
             };
             let padding = matches!(stated.memory, Memory::Padding { .. });
+            plan.placed.push(matches!(
+                stated.memory,
+                Memory::Kept {
+                    writes: Writes::Stated { .. } | Writes::Device,
+                    ..
+                }
+            ));
             if ![0, row.rows as usize].contains(&stated.positions.len()) {
                 return Err(Refused::Positions {
                     lane: row.source,
@@ -489,7 +499,8 @@ impl RowPlan {
 
     /// Holds the plan to what its lanes keep: each row lies below what its
     /// lane keeps, in a page the lane holds; no two rows are written to one
-    /// cell, and none to a cell another lane kept before the fire.
+    /// cell, and none to a cell another lane kept before the fire, unless that
+    /// lane places its own rows.
     ///
     /// # Errors
     ///
@@ -521,7 +532,9 @@ impl RowPlan {
                     written.entry(page).or_default().push((offset, lane));
                 }
             }
-            for (lane, bounds) in table.bounds.windows(2).enumerate() {
+            for (lane, bounds) in
+                (table.bounds.windows(2).enumerate()).filter(|(lane, _)| !self.placed[*lane])
+            {
                 let own = self.lanes.iter().filter(|&&of| of as usize == lane).count() as u32;
                 let before = table.kept[lane].saturating_sub(own);
                 let pages = &table.pages[bounds[0] as usize..bounds[1] as usize];
@@ -548,7 +561,6 @@ impl RowPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::kv::{Paging, Seat, geometry_with};
 
     fn lane<'a>(have: u32, pages: &'a [&'a [u32]]) -> Stated<'a> {
         Stated {
@@ -586,31 +598,29 @@ mod tests {
         RowPlan::over(&rows, page_sizes, |at, _| lanes[at].1)
     }
 
-    /// Two lanes, one past a page and one that keeps nothing before it, lie
-    /// as the tables the engines read today say.
+    /// A lane past a page, one that keeps nothing at all, and one that kept
+    /// nothing before the fire, as the kernels read them.
     #[test]
     fn a_plan_lays_its_lanes_pages_and_cells() {
-        let paging = Paging::of(4, 64, 8, 64).expect("a paging");
-        let pages: [&[u32]; 2] = [&[7, 9, 3], &[5]];
-        let seats = [(6, 5), (0, 2)].map(|(have, rows)| Seat {
-            slot: 0,
-            have,
-            rows,
-            kv_less: false,
-        });
-        let old = geometry_with(&paging, &seats, &pages).expect("a geometry");
-        let kept = [[pages[0]], [pages[1]]];
-        let new = plan(&[4], &[(5, lane(6, &kept[0])), (2, lane(0, &kept[1]))]).expect("a plan");
-        let table = &new.tables[0];
-        let same = |new: &[u32], old: &[i32]| assert_eq!(ints(new, "").unwrap(), old);
-        same(&table.bounds, &old.indptr);
-        same(&table.pages, &old.indices);
-        same(&table.kept, &old.kv_len);
-        same(&table.last_page, &old.last_page_len);
-        let [cells, offsets] = table.written(|_, _| [-1, -1]).expect("cells");
-        assert_eq!((cells, offsets), (old.write_page, old.write_offset));
+        let kept: [[&[u32]; 1]; 2] = [[&[7, 9, 3]], [&[5]]];
+        let less = Stated {
+            memory: Memory::Nothing,
+            ..lane(0, &[])
+        };
+        let new = plan(
+            &[4],
+            &[(5, lane(6, &kept[0])), (3, less), (2, lane(0, &kept[1]))],
+        )
+        .expect("a plan");
+        let table = new.geometry(&new.tables[0]).expect("the kernels' tables");
+        assert_eq!(table.indptr, [0, 3, 3, 4]);
+        assert_eq!(table.indices, [7, 9, 3, 5]);
+        assert_eq!(table.kv_len, [11, 0, 2]);
+        assert_eq!(table.last_page_len, [3, 0, 2]);
+        assert_eq!(table.write_page, [9, 9, 3, 3, 3, -1, -1, -1, 5, 5]);
+        assert_eq!(table.write_offset, [2, 3, 0, 1, 2, -1, -1, -1, 0, 1]);
         assert_eq!(new.index[4], Some(CacheIndex(10)));
-        assert_eq!(new.read_out.rows, [4, 6]);
+        assert_eq!(new.read_out.rows, [4, 7, 9]);
         assert_eq!(new.check(), Ok(()));
     }
 
@@ -686,5 +696,21 @@ mod tests {
         assert!(over.check().is_err());
         let apart = plan(&[4], &[(1, lane(2, &a)), (1, lane(1, &b))]).expect("a plan");
         assert!(apart.check().is_err(), "row 1 is kept by the first");
+        // (one pool of rows, each lane kept off the other's by its mask)
+        let pooled = |have: u32, offsets: &'static [u32]| Stated {
+            memory: Memory::Kept {
+                have,
+                pages: &[&[1]],
+                writes: Writes::Stated {
+                    pages: &[1],
+                    offsets,
+                    of: &[1],
+                    page_size: 4,
+                },
+            },
+            ..lane(0, &[])
+        };
+        let pooled = plan(&[4], &[(1, pooled(1, &[1])), (1, pooled(2, &[2]))]).expect("a plan");
+        assert_eq!(pooled.check(), Ok(()));
     }
 }
