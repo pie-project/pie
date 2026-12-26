@@ -44,9 +44,9 @@ __global__ void pixels(
 }
 
 __device__ __forceinline__ void grid_axis_taps(
-    int index, int size, int side, bool centered, int* taps, float* w)
+    int index, int size, int side, int kind, int* taps, float* w)
 {
-    const float src = centered
+    const float src = kind >= 2
         ? (static_cast<float>(index) + 0.5f) * static_cast<float>(side) /
               static_cast<float>(size) - 0.5f
         : static_cast<float>(index) * static_cast<float>(side - 1) /
@@ -56,15 +56,15 @@ __device__ __forceinline__ void grid_axis_taps(
         const int raw = static_cast<int>(fl) + t;
         taps[t] = min(max(raw, 0), side - 1);
         w[t] = fmaxf(1.f - fabsf(src - fl - static_cast<float>(t)), 0.f);
-        if (centered && (raw < 0 || raw > side - 1)) w[t] = 0.f;
+        if (kind == 2 && (raw < 0 || raw > side - 1)) w[t] = 0.f;
     }
 }
 
-// Position-table taps for each patch: bilinear (kind 0) over its image's
-// grid stretched onto a side x side table, axes (kind 1), one unit tap on
-// the column into the first `side` rows and one on the row into the next
-// `side`, or centered (kind 2), bilinear at each patch's centre with a tap
-// off the table weighing nothing.
+// Position-table taps for each patch: corners (kind 0), bilinear over its
+// image's grid stretched onto a side x side table, axes (kind 1), one unit
+// tap on the column into the first `side` rows and one on the row into the
+// next `side`, or centres, bilinear at each patch's centre with a tap off
+// the table weighing nothing (kind 2) or reading its edge (kind 3).
 __global__ void grid_taps(
     const i32* __restrict__ positions,
     const i32* __restrict__ grids,
@@ -98,8 +98,8 @@ __global__ void grid_taps(
     const int gw = grids[lo * 3 + 2];
     int h_taps[2], w_taps[2];
     float h_w[2], w_w[2];
-    grid_axis_taps(row, gh, side, kind == 2, h_taps, h_w);
-    grid_axis_taps(col, gw, side, kind == 2, w_taps, w_w);
+    grid_axis_taps(row, gh, side, kind, h_taps, h_w);
+    grid_axis_taps(col, gw, side, kind, w_taps, w_w);
     for (int a = 0; a < 2; ++a) {
         for (int b = 0; b < 2; ++b) {
             ids[n * 4 + a * 2 + b] = h_taps[a] * side + w_taps[b];

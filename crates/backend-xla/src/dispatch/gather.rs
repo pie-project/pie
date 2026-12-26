@@ -444,13 +444,6 @@ impl Run<'_> {
                 })
             }
             Gather::GridTaps {
-                kind: poem_ir::TapKind::CentresEdge,
-                ..
-            } => Err(crate::lower::stablehlo::Error::Backend {
-                op: op.name(),
-                detail: "no kernel reads a table's edge past it yet".into(),
-            }),
-            Gather::GridTaps {
                 positions,
                 grids,
                 segments,
@@ -466,7 +459,7 @@ impl Run<'_> {
                     Some(gather::Bilinear {
                         segments,
                         grids: l.read(grids)?,
-                        centered: *kind == poem_ir::TapKind::CentresZeros,
+                        kind: *kind,
                     })
                 } else {
                     None

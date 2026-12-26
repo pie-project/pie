@@ -4,7 +4,7 @@
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::gather::pixels;
-use poem_ir::Dtype;
+use poem_ir::{Dtype, TapKind};
 
 use crate::gpu::Gpu;
 
@@ -18,13 +18,24 @@ fn a_window_behind_other_patches_taps_by_its_own_stills() {
         eprintln!("not asked: no device");
         return;
     };
+    for kind in [TapKind::Corners, TapKind::CentresEdge] {
+        taps(&mut gpu, kind);
+    }
+}
+
+fn taps(gpu: &mut Gpu, kind: TapKind) {
     let (mut positions, mut grids, mut segments, mut want) = (vec![], vec![], vec![700], vec![]);
     for (rows, cols) in STILLS {
         grids.extend([1, rows, cols]);
         for (row, col) in (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c))) {
             positions.extend([0, row, col]);
-            // Stretched corner to corner: each axis's place on the table.
-            let place = |at: i32, size: i32| at as f32 * (SIDE - 1) as f32 / (size - 1) as f32;
+            // Each axis's place on the table: stretched corner to corner, or
+            // the patch's centre held to the table's edge.
+            let place = |at: i32, size: i32| match kind {
+                TapKind::Corners => at as f32 * (SIDE - 1) as f32 / (size - 1) as f32,
+                _ => ((at as f32 + 0.5) * SIDE as f32 / size as f32 - 0.5)
+                    .clamp(0.0, (SIDE - 1) as f32),
+            };
             want.push([place(row, rows), place(col, cols)]);
         }
         segments.push(segments.last().unwrap() + rows * cols);
@@ -43,7 +54,7 @@ fn a_window_behind_other_patches_taps_by_its_own_stills() {
             t(p, n, 3, Dtype::I32),
             t(g, STILLS.len(), 3, Dtype::I32),
             t(s, segments.len(), 1, Dtype::I32),
-            0,
+            kind.code(),
             SIDE as u32,
             t(ids, n, 4, Dtype::I32),
             t(weights, n, 4, Dtype::F32),
@@ -59,7 +70,7 @@ fn a_window_behind_other_patches_taps_by_its_own_stills() {
         }
         assert!(
             (got[0] - want[0]).abs() < 1e-4 && (got[1] - want[1]).abs() < 1e-4,
-            "patch {patch}: {got:?}, not {want:?}"
+            "{kind:?}, patch {patch}: {got:?}, not {want:?}"
         );
     }
 }
