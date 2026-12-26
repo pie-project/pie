@@ -6,11 +6,13 @@
 //! frames, by the scores of a reading that hears each frame's log-mel and the
 //! encoder's row of it (`near`): `edges`, a word's start and its end.
 
+use crate::format::Segment;
 use inferlet::eta::prelude::*;
 use inferlet::lane::Lane;
 use inferlet::media::Audio;
 use inferlet::tokenizer::{self, Tokenizer};
 use serde::Deserialize;
+use std::ops::Range;
 use unicode_normalization::UnicodeNormalization;
 
 /// A word and the seconds it is spoken from and to.
@@ -19,6 +21,78 @@ pub struct Word {
     pub word: String,
     pub start: f64,
     pub end: f64,
+}
+
+/// A token a CTC head or a transducer wrote, the bytes it spells (the space
+/// before a word among them) and the encoder's rows it was written over.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Said {
+    pub token: u32,
+    pub text: Vec<u8>,
+    pub rows: Range<usize>,
+}
+
+/// The words `said` spells and the segments they stand in, each from its
+/// first token's first row to past its last's, a row `second` seconds. A
+/// word starts at a space, and a segment ends at a word that closes a
+/// sentence, as NeMo's `timestamp_utils.py` ends one.
+pub fn spelled(said: &[Said], second: f64) -> (Vec<Word>, Vec<Segment>) {
+    let mut words: Vec<(Vec<u8>, Range<usize>)> = Vec::new();
+    let mut open = false;
+    for (at, token) in said.iter().enumerate() {
+        for piece in token.text.split_inclusive(u8::is_ascii_whitespace) {
+            let letters = piece.trim_ascii();
+            if !letters.is_empty() {
+                match words.last_mut().filter(|_| open) {
+                    Some((text, run)) => {
+                        text.extend(letters);
+                        run.end = at + 1;
+                    }
+                    None => words.push((letters.to_vec(), at..at + 1)),
+                }
+                open = true;
+            }
+            if piece.last().is_some_and(u8::is_ascii_whitespace) {
+                open = false;
+            }
+        }
+    }
+    let times = |run: &Range<usize>| {
+        let time = |row: usize| row as f64 * second;
+        (
+            time(said[run.start].rows.start),
+            time(said[run.end - 1].rows.end),
+        )
+    };
+    let mut segments = Vec::new();
+    let mut run = 0..0;
+    let mut text = String::new();
+    let count = words.len();
+    let words = (words.into_iter().enumerate())
+        .map(|(i, (word, tokens))| {
+            let word = String::from_utf8_lossy(&word).into_owned();
+            let (start, end) = times(&tokens);
+            if text.is_empty() {
+                run.start = tokens.start;
+            } else {
+                text.push(' ');
+            }
+            text.push_str(&word);
+            run.end = tokens.end;
+            if word.ends_with(['.', '?', '!']) || i + 1 == count {
+                let (start, end) = times(&run);
+                segments.push(Segment {
+                    start,
+                    end,
+                    text: std::mem::take(&mut text),
+                    tokens: said[run.clone()].iter().map(|s| s.token).collect(),
+                    ..Segment::default()
+                });
+            }
+            Word { word, start, end }
+        })
+        .collect();
+    (words, segments)
 }
 
 /// How the model times words: its `meta.align`.
@@ -356,6 +430,43 @@ fn placed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_starts_at_a_space_and_a_segment_ends_with_its_sentence() {
+        let said: Vec<Said> = [
+            (" Hel", 2..4),
+            ("lo", 4..5),
+            (".", 5..5),
+            (" ", 8..9),
+            ("Bye", 9..12),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(token, (text, rows))| Said {
+            token: token as u32,
+            text: text.into(),
+            rows,
+        })
+        .collect();
+        let (words, segments) = spelled(&said, 0.5);
+        let word = |word: &str, start, end| Word {
+            word: word.into(),
+            start,
+            end,
+        };
+        assert_eq!(words, [word("Hello.", 1.0, 2.5), word("Bye", 4.5, 6.0)]);
+        let cues: Vec<_> = (segments.iter())
+            .map(|s| (s.text.as_str(), s.start, s.end, s.tokens.clone()))
+            .collect();
+        assert_eq!(
+            cues,
+            [
+                ("Hello.", 1.0, 2.5, vec![0, 1, 2]),
+                ("Bye", 4.5, 6.0, vec![4])
+            ]
+        );
+        assert_eq!(spelled(&[], 0.5), (Vec::new(), Vec::new()));
+    }
 
     /// Labels 1, 1, 2 over seven rows of three classes (0 the blank): the
     /// repeat is parted by its blank row, and a path of more labels than
