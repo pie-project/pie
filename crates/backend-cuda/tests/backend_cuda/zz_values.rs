@@ -29,6 +29,9 @@ fn zz_values() {
     let ringed = ringed::RINGED.map(|(family, args)| (family, args, "ringed"));
     let others = ringed::OTHERS.map(|(family, args)| (family, args, "other"));
     for (family, args, tag) in (ringed.into_iter().chain(others)).chain([ringed::FLOORED]) {
+        if std::env::var("ZZ_ONLY").is_ok_and(|only| only != format!("{family}-{tag}")) {
+            continue;
+        }
         let run = std::panic::AssertUnwindSafe(|| {
             let program = ringed::narrowed(family, args);
             let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
@@ -121,6 +124,7 @@ fn zz_values() {
 
 #[test]
 fn zz_marks() {
+    drop(tracing::subscriber::set_global_default(Said));
     use backend_cuda::{Media, Seated};
     if !crate::common::require_device() {
         return;
@@ -162,7 +166,8 @@ fn zz_marks() {
         shell.open(slot).unwrap();
     }
     let mut bytes: Vec<u8> = Vec::new();
-    for fire in ringed::pictured() {
+    for (at, fire) in ringed::pictured().into_iter().enumerate() {
+        println!("zz fire {at}: {} lanes", fire.len());
         let media: Vec<_> = (fire.iter().enumerate())
             .filter_map(|(lane, (_, _, still))| still.as_ref().map(|still| (lane, still)))
             .map(|(lane, still)| Media {
@@ -173,7 +178,7 @@ fn zz_marks() {
                 positions: &still.positions,
                 grids: &[1, 64, 64],
                 token_positions: &[],
-                marks: &still.marks,
+                marks: if std::env::var_os("ZZ_UNMARKED").is_some() { &[] } else { &still.marks },
                 ends: &[],
                 runs: &[],
                 places: &[],
@@ -197,4 +202,31 @@ fn zz_marks() {
     }
     std::fs::write(dir.join("cuda-marks.bin"), bytes).unwrap();
     drop(std::fs::remove_file(&artifact));
+}
+
+/// Prints a load's own log lines.
+struct Said;
+
+impl tracing::Subscriber for Said {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.target().starts_with("backend_cuda") && *meta.level() <= tracing::Level::DEBUG
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!(" {}={value:?}", field.name());
+            }
+        }
+        let mut line = Line(String::new());
+        event.record(&mut line);
+        println!("zzlog {}{}", event.metadata().target(), line.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }

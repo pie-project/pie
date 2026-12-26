@@ -443,8 +443,14 @@ fn load_booted(
     Some(
         Shell::load(Boot {
             runahead,
-            patches: (fixture.trace.patches.is_some())
-                .then(|| poem_compiler::PatchLadder::new(4096, SEATS)),
+            patches: backend_gpu::api::patch_ladder(
+                &fixture.trace,
+                &engine::load::Budgets {
+                    max_lanes: SEATS,
+                    max_tokens: context,
+                    ..engine::load::Budgets::default()
+                },
+            ),
             ..boot(fixture, page, context, device, residency)
         })
         .unwrap_or_else(|why| panic!("the shell loads: {why}")),
@@ -1499,6 +1505,9 @@ fn zz_others() {
     let ringed = zz_ringed::RINGED.map(|(family, args)| (family, args, "ringed"));
     let others = zz_ringed::OTHERS.map(|(family, args)| (family, args, "other"));
     for (family, args, kind) in (ringed.into_iter().chain(others)).chain([zz_ringed::FLOORED]) {
+        if std::env::var("ZZ_ONLY").is_ok_and(|only| only != format!("{family}-{kind}")) {
+            continue;
+        }
         let run = std::panic::AssertUnwindSafe(|| {
             let tag = format!("{family}-{kind}");
             let fixture = fixture_in(Some(&zz_ringed::narrowed(family, args)), &tag, None, "");
