@@ -9,7 +9,9 @@
 //! pixel). A model with a camera head states its `camera` too: the first of
 //! a picture's `lead` rows to the pose of the camera that took it. One that
 //! reads a scene states `encode.later`, what its pictures after the first
-//! are given.
+//! are given, and one that follows points through it its `tracks`.
+
+mod tracks;
 
 use std::collections::BTreeMap;
 
@@ -27,6 +29,9 @@ struct Input {
     image: String,
     /// The head read out, of those the model's meta names.
     head: String,
+    /// Points of a scene's first picture to find in the others: `x,y` in its
+    /// pixels, `;`-separated.
+    points: String,
 }
 
 impl Default for Input {
@@ -34,6 +39,7 @@ impl Default for Input {
         Input {
             image: "image".into(),
             head: "depth".into(),
+            points: String::new(),
         }
     }
 }
@@ -59,6 +65,19 @@ struct Seen {
     /// The camera that took the picture, of a model that has a camera head.
     #[serde(skip_serializing_if = "Option::is_none")]
     camera: Option<Pose>,
+    /// Where each of the points asked for is, in the order given.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    points: Vec<Point>,
+}
+
+/// A point of the first picture in this one, in this one's pixels.
+#[derive(Serialize)]
+struct Point {
+    x: f32,
+    y: f32,
+    /// How likely it is seen here, and its place right: 0 to 1.
+    visibility: f32,
+    confidence: f32,
 }
 
 /// A camera's pose, world to camera (x right, y down, z forward), the world
@@ -88,6 +107,7 @@ struct Spec {
     encode: Encode,
     heads: BTreeMap<String, Head>,
     camera: Option<Camera>,
+    tracks: Option<tracks::Tracks>,
 }
 
 /// Aspect kept, one side scaled to `side`, each rounded to a multiple.
@@ -382,6 +402,49 @@ fn bilinear(at: impl Fn(usize, usize) -> f32, from: (u32, u32), to: (u32, u32)) 
     out
 }
 
+/// The points `text` names: `x,y` pairs, `;`-separated.
+fn points(text: &str) -> Result<Vec<[f32; 2]>> {
+    text.split(';')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            pair.split_once(',')
+                .and_then(|(x, y)| Some([x.trim().parse().ok()?, y.trim().parse().ok()?]))
+                .ok_or_else(|| format!("`{pair}` is no point: give `--points \"x,y;x,y\"`"))
+        })
+        .collect()
+}
+
+impl Sized {
+    /// Pixel `[x, y]` of the picture, in the pixels of the grid read.
+    fn inward(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let to = |v: f32, size: u32, from: u32, at: u32| {
+            (v + 0.5) * size as f32 / from as f32 - 0.5 + at as f32
+        };
+        [
+            to(x, self.size.0, self.picture.0, self.at.0),
+            to(y, self.size.1, self.picture.1, self.at.1),
+        ]
+    }
+
+    /// Whether `[x, y]` is a pixel of the picture.
+    fn holds(&self, [x, y]: [f32; 2]) -> bool {
+        let (w, h) = (self.picture.0 as f32, self.picture.1 as f32);
+        (0.0..=w - 1.0).contains(&x) && (0.0..=h - 1.0).contains(&y)
+    }
+
+    /// [`Sized::inward`]'s inverse.
+    fn outward(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let to = |v: f32, size: u32, from: u32, at: u32| {
+            (v - at as f32 + 0.5) * from as f32 / size as f32 - 0.5
+        };
+        [
+            to(x, self.size.0, self.picture.0, self.at.0),
+            to(y, self.size.1, self.picture.1, self.at.1),
+        ]
+    }
+}
+
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
     let meta = inferlet::meta::meta_value()?;
@@ -407,6 +470,14 @@ async fn main(input: Input) -> Result<Output> {
             "{} pictures: this model reads one at a time, not a scene's together",
             names.len()
         ));
+    }
+
+    let asked = points(&input.points)?;
+    if !asked.is_empty() && spec.tracks.is_none() {
+        return Err("this model follows no points".into());
+    }
+    if !asked.is_empty() && names.len() < 2 {
+        return Err("points are followed from a scene's first picture: give two or more".into());
     }
 
     let pipe = Pipeline::new();
@@ -439,6 +510,24 @@ async fn main(input: Input) -> Result<Output> {
     }
     .into_iter();
 
+    let mut tracks = Vec::new();
+    if let (Some(spec), false) = (&spec.tracks, asked.is_empty()) {
+        spec.most(pictures.len())?;
+        let mut maps = Vec::new();
+        for (picture, (features, _)) in pictures.iter().zip(&features) {
+            maps.push(spec.map(picture.grid, features, &pipe).await?);
+        }
+        if let Some(at) = (asked.iter()).find(|at| !pictures[0].holds(**at)) {
+            return Err(format!("the first picture holds no pixel {at:?}"));
+        }
+        let down = spec.down as f32;
+        let from: Vec<[f32; 2]> = (asked.iter())
+            .map(|&at| pictures[0].inward(at).map(|v| v / down))
+            .collect();
+        tracks = spec.follow(maps, &from, pictures[0].grid.0, &pipe).await?;
+    }
+    let mut tracks = tracks.into_iter();
+
     let mut seen = Vec::new();
     for ((name, picture), (features, _)) in names.iter().zip(&pictures).zip(features) {
         let (gw, gh) = picture.grid;
@@ -456,7 +545,20 @@ async fn main(input: Input) -> Result<Output> {
         } else {
             String::new()
         };
-        seen.push(write(&head, picture, &map, &prefix, cameras.next())?);
+        let mut read = write(&head, picture, &map, &prefix, cameras.next())?;
+        let down = spec.tracks.as_ref().map_or(1, |spec| spec.down) as f32;
+        read.points = (tracks.next().into_iter().flatten())
+            .map(|place| {
+                let [x, y] = picture.outward(place.at.map(|v| v * down));
+                Point {
+                    x,
+                    y,
+                    visibility: place.visibility,
+                    confidence: place.confidence,
+                }
+            })
+            .collect();
+        seen.push(read);
     }
     pipe.close();
     Ok(match seen.len() {
@@ -521,5 +623,6 @@ fn write(
         nearer: head.nearer,
         range,
         camera,
+        points: Vec::new(),
     })
 }

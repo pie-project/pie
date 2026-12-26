@@ -26,3 +26,15 @@ camera that took it, world to camera (x right, y down, z forward), the world
 being the first picture's camera: `translation`, `rotation` a quaternion
 `[x, y, z, w]`, and `fov` the angles in radians, height then width, of the
 square the picture is padded to.
+
+It also follows points of the first picture through the others:
+
+```bash
+pie run depth --file a=left.jpg --file b=right.jpg -- --image "a;b" --points "120,80;300,95"
+```
+
+Each picture's `points` then say where they are, in its pixels and in the order
+given, with how likely each is seen there (`visibility`) and its place right
+(`confidence`), 0 to 1. A point may lie outside the picture. More points than
+one pass holds are followed in groups, and as the points of a pass inform one
+another, a group's places differ a little from those of all points at once.
