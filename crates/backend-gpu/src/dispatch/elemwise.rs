@@ -346,6 +346,16 @@ impl<B: GpuApi> Run<'_, B> {
                     named?;
                     return halved;
                 }
+                // A load's bind walk builds the form by halves as well, of
+                // rows another fire starts inside a word: behind an odd count
+                // of another class's, which the walk's own may never lay.
+                if let Some((side, 0)) = halves
+                    && ctx.binds_only()
+                    && !side.width.is_multiple_of(2)
+                    && (self.handles().get(side.buf)).is_some_and(|rows| rows.late())
+                {
+                    fires_halves(self, (side, 1))?;
+                }
                 if let Some(halved @ (_, 1)) = halves {
                     return fires_halves(self, halved);
                 }
