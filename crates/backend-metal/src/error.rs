@@ -558,6 +558,17 @@ impl From<poem_exec::Error> for Fault {
     }
 }
 
+impl From<poem_exec::fire::rows::Refused> for Fault {
+    fn from(refused: poem_exec::fire::rows::Refused) -> Fault {
+        use poem_exec::fire::rows::Refused;
+        match refused {
+            Refused::Positions { lane, stated, rows } => Fault::Positions { lane, stated, rows },
+            Refused::Misstated(why) => Fault::program("serve::prepare", why),
+            Refused::Held(fault) => fault.into(),
+        }
+    }
+}
+
 impl From<poem_exec::KernelError> for Fault {
     fn from(error: poem_exec::KernelError) -> Self {
         Self::Fire(poem_exec::Error::from(error))
