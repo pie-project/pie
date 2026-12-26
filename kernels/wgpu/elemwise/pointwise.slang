@@ -90,7 +90,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #elif defined(PIE_ADD_BIAS)
 
 // `out[r, c] += bias[c]`, a pair of columns a lane and a row a grid row. The
-// bias rides the row's element, or is bf16 under f32 rows (`PIE_BIAS_BF16`).
+// bias rides the row's element, or is bf16 under f32 rows (`PIE_BIAS_BF16`) or
+// f32 under bf16 ones (`PIE_BIAS_F32`): the sum is rounded once.
 
 [[vk::binding(0)]] RWStructuredBuffer<PIE_ACT> out_;
 #ifdef PIE_BIAS_BF16
@@ -98,6 +99,12 @@ void main(uint3 gid : SV_DispatchThreadID) {
 
 float2 bias_pair(uint c, bool both) {
     return float2(bf16_at(bias, c), both ? bf16_at(bias, c + 1u) : 0.0);
+}
+#elif defined(PIE_BIAS_F32)
+[[vk::binding(1)]] StructuredBuffer<float> bias;
+
+float2 bias_pair(uint c, bool both) {
+    return float2(bias[c], both ? bias[c + 1u] : 0.0);
 }
 #else
 [[vk::binding(1)]] StructuredBuffer<PIE_ACT> bias;
@@ -129,10 +136,16 @@ void main(uint3 gid : SV_DispatchThreadID) {
 
 // `out[r, c] += bias[c]` over bf16 rows of odd width, which start or end
 // mid-word: the rows read flat, a pair of values (of one row or of two) a
-// lane, each with its own column's bias.
+// lane, each with its own column's bias (f32 at `PIE_BIAS_F32`).
 
 [[vk::binding(0)]] RWStructuredBuffer<PIE_ACT> out_;
+#ifdef PIE_BIAS_F32
+[[vk::binding(1)]] StructuredBuffer<float> bias;
+#define PIE_BIAS_AT(c_) bias[c_]
+#else
 [[vk::binding(1)]] StructuredBuffer<PIE_ACT> bias;
+#define PIE_BIAS_AT(c_) bf16_at(bias, c_)
+#endif
 
 struct Params {
     uint rows;
@@ -151,7 +164,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     bool both = i + 1u < n;
     uint c = i % params.width;
     uint next = c + 1u < params.width ? c + 1u : 0u;
-    float2 add = float2(bf16_at(bias, c), bf16_at(bias, next));
+    float2 add = float2(PIE_BIAS_AT(c), PIE_BIAS_AT(next));
     pair_put(out_, i, both, pair_at(out_, i, both) + add);
 }
 
@@ -992,6 +1005,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate elemwise_pointwise_residual_add_f32 PIE_RESIDUAL_ADD=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_add_bias_bf16 PIE_ADD_BIAS=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_add_bias_halves_bf16 PIE_ADD_BIAS_HALVES=1 PIE_GROUP_X=256
+// pie:instantiate elemwise_pointwise_add_bias_bf16_f32 PIE_ADD_BIAS=1 PIE_GROUP_X=256 PIE_BIAS_F32=1
+// pie:instantiate elemwise_pointwise_add_bias_halves_bf16_f32 PIE_ADD_BIAS_HALVES=1 PIE_GROUP_X=256 PIE_BIAS_F32=1
 // pie:instantiate elemwise_pointwise_add_bias_f32 PIE_ADD_BIAS=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_add_bias_f32_bf16 PIE_ADD_BIAS=1 PIE_GROUP_X=256 PIE_ACT_F32=1 PIE_BIAS_BF16=1
 // pie:instantiate elemwise_pointwise_scale_bf16 PIE_SCALE=1 PIE_GROUP_X=256

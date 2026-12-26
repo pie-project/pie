@@ -104,6 +104,7 @@ pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor) -> Result<(), Error> {
     const OP: &str = "elemwise.add_bias";
     let entry = match (out.dtype, bias.dtype) {
         (Dtype::Bf16, Dtype::Bf16) => "elemwise_pointwise_add_bias_bf16",
+        (Dtype::Bf16, Dtype::F32) => "elemwise_pointwise_add_bias_bf16_f32",
         (Dtype::F32, Dtype::F32) => "elemwise_pointwise_add_bias_f32",
         (Dtype::F32, Dtype::Bf16) => "elemwise_pointwise_add_bias_f32_bf16",
         (row, bank) => return Err(refuse(OP, format!("a {bank:?} bias on a {row:?} row"))),
@@ -112,8 +113,12 @@ pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor) -> Result<(), Error> {
     // A bf16 row of odd width starts or ends mid-word: the rows land flat.
     if out.dtype == Dtype::Bf16 && !width.is_multiple_of(2) {
         let (_, grid) = flat(OP, out)?;
+        let entry = match bias.dtype {
+            Dtype::F32 => "elemwise_pointwise_add_bias_halves_bf16_f32",
+            _ => "elemwise_pointwise_add_bias_halves_bf16",
+        };
         return ctx.fire(
-            Fire::at(POINTWISE, "elemwise_pointwise_add_bias_halves_bf16").apply(grid),
+            Fire::at(POINTWISE, entry).apply(grid),
             &[out.arg_mut(), bias.arg(), rows.arg(), width.arg()],
         );
     }
