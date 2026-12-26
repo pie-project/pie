@@ -841,6 +841,62 @@ pub fn voxel_inputs(trace: &Trace) -> Vec<Seat> {
     inputs
 }
 
+/// The rows a voxel input's rectangle holds: the widest of the classes that
+/// read it (`readers`, each class's voxel rows in `class_rows`), no more
+/// than `most`. A fire carries no more rows than the least of its lanes'
+/// classes, and an input is fed by a lane of a class reading it, so no fire
+/// feeding it carries more. `most` where a class reading it states none, or
+/// no class reads it (a channel may still feed it).
+#[must_use]
+pub fn reader_rows(
+    readers: impl IntoIterator<Item = usize>,
+    class_rows: &[Option<u64>],
+    most: u64,
+) -> u64 {
+    (readers.into_iter())
+        .map(|class| class_rows.get(class).copied().flatten())
+        .try_fold(0, |widest, rows| Some(rows?.max(widest)))
+        .filter(|&widest| widest > 0)
+        .map_or(most, |widest| widest.min(most))
+}
+
+/// A voxel input as a store lays it: its seat, and the rows its rectangle
+/// holds ([`reader_rows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoxelRows {
+    pub input: Seat,
+    pub rows: u64,
+}
+
+impl VoxelRows {
+    /// The bytes of its rows, each at its own width and element.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.rows.saturating_mul(self.input.row_bytes())
+    }
+}
+
+/// Each voxel input the plan reads, by id, at the rows of the classes
+/// reading it (`feeds`, [`Feeds::of`] the same plan).
+#[must_use]
+pub fn voxel_rows(trace: &Trace, compiled: &CompiledModel, feeds: &Feeds) -> Vec<VoxelRows> {
+    let class_rows: Vec<Option<u64>> = (lane_classes(trace, compiled, &[]).classes.iter())
+        .map(|class| class.voxel_rows)
+        .collect();
+    (voxel_inputs(trace).into_iter())
+        .map(|input| {
+            // (one entry a reading: it is read by all of theirs)
+            let readers = (feeds.inputs.iter())
+                .filter(|(seat, _)| seat.id == input.id)
+                .flat_map(|(_, readers)| readers.iter());
+            VoxelRows {
+                input,
+                rows: reader_rows(readers, &class_rows, u64::from(compiled.max_voxels)),
+            }
+        })
+        .collect()
+}
+
 /// A host payload of `voxels` voxels for the voxel input `id`, laid at that
 /// input's element, with the input.
 ///

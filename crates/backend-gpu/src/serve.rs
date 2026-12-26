@@ -1318,6 +1318,17 @@ pub struct PixelSpans {
     pub spans: Vec<(u64, u32)>,
 }
 
+/// A pixel plane a fire wrote, read back ([`Shell::fire_planes`]).
+#[derive(Clone, Debug)]
+pub struct PlaneRead {
+    pub output: String,
+    /// The plane's values, as f32 (widened where it lands bf16).
+    pub values: Vec<f32>,
+    /// Each lane's values of it, by the lane's place in the fire's lanes:
+    /// none where its class writes no row of the plane.
+    pub lanes: Vec<std::ops::Range<usize>>,
+}
+
 /// An evacuation staged and not committed ([`Shell::stage_evacuation`]):
 /// its copies in a frame not yet submitted, the chunk table it replaced,
 /// and the weight caches' entries under the new one.
@@ -1810,24 +1821,6 @@ impl<B: Serve> Shell<B> {
                 budgets.voxels = Some(ladder.at(most));
             }
         }
-        // A fire's voxel inputs are staged in its inputs store, which one
-        // binding holds and 32-bit words address: a ceiling stated past them
-        // is refused by name (one fitted to memory stops where the store
-        // does, once the store is laid).
-        if stated > 0 {
-            let seats = poem_exec::feeds::voxel_inputs(&boot.trace);
-            let row_bytes = (seats.iter())
-                .map(poem_exec::feeds::Seat::row_bytes)
-                .max()
-                .unwrap_or(0)
-                .max(1);
-            let inputs = (seats.len() as u64).max(1);
-            if let Some(refused) =
-                crate::inputs::voxel_ceiling_refusal(stated, row_bytes, inputs, device.max_buffer())
-            {
-                return Err(refused);
-            }
-        }
         if boot.slots == 0 {
             boot.slots = poem_compiler::fit_frame_slots(
                 &boot.trace,
@@ -2048,7 +2041,6 @@ impl<B: Serve> Shell<B> {
             .max()
             .unwrap_or(0)
             .max(1);
-        let voxel_inputs_n = (voxel_inputs.len() as u64).max(1);
         let voxel_token_grid = (boot.trace.values.iter()).any(|decl| {
             matches!(
                 decl.def,
@@ -2060,7 +2052,6 @@ impl<B: Serve> Shell<B> {
                 rows: u64::from(ladder.max_voxels),
                 clips: u64::from(ladder.max_clips),
                 row_bytes: voxel_row_bytes,
-                inputs: voxel_inputs_n,
                 token_grid: voxel_token_grid,
             })
         };
@@ -2080,7 +2071,8 @@ impl<B: Serve> Shell<B> {
                           compiled: &CompiledModel,
                           feeds: &poem_exec::feeds::Feeds,
                           capture: bool,
-                          voxel_seat: Option<crate::inputs::VoxelSeat>| {
+                          voxel_seat: Option<crate::inputs::VoxelSeat>,
+                          voxel_rows: &[poem_exec::feeds::VoxelRows]| {
             crate::inputs::Laid::lay(
                 budget,
                 asked,
@@ -2093,6 +2085,7 @@ impl<B: Serve> Shell<B> {
                 &feeds.seats(),
                 feeds.selections.len(),
                 voxel_seat,
+                voxel_rows,
                 rows.pieces,
                 capture,
                 rows.rs.as_ref().map(|rs| rs.tokens),
@@ -2505,6 +2498,21 @@ impl<B: Serve> Shell<B> {
             // come out of what the device leaves the pool.
             let pixel_bytes = pixel_seats(pixels.iter().map(|plane| plane.4)).1;
             let feeds = poem_exec::feeds::Feeds::of(&boot.trace, &compiled);
+            // Each voxel input at the rows of the classes reading it.
+            let voxel_rows = poem_exec::feeds::voxel_rows(&boot.trace, &compiled, &feeds);
+            // A fire's voxel inputs are staged in its inputs store, which one
+            // binding holds and 32-bit words address: a ceiling stated past
+            // them is refused by name (one fitted to memory stops where the
+            // store does).
+            if !fitted_to_memory
+                && let Some(refused) = crate::inputs::voxel_ceiling_refusal(
+                    budgets.max_voxels(),
+                    &voxel_rows,
+                    device.max_buffer(),
+                )
+            {
+                return Err(refused);
+            }
             let reserved = |tokens: u32| {
                 let cut = crate::arena::bounded_budget(&budgets.tokens, tokens);
                 let seat = readout_seat(&readouts, &cut, budgets.max_voxels(), span.capture());
@@ -2516,6 +2524,7 @@ impl<B: Serve> Shell<B> {
                     &feeds,
                     span.capture().is_some(),
                     voxel_seat,
+                    &voxel_rows,
                 )
                 .map_or(u64::MAX, |laid| laid.bytes());
                 (seat, store)
@@ -3271,6 +3280,7 @@ impl<B: Serve> Shell<B> {
             &feeds,
             span.capture().is_some(),
             voxel_seat,
+            &poem_exec::feeds::voxel_rows(&boot.trace, &compiled, &feeds),
         )?;
         let inputs = (0..arms)
             .map(|_| Inputs::reserve(&device, laid.clone()))
@@ -6571,6 +6581,17 @@ impl<B: Serve> Shell<B> {
         lanes: &[Seated<'_, B>],
         clips: &[Clips<'_>],
     ) -> Result<Vec<f32>> {
+        let planes = self.fire_planes(lanes, clips)?;
+        Ok((planes.into_iter().next()).map_or_else(Vec::new, |plane| plane.values))
+    }
+
+    /// [`Shell::fire_voxels`], every pixel plane the fire wrote, each with
+    /// its lanes' rows: a fire of several classes' lanes writes several.
+    pub fn fire_planes(
+        &mut self,
+        lanes: &[Seated<'_, B>],
+        clips: &[Clips<'_>],
+    ) -> Result<Vec<PlaneRead>> {
         use engine::frame::Shell as FrameShell;
         let prepared = FrameShell::prepare(
             self,
@@ -6588,41 +6609,53 @@ impl<B: Serve> Shell<B> {
         )?;
         let enqueued = FrameShell::enqueue(self, prepared)?;
         let landed = FrameShell::settle(self, enqueued)?;
-        let plane = self
-            .inflight
-            .iter()
+        let planes: Vec<_> = (self.inflight.iter())
             .find(|f| f.seq == landed.seq)
-            .and_then(|flight| {
-                let first = flight.pixels.first()?;
-                let plane = &self.pixels[first.plane];
-                Some((
-                    self.pixel_out[flight.arm].clone(),
-                    plane.at,
-                    first.values,
-                    plane.dtype,
-                ))
-            });
+            .map(|flight| {
+                (flight.pixels.iter())
+                    .map(|wrote| {
+                        let plane = &self.pixels[wrote.plane];
+                        let lanes = (wrote.spans.iter())
+                            .map(|&(at, count)| {
+                                let first = at.saturating_sub(plane.at) / elem(plane.dtype);
+                                first as usize..first as usize + count as usize
+                            })
+                            .collect();
+                        (
+                            plane.output.clone(),
+                            self.pixel_out[flight.arm].clone(),
+                            plane.at,
+                            wrote.values,
+                            plane.dtype,
+                            lanes,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         self.harvest_through(landed.seq)?;
-        // The pixel plane is this fire's answer: nobody asks for its rows.
+        // The pixel planes are this fire's answer: nobody asks for its rows.
         self.landed.remove(&landed.seq);
-        let Some((seat, at, count, dtype)) = plane else {
-            return Ok(Vec::new());
-        };
-        let mut raw = vec![0u8; count as usize * elem(dtype) as usize];
-        seat.read(at, &mut raw)?;
-        Ok(if dtype == Dtype::F32 {
-            raw.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|word| f32::from_le_bytes(*word))
-                .collect()
-        } else {
-            raw.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| bf16(u16::from_le_bytes(*pair)))
-                .collect()
-        })
+        (planes.into_iter())
+            .map(|(output, seat, at, count, dtype, lanes)| {
+                let mut raw = vec![0u8; count as usize * elem(dtype) as usize];
+                seat.read(at, &mut raw)?;
+                let values = if dtype == Dtype::F32 {
+                    (raw.as_chunks::<4>().0.iter())
+                        .map(|word| f32::from_le_bytes(*word))
+                        .collect()
+                } else {
+                    (raw.as_chunks::<2>().0.iter())
+                        .map(|pair| bf16(u16::from_le_bytes(*pair)))
+                        .collect()
+                };
+                Ok(PlaneRead {
+                    output,
+                    values,
+                    lanes,
+                })
+            })
+            .collect()
     }
 
     #[must_use]

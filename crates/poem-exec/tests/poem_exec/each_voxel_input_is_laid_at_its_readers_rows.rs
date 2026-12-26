@@ -1,0 +1,50 @@
+//! A store lays each voxel input at the rows of the classes reading it: a
+//! class whose values grow far past its input carries few of its rows,
+//! whatever rows another class's input takes of the same ceiling.
+
+use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
+use poem_exec::feeds::{Feeds, reader_rows, voxel_rows};
+
+/// VGGT's picture is 518 x 518 pixels of 3, its heads' features 37 x 37
+/// patches of 8,192: at the picture's rows the heads' input lies at the rows
+/// of the head growing a patch least (the tracker's, to 8 x 8 cells; the
+/// others' to its 14 x 14 pixels), never at the picture's.
+#[test]
+fn vggt_s_features_lie_at_the_patches_of_its_pixels() {
+    let (weights, kv) = (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16);
+    let trace = poem_compiler::catalog::trace_of("vggt", weights, kv, poem_ir::Platform::Vulkan);
+    let pixels = 518 * 518;
+    let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(pixels, 1));
+    let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default())
+        .unwrap_or_else(|why| panic!("`vggt` compiles: {why}"));
+    let laid: Vec<(&str, u32, u64)> =
+        (voxel_rows(&trace, &compiled, &Feeds::of(&trace, &compiled)).iter())
+            .map(|at| {
+                let name = trace.inputs[at.input.id as usize].name.as_str();
+                (name, at.input.width, at.rows)
+            })
+            .filter(|(name, ..)| ["pixels", "pyramid"].contains(name))
+            .collect();
+    assert_eq!(
+        laid,
+        [
+            ("pixels", 3, u64::from(pixels)),
+            ("pyramid", 8192, u64::from(pixels) / 64),
+        ]
+    );
+}
+
+#[test]
+fn an_input_holds_its_widest_reader_s_rows() {
+    let classes = [Some(64), Some(8), None];
+    assert_eq!(reader_rows([1], &classes, 64), 8);
+    assert_eq!(reader_rows([0, 1], &classes, 64), 64);
+    assert_eq!(
+        reader_rows([0], &classes, 32),
+        32,
+        "no more than the store's"
+    );
+    // a class stating none, or an input no class reads: the store's rows
+    assert_eq!(reader_rows([1, 2], &classes, 64), 64);
+    assert_eq!(reader_rows([], &classes, 64), 64);
+}

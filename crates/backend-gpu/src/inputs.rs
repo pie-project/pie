@@ -1,6 +1,7 @@
 #![allow(unsafe_code)]
 use crate::kernels_slang::Tensor;
 use poem_compiler::Budget;
+use poem_exec::feeds::VoxelRows;
 use poem_ir::Dtype;
 
 use crate::backend::{Buffer as _, GpuApi};
@@ -32,24 +33,20 @@ pub fn voxel_store_limit(binding: u64) -> (u64, &'static str) {
 }
 
 /// The refusal of a voxel ceiling a load states (`rows`) whose payload
-/// (each of `inputs` inputs `rows` rows of `row_bytes`) is past
+/// (each of `inputs` at the rows of the classes reading it) is past
 /// [`voxel_store_limit`]: by name, with the bytes it asks and the limit.
+/// The rows it may state are its own scaled to the limit: each input's grow
+/// with the ceiling.
 #[must_use]
-pub fn voxel_ceiling_refusal(
-    rows: u32,
-    row_bytes: u64,
-    inputs: u64,
-    binding: u64,
-) -> Option<Fault> {
+pub fn voxel_ceiling_refusal(rows: u32, inputs: &[VoxelRows], binding: u64) -> Option<Fault> {
     let (limit, what) = voxel_store_limit(binding);
-    let asked = u64::from(rows) * row_bytes.max(1) * inputs.max(1);
+    let asked = (inputs.iter().map(VoxelRows::bytes)).fold(0, u64::saturating_add);
     (asked > limit).then(|| {
         Fault::Residency(format!(
-            "the voxel ceiling this load states, {rows} rows of {} voxel input(s) of {row_bytes} \
-             bytes a row, stages {asked} bytes a fire, past {what}: {limit} bytes; state a \
-             ceiling of at most {} rows",
-            inputs.max(1),
-            limit / (row_bytes.max(1) * inputs.max(1))
+            "the voxel ceiling this load states, {rows} rows of {} voxel input(s), stages \
+             {asked} bytes a fire, past {what}: {limit} bytes; state a ceiling of at most {} rows",
+            inputs.len(),
+            u128::from(rows) * u128::from(limit) / u128::from(asked)
         ))
     })
 }
@@ -305,21 +302,19 @@ pub struct PatchSeat {
 pub struct VoxelSeat {
     pub rows: u64,
     pub clips: u64,
-    /// The widest voxel input row, in bytes: each input is staged at its
-    /// own width and element.
+    /// The widest voxel input row, in bytes: what a naming lane of a class
+    /// reading no voxel input lays. The store lays each input at its own.
     pub row_bytes: u64,
-    /// The voxel inputs the plan reads: each its own rectangle of `rows`
-    /// rows, in the order of their ids.
-    pub inputs: u64,
     /// Whether a class reads a token grid: each clip then lays one.
     pub token_grid: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct VoxelAt {
-    /// The first input's rectangle; the next lie a `stride` apart.
-    payload: u64,
-    stride: u64,
+    /// Each voxel input's rectangle, in the order of their ids, and its
+    /// first byte: as many rows as the classes reading it carry, at its own
+    /// width and element.
+    payloads: Vec<(VoxelRows, u64)>,
     grid: u64,
     token_grid: u64,
     slots: u64,
@@ -747,6 +742,7 @@ impl Laid {
         seats: &[Seat],
         selections: usize,
         voxel: Option<VoxelSeat>,
+        voxel_rows: &[VoxelRows],
         pieces: u32,
         capture: bool,
         rs_page_tokens: Option<u32>,
@@ -860,15 +856,9 @@ impl Laid {
             })
             .collect();
         let voxels = voxel.map(|seat| VoxelAt {
-            payload: {
-                let region = seat.rows * seat.row_bytes;
-                let first = take(region);
-                for _ in 1..seat.inputs {
-                    take(region);
-                }
-                first
-            },
-            stride: (seat.rows * seat.row_bytes).next_multiple_of(ALIGN),
+            payloads: (voxel_rows.iter())
+                .map(|&input| (input, take(input.bytes())))
+                .collect(),
             grid: take(seat.clips * 4 * 4),
             token_grid: if seat.token_grid {
                 take(seat.clips * 4 * 4)
@@ -1123,9 +1113,8 @@ impl<B: GpuApi> Inputs<B> {
     /// Where the voxel input at `index` of the seat's order lies.
     #[must_use]
     pub fn voxel_payload(&self, index: usize) -> Option<(&B::Buffer, u64)> {
-        (self.laid.voxels)
-            .filter(|at| (index as u64) < at.seat.inputs)
-            .map(|at| (&self.store, at.payload + index as u64 * at.stride))
+        let (_, first) = self.laid.voxels.as_ref()?.payloads.get(index)?;
+        Some((&self.store, *first))
     }
 
     pub fn write_input(&mut self, at: u64, bytes: &[u8]) -> Result<()> {
@@ -1677,7 +1666,7 @@ impl<B: GpuApi> Inputs<B> {
             ));
         }
 
-        let voxels = match (fire.voxels, self.laid.voxels) {
+        let voxels = match (fire.voxels, &self.laid.voxels) {
             (None, _) => None,
             (Some(_), None) => {
                 return Err(Fault::Ceiling {
@@ -1692,17 +1681,9 @@ impl<B: GpuApi> Inputs<B> {
                 for (what, have, ceiling) in [
                     ("voxel clips", clips, seat.clips),
                     (
-                        "voxel payload bytes",
-                        (staged.payloads.iter())
-                            .map(|payload| payload.len() as u64)
-                            .max()
-                            .unwrap_or(0),
-                        seat.rows * seat.row_bytes,
-                    ),
-                    (
                         "voxel inputs",
                         staged.inputs.len().max(staged.payloads.len()) as u64,
-                        seat.inputs,
+                        at.payloads.len() as u64,
                     ),
                     (
                         "voxel token grid",
@@ -1723,6 +1704,17 @@ impl<B: GpuApi> Inputs<B> {
                         });
                     }
                 }
+                // (each input's own rectangle, before any is written: the
+                // next one's rows lie right past it)
+                for (payload, (input, _)) in staged.payloads.iter().zip(&at.payloads) {
+                    if payload.len() as u64 > input.bytes() {
+                        return Err(Fault::Ceiling {
+                            what: "voxel payload bytes of an input, at the rows its classes read",
+                            need: payload.len() as u64,
+                            have: input.bytes(),
+                        });
+                    }
+                }
                 self.store.write(at.grid, bytes_of(staged.grid))?;
                 self.store.write(at.slots, bytes_of(staged.slots))?;
                 if !staged.token_grid.is_empty() {
@@ -1730,8 +1722,9 @@ impl<B: GpuApi> Inputs<B> {
                         .write(at.token_grid, bytes_of(staged.token_grid))?;
                 }
                 let mut payloads = Vec::with_capacity(staged.inputs.len());
-                for (k, &id) in staged.inputs.iter().enumerate() {
-                    let first = at.payload + k as u64 * at.stride;
+                for (k, (&id, &(input, first))) in
+                    staged.inputs.iter().zip(&at.payloads).enumerate()
+                {
                     if let Some(payload) = staged.payloads.get(k).filter(|p| !p.is_empty()) {
                         self.store.write(first, payload)?;
                     }
@@ -1739,10 +1732,10 @@ impl<B: GpuApi> Inputs<B> {
                         id,
                         Tensor::new(
                             handles.bind(&self.store, first, self.laid.room(first)?)?,
-                            count("voxel rows", seat.rows)?,
+                            count("voxel rows", input.rows)?,
                             // Its bytes: the input reads them at its own
                             // width and element.
-                            count("voxel row bytes", seat.row_bytes)?,
+                            count("voxel row bytes", input.input.row_bytes())?,
                             Dtype::U8,
                         ),
                     ));
@@ -2111,6 +2104,24 @@ mod tests {
 
     /// [`laid`] for fires of `tokens` tokens: a token rung of the load.
     fn laid_at(tokens: u32, rows: u64) -> Result<Laid> {
+        laid_of(tokens, &[of_width(0, 32, rows)])
+    }
+
+    /// A voxel input of `rows` rows, `width` f32 each.
+    fn of_width(id: u32, width: u32, rows: u64) -> VoxelRows {
+        VoxelRows {
+            input: poem_exec::feeds::Seat {
+                id,
+                axis: poem_ir::InputAxis::Voxel,
+                width,
+                dtype: Dtype::F32,
+            },
+            rows,
+        }
+    }
+
+    /// [`laid_at`] of the voxel inputs `voxels`.
+    fn laid_of(tokens: u32, voxels: &[VoxelRows]) -> Result<Laid> {
         Laid::lay(
             &Budget::new(4, tokens),
             Paging {
@@ -2129,12 +2140,12 @@ mod tests {
             &[],
             0,
             Some(VoxelSeat {
-                rows,
+                rows: voxels.iter().map(|input| input.rows).max().unwrap_or(1),
                 clips: 1,
                 row_bytes: 128,
-                inputs: 1,
                 token_grid: false,
             }),
+            voxels,
             1,
             false,
             None,
@@ -2176,6 +2187,30 @@ mod tests {
             of: None,
         });
         assert_eq!(super::stated_voxels(&trace, &plan, 256), None);
+    }
+
+    /// Each voxel input's rectangle is its own rows at its own width: a
+    /// narrow input of many rows (a picture's pixels) beside a wide one of
+    /// few (its patches' features) takes the bytes of both, not the widest
+    /// row at the most rows of each.
+    #[test]
+    fn a_long_narrow_voxel_input_and_a_short_wide_one_each_lie_at_their_own_rows() {
+        let (pixels, features) = (of_width(0, 3, 268_324), of_width(1, 4096, 1369));
+        assert_eq!((pixels.bytes(), features.bytes()), (3_219_888, 22_429_696));
+        let none = laid_of(256, &[]).expect("no voxel input");
+        let both = laid_of(256, &[pixels, features]).expect("both lie in one store");
+        assert_eq!(
+            both.bytes() - none.bytes(),
+            pixels.bytes().next_multiple_of(ALIGN) + features.bytes().next_multiple_of(ALIGN)
+        );
+        let at = both.voxels.as_ref().expect("a voxel seat");
+        for &(input, first) in &at.payloads {
+            assert_eq!(both.room(first).expect("its room"), input.bytes());
+        }
+        assert_eq!(
+            at.payloads[1].1 - at.payloads[0].1,
+            pixels.bytes().next_multiple_of(ALIGN)
+        );
     }
 
     /// Runs a [`VoxelSearch`] from `fitted` rows whose least rung reserves
@@ -2311,7 +2346,9 @@ mod tests {
         assert!(why.contains("32-bit word"), "{why}");
 
         let stated = u32::try_from(rows).unwrap();
-        let Some(Fault::Residency(why)) = voxel_ceiling_refusal(stated, 128, 1, u64::MAX) else {
+        let Some(Fault::Residency(why)) =
+            voxel_ceiling_refusal(stated, &[of_width(0, 32, rows)], u64::MAX)
+        else {
             panic!("a stated ceiling past the store's words is refused");
         };
         assert!(why.contains(&format!("{stated} rows")), "{why}");
@@ -2320,7 +2357,7 @@ mod tests {
             why.contains(&format!("at most {} rows", WORD_BYTES / 128)),
             "{why}"
         );
-        assert!(voxel_ceiling_refusal(4096, 128, 1, u64::MAX).is_none());
+        assert!(voxel_ceiling_refusal(4096, &[of_width(0, 32, 4096)], u64::MAX).is_none());
         assert_eq!(
             voxel_store_limit(u64::MAX).1,
             "the inputs store's 32-bit word offsets"
