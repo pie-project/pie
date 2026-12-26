@@ -103,7 +103,7 @@ fn a_gate_scales_a_rows_relative_bias() {
             }
         }
     }
-    let worst = testing::worst(&got, &want);
+    let worst = testing::worst(got, &want);
     // (bf16 rows: the attention's output rounds)
     assert!(worst < 1e-2, "max |delta| {worst}");
 }

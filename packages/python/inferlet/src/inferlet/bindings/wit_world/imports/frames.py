@@ -90,12 +90,13 @@ class ImageFormat(Enum):
 
 class Filter(Enum):
     """
-    How `resize` resamples. Every filter but `bilinear-no-antialias` is
+    How `resize` resamples. Every filter but the `-no-antialias` ones is
     Pillow's to the byte: its weights over every source pixel a target one
     covers (so a shrunk picture is antialiased), held to 22 bits, a pass
     across and then one down, each rounded to bytes.
     `bilinear-no-antialias` reads the four source pixels about a target
-    one's center however many it covers (torch's bilinear `interpolate`).
+    one's center however many it covers (torch's bilinear `interpolate`),
+    and `bicubic-no-antialias` the sixteen (OpenCV's `INTER_CUBIC`).
     """
     BOX = 0
     BILINEAR = 1
@@ -103,6 +104,7 @@ class Filter(Enum):
     BICUBIC = 3
     LANCZOS = 4
     BILINEAR_NO_ANTIALIAS = 5
+    BICUBIC_NO_ANTIALIAS = 6
 
 class MirrorEdge(Enum):
     """

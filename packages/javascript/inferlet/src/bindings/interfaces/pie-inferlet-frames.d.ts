@@ -48,12 +48,13 @@ export type Channel = import('./pie-inferlet-channel.js').Channel;
  */
 export type ImageFormat = "png" | "jpeg" | "webp" | "raw-rgb8" | "y4m" | "mp4-h264";
 /**
- * How `resize` resamples. Every filter but `bilinear-no-antialias` is
+ * How `resize` resamples. Every filter but the `-no-antialias` ones is
  * Pillow's to the byte: its weights over every source pixel a target one
  * covers (so a shrunk picture is antialiased), held to 22 bits, a pass
  * across and then one down, each rounded to bytes.
  * `bilinear-no-antialias` reads the four source pixels about a target
- * one's center however many it covers (torch's bilinear `interpolate`).
+ * one's center however many it covers (torch's bilinear `interpolate`),
+ * and `bicubic-no-antialias` the sixteen (OpenCV's `INTER_CUBIC`).
  * # Variants
  * 
  * ## `"box"`
@@ -67,8 +68,10 @@ export type ImageFormat = "png" | "jpeg" | "webp" | "raw-rgb8" | "y4m" | "mp4-h2
  * ## `"lanczos"`
  * 
  * ## `"bilinear-no-antialias"`
+ * 
+ * ## `"bicubic-no-antialias"`
  */
-export type Filter = "box" | "bilinear" | "hamming" | "bicubic" | "lanczos" | "bilinear-no-antialias";
+export type Filter = "box" | "bilinear" | "hamming" | "bicubic" | "lanczos" | "bilinear-no-antialias" | "bicubic-no-antialias";
 /**
  * How `mirror` reads a picture past its edge: `reflect` about the edge
  * pixel (`d c b | a b c d | c b a`), `symmetric` about the edge

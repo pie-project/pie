@@ -124,7 +124,7 @@ fn same(got: &[f32], want: &[f32], what: &str) {
     let differ = (got.iter().zip(want))
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
-    let worst = testing::worst(&got, want);
+    let worst = testing::worst(got, want);
     assert_eq!(
         differ, 0,
         "{what}: {differ} logits differ, worst by {worst} over a spread of {spread}"

@@ -144,7 +144,7 @@ fn a_windowed_attention_pools_its_queries() {
             want.len(),
             "pool {pool}: each clip's rows, cropped"
         );
-        let worst = testing::worst(&got, &want);
+        let worst = testing::worst(got, &want);
         // (bf16 rows: the attention's output rounds)
         assert!(worst < 1e-2, "pool {pool}: max |delta| {worst}");
     }

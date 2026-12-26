@@ -121,7 +121,8 @@ class Frames:
 
     def resize(self, width: int, height: int, filter: Filter) -> "Frames":
         """Every frame resampled to ``width`` x ``height`` by ``filter``, as
-        Pillow resamples (``BILINEAR_NO_ANTIALIAS``: torch's bilinear)."""
+        Pillow resamples (``BILINEAR_NO_ANTIALIAS``: torch's bilinear;
+        ``BICUBIC_NO_ANTIALIAS``: OpenCV's cubic)."""
         return Frames(_call("resize", self._inner.resize, width, height, filter))
 
     def crop(
