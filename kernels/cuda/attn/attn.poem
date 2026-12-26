@@ -3444,7 +3444,7 @@ def _mla_paged(call, dev):
         return plan(passes = [p1, p2], scratch_bytes = part_o_bytes + part_lse_bytes)
 
     # Path 2: SM80+ MMA (16 heads/CTA, BF16 or FP8)
-    if window == 0 and (not has_sel or top_k > 0) and kv_lora_rank == 512 and (rope_dim == 64 or rope_dim == 0) and heads % 16 == 0:
+    if (not has_sel or top_k > 0) and kv_lora_rank == 512 and (rope_dim == 64 or rope_dim == 0) and heads % 16 == 0:
         blocks = heads // 16
         splits = min(max(sms // max(blocks * o_rows, 1), 1), 32)
         if has_sel:
@@ -3487,6 +3487,7 @@ def _mla_paged(call, dev):
                 u64_val(kpe_stride),
                 f32_val(sm_scale),
                 causal_u,
+                i32_val(window),
                 WINDOW,
             ],
         )
@@ -3509,7 +3510,7 @@ def _mla_paged(call, dev):
         )
         return plan(passes = [p1, p2], scratch_bytes = part_o_bytes + part_lse_bytes)
 
-    # Path 3: Naive BF16 paged MLA (any window or non-512 rank)
+    # Path 3: Naive BF16 paged MLA (a rank, rope or head count the others do not take)
     if fp8 or kv_lora_rank % 32 != 0 or kv_lora_rank > 1024 or rope_dim % 32 != 0 or rope_dim > 128:
         return None
     g = 8

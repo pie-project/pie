@@ -43,7 +43,7 @@ struct Params {
     // The key CSR is the query's (self-attention): `kv_segments` is a stand-in.
     int self_kv;
 };
-PIE_PARAMS(PIE_PARAMS_AT, Params, params);
+PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 
 // Boundary `i` of the key CSR.
 int kv_seg(uint i) {
@@ -59,11 +59,11 @@ groupshared int tile_lo;
 groupshared int tile_hi;
 
 int segment_of(int row) {
-    if (row < segments[0] || row >= segments[uint(params.num_segments)]) {
+    if (row < segments[0] || row >= segments[uint(PIE_FIRE(num_segments))]) {
         return -1;
     }
     int lo = 0;
-    int hi = params.num_segments - 1;
+    int hi = PIE_FIRE(num_segments) - 1;
     while (lo < hi) {
         int mid = (lo + hi + 1) >> 1;
         if (segments[uint(mid)] <= row) {

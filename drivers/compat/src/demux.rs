@@ -38,20 +38,34 @@ pub trait Read {
     }
 }
 
-/// `guide` as a choice holds it: a grammar that holds from the first token
-/// (a forced call, a JSON `response_format`) under a cue that opened a
-/// thinking block, which `close` ends, is held once the block closes, for
-/// the model reasons first (as vLLM holds a guided answer past the
-/// reasoning). A structural tag waits for its own triggers, and a prompt
-/// whose cue opened no block is held from the first token.
-pub fn past_thinking(req: &ChatRequest, guide: Option<Guide>, close: Option<u32>) -> Option<Guide> {
-    let whole = req.forces_tool_call()
+/// Whether an answer reasons before it answers: the cue opened a thinking
+/// block (`opened`), or the model opens its own whatever a request asks
+/// (`always`). A raw prompt's marks are its text.
+#[must_use]
+pub fn reasons_first(req: &ChatRequest, opened: bool, always: bool) -> bool {
+    opened || (always && req.raw_prompt.is_none() && req.prompt_tokens.is_none())
+}
+
+/// Whether `req`'s grammar holds an answer from its first token: a forced
+/// call's, a JSON `response_format`'s. A structural tag waits for its
+/// triggers.
+#[must_use]
+pub fn held_whole(req: &ChatRequest) -> bool {
+    req.forces_tool_call()
         || matches!(
             req.response_format,
             ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
-        );
+        )
+}
+
+/// `guide` as a choice holds it: a grammar that holds from the first token
+/// ([`held_whole`]), over an answer that reasons first ([`reasons_first`]) in
+/// a thinking block `close` ends, is held once the block closes (as vLLM
+/// holds a guided answer past the reasoning). Any other holds from the first
+/// token.
+pub fn past_thinking(req: &ChatRequest, guide: Option<Guide>, close: Option<u32>) -> Option<Guide> {
     match close {
-        Some(close) if whole => guide.map(|guide| guide.past(close)),
+        Some(close) if held_whole(req) => guide.map(|guide| guide.past(close)),
         _ => guide,
     }
 }
@@ -161,5 +175,53 @@ impl<D: Unnamed, F: Fn(String, String) -> Vec<(String, String)>> Read for Named<
 
     fn reasoning(&mut self) -> String {
         self.demux.reasoning()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use inferlet::guide::Hold;
+
+    use super::*;
+    use crate::{Message, Role};
+
+    /// Holds an answer to token 0.
+    struct Zero;
+
+    impl Hold for Zero {
+        fn mask(&self) -> Vec<u32> {
+            vec![1]
+        }
+
+        fn accept(&mut self, token: u32) -> Result<(), String> {
+            (token == 0).then_some(()).ok_or_else(|| "held".into())
+        }
+
+        fn ended(&self) -> bool {
+            false
+        }
+    }
+
+    /// A JSON answer of a model that opens its block itself is free until the
+    /// block closes; a completion's is held from its first token.
+    #[test]
+    fn a_document_is_held_past_the_block_a_model_always_opens() {
+        const CLOSE: u32 = 7;
+        let guide = |req: &ChatRequest| {
+            let close = reasons_first(req, false, true).then_some(CLOSE);
+            past_thinking(req, Some(Guide::by(Zero)), close).unwrap()
+        };
+        let mut chat = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+        chat.response_format = ResponseFormat::JsonObject;
+        let mut held = guide(&chat);
+        assert!(held.mask().is_empty());
+        held.accept(5).unwrap();
+        held.accept(CLOSE).unwrap();
+        assert_eq!(held.mask(), [1]);
+        assert!(held.accept(5).is_err());
+        let mut raw = ChatRequest::new(Vec::new());
+        raw.raw_prompt = Some("hi".into());
+        raw.response_format = ResponseFormat::JsonObject;
+        assert_eq!(guide(&raw).mask(), [1]);
     }
 }

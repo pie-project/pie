@@ -2,6 +2,7 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
+load("../models/t5.poem", "config")
 load("./lib/codec.poem", "read_tensor", "read_weight", "told")
 
 def read_hf(b, s):
@@ -57,11 +58,14 @@ def read_hf(b, s):
         read_weight(b, s.decoder.lm_head, "shared.weight")
 
 def checkpoints(b, s, m):
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = {"layer_norm_epsilon": c.eps}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: (
                 has("shared.weight") and
                 has("encoder.block.0.layer.0.SelfAttention.q.weight") and

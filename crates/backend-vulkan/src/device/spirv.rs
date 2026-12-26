@@ -42,6 +42,10 @@ pub struct Declared {
 
     pub writable: Vec<bool>,
 
+    /// The bytes of an element of each binding's array: what a view's first
+    /// byte is a multiple of (0 where the binding is no array).
+    pub stride: Vec<u32>,
+
     pub push_bytes: u32,
 
     /// The fire block's uniform (`PIE_PARAMS_FIRED`), where the module reads
@@ -261,6 +265,7 @@ pub fn declared(words: &[u32]) -> Result<Declared, Malformed> {
     let bindings = highest.map_or(0, |h| h + 1);
     let mut used = vec![false; bindings as usize];
     let mut writable = vec![false; bindings as usize];
+    let mut stride = vec![0; bindings as usize];
     let mut fire_at: Option<(u32, u32, u32)> = None;
     let segments = bound
         .iter()
@@ -296,6 +301,10 @@ pub fn declared(words: &[u32]) -> Result<Declared, Malformed> {
             return Err(Malformed::NotStorage { binding });
         }
         used[binding as usize] = true;
+        stride[binding as usize] = var
+            .and_then(|(pointer, _)| types.get(pointers.get(&pointer)?)?.1.first())
+            .and_then(|array| strides.get(array)?.0)
+            .unwrap_or(0);
         if !non_writable.contains(&variable) {
             writable[binding as usize] = true;
         }
@@ -371,6 +380,7 @@ pub fn declared(words: &[u32]) -> Result<Declared, Malformed> {
         bindings,
         used,
         writable,
+        stride,
         push_bytes,
         fire,
         segments,

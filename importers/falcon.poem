@@ -66,7 +66,7 @@ def checkpoints(b, s, m):
                 and (has("lm_head.weight") if not c.tied else True)
             ),
             # 7B and its instruct tune are of one shape.
-            states = dict(turns_at(c.theta), **(templated(c, {}) if c.hidden == 4544 else {})),
+            states = dict(turns_at(c.theta), layer_norm_epsilon = c.eps, **(templated(c, {}) if c.hidden == 4544 else {})),
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]

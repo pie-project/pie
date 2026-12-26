@@ -7,25 +7,25 @@
 // record, and rows of the fire it does not fold into its buffer slots. The
 // grid's z is the layer: `jobs` opens with `layers` entries of
 // `LAYER_INTS` ints, a layer's geometry (its keys' and values' origins, its
-// slot unit and row words, the pieces and words its ring's keys and values
-// lie at, its ring rows), then the jobs' count and four ints a job, which
-// every layer moves alike: the source slot (units of the layer's
-// `page_stride` words from its origins) and its row there; the destination,
-// a slot unit (`>= 0`) or the ring of lane `-1 - dst` (its record's piece
-// at its unit `lanes[(6 + pieces) lane + 6 + piece]`, units of
-// `slot_stride` words into the pool), and its row there: a slot's row, or
-// the ring's row `r` itself, which lands at place `r % ring_rows` unless it
-// lies `ring_rows` or more below the lane's folded index after the fire
-// (`lanes[(6 + pieces) lane + 3]`), so a layer of a narrower ring than the
-// jobs were laid for drops the rows past it. A job moves one row's keys and
-// values, a u32 word a lane. No two jobs of a fire land on one destination
-// row, and none reads a row another writes.
+// slot unit and its keys' row words, the pieces and words its ring's keys
+// and values lie at, its ring rows, its values' row words), then the jobs'
+// count and four ints a job, which every layer moves alike: the source slot
+// (units of the layer's `page_stride` words from its origins) and its row
+// there; the destination, a slot unit (`>= 0`) or the ring of lane `-1 -
+// dst` (its record's piece at its unit `lanes[(6 + pieces) lane + 6 +
+// piece]`, units of `slot_stride` words into the pool), and its row there: a
+// slot's row, or the ring's row `r` itself, which lands at place `r %
+// ring_rows` unless it lies `ring_rows` or more below the lane's folded
+// index after the fire (`lanes[(6 + pieces) lane + 3]`), so a layer of a
+// narrower ring than the jobs were laid for drops the rows past it. A job
+// moves one row's keys and values, a u32 word a lane. No two jobs of a fire
+// land on one destination row, and none reads a row another writes.
 
 [[vk::binding(0)]] StructuredBuffer<int> jobs;
 [[vk::binding(1)]] StructuredBuffer<int> lanes;
 PIE_POOL_SEGMENTS(RWStructuredBuffer, uint, 2)
 
-static const uint LAYER_INTS = 9u;
+static const uint LAYER_INTS = 10u;
 
 struct Params {
     uint seg_words;
@@ -48,14 +48,17 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
     uint l = layer * LAYER_INTS;
-    uint row_words = uint(jobs[l + 3u]);
-    if (w >= 2u * row_words) {
+    // (a latent row's rope tail is narrower than its latent)
+    uint key_words = uint(jobs[l + 3u]);
+    uint value_words = uint(jobs[l + 9u]);
+    if (w >= key_words + value_words) {
         return;
     }
     uint page_stride = uint(jobs[l + 2u]);
     uint ring_rows = uint(jobs[l + 8u]);
-    bool values = w >= row_words;
-    uint i = values ? w - row_words : w;
+    bool values = w >= key_words;
+    uint row_words = values ? value_words : key_words;
+    uint i = values ? w - key_words : w;
     uint at = jobs_at + 1u + 4u * job;
     uint src_unit = uint(jobs[at]);
     uint src_row = uint(jobs[at + 1u]);

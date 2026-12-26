@@ -4,7 +4,9 @@
 # head under `mtp.` where the program drafts by it. Each weight is read under
 # its canonical name, the path of its field in the model's state.
 
+load("../models/granite_docling.poem", "config")
 load("./lib/codec.poem", "read_expr", "read_tensor", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def pick(m, f):
     return getattr(m, f) if m != None else None
@@ -89,11 +91,14 @@ def read_hf(b, s):
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`."""
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = computes(c.theta, c.eps)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("model.text_model.embed_tokens.weight"),
             extra = read_hf,
         ),

@@ -64,6 +64,10 @@ const UNGUIDED: [&str; 6] = [
 /// The sound families it serves (`/v1/audio/generations`).
 const SOUNDED: [&str; 1] = ["stable_audio(size=open_1p0)"];
 
+/// The song families it serves (`/v1/audio/generations` with `lyrics`), whose denoiser also
+/// reads what the driver's composing stage lays out (`drivers/latent/src/compose.rs`).
+const SUNG: [&str; 1] = ["ace_music(size=v1_flash)"];
+
 /// The video families it serves (`/v1/videos/generations`).
 const FILMED: [&str; 3] = [
     "wan2(size=t2v_1p3b)",
@@ -251,6 +255,20 @@ fn each_program_resolves_its_tokenizers_by_what_its_meta_states() {
     }
 }
 
+#[test]
+fn a_song_program_reads_what_its_composing_stage_lays_out() {
+    for entry in SUNG {
+        let program = opened(entry);
+        let left = ["code", "frame", "kind"].map(String::from);
+        assert_eq!(unbound(entry, &program), BTreeSet::from(left), "{entry}");
+        let song = meta(&program)["song"].clone();
+        for named in [&song["tokenizer"], &song["conditions"]["tokenizer"]] {
+            let name = named.as_str().expect("a tokenizer's name");
+            assert!(program.tokenizers().contains_key(name), "{entry}: {name}");
+        }
+    }
+}
+
 /// `entry`'s conditions, each encoding a reading's output in a tokenizer the program states,
 /// for an input its denoiser reads.
 fn stated_as_it_has(entry: &str, program: &Program) {
@@ -373,6 +391,7 @@ fn each_latent_program_states_how_its_release_guides_it() {
     assert_eq!(
         stating,
         [
+            "ace_music.poem",
             "flux.poem",
             "flux2.poem",
             "flux3.poem",
@@ -468,6 +487,7 @@ fn each_latent_program_states_how_its_release_reads_a_prompt() {
     assert_eq!(
         stating,
         [
+            "ace_music.poem",
             "flux2.poem",
             "flux3.poem",
             "hunyuan3_image.poem",

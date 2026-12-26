@@ -2,7 +2,9 @@
 # makes: each weight under its canonical name, the path of its field in
 # the model's state.
 
+load("../models/infix.poem", "config")
 load("./lib/codec.poem", "read_expr", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 # How an InfiX-V1 checkpoint is laid out: Transformers' safetensors under
 # `model.`, its routed experts stacked (`moe.gate_proj`) or each expert's
@@ -61,12 +63,15 @@ def read_hf(b, s):
         read_weight(b, f.shared.down, n("share_expert.down_proj.weight"))
 
 def checkpoints(b, s, m):
+    c = config(**m.args)
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = dict(computes(c.theta, c.eps), swa_rope_theta = c.swa_theta)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.softmax_offset"),
             extra = read_hf,
         ),

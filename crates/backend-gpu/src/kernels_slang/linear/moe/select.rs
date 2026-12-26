@@ -279,27 +279,36 @@ pub fn matmul_select_quant_tabled(
     )
 }
 
+/// The affine banks a routed select runs, `(group, bits)`: each instantiated
+/// in `linear/moe/select.slang` and `linear/moe/select_tiled.slang`, plain
+/// and tabled, with and without bias. GGUF's Q4_0, Q4_K and Q8_0 banks land
+/// at groups of 32.
+pub(crate) const AFFINE: [(u32, u32); 7] = [
+    (32, 2),
+    (64, 2),
+    (128, 2),
+    (32, 4),
+    (64, 4),
+    (32, 8),
+    (64, 8),
+];
+
 /// The instantiated shape a quantized bank runs at.
 pub(crate) fn point(op: &'static str, bank: Bank, biased: bool) -> Result<&'static str, Error> {
+    let bias = if biased { "_bias" } else { "" };
     match (bank.biases.is_some(), bank.group, bank.bits) {
-        (true, 64, 8) if biased => Ok("linear_moe_select_affine_bias_bf16_gs_64_b_8"),
-        (true, 64, 8) => Ok("linear_moe_select_affine_bf16_gs_64_b_8"),
-        (true, 64, 4) if biased => Ok("linear_moe_select_affine_bias_bf16_gs_64_b_4"),
-        (true, 64, 4) => Ok("linear_moe_select_affine_bf16_gs_64_b_4"),
-        (true, 64, 2) if biased => Ok("linear_moe_select_affine_bias_bf16_gs_64_b_2"),
-        (true, 64, 2) => Ok("linear_moe_select_affine_bf16_gs_64_b_2"),
-        (true, 32, 2) if biased => Ok("linear_moe_select_affine_bias_bf16_gs_32_b_2"),
-        (true, 32, 2) => Ok("linear_moe_select_affine_bf16_gs_32_b_2"),
-        (true, 128, 2) if biased => Ok("linear_moe_select_affine_bias_bf16_gs_128_b_2"),
-        (true, 128, 2) => Ok("linear_moe_select_affine_bf16_gs_128_b_2"),
-        (false, MXFP4_BLOCK, 4) if biased => Ok("linear_moe_select_mxfp4_bias_bf16_gs_32_b_4"),
-        (false, MXFP4_BLOCK, 4) => Ok("linear_moe_select_mxfp4_bf16_gs_32_b_4"),
+        (true, group, bits) if AFFINE.contains(&(group, bits)) => instantiated(
+            op,
+            format!("linear_moe_select_affine{bias}_bf16_gs_{group}_b_{bits}"),
+        ),
+        (false, MXFP4_BLOCK, 4) => {
+            instantiated(op, format!("linear_moe_select_mxfp4{bias}_bf16_gs_32_b_4"))
+        }
         (affine, group, bits) => Err(refuse(
             op,
             format!(
-                "the bank is {} at {bits} bits in groups of {group}, and `linear/moe/select.slang` \
-                 instantiates the routed shapes at affine/{{32,64,128}}/2, affine/64/{{4,8}} and \
-                 mxfp4/32/4 only",
+                "the bank is {} at {bits} bits in groups of {group}, and the routed select runs \
+                 affine {AFFINE:?} (group, bits) and mxfp4/32/4 only",
                 if affine { "affine" } else { "symmetric" }
             ),
         )),
@@ -581,7 +590,7 @@ fn batched(
     }
     let family = match (bank.biases.is_some(), bank.group, bank.bits) {
         (false, 32, 4) => "mxfp4",
-        (true, 64, 4) | (true, 64, 2) | (true, 32, 2) | (true, 128, 2) => "affine",
+        (true, group, bits) if AFFINE.contains(&(group, bits)) => "affine",
         _ => return Ok(false),
     };
     if scratch.x.rows < padded || scratch.y.rows < padded {

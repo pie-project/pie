@@ -4,7 +4,7 @@
 # name, the path of its field in the model's state.
 
 load("../models/phi4.poem", "config")
-load("./lib/chat.poem", "UNTHINKING")
+load("./lib/chat.poem", "UNTHINKING", "templated")
 load("./lib/codec.poem", "read_fused", "read_weight", "told")
 load("./lib/rope.poem", "computes")
 
@@ -28,6 +28,12 @@ def checkpoints(b, s, m):
     """The formats a Phi-4 release is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
+    stretch = getattr(c, "rope_scaling", None) or {}
+    states = dict(computes(c.theta, c.norm_eps), **{
+        "rope_scaling." + key: stretch[key]
+        for key in ["short_factor", "long_factor"]
+        if key in stretch
+    })
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
@@ -38,7 +44,12 @@ def checkpoints(b, s, m):
                 and has("model.layers.0.self_attn.qkv_proj.weight")
                 and has("model.layers.0.mlp.gate_up_proj.weight")
             ),
-            states = dict(computes(c.theta, c.norm_eps), **{"chat_template": UNTHINKING}),
+            states = dict(states, **templated(c, {
+                "phi4": UNTHINKING,
+                "phi4_reasoning": wording(has = ["<think>"]),
+                "phi4_mini": wording(lacks = ["math expert"]),
+                "phi4_mini_reasoning": wording(has = ["math expert"]),
+            })),
             extra = read_hf,
         ),
     ]

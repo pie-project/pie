@@ -141,6 +141,28 @@ pub fn side_span(
     })
 }
 
+/// The token rows a region laid on another axis reads: from the first row of
+/// its classes to past their last, in whatever runs they lie. Such a region
+/// finds each row through a token grid, which holds rows of the fire.
+#[must_use]
+pub fn token_reach(table: &WindowTable, mask: &ClassSet) -> MaskSpan {
+    let mut spans = Vec::new();
+    table.spans_into(mask, &mut spans);
+    let reach = |first: fn(&MaskSpan) -> (u32, u32)| {
+        let at = spans.iter().map(|s| first(s).0).min().unwrap_or(0);
+        let end = spans.iter().map(|s| first(s).0 + first(s).1).max();
+        (at, end.unwrap_or(at) - at)
+    };
+    let (row_offset, rows) = reach(|s| (s.row_offset, s.rows));
+    let (lane_offset, lanes) = reach(|s| (s.lane_offset, s.lanes));
+    MaskSpan {
+        row_offset,
+        rows,
+        lane_offset,
+        lanes,
+    }
+}
+
 /// [`side_span`]'s rule over `spans`, a buffer the caller keeps: `region`'s
 /// runs on `axis` laid into it, refused as there.
 ///

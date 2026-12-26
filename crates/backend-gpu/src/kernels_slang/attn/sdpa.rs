@@ -290,7 +290,7 @@ fn args(
 }
 
 /// The ring's scalars, after every other a form reads (`Params`' last).
-fn ring_params(op: &'static str, pool: &KvPool) -> Result<Vec<ArgValue>, Error> {
+pub(super) fn ring_params(op: &'static str, pool: &KvPool) -> Result<Vec<ArgValue>, Error> {
     let Some(ring) = &pool.ring else {
         return Ok(Vec::new());
     };

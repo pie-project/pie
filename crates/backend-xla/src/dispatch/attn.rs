@@ -74,9 +74,34 @@ impl Run<'_> {
             }
             // No lowering runs relative-position attention yet: refused by name, never
             // read as a plain attention over the clip.
-            Attn::RelPos { .. } | Attn::Channel { .. } => {
+            Attn::RelPos { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
+            Attn::Channel {
+                q,
+                k,
+                v,
+                grid,
+                head_dim,
+                o,
+            } => crate::lower::lower(self.ctx(), |l| {
+                let grid_v = l.read(self.tensor(*grid))?;
+                let q_v = l.read(self.tensor(*q))?;
+                let k_v = l.read(self.tensor(*k))?;
+                let v_v = l.read(self.tensor(*v))?;
+                let o_y = self.tensor(*o);
+                let v = crate::lower::stablehlo::attn::channel::attention(
+                    l.f(),
+                    q_v,
+                    k_v,
+                    v_v,
+                    grid_v,
+                    *head_dim,
+                    o_y.landing(),
+                    self.grid_base(*grid, *q),
+                )?;
+                l.land(o_y, v)
+            }),
             Attn::Voxel {
                 q,
                 k,
@@ -152,8 +177,7 @@ impl Run<'_> {
             Attn::Paged {
                 ceiling: _,
                 ahead: None,
-                // A lane stating a mask never reaches `attn.decode` here: its
-                // fire is refused (`Fault::MaskUnread`), so the masks state none.
+                // The decode plan holds the fire's masks, and the walk applies them.
                 mask: _,
                 q,
                 plan,
@@ -302,8 +326,8 @@ impl Run<'_> {
             Attn::Paged {
                 ceiling: _,
                 ahead: None,
-                // A lane stating a mask never reaches `attn.decode` here: its
-                // fire is refused (`Fault::MaskUnread`), so the masks state none.
+                // The decode plan holds the fire's masks, and the walk hides
+                // their keys among those the selection names.
                 mask: _,
                 q,
                 plan,
@@ -347,7 +371,7 @@ impl Run<'_> {
                 kv_heads,
                 sm_scale,
                 o,
-                mask: None,
+                mask,
                 bias: None,
                 floor: None,
                 causal: true,
@@ -356,9 +380,11 @@ impl Run<'_> {
                 lse: None,
             } => {
                 let pool = *self.pool(*cache);
+                let mut plan = self.prefill_plan(*plan);
+                plan.mask = self.cut_rows(self.mask_bits(*mask));
                 let call = attn::prefill_selected(
                     self.ragged(*q),
-                    &self.prefill_plan(*plan),
+                    &plan,
                     self.tensor(*selection),
                     &pool,
                     *window,
@@ -466,8 +492,8 @@ impl Run<'_> {
             Attn::Paged {
                 ceiling: _,
                 ahead: None,
-                // A lane stating a mask never reaches `attn.decode` here: its
-                // fire is refused (`Fault::MaskUnread`), so the masks state none.
+                // A lane stating a mask is refused beside a bias
+                // (`Fault::MaskUnread`), so the masks state none.
                 mask: _,
                 q,
                 plan,
@@ -590,8 +616,7 @@ impl Run<'_> {
             Attn::Paged {
                 ceiling: _,
                 ahead: None,
-                // A lane stating a mask never reaches `attn.decode` here: its
-                // fire is refused (`Fault::MaskUnread`), so the masks state none.
+                // The decode plan holds the fire's masks, and the walk applies them.
                 mask: _,
                 q,
                 plan,
@@ -816,16 +841,11 @@ impl Run<'_> {
             },
 
             Attn::MlaPaged {
-                window: Some(_),
-                selection: None,
-                ..
-            } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
-            Attn::MlaPaged {
                 q,
                 plan: _,
                 q_pe,
                 cache,
-                window: None,
+                window,
                 heads,
                 kv_lora_rank,
                 sm_scale,
@@ -859,7 +879,8 @@ impl Run<'_> {
                         *sm_scale,
                         self.tensor(*o),
                     )
-                };
+                }
+                .within(*window);
                 // the per-head log-sum-exp a sink rescales by, where asked
                 match lse {
                     Some(lse) => crate::lower::attn::mla::flash_lse(

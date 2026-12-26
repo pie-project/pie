@@ -103,7 +103,7 @@ struct Point {
     /// Seconds per launch for each candidate; `None` where it did not run.
     times: Vec<Option<f64>>,
     /// Each candidate's spread over its timed rounds, `(slowest - fastest)
-    /// / median`.
+    /// / median`: zero where it was timed once, too slow to win.
     spread: Vec<Option<f64>>,
     /// The candidate today's profile runs here.
     baseline: Option<usize>,
@@ -432,8 +432,13 @@ fn measure_at(
                     RETIME_ROUNDS,
                     |sink, c, copy| launch(sink, &forced[c], copy),
                 )?;
-                if let (Some(&(_, lo, ..)), Some(old)) = (again.first(), out.points[at].times[c]) {
+                if let (Some(&(t, lo, hi, _)), Some(old)) = (again.first(), out.points[at].times[c])
+                {
                     out.points[at].times[c] = Some(old.min(lo));
+                    // Timed once until now, it has a spread of its own.
+                    if out.points[at].spread[c] == Some(0.0) {
+                        out.points[at].spread[c] = Some((hi - lo) / t.max(1e-12));
+                    }
                 }
             }
         }
@@ -634,7 +639,10 @@ fn curve_file(d: Dense) -> &'static str {
 }
 
 /// `measured`'s points as curves, one a shape and candidate: TFLOP/s by
-/// rows with each point's spread, keyed by the candidate's kernel source.
+/// rows with each point's spread, keyed by the candidate's kernel source,
+/// without the points timed once ([`KernelCurve::drop_timed_once`]).
+///
+/// [`KernelCurve::drop_timed_once`]: profile::curves::KernelCurve::drop_timed_once
 /// The vector forms end at 8 rows, the most they take: their curve stops
 /// there, as one beaten past it.
 fn curves_of(measured: &Measured) -> Vec<profile::curves::KernelCurve> {
@@ -677,6 +685,7 @@ fn curves_of(measured: &Measured) -> Vec<profile::curves::KernelCurve> {
         if curve.kind == KernelCurve::VECTOR {
             curve.stop = past(Dense::ROWS_MAX).map(|rows| (rows, KernelCurve::BEATEN));
         }
+        curve.drop_timed_once();
     }
     out
 }

@@ -9,6 +9,12 @@ pub enum Value {
     Bytes(Vec<u8>),
     Text(String),
     Array(Vec<Value>),
+    /// An array of byte strings, each `width` long, one after another in
+    /// `bytes`: how an array of them decodes, however many it holds.
+    Strings {
+        width: usize,
+        bytes: Vec<u8>,
+    },
     Map(Vec<(Value, Value)>),
     Bool(bool),
     Null,
@@ -165,6 +171,14 @@ fn encode_into(v: &Value, out: &mut Vec<u8>, depth: u32) -> Result<()> {
             head(4, items.len() as u64, out);
             for item in items {
                 encode_into(item, out, depth + 1)?;
+            }
+        }
+        Value::Strings { width, bytes } => {
+            let count = bytes.len().checked_div(*width).unwrap_or(0);
+            head(4, count as u64, out);
+            for item in bytes.chunks_exact((*width).max(1)) {
+                head(2, *width as u64, out);
+                out.extend_from_slice(item);
             }
         }
         Value::Map(entries) => {
@@ -407,6 +421,11 @@ impl<'a> Decoder<'a> {
             }
             4 => {
                 let n = self.checked_len(arg, 1)?;
+                if depth < MAX_DEPTH {
+                    if let Some(strings) = self.strings(n) {
+                        return Ok(strings);
+                    }
+                }
                 let mut items = Vec::with_capacity(n);
                 for _ in 0..n {
                     items.push(self.value(depth + 1)?);
@@ -447,6 +466,32 @@ impl<'a> Decoder<'a> {
             }
             _ => unreachable!(),
         }
+    }
+
+    /// The next `n` items as [`Value::Strings`], where each is a byte string
+    /// as long as the first (of 1 to 255 bytes); else nothing is taken.
+    fn strings(&mut self, n: usize) -> Option<Value> {
+        let input = &self.input[self.pos..];
+        let (head, width) = match *input.first()? {
+            first @ 0x41..=0x57 => (&input[..1], usize::from(first & 0x1f)),
+            0x58 => (input.get(..2)?, usize::from(*input.get(1)?)),
+            _ => return None,
+        };
+        if n == 0 || (head.len() == 2 && width < 24) {
+            return None;
+        }
+        let each = head.len() + width;
+        let items = input.get(..n.checked_mul(each)?)?;
+        let mut bytes = Vec::with_capacity(n * width);
+        for item in items.chunks_exact(each) {
+            let (of, item) = item.split_at(head.len());
+            if of != head {
+                return None;
+            }
+            bytes.extend_from_slice(item);
+        }
+        self.pos += items.len();
+        Some(Value::Strings { width, bytes })
     }
 
     fn checked_len(&self, arg: u64, min_bytes: usize) -> Result<usize> {

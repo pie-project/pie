@@ -448,12 +448,21 @@ impl Gpu {
     }
 
     pub fn run(&self, f: impl FnOnce(&Sink<'_>) -> Result<(), backend_gpu::kernels_slang::Error>) {
+        self.fires(f).expect("the kernel fires");
+    }
+
+    /// [`Gpu::run`], a kernel's refusal answered in place of a panic.
+    pub fn fires(
+        &self,
+        f: impl FnOnce(&Sink<'_>) -> Result<(), backend_gpu::kernels_slang::Error>,
+    ) -> Result<(), backend_gpu::kernels_slang::Error> {
         let frame = self.device.frame().expect("a frame");
         {
             let sink = Sink::new(&self.device, &frame, &self.pipelines, &self.handles);
-            f(&sink).expect("the kernel fires");
+            f(&sink)?;
         }
         frame.commit().expect("the frame lands");
+        Ok(())
     }
 
     pub fn down(&self, handle: u32, n: usize) -> Vec<f32> {

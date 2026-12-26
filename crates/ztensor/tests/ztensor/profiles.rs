@@ -118,7 +118,7 @@ fn block_digests_verify_one_window_at_a_time() {
     let t = src.tensor("t").unwrap();
     let blocks = t.blocks().unwrap();
     assert_eq!(blocks.size, 1000);
-    assert_eq!(blocks.digests.len(), 3);
+    assert_eq!(blocks.len(), 3);
     assert_eq!(ztensor::Blocks::count(1000, 2500), 3);
     let bytes = t.map().unwrap();
     for which in 0..3 {

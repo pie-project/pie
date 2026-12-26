@@ -4,6 +4,7 @@
 
 load("../models/gigachat4.poem", "config")
 load("./lib/codec.poem", "bank", "dequantized", "kept", "kind", "land", "read_expr", "passes_draft", "read_weight", "notes_leaf", "told", "fp8_factors")
+load("./lib/rope.poem", "computes")
 
 # How a GigaChat-4 checkpoint is laid out (Hugging Face `model.layers.`):
 # bf16, or (the releases) block FP8, widened to bf16 where the deployment
@@ -163,10 +164,12 @@ def checkpoints(b, s, m):
     c = config(**m.args)
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = computes(c.theta, c.eps, c.rope_factor)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.input_layernorm.gate_up_projection.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

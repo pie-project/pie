@@ -150,19 +150,25 @@ pub fn unread_seat<B: GpuApi>(
         let Some(name) = root.output.as_deref() else {
             continue;
         };
-        for at in 0..package.plans.len() {
-            let Some(local) = local_of(package, at, global as u32)? else {
-                continue;
-            };
-            let values = held(at, local).unwrap_or(0) / 4;
-            let first = root.lane as usize;
-            let row = seats
-                .get(first)
-                .and_then(|offered| offered.iter().find(|seat| seat.output == name))
-                .map_or(values, |seat| u64::from(seat.width.max(1)));
-            let rows = values.div_ceil(row.max(1)).max(1) as usize;
-            read.extend((first..first + rows).map(|lane| (lane, name)));
-        }
+        // (read in its own stage: a root of a later stage is no earlier
+        // stage's value)
+        let Some((at, _)) = package.plan_local(global as u32) else {
+            return Err(Fault::Program {
+                at: "guest::run",
+                why: format!("value {global} belongs to no stage of this package"),
+            });
+        };
+        let Some(local) = local_of(package, at, global as u32)? else {
+            continue;
+        };
+        let values = held(at, local).unwrap_or(0) / 4;
+        let first = root.lane as usize;
+        let row = seats
+            .get(first)
+            .and_then(|offered| offered.iter().find(|seat| seat.output == name))
+            .map_or(values, |seat| u64::from(seat.width.max(1)));
+        let rows = values.div_ceil(row.max(1)).max(1) as usize;
+        read.extend((first..first + rows).map(|lane| (lane, name)));
     }
     Ok(seats.iter().enumerate().find_map(|(lane, offered)| {
         offered

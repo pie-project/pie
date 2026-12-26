@@ -24,6 +24,8 @@ pub struct Pipeline {
     pub used: Vec<bool>,
 
     pub writable: Vec<bool>,
+    /// The bytes of an element of each binding's array ([`spirv::Declared`]).
+    pub stride: Vec<u32>,
     pub push_bytes: u32,
     /// The scalars the kernel reads from the fire block.
     pub fire: Option<spirv::Fire>,
@@ -314,6 +316,7 @@ pub(crate) fn build(
                 bindings: declared.bindings,
                 used: declared.used,
                 writable: declared.writable,
+                stride: declared.stride,
                 push_bytes: declared.push_bytes,
                 fire: declared.fire,
                 segments,

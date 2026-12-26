@@ -27,7 +27,7 @@ struct Params {
     float sd2;
     int rows;
 };
-PIE_PARAMS(2, Params, params);
+PIE_PARAMS_FIRED(2, Params, params);
 
 float pixel(uint n, uint c_out) {
     uint pixels = uint(params.side_px * params.side_px);
@@ -54,7 +54,7 @@ float pixel(uint n, uint c_out) {
 void main(uint3 gid : SV_DispatchThreadID) {
     uint c = 2u * gid.x;
     uint n = gid.y;
-    if (c >= uint(params.width) || n >= uint(params.rows)) {
+    if (c >= uint(params.width) || n >= uint(PIE_FIRE(rows))) {
         return;
     }
     y[(n * uint(params.width) + c) >> 1] = pack_bf16(pixel(n, c), pixel(n, c + 1u));
@@ -74,7 +74,7 @@ struct Params {
     int images;
     int rows;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 // The two table rows (or columns) an index of a `size`-long grid axis falls
 // between, stretched onto the table's side or, centered, sampled at the
@@ -104,7 +104,7 @@ void axis_taps(int index, int size, out int2 taps, out float2 w) {
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
     int n = int(gid.x);
-    if (n >= params.rows) {
+    if (n >= PIE_FIRE(rows)) {
         return;
     }
     int side = params.side;
@@ -119,7 +119,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
     // The image this patch belongs to: the last segment start at or before it.
     int lo = 0;
-    int hi = params.images;
+    int hi = PIE_FIRE(images);
     while (hi - lo > 1) {
         int mid = (lo + hi) / 2;
         if (segments[mid] <= n) {

@@ -6,6 +6,7 @@ use libloading::Library;
 
 use super::color::rgb8_to_nv12_pitched;
 use super::y4m::frame_rate;
+use super::{Encodes, FrameBounds};
 
 const API_MAJOR: u32 = 13;
 const API_MINOR_MAX: u32 = 1;
@@ -24,6 +25,8 @@ const fn struct_version_ex(api: u32, ver: u32) -> u32 {
 
 type Status = c_int;
 const NV_ENC_SUCCESS: Status = 0;
+const NV_ENC_ERR_NO_ENCODE_DEVICE: Status = 1;
+const NV_ENC_ERR_UNSUPPORTED_DEVICE: Status = 2;
 const NV_ENC_ERR_NEED_MORE_INPUT: Status = 17;
 
 const STATUS_NAMES: [&str; 27] = [
@@ -89,8 +92,20 @@ const H264_PROFILE_HIGH_GUID: Guid = Guid {
     data4: [0xaf, 0x2a, 0xd5, 0x37, 0xc9, 0x2b, 0xe3, 0x10],
 };
 
-const MIN_WIDTH: u32 = 145;
-const MIN_HEIGHT: u32 = 49;
+// `NV_ENC_CAPS` (nvEncodeAPI.h, nv-codec-headers n13.1.15.0): its members
+// are counted from 0, none of them valued explicitly.
+const NV_ENC_CAPS_WIDTH_MAX: u32 = 16;
+const NV_ENC_CAPS_HEIGHT_MAX: u32 = 17;
+const NV_ENC_CAPS_WIDTH_MIN: u32 = 45;
+const NV_ENC_CAPS_HEIGHT_MIN: u32 = 46;
+
+/// `NV_ENC_CAPS_PARAM`: the capability a `nvEncGetEncodeCaps` call asks.
+#[repr(C)]
+struct CapsParam {
+    version: u32,
+    caps_to_query: u32,
+    reserved: [u32; 62],
+}
 
 const NV_ENC_DEVICE_TYPE_CUDA: u32 = 1;
 const NV_ENC_BUFFER_FORMAT_NV12: u32 = 1;
@@ -313,7 +328,8 @@ struct FunctionList {
     get_encode_guids: *mut c_void,
     get_input_format_count: *mut c_void,
     get_input_formats: *mut c_void,
-    get_encode_caps: *mut c_void,
+    get_encode_caps:
+        Option<unsafe extern "C" fn(*mut c_void, Guid, *mut CapsParam, *mut c_int) -> Status>,
     get_encode_preset_count: *mut c_void,
     get_encode_preset_guids: *mut c_void,
     get_encode_preset_config: *mut c_void,
@@ -504,6 +520,42 @@ impl Session {
         }
     }
 
+    /// One H.264 capability, as this session's card and driver answer it.
+    fn h264_cap(&self, cap: u32, what: &str) -> Result<u32, String> {
+        let get = (self.api.list.get_encode_caps).ok_or("NVENC exposes no nvEncGetEncodeCaps")?;
+        // SAFETY: `CapsParam` is `repr(C)` integers, for which all-zero is a
+        // valid value; the header asks for a zeroed record.
+        let mut param: CapsParam = unsafe { std::mem::zeroed() };
+        param.version = struct_version(self.api.api_version, 1);
+        param.caps_to_query = cap;
+        let mut value: c_int = 0;
+        // SAFETY: an initialised in-parameter and an out-parameter the driver
+        // writes once, both outliving the call, and the GUID by value, as the
+        // header declares.
+        let s = unsafe { get(self.encoder, H264_GUID, &mut param, &mut value) };
+        self.check(s, &format!("nvEncGetEncodeCaps({what})"))?;
+        u32::try_from(value)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| format!("nvEncGetEncodeCaps({what}) answered {value}, no frame side"))
+    }
+
+    /// The frame sizes this session's card encodes H.264 at, as it answers
+    /// them (`NV_ENC_CAPS_WIDTH_MIN` and the rest, for the codec the
+    /// session encodes).
+    fn h264_bounds(&self) -> Result<FrameBounds, String> {
+        Ok(FrameBounds {
+            min: (
+                self.h264_cap(NV_ENC_CAPS_WIDTH_MIN, "WIDTH_MIN")?,
+                self.h264_cap(NV_ENC_CAPS_HEIGHT_MIN, "HEIGHT_MIN")?,
+            ),
+            max: (
+                self.h264_cap(NV_ENC_CAPS_WIDTH_MAX, "WIDTH_MAX")?,
+                self.h264_cap(NV_ENC_CAPS_HEIGHT_MAX, "HEIGHT_MAX")?,
+            ),
+        })
+    }
+
     fn sequence_header(&self) -> Result<Vec<u8>, String> {
         let get = self
             .api
@@ -530,6 +582,97 @@ impl Session {
     }
 }
 
+/// Why no encode session opened: the server has no NVENC to open one on
+/// (no encoder library this build can speak to, or a card with no encoder:
+/// `NV_ENC_ERR_NO_ENCODE_DEVICE`, `NV_ENC_ERR_UNSUPPORTED_DEVICE`), or one
+/// failed to open.
+enum Unopened {
+    NoEncoder(String),
+    Failed(String),
+}
+
+impl From<Unopened> for String {
+    fn from(unopened: Unopened) -> String {
+        match unopened {
+            Unopened::NoEncoder(why) | Unopened::Failed(why) => why,
+        }
+    }
+}
+
+/// An encode session on CUDA device `device`, beside the context it runs
+/// in (which must outlive it).
+fn open_session(
+    device: usize,
+) -> Result<(std::sync::Arc<cudarc::driver::CudaContext>, Session), Unopened> {
+    let api = load().map_err(Unopened::NoEncoder)?;
+    let ctx = cudarc::driver::CudaContext::new(device).map_err(|e| {
+        Unopened::Failed(format!("mp4-h264: no CUDA context on device {device}: {e}"))
+    })?;
+    ctx.bind_to_thread()
+        .map_err(|e| Unopened::Failed(format!("mp4-h264: could not bind CUDA context: {e}")))?;
+
+    let open = api
+        .list
+        .open_encode_session_ex
+        .ok_or_else(|| Unopened::Failed("NVENC exposes no nvEncOpenEncodeSessionEx".to_string()))?;
+    // SAFETY: `OpenSessionExParams` is `repr(C)` integers and raw pointers, for
+    // which all-zero is a valid value; the header asks for a zeroed record.
+    let mut params: OpenSessionExParams = unsafe { std::mem::zeroed() };
+    params.version = struct_version(api.api_version, 1);
+    params.device_type = NV_ENC_DEVICE_TYPE_CUDA;
+    params.device = ctx.cu_ctx() as *mut c_void;
+    params.api_version = api.api_version;
+    let mut encoder: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `params` is a fully initialised session-open record and
+    // `encoder` an out-parameter the driver writes once.
+    let s = unsafe { open(&mut params, &mut encoder) };
+    if s != NV_ENC_SUCCESS {
+        let why = format!("nvEncOpenEncodeSessionEx failed: {}", status_name(s));
+        return Err(match s {
+            NV_ENC_ERR_NO_ENCODE_DEVICE | NV_ENC_ERR_UNSUPPORTED_DEVICE => {
+                Unopened::NoEncoder(format!("device {device} has no NVIDIA encoder ({why})"))
+            }
+            _ => Unopened::Failed(why),
+        });
+    }
+    let session = Session {
+        api,
+        encoder,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+    };
+    Ok((ctx, session))
+}
+
+/// The H.264 frame sizes CUDA device `device`'s NVENC encodes, as the card
+/// answers them for the codec [`encode_h264`] opens (H.264): a session
+/// opened and asked once a device, the answer kept. A card or driver that
+/// cannot answer is an error by name, not a size; a server with no NVENC
+/// (no encoder library it can speak to, or a card with no encoder, as data
+/// centre cards are) encodes nothing, by its reason.
+pub fn h264_bounds(device: usize) -> Result<Encodes, String> {
+    static ANSWERED: std::sync::Mutex<Vec<(usize, Encodes)>> = std::sync::Mutex::new(Vec::new());
+    let mut answered = ANSWERED
+        .lock()
+        .map_err(|_| "mp4-h264: the bounds' lock is poisoned")?;
+    if let Some((_, encodes)) = answered.iter().find(|(d, _)| *d == device) {
+        return Ok(encodes.clone());
+    }
+    let encodes = match open_session(device) {
+        Ok((ctx, session)) => {
+            let bounds = session.h264_bounds();
+            // (the session before the context it runs in)
+            drop(session);
+            drop(ctx);
+            Encodes::Within(bounds?)
+        }
+        Err(Unopened::NoEncoder(why)) => Encodes::Nothing(why),
+        Err(Unopened::Failed(why)) => return Err(why),
+    };
+    answered.push((device, encodes.clone()));
+    Ok(encodes)
+}
+
 const POOL: usize = 8;
 
 pub fn encode_h264(
@@ -545,11 +688,6 @@ pub fn encode_h264(
             "H.264 4:2:0 needs even dimensions; this handle is {width}x{height}"
         ));
     }
-    if width < MIN_WIDTH || height < MIN_HEIGHT {
-        return Err(format!(
-            "mp4-h264: NVENC will not encode H.264 below {MIN_WIDTH}x{MIN_HEIGHT}              and this handle is {width}x{height}; encode `y4m` or a still instead"
-        ));
-    }
     if count == 0 {
         return Err("mp4-h264: nothing to encode".to_string());
     }
@@ -563,40 +701,16 @@ pub fn encode_h264(
         ));
     }
 
-    let api = load()?;
-
-    let ctx = cudarc::driver::CudaContext::new(device)
-        .map_err(|e| format!("mp4-h264: no CUDA context on device {device}: {e}"))?;
-    ctx.bind_to_thread()
-        .map_err(|e| format!("mp4-h264: could not bind CUDA context: {e}"))?;
-
-    let open = api
-        .list
-        .open_encode_session_ex
-        .ok_or("NVENC exposes no nvEncOpenEncodeSessionEx")?;
-    // SAFETY: `OpenSessionExParams` is `repr(C)` integers and raw pointers, for
-    // which all-zero is a valid value; the header asks for a zeroed record.
-    let mut params: OpenSessionExParams = unsafe { std::mem::zeroed() };
-    params.version = struct_version(api.api_version, 1);
-    params.device_type = NV_ENC_DEVICE_TYPE_CUDA;
-    params.device = ctx.cu_ctx() as *mut c_void;
-    params.api_version = api.api_version;
-    let mut encoder: *mut c_void = std::ptr::null_mut();
-    // SAFETY: `params` is a fully initialised session-open record and
-    // `encoder` an out-parameter the driver writes once.
-    let s = unsafe { open(&mut params, &mut encoder) };
-    if s != NV_ENC_SUCCESS {
+    let (_ctx, mut session) = open_session(device)?;
+    let (api, encoder) = (session.api, session.encoder);
+    let bounds = session.h264_bounds()?;
+    if !bounds.admits((width, height)) {
+        let ((w0, h0), (w1, h1)) = (bounds.min, bounds.max);
         return Err(format!(
-            "nvEncOpenEncodeSessionEx failed: {}",
-            status_name(s)
+            "mp4-h264: this card's NVENC encodes H.264 frames of {w0}x{h0} to {w1}x{h1}, \
+             and this handle is {width}x{height}; encode `y4m` or a still instead"
         ));
     }
-    let mut session = Session {
-        api,
-        encoder,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-    };
 
     // SAFETY: `PresetConfig` is `repr(C)` integers, GUIDs and raw pointers, for
     // which all-zero is a valid value; the header asks for a zeroed record.
@@ -859,8 +973,47 @@ mod tests {
         reordering_is_off_after_configuring();
     }
 
+    /// On a card (`--ignored`): its NVENC answers H.264 bounds of a frame
+    /// side past 0, the smallest within the largest, the same twice; an
+    /// even frame below its smallest is refused by name with them, and one
+    /// at its smallest even size encodes.
+    #[test]
+    #[ignore = "needs an NVIDIA card with NVENC"]
+    fn the_card_answers_its_h264_bounds_and_encodes_by_them() {
+        let Encodes::Within(bounds) = h264_bounds(0).expect("the card answers") else {
+            panic!("this card's NVENC states bounds");
+        };
+        eprintln!("NVENC H.264 bounds on device 0: {bounds:?}");
+        assert!(bounds.min.0 >= 1 && bounds.min.1 >= 1, "{bounds:?}");
+        assert!(
+            bounds.min.0 <= bounds.max.0 && bounds.min.1 <= bounds.max.1,
+            "{bounds:?}"
+        );
+        assert_eq!(
+            h264_bounds(0),
+            Ok(Encodes::Within(bounds)),
+            "one answer a device"
+        );
+        let even = |side: u32| side.div_ceil(2) * 2;
+        let (w, h) = (even(bounds.min.0), even(bounds.min.1));
+        if bounds.min.0 > 2 {
+            let small = even(bounds.min.0 / 2);
+            let refused = encode_h264(&vec![0; (small * h * 3) as usize], small, h, 1, 24.0, 0)
+                .expect_err("a frame below the smallest is refused");
+            let (w0, h0) = bounds.min;
+            assert!(
+                refused.contains(&format!("frames of {w0}x{h0} to")),
+                "{refused}"
+            );
+        }
+        let pictures = encode_h264(&vec![128; (w * h * 3) as usize], w, h, 1, 24.0, 0)
+            .expect("its smallest even frame encodes");
+        assert_eq!(pictures.len(), 1);
+    }
+
     fn the_struct_layouts_match_the_header() {
         assert_eq!(size_of::<Guid>(), 16);
+        assert_eq!(size_of::<CapsParam>(), 256);
         assert_eq!(size_of::<RcParams>(), 128);
         assert_eq!(size_of::<Config>(), 3584);
         assert_eq!(size_of::<PresetConfig>(), 5128);

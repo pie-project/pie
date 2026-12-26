@@ -28,6 +28,7 @@ mod a_buffer_asked_after_ready_is_refused_by_name;
 mod a_buffer_frees_after_another_context_closes;
 #[cfg(feature = "cuda")]
 mod a_capture_survives_a_load_on_another_thread;
+mod a_cell_is_read_only_where_one_was_put;
 mod a_cell_no_op_reads_is_taken_and_not_copied;
 mod a_channel_attention_answers_the_host_reference;
 #[cfg(feature = "cuda")]
@@ -171,3 +172,5 @@ mod routed_experts_stream;
 mod score_rows_gather_and_scatter_on_rocm;
 mod the_operators_fraction_sizes_the_pool;
 mod the_score_rows_are_the_oracles;
+mod two_lanes_rows_read_as_each_alone;
+mod two_voxel_classes_each_read_their_own_rows;

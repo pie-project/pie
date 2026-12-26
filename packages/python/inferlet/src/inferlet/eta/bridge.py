@@ -279,6 +279,17 @@ class Channel:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class HeardRun:
+    """`rows` rows of `clip` from its first, as a pass stated it heard them
+    (`ForwardPass.heard`, with the same `how`) on a lane set to `switches`."""
+
+    clip: Audio
+    rows: int
+    how: bytes
+    switches: Sequence[tuple[str, str]] = ()
+
+
 class WorkingSet:
     """One sequence's model state; slots below `folded()` are frozen, the rest is a buffer."""
 
@@ -338,6 +349,20 @@ class WorkingSet:
         else:
             raise ValueError(f"share: no scope {scope!r}; 'session', 'tenant' or 'group'")
         _wit(self.ws.share, wire, what="share")
+
+    def hold(self, on: "Pipeline", prefix: Sequence["Sequence[int] | HeardRun"]) -> int:
+        """Maps in what this set's scope holds of the sequence `prefix` begins (runs of
+        token ids, or of a clip heard), and answers how many of its rows the set now
+        holds; go on from there. Ask before its first pass, on the pipeline it runs on."""
+        runs = [
+            _wit_ws.Run_Heard(
+                _wit_ws.HeardRun(run.clip.handle, run.rows, list(run.switches), bytes(run.how))
+            )
+            if isinstance(run, HeardRun)
+            else _wit_ws.Run_Tokens([int(t) for t in run])
+            for run in prefix
+        ]
+        return _wit(self.ws.hold, on.wit, runs, what="hold")
 
 
 # ---------------------------------------------------------------------------
@@ -612,6 +637,13 @@ class ForwardPass:
                 raise TypeError(f"media span must be media.Image or media.Audio, got {type(s).__name__}")
             wrapped.append(_wit_forward.MediaAt(int(at), span))
         _wit(self.wit.media, int(lane), wrapped, what="media")
+
+    def heard(self, clip: Audio, first: int, how: bytes) -> None:
+        """States that this pass's one lane is fed `clip`'s rows, from its row `first` on,
+        so that a set that shares keeps them for `WorkingSet.hold`. `how` names all that
+        shaped them but the clip and the lane's switches: what it leaves out is read back
+        wrong. Before the program."""
+        _wit(self.wit.heard, 0, clip.handle, int(first), bytes(how), what="heard")
 
     def state(self, lanes: Sequence[WorkingSet], geom: StateGeometry | None = None) -> None:
         """Bind one working set per lane, in lane order; lanes sharing a set must state `slots`."""

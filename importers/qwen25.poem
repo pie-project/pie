@@ -5,7 +5,7 @@
 # field in the model's state.
 
 load("../models/qwen25.poem", "config")
-load("./lib/chat.poem", "UNTHINKING", "templated")
+load("./lib/chat.poem", "DISTILLED", "UNTHINKING", "templated")
 load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
 load("./lib/rope.poem", "computes")
 
@@ -32,7 +32,11 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     c = config(**m.args)
-    states = dict(computes(c.theta, c.norm_eps, m.args.get("yarn")), **templated(c, {"qwen25": UNTHINKING}))
+    states = dict(computes(c.theta, c.norm_eps, m.args.get("yarn")), **templated(c, {
+        "qwen25": UNTHINKING,
+        "qwq": wording(has = ["<think>"], lacks = ["<｜User｜>"]),
+        "r1_distill": DISTILLED,
+    }))
     return [
         checkpoint(
             "hf",

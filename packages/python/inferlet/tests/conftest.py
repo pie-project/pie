@@ -387,10 +387,17 @@ class WorkingSetStub:
     def share(self, scope) -> None:
         pass
 
+    def hold(self, on, prefix) -> int:
+        self.asked = prefix
+        return 7
+
 
 def _make_working_set() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.working_set")
     m.WorkingSet = WorkingSetStub
+    m.Run_Tokens = lambda value: ("tokens", value)
+    m.Run_Heard = lambda value: ("heard", value)
+    m.HeardRun = lambda clip, rows, switches, how: (clip, rows, switches, how)
     return m
 
 
@@ -439,6 +446,9 @@ class ForwardPassStub:
 
     def media(self, lane: int, spans) -> None:
         self.spans = (lane, spans)
+
+    def heard(self, lane: int, clip, first: int, how: bytes) -> None:
+        self.heard_clip = (lane, clip, first, how)
 
     def switch(self, lane: int, name: str, value: str) -> None:
         self.switches.append((lane, name, value))
@@ -609,6 +619,8 @@ def _make_frames() -> types.ModuleType:
     m.ImageFormat = Enum("ImageFormat", "PNG JPEG WEBP RAW_RGB8 Y4M MP4_H264")
     m.AudioFormat = Enum("AudioFormat", "WAV RAW_F32")
     m.Filter = Enum("Filter", "BOX BILINEAR HAMMING BICUBIC LANCZOS BILINEAR_NO_ANTIALIAS")
+    for name in ("FrameBounds", "Encodes", "Encodes_Any", "Encodes_Within", "Encodes_Nothing"):
+        setattr(m, name, type(name, (), {}))
     m.Frames = type("Frames", (), {})
     m.Pcm = type("Pcm", (), {})
     return m

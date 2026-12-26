@@ -500,3 +500,12 @@ QWEN38_TOKENIZER = tokenizer.byte_bpe(
     specials = QWEN38_SPECIALS,
     shown = QWEN_SHOWN,
 )
+
+# ACE Music's composer: Qwen 3.8's ids and its 32768 music tokens after,
+# text split as Qwen 2's.
+ACE_MUSIC_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 280845,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = dict(QWEN38_SPECIALS, **{"<|{}|>".format(("0000" + str(i))[-5:]): 248077 + i for i in range(32768)}),
+)

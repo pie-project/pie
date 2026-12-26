@@ -733,7 +733,15 @@ pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, Stri
             .map(|r| r.tokens)
             .filter(|&tokens| tokens >= rows)
             .min()
-            .or_else(|| feasible().map(|r| r.tokens).max())
+            .or_else(|| {
+                let widest = feasible().map(|r| r.tokens).max();
+                tracing::warn!(
+                    "no feasible rung holds the model's widest fire of {rows} rows its guests \
+                     cannot cut: the load serves at its widest, {}, and refuses that fire by name",
+                    widest.unwrap_or(top)
+                );
+                widest
+            })
             .map_or(top, |held| held.max(top)),
         None => top,
     };

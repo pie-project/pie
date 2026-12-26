@@ -8,6 +8,9 @@
 //! The split cases ([`split_stage`]) are that step's width-1 candidates
 //! over one row a backend splits across its lane's blocks.
 //!
+//! The table cases ([`table_stage`]) read a table's rows, the table a channel
+//! or a view of a vector.
+//!
 //! The beam cases are beam_search's step on Qwen3.5-0.8B (a 248,320-token
 //! vocabulary): the beams' logits, their log-softmax plus the beams'
 //! scores, flattened and cut to the top `width`, split into parent and
@@ -17,9 +20,10 @@ use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use eta_ir::container::{ChanDType, HostRole, decode};
-use eta_ir::registry::{Axis, EngineCaps, OutputDecl};
-use eta_ir::types::Dtype;
+use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer, decode};
+use eta_ir::op::Op;
+use eta_ir::registry::{Axis, EngineCaps, OutputDecl, Stage};
+use eta_ir::types::{Dtype, Literal, Shape, ValueId};
 use eta_ir::validate::{BoundTrace, bind};
 
 use crate::eval::interp::{Instance, NoKernels, PassInputs, Value};
@@ -139,10 +143,6 @@ pub fn split_stage() -> Vec<Case> {
 }
 
 fn split_case(name: &'static str, vocab: u32) -> Case {
-    use eta_ir::container::{ChannelDecl, StageProgram, TraceContainer};
-    use eta_ir::op::Op;
-    use eta_ir::registry::Stage;
-    use eta_ir::types::Shape;
     let row = Shape::matrix(1, vocab);
     let cell = |len: u32, dtype: Dtype, host_role: HostRole, seeded: bool| ChannelDecl {
         shape: Shape::vector(len),
@@ -250,6 +250,214 @@ fn split_case(name: &'static str, vocab: u32) -> Case {
         logits: plane(vocab as usize),
         readers: vec![1, 2],
     }
+}
+
+/// The width of the model's rows in every table case.
+pub const TABLE_READ: u32 = 40;
+
+/// The table cases: a table a channel holds, read by row. The channel is the
+/// table, or (`flat`) a vector the program reshapes to it, which a backend
+/// that copies nothing for a reshape reads by the vector's address and the
+/// table's rows. Over one row, two and many.
+///
+/// The placed ones lay the model's columns beside those the table holds, as
+/// a prompt's encodings are laid into a denoiser's input
+/// (`inferlet::latent::conditions`): the rows gathered and transposed, the
+/// columns set over them, transposed back and set in the table. The read
+/// ones gather, set, broadcast, map and reduce the table's rows.
+#[must_use]
+pub fn table_stage() -> Vec<Case> {
+    vec![
+        placed_case("placed in 1 row of 2048", 1, 2048, false),
+        placed_case("placed in 1 row of 2048, flat", 1, 2048, true),
+        placed_case("placed in 1 row", 1, 64, false),
+        placed_case("placed in 1 row, flat", 1, 64, true),
+        placed_case("placed in 2 rows", 2, 64, false),
+        placed_case("placed in 2 rows, flat", 2, 64, true),
+        placed_case("placed in 33 rows", 33, 64, false),
+        placed_case("placed in 33 rows, flat", 33, 64, true),
+        read_case("1 row read", 1, false),
+        read_case("1 row read, flat", 1, true),
+        read_case("2 rows read", 2, false),
+        read_case("2 rows read, flat", 2, true),
+        read_case("33 rows read", 33, false),
+        read_case("33 rows read, flat", 33, true),
+    ]
+}
+
+/// A table case's ops, each of one result, and its channels: the seeded
+/// ones, then the readers.
+struct Tabled {
+    flat: bool,
+    ops: Vec<Op>,
+    seeded: Vec<Shape>,
+    puts: Vec<(Shape, ValueId)>,
+}
+
+impl Tabled {
+    fn new(flat: bool) -> Tabled {
+        Tabled {
+            flat,
+            ops: Vec::new(),
+            seeded: Vec::new(),
+            puts: Vec::new(),
+        }
+    }
+
+    fn op(&mut self, op: Op) -> ValueId {
+        self.ops.push(op);
+        self.ops.len() as ValueId - 1
+    }
+
+    fn constant(&mut self, value: u32) -> ValueId {
+        self.op(Op::Const(Literal::U32(value)))
+    }
+
+    /// `[rows, width]` a channel is seeded with.
+    fn table(&mut self, rows: u32, width: u32) -> ValueId {
+        let shape = Shape::matrix(rows, width);
+        let chan = self.seeded.len() as u32;
+        self.seeded.push(if self.flat {
+            Shape::vector(rows * width)
+        } else {
+            shape
+        });
+        let value = self.op(Op::ChanTake(chan));
+        if self.flat {
+            self.op(Op::Reshape { value, shape })
+        } else {
+            value
+        }
+    }
+
+    fn output(&mut self, rows: u32, width: u32) -> ValueId {
+        self.op(Op::Output {
+            index: 0,
+            lane: 0,
+            shape: Shape::matrix(rows, width),
+            dtype: Dtype::F32,
+        })
+    }
+
+    fn case(mut self, name: &'static str, rows: u32) -> Case {
+        let cell = |shape: Shape, host_role: HostRole| ChannelDecl {
+            shape,
+            dtype: ChanDType::Concrete(Dtype::F32),
+            capacity: 2,
+            host_role,
+            seeded: host_role == HostRole::Writer,
+        };
+        let held = self.seeded.len() as u32;
+        let mut channels: Vec<ChannelDecl> = Vec::new();
+        channels.extend(self.seeded.iter().map(|&s| cell(s, HostRole::Writer)));
+        for (chan, &(shape, value)) in (held..).zip(&self.puts) {
+            channels.push(cell(shape, HostRole::Reader));
+            self.ops.push(Op::ChanPut { chan, value });
+        }
+        let readers = (held..channels.len() as u32).collect();
+        let seeds = (0..)
+            .zip(&self.seeded)
+            .map(|(chan, shape)| {
+                let cells = (0..shape.numel()).map(|at| (at + 1) as f32).collect();
+                (chan, Value::F32(cells))
+            })
+            .collect();
+        let container = TraceContainer {
+            names: vec!["logits".into()],
+            channels,
+            ports: Vec::new(),
+            stages: vec![StageProgram {
+                stage: Stage::Epilogue,
+                ops: self.ops,
+            }],
+            externs: Vec::new(),
+            inputs: Vec::new(),
+        };
+        let logits = OutputDecl {
+            name: "logits".into(),
+            axis: Axis::Row,
+            width: TABLE_READ,
+            dtype: Dtype::F32,
+            layers: 0,
+            readout: true,
+        };
+        let bound = bind(container, vec![vec![logits]], EngineCaps::default())
+            .expect("the table case binds");
+        Case {
+            name,
+            binding: Binding::OneLane,
+            bound,
+            rows,
+            vocab: TABLE_READ,
+            seeds,
+            logits: plane((rows * TABLE_READ) as usize),
+            readers,
+        }
+    }
+}
+
+/// The model's columns laid last in a table of `[rows, width]`.
+fn placed_case(name: &'static str, rows: u32, width: u32, flat: bool) -> Case {
+    let mut t = Tabled::new(flat);
+    let base = t.table(rows, width);
+    let part = t.output(rows, TABLE_READ);
+    let idx = t.op(Op::Iota { len: rows });
+    let strip = t.op(Op::Gather { src: base, idx });
+    let strip = t.op(Op::Transpose(strip));
+    let columns = t.op(Op::Iota { len: TABLE_READ });
+    let from = t.constant(width - TABLE_READ);
+    let columns = t.op(Op::Add(columns, from));
+    let part = t.op(Op::Transpose(part));
+    let strip = t.op(Op::ScatterSet {
+        base: strip,
+        idx: columns,
+        vals: part,
+    });
+    let vals = t.op(Op::Transpose(strip));
+    let laid = t.op(Op::ScatterSet { base, idx, vals });
+    t.puts.push((Shape::matrix(rows, width), laid));
+    t.case(name, rows)
+}
+
+/// A table's rows gathered, set, broadcast, mapped and summed.
+fn read_case(name: &'static str, rows: u32, flat: bool) -> Case {
+    const WIDTH: u32 = TABLE_READ;
+    let mut t = Tabled::new(flat);
+    let (whole, three) = (Shape::matrix(rows, WIDTH), Shape::matrix(3, WIDTH));
+    let table = t.table(rows, WIDTH);
+    // The last row, the first, and the second (or the first).
+    let idx = t.op(Op::Iota { len: 3 });
+    let last = t.constant(rows - 1);
+    let idx = t.op(Op::Add(idx, last));
+    let count = t.constant(rows);
+    let idx = t.op(Op::Rem(idx, count));
+    let read = t.op(Op::Gather { src: table, idx });
+    let mapped = t.op(Op::Neg(read));
+    t.puts.extend([(three, read), (three, mapped)]);
+    let idx = t.op(Op::Broadcast {
+        value: last,
+        shape: Shape::vector(1),
+    });
+    let vals = t.output(1, WIDTH);
+    let base = table;
+    let set = t.op(Op::ScatterSet { base, idx, vals });
+    t.puts.push((whole, set));
+    let row = t.table(1, WIDTH);
+    let row = t.op(Op::Broadcast {
+        value: row,
+        shape: three,
+    });
+    t.puts.push((three, row));
+    let column = t.table(rows, 1);
+    let column = t.op(Op::Broadcast {
+        value: column,
+        shape: whole,
+    });
+    let sum = t.op(Op::Add(table, column));
+    t.puts.push((whole, sum));
+    let sum = t.op(Op::ReduceSum(table));
+    t.puts.push((Shape::vector(rows), sum));
+    t.case(name, 1)
 }
 
 fn case(name: &'static str, bytes: &[u8], vocab: u32, binding: Binding) -> Case {

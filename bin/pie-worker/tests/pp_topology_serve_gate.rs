@@ -94,10 +94,7 @@ const BACKEND: Backend = Backend {
 
 fn resolve_zt() -> Option<PathBuf> {
     if BACKEND.engine == "metal" {
-        return std::env::var("PIE_METAL_TP_ZT_0_6B")
-            .ok()
-            .map(PathBuf::from)
-            .filter(|p| p.exists());
+        return common::gate_zt("PIE_METAL_TP_ZT_0_6B", None);
     }
     common::resolve_cuda_zt()
 }
@@ -217,6 +214,15 @@ fn compare(
         max_rel = max_rel.max(rel);
         sum_rel += rel;
         agree += usize::from(r.top1 == t.top1);
+        if r.top1 != t.top1 {
+            let by = |id| r.logprobs.get(id).copied().unwrap_or(f64::NEG_INFINITY);
+            eprintln!(
+                "{label}: {:?} for {:?}, which the reference holds {:.3} below its own",
+                t.top1,
+                r.top1,
+                by(&r.top1) - by(&t.top1)
+            );
+        }
     }
     let stats = RelRmseStats {
         mean: sum_rel / POSITIONS as f64,
@@ -248,7 +254,8 @@ fn assert_exact(label: &str, reference: &[Position], candidate: &[Position]) {
 
 fn serve_cmd(zt: &Path, home: &Path, controller: SocketAddr, budget_bytes: u64) -> Command {
     let budget = budget_bytes.to_string();
-    let cfg_path = write_cache_config(home, "");
+    let route = "[routes.\"/\"]\ndriver = \"chatml.wasm\"\n";
+    let cfg_path = write_cache_config(home, route);
     let mut cmd = Command::new(pie_bin());
     cmd.args([
         "-c",
@@ -447,19 +454,11 @@ fn serve_and_score_with_logs(mesh: Mesh, tag: &str) -> (Vec<Position>, String) {
     (lp, logs)
 }
 
-fn skip(case: &str) -> Option<PathBuf> {
-    let zt = resolve_zt();
-    if zt.is_none() {
-        eprintln!("skipping {case}: no Qwen3-0.6B {} .zt", BACKEND.label);
-    }
-    zt
-}
-
 /// Uneven PP=3 via auto-probed VRAM weights (`NodeFacts.usable_device_bytes` 1:2:1): bit-exact.
 #[test]
 fn uneven_pp3_by_auto_vram_weights_answers_one_rank_bit_for_bit() {
     let _alone = alone();
-    let Some(zt) = skip("uneven PP=3") else {
+    let Some(zt) = resolve_zt() else {
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -472,11 +471,39 @@ fn uneven_pp3_by_auto_vram_weights_answers_one_rank_bit_for_bit() {
     assert_exact("PP=3 auto-VRAM weights (1:2:1)", &reference, &got);
 }
 
+/// `TP=2` over pull-rendezvous, both ranks on one device, holds the
+/// calibrated TP bounds.
+#[test]
+fn tp2_holds_the_tp_bound() {
+    let _alone = alone();
+    let Some(zt) = resolve_zt() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (reference, baseline) = reference(&zt, tmp.path());
+
+    let mesh = spawn_mesh(&zt, tmp.path(), "tp2", 1, 2, &[]);
+    let (got, _) = serve_and_score_with_logs(mesh, "tp2");
+    let (stats, agree, max_d) = compare("TP=2", &reference, &got);
+    eprintln!(
+        "{} TP=2 vs 1 rank: max |dlogprob|={max_d:.3e}",
+        BACKEND.label
+    );
+    assert_tp_metrics_within_bounds(
+        &format!("{} TP=2", BACKEND.label),
+        stats,
+        agree,
+        POSITIONS,
+        MIN_ARGMAX_AGREE,
+        baseline,
+    );
+}
+
 /// `PP=2 x TP=2` over pull-rendezvous holds calibrated TP bounds with `host_syncs = 0`.
 #[test]
 fn tp2_x_pp2_holds_the_tp_bound_with_zero_host_syncs() {
     let _alone = alone();
-    let Some(zt) = skip("TP=2 x PP=2") else {
+    let Some(zt) = resolve_zt() else {
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");

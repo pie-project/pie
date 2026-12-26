@@ -711,6 +711,22 @@ impl Pool {
         }
     }
 
+    /// Whether every one of `ranges`, as [`Pool::touch`] takes them, is
+    /// mapped.
+    #[must_use]
+    pub fn touched(&self, ranges: &[(u64, u64)]) -> bool {
+        #[cfg(target_vendor = "apple")]
+        {
+            self.parts.last().is_some_and(|part| {
+                (ranges.iter()).all(|&(at, len)| len == 0 || part.store.mapped_over(at, len))
+            })
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            ranges.is_empty()
+        }
+    }
+
     /// Gives back every heap the fires mapped in the carve: a rung moved
     /// (its regions lie elsewhere) or lowered, the next fire maps what it
     /// touches afresh.

@@ -264,6 +264,59 @@ fn the_ropes_answer_the_reference() {
     }
 }
 
+/// A full rotation by interleaved pairs `(2k, 2k + 1)` (Fish's), stated by
+/// its theta: pair `k` turns at `theta^(-k / (head / 2))`, as the host
+/// turns it, q and k alike, within the halves arm's tolerance.
+#[test]
+fn an_interleaved_full_rotation_answers_the_reference() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let pos = gpu.up_i32(&POSITIONS);
+    let pt = Tensor::new(pos, ROWS as u32, 1, Dtype::I32);
+    let theta = 10_000.0f32;
+    let th = f64::from(theta);
+    for head_dim in [64usize, 128] {
+        let width = HEADS * head_dim;
+        let n = ROWS * width;
+        let t = |buf: u32| Tensor::new(buf, ROWS as u32, width as u32, Dtype::Bf16);
+        let qv = noise(head_dim as u64 + 7, n);
+        let kv = noise(head_dim as u64 + 8, n);
+        let (_, qr) = gpu.up(&qv);
+        let (_, kr) = gpu.up(&kv);
+        let half = head_dim / 2;
+        let angle = |p: f64, k: usize| p * th.powf(-(k as f64) / half as f64);
+        let pairs = |k: usize| (2 * k, 2 * k + 1);
+        let wq = turn(&qr, head_dim, pairs, half, angle, 1.0);
+        let wk = turn(&kr, head_dim, pairs, half, angle, 1.0);
+        let ((q, _), (k, _)) = (gpu.up(&qv), gpu.up(&kv));
+        gpu.run(|c| {
+            backend_gpu::kernels_slang::elemwise::rope::full(
+                c,
+                t(q),
+                t(k),
+                pt,
+                backend_gpu::kernels_slang::ssm::RowSpan::whole(pt),
+                0,
+                head_dim as u32,
+                theta,
+                true,
+            )
+        });
+        close(
+            &gpu.down(q, n),
+            &wq,
+            &format!("interleaved rope q, head {head_dim}"),
+        );
+        close(
+            &gpu.down(k, n),
+            &wk,
+            &format!("interleaved rope k, head {head_dim}"),
+        );
+    }
+}
+
 #[test]
 fn a_rotation_at_stated_frequencies_answers_the_reference() {
     let Some(mut gpu) = Gpu::open() else {

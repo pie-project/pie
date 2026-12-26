@@ -13,7 +13,7 @@ use std::sync::{Mutex, mpsc};
 use ztensor::{DigestAlgorithm, Hasher};
 
 use crate::error::Error;
-use crate::file::serve::{Blocks, Reads, refusal};
+use crate::file::serve::{Reads, refusal};
 
 /// What one thread reads before it hashes: within a core's cache, so the
 /// hash finds the bytes there.
@@ -26,22 +26,28 @@ pub(super) struct Digests {
     path: PathBuf,
     /// None for a file mounted in memory.
     file: Option<File>,
+    /// The objects stating the blocks' digests.
+    objects: Vec<Stating>,
     /// The ones the walk reads whole, by where each starts in the file.
     blocks: Vec<Block>,
 }
 
-struct Block {
-    object: String,
-    which: u64,
-    /// Within the object, and within the file.
-    span: Range<u64>,
-    at: Range<u64>,
+struct Stating {
+    name: String,
     algorithm: DigestAlgorithm,
-    stated: Vec<u8>,
+    blocks: ztensor::Blocks,
+}
+
+/// Block `which` of object `of`, at `at` in the file.
+struct Block {
+    of: usize,
+    which: u64,
+    at: Range<u64>,
     hashed: Mutex<Hashed>,
 }
 
-/// The block's bytes up to `upto` (in the file) are hashed.
+/// The block's bytes up to `upto` (in the file) are hashed, by `hasher`
+/// from the first of them until the last is.
 struct Hashed {
     upto: u64,
     hasher: Option<Hasher>,
@@ -52,6 +58,8 @@ struct Run<'a, 'b> {
     block: Option<&'a Block>,
     at: u64,
     out: &'b mut [u8],
+    /// Whether `out` holds the bytes already.
+    held: bool,
 }
 
 impl Digests {
@@ -59,19 +67,26 @@ impl Digests {
     /// check; none where it is no artifact, or states no digests.
     pub(super) fn of(path: &Path, reads: Reads) -> Option<Digests> {
         let manifest = ztensor::read::manifest_of(path).ok()??;
-        let mut blocks = Vec::new();
+        let (mut objects, mut blocks) = (Vec::new(), Vec::new());
         let mut parts = BTreeSet::new();
-        for (name, object) in &manifest.objects {
-            let blob = &object.blob;
+        for (name, object) in manifest.objects {
+            let blob = object.blob;
             // A compressed blob's digests are of what it decodes to, which
             // no walk reads by its extent; a shard's blob lies in its file.
             if blob.encoding.is_some() || blob.shard.is_some() {
                 continue;
             }
-            let Ok(table) = Blocks::of(name, object) else {
+            let size = blob.decoded_size();
+            let (Some(Ok(algorithm)), Some(table)) =
+                (blob.digest.map(|digest| digest.algorithm()), blob.blocks)
+            else {
                 continue;
             };
-            for (which, (span, stated)) in table.iter().enumerate() {
+            let of = objects.len();
+            for which in 0..table.len() {
+                let Some(span) = table.span(which, size) else {
+                    break;
+                };
                 let at = blob.offset + span.start..blob.offset + span.end;
                 match reads.whole(&at) {
                     None => continue,
@@ -82,18 +97,20 @@ impl Digests {
                     Some(true) => {}
                 }
                 blocks.push(Block {
-                    object: name.clone(),
-                    which: which as u64,
-                    span,
-                    algorithm: table.algorithm(),
-                    stated: stated.to_vec(),
+                    of,
+                    which,
                     hashed: Mutex::new(Hashed {
                         upto: at.start,
-                        hasher: Some(Hasher::new(table.algorithm())),
+                        hasher: None,
                     }),
                     at,
                 });
             }
+            objects.push(Stating {
+                name,
+                algorithm,
+                blocks: table,
+            });
         }
         // Two objects of the same bytes lie in one span: one is checked.
         blocks.sort_by_key(|block| block.at.start);
@@ -114,6 +131,7 @@ impl Digests {
         (!blocks.is_empty()).then(|| Digests {
             path: path.to_path_buf(),
             file,
+            objects,
             blocks,
         })
     }
@@ -124,7 +142,13 @@ impl Digests {
         reason = "more than one worker only off wasm32, whose threads are the host's"
     )]
     pub(super) fn read(&self, offset: u64, out: &mut [u8], workers: usize) -> Result<(), Error> {
-        let mut runs = self.runs(offset, out);
+        // A mount may fetch what it is asked for: the page serves a run in one
+        // request, not in one for each block of it.
+        let held = self.file.is_none();
+        if held {
+            self.read_at(offset, out).map_err(|why| self.unread(&why))?;
+        }
+        let mut runs = self.runs(offset, out, held);
         let lanes = workers.min(runs.len());
         if lanes <= 1 {
             return runs
@@ -152,14 +176,14 @@ impl Digests {
         for block in &self.blocks {
             let mut hashed = block.lock();
             if (block.at.start + 1..block.at.end).contains(&hashed.upto) {
-                self.hash_to(&mut hashed, block.at.end)?;
+                self.hash_to(block, &mut hashed, block.at.end)?;
                 self.check(block, &mut hashed)?;
             }
         }
         Ok(())
     }
 
-    fn runs<'b>(&self, mut at: u64, mut out: &'b mut [u8]) -> Vec<Run<'_, 'b>> {
+    fn runs<'b>(&self, mut at: u64, mut out: &'b mut [u8], held: bool) -> Vec<Run<'_, 'b>> {
         let mut next = self.blocks.partition_point(|block| block.at.end <= at);
         let mut runs = Vec::new();
         while !out.is_empty() {
@@ -175,6 +199,7 @@ impl Digests {
                 block,
                 at,
                 out: run,
+                held,
             });
             at += len as u64;
             out = rest;
@@ -183,8 +208,16 @@ impl Digests {
     }
 
     fn read_run(&self, run: Run<'_, '_>, workers: usize) -> Result<(), Error> {
-        let Run { block, at, out } = run;
+        let Run {
+            block,
+            at,
+            out,
+            held,
+        } = run;
         let Some(block) = block else {
+            if held {
+                return Ok(());
+            }
             return self
                 .read_split(at, out, workers)
                 .map_err(|why| self.unread(&why));
@@ -192,17 +225,22 @@ impl Digests {
         let end = at + out.len() as u64;
         let mut hashed = block.lock();
         if hashed.upto < at {
-            self.hash_to(&mut hashed, at)?;
+            self.hash_to(block, &mut hashed, at)?;
         }
         let known = usize::try_from(hashed.upto - at).map_or(out.len(), |n| n.min(out.len()));
         let (known, new) = out.split_at_mut(known);
-        self.read_split(at, known, workers)
-            .map_err(|why| self.unread(&why))?;
+        if !held {
+            self.read_split(at, known, workers)
+                .map_err(|why| self.unread(&why))?;
+        }
         if new.is_empty() {
             return Ok(());
         }
         let from = hashed.upto;
-        if let Some(hasher) = hashed.hasher.as_mut() {
+        let hasher = self.hasher(block, &mut hashed);
+        if held {
+            hasher.update(new);
+        } else {
             self.read_hashed(from, new, hasher, workers)
                 .map_err(|why| self.unread(&why))?;
         }
@@ -249,11 +287,8 @@ impl Digests {
         let shared = out.len().div_ceil(SHARED_PIECE);
         let workers = workers.min(shared);
         if workers <= 1 {
-            // A mount may fetch what it is asked for: the page serves a run in
-            // one request, not in one for each piece.
-            let per = self.file.as_ref().map_or(out.len(), |_| PIECE).max(1);
-            for (nth, piece) in out.chunks_mut(per).enumerate() {
-                self.read_at(at + (nth * per) as u64, piece)?;
+            for (nth, piece) in out.chunks_mut(PIECE).enumerate() {
+                self.read_at(at + (nth * PIECE) as u64, piece)?;
                 hasher.update(piece);
             }
             return Ok(());
@@ -288,7 +323,7 @@ impl Digests {
 
     /// Hashes a block's bytes up to `end` ahead of the walk: padding, or a
     /// plane it reads later.
-    fn hash_to(&self, hashed: &mut Hashed, end: u64) -> Result<(), Error> {
+    fn hash_to(&self, block: &Block, hashed: &mut Hashed, end: u64) -> Result<(), Error> {
         let mut piece = vec![0u8; PIECE.min(usize::try_from(end - hashed.upto).unwrap_or(PIECE))];
         while hashed.upto < end {
             let len = piece
@@ -297,12 +332,16 @@ impl Digests {
             let bytes = &mut piece[..len];
             self.read_at(hashed.upto, bytes)
                 .map_err(|why| self.unread(&why))?;
-            if let Some(hasher) = hashed.hasher.as_mut() {
-                hasher.update(bytes);
-            }
+            self.hasher(block, hashed).update(bytes);
             hashed.upto += len as u64;
         }
         Ok(())
+    }
+
+    /// What hashes `block`, begun with its first byte.
+    fn hasher<'h>(&self, block: &Block, hashed: &'h mut Hashed) -> &'h mut Hasher {
+        let algorithm = self.objects[block.of].algorithm;
+        hashed.hasher.get_or_insert_with(|| Hasher::new(algorithm))
     }
 
     /// Checks `block` against its digest, once it is hashed to its end.
@@ -314,17 +353,19 @@ impl Digests {
             return Ok(());
         };
         let found = hasher.finish().value;
-        if found == block.stated {
+        let object = &self.objects[block.of];
+        let stated = object.blocks.digest(block.which).unwrap_or_default();
+        if found == stated {
             return Ok(());
         }
-        let (object, which, algorithm) = (&block.object, block.which, block.algorithm);
+        let start = block.which * object.blocks.size;
         Err(Error::Checkpoint(refusal(
             &self.path,
-            object,
-            which,
-            &block.span,
-            algorithm,
-            &block.stated,
+            &object.name,
+            block.which,
+            &(start..start + (block.at.end - block.at.start)),
+            object.algorithm,
+            stated,
             &found,
         )))
     }

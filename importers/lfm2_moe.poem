@@ -7,6 +7,7 @@
 load("../models/lfm2_moe.poem", "config")
 load("./lib/codec.poem", "cuts_experts", "notes_leaf", "read_expr", "read_tensor", "squeezed", "told")
 load("./lib/gguf.poem", "dense", "gguf", "projected", "read_decoder", "routed")
+load("./lib/rope.poem", "turns_at")
 
 def read_bank(b, w, names):
     """A routed bank from each expert's plane, stacked on its leading axis."""
@@ -91,19 +92,22 @@ def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     first = "model.layers.{}.feed_forward.".format(c.dense_layers)
     trunk = lambda: has("model.embed_tokens.weight") and has("model.layers.0.conv.in_proj.weight")
+    states = dict(turns_at(c.theta), norm_eps = c.eps)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: trunk() and has("model.layers.0.feed_forward.w1.weight") and not has(first + "switch_mlp.down_proj.weight"),
             extra = lambda b, s: read_release(b, s, False),
         ),
         checkpoint(
             "mlx",
             told = told,
+            states = states,
             recognizes = lambda ckpt: trunk() and has(first + "switch_mlp.down_proj.weight"),
             extra = lambda b, s: read_release(b, s, True),
         ),
-        gguf("lfm2", lambda b, s: read_gguf(b, s, False)),
-        gguf("lfm2moe", lambda b, s: read_gguf(b, s, cuts_experts(m))),
+        gguf("lfm2", lambda b, s: read_gguf(b, s, False), states = states),
+        gguf("lfm2moe", lambda b, s: read_gguf(b, s, cuts_experts(m)), states = states),
     ]

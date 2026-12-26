@@ -142,10 +142,16 @@ impl Run<'_> {
         seat: &Seat,
         state: poem_ir::ValueId,
     ) -> crate::run::Ran<Committed> {
+        self.rs_tables(seat, self.lane_slots(state).unwrap_or(seat.slots))
+    }
+
+    /// The fire's per-lane tables for this window, `slots` its lanes'
+    /// record pieces.
+    fn rs_tables(&self, seat: &Seat, slots: Tensor) -> crate::run::Ran<Committed> {
         Ok(Committed {
             replay: seat.replay,
             commit: seat.commit,
-            slots: self.lane_slots(state).unwrap_or(seat.slots),
+            slots,
             lane0: self.window()?.span.lane_offset,
             ext_replay: seat.ext_replay_table,
         })
@@ -252,6 +258,28 @@ impl Run<'_> {
         let row_bytes = seat.layout.planes[plane].row_bytes;
         let indptr = self.qo_indptr_host()?;
         let lane0 = self.window()?.span.lane_offset;
+        // Through the fire's page table where it has one: a beam's pages are
+        // resolved there, on the device, and the host's staged ones are not
+        // its own.
+        if let Some(paged) = seat.paged_plane(self.handles(), plane) {
+            let rows = (0..indptr.len().saturating_sub(1))
+                .map(|r| {
+                    (indptr[r + 1] - indptr[r]).max(0) as u32
+                        + extended_origin(indptr, &seat.ext_replay, lane0, r).1
+                })
+                .max()
+                .unwrap_or(0);
+            blit::extend_paged(
+                self.ctx(),
+                own,
+                ext,
+                paged,
+                self.qo_indptr()?,
+                &self.rs_tables(seat, seat.slots)?,
+                rows,
+            )?;
+            return Ok(ext);
+        }
         let mut copies = Vec::new();
         for r in 0..indptr.len().saturating_sub(1) {
             let rows = (indptr[r + 1] - indptr[r]).max(0) as u32;
@@ -307,6 +335,21 @@ impl Run<'_> {
     ) -> Result<(), Error> {
         let indptr = self.qo_indptr_host()?;
         let lane0 = self.window()?.span.lane_offset;
+        if let Some(paged) = seat.paged_plane(self.handles(), plane) {
+            let rows = indptr
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).max(0) as u32)
+                .max()
+                .unwrap_or(0);
+            return blit::scatter_paged(
+                self.ctx(),
+                own,
+                paged,
+                self.qo_indptr()?,
+                &self.rs_tables(seat, seat.slots)?,
+                rows,
+            );
+        }
         let mut copies = Vec::new();
         #[allow(
             clippy::needless_range_loop,

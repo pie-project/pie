@@ -125,11 +125,14 @@ nax_attend(const device T *q, const device T *k, const device T *v, device T *o,
 #pragma unroll
         for (short i = 0; i < 2; ++i)
           lies[f][i] = !GENERIC || base + 16 * f + sc.y + 8 * i < span.end;
-      nax_frag<float> s[2] = {0, 0};
+      // The scores and what they weigh by are named, never an array a loop
+      // indexes: such an array leaves the registers, and the step takes over
+      // twice its time (M5 Max).
+      nax_frag<float> s0 = 0, s1 = 0;
 #pragma unroll
       for (short d = 0; d < SCORED; ++d) {
         const int column = d * 16 + sc.x;
-        nax_frag<T> qf, kf[2];
+        nax_frag<T> qf, k0, k1;
 #pragma unroll
         for (short i = 0; i < 2; ++i) {
           const vec<T, 4> qv = nax_cell<T, W>(q_row[i], column);
@@ -142,35 +145,33 @@ nax_attend(const device T *q, const device T *k, const device T *v, device T *o,
 #pragma unroll
           for (short j = 0; j < 4; ++j) {
             qf[i * 4 + j] = qv[j];
-            kf[0][i * 4 + j] = kv_[0][j];
-            kf[1][i * 4 + j] = kv_[1][j];
+            k0[i * 4 + j] = kv_[0][j];
+            k1[i * 4 + j] = kv_[1][j];
           }
         }
-        nax_mma<true>(s[0], s[1], qf, kf[0], kf[1]);
+        nax_mma<true>(s0, s1, qf, k0, k1);
       }
       if constexpr (SPLIT > 1) {
         // Four quads a lane, two turns deep, so one barrier a step keeps a quick
         // simdgroup's next write off its peer's read.
         threadgroup float4 *slot = traded + (parity * 4 + sg) * 128 + lane;
-#pragma unroll
-        for (short f = 0; f < 2; ++f) {
-          slot[f * 64] = s[f].lo;
-          slot[f * 64 + 32] = s[f].hi;
-        }
+        slot[0] = s0.lo;
+        slot[32] = s0.hi;
+        slot[64] = s1.lo;
+        slot[96] = s1.hi;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const threadgroup float4 *all = traded + (parity * 4 + sg - sg % SPLIT) * 128 + lane;
+        s0 = nax_frag<float>(all[0], all[32]);
+        s1 = nax_frag<float>(all[64], all[96]);
 #pragma unroll
-        for (short f = 0; f < 2; ++f) {
-          s[f] = nax_frag<float>(all[f * 64], all[f * 64 + 32]);
-#pragma unroll
-          for (short w = 1; w < SPLIT; ++w)
-            s[f] += nax_frag<float>(all[w * 128 + f * 64], all[w * 128 + f * 64 + 32]);
+        for (short w = 1; w < SPLIT; ++w) {
+          s0 += nax_frag<float>(all[w * 128], all[w * 128 + 32]);
+          s1 += nax_frag<float>(all[w * 128 + 64], all[w * 128 + 96]);
         }
         parity ^= 1;
       }
-#pragma unroll
-      for (short f = 0; f < 2; ++f)
-        s[f] *= log2_scale;
+      s0 *= log2_scale;
+      s1 *= log2_scale;
       if constexpr (GENERIC) {
 #pragma unroll
         for (short f = 0; f < 2; ++f)
@@ -179,6 +180,7 @@ nax_attend(const device T *q, const device T *k, const device T *v, device T *o,
 #pragma unroll
             for (short j = 0; j < 4; ++j) {
               const int key = base + 16 * f + sc.x + j;
+              thread nax_frag<float> &s = f == 0 ? s0 : s1;
               bool keep = mine[i] && key < span.end;
               if (MASK == kMaskCustom && keep)
                 keep = custom_keeps(bits, mask_indptr, span.segment, row[i] - span.q_begin,
@@ -190,17 +192,17 @@ nax_attend(const device T *q, const device T *k, const device T *v, device T *o,
                 float b = bias[ulong(head) * reach + at];
                 if (MASK == kMaskGated)
                   b *= gate_of(bits, row[i], heads, head);
-                s[f][i * 4 + j] += b * M_LOG2E_F;
+                s[i * 4 + j] += b * M_LOG2E_F;
               }
               if (!keep)
-                s[f][i * 4 + j] = NONE;
+                s[i * 4 + j] = NONE;
             }
       }
-      nax_frag<half> p[2];
+      nax_frag<half> p0, p1;
       float factor[2];
 #pragma unroll
       for (short i = 0; i < 2; ++i) {
-        const float4 a = i == 0 ? s[0].lo : s[0].hi, b = i == 0 ? s[1].lo : s[1].hi;
+        const float4 a = i == 0 ? s0.lo : s0.hi, b = i == 0 ? s1.lo : s1.hi;
         const float4 m = max(a, b);
         float most = max(max(m.x, m.y), max(m.z, m.w));
         most = max(most, simd_shuffle_xor(most, ushort(1)));
@@ -216,8 +218,8 @@ nax_attend(const device T *q, const device T *k, const device T *v, device T *o,
         sum += simd_shuffle_xor(sum, ushort(8));
 #pragma unroll
         for (short j = 0; j < 4; ++j) {
-          p[0][i * 4 + j] = half(ea[j]);
-          p[1][i * 4 + j] = half(eb[j]);
+          p0[i * 4 + j] = half(ea[j]);
+          p1[i * 4 + j] = half(eb[j]);
         }
         factor[i] = fast::exp2(maxima[i] - shift);
         maxima[i] = widened;
@@ -230,10 +232,11 @@ nax_attend(const device T *q, const device T *k, const device T *v, device T *o,
       }
 #pragma unroll
       for (short d = 0; d < LANDED; d += 2) {
-        // Waits on nothing: it splits the output's accumulators into two
-        // halves the compiler schedules apart (`attn/sdpa_nax.metal`).
-        if (d == LANDED / 2)
-          threadgroup_barrier(mem_flags::mem_none);
+        // Waits on nothing: it splits the output's accumulators into two halves
+        // the compiler schedules apart (`attn/sdpa_nax.metal`). A simdgroup's,
+        // as its group's others may walk fewer steps.
+        if (d == (LANDED + 2) / 4 * 2)
+          simdgroup_barrier(mem_flags::mem_none);
 #pragma unroll
         for (short f = 0; f < 2; ++f) {
           nax_frag<T> v0, v1;
@@ -250,7 +253,7 @@ nax_attend(const device T *q, const device T *k, const device T *v, device T *o,
               v1[i * 4 + j] = b[j];
             }
           }
-          nax_mma<false>(of[d], of[d + 1], p[f], v0, v1);
+          nax_mma<false>(of[d], of[d + 1], f == 0 ? p0 : p1, v0, v1);
         }
       }
     };
@@ -292,11 +295,16 @@ template <typename T, int D, int SPLIT, int MASK>
     ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
     ushort sgs [[simdgroups_per_threadgroup]]) {
   threadgroup float4 traded[SPLIT > 1 ? 2 * 4 * 128 : 1];
-  const int per_group = sgs / SPLIT;
   const NaxCsr spans{q_indptr, kv_indptr, segments};
+  // Whole heads a simdgroup: the group's take one head's rows side by side, so
+  // each key they walk is read from memory once for all of them. A head shared
+  // by `SPLIT` simdgroups keeps to one tile, as its shares meet at a barrier a step.
+  const int per_group = SPLIT > 1 ? sgs / SPLIT : 1;
+  const int across = SPLIT > 1 ? 1 : sgs;
   nax_attend<T, D, SPLIT, MASK>(q, k, v, o, int(grid.x) * per_group, kv_heads,
-                             int(tile.x) * per_group + sg / SPLIT, rows, sm_scale, spans, bias,
-                             max_len, bits, mask_indptr, traded, int(tile.y), lane, sg);
+                             int(tile.x) * per_group + (SPLIT > 1 ? sg / SPLIT : 0), rows,
+                             sm_scale, spans, bias, max_len, bits, mask_indptr, traded,
+                             int(tile.y) * across + (SPLIT > 1 ? 0 : sg), lane, sg);
 }
 
 template <typename T, int D, int SPLIT>

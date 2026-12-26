@@ -529,6 +529,44 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
     if y.rows == 0 {
         return Ok(());
     }
+    // A 16-bit row of odd width, or a part of one at an odd column, starts
+    // or ends mid-word: each part lands value by value, a word of the output
+    // (of one row or of two) an invocation, keeping the other part's half.
+    let halves = y.dtype.elem().is_some() && y.dtype.bits() == 16;
+    let mut odd = y.width % 2 == 1;
+    let mut at = 0u32;
+    for x in xs {
+        odd |= x.width % 2 == 1 || at % 2 == 1;
+        at += x.width;
+    }
+    if halves && odd {
+        let total = u64::from(y.rows) * u64::from(y.width);
+        let lanes = u32::try_from(total.div_ceil(2)).map_err(|_| {
+            refuse(
+                OP,
+                format!("{total} values is more than one launch addresses"),
+            )
+        })?;
+        let mut at = 0u32;
+        for x in xs {
+            if x.width > 0 {
+                ctx.fire(
+                    Fire::at(ROWS, "gather_rows_place_halves")
+                        .apply(crate::kernels_slang::encode::flat_grid(lanes)),
+                    &[
+                        x.arg(),
+                        y.arg_mut(),
+                        y.rows.arg(),
+                        y.width.arg(),
+                        at.arg(),
+                        x.width.arg(),
+                    ],
+                )?;
+            }
+            at += x.width;
+        }
+        return Ok(());
+    }
     let stride = words(OP, "output row", y.dtype, y.width)?;
     let mut at = 0u32;
     for x in xs {
@@ -653,6 +691,101 @@ pub fn split_q_gate(
             head.arg(),
             packed_words.arg(),
             q_words.arg(),
+        ],
+    )
+}
+
+const TRANSPOSE: &str = "gather/transpose.slang";
+
+/// Each row of `x` (its axes `dims`) with its axes permuted by `perm`, the
+/// rows kept, into `y`: up to four axes, by an input stride an output axis,
+/// as CUDA lays them; bits unchanged, 16- or 32-bit elements.
+pub fn transpose(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    dims: &[u32],
+    perm: &[u8],
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.transpose";
+    let rank = dims.len();
+    if rank > 4 || perm.len() != rank {
+        return Err(refuse(
+            OP,
+            format!("{rank} axes, permuted by {perm:?}: up to four, each named once"),
+        ));
+    }
+    let mut named = [false; 4];
+    for &p in perm {
+        let p = usize::from(p);
+        if p >= rank || std::mem::replace(&mut named[p], true) {
+            return Err(refuse(
+                OP,
+                format!("the permutation {perm:?} names an axis twice or one a row has not"),
+            ));
+        }
+    }
+    let width: u64 = dims.iter().map(|&d| u64::from(d)).product();
+    if width != u64::from(x.width) || x.width != y.width || x.dtype != y.dtype {
+        return Err(refuse(
+            OP,
+            format!(
+                "rows of {} and {} elements, axes {dims:?}: one width, one element",
+                x.width, y.width
+            ),
+        ));
+    }
+    let entry = match x.dtype.elem().map(|_| x.dtype.bits()) {
+        Some(16) => "gather_transpose_halves",
+        Some(32) => "gather_transpose_words",
+        _ => {
+            return Err(Error::DtypeUnsupported {
+                op: OP,
+                dtype: x.dtype,
+            });
+        }
+    };
+    if y.rows == 0 {
+        return Ok(());
+    }
+    // The input's strides, row-major; the output's axes and the input
+    // stride each takes, the leading ones padded to 1 and 0.
+    let mut strides = vec![1u32; rank];
+    for a in (0..rank.saturating_sub(1)).rev() {
+        strides[a] = strides[a + 1] * dims[a + 1];
+    }
+    let (mut out_dims, mut out_strides) = ([1u32; 4], [0u32; 4]);
+    for (a, &p) in perm.iter().enumerate() {
+        out_dims[4 - rank + a] = dims[usize::from(p)];
+        out_strides[4 - rank + a] = strides[usize::from(p)];
+    }
+    let total = u64::from(y.rows) * u64::from(y.width);
+    let lanes = if entry == "gather_transpose_halves" {
+        total.div_ceil(2)
+    } else {
+        total
+    };
+    let lanes = u32::try_from(lanes).map_err(|_| {
+        refuse(
+            OP,
+            format!("{total} elements is more than one launch addresses"),
+        )
+    })?;
+    ctx.fire(
+        Fire::at(TRANSPOSE, entry).apply(crate::kernels_slang::encode::flat_grid(lanes)),
+        &[
+            x.arg(),
+            y.arg_mut(),
+            y.rows.arg(),
+            y.width.arg(),
+            out_dims[0].arg(),
+            out_dims[1].arg(),
+            out_dims[2].arg(),
+            out_dims[3].arg(),
+            out_strides[0].arg(),
+            out_strides[1].arg(),
+            out_strides[2].arg(),
+            out_strides[3].arg(),
         ],
     )
 }

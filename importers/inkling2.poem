@@ -248,8 +248,13 @@ def scaled(b, w, name, factor):
     if w.dtype == dtype.bf16 or has(name.removesuffix("weight") + "scales"):
         b.read_scaled(w, name, factor)
     else:
-        values = computed(b, w.name + ".f32", src(name).cast(raw(dtype.f32)))
-        landed(b, w, computed(b, w.name + ".scaled", values.scale(factor)))
+        # Declared under the tensor's name, and bf16 as it: `w` then lands as a
+        # weight read unscaled does, and the two are stored as one where a
+        # load joins them.
+        values = computed(b, name + ".f32", src(name).cast(raw(dtype.f32)))
+        rounded = computed(b, name + ".scaled", values.scale(factor)).cast(raw(dtype.bf16))
+        b.push(tensor(name + ".bf16", rounded, raw(dtype.bf16), internal = True))
+        land(b, w, out(name + ".bf16"))
 
 def coded_bank(b, w, l, leaf, column, factor = 1.0):
     """A bank of experts, times `factor`: trellis streams, each expert's
@@ -353,7 +358,7 @@ def side_name(leaf):
 # How an Inkling 2 checkpoint is laid out: the release's own, the language
 # model under `model.llm.`; its experts' gate and up projections
 # interleaved row by row, NVFP4 on the first layers and MXFP8 on the last,
-# dequantized to bf16 here or kept `packed`; its loop's message queries stored as two
+# dequantized to bf16 here or kept `packed`; a looped size's message queries stored as two
 # tables. Or mlx_lm's renaming of it (mlx-community's 4-bit release),
 # transformers' names under `model.language_model.`, its projections,
 # embedding and head 4-bit in 64-wide groups, its experts the release's
@@ -568,6 +573,7 @@ def read_hf(b, m, c, mlx, packed, cut, coded = False):
 
 def checkpoints(b, s, m):
     c = config(**m.args)
+    states = {"text_config.rms_norm_eps": c.norm_eps}
     packed = c.packed
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     if not getattr(c, "packs", True):
@@ -576,6 +582,7 @@ def checkpoints(b, s, m):
         return [checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("L00.moe.meta") and has("side.message_input.query"),
             extra = lambda b, s: read_hf(b, s, c, True, packed, cuts_experts(m), coded = True),
         )]
@@ -583,17 +590,27 @@ def checkpoints(b, s, m):
         checkpoint(
             "hf",
             told = told,
-            # Its relative-bias projection and its loop's message
-            # queries are its own.
-            recognizes = lambda ckpt: has("model.llm.layers.0.attn.wr_du.weight") and has("model.llm.middle_cycle_cross_pass_queries"),
+            states = states,
+            # Its relative-bias projection and its attention residuals are
+            # its own, and its loop's message queries only a looped size's.
+            recognizes = lambda ckpt: (
+                has("model.llm.layers.0.attn.wr_du.weight")
+                and has("model.llm.attn_res.output_query")
+                and has("model.llm.middle_cycle_cross_pass_queries") == (c.passes > 1)
+            ),
             extra = lambda b, s: read_hf(b, s, c, False, packed, cuts_experts(m)),
         ),
-        # mlx_lm's renaming, by its quantized embedding and its message
-        # queries' table.
+        # mlx_lm's renaming, by its quantized embedding, its attention
+        # residuals and, a looped size's, its message queries' table.
         checkpoint(
             "mlx",
             told = told,
-            recognizes = lambda ckpt: has("model.language_model.embed_tokens.scales") and has("model.language_model.message_input.query"),
+            states = states,
+            recognizes = lambda ckpt: (
+                has("model.language_model.embed_tokens.scales")
+                and has("model.language_model.final_input.query")
+                and has("model.language_model.message_input.query") == (c.passes > 1)
+            ),
             extra = lambda b, s: read_hf(b, s, c, True, packed, cuts_experts(m)),
         ),
     ]

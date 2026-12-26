@@ -34,7 +34,7 @@ struct Params {
     int n;
     int m;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 #if (PIE_BM == 16 || PIE_BM == 8) && PIE_BN == 16
 
@@ -50,7 +50,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint col0 = group.x * uint(PIE_BN);
     uint k = uint(max(params.k, 0));
     uint n = uint(max(params.n, 0));
-    uint m = uint(max(params.m, 0));
+    uint m = uint(max(PIE_FIRE(m), 0));
     uint cpw = PIE_CODES_PER_WORD;
     uint wpr = k / cpw;
     uint gpr = k / uint(PIE_GROUP);
@@ -132,7 +132,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint col0 = group.x * uint(PIE_BN);
     uint k = uint(max(params.k, 0));
     uint n = uint(max(params.n, 0));
-    uint m = uint(max(params.m, 0));
+    uint m = uint(max(PIE_FIRE(m), 0));
     uint cpw = PIE_CODES_PER_WORD;
     uint wpr = k / cpw;
     uint gpr = k / uint(PIE_GROUP);

@@ -1,0 +1,31 @@
+# The hashing of an Engram memory's n-grams, as `ops.gather.ngram_ids` reads
+# it.
+
+def ngram_hashes(which, memories, ngram, heads, base_vocab, compressed_vocab, seed):
+    """What the memory `which` of `memories` hashes by: a multiplier a token
+    of its n-grams, drawn from `seed`; each head's modulus, the primes from
+    `base_vocab` up, each order's from there again, none taken twice over
+    all the memories; and each head's first row in the memory's one table,
+    `rows` long."""
+    i64_max = 9223372036854775807
+    seen = []
+    primes = []
+    offsets = []
+    rows = 0
+    for memory in range(memories):
+        for _ in range(ngram - 1):
+            current = base_vocab - 1
+            for _ in range(heads):
+                current = prime_after(current)
+                for _ in range(1000000):
+                    if current not in seen:
+                        break
+                    current = prime_after(current)
+                seen.append(current)
+                if memory == which:
+                    primes.append(current)
+                    offsets.append(rows)
+                    rows += current
+    bound = max(i64_max // max(compressed_vocab, 1) // 2, 1)
+    mults = [v * 2 + 1 for v in numpy_integers(seed, bound, ngram)]
+    return struct(mults = mults, primes = primes, offsets = offsets, rows = rows)

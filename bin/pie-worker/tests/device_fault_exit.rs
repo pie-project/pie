@@ -22,7 +22,6 @@ use common::{ProcessGuard, TestCluster, pie_bin, post_chat_raw, resolve_cuda_zt}
 #[test]
 fn a_device_fault_mid_serve_ends_in_the_fatal_exit() {
     let Some(zt) = resolve_cuda_zt() else {
-        eprintln!("skipping: PIE_TEST_CUDA_ZT names no CUDA artifact");
         return;
     };
     let home = tempfile::tempdir().expect("a home");

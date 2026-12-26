@@ -194,6 +194,17 @@ pub struct SamplingSchedule {
     pub experts: Vec<u32>,
 }
 
+/// `grid` with the middle of each two neighbours between them.
+#[must_use]
+pub fn halved(grid: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(grid.len() * 2);
+    for (i, &x) in grid.iter().enumerate() {
+        out.push(x);
+        out.extend(grid.get(i + 1).map(|next| (x + next) / 2.0));
+    }
+    out
+}
+
 impl SamplingSchedule {
     pub fn from_model(steps: u32, rows: Option<u32>) -> Result<SamplingSchedule, String> {
         let Some(schedule) = crate::model::schedule()? else {
@@ -281,6 +292,18 @@ impl SamplingSchedule {
                 .experts
                 .get(from..)
                 .map_or_else(Vec::new, <[u32]>::to_vec),
+        }
+    }
+
+    /// The schedule a two-stage solver evaluates: each step cut half way
+    /// along, both halves its expert's.
+    #[must_use]
+    pub fn halved(&self) -> SamplingSchedule {
+        SamplingSchedule {
+            sigmas: halved(&self.sigmas),
+            train_steps: self.train_steps,
+            timesteps: halved(&self.timesteps),
+            experts: self.experts.iter().flat_map(|&k| [k, k]).collect(),
         }
     }
 

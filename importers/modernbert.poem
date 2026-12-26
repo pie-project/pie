@@ -2,6 +2,7 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
+load("../models/modernbert.poem", "config")
 load("./lib/codec.poem", "read_tensor", "read_weight", "told")
 
 def read_hf(b, s, p):
@@ -27,17 +28,21 @@ def read_hf(b, s, p):
 def checkpoints(b, s, m):
     """`ModernBertForMaskedLM` (`model.`, its head beside) or a bare
     `ModernBertModel`."""
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = {"global_rope_theta": c.global_theta, "local_rope_theta": c.local_theta, "norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("model.embeddings.tok_embeddings.weight") and has("model.layers.0.attn.Wqkv.weight"),
             extra = lambda b, s: read_hf(b, s, "model."),
         ),
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("embeddings.tok_embeddings.weight") and has("layers.0.attn.Wqkv.weight"),
             extra = lambda b, s: read_hf(b, s, ""),
         ),

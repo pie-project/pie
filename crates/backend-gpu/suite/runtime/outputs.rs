@@ -311,6 +311,19 @@ pub(super) fn loaded_flight(
     boot: backend::DeviceBoot,
     frames: u8,
 ) -> Option<Loaded> {
+    loaded_over(tag, model, planes(), lanes, host, boot, frames)
+}
+
+/// [`loaded_flight`] over weights `planes`.
+pub(super) fn loaded_over(
+    tag: &str,
+    model: &impl ForwardHybrid,
+    planes: BTreeMap<String, (Vec<u64>, Vec<f32>)>,
+    lanes: u32,
+    host: Option<u64>,
+    boot: backend::DeviceBoot,
+    frames: u8,
+) -> Option<Loaded> {
     let tokens = (lanes * ROWS).next_power_of_two().max(16);
     if crate::gpu::bound(&boot).is_none() {
         eprintln!("not asked: no device");
@@ -324,7 +337,6 @@ pub(super) fn loaded_flight(
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let path = dir.join(format!("{}-{NAME}.zt", backend::NAME));
-    let planes = planes();
     write(&path, &planes);
     let trace = poem::trace_hybrid(NAME, model, backend::PLATFORM);
     let mut engine = backend::Engine::new(crate::gpu::fires_stated(boot), contract_for);

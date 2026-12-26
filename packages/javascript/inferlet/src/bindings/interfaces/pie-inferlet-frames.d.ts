@@ -1,4 +1,16 @@
 /** @module Interface pie:inferlet/frames@0.3.0 **/
+/**
+ * The frames `format` is encoded at on this engine, as its encoder
+ * answers them, so a guest refuses a size or a format before it runs a
+ * pass for it. Only `mp4-h264` is bounded: NVENC answers its card's and
+ * driver's own H.264 bounds (`nvEncGetEncodeCaps`), and `nothing` on an
+ * engine with no H.264 encoder, or a card with none; VideoToolbox states
+ * no bounds, nor does any other format (`any`). A card with an encoder
+ * that cannot answer is an error by name.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+ */
+export function encodeBounds(format: ImageFormat): Encodes;
 export type Error = import('./pie-inferlet-types.js').Error;
 export type Blob = import('./pie-inferlet-blob.js').Blob;
 export type Channel = import('./pie-inferlet-channel.js').Channel;
@@ -16,10 +28,10 @@ export type Channel = import('./pie-inferlet-channel.js').Channel;
  * sequence any decoder reads, which is what makes an mp4 regression
  * provable rather than merely visible.
  * 
- * `mp4-h264` is the real video format: H.264 High profile from NVENC,
- * muxed into ISO base media (avc1 + avcC). It needs an NVIDIA encoder on
- * the machine and a runtime built with the CUDA shell; without either it
- * refuses by name, saying which half is missing.
+ * `mp4-h264` is the real video format: H.264 High profile, muxed into ISO
+ * base media (avc1 + avcC). The engine's host encodes it: NVENC on a
+ * server built with the CUDA shell, VideoToolbox on a Metal server under
+ * macOS. Any other refuses by name.
  * # Variants
  * 
  * ## `"png"`
@@ -68,6 +80,33 @@ export type Filter = "box" | "bilinear" | "hamming" | "bicubic" | "lanczos" | "b
  * ## `"symmetric"`
  */
 export type MirrorEdge = "reflect" | "symmetric";
+/**
+ * The frame sizes an encoder takes: its smallest and largest width and
+ * height, each inclusive.
+ */
+export interface FrameBounds {
+  minWidth: number,
+  minHeight: number,
+  maxWidth: number,
+  maxHeight: number,
+}
+/**
+ * The frames a format is encoded at on this engine: of any size, within
+ * its encoder's bounds, or none, the engine having no such encoder (its
+ * reason).
+ */
+export type Encodes = EncodesAny | EncodesWithin | EncodesNothing;
+export interface EncodesAny {
+  tag: 'any',
+}
+export interface EncodesWithin {
+  tag: 'within',
+  val: FrameBounds,
+}
+export interface EncodesNothing {
+  tag: 'nothing',
+  val: string,
+}
 /**
  * How a `pcm` handle is serialized. `wav` is 16-bit PCM RIFF (the form
  * every player takes); `raw-f32` is the parity format — the samples as

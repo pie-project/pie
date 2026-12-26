@@ -98,6 +98,33 @@ interface frames {
         symmetric,
     }
 
+    // The frame sizes an encoder takes: its smallest and largest width and
+    // height, each inclusive.
+    record frame-bounds {
+        min-width: u32,
+        min-height: u32,
+        max-width: u32,
+        max-height: u32,
+    }
+
+    // The frames a format is encoded at on this engine: of any size, within
+    // its encoder's bounds, or none, the engine having no such encoder (its
+    // reason).
+    variant encodes {
+        any,
+        within(frame-bounds),
+        nothing(string),
+    }
+
+    // The frames `format` is encoded at on this engine, as its encoder
+    // answers them, so a guest refuses a size or a format before it runs a
+    // pass for it. Only `mp4-h264` is bounded: NVENC answers its card's and
+    // driver's own H.264 bounds (`nvEncGetEncodeCaps`), and `nothing` on an
+    // engine with no H.264 encoder, or a card with none; VideoToolbox states
+    // no bounds, nor does any other format (`any`). A card with an encoder
+    // that cannot answer is an error by name.
+    encode-bounds: func(format: image-format) -> result<encodes, error>;
+
     // How a `pcm` handle is serialized. `wav` is 16-bit PCM RIFF (the form
     // every player takes); `raw-f32` is the parity format — the samples as
     // little-endian f32, interleaved, no header.

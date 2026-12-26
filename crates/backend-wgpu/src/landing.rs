@@ -27,7 +27,9 @@ pub(crate) struct Seat {
     pub fed: Option<(Buffer, u64, crate::serve::FedWords)>,
 }
 
-pub(crate) type Pixels = (Buffer, String, Vec<(u64, u32)>);
+/// The fire's pixel plane, its output, the element it lands as and each
+/// lane's (byte, element count) span of it.
+pub(crate) type Pixels = (Buffer, String, eta_ir::Dtype, Vec<(u64, u32)>);
 
 pub(crate) struct Landed {
     pub seq: u64,

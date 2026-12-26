@@ -534,7 +534,8 @@ impl<B: GpuApi> Run<'_, B> {
             Gather::ConcatCols { xs, y } => {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
                     let x0 = self.tensor(xs[0]);
-                    if x0.dtype == poem_ir::Dtype::Bf16 {
+                    // (a whole-word fan: an odd width lands as any concat)
+                    if x0.dtype == poem_ir::Dtype::Bf16 && x0.width % 2 == 0 {
                         return crate::kernels_slang::elemwise::hc::expand(
                             self.ctx,
                             x0,
@@ -761,7 +762,16 @@ impl<B: GpuApi> Run<'_, B> {
                     self.tensor(*y),
                 )
             }
-            Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
+            Gather::Transpose { x, dims, perm, y } => {
+                crate::kernels_slang::gather::rows::transpose(
+                    self.ctx,
+                    self.tensor(*x),
+                    dims,
+                    perm,
+                    self.tensor(*y),
+                )
+            }
+            Gather::CodebookLut { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
         }

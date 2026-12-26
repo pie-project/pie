@@ -61,6 +61,10 @@ pub struct Dit {
     feeds: Feeds,
     voxel: Option<VoxelSeat>,
     pixels: Vec<PixelsExport>,
+    /// The token patch each class reads its cells by, and its first read of
+    /// a clip's own grid or rows (`poem_exec::feeds`), where it has one.
+    token_patches: Vec<Option<[u32; 3]>>,
+    clip_reads: Vec<Option<u32>>,
 }
 
 /// One lane's feeds, as the fire hands them to [`Dit::stage`].
@@ -166,6 +170,8 @@ impl Dit {
     pub fn of(trace: &Trace, compiled: &CompiledModel) -> Result<Dit> {
         let mut dit = Dit {
             feeds: Feeds::of(trace, compiled),
+            token_patches: poem_exec::feeds::token_patches(trace, &compiled.classes),
+            clip_reads: poem_exec::feeds::clip_reads(trace, &compiled.classes),
             ..Dit::default()
         };
         if let Some(value) = dit.feeds.unlanded.first() {
@@ -244,12 +250,14 @@ impl Dit {
 
     /// Stages one fire: `feeds` holds one entry per submitted lane (padding
     /// lanes past `feeds.len()` feed nothing), `rows` is the fire's token
-    /// rows as composed.
+    /// rows as composed. A `sizing` fire is staged and never walked, so no
+    /// lane of it needs the clip its class reads.
     #[allow(clippy::too_many_lines)]
     pub fn stage(
         &self,
         composition: &Composition,
         feeds: &[Feed<'_>],
+        sizing: bool,
         inputs: &mut Inputs,
         handles: &Handles,
     ) -> Result<Staged> {
@@ -297,6 +305,21 @@ impl Dit {
                         "lane {at} carries clips and the fire composed no voxel rows"
                     )));
                 }
+            }
+            for row in lanes {
+                if let Some(value) = self.clip_reads[row.class as usize].filter(|_| !sizing) {
+                    return Err(program(format!(
+                        "lane {} is of class {}, which reads value {value} of a clip's own grid \
+                         or rows, and no lane of this fire carries a clip",
+                        row.source, row.class
+                    )));
+                }
+            }
+            // A row off every clip reads its cell off the token grid in a
+            // fire of no clips too: one clip of no rows, as CUDA stages it.
+            if (lanes.iter()).any(|row| self.token_patches[row.class as usize].is_some()) {
+                staged.bindings.token_grid = Some(inputs.i32s(handles, &[0; 4], 4));
+                key.push_str("vox0t1;");
             }
         }
 

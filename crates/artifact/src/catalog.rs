@@ -541,9 +541,13 @@ pub fn serve_program(
                  the boot names none"
             ))
         })?;
-        Deployment::of_canonical(
+        let served = Deployment::of_canonical(
             program, &name, &src, &formats, None, kv, 1, 1, platform, unread,
-        )?
+        )?;
+        if let Some(apart) = served.held_apart(&src) {
+            tracing::warn!("{}: {apart}", checkpoint.display());
+        }
+        served
     } else {
         Deployment::of_program(program, &name, &src, None, kv, 1, 1)?
     };

@@ -30,6 +30,10 @@ export function lane(switches: Array<[string, string]>): LaneDecl;
  */
 export function maxPassRows(): number;
 /**
+ * The voxel clips one fire binds, 0 for no bound.
+ */
+export function maxPassClips(): number;
+/**
  * The most blocks (one token each) one picture's run may carry: the
  * engine's patch limit over a block's patches and, where no fire may
  * hold part of a picture, its widest fire. 0 when nothing bounds it.

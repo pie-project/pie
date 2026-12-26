@@ -37,12 +37,12 @@ fn a_family_held_in_memory_is_read_by_its_importer() {
     let release = ztensor::Source::merge(Vec::new()).expect("an empty release opens");
     let knobs = poem::star::Knobs::default();
     let refused = program
-        .import_canonical(&release, &knobs, None)
+        .import_canonical(&release, &knobs, None, &poem::Lowering::default())
         .expect_err("an empty release holds no weight")
         .to_string();
     assert!(refused.contains("it reads hf"), "{refused}");
     let unread = alone
-        .import_canonical(&release, &knobs, None)
+        .import_canonical(&release, &knobs, None, &poem::Lowering::default())
         .expect_err("an empty release holds no weight")
         .to_string();
     assert!(!unread.contains("it reads hf"), "{unread}");

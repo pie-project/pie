@@ -815,8 +815,7 @@ impl<'a> Tensor<'a> {
             )));
         };
         let expected = blocks
-            .digests
-            .get(which as usize)
+            .digest(which)
             .ok_or_else(|| Error::NotFound(format!("{:?}: block {which}", self.name)))?;
         let span = blocks.span(which, self.nbytes()).unwrap_or(0..0);
         if bytes.len() as u64 != span.end - span.start {
@@ -827,7 +826,7 @@ impl<'a> Tensor<'a> {
                 bytes.len()
             )));
         }
-        if digest.algorithm()?.digest(bytes).value != *expected {
+        if digest.algorithm()?.digest(bytes).value != expected {
             return Err(Error::reject(
                 Rule::Digest,
                 format!("digest mismatch for {:?} block {which}", self.name),

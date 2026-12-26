@@ -607,6 +607,45 @@ impl ChunkFacts {
         self.act_replay.get(at)
     }
 
+    /// The rows `step` asks its activation rung for: its own, or, where the
+    /// rung they pick does not hold what its lanes replay ahead of them
+    /// ([`crate::fire::rung_holds`]: a decode lane's buffered rows take rs
+    /// scratch on a load that is not compact), the tokens of the smallest
+    /// rung that does.
+    #[must_use]
+    pub fn step_rows(&self, step: &crate::Step) -> u32 {
+        let own = step.rows();
+        if step.lanes.iter().all(|lane| lane.replay_stated.is_none()) {
+            return own;
+        }
+        let stated = |lane: &crate::Lane| lane.replay_stated.unwrap_or_default();
+        let compact = crate::fire::scratch_compact(
+            self.rs_compact,
+            self.rs_scratch_per_fire,
+            step.lanes
+                .iter()
+                .all(|lane| lane.replay_stated.is_none_or(|stated| stated.one_run)),
+            step.lanes.iter().any(|lane| !lane.rs_snapshots.is_empty()),
+        );
+        let rows = crate::ReplayRows::of_lanes(
+            step.lanes
+                .iter()
+                .map(|lane| (lane.rows(), stated(lane).replayed)),
+            compact,
+        );
+        let mut rungs = self
+            .act_chunks
+            .iter()
+            .zip(&self.act_replay)
+            .filter(|((tokens, _), _)| *tokens >= own);
+        match rungs.clone().next() {
+            Some((_, first)) if crate::fire::rung_holds(first, rows).is_err() => rungs
+                .find(|(_, rung)| crate::fire::rung_holds(rung, rows).is_ok())
+                .map_or(own, |(&(tokens, _), _)| tokens),
+            _ => own,
+        }
+    }
+
     #[must_use]
     pub fn act_chunks_max(&self) -> u32 {
         self.act_chunks.last().map_or(0, |&(_, chunks)| chunks)

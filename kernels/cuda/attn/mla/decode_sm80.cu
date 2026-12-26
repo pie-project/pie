@@ -185,6 +185,9 @@ static_assert(kBK % 16 == 0, "kBK must be a multiple of the mma k step");
 // plane, a cell's latent and rotated e4m3 codes in one row under a scale of
 // 1, at `ckv_pages`; each staged chunk is widened to bf16 as it lands (the
 // tcgen05 sparse pass reads them otherwise).
+//
+// A row of a `window` (0: none) reads its last `window` keys, itself among
+// them; a selection states its own.
 template <int KPE, bool kFp8 = false>
 __global__ __launch_bounds__(kThreads, kMinBlocks) void mla_mma_paged_kernel(
     const __nv_bfloat16* __restrict__ q_nope,
@@ -201,7 +204,7 @@ __global__ __launch_bounds__(kThreads, kMinBlocks) void mla_mma_paged_kernel(
     float* __restrict__ part_lse,
     const std::int32_t* __restrict__ selection, int top_k, int dense,
     int R, int H, int page_size, long long ckv_stride, long long kpe_stride,
-    float sm_scale, bool causal,
+    float sm_scale, bool causal, int window,
     const u32* __restrict__ win)
 {
     // `KPE` is the rope width: 64 with a rotated part, 0 for NoPE latents
@@ -272,7 +275,8 @@ __global__ __launch_bounds__(kThreads, kMinBlocks) void mla_mma_paged_kernel(
         if (last > 0) atomicMax(&s_entries, last);
         __syncthreads();
     }
-    const int steps = srow != nullptr ? s_entries : j_end;
+    const int first = srow == nullptr && window > 0 ? max(0, abs_q + 1 - window) : 0;
+    const int steps = srow != nullptr ? s_entries : j_end - first;
     // Split-K (`gridDim.z` > 1, a decode's few rows): this block reads its
     // share of the row's key tiles, its normalized output and base-2
     // log-sum-exp landing in `part_o`/`part_lse` for `mla_mma_fold`.
@@ -310,7 +314,7 @@ __global__ __launch_bounds__(kThreads, kMinBlocks) void mla_mma_paged_kernel(
     auto issue_tile = [&](int j0, int stage) {
         for (int rr = tid; rr < kBK; rr += kThreads) {
             const int n = j0 + rr;
-            int j = n;
+            int j = first + n;
             if (srow != nullptr) j = n < j_hi ? srow[n] : -1;
             const bool ok = n < j_hi && j >= 0 && j < j_end;
             s_ok[stage * kBK + rr] = ok;

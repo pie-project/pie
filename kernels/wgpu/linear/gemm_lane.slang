@@ -34,13 +34,13 @@ struct Params {
     int n;
     int k;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 [numthreads(64, 4, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
     uint col = gid.x;
     uint row = gid.y;
-    if (col >= uint(params.n) || row >= uint(params.m)) return;
+    if (col >= uint(params.n) || row >= uint(PIE_FIRE(m))) return;
     uint k = uint(params.k);
     float acc = 0.0;
     for (uint kk = 0u; kk < k; kk++) acc += x[row * k + kk] * PIE_WL(col * k + kk);

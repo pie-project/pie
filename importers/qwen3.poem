@@ -52,7 +52,8 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     c = config(**m.args)
-    states = dict(computes(c.theta, c.norm_eps, m.args.get("yarn")), **templated(c, QWEN3))
+    stretch = getattr(c, "rope_scaling", None) or {}
+    states = dict(computes(c.theta, c.norm_eps, m.args.get("yarn") or stretch.get("factor")), **templated(c, dict(QWEN3, r1_0528 = wording(has = ["<｜User｜>"]))))
     return [
         checkpoint(
             "hf",

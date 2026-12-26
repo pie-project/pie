@@ -297,7 +297,9 @@ pub(crate) fn set_first_symbolic(ty: &mut SymbolicType, extent: SymbolicExtent) 
 }
 
 /// A float output whose rows are the readout rows reads as many rows as the
-/// pass samples.
+/// pass samples, where it states as many: a program's one read of them, or a
+/// row a lane. A read that states another count is of its lane's own rows,
+/// beside another lane's in the pass, and keeps it.
 pub(crate) fn symbolic_output_type(
     bound: &BoundTrace,
     index: u16,
@@ -305,10 +307,10 @@ pub(crate) fn symbolic_output_type(
     value_type: ValueType,
 ) -> SymbolicType {
     let mut ty = SymbolicType::static_type(value_type);
-    let readout = bound
-        .output(&bound.container.names, index, lane)
+    let readout = (bound.output(&bound.container.names, index, lane))
         .is_some_and(|decl| decl.readout && decl.dtype == Dtype::F32);
-    if readout && ty.rank() >= 2 {
+    let pass_wide = || bound.container.sampled_rows() == value_type.shape.dims().first().copied();
+    if readout && ty.rank() >= 2 && pass_wide() {
         ty.dims[0] = Dimension::Symbolic(SymbolicExtent::SampledRows);
     }
     ty

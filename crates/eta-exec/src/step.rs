@@ -186,7 +186,7 @@ fn exec_stage(
         overlay,
         vals,
         &|root| match root.source {
-            ValueOrigin::ChannelTake => runner.keeps(root.channel),
+            ValueOrigin::ChannelTake | ValueOrigin::ChannelRead => runner.keeps(root.channel),
             ValueOrigin::Output => runner.binds(root),
             _ => false,
         },
@@ -222,6 +222,10 @@ fn prepare_stage(
                 Value::F32(Vec::new())
             }
             ValueOrigin::ChannelTake => overlay.take(inst, root.channel),
+            // A read of a cell the runner keeps on the device is the
+            // runner's to restore, as a take of one is: the host ring holds
+            // no cell a pass put there.
+            ValueOrigin::ChannelRead if held(root) => Value::F32(Vec::new()),
             ValueOrigin::ChannelRead => overlay.resolve(inst, root.channel),
             ValueOrigin::Output if held(root) => Value::F32(Vec::new()),
             ValueOrigin::Output => bind_output(root, inputs)?,
@@ -468,6 +472,111 @@ mod tests {
     use super::*;
     use crate::channel::ChannelState;
     use crate::{HostOp, Value, adopt_launch_package, host_put, host_take, make_host_instance};
+
+    /// A program whose prologue takes (or reads) the channel its epilogue
+    /// takes: each stage's ids are its own values only, and over three
+    /// steps each take consumes one cell once, the prologue's the first of
+    /// a step and the epilogue's the next (a read the step's first, left
+    /// for the epilogue's take).
+    #[test]
+    fn stages_on_one_channel_root_their_own_values_and_take_each_cell_once() {
+        for reads in [false, true] {
+            let decl = |host_role: HostRole| ChannelDecl {
+                shape: Shape::vector(1),
+                dtype: ChanDType::Concrete(Dtype::F32),
+                capacity: 4,
+                host_role,
+                seeded: false,
+            };
+            let first = if reads {
+                Op::ChanRead(0)
+            } else {
+                Op::ChanTake(0)
+            };
+            let container = TraceContainer {
+                names: Vec::new(),
+                channels: vec![
+                    decl(HostRole::Writer),
+                    decl(HostRole::Reader),
+                    decl(HostRole::Reader),
+                ],
+                ports: Vec::new(),
+                stages: vec![
+                    StageProgram {
+                        stage: Stage::Prologue,
+                        ops: vec![first, Op::ChanPut { chan: 1, value: 0 }],
+                    },
+                    StageProgram {
+                        stage: Stage::Epilogue,
+                        ops: vec![
+                            Op::ChanTake(0),
+                            Op::Neg(0),
+                            Op::ChanPut { chan: 2, value: 1 },
+                        ],
+                    },
+                ],
+                externs: Vec::new(),
+                inputs: Vec::new(),
+            };
+            let bound = eta_ir::validate::bind(container, vec![Vec::new()], EngineCaps::default())
+                .expect("the stages bind");
+            let stages = eta_compiler::plan::compile_bound(&bound);
+            let plan = adopt_launch_package(eta_compiler::codegen::launch::build(&bound, &stages))
+                .expect("the package adopts");
+            assert!(plan.executable, "{:?}", plan.reject_reason);
+            // Global 0 the prologue's take or read, 1 the epilogue's take, 2
+            // its negation.
+            let ids: Vec<&[u32]> = plan
+                .stages
+                .iter()
+                .map(|sp| sp.value_ids.as_slice())
+                .collect();
+            assert_eq!(
+                ids,
+                [&[0][..], &[1, 2][..]],
+                "reads {reads}: each stage's own"
+            );
+            for sp in &plan.stages {
+                for &id in &sp.value_ids {
+                    assert_eq!(
+                        plan.package.plan_local(id).map(|(at, _)| at),
+                        Some(sp.stage_index),
+                        "reads {reads}: value {id} is stage {}'s",
+                        sp.stage_index
+                    );
+                }
+            }
+            let mut inst = make_host_instance(&plan, &BTreeMap::new(), &BTreeMap::new());
+            for k in 0..3u8 {
+                let cells = if reads { 1 } else { 2 };
+                for c in 0..cells {
+                    let cell = Value::F32(vec![f32::from(10 * k + c)]);
+                    assert_eq!(host_put(&inst, &plan, 0, &cell), HostOp::Ok);
+                }
+                assert_eq!(
+                    step(&mut inst, &plan, &PassInputs::none()),
+                    StepOutcome::Committed,
+                    "reads {reads}, step {k}"
+                );
+                let (_, prologue) = host_take(&inst, &plan, 1);
+                let (_, epilogue) = host_take(&inst, &plan, 2);
+                let taken = f32::from(10 * k + u8::from(!reads));
+                assert_eq!(
+                    (prologue, epilogue),
+                    (
+                        Some(Value::F32(vec![f32::from(10 * k)])),
+                        Some(Value::F32(vec![-taken]))
+                    ),
+                    "reads {reads}, step {k}: each cell once"
+                );
+                assert_eq!(
+                    host_take(&inst, &plan, 1).1,
+                    None,
+                    "reads {reads}, step {k}: one cell put a step"
+                );
+            }
+        }
+    }
 
     /// Integers scan in their own dtype, wrapping, through the plane's
     /// interpreter (eta-compiler's `eval_op`): an i32 cumsum past

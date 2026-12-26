@@ -94,6 +94,15 @@ pub fn calls(source: &str) -> Result<Grammar, String> {
     Grammar::from_ebnf(source).map_err(|e| format!("tool grammar: {e:?}"))
 }
 
+/// A packed bitmask of `words` words that allows `ids` alone.
+pub fn only(ids: &[u32], words: usize) -> Vec<u32> {
+    let mut mask = vec![0; words];
+    for &id in ids {
+        mask[id as usize / 32] |= 1 << (id % 32);
+    }
+    mask
+}
+
 /// The guide of `req`'s `response_format` alone, its turn ending at
 /// `stops`: a document is the whole answer, and a tag's documents can end
 /// where the turn could (the host's list named each stop twice, as its

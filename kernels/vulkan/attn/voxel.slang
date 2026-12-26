@@ -38,7 +38,7 @@ struct Params {
     // The rectangles' row 0 in `grid`'s fire-wide rows (a segmented fire's window starts later).
     int base;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 groupshared float voxel_q[PIE_C_MAX];
 groupshared float voxel_fold[STRIPS][LANES];
@@ -51,8 +51,8 @@ groupshared int voxel_end;
 [shader("compute")]
 [numthreads(THREADS, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
-    int row = int(clip_row(group, params.row_span));
-    if (uint(row) >= params.rows) {
+    int row = int(clip_row(group, PIE_FIRE(row_span)));
+    if (uint(row) >= PIE_FIRE(rows)) {
         return;
     }
     int tid = int(local.x);
@@ -62,11 +62,11 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
     if (tid == 0) {
         Clip g;
-        int l = clip_of(grid, int(params.clips), row + params.base, g);
+        int l = clip_of(grid, int(PIE_FIRE(clips)), row + PIE_FIRE(base), g);
         int begin = 0;
         int end = 0;
         if (l >= 0) {
-            g.off -= params.base;
+            g.off -= PIE_FIRE(base);
             segment_of(g, row - g.off, params.seg_frames, begin, end);
         }
         voxel_begin = begin;

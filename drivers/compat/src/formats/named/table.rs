@@ -127,14 +127,14 @@ fn spelled(tokens: &[u32]) -> Runs {
 
 /// The runs `format` writes `req` in at `time`.
 fn runs(format: &Format, req: &ChatRequest, time: u64) -> Result<Runs, String> {
-    let recording = Tokenizer {
+    let recording = || Tokenizer {
         marked: recorded,
         plain: recorded_plain,
         id: literal_id,
         bos: None,
     };
     let no_picture = |_: &[u8]| -> Result<Span, String> { unreachable!("no picture") };
-    if let Some(encoded) = format.encoded_as_written(req, &recording, &no_picture) {
+    if let Some(encoded) = format.encoded_as_written(req, recording, &no_picture) {
         return Ok(spelled(&encoded?.tokens));
     }
     let spans = vec![Vec::new(); req.messages.len()];

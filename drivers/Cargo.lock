@@ -1104,6 +1104,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "intellect"
+version = "0.1.0"
+dependencies = [
+ "compat",
+ "inferlet",
+ "serde_json",
+]
+
+[[package]]
 name = "inventory"
 version = "0.3.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1151,6 +1160,7 @@ version = "0.1.0"
 dependencies = [
  "compat",
  "inferlet",
+ "serde",
  "serde_json",
 ]
 

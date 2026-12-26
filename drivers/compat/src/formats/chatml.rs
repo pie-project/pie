@@ -98,8 +98,11 @@ pub struct Variant {
     /// think only where asked to).
     pub think_default: bool,
     /// The model thinks whatever a request asks, and one that asks not to is
-    /// refused (Qwen3.8 Max, Qwen 3's Thinkings).
+    /// refused (Qwen3.8 Max, Qwen 3's Thinkings, QwQ).
     pub always_thinks: bool,
+    /// A turn of the current tool loop is replayed with its reasoning; without
+    /// it none is (QwQ, whose template drops every past turn's).
+    pub replays_loop: bool,
     /// The template knows thinking blocks. Where it does not (Qwen 2.5, whose
     /// tokenizer has no tokens for one; Qwen 3's 2507 Instructs and
     /// Qwen3-Coder, whose templates never write them), none is cued, replayed
@@ -153,6 +156,15 @@ const FORMATS: &[Named] = &[
         trims: false,
         ..qwen3()
     }),
+    // Its tools open on an empty system text's blank line.
+    ("qwq", || Variant {
+        think_cue: true,
+        always_thinks: true,
+        replays_loop: false,
+        default_tools_system: Some(String::new()),
+        trims: false,
+        ..qwen3()
+    }),
     ("qwen3_instruct", qwen3_instruct),
     ("qwen3_coder", || Variant {
         tools: ToolSyntax::Coder,
@@ -163,6 +175,13 @@ const FORMATS: &[Named] = &[
         later_systems: false,
         vision: Some(Vision::qwen()),
         ..qwen3_instruct()
+    }),
+    ("qwen3_vl_thinking", || Variant {
+        think_cue: true,
+        always_thinks: true,
+        trims: false,
+        vision: Some(Vision::qwen()),
+        ..qwen3()
     }),
     // Qwen 3.6's too.
     ("qwen35", || Variant {
@@ -202,6 +221,7 @@ fn qwen35() -> Variant {
         think_cue: true,
         think_default: true,
         always_thinks: false,
+        replays_loop: true,
         thinks: true,
         default_system: None,
         default_tools_system: None,
@@ -583,7 +603,7 @@ impl Template {
         let keep = blocks
             && (preserves
                 || emptied
-                || (current && (v.tools.xml_calls() || !reasoning.is_empty())));
+                || (current && v.replays_loop && (v.tools.xml_calls() || !reasoning.is_empty())));
         turn(p, "assistant", |p| {
             if keep {
                 p.control("<think>\n").data(reasoning);

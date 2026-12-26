@@ -58,7 +58,7 @@ struct Params {
     int dw;
     int depthwise;
 };
-PIE_PARAMS(6, Params, params);
+PIE_PARAMS_FIRED(6, Params, params);
 
 groupshared float conv_fold[STRIPS][LANES];
 #if defined(PIE_FLAT)
@@ -119,8 +119,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int strip = tid / LANES;
     int lane = tid % LANES;
 #if defined(PIE_FLAT)
-    uint first = clip_row(group, params.row_span) * uint(STRIPS);
-    uint outputs = uint(params.rows_out) * uint(params.c_out);
+    uint first = clip_row(group, PIE_FIRE(row_span)) * uint(STRIPS);
+    uint outputs = uint(PIE_FIRE(rows_out)) * uint(params.c_out);
     if (first >= outputs) {
         return;
     }
@@ -129,8 +129,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int n = int(slot % uint(params.c_out));
     bool live = slot < outputs;
 #else
-    int row = int(clip_row(group, params.row_span));
-    if (row >= params.rows_out) {
+    int row = int(clip_row(group, PIE_FIRE(row_span)));
+    if (row >= PIE_FIRE(rows_out)) {
         return;
     }
     int n = int(group.x) * STRIPS + strip;
@@ -138,12 +138,12 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 #endif
 
     Clip og;
-    int fire_row = row + params.o_base;
-    int l = live ? clip_of(o_grid, params.clips, fire_row, og) : -1;
+    int fire_row = row + PIE_FIRE(o_base);
+    int l = live ? clip_of(o_grid, PIE_FIRE(clips), fire_row, og) : -1;
     float acc = 0.0;
     if (l >= 0 && live) {
         Clip in_ = clip_at(grid, l);
-        in_.off -= params.x_base;
+        in_.off -= PIE_FIRE(x_base);
         Voxel v = unravel(og, fire_row - og.off);
         int taps = params.kt * params.kh * params.kw;
         int plane = params.kh * params.kw;

@@ -81,6 +81,7 @@ mod built_at_load;
 mod collective;
 #[path = "../../../backend-gpu/suite/conv/mod.rs"]
 mod conv;
+mod deferred_passes;
 #[path = "../../../backend-gpu/suite/elemwise/mod.rs"]
 mod elemwise;
 #[path = "../../../backend-gpu/suite/gather/mod.rs"]

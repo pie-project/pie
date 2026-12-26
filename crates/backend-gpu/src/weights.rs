@@ -303,8 +303,8 @@ impl<B: GpuApi> Weights<B> {
                 dense_device_mib = layout.tiers.device >> 20,
                 files = files.len(),
                 "the weight cache's planes keep their host copy in the checkpoint, read in \
-                 place from its mapped files; the budget decides which the pool seats, each \
-                 checked against its digests as it is; what a fire reads of the rest is not"
+                 place from its mapped files, each block checked against its digest at the first \
+                 read; the budget decides which the pool seats"
             );
             Some(Mapping::open(snapshot, &streaming.files, &files)?)
         } else {
@@ -1019,7 +1019,7 @@ fn bank_pieces<B: GpuApi>(
     while first < rows {
         let n = per.min(rows - first);
         out.push((
-            u32::try_from(first).unwrap_or(u32::MAX),
+            crate::inputs::count("bank rows", first)?,
             crate::kernels_slang::Bank {
                 codes: view(&places[at], first, n)?,
                 scales: view(&places[pairing.scales], first, n)?,

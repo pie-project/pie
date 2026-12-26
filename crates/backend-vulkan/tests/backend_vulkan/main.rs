@@ -82,6 +82,7 @@ mod attn;
 mod collective;
 #[path = "../../../backend-gpu/suite/conv/mod.rs"]
 mod conv;
+mod deferred_passes;
 #[path = "../../../backend-gpu/suite/elemwise/mod.rs"]
 mod elemwise;
 mod fills_verified;

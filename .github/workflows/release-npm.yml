@@ -157,7 +157,7 @@ jobs:
         run: |
           bash ../../../scripts/check-inferlet-interfaces.sh
           npm run generate-bindings
-          git diff --exit-code -- src/bindings tsconfig.json
+          bash ../../../scripts/ci/unchanged.sh src/bindings tsconfig.json
       # `server-web`'s build is the artifact above; `inferlet` compiles here.
       - working-directory: packages/javascript
         run: |

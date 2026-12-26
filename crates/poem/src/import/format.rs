@@ -416,6 +416,13 @@ pub fn stated(src: &ztensor::Source, path: &str) -> Option<f64> {
         .and_then(number)
 }
 
+/// What a checkpoint's `attributes` hold at the dotted `path` into its
+/// configuration, if they hold anything there.
+#[must_use]
+pub fn configured<'v>(attributes: &'v Value, path: &str) -> Option<&'v Value> {
+    at_path(attributes.get(CONFIG)?, path)
+}
+
 fn at_path<'v>(value: &'v Value, path: &str) -> Option<&'v Value> {
     path.split('.').try_fold(value, |at, key| at.get(key))
 }

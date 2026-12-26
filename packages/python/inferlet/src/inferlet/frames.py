@@ -33,6 +33,11 @@ if TYPE_CHECKING:
 ImageFormat = _frames.ImageFormat
 AudioFormat = _frames.AudioFormat
 Filter = _frames.Filter
+FrameBounds = _frames.FrameBounds
+Encodes = _frames.Encodes
+Encodes_Any = _frames.Encodes_Any
+Encodes_Within = _frames.Encodes_Within
+Encodes_Nothing = _frames.Encodes_Nothing
 
 
 class FramesError(Exception):
@@ -45,6 +50,13 @@ def _call(what: str, f, *args):
         return f(*args)
     except _WitErr as e:
         raise FramesError(f"{what}: {e.value}") from None
+
+
+def encode_bounds(format: ImageFormat) -> Encodes:
+    """The frames ``format`` is encoded at on this engine: of any size, within
+    its encoder's bounds, or none, with the reason. Ask before the passes that
+    make a clip, not after."""
+    return _call("encode_bounds", _frames.encode_bounds, format)
 
 
 class Frames:

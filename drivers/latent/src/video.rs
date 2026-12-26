@@ -51,7 +51,7 @@
 //! decoded.
 
 use compat::{ApiError, images};
-use inferlet::frames::{Frames, ImageFormat, Pcm};
+use inferlet::frames::{Encodes, Frames, ImageFormat, Pcm};
 use inferlet::latent::prelude::*;
 use inferlet::model::InputAxis;
 use serde_json::{Map, Value};
@@ -868,6 +868,53 @@ fn stream_rows_of(meta: &Value, stream: &str, frames: u32, fps: f32) -> Option<u
     Some(stream_rows(rate, channels, frames, fps))
 }
 
+/// The refusal of a clip of `width` x `height` its reply's encoder does not
+/// encode, by what it answers (`encodes`): a 400 naming `size` where the
+/// size is outside its bounds, with the sizes on the program's grid (`step`
+/// pixels a side) it takes, or that a `y4m` or `png` reply takes any; the
+/// 501 of what this deployment cannot serve where the server has no such
+/// encoder, naming the replies it has.
+#[must_use]
+pub fn encoder_refusal(
+    encodes: &Encodes,
+    (width, height): (u32, u32),
+    step: u32,
+) -> Option<ApiError> {
+    let b = match encodes {
+        Encodes::Any => return None,
+        Encodes::Within(b) => b,
+        Encodes::Nothing(why) => {
+            return Some(crate::unservable(format!(
+                "this server encodes no `mp4` ({why}): ask for a `response_format` of `y4m` \
+                 or `png`"
+            )));
+        }
+    };
+    let inside = (b.min_width..=b.max_width).contains(&width)
+        && (b.min_height..=b.max_height).contains(&height);
+    if inside {
+        return None;
+    }
+    let step = step.max(1);
+    let (least_w, least_h) = (
+        b.min_width.div_ceil(step) * step,
+        b.min_height.div_ceil(step) * step,
+    );
+    let (most_w, most_h) = (b.max_width / step * step, b.max_height / step * step);
+    let (min, max) = (
+        format!("{}x{}", b.min_width, b.min_height),
+        format!("{}x{}", b.max_width, b.max_height),
+    );
+    Some(invalid(
+        format!(
+            "this server encodes an `mp4` of frames from {min} to {max}, and {width}x{height} \
+             is not among them: ask for a `size` of at least {least_w}x{least_h} and at most \
+             {most_w}x{most_h}, or a `response_format` of `y4m` or `png`"
+        ),
+        "size",
+    ))
+}
+
 /// The 400 for a clip whose stream beside it takes more rows than a
 /// reading reads a lane: `rows` of `input` on `stream` past the `most` that
 /// `reading` states, the clip's `frames` at `fps` the request's to fix.
@@ -952,6 +999,17 @@ pub async fn generate(
     // (a size the model's grid does not divide is refused with the sizes
     // beside it that are drawn, by the size check before the loop)
     let step = SizeStep::of(&inferlet::model::meta_value()?, sc)?;
+    // A size the reply's encoder takes not is the request's to fix, before
+    // any pass: an `mp4`'s by the sizes its encoder answers (and none on a
+    // server with no H.264 encoder), a `y4m` or `png` at any.
+    let encodes = match req.reply {
+        Reply::Mp4 => inferlet::frames::encode_bounds(ImageFormat::Mp4H264)?,
+        Reply::Y4m | Reply::Png => Encodes::Any,
+    };
+    let unencoded = |(w, h): (u32, u32)| encoder_refusal(&encodes, (w, h), step.sc * step.grid);
+    if let Some(refused) = unencoded((width, height)) {
+        return Err(refused.into());
+    }
 
     let (steps, guidance) = clip_sampling(req, stated)?;
     // (one guidance an expert where the meta states it so and the request
@@ -1123,9 +1181,11 @@ pub async fn generate(
     // length, the size the 400 of a named one names; its frames are never
     // cut. Where none is, the refusal stays.
     let smaller = match refusal {
-        Some(_) if !req.sized && lw % step.grid == 0 && lh % step.grid == 0 => {
-            step.largest_in_shape((lw, lh), |at| check(asked, at))?
-        }
+        Some(_) if !req.sized && lw % step.grid == 0 && lh % step.grid == 0 => step
+            .largest_in_shape((lw, lh), |at| match unencoded((at.0 * sc, at.1 * sc)) {
+                Some(refused) => Ok(Some(refused)),
+                None => check(asked, at),
+            })?,
         _ => None,
     };
     match (refusal, smaller) {
@@ -1703,6 +1763,56 @@ mod tests {
             "fewer `frames` or a higher `fps`",
         ] {
             assert!(why.contains(said), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_size_the_encoder_takes_not_is_a_400_naming_size_and_the_sizes_it_takes() {
+        // An encoder answering 145x49 to 4096x4096, a program's grid of 32.
+        let bounds = Encodes::Within(inferlet::frames::FrameBounds {
+            min_width: 145,
+            min_height: 49,
+            max_width: 4096,
+            max_height: 4096,
+        });
+        assert!(encoder_refusal(&bounds, (160, 64), 32).is_none());
+        assert!(
+            encoder_refusal(&Encodes::Any, (64, 64), 32).is_none(),
+            "no bounds, any size"
+        );
+        for (size, said) in [((64, 64), "64x64"), ((4128, 64), "4128x64")] {
+            let refused = encoder_refusal(&bounds, size, 32).expect("refused");
+            assert_eq!((refused.status, refused.param()), (400, Some("size")));
+            let why = refused.message();
+            for part in [
+                "from 145x49 to 4096x4096",
+                &format!("{said} is not among them"),
+                "at least 160x64 and at most 4096x4096",
+                "`y4m` or `png`",
+            ] {
+                assert!(why.contains(part), "{why}");
+            }
+        }
+    }
+
+    /// A server with no H.264 encoder (a card with no NVENC) cannot serve an
+    /// `mp4` at any size: the 501 of what the deployment cannot serve, its
+    /// reason and the replies it has, not a server failure.
+    #[test]
+    fn an_mp4_where_the_server_has_no_encoder_is_unservable_naming_y4m_and_png() {
+        let none = Encodes::Nothing(
+            "device 0 has no NVIDIA encoder (nvEncOpenEncodeSessionEx failed: NO_ENCODE_DEVICE)"
+                .to_string(),
+        );
+        let refused = encoder_refusal(&none, (512, 320), 32).expect("refused");
+        assert_eq!((refused.status, refused.param()), (501, None));
+        let why = refused.message();
+        for part in [
+            "this server encodes no `mp4`",
+            "NO_ENCODE_DEVICE",
+            "`response_format` of `y4m` or `png`",
+        ] {
+            assert!(why.contains(part), "{why}");
         }
     }
 

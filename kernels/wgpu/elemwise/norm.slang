@@ -233,7 +233,7 @@ struct Params {
     int rows;
     float eps;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 groupshared float pie_prob[PIE_MAX_BLOCKS + 1];
 
@@ -241,7 +241,7 @@ groupshared float pie_prob[PIE_MAX_BLOCKS + 1];
 float2 candidate(uint j, uint n_blocks, uint row, uint c) {
     uint hidden = uint(max(params.hidden, 0));
     if (j < n_blocks) {
-        return pair_at(blocks, (j * uint(max(params.rows, 0)) + row) * hidden + c, true);
+        return pair_at(blocks, (j * uint(max(PIE_FIRE(rows), 0)) + row) * hidden + c, true);
     }
     return pair_at(prefix, row * hidden + c, true);
 }
@@ -313,14 +313,14 @@ struct Params {
     int width;
     int rows;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
     uint width = uint(max(params.width, 0));
     uint c = 2u * gid.x;
-    if (c >= width || gid.y >= uint(max(params.rows, 0))) {
+    if (c >= width || gid.y >= uint(max(PIE_FIRE(rows), 0))) {
         return;
     }
     bool both = c + 1u < width;

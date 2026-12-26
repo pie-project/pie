@@ -226,18 +226,14 @@ mod tests {
         trace.nodes[0].op.inputs(&mut read);
         let mut landed = Vec::new();
         trace.nodes[0].op.outputs(&mut landed);
-        trace.nodes[0].op = poem_ir::Linear::BatchedMatmul {
-            act: read[0],
-            w: read[0],
-            heads: 1,
-            k: 8,
-            n: 8,
-            w_transposed: false,
+        trace.nodes[0].op = poem_ir::Gather::CodebookLut {
+            indices: read[0],
+            table: read[0],
             y: landed[0],
         }
         .into();
         let why = refused(&trace).expect("a reading needs the product");
-        let named = "reading `product`: this backend has no `linear.batched_matmul`";
+        let named = "reading `product`: this backend has no `gather.codebook_lut`";
         assert!(why.to_string().contains(named), "{why}");
         assert!(!why.to_string().contains("plain"), "{why}");
     }

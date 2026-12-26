@@ -179,32 +179,39 @@ impl Overlap {
 
     /// The samples settled by the frames of `magnitude` and `phase`.
     pub fn push(&mut self, magnitude: &[f32], phase: &[f32]) -> Vec<f32> {
+        assert_eq!(magnitude.len(), phase.len(), "a phase a magnitude");
+        self.push_bins(magnitude.len(), |b| {
+            let (m, p) = (f64::from(magnitude[b]), f64::from(phase[b]));
+            (m * p.cos(), m * p.sin())
+        })
+    }
+
+    /// The samples settled by the frames whose `len` bins `bin` gives the
+    /// real and imaginary part of, frame-major.
+    pub fn push_bins(&mut self, len: usize, bin: impl Fn(usize) -> (f64, f64)) -> Vec<f32> {
         let (n, half, bins, hop) = (
             self.stft.n_fft,
             self.stft.n_fft / 2,
             self.stft.bins(),
             self.stft.hop,
         );
-        assert!(
-            magnitude.len() == phase.len() && magnitude.len().is_multiple_of(bins),
-            "a frame holds {bins} magnitudes and as many phases"
-        );
-        let mut out = Vec::with_capacity(magnitude.len() / bins * hop);
+        assert!(len.is_multiple_of(bins), "a frame holds {bins} bins");
+        let mut out = Vec::with_capacity(len / bins * hop);
         let (mut re, mut im) = (vec![0.0f64; n], vec![0.0f64; n]);
-        for (magnitude, phase) in magnitude.chunks(bins).zip(phase.chunks(bins)) {
+        for frame in (0..len).step_by(bins) {
             // the full spectrum, Hermitian: a one-sided spectrum's DC and
             // Nyquist bins read as real (as irfft reads them)
             for k in 0..n {
                 let (b, conj) = if k < bins { (k, false) } else { (n - k, true) };
-                let (m, p) = (f64::from(magnitude[b]), f64::from(phase[b]));
+                let (real, imaginary) = bin(frame + b);
                 let real_only = b == 0 || (n % 2 == 0 && b == half);
-                re[k] = m * p.cos();
+                re[k] = real;
                 im[k] = if real_only {
                     0.0
                 } else if conj {
-                    -m * p.sin()
+                    -imaginary
                 } else {
-                    m * p.sin()
+                    imaginary
                 };
             }
             self.dft.run(&mut re, &mut im, true);
@@ -403,6 +410,131 @@ pub fn limit(x: &mut [f32], headroom_db: f32, limit_db: f32) {
             *x = (knee + over * ((x.abs() - knee) / over).tanh()).copysign(*x);
         }
     }
+}
+
+/// How a release levels a whole recording it hands out: to `lufs` (the
+/// gated loudness of ITU-R BS.1770), then its peaks past `knee_db` bent
+/// under `ceiling_db` by an exponential, at four times the rate.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Master {
+    pub lufs: f64,
+    pub knee_db: f64,
+    pub ceiling_db: f64,
+}
+
+impl Master {
+    /// `x`, `channels` interleaved at `rate`, leveled.
+    pub fn level(&self, x: &mut [f32], channels: usize, rate: u32) {
+        let gain = loudness(x, channels, rate)
+            .map_or(1.0, |lufs| 10f64.powf((self.lufs - lufs) / 20.0)) as f32;
+        let full = |db: f64| 10f64.powf(db / 20.0) as f32;
+        let (knee, ceiling) = (full(self.knee_db), full(self.ceiling_db));
+        let room = ceiling - knee;
+        let by = |from, to| Resample {
+            from,
+            to,
+            zeros: 32,
+            rolloff: 0.95,
+        };
+        let len = x.len() / channels;
+        for ch in 0..channels {
+            let (mut up, mut down) = (Resampler::new(by(1, 4)), Resampler::new(by(4, 1)));
+            let bent = |mut wide: Vec<f32>| {
+                for x in &mut wide {
+                    if x.abs() > knee {
+                        let past = (-(x.abs() - knee) / room).exp();
+                        *x = (ceiling - room * past).copysign(*x);
+                    }
+                }
+                wide
+            };
+            let mut at = 0;
+            // (never ahead of what is read: a sample waits on later ones)
+            let mut lay = |x: &mut [f32], made: Vec<f32>| {
+                for y in made {
+                    x[at * channels + ch] = y.clamp(-1.0, 1.0);
+                    at += 1;
+                }
+            };
+            for start in (0..len).step_by(1 << 16) {
+                let end = len.min(start + (1 << 16));
+                let block: Vec<f32> = (start..end).map(|i| x[i * channels + ch] * gain).collect();
+                let made = down.push(&bent(up.push(&block)));
+                lay(x, made);
+            }
+            let mut made = down.push(&bent(up.finish()));
+            made.extend(down.finish());
+            lay(x, made);
+        }
+    }
+}
+
+/// The two filters BS.1770 weighs a channel by at `rate`, `[b0, b1, b2, a1,
+/// a2]` each: a high shelf, then a high pass.
+fn weighing(rate: f64) -> [[f64; 5]; 2] {
+    let (k, q) = (
+        (PI * 1_681.974_450_955_533 / rate).tan(),
+        0.707_175_236_955_419_6,
+    );
+    let high = 10f64.powf(3.999_843_853_973_347 / 20.0);
+    let band = high.powf(0.499_666_774_154_541_6);
+    let a0 = 1.0 + k / q + k * k;
+    let shelf = [
+        (high + band * k / q + k * k) / a0,
+        2.0 * (k * k - high) / a0,
+        (high - band * k / q + k * k) / a0,
+        2.0 * (k * k - 1.0) / a0,
+        (1.0 - k / q + k * k) / a0,
+    ];
+    let (k, q) = (
+        (PI * 38.135_470_876_024_44 / rate).tan(),
+        0.500_327_037_323_877_3,
+    );
+    let a0 = 1.0 + k / q + k * k;
+    let pass = [
+        1.0,
+        -2.0,
+        1.0,
+        2.0 * (k * k - 1.0) / a0,
+        (1.0 - k / q + k * k) / a0,
+    ];
+    [shelf, pass]
+}
+
+/// The integrated loudness of `x`, `channels` interleaved at `rate`, in
+/// LUFS: blocks of 400 ms every 100, those under -70 LUFS left out, then
+/// those 10 LU under the rest. `None` for silence.
+#[must_use]
+pub fn loudness(x: &[f32], channels: usize, rate: u32) -> Option<f64> {
+    let hop = rate as usize / 10;
+    let filters = weighing(f64::from(rate));
+    let mut hops = vec![0.0; (x.len() / channels / hop).max(4)];
+    for ch in 0..channels {
+        let mut held = [[0.0; 2]; 2];
+        for (i, &x) in x.iter().skip(ch).step_by(channels).enumerate() {
+            let mut y = f64::from(x);
+            for ([b0, b1, b2, a1, a2], held) in filters.iter().zip(&mut held) {
+                let out = b0 * y + held[0];
+                *held = [b1 * y - a1 * out + held[1], b2 * y - a2 * out];
+                y = out;
+            }
+            if let Some(hop_sum) = hops.get_mut(i / hop) {
+                *hop_sum += y * y / hop as f64;
+            }
+        }
+    }
+    let blocks: Vec<f64> = hops
+        .windows(4)
+        .map(|w| w.iter().sum::<f64>() / 4.0)
+        .collect();
+    let over = |least: f64| {
+        let (sum, n) = (blocks.iter().filter(|&&b| b > least))
+            .fold((0.0, 0.0), |(sum, n), b| (sum + b, n + 1.0));
+        (n > 0.0).then_some(sum / n)
+    };
+    let least = 10f64.powf((-70.0 + 0.691) / 10.0);
+    let gated = over(least.max(over(least)? * 0.1))?;
+    Some(-0.691 + 10.0 * gated.log10())
 }
 
 /// A complex DFT of `n` points, split over `n`'s prime factors (Cooley and
@@ -788,6 +920,36 @@ mod tests {
         for frames in [1, 3, 7] {
             assert!(run(frames) == whole, "{frames} frames a piece");
         }
+    }
+
+    /// BS.1770's own check: a 997 Hz sine at full scale in one channel of
+    /// two reads -3.01 LUFS; leveled to -16, its peak is 13 dB down. One
+    /// far past the ceiling ends under it.
+    #[test]
+    fn a_recording_is_leveled_to_a_loudness_under_a_ceiling() {
+        let sine = |of: f64| -> Vec<f32> {
+            (0..48_000 * 2)
+                .flat_map(|i| {
+                    [
+                        (of * (f64::from(i) * 997.0 * 2.0 * PI / 48e3).sin()) as f32,
+                        0.0,
+                    ]
+                })
+                .collect()
+        };
+        let mut x = sine(1.0);
+        assert!((loudness(&x, 2, 48_000).unwrap() + 3.01).abs() < 0.02);
+        let master = |lufs| Master {
+            lufs,
+            knee_db: -2.0,
+            ceiling_db: -0.01,
+        };
+        master(-16.0).level(&mut x, 2, 48_000);
+        assert!((loudness(&x, 2, 48_000).unwrap() + 16.0).abs() < 0.02);
+        let mut x = sine(0.1);
+        master(3.0).level(&mut x, 2, 48_000);
+        let peak = x[9_600..180_000].iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!((0.97..=1.0).contains(&peak), "{peak}");
     }
 
     /// `torchaudio`'s resampling of 40 samples from 3 to 2, and torch's

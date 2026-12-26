@@ -122,12 +122,15 @@ fn with_sidecars(snapshot_dir: &Path, mut files: Vec<PathBuf>) -> Vec<PathBuf> {
     files
 }
 
+/// The folders a release keeps its codec's weights in, beside the root's
+/// safetensors and without a diffusers `model_index.json`: read as the
+/// root's own.
+pub(crate) const CODEC_FOLDERS: [&str; 2] = ["speech_tokenizer", "audio_tokenizer"];
+
 fn named_safetensors_files(snapshot_dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    for dir in [
-        snapshot_dir.to_path_buf(),
-        snapshot_dir.join("speech_tokenizer"),
-    ] {
+    let folders = CODEC_FOLDERS.map(|folder| snapshot_dir.join(folder));
+    for dir in std::iter::once(snapshot_dir.to_path_buf()).chain(folders) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };

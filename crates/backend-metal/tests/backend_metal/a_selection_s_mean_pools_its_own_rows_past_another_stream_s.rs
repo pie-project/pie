@@ -35,7 +35,15 @@ impl ForwardHybrid for Pooled {
         let txt = inputs.on(text.clone());
         let table = Weight::sym("embed", [u64::from(VOCAB), u64::from(WIDTH)], Dtype::Bf16);
         let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let x_txt = x.on(text.clone());
+        let wide = u64::from(WIDTH);
+        // (its columns turned and turned back: a transpose reads the
+        // selection's rows, not the fire's)
+        let turned = |x: &Value, dims: [u64; 2]| {
+            ops::gather::transpose(&ops::gather::reshape(x, &dims), &[1, 0])
+        };
+        let x_txt = turned(&x.on(text.clone()), [2, wide / 2]);
+        let x_txt = turned(&x_txt, [wide / 2, 2]);
+        let x_txt = ops::gather::reshape(&x_txt, &[wide]);
         let pooled = ops::gather::segment_pool(
             &ops::gather::pack_rows(&x_txt, &txt.row_permutation()),
             &txt.lane_indptr(),

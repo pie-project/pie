@@ -568,7 +568,13 @@ impl Run<'_> {
                 let v = gather::slice(l.f(), x_v, *offset, *width, o_y.landing())?;
                 l.land(o_y, v)
             }),
-            Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
+            Gather::Transpose { x, dims, perm, y } => crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(*x))?;
+                let o_y = self.tensor(*y);
+                let v = gather::transpose(l.f(), x_v, dims, perm, o_y.landing())?;
+                l.land(o_y, v)
+            }),
+            Gather::CodebookLut { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
         }

@@ -184,6 +184,26 @@ class ForwardPass:
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """
         raise NotImplementedError
+    def heard(self, lane: int, clip: media.Audio, first: int, how: bytes) -> None:
+        """
+        States that lane `lane`'s rows, which its row input feeds, are
+        `clip` as the model hears it, from its row `first` on. On a set
+        that shares they are then kept and found again as a prompt's are
+        (`working-set.hold`), by the clip's `digest`, the lane's
+        switches, `how`, and the row, among what this very program
+        stated in the set's scope: no other program's rows answer, nor
+        do a picture's or a token's.
+        
+        THE PROMISE IS THE GUEST'S. The host sees the rows go by and
+        cannot tell what made them, so `how` must name everything else
+        that shaped them: the reading that heard the clip, a gain, a
+        language, an argument of the launch. A program that leaves one
+        out reads its own mistake back. Before `program`, once, on lane 0:
+        it counts for a pass of that lane alone.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
     def group(self, lane: int, id: int) -> None:
         """
         A pass is of the kind its lanes read: it reads kv, and embeds,

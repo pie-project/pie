@@ -237,7 +237,10 @@ pub(crate) fn of_zt_file(
             let checked = Checked {
                 package: Some(entry),
                 reads: reads(path, &served, platform),
-                stale: runtime::catalog::rules_changed(arch, path),
+                stale: runtime::catalog::rules_changed(arch, path).or_else(|| {
+                    let source = checkpoint::file::snapshot::open(path).ok()?;
+                    served.held_apart(&source)
+                }),
                 ..checked
             };
             admitted(checked, &served, platform)

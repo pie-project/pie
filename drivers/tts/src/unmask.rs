@@ -506,8 +506,9 @@ impl Unmasker {
             .await?
             .remove(0);
 
-        // The decoder writes at most its output's rows a pass: the clip in
-        // pieces, each read with the frames its decoder reaches past it.
+        // The decoder reads at most the frames its input seats a pass: the
+        // clip in pieces, each read with the frames its decoder reaches past
+        // it.
         let out = only(&self.decode)?;
         let (name, channels) = (out.name.clone(), out.width);
         let fs = self.meta.frame_samples as usize;
@@ -522,7 +523,9 @@ impl Unmasker {
         let mut wave = Vec::with_capacity(t * fs);
         for piece in pieces(
             t,
-            out.max_rows as usize / fs,
+            into.rows
+                .and_then(model::RowCount::most)
+                .map_or(t, |most| most as usize),
             self.meta.decode_context as usize,
         )? {
             let frames = (piece.read.end - piece.read.start) as u32;

@@ -236,6 +236,21 @@ unsafe fn annexb(sample: Ref) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The H.264 frame sizes VideoToolbox encodes: none it states. Apple's
+/// documentation names no smallest or largest frame for a compression
+/// session (`VTCompressionSessionCreate` takes "the pixel width of video
+/// frames" and its height, and no key of `VTCopyVideoEncoderList`'s
+/// encoder dictionaries states one), so a frame it cannot encode is refused
+/// when it encodes, by the session's own error. `_device` is the CUDA
+/// encoder's to read.
+///
+/// # Errors
+///
+/// None today: the signature is the CUDA encoder's.
+pub fn h264_bounds(_device: usize) -> Result<super::Encodes, String> {
+    Ok(super::Encodes::Any)
+}
+
 /// `count` RGB pictures as H.264 High, one Annex B picture each, none
 /// reordered. `_device` is the CUDA encoder's to read.
 ///

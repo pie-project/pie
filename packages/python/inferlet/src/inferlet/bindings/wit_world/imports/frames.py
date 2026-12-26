@@ -76,10 +76,10 @@ class ImageFormat(Enum):
     sequence any decoder reads, which is what makes an mp4 regression
     provable rather than merely visible.
     
-    `mp4-h264` is the real video format: H.264 High profile from NVENC,
-    muxed into ISO base media (avc1 + avcC). It needs an NVIDIA encoder on
-    the machine and a runtime built with the CUDA shell; without either it
-    refuses by name, saying which half is missing.
+    `mp4-h264` is the real video format: H.264 High profile, muxed into ISO
+    base media (avc1 + avcC). The engine's host encodes it: NVENC on a
+    server built with the CUDA shell, VideoToolbox on a Metal server under
+    macOS. Any other refuses by name.
     """
     PNG = 0
     JPEG = 1
@@ -113,6 +113,41 @@ class MirrorEdge(Enum):
     REFLECT = 0
     SYMMETRIC = 1
 
+@dataclass
+class FrameBounds:
+    """
+    The frame sizes an encoder takes: its smallest and largest width and
+    height, each inclusive.
+    """
+    min_width: int
+    min_height: int
+    max_width: int
+    max_height: int
+
+
+@dataclass
+class Encodes_Any:
+    pass
+
+
+@dataclass
+class Encodes_Within:
+    value: FrameBounds
+
+
+@dataclass
+class Encodes_Nothing:
+    value: str
+
+
+Encodes = Union[Encodes_Any, Encodes_Within, Encodes_Nothing]
+"""
+The frames a format is encoded at on this engine: of any size, within
+its encoder's bounds, or none, the engine having no such encoder (its
+reason).
+"""
+
+
 class AudioFormat(Enum):
     """
     How a `pcm` handle is serialized. `wav` is 16-bit PCM RIFF (the form
@@ -121,6 +156,51 @@ class AudioFormat(Enum):
     """
     WAV = 0
     RAW_F32 = 1
+
+class Pcm:
+    """
+    A host-side handle to decoded audio: interleaved f32 samples in
+    [-1, 1] at `rate` Hz. The audio half of the same statute — the samples
+    stay host-side and `session.send-pcm` streams the encoded file out
+    without them entering linear memory.
+    """
+    
+    @classmethod
+    def from_f32(cls, samples: List[float], rate: int, channels: int) -> Self:
+        """
+        Build a handle from interleaved f32 samples. `channels` must divide
+        the sample count.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def rate(self) -> int:
+        """
+        Sample rate in Hz.
+        """
+        raise NotImplementedError
+    def channels(self) -> int:
+        """
+        Channel count (interleaved).
+        """
+        raise NotImplementedError
+    def encode(self, format: AudioFormat) -> blob.Blob:
+        """
+        Encode into `format`, as a host-resident blob. Total,
+        because both formats are a header plus a transcode of samples the
+        handle already holds: there is nothing here that can fail.
+        """
+        raise NotImplementedError
+    def __enter__(self) -> Self:
+        """Returns self"""
+        return self
+                                
+    def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> bool | None:
+        """
+        Release this resource.
+        """
+        raise NotImplementedError
+
 
 class Frames:
     """
@@ -287,7 +367,7 @@ class Frames:
         stated no rate.
         """
         raise NotImplementedError
-    def encode(self, format: ImageFormat, sound: Optional['Pcm']) -> blob.Blob:
+    def encode(self, format: ImageFormat, sound: Optional[Pcm]) -> blob.Blob:
         """
         Encode into `format`, as a host-resident blob whose content type is
         the format's.
@@ -316,49 +396,17 @@ class Frames:
         raise NotImplementedError
 
 
-class Pcm:
+
+def encode_bounds(format: ImageFormat) -> Encodes:
     """
-    A host-side handle to decoded audio: interleaved f32 samples in
-    [-1, 1] at `rate` Hz. The audio half of the same statute — the samples
-    stay host-side and `session.send-pcm` streams the encoded file out
-    without them entering linear memory.
-    """
+    The frames `format` is encoded at on this engine, as its encoder
+    answers them, so a guest refuses a size or a format before it runs a
+    pass for it. Only `mp4-h264` is bounded: NVENC answers its card's and
+    driver's own H.264 bounds (`nvEncGetEncodeCaps`), and `nothing` on an
+    engine with no H.264 encoder, or a card with none; VideoToolbox states
+    no bounds, nor does any other format (`any`). A card with an encoder
+    that cannot answer is an error by name.
     
-    @classmethod
-    def from_f32(cls, samples: List[float], rate: int, channels: int) -> Self:
-        """
-        Build a handle from interleaved f32 samples. `channels` must divide
-        the sample count.
-        
-        Raises: `componentize_py_types.Err(wit_world.imports.str)`
-        """
-        raise NotImplementedError
-    def rate(self) -> int:
-        """
-        Sample rate in Hz.
-        """
-        raise NotImplementedError
-    def channels(self) -> int:
-        """
-        Channel count (interleaved).
-        """
-        raise NotImplementedError
-    def encode(self, format: AudioFormat) -> blob.Blob:
-        """
-        Encode into `format`, as a host-resident blob. Total,
-        because both formats are a header plus a transcode of samples the
-        handle already holds: there is nothing here that can fail.
-        """
-        raise NotImplementedError
-    def __enter__(self) -> Self:
-        """Returns self"""
-        return self
-                                
-    def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> bool | None:
-        """
-        Release this resource.
-        """
-        raise NotImplementedError
-
-
-
+    Raises: `componentize_py_types.Err(wit_world.imports.str)`
+    """
+    raise NotImplementedError

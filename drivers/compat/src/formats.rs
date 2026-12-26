@@ -13,6 +13,7 @@ pub mod harmony;
 pub mod hunyuan;
 pub mod inkling;
 pub mod inst;
+pub mod intellect;
 pub mod invoke;
 pub mod kimi;
 pub mod latent;

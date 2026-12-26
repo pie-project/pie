@@ -163,6 +163,11 @@ export class WorkingSetStub {
     return new WorkingSetStub();
   }
   share() {}
+  asked: unknown[] = [];
+  hold(_on: unknown, prefix: unknown[]) {
+    this.asked = prefix;
+    return 7;
+  }
 }
 
 export class ForwardPassStub {
@@ -194,6 +199,10 @@ export class ForwardPassStub {
     this.spans = [...spans];
   }
   mediaLane = -1;
+  heardClip: unknown[] = [];
+  heard(...stated: unknown[]) {
+    this.heardClip = stated;
+  }
   switches: [number, string, string][] = [];
   switch(lane: number, name: string, value: string) {
     this.switches.push([lane, name, value]);

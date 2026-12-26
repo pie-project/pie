@@ -272,6 +272,7 @@ mod tests {
             embeds: true,
             wide: false,
             voxel_rows: None,
+            positions: None,
             whole: None,
             outputs: outputs
                 .iter()

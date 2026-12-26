@@ -1244,22 +1244,20 @@ impl Plane {
             )
         })?;
         let mut departs: Vec<(InstanceId, crate::device::Pending)> = Vec::new();
-        let record = |pass: DeferredPass<'_>, frame: Option<crate::device::ctx::Frame>| {
-            let DeferredPass {
-                instance,
-                lanes,
-                seats,
-            } = pass;
+        let record = |pass: &DeferredPass<'_>, frame: Option<crate::device::ctx::Frame>| {
+            let (instance, lanes, seats) = (pass.instance, pass.lanes.clone(), pass.seats.clone());
             let Some(seat) = instances.get_mut(&instance) else {
                 return Recording {
                     frame,
                     pass: Err(format!("instance {instance} is closed")),
+                    full: false,
                 };
             };
             if let Err(refused) = offered_read(seat, instance, &seats) {
                 return Recording {
                     frame,
                     pass: Err(refused.to_string()),
+                    full: false,
                 };
             }
             let inputs = PassInputs::none();
@@ -1268,6 +1266,7 @@ impl Plane {
                     frame,
                     backend_gpu::program::read_at_fire(seat.geometry, seat.device),
                 );
+            let was_poisoned = seat.inst.poisoned;
             let outcome = eta_exec::step_with(
                 &mut seat.inst,
                 &seat.plan,
@@ -1279,8 +1278,20 @@ impl Plane {
                 frame,
                 pass,
                 landings,
+                full,
                 ..
             } = runner.take_deferral().unwrap_or_default();
+            if full {
+                // It recorded nothing and changed nothing of its instance
+                // but the poison its refusal set (a poisoned instance runs
+                // no pass, so it had none before): it is recorded again.
+                seat.inst.poisoned = was_poisoned;
+                return Recording {
+                    frame,
+                    pass: Ok(None),
+                    full,
+                };
+            }
             let committed = matches!(outcome, StepOutcome::Committed);
             if committed {
                 *tally += 1;
@@ -1299,7 +1310,11 @@ impl Plane {
                     )
                 })
             });
-            Recording { frame, pass }
+            Recording {
+                frame,
+                pass,
+                full: false,
+            }
         };
         backend_gpu::guest::defer::fire_deferred::<crate::device::Api, _, _>(
             passes,

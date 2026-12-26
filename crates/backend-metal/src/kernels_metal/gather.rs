@@ -571,6 +571,73 @@ pub fn slice(ctx: &Ctx<'_>, x: Tensor, offset: u32, width: u32, y: Tensor) -> Re
     )
 }
 
+/// Each row of `x` read as `dims`, its axes permuted by `perm`: axis `o` of
+/// `y`'s row is axis `perm[o]` of `x`'s. At most four axes.
+pub fn transpose(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    dims: &[u32],
+    perm: &[u8],
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.transpose";
+    let entry = [
+        "transpose_row_b8",
+        "transpose_row_b16",
+        "transpose_row_b32",
+        "transpose_row_b64",
+    ][moved(OP, x.dtype)?];
+    let rank = dims.len();
+    if !(1..=4).contains(&rank) {
+        return Err(refuse(OP, format!("{rank} axes a row (1 to 4)")));
+    }
+    if perm.len() != rank || (0..rank).any(|axis| !perm.contains(&(axis as u8))) {
+        return Err(refuse(
+            OP,
+            format!("{perm:?} is no permutation of {rank} axes"),
+        ));
+    }
+    let width = dims.iter().try_fold(1u32, |n, &d| n.checked_mul(d));
+    if width != Some(x.width) || y.width != x.width || y.rows != x.rows || y.dtype != x.dtype {
+        return Err(refuse(
+            OP,
+            format!(
+                "rows of {dims:?} from {} of {} {:?} to {} of {} {:?}",
+                x.rows, x.width, x.dtype, y.rows, y.width, y.dtype
+            ),
+        ));
+    }
+    let (mut shape, mut strides) = ([1i32; 4], [0i32; 4]);
+    for (o, &axis) in perm.iter().enumerate() {
+        let axis = usize::from(axis);
+        shape[4 - rank + o] = stated(OP, dims[axis])?;
+        strides[4 - rank + o] = stated(OP, dims[axis + 1..].iter().product())?;
+    }
+    let last = shape[3].unsigned_abs();
+    ctx.fire(
+        Fire::at("gather/deinterleave.metal", entry).apply(Grid::of(
+            [
+                nonzero(OP, "the row width", last)?,
+                y.width / last,
+                nonzero(OP, "rows", y.rows)?,
+            ],
+            [last.min(64), (y.width / last).min(4), 1],
+        )),
+        &[
+            x.arg(),
+            y.arg_mut(),
+            stated(OP, x.width)?.arg(),
+            shape[1].arg(),
+            shape[2].arg(),
+            shape[3].arg(),
+            strides[0].arg(),
+            strides[1].arg(),
+            strides[2].arg(),
+            strides[3].arg(),
+        ],
+    )
+}
+
 fn affine_point(op: &'static str, group: i32, bits: i32) -> Result<usize, Error> {
     let g = match group {
         32 => 0,

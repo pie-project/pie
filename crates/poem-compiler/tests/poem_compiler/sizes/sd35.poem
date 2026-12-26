@@ -17,7 +17,6 @@ SIZES["mini"] = struct(
     pos_max = 16,
     eps = 1e-6,
     shift = 3.0,
-    steps = 4,
     clip1_vocab = 1024,
     clip1_hidden = 64,
     clip1_heads = 1,

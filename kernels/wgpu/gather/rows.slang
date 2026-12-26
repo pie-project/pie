@@ -1,4 +1,5 @@
 #include "prim/bf16.slang"
+#include "prim/flat.slang"
 #include "prim/params.slang"
 
 // Row movement, in 32-bit words: a bf16 row moves two values a word, an f32
@@ -22,6 +23,11 @@
 //   f32 under `PIE_F32`).
 // - `PIE_SELECT`: a `width`-word slice at `offset` of each `stride`-word row.
 // - `PIE_PLACE`: a `width`-word row landed at `offset` of each `stride`-word row.
+// - `PIE_PLACE_HALVES`: a `part`-wide row of 16-bit values landed at column
+//   `offset` of each `width`-wide row, the output read flat: a word of it
+//   (two values, of one row or of two) an invocation, so no two write one
+//   word; a value of another part, or past the output, is kept as it was.
+//   For widths or offsets a bf16 row cannot move as whole words.
 // - `PIE_SPLIT`: each row cut into a left and a right part; `PIE_SPLIT_QKV`:
 //   into q, k and v; `PIE_SPLIT_Q_GATE`: each `2 * head`-word head into its
 //   query half and its gate half.
@@ -297,6 +303,63 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
 }
 
+#elif defined(PIE_PLACE_HALVES)
+
+[[vk::binding(0)]] StructuredBuffer<uint> x;
+[[vk::binding(1)]] RWStructuredBuffer<uint> y;
+
+struct Params {
+    uint rows;
+    uint width;
+    uint offset;
+    uint part;
+};
+PIE_PARAMS_FIRED(2, Params, params);
+
+uint x_half(uint at) {
+    return (x[at >> 1u] >> ((at & 1u) * 16u)) & 0xffffu;
+}
+
+// Whether output value `at` (of `total`) is this part's, and the input
+// value it takes where it is.
+bool placed(uint at, uint total, out uint from) {
+    from = 0u;
+    if (at >= total) {
+        return false;
+    }
+    uint row = at / params.width;
+    uint col = at - row * params.width;
+    if (col < params.offset || col - params.offset >= params.part) {
+        return false;
+    }
+    from = row * params.part + (col - params.offset);
+    return true;
+}
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    // The rows are a fire's: read from the fire block, so a recording
+    // serves every row count.
+    uint total = PIE_FIRE(rows) * params.width;
+    uint lane = PIE_FLAT_LANE(gid);
+    uint lo = 2u * lane;
+    if (lo >= total) {
+        return;
+    }
+    uint from_lo;
+    uint from_hi;
+    bool ours_lo = placed(lo, total, from_lo);
+    bool ours_hi = placed(lo + 1u, total, from_hi);
+    if (!ours_lo && !ours_hi) {
+        return;
+    }
+    uint was = (ours_lo && ours_hi) ? 0u : y[lane];
+    uint low = ours_lo ? x_half(from_lo) : (was & 0xffffu);
+    uint high = ours_hi ? x_half(from_hi) : (was >> 16u);
+    y[lane] = low | (high << 16u);
+}
+
 #elif defined(PIE_SPLIT)
 
 [[vk::binding(0)]] StructuredBuffer<uint> src;
@@ -407,6 +470,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate gather_rows_segment_pool_f32 PIE_SEGMENT_POOL=1 PIE_F32=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_select_words PIE_SELECT=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_place_words PIE_PLACE=1 PIE_GROUP_X=256
+// pie:instantiate gather_rows_place_halves PIE_PLACE_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_split_words PIE_SPLIT=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_split_qkv_words PIE_SPLIT_QKV=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_split_q_gate_words PIE_SPLIT_Q_GATE=1 PIE_GROUP_X=256

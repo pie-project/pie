@@ -152,7 +152,7 @@ def decoder(c):
     def forward(s, arm):
         is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
-        mem = mem_arm.input("memory", dtype.bf16, "row", dim)
+        mem = mem_arm.input("memory", dtype.bf16, "row", dim, rows = most(subsampled(c.largest * FRAMES_A_SECOND)))
         mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
         dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
 

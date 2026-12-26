@@ -97,6 +97,9 @@ pub enum Kernel {
     Register { cols: u32, per: u32 },
     /// SPIR-V's 32 x 32 tile.
     Tiled,
+    /// WGSL's kernel of an odd column count, a word of the landing an
+    /// invocation.
+    PairsHalves,
     /// WGSL's vector kernel, `rows` activation rows a workgroup.
     PairsGemv { rows: u32 },
     /// WGSL's 16-row tile.
@@ -110,7 +113,10 @@ impl Kernel {
     #[must_use]
     pub fn row_tile(self) -> u32 {
         match self {
-            Kernel::GemvV { .. } | Kernel::Gemv | Kernel::PairsGemv { .. } => 1,
+            Kernel::GemvV { .. }
+            | Kernel::Gemv
+            | Kernel::PairsGemv { .. }
+            | Kernel::PairsHalves => 1,
             Kernel::Coopmat | Kernel::Pairs64 => 64,
             Kernel::Register { cols, per } => 256 / (cols / per) * 8,
             Kernel::Tiled => 32,
@@ -127,6 +133,7 @@ impl Kernel {
             Kernel::Coopmat | Kernel::Pairs16 | Kernel::Pairs64 => 64,
             Kernel::Register { cols, .. } => cols,
             Kernel::Tiled => 32,
+            Kernel::PairsHalves => 1,
         }
     }
     /// The rows that share one read of the weight: a workgroup's rows. A
@@ -163,6 +170,7 @@ pub fn tile_for(target: Target, tactic: Tactic, n: u32, k: u32) -> Kernel {
             }
         }
         Target::Spirv => Kernel::Tiled,
+        Target::Wgsl if !n.is_multiple_of(2) => Kernel::PairsHalves,
         Target::Wgsl if tactic.vector > 0 => Kernel::PairsGemv {
             rows: vector_rows(tactic.vector),
         },
@@ -318,14 +326,14 @@ fn kernel(
             .groups([n.div_ceil(32), m.div_ceil(32), 1])
             .group([32, 2, 2]),
         Target::Wgsl => {
+            // An odd row starts or ends mid-word: the landing's words, and
+            // one more where the window's first row starts inside one.
             if !n.is_multiple_of(2) {
-                return Err(refuse(
-                    op,
-                    format!(
-                        "the projection lands {n} columns, odd: on WGSL every output pair is one \
-                         bf16 word"
-                    ),
-                ));
+                let words = (u64::from(m) * u64::from(n) / 2 + 1)
+                    .try_into()
+                    .map_err(|_| refuse(op, format!("the grid will not launch: {m} x {n}")))?;
+                return Ok(Fire::at(PAIRS, "linear_gemm_pairs_halves_bf16")
+                    .apply(crate::kernels_slang::encode::flat_grid(words)));
             }
             if tactic.vector > 0 {
                 let rows = vector_rows(tactic.vector);

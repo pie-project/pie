@@ -3,6 +3,7 @@
 
 load("../models/moonshine.poem", "config")
 load("./lib/codec.poem", "read_expr", "told")
+load("./lib/rope.poem", "turns_at")
 
 def halved(heads, head_dim, rotary_dim):
     """The rows of a query or key projection that lay each head's rotary
@@ -77,10 +78,12 @@ def checkpoints(b, s, m):
     c = config(**m.args)
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = turns_at(c.theta)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("model.encoder.groupnorm.weight") and has("model.encoder.conv3.weight") and has("model.decoder.norm.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

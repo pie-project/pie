@@ -53,7 +53,7 @@ struct Params {
     uint origin;
 #endif
 };
-PIE_PARAMS(PIE_PARAMS_AT, Params, params);
+PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 
 // Element `i` of the token rectangle, combined.
 float combined(uint i) {
@@ -93,7 +93,7 @@ float combined(uint i) {
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
-    uint n = uint(params.width) * uint(params.rows);
+    uint n = uint(params.width) * uint(PIE_FIRE(rows));
     uint i = 2u * gid.x;
     if (i >= n) {
         return;

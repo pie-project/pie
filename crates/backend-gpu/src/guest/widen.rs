@@ -14,7 +14,7 @@ macro_rules! widen_source {
 @group(0) @binding(1) var<storage, read_write> dst : array<u32>;
 
 struct Cfg {
-  src_word : u32,
+  src_half : u32,
   dst_word : u32,
   lanes    : u32,
   pad      : u32,
@@ -27,9 +27,10 @@ struct Cfg {
 fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
   let i = gid.x;
   if (i >= cfg.lanes) { return; }
-  let w = src[cfg.src_word + (i >> 1u)];
+  let e = cfg.src_half + i;
+  let w = src[e >> 1u];
   var half : u32 = w & 0xffffu;
-  if ((i & 1u) == 1u) { half = w >> 16u; }
+  if ((e & 1u) == 1u) { half = w >> 16u; }
   dst[cfg.dst_word + i] = half << 16u;
 }
 "#
@@ -53,7 +54,7 @@ pub const TABLE_SOURCE: &str = r#"
 @group(0) @binding(1) var<storage, read_write> dst : array<u32>;
 
 struct Cfg {
-  src_word : u32,
+  src_half : u32,
   dst_word : u32,
   lanes    : u32,
   pad      : u32,
@@ -65,9 +66,10 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
   let cfg = table[gid.y];
   let i = gid.x;
   if (i >= cfg.lanes) { return; }
-  let w = src[cfg.src_word + (i >> 1u)];
+  let e = cfg.src_half + i;
+  let w = src[e >> 1u];
   var half : u32 = w & 0xffffu;
-  if ((i & 1u) == 1u) { half = w >> 16u; }
+  if ((e & 1u) == 1u) { half = w >> 16u; }
   dst[cfg.dst_word + i] = half << 16u;
 }
 "#;
@@ -75,10 +77,28 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Cfg {
-    pub src_word: u32,
+    /// The source's first bf16, in halves: a row of an odd width starts
+    /// mid-word.
+    pub src_half: u32,
     pub dst_word: u32,
     pub lanes: u32,
     pub pad: u32,
+}
+
+/// Byte offset `at` into a buffer as the bf16 half the widen's source
+/// names, a u32; an offset off a half, or past what a u32 names, is refused.
+pub fn half(at: u64) -> Result<u32> {
+    if !at.is_multiple_of(2) {
+        return Err(Fault::Program {
+            at: "guest::widen",
+            why: format!("a widen reads whole bf16 values, and was offered byte offset {at}"),
+        });
+    }
+    u32::try_from(at / 2).map_err(|_| Fault::Ceiling {
+        what: "bf16 values into a buffer (a readout widen's source offset is u32 halves)",
+        need: at / 2,
+        have: u64::from(u32::MAX),
+    })
 }
 
 /// Byte offset `at` into a buffer as the word the widen's config names, a
@@ -95,7 +115,7 @@ pub fn word(at: u64) -> Result<u32> {
 #[must_use]
 pub fn config_bytes(cfg: Cfg) -> [u8; size_of::<Cfg>()] {
     let mut out = [0u8; size_of::<Cfg>()];
-    out[0..4].copy_from_slice(&cfg.src_word.to_le_bytes());
+    out[0..4].copy_from_slice(&cfg.src_half.to_le_bytes());
     out[4..8].copy_from_slice(&cfg.dst_word.to_le_bytes());
     out[8..12].copy_from_slice(&cfg.lanes.to_le_bytes());
     out[12..16].copy_from_slice(&cfg.pad.to_le_bytes());

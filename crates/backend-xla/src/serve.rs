@@ -152,6 +152,23 @@ fn share_room(allowance: engine::Allowance, total: u64, held: u64) -> u64 {
     allowance.budget.map_or(room, |budget| room.min(budget))
 }
 
+/// What a load may take of `device`: a dry one holds nothing, so nothing
+/// limits it.
+fn working_room(allowance: engine::Allowance, device: &Device) -> Option<u64> {
+    if device.is_dry() {
+        return None;
+    }
+    limit_of(allowance, device.memory(), device.held())
+}
+
+/// The share of the bytes a device states, `held` of them others', or the
+/// stated budget where the device states none.
+fn limit_of(allowance: engine::Allowance, stated: Option<u64>, held: u64) -> Option<u64> {
+    stated.map_or(allowance.budget, |bytes| {
+        Some(share_room(allowance, bytes, held))
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Seated<'a> {
     pub lane: Lane<'a>,
@@ -566,15 +583,13 @@ fn declared_width(trace: &Trace, want: poem_ir::RuntimeInput) -> u64 {
         .unwrap_or(0)
 }
 
-/// The most pages a pool takes on a device that states no memory limit (a
-/// dry one, or a plugin that reports none) with no `[model]
-/// device_kv_budget` stated.
-const FILL_PAGES: u64 = 65536;
-
 /// What a trace may ask of this backend beyond the ops every backend runs: no
-/// kernel here runs relative-position or channel attention, and no stage fills
-/// a fire's image marks.
-const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+/// kernel here runs relative-position attention, and no stage fills a fire's
+/// image marks.
+const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::ChannelAttn,
+    poem_exec::Feature::SegmentPool,
+];
 
 impl Shell {
     #[must_use]
@@ -787,21 +802,24 @@ impl Shell {
         } else {
             weight_floor
         };
-        let room = device.memory().map_or(u64::MAX, |bytes| {
-            share_room(boot.allowance, bytes, device.held())
-                .saturating_sub(weight_floor)
-                .saturating_sub(headroom)
-                / 2
+        let limit = working_room(boot.allowance, &device);
+        let room = limit.map_or(u64::MAX, |limit| {
+            limit.saturating_sub(weight_floor).saturating_sub(headroom) / 2
         });
         let mut budgets = poem_compiler::fit_voxels(&boot.trace, budgets, &profile, room);
         if boot.slots == 0 {
-            boot.slots = poem_compiler::fit_frame_slots(
-                &boot.trace,
-                budgets.voxels.as_mut(),
-                room,
-                engine::fit::least_state_slots(1),
-                1,
-            );
+            boot.slots = match limit {
+                Some(_) => poem_compiler::fit_frame_slots(
+                    &boot.trace,
+                    budgets.voxels.as_mut(),
+                    room,
+                    engine::fit::least_state_slots(1),
+                    1,
+                ),
+                // No limit stated, no room to fill: the slots the clips of a
+                // fire at the load's budget take.
+                None => engine::fit::least_state_slots(budgets.max_clips()),
+            };
         }
         let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
         let facts = kv::probe(&boot.trace)?;
@@ -814,7 +832,6 @@ impl Shell {
                 op,
                 poem_ir::Operation::Attn(poem_ir::Attn::Paged {
                     mask: Some(_),
-                    selection: None,
                     bias: None,
                     ..
                 })
@@ -980,9 +997,7 @@ impl Shell {
         // the share leaves past what others held at open, the weights (at
         // their smallest landing) and the headroom XLA's scratch takes,
         // since it plans none of its own.
-        let working = device
-            .memory()
-            .map(|bytes| share_room(boot.allowance, bytes, device.held()));
+        let working = working_room(boot.allowance, &device);
         let weight_floor = boot.trace.params.iter().try_fold(0u64, |sum, p| {
             crate::weights::plane_bytes(&p.name, p.dtype, &p.shape).map(|b| sum + b)
         })?;
@@ -1012,15 +1027,10 @@ impl Shell {
         let held_back = (prescale > 0 && weight_floor < tpu.hbm_bytes() / 8 * 5)
             .then(|| room_at(weight_floor.saturating_add(prescale)));
         let least = u64::from(boot.context.div_ceil(boot.page_size.max(1)));
-        // A plane's cells are addressed by a 32-bit word, and a device with
-        // no limit fills to `FILL_PAGES` when no budget is stated.
+        // A plane's cells are addressed by a 32-bit word.
         let cells = u64::from(u32::MAX) / u64::from(boot.page_size.max(1)) - 1;
-        let ceiling = match (boot.kv_budget, working) {
-            (None, None) => FILL_PAGES.max(least).min(cells),
-            _ => cells,
-        };
         let demand = |pages: u64, slots: u32| {
-            if pages > ceiling {
+            if pages > cells {
                 return u64::MAX;
             }
             paging_at(pages, slots)
@@ -1049,8 +1059,13 @@ impl Shell {
             };
             u64::from(tokens.div_ceil(boot.page_size.max(1))).clamp(1, least)
         });
-        let (fit, slots) = engine::fit::pool_for(boot.kv_budget, boot.slots, seat, room, demand)
-            .map_err(|short| Fault::Residency(short.to_string()))?;
+        let (fit, slots) = match (boot.kv_budget, working) {
+            // Neither a budget nor a limit to fill: the least a pool holds,
+            // one sequence at the context.
+            (None, None) => (least, boot.slots),
+            _ => engine::fit::pool_for(boot.kv_budget, boot.slots, seat, room, demand)
+                .map_err(|short| Fault::Residency(short.to_string()))?,
+        };
         if fit < least {
             return Err(Fault::Residency(format!(
                 "seats of {seat} page(s) (`seat_tokens`) leave the pool {fit} page(s), fewer \
@@ -1066,6 +1081,14 @@ impl Shell {
             weight_floor_mib = weight_floor >> 20,
             "xla kv pool sized"
         );
+        if boot.kv_budget.is_none() && working.is_none() && !device.is_dry() {
+            tracing::warn!(
+                pool_mib = demand(fit, slots) >> 20,
+                context = boot.context,
+                "xla kv pool holds one sequence at the context: the device states no memory \
+                 limit; `[engine.memory] budget_device` states what a load may take of it"
+            );
+        }
         let paging = paging_at(fit, slots)?;
         let handles = Handles::new();
         let device_cap = working.map_or(u64::MAX, |working| {
@@ -3159,13 +3182,12 @@ impl Shell {
 
             // A kv-less lane's mask is over its attention group's rows, for the group-packed attention.
             let kv_mask = seated.mask.filter(|_| !seated.kv_less);
-            let runs_masked_arm = self.masked.contains(row.class as usize);
             if kv_mask.is_some() && self.masked.is_empty() {
                 return Err(Fault::Maskless { lane: row.source });
             }
             // The mask is per-lane data: a lane stating none reads every key
             // in a masked arm too. One stated where no arm applies it is refused.
-            if kv_mask.is_some() && !runs_masked_arm {
+            if kv_mask.is_some() && !self.applies_mask(lane.word) {
                 return Err(Fault::MaskUnread {
                     lane: row.source,
                     word: lane.word,
@@ -3620,7 +3642,13 @@ impl Shell {
             lands,
             pixels: pixels_seat,
             key: dit_key,
-        } = self.dit.stage(&composition, &feeds, &mut inputs, handles)?;
+        } = self.dit.stage(
+            &composition,
+            &feeds,
+            self.sizing.is_some(),
+            &mut inputs,
+            handles,
+        )?;
         let row_valid: Vec<i32> = (0..rows).map(|_| 1).collect();
         let row_valid_t = inputs.i32s(handles, &row_valid, 1);
 
@@ -5154,6 +5182,61 @@ impl Shell {
         Ok((text, sig, probed_ids))
     }
 
+    /// Whether a lane of `word` may state a mask over its keys: an arm its
+    /// class runs applies one. A fire refuses a mask stated elsewhere
+    /// (`Fault::MaskUnread`), so a lane the load makes up asks here first.
+    fn applies_mask(&self, word: u64) -> bool {
+        let classes = &self.compiled.classes;
+        classes
+            .class_of(word & classes.mask)
+            .is_some_and(|class| self.masked.contains(class))
+    }
+
+    /// A word of each class of `keep` that a lane of nothing but its
+    /// switches, and a mask where `masked`, takes: its plainest, of one row
+    /// or of more. A reading that is not the program's default is in it.
+    fn switched_words(
+        &self,
+        one_row: bool,
+        masked: bool,
+        keep: impl Fn(u64, usize) -> bool,
+    ) -> Vec<u64> {
+        let facts = &self.trace().facts;
+        let classes = &self.compiled.classes;
+        let mut seen = poem_ir::ClassSet::default();
+        let mut words = Vec::new();
+        for request in facts.requests() {
+            let states = usize::from(masked) + usize::from(!one_row) + request.switches().len();
+            if request.has_custom_mask() != masked
+                || (request.query_len() == 1) != one_row
+                || request.departures() != states
+            {
+                continue;
+            }
+            let word = facts.word(&request);
+            if let Some(class) = classes.class_of(word & classes.mask)
+                && !seen.contains(class)
+                && keep(word, class)
+            {
+                seen.insert(class);
+                words.push(word);
+            }
+        }
+        words
+    }
+
+    /// The words of the lanes that may state a mask, in every reading that
+    /// applies one ([`Shell::applies_mask`]).
+    fn masked_words(&self, one_row: bool) -> Vec<u64> {
+        self.switched_words(one_row, true, |word, _| self.applies_mask(word))
+    }
+
+    /// The words of the lanes that keep no cache (an encoder's, the memory a
+    /// decoder reads), which take a lane of a fire and no slot of the load.
+    fn kv_less_words(&self) -> Vec<u64> {
+        self.switched_words(true, false, |_, class| !self.kv_classes.contains(class))
+    }
+
     /// Refuses media rows this load cannot seat, before anything is staged.
     fn check_media(&self, lanes: &[Seated<'_>]) -> Result<()> {
         for (at, seated) in lanes.iter().enumerate() {
@@ -5745,6 +5828,31 @@ impl Shell {
             h.update(std::env::var_os(var).unwrap_or_default().as_encoded_bytes());
         }
         h.finalize().to_hex().to_string()
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use engine::Allowance;
+
+    use super::{limit_of, share_room};
+
+    #[test]
+    fn a_stated_budget_is_the_limit_of_a_device_that_states_none() {
+        let of = |budget| Allowance { budget };
+        let gib = |n: u64| n << 30;
+        assert_eq!(limit_of(of(None), None, 0), None);
+        assert_eq!(limit_of(of(Some(gib(20))), None, gib(1)), Some(gib(20)));
+        let whole = share_room(of(None), gib(32), gib(2));
+        assert_eq!(limit_of(of(None), Some(gib(32)), gib(2)), Some(whole));
+        let under = limit_of(of(Some(gib(20))), Some(gib(32)), gib(2));
+        assert_eq!(under, Some(gib(20)));
+        let past = limit_of(of(Some(gib(64))), Some(gib(32)), gib(2));
+        assert_eq!(
+            past,
+            Some(whole),
+            "a budget past the device is the device's"
+        );
     }
 }
 

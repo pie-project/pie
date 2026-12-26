@@ -818,18 +818,30 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
     /// code refuses none larger (`most` is for what that code refuses past):
     /// nothing refuses a clip past `n` by it; the deployment's seat does.
     /// `tile` and `multiple` as `most`'s (a lane past one fire's seat is
-    /// read in tiles, whatever its size).
+    /// read in tiles, whatever its size). With `of`, `n` is one run of a
+    /// clip of `of` voxels, which a lane reads a run a fire (a VAE's
+    /// decode of a clip in time runs): a deployment seats it what it seats
+    /// the clip, up to the run (a clip under one run, the clip).
     fn made_for(
         #[starlark(require = pos)] n: u32,
         #[starlark(require = named)] tile: Option<u32>,
         #[starlark(require = named)] multiple: Option<u32>,
+        #[starlark(require = named)] of: Option<u32>,
     ) -> anyhow::Result<Whole> {
         anyhow::ensure!(
             n > 0,
             "a lane's need is sized at a positive count of voxels, not 0"
         );
+        if let Some(of) = of {
+            anyhow::ensure!(of > 0, "a clip is a positive count of voxels, not 0");
+            anyhow::ensure!(
+                tile.is_none() && multiple.is_none(),
+                "a run of a clip (`of`) is read a run a fire: `made_for` takes `of` without \
+                 `tile` or `multiple`"
+            );
+        }
         Ok(Whole(Held::Rows(match (tile, multiple) {
-            (None, None) => poem_ir::RowCount::Sized(n),
+            (None, None) => poem_ir::RowCount::Sized { most: n, of },
             (Some(_), Some(_)) => anyhow::bail!(
                 "a lane read a tile a fire pads no tile to a multiple: `made_for` takes `tile` or \
                  `multiple`, not both"

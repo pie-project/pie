@@ -751,6 +751,36 @@ pub(crate) fn voxel_ceiling(
         })
 }
 
+/// Refuses at admission a pass with a lane past the learned position table
+/// its class reads (`poem_ir::LaneClass::positions`), whose rows past it a
+/// device reads as the table's first. A lane stating no positions runs on
+/// from the rows it is known to hold (`held`).
+pub(crate) fn admit_pass_positions(
+    req: &crate::engine::FireRequest,
+    classes: &poem_ir::LaneClasses,
+    held: impl Fn(usize) -> u32,
+) -> Result<(), String> {
+    for (at, lane) in req.lanes.iter().enumerate() {
+        let Some(rows) = classes.of(lane.word).and_then(|class| class.positions) else {
+            continue;
+        };
+        let end = match lane.positions.iter().max() {
+            Some(&last) => u64::from(last) + 1,
+            None => u64::from(held(at)) + lane.tokens.len() as u64,
+        };
+        if end > u64::from(rows) {
+            return Err(crate::planner::lead_code(
+                crate::planner::CONTEXT_EXCEEDED,
+                format!(
+                    "pipeline: lane {at} would hold {end} tokens, past the {rows} its model has \
+                     positions for; send fewer tokens"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses at admission a pass whose voxels can never fit a fire: a clip,
 /// or all of them, past the rows its lanes' classes carry
 /// ([`voxel_ceiling`]). Checked once its lanes' words are stamped. Led by
@@ -1122,7 +1152,12 @@ pub async fn submit_pass_stamped<C: FireContext>(
             ));
         }
         stamp_lane_words(&mut req, &switched, &lanes_of, fire_wide_mask, None);
-        if let Err(refusal) = admit_pass_voxels(&req, crate::model::model().classes()) {
+        let served = crate::model::model();
+        let classes = served.classes();
+        if let Err(refusal) = admit_pass_positions(&req, classes, |at| req.lanes[at].kv.held) {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = admit_pass_voxels(&req, classes) {
             return Ok(Err(refusal));
         }
         let wide = reads_each_other(&req);

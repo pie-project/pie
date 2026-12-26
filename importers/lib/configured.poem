@@ -1,0 +1,43 @@
+"""What a release's configuration states that a model computes by: numbers
+read at import, refused by name where they are absent or not what is read,
+and the planes laid of them."""
+
+def _finite(v):
+    # Infinity less itself is NaN, as NaN is: neither is 0.
+    return type(v) in ["int", "float"] and v - v == 0
+
+def configured_numbers(path, n, past_zero = False):
+    """The `n` finite numbers the release's configuration states at the
+    dotted `path` (`"vae.latents_std"`), each past 0 where `past_zero`, as
+    floats: refused by its path, what it reads there and what it found."""
+    found = config_value(path)
+    fits = type(found) == "list" and len(found) == n and all([
+        _finite(v) and (not past_zero or v > 0)
+        for v in found
+    ])
+    if not fits:
+        fail("the release's configuration states `%s` as %s; this model reads %d finite numbers there%s" % (
+            path,
+            "nothing" if found == None else repr(found),
+            n,
+            ", each past 0" if past_zero else "",
+        ))
+    return [float(v) for v in found]
+
+def configured_number(path, want):
+    """That the release's configuration states `want` at the dotted `path`:
+    refused by its path where it states another number or none."""
+    found = config_value(path)
+    if not _finite(found) or abs(found - want) > 1e-6 * max(abs(want), abs(found)):
+        fail("the release's configuration states `%s` as %s; this model is built for %s" % (
+            path,
+            "nothing" if found == None else repr(found),
+            repr(want),
+        ))
+
+def read_configured(reads, w, values):
+    """`w` (a `[n]` weight) the `n` `values`, each rounded to the dtype it
+    is declared at, as a weight stating them itself (`values =`) rounds
+    them: a plane of what the release's configuration states, by the
+    staged `reads` (`./staged.poem`)."""
+    reads.read_expr(w, constant(w.name, values, [w.shape[0]], w.dtype), [])

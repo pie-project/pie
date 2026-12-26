@@ -20,3 +20,6 @@ QWEN3 = {
 
 # Of a format that never thinks: a tune of its model that does is another's.
 UNTHINKING = wording(lacks = ["<think>"])
+
+# Of R1's distills, whatever model they are of.
+DISTILLED = wording(has = ["<｜User｜>", "<think>"])

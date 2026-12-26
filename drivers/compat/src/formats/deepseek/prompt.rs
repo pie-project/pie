@@ -210,6 +210,22 @@ mod tests {
             .collect()
     }
 
+    /// R1-0528's prompt leaves the block to the model, and parts two system
+    /// messages by a blank line.
+    #[test]
+    fn r1_0528_is_cued_no_block_and_its_system_messages_stand_apart() {
+        let system = |text: &str| Message::text(Role::System, text);
+        let req = ChatRequest::new(vec![
+            system("a"),
+            system("b"),
+            Message::text(Role::User, "hi"),
+        ]);
+        assert_eq!(
+            spelled("r1_0528", &req),
+            "<｜begin▁of▁sentence｜>a\n\nb<｜User｜>hi<｜Assistant｜>"
+        );
+    }
+
     /// As `encoding_dsv32.py` and `encoding_dsv4.py` write them.
     #[test]
     fn a_user_message_with_no_answer_is_cued_by_v3_2_and_joined_to_the_next_by_v4() {

@@ -539,6 +539,12 @@ def checkpoints(b, s, m):
     # The release's own module ships its tokenizer at the model's ids, as
     # ZONOS3-Small does.
     b.read_tokenizer(s.tokenizer, ["gguf-json:zonos3.tokenizer.json", "lm/zonos3_mini/tokenizer/superbpe8192.json", "shifted:tokenizer.json"] if dims.voices else ["tokenizer.json"])
+    states = {
+        "rope_parameters.rope_theta": dims.theta,
+        "rms_norm_eps": dims.eps,
+        "lm.rope_theta": dims.theta,
+        "lm.norm_eps": dims.eps,
+    }
     return [
         checkpoint(
             "gguf",
@@ -549,18 +555,21 @@ def checkpoints(b, s, m):
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("model.depth_queries") and (has("model.embed_audio_tokens.embed_audio_tokens.weight") or has(SMALL_TOKENS)),
             extra = lambda b, s: read_hf(b, s, a),
         ),
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("lm.block_attnres_queries") and has("codec.quantizers.0.codebook"),
             extra = lambda b, s: read_speech(b, s, dims),
         ),
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("queries") and has("l0.gdn_in"),
             extra = lambda b, s: read_native(b, s, dims),
         ),

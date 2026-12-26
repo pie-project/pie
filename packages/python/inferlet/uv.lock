@@ -90,15 +90,15 @@ wheels = [
 
 [[package]]
 name = "componentize-py"
-version = "0.24.0"
+version = "0.25.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/85/f5/f8b4318628bc9e373ee1dc59c577426cae0aa0d7163fb96dede46e3375e0/componentize_py-0.24.0.tar.gz", hash = "sha256:c9a8569af27c966fb1734d40130a744d5ca602dee98d1b7c57622db237a3f0bd", size = 208835, upload-time = "2026-06-12T23:43:02.065Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/77/3d/c769bac866429f36a6d52451fb2980d5e8784efb1d265fb85eaaceb3c285/componentize_py-0.25.1.tar.gz", hash = "sha256:e4087e916b06171303f803c8ffdd5f177e2422e87d9bed6ffe55cc41b2248aa8", size = 192179, upload-time = "2026-09-12T00:46:39.345Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a3/b8/4fc9d230cf37ff1a773eb1ecf5b0552071ffe79e832f5a09ed12d1be7e47/componentize_py-0.24.0-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:b2297213b23d647405d710f3d79aca82f0b792983aab2b9c9c47d4772cf5be8b", size = 16078205, upload-time = "2026-06-12T23:42:27.699Z" },
-    { url = "https://files.pythonhosted.org/packages/2b/62/5748935ebbffcd511ebd6431277c19cf00e1c7e5d3028aaedda5769b617a/componentize_py-0.24.0-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:c89bddc6de53324df0d1db6c9112cad2af71648b48afb32d30a893c0313349fe", size = 15293705, upload-time = "2026-06-12T23:42:35.394Z" },
-    { url = "https://files.pythonhosted.org/packages/05/d8/da01980126a040c24a7f5ff8c13bac065c1226be5538626f3d58a3097079/componentize_py-0.24.0-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:039d049cdd39854629d975b65a8e658100d341ea2ce6509cf8af243089b510f5", size = 16296278, upload-time = "2026-06-12T23:42:43.559Z" },
-    { url = "https://files.pythonhosted.org/packages/6d/7c/550b39b777cc6ce6ee705391841c8b6fdc07995de5fe3c37a7d0b7424a55/componentize_py-0.24.0-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:8ce842fce13960a23e8515cadb6914178692a185efce139d6cb3517a47cf3ad4", size = 16753720, upload-time = "2026-06-12T23:42:52.758Z" },
-    { url = "https://files.pythonhosted.org/packages/48/55/287785fcdd147764a5cc5f1e49eaa2695c53b5f8de7ba17bdc1696617871/componentize_py-0.24.0-cp39-abi3-win_amd64.whl", hash = "sha256:111a1630d3bcdc651e1ee0aa25c5e0079b1f20ca975e43b20a9cbbea77b26a86", size = 14846239, upload-time = "2026-06-12T23:42:59.869Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/fc/ea8ac30a3de452626e32c051a38f548e9f7863cd10c35705396e257ac029/componentize_py-0.25.1-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:65fbc4a94df1de8acf7da50a1f5ed1711230188844e53e6332d99029be4e0afa", size = 16115332, upload-time = "2026-09-12T00:46:05.55Z" },
+    { url = "https://files.pythonhosted.org/packages/4b/9c/f444240899a9b43c60b808d0ece5dff8f3dc6831aa119a1d8eb28d952bad/componentize_py-0.25.1-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:a556991534cc496207a9d2ca733c4b0f17ed38ef56a8d6b5f1847fdf1225dd1b", size = 15379697, upload-time = "2026-09-12T00:46:15.278Z" },
+    { url = "https://files.pythonhosted.org/packages/56/66/24a9671f1d9c608e53a8d5ae4873d1fc480f0603488a2f46132e70cc6839/componentize_py-0.25.1-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:7b6a87c520358166843af0daa86d2312d7af4cbcbbf1e598951085cf7f2991ca", size = 17143402, upload-time = "2026-09-12T00:46:22.865Z" },
+    { url = "https://files.pythonhosted.org/packages/ed/c6/ad1431751ff1969a132323f6e2797ec38ccdf9d0a53aabb45d79221092a4/componentize_py-0.25.1-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:8623cd8cab8453cb0cd8bf03f3c7103420d06f2f3d360186a280a70a1ca5e89f", size = 17122694, upload-time = "2026-09-12T00:46:30.3Z" },
+    { url = "https://files.pythonhosted.org/packages/4b/60/5b08715534795d84feec8ec8ae50599681ea1199ee7b300ad072fdcd24af/componentize_py-0.25.1-cp39-abi3-win_amd64.whl", hash = "sha256:c7fd552fb0849858b0c1e8981543ed5dff4b0cc1597a8ea0bc26a495786dc0c6", size = 15285843, upload-time = "2026-09-12T00:46:37.399Z" },
 ]
 
 [[package]]
@@ -135,8 +135,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "componentize-py", marker = "extra == 'build'", specifier = ">=0.19" },
-    { name = "componentize-py", marker = "extra == 'dev'", specifier = ">=0.19" },
+    { name = "componentize-py", marker = "extra == 'build'", specifier = ">=0.25,<0.26" },
+    { name = "componentize-py", marker = "extra == 'dev'", specifier = ">=0.25,<0.26" },
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.3.1" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.1.1" },

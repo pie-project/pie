@@ -44,5 +44,6 @@ Modules: `eta` (forward passes and device epilogues), `model`, `tokenizer`,
 ## Test
 
 ```bash
+./generate-bindings.sh   # after a change to crates/inferlet/wit
 PYTHONPATH=src python -m pytest tests
 ```

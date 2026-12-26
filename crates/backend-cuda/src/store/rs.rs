@@ -256,6 +256,23 @@ pub fn extended_run_bytes(trace: &Trace, max_rows: u32) -> Result<u64> {
     ))
 }
 
+/// What the rung of `tokens` states of its replay (`ChunkFacts::act_replay`)
+/// where a row of the extended run takes `row` bytes, under a widest bucket
+/// of `max_tokens`. An n-gram window's rows are read where they are
+/// buffered: a load that buffers no others lays no run (`row` 0), and
+/// states no slot of one.
+pub(crate) fn rung_replay(row: u64, tokens: u32, max_tokens: u32) -> engine::RungReplay {
+    engine::RungReplay {
+        own_max: Some(tokens),
+        carried_max: Some(max_tokens),
+        scratch: engine::ScratchBytes {
+            slot_bytes: (row > 0).then_some(row).into_iter().collect(),
+            room_bytes: u64::from(Buffers::rows_ext(max_tokens)).saturating_mul(row),
+            ..engine::ScratchBytes::default()
+        },
+    }
+}
+
 fn ext_row_bytes(trace: &Trace) -> Result<u64> {
     let mut defined: HashMap<u32, usize> = HashMap::new();
     for (at, node) in trace.nodes.iter().enumerate() {
@@ -1185,6 +1202,21 @@ mod tests {
         assert_eq!(extended_run_bytes(&haru, 65536).unwrap() >> 20, 7223);
         let clip = poem_compiler::testing::deployment("clip-bf16-kv-bf16").trace(Platform::Cuda);
         assert_eq!(extended_run_bytes(&clip, 65536).unwrap(), 0);
+    }
+
+    /// DeepSeek-V4.1's only buffered rows are its n-gram window's ids: the
+    /// runtime's check (`engine::fire::rung_holds`) finds a rung for a fire
+    /// that carries some, though the load lays no extended run.
+    #[test]
+    fn a_load_of_an_ngram_window_alone_holds_a_fire_that_carries_rows() {
+        let trace = poem_compiler::testing::deployment("deepseek4(size=v4p1_flash)-bf16-kv-bf16")
+            .trace(Platform::Cuda);
+        assert!(read(&trace, PAGE).unwrap().is_some(), "a window buffers");
+        let row = ext_row_bytes(&trace).unwrap();
+        assert_eq!(row, 0, "and lays no extended run");
+        let rung = rung_replay(row, 512, 1218);
+        let rows = engine::ReplayRows::of_lanes([(1, 3), (4, 2)], true);
+        assert_eq!(engine::fire::rung_holds(&rung, rows), Ok(()));
     }
 
     fn row(width: u64, dtype: Dtype) -> ValueDecl {

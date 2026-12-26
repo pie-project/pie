@@ -119,6 +119,20 @@ fn release() -> Vec<Held> {
     t
 }
 
+/// The statistics its VAE's config states of its latent's channels, its
+/// components under their prefixes as a pipeline's are: seeded, not the
+/// release's.
+fn config() -> serde_json::Value {
+    let stats = |n: usize, seed: f64| {
+        let mean: Vec<f64> = (0..n).map(|i| (seed * (i + 1) as f64).sin()).collect();
+        let std: Vec<f64> = (0..n)
+            .map(|i| 0.5 + (seed * (i + 2) as f64).cos().abs())
+            .collect();
+        serde_json::json!({"latents_mean": mean, "latents_std": std})
+    };
+    serde_json::json!({"vae": stats(24, 0.37)})
+}
+
 /// The rows `[from, from + count)` of a `width`-byte-row plane.
 fn rows(plane: &[u8], width: u64, from: u64, count: u64) -> &[u8] {
     let w = usize::try_from(width).unwrap();
@@ -134,6 +148,7 @@ fn minimax_h3_s_diffusers_release_lands_as_its_program_holds_it() {
     let dir = Scratch::new("minimax-h3-diffusers");
     let file = dir.0.join("model.safetensors");
     write_sparse(&file, &release());
+    std::fs::write(dir.0.join("config.json"), config().to_string()).unwrap();
     let block = "dit.transformer_blocks.0";
     let seeded = [
         "attn.to_q.weight",

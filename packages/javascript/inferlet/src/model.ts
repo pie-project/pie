@@ -189,6 +189,11 @@ export function maxPassRows(): number {
   return _model.maxPassRows();
 }
 
+/** The voxel clips one fire binds; 0 for no bound. */
+export function maxPassClips(): number {
+  return _model.maxPassClips();
+}
+
 export type {
   InputAxis,
   InputDecl,

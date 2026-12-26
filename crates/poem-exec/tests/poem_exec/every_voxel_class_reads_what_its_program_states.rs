@@ -46,7 +46,7 @@ fn a_decode_and_an_encode_read_what_the_denoiser_patches() {
         (wan2.iter())
             .filter(|(input, need)| {
                 input == "latents"
-                    && matches!(need, Some(VoxelNeed::PerLane(_) | VoxelNeed::Tiled { .. }))
+                    && matches!(need, Some(VoxelNeed::PerLane(..) | VoxelNeed::Tiled { .. }))
             })
             .map(|(_, need)| need.unwrap().voxels(tokens, 1))
             .max()
@@ -293,7 +293,7 @@ fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
         }
         match class.need {
             Some(VoxelNeed::PerToken(..)) | None => {}
-            Some(VoxelNeed::PerLane(n)) => {
+            Some(VoxelNeed::PerLane(n, _)) => {
                 // (an exact count, that many times over its lanes)
                 if !class.read.iter().any(|&id| {
                     let input = &trace.inputs[id as usize];
@@ -328,22 +328,31 @@ fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
 }
 
 /// A clip model's VAE reads, a lane, the latents and pixels of the largest
-/// clip its release documents, whatever a fire's tokens.
+/// clip its release documents, a run of its maker's at a time, whatever a
+/// fire's tokens: hunyuan_video's decode a run of 17 latent frames of 32x32,
+/// its encode one of 65 frames of 256x256.
 #[test]
 fn a_clip_vae_reads_its_largest_clip() {
     let classes = needs("hunyuan_video-bf16-kv-bf16");
-    let read = |input: &str, tokens| -> Vec<u64> {
+    let read = |input: &str, tokens| -> Vec<(u64, Option<u64>)> {
         (classes.iter())
-            .filter(|(at, need)| at == input && matches!(need, Some(VoxelNeed::PerLane(_))))
-            .map(|(_, need)| need.unwrap().voxels(tokens, 1))
+            .filter(|(at, need)| at == input && matches!(need, Some(VoxelNeed::PerLane(..))))
+            .map(|(_, need)| match need.unwrap() {
+                VoxelNeed::PerLane(_, of) => (need.unwrap().voxels(tokens, 1), of),
+                _ => unreachable!(),
+            })
             .collect()
     };
     // 720x1280 at 129 frames: 33 latent frames of 90x160
     for tokens in [1024, 8192] {
         assert!(
-            read("latents", tokens).contains(&(33 * 90 * 160)),
+            read("latents", tokens).contains(&(17 * 32 * 32, Some(33 * 90 * 160))),
             "{classes:?}"
         );
-        assert_eq!(read("pixels", tokens), [129 * 720 * 1280], "{classes:?}");
+        assert_eq!(
+            read("pixels", tokens),
+            [(65 * 256 * 256, Some(129 * 720 * 1280))],
+            "{classes:?}"
+        );
     }
 }

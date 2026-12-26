@@ -433,6 +433,11 @@ impl<B: GpuApi> RowCaches<B> {
                         table.param
                     ),
                 })?;
+                let mut pieces = Vec::new();
+                for (_, &id) in rows.iter().zip(&ids).filter(|(row, _)| **row != NOT_HELD) {
+                    plane.locate(id..id + 1, &mut pieces)?;
+                }
+                host.map().missed(&pieces)?;
                 let row_bytes = usize::try_from(table.row_bytes).unwrap_or(0);
                 let mut image = vec![0u8; last * row_bytes];
                 for (n, &id) in ids[..last].iter().enumerate() {
@@ -911,6 +916,7 @@ impl<B: GpuApi> RowCaches<B> {
             let mut stage_rows = vec![NOT_HELD; rows as usize];
             let mut image = vec![0u8; ids_host.len() * row_bytes];
             let mut last = 0usize;
+            let mut pieces = Vec::new();
             // The window's row `n` is the fire's row `first + n`, staged there.
             for (n, &raw) in ids_host.iter().enumerate() {
                 let id = if raw >= 0 && u64::from(raw.unsigned_abs()) < cache.shape.rows {
@@ -922,6 +928,7 @@ impl<B: GpuApi> RowCaches<B> {
                 if cache.slots[block as usize] != NOT_HELD {
                     continue;
                 }
+                plane.locate(id..id + 1, &mut pieces)?;
                 plane.row_into(
                     host.map(),
                     id,
@@ -930,6 +937,7 @@ impl<B: GpuApi> RowCaches<B> {
                 stage_rows[n] = first.saturating_add(u32::try_from(n).unwrap_or(NOT_HELD));
                 last = n + 1;
             }
+            host.map().missed(&pieces)?;
             let bytes: Vec<u8> = stage_rows.iter().flat_map(|r| r.to_le_bytes()).collect();
             let (stage, staged) = (&cache.stage[k], &cache.staged[k]);
             let image = &image[..last * row_bytes];

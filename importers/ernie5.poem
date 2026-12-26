@@ -7,6 +7,7 @@
 
 load("../models/ernie5.poem", "config")
 load("./lib/codec.poem", "land", "mxfp4_widened", "read_expr", "read_tensor", "read_weight", "notes_leaf", "told")
+load("./lib/rope.poem", "computes")
 
 def read_hc(b, hc, prefix):
     read_tensor(b, hc.base, prefix + ".bias")
@@ -127,10 +128,13 @@ def checkpoints(b, s, m):
     c = config(**m.args)
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    # (its rope is stretched sixteen times)
+    states = dict(computes(c.theta, c.norm_eps, 16.0), compress_rope_theta = c.compress_theta)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.vha_postmix_U"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

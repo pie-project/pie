@@ -94,6 +94,40 @@ pub struct Budgets {
     pub max_clips: Option<u32>,
 }
 
+impl Budgets {
+    /// The budgets a shell with no planner loads at: the `ceiling` its engine
+    /// states and the stated context (a stated 0 is unstated; at least one
+    /// page). Unstated, the context the model declares, where the engine fits
+    /// it to the device; else the default length, or the declared one where it
+    /// is shorter.
+    #[must_use]
+    pub fn of_ceiling(
+        ceiling: FireCeiling,
+        max_context: Option<u32>,
+        declared: Option<u32>,
+    ) -> Budgets {
+        let defaults = Budgets::default();
+        let page_size = ceiling.page_size.unwrap_or(defaults.page_size);
+        let stated = max_context.filter(|&len| len > 0);
+        let declared = declared
+            .filter(|&len| ceiling.context == ContextRule::Fits || len < defaults.max_context);
+        let (context, context_from) = match (stated, declared) {
+            (Some(len), _) => (len, ContextFrom::Stated),
+            (None, Some(len)) => (len, ContextFrom::Declared),
+            (None, None) => (defaults.max_context, ContextFrom::Default),
+        };
+        Budgets {
+            max_lanes: ceiling.lanes,
+            max_tokens: ceiling.tokens,
+            page_size,
+            max_context: context.max(page_size),
+            context_from,
+            slots: 0,
+            ..defaults
+        }
+    }
+}
+
 impl Default for Budgets {
     fn default() -> Budgets {
         Budgets {

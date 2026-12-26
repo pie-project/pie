@@ -165,7 +165,8 @@ pub fn e8m0(e: u8) -> f32 {
     2f32.powi(i32::from(e) - 127)
 }
 
-/// The safetensors files in `dir`, indexed.
+/// The safetensors files in `dir`, indexed, its configuration attached
+/// where it holds a `config.json`.
 fn source(dir: &Path) -> ztensor::Source {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()
@@ -173,6 +174,10 @@ fn source(dir: &Path) -> ztensor::Source {
         .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
         .collect();
     files.sort();
+    if dir.join("config.json").is_file() {
+        // Its configuration attached, as an import opens a release.
+        return checkpoint::file::snapshot::open(dir).unwrap();
+    }
     ztensor_compat::index_all(&files).unwrap()
 }
 

@@ -346,6 +346,9 @@ impl Readers {
 pub(crate) struct HostStaging<'c> {
     pub device: &'c crate::device::Context,
     pub slot: &'c std::cell::RefCell<Option<crate::device::Buffer>>,
+    /// The held fills' ids ([`Run::fill_staged`]), apart from the
+    /// collectives': the GPU may run past a fill the host has yet to read.
+    pub fills: &'c std::cell::RefCell<Option<crate::device::Buffer>>,
     /// Host-bridged collectives this walk ran.
     pub ran: &'c std::cell::Cell<u64>,
 }
@@ -567,6 +570,8 @@ pub(crate) struct PendingFill {
     pub landed: (std::ptr::NonNull<u32>, u32),
     /// The ids' staging and its byte length.
     pub routes: (crate::device::host_service::HostPtr, usize),
+    /// Where the ids' staging ends: the next held fill's starts there.
+    pub staged_end: u64,
     /// The ring-filled param the ids read.
     pub param: usize,
     /// What the ids name of it.
@@ -936,6 +941,48 @@ impl<'c> Run<'c> {
             .collect()
     }
 
+    /// A held fill's own staging of `bytes` for its ids, bound, with its host
+    /// address and its end, past every fill still held: an await whose atoms
+    /// are all seated does not wait for its landing, so the GPU may stage the
+    /// next fill's ids before the host has read this one's.
+    pub(crate) fn fill_staged(
+        &self,
+        bytes: u64,
+    ) -> Ran<(u32, crate::device::host_service::HostPtr, u64)> {
+        const ALIGN: u64 = 256;
+        let staging = self
+            .host_staging
+            .as_ref()
+            .ok_or_else(|| run_fault("a held fill has no shared staging".to_string()))?;
+        let fault = |e: crate::error::Fault| run_fault(format!("held fill staging: {e}"));
+        let len = bytes.div_ceil(ALIGN).max(1) * ALIGN;
+        let held = self.pending_fills.borrow().back().map(|f| f.staged_end);
+        let room = staging.fills.borrow().as_ref().map_or(0, |b| b.bytes());
+        let mut start = held.unwrap_or(0);
+        if start + len > room {
+            self.drain_fills(true)?;
+            start = 0;
+        }
+        if len > room {
+            // The staging it grows out of may still be written.
+            if room > 0 {
+                self.ctx().sync_for_host()?;
+            }
+            *staging.fills.borrow_mut() = Some(
+                crate::device::Buffer::zeroed(staging.device, len.max(1 << 20)).map_err(fault)?,
+            );
+        }
+        let slot = staging.fills.borrow();
+        let buf = slot.as_ref().expect("staging seated above");
+        let handle = self.handles.bind(buf, start, len).map_err(fault)?;
+        let host = buf.host_span(start, len).map_err(fault)?;
+        Ok((
+            handle,
+            crate::device::host_service::HostPtr(host),
+            start + len,
+        ))
+    }
+
     /// Whether a routed fill may be held on the GPU ([`PendingFill`]): the
     /// walk stages host reads. Its await shares the landed word with the
     /// walk's host-bridged collectives, and stays in order with them: each
@@ -967,6 +1014,10 @@ impl<'c> Run<'c> {
     #[allow(unsafe_code)]
     fn land_fills(&self, wait: bool, seat: bool) -> Ran<()> {
         let mut fault = None;
+        #[cfg(feature = "fault-injection")]
+        if crate::device::late_fills(wait) {
+            return Ok(());
+        }
         loop {
             let Some(front) = self.pending_fills.borrow_mut().pop_front() else {
                 break;
@@ -1018,7 +1069,7 @@ impl<'c> Run<'c> {
             .expert_fill
             .ok_or_else(|| fault("a held fill with no expert fill".to_string()))?;
         // SAFETY: the ids' staging, written by the GPU before its fence and
-        // not again until the await lands.
+        // not again while this fill is held (`Run::fill_staged`).
         let bytes = unsafe { std::slice::from_raw_parts(held.routes.0.0.as_ptr(), held.routes.1) };
         let picked: Vec<i32> = bytes
             .as_chunks::<4>()
@@ -2356,10 +2407,11 @@ impl<'c> Run<'c> {
         };
         let seated = self.window()?;
         let window = seated.span;
+        let tokens = seated.tokens;
         let patch = seated.patch;
         let (skip, keep) = match shape.first() {
-            Some(Dim::Tokens) => (window.row_offset, window.rows),
-            Some(Dim::TokensTimes(k)) => (window.row_offset * k, window.rows * k),
+            Some(Dim::Tokens) => (tokens.row_offset, tokens.rows),
+            Some(Dim::TokensTimes(k)) => (tokens.row_offset * k, tokens.rows * k),
             Some(Dim::Lanes) => (window.lane_offset, window.lanes),
             Some(Dim::LanesPlus(k)) => (window.lane_offset, window.lanes + k),
             Some(Dim::Readouts) => {
@@ -2526,7 +2578,7 @@ impl<'c> Run<'c> {
             return Ok(0);
         };
         Ok(match shape.first() {
-            Some(Dim::Tokens) => seated.span.row_offset,
+            Some(Dim::Tokens) => seated.tokens.row_offset,
             Some(Dim::Patches) => seated.patch.row_offset,
             Some(Dim::Voxels) => seated.voxel.row_offset,
             Some(&Dim::VoxelsScaled(n, d)) => {
@@ -2552,7 +2604,7 @@ impl<'c> Run<'c> {
             return Ok(0);
         };
         Ok(match shape.first() {
-            Some(Dim::Tokens) => seated.span.row_offset,
+            Some(Dim::Tokens) => seated.tokens.row_offset,
             Some(Dim::Voxels) => seated.voxel.row_offset,
             _ => 0,
         })

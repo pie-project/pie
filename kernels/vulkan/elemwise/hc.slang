@@ -32,7 +32,7 @@ struct Params {
     int m;
     int h;
 };
-PIE_PARAMS(2, Params, params);
+PIE_PARAMS_FIRED(2, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -40,7 +40,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint words = uint(max(params.h, 0)) / 2u;
     uint w = gid.x;
     uint n = gid.y;
-    if (w >= words || n >= uint(max(params.n_rows, 0))) {
+    if (w >= words || n >= uint(max(PIE_FIRE(n_rows), 0))) {
         return;
     }
     uint m = uint(max(params.m, 0));
@@ -59,7 +59,7 @@ struct Params {
     int dim;
     float eps;
 };
-PIE_PARAMS(2, Params, params);
+PIE_PARAMS_FIRED(2, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -95,7 +95,7 @@ struct Params {
     float alpha;
     int sinkhorn;
 };
-PIE_PARAMS(7, Params, params);
+PIE_PARAMS_FIRED(7, Params, params);
 
 groupshared float pre[HC_MAX_MULT];
 groupshared float comb[HC_MAX_MULT * HC_MAX_MULT];
@@ -185,7 +185,7 @@ struct Params {
     int m;
     int h;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -194,7 +194,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint h = uint(max(params.h, 0));
     uint k = 2u * gid.x;
     uint n = gid.y;
-    if (m > HC_MAX_MULT || k >= h || n >= uint(max(params.n_rows, 0))) {
+    if (m > HC_MAX_MULT || k >= h || n >= uint(max(PIE_FIRE(n_rows), 0))) {
         return;
     }
     float2 xv = word_at(x, n * h + k);
@@ -225,7 +225,7 @@ struct Params {
     int h;
     float hc_eps;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 groupshared float gates[HC_MAX_MULT];
 
@@ -261,7 +261,7 @@ struct Params {
     int m;
     int h;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -270,7 +270,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint h = uint(max(params.h, 0));
     uint k = 2u * gid.x;
     uint n = gid.y;
-    if (k >= h || n >= uint(max(params.n_rows, 0))) {
+    if (k >= h || n >= uint(max(PIE_FIRE(n_rows), 0))) {
         return;
     }
     uint at = n * m * h + k;
@@ -294,7 +294,7 @@ struct Params {
     int m;
     int h;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -303,7 +303,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint h = uint(max(params.h, 0));
     uint k = 2u * gid.x;
     uint n = gid.y;
-    if (m > HC_MAX_MULT || k >= h || n >= uint(max(params.n_rows, 0))) {
+    if (m > HC_MAX_MULT || k >= h || n >= uint(max(PIE_FIRE(n_rows), 0))) {
         return;
     }
     float2 ov = word_at(o, n * h + k);
@@ -326,7 +326,7 @@ struct Params {
     int m;
     int h;
 };
-PIE_PARAMS(4, Params, params);
+PIE_PARAMS_FIRED(4, Params, params);
 
 // One workgroup a (row, stream): the stream scales the row's value by
 // `sigmoid(sign(d) * sqrt(|d|))`, `d` its key-query dot over `sqrt(h)`.

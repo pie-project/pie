@@ -31,10 +31,12 @@ def checkpoints(b, s, m):
     onto the model `m`."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = {"rotary_emb_base": c.theta, "layer_norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: (
                 has("gpt_neox.embed_in.weight") and
                 has("gpt_neox.layers.0.attention.query_key_value.weight") and

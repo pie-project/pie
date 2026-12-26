@@ -10,10 +10,12 @@
 # them. Hy4-preview-FP8 (modelopt's MXFP8) stores its projections and
 # experts e4m3 beside `*.weight_scale` (`*_scale` beside a stacked bank),
 # one e8m0 a 1x32 block of each row; a row gather takes each row's
-# exponents with it.
+# exponents with it. Hy4.1-flash is read as it lies: its program turns the
+# pairs where they are.
 
 load("../models/hunyuan4.poem", "config")
-load("./lib/codec.poem", "kept", "land", "mx_widened", "read_expr", "read_stacked_bank", "read_tensor", "read_weight", "told")
+load("./lib/codec.poem", "cuts_experts", "kept", "land", "mx_widened", "read_cut", "read_expr", "read_stacked_bank", "read_tensor", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def halved(width):
     """The interleaved pairs of a `width`-wide rope part, as halves."""
@@ -93,6 +95,90 @@ def read_attention(b, a, at, c, part):
     read_expr(b, ix.k_norm.w, kn, lambda: src(kn).gather(0, one), part = part)
     read_expr(b, ix.k_norm.bias, kb, lambda: src(kb).gather(0, one), part = part)
 
+def read_flash_attention(b, a, at):
+    for w, leaf in [
+        (a.q_a_proj, "q_a_proj.weight"),
+        (a.q_a_norm.w, "q_a_layernorm.weight"),
+        (a.q_b_proj, "q_b_proj.weight"),
+        (a.kv_a_proj, "kv_a_proj_with_mqa.weight"),
+        (a.kv_a_norm.w, "kv_a_layernorm.weight"),
+        (a.kv_b_proj, "kv_b_proj.weight"),
+        (a.gate, "linear_gate.weight"),
+        (a.o_proj, "o_proj.weight"),
+        (a.sink, "learnable_sink_param"),
+        (a.after.w, "post_proj_norm.weight"),
+    ]:
+        read_tensor(b, w, at("self_attn." + leaf))
+    ix = a.indexer
+    if ix == None:
+        return
+    for w, leaf in [
+        (ix.wq_b, "query_projection.weight"),
+        (ix.wk, "token_key_projection.weight"),
+        (ix.weights_proj, "head_weight_projection.weight"),
+        (ix.k_norm.w, "token_key_norm.weight"),
+        (ix.value, "key_value_projection.weight"),
+        (ix.gate, "key_gate_projection.weight"),
+        (ix.ape, "intra_group_ape"),
+        (ix.pooled_norm.w, "key_norm.weight"),
+    ]:
+        read_tensor(b, w, at("self_attn.compressed_indexer." + leaf))
+
+def read_flash_mlp(b, f, at, cut):
+    dense = hasattr(f, "mlp")
+    if dense:
+        read_tensor(b, f.after.w, at("mlp.post_fc2_norm.weight"))
+    else:
+        read_cut(b, f.router, at("mlp.gate.weight"), cut)
+        read_cut(b, f.bias, at("mlp.gate.e_score_correction_bias"), cut)
+        read_cut(b, f.gate_up, at("mlp.experts.gate_up_proj"), cut)
+        read_cut(b, f.down, at("mlp.experts.down_proj"), cut)
+        read_tensor(b, f.down_latent, at("mlp.routed_expert_down_proj.weight"))
+        read_tensor(b, f.up_latent, at("mlp.routed_expert_up_proj.weight"))
+        read_tensor(b, f.after.w, at("mlp.combine_output_norm.weight"))
+    plain = f.mlp if dense else f.shared
+    for leg in ["gate", "up", "down"]:
+        read_tensor(b, getattr(plain, leg), at("mlp.{}{}_proj.weight".format("" if dense else "shared_experts.", leg)))
+
+def read_engram(b, e, at, c, cut):
+    n = lambda leaf: at("engram_layer." + leaf)
+    BF16 = raw(dtype.bf16)
+
+    def rows(names):
+        """The vectors `names` stacked, a row each."""
+        return lambda: concat(0, [src(name).transmute([1, shape(name)[0]], BF16) for name in names])
+
+    read_cut(b, e.table, n("multi_head_embedding.embedding.weight"), cut)
+    heads = (c.engram_ngram - 1) * c.engram_heads
+    norms = [n("lookup_per_head_norms.{}.weight".format(h)) for h in range(heads)]
+    read_expr(b, e.row_norm, norms, rows(norms))
+    read_tensor(b, e.value.w, n("value_proj.weight"))
+    read_tensor(b, e.value.bias, n("value_proj.bias"))
+    each = lambda leaf: [n(leaf.format(i)) for i in range(c.streams)]
+    for w, leaf in [
+        (e.key.w, "key_projs.{}.weight"),
+        (e.key.bias, "key_projs.{}.bias"),
+        (e.scales, "unified_per_hc_scales.{}"),
+    ]:
+        names = each(leaf)
+        read_expr(b, w, names, lambda: concat(0, [src(name) for name in names]))
+    for w, leaf in [(e.key_norm, "norm_key.{}.weight"), (e.query_norm, "norm_query.{}.weight")]:
+        names = each(leaf)
+        read_expr(b, w, names, rows(names))
+    read_tensor(b, e.gamma, n("unified_pre_gamma"))
+
+def read_token_map(b, w, l, c):
+    """The table Engram hashes tokens by, one copy beside each memory: an id
+    past it reads as the pad does."""
+    name = "model.layers.{}.engram_layer.lookup_table".format(l)
+
+    def padded():
+        held = shape(name)[0]
+        pad = src(name).gather(0, [c.engram_pad] * (c.vocab - held))
+        return concat(0, [src(name), pad])
+
+    read_expr(b, w, name, padded)
+
 def read_moe(b, f, at, part):
     read_tensor(b, f.router, at("mlp.gate.weight"), part = part)
     read_tensor(b, f.bias, at("mlp.gate.e_score_correction_bias"), part = part)
@@ -107,7 +193,7 @@ def read_moe(b, f, at, part):
     for leg in ["gate", "up", "down"]:
         read_mx(b, getattr(f.shared, leg), at("mlp.shared_experts.{}_proj.weight".format(leg)), part = part)
 
-def read_hf(b, s, c):
+def read_hf(b, s, c, cut):
     read_tensor(b, s.embed, "model.embed_tokens.weight")
     read_tensor(b, s.final_norm.w, "model.norm.weight")
     read_tensor(b, s.head, "lm_head.weight")
@@ -122,13 +208,21 @@ def read_hf(b, s, c):
             read_tensor(b, x.base, at(hc + ".hc_pre.hc_base"))
         read_tensor(b, layer.attn_norm.w, at("input_layernorm.weight"))
         read_tensor(b, layer.mlp_norm.w, at("post_attention_layernorm.weight"))
-        read_attention(b, layer.attn, at, c, None)
         f = layer.mlp
+        if c.engram_layers != None:
+            read_flash_attention(b, layer.attn, at)
+            read_flash_mlp(b, f, at, cut.experts)
+            if layer.engram != None:
+                read_engram(b, layer.engram, at, c, cut.table)
+            continue
+        read_attention(b, layer.attn, at, c, None)
         if hasattr(f, "router"):
             read_moe(b, f, at, None)
         else:
             for leg in ["gate", "up", "down"]:
                 read_mx(b, getattr(f, leg), at("mlp.{}_proj.weight".format(leg)))
+    if s.token_map != None:
+        read_token_map(b, s.token_map, c.engram_layers[0], c)
     if getattr(s, "mtp", None) != None:
         read_mtp(b, s.mtp, c)
 
@@ -152,12 +246,15 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = computes(c.theta, c.norm_eps)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             # Its hyper-connections' head is its own.
             recognizes = lambda ckpt: has("model.hc_head.hc_head_fn"),
-            extra = lambda b, s: read_hf(b, s, c),
+            # A miniature's memories hash into a table's first rows.
+            extra = lambda b, s: read_hf(b, s, c, struct(experts = cuts_experts(m), table = "engram_base_vocab" in m.args)),
         ),
     ]

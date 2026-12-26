@@ -2,7 +2,7 @@
 
 use crate::lower::stablehlo::conv::{
     Boxes, Placed, add_k, boxes, cmp_k, div_k, k, lane_pair, movable, mul_k, place, ravel, rebased,
-    rem_k, spread, take_elems, take_rows_or_zero, unit_where_invalid, volume,
+    rem_k, spread, take_elems, take_rows_or_zero, unit_where_invalid, volume, zero_invalid,
 };
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Cmp, Elem, Fold, Func, Val};
@@ -53,6 +53,99 @@ pub fn upsample_nearest(
     let xv = x.val;
     let rows = take_rows_or_zero(f, xv, src, o.valid)?;
     Ok(rows)
+}
+
+/// Each frame's plane resampled bilinearly onto its output box, torch's
+/// `interpolate`: along an axis of `n_in` voxels, output `o` of `n_out` reads
+/// at `(o + 1/2) n_in / n_out - 1/2` (0 at least), or, the corners aligned,
+/// at `o (n_in - 1) / (n_out - 1)`. kernels-cuda
+/// `conv::resample::resize_bilinear`.
+pub fn resize_bilinear(
+    f: &mut Func,
+    x: Operand,
+    grid: Operand,
+    align_corners: bool,
+    y: Landing,
+    y_grid: Operand,
+    bases: [u32; 2],
+) -> Result<Val, Error> {
+    let grid = rebased(f, grid, bases[0])?;
+    let y_grid = rebased(f, y_grid, bases[1])?;
+    const OP: &str = "conv.resize_bilinear";
+    movable(OP, x, y)?;
+    lane_pair(OP, grid, y_grid)?;
+    if y.width != x.width {
+        return Err(refuse(OP, "a resize keeps the channel width"));
+    }
+    let ib = boxes(f, grid.val)?;
+    let o = place(f, y_grid.val, i64::from(y.rows))?;
+    let i = ib.at(f, o.lane)?;
+    // A frame the input lacks, or an empty plane, is read as zeros.
+    let plane = i.plane(f)?;
+    let held = cmp_k(f, Cmp::Gt, plane, 0)?;
+    let framed = f.compare(Cmp::Lt, o.v.t, i.t)?;
+    let valid = f.and(o.valid, held)?;
+    let valid = f.and(valid, framed)?;
+    let i = unit_where_invalid(f, i, valid)?;
+    let (h0, h1, a) = bilinear_taps(f, i.h, o.b.h, o.v.h, align_corners)?;
+    let (w0, w1, b) = bilinear_taps(f, i.w, o.b.w, o.v.w, align_corners)?;
+    let dims = [i64::from(y.rows), i64::from(y.width)];
+    let b = spread(f, b, &dims, &[0])?;
+    let a = spread(f, a, &dims, &[0])?;
+    let row = |f: &mut Func, h: Val| -> Result<Val, Error> {
+        let at = |f: &mut Func, w: Val| -> Result<Val, Error> {
+            let src = ravel(f, &i, o.v.t, h, w)?;
+            let v = take_rows_or_zero(f, x.val, src, valid)?;
+            Ok(f.convert(v, Elem::F32))
+        };
+        let (near, far) = (at(f, w0)?, at(f, w1)?);
+        lerp(f, near, far, b)
+    };
+    let (top, bottom) = (row(f, h0)?, row(f, h1)?);
+    lerp(f, top, bottom, a)
+}
+
+/// `near + (far - near) * by`.
+fn lerp(f: &mut Func, near: Val, far: Val, by: Val) -> Result<Val, Error> {
+    let step = f.sub(far, near)?;
+    let step = f.mul(step, by)?;
+    Ok(f.add(near, step)?)
+}
+
+/// The two voxels output `o` of `n_out` reads along an axis of `n_in`, and
+/// the far one's weight.
+fn bilinear_taps(
+    f: &mut Func,
+    n_in: Val,
+    n_out: Val,
+    o: Val,
+    align_corners: bool,
+) -> Result<(Val, Val, Val), Error> {
+    let last = add_k(f, n_in, -1)?;
+    let src = if align_corners {
+        let over = add_k(f, n_out, -1)?;
+        let one = k(f, over, 1);
+        let over = f.max(over, one)?;
+        let [o, last, over] = [o, last, over].map(|v| f.convert(v, Elem::F32));
+        let src = f.mul(o, last)?;
+        f.div(src, over)?
+    } else {
+        let [o, n_in, n_out] = [o, n_in, n_out].map(|v| f.convert(v, Elem::F32));
+        let half = f.like_f(o, 0.5);
+        let src = f.add(o, half)?;
+        let src = f.mul(src, n_in)?;
+        let src = f.div(src, n_out)?;
+        let src = f.sub(src, half)?;
+        let zero = f.like_f(src, 0.0);
+        f.max(src, zero)?
+    };
+    let lo = f.convert(src, Elem::I32);
+    let lo = f.min(lo, last)?;
+    let hi = add_k(f, lo, 1)?;
+    let hi = f.min(hi, last)?;
+    let at = f.convert(lo, Elem::F32);
+    let by = f.sub(src, at)?;
+    Ok((lo, hi, by))
 }
 
 /// Per-row source coordinates for the shuffles, `[rows]`.
@@ -260,11 +353,7 @@ pub fn avg_down(
         ));
     }
     let m = mapped(f, grid, y_grid, y.rows)?;
-    let r1 = i64::from(r[0]);
-    let tm = rem_k(f, m.inb.t, r1)?;
-    let top = k(f, tm, r1);
-    let tm = f.sub(top, tm)?;
-    let pad = rem_k(f, tm, r1)?;
+    let pad = front_pad(f, m.inb.t, i64::from(r[0]))?;
     let dims = [i64::from(y.rows), i64::from(y.width), i64::from(group)];
     let (idx, valid) = unshuffle_index(
         f,
@@ -281,6 +370,47 @@ pub fn avg_down(
     let g = f.like_f(s, f64::from(group));
     let s = f.div(s, g)?;
     Ok(s)
+}
+
+/// Each channel's largest value over its block, the channels kept: time
+/// padded in front to a whole block with frames that hold nothing the max
+/// reads. kernels-cuda `conv::resample::max_down`.
+pub fn max_down(
+    f: &mut Func,
+    x: Operand,
+    grid: Operand,
+    r: [u32; 3],
+    y: Landing,
+    y_grid: Operand,
+    bases: [u32; 2],
+) -> Result<Val, Error> {
+    let grid = rebased(f, grid, bases[0])?;
+    let y_grid = rebased(f, y_grid, bases[1])?;
+    const OP: &str = "conv.max_down";
+    movable(OP, x, y)?;
+    lane_pair(OP, grid, y_grid)?;
+    let vol = i64::from(volume(OP, r)?);
+    if y.width != x.width {
+        return Err(refuse(OP, "a max pool keeps the channel width"));
+    }
+    let m = mapped(f, grid, y_grid, y.rows)?;
+    let pad = front_pad(f, m.inb.t, i64::from(r[0]))?;
+    let dims = [i64::from(y.rows), i64::from(y.width), vol];
+    let (idx, valid) = unshuffle_index(f, &m, r, i64::from(x.width), &dims, vol, Some((2, pad)))?;
+    let xv = x.f32(f);
+    let v = take_elems(f, xv, idx, valid)?;
+    let least = f.like_f(v, f64::NEG_INFINITY);
+    let v = f.select(valid, v, least)?;
+    let v = f.reduce(v, &[2], Fold::Max)?;
+    zero_invalid(f, v, m.o.valid)
+}
+
+/// The frames that pad `t` of them in front to whole blocks of `block`.
+fn front_pad(f: &mut Func, t: Val, block: i64) -> Result<Val, Error> {
+    let past = rem_k(f, t, block)?;
+    let whole = k(f, past, block);
+    let short = f.sub(whole, past)?;
+    rem_k(f, short, block)
 }
 
 /// [`pixel_unshuffle`] by the patch size; `bases` are the rows `grid` and `y_grid` address

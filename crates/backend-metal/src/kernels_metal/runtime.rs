@@ -33,6 +33,17 @@ pub fn fixed_pipelines(recurrent: bool) -> Vec<Fire> {
 mod tests {
     use super::{FIXED_FILES, fixed_pipelines};
 
+    /// The kernel a beam group folds a gated delta product's shared rows by
+    /// is one no walk fires: built at load.
+    #[test]
+    fn a_product_s_group_fold_is_built_at_load() {
+        assert!(
+            fixed_pipelines(true)
+                .iter()
+                .any(|fire| fire.entrypoint == "gdn_product_group_fold_bfloat16")
+        );
+    }
+
     /// Every kernel of a fixed file is a fixed pipeline: the copy launching
     /// four copies (`rs_copy_words4`) was one the walk never fired and the
     /// load never built, so a beam's replay on a recurrent model was refused

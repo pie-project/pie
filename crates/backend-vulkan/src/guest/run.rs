@@ -38,6 +38,9 @@ pub struct Deferral {
     /// The ports the host reads off the rings at the next fire
     /// ([`backend_gpu::program::read_at_fire`]): their puts land.
     pub reads: eta_ir::registry::PortMask,
+    /// The pass found no berth beside its frame's earlier passes and
+    /// recorded nothing.
+    pub full: bool,
 }
 
 pub use backend_gpu::guest::defer::Landing;
@@ -118,7 +121,21 @@ impl<'a> OnDevice<'a> {
         }
         // The pass's berth: each root the host may stage, its status, and
         // each value the host may read back, each laid once.
-        let mut pass = self.session.pass(package, at, roots, wanted)?;
+        // A pass recorded into a frame its step's earlier passes hold
+        // berths of waits on none of them: they land only once it goes.
+        let wait = self
+            .deferral
+            .as_ref()
+            .is_none_or(|deferral| deferral.frame.is_none());
+        let Some(mut pass) = self.session.pass(package, at, roots, wanted, wait)? else {
+            if let Some(deferral) = self.deferral.as_mut() {
+                deferral.full = true;
+            }
+            return Err(Fault::Program {
+                at: "guest::run",
+                why: "no room in the guest ring beside the passes of its frame".into(),
+            });
+        };
         let mut frame = match self.deferral.as_mut().and_then(|d| d.frame.take()) {
             Some(frame) => frame,
             None => self.device.frame()?,
@@ -167,8 +184,10 @@ impl<'a> OnDevice<'a> {
                 }
                 continue;
             }
-            if root.source == ValueOrigin::ChannelTake
-                && vals[global as usize].is_empty()
+            if matches!(
+                root.source,
+                ValueOrigin::ChannelTake | ValueOrigin::ChannelRead
+            ) && vals[global as usize].is_empty()
                 && self.session.restore(&mut frame, at, local, root.channel)?
             {
                 continue;

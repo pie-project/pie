@@ -401,6 +401,22 @@ fn a_set_released_is_counted_reclaimable_at_once() {
     assert_eq!(asked(&store), 3);
 }
 
+/// Where the deployment caches no prefixes, a set that asks to share finds
+/// nothing of what another left under the same scope, and leaves nothing.
+#[test]
+fn a_store_caching_no_prefixes_shares_none() {
+    let mut store = KvStore::new(16, h(20));
+    store.prefix_caching = false;
+    let tokens: Vec<u32> = (0..64).collect();
+    sealed_and_gone(&mut store, &tokens, ProcessId::from_u128(8));
+    assert_eq!(store.available_pages(), 16);
+
+    let ws = store.create_shared_working_set();
+    assert!(!store.shares(ws));
+    let keys = keys_ahead(&store, ws, 0, &tokens);
+    assert!(store.cached_run(&keys).is_empty());
+}
+
 fn sealed_and_gone(store: &mut KvStore, tokens: &[u32], owner: ProcessId) {
     store.set_keeps(true);
     let ws = store.create_shared_working_set();

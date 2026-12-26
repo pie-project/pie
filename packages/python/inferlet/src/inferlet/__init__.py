@@ -21,9 +21,8 @@ Python inferlet and a Rust inferlet share the host's program cache.
 
 A Python inferlet is run as source by the Python language component
 (`language/build.sh` builds it with `componentize-py`); the generated
-`bindings/` tree is regenerated from `crates/inferlet/wit` with
-
-    componentize-py -d crates/inferlet/wit -w inferlet bindings <out>
+`bindings/` tree is regenerated from `crates/inferlet/wit` by
+`packages/python/inferlet/generate-bindings.sh`.
 """
 
 from __future__ import annotations

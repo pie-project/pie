@@ -4,6 +4,7 @@
 # field in the model's state.
 
 load("./lib/codec.poem", "told")
+load("./lib/configured.poem", "configured_numbers", "read_configured")
 load("../models/minimax_h3.poem", "config")
 load("./lib/staged.poem", "via")
 
@@ -73,6 +74,7 @@ def checkpoints_of(c, m):
         name = at("decoder.register_tokens")
         dim = v.registers.shape[1]
         reads.read_expr(v.registers, concat(0, [src(name).transmute([c.vae_registers - 1, dim], stored(name)), fill(0.0, [1, dim], stored(name))]), [name])
+        read_denorm(reads, v, prefix, c.latent_channels)
         for i, b in enumerate(v.blocks):
             stem = at("decoder.transformer_blocks.{}".format(i))
             reads.read(b.norm1.w, stem + ".norm1.weight")
@@ -91,6 +93,14 @@ def checkpoints_of(c, m):
         reads.read(v.norm_out.w, at("decoder.norm_out.weight"))
         reads.read(v.norm_out.bias, at("decoder.norm_out.bias"))
         read_biased(reads, v.proj_out, at("decoder.proj_out"))
+
+    def read_denorm(reads, v, prefix, n):
+        """`v`'s denormalization of its latent's `n` channels, of the
+        statistics its VAE's config at `prefix` states."""
+        mean = configured_numbers(prefix + "latents_mean", n)
+        std = configured_numbers(prefix + "latents_std", n, past_zero = True)
+        read_configured(reads, v.denorm_bias, [-mu / sd for mu, sd in zip(mean, std)])
+        read_configured(reads, v.denorm_scale, std)
 
     def read(reads, m, prefix):
         dit = m.dit

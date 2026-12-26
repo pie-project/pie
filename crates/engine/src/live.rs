@@ -125,10 +125,16 @@ pub enum Tally {
     /// slots, as a pool too small to seat every weight does: 0 where every
     /// weight a fire read was seated.
     WeightsFilledBytes,
+    /// A serving fire walked live, never recorded, as its lay-only pass
+    /// found no family whose views lie where its own do: a class's window
+    /// of a fire's plane, behind lanes of another length than any recorded
+    /// body's. Right, at a walk's cost; a model whose mixed fires count
+    /// this at every length replays none of them.
+    WalkedForWindow,
 }
 
 impl Tally {
-    pub const ALL: [Tally; 19] = [
+    pub const ALL: [Tally; 20] = [
         Tally::Compiled,
         Tally::Fallback,
         Tally::Unrecorded,
@@ -148,6 +154,7 @@ impl Tally {
         Tally::HostSync,
         Tally::HostSyncUs,
         Tally::WeightsFilledBytes,
+        Tally::WalkedForWindow,
     ];
 
     /// Its name in the model status.
@@ -173,6 +180,7 @@ impl Tally {
             Tally::HostSync => "host_syncs",
             Tally::HostSyncUs => "host_sync_us",
             Tally::WeightsFilledBytes => "weights_filled_bytes",
+            Tally::WalkedForWindow => "walked_for_window",
         }
     }
 }

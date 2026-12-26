@@ -232,6 +232,11 @@ fn cast_chunk(src: &[u8], dst: &mut [u8], from: DType, to: DType) -> Result<(), 
                 .to_f32()
                 .to_le_bytes()
         }),
+        // ids a release keeps at i32 (an n-gram memory's token table), read at
+        // the i64 the program states
+        (DType::I32, DType::I64) => map_elements(src, dst, |v: [u8; 4]| {
+            i64::from(i32::from_le_bytes(v)).to_le_bytes()
+        }),
         // ids a torch release keeps at i64 (a voice's token codes), read at
         // the i32 the program states: each must fit
         (DType::I64, DType::I32) => {

@@ -9,6 +9,16 @@
 #define PIE_FLAT_SPAN 8388608u
 #define PIE_FLAT_LANE(gid) ((gid).x + (gid).y * PIE_FLAT_SPAN)
 
+// The floored remainder (Python's `%`): `a / b` rounded over a whole number
+// is a step off, which the remainder's range tells.
+float floored_mod(float a, float b) {
+    float r = a - b * floor(a / b);
+    if (r != 0.0 && (r < 0.0) != (b < 0.0)) {
+        r += b;
+    }
+    return abs(r) >= abs(b) ? r - b : r;
+}
+
 #if defined(PIE_ADD)
 
 // `PIE_OP` 0 adds, 1 multiplies, 2 divides, 3 takes the floored modulo (Python's `%`).
@@ -25,7 +35,7 @@ float2 combine(float2 a, float2 b) {
 #elif PIE_OP == 2
     return a / b;
 #else
-    return a - b * floor(a / b);
+    return float2(floored_mod(a.x, b.x), floored_mod(a.y, b.y));
 #endif
 }
 
@@ -113,6 +123,36 @@ void main(uint3 gid : SV_DispatchThreadID) {
     bool both = c + 1u < width;
     uint i = gid.y * width + c;
     pair_put(out_, i, both, pair_at(out_, i, both) + bias_pair(c, both));
+}
+
+#elif defined(PIE_ADD_BIAS_HALVES)
+
+// `out[r, c] += bias[c]` over bf16 rows of odd width, which start or end
+// mid-word: the rows read flat, a pair of values (of one row or of two) a
+// lane, each with its own column's bias.
+
+[[vk::binding(0)]] RWStructuredBuffer<PIE_ACT> out_;
+[[vk::binding(1)]] StructuredBuffer<PIE_ACT> bias;
+
+struct Params {
+    uint rows;
+    uint width;
+};
+PIE_PARAMS_FIRED(2, Params, params);
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint n = PIE_FIRE(rows) * params.width;
+    uint i = 2u * PIE_FLAT_LANE(gid);
+    if (i >= n) {
+        return;
+    }
+    bool both = i + 1u < n;
+    uint c = i % params.width;
+    uint next = c + 1u < params.width ? c + 1u : 0u;
+    float2 add = float2(bf16_at(bias, c), bf16_at(bias, next));
+    pair_put(out_, i, both, pair_at(out_, i, both) + add);
 }
 
 #elif defined(PIE_SCALE)
@@ -361,6 +401,46 @@ void main(uint3 gid : SV_DispatchThreadID) {
     pair_put(o, i, both, float2(x[i], both ? x[i + 1u] : 0.0));
 }
 
+#elif defined(PIE_CAST_HALVES)
+
+// f32 values rounded into bf16 ones where the bf16 window starts mid-word (a
+// one-wide value's rows past an odd row): `o` is bound from the word below,
+// its first `lead` (0 or 1) halves another window's. A lane writes one word
+// of `o` whole, each half this window's value or, outside it, the bits it
+// held, so no word is written by two invocations of a fire. The word a
+// window shares with its neighbour is also written by the neighbour's own
+// fire: no atomics guard it, the two fires are ordered instead. Vulkan's
+// hazard tracking owes a barrier to a fire whose writes overlap an earlier
+// one's (this binding, rounded down, overlaps the neighbour's), and a
+// recording carries it; wgpu makes each dispatch of a pass its own usage
+// scope. So the later fire reads the earlier one's half back, as
+// `elemwise_pointwise_add_bias_halves_bf16` and the odd-width concat do.
+
+[[vk::binding(0)]] StructuredBuffer<float> x;
+[[vk::binding(1)]] RWStructuredBuffer<uint> o;
+
+struct Params {
+    uint n;
+    uint lead;
+};
+PIE_PARAMS_FIRED(2, Params, params);
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint w = PIE_FLAT_LANE(gid);
+    uint lead = PIE_FIRE(lead);
+    uint end = lead + PIE_FIRE(n);
+    uint h = 2u * w;
+    if (h >= end) {
+        return;
+    }
+    uint was = o[w];
+    uint lo = h >= lead ? f32_to_bf16(x[h - lead]) : (was & 0xffffu);
+    uint hi = h + 1u < end ? f32_to_bf16(x[h + 1u - lead]) : (was >> 16u);
+    o[w] = lo | (hi << 16u);
+}
+
 #elif defined(PIE_CLAMP)
 
 // `x = min(max(x, lo), hi)` in place over a whole tensor, a pair of elements
@@ -508,7 +588,7 @@ float apply_binary(uint op, float a, float b) {
         case 1u: return a - b;
         case 2u: return a * b;
         case 3u: return a / b;
-        case 4u: return a - b * floor(a / b);
+        case 4u: return floored_mod(a, b);
         case 5u: return max(a, b);
         case 6u: return min(a, b);
         case 7u: {
@@ -884,6 +964,31 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
 }
 
+#elif defined(PIE_CAST_BF16_F32_HALVES)
+
+// bf16 values widened to f32 where the bf16 window starts mid-word: `x` is
+// bound from the word below, its first `lead` (0 or 1) halves another
+// window's, and a lane reads its own value's half.
+
+[[vk::binding(0)]] StructuredBuffer<uint> x;
+[[vk::binding(1)]] RWStructuredBuffer<float> o;
+
+struct Params {
+    uint n;
+    uint lead;
+};
+PIE_PARAMS_FIRED(2, Params, params);
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint i = PIE_FLAT_LANE(gid);
+    if (i >= PIE_FIRE(n)) {
+        return;
+    }
+    o[i] = bf16_at(x, PIE_FIRE(lead) + i);
+}
+
 #elif defined(PIE_CAST_I32_F32)
 
 // i32 values converted to f32, a pair per lane.
@@ -951,6 +1056,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate elemwise_pointwise_residual_add_bf16 PIE_RESIDUAL_ADD=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_residual_add_f32 PIE_RESIDUAL_ADD=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_add_bias_bf16 PIE_ADD_BIAS=1 PIE_GROUP_X=256
+// pie:instantiate elemwise_pointwise_add_bias_halves_bf16 PIE_ADD_BIAS_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_add_bias_f32 PIE_ADD_BIAS=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_add_bias_f32_bf16 PIE_ADD_BIAS=1 PIE_GROUP_X=256 PIE_ACT_F32=1 PIE_BIAS_BF16=1
 // pie:instantiate elemwise_pointwise_scale_bf16 PIE_SCALE=1 PIE_GROUP_X=256
@@ -974,6 +1080,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate elemwise_pointwise_snake_f32 PIE_SNAKE=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_cast_f32_to_bf16 PIE_CAST=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_cast_bf16_to_f32 PIE_CAST_BF16_F32=1 PIE_GROUP_X=256
+// pie:instantiate elemwise_pointwise_cast_f32_to_bf16_halves PIE_CAST_HALVES=1 PIE_GROUP_X=256
+// pie:instantiate elemwise_pointwise_cast_bf16_to_f32_halves PIE_CAST_BF16_F32_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_cast_i32_to_f32 PIE_CAST_I32_F32=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_cast_f32_to_i32 PIE_CAST_F32_I32=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_clamp_bf16 PIE_CLAMP=1 PIE_GROUP_X=256

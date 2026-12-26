@@ -221,12 +221,17 @@ fn rebuild_stage_indexes(package: &LaunchPackage) -> Vec<StagePlan> {
         for put in &stage.puts {
             mark(put.value, &mut ids);
         }
+        // The stage's own takes and reads: another stage taking or reading
+        // the same channel (a sampler's prologue and epilogue on its latent)
+        // roots a value of its own, which this stage neither stages nor
+        // resolves.
         for (v, root) in package.values.iter().enumerate() {
             let taken =
                 root.source == ValueOrigin::ChannelTake && stage.takes.contains(&root.channel);
             let peeked =
                 root.source == ValueOrigin::ChannelRead && stage.reads.contains(&root.channel);
-            if taken || peeked {
+            let own = matches!(package.plan_local(v as u32), Some((at, _)) if at == stage_index);
+            if (taken || peeked) && own {
                 ids.insert(v as u32);
             }
         }

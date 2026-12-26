@@ -4,6 +4,8 @@
 //! fire lays them, a lane whose groups are not seated in order reads
 //! another lane's.
 
+use std::collections::HashSet;
+
 use poem::star::{Knobs, Shelf, Source};
 use poem_ir::{
     Def, Gather, GeomKind, Operands, Operation, Platform, RuntimeInput, Selection, Trace, ValueId,
@@ -39,7 +41,7 @@ fn a_pool_of_lanes_reads_the_rows_its_bounds_pack() {
         for node in &trace.nodes {
             if let Operation::Gather(Gather::SegmentPool { x, csr, .. }) = &node.op {
                 pools += 1;
-                if packed_by(&trace, *x) != Some(bounds_of(&trace, *csr)) {
+                if packed_by(&trace, *x, &mut HashSet::new()) != Some(bounds_of(&trace, *csr)) {
                     unpacked.push(stem);
                 }
             }
@@ -63,8 +65,12 @@ fn bounds_of(trace: &Trace, csr: ValueId) -> Selection {
 }
 
 /// The selection `x`'s rows are packed by, read through what keeps rows in
-/// place; `None` where they are the fire's.
-fn packed_by(trace: &Trace, x: ValueId) -> Option<Selection> {
+/// place; `None` where they are the fire's, or `seen` holds `x` already (a
+/// residual's paths part and meet again at every layer).
+fn packed_by(trace: &Trace, x: ValueId, seen: &mut HashSet<u32>) -> Option<Selection> {
+    if !seen.insert(x.0) {
+        return None;
+    }
     let Def::Op(node) = &trace.values[x.0 as usize].def else {
         return None;
     };
@@ -78,7 +84,7 @@ fn packed_by(trace: &Trace, x: ValueId) -> Option<Selection> {
         Operation::Elemwise(op) => {
             let mut read = Vec::new();
             op.inputs(&mut read);
-            read.into_iter().find_map(|v| packed_by(trace, v))
+            read.into_iter().find_map(|v| packed_by(trace, v, seen))
         }
         _ => None,
     }

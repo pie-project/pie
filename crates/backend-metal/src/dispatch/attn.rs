@@ -1066,12 +1066,6 @@ impl Run<'_> {
                     ),
                 }
             }
-            // The per-head log-sum-exp a sink rescales by is landed for a selection alone.
-            Attn::MlaPaged {
-                lse: Some(_),
-                selection: None,
-                ..
-            } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Attn::MlaPaged {
                 window: Some(_),
                 selection: Some(_),
@@ -1087,7 +1081,7 @@ impl Run<'_> {
                 kv_lora_rank,
                 sm_scale,
                 o,
-                lse: _,
+                lse,
                 selection: None,
             } => {
                 let (positions, request_of_token) = {
@@ -1107,6 +1101,7 @@ impl Run<'_> {
                         *kv_lora_rank,
                         *sm_scale,
                         self.tensor(*o)?,
+                        lse.map(|lse| self.tensor(lse)).transpose()?,
                     )
                 } else {
                     attn::mla::attention_prefill(
@@ -1121,6 +1116,7 @@ impl Run<'_> {
                         *kv_lora_rank,
                         *sm_scale,
                         self.tensor(*o)?,
+                        lse.map(|lse| self.tensor(lse)).transpose()?,
                     )
                 }
             }

@@ -617,7 +617,8 @@ fn room(tokens: usize, most: u32) -> Result<usize> {
     }
     Err(format!(
         "[context_length_exceeded] the prompt is {tokens} tokens, past the {most} tokens \
-         one sequence holds on this engine; raise `[engine] max_context` or send fewer tokens"
+         one sequence holds on this engine; send fewer tokens, or raise `[engine] max_context` \
+         where the model has positions past it"
     ))
 }
 

@@ -1912,11 +1912,11 @@ pub mod mla {
             (Some(_), Some(_)) => {
                 dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_selected_lse_bfloat16" })
             }
+            (None, Some(_)) if wide => {
+                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_wide_lse_bfloat16" })
+            }
             (None, Some(_)) => {
-                return Err(refuse(
-                    op,
-                    "a log-sum-exp is landed for a selection's keys alone",
-                ));
+                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_lse_bfloat16" })
             }
         };
         if pool.page_size <= 0 {
@@ -2032,6 +2032,7 @@ pub mod mla {
         kv_lora_rank: u32,
         sm_scale: f32,
         o: Tensor,
+        lse: Option<Tensor>,
     ) -> Result<(), Error> {
         flash(
             ctx,
@@ -2047,7 +2048,7 @@ pub mod mla {
             kv_lora_rank,
             sm_scale,
             o,
-            None,
+            lse,
         )
     }
 
@@ -2064,6 +2065,7 @@ pub mod mla {
         kv_lora_rank: u32,
         sm_scale: f32,
         o: Tensor,
+        lse: Option<Tensor>,
     ) -> Result<(), Error> {
         flash(
             ctx,
@@ -2079,7 +2081,7 @@ pub mod mla {
             kv_lora_rank,
             sm_scale,
             o,
-            None,
+            lse,
         )
     }
 
@@ -2210,6 +2212,7 @@ pub mod mla {
                 500,
                 0.5,
                 bf16(3, 1, HEADS * 500),
+                None,
             )
             .expect_err("500 is not a multiple of 32");
             assert!(format!("{why}").contains("lane-split"), "{why}");

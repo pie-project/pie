@@ -182,7 +182,9 @@ pub(crate) fn handle_marker<'de, D: serde::Deserializer<'de>>(
 
 pub mod frames {
     pub use crate::pie::inferlet::blob::Blob;
-    pub use crate::pie::inferlet::frames::{AudioFormat, Frames, ImageFormat, Pcm};
+    pub use crate::pie::inferlet::frames::{
+        AudioFormat, Encodes, FrameBounds, Frames, ImageFormat, Pcm, encode_bounds,
+    };
     use crate::pie::inferlet::session::{self, Handle, HandleKind};
 
     impl Frames {

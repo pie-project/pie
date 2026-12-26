@@ -34,8 +34,14 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install --upgrade build pytest
       # A language package carries the component `scripts/build-languages.sh` builds.
-      - if: startsWith(inputs.package, 'pie-language-')
+      - if: startsWith(inputs.package, 'pie-language-') || inputs.package == 'inferlet'
         uses: astral-sh/setup-uv@v7
+      # The checked-in bindings are an artifact of whatever world they were
+      # last generated from; regenerate and diff.
+      - if: inputs.package == 'inferlet'
+        run: |
+          packages/python/inferlet/generate-bindings.sh
+          bash scripts/ci/unchanged.sh packages/python/inferlet/src/inferlet/bindings
       - if: startsWith(inputs.package, 'pie-language-')
         uses: actions/setup-node@v7
         with:

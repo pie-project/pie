@@ -134,6 +134,33 @@ impl TraceContainer {
         super::container_hash(&encode(self))
     }
 
+    /// The rows one pass of the program reads out: its readout port's, else
+    /// a row a lane its embedding splits, else the most an output op states.
+    /// `None` where a port's length is past a u32.
+    #[must_use]
+    pub fn sampled_rows(&self) -> Option<u32> {
+        let len = |port| {
+            let binding = self.ports.iter().find(|binding| binding.port == port)?;
+            let shape = match &binding.source {
+                PortSource::Const { shape, .. } => *shape,
+                PortSource::Channel(channel) => self.channels.get(*channel as usize)?.shape,
+            };
+            Some(u32::try_from(shape.numel()).ok())
+        };
+        if let Some(readout) = len(Port::Readout) {
+            return readout.map(|rows| rows.max(1));
+        }
+        if let Some(indptr) = len(Port::EmbedIndptr) {
+            return indptr.map(|bounds| bounds.saturating_sub(1).max(1));
+        }
+        let ops = self.stages.iter().flat_map(|stage| stage.ops.iter());
+        let stated = ops.filter_map(|op| match op {
+            Op::Output { shape, .. } => shape.dims().first().copied(),
+            _ => None,
+        });
+        Some(stated.max().unwrap_or(1))
+    }
+
     /// The channels whose length is a fire's row count rather than part of
     /// the program's code: a seeded `i32` / `u32` vector bound only to
     /// per-row ports (tokens, positions, slots: the stage signature's

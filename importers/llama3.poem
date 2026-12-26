@@ -6,10 +6,10 @@
 # field in the model's state.
 
 load("../models/llama3.poem", "config")
-load("./lib/chat.poem", "UNTHINKING")
+load("./lib/chat.poem", "DISTILLED", "UNTHINKING")
 load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
 load("./lib/gguf.poem", "gguf", "plain", "read_decoder")
-load("./lib/rope.poem", "turns_at")
+load("./lib/rope.poem", "computes")
 
 def read_mtp(b, d):
     """The MTP head under `mtp.`, read as the part `mtp`."""
@@ -51,9 +51,8 @@ def checkpoints(b, s, m):
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     # Llama 3's own context, and the one its scaled rope reaches.
-    states = dict(turns_at(c.theta), **{
-        "rope_scaling.factor": c.rope_factor,
-        "chat_template": UNTHINKING,
+    states = dict(computes(c.theta, c.eps, c.rope_factor), **{
+        "chat_template": DISTILLED if c.format == "r1_distill" else UNTHINKING,
         "max_position_embeddings": telltale(8192 if c.rope_factor == None else 131072),
     })
     return [

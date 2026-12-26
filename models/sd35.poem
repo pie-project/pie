@@ -5,8 +5,8 @@
 # pre-only final context block), CLIP-L, OpenCLIP bigG and T5-XXL text
 # encoders and the 16-channel AutoencoderKL VAE. Its readings: `text`,
 # `text_2`, `text_3`, `denoise`, `vae.decode`, `vae.encode` and `schedule`,
-# the flow schedule it samples under (its `c.steps` sigmas at its shift,
-# resampled to the steps asked). Its joint blocks' attention projections and
+# the flow schedule it samples under (its trained range at its shift, over
+# the steps asked). Its joint blocks' attention projections and
 # feed-forwards are the group `blocks`, their modulation `modulation`, the
 # rest of its DiT's and its encoders' projections and tables `proj`; the VAE
 # states its own dtypes. Read from Stability's (ComfyUI's) single file or a
@@ -16,7 +16,7 @@ load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/precisions.poem", "at_least_8_bits")
-load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "trained_range_flow_sigmas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding", "t5_encoder")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
@@ -222,15 +222,6 @@ def denoiser(c):
 
     return module(s, forward)
 
-def flow_pinned(c):
-    """The `c.steps` sigmas of the flow at shift `c.shift`."""
-    n = max(c.steps, 1)
-    pinned = []
-    for i in range(n):
-        sigma = 1.0 - float(i) / float(n)
-        pinned.append(f32(c.shift * sigma / (1.0 + (c.shift - 1.0) * sigma)))
-    return pinned
-
 def sd35(c, kv = dtype.bf16):
     """The Stable Diffusion 3.5 model of dimensions `c`."""
     if c.heads * c.head_dim != c.dim:
@@ -276,7 +267,7 @@ def sd35(c, kv = dtype.bf16):
         switch("reading", ["text", "text_2", "text_3", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["context", "latents"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, flow_pinned(c), TRAIN_STEPS)
+        trained_range_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
         s.te1(reading("text"))
         s.te2(reading("text_2"))
         s.te3(reading("text_3"))
@@ -385,7 +376,6 @@ SIZES = {
         pos_max = 192,
         eps = 1e-6,
         shift = 3.0,
-        steps = 28,
         clip1_vocab = 49408,
         clip1_hidden = 768,
         clip1_heads = 12,
@@ -440,7 +430,6 @@ SIZES = {
         pos_max = 384,
         eps = 1e-6,
         shift = 3.0,
-        steps = 40,
         clip1_vocab = 49408,
         clip1_hidden = 768,
         clip1_heads = 12,

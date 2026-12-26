@@ -22,18 +22,6 @@ use super::pie;
 
 /// Asked checkpoints, on a lane whose set shares nothing: refused, whichever
 /// of `state` and `checkpoints` comes second.
-/// Whether forward passes keep the prompt checkpoints programs ask for
-/// (`[runtime] prefix_caching`; set at bootstrap, on until then).
-static PREFIX_CACHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-pub(crate) fn set_prefix_caching(on: bool) {
-    PREFIX_CACHING.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn prefix_caching() -> bool {
-    PREFIX_CACHING.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 const UNSHARED_CHECKPOINT: &str =
     "a checkpoint on a set that shares nothing can never be resumed; ask share first";
 
@@ -118,7 +106,9 @@ pub(crate) fn validate_input_channel(
 /// A clip `[t, h, w]` of a voxel input, refused by the input's name where
 /// its pictures are not the `[h, w]` the input states every one is (`grid`),
 /// or it holds more voxels than the input states it serves (`most(n)`: not
-/// its makers' largest, `made_for(n)`, which refuses nothing).
+/// its makers' largest, `made_for(n)`, which refuses nothing), or than one
+/// run of a clip its release reads in runs (`made_for(n, of = whole)`):
+/// that refusal names the run, so a guest decodes it in runs.
 fn within_most(
     input: &poem_ir::InputDecl,
     clip: [u32; 3],
@@ -135,6 +125,16 @@ fn within_most(
     }
     let voxels: u64 = clip.iter().map(|&n| u64::from(n)).product();
     match input.rows.and_then(poem_ir::RowCount::refused_past) {
+        Some(n)
+            if voxels > u64::from(n) && input.rows.and_then(poem_ir::RowCount::run).is_some() =>
+        {
+            Err(format!(
+                "[{}] input `{}` reads a clip in runs of at most {n} voxels a lane, a run a \
+                 pass; this one, {clip:?}, holds {voxels}: send it in runs of at most {n}",
+                ::engine::REQUEST_REFUSED,
+                input.name
+            ))
+        }
         Some(n) if voxels > u64::from(n) => Err(format!(
             "[{}] input `{}` serves a clip of at most {n} voxels a lane; this one, {clip:?}, \
              holds {voxels}",
@@ -257,7 +257,7 @@ fn clip_rows(stated: Option<poem_ir::RowCount>, patches: u32) -> Result<u32, Str
     };
     match stated {
         // (the clip's voxels were held to it as it was bound)
-        None | Some(Most(_) | Sized(_) | Tiled { .. } | Unbounded) => Ok(patches),
+        None | Some(Most(_) | Sized { .. } | Tiled { .. } | Unbounded) => Ok(patches),
         Some(Exact(n)) if patches == n => Ok(n),
         Some(Exact(n)) => Err(format!("reads exactly {n} patches")),
         Some(Multiple(n) | MultipleUpTo { multiple: n, .. }) => patches
@@ -894,7 +894,7 @@ impl ProcessCtx {
     ) -> Anyhow<Result<(), String>> {
         // A deployment that caches no prefixes keeps none: the pass runs
         // as one that asked for none.
-        if !prefix_caching() {
+        if !crate::policy::share::prefix_caching() {
             slots.clear();
         }
         slots.sort_unstable();
@@ -2367,6 +2367,33 @@ mod tests {
         assert!(refused.contains("`rows`"), "{refused}");
     }
 
+    /// A voxel input stating one run of a clip read in runs, `made_for(n, of
+    /// = whole)`, binds a pass of up to one run and refuses one past it by
+    /// the input's name and the run, so a guest decodes it in runs: a run of
+    /// 17 latent frames of 32x32 is 17408 latents.
+    #[test]
+    fn a_pass_past_one_run_is_refused_naming_the_run() {
+        use poem_ir::InputAxis::Voxel;
+        let mut latents = input("latents", Voxel, 16, poem_ir::Dtype::Bf16);
+        latents.rows = Some(poem_ir::RowCount::Sized {
+            most: 17408,
+            of: Some(475_200),
+        });
+        assert_eq!(
+            validate_input_channel(&latents, &[17, 32, 32, 16], Dtype::F32),
+            Ok((None, Some([17, 32, 32])))
+        );
+        let refused = validate_input_channel(&latents, &[33, 32, 32, 16], Dtype::F32)
+            .expect_err("33 latent frames of 32x32 is past one run");
+        assert!(
+            refused.contains(
+                "input `latents` reads a clip in runs of at most 17408 voxels a lane, a run a \
+                 pass; this one, [33, 32, 32], holds 33792: send it in runs of at most 17408"
+            ),
+            "{refused}"
+        );
+    }
+
     /// A voxel input stating its makers' largest, `made_for(n)`, refuses no
     /// clip past `n`: sdxl's 1280x1280 picture, 160x160 latents (25600), is
     /// bound past its 1024x1024's 16384, as `most(16384)` refuses it.
@@ -2374,7 +2401,10 @@ mod tests {
     fn a_clip_past_its_makers_largest_is_bound_where_most_refuses_it() {
         use poem_ir::InputAxis::Voxel;
         let mut latents = input("latents", Voxel, 4, poem_ir::Dtype::Bf16);
-        latents.rows = Some(poem_ir::RowCount::Sized(16384));
+        latents.rows = Some(poem_ir::RowCount::Sized {
+            most: 16384,
+            of: None,
+        });
         assert_eq!(
             validate_input_channel(&latents, &[160, 160, 4], Dtype::F32),
             Ok((None, Some([1, 160, 160])))

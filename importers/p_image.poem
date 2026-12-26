@@ -5,6 +5,7 @@
 #   oss  PrunaAI/P-Image-OSS@e6030847
 
 load("./lib/codec.poem", "told")
+load("./lib/configured.poem", "configured_numbers", "read_configured")
 load("../models/p_image.poem", "config")
 load("./lib/staged.poem", "via")
 
@@ -128,6 +129,11 @@ def checkpoints_of(c):
     def read_vae(reads, v):
         at = lambda tail: "vae." + tail
         dim = c.vae_dec_dim
+        mean = configured_numbers(at("latents_mean"), c.latent_ch)
+        std = configured_numbers(at("latents_std"), c.latent_ch, past_zero = True)
+        read_configured(reads, v.z_mean, mean)
+        read_configured(reads, v.z_std, std)
+        read_configured(reads, v.z_rstd, [1.0 / sd for sd in std])
         read_conv(reads, v.post_quant_conv, at("post_quant_conv"))
         read_b(reads, v.dec_proj_in, at("decoder.proj_in"))
         # The learned registers, then the zero row the release appends.

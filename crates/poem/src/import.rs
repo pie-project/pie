@@ -8,14 +8,23 @@ use crate::{Dtype, Platform, Split, Weight};
 use checkpoint::contract::{
     BiasBy, Expr, ModelContract, ScaleFactor, Scales, TensorContract, TensorType,
 };
+use checkpoint::file::serve::JOINED_KEY;
 use checkpoint::types::{
     Axis, DType, Encoding, QuantGranularity, QuantScheme, QuantSpec, RepackLayout, ScaleForm,
     TILED_BAND,
 };
+use ztensor::format::cbor::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Missing(String),
+
+    /// An artifact holds no plane the program reads of it under that name.
+    Unimported(String),
+
+    /// A weight's file states no scale for the activations it is read
+    /// against (that plane named), and the deployment quantizes them.
+    Unscaled(String),
 
     Illegible {
         name: String,
@@ -36,6 +45,18 @@ impl std::fmt::Display for Error {
                 f,
                 "this model reads a plane called `{name}` and the checkpoint \
                  holds no tensor under that name"
+            ),
+            Self::Unimported(name) => write!(
+                f,
+                "this artifact holds no plane `{name}`, which this program reads: import \
+                 its release again"
+            ),
+            Self::Unscaled(name) => write!(
+                f,
+                "this file holds no `{name}`, the scale of the activations its weight is \
+                 read against, and this deployment quantizes those activations: import it \
+                 at a `--precision` whose activations the model reads unquantized (one its \
+                 `acts` does not list), or from a release that states their scales"
             ),
             Self::Illegible { name, detail } => write!(
                 f,
@@ -580,10 +601,20 @@ impl<'a> Builder<'a> {
     }
 
     pub fn read_own(&mut self, w: &Weight) -> Result<(), Error> {
+        self.read_held(w, None)
+    }
+
+    /// `w` as an artifact of its program holds it: under its own name, or as
+    /// the rows `within` says of the weight it is stored joined in.
+    pub(crate) fn read_held(&mut self, w: &Weight, within: Option<&Within>) -> Result<(), Error> {
         let w = &self.laid(w);
-        if recorded(|| format!("read_own {w:?}")) {
+        if recorded(|| format!("read_own {w:?} {within:?}")) {
             return Ok(());
         }
+        let resolve = |src: &ztensor::Source, claim: Claim| match within {
+            Some(within) => within.resolve(src, claim, &w.name),
+            None => resolve(src, claim),
+        };
         if matches!(
             w.dtype,
             Dtype::Fp8b128 | Dtype::Fp8b32 | Dtype::Mxfp8 | Dtype::E4m3tile128 | Dtype::E4m3g128
@@ -759,6 +790,33 @@ pub fn own_contract(
     let mut contract = b.build()?;
     offset_zero_points(src, &mut contract);
     Ok(contract)
+}
+
+/// `join` as the weight it makes states it in an artifact ([`JOINED_KEY`]).
+#[must_use]
+pub fn stating_join(join: &crate::Join) -> Value {
+    let legs = join.legs.iter().map(|leg| Value::Text(leg.clone()));
+    let legs = (Value::Text("legs".into()), Value::Array(legs.collect()));
+    let axis = (Value::Text("axis".into()), Value::Uint(join.axis.into()));
+    Value::Map(vec![legs, axis])
+}
+
+/// The joins of its program's weights the artifact `src` states it stores
+/// ([`stating_join`]).
+#[must_use]
+pub fn stated_joins(src: &ztensor::Source) -> Vec<crate::Join> {
+    let stated = |tensor: ztensor::Tensor<'_>| {
+        let joined = tensor.attributes()?.get(JOINED_KEY)?;
+        let legs = joined.get("legs")?.as_array()?.iter();
+        Some(crate::Join {
+            name: tensor.name().to_string(),
+            legs: legs
+                .map(|leg| leg.as_text().map(str::to_string))
+                .collect::<Option<_>>()?,
+            axis: u32::try_from(joined.get("axis")?.as_u64()?).ok()?,
+        })
+    };
+    src.tensors().filter_map(stated).collect()
 }
 
 /// Each joined `[gate | up]` weight `interleaved` names stored with its
@@ -1446,6 +1504,77 @@ struct Claim {
     pub scales: Option<Scales>,
     /// Whether its product quantizes the activations it reads.
     pub acted: bool,
+}
+
+/// Where a weight lies in the one an artifact stores it joined in: `rows` of
+/// the `of` rows of `joined` along `axis`, from `start`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Within {
+    pub joined: String,
+    pub axis: u32,
+    pub start: u64,
+    pub rows: u64,
+    pub of: u64,
+}
+
+impl Within {
+    /// [`resolve`] of `claim`, a plane of the weight `leg`, read out of the
+    /// joined weight's plane and cut for a rank as one stored apart is.
+    fn resolve(
+        &self,
+        src: &ztensor::Source,
+        claim: Claim,
+        leg: &str,
+    ) -> Result<Vec<TensorContract>, Error> {
+        let named = claim.name.clone();
+        let joined = format!("{}{}", self.joined, named.strip_prefix(leg).unwrap_or(""));
+        let read = resolve(
+            src,
+            Claim {
+                name: joined.clone(),
+                ..claim
+            },
+        )?;
+        read.into_iter()
+            .map(|t| {
+                let expr = self.rows_of(src, t.expr.clone())?;
+                Ok(renamed(TensorContract { expr, ..t }, &joined, &named))
+            })
+            .collect()
+    }
+
+    /// `expr` with each plane it reads narrowed to the leg's rows; one of no
+    /// such axis (a scale the legs share) is read whole.
+    fn rows_of(&self, src: &ztensor::Source, expr: Expr) -> Result<Expr, Error> {
+        if let Expr::Src(name) = &expr {
+            let held = stored_shape(src, name).and_then(|s| s.get(self.axis as usize).copied());
+            let Some(held) = held else {
+                return Ok(expr);
+            };
+            let illegible = || Error::Illegible {
+                name: name.clone(),
+                detail: format!("its {held} rows do not divide as the weights joined in it do"),
+            };
+            let count = |rows: u64| {
+                let all = u64::try_from(held).ok()?.checked_mul(rows)?;
+                (all % self.of == 0).then(|| i64::try_from(all / self.of).ok())?
+            };
+            let (start, len) = (count(self.start), count(self.rows));
+            let (start, len) = start.zip(len).ok_or_else(illegible)?;
+            let axis = as_axis(self.axis, name);
+            return Ok(expr.slice(axis, start, len));
+        }
+        let mut refused = None;
+        let expr = expr
+            .map_children(|child| {
+                Ok(self.rows_of(src, child).unwrap_or_else(|why| {
+                    refused.get_or_insert(why);
+                    Expr::src("")
+                }))
+            })
+            .expect("narrowing a read refuses through `refused`");
+        refused.map_or(Ok(expr), Err)
+    }
 }
 
 #[must_use]
@@ -4291,7 +4420,7 @@ fn interned(
             let scale = if src.get(&input).is_some() {
                 Expr::src(input.clone())
             } else if acted {
-                return Err(Error::Missing(input));
+                return Err(Error::Unscaled(input));
             } else {
                 let units = vec![1.0; slabs.iter().product::<i64>() as usize];
                 constant(&input, &units, slabs.to_vec(), DType::F32)?
@@ -4473,6 +4602,32 @@ fn banding(w: &Weight, tp: u32) -> Option<Bands> {
             Some((*axis, legs.collect()))
         }
     }
+}
+
+/// `w`, stated whole, as one rank of `tp` holds it: each segment of its cut
+/// that rank's share, which is what [`Builder::read_own`] reads.
+pub(crate) fn share_of(mut w: Weight, tp: u32) -> Result<Weight, String> {
+    let Split::Cut {
+        axis,
+        segments,
+        heads,
+    } = &mut w.shard
+    else {
+        return Ok(w);
+    };
+    for (i, segment) in segments.iter_mut().enumerate() {
+        let parts = Split::parts(heads.get(i).copied(), u64::from(tp))
+            .map_err(|why| format!("`{}`: {why}", w.name))?;
+        if *segment % parts != 0 {
+            return Err(format!(
+                "`{}`: {parts} ranks do not split its {segment} rows evenly",
+                w.name
+            ));
+        }
+        *segment /= parts;
+    }
+    w.shape[*axis as usize] = segments.iter().sum();
+    Ok(w)
 }
 
 /// The ways `tp` ranks cut a segment of `heads` heads.

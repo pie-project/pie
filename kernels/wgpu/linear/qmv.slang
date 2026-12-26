@@ -45,7 +45,7 @@ struct Params {
     int out_vec_size;
     int vecs;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 groupshared float partials[PIE_SLICES * PIE_ROWS_PER_SLICE * PIE_VROWS * PIE_LANES];
 
@@ -58,7 +58,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint n = uint(params.out_vec_size);
 
     uint vec0 = group.y * PIE_VROWS;
-    uint m = min(uint(params.vecs) - min(uint(params.vecs), vec0), PIE_VROWS);
+    uint m = min(uint(PIE_FIRE(vecs)) - min(uint(PIE_FIRE(vecs)), vec0), PIE_VROWS);
     uint cpw = PIE_CODES_PER_WORD;
     uint wpr = k * uint(PIE_BITS) / 32u;
     uint gpr = k / uint(PIE_GROUP);

@@ -73,7 +73,7 @@ struct Params {
     int state_pitch;
     int rows;
 };
-PIE_PARAMS(8, Params, params);
+PIE_PARAMS_FIRED(8, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 PIE_POOL_WRITE(uint, params.seg_words)
 
@@ -82,7 +82,7 @@ PIE_POOL_WRITE(uint, params.seg_words)
 void main(uint3 gid : SV_DispatchThreadID) {
     int d = int(gid.x) * 2;
     uint i = gid.y;
-    if (d >= params.width || i >= uint(params.rows)) {
+    if (d >= params.width || i >= uint(PIE_FIRE(rows))) {
         return;
     }
     int page = int(w_page[i]);
@@ -117,7 +117,7 @@ struct Params {
     int page_size;
     int rows;
 };
-PIE_PARAMS(9, Params, params);
+PIE_PARAMS_FIRED(9, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 PIE_POOL_VIEW_RO(key_pages, uint, params.k_origin)
 #elif defined(PIE_GATHER)
@@ -144,7 +144,7 @@ struct Params {
     int state_pitch;
     int rows;
 };
-PIE_PARAMS(10, Params, params);
+PIE_PARAMS_FIRED(10, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 
 // The bf16 element `e` of the plane from word `origin` on.
@@ -169,7 +169,7 @@ struct Params {
     int page_size;
     int rows;
 };
-PIE_PARAMS(9, Params, params);
+PIE_PARAMS_FIRED(9, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 PIE_POOL_WRITE(uint, params.seg_words)
 PIE_POOL_VIEW(comp_kv_pages, uint, params.k_origin)
@@ -255,7 +255,7 @@ float block_value(int d, int bpos, int req) {
 void main(uint3 gid : SV_DispatchThreadID) {
     int d = int(gid.x) * 2;
     uint c = gid.y;
-    if (d >= params.head_dim || c >= uint(params.rows)) {
+    if (d >= params.head_dim || c >= uint(PIE_FIRE(rows))) {
         return;
     }
     int bpos = boundary_pos[c];
@@ -304,7 +304,7 @@ struct Params {
     int page_size;
     float scale;
 };
-PIE_PARAMS(PIE_AFTER + 10, Params, params);
+PIE_PARAMS_FIRED(PIE_AFTER + 10, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 PIE_POOL_VIEW_RO(comp_kv_pages, uint, params.k_origin)
 

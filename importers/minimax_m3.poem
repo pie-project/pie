@@ -8,6 +8,7 @@
 
 load("../models/minimax_m3.poem", "config")
 load("./lib/codec.poem", "bank", "kept", "land", "mx_widened", "nvfp4_packed_bank", "nvfp4_packed_widened", "read_weight", "notes_leaf", "told")
+load("./lib/rope.poem", "computes")
 
 def lifted(w):
     """`w`'s shape, its cut axis (where ranks cut it) left for the stack
@@ -90,9 +91,11 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = computes(c.theta, c.norm_eps)
     return [checkpoint(
         "hf",
         told = told,
+        states = states,
         # Its first routed layer's router: every mlx conversion of a
         # multimodal release holds the table under this name.
         # Kimi K3's is there too, its first layer's attention unnormed.

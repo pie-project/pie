@@ -142,6 +142,10 @@ pub enum Solver {
         bh2: bool,
         lower_order_final: bool,
     },
+    /// The explicit midpoint rule over a flow (torchdiffeq's `midpoint`):
+    /// `"midpoint"`, each of its steps two evaluations, the second half way
+    /// along.
+    Midpoint,
 }
 
 impl Solver {
@@ -163,6 +167,7 @@ impl Solver {
         match kind {
             "euler" => Ok(Solver::Euler),
             "dpmpp_2m" => Ok(Solver::Dpmpp2m),
+            "midpoint" => Ok(Solver::Midpoint),
             "unipc" => {
                 let stated = |key: &str| {
                     stated
@@ -190,8 +195,8 @@ impl Solver {
                 })
             }
             other => Err(format!(
-                "`sampling.solver` names `{other}`; this sampler steps `euler`, `dpmpp_2m` and \
-                 `unipc`"
+                "`sampling.solver` names `{other}`; this sampler steps `euler`, `dpmpp_2m`, \
+                 `unipc` and `midpoint`"
             )),
         }
     }

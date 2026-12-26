@@ -313,7 +313,12 @@ fn reads(arch: &str, args: &[&str], release: &Release, without: &[&str]) -> BTre
         ..Knobs::default()
     };
     let contract = program
-        .import_canonical(&source, &knobs, program.importer().as_deref())
+        .import_canonical(
+            &source,
+            &knobs,
+            program.importer().as_deref(),
+            &poem::Lowering::default(),
+        )
         .unwrap_or_else(|why| panic!("{arch} {args:?} reads the release: {why}"));
     let metadata = checkpoint::file::read::parse_metadata(release.path()).expect("it parses");
     let target = checkpoint::plan::StorageTarget {
@@ -338,7 +343,7 @@ fn reads(arch: &str, args: &[&str], release: &Release, without: &[&str]) -> BTre
         read.extend(tensor.expr.sources());
     }
     let declared = program
-        .declared_weights(&knobs)
+        .declared_weights(&knobs, &[])
         .unwrap_or_else(|why| panic!("{arch} {args:?} declares its weights: {why}"));
     let unlanded: Vec<&str> = declared
         .iter()

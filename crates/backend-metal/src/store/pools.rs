@@ -3,10 +3,13 @@
 //! runtime hands out translated to the physical slots kernels address, and
 //! the copies, spills and evacuations that move slots.
 
+use std::collections::HashSet;
+
 use crate::kernels_metal::{KvPool, RecurrentPool, StateMap, Tensor};
+use checkpoint::file::serve::{FirstReads, Piece};
 use engine::chunk::{ChunkFacts, Evacuation, ShapeId, SlotCopy, WeightShape};
 use engine::transfer::{DeviceReach, KvRun, MemoryDomain};
-use poem_compiler::chunk::{ChunkRecipe, RowId, SlotLayout};
+use poem_compiler::chunk::{ChunkRecipe, RowId, RsLayout, SlotLayout};
 use poem_ir::{CacheRow, Dtype, Trace};
 
 use super::layout::{FIXED, LIST, Layout, MAX_WINDOWS, RING, RS, Slots, WINDOWS};
@@ -499,7 +502,7 @@ impl Rows {
         }
         let rs = match rs {
             None => None,
-            Some(layout) => Some(rs_rows(recipe, layout)?),
+            Some(layout) => Some(rs_rows(&recipe.rs, layout)?),
         };
         for (row, width) in compressed_rows(trace) {
             let id = RowId::Pool(row);
@@ -581,9 +584,10 @@ impl Rows {
 
 /// The rs planes' places in an rs-list slot, read off the recipe's
 /// `RsLayout`: each rs row's run, its planes one after another, each plane
-/// `tokens` rows; the shell's planes matched by the values they buffer.
-fn rs_rows(recipe: &ChunkRecipe, layout: &crate::rs::Layout) -> Result<RsRows> {
-    let rs = &recipe.rs;
+/// `tokens` rows; the shell's planes matched by the values they buffer. A
+/// state several readings step has a row for each, and this shell one place:
+/// the first row's.
+fn rs_rows(rs: &RsLayout, layout: &crate::rs::Layout) -> Result<RsRows> {
     if rs.is_empty() {
         return Err(disagree(
             "states no rs list, where this shell buffers rs rows".to_string(),
@@ -591,7 +595,9 @@ fn rs_rows(recipe: &ChunkRecipe, layout: &crate::rs::Layout) -> Result<RsRows> {
     }
     let tokens = u64::from(rs.tokens);
     let mut plane_at: Vec<Option<u64>> = vec![None; layout.planes.len()];
+    let mut laid = HashSet::new();
     for (id, row) in &rs.rows {
+        let again = row.state.is_some_and(|state| !laid.insert(state));
         let run = rs
             .run(*id)
             .ok_or_else(|| disagree(format!("lays no run for rs row {id:?}")))?;
@@ -610,6 +616,7 @@ fn rs_rows(recipe: &ChunkRecipe, layout: &crate::rs::Layout) -> Result<RsRows> {
             }
             let offset = run.offset + row.plane_at(at, tokens);
             match plane_at[mine] {
+                Some(_) if again => {}
                 Some(held) if held != offset => {
                     return Err(disagree(format!(
                         "lays this shell's rs plane of value {} at two places",
@@ -719,6 +726,9 @@ pub struct Pools {
     /// The last weight residency taken whole ([`Pools::weight_residency`])
     /// or as a change of the rings' loan alone ([`Pools::ring_relend`]).
     last_residency: Option<engine::chunk::WeightResidency>,
+    /// What checks the blocks of the serving file slots are filled from,
+    /// each when first read ([`Pools::check_fills`]).
+    first_reads: Option<std::sync::Mutex<FirstReads>>,
     /// The last commit the engine numbered ([`Pools::next_commit_seq`]):
     /// a ring-filled cache's fence counts in it.
     commit_seq: std::sync::atomic::AtomicU64,
@@ -898,6 +908,7 @@ impl Pools {
             weights_stale: None,
             weights_held: false,
             last_residency: None,
+            first_reads: None,
             commit_seq: std::sync::atomic::AtomicU64::new(0),
             table_run: (
                 layout.chunk_bytes,
@@ -1924,6 +1935,12 @@ impl Pools {
         self.pool.touch(ranges)
     }
 
+    /// Whether `ranges` are mapped ([`Pool::touched`]).
+    #[must_use]
+    pub fn touched(&self, ranges: &[(u64, u64)]) -> bool {
+        self.pool.touched(ranges)
+    }
+
     /// Gives back what the fires mapped of the carve ([`Pool::untouch`]).
     ///
     /// # Safety
@@ -2570,6 +2587,20 @@ impl Pools {
         Ok(())
     }
 
+    /// Checks the blocks of the serving file each slot fill from here on is
+    /// the first to read.
+    pub fn check_fills(&mut self, first_reads: Option<FirstReads>) {
+        self.first_reads = first_reads.map(std::sync::Mutex::new);
+    }
+
+    /// Lets go of the file's pages the fills' checks read: a fill reads the
+    /// file itself, not through a mapping.
+    fn let_go_of_checked(&self) {
+        if let Some(first) = &self.first_reads {
+            first.lock().expect("lock poisoned").let_go();
+        }
+    }
+
     /// The last commit the engine numbered.
     #[must_use]
     pub fn commit_seq(&self) -> u64 {
@@ -2648,6 +2679,9 @@ impl Pools {
                 self.ring_seat(param, atoms, seq, landed)?;
                 seated += atoms.len();
             }
+        }
+        if seated > 0 {
+            self.let_go_of_checked();
         }
         Ok(seated)
     }
@@ -3049,12 +3083,36 @@ impl Pools {
         for (to, piece) in self.fill_hosted(fills)? {
             self.pool.write(to, &piece)?;
         }
+        if !fills.is_empty() {
+            self.let_go_of_checked();
+        }
         Ok(())
     }
 
     /// As [`Pools::fill_from_files`], through each chunk's host address
-    /// alone: answers the entries no chunk host address takes.
+    /// alone: answers the entries no chunk host address takes. Beside the
+    /// read, checks the file's blocks no fill read before; a damaged one is
+    /// refused by its weight's name, and no slot filled here is published.
     fn fill_hosted(&self, fills: &[super::streamed::FileFills]) -> Result<Vec<Unhosted>> {
+        let Some(first) = &self.first_reads else {
+            return self.read_hosted(fills);
+        };
+        let pieces = fills.iter().flat_map(|group| {
+            group.runs.iter().map(|run| Piece {
+                at: run.from,
+                bytes: run.bytes(),
+                cut: group.gap > 0,
+            })
+        });
+        first.lock().expect("lock poisoned").beside(
+            pieces,
+            || self.read_hosted(fills),
+            Fault::Residency,
+        )
+    }
+
+    /// [`Pools::fill_hosted`]'s reads.
+    fn read_hosted(&self, fills: &[super::streamed::FileFills]) -> Result<Vec<Unhosted>> {
         const RUN: u64 = 64 << 20;
         // A piece at least this long is read alone, straight to its place.
         const DIRECT: u64 = 256 << 10;
@@ -3475,6 +3533,61 @@ mod ring_tests;
 
 #[cfg(test)]
 mod record_tests {
+    use std::collections::BTreeMap;
+
+    use poem_compiler::chunk::{RowId, RsLayout, RsPlane, RsRow, TokenRun};
+    use poem_ir::{Dtype, ValueId};
+
+    use crate::rs::{Layout, Plane, Role};
+
+    /// Two readings of one model step one state, each by values of its own:
+    /// the state's rows lie where the first reading's row lays them. A plane
+    /// one row lays twice is refused.
+    #[test]
+    fn a_state_two_readings_step_lies_in_one_place() {
+        let layout = Layout {
+            planes: vec![Plane {
+                cache: 3,
+                role: Role::ConvX,
+                width: 4,
+                dtype: Dtype::Bf16,
+                row_bytes: 8,
+            }],
+            in_of: [(10, 0), (20, 0)].into(),
+            ..Layout::default()
+        };
+        let rs = |rows: &[&[u32]]| {
+            let ids = || (0..).map(RowId::Rs);
+            RsLayout {
+                tokens: 16,
+                bytes: 1024,
+                runs: (ids().zip(rows).zip(0..))
+                    .map(|((row, values), at)| TokenRun {
+                        row,
+                        layer: Some(0),
+                        offset: 256 * at,
+                        per_token: 8 * values.len() as u64,
+                    })
+                    .collect(),
+                rows: (ids().zip(rows))
+                    .map(|(row, values)| {
+                        let planes = (values.iter())
+                            .map(|&value| RsPlane {
+                                value: ValueId(value),
+                                bytes: 8,
+                            })
+                            .collect();
+                        let state = Some(3);
+                        (row, RsRow { state, planes })
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+            }
+        };
+        let laid = super::rs_rows(&rs(&[&[10], &[20]]), &layout).unwrap();
+        assert_eq!(laid.plane_at, [0]);
+        assert!(super::rs_rows(&rs(&[&[10, 20]]), &layout).is_err());
+    }
+
     /// The null record names no slot; a record of no refs is no null record.
     #[test]
     fn a_record_is_stated_whole_or_null() {

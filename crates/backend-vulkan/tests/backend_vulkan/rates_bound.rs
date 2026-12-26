@@ -18,6 +18,8 @@ const TOP: u32 = 4096;
 
 #[test]
 fn the_rates_step_stays_under_a_simulated_bound() {
+    // (it reads the device's clock)
+    crate::gpu::sole();
     let Ok(device) = Context::bind(&crate::gpu::device_boot(), engine::Allowance::WHOLE) else {
         eprintln!("not asked: no device");
         return;
@@ -136,6 +138,8 @@ fn the_rates_step_stays_under_a_simulated_bound() {
 /// timed). A sizing never fails the load.
 #[test]
 fn a_bound_no_cube_fits_stops_the_curves_not_the_load() {
+    // (it reads the device's clock)
+    crate::gpu::sole();
     let Ok(device) = Context::bind(&crate::gpu::device_boot(), engine::Allowance::WHOLE) else {
         eprintln!("not asked: no device");
         return;
@@ -229,6 +233,8 @@ fn a_bound_no_cube_fits_stops_the_curves_not_the_load() {
 /// slicing, not the box's clock.
 #[test]
 fn a_head_past_the_bound_is_timed_on_slices_of_its_columns() {
+    // (it reads the device's clock)
+    crate::gpu::sole();
     let Ok(device) = Context::bind(&crate::gpu::device_boot(), engine::Allowance::WHOLE) else {
         eprintln!("not asked: no device");
         return;

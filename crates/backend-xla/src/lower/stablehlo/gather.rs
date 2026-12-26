@@ -846,6 +846,56 @@ pub fn concat_cols(f: &mut Func, xs: &[Operand], y: Landing) -> Result<Val, Erro
     Ok(f.concat(&vals, 1)?)
 }
 
+/// Each row of `x`, read as `dims`, with its axes in the order `perm` states:
+/// axis `i` of the result is axis `perm[i]` of the row.
+pub fn transpose(
+    f: &mut Func,
+    x: Operand,
+    dims: &[u32],
+    perm: &[u8],
+    y: Landing,
+) -> Result<Val, Error> {
+    const OP: &str = "gather.transpose";
+    same_dtype(OP, x, y)?;
+    if dims.is_empty() || dims.len() > 4 {
+        return Err(refuse(
+            OP,
+            format!(
+                "a row of {} axes, and 1 to 4 are transposed here",
+                dims.len()
+            ),
+        ));
+    }
+    let mut axes = perm.to_vec();
+    axes.sort_unstable();
+    if axes.len() != dims.len() || axes.iter().enumerate().any(|(i, &p)| i != usize::from(p)) {
+        return Err(refuse(
+            OP,
+            format!("{perm:?} is no order of a row's {} axes", dims.len()),
+        ));
+    }
+    let held: u64 = dims.iter().map(|&d| u64::from(d)).product();
+    if held != u64::from(x.width) || (y.rows, y.width) != (x.rows, x.width) {
+        return Err(refuse(
+            OP,
+            format!(
+                "{dims:?} hold {held} values, the source is {}x{} and the landing {}x{}",
+                x.rows, x.width, y.rows, y.width
+            ),
+        ));
+    }
+    let rows = i64::from(x.rows);
+    let shape: Vec<i64> = (std::iter::once(rows))
+        .chain(dims.iter().map(|&d| i64::from(d)))
+        .collect();
+    let order: Vec<i64> = (std::iter::once(0))
+        .chain(perm.iter().map(|&p| i64::from(p) + 1))
+        .collect();
+    let v = f.reshape(x.val, &shape)?;
+    let v = f.transpose(v, &order)?;
+    Ok(f.reshape(v, &[rows, i64::from(x.width)])?)
+}
+
 /// `y = x[:, offset .. offset + width]` over `y`'s rows.
 pub fn slice(f: &mut Func, x: Operand, offset: u32, width: u32, y: Landing) -> Result<Val, Error> {
     const OP: &str = "gather.slice";

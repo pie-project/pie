@@ -107,12 +107,15 @@ def read_audio(b, s, c):
     read_conv(b, cd.enc_head, "codec.encoder.head", part)
 
 def checkpoints(b, s, m):
+    c = config(**m.args)
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = {"lm.rope_parameters.rope_theta": c.theta, "lm.rms_norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("lm.embed_tokens.weight") and has("head.latent_proj.weight"),
             extra = lambda b, s: (read_lm(b, s), read_audio(b, s, config(**m.args))),
         ),

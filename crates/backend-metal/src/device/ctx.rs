@@ -1719,6 +1719,32 @@ pub struct Pending {
 thread_local! {
     static FAIL_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+#[cfg(feature = "fault-injection")]
+thread_local! {
+    static LATE_FILLS: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Has this thread land the held fills only where it must, and `late` even
+/// then, so a test sees the GPU run on past the awaits that do not wait.
+/// A test seam only, under the `fault-injection` feature, as
+/// [`fail_next_frame`].
+#[cfg(feature = "fault-injection")]
+pub fn land_fills_late(late: std::time::Duration) {
+    LATE_FILLS.with(|fills| fills.set(late));
+}
+
+/// Whether the held fills are left for later ([`land_fills_late`]); where
+/// they must land now (`wait`), it has waited as stated.
+#[cfg(feature = "fault-injection")]
+pub(crate) fn late_fills(wait: bool) -> bool {
+    let late = LATE_FILLS.with(std::cell::Cell::get);
+    if wait {
+        std::thread::sleep(late);
+    }
+    !wait && !late.is_zero()
+}
+
 #[cfg(all(target_vendor = "apple", feature = "fault-injection"))]
 const INJECTED: &str = "a failure injected by `fail_next_frame`";
 
@@ -1980,6 +2006,40 @@ mod tests {
             cores >= 7,
             "no Apple Silicon GPU has fewer than 7 cores: {cores}"
         );
+    }
+
+    /// A frame's head waits, past the launches it is counted by, until what
+    /// they read and write is mapped.
+    #[test]
+    fn a_head_waits_for_what_its_launches_were_given() {
+        let device = super::Context::bind().expect("a device");
+        let handles = crate::device::Handles::new();
+        let pipelines = crate::device::Pipelines::new();
+        let cell = crate::device::Buffer::zeroed(&device, 16).expect("a cell");
+        let cell = crate::kernels_metal::Tensor::new(
+            handles.bind(&cell, 0, 16).expect("bound"),
+            1,
+            4,
+            poem_ir::Dtype::U32,
+        );
+        let frame = device.frame().expect("a frame");
+        let mapped = std::cell::Cell::new(false);
+        let answers = || mapped.get();
+        let sink = crate::encode::Sink::new(&device, &frame, &pipelines, &handles)
+            .flushing_after(1, &answers);
+        let launch = || {
+            crate::kernels_metal::runtime::resident::resident_groups(&sink, cell, cell, 1, 1)
+                .expect("encodes");
+            frame.flushed.borrow().len()
+        };
+        assert_eq!(
+            [launch(), launch()],
+            [0, 0],
+            "the head went before its memory"
+        );
+        mapped.set(true);
+        assert_eq!([launch(), launch()], [1, 1], "the head goes once");
+        frame.commit().expect("commits");
     }
 }
 

@@ -4,7 +4,9 @@
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
+load("../models/paddleocr_vl.poem", "config")
 load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def read_tower(b, t):
     """The tower `t` (None where the part is cut): the SigLIP encoder under
@@ -61,11 +63,14 @@ def read_hf(b, s):
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`."""
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = computes(c.theta, c.eps)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("visual.vision_model.embeddings.patch_embedding.weight"),
             extra = read_hf,
         ),

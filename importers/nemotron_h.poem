@@ -108,10 +108,10 @@ def checkpoints(b, s, m):
     mlx = lambda: has(stacked) if routed >= 0 else has("backbone.embeddings.scales")
     # Cascade 3 is Nano trained further.
     context = {"nano": 262144, "cascade3": 1048576}.get(c.format)
-    states = dict({"max_position_embeddings": telltale(context)} if context != None else {}, **templated(c, {
+    states = dict({"layer_norm_epsilon": c.eps}, **dict({"max_position_embeddings": telltale(context)} if context != None else {}, **templated(c, {
         "nano": wording(lacks = ["render_tool_as_user"]),
         "cascade3": wording(has = ["render_tool_as_user"]),
-    }))
+    })))
     return [
         checkpoint(
             "hf",

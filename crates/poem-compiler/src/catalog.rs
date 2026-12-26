@@ -287,6 +287,8 @@ impl Deployment {
         }
         let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);
         let digest = program.digest().map_err(|e| said(&e))?;
+        // A joined weight's format is each of its legs'.
+        let joins = poem::import::stated_joins(src);
         let mut tried = Vec::new();
         for candidate in candidates {
             let mut serving = parts.clone();
@@ -299,8 +301,6 @@ impl Deployment {
                 parts: Some(serving.clone()),
                 ..Knobs::default()
             };
-            // A canonical artifact stores each weight under its own name,
-            // through no join.
             let traced = match program.trace(name, platform, &nominal) {
                 Ok(traced) => traced,
                 Err(why) => {
@@ -312,7 +312,7 @@ impl Deployment {
                 traced.gathered_tables().map(|p| p.name.as_str()).collect();
             let axes = |name: &str| src.tensor(name).map_or(0, |tensor| tensor.shape().len());
             let read = canonical_reads(formats, &tables, axes, platform, unread);
-            let precisions = program.artifact_precisions(&read, &[]);
+            let precisions = program.artifact_precisions(&read, &joins);
             let stored = stated_weights(&program, &precisions).map_err(|e| said(&e))?;
             let knobs = Knobs {
                 kv: Some(kv),
@@ -639,6 +639,7 @@ impl Deployment {
                 platform,
                 &s.knobs,
                 &self.lowering(platform),
+                &poem::import::stated_joins(src),
                 self.deploy.tp,
             );
         }
@@ -667,20 +668,57 @@ impl Deployment {
 
     /// How a release lands as this deployment's canonical artifact: each
     /// weight the program declares under its own name, at its declared
-    /// dtype, laid out for no platform.
+    /// dtype, those one rank reads joined stored as one
+    /// ([`stored_joins`](Self::stored_joins)), laid out for no platform.
     pub fn canonical_contract(
         &self,
         src: &ztensor::Source,
     ) -> Result<ModelContract, poem::import::Error> {
         let s = &self.served;
-        s.program.import_canonical(src, &s.knobs, None)
+        let lowering = poem::Lowering {
+            joins: self.stored_joins(),
+            ..poem::Lowering::default()
+        };
+        s.program.import_canonical(src, &s.knobs, None, &lowering)
+    }
+
+    /// The weights a canonical artifact stores joined: those one rank reads
+    /// as one. A platform that joins more, or ranks that hold the legs
+    /// unlike and so read them apart, lay the rest out at load.
+    #[must_use]
+    pub fn stored_joins(&self) -> Vec<poem::Join> {
+        let whole = Deploy {
+            tp: 1,
+            ep: 1,
+            ..self.deploy.clone()
+        };
+        self.with(whole).lowering(SHAPES_ON).joins
+    }
+
+    /// That the artifact `src` holds apart weights an import stores joined,
+    /// said: a load joins them, in a copy where one stored joined is read as
+    /// it lies.
+    #[must_use]
+    pub fn held_apart(&self, src: &ztensor::Source) -> Option<String> {
+        let apart = |join: &&poem::Join| {
+            src.get(&join.name).is_none() && join.legs.iter().all(|leg| src.get(leg).is_some())
+        };
+        let joins = self.stored_joins();
+        let count = joins.iter().filter(apart).count();
+        let first = joins.iter().find(apart)?;
+        Some(format!(
+            "it holds {count} weights apart that an import stores joined (`{}`, of `{}`): \
+             imported again, it loads with less memory",
+            first.name,
+            first.legs.join("`, `")
+        ))
     }
 
     /// The weights this deployment's canonical artifact stores, each by its
     /// name at its declared dtype.
     pub fn declared_weights(&self) -> Result<Vec<poem::Weight>, poem::import::Error> {
         let s = &self.served;
-        s.program.declared_weights(&s.knobs)
+        s.program.declared_weights(&s.knobs, &self.stored_joins())
     }
 
     /// What the compiler decides of this deployment's weights that its

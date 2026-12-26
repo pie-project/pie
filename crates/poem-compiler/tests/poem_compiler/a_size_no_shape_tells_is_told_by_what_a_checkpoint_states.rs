@@ -30,7 +30,7 @@ fn every_two_sizes_of_one_shape_state_what_tells_them_apart() {
                 let mut fields = program.parts().flat_map(|part| program.fields_of(part));
                 fields.any(|field| name.starts_with(field.as_str()))
             };
-            let weights = program.declared_weights(&Knobs::default());
+            let weights = program.declared_weights(&Knobs::default(), &[]);
             let mut shapes: Vec<_> = (weights.expect("its weights").into_iter())
                 .filter(|w| !of_a_part(&w.name))
                 .map(|w| (w.name, w.shape))

@@ -11,7 +11,7 @@
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "amended", "sized", "published")
 
 # Phi-4's: cl100k's byte-level BPE, padded with reserved tokens to its table.
 CL100K_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -24,6 +24,20 @@ PHI4_TOKENIZER = tokenizer.byte_bpe(
         "<|im_start|>": 100264,
         "<|im_end|>": 100265,
         "<|im_sep|>": 100266,
+    },
+)
+
+# Phi-4-reasoning's: two of Phi-4's reserved tokens its thinking marks.
+PHI4_REASONING_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 100352,
+    split = CL100K_SPLIT_REGEX,
+    specials = {
+        "<|endoftext|>": 100257,
+        "<|im_start|>": 100264,
+        "<|im_end|>": 100265,
+        "<|im_sep|>": 100266,
+        "<think>": 100350,
+        "</think>": 100351,
     },
 )
 
@@ -196,15 +210,33 @@ SIZES = {
     ),
 }
 
+# Phi-4-reasoning and -reasoning-plus (`microsoft/Phi-4-reasoning`,
+# `microsoft/Phi-4-reasoning-plus`): Phi-4's graph turning at 5e5, over twice
+# its context.
+SIZES["14b_reasoning"] = amended(SIZES["14b"], theta = 500000.0, max_position = 32768, tokenizer = PHI4_REASONING_TOKENIZER)
+
+# Phi-4-mini-reasoning (`microsoft/Phi-4-mini-reasoning`): Phi-4-mini's graph,
+# its rope stretched by the long factors at every length.
+_mini = SIZES["mini_3p8b"]
+SIZES["mini_reasoning"] = amended(_mini, rope_scaling = dict(_mini.rope_scaling, short_factor = _mini.rope_scaling["long_factor"]))
+
+# What each release samples by where a request says nothing
+# (`generation_config.json`, the mini's its card), of the sizes whose release
+# says.
+SAMPLING = {
+    "14b_reasoning": {"temperature": 0.8, "top_p": 0.95, "top_k": 50},
+    "mini_reasoning": {"temperature": 0.8, "top_p": 0.95},
+}
+
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"14b": "phi4", "mini_3p8b": "phi4_mini"}
+FORMATS = {"14b": "phi4", "14b_reasoning": "phi4_reasoning", "mini_3p8b": "phi4_mini", "mini_reasoning": "phi4_mini_reasoning"}
 
 def config(size = "14b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Phi-4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
+    return sized("Phi-4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
 
 def model(size = "14b", layers = None, kv_dtype = None, **overrides):
     """Phi-4 of the size `size` names (`SIZES`), `layers` deep where given

@@ -1,6 +1,31 @@
 /** @module Interface pie:inferlet/working-set@0.3.0 **/
 export type Error = import('./pie-inferlet-types.js').Error;
 export type Pipeline = import('./pie-inferlet-pipeline.js').Pipeline;
+export type Audio = import('./pie-inferlet-media.js').Audio;
+/**
+ * `rows` rows of `clip` from its first, heard on a lane set to
+ * `switches` (a switch at its default may be left out), `how` as the
+ * pass stated it.
+ */
+export interface HeardRun {
+  clip: Audio,
+  rows: number,
+  switches: Array<[string, string]>,
+  how: Uint8Array,
+}
+/**
+ * Rows of a sequence: tokens a pass embeds, or a clip's as
+ * `forward-pass.heard` stated them.
+ */
+export type Run = RunTokens | RunHeard;
+export interface RunTokens {
+  tag: 'tokens',
+  val: Uint32Array,
+}
+export interface RunHeard {
+  tag: 'heard',
+  val: HeardRun,
+}
 /**
  * Who a working set shares its frozen slots with. Each is within the
  * process's authenticated tenant, never a tenant the inferlet names:
@@ -64,4 +89,17 @@ export class WorkingSet {
   * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   share(scope: ShareScope): void;
+  /**
+  * Maps in, frozen, what the set's scope holds of the sequence
+  * `prefix` begins, and answers how many of its rows the set now
+  * holds: the program goes on from there, and neither encodes nor
+  * reads what lies before. Never the last row, nor a part of a
+  * clip; on a model with a recurrent state, up to a slot one was
+  * kept at (`forward-pass.checkpoints`). 0, with nothing mapped,
+  * where the scope holds none of it and on a set that shares
+  * nothing. Asked before the set's first pass; refused after it.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+  */
+  hold(on: Pipeline, prefix: Array<Run>): number;
 }

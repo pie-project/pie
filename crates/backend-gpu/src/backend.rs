@@ -274,6 +274,11 @@ pub trait Frame<B: GpuApi>: 'static {
     /// the host may rewrite memory any of them reads.
     fn flush_settled(&self) -> Result<()>;
 
+    /// Folds `what`, a staged layer's host step as a replay repeats it (its
+    /// layer, the routes it reads and their bytes), into what names the
+    /// frame's commands, where a backend keeps recordings by them.
+    fn note_stage(&self, _what: u64) {}
+
     /// Submits and waits.
     fn commit(self) -> Result<()>;
 

@@ -90,6 +90,20 @@ impl KernelCurve {
     pub fn serves(&self, rows: u32) -> bool {
         self.stop.is_some() || self.curve.last().is_some_and(|&(at, _)| at >= rows)
     }
+
+    /// The curve without its points timed once (their spread is zero): a
+    /// kernel far slower than the fastest is timed no further, so such a time
+    /// says that it loses there, not its rate. A curve that ends in them
+    /// stopped at the first, beaten.
+    pub fn drop_timed_once(&mut self) {
+        let once = |rows: u32| self.spread.contains(&(rows, 0.0));
+        let kept = self.curve.iter().rposition(|&(rows, _)| !once(rows));
+        if let Some(&(rows, _)) = self.curve.get(kept.map_or(0, |at| at + 1)) {
+            self.stop = Some((rows, Self::BEATEN));
+        }
+        self.curve.retain(|&(rows, _)| !once(rows));
+        self.spread.retain(|&(_, spread)| spread != 0.0);
+    }
 }
 
 /// `curve` (`(x, y)`, ascending in `x`) at `x`: linear in `log x` between

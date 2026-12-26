@@ -2,7 +2,9 @@
 # makes: Transformers' PhiForCausalLM safetensors. Each weight is read under
 # its canonical name, the path of its field in the model's state.
 
+load("../models/phi2.poem", "config")
 load("./lib/codec.poem", "read_wb", "read_weight", "told")
+load("./lib/rope.poem", "turns_at")
 
 def read_hf(b, s):
     """Transformers' PhiForCausalLM, under `model.` and `lm_head.`."""
@@ -21,11 +23,14 @@ def read_hf(b, s):
 
 def checkpoints(b, s, m):
     """The formats a Phi-2 release is read in, onto the model `m`."""
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = dict(turns_at(c.theta), layer_norm_eps = c.eps)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: (
                 has("model.embed_tokens.weight")
                 and has("model.final_layernorm.weight")

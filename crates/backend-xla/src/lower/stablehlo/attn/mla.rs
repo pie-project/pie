@@ -10,7 +10,7 @@ use dtype::Dtype;
 
 use super::paged::{
     Heads, KeyList, Planes, Rows, Rule, blocked, per_row, pool_paging, read_geometry,
-    read_rows_i32, scatter_slots_mapped, with_i,
+    read_rows_i32, scatter_slots_mapped, window_extent, with_i,
 };
 use crate::lower::stablehlo::check::expect;
 use crate::lower::stablehlo::elemwise::norm::inv_rms_rows;
@@ -388,6 +388,8 @@ pub struct MlaCall<T, L = T> {
     pub q: T,
     pub q_pe: T,
     pub selection: Option<T>,
+    /// The keys a row reads back through, its own included; none reads all.
+    pub window: Option<u32>,
     pub positions: T,
     pub request_of_token: T,
     pub heads: u32,
@@ -398,6 +400,11 @@ pub struct MlaCall<T, L = T> {
 }
 
 impl<T: Stored> MlaCall<T> {
+    #[must_use]
+    pub fn within(self, window: Option<u32>) -> Self {
+        Self { window, ..self }
+    }
+
     /// The call and its pool with every plane [`flash`] consumes read by
     /// `read`, in the order it consumes them: the page tables, the row
     /// tables, the query, its rope part, the latent keys, the rope plane,
@@ -427,6 +434,7 @@ impl<T: Stored> MlaCall<T> {
                 q,
                 q_pe,
                 selection,
+                window: self.window,
                 positions,
                 request_of_token,
                 heads: self.heads,
@@ -477,6 +485,7 @@ pub fn flash_with(
         q,
         q_pe,
         selection,
+        window,
         positions,
         request_of_token,
         heads,
@@ -485,6 +494,13 @@ pub fn flash_with(
         o,
         decode,
     } = call;
+    let window = window_extent(op, window)?;
+    if window > 0 && selection.is_some() {
+        return Err(refuse(
+            op,
+            "a selection and a sliding window both answer which keys a row reads",
+        ));
+    }
     let pool = &pool;
     expect(op, q, &[Dtype::Bf16])?;
     expect(op, pool.keys, &[Dtype::Bf16])?;
@@ -567,6 +583,17 @@ pub fn flash_with(
     let hi = f.min(upto, cap)?;
     let zero = f.like_i(hi, 0);
     let hi = f.max(hi, zero)?;
+    let lo = if window > 0 {
+        let first = with_i(f, qpos, window - 1, Func::sub)?;
+        let first = f.max(first, zero)?;
+        f.min(first, hi)?
+    } else {
+        zero
+    };
+    let rule = Rule {
+        window: (window > 0).then_some(window),
+        ..Rule::default()
+    };
     let planes = Planes::Paged {
         keys,
         values,
@@ -578,20 +605,20 @@ pub fn flash_with(
     let scale = f64::from(sm_scale);
     let per = sel.is_some() || decode || r <= per_row_max * geom.lanes;
     let fl = if per {
-        let mut rows_v = Rows::new(q4, zero, hi);
+        let mut rows_v = Rows::new(q4, lo, hi);
         rows_v.lane = Some(lane);
         let keys = match sel {
             Some(t) => KeyList::Table(t),
             None => KeyList::Range,
         };
-        per_row(f, &planes, &h, &Rule::default(), &rows_v, keys, scale, ch)?
+        per_row(f, &planes, &h, &rule, &rows_v, keys, scale, ch)?
     } else {
         let base = with_i(f, lane, geom.span, Func::mul)?;
-        let hi = f.add(base, hi)?;
-        let rows_v = Rows::new(q4, base, hi);
+        let (lo, hi) = (f.add(base, lo)?, f.add(base, hi)?);
+        let rows_v = Rows::new(q4, lo, hi);
         let rule = Rule {
             kp_span: Some(geom.span),
-            ..Rule::default()
+            ..rule
         };
         blocked(
             f,
@@ -623,6 +650,7 @@ pub fn attention_decode<T: Stored>(
         q,
         q_pe,
         selection: None,
+        window: None,
         positions,
         request_of_token,
         heads,
@@ -648,6 +676,7 @@ pub fn attention_prefill<T: Stored>(
         q: q.data,
         q_pe,
         selection: None,
+        window: None,
         positions,
         request_of_token,
         heads,
@@ -676,6 +705,7 @@ pub fn attention_decode_selected<T: Stored>(
         q,
         q_pe,
         selection: Some(selection),
+        window: None,
         positions,
         request_of_token,
         heads,
@@ -702,6 +732,7 @@ pub fn attention_prefill_selected<T: Stored>(
         q: q.data,
         q_pe,
         selection: Some(selection),
+        window: None,
         positions,
         request_of_token,
         heads,

@@ -677,22 +677,66 @@ impl<P: LandedPass> Recorded<P> {
 
 /// What recording one pass into the step's frame came to: the frame to hand
 /// the next pass (`None` where the pass faulted with it in hand), and the
-/// pass recorded, or why it was not.
+/// pass recorded, or why it was not. `full`: the pass found no room for its
+/// host bytes beside the passes the frame already carries, and recorded
+/// nothing; the frame comes back as it was handed.
 pub struct Recording<F, P> {
     pub frame: Option<F>,
     pub pass: std::result::Result<Option<Recorded<P>>, String>,
+    pub full: bool,
 }
 
 /// The lanes a pass's host fault faults, its instance, and why.
 type HostFault = (std::ops::Range<u32>, InstanceId, String);
 
-/// Runs a step's passes behind its forward on the queue, all in one frame
-/// with one submit, and returns before any lands: `record` records each into
-/// the frame the passes before it recorded into (or a frame of its own, for
-/// the first), and `depart` hands each recorded pass's instance the
-/// submission. The frame's landing writes each pass's host cells into its
-/// rings and reports the step to `done` once, faulting the lanes of each
-/// pass that faulted.
+/// A step's report while its frames land: the host faults so far, the
+/// queue's refusal of any frame, the frames not yet landed (and one for the
+/// recording itself), and where it is told once.
+struct Report {
+    faults: Vec<HostFault>,
+    lost: Option<String>,
+    open: usize,
+    done: Option<crate::settle::Done>,
+}
+
+/// One frame of the step landed, or the recording ended (`faults` its own,
+/// `lost` the queue's refusal of it): the last of them tells the step.
+fn closed(report: &Mutex<Report>, faults: Vec<HostFault>, lost: Option<String>) {
+    let told = {
+        let mut report = report.lock().expect("report lock poisoned");
+        report.faults.extend(faults);
+        if report.lost.is_none() {
+            report.lost = lost;
+        }
+        report.open -= 1;
+        (report.open == 0).then(|| {
+            (
+                report.done.take(),
+                std::mem::take(&mut report.faults),
+                report.lost.take(),
+            )
+        })
+    };
+    if let Some((Some(done), faults, lost)) = told {
+        if lost.is_some() {
+            done.tell(lost, "guest pass");
+        } else {
+            tell_settled(done, faults);
+        }
+    }
+}
+
+/// Runs a step's passes behind its forward on the queue and returns before
+/// any lands: `record` records each into the frame the passes before it
+/// recorded into (or a frame of its own, for the first), and `depart` hands
+/// each recorded pass's instance its submission. The passes ride one frame
+/// with one submit, but where a pass finds no room for its host bytes
+/// beside those the frame already carries, which land only once that frame
+/// is submitted, the frame goes to the queue as it stands and the pass is
+/// recorded again into a frame of its own: the queue keeps the frames in
+/// order behind the forward. Each frame's landing writes its passes' host
+/// cells into their rings, and the step is reported to `done` once, by the
+/// last, faulting the lanes of each pass that faulted.
 ///
 /// A pass that faults on the host faults its own lanes. Where it faulted
 /// with the frame in hand, the frame is lost with it, and so are the passes
@@ -700,7 +744,7 @@ type HostFault = (std::ops::Range<u32>, InstanceId, String);
 /// poisoned, since what they keep on the device was never written.
 pub fn fire_deferred<B, P, S>(
     passes: Vec<DeferredPass<S>>,
-    mut record: impl FnMut(DeferredPass<S>, Option<B::Frame>) -> Recording<B::Frame, P>,
+    mut record: impl FnMut(&DeferredPass<S>, Option<B::Frame>) -> Recording<B::Frame, P>,
     done: Option<crate::settle::Done>,
     mut depart: impl FnMut(InstanceId, B::Pending),
 ) -> std::result::Result<(), Refusal>
@@ -709,74 +753,134 @@ where
     B::Pending: Clone,
     P: LandedPass,
 {
+    let report = Arc::new(Mutex::new(Report {
+        faults: Vec::new(),
+        lost: None,
+        open: 1,
+        done,
+    }));
     let mut frame: Option<B::Frame> = None;
     let mut recorded: Vec<Recorded<P>> = Vec::new();
     let mut faults: Vec<HostFault> = Vec::new();
+    let mut sent = false;
     for pass in passes {
-        let (instance, lanes) = (pass.instance, pass.lanes.clone());
-        let carried = frame.is_some();
-        let Recording { frame: left, pass } = record(pass, frame.take());
-        let lost = carried && left.is_none();
-        frame = left;
-        match pass {
-            Ok(Some(pass)) => recorded.push(pass),
-            Ok(None) => {}
-            Err(why) => {
-                tracing::warn!(instance = instance.0, %why, "a deferred guest epilogue faulted its lanes");
-                faults.push((lanes, instance, why));
-                if lost {
-                    for pass in recorded.drain(..) {
-                        let why = format!(
-                            "instance {} (program {}): the frame its pass was recorded into was \
-                             lost when a later pass of the step faulted",
-                            pass.instance, pass.program
-                        );
-                        faults.push((pass.lanes.clone(), pass.instance, why));
-                        pass.never();
+        loop {
+            let carried = frame.is_some();
+            let Recording {
+                frame: left,
+                pass: outcome,
+                full,
+            } = record(&pass, frame.take());
+            frame = left;
+            if full && carried {
+                // The frame's own passes hold the room: it goes as it
+                // stands, and the pass again into a frame of its own.
+                let went = frame.take().map_or(Ok(()), |held| {
+                    send::<B, P>(held, std::mem::take(&mut recorded), &report, &mut depart)
+                });
+                match went {
+                    Ok(()) => sent = true,
+                    Err((why, lanes)) if sent => faults.extend(
+                        lanes
+                            .into_iter()
+                            .map(|(lanes, instance)| (lanes, instance, why.clone())),
+                    ),
+                    Err((why, _)) => return Err(Refusal::Program(why)),
+                }
+                continue;
+            }
+            let (instance, lanes) = (pass.instance, pass.lanes.clone());
+            let lost = carried && frame.is_none();
+            match outcome {
+                Ok(Some(pass)) => recorded.push(pass),
+                Ok(None) if full => {
+                    let why = format!(
+                        "instance {instance}: its pass's host bytes find no room in the guest \
+                         ring, every pass ahead of it landed"
+                    );
+                    tracing::warn!(instance = instance.0, %why, "a deferred guest epilogue faulted its lanes");
+                    faults.push((lanes, instance, why));
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    tracing::warn!(instance = instance.0, %why, "a deferred guest epilogue faulted its lanes");
+                    faults.push((lanes, instance, why));
+                    if lost {
+                        for pass in recorded.drain(..) {
+                            let why = format!(
+                                "instance {} (program {}): the frame its pass was recorded into \
+                                 was lost when a later pass of the step faulted",
+                                pass.instance, pass.program
+                            );
+                            faults.push((pass.lanes.clone(), pass.instance, why));
+                            pass.never();
+                        }
                     }
                 }
             }
+            break;
         }
     }
-    let Some(frame) = frame else {
-        if let Some(done) = done {
-            tell_settled(done, faults);
+    if let Some(held) = frame {
+        match send::<B, P>(held, recorded, &report, &mut depart) {
+            Ok(()) => {}
+            Err((why, lanes)) if sent => faults.extend(
+                lanes
+                    .into_iter()
+                    .map(|(lanes, instance)| (lanes, instance, why.clone())),
+            ),
+            Err((why, _)) => return Err(Refusal::Program(why)),
         }
-        return Ok(());
-    };
+    }
+    closed(&report, faults, None);
+    Ok(())
+}
+
+/// Submits `frame` with the step's passes `recorded` into it, its landing
+/// closing one frame of `report`; `depart` hands each pass's instance the
+/// submission. A frame the queue never took lands nothing: its passes never
+/// land (what waits on their cells finds the instances poisoned), and why,
+/// with their lanes, comes back.
+#[allow(clippy::type_complexity)]
+fn send<B, P>(
+    frame: B::Frame,
+    recorded: Vec<Recorded<P>>,
+    report: &Arc<Mutex<Report>>,
+    depart: &mut impl FnMut(InstanceId, B::Pending),
+) -> std::result::Result<(), (String, Vec<(std::ops::Range<u32>, InstanceId)>)>
+where
+    B: GpuApi,
+    B::Pending: Clone,
+    P: LandedPass,
+{
     let instances: Vec<InstanceId> = recorded.iter().map(|pass| pass.instance).collect();
     let held = Arc::new(Mutex::new(recorded));
     let landing = Arc::clone(&held);
+    report.lock().expect("report lock poisoned").open += 1;
+    let closing = Arc::clone(report);
     let on_done = move |refused: Option<String>| {
         let passes: Vec<Recorded<P>> = landing
             .lock()
             .expect("passes lock poisoned")
             .drain(..)
             .collect();
-        // The queue refusing the buffer the step's forward and these passes
-        // rode is the step lost whole; what each pass's own status and
-        // landing say is its lanes'.
+        // The queue refusing the buffer the passes rode is the step lost
+        // whole; what each pass's own status and landing say is its lanes'.
         let lost = refused.clone();
-        let refused_now = lost.is_some();
+        let refused_now = refused.is_some();
         let report = move |passes: Vec<Recorded<P>>, unread: Option<String>| {
-            let mut faults = faults;
             let why = refused.or(unread);
+            let mut faults = Vec::new();
             for pass in passes {
                 let (lanes, instance) = (pass.lanes.clone(), pass.instance);
                 if let Some(why) = pass.land(why.clone()) {
                     faults.push((lanes, instance, why));
                 }
             }
-            if let Some(done) = done {
-                if lost.is_some() {
-                    done.tell(lost, "guest pass");
-                    return;
-                }
-                // This runs where the frame's readback landed (the thread
-                // that polls the device): the forward's fed ids, read by its
-                // own landing on that thread, are joined, never waited on.
-                tell_settled(done, faults);
-            }
+            // This runs where the frame's readback landed (the thread that
+            // polls the device): the forward's fed ids, read by its own
+            // landing on that thread, are joined, never waited on.
+            closed(&closing, faults, lost);
         };
         if refused_now {
             report(passes, None);
@@ -787,16 +891,19 @@ where
     let pending = match frame.commit_async(Some(Box::new(on_done))) {
         Ok(pending) => pending,
         Err(fault) => {
-            // A frame that never went to the queue lands nothing: what waits
-            // on its cells finds the instances poisoned rather than waiting
-            // on.
+            report.lock().expect("report lock poisoned").open -= 1;
+            let mut lanes = Vec::new();
             for pass in held.lock().expect("passes lock poisoned").drain(..) {
+                lanes.push((pass.lanes.clone(), pass.instance));
                 pass.never();
             }
-            return Err(Refusal::Program(format!(
-                "a deferred guest frame of {} pass(es): {fault}",
-                instances.len()
-            )));
+            return Err((
+                format!(
+                    "a deferred guest frame of {} pass(es): {fault}",
+                    instances.len()
+                ),
+                lanes,
+            ));
         }
     };
     for instance in instances {

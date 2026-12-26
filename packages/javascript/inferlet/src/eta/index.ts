@@ -33,7 +33,7 @@ export {
   scale,
   unpadTokens,
 } from './bridge.js';
-export type { Fold, StateGeometry } from './bridge.js';
+export type { Fold, HeardRun, StateGeometry } from './bridge.js';
 export { Dtype, Port, Stage, dtype } from './ir.js';
 export type { Shape } from './ir.js';
 export { TraceError } from './trace.js';

@@ -46,16 +46,17 @@ template <typename T>
 
   float cnt = 0.0f, mean = 0.0f, m2 = 0.0f;
 
-  for (uint v = begin; v < end; ++v) {
-    const device T* row =
-        x + (size_t(g.off - int(base)) + size_t(v)) * size_t(channels) + size_t(c0);
-    for (uint c = lid; c < cg; c += tg_size) {
-      const float value = float(row[c]);
-      cnt += 1.0f;
-      const float d = value - mean;
-      mean += d / cnt;
-      m2 += d * (value - mean);
-    }
+  // The threads share the split's elements, not one voxel's: a group may be a
+  // few channels wide.
+  const device T* rows =
+      x + (size_t(g.off - int(base)) + size_t(begin)) * size_t(channels) + size_t(c0);
+  const uint held = (end > begin ? end - begin : 0) * cg;
+  for (uint e = lid; e < held; e += tg_size) {
+    const float value = float(rows[size_t(e / cg) * size_t(channels) + size_t(e % cg)]);
+    cnt += 1.0f;
+    const float d = value - mean;
+    mean += d / cnt;
+    m2 += d * (value - mean);
   }
 
   for (uint off = 16; off > 0; off >>= 1) {

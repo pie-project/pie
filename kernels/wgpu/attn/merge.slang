@@ -30,7 +30,7 @@ struct Params {
     int head_dim;
     int heads;
 };
-PIE_PARAMS(6, Params, params);
+PIE_PARAMS_FIRED(6, Params, params);
 
 // The grid is (head words, heads, rows).
 [shader("compute")]
@@ -72,7 +72,7 @@ struct Params {
     int head_dim;
     int heads;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 // The grid is (head words, heads, rows).
 [shader("compute")]
@@ -103,7 +103,7 @@ struct Params {
     int n;
     uint row_groups;
 };
-PIE_PARAMS(1, Params, params);
+PIE_PARAMS_FIRED(1, Params, params);
 
 float softcap(float v) {
     float t = 1.0 - 2.0 / (exp(2.0 * abs(v / params.cap)) + 1.0);
@@ -113,8 +113,8 @@ float softcap(float v) {
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
-    uint n = uint(max(params.n, 0));
-    uint w = (group.y * params.row_groups + group.x) * uint(PIE_GROUP_X) + local.x;
+    uint n = uint(max(PIE_FIRE(n), 0));
+    uint w = (group.y * PIE_FIRE(row_groups) + group.x) * uint(PIE_GROUP_X) + local.x;
     uint lo = 2u * w;
     if (lo >= n) {
         return;

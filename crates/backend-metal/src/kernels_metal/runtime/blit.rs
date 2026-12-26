@@ -1,6 +1,7 @@
 use crate::kernels_metal::error::Error;
 
 use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, refuse, stated};
+use crate::kernels_metal::ssm::{Committed, Paged};
 use crate::kernels_metal::tensor::Tensor;
 
 pub fn copy_words(ctx: &Ctx<'_>, src: Tensor, dst: Tensor, bytes: u64) -> Result<(), Error> {
@@ -27,15 +28,18 @@ pub fn copy_words(ctx: &Ctx<'_>, src: Tensor, dst: Tensor, bytes: u64) -> Result
     )
 }
 
-/// The word copies' pipelines: [`copy_words`]'s and [`copy_words_batch`]'s.
+/// The word copies' pipelines: [`copy_words`]'s, [`copy_words_batch`]'s and
+/// the page table's ([`extend_paged`], [`scatter_paged`]).
 /// Which one a recurrent op launches is its lanes' count of row runs (one
 /// copy, or two to four side by side), which no walked fire states in full;
 /// they are fixed pipelines ([`super::fixed_pipelines`]).
 #[must_use]
-pub fn pipelines() -> [Fire; 2] {
+pub fn pipelines() -> [Fire; 4] {
     [
         Fire::at("runtime/blit.metal", "rs_copy_words"),
         Fire::at("runtime/blit.metal", "rs_copy_words4"),
+        Fire::at("runtime/blit.metal", "rs_extend_paged"),
+        Fire::at("runtime/blit.metal", "rs_scatter_paged"),
     ]
 }
 
@@ -89,5 +93,99 @@ pub fn copy_words_batch(ctx: &Ctx<'_>, copies: &[(Tensor, Tensor, u64)]) -> Resu
             [widest.min(256), 1, 1],
         )),
         &args,
+    )
+}
+
+/// The words of a buffered plane's row, and the launch of `rows` such rows
+/// over `lanes` lanes.
+fn paged_grid(
+    op: &'static str,
+    plane: &Paged,
+    rows: u32,
+    lanes: u32,
+) -> Result<(u32, Grid), Error> {
+    if !plane.row_bytes.is_multiple_of(4) {
+        return Err(refuse(
+            op,
+            format!(
+                "a buffered row of {} bytes is not a whole number of 32-bit words",
+                plane.row_bytes
+            ),
+        ));
+    }
+    let words = plane.row_bytes / 4;
+    Ok((
+        words,
+        Grid::of([words, rows, lanes], [words.clamp(1, 256), 1, 1]),
+    ))
+}
+
+/// Lays a plane's extended rows in `ext`: each lane's carried rows from its
+/// buffer through the page table, then its own rows of `own`, landed in the
+/// buffer too. `rows` is the most extended rows a lane of the window lays.
+pub fn extend_paged(
+    ctx: &Ctx<'_>,
+    own: Tensor,
+    ext: Tensor,
+    plane: Paged,
+    indptr: Tensor,
+    committed: &Committed,
+    rows: u32,
+) -> Result<(), Error> {
+    const OP: &str = "rs.extend";
+    let lanes = indptr.rows.saturating_sub(1);
+    if rows == 0 || lanes == 0 {
+        return Ok(());
+    }
+    let (words, grid) = paged_grid(OP, &plane, rows, lanes)?;
+    ctx.fire(
+        Fire::at("runtime/blit.metal", "rs_extend_paged").apply(grid),
+        &[
+            own.arg(),
+            ext.arg_mut(),
+            plane.slab.arg_mut(),
+            plane.pages.arg(),
+            plane.page_tokens.arg(),
+            plane.page_bytes.arg(),
+            words.arg(),
+            plane.page_ints.arg(),
+            indptr.arg(),
+            committed.replay.arg(),
+            committed.ext_replay.arg(),
+            committed.lane0.arg(),
+        ],
+    )
+}
+
+/// Lands each lane's own rows of `own` in its buffer through the page
+/// table. `rows` is the most own rows a lane of the window has.
+pub fn scatter_paged(
+    ctx: &Ctx<'_>,
+    own: Tensor,
+    plane: Paged,
+    indptr: Tensor,
+    committed: &Committed,
+    rows: u32,
+) -> Result<(), Error> {
+    const OP: &str = "rs.scatter";
+    let lanes = indptr.rows.saturating_sub(1);
+    if rows == 0 || lanes == 0 {
+        return Ok(());
+    }
+    let (words, grid) = paged_grid(OP, &plane, rows, lanes)?;
+    ctx.fire(
+        Fire::at("runtime/blit.metal", "rs_scatter_paged").apply(grid),
+        &[
+            own.arg(),
+            plane.slab.arg_mut(),
+            plane.pages.arg(),
+            plane.page_tokens.arg(),
+            plane.page_bytes.arg(),
+            words.arg(),
+            plane.page_ints.arg(),
+            indptr.arg(),
+            committed.replay.arg(),
+            committed.lane0.arg(),
+        ],
     )
 }

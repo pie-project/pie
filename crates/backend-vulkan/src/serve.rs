@@ -50,9 +50,6 @@ pub struct Shelf {
     /// lay-only pass's fill is a fill of; `None` where two families pick
     /// alike, which no pass then fills.
     by_picks: std::collections::HashMap<u64, Option<crate::record::Key>>,
-    /// The kernels of each walked family on its arm and rung, without the
-    /// scalars they push ([`crate::device::Frame::pick_kernel`]).
-    by_kernels: std::collections::HashSet<u64>,
 
     /// A fill a lay-only pass laid, which the fire's own fill walk is held
     /// to (`DeviceBoot::verify_fills`).
@@ -87,10 +84,8 @@ fn picked(arm: usize, rung: usize, picks: u64) -> u64 {
     h.finish()
 }
 
-/// Notes `family` as the one walked fires picking `picks` fill, its
-/// kernels `kernels`.
-fn note_picks(shell: &mut Shell<Api>, picks: u64, kernels: u64, family: crate::record::Key) {
-    shell.shelf.by_kernels.insert(kernels);
+/// Notes `family` as the one walked fires picking `picks` fill.
+fn note_picks(shell: &mut Shell<Api>, picks: u64, family: crate::record::Key) {
     shell
         .shelf
         .by_picks
@@ -524,7 +519,8 @@ impl Serve for Api {
         // Every guest pass stages and reads back through a berth of one
         // ring of host room, laid for the frames in flight
         // ([`backend_gpu::guest::ring::ring_bytes`]).
-        let ring = backend_gpu::guest::ring::ring_bytes(guest.chunk_bytes, guest.seats);
+        let ring =
+            backend_gpu::guest::ring::ring_bytes(guest.chunk_bytes, guest.seats, guest.whole);
         let guest = backend_gpu::guest::ring::Ring::new(
             Buffer::with(
                 device,
@@ -553,7 +549,6 @@ impl Serve for Api {
             verified: Verified::default(),
             image_bytes: (0, 0),
             by_picks: std::collections::HashMap::new(),
-            by_kernels: std::collections::HashSet::new(),
             pending_check: None,
         })
     }
@@ -591,12 +586,6 @@ impl Serve for Api {
                 lay_ms = shell.lay_walk_ns / 1_000_000,
                 image_bytes = ?shell.shelf.image_bytes,
                 "vulkan arm walk: fills laid from the first arm's"
-            );
-        }
-        if shell.eager_unlaid {
-            tracing::info!(
-                "stated eager at load: a prompt of a row count the arm walk recorded no body \
-                 of, since kernels of this load push their row count (walked, never recorded)"
             );
         }
         shell.shelf.derived = None;
@@ -713,7 +702,16 @@ impl Serve for Api {
                             let planes = shell.weights.cached_planes(|at| {
                                 shell.row_caches.streams(at) || shell.expert_caches.streams(at)
                             });
-                            recording.cuts.iter().enumerate().try_for_each(|(at, cut)| {
+                            // Each stage as this shape's fires take it: the
+                            // routes bytes its fill's walk read.
+                            if fill.cuts.len() != recording.cuts.len() {
+                                return Err(Fault::Unbound {
+                                    what: "a recording cut by stages replayed with a fill \
+                                           of other stages"
+                                        .to_string(),
+                                });
+                            }
+                            fill.cuts.iter().enumerate().try_for_each(|(at, cut)| {
                                 recording.kept.replay_cut(at)?;
                                 shell.expert_caches.stage_cut(host, &planes, cut)
                             })
@@ -853,6 +851,7 @@ impl Serve for Api {
             first.layout.clone(),
             first.launches,
             std::sync::Arc::clone(&first.room_pasts),
+            std::sync::Arc::default(),
         );
         let shape = record_key(shell, prepared);
         shell.shelf.recorder.insert_fill(shape, fill);
@@ -880,14 +879,9 @@ impl Serve for Api {
         }
         let picks = picked(prepared.arm, prepared.rung, fill.picks);
         let Some(Some(family)) = shell.shelf.by_picks.get(&picks).copied() else {
-            // The kernels of a walked family that push other scalars here (a
-            // row count): no recording serves this composition, nor a fire of
-            // a row count the walk records no family of. The load states such
-            // fires eager ([`Shell::eager_unlaid`]).
-            let kernels = picked(prepared.arm, prepared.rung, fill.kernels);
-            if shell.arming && shell.shelf.by_kernels.contains(&kernels) {
-                shell.eager_unlaid = true;
-            }
+            // A fire whose windows lie where no family's were recorded:
+            // no body answers their rows ([`Shell::windows_unlaid`]).
+            shell.windows_unlaid = fill.windowed;
             return Ok(false);
         };
         let Some(held) = shell.shelf.recorder.family(family) else {
@@ -915,8 +909,15 @@ impl Serve for Api {
                 &room_pasts,
             );
         }
-        let laid =
-            crate::record::Fill::new(family, groups, image, layout.to_vec(), launches, room_pasts);
+        let laid = crate::record::Fill::new(
+            family,
+            groups,
+            image,
+            layout.to_vec(),
+            launches,
+            room_pasts,
+            std::sync::Arc::default(),
+        );
         // Verifying, the fire walks for its fill all the same, held to this.
         if shell.device.verifies_fills() {
             shell.shelf.pending_check = Some((shape, laid));
@@ -941,10 +942,11 @@ impl Serve for Api {
         prepared: &mut Prepared<'_, Api>,
         layout: &[ReadSpan],
         launches: u32,
+        cuts: Vec<backend_gpu::store::experts::Cut<Api>>,
     ) -> Result<bool> {
         let fill = frame.into_fill();
         let shape = record_key(shell, prepared);
-        let family = family_key(fill.baked, prepared.arm, (fill.cuts > 0).then_some(shape));
+        let family = family_key(fill.baked, prepared.arm);
         let Some(held) = shell.shelf.recorder.family(family) else {
             tracing::debug!(
                 arm = prepared.arm,
@@ -962,7 +964,6 @@ impl Serve for Api {
             note_picks(
                 shell,
                 picked(prepared.arm, prepared.rung, fill.picks),
-                picked(prepared.arm, prepared.rung, fill.kernels),
                 family,
             );
         }
@@ -1016,7 +1017,15 @@ impl Serve for Api {
         }
         shell.shelf.recorder.insert_fill(
             shape,
-            crate::record::Fill::new(family, groups, image, layout.to_vec(), launches, room_pasts),
+            crate::record::Fill::new(
+                family,
+                groups,
+                image,
+                layout.to_vec(),
+                launches,
+                room_pasts,
+                std::sync::Arc::new(cuts),
+            ),
         );
         Ok(true)
     }
@@ -1087,7 +1096,6 @@ impl Serve for Api {
                 // not repeat, so such a fire is not kept.
                 let image = std::sync::Arc::new(kept.image().sealed());
                 let picks = picked(prepared.arm, prepared.rung, kept.picks());
-                let kernels = picked(prepared.arm, prepared.rung, kept.kernels());
                 if kept.cuts() != cuts.len() {
                     kept.stage(&image)?;
                     return kept.replay(Some(on_done));
@@ -1096,11 +1104,10 @@ impl Serve for Api {
                 // block and the group counts its recording reads from there
                 // fills that recording; its own frame goes unsubmitted. A walk
                 // whose segments ran with it replays its own last segment.
-                let family = family_key(
-                    kept.baked(),
-                    prepared.arm,
-                    (!cuts.is_empty()).then_some(shape),
-                );
+                let family = family_key(kept.baked(), prepared.arm);
+                // The shape's own host steps, for its fill: a later fire of
+                // another shape fills the family with its own.
+                let fill_cuts = std::sync::Arc::new(cuts.clone());
                 let groups = std::sync::Arc::new(kept.groups().to_vec());
                 enum Act {
                     Fill,
@@ -1191,7 +1198,7 @@ impl Serve for Api {
                 };
                 let room_pasts = std::sync::Arc::new(room_pasts);
                 if uncut && !alone {
-                    note_picks(shell, picks, kernels, family);
+                    note_picks(shell, picks, family);
                     note_fill(
                         shell,
                         prepared.arm,
@@ -1213,6 +1220,7 @@ impl Serve for Api {
                         layout.to_vec(),
                         launches,
                         room_pasts,
+                        fill_cuts,
                     ),
                 );
                 let (recorded, filled) = recorder.counts();
@@ -1293,15 +1301,13 @@ impl Serve for Api {
 }
 
 /// A family's key: what its walk's commands carry, hashed
-/// ([`crate::device::Frame::bake`]), on its arm; where an expert stage cut
-/// it, its shape too (the host steps between its segments are the shape's).
-fn family_key(baked: u64, arm: usize, cut_shape: Option<crate::record::Key>) -> crate::record::Key {
+/// ([`crate::device::Frame::bake`]), on its arm. An expert stage's host
+/// step is among them ([`backend_gpu::backend::Frame::note_stage`]): a
+/// recording cut by stages serves every fire that stages alike.
+fn family_key(baked: u64, arm: usize) -> crate::record::Key {
     let mut key = crate::record::KeyBuilder::new();
     key.hashed(&baked);
     key.shown(&arm);
-    if let Some(shape) = cut_shape {
-        key.hashed(&shape);
-    }
     key.finish()
 }
 

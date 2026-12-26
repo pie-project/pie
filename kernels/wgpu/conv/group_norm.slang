@@ -62,7 +62,7 @@ struct Params {
     // `x`'s row 0 in `grid`'s fire-wide rows (a segmented fire's window starts later).
     uint base;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 [shader("compute")]
 [numthreads(THREADS, 1, 1)]
@@ -83,7 +83,7 @@ void main(uint3 tgid : SV_GroupID, uint3 local : SV_GroupThreadID) {
     float mean = 0.0;
     float m2 = 0.0;
     for (uint v = begin; v < end; ++v) {
-        uint row = (uint(g.off) - params.base + v) * params.channels + c0;
+        uint row = (uint(g.off) - PIE_FIRE(base) + v) * params.channels + c0;
         for (uint c = lid; c < cg; c += uint(THREADS)) {
             float value = bf16_at(x, row + c);
             cnt += 1.0;
@@ -120,7 +120,7 @@ struct Params {
     uint splits;
     float eps;
 };
-PIE_PARAMS(2, Params, params);
+PIE_PARAMS_FIRED(2, Params, params);
 
 [shader("compute")]
 [numthreads(THREADS, 1, 1)]
@@ -159,7 +159,7 @@ struct Params {
     uint row_span;
     uint base;
 };
-PIE_PARAMS(6, Params, params);
+PIE_PARAMS_FIRED(6, Params, params);
 
 float normed(uint l, uint row, uint col) {
     uint g = col / (params.channels / params.groups);
@@ -175,12 +175,12 @@ float normed(uint l, uint row, uint col) {
 [numthreads(256, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID, uint3 group : SV_GroupID) {
     uint col = 2u * gid.x;
-    uint row = clip_row(group, params.row_span);
-    if (col >= params.channels || row >= params.rows) {
+    uint row = clip_row(group, PIE_FIRE(row_span));
+    if (col >= params.channels || row >= PIE_FIRE(rows)) {
         return;
     }
     Clip box;
-    int l = clip_of(grid, int(params.clips), int(row + params.base), box);
+    int l = clip_of(grid, int(PIE_FIRE(clips)), int(row + PIE_FIRE(base)), box);
     if (l < 0) {
         return;
     }

@@ -6,6 +6,7 @@
 load("../models/csm.poem", "config")
 load("./lib/codec.poem", "read_expr", "read_tensor", "told")
 load("./lib/mimi.poem", "read_mimi")
+load("./lib/rope.poem", "computes")
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
@@ -46,10 +47,16 @@ def checkpoints(b, s, m):
             ] + [fill(0.0, [1, c.vocab, c.depth_hidden], stored(cb))]))
         read_mimi(reads, m.codec, c.codec, "codec_model.")
 
+    states = dict(computes(c.theta, c.eps, c.rope_factor), **{
+        "depth_decoder_config.rope_theta": c.depth_theta,
+        "depth_decoder_config.rope_scaling.factor": c.depth_rope_factor,
+        "depth_decoder_config.rms_norm_eps": c.depth_eps,
+    })
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda chk: has("backbone_model.layers.0.self_attn.q_proj.weight") and has("depth_decoder.codebooks_head.weight") and has("codec_model.upsample.conv.weight"),
             extra = lambda b, s: read(b, s),
         ),
