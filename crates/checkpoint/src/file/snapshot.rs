@@ -17,6 +17,14 @@ use crate::file::diffusers;
 /// name prefix (`dit`, `te`, `vae`, ...) to that component's `config.json`.
 pub const CONFIG: &str = "config";
 
+/// The attribute a snapshot's `generation_config.json` rides under.
+pub const GENERATION_CONFIG: &str = "generation_config";
+
+/// The attribute the chat template a snapshot ships rides under: its
+/// `chat_template.jinja`, or what its `tokenizer_config.json` states, several
+/// one after another.
+pub const CHAT_TEMPLATE: &str = "chat_template";
+
 /// The container at `path`: any format this build reads.
 fn opened(path: &Path) -> Result<ztensor::Source, Error> {
     #[cfg(feature = "import")]
@@ -87,12 +95,11 @@ pub fn open(path: &Path) -> Result<ztensor::Source, Error> {
             ))
         })?
     };
-    let config = path.join("config.json");
-    Ok(if path.is_dir() && config.is_file() {
-        source.with_attribute(CONFIG, json_file(&config)?)
+    if path.is_dir() {
+        stating(source, path)
     } else {
-        source
-    })
+        Ok(source)
+    }
 }
 
 /// The checkpoint in the directory `dir` as one source of the files `files`
@@ -108,11 +115,46 @@ pub fn open_files(dir: &Path, files: &[String]) -> Result<ztensor::Source, Error
             dir.display()
         ))
     })?;
+    stating(source, dir)
+}
+
+/// `source` with what the snapshot `dir` states of itself beside its weights.
+fn stating(mut source: ztensor::Source, dir: &Path) -> Result<ztensor::Source, Error> {
     let config = dir.join("config.json");
-    Ok(if config.is_file() {
-        source.with_attribute(CONFIG, json_file(&config)?)
-    } else {
-        source
+    if config.is_file() {
+        source = source.with_attribute(CONFIG, json_file(&config)?);
+    }
+    let generation = dir.join("generation_config.json");
+    if generation.is_file() {
+        source = source.with_attribute(GENERATION_CONFIG, json_file(&generation)?);
+    }
+    if let Some(template) = chat_template(dir)? {
+        source = source.with_attribute(CHAT_TEMPLATE, Value::Text(template));
+    }
+    Ok(source)
+}
+
+fn chat_template(dir: &Path) -> Result<Option<String>, Error> {
+    let (file, tokenizer) = (
+        dir.join("chat_template.jinja"),
+        dir.join("tokenizer_config.json"),
+    );
+    if file.is_file() {
+        let text = std::fs::read_to_string(&file);
+        let unread = |why| Error::Checkpoint(format!("cannot read {}: {why}", file.display()));
+        return text.map(Some).map_err(unread);
+    }
+    if !tokenizer.is_file() {
+        return Ok(None);
+    }
+    let stated = json_file(&tokenizer)?;
+    Ok(match stated.get(CHAT_TEMPLATE) {
+        Some(Value::Text(template)) => Some(template.clone()),
+        Some(Value::Array(named)) => {
+            let texts = named.iter().filter_map(|t| t.get("template")?.as_text());
+            Some(texts.collect::<Vec<_>>().join("\n"))
+        }
+        _ => None,
     })
 }
 
@@ -165,21 +207,16 @@ fn containers(path: &Path) -> Result<Vec<PathBuf>, Error> {
             (name.ends_with(".safetensors") || name.ends_with(".zt")).then_some(path)
         })
         .collect();
-    // Bundled speech codec weights (e.g., Qwen3-TTS `speech_tokenizer/model.safetensors`)
-    // live beside the root safetensors without a diffusers `model_index.json`.
-    let speech_tok = path.join("speech_tokenizer");
-    if !found.is_empty()
-        && speech_tok.is_dir()
-        && let Ok(entries) = std::fs::read_dir(&speech_tok)
-    {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".safetensors") || n.ends_with(".zt"))
-            {
-                found.push(p);
-            }
+    if !found.is_empty() {
+        for folder in crate::file::read::CODEC_FOLDERS {
+            let Ok(entries) = std::fs::read_dir(path.join(folder)) else {
+                continue;
+            };
+            found.extend(entries.flatten().map(|entry| entry.path()).filter(|p| {
+                p.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".safetensors") || name.ends_with(".zt"))
+            }));
         }
     }
     found.sort();
@@ -258,5 +295,33 @@ fn cbor(json: &serde_json::Value) -> Value {
                 .map(|(k, v)| (Value::Text(k.clone()), cbor(v)))
                 .collect(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_codec_in_a_folder_of_its_own_is_read_beside_the_root() {
+        for folder in crate::file::read::CODEC_FOLDERS {
+            let dir = std::env::temp_dir().join(format!("pie-{folder}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join(folder)).expect("a release's folders");
+            for (at, name) in [("a.zt", "backbone"), (folder, "decoder")] {
+                let at = dir.join(at);
+                let file = if at.is_dir() { at.join("b.zt") } else { at };
+                let mut writer = ztensor::Writer::create(&file).expect("a container");
+                writer
+                    .add(name, vec![1], ztensor::Leaf::BF16, &[0u8; 2])
+                    .expect("a tensor");
+                writer.finish().expect("the container closes");
+            }
+            let source = open(&dir).expect("the release opens");
+            for name in ["backbone", "decoder"] {
+                assert!(source.get(name).is_some(), "{folder}: {name}");
+            }
+            std::fs::remove_dir_all(&dir).expect("the folders go");
+        }
     }
 }

@@ -1,5 +1,5 @@
-//! GGUF K-quant projections (Q2_K … Q6_K, dtypes `U2g16k`, `I3g16k`,
-//! `U4g32k`, `U5g32k`, `I6g16k`): a stored weight row is `k / 256`
+//! GGUF K-quant projections (Q2_K and Q3_K, dtypes `U2g16k`, `I3g16k`):
+//! a stored weight row is `k / 256`
 //! super-blocks of the GGUF block bytes, one row per output column.
 //!
 //! The byte plane is transposed once to `[block_bytes, blocks, n]`, so every
@@ -28,9 +28,6 @@ const SUPER: u32 = 256;
 pub enum Scheme {
     Q2K,
     Q3K,
-    Q4K,
-    Q5K,
-    Q6K,
 }
 
 impl Scheme {
@@ -38,9 +35,6 @@ impl Scheme {
         match self {
             Self::Q2K => "q2_k",
             Self::Q3K => "q3_k",
-            Self::Q4K => "q4_k",
-            Self::Q5K => "q5_k",
-            Self::Q6K => "q6_k",
         }
     }
 
@@ -49,9 +43,6 @@ impl Scheme {
         match self {
             Self::Q2K => 84,
             Self::Q3K => 110,
-            Self::Q4K => 144,
-            Self::Q5K => 176,
-            Self::Q6K => 210,
         }
     }
 
@@ -59,21 +50,12 @@ impl Scheme {
         match dtype {
             Dtype::U2g16k => Some(Self::Q2K),
             Dtype::I3g16k => Some(Self::Q3K),
-            Dtype::U4g32k => Some(Self::Q4K),
-            Dtype::U5g32k => Some(Self::Q5K),
-            Dtype::I6g16k => Some(Self::Q6K),
             _ => None,
         }
     }
 }
 
-const FAMILY: [Scheme; 5] = [
-    Scheme::Q2K,
-    Scheme::Q3K,
-    Scheme::Q4K,
-    Scheme::Q5K,
-    Scheme::Q6K,
-];
+const FAMILY: [Scheme; 2] = [Scheme::Q2K, Scheme::Q3K];
 
 /// The scheme whose rows over a `k`-wide contraction are `row_bytes` long.
 pub fn scheme(op: &'static str, k: u32, row_bytes: u32) -> Result<Scheme, Error> {
@@ -90,7 +72,7 @@ pub fn scheme(op: &'static str, k: u32, row_bytes: u32) -> Result<Scheme, Error>
     Err(refuse(
         op,
         format!(
-            "a {row_bytes}-byte weight row is none of the five K-quant widths over a \
+            "a {row_bytes}-byte weight row is neither K-quant width over a \
              {k}-wide contraction ({blocks} super-blocks): {}",
             ladder.join(", ")
         ),
@@ -243,39 +225,6 @@ fn f32_of(f: &mut Func, v: Val) -> Val {
     f.convert(v, Elem::F32)
 }
 
-/// Q4_K / Q5_K's twelve packed 6-bit scale and min bytes at `at`, as f32
-/// `[8, blocks, n]` each (`q4k_scale_min`).
-fn scale_min(f: &mut Func, blk: &Blocks, at: i64) -> Result<(Val, Val), Error> {
-    let s0 = blk.field(f, at, at + 4, &[4])?;
-    let s1 = blk.field(f, at + 4, at + 8, &[4])?;
-    let s2 = blk.field(f, at + 8, at + 12, &[4])?;
-    let sc_lo = and(f, s0, 63)?;
-    let m_lo = and(f, s1, 63)?;
-    let a = and(f, s2, 15)?;
-    let t = shr(f, s0, 6)?;
-    let t = shl(f, t, 4)?;
-    let sc_hi = f.or(a, t)?;
-    let a = shr(f, s2, 4)?;
-    let t = shr(f, s1, 6)?;
-    let t = shl(f, t, 4)?;
-    let m_hi = f.or(a, t)?;
-    let sc = f.concat(&[sc_lo, sc_hi], 0)?;
-    let m = f.concat(&[m_lo, m_hi], 0)?;
-    Ok((f32_of(f, sc), f32_of(f, m)))
-}
-
-/// The low/high nibbles of Q4_K / Q5_K's 128 code bytes at `at`, u32
-/// `[8, 32, blocks, n]`: sub-block `2p` is the low nibble of byte run `p`,
-/// `2p+1` its high nibble.
-fn nibbles(f: &mut Func, blk: &Blocks, at: i64) -> Result<Val, Error> {
-    let (b, n) = (blk.b, blk.n);
-    let qs = blk.field(f, at, at + 128, &[4, 1, 32])?;
-    let lo = and(f, qs, 15)?;
-    let hi = shr(f, qs, 4)?;
-    let q = f.concat(&[lo, hi], 1)?;
-    Ok(f.reshape(q, &[8, 32, b, n])?)
-}
-
 /// Q2_K / Q3_K's 64 bytes of 2-bit codes at `at`, u32 `[16, 16, blocks,
 /// n]`: sub-block `8h + 2s + j`, element `l` is bits `2s` of byte
 /// `32h + 16j + l`.
@@ -293,11 +242,9 @@ fn crumbs(f: &mut Func, blk: &Blocks, at: i64) -> Result<Val, Error> {
 /// below 64) and per-sub-block `scale`, `bias` f32 `[S, blocks, n]`, with
 /// `w = scale · q + bias` exactly the shader's weight:
 ///
-/// - Q2_K `d·(sc & 15) · q − dmin·(sc >> 4)`; Q4_K / Q5_K `d·sc · q −
-///   dmin·m`: the bias is the min term.
-/// - Q3_K `d·(sc − 32) · (q − borrow)`, Q6_K `d·sc · (q − 32)`: the code is
-///   shifted non-negative (`q + 4·bit`, `q`) and the bias is `−offset ·
-///   scale`.
+/// - Q2_K `d·(sc & 15) · q − dmin·(sc >> 4)`: the bias is the min term.
+/// - Q3_K `d·(sc − 32) · (q − borrow)`: the code is shifted non-negative
+///   (`q + 4·bit`) and the bias is `−4 · scale`.
 fn parts(f: &mut Func, w: Operand, scheme: Scheme, k: u32) -> Result<(Val, Val, Val), Error> {
     let n = i64::from(w.rows);
     let b = i64::from(k / SUPER);
@@ -361,56 +308,6 @@ fn parts(f: &mut Func, w: Operand, scheme: Scheme, k: u32) -> Result<(Val, Val, 
             let bias = f.scale(scale, -4.0)?;
             (f32_of(f, q), scale, bias)
         }
-        Scheme::Q4K | Scheme::Q5K => {
-            let d = blk.f16(f, 0)?;
-            let dmin = blk.f16(f, 2)?;
-            let (sc, m) = scale_min(f, &blk, 4)?;
-            let q = if scheme == Scheme::Q4K {
-                nibbles(f, &blk, 16)?
-            } else {
-                let low = nibbles(f, &blk, 48)?;
-                let qh = blk.field(f, 16, 48, &[32])?;
-                let qh = f.broadcast(qh, &[8, 32, b, n], &[1, 2, 3])?;
-                let fifth = shr_by(f, qh, &[(0, 1)])?;
-                let fifth = and(f, fifth, 1)?;
-                let fifth = shl(f, fifth, 4)?;
-                f.or(low, fifth)?
-            };
-            let d = per_block(f, d, 8)?;
-            let dmin = per_block(f, dmin, 8)?;
-            let scale = f.mul(d, sc)?;
-            let min = f.mul(dmin, m)?;
-            let bias = f.neg(min);
-            (f32_of(f, q), scale, bias)
-        }
-        Scheme::Q6K => {
-            // Element `128h + 32q + i`: the low nibble (q < 2) or high nibble
-            // (q ≥ 2) of byte `64h + 32 (q & 1) + i`, its top two bits from
-            // byte `128 + 32h + i` at bit `2q`; the weight is `q − 32`.
-            let ql = blk.field(f, 0, 128, &[2, 1, 2, 32])?;
-            let lo = and(f, ql, 15)?;
-            let hi = shr(f, ql, 4)?;
-            let low = f.concat(&[lo, hi], 1)?;
-            let low = f.reshape(low, &[2, 4, 32, b, n])?;
-            let qh = blk.field(f, 128, 192, &[2, 32])?;
-            let qh = f.broadcast(qh, &[2, 4, 32, b, n], &[0, 2, 3, 4])?;
-            let top = shr_by(f, qh, &[(1, 2)])?;
-            let top = and(f, top, 3)?;
-            let top = shl(f, top, 4)?;
-            let q = f.or(low, top)?;
-            let q = f.reshape(q, &[16, 16, b, n])?;
-            let sc = blk.field(f, 192, 208, &[16])?;
-            let sc = f32_of(f, sc);
-            let wrap = f.offset(sc, -256.0)?;
-            let limit = f.like_f(sc, 127.0);
-            let big = f.compare(crate::lower::stablehlo::hlo::Cmp::Gt, sc, limit)?;
-            let sc = f.select(big, wrap, sc)?;
-            let d = blk.f16(f, 208)?;
-            let d = per_block(f, d, 16)?;
-            let scale = f.mul(d, sc)?;
-            let bias = f.scale(scale, -32.0)?;
-            (f32_of(f, q), scale, bias)
-        }
     })
 }
 
@@ -432,8 +329,7 @@ fn dequant(f: &mut Func, w: Operand, scheme: Scheme, k: u32) -> Result<Val, Erro
 #[must_use]
 pub const fn affine_group(scheme: Scheme) -> u32 {
     match scheme {
-        Scheme::Q4K | Scheme::Q5K => 32,
-        Scheme::Q2K | Scheme::Q3K | Scheme::Q6K => 16,
+        Scheme::Q2K | Scheme::Q3K => 16,
     }
 }
 

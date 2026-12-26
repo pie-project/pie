@@ -362,6 +362,20 @@ class TestForwardPassState:
         fwd.checkpoints([16, 32])
         assert fwd.wit.checkpoint_slots == [16, 32]
 
+    def test_a_clip_heard_is_held_by_what_heard_it(self):
+        from inferlet.eta import ForwardPass, HeardRun, Pipeline, WorkingSet
+        from inferlet.media import Audio
+
+        clip, fwd, ws = Audio.decode(b"RIFF"), ForwardPass(), WorkingSet()
+        fwd.heard(clip, 4, b"gain 1")
+        assert fwd.wit.heard_clip == (0, clip.handle, 4, b"gain 1")
+        run = HeardRun(clip, 9, b"gain 1", [("reading", "speech")])
+        assert ws.hold(Pipeline(), [[1, 2], run]) == 7
+        assert ws.ws.asked == [
+            ("tokens", [1, 2]),
+            ("heard", (clip.handle, 9, [("reading", "speech")], b"gain 1")),
+        ]
+
 
 class TestFinalRows:
     """A pass is final unless the program states it retractable."""

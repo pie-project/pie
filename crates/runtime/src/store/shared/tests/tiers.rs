@@ -1,7 +1,7 @@
 //! CONTRACT-BC 22: the host and disk tiers of a shared pool. Each shape's
 //! slots go to the host tier (a pool of every shape of its own) and come
 //! back to fresh device slots with their bytes and their holders; kv list
-//! slots go to disk under the journal. An engine is played by a map of
+//! slots go on to disk. An engine is played by a map of
 //! each tier's slots to a value, moved by the `SlotCopy`s the stores' moves
 //! become.
 
@@ -96,11 +96,10 @@ fn kv_copies(txn: &crate::store::kv::KvResidencyTxn, out: bool) -> Vec<(MemoryDo
 
 /// (g) Idle cache parked on the host goes on down to disk when the host is
 /// short of room: host refs copied to disk refs by `copy_slots` (HostPinned
-/// -> LocalDisk, kv list only), journaled, the host refs back. The next
-/// run takes it back from the journal alone, and a hit brings it up to
+/// -> LocalDisk, kv list only), the host refs back. A hit brings it up to
 /// fresh device refs with its bytes.
 #[test]
-fn host_cache_goes_on_down_to_disk_and_a_restart_brings_it_back_bitwise() {
+fn host_cache_goes_on_down_to_disk_and_a_hit_brings_it_back_bitwise() {
     use crate::store::chunks::ShapePool;
     use crate::store::kv::hash::{Hash256, chain_slots, page_hash};
     let mut facts = fixed_facts();
@@ -113,8 +112,6 @@ fn host_cache_goes_on_down_to_disk_and_a_restart_brings_it_back_bitwise() {
             .map(|page| page.iter().map(|h| Some(*h)).collect())
             .collect();
     let keys: Vec<Hash256> = tokens.iter().map(|page| page_hash(page)).collect();
-    let dir = tempfile::tempdir().unwrap();
-    let journal = dir.path().join("g0.journal");
     let store_for = |shared: &Shared| {
         let tiers = Tiers::of(&facts).unwrap();
         let list = shared.lock().unwrap().list().unwrap();
@@ -132,7 +129,6 @@ fn host_cache_goes_on_down_to_disk_and_a_restart_brings_it_back_bitwise() {
 
     let shared: Shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
     let mut kv = store_for(&shared);
-    assert_eq!(kv.keep_disk(&journal, true).unwrap(), 0);
     let host_free = kv.host_swap_available();
     let pages = kv.reserve_device_pages(3).unwrap();
     for (at, page) in pages.iter().enumerate() {
@@ -144,7 +140,7 @@ fn host_cache_goes_on_down_to_disk_and_a_restart_brings_it_back_bitwise() {
         keys.clone(),
         pages.into_iter().map(KvPageBacking::Resident).collect(),
     ));
-    // The device wants room: it goes to the host, not journaled.
+    // The device wants room: it goes to the host.
     let txn = kv.prepare_demote(64, |_| 1).unwrap().expect("a demote");
     for (tier, copy) in kv_copies(&txn, true) {
         assert_eq!(tier, MemoryDomain::HostPinned);
@@ -153,11 +149,10 @@ fn host_cache_goes_on_down_to_disk_and_a_restart_brings_it_back_bitwise() {
     assert_eq!(kv.commit_suspend(txn).unwrap(), 3);
     kv.retire_idle();
     bytes.clobber_device();
-    assert_eq!(kv.persisted_pages(), 0);
     assert_eq!(kv.below_device_cache_pages(), (3, 0));
 
     // The host is short: it goes on down to disk.
-    let txn = kv.prepare_spill(1, |_| 1).expect("a spill");
+    let txn = kv.prepare_spill(3, |_| 1).expect("a spill");
     assert_eq!(txn.shape(), LIST);
     let (host, disk) = txn.copy_plan();
     let copy = TierMove {
@@ -183,22 +178,16 @@ fn host_cache_goes_on_down_to_disk_and_a_restart_brings_it_back_bitwise() {
         host_free,
         "the host refs are back"
     );
-    assert_eq!(kv.persisted_pages(), 3, "journaled");
     assert_eq!(
         kv.below_device_cache_pages(),
         (0, 3),
         "idle cache on disk is room the pressure report counts"
     );
-    drop(kv);
-    drop(shared);
-    // A restart: the device and the host are gone; the slot file stays.
+    // The host's bytes are gone; the slot file's stay.
     bytes
         .0
         .retain(|(domain, ..), _| *domain == MemoryDomain::LocalDisk);
 
-    let shared: Shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
-    let mut kv = store_for(&shared);
-    assert_eq!(kv.keep_disk(&journal, true).unwrap(), 3, "taken back");
     let run = kv.cached_run_any_tier(&keys);
     assert_eq!((run.len(), kv.below_device(&run)), (3, 3));
     let mut granted: Vec<PhysicalKvPageId> = kv.reserve_device_pages(3).unwrap();

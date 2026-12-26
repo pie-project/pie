@@ -71,10 +71,12 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = {"llm_config.rope_parameters.rope_theta": c.theta, "llm_config.rms_norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("audio_embeddings.weight") and has("audio_heads.weight") and has("llm.embed_tokens.weight"),
             extra = lambda b, s: read_release(b, s, c),
         ),

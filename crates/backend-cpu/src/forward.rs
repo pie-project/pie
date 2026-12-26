@@ -1014,6 +1014,14 @@ impl Forward {
                     width: 1,
                     v: (0..n as i32).collect(),
                 },
+                // one lane: every row is its request's
+                Def::Input(RuntimeInput::Geometry {
+                    kind: GeomKind::RequestOfToken,
+                }) => Held::Ints {
+                    rows: n,
+                    width: 1,
+                    v: vec![0; n],
+                },
                 Def::Input(RuntimeInput::Geometry {
                     kind: GeomKind::LaneIndptr { select },
                 }) => Held::Ints {

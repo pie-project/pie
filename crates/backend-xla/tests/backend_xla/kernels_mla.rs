@@ -153,6 +153,10 @@ fn mla_attention_reads_latents_through_pages() {
     mla_attention_case(IDENTITY);
 }
 
+/// The keys a windowed reading reads back through: past the first page of
+/// lane 0's rows, and every key of lane 1's earliest.
+const WINDOW: u32 = 11;
+
 fn mla_attention_case(maps: (PageMap, PageMap)) -> Vec<Vec<f32>> {
     let mut rng = Rng(3);
     let (heads, rank, rope, ps) = (4usize, 64usize, 16usize, 8usize);
@@ -194,7 +198,7 @@ fn mla_attention_case(maps: (PageMap, PageMap)) -> Vec<Vec<f32>> {
     let qp = b.bf16(n as u32, (heads * rope) as u32, &qpe);
     let st = b.i32(n as u32, top_k as u32, &sel);
     let w = (heads * rank) as u32;
-    let outs: Vec<_> = (0..4).map(|_| b.zeros(Dtype::Bf16, n as u32, w)).collect();
+    let outs: Vec<_> = (0..6).map(|_| b.zeros(Dtype::Bf16, n as u32, w)).collect();
     let (h, r) = (heads as u32, rank as u32);
     if !b
         .run(|ctx| {
@@ -212,7 +216,11 @@ fn mla_attention_case(maps: (PageMap, PageMap)) -> Vec<Vec<f32>> {
             let c = call::attention_prefill_selected(qr, qp, st, pt, rt, h, r, scale, outs[2]);
             mla::flash(ctx, c, kv)?;
             let c = call::attention_decode_selected(qt, qp, st, pt, rt, h, r, scale, outs[3]);
-            mla::flash(ctx, c, kv)
+            mla::flash(ctx, c, kv)?;
+            let c = call::attention_prefill(qr, qp, pt, rt, h, r, scale, outs[4]);
+            mla::flash(ctx, c.within(Some(WINDOW)), kv)?;
+            let c = call::attention_decode(qt, qp, pt, rt, h, r, scale, outs[5]);
+            mla::flash(ctx, c.within(Some(WINDOW)), kv)
         })
         .unwrap()
     {
@@ -231,13 +239,16 @@ fn mla_attention_case(maps: (PageMap, PageMap)) -> Vec<Vec<f32>> {
             .collect()
     };
     let live = n - 1;
-    for (i, which) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+    let windowed = |r: usize| dense(r).split_off((rows[r].1 + 1 - WINDOW as i32).max(0) as usize);
+    for (i, which) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2), (5, 2)] {
         let mut want = Vec::new();
         for r in 0..n {
             let keys = if r >= live {
                 Vec::new()
             } else if which == 0 {
                 dense(r)
+            } else if which == 2 {
+                windowed(r)
             } else {
                 chosen(r)
             };

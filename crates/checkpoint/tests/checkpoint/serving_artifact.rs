@@ -138,6 +138,78 @@ fn serving_artifact_every_case() {
     every_plane_reads_back_as_the_bytes_that_were_written();
     a_flipped_byte_is_named_by_its_object_and_its_block();
     a_chunked_mount_is_verified_across_its_seams();
+    a_walk_checks_what_it_reads();
+}
+
+/// A walk reads planes in any order and refuses a block that is not the one
+/// its artifact states; one it reads part of it does not check.
+fn a_walk_checks_what_it_reads() {
+    use checkpoint::contract::{Expr, ModelContract, TensorContract};
+    // Planes of many windows of a browser's mount, each of many blocks.
+    let window = ztensor::memfs::LAZY_WINDOW;
+    let fixture = Fixture::sized("walk", 4096, 4 * window);
+    let bank = "layer.0.expert_down_bank";
+    let scales = format!("{bank}.scales");
+    let walk = |path: &Path, names: &[&str]| {
+        let metadata = checkpoint::file::zt::parse(path).unwrap();
+        let read = |name: &&str| {
+            let plane = metadata.tensor_by_name(name).unwrap();
+            let (shape, encoding) = (plane.shape.clone(), plane.encoding.clone());
+            TensorContract::new(*name, Expr::Src((*name).to_string()), shape, encoding)
+        };
+        let contract = ModelContract {
+            alignment: 256,
+            tensors: names.iter().map(read).collect(),
+            ..ModelContract::default()
+        };
+        let target = checkpoint::plan::StorageTarget::default();
+        let plan = checkpoint::plan::compile_streaming(&metadata, &contract, target).unwrap();
+        let mut sink = checkpoint::executor::sink::MemorySink::default();
+        checkpoint::executor::Execution::new(&plan, path.parent().unwrap())
+            .streaming()
+            .sink(&mut sink)
+            .run()
+            .map(|_| sink.tensors)
+    };
+    let fake = Path::new("/nowhere/on/this/machine/walk.zt");
+    let mount = || {
+        let file = std::fs::File::open(&fixture.path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let fetch = move |at: u64, into: &mut [u8]| {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = &file;
+            file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+            file.read_exact(into).map_err(|e| e.to_string())
+        };
+        ztensor::memfs::mount_lazy(fake, len, Box::new(fetch));
+        len
+    };
+    for names in [["embed", bank, &scales], [&scales, bank, "embed"]] {
+        let read = walk(&fixture.path, &names).unwrap();
+        assert!(read["embed"] == fixture.embed && read[bank] == fixture.codes);
+        assert_eq!(read[&scales], fixture.scales);
+        // A browser's mount, which lets a window go once others are read: it
+        // is asked for each byte about once, and for a run of them at a time.
+        let len = mount();
+        assert!(walk(fake, &names).unwrap() == read);
+        let asked = ztensor::memfs::lazy_stats(fake).unwrap();
+        assert!(asked.bytes < len + 4 * window, "{asked:?} of {len}");
+        assert!(asked.requests < len / window / 2, "{asked:?} of {len}");
+    }
+    // In the block the codes end and the scales begin in.
+    flip(&fixture.path, bank, 8 * window + 5);
+    mount();
+    walk(&fixture.path, &["embed", bank]).unwrap();
+    for names in [[bank, &scales], [&scales, bank]] {
+        for path in [&fixture.path, fake] {
+            let why = walk(path, &names).unwrap_err().to_string();
+            assert!(
+                why.contains(&format!("block {} of {bank:?}", 8 * window / BLOCK)),
+                "{why}"
+            );
+        }
+    }
+    ztensor::memfs::unmount(fake);
 }
 
 fn a_chunked_mount_is_verified_across_its_seams() {
@@ -238,6 +310,35 @@ fn a_flipped_byte_is_named_by_its_object_and_its_block() {
         "{why}"
     );
     assert!(why.contains("xxh3"), "{why}");
+
+    // A load that reads the block whole is refused; one that takes a part of
+    // it, or none, is not.
+    let reads = |from: u64, upto: u64| {
+        let at = artifact.manifest().objects["layer.0.expert_down_bank"]
+            .blob
+            .offset;
+        artifact.verify_reads(&serve::Reads::of(
+            std::iter::once(at + from..at + upto).collect(),
+        ))
+    };
+    let refused = reads(0, blob).unwrap_err().to_string();
+    assert_eq!(refused, why);
+    assert_eq!(reads(0, BLOCK + 8192).unwrap(), 1);
+    assert_eq!(reads(0, BLOCK).unwrap(), 0);
+
+    // A row a fire reads for want of a slot checks the block it lies in; a
+    // cut through the rows checks none it takes a part of.
+    let bank = artifact.manifest().objects["layer.0.expert_down_bank"]
+        .blob
+        .offset;
+    let served = Artifact::open(&fixture.path).unwrap();
+    let mut first = serve::FirstReads::of(std::sync::Arc::new(served), 0);
+    let mut missed = |piece| first.missed(std::iter::once(piece));
+    let row = serve::Piece::rows(bank + BLOCK + 512, 16);
+    missed(serve::Piece::rows(bank + 512, 16)).unwrap();
+    missed(serve::Piece { cut: true, ..row }).unwrap();
+    let refused = missed(row).unwrap_err();
+    assert!(refused.contains(&why), "{refused}");
 
     artifact.verify(&["layer.0.norm", "embed"]).unwrap();
     assert_eq!(

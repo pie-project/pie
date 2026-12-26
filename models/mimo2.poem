@@ -15,7 +15,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "published", "sized")
 
 # MiMo's byte-level BPE over NFC text (Qwen 2's vocabulary): 151643
 # merges' tokens and 32 added tokens after them, V2.6's audio and video
@@ -125,6 +125,7 @@ def mimo2(c):
         # Over the release's FP8 and its MXFP4 experts, e4m3 activations, as its
         # config states (`activation_scheme: dynamic`).
         acts = [dtype.e4m3g128a8, dtype.mxfp4a8],
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -181,12 +182,16 @@ SIZES = {
     ),
 }
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"top_p": 0.95}
+
 def config(size = "flash", layers = None, experts = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("MiMo-V2.6", SIZES, size, layers = layers, overrides = overrides, **fields)
+    return sized("MiMo-V2.6", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING, **fields)
 
 def model(size = "flash", layers = None, experts = None, **overrides):
     """MiMo-V2.6 of the size `size` names (`SIZES`), `layers` deep and

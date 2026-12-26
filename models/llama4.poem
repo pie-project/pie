@@ -327,11 +327,15 @@ SIZES = {
     ),
 }
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"temperature": 0.6, "top_p": 0.9}
+
 def config(size = "scout", experts = None, layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Llama 4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "llama4")
+    c = sized("Llama 4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "llama4")
     if experts != None:
         if experts < 1 or experts > c.experts:
             fail("Llama 4 `{}` routes {} experts: a cut keeps 1 to {}, not {}".format(size, c.experts, c.experts, experts))

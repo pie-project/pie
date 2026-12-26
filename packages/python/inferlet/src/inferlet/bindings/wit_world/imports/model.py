@@ -161,6 +161,11 @@ def max_pass_rows() -> int:
     The most rows one pass may bind, across all its lanes. Static.
     """
     raise NotImplementedError
+def max_pass_clips() -> int:
+    """
+    The voxel clips one fire binds, 0 for no bound.
+    """
+    raise NotImplementedError
 def max_picture_blocks() -> int:
     """
     The most blocks (one token each) one picture's run may carry: the

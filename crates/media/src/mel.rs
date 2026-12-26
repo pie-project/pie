@@ -33,6 +33,8 @@ pub struct Spec {
     pub edge: Edge,
     /// How the bands' power becomes the log-mel.
     pub scale: Scale,
+    /// The clip's last frames left out, before `scale` finds its peak.
+    pub trim: usize,
 }
 
 /// What a frame reads past a clip's edges.
@@ -42,6 +44,9 @@ pub enum Edge {
     Reflect,
     /// Silence.
     Zeros,
+    /// Nothing: every frame lies within the clip (`torch.stft(center=False)`),
+    /// the first from its first sample.
+    Within,
 }
 
 /// How a band's power becomes its log-mel.
@@ -49,6 +54,9 @@ pub enum Edge {
 pub enum Scale {
     /// `log10`, floored 8 below the clip's peak, mapped by `(x + 4) / 4`.
     Peak,
+    /// `log10`, floored at this value whatever the clip, mapped by
+    /// `(x + 4) / 4`: a stream's frames do not wait for its peak.
+    Floored(f32),
     /// `ln(x + 2^-24)`.
     Ln,
     /// `ln(x + 2^-24)`, then each band normalized over the clip's frames.
@@ -235,7 +243,8 @@ fn transform(
 }
 
 /// The log-mel of `samples`, at `spec.rate`, `[mels][frames]` row-major,
-/// and the frame count: one a `hop`.
+/// and the frame count: one a `hop`, or as many as lie within the clip
+/// ([`Edge::Within`]), less `spec.trim`.
 #[must_use]
 pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
     let Spec {
@@ -246,7 +255,13 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
         ..
     } = spec;
     let n = samples.len();
-    let frames = n / hop;
+    let within = spec.edge == Edge::Within;
+    let whole = if within {
+        n.checked_sub(n_fft).map_or(0, |rest| rest / hop + 1)
+    } else {
+        n / hop
+    };
+    let frames = whole.saturating_sub(spec.trim);
     if frames == 0 {
         return (Vec::new(), 0);
     }
@@ -287,14 +302,14 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
             (lo, hi.max(lo))
         })
         .collect();
-    let half = (n_fft / 2) as isize;
+    let half = if within { 0 } else { (n_fft / 2) as isize };
     // Centred frames (`torch.stft(center=True)`): past the edges, the clip
     // reflected or silence.
     let last = n as isize - 1;
     let at = |i: isize| -> f64 {
         let j = match spec.edge {
             _ if (0..=last).contains(&i) => i,
-            Edge::Zeros => return 0.0,
+            Edge::Zeros | Edge::Within => return 0.0,
             Edge::Reflect if i < 0 => -i,
             Edge::Reflect => 2 * last - i,
         };
@@ -325,7 +340,7 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
                 .map(|(f, p)| f * p)
                 .sum();
             out[m * frames + t] = match spec.scale {
-                Scale::Peak => e.max(1e-10).log10() as f32,
+                Scale::Peak | Scale::Floored(_) => e.max(1e-10).log10() as f32,
                 Scale::Ln | Scale::Normalized(_) => (e + 2f64.powi(-24)).ln() as f32,
             };
         }
@@ -336,6 +351,11 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
             let peak = out.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             for v in &mut out {
                 *v = (v.max(peak - 8.0) + 4.0) / 4.0;
+            }
+        }
+        Scale::Floored(floor) => {
+            for v in &mut out {
+                *v = (v.max(floor) + 4.0) / 4.0;
             }
         }
         Scale::Normalized(norm) => normalize_bands(&mut out, frames, norm),
@@ -358,6 +378,7 @@ mod tests {
         preemphasis: None,
         edge: Edge::Reflect,
         scale: Scale::Peak,
+        trim: 0,
     };
 
     #[test]
@@ -367,6 +388,26 @@ mod tests {
         a_normalized_band_has_zero_mean_and_unit_deviation();
         a_nemo_log_mel_is_the_parakeet_extractors();
         a_clip_of_samples_is_normalized_as_wav2vec2s_extractor();
+    }
+
+    /// A stream's frames, each within the samples at hand and floored at one
+    /// value, are the whole clip's wherever the stream is cut.
+    #[test]
+    fn a_frame_within_the_clip_is_the_same_in_a_piece_of_it() {
+        let spec = Spec {
+            edge: Edge::Within,
+            scale: Scale::Floored(-6.5),
+            ..WHISPER
+        };
+        let clip: Vec<f32> = (0..16_240).map(|i| (i as f32 * 0.3).sin() * 0.5).collect();
+        let (whole, frames) = log_mel(&clip, spec);
+        assert_eq!(frames, 100);
+        let (piece, held) = log_mel(&clip[32 * 160..64 * 160 + 240], spec);
+        assert_eq!(held, 32);
+        for m in 0..spec.mels {
+            assert_eq!(piece[m * held..][..held], whole[m * frames + 32..][..held]);
+        }
+        assert_eq!(log_mel(&clip[..16_000], Spec { trim: 1, ..spec }).1, 97);
     }
 
     /// Two frames' powers, by the sum that defines them, over a power of

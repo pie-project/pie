@@ -27,7 +27,7 @@ async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
-    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load).await?;
     let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
@@ -117,7 +117,7 @@ impl Hold for Framed {
     fn mask(&self) -> Vec<u32> {
         match (&self.matcher, self.frame.need()) {
             (Some(matcher), _) => matcher.mask(),
-            (None, Need::Tokens(allowed)) => only(&allowed, self.words),
+            (None, Need::Tokens(allowed)) => compat::guide::only(&allowed, self.words),
             (None, _) => Vec::new(),
         }
     }
@@ -147,22 +147,13 @@ impl Hold for Framed {
     }
 }
 
-/// A packed bitmask of `words` words that allows `ids` alone.
-fn only(ids: &[u32], words: usize) -> Vec<u32> {
-    let mut mask = vec![0; words];
-    for &id in ids {
-        mask[id as usize / 32] |= 1 << (id % 32);
-    }
-    mask
-}
-
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     use compat::guide::Format as Answer;
     let stops = model.stops.as_slice();
     let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
     let framed = |kind, grammars| {
-        let frame = Framing::new(model.marks, kind, model.format.cues());
+        let frame = Framing::new(model.marks, kind, model.format.cue(req));
         Framed::new(frame, grammars, model.marks.end).map(|framed| Some(Guide::by(framed)))
     };
     if let Some(forced) = compat::guide::forced(req)? {
@@ -221,7 +212,7 @@ impl Model {
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let callable = !req.callable_tools().is_empty();
         let bytes = |token| inferlet::model::token_bytes(&[token]).concat();
-        let demux = Demux::new(self.marks, bytes, callable, raw);
+        let demux = Demux::new(self.marks, bytes, self.format.cue(req), callable, raw);
         Ok(Opened {
             prompt,
             guide,
@@ -234,6 +225,7 @@ impl Model {
 mod tests {
     use super::*;
     use crate::demux::tests::{MARKS, bytes, tokens};
+    use crate::template::Cue;
     use compat::{ChatStream, sse_content, sse_reasoning};
     use inferlet::demux::Event;
     use serde_json::json;
@@ -249,7 +241,13 @@ mod tests {
     /// A reply over `answer`, whole: its content, reasoning and calls.
     fn reply(answer: &[u32]) -> compat::turn::Answer {
         let req = request(false);
-        let read = |host: &Host| Named::new(Demux::new(MARKS, bytes, true, false), host, &req);
+        let read = |host: &Host| {
+            Named::new(
+                Demux::new(MARKS, bytes, Cue::Nothing, true, false),
+                host,
+                &req,
+            )
+        };
         compat::turn::answer(&req, read, answer.iter().copied(), None)
     }
 
@@ -263,7 +261,7 @@ mod tests {
             prefix_tokens: 0,
         };
         let mut stream = ChatStream::new(&ChatProtocol::OpenAiChat, &req, &host);
-        let mut demux = Demux::new(MARKS, bytes, true, false);
+        let mut demux = Demux::new(MARKS, bytes, Cue::Nothing, true, false);
         let mut frames = String::new();
         for &token in answer {
             for event in demux.feed(token) {
@@ -324,6 +322,6 @@ mod tests {
 
     #[test]
     fn a_mask_of_tokens_allows_them_alone() {
-        assert_eq!(only(&[1, 33, 34], 2), [2, 6]);
+        assert_eq!(compat::guide::only(&[1, 33, 34], 2), [2, 6]);
     }
 }

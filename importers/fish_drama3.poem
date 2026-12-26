@@ -11,6 +11,7 @@
 
 load("../models/fish_drama3.poem", "config")
 load("./lib/codec.poem", "dequantized", "kept", "land", "notes_leaf", "read_bank", "read_expr", "read_tensor", "told")
+load("./lib/rope.poem", "computes")
 load("./lib/snake_codec.poem", "cast_to", "factor", "read_dac_decoder", "read_upsampler", "scaled")
 load("./lib/vocoder.poem", "weight_norm_legs", "weight_normed")
 
@@ -158,10 +159,12 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = computes(c.theta, c.eps)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and has("audio_decoder_mtp_shared.layers.0.enorm.weight"),
             extra = lambda b, s: read_release(b, s, c),
         ),

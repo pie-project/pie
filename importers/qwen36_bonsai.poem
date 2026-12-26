@@ -215,8 +215,8 @@ def checkpoints(b, s, m):
     gguf = checkpoint(
         "gguf",
         told = told,
-        recognizes = lambda ckpt: attribute_value(SIGN_VALUES_KEY) != None and
-                                  (attribute_value(SIGN_MODE_KEY) == "explicit-post") == c.signs_after,
+        recognizes = lambda ckpt: attribute_value(SIGN_VALUES_KEY) != None,
+        states = {SIGN_MODE_KEY: "explicit-post" if c.signs_after else wording(lacks = ["explicit-post"])},
         extra = lambda b, s: read_gguf(b, s, c),
     )
     if c.signs_after:

@@ -533,7 +533,23 @@ impl<B: GpuApi> ExpertCaches<B> {
                 }
             }
         }
-        self.fill(device, pools, host, planes, &mut fills)?;
+        let mut pieces = Vec::new();
+        for &(_, cache, atom) in &fills {
+            let shape = &self.caches[cache].shape;
+            let layer = shape.layers.iter().rfind(|l| l.first <= atom);
+            for (layer, plane) in layer
+                .iter()
+                .flat_map(|l| l.planes.iter().map(move |p| (l, p)))
+            {
+                if let Some(plane) = planes.get(&plane.param) {
+                    let expert = u64::from(atom - layer.first);
+                    plane.locate(expert..expert + 1, &mut pieces)?;
+                }
+            }
+        }
+        host.map().first_read(&pieces, || {
+            self.fill(device, pools, host, planes, &mut fills)
+        })?;
         let filled = fills.len();
         for (cache, named) in self.caches.iter_mut().zip(named) {
             cache.slots = named;
@@ -747,6 +763,7 @@ impl<B: GpuApi> ExpertCaches<B> {
         at: (u32, u32),
         read: &std::cell::RefCell<Staged<B>>,
         pool: crate::kernels_slang::Segments,
+        stages: bool,
     ) -> Result<Option<ExpertTable>> {
         let Some(lead) = planes.iter().flatten().next() else {
             return Ok(None);
@@ -782,7 +799,7 @@ impl<B: GpuApi> ExpertCaches<B> {
         if missing {
             let key: StageKey = (routes.buf, routes.rows, routes.width, c, l, at.0, at.1);
             if read.borrow().last != Some(key) {
-                let cut = self.stage(handles, host, host_planes, (c, l), routes)?;
+                let cut = self.stage(handles, host, host_planes, (c, l), routes, stages)?;
                 let mut read = read.borrow_mut();
                 read.last = Some(key);
                 read.cuts.push(cut);
@@ -826,8 +843,16 @@ impl<B: GpuApi> ExpertCaches<B> {
         host_planes: &BTreeMap<usize, &HostPlane>,
         at: (usize, usize),
         routes: Tensor,
+        stages: bool,
     ) -> Result<Cut<B>> {
-        B::with_frame(B::Frame::flush_settled)
+        // A walk that runs nothing cuts the segment alone: neither waits for
+        // the device nor stages, the step its replay repeats.
+        let cut_only: fn(&B::Frame) -> Result<()> = if stages {
+            B::Frame::flush_settled
+        } else {
+            B::Frame::flush
+        };
+        B::with_frame(cut_only)
             .ok_or_else(|| Fault::Residency("no frame is recording on this thread".into()))??;
         let binding = handles.get(routes.buf).ok_or_else(|| Fault::Unbound {
             what: format!("handle {}, the routes of a staged layer", routes.buf),
@@ -838,8 +863,21 @@ impl<B: GpuApi> ExpertCaches<B> {
             routes: binding.clone(),
             bytes: u64::from(routes.rows) * u64::from(routes.width) * 4,
         };
+        // Where the step reads is the frame's as its commands are, so a
+        // recording of it serves every fire that stages there; the bytes it
+        // reads are the fire's, kept with its fill.
+        let what = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let buffer = crate::backend::Buffer::slab_id(binding.buffer());
+            (cut.cache, cut.layer, buffer, binding.offset()).hash(&mut h);
+            h.finish()
+        };
+        B::with_frame(|frame| frame.note_stage(what));
         drop(binding);
-        self.stage_cut(host, host_planes, &cut)?;
+        if stages {
+            self.stage_cut(host, host_planes, &cut)?;
+        }
         Ok(cut)
     }
 
@@ -886,6 +924,15 @@ impl<B: GpuApi> ExpertCaches<B> {
                 have: u64::from(cache.shape.seats),
             });
         }
+        let mut pieces = Vec::new();
+        for plane in &layer.planes {
+            if let Some(plane) = host_planes.get(&plane.param) {
+                for &e in seated.keys() {
+                    plane.locate(u64::from(e)..u64::from(e) + 1, &mut pieces)?;
+                }
+            }
+        }
+        host.map().missed(&pieces)?;
         let mut image = vec![0u8; usize::try_from(cache.shape.slot_bytes).unwrap_or(0)];
         let mut entries = vec![0xffu8; layer.experts as usize * 4];
         for (&e, &seat) in &seated {

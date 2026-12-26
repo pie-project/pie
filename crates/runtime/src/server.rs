@@ -1,6 +1,8 @@
+pub mod body;
 mod data_transfer;
 mod handler;
 pub(crate) mod inbox;
+pub mod unsent;
 
 pub use data_transfer::InFlightUpload;
 
@@ -333,14 +335,9 @@ impl Session {
                 process::detach(process_id);
             }
         }
-        let serving: Vec<ProcessId> = self
-            .serving
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, process_id)| process_id)
-            .collect();
-        for process_id in serving {
+        let serving: Vec<(u32, ProcessId)> = self.serving.lock().unwrap().drain().collect();
+        for (corr_id, process_id) in serving {
+            unsent::forget(self.id, corr_id);
             process::terminate(process_id, Err("client disconnected".to_string()));
         }
 
@@ -387,6 +384,7 @@ impl ServiceHandler for Session {
             }
             SessionMessage::Forget(corr_id) => {
                 let served = self.serving.lock().unwrap().remove(&corr_id);
+                unsent::forget(self.id, corr_id);
                 if let Some(process_id) = served {
                     process::terminate(process_id, Err("the request was cancelled".to_string()));
                 }

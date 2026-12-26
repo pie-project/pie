@@ -37,7 +37,7 @@ cuda = ["backend-cuda", "backend-cuda/cuda", "dep:media", "media/nvenc"]
 rocm = ["backend-cuda", "backend-cuda/rocm"]
 # backend-cuda is built in, under `cuda` or `rocm`.
 backend-cuda = ["dep:backend-cuda"]
-metal = ["dep:backend-metal"]
+metal = ["dep:backend-metal", "dep:media"]
 vulkan = ["dep:backend-vulkan", "backend-vulkan/vulkan"]
 wgpu = ["dep:backend-wgpu", "backend-wgpu/wgpu"]
 xla = ["dep:backend-xla"]

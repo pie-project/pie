@@ -657,6 +657,7 @@ mod tests {
                 name: format!("in{}", self.inputs - 1),
                 rows: None,
                 lanes: None,
+                default: None,
                 grid: None,
             });
             self.value(Def::Input(which))

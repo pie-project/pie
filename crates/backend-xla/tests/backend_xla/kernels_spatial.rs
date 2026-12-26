@@ -3,6 +3,7 @@
 //! of different boxes and trailing rows no lane covers.
 
 use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::lower::stablehlo::attn;
 use backend_xla::lower::stablehlo::conv::{self, Conv3d};
 use poem_ir::PadMode;
 
@@ -70,7 +71,8 @@ fn conv_ref(
     y_clips: &[Clip],
     y_rows: usize,
 ) -> Vec<f32> {
-    let [kt, kh, kw] = conv.k.map(|v| v as i32);
+    let [kt, kh, kw] = conv.held().map(|v| v as i32);
+    let [dt, dh, dw] = conv.dilation.map(|v| v as i32);
     let [st, sh, sw] = conv.stride.map(|v| v as i32);
     let [pt, ph, pw] = conv.pad.map(|v| v as i32);
     let [replicate, rep_h, rep_w] = conv.pad_mode.map(|m| m == PadMode::Replicate);
@@ -87,12 +89,12 @@ fn conv_ref(
             let mut acc = 0.0f64;
             for tap in 0..taps as i32 {
                 let (it, ih, iw) = (tap / (kh * kw), (tap / kw) % kh, tap % kw);
-                let (hi, wi) = (oh * sh - ph + ih, ow * sw - pw + iw);
+                let (hi, wi) = (oh * sh - ph + ih * dh, ow * sw - pw + iw * dw);
                 if (!rep_h && (hi < 0 || hi >= ig[1])) || (!rep_w && (wi < 0 || wi >= ig[2])) {
                     continue;
                 }
                 let (hi, wi) = (hi.clamp(0, ig[1] - 1), wi.clamp(0, ig[2] - 1));
-                let mut ti = ot * st - pt + it;
+                let mut ti = ot * st - pt + it * dt;
                 let mut row: Option<&[f32]> = None;
                 if ti < 0 {
                     if let (true, Some(cache)) = (conv.causal_t, cache) {
@@ -114,6 +116,10 @@ fn conv_ref(
                     let r = ravel(ig, ti, hi, wi) as usize;
                     &x[r * c_in..(r + 1) * c_in]
                 });
+                if conv.depthwise {
+                    acc += f64::from(row[n]) * f64::from(w[n * taps + tap as usize]);
+                    continue;
+                }
                 for c in 0..c_in {
                     acc +=
                         f64::from(row[c]) * f64::from(w[n * taps * c_in + tap as usize * c_in + c]);
@@ -125,46 +131,10 @@ fn conv_ref(
     y
 }
 
-#[test]
-fn conv3d_answers_by_gather_and_by_convolution() {
+/// `cases` over two clips, by gather and by convolution, against the host's.
+fn conv3d_answers(cases: &[Conv3d], c_in: usize, c_out: usize) {
     let clips: Vec<Clip> = vec![[3, 4, 5, 0], [2, 3, 2, 60]];
     let rows = 76u32;
-    let (c_in, c_out) = (8usize, 12usize);
-    let cases = [
-        Conv3d {
-            k: [3, 3, 3],
-            stride: [1, 2, 2],
-            pad: [1, 1, 1],
-            pad_back: [1, 1, 1],
-            causal_t: false,
-            pad_mode: [PadMode::Zero; 3],
-        },
-        Conv3d {
-            k: [3, 3, 3],
-            stride: [1, 1, 1],
-            pad: [2, 1, 1],
-            pad_back: [2, 1, 1],
-            causal_t: true,
-            pad_mode: [PadMode::Replicate, PadMode::Zero, PadMode::Zero],
-        },
-        // HunyuanVideo's causal downsample: every axis replicates.
-        Conv3d {
-            k: [3, 3, 3],
-            stride: [2, 2, 2],
-            pad: [2, 1, 1],
-            pad_back: [0, 1, 1],
-            causal_t: true,
-            pad_mode: [PadMode::Replicate; 3],
-        },
-        Conv3d {
-            k: [3, 1, 3],
-            stride: [2, 1, 1],
-            pad: [1, 0, 1],
-            pad_back: [1, 0, 1],
-            causal_t: false,
-            pad_mode: [PadMode::Replicate, PadMode::Zero, PadMode::Replicate],
-        },
-    ];
     let x = data(rows as usize * c_in, 1);
     let bias = data(c_out, 3);
     let cache_rows = 2 * (20 + 6);
@@ -177,14 +147,15 @@ fn conv3d_answers_by_gather_and_by_convolution() {
     let mut runs = Vec::new();
     for (i, conv) in cases.iter().enumerate() {
         let taps = conv.taps() as usize;
-        let w = data(c_out * taps * c_in, 10 + i as u32)
+        let read = if conv.depthwise { 1 } else { c_in };
+        let w = data(c_out * taps * read, 10 + i as u32)
             .iter()
             .map(|v| round_bf16(v * 0.2))
             .collect::<Vec<_>>();
         let y_clips = conv_boxes(conv, &clips);
         let last = y_clips.last().unwrap();
         let y_rows = (last[3] + last[0] * last[1] * last[2] + 3) as usize;
-        let wt = b.bf16(c_out as u32, (taps * c_in) as u32, &w);
+        let wt = b.bf16(c_out as u32, (taps * read) as u32, &w);
         let yg = b.i32(2, 4, &flat(&y_clips));
         let y = b.bf16(y_rows as u32, c_out as u32, &vec![7.0; y_rows * c_out]);
         let yb = b.bf16(y_rows as u32, c_out as u32, &vec![7.0; y_rows * c_out]);
@@ -260,5 +231,467 @@ fn conv3d_answers_by_gather_and_by_convolution() {
         eprintln!("case {i}");
         assert_close(&b.read_f32(*y), want, 2e-2, 1e-2);
         assert_close(&b.read_f32(*yb), want, 2e-2, 1e-2);
+    }
+}
+
+#[test]
+fn conv3d_answers_by_gather_and_by_convolution() {
+    let cases = [
+        Conv3d {
+            k: [3, 3, 3],
+            stride: [1, 2, 2],
+            pad: [1, 1, 1],
+            pad_back: [1, 1, 1],
+            causal_t: false,
+            pad_mode: [PadMode::Zero; 3],
+            dilation: [1; 3],
+            depthwise: false,
+        },
+        Conv3d {
+            k: [3, 3, 3],
+            stride: [1, 1, 1],
+            pad: [2, 1, 1],
+            pad_back: [2, 1, 1],
+            causal_t: true,
+            pad_mode: [PadMode::Replicate, PadMode::Zero, PadMode::Zero],
+            dilation: [1; 3],
+            depthwise: false,
+        },
+        // HunyuanVideo's causal downsample: every axis replicates.
+        Conv3d {
+            k: [3, 3, 3],
+            stride: [2, 2, 2],
+            pad: [2, 1, 1],
+            pad_back: [0, 1, 1],
+            causal_t: true,
+            pad_mode: [PadMode::Replicate; 3],
+            dilation: [1; 3],
+            depthwise: false,
+        },
+        Conv3d {
+            k: [3, 1, 3],
+            stride: [2, 1, 1],
+            pad: [1, 0, 1],
+            pad_back: [1, 0, 1],
+            causal_t: false,
+            pad_mode: [PadMode::Replicate, PadMode::Zero, PadMode::Replicate],
+            dilation: [1; 3],
+            depthwise: false,
+        },
+    ];
+    conv3d_answers(&cases, 8, 12);
+}
+
+/// Taps set apart, dense and a channel alone, `k` the extent they span: in a
+/// clip's frames behind a cache, and over an edge that repeats.
+#[test]
+fn a_conv_spreads_its_taps_and_convolves_a_channel_alone() {
+    let cases = [
+        Conv3d {
+            k: [3, 5, 3],
+            stride: [1, 1, 1],
+            pad: [1, 2, 1],
+            pad_back: [1, 2, 1],
+            causal_t: false,
+            pad_mode: [PadMode::Zero; 3],
+            dilation: [2, 2, 1],
+            depthwise: false,
+        },
+        Conv3d {
+            k: [3, 1, 5],
+            stride: [1, 1, 2],
+            pad: [2, 0, 2],
+            pad_back: [0, 0, 2],
+            causal_t: true,
+            pad_mode: [PadMode::Zero, PadMode::Zero, PadMode::Replicate],
+            dilation: [2, 1, 4],
+            depthwise: true,
+        },
+        Conv3d {
+            k: [1, 3, 3],
+            stride: [1, 2, 1],
+            pad: [0, 1, 1],
+            pad_back: [0, 1, 1],
+            causal_t: false,
+            pad_mode: [PadMode::Zero; 3],
+            dilation: [1; 3],
+            depthwise: true,
+        },
+    ];
+    conv3d_answers(&cases, 12, 12);
+}
+
+/// Torch's `conv3d` over `F.pad(x, (2, 1, 1, 2, 1, 1), mode="reflect")` of a
+/// `3x4x3` clip, taps `3x3x3`, one output channel (backend-cpu's
+/// `a_reflect_padded_conv_answers_what_torch_answers`, the same numbers).
+const REFLECT_EVERY: [f32; 60] = [
+    -33.0, 18.0, -2.0, 17.0, -18.0, 13.0, -7.0, 12.0, -8.0, -2.0, 3.0, 7.0, 7.0, -7.0, -2.0, 2.0,
+    -8.0, -2.0, 3.0, 7.0, -13.0, 13.0, -7.0, 7.0, -13.0, 8.0, -2.0, 7.0, -8.0, 3.0, -2.0, 7.0,
+    -8.0, -2.0, 3.0, 7.0, -8.0, 3.0, -2.0, 7.0, -13.0, 13.0, -2.0, 2.0, -13.0, 13.0, -7.0, 7.0,
+    -18.0, 8.0, -2.0, 12.0, -18.0, 8.0, -7.0, 17.0, -18.0, 8.0, -2.0, 12.0,
+];
+/// Torch's `conv3d` over `F.pad(x, (0, 1, 0, 2), mode="reflect")` of a `1x4x3`
+/// clip, taps `1x3x3`.
+const REFLECT_BACK: [f32; 8] = [1.0, 4.0, 1.0, -1.0, 6.0, -6.0, 1.0, -1.0];
+
+#[test]
+fn a_conv_reflecting_its_pads_answers_what_torch_answers_by_gather_and_by_convolution() {
+    const C_IN: usize = 2;
+    let cases = [
+        (
+            Conv3d {
+                k: [3, 3, 3],
+                stride: [1, 1, 1],
+                pad: [1, 1, 2],
+                pad_back: [1, 2, 1],
+                causal_t: false,
+                pad_mode: [PadMode::Reflect; 3],
+                dilation: [1; 3],
+                depthwise: false,
+            },
+            [3, 4, 3, 0],
+            &REFLECT_EVERY[..],
+        ),
+        (
+            Conv3d {
+                k: [1, 3, 3],
+                stride: [1, 1, 1],
+                pad: [0, 0, 0],
+                pad_back: [0, 2, 1],
+                causal_t: false,
+                pad_mode: [PadMode::Zero, PadMode::Reflect, PadMode::Reflect],
+                dilation: [1; 3],
+                depthwise: false,
+            },
+            [1, 4, 3, 0],
+            &REFLECT_BACK[..],
+        ),
+    ];
+    let mut b = Bench::new();
+    let mut runs = Vec::new();
+    for (conv, clip, want) in cases {
+        let taps = conv.taps() as usize;
+        let rows = (clip[0] * clip[1] * clip[2]) as usize;
+        let x: Vec<f32> = (0..rows * C_IN).map(|n| (n % 5) as f32 - 2.0).collect();
+        // `[C_out, taps, C_in]`, the tap of channel `i` weighing
+        // `((2i + tap) % 3) - 1`.
+        let w: Vec<f32> = (0..taps * C_IN)
+            .map(|n| ((2 * (n % C_IN) + n / C_IN) % 3) as f32 - 1.0)
+            .collect();
+        let y_clips = conv_boxes(&conv, &[clip]);
+        let y_rows = want.len() as u32;
+        let xt = b.bf16(rows as u32, C_IN as u32, &x);
+        let gt = b.i32(1, 4, &flat(&[clip]));
+        let wt = b.bf16(1, (taps * C_IN) as u32, &w);
+        let yg = b.i32(1, 4, &flat(&y_clips));
+        let y = b.bf16(y_rows, 1, &vec![7.0; want.len()]);
+        let yb = b.bf16(y_rows, 1, &vec![7.0; want.len()]);
+        runs.push((conv, clip, xt, gt, wt, yg, y, yb, y_clips, want));
+    }
+    let host = |v: &[Clip]| -> Vec<[u32; 4]> { v.iter().map(|c| c.map(|n| n as u32)).collect() };
+    if !b
+        .run(|ctx| {
+            for (conv, clip, xt, gt, wt, yg, y, yb, y_clips, _) in &runs {
+                backend_xla::lower::lower(ctx, |l| {
+                    let y_grid_v = l.read(*yg)?;
+                    let grid_v = l.read(*gt)?;
+                    let x_v = l.read(*xt)?;
+                    let cache_v = l.read_opt(None)?;
+                    let w_v = l.read(*wt)?;
+                    let bias_v = l.read_opt(None)?;
+                    let o_y = *y;
+                    let v = conv::conv3d::conv3d(
+                        l.f(),
+                        x_v,
+                        grid_v,
+                        w_v,
+                        bias_v,
+                        *conv,
+                        cache_v,
+                        o_y.landing(),
+                        y_grid_v,
+                        [0, 0],
+                    )?;
+                    l.land(o_y, v)
+                })?;
+                backend_xla::lower::lower(ctx, |l| {
+                    let w_v = l.read(*wt)?;
+                    let x_v = l.read(*xt)?;
+                    let cache_v = l.read_opt(None)?;
+                    let bias_v = l.read_opt(None)?;
+                    let o_y = *yb;
+                    let v = conv::conv3d::conv3d_boxed(
+                        l.f(),
+                        x_v,
+                        &host(&[*clip]),
+                        w_v,
+                        bias_v,
+                        *conv,
+                        cache_v,
+                        o_y.landing(),
+                        &host(y_clips),
+                    )?;
+                    l.land(o_y, v)
+                })?;
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+        .unwrap()
+    {
+        return;
+    }
+    for (i, (.., y, yb, _, want)) in runs.iter().enumerate() {
+        eprintln!("case {i}");
+        assert_close(&b.read_f32(*y), want, 2e-2, 1e-2);
+        assert_close(&b.read_f32(*yb), want, 2e-2, 1e-2);
+    }
+}
+
+/// A channel attends its group's within its clip, over each clip's own rows:
+/// the host's answer, whichever order the clips lie in and whatever the rows
+/// of none hold.
+#[test]
+fn a_channel_attends_its_group_within_its_clip() {
+    let (c, d) = (12usize, 4usize);
+    // (the last is a padding lane's, of no voxels)
+    for clips in [
+        [[1, 5, 7, 0], [2, 3, 3, 35], [0, 0, 0, 53]],
+        [[2, 3, 3, 0], [1, 5, 7, 18], [0, 0, 0, 53]],
+    ] {
+        let rows = 56usize;
+        let [q, k, v] = [11, 12, 13].map(|seed| data(rows * c, seed));
+        let mut b = Bench::new();
+        let [qt, kt, vt] = [&q, &k, &v].map(|x| b.bf16(rows as u32, c as u32, x));
+        let grid = b.i32(clips.len() as u32, 4, &flat(&clips));
+        let o = b.zeros(dtype::Dtype::Bf16, rows as u32, c as u32);
+        if !b
+            .run(|ctx| {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (qv, kv, vv) = (l.read(qt)?, l.read(kt)?, l.read(vt)?);
+                    let gv = l.read(grid)?;
+                    let y =
+                        attn::channel::attention(l.f(), qv, kv, vv, gv, d as u32, o.landing(), 0)?;
+                    l.land(o, y)
+                })
+            })
+            .unwrap()
+        {
+            return;
+        }
+        let mut want = vec![0.0f32; rows * c];
+        for clip in clips {
+            let n = (clip[0] * clip[1] * clip[2]) as usize;
+            let held = clip[3] as usize..clip[3] as usize + n;
+            for i in 0..c {
+                let group = i / d * d;
+                let scores: Vec<f64> = (0..d)
+                    .map(|j| {
+                        let dot: f64 = held
+                            .clone()
+                            .map(|r| f64::from(q[r * c + i]) * f64::from(k[r * c + group + j]))
+                            .sum();
+                        dot / (n as f64).sqrt()
+                    })
+                    .collect();
+                let sum: f64 = scores.iter().map(|s| s.exp()).sum();
+                for r in held.clone() {
+                    let mixed: f64 = (0..d)
+                        .map(|j| scores[j].exp() * f64::from(v[r * c + group + j]))
+                        .sum();
+                    want[r * c + i] = round_bf16((mixed / sum) as f32);
+                }
+            }
+        }
+        assert_close(&b.read_f32(o), &want, 1e-3, 8e-3);
+    }
+}
+
+/// Planes resized to a larger and a smaller extent, and one row to one, the
+/// corners aligned and not: the host's bilinear answer, a row of no clip zero.
+#[test]
+fn a_plane_resized_answers_the_host_s_bilinear() {
+    let clips: Vec<Clip> = vec![[2, 4, 5, 3], [1, 6, 3, 43], [1, 3, 1, 61]];
+    let sized: Vec<Clip> = vec![[2, 7, 3, 0], [1, 1, 8, 42], [1, 5, 2, 50]];
+    let (rows, y_rows, c) = (66usize, 63usize, 6usize);
+    let x = data(rows * c, 21);
+    let mut b = Bench::new();
+    let xt = b.bf16(rows as u32, c as u32, &x);
+    let (gt, yt) = (b.i32(3, 4, &flat(&clips)), b.i32(3, 4, &flat(&sized)));
+    let outs = [true, false].map(|align| {
+        let y = b.bf16(y_rows as u32, c as u32, &vec![7.0; y_rows * c]);
+        (align, y)
+    });
+    if !b
+        .run(|ctx| {
+            for (align, y) in outs {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (xv, gv, yv) = (l.read(xt)?, l.read(gt)?, l.read(yt)?);
+                    let v = conv::resample::resize_bilinear(
+                        l.f(),
+                        xv,
+                        gv,
+                        align,
+                        y.landing(),
+                        yv,
+                        [0, 0],
+                    )?;
+                    l.land(y, v)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let taps = |n_in: i32, n_out: i32, o: i32, align: bool| -> (i32, i32, f64) {
+        let (n, m, at) = (f64::from(n_in), f64::from(n_out), f64::from(o));
+        let src = match align {
+            true if n_out > 1 => at * (n - 1.0) / (m - 1.0),
+            true => 0.0,
+            false => ((at + 0.5) * n / m - 0.5).max(0.0),
+        };
+        let lo = (src as i32).min(n_in - 1);
+        (lo, (lo + 1).min(n_in - 1), src - f64::from(lo))
+    };
+    for (align, y) in outs {
+        let mut want = vec![0.0f32; y_rows * c];
+        for m in 0..y_rows as i32 {
+            let Some((l, og)) = lane_of(&sized, m) else {
+                continue;
+            };
+            let ig = clips[l];
+            let (t, h, w) = unravel(og, m - og[3]);
+            let (h0, h1, a) = taps(ig[1], og[1], h, align);
+            let (w0, w1, by) = taps(ig[2], og[2], w, align);
+            for col in 0..c {
+                let at = |h, w| f64::from(x[ravel(ig, t, h, w) as usize * c + col]);
+                let top = at(h0, w0) + (at(h0, w1) - at(h0, w0)) * by;
+                let bottom = at(h1, w0) + (at(h1, w1) - at(h1, w0)) * by;
+                want[m as usize * c + col] = round_bf16((top + (bottom - top) * a) as f32);
+            }
+        }
+        assert_close(&b.read_f32(y), &want, 1e-3, 8e-3);
+    }
+}
+
+/// Each block's largest value, a channel at a time, over a clip whose frames
+/// are padded in front and one whose are whole: values below zero stay the
+/// largest where a padded frame, or a row of no clip, holds none.
+#[test]
+fn a_block_keeps_each_channel_s_largest() {
+    let clips: Vec<Clip> = vec![[3, 4, 6, 2], [2, 2, 3, 74]];
+    let pooled: Vec<Clip> = vec![[2, 2, 2, 0], [1, 1, 1, 8]];
+    let (rows, y_rows, c) = (90usize, 11usize, 5usize);
+    let x: Vec<f32> = data(rows * c, 22).iter().map(|v| v - 3.0).collect();
+    let x: Vec<f32> = x.into_iter().map(round_bf16).collect();
+    let mut b = Bench::new();
+    let xt = b.bf16(rows as u32, c as u32, &x);
+    let (gt, yt) = (b.i32(2, 4, &flat(&clips)), b.i32(2, 4, &flat(&pooled)));
+    let y = b.bf16(y_rows as u32, c as u32, &vec![7.0; y_rows * c]);
+    let block = [2, 2, 3];
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let (xv, gv, yv) = (l.read(xt)?, l.read(gt)?, l.read(yt)?);
+                let v = conv::resample::max_down(l.f(), xv, gv, block, y.landing(), yv, [0, 0])?;
+                l.land(y, v)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let mut want = vec![0.0f32; y_rows * c];
+    for m in 0..y_rows as i32 {
+        let Some((l, og)) = lane_of(&pooled, m) else {
+            continue;
+        };
+        let ig = clips[l];
+        let (t, h, w) = unravel(og, m - og[3]);
+        let pad = (2 - ig[0] % 2) % 2;
+        for col in 0..c {
+            let held = (0..12).filter_map(|i| {
+                let at = t * 2 + i / 6 - pad;
+                (at >= 0).then(|| ravel(ig, at, h * 2 + i / 3 % 2, w * 3 + i % 3))
+            });
+            want[m as usize * c + col] = held
+                .map(|row| x[row as usize * c + col])
+                .fold(f32::NEG_INFINITY, f32::max);
+        }
+    }
+    assert_close(&b.read_f32(y), &want, 0.0, 0.0);
+}
+
+/// Two clips cut into windows, the plane padded to whole ones, and laid back:
+/// each window's rows and bound where the host writes them, the raster rows
+/// again after. An axis of 0 is one window across it.
+#[test]
+fn a_plane_cut_into_windows_is_laid_back() {
+    let clips: Vec<Clip> = vec![[2, 5, 7, 1], [1, 4, 3, 71]];
+    let (rows, c) = (86usize, 4usize);
+    let x = data(rows * c, 23);
+    let mut b = Bench::new();
+    let xt = b.bf16(rows as u32, c as u32, &x);
+    let gt = b.i32(2, 4, &flat(&clips));
+    let mut runs = Vec::new();
+    for size in [[2u32, 3u32], [0, 2]] {
+        let (mut cut, mut bounds) = (Vec::new(), vec![0i32]);
+        for clip in &clips {
+            let side = |size: u32, n: i32| if size == 0 { n } else { size as i32 };
+            let (wh, ww) = (side(size[0], clip[1]), side(size[1], clip[2]));
+            for t in 0..clip[0] {
+                for h0 in (0..clip[1]).step_by(wh as usize) {
+                    for w0 in (0..clip[2]).step_by(ww as usize) {
+                        for at in 0..wh * ww {
+                            let (h, w) = (h0 + at / ww, w0 + at % ww);
+                            let held = h < clip[1] && w < clip[2];
+                            let row = held.then(|| ravel(*clip, t, h, w) as usize * c);
+                            cut.extend((0..c).map(|col| row.map_or(0.0, |row| x[row + col])));
+                        }
+                        bounds.push((cut.len() / c) as i32);
+                    }
+                }
+            }
+        }
+        // two rows and two bounds past the last window's
+        let end = *bounds.last().unwrap();
+        cut.extend(std::iter::repeat_n(0.0, 2 * c));
+        bounds.extend([end; 2]);
+        let y = b.bf16((cut.len() / c) as u32, c as u32, &vec![7.0; cut.len()]);
+        let ends = b.i32(bounds.len() as u32, 1, &vec![7; bounds.len()]);
+        let back = b.bf16(rows as u32, c as u32, &vec![7.0; rows * c]);
+        runs.push((size, y, ends, back, cut, bounds));
+    }
+    if !b
+        .run(|ctx| {
+            for (size, y, ends, back, ..) in &runs {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (xv, gv) = (l.read(xt)?, l.read(gt)?);
+                    let (landing, bounds) = (y.landing(), ends.landing());
+                    let (v, p) = conv::windows::windows(l.f(), xv, gv, *size, landing, bounds, 0)?;
+                    l.land(*y, v)?;
+                    l.land(*ends, p)
+                })?;
+                backend_xla::lower::lower(ctx, |l| {
+                    let (yv, gv) = (l.read(*y)?, l.read(gt)?);
+                    let v = conv::windows::unwindows(l.f(), yv, gv, *size, back.landing(), 0)?;
+                    l.land(*back, v)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    for (_, y, ends, back, cut, bounds) in &runs {
+        assert_close(&b.read_f32(*y), cut, 0.0, 0.0);
+        assert_eq!(&b.read_i32(*ends), bounds);
+        let raster: Vec<f32> = (0..rows * c)
+            .map(|i| lane_of(&clips, (i / c) as i32).map_or(0.0, |_| x[i]))
+            .collect();
+        assert_close(&b.read_f32(*back), &raster, 0.0, 0.0);
     }
 }

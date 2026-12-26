@@ -14,10 +14,10 @@
 //! prompt makes. Each sample steps by its lane's velocity, under
 //! classifier-free guidance where asked, with the solver its release's
 //! scheduler states ([`model::solver`]): Euler over a flow, DPM-Solver++ 2M
-//! over a v model's sigmas ([`KDpm2m`]), or UniPC over a flow
-//! ([`UniPc`]).
+//! over a v model's sigmas ([`KDpm2m`]), UniPC over a flow ([`UniPc`]), or
+//! the midpoint rule over one, two evaluations a step.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use compat::{ApiError, images};
 use inferlet::latent::prelude::*;
@@ -184,11 +184,13 @@ impl Scalar {
         }
     }
 
+    /// `x` in every pass that binds it: a seed is each program's own, where a
+    /// value the host puts is the first's alone.
     fn constant(x: f32) -> Scalar {
-        let s = Scalar::new(false);
-        s.lane.put([x]);
-        s.row.put([x]);
-        s
+        Scalar {
+            lane: Channel::from([x]),
+            row: Channel::from_shaped([1, 1], [x]),
+        }
     }
 
     fn of(&self, axis: InputAxis) -> &Channel {
@@ -223,6 +225,10 @@ pub struct Denoise<'a> {
     pub sched: &'a SamplingSchedule,
     pub cells: u32,
     pub guidance: f32,
+    /// The guidance each expert's steps run at where the model states one
+    /// an expert (`sampling.guidance` a list, in its experts' order); empty
+    /// where every step runs at `guidance` ([`step_guidance`]).
+    pub by_expert: Vec<f32>,
     pub cfg: bool,
     pub constants: Vec<(&'static str, f32)>,
     /// Channels of `made` the loop's prologue fills with zeros (a negative
@@ -246,6 +252,9 @@ enum Tables {
     Dpm([Channel; 6], f32),
     /// `keep`, `last`, `d1`, `d2`, `now`, `px`, `pnow`, `pd1` ([`UniPc`]).
     UniPc([Channel; 8]),
+    /// `from`, the sigma each evaluation steps from, and `half`, 1 for one
+    /// half way along its step, which steps from the step's own start.
+    Midpoint([Channel; 2]),
 }
 
 impl Tables {
@@ -286,6 +295,11 @@ impl Tables {
                     .map(|v| table(v)),
                 ))
             }
+            (Solver::Midpoint, ScheduleKind::Flow) => {
+                let from: Vec<f32> = (0..sigmas.len()).map(|i| sigmas[i - i % 2]).collect();
+                let half: Vec<f32> = (0..sigmas.len()).map(|i| (i % 2) as f32).collect();
+                Ok(Tables::Midpoint([table(&from), table(&half)]))
+            }
             (solver, kind) => Err(format!(
                 "{solver:?} steps a flow; this model's schedule is {kind:?} (`schedule.kind`): \
                  its release states the solver it samples with (`sampling.solver`)"
@@ -297,7 +311,7 @@ impl Tables {
 /// One item's sample of one stream, and what its solver carries from step
 /// to step: the input the model reads of it where that is scaled (DPM's
 /// `c_in · x`), and the last corrected sample and denoised latents (UniPC's,
-/// DPM's last denoised in `last`).
+/// DPM's last denoised in `last`, and the sample a midpoint's step began at).
 #[derive(Clone, Copy)]
 struct Seeded {
     item: u32,
@@ -500,6 +514,9 @@ fn fits(
     }
 }
 
+/// A pass built, and where it says it landed, on a lane that keeps a state.
+type Built = (ForwardPass, Option<Channel>);
+
 /// A step's fires: every group in one where it fits (`pass_of(groups,
 /// None)`), else each group a fire of its own (`pass_of([g], Some(i))`),
 /// as the release runs each its own forward; the refusal `fits` answers
@@ -577,9 +594,13 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     let solver = model::solver()?;
     let start = model::start()?;
     let causal_context = model::latent()?.is_some_and(|space| space.causal_context);
-    let num_steps = d.sched.steps();
-    let mut ts = d.sched.timesteps();
+    // A two-stage solver evaluates each step at its start and its middle.
+    let stages = matches!(solver, Solver::Midpoint).then(|| d.sched.halved());
+    let sched = stages.as_ref().unwrap_or(d.sched);
+    let num_steps = sched.steps();
+    let mut ts = sched.timesteps();
     ts.push(0.0); // where the last step lands
+    let stateful = d.streams.iter().any(|s| s.decl.state);
     let per = d.streams.len() as u32;
     let variants = 1 + u32::from(d.cfg);
     if d.made.len() != (d.items * variants) as usize {
@@ -594,10 +615,10 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     // The model's grid, then each sample's stream's own where the schedule
     // reads one out for it.
     let mut grids = vec![Grid {
-        first: start.scale(d.sched.sigmas.first().copied().unwrap_or(1.0)),
-        sigmas: Channel::from(d.sched.sigmas.clone()),
+        first: start.scale(sched.sigmas.first().copied().unwrap_or(1.0)),
+        sigmas: Channel::from(sched.sigmas.clone()),
         ts: Channel::from(ts),
-        tables: Tables::of(solver, &d.sched.sigmas)?,
+        tables: Tables::of(solver, &sched.sigmas)?,
         t: None,
     }];
     let mut grid_of = vec![0usize; d.streams.len()];
@@ -605,9 +626,13 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         if stream.sample.is_none() {
             continue;
         }
-        if let Some(read) =
-            inferlet::latent::stream_schedule_sigmas(&stream.name, num_steps, d.cells).await?
+        if let Some(mut read) =
+            inferlet::latent::stream_schedule_sigmas(&stream.name, d.sched.steps(), d.cells).await?
         {
+            if stages.is_some() {
+                read.sigmas = inferlet::latent::halved(&read.sigmas);
+                read.timesteps = inferlet::latent::halved(&read.timesteps);
+            }
             let mut own_ts = read.timesteps[..num_steps as usize].to_vec();
             own_ts.push(0.0);
             grid_of[s] = grids.len();
@@ -636,6 +661,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 Tables::Euler => (None, None, None, None),
                 Tables::Dpm(..) => (state(), state(), None, None),
                 Tables::UniPc(_) => (None, state(), state(), state()),
+                Tables::Midpoint(_) => (None, state(), None, None),
             };
             Seeded {
                 item,
@@ -695,7 +721,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                     sample.x.put(x0);
                     sample.last.expect("a DPM sample's last").put(&noise * 0.0);
                 }
-                Tables::UniPc(_) => {
+                Tables::UniPc(_) | Tables::Midpoint(_) => {
                     for state in [sample.last, sample.d1, sample.d2].into_iter().flatten() {
                         state.put(&noise * 0.0);
                     }
@@ -714,12 +740,15 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             lands.put(&at(&model_ts.read(), &Tensor::constant([1u32])));
         }
     };
-    let (cfg, guidance) = (d.cfg, d.guidance);
+    let cfg = d.cfg;
     // Where one fire carries every group, a step is one pass; past it, each
     // group (a picture's conditional, its unconditional) is a pass of its
     // own, as the release runs each its own forward, its velocity kept
     // (`kept`) for the step the last pass takes.
     let groups: Vec<u32> = (0..d.items * variants).collect();
+    // (an unguided step's: each item's conditional group alone)
+    let conditional: Vec<u32> = (0..d.items).map(|item| item * variants).collect();
+    let guidance = step_guidance(d.guidance, &d.by_expert, sched, denoisers())?;
     let kept: Vec<Vec<Channel>> = (samples.iter())
         .map(|sample| {
             let (rows, ch) = sample.shape.rows_and_width();
@@ -737,7 +766,9 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 .unwrap_or_default()
         })
         .collect();
-    let epilogue_of = |part: Vec<u32>, last: bool| {
+    // (`guided`: the scale the step's velocity is guided at beside its
+    // unconditional; none where it runs its conditional alone)
+    let epilogue_of = |part: Vec<u32>, last: bool, guided: Option<f32>| {
         let (stepped, grids_ep, velocities, kept) = (
             samples.clone(),
             grids.clone(),
@@ -775,11 +806,12 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 let grid = &grids_ep[sample.grid];
                 let (rows, ch) = sample.shape.rows_and_width();
                 let v = velocity_of(n, sample, 0);
-                let v = if cfg {
-                    let uncond = velocity_of(n, sample, 1);
-                    cfg_combine(&v, &uncond, &Tensor::constant([guidance]))
-                } else {
-                    v
+                let v = match guided {
+                    Some(scale) => {
+                        let uncond = velocity_of(n, sample, 1);
+                        cfg_combine(&v, &uncond, &Tensor::constant([scale]))
+                    }
+                    None => v,
                 };
                 let sig = grid.sigmas.read();
                 let xs = reshape(sample.x.take(), [rows, ch]);
@@ -825,6 +857,14 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                         older.put(sample.shape.reshaped(denoised));
                         x1
                     }
+                    Tables::Midpoint([from, half]) => {
+                        let began = sample.last.expect("a midpoint sample's start");
+                        let last = reshape(began.take(), [rows, ch]);
+                        let start = select(gt(by(&half, &step), 0.0f32), &last, &xs);
+                        let dt = &at(&sig, &next) - &at(&from.read(), &step);
+                        began.put(sample.shape.reshaped(&start * 1.0f32));
+                        euler_step(&start, &v, &dt)
+                    }
                 };
                 sample.x.put(sample.shape.reshaped(x1));
             }
@@ -849,8 +889,9 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     let pass_of = |reading: &str,
                    first: bool,
                    part: &[u32],
-                   last: bool|
-     -> std::result::Result<(ForwardPass, (u32, u32), u32), Failed> {
+                   last: bool,
+                   guided: Option<f32>|
+     -> std::result::Result<(Built, (u32, u32), u32), Failed> {
         let pass = ForwardPass::new();
         let constant = |name: &str| constants.iter().position(|(c, _)| *c == name);
         let (mut placed, clips) = bind_part(
@@ -888,28 +929,82 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         if first {
             pass.prologue(prologue.clone());
         }
-        pass.epilogue(epilogue_of(part.to_vec(), last));
-        Ok((pass, rows, clips))
+        let step = epilogue_of(part.to_vec(), last, guided);
+        let landed = stateful.then(|| Channel::new([1], dtype::u32));
+        pass.epilogue(move || {
+            step();
+            if let Some(landed) = landed {
+                landed.put(iota(1));
+            }
+        });
+        Ok(((pass, landed), rows, clips))
     };
     let fits = fit(d.streams);
-    let parts_of = |reading: &str, first: bool| -> std::result::Result<Vec<ForwardPass>, Failed> {
-        Ok(split(&groups, &fits, |part, at| match at {
-            None => pass_of(reading, first, part, true),
-            Some(i) => pass_of(reading, first && i == 0, part, i + 1 == groups.len()),
+    // A step's passes: every group's where it is guided, else each item's
+    // conditional alone, its unconditional not run (the release's guidance
+    // at 1 runs none).
+    let parts_of = |reading: &str,
+                    first: bool,
+                    guided: Option<f32>|
+     -> std::result::Result<Vec<Built>, Failed> {
+        let groups = if guided.is_some() {
+            &groups
+        } else {
+            &conditional
+        };
+        Ok(split(groups, &fits, |part, at| match at {
+            None => pass_of(reading, first, part, true, guided),
+            Some(i) => pass_of(
+                reading,
+                first && i == 0,
+                part,
+                i + 1 == groups.len(),
+                guided,
+            ),
         })??)
     };
-    let mut passes: Vec<((String, bool), Vec<ForwardPass>)> = Vec::new();
+    // (a step's passes, by its reading, whether it is the first, and the
+    // scale it is guided at)
+    type Key = (String, bool, Option<u32>);
+    let mut passes: Vec<(Key, Vec<Built>)> = Vec::new();
+    let mut flying = VecDeque::new();
     let mut readings = Vec::with_capacity(num_steps as usize);
     for step in 0..num_steps {
-        let key = (d.sched.reading(step), step == 0);
+        let guided = guided(cfg, guidance[step as usize]);
+        let key = (sched.reading(step), step == 0, guided.map(f32::to_bits));
+        if stateful {
+            // A lane that keeps a state (a recurrence over its rows) reads
+            // each evaluation's rows from none: a pass and sets of its own,
+            // held till it lands, two in flight.
+            let parts = parts_of(&key.0, key.1, guided)?;
+            let run = if guided.is_some() {
+                &groups
+            } else {
+                &conditional
+            };
+            let lanes = run.len() * d.streams.len() / parts.len();
+            for (pass, landed) in parts {
+                let sets: Vec<WorkingSet> = (0..lanes).map(|_| WorkingSet::new()).collect();
+                pass.state(&sets.iter().collect::<Vec<_>>(), StateGeometry::default())?;
+                pass.submit(pipe)?;
+                flying.push_back((pass, landed, sets));
+                if flying.len() > 2
+                    && let Some((_pass, Some(landed), _sets)) = flying.pop_front()
+                {
+                    landed.take_host::<Vec<u32>>().await?;
+                }
+            }
+            readings.push(key.0);
+            continue;
+        }
         let i = match passes.iter().position(|(k, _)| *k == key) {
             Some(i) => i,
             None => {
-                passes.push((key.clone(), parts_of(&key.0, key.1)?));
+                passes.push((key.clone(), parts_of(&key.0, key.1, guided)?));
                 passes.len() - 1
             }
         };
-        for pass in &passes[i].1 {
+        for (pass, _) in &passes[i].1 {
             pass.submit(pipe)?;
         }
         readings.push(key.0);
@@ -924,6 +1019,55 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     })
 }
 
+/// The model's denoisers, its experts: its `denoise` reading and each
+/// `denoise_{k+1}` beside it.
+fn denoisers() -> usize {
+    model::switch("reading").map_or(1, |readings| {
+        (readings.values.iter())
+            .filter(|r| {
+                *r == "denoise"
+                    || (r.strip_prefix("denoise_"))
+                        .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .count()
+            .max(1)
+    })
+}
+
+/// The guidance each of `sched`'s steps runs at: `guidance` at every step
+/// where `by_expert` is empty, else the number of the expert the step fires
+/// (`sched`'s `experts`), one for each of the model's `denoisers`, as Wan
+/// 2.2's pipeline guides its high-noise expert's steps at `guidance_scale`
+/// and its low-noise one's at `guidance_scale_2` (diffusers v0.43.0
+/// `pipelines/wan/pipeline_wan.py`:597-604).
+pub fn step_guidance(
+    guidance: f32,
+    by_expert: &[f32],
+    sched: &SamplingSchedule,
+    denoisers: usize,
+) -> std::result::Result<Vec<f32>, String> {
+    let steps = sched.steps() as usize;
+    if by_expert.is_empty() {
+        return Ok(vec![guidance; steps]);
+    }
+    if by_expert.len() != denoisers {
+        return Err(format!(
+            "`sampling.guidance` states {} numbers, one an expert; this model's experts are {denoisers}",
+            by_expert.len()
+        ));
+    }
+    Ok((0..steps)
+        .map(|i| by_expert[sched.experts.get(i).copied().unwrap_or(0) as usize])
+        .collect())
+}
+
+/// The scale a step runs its unconditional beside its conditional at, where
+/// the loop is guided (`cfg`) and the step's own `guidance` is not 1; none
+/// where the step runs its conditional alone.
+fn guided(cfg: bool, guidance: f32) -> Option<f32> {
+    (cfg && guidance != 1.0).then_some(guidance)
+}
+
 /// The rows a lane of a denoising pass holds at most as a sequence of the
 /// deployment (`max_sequence`, its kv context): a lane reading a state
 /// (`stateful`); 0, none, for one that keeps none, which a fire and its
@@ -936,6 +1080,41 @@ fn sequence_seat(stateful: bool, max_sequence: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wan 2.2 T2V-A14B at its card's 40 steps and 4.0 / 3.0: its schedule
+    /// hands steps 0-12 to the high-noise expert (step 12's timestep, 875,
+    /// on the boundary itself) and 13-39 to the low-noise one (backend-cpu's
+    /// `wan_2_2_a14b_hands_each_step_to_diffusers_expert`), each step guided
+    /// at its own expert's number; a request's one number guides them all,
+    /// and a list not one an expert is refused naming both counts.
+    #[test]
+    fn each_step_is_guided_at_its_own_expert_s_number() {
+        let sched = SamplingSchedule {
+            sigmas: (0..=40).map(|i| 1.0 - i as f32 / 40.0).collect(),
+            train_steps: 1000,
+            timesteps: Vec::new(),
+            experts: (0..40).map(|i| u32::from(i >= 13)).collect(),
+        };
+        let per = step_guidance(5.0, &[4.0, 3.0], &sched, 2).expect("one an expert");
+        assert_eq!(per.len(), 40);
+        assert!(per[..13].iter().all(|&g| g == 4.0), "{per:?}");
+        assert!(per[13..].iter().all(|&g| g == 3.0), "{per:?}");
+        assert_eq!(step_guidance(4.5, &[], &sched, 2), Ok(vec![4.5; 40]));
+        // (an expert at 1 runs its conditional alone: [4, 1] guides steps
+        // 0-12 and runs 13-39 a pass each)
+        let per = step_guidance(5.0, &[4.0, 1.0], &sched, 2).expect("one an expert");
+        let passes: Vec<Option<f32>> = per.iter().map(|&g| guided(true, g)).collect();
+        assert!(passes[..13].iter().all(|&g| g == Some(4.0)), "{passes:?}");
+        assert!(passes[13..].iter().all(Option::is_none), "{passes:?}");
+        for wrong in [&[4.0][..], &[4.0, 3.0, 2.0]] {
+            let refused = step_guidance(5.0, wrong, &sched, 2).expect_err("not one an expert");
+            assert!(
+                refused.contains(&format!("states {} numbers", wrong.len()))
+                    && refused.contains("experts are 2"),
+                "{refused}"
+            );
+        }
+    }
 
     /// A stateless denoising lane past the kv context but within a fire
     /// passes; a lane reading a state past it is refused naming it.

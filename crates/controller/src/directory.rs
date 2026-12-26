@@ -30,10 +30,8 @@ struct Inner {
     pools: HashSet<WorkerId>,
     /// What each worker's policy published about it, by name, as JSON text.
     published: HashMap<WorkerId, HashMap<String, String>>,
-    /// The pages each worker's persistent disk tier keeps a copy of.
-    disk: HashMap<WorkerId, HashSet<Key>>,
-    /// Each worker's kv page, in tokens, and whether its disk tier is kept.
-    disk_tiers: HashMap<WorkerId, (u32, bool)>,
+    /// Each worker's kv page, in tokens.
+    page_tokens: HashMap<WorkerId, u32>,
     /// The held pages each worker keeps off the device, and where.
     off: HashMap<WorkerId, HashMap<Key, OffDevice>>,
 }
@@ -47,8 +45,6 @@ pub struct Group {
     /// The sites whose copy is not wholly on the device, and the lowest
     /// tier any of its pages is on.
     pub site_tiers: Vec<(WorkerId, OffDevice)>,
-    /// The workers whose persistent disk tier keeps every page of it.
-    pub disk_sites: Vec<WorkerId>,
 }
 
 impl Directory {
@@ -102,46 +98,6 @@ impl Directory {
         }
     }
 
-    /// The pages `worker`'s persistent disk tier gained and lost a copy of
-    /// (all of them when `full`); and its page size and whether its disk
-    /// tier is kept, when it says.
-    pub fn report_disk(
-        &self,
-        worker: WorkerId,
-        added: Vec<Key>,
-        removed: Vec<Key>,
-        full: bool,
-        tier: Option<(u32, bool)>,
-    ) {
-        let mut inner = self.inner.lock().unwrap();
-        let disk = inner.disk.entry(worker).or_default();
-        if full {
-            disk.clear();
-        }
-        for key in removed {
-            disk.remove(&key);
-        }
-        disk.extend(added);
-        if let Some(tier) = tier {
-            inner.disk_tiers.insert(worker, tier);
-        }
-    }
-
-    /// Whether `worker`'s persistent disk tier keeps every page of `keys`.
-    pub fn on_disk(&self, worker: WorkerId, keys: &[Key]) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .disk
-            .get(&worker)
-            .is_some_and(|disk| keys.iter().all(|key| disk.contains(key)))
-    }
-
-    /// `worker`'s kv page in tokens, and whether its disk tier is kept.
-    pub fn disk_tier(&self, worker: WorkerId) -> Option<(u32, bool)> {
-        self.inner.lock().unwrap().disk_tiers.get(&worker).copied()
-    }
-
     /// Everything `worker`'s policy has published, replacing what it had.
     pub fn report_published(&self, worker: WorkerId, published: Vec<(String, String)>) {
         let map = published.into_iter().collect();
@@ -177,13 +133,13 @@ impl Directory {
         if let Some(published) = report.published {
             self.report_published(worker, published);
         }
-        self.report_disk(
-            worker,
-            report.disk_added,
-            report.disk_removed,
-            report.full,
-            report.disk_tier,
-        );
+        if let Some(tokens) = report.page_tokens {
+            self.inner
+                .lock()
+                .unwrap()
+                .page_tokens
+                .insert(worker, tokens);
+        }
     }
 
     /// The directory as the gateways read it, numbered `epoch`.
@@ -198,7 +154,6 @@ impl Directory {
                         keys: group.keys.as_ref().clone(),
                         sites: group.sites,
                         site_tiers: group.site_tiers,
-                        disk_sites: group.disk_sites,
                     },
                 )
             })
@@ -233,18 +188,7 @@ impl Directory {
                     })
                     .collect(),
             ),
-            disk_tiers: sorted(inner.disk_tiers.iter().map(|(w, t)| (*w, *t)).collect()),
-            disk: sorted(
-                inner
-                    .disk
-                    .iter()
-                    .map(|(w, keys)| {
-                        let mut keys: Vec<Key> = keys.iter().copied().collect();
-                        keys.sort_unstable();
-                        (*w, keys)
-                    })
-                    .collect(),
-            ),
+            page_tokens: sorted(inner.page_tokens.iter().map(|(w, t)| (*w, *t)).collect()),
         }
     }
 
@@ -256,8 +200,7 @@ impl Directory {
         inner.links.remove(&worker);
         inner.runs.remove(&worker);
         inner.pools.remove(&worker);
-        inner.disk.remove(&worker);
-        inner.disk_tiers.remove(&worker);
+        inner.page_tokens.remove(&worker);
         inner.off.remove(&worker);
     }
 
@@ -297,14 +240,6 @@ impl Directory {
                 })
                 .collect();
             group.sites = sites;
-            let mut disk_sites: Vec<WorkerId> = inner
-                .disk
-                .iter()
-                .filter(|(_, disk)| group.keys.iter().all(|key| disk.contains(key)))
-                .map(|(worker, _)| *worker)
-                .collect();
-            disk_sites.sort_by_key(|w| w.0);
-            group.disk_sites = disk_sites;
         }
         groups
     }

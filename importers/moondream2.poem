@@ -41,6 +41,31 @@ def read_tower(b, t):
     biased(pick(t, "proj_fc1"), "model.vision.proj_mlp.fc1")
     biased(pick(t, "proj_fc2"), "model.vision.proj_mlp.fc2")
 
+def read_region(b, r):
+    """The region model `r` (None where the part is cut) from
+    `model.region.`: its frequency rows each a weight, its encoders and
+    decoders as they are."""
+    tensor = lambda w, name: read_tensor(b, w, name, part = "region")
+    expr = lambda w, name, e: read_expr(b, w, name, e, part = "region")
+
+    def biased(m, stem):
+        read_weight(b, pick(m, "w"), stem + ".weight", part = "region")
+        tensor(pick(m, "bias"), stem + ".bias")
+
+    n = "model.region."
+    coord = n + "coord_features"
+    expr(pick(r, "coord_features"), coord, lambda: flattened(coord, [shape(coord)[1]]))
+    size = n + "size_features"
+    row = lambda i: lambda: src(size).slice(0, i, 1).transmute([shape(size)[1]], stored(size))
+    for i in range(2):
+        expr(r.size_features[i] if r != None else None, size, row(i))
+    biased(pick(r, "coord_encoder"), n + "coord_encoder")
+    biased(pick(r, "coord_fc1"), n + "coord_decoder.fc1")
+    biased(pick(r, "coord_fc2"), n + "coord_decoder.fc2")
+    biased(pick(r, "size_encoder"), n + "size_encoder")
+    biased(pick(r, "size_fc1"), n + "size_decoder.fc1")
+    biased(pick(r, "size_fc2"), n + "size_decoder.fc2")
+
 def read_hf(b, s):
     def ln(m, stem):
         b.read(m.w, stem + ".weight")
@@ -61,6 +86,7 @@ def read_hf(b, s):
         biased(w.fc1, n("mlp.fc1"))
         biased(w.fc2, n("mlp.fc2"))
     read_tower(b, s.tower)
+    read_region(b, s.region)
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`."""

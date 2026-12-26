@@ -375,6 +375,8 @@ def _metal_conv_conv3d(call, dev):
     causal = 1 if call.attr("causal", False) else 0
     # The axes padded with their edge voxel: bit 0 time, 1 height, 2 width.
     replicate = call.attr("replicate", 0)
+    # The axes padded by reflection, the same bits.
+    reflect = call.attr("reflect", 0)
     dt = call.attr("dt", 1)
     dh = call.attr("dh", 1)
     dw = call.attr("dw", 1)
@@ -428,6 +430,7 @@ def _metal_conv_conv3d(call, dev):
             i32_val(dh),
             i32_val(dw),
             i32_val(1 if depthwise else 0),
+            i32_val(reflect),
         ],
     )
 
@@ -441,7 +444,7 @@ kernel(
         "kt", "kh", "kw",
         "st", "sh", "sw",
         "pt", "ph", "pw",
-        "causal", "replicate",
+        "causal", "replicate", "reflect",
         "dt", "dh", "dw",
         "depthwise", "aligned16",
     ],

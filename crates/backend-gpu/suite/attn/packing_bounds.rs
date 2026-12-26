@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::backend::{self, Boot, Clips, Context, Lane, Seated, Shell};
+use crate::backend::{self, Boot, Clips, Lane, Seated, Shell};
 use crate::gpu::{bf16, widen};
 use poem::{
     Dtype, ForwardHybrid, Input, RaggedMask, Request, StateRows, Trace, Weight, fact, ops,
@@ -267,7 +267,7 @@ fn reference() -> Vec<f32> {
 #[test]
 fn a_selections_group_bounds_and_what_is_made_of_them_are_not_sliced_by_its_lanes() {
     let device = crate::gpu::device_boot();
-    if Context::bind(&device, backend::ALLOWANCE).is_err() {
+    if crate::gpu::bound(&device).is_none() {
         eprintln!("not asked: no device");
         return;
     }

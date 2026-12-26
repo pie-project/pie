@@ -7,6 +7,9 @@ mod safe;
 #[cfg(feature = "safetensors")]
 mod safetensors;
 
+#[cfg(feature = "safetensors")]
+mod entries;
+
 #[cfg(feature = "gguf")]
 mod gguf;
 

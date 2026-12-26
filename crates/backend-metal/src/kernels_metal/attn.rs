@@ -15,7 +15,7 @@ use dtype::Dtype;
 
 use crate::kernels_metal::encode::{
     Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, head_grid, head_group, nonzero, refuse,
-    stated,
+    stated, unstamped,
 };
 use crate::kernels_metal::tensor::{KvPool, RaggedTensor, Tensor};
 
@@ -254,7 +254,7 @@ pub fn plan_prefill(
 
 fn head_point(op: &'static str, head_dim: u32, points: &[u32]) -> Result<usize, Error> {
     points.iter().position(|&p| p == head_dim).ok_or_else(|| {
-        refuse(
+        unstamped(
             op,
             format!("no sdpa shader is stamped at head width {head_dim}"),
         )
@@ -265,7 +265,7 @@ fn head_point(op: &'static str, head_dim: u32, points: &[u32]) -> Result<usize, 
 /// narrower than them ([`head_constants`] states the width it pads).
 fn head_stamp(op: &'static str, head_dim: u32) -> Result<usize, Error> {
     (SDPA_WIDTHS.iter().position(|&stamp| stamp >= head_dim)).ok_or_else(|| {
-        refuse(
+        unstamped(
             op,
             format!("no sdpa shader is stamped as wide as a {head_dim}-wide head"),
         )
@@ -608,7 +608,7 @@ pub fn relative_lse(
     };
     let entry = table[shape.at];
     if entry.is_empty() {
-        return Err(refuse(
+        return Err(unstamped(
             OP,
             format!("no relative-bias decode is stamped at head width {head_dim}"),
         ));
@@ -1293,7 +1293,7 @@ fn append_paged(
                 128 => "kv_append_paged_pack_sym4_bfloat16_d_128",
                 256 => "kv_append_paged_pack_sym4_bfloat16_d_256",
                 other => {
-                    return Err(refuse(
+                    return Err(unstamped(
                         op,
                         format!(
                             "the packed KV codec has no write shader stamped at head width \
@@ -1897,30 +1897,26 @@ pub mod mla {
         o: Tensor,
         lse: Option<Tensor>,
     ) -> Result<(), Error> {
-        // Past `MAX_CKV` a latent is read by half the simdgroups, each strip
-        // twice as deep (`mla_naive_paged`); a selection's kernels stop there.
+        // Past `MAX_CKV` each simdgroup holds twice the columns; a
+        // selection's kernels stop there.
         let wide = selection.is_none() && kv_lora_rank > MAX_CKV;
-        let (max_ckv, split) = if wide {
-            (2 * MAX_CKV, MLA_SPLIT / 2)
-        } else {
-            (MAX_CKV, MLA_SPLIT)
-        };
+        let max_ckv = if wide { 2 * MAX_CKV } else { MAX_CKV };
         let entry = match (selection, lse) {
             (None, None) if wide => {
-                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_naive_paged_wide_bfloat16" })
+                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_wide_bfloat16" })
             }
-            (None, None) => dtype_dispatch!(op, q.dtype, { Bf16 => "mla_naive_paged_bfloat16" }),
+            (None, None) => dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_bfloat16" }),
             (Some(_), None) => {
-                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_naive_paged_selected_bfloat16" })
+                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_selected_bfloat16" })
             }
             (Some(_), Some(_)) => {
-                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_naive_paged_selected_lse_bfloat16" })
+                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_selected_lse_bfloat16" })
+            }
+            (None, Some(_)) if wide => {
+                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_wide_lse_bfloat16" })
             }
             (None, Some(_)) => {
-                return Err(refuse(
-                    op,
-                    "a log-sum-exp is landed for a selection's keys alone",
-                ));
+                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_tile_paged_lse_bfloat16" })
             }
         };
         if pool.page_size <= 0 {
@@ -1996,16 +1992,19 @@ pub mod mla {
         if selection.is_none() {
             args.push(window.map_or(Ok(0), |w| stated(op, w))?.arg());
         }
+        let lanes = SIMD * MLA_SPLIT;
         ctx.fire(
             Fire::at(FILE, entry).apply(Grid::of(
-                [heads * SIMD * split, rows, 1],
-                [SIMD * split, 1, 1],
+                [heads.div_ceil(MLA_HEADS) * lanes, rows, 1],
+                [lanes, 1, 1],
             )),
             &args,
         )
     }
 
     const MLA_SPLIT: u32 = 8;
+    /// The heads one threadgroup of `mla_tile_paged` reads a row for.
+    const MLA_HEADS: u32 = 8;
 
     fn latent_strip(op: &'static str, what: &str, width: u32, max: u32) -> Result<i32, Error> {
         if width == 0 || !width.is_multiple_of(SIMD) || width > max {
@@ -2033,6 +2032,7 @@ pub mod mla {
         kv_lora_rank: u32,
         sm_scale: f32,
         o: Tensor,
+        lse: Option<Tensor>,
     ) -> Result<(), Error> {
         flash(
             ctx,
@@ -2048,7 +2048,7 @@ pub mod mla {
             kv_lora_rank,
             sm_scale,
             o,
-            None,
+            lse,
         )
     }
 
@@ -2065,6 +2065,7 @@ pub mod mla {
         kv_lora_rank: u32,
         sm_scale: f32,
         o: Tensor,
+        lse: Option<Tensor>,
     ) -> Result<(), Error> {
         flash(
             ctx,
@@ -2080,7 +2081,7 @@ pub mod mla {
             kv_lora_rank,
             sm_scale,
             o,
-            None,
+            lse,
         )
     }
 
@@ -2211,6 +2212,7 @@ pub mod mla {
                 500,
                 0.5,
                 bf16(3, 1, HEADS * 500),
+                None,
             )
             .expect_err("500 is not a multiple of 32");
             assert!(format!("{why}").contains("lane-split"), "{why}");
@@ -2685,13 +2687,13 @@ pub mod index {
         row_stride: u32,
     ) -> Result<(), Error> {
         const OP: &str = "attn.index_topk";
-        let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "index_topk_paged_bfloat16" });
+        let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "index_score_paged_bfloat16" });
         debug_assert_eq!(
             selection.dtype,
             Dtype::I32,
             "`{OP}` writes i32 cached positions"
         );
-        debug_assert_eq!(scores.dtype, Dtype::F32, "`{OP}` bisects an f32 score slab");
+        debug_assert_eq!(scores.dtype, Dtype::F32, "`{OP}` ranks an f32 score slab");
         debug_assert!(
             positions.dtype == Dtype::I32 && request_of_token.dtype == Dtype::I32,
             "the fire's position and owning-request tables are i32, one entry per row"
@@ -2736,9 +2738,21 @@ pub mod index {
                 ),
             ));
         }
+        if !head_dim.is_multiple_of(8) || head_dim > MAX_INDEX_DIM {
+            return Err(refuse(
+                OP,
+                format!(
+                    "a {head_dim}-wide index key: the scorer takes whole eights, at most \
+                     {MAX_INDEX_DIM}"
+                ),
+            ));
+        }
         let stride = nonzero(OP, "the score slab's key stride", scores.width)?;
+        // Few rows are each scored by several threadgroups, so they fill the
+        // device as many rows do.
+        let parts = SCORE_GROUPS.div_ceil(rows).min(stride.div_ceil(SCORE_KEYS));
         ctx.fire(
-            Fire::at(FILE, entry).apply(Grid::of([K_BLOCK, rows, 1], [K_BLOCK, 1, 1])),
+            Fire::at(FILE, entry).apply(Grid::of([K_BLOCK * parts, rows, 1], [K_BLOCK, 1, 1])),
             &[
                 q.arg(),
                 weights.unwrap_or(q).arg(),
@@ -2748,7 +2762,6 @@ pub mod index {
                 keys.page_indices.arg(),
                 keys.page_indptr.arg(),
                 scores.arg_mut(),
-                selection.arg_mut(),
                 stated(OP, heads)?.arg(),
                 stated(OP, head_dim)?.arg(),
                 keys.page_size.arg(),
@@ -2756,15 +2769,33 @@ pub mod index {
                 stated(OP, top_k)?.arg(),
                 stated(OP, ratio)?.arg(),
                 i32::from(weights.is_some()).arg(),
-                stated(OP, row_stride)?.arg(),
                 pitch.arg(),
                 keys.page_stride[0].arg(),
                 keys.page_stride[1].arg(),
                 crate::kernels_metal::tensor::PLANE_AT_BINDING.arg(),
                 crate::kernels_metal::tensor::PLANE_AT_BINDING.arg(),
             ],
+        )?;
+        ctx.fire(
+            Fire::at(FILE, "index_pick").apply(Grid::of([K_BLOCK, rows, 1], [K_BLOCK, 1, 1])),
+            &[
+                positions.arg(),
+                scores.arg(),
+                selection.arg_mut(),
+                stated(OP, stride)?.arg(),
+                stated(OP, top_k)?.arg(),
+                stated(OP, ratio)?.arg(),
+                stated(OP, row_stride)?.arg(),
+            ],
         )
     }
+
+    /// The threadgroups a fire's scores are cut into at least, where its rows
+    /// are fewer, and the keys one scores at least of a full slab.
+    const SCORE_GROUPS: u32 = 64;
+    const SCORE_KEYS: u32 = 256;
+    /// The widest index key, `kTileMaxDim` of `index.metal`.
+    const MAX_INDEX_DIM: u32 = 128;
 
     /// The KV cells a selection of block ids names, in file order: every complete
     /// block's `ratio` cells, then the open block that runs to `q_pos`.
@@ -2781,44 +2812,6 @@ pub mod index {
         }
         cells.extend(nblocks * ratio..j_end);
         cells
-    }
-
-    #[must_use]
-    pub fn bisect_select(scores: &[f32], topk: usize) -> Vec<i32> {
-        let nkeys = scores.len();
-        if nkeys <= topk {
-            return (0..topk)
-                .map(|n| if n < nkeys { n as i32 } else { -1 })
-                .collect();
-        }
-        let mut lo = f32::INFINITY;
-        let mut hi = f32::NEG_INFINITY;
-        for s in scores {
-            lo = lo.min(*s);
-            hi = hi.max(*s);
-        }
-        let mut thr = hi;
-        for _ in 0..40 {
-            let mid = 0.5 * (lo + hi);
-            let cnt = scores.iter().filter(|s| **s >= mid).count();
-            if cnt > topk {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-            thr = hi;
-        }
-        let mut out = Vec::with_capacity(topk);
-        for (j, s) in scores.iter().enumerate() {
-            if out.len() == topk {
-                break;
-            }
-            if *s >= thr {
-                out.push(j as i32);
-            }
-        }
-        out.resize(topk, -1);
-        out
     }
 
     #[cfg(test)]
@@ -2872,7 +2865,6 @@ pub mod index {
             naming_every_block_is_naming_every_cell();
             a_block_boundary_query_reads_no_open_block();
             a_selection_drops_its_sentinels_and_anything_past_the_query();
-            the_bisection_publishes_block_ids_ascending_with_a_minus_one_tail();
         }
 
         fn topk_takes_a_ranking_with_no_weighting_vector() {
@@ -2893,7 +2885,7 @@ pub mod index {
                 i32t(4, 4, TOPK),
             )
             .expect("a checkpoint with no weights_proj ranks by the bare rectified sum");
-            assert_eq!(probe.fires().len(), 1);
+            assert_eq!(probe.fires().len(), 2, "the scores and their pick");
         }
 
         fn block_mean_refuses_a_zero_block_width() {
@@ -2965,19 +2957,6 @@ pub mod index {
             let cells = selected_block_cells(&[-1, 0, 9, -1], 4, 13);
             assert_eq!(cells, vec![0, 1, 2, 3, 12, 13]);
             assert!(cells.windows(2).all(|w| w[0] < w[1]));
-        }
-
-        fn the_bisection_publishes_block_ids_ascending_with_a_minus_one_tail() {
-            // `blocks = min(top_k, nblocks)` is a legal work bound only because
-            // the ids come out ascending with every -1 at the end.
-            let scores = [0.5f32, 9.0, -2.0, 3.5, 3.5, 0.0, 7.0, 1.0];
-            for topk in 1..=scores.len() {
-                let sel = bisect_select(&scores, topk);
-                assert_eq!(sel.len(), topk);
-                let live: Vec<i32> = sel.iter().copied().take_while(|c| *c >= 0).collect();
-                assert!(live.windows(2).all(|w| w[0] < w[1]), "{sel:?}");
-                assert!(sel[live.len()..].iter().all(|c| *c == -1), "{sel:?}");
-            }
         }
 
         fn kv_append_refuses_a_pool_that_is_not_one_row_per_token() {

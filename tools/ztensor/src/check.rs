@@ -55,6 +55,14 @@ pub struct Checked {
     pub verdict: Verdict,
     /// Why it is unsupported.
     pub reason: Option<String>,
+    /// What a load may still refuse a ready model for.
+    pub unchecked: Option<String>,
+    /// The stored formats of a `.zt` its platform's kernels do not read as they
+    /// are, and what each lands as there.
+    pub reads: Option<String>,
+    /// That it was imported by other rules than are held now, and should be
+    /// again.
+    pub stale: Option<String>,
     /// The package whose model it is.
     pub package: Option<String>,
     /// The deployment an import builds (or the `.zt` artifact serves).
@@ -142,17 +150,22 @@ pub fn families() -> Families {
 /// The engine a check asks about: `--platform`, else the config's
 /// `[engine] type`, else this host's.
 pub fn platform_of(explicit: Option<&str>, config: Option<&Path>) -> Result<Platform> {
+    Ok(named_platform(explicit, config)?.unwrap_or_else(crate::import::default_host_platform))
+}
+
+/// The platform the user names: `explicit`, else the `[engine].type` of the
+/// config at `config`; none where neither names one.
+pub fn named_platform(explicit: Option<&str>, config: Option<&Path>) -> Result<Option<Platform>> {
     if let Some(word) = explicit {
-        return crate::import::parse_platform(word);
+        return crate::import::parse_platform(word).map(Some);
     }
     let Some(path) = config else {
-        return Ok(crate::import::default_host_platform());
+        return Ok(None);
     };
     let doc = std::fs::read_to_string(path)
         .map_err(|why| anyhow::anyhow!("cannot read config {}: {why}", path.display()))?;
-    Ok(configured_platform(&doc)
-        .map_err(|why| anyhow::anyhow!("the config at {}: {why:#}", path.display()))?
-        .unwrap_or_else(crate::import::default_host_platform))
+    configured_platform(&doc)
+        .map_err(|why| anyhow::anyhow!("the config at {}: {why:#}", path.display()))
 }
 
 fn configured_platform(doc: &str) -> Result<Option<Platform>> {
@@ -221,18 +234,45 @@ pub(crate) fn of_zt_file(
     };
     match entry_serves(arch, path, platform) {
         Ok(served) => {
-            let quant = quant_of(&served);
-            Checked {
-                verdict: Verdict::Ready,
+            let checked = Checked {
                 package: Some(entry),
-                backend: Some(format!("{platform:?}").to_lowercase()),
-                deployment: Some(served.name),
-                quant,
+                reads: reads(path, &served, platform),
+                stale: runtime::catalog::rules_changed(arch, path).or_else(|| {
+                    let source = checkpoint::file::snapshot::open(path).ok()?;
+                    served.held_apart(&source)
+                }),
                 ..checked
-            }
+            };
+            admitted(checked, &served, platform)
         }
         Err(e) => unsupported(checked, &format!("{e:#}")),
     }
+}
+
+/// [`Checked::reads`] of the artifact at `path`: `i8g32 as u8g32 (170
+/// weights)`, `i8g32 widened (4 weights)`, a table by what its gather reads.
+fn reads(path: &Path, served: &runtime::catalog::Deployment, platform: Platform) -> Option<String> {
+    let source = checkpoint::file::snapshot::open(path).ok()?;
+    let formats = poem_compiler::catalog::artifact_formats(&source).ok()?;
+    let trace = served.trace(platform);
+    let tables: Vec<&str> = trace.gathered_tables().map(|p| p.name.as_str()).collect();
+    let mut told = std::collections::BTreeMap::<String, usize>::new();
+    for (name, stored) in formats {
+        let axes = source.tensor(&name).map_or(0, |t| t.shape().len());
+        let word = |dtype: poem_ir::Dtype| poem::star::precision_word(dtype.into());
+        let read = (platform.reads_stored(stored, axes))
+            .filter(|read| !tables.contains(&name.as_str()) || platform.gathers_stored(*read));
+        let lands = match read {
+            Some(read) if read == stored => continue,
+            Some(read) => format!("{} as {}", word(stored), word(read)),
+            None => format!("{} widened", word(stored)),
+        };
+        *told.entry(lands).or_default() += 1;
+    }
+    let told: Vec<String> = (told.into_iter())
+        .map(|(lands, weights)| format!("{lands} ({weights} weights)"))
+        .collect();
+    (!told.is_empty()).then(|| told.join(", "))
 }
 
 /// The architecture `arch` serving the artifact at `path` imported to a
@@ -247,10 +287,29 @@ fn entry_serves(
     runtime::catalog::clear_program();
     let source =
         runtime::engine::load::open_source(path, served.program().program.checkpoint_files())?;
-    served
+    let contract = served
         .contract(&source, platform)
         .map_err(|why| anyhow::anyhow!("{why}"))?;
+    // What the engine's load compiles of it first.
+    let target = checkpoint::plan::StorageTarget::for_backend(storage(platform), 0, 1);
+    checkpoint::plan::compile(
+        &crate::import::checkpoint_metadata(path)?,
+        &contract,
+        target,
+    )?;
     Ok(served)
+}
+
+fn storage(platform: Platform) -> checkpoint::types::BackendKind {
+    use checkpoint::types::BackendKind;
+    match platform {
+        Platform::Cuda => BackendKind::Cuda,
+        Platform::Metal => BackendKind::Metal,
+        Platform::Vulkan => BackendKind::Vulkan,
+        Platform::Wgpu => BackendKind::Wgpu,
+        Platform::Xla => BackendKind::Xla,
+        Platform::Cerebras => BackendKind::Cerebras,
+    }
 }
 
 /// The precision an entry's deployment is packed at: the last it states.
@@ -286,6 +345,9 @@ fn blank(source: &str, kind: Kind) -> Checked {
         kind,
         verdict: Verdict::Unsupported,
         reason: None,
+        unchecked: None,
+        reads: None,
+        stale: None,
         package: None,
         deployment: None,
         backend: None,
@@ -300,7 +362,59 @@ fn unsupported(mut checked: Checked, reason: &str) -> Checked {
     checked.reason = Some(reason.to_string());
     checked.deployment = None;
     checked.backend = None;
+    checked.unchecked = None;
     checked
+}
+
+/// What `trace`, `platform`'s, asks that no kernel of that engine runs, where
+/// a shared crate tells it: all of Metal's, and f16 rows on an engine that
+/// computes none. `None` says nothing of the rest.
+pub(crate) fn lacks_a_kernel(platform: Platform, trace: poem_ir::Trace) -> Option<String> {
+    let why = match platform {
+        Platform::Metal => poem_exec::metal::admit(&poem_exec::metal::a16(trace)).err()?,
+        Platform::Vulkan | Platform::Wgpu | Platform::Xla => {
+            format!("`{}` lands f16 rows", trace.computes_f16()?)
+        }
+        Platform::Cuda | Platform::Cerebras => return None,
+    };
+    Some(format!("this model asks for what no kernel runs: {why}"))
+}
+
+/// `served` as `platform`'s engine would load it: ready, or refused by what
+/// that load refuses before it reads a weight.
+fn admitted(
+    checked: Checked,
+    served: &runtime::catalog::Deployment,
+    platform: Platform,
+) -> Checked {
+    let ready = Checked {
+        verdict: Verdict::Ready,
+        backend: Some(format!("{platform:?}").to_lowercase()),
+        deployment: Some(served.name.clone()),
+        quant: quant_of(served),
+        ..checked
+    };
+    let trace = match served.try_trace(platform) {
+        Ok(trace) => trace,
+        Err(why) => return unsupported(ready, &why.0),
+    };
+    if let Some(why) = lacks_a_kernel(platform, trace) {
+        return unsupported(ready, &why);
+    }
+    let unchecked = match platform {
+        Platform::Metal => {
+            "whether it fits in memory, the kernels attention reads its KV cache by, and what \
+             only reading the weights tells"
+        }
+        _ => {
+            "whether it fits in memory, and whether this engine has a kernel for every op at \
+             these weights"
+        }
+    };
+    Checked {
+        unchecked: Some(unchecked.to_string()),
+        ..ready
+    }
 }
 
 fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
@@ -319,25 +433,25 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
     // the import's to name (`--arch`).
     if let Ok((source, metadata)) = &opened {
         use runtime::catalog::Unidentified;
-        let ready = Checked {
-            verdict: Verdict::Ready,
-            backend: Some(format!("{platform:?}").to_lowercase()),
-            ..blank(source_name, Kind::Model)
-        };
         match runtime::catalog::identify_entry(dir, source, metadata) {
             Ok(served) => {
-                return Checked {
+                let checked = Checked {
                     package: Some(served.origin_name().to_string()),
-                    deployment: Some(served.name.clone()),
-                    quant: quant_of(&served),
-                    ..ready
+                    ..checked
                 };
+                return admitted(checked, &served, platform);
             }
             Err(several @ Unidentified::Several { .. }) => {
                 return Checked {
+                    verdict: Verdict::Ready,
+                    backend: Some(format!("{platform:?}").to_lowercase()),
                     reason: Some(several.naming_each(|entry| crate::import::naming(dir, entry))),
-                    ..ready
+                    unchecked: Some("which of them it is, and all a load asks of that one".into()),
+                    ..checked
                 };
+            }
+            Err(none @ Unidentified::NoImporters) => {
+                return unsupported(checked, &none.to_string());
             }
             Err(Unidentified::None { .. }) => {}
         }
@@ -521,6 +635,22 @@ fn peft(source: &str, dir: &Path) -> Checked {
 #[cfg(test)]
 mod platform_tests {
     use super::*;
+
+    /// A check refuses what the engine's load does, on a host of any kind, and
+    /// a ready one says what is left to the load.
+    #[test]
+    fn a_check_refuses_what_a_metal_load_refuses() {
+        let asked = |name: &str, platform| {
+            let served = poem_compiler::catalog::deployment(name).expect("the catalog holds it");
+            admitted(blank(name, Kind::Model), served, platform)
+        };
+        let ready = asked("f5_tts(size=base)-f16-kv-bf16", Platform::Metal);
+        assert_eq!((ready.verdict, ready.reason), (Verdict::Ready, None));
+        assert!(ready.unchecked.is_some());
+        let refused = asked("f5_tts(size=base)-bf16-kv-bf16", Platform::Metal);
+        assert_eq!(refused.verdict, Verdict::Unsupported);
+        assert!(refused.reason.is_some_and(|why| why.contains("F16")));
+    }
 
     /// A check asks of the engine the config boots, not this build's first.
     #[test]

@@ -41,6 +41,7 @@ template <typename T>
       const constant int&, const constant int&, uint3, uint3);
 
 instantiate_rope_neox_mb(bfloat16, bfloat)
+instantiate_rope_neox_mb(float16, half)
 
 template <typename T>
 [[kernel]] void rope_neox_last_mb(
@@ -142,6 +143,7 @@ template <typename T>
       const constant float&, const constant int&, uint3, uint3);
 
 instantiate_rope_neox_yarn_mb(bfloat16, bfloat)
+instantiate_rope_neox_yarn_mb(float16, half)
 
 // A rotation at the frequencies a checkpoint states (its rope_scaling:
 // llama3, longrope, linear, dynamic NTK): pair i turns at inv_freq[i], cos and

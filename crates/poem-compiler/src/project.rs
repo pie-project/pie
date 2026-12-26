@@ -770,6 +770,7 @@ fn lower_tp_ep_trace(
     let trace = crate::pack::pack_as(trace, &shape);
     let trace = crate::shard::shard_with_comm(trace, tp, COMM_TP).map_err(|why| why.to_string())?;
     let trace = crate::tile::tile(trace);
+    let trace = crate::interleave::interleave(trace, tp);
     crate::expert::lower_with_comm(trace, ep, extra_experts, COMM_EP).map_err(|why| why.to_string())
 }
 
@@ -1689,6 +1690,31 @@ mod tests {
                 !(lo < cut_layer && cut_layer <= hi),
                 "cut at layer {cut_layer} violated forbidden interval ({lo}, {hi})"
             );
+        }
+    }
+
+    /// A stage reads each weight in the layout its contract, which is the
+    /// whole program's lowering, stores it in.
+    #[test]
+    fn a_stage_keeps_the_layouts_the_whole_program_is_lowered_to() {
+        let dep = crate::catalog::deployment("gemma4(size=e4b)-bf16-kv-bf16")
+            .expect("gemma4(size=e4b)-bf16-kv-bf16 in catalog");
+        let whole = dep.recorded(Platform::Metal).unwrap();
+        let laid: BTreeMap<String, poem_ir::ParamLayout> =
+            (crate::catalog::lowered(whole.clone(), &dep.deploy)
+                .unwrap()
+                .params)
+                .into_iter()
+                .map(|p| (p.name, p.layout))
+                .collect();
+        assert!(
+            (laid.values()).any(|l| matches!(l, poem_ir::ParamLayout::GateUpBlocks { .. })),
+            "no weight of it is stored interleaved"
+        );
+        for stage in project_all_stages(&whole, &MeshPlan::new(2, 1, 1)).unwrap() {
+            for param in &stage.trace.params {
+                assert_eq!(laid.get(&param.name), Some(&param.layout), "{}", param.name);
+            }
         }
     }
 

@@ -67,11 +67,47 @@ pub(crate) fn set_media_device(device: u32) {
     MEDIA_DEVICE.store(device, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Host-registered H.264 encoder hook (e.g. NVENC registered by the CUDA host),
-/// keeping `runtime` decoupled from hardware encoder libraries.
-pub type H264Encoder = fn(&[u8], u32, u32, u32, f32, usize) -> Result<Vec<Vec<u8>>, String>;
+/// Host-registered H.264 encoder hook (NVENC by the CUDA host, VideoToolbox by the Metal one),
+/// keeping `runtime` decoupled from hardware encoder libraries: `encode` encodes the pictures,
+/// and `bounds` answers the frames it encodes on a device, as the encoder states them (any size
+/// where it states no bounds, none where the server has no such encoder).
+#[derive(Clone, Copy)]
+pub struct H264Encoder {
+    pub encode: H264Encode,
+    pub bounds: H264Bounds,
+}
+
+/// `count` RGB8 pictures of `width` x `height` at `fps` on a device, as Annex B pictures.
+pub type H264Encode = fn(&[u8], u32, u32, u32, f32, usize) -> Result<Vec<Vec<u8>>, String>;
+
+/// The frames an H.264 encoder encodes on a device, as it answers them.
+pub type H264Bounds = fn(usize) -> Result<media::Encodes, String>;
 
 static H264_ENCODER: std::sync::OnceLock<H264Encoder> = std::sync::OnceLock::new();
+
+/// The frames `format` is encoded at on this server, as its encoder answers them: an
+/// `mp4-h264`'s by its encoder (nothing where the server has none); any size for every other
+/// format.
+pub(crate) fn encode_bounds(format: ImageFormat) -> Result<media::Encodes, String> {
+    match format {
+        ImageFormat::Mp4H264 => match H264_ENCODER.get() {
+            Some(encoder) => (encoder.bounds)(nvenc_device()),
+            None => Ok(media::Encodes::Nothing(no_h264_encoder())),
+        },
+        ImageFormat::Png
+        | ImageFormat::Jpeg
+        | ImageFormat::Webp
+        | ImageFormat::RawRgb8
+        | ImageFormat::Y4m => Ok(media::Encodes::Any),
+    }
+}
+
+fn no_h264_encoder() -> String {
+    "mp4-h264 needs a CUDA server's encoder (NVENC) or a Metal server's \
+     on macOS (VideoToolbox), and this server is neither. Encode `y4m` \
+     for an uncompressed clip."
+        .to_string()
+}
 
 pub fn register_h264_encoder(encoder: H264Encoder) {
     let _ = H264_ENCODER.set(encoder);
@@ -384,16 +420,11 @@ impl Frames {
     }
 
     fn mp4_h264(&self, rgb: &[u8], sound: Option<&Pcm>) -> Result<Vec<u8>, String> {
-        let Some(encode) = H264_ENCODER.get() else {
+        let Some(encoder) = H264_ENCODER.get() else {
             let _ = &mp4::mux_annexb;
-            return Err(
-                "mp4-h264 needs the NVIDIA H.264 encoder (NVENC), and this runtime \
-                 was built without the CUDA shell. Encode `y4m` for an \
-                 uncompressed clip, or rebuild with `--features cuda`."
-                    .to_string(),
-            );
+            return Err(no_h264_encoder());
         };
-        let pictures = encode(
+        let pictures = (encoder.encode)(
             rgb,
             self.width,
             self.height,
@@ -498,7 +529,24 @@ pub fn audio_extension(format: AudioFormat) -> &'static str {
     }
 }
 
-impl pie::inferlet::frames::Host for ProcessCtx {}
+impl pie::inferlet::frames::Host for ProcessCtx {
+    async fn encode_bounds(
+        &mut self,
+        format: ImageFormat,
+    ) -> Result<Result<pie::inferlet::frames::Encodes, String>> {
+        use pie::inferlet::frames::{Encodes, FrameBounds};
+        Ok(encode_bounds(format).map(|encodes| match encodes {
+            media::Encodes::Any => Encodes::Any,
+            media::Encodes::Within(b) => Encodes::Within(FrameBounds {
+                min_width: b.min.0,
+                min_height: b.min.1,
+                max_width: b.max.0,
+                max_height: b.max.1,
+            }),
+            media::Encodes::Nothing(why) => Encodes::Nothing(why),
+        }))
+    }
+}
 
 impl pie::inferlet::frames::HostFrames for ProcessCtx {
     async fn from_rgb8(

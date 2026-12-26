@@ -7,7 +7,7 @@
 use inferlet::demux::Event;
 use inferlet::tokenizer::TextDecoder;
 
-use crate::formats::inkling::{self as template, parse_call};
+use crate::formats::inkling::{self as template, Cue, parse_call};
 
 /// The tokens a turn is framed with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,13 +63,23 @@ pub struct Demux {
 }
 
 impl Demux {
-    /// `bytes` says what each token stands for.
-    pub fn new(marks: Marks, bytes: fn(u32) -> Vec<u8>, tools: bool, verbatim: bool) -> Self {
+    /// The turn `cue` opens, `bytes` saying what each token stands for.
+    pub fn new(
+        marks: Marks,
+        bytes: fn(u32) -> Vec<u8>,
+        cue: Cue,
+        tools: bool,
+        verbatim: bool,
+    ) -> Self {
         Self {
             marks,
             bytes,
             decoder: TextDecoder::new(),
-            at: At::Header,
+            at: if cue == Cue::Answer {
+                At::Text
+            } else {
+                At::Header
+            },
             call: String::new(),
             tools,
             verbatim,
@@ -196,7 +206,7 @@ pub mod tests {
 
     #[cfg(test)]
     fn read(tools: bool, answer: &[(u32, &str)]) -> Vec<Event> {
-        let mut d = Demux::new(MARKS, bytes, tools, false);
+        let mut d = Demux::new(MARKS, bytes, Cue::Nothing, tools, false);
         let mut events: Vec<Event> = Vec::new();
         for event in tokens(answer)
             .into_iter()
@@ -291,8 +301,16 @@ pub mod tests {
     }
 
     #[test]
+    fn an_answer_the_prompt_opened_is_text_and_a_call_may_follow_it() {
+        let mut d = Demux::new(MARKS, bytes, Cue::Answer, true, false);
+        let turn = tokens(&[(0, "a"), (5, ""), (1, "g"), (4, G), (5, "")]);
+        let events: Vec<Event> = turn.into_iter().flat_map(|t| d.feed(t)).collect();
+        assert_eq!(events, [Event::Text("a".into()), call("g", "{}")]);
+    }
+
+    #[test]
     fn a_raw_prompts_answer_is_text_throughout() {
-        let mut d = Demux::new(MARKS, bytes, false, true);
+        let mut d = Demux::new(MARKS, bytes, Cue::Nothing, false, true);
         let text: String = tokens(&[(1, "hi"), (5, "")])
             .into_iter()
             .flat_map(|t| d.feed(t))

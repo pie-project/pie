@@ -109,10 +109,46 @@ impl<B: GpuApi> Run<'_, B> {
 
     fn elemwise(&mut self, op: &Elemwise) -> Result<(), crate::kernels_slang::Error> {
         match op {
-            // A rotation at its own frequencies (a checkpoint's rope scaling) is
-            // served on CUDA.
-            Elemwise::Rope { freqs: Some(_), .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            // A rotation at its own frequencies (a checkpoint's rope scaling).
+            Elemwise::Rope {
+                q,
+                k,
+                positions,
+                head_dim,
+                freqs: Some(freqs),
+                turn,
+                ..
+            } => {
+                let (span, interleaved, sections) = match turn {
+                    poem_ir::Turn::Full { interleaved, .. } => (*head_dim / 2, *interleaved, None),
+                    poem_ir::Turn::Partial { span, .. } => (*span, false, None),
+                    poem_ir::Turn::Mrope {
+                        sections,
+                        form: MropeForm::Interleaved,
+                        rotary_dim,
+                        ..
+                    } if k.is_some() => (*rotary_dim / 2, false, Some(*sections)),
+                    _ => return Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+                };
+                let (positions_t, pos0, _) = self.rowed(*positions);
+                let turned: Vec<poem_ir::ValueId> = std::iter::once(*q).chain(*k).collect();
+                for x in turned {
+                    let ([x_t], window) = self.windowed([x]);
+                    crate::kernels_slang::elemwise::rope::table(
+                        self.ctx,
+                        x_t,
+                        positions_t,
+                        window,
+                        pos0,
+                        *head_dim,
+                        span,
+                        interleaved,
+                        sections,
+                        &freqs.inv_freq,
+                        freqs.mscale,
+                    )?;
+                }
+                Ok(())
             }
             Elemwise::Unary { x, op: uop, y } => {
                 let xt = self.tensor(*x);
@@ -274,6 +310,45 @@ impl<B: GpuApi> Run<'_, B> {
                 if src.dtype == dst.dtype && self.handles().same_place(src.buf, dst.buf) {
                     return Ok(());
                 }
+                // The bf16 side of an f32 and bf16 cast as it binds by halves:
+                // a window that starts mid-word (a one-wide value past an odd
+                // row) from the word below, which the manifest's kernels,
+                // bound by whole words, do not take.
+                let halves = match (src.dtype, dst.dtype) {
+                    (poem_ir::Dtype::F32, poem_ir::Dtype::Bf16) => Some(self.halves(*y, dst)),
+                    (poem_ir::Dtype::Bf16, poem_ir::Dtype::F32) => Some(self.halves(*x, src)),
+                    _ => None,
+                };
+                let ctx = self.ctx;
+                let fires_halves = |run: &Self, (side, lead): (Tensor, u32)| {
+                    if src.dtype == poem_ir::Dtype::F32 {
+                        crate::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(
+                            run.ctx, src, side, lead,
+                        )
+                    } else {
+                        crate::kernels_slang::elemwise::pointwise::cast_bf16_to_f32(
+                            run.ctx, side, dst, lead,
+                        )
+                    }
+                };
+                // The load names either way: a fire's window picks one.
+                if let (Some(names), Some(halved)) = (ctx.naming(), halves) {
+                    names.fork();
+                    let named = self.try_elemwise_primitive(
+                        "elemwise.cast",
+                        vec![Some(*x)],
+                        vec![Some(*y)],
+                        vec![poem_ir::BoundAttr::Bool(true)],
+                    );
+                    names.or();
+                    let halved = fires_halves(self, halved);
+                    names.join();
+                    named?;
+                    return halved;
+                }
+                if let Some(halved @ (_, 1)) = halves {
+                    return fires_halves(self, halved);
+                }
                 if self.try_elemwise_primitive(
                     "elemwise.cast",
                     vec![Some(*x)],
@@ -282,18 +357,11 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
+                if let Some(halved) = halves {
+                    return fires_halves(self, halved);
+                }
                 match (src.dtype, dst.dtype) {
                     (a, b) if a == b => self.copy_into(src, dst),
-                    (poem_ir::Dtype::F32, poem_ir::Dtype::Bf16) => {
-                        crate::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(
-                            self.ctx, src, dst,
-                        )
-                    }
-                    (poem_ir::Dtype::Bf16, poem_ir::Dtype::F32) => {
-                        crate::kernels_slang::elemwise::pointwise::cast_bf16_to_f32(
-                            self.ctx, src, dst,
-                        )
-                    }
                     (poem_ir::Dtype::I32, poem_ir::Dtype::F32) => {
                         crate::kernels_slang::elemwise::pointwise::cast_i32_to_f32(
                             self.ctx, src, dst,
@@ -493,9 +561,22 @@ impl<B: GpuApi> Run<'_, B> {
                     *head_dim,
                 )
             }
-            Elemwise::RelativeBucketBias { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
+            Elemwise::RelativeBucketBias {
+                embedding,
+                max_len,
+                num_buckets,
+                max_distance,
+                bidirectional,
+                y,
+            } => crate::kernels_slang::elemwise::posenc::relative_bucket_bias(
+                self.ctx,
+                self.tensor(*embedding),
+                *max_len,
+                *num_buckets,
+                *max_distance,
+                *bidirectional,
+                self.tensor(*y),
+            ),
 
             Elemwise::Rope {
                 q,

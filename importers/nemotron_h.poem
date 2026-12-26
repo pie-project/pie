@@ -6,10 +6,12 @@
 # Read against, by its config and every tensor's name and shape:
 #   nano     nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c317
 #   nano_4b  nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16@dfaf35de
+#   cascade3_30b  nvidia/Nemotron-Labs-Cascade-3-30B-A3B@382ac0c7
 #   super    nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16@2dc98e2a
 #   ultra    nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16@77df655d
 
 load("../models/nemotron_h.poem", "config")
+load("./lib/chat.poem", "templated")
 load("./lib/codec.poem", "read_bank", "read_expr", "read_tensor", "read_weight", "notes_leaf", "told")
 
 # How it is laid out: Hugging Face names under `backbone.`.
@@ -104,17 +106,25 @@ def checkpoints(b, s, m):
     routed = c.pattern.find("E")
     stacked = "backbone.layers.{}.mixer.switch_mlp.fc1.weight".format(routed)
     mlx = lambda: has(stacked) if routed >= 0 else has("backbone.embeddings.scales")
+    # Cascade 3 is Nano trained further.
+    context = {"nano": 262144, "cascade3": 1048576}.get(c.format)
+    states = dict({"layer_norm_epsilon": c.eps}, **dict({"max_position_embeddings": telltale(context)} if context != None else {}, **templated(c, {
+        "nano": wording(lacks = ["render_tool_as_user"]),
+        "cascade3": wording(has = ["render_tool_as_user"]),
+    })))
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: has("backbone.embeddings.weight") and not mlx(),
+            states = states,
             extra = lambda b, s: read_release(b, s, c, False),
         ),
         checkpoint(
             "mlx",
             told = told,
             recognizes = lambda ckpt: has("backbone.embeddings.weight") and mlx(),
+            states = states,
             extra = lambda b, s: read_release(b, s, c, True),
         ),
     ]

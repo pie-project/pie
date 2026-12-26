@@ -1203,7 +1203,6 @@ impl Run<'_> {
             // Inkling's: sink experts past the routed top-k, always taken.
             // A pick limited to its best groups of experts: by a sigmoid over
             // corrected scores alone.
-            // No kernel here: named at load too (`dispatch::unserved`).
             Linear::MoeRoute {
                 bias: None,
                 groups: Some(_),
@@ -1280,9 +1279,25 @@ impl Run<'_> {
                 *w_transposed,
                 self.tensor(*y)?,
             ),
-            // No kernel here: named at load too (`dispatch::unserved`).
-            Linear::BatchedMatmul { .. }
-            | Linear::Matmul {
+            Linear::BatchedMatmul {
+                act,
+                w,
+                heads,
+                k,
+                n,
+                w_transposed,
+                y,
+            } => linear::mix_heads::batched_matmul(
+                self.ctx(),
+                self.tensor(*act)?,
+                self.tensor(*w)?,
+                *heads,
+                *k,
+                *n,
+                *w_transposed,
+                self.tensor(*y)?,
+            ),
+            Linear::Matmul {
                 quant: Some(_),
                 logits: false,
                 ..
@@ -2046,10 +2061,7 @@ impl Run<'_> {
             .host_staging_device()
             .ok_or_else(|| fault("no shared staging".to_string()))?;
         self.note_host_bridged();
-        let regions = self.host_staged_regions(&[bytes as u64])?;
-        let [(staged, staged_at)] = regions[..] else {
-            return Err(fault("staging regions".to_string()));
-        };
+        let (staged, staged_at, staged_end) = self.fill_staged(bytes as u64)?;
         let (fence_buf, fence_at, fence_value) =
             device.host_fence().map_err(|e| fault(e.to_string()))?;
         let fence_word = self
@@ -2078,6 +2090,7 @@ impl Run<'_> {
             fence: (fence_at, fence_value),
             landed: (landed_at, landed_value),
             routes: (staged_at, bytes),
+            staged_end,
             param,
             held,
             ended,

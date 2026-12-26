@@ -24,6 +24,8 @@ use starlark::values::{Heap, NoSerialize, StarlarkValue, Value};
 use starlark_derive::{starlark_module, starlark_value};
 
 use crate::star::values::DtypeValue;
+use checkpoint::codec::coded::{Code, Levels};
+use checkpoint::codec::trellis::{Rates, Tiles, Trellis};
 use checkpoint::contract::{Expr, TensorContract, TensorType};
 use checkpoint::types::Encoding;
 
@@ -39,7 +41,7 @@ pub(crate) enum Read {
     Rows(Weight, String, i64, i64),
     Gathered(Weight, String, Vec<i64>),
     Scaled(Weight, String, f32),
-    Own(Weight),
+    Own(Weight, Option<crate::import::Within>),
     Push(TensorContract),
     Extend(Vec<TensorContract>),
 }
@@ -61,7 +63,7 @@ impl Read {
             Read::Rows(w, from, start, len) => b.read_rows(&w, from, start, len),
             Read::Gathered(w, from, rows) => b.read_gathered(&w, from, rows),
             Read::Scaled(w, from, factor) => b.read_scaled(&w, from, factor),
-            Read::Own(w) => b.read_own(&w),
+            Read::Own(w, within) => b.read_held(&w, within.as_ref()),
             Read::Push(t) => b.push(t),
             Read::Extend(ts) => b.extend(ts),
         }
@@ -445,10 +447,131 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         Ok(ExprValue(this.0.clone().sum(axes.items)))
     }
 
+    /// The f32 values codes on a table of `levels` hold, a row `cols` of them
+    /// under a gain a `group` (`gains`, a declared tensor). Rows are stored
+    /// `band` together, `block` columns at a time, a block its `planes`
+    /// (`(bits, run)`) in turn, each the next bits of a code from the lowest:
+    /// `run` columns at a time, every row's in turn, the first column in the
+    /// lowest bits; gains group by group, every row's of a band in turn.
+    fn levels<'v>(
+        this: &ExprValue,
+        #[starlark(require = pos)] levels: UnpackList<UnpackFloat>,
+        #[starlark(require = named)] gains: Value<'v>,
+        #[starlark(require = named)] cols: u32,
+        #[starlark(require = named)] group: u32,
+        #[starlark(require = named)] planes: UnpackList<(u32, u32)>,
+        #[starlark(require = named, default = NoneOr::None)] block: NoneOr<u32>,
+        #[starlark(require = named, default = 1)] band: u32,
+    ) -> anyhow::Result<ExprValue> {
+        let code = Code::Levels(Levels {
+            levels: bits_of(levels),
+            cols,
+            band,
+            block: block.into_option().unwrap_or(cols),
+            planes: planes.items,
+            group,
+        });
+        coded(this, vec![gains], code)
+    }
+
+    /// The f32 values tail-biting trellis streams hold, a row `cols` of them
+    /// under a gain of its own (`gains`, `[rows]`, or `[experts, rows]` with
+    /// a `rates` table, `[experts, n]` u32, whose columns `rate` and `at` are
+    /// each expert's rate and first byte). A stream is `steps` codes of
+    /// `rate` bits, the highest bit first; the state at each, the last bits
+    /// up to its end, is mixed (`s ^= s >> shift`, `s *= by` for each
+    /// `(shift, by)` of `mix`) and names from its lowest bits a row of
+    /// `table` (i8, times `unit`), a sign for each of the row's values and a
+    /// turn of them. With `tiles` (`(rows, steps)`), that many rows are
+    /// stored together, that many steps of each at a time, in planes of 16,
+    /// 8, 4 and 2 bytes.
+    fn trellis<'v>(
+        this: &ExprValue,
+        #[starlark(require = named)] table: Value<'v>,
+        #[starlark(require = named)] gains: Value<'v>,
+        #[starlark(require = named)] cols: u32,
+        #[starlark(require = named)] steps: u32,
+        #[starlark(require = named)] mix: UnpackList<(u32, u32)>,
+        #[starlark(require = named)] unit: UnpackFloat,
+        #[starlark(require = named)] rate: u32,
+        #[starlark(require = named, default = 0)] at: u32,
+        #[starlark(require = named, default = NoneOr::None)] rates: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] tiles: NoneOr<(u32, u32)>,
+    ) -> anyhow::Result<ExprValue> {
+        let rates = rates.into_option();
+        let code = Code::Trellis(Trellis {
+            steps,
+            mix: mix.items,
+            unit: (unit.0 as f32).to_bits(),
+            cols,
+            rates: match rates {
+                Some(_) => Rates::PerExpert { rate, at },
+                None => Rates::Uniform(rate),
+            },
+            tiles: (tiles.into_option()).map(|(rows, steps)| Tiles { rows, steps }),
+        });
+        coded(
+            this,
+            [gains, table].into_iter().chain(rates).collect(),
+            code,
+        )
+    }
+
+    /// The f32 values of a weight whose input side is stored turned, turned
+    /// back: stored are `W Kᵀ` of `K = (mix ⊗ H) signs`, `signs` one an
+    /// input, `mix` the `[n, n]` orthogonal mix across `n` equal blocks and
+    /// `H` the normalised Sylvester Hadamard of a block (both declared
+    /// tensors).
+    fn turned_back<'v>(
+        this: &ExprValue,
+        #[starlark(require = named)] signs: Value<'v>,
+        #[starlark(require = named)] mix: Value<'v>,
+    ) -> anyhow::Result<ExprValue> {
+        coded(this, vec![signs, mix], Code::Turned)
+    }
+
+    /// The f32 values of a matrix plus the product of `a` and `b`, declared
+    /// tensors.
+    fn plus_product<'v>(
+        this: &ExprValue,
+        #[starlark(require = pos)] a: Value<'v>,
+        #[starlark(require = pos)] b: Value<'v>,
+    ) -> anyhow::Result<ExprValue> {
+        coded(this, vec![a, b], Code::LowRank)
+    }
+
+    /// The rows of a matrix at the places `at` holds (a declared u32
+    /// tensor): `gather`, its indices the checkpoint's own. With `tables` (a
+    /// declared u8 tensor), a row's place is in the table that names, each
+    /// table's first row in `starts`.
+    fn rows_at<'v>(
+        this: &ExprValue,
+        #[starlark(require = pos)] at: Value<'v>,
+        #[starlark(require = named, default = NoneOr::None)] tables: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = UnpackList::default())] starts: UnpackList<u32>,
+    ) -> anyhow::Result<ExprValue> {
+        let by = std::iter::once(at).chain(tables.into_option()).collect();
+        let starts = starts.items;
+        coded(this, by, Code::Rows { starts })
+    }
+
     /// This rank's share along `axis`.
     fn shard(this: &ExprValue, #[starlark(require = pos)] axis: u32) -> anyhow::Result<ExprValue> {
         Ok(ExprValue(this.0.clone().shard(self::axis(axis)?)))
     }
+}
+
+fn bits_of(values: UnpackList<UnpackFloat>) -> Vec<u32> {
+    let bits = values.items.iter().map(|v| (v.0 as f32).to_bits());
+    bits.collect()
+}
+
+/// The f32 values `plane` holds, read as `code` states with the declared
+/// tensors `by`.
+fn coded(plane: &ExprValue, by: Vec<Value<'_>>, code: Code) -> anyhow::Result<ExprValue> {
+    let by = by.into_iter().map(expr_of).collect::<anyhow::Result<_>>()?;
+    let to = Encoding::Raw(checkpoint::types::DType::F32);
+    Ok(ExprValue(plane.0.clone().coded(by, code, to)))
 }
 
 /// `expr`, a `shape` tensor of `encoding`, its last two axes resized to
@@ -769,6 +892,7 @@ fn holds_planes(w: &Weight, pushed: &[&TensorContract]) -> Option<bool> {
         Dtype::Mxfp4
         | Dtype::U4g64
         | Dtype::U8g64
+        | Dtype::U8g32
         | Dtype::U4g32
         | Dtype::I4g32
         | Dtype::I8g32
@@ -857,7 +981,7 @@ impl Read {
             Read::Concat(w, ns) | Read::ConcatPadded(w, ns) => (w, ns.clone()),
             Read::Stack(w, rows) => (w, rows.iter().flatten().cloned().collect()),
             Read::Expr(w, e) => (w, of(e)),
-            Read::Own(_) | Read::Push(_) | Read::Extend(_) => return None,
+            Read::Own(..) | Read::Push(_) | Read::Extend(_) => return None,
         })
     }
 }
@@ -894,6 +1018,8 @@ thread_local! {
     /// While a program's `checkpoints(b, s)` is probed, no weight read: the
     /// tensors each part reads, by part (a name, or a prefix: `true`).
     pub(crate) static PROBING: RefCell<Option<PartReads>> = const { RefCell::new(None) };
+    /// How the names of the tensors the model's reader passes over begin.
+    pub(crate) static PASSED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// While a program's `checkpoints(b, s)` is probed for the dtypes its
     /// checkpoint stores its weights at: the tensors each weight reads, by
     /// the weight's name.
@@ -940,7 +1066,7 @@ pub(crate) fn resolved(mut w: Weight) -> Weight {
 /// deployment being read cuts it.
 pub(crate) fn own_reads(value: Value<'_>, out: &mut Vec<Read>) {
     if let Some(w) = value.downcast_ref::<crate::star::values::WeightValue>() {
-        out.push(Read::Own(resolved(w.0.clone())));
+        out.push(Read::Own(resolved(w.0.clone()), None));
     } else if let Some(m) = crate::star::module::Module::from_value(value) {
         own_reads(m.state, out);
     } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
@@ -948,6 +1074,65 @@ pub(crate) fn own_reads(value: Value<'_>, out: &mut Vec<Read>) {
     } else if let Some(l) = starlark::values::list::ListRef::from_value(value) {
         l.iter().for_each(|v| own_reads(v, out));
     }
+}
+
+/// The own reads `reads` as an artifact holding the weights `stored` joins as
+/// one lands them on a rank of `tp`: a joined weight the load joins too
+/// (`joins`) read whole, once, each leg of any other read out of it. So is
+/// each of one the ranks cut whose legs do not all state their heads, which
+/// no one cut of the whole says: the load joins their shares.
+pub(crate) fn joined_reads(
+    reads: Vec<Read>,
+    stored: &[crate::Join],
+    joins: &[crate::Join],
+    tp: u32,
+) -> Result<Vec<Read>, String> {
+    let weights: std::collections::BTreeMap<String, Weight> = reads
+        .iter()
+        .filter_map(|read| match read {
+            Read::Own(w, None) => Some((w.name.clone(), w.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::with_capacity(reads.len());
+    for read in reads {
+        let Read::Own(w, None) = &read else {
+            out.push(read);
+            continue;
+        };
+        let Some((join, at)) = stored.iter().find_map(|join| {
+            let at = join.legs.iter().position(|leg| *leg == w.name)?;
+            Some((join, at))
+        }) else {
+            out.push(read);
+            continue;
+        };
+        let legs = join
+            .legs
+            .iter()
+            .map(|leg| weights.get(leg).cloned())
+            .collect::<Option<Vec<Weight>>>()
+            .ok_or_else(|| format!("`{}` joins a weight the model does not declare", join.name))?;
+        let headed = |leg: &Weight| matches!(&leg.shard, crate::Split::Cut { heads, .. } if !heads.is_empty());
+        let alike = legs.iter().all(|leg| headed(leg) == headed(&legs[0]));
+        if joins.contains(join) && (tp == 1 || alike) {
+            if at == 0 {
+                let whole = Weight::joined_along(&join.name, &legs, Some(join.axis))?;
+                out.push(Read::Own(whole, None));
+            }
+            continue;
+        }
+        let rows = |legs: &[Weight]| legs.iter().map(|leg| leg.shape[join.axis as usize]).sum();
+        let within = crate::import::Within {
+            joined: join.name.clone(),
+            axis: join.axis,
+            start: rows(&legs[..at]),
+            rows: rows(&legs[at..=at]),
+            of: rows(&legs),
+        };
+        out.push(Read::Own(w.clone(), Some(within)));
+    }
+    Ok(out)
 }
 
 /// The weight `value` is, cut as the deployment being read cuts it.
@@ -1005,6 +1190,17 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     fn reads_weights(this: &ReadsHandle) -> anyhow::Result<bool> {
         let _ = this;
         Ok(PROBING.with(|p| p.borrow().is_none()))
+    }
+
+    /// The model has no use for the checkpoint's tensors whose names begin
+    /// `prefix`, though they are of a layer past its last (a draft head it is
+    /// served without): any other such layer refuses the checkpoint.
+    fn passes_over(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] prefix: String,
+    ) -> anyhow::Result<NoneType> {
+        PASSED.with(|p| p.borrow_mut().push(prefix));
+        Ok(NoneType)
     }
 
     /// Note that the part `part` (a field of the state) reads the checkpoint's
@@ -1289,7 +1485,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] w: Value<'v>,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::Own(w)));
+        READS.with(|r| r.borrow_mut().push(Read::Own(w, None)));
         Ok(NoneType)
     }
 
@@ -1331,8 +1527,85 @@ impl fmt::Display for StatedValue {
 #[starlark_value(type = "stated")]
 impl<'v> StarlarkValue<'v> for StatedValue {}
 
+/// The words that tell a text a checkpoint states from another's.
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct WordingValue(#[allocative(skip)] pub(crate) crate::import::format::Want);
+
+starlark_simple_value!(WordingValue);
+
+impl fmt::Display for WordingValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+#[starlark_value(type = "wording")]
+impl<'v> StarlarkValue<'v> for WordingValue {}
+
+/// What only tells a release from another ([`Stated::tells`]).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct TelltaleValue(#[allocative(skip)] pub(crate) crate::import::format::Want);
+
+starlark_simple_value!(TelltaleValue);
+
+impl fmt::Display for TelltaleValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "telltale({:?})", self.0)
+    }
+}
+
+#[starlark_value(type = "telltale")]
+impl<'v> StarlarkValue<'v> for TelltaleValue {}
+
+/// What a `states` wants at a path: a number, a list of them, a text, a
+/// `wording(...)`, or None for nothing; `None` of any other value.
+pub(crate) fn wanted(want: Value<'_>) -> Option<crate::import::format::Want> {
+    use crate::import::format::Want;
+    use starlark::values::{UnpackValue as _, float::UnpackFloat};
+    let number = |v: Value<'_>| UnpackFloat::unpack_value_opt(v).map(|n| n.0);
+    if want.is_none() {
+        return Some(Want::Nothing);
+    }
+    if let Some(wording) = want.downcast_ref::<WordingValue>() {
+        return Some(wording.0.clone());
+    }
+    if let Some(text) = want.unpack_str() {
+        return Some(Want::Text(text.to_string()));
+    }
+    if let Some(one) = number(want) {
+        return Some(Want::Number(one));
+    }
+    let many = starlark::values::list::ListRef::from_value(want)?;
+    Some(Want::Numbers(
+        many.iter().map(number).collect::<Option<_>>()?,
+    ))
+}
+
 #[starlark_module]
 pub(crate) fn formats(builder: &mut GlobalsBuilder) {
+    /// A text holding each of `has` and none of `lacks`, as a checkpoint's
+    /// `states` tells its model by one (`{"chat_template": wording(has =
+    /// ["<think>"])}`).
+    fn wording(
+        #[starlark(require = named, default = UnpackList::default())] has: UnpackList<String>,
+        #[starlark(require = named, default = UnpackList::default())] lacks: UnpackList<String>,
+    ) -> anyhow::Result<WordingValue> {
+        Ok(WordingValue(crate::import::format::Want::Wording {
+            has: has.items,
+            lacks: lacks.items,
+        }))
+    }
+
+    /// A value of a checkpoint's `states` that only tells releases apart, the
+    /// program computing nothing of it (`{"model_type": telltale("mistral")}`):
+    /// a tune named to be the model may state another.
+    fn telltale<'v>(#[starlark(require = pos)] value: Value<'v>) -> anyhow::Result<TelltaleValue> {
+        let want = wanted(value).ok_or_else(|| {
+            anyhow::anyhow!("`telltale(value)` takes what a `states` holds, not {value}")
+        })?;
+        Ok(TelltaleValue(want))
+    }
+
     /// A declarative checkpoint weight map for format `kind` (`"hf"`, `"gguf"`,
     /// or `"mlx"`): maps checkpoint tensor patterns `map` onto model weight
     /// paths via the importer codec's `mapped` (`importers/lib/codec.poem`), optionally guarded by
@@ -1394,6 +1667,31 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             Some(v) => cbor(&v, heap)?,
             None => Value::new_none(),
         })
+    }
+
+    /// What the checkpoint's configuration holds at the dotted `path` (a
+    /// pipeline's components under their prefix: `"vae.latents_mean"`) as
+    /// Starlark spells it (a bool, number, text, or a list of them), or `None`
+    /// where it holds nothing there. Unlike `config(path, want)`, which
+    /// asserts one number and is not held against a checkpoint silent on it,
+    /// it gives the value itself, for the caller to refuse by name where it
+    /// is absent or not what it reads; unlike `attribute_value`, it reads
+    /// into the configuration, not the container's own attributes.
+    fn config_value<'v>(
+        #[starlark(require = pos)] path: &str,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        let found = source(|src| {
+            (src.attributes.as_ref())
+                .and_then(|a| crate::import::format::configured(a, path))
+                .cloned()
+        })?;
+        match found {
+            Some(v) => cbor(&v, heap).map_err(|why| {
+                anyhow::anyhow!("the configuration's `{path}` is no value read here: {why}")
+            }),
+            None => Ok(Value::new_none()),
+        }
     }
 
     /// A tensor the contract states itself: `values` in `shape`, stored as

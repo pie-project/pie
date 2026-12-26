@@ -281,6 +281,29 @@ pub fn share() -> engine::Allowance {
     }
 }
 
+/// The variable that asked this run for a device: the Vulkan loader pointed
+/// at a driver (`VK_ICD_FILENAMES`, `VK_DRIVER_FILES`), as our runs on a
+/// card and CI's lavapipe jobs set it. `None` on a machine with nothing
+/// asked of it.
+pub fn asked() -> Option<&'static str> {
+    ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"]
+        .into_iter()
+        .find(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+}
+
+/// The device `boot` binds; `None` where none comes up and none was
+/// [`asked`] for (the test skips). A device asked for that does not come up
+/// fails the test: a skip there would pass it unrun.
+pub fn bound(boot: &DeviceBoot) -> Option<Context> {
+    match Context::bind(boot, ALLOWANCE) {
+        Ok(device) => Some(device),
+        Err(why) => match asked() {
+            Some(var) => panic!("a device was asked for (`{var}`), and none binds: {why}"),
+            None => None,
+        },
+    }
+}
+
 pub struct Gpu {
     pub device: Context,
     handles: Handles,
@@ -290,7 +313,7 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn open() -> Option<Gpu> {
-        let device = Context::bind(&device_boot(), ALLOWANCE).ok()?;
+        let device = bound(&device_boot())?;
         Some(Gpu {
             device,
             handles: Handles::new(),
@@ -425,12 +448,21 @@ impl Gpu {
     }
 
     pub fn run(&self, f: impl FnOnce(&Sink<'_>) -> Result<(), backend_gpu::kernels_slang::Error>) {
+        self.fires(f).expect("the kernel fires");
+    }
+
+    /// [`Gpu::run`], a kernel's refusal answered in place of a panic.
+    pub fn fires(
+        &self,
+        f: impl FnOnce(&Sink<'_>) -> Result<(), backend_gpu::kernels_slang::Error>,
+    ) -> Result<(), backend_gpu::kernels_slang::Error> {
         let frame = self.device.frame().expect("a frame");
         {
             let sink = Sink::new(&self.device, &frame, &self.pipelines, &self.handles);
-            f(&sink).expect("the kernel fires");
+            f(&sink)?;
         }
         frame.commit().expect("the frame lands");
+        Ok(())
     }
 
     pub fn down(&self, handle: u32, n: usize) -> Vec<f32> {

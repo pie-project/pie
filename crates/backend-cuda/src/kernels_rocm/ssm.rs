@@ -22,6 +22,8 @@ pub enum FoldKernel {
     Kda {
         head_dim: u32,
     },
+    /// An n-gram window's.
+    NgramIds,
 }
 
 impl FoldKernel {
@@ -30,6 +32,7 @@ impl FoldKernel {
     pub fn load(self) -> Result<(), Error> {
         let (file, name) = match self {
             FoldKernel::GatedDeltaProduct { .. } => return Ok(()),
+            FoldKernel::NgramIds => return super::gather::ngram_fold_kernel().load(),
             FoldKernel::Conv1d => (
                 CONV_FILE,
                 "::pie::attn::ssm_conv1d_fold<::pie::bf16>".to_string(),

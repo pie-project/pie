@@ -104,7 +104,28 @@ impl Run<'_> {
             },
         ) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(crate::kernels_cuda::Error::Unsupported { op }),
+            Ok(false) => {
+                let shape = |v: &Option<poem_ir::ValueId>| {
+                    v.map_or_else(
+                        || "none".to_string(),
+                        |v| {
+                            let t = self.tensor(v);
+                            format!("{} x {} {}", t.rows, t.width, t.dtype)
+                        },
+                    )
+                };
+                let shapes = |vs: &[Option<poem_ir::ValueId>]| {
+                    vs.iter().map(shape).collect::<Vec<_>>().join(", ")
+                };
+                Err(crate::kernels_cuda::Error::Backend {
+                    op,
+                    detail: format!(
+                        "its kernels take no call of ({}) into ({})",
+                        shapes(&call.ins),
+                        shapes(&call.outs)
+                    ),
+                })
+            }
             Err(e) => Err(crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!("{e}"),
@@ -255,6 +276,7 @@ impl Run<'_> {
                             poem_ir::BoundAttr::U32(pad[2]),
                             poem_ir::BoundAttr::Bool(*causal_t),
                             poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
+                            poem_ir::BoundAttr::U32(poem_ir::PadMode::reflecting(*pad_mode)),
                             poem_ir::BoundAttr::U32(dilation[0]),
                             poem_ir::BoundAttr::U32(dilation[1]),
                             poem_ir::BoundAttr::U32(dilation[2]),
@@ -502,19 +524,8 @@ impl Run<'_> {
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.pixel_shuffle")
                 {
-                    let call = poem_ir::BoundCall {
-                        symbol: "conv.pixel_shuffle".to_owned(),
-                        alt: 0,
-                        ins: vec![Some(*x), Some(*grid), Some(*y_grid)].into(),
-                        outs: vec![Some(*y)].into(),
-                        attrs: vec![
-                            poem_ir::BoundAttr::U32(r[0]),
-                            poem_ir::BoundAttr::U32(r[1]),
-                            poem_ir::BoundAttr::U32(r[2]),
-                            poem_ir::BoundAttr::U32(*trim_t),
-                        ]
-                        .into(),
-                    };
+                    let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
+                        .expect("the op binds a pack call");
                     match packs.try_dispatch_primitive(
                         self,
                         &call,
@@ -549,6 +560,7 @@ impl Run<'_> {
                 }
                 #[cfg(not(feature = "rocm"))]
                 {
+                    let _ = (r, trim_t);
                     Err(crate::kernels_cuda::Error::Unsupported {
                         op: "conv.pixel_shuffle",
                     })
@@ -571,18 +583,8 @@ impl Run<'_> {
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.pixel_unshuffle")
                 {
-                    let call = poem_ir::BoundCall {
-                        symbol: "conv.pixel_unshuffle".to_owned(),
-                        alt: 0,
-                        ins: vec![Some(*x), Some(*grid), Some(*y_grid)].into(),
-                        outs: vec![Some(*y)].into(),
-                        attrs: vec![
-                            poem_ir::BoundAttr::U32(r[0]),
-                            poem_ir::BoundAttr::U32(r[1]),
-                            poem_ir::BoundAttr::U32(r[2]),
-                        ]
-                        .into(),
-                    };
+                    let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
+                        .expect("the op binds a pack call");
                     match packs.try_dispatch_primitive(
                         self,
                         &call,
@@ -616,6 +618,7 @@ impl Run<'_> {
                 }
                 #[cfg(not(feature = "rocm"))]
                 {
+                    let _ = r;
                     Err(crate::kernels_cuda::Error::Unsupported {
                         op: "conv.pixel_unshuffle",
                     })
@@ -639,19 +642,8 @@ impl Run<'_> {
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.avg_down")
                 {
-                    let call = poem_ir::BoundCall {
-                        symbol: "conv.avg_down".to_owned(),
-                        alt: 0,
-                        ins: vec![Some(*x), Some(*grid), Some(*y_grid)].into(),
-                        outs: vec![Some(*y)].into(),
-                        attrs: vec![
-                            poem_ir::BoundAttr::U32(factor[0]),
-                            poem_ir::BoundAttr::U32(factor[1]),
-                            poem_ir::BoundAttr::U32(factor[2]),
-                            poem_ir::BoundAttr::U32(*group),
-                        ]
-                        .into(),
-                    };
+                    let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
+                        .expect("the op binds a pack call");
                     match packs.try_dispatch_primitive(
                         self,
                         &call,
@@ -686,6 +678,7 @@ impl Run<'_> {
                 }
                 #[cfg(not(feature = "rocm"))]
                 {
+                    let _ = (factor, group);
                     Err(crate::kernels_cuda::Error::Unsupported {
                         op: "conv.avg_down",
                     })
@@ -694,7 +687,7 @@ impl Run<'_> {
             Conv::ResizeBilinear {
                 x,
                 grid,
-                align_corners,
+                align_corners: _,
                 y_grid,
                 y,
             } => {
@@ -705,19 +698,14 @@ impl Run<'_> {
                     return Ok(());
                 }
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
-                let call = poem_ir::BoundCall {
-                    symbol: "conv.resize_bilinear".to_owned(),
-                    alt: 0,
-                    ins: vec![Some(*x), Some(*grid), Some(*y_grid)].into(),
-                    outs: vec![Some(*y)].into(),
-                    attrs: vec![poem_ir::BoundAttr::Bool(*align_corners)].into(),
-                };
+                let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
+                    .expect("the op binds a pack call");
                 self.voxel_primitive(&call, bases, "conv.resize_bilinear")
             }
             Conv::MaxDown {
                 x,
                 grid,
-                factor,
+                factor: _,
                 y_grid,
                 y,
             } => {
@@ -728,24 +716,14 @@ impl Run<'_> {
                     return Ok(());
                 }
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
-                let call = poem_ir::BoundCall {
-                    symbol: "conv.max_down".to_owned(),
-                    alt: 0,
-                    ins: vec![Some(*x), Some(*grid), Some(*y_grid)].into(),
-                    outs: vec![Some(*y)].into(),
-                    attrs: vec![
-                        poem_ir::BoundAttr::U32(factor[0]),
-                        poem_ir::BoundAttr::U32(factor[1]),
-                        poem_ir::BoundAttr::U32(factor[2]),
-                    ]
-                    .into(),
-                };
+                let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
+                    .expect("the op binds a pack call");
                 self.voxel_primitive(&call, bases, "conv.max_down")
             }
             Conv::Windows {
                 x,
                 grid,
-                tiling,
+                tiling: _,
                 y,
                 indptr,
             } => {
@@ -757,21 +735,17 @@ impl Run<'_> {
                 if self.grid_base(*grid, *y) != 0 || self.grid_base(*grid, *indptr) != 0 {
                     return Err(crate::kernels_cuda::Error::Unsupported { op: "conv.windows" });
                 }
-                let call = poem_ir::BoundCall {
-                    symbol: "conv.windows".to_owned(),
-                    alt: 0,
-                    ins: vec![Some(*x), Some(*grid)].into(),
-                    outs: vec![Some(*y), Some(*indptr)].into(),
-                    attrs: vec![
-                        poem_ir::BoundAttr::U32(tiling.size[0]),
-                        poem_ir::BoundAttr::U32(tiling.size[1]),
-                    ]
-                    .into(),
-                };
+                let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
+                    .expect("the op binds a pack call");
                 let bases = [self.grid_base(*grid, *x), 0];
                 self.voxel_primitive(&call, bases, "conv.windows")
             }
-            Conv::Unwindows { x, grid, tiling, y } => {
+            Conv::Unwindows {
+                x,
+                grid,
+                tiling: _,
+                y,
+            } => {
                 if self.tensor(*grid).rows == 0 || self.tensor(*y).rows == 0 {
                     return Ok(());
                 }
@@ -780,17 +754,8 @@ impl Run<'_> {
                         op: "conv.unwindows",
                     });
                 }
-                let call = poem_ir::BoundCall {
-                    symbol: "conv.unwindows".to_owned(),
-                    alt: 0,
-                    ins: vec![Some(*x), Some(*grid)].into(),
-                    outs: vec![Some(*y)].into(),
-                    attrs: vec![
-                        poem_ir::BoundAttr::U32(tiling.size[0]),
-                        poem_ir::BoundAttr::U32(tiling.size[1]),
-                    ]
-                    .into(),
-                };
+                let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
+                    .expect("the op binds a pack call");
                 let bases = [0, self.grid_base(*grid, *y)];
                 self.voxel_primitive(&call, bases, "conv.unwindows")
             }

@@ -248,22 +248,7 @@ pub async fn pictures(
         window: None,
     };
     for (i, reference) in req.references.iter().enumerate() {
-        let blob = match reference {
-            Reference::Part(part) => part.blob(body).map_err(|e| refused(i, e.0))?,
-            Reference::Picture(Picture::Bytes(bytes)) => {
-                inferlet::frames::Blob::from_bytes(bytes, "")
-            }
-            Reference::Picture(Picture::Remote(url)) => {
-                let bytes = compat::fetch::get(url)
-                    .await
-                    .map_err(|why| refused(i, why))?;
-                inferlet::frames::Blob::from_bytes(&bytes, "")
-            }
-        };
-        let mut frames = Frames::decode(&blob).map_err(|e| refused(i, e))?;
-        if frames.count() > 1 {
-            frames = frames.frame(0).map_err(|e| refused(i, e))?;
-        }
+        let mut frames = picture(i, reference, body).await?;
         let fitted = match &alone {
             Some(alone) => layout.fit_alone(alone, frames.width(), frames.height()),
             None => layout
@@ -294,6 +279,29 @@ pub async fn pictures(
         out.frames.push(frames);
     }
     Ok(out)
+}
+
+/// The request's `i`th picture, `reference`, decoded: a clip's first
+/// frame. `body` is the request's, which a form's files are slices of.
+pub async fn picture(
+    i: usize,
+    reference: &Reference,
+    body: &inferlet::serve::Blob,
+) -> std::result::Result<Frames, ApiError> {
+    let refused = |why: String| ApiError::openai(format!("image {i}: {why}"), Some("image"));
+    let blob = match reference {
+        Reference::Part(part) => part.blob(body).map_err(|e| refused(e.0))?,
+        Reference::Picture(Picture::Bytes(bytes)) => inferlet::frames::Blob::from_bytes(bytes, ""),
+        Reference::Picture(Picture::Remote(url)) => {
+            let bytes = compat::fetch::get(url).await.map_err(refused)?;
+            inferlet::frames::Blob::from_bytes(&bytes, "")
+        }
+    };
+    let frames = Frames::decode(&blob).map_err(refused)?;
+    if frames.count() > 1 {
+        return frames.frame(0).map_err(refused);
+    }
+    Ok(frames)
 }
 
 /// What one fire of the model's encode (`vae`) seats of a picture's pixels
@@ -352,17 +360,27 @@ pub fn refusal(i: usize, picture: &Frames) -> std::result::Result<Option<ApiErro
 /// states its release's tiled encode (`latent.encode_tile`), a tile a fire
 /// ([`tile`]).
 pub async fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Channel, Failed> {
+    let (width, height) = (picture.width(), picture.height());
+    let all = Channel::seeded([1, height * width * 3], dtype::f32);
+    all.set_frames(picture)?;
+    encode_pixels(pipe, all, [height, width]).await
+}
+
+/// [`encode`] of a picture's pixels, `all` (`[1, height * width * 3]`, in
+/// the model's own range, [-1, 1]).
+pub async fn encode_pixels(
+    pipe: &Pipeline,
+    all: Channel,
+    [height, width]: [u32; 2],
+) -> std::result::Result<Channel, Failed> {
     let space = model::latent()?.ok_or("this model states no latent space")?;
     let (sc, c) = (space.spatial_compression.max(1), space.channels);
-    let (width, height) = (picture.width(), picture.height());
     let (lh, lw) = (height / sc, width / sc);
     let vae = lane("vae.encode", "latents")?;
     let (one_fire, tiling) = encode_seat(&vae, sc)?;
     if let Some(refused) = unseated(one_fire, tiling, sc, width * height) {
         return Err(refused.into());
     }
-    let all = Channel::seeded([1, height * width * 3], dtype::f32);
-    all.set_frames(picture)?;
     if let Some(tiling) = tiling
         && (tiling.always || one_fire.is_some_and(|most| height * width > most))
     {

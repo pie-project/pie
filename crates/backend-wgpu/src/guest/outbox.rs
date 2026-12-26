@@ -118,6 +118,14 @@ impl Outbox {
         Ok(at)
     }
 
+    /// The bytes a pass may still reserve.
+    #[must_use]
+    pub fn left(&self) -> u64 {
+        self.buffer()
+            .bytes()
+            .saturating_sub(self.used.load(Ordering::Relaxed))
+    }
+
     /// Reads what the frame's passes read back, the frame having landed.
     pub fn collect(&self) -> Result<&[u8]> {
         if let Some(collected) = self.collected.get() {

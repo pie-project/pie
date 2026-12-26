@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 /// One of the model's tokenizers, [`get`] by the name the model gives it.
 pub use crate::pie::inferlet::tokenizer::Handle as Tokenizer;
-pub use crate::pie::inferlet::tokenizer::{Piece, get, list};
+pub use crate::pie::inferlet::tokenizer::{Mark, Piece, get, list};
 
 /// The model's only tokenizer. A model of none or of several is refused,
 /// its tokenizers named.

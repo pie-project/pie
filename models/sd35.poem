@@ -5,8 +5,8 @@
 # pre-only final context block), CLIP-L, OpenCLIP bigG and T5-XXL text
 # encoders and the 16-channel AutoencoderKL VAE. Its readings: `text`,
 # `text_2`, `text_3`, `denoise`, `vae.decode`, `vae.encode` and `schedule`,
-# the flow schedule it samples under (its `c.steps` sigmas at its shift,
-# resampled to the steps asked). Its joint blocks' attention projections and
+# the flow schedule it samples under (its trained range at its shift, over
+# the steps asked). Its joint blocks' attention projections and
 # feed-forwards are the group `blocks`, their modulation `modulation`, the
 # rest of its DiT's and its encoders' projections and tables `proj`; the VAE
 # states its own dtypes. Read from Stability's (ComfyUI's) single file or a
@@ -16,8 +16,8 @@ load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/precisions.poem", "at_least_8_bits")
-load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "trained_range_flow_sigmas")
+load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding", "t5_encoder")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 load("./lib/vae.poem", "vae")
@@ -207,7 +207,7 @@ def denoiser(c):
 
         txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in))
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
-        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(latents_read(c)))
+        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(latents_read(c)), default = default_voxels(c.sampling, 8))
         img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
         img = residual_add(img, ops.gather.embed(table_rows(arm, arm.token_grid(patch)), s.pos_embed, pos_len).on(~text))
 
@@ -221,15 +221,6 @@ def denoiser(c):
         return velocity
 
     return module(s, forward)
-
-def flow_pinned(c):
-    """The `c.steps` sigmas of the flow at shift `c.shift`."""
-    n = max(c.steps, 1)
-    pinned = []
-    for i in range(n):
-        sigma = 1.0 - float(i) / float(n)
-        pinned.append(f32(c.shift * sigma / (1.0 + (c.shift - 1.0) * sigma)))
-    return pinned
 
 def sd35(c, kv = dtype.bf16):
     """The Stable Diffusion 3.5 model of dimensions `c`."""
@@ -265,7 +256,7 @@ def sd35(c, kv = dtype.bf16):
             readout = "split",
         ),
         te3 = t5_encoder(c.t5_vocab, c.t5_hidden, c.t5_heads, c.t5_head_dim, c.t5_inter, c.t5_layers, c.t5_buckets, c.t5_max_tokens, c.t5_eps),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift, latents = latents_read(c), pixels = latents_read(c) * 8 * 8),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift, latents = latents_read(c), pixels = latents_read(c) * 8 * 8, latents_default = default_voxels(c.sampling, 8)),
         # A miniature's encoders embed too few rows to spell the releases' pieces.
         tokenizer = CLIP_L_TOKENIZER if c.clip1_vocab >= 49408 else None,
         tokenizer_2 = CLIP_G_TOKENIZER if c.clip2_vocab >= 49408 else None,
@@ -276,7 +267,7 @@ def sd35(c, kv = dtype.bf16):
         switch("reading", ["text", "text_2", "text_3", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["context", "latents"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, flow_pinned(c), TRAIN_STEPS)
+        trained_range_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
         s.te1(reading("text"))
         s.te2(reading("text_2"))
         s.te3(reading("text_3"))
@@ -368,7 +359,8 @@ SIZES = {
     "large": struct(
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
-        sampling = {"steps": 28, "guidance": 3.5},
+        # (and its size, 1024x1024: diffusers@64e6f04 pipelines/stable_diffusion_3/pipeline_stable_diffusion_3.py:224-228, 927-928, at its default sample size of 128)
+        sampling = {"steps": 28, "guidance": 3.5, "size": {"width": 1024, "height": 1024}},
         layers = 38,
         vocab = 32128,
         dim = 2432,
@@ -384,7 +376,6 @@ SIZES = {
         pos_max = 192,
         eps = 1e-6,
         shift = 3.0,
-        steps = 28,
         clip1_vocab = 49408,
         clip1_hidden = 768,
         clip1_heads = 12,
@@ -439,7 +430,6 @@ SIZES = {
         pos_max = 384,
         eps = 1e-6,
         shift = 3.0,
-        steps = 40,
         clip1_vocab = 49408,
         clip1_hidden = 768,
         clip1_heads = 12,

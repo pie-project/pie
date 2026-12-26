@@ -92,25 +92,39 @@ pub fn free_loopback_addr() -> SocketAddr {
     l.local_addr().expect("local addr")
 }
 
-/// Resolves the Qwen3-0.6B `.cuda.zt` artifact from `PIE_TEST_CUDA_ZT` or the
-/// standard local cache path. Fails closed (panics) when `PIE_REQUIRE_GATES=1`.
-pub fn resolve_cuda_zt() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("PIE_TEST_CUDA_ZT") {
-        let p = PathBuf::from(path);
-        if p.is_file() {
-            return Some(p);
-        }
+/// The artifact a hardware gate serves: the one the environment names in
+/// `var`, else `default`. Where there is none, says by name what the gate
+/// lacks and answers `None`, for it to be passed over.
+///
+/// # Panics
+///
+/// Where `var` names no file, or `PIE_REQUIRE_GATES=1` and there is none.
+pub fn gate_zt(var: &str, default: Option<&str>) -> Option<PathBuf> {
+    if let Some(named) = std::env::var_os(var).map(PathBuf::from) {
+        assert!(
+            named.is_file(),
+            "{var} names {}, which is no file",
+            named.display()
+        );
+        return Some(named);
     }
-    let default = PathBuf::from(DEFAULT_CUDA_ZT);
-    if default.is_file() {
+    if let Some(default) = default.map(PathBuf::from).filter(|path| path.is_file()) {
         return Some(default);
     }
-    if std::env::var("PIE_REQUIRE_GATES").as_deref() == Ok("1") {
-        panic!(
-            "PIE_REQUIRE_GATES=1 but Qwen3-0.6B CUDA artifact not found (set PIE_TEST_CUDA_ZT or populate {DEFAULT_CUDA_ZT})"
-        );
-    }
+    let lacks = format!(
+        "this gate lacks its artifact: {var} names none{}",
+        default.map_or_else(String::new, |path| format!(" and there is no {path}"))
+    );
+    assert!(
+        std::env::var("PIE_REQUIRE_GATES").as_deref() != Ok("1"),
+        "PIE_REQUIRE_GATES=1: {lacks}"
+    );
+    eprintln!("PASSED OVER: {lacks}");
     None
+}
+
+pub fn resolve_cuda_zt() -> Option<PathBuf> {
+    gate_zt("PIE_TEST_CUDA_ZT", Some(DEFAULT_CUDA_ZT))
 }
 
 /// RAII wrapper around a spawned child process that captures stdout/stderr and
@@ -762,14 +776,11 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
     let served =
         runtime::catalog::Deployment::of_program(program, &stem, &opened, None, None, 1, 1)
             .unwrap_or_else(|why| panic!("{entry}: {}", why.0));
-    let s = served.program();
-    let contract = s
-        .program
-        .import_canonical(&opened, &s.knobs, None)
+    let contract = served
+        .canonical_contract(&opened)
         .unwrap_or_else(|why| panic!("{entry}: {why}"));
-    let declared = s
-        .program
-        .declared_weights(&s.knobs)
+    let declared = served
+        .declared_weights()
         .unwrap_or_else(|why| panic!("{entry}: {why}"));
     drop(opened);
 
@@ -790,6 +801,11 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
         records,
     )
     .expect("create serving zt");
+
+    for join in served.stored_joins() {
+        let stated = poem::import::stating_join(&join);
+        writer.state(join.name, checkpoint::file::serve::JOINED_KEY, stated);
+    }
 
     let name_of = |id: checkpoint::types::TensorId| -> String {
         plan.tensors

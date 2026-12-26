@@ -1,5 +1,5 @@
 //! GGUF K-quant matmuls (`linear.matmul`, `linear.matmul` over a stored
-//! Q2_K to Q6_K plane) from `kernels/linear/kquant.slang`: a 32-lane strip
+//! Q2_K or Q3_K plane) from `kernels/linear/kquant.slang`: a 32-lane strip
 //! lands two columns of a row, walking the row's super-blocks.
 
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Tier, dtype_dispatch, instantiated, refuse};
@@ -25,21 +25,15 @@ pub struct Tactic {
 pub enum Scheme {
     Q2K,
     Q3K,
-    Q4K,
-    Q5K,
-    Q6K,
 }
 
 impl Scheme {
-    const ALL: [Self; 5] = [Self::Q2K, Self::Q3K, Self::Q4K, Self::Q5K, Self::Q6K];
+    const ALL: [Self; 2] = [Self::Q2K, Self::Q3K];
 
     const fn tag(self) -> &'static str {
         match self {
             Self::Q2K => "q2k",
             Self::Q3K => "q3k",
-            Self::Q4K => "q4k",
-            Self::Q5K => "q5k",
-            Self::Q6K => "q6k",
         }
     }
 
@@ -47,9 +41,6 @@ impl Scheme {
         match self {
             Self::Q2K => "q2_k",
             Self::Q3K => "q3_k",
-            Self::Q4K => "q4_k",
-            Self::Q5K => "q5_k",
-            Self::Q6K => "q6_k",
         }
     }
 
@@ -59,9 +50,6 @@ impl Scheme {
         match self {
             Self::Q2K => 84,
             Self::Q3K => 110,
-            Self::Q4K => 144,
-            Self::Q5K => 176,
-            Self::Q6K => 210,
         }
     }
 }

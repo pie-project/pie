@@ -14,7 +14,10 @@ use backend_cuda::{DeviceBoot, Diagnostics, Knobs, QueueMasks, World, ordinal_of
 
 #[cfg(feature = "cuda")]
 fn ensure_nvenc_registered() {
-    runtime::inferlet::register_h264_encoder(media::nvenc::encode_h264);
+    runtime::inferlet::register_h264_encoder(runtime::inferlet::H264Encoder {
+        encode: media::nvenc::encode_h264,
+        bounds: media::nvenc::h264_bounds,
+    });
 }
 
 use crate::backend::flavor::Flavor;
@@ -102,43 +105,7 @@ fn ceiling_budgets(
             engine.kind()
         )
     })?;
-    Ok(budgets_of_ceiling(ceiling, max_context, declared))
-}
-
-/// [`ceiling_budgets`] over a stated ceiling: a local engine's, or the one a
-/// remote shard's facts carry.
-#[cfg_attr(not(feature = "net"), allow(dead_code))]
-fn budgets_of_ceiling(
-    ceiling: engine::load::FireCeiling,
-    max_context: Option<u32>,
-    declared: Option<u32>,
-) -> engine::Budgets {
-    use engine::load::{ContextFrom, ContextRule};
-    let defaults = engine::Budgets::default();
-    let page_size = ceiling.page_size.unwrap_or(defaults.page_size);
-    let stated = max_context.filter(|&len| len > 0);
-    // Unstated: the context the model declares, where the engine fits it to
-    // the device; else the default length.
-    let declared = declared.filter(|_| ceiling.context == ContextRule::Fits);
-    let (context, context_from) = match (stated, declared) {
-        (Some(len), _) => (len, ContextFrom::Stated),
-        (None, Some(len)) => (len, ContextFrom::Declared),
-        (None, None) => (defaults.max_context, ContextFrom::Default),
-    };
-    engine::Budgets {
-        max_lanes: ceiling.lanes,
-        max_tokens: ceiling.tokens,
-        buckets: Vec::new(),
-        max_adapters: 0,
-        page_size,
-        max_context: context.max(page_size),
-        context_from,
-        slots: 0,
-        max_patches: None,
-        max_images: None,
-        max_voxels: None,
-        max_clips: None,
-    }
+    Ok(engine::Budgets::of_ceiling(ceiling, max_context, declared))
 }
 
 #[cfg(feature = "backend-cuda")]
@@ -313,13 +280,12 @@ fn land(
     // this dir. Each rank of an expert-parallel group keeps its own
     // requests' kv.
     let ep_rank = overrides.ep.map(|_| overrides.rank.unwrap_or(0));
-    let persistent = request.residency.disk_kv_persistent;
     default_disk_kv_dir(
         &mut request.residency,
         backend.disk_kv_tier(),
         ep_rank,
-        || crate::disk::kv_dir(cache_dir, snapshot_dir, persistent),
-    )?;
+        || crate::disk::kv_dir(cache_dir, snapshot_dir),
+    );
     let deployment = request.trace.name.clone();
     let disk_kv_dir = request.residency.disk_kv_dir.clone();
     let wide = request.trace.nodes.iter().any(|node| {
@@ -344,16 +310,15 @@ fn default_disk_kv_dir(
     residency: &mut engine::Residency,
     engine_keeps_tier: bool,
     ep_rank: Option<u32>,
-    dir: impl FnOnce() -> Result<PathBuf>,
-) -> Result<()> {
+    dir: impl FnOnce() -> PathBuf,
+) {
     if engine_keeps_tier && residency.disk_kv_budget != Some(0) && residency.disk_kv_dir.is_none() {
-        let dir = dir()?;
+        let dir = dir();
         residency.disk_kv_dir = Some(match ep_rank {
             Some(rank) => dir.join(format!("rank{rank}")),
             None => dir,
         });
     }
-    Ok(())
 }
 
 /// The context the model at `snapshot_dir` serves: the one its program
@@ -516,6 +481,11 @@ fn open_local_engine(
         }
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         EngineOptions::Metal(opts) => {
+            #[cfg(target_os = "macos")]
+            runtime::inferlet::register_h264_encoder(runtime::inferlet::H264Encoder {
+                encode: media::videotoolbox::encode_h264,
+                bounds: media::videotoolbox::h264_bounds,
+            });
             let boot_doc = metal_boot_doc(
                 opts.diagnostics.as_deref(),
                 profiles_path,
@@ -1432,9 +1402,11 @@ fn open_gpu_endpoints(
             let b = match (kind.as_str(), shard.fire_ceiling()) {
                 #[cfg(feature = "backend-cuda")]
                 ("cuda", _) => cuda_budgets(ctx.max_context, declared_context(ctx.snapshot_dir)),
-                (_, Some(ceiling)) => {
-                    budgets_of_ceiling(ceiling, ctx.max_context, declared_context(ctx.snapshot_dir))
-                }
+                (_, Some(ceiling)) => engine::Budgets::of_ceiling(
+                    ceiling,
+                    ctx.max_context,
+                    declared_context(ctx.snapshot_dir),
+                ),
                 _ if pp_stages > 1 => {
                     let defaults = engine::Budgets::default();
                     let page_size = engine::load::CUDA_PAGE_SIZE;
@@ -1614,6 +1586,21 @@ fn open_group_engine(
         disk_kv_dir,
         backend: Box::new(group),
     })
+}
+
+/// Gives `req` the contract its rank lands the checkpoint by, where a joined
+/// process at `endpoint` opens it: such a process holds no program to lay
+/// its share out by.
+#[cfg(feature = "net")]
+fn send_contract(req: &mut engine::load::LoadRequest, endpoint: &str) -> Result<()> {
+    if endpoint == "local" {
+        return Ok(());
+    }
+    if let engine::load::Checkpoint::Path(path) = &req.checkpoint {
+        let contract = runtime::engine::load::contract_for(&req.trace, path);
+        req.contract = Some(contract.map_err(|why| anyhow!(why))?);
+    }
+    Ok(())
 }
 
 /// Opens a `PP x TP_s` (and optional `EP`) CPU [`shard::group::ShardGroup`] over
@@ -1909,13 +1896,9 @@ pub(crate) fn create_cpu_shard_group(
             }
             let mut req = base_request.clone();
             req.trace = stage_traces[&(s, t)].clone();
-            // A joined process holds no program to lay its stage out by: it
-            // is sent the contract.
-            if endpoint != "local"
-                && let engine::load::Checkpoint::Path(path) = &req.checkpoint
-                && let Ok(contract) = runtime::engine::load::contract_for(&req.trace, path)
-            {
-                req.contract = Some(contract);
+            // Seeded weights read no checkpoint.
+            if opts.seed.is_none() {
+                send_contract(&mut req, endpoint)?;
             }
             shard_plans.insert(
                 shard_id,
@@ -2462,13 +2445,12 @@ pub(crate) fn create_gpu_shard_group(
                 stage_res.host_kv_budget = None;
             }
         } else {
-            let persistent = stage_res.disk_kv_persistent;
             default_disk_kv_dir(
                 &mut stage_res,
                 shards.get(&0).is_some_and(shard::Shard::disk_kv_tier),
                 (ep_size > 1).then_some(ep_rank),
-                || crate::disk::kv_dir(cache_dir, ctx.snapshot_dir, persistent),
-            )?;
+                || crate::disk::kv_dir(cache_dir, ctx.snapshot_dir),
+            );
         }
         let mut stage_overrides = ctx.overrides.clone();
         if max_tp > 1 {
@@ -2625,8 +2607,15 @@ pub(crate) fn create_gpu_shard_group(
 
             let mut req = stage_req.clone();
             if pp == 1 {
-                req.budgets = flat_budgets[sid as usize].clone();
+                // The rank's own budgets, at the context the load was given:
+                // a learned position table shortens the config's.
+                let max_context = req.budgets.max_context;
+                req.budgets = engine::Budgets {
+                    max_context,
+                    ..flat_budgets[sid as usize].clone()
+                };
             }
+            send_contract(&mut req, endpoint)?;
             if total_shards > 1 {
                 let trace_label = if pp > 1 {
                     req.trace.name.clone()

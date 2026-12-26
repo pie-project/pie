@@ -59,6 +59,55 @@ mod hdf5 {
     }
 }
 
+#[cfg(feature = "safetensors")]
+mod entries {
+    use super::*;
+
+    fn opened(
+        name: &str,
+        header_len: Option<u64>,
+        entries: &str,
+    ) -> ztensor::Result<ztensor::Source> {
+        let header = format!(r#"{{"made_by":"hand","entries":[{entries}]}}"#);
+        let mut b = b"ENTRIES1".to_vec();
+        b.extend(header_len.unwrap_or(header.len() as u64).to_le_bytes());
+        b.extend(header.as_bytes());
+        b.resize(256, 0);
+        b.extend(1.5f32.to_le_bytes());
+        b.extend(2.5f32.to_le_bytes());
+        let path = tmp(name);
+        fs::write(&path, &b).unwrap();
+        ztensor_compat::open(&path)
+    }
+
+    /// A file of planes under a JSON header reads them where they lie, and
+    /// one stating planes it does not hold is refused, nothing allocated.
+    #[test]
+    fn planes_lie_inside_the_file() {
+        let whole = r#"{"name":"t","offset":256,"nbytes":8,"dtype":"<f4","shape":[2]}"#;
+        let src = opened("entries.bin", None, whole).unwrap();
+        let held = src.tensor("t").unwrap().bytes().unwrap().to_vec();
+        assert_eq!(held, [1.5f32, 2.5].map(f32::to_le_bytes).concat());
+
+        for (at, (header_len, entry)) in [
+            (Some(u64::MAX), whole),
+            (Some(99 << 20), whole),
+            (None, r#"{"name":"t","offset":260,"nbytes":8,"dtype":"<f4","shape":[2]}"#),
+            (None, r#"{"name":"t","offset":18446744073709551615,"nbytes":8,"dtype":"<f4","shape":[2]}"#),
+            (None, r#"{"name":"t","offset":0,"nbytes":8,"dtype":"<f4","shape":[2]}"#),
+            (None, r#"{"name":"t","offset":256,"nbytes":8,"dtype":"<f4","shape":[4294967296,4294967296,4294967296]}"#),
+            (None, r#"{"name":"t","offset":256,"nbytes":8,"dtype":"<f4","shape":[3]}"#),
+            (None, r#"{"name":"t","offset":256,"nbytes":8,"dtype":"<c8","shape":[1]}"#),
+            (None, r#"{"name":"a","offset":256,"nbytes":8,"dtype":"<f4","shape":[2]},{"name":"b","offset":260,"nbytes":4,"dtype":"<f4","shape":[1]}"#),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(opened(&format!("entries{at}.bin"), header_len, entry).is_err(), "{entry}");
+        }
+    }
+}
+
 #[cfg(feature = "gguf")]
 mod gguf {
     use super::*;

@@ -144,16 +144,27 @@ pub fn contract_for(
     }
     // The program served reads the artifact it was made over, each
     // pipeline stage of it too.
-    let (base, _) = crate::catalog::strip_pp_suffix(&trace.name);
-    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == base) {
+    let (base, ranks) = crate::catalog::strip_pp_suffix(&trace.name);
+    if let Some(mut served) = crate::catalog::served_program().filter(|d| d.name == base) {
+        // A stage cuts by its own ranks, which its name states, and lands
+        // the weights it holds alone.
+        let stage = base != trace.name;
+        if stage {
+            served.deploy.tp = ranks.unwrap_or(1);
+        }
         let source = checkpoint::file::snapshot::open(checkpoint)
             .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
-        return served.contract(&source, trace.platform).map_err(|error| {
+        let mut contract = served.contract(&source, trace.platform).map_err(|error| {
             format!(
                 "the import contract for {:?} does not fit {checkpoint:?}: {error}",
                 trace.name
             )
-        });
+        })?;
+        if stage {
+            let read: Vec<String> = trace.params.iter().map(|p| p.name.clone()).collect();
+            poem::import::prune(&mut contract, &read);
+        }
+        return Ok(contract);
     }
     Err(format!(
         "{:#}",
@@ -238,6 +249,14 @@ fn request_inner(
             ?checkpoint,
             "serving its program"
         );
+        for stream in unsounded_streams_of(&served.meta()) {
+            tracing::warn!(
+                deployment = served.name,
+                stream,
+                "it denoises this stream beside its clip and states no `latent.sound` decoding \
+                 it: its clips are served silent"
+            );
+        }
         let trace = if lower {
             served.try_trace(platform)
         } else {
@@ -248,6 +267,7 @@ fn request_inner(
     } else {
         return Err(refuse_an_artifact_no_program_serves(checkpoint));
     };
+    let budgets = within_position_table(budgets, trace.position_limit(), &meta)?;
     Ok(LoadRequest {
         trace,
         checkpoint: Checkpoint::Path(checkpoint.to_path_buf()),
@@ -259,10 +279,35 @@ fn request_inner(
         // compositions it will be sent from them before its arm walk.
         steps: ::engine::StepRules {
             draft_depth: draft_depth_of(&meta),
+            period_us: poem::meta::period_us(&meta).unwrap_or(0),
             ..::engine::StepRules::runtime()
         },
         contract: None,
     })
+}
+
+/// `budgets` with a context the model has a position for: no longer than its
+/// learned position table's `limit`, or the context its program's `meta`
+/// states where that is longer (a decoder's memory, which reads no table).
+/// One stated past it is refused: a device reads a position past the table
+/// as its first row.
+fn within_position_table(mut budgets: Budgets, limit: Option<u32>, meta: &str) -> Result<Budgets> {
+    let declared = poem::meta::context(meta).and_then(|len| u32::try_from(len).ok());
+    let Some(limit) = limit.map(|rows| rows.max(declared.unwrap_or(0))) else {
+        return Ok(budgets);
+    };
+    if budgets.max_context > limit {
+        if budgets.context_from == ::engine::load::ContextFrom::Stated {
+            return Err(anyhow!(
+                "[engine] max_context = {}: this model reads its positions from a learned \
+                 table and serves {limit} tokens a sequence at most; state {limit} or fewer, or \
+                 omit it for the model's own context",
+                budgets.max_context
+            ));
+        }
+        budgets.max_context = limit;
+    }
+    Ok(budgets)
 }
 
 /// The drafts a drafting lane carries past its token, as the program's
@@ -275,9 +320,134 @@ fn draft_depth_of(meta: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// The streams a program's `meta` (JSON) denoises beside its clip
+/// (`latent.stream_rates`) that no decode it states reads out as the
+/// clip's sound (`latent.sound.stream`): their samples are dropped.
+fn unsounded_streams_of(meta: &str) -> Vec<String> {
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(meta) else {
+        return Vec::new();
+    };
+    let sounded = meta
+        .pointer("/latent/sound/stream")
+        .and_then(|s| s.as_str());
+    (meta
+        .pointer("/latent/stream_rates")
+        .and_then(|r| r.as_object()))
+    .into_iter()
+    .flatten()
+    .map(|(stream, _)| stream)
+    .filter(|stream| Some(stream.as_str()) != sounded)
+    .cloned()
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use poem_ir::Dtype;
+
+    /// The programs whose context passes one of their position tables: a
+    /// lane of another reading is longer than the table's. Each one's driver
+    /// states its lanes' positions from the host, or none, so admission holds
+    /// a lane to the table it reads (`admit_pass_positions`).
+    const HOST_POSITIONS: [&str; 8] = [
+        "flito",         // its cube's cells and its latents; its picture reads none
+        "flux",          // CLIP's 77 beside T5, which reads no table
+        "hunyuan_video", // CLIP's 77 beside its LLaMA
+        "kokoro",        // PLBERT's 512; its text convolutions read none
+        "ltx2",          // its connectors' 1024 registers beside its Gemma
+        "sam2",          // its picture's cells; its prompt's tokens read none
+        "sd35",          // two CLIPs' 77 beside T5
+        "whisper",       // its decoder's 448 beside a memory of 1500
+    ];
+
+    /// Every program with a learned position table serves no context past it,
+    /// on every engine's rule: unstated it is shortened to it, stated past it
+    /// the load is refused by both numbers. A context longer than the tables
+    /// is one the program states for a memory beside its decoder, whose lanes
+    /// are held to their table each (`LaneClass::positions`).
+    #[test]
+    fn no_program_serves_a_context_past_its_position_table() {
+        use ::engine::load::{ContextRule, FireCeiling};
+        let formats = [(Dtype::Bf16, Dtype::Bf16)];
+        // (its family, whether a table bounds its context, whether one is
+        // shorter than the context it serves)
+        let read = poem_compiler::testing::over_traced(&formats, Platform::Xla, |row, trace| {
+            let stem = row.name.split(['(', '-']).next().unwrap_or(&row.name);
+            let meta = row.meta();
+            let declared = poem::meta::context(&meta).and_then(|len| u32::try_from(len).ok());
+            let shortest = trace
+                .position_tables()
+                .into_iter()
+                .map(|(_, rows)| rows)
+                .min();
+            let served = match trace.position_limit() {
+                Some(limit) => limit.max(declared.unwrap_or(0)),
+                None => u32::MAX,
+            };
+            let longer = shortest.is_some_and(|rows| rows < served);
+            let Some(limit) = trace.position_limit() else {
+                return (stem.to_string(), false, longer);
+            };
+            let most = limit.max(declared.unwrap_or(0));
+            for context in [ContextRule::Fixed, ContextRule::Binds, ContextRule::Fits] {
+                let asked = |stated| {
+                    let ceiling = FireCeiling {
+                        lanes: 64,
+                        tokens: 2608,
+                        page_size: None,
+                        context,
+                    };
+                    let budgets = Budgets::of_ceiling(ceiling, stated, declared);
+                    within_position_table(budgets, trace.position_limit(), &meta)
+                };
+                let served = asked(None).unwrap().max_context;
+                assert!(
+                    served <= most,
+                    "`{stem}` serves {served} of {most} positions"
+                );
+                assert_eq!(asked(Some(most.max(16))).unwrap().max_context, most.max(16));
+                let refused = asked(Some(most + 1)).unwrap_err().to_string();
+                assert!(
+                    refused.contains(&format!("max_context = {}", most + 1))
+                        && refused.contains(&format!("serves {most} tokens a sequence at most")),
+                    "{refused}"
+                );
+            }
+            (stem.to_string(), true, longer)
+        });
+        for stem in ["bart", "bert", "clip", "gpt2", "siglip2", "xlm_roberta"] {
+            assert!(
+                read.iter().any(|(b, bounded, _)| *bounded && b == stem),
+                "`{stem}` reads a table"
+            );
+        }
+        let mut longer: Vec<&str> = (read.iter())
+            .filter(|(.., longer)| *longer)
+            .map(|(stem, ..)| stem.as_str())
+            .collect();
+        longer.sort_unstable();
+        longer.dedup();
+        assert_eq!(
+            longer, HOST_POSITIONS,
+            "the programs whose context passes one of their position tables. For a new one, look \
+             who feeds that table's positions: a lane whose positions the host sees is refused past \
+             the table, and the program is named here with its reason; one whose positions the \
+             device computes (`Port::Positions` on a channel a pass writes) is held by the context \
+             alone, and reads wrong rows past the table"
+        );
+    }
+
+    #[test]
+    fn a_stream_denoised_beside_a_clip_and_decoded_by_nothing_is_named() {
+        let silent = r#"{"latent": {"stream_rates": {"audio": 25}}}"#;
+        assert_eq!(unsounded_streams_of(silent), ["audio"]);
+        let sounded =
+            r#"{"latent": {"stream_rates": {"audio": 25}, "sound": {"stream": "audio"}}}"#;
+        assert!(unsounded_streams_of(sounded).is_empty());
+        assert!(unsounded_streams_of(r#"{"latent": {"channels": 16}}"#).is_empty());
+        assert!(unsounded_streams_of("not json").is_empty());
+    }
 
     #[test]
     fn a_drafting_lane_carries_the_depth_the_program_s_meta_states() {

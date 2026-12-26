@@ -125,6 +125,14 @@ fn parse_byte_size(text: &str) -> std::result::Result<ByteSize, String> {
     Ok(ByteSize((value * scale) as u64))
 }
 
+impl std::str::FromStr for ByteSize {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, String> {
+        parse_byte_size(text)
+    }
+}
+
 impl<'de> Deserialize<'de> for ByteSize {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let raw = String::deserialize(d)?;

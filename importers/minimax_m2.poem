@@ -5,7 +5,10 @@
 # read otherwise. Each weight is read under its canonical name, the path of
 # its field in the model's state.
 
+load("../models/minimax_m2.poem", "config")
+load("./lib/chat.poem", "templated")
 load("./lib/codec.poem", "kept", "read_bank", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def read(b, s):
     """The release's names under `model.`: each expert's `w1` (gate), `w3`
@@ -31,11 +34,18 @@ def read(b, s):
             read_bank(b, bank, [[e(i, leg)] for i in range(bank.shape[0])])
 
 def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
+    """The formats a release of the family is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [checkpoint(
         "hf",
         told = told,
         recognizes = lambda ckpt: has("model.layers.0.block_sparse_moe.e_score_correction_bias"),
+        # Each release's template says who the model is.
+        states = dict(computes(c.theta, c.eps), **templated(c, {
+            "m25": wording(has = ["MiniMax-M2.5"]),
+            "m27": wording(has = ["MiniMax-M2.7"], lacks = ["MiniMax-M2.5"]),
+        })),
         extra = read,
     )]

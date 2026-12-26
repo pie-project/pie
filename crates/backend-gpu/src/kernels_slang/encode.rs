@@ -280,6 +280,30 @@ impl Grid {
     }
 }
 
+/// The workgroup width a flat grid is laid at ([`flat_grid`]).
+pub const FLAT_GROUP: u32 = 256;
+
+/// Lanes a flat grid's x axis carries before it spills into y:
+/// `PIE_FLAT_SPAN` in `prim/flat.slang`, 32768 workgroups of
+/// [`FLAT_GROUP`], under the 65535 a dimension may launch.
+pub const FLAT_SPAN: u32 = 32_768 * FLAT_GROUP;
+
+/// The grid that walks `lanes` lanes of a flat kernel, groups of
+/// [`FLAT_GROUP`]: along x where its groups fit one dimension (65535, the
+/// most wgpu and many Vulkan drivers launch), else rows of [`FLAT_SPAN`]
+/// over y, the kernel reading its lane as `PIE_FLAT_LANE`.
+#[must_use]
+pub fn flat_grid(lanes: u32) -> Grid {
+    if lanes <= 65_535 * FLAT_GROUP {
+        Grid::of([lanes, 1, 1], [FLAT_GROUP, 1, 1])
+    } else {
+        Grid::of(
+            [FLAT_SPAN, lanes.div_ceil(FLAT_SPAN), 1],
+            [FLAT_GROUP, 1, 1],
+        )
+    }
+}
+
 impl Geometry for Grid {
     fn apply_to(self, fire: Fire) -> Fire {
         fire.threads(self.lanes, self.group)

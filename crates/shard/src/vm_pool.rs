@@ -1909,8 +1909,6 @@ impl VmPool {
             act_span_chunks: None,
             host_chunks: 0,
             disk_chunks: 0,
-            disk_persistent: false,
-            disk_kept: false,
             record_bytes: self.facts.record_bytes,
             windowed: self.facts.windowed.clone(),
             weights: Vec::new(),

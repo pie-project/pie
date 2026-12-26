@@ -226,24 +226,78 @@ impl Shell {
 
     /// `patches` token patches as clips ([`lay_clips`]), in blocks every
     /// grid rule `class` runs admits ([`voxel_block`]); a patch a plane
-    /// where fewer patches than one block are left and its rules admit one
-    /// (else `None`: the class arms at a larger bucket).
+    /// where fewer patches than one block are left and its rules admit one;
+    /// in one clip where the clips laid are too short for a conv reflecting
+    /// its time to mirror (else `None`: the class arms at a larger bucket,
+    /// [`Shell::unmirrored`] saying why where none is larger).
     pub(super) fn clips_of(
         &self,
         class: usize,
         patches: u32,
         clips: u32,
     ) -> Option<(Vec<[u32; 3]>, u32)> {
+        self.laid(class, patches, clips, |rules, laid| {
+            laid.0.iter().all(|clip| rules.maps(*clip))
+        })
+    }
+
+    /// Why no clip a fire of `class` lays of `patches` patches is one each
+    /// conv reflecting its pads mirrors
+    /// ([`crate::voxels::ClipRules::unmirrored`]), where the clips its other
+    /// rules admit are laid but are too small for one.
+    pub(super) fn unmirrored(&self, class: usize, patches: u32, clips: u32) -> Option<String> {
+        let mut why = None;
+        self.laid(class, patches, clips, |rules, laid| {
+            why = why
+                .take()
+                .or_else(|| laid.0.iter().find_map(|clip| rules.unmirrored(*clip)));
+            false
+        });
+        why
+    }
+
+    /// The clips [`Shell::clips_of`] lays: in `clips` clips, and where a
+    /// conv `class` runs reflects its pads and `keep` refuses those (asked
+    /// with the class's rules), in one.
+    fn laid(
+        &self,
+        class: usize,
+        patches: u32,
+        clips: u32,
+        mut keep: impl FnMut(&crate::voxels::ClipRules, &(Vec<[u32; 3]>, u32)) -> bool,
+    ) -> Option<(Vec<[u32; 3]>, u32)> {
+        use poem_ir::{Conv, Operation, PadMode};
+
         let classes = &self.compiled.classes;
         let runs = |at: usize| crate::voxels::runs_over(&self.trace, classes, at, class);
         let patch = self.token_patch(class);
         let makers = &self.grid_makers;
-        let block = (self.voxel_blocks).of(class, || voxel_block(&self.trace, makers, &runs));
-        lay_clips(block, patch, patches, clips).or_else(|| {
-            crate::voxels::maps_clip(&self.trace, makers, &runs, patch)
-                .then(|| lay_clips([1, 1, 1], patch, patches, clips))
-                .flatten()
-        })
+        let plane = self.seat_patches(class).map_or(0, |(most, _)| {
+            u32::try_from(u64::from(most) * u64::from(patch[1]) * u64::from(patch[2]))
+                .unwrap_or(u32::MAX)
+        });
+        let block =
+            (self.voxel_blocks).of(class, || voxel_block(&self.trace, makers, &runs, plane));
+        let lay = |clips| {
+            lay_clips(block, patch, patches, clips).or_else(|| {
+                (crate::voxels::ClipRules::of(&self.trace, makers, &runs).maps_plane(patch))
+                    .then(|| lay_clips([1, 1, 1], patch, patches, clips))
+                    .flatten()
+            })
+        };
+        let reflects = (self.trace.nodes.iter().enumerate()).any(|(at, node)| {
+            runs(at)
+                && matches!(&node.op, Operation::Conv(Conv::Conv3d { pad_mode, .. })
+                    if pad_mode.contains(&PadMode::Reflect))
+        });
+        if !reflects {
+            return lay(clips);
+        }
+        let rules = crate::voxels::ClipRules::of(&self.trace, makers, &runs);
+        [clips, 1]
+            .into_iter()
+            .take(if clips == 1 { 1 } else { 2 })
+            .find_map(|clips| lay(clips).filter(|laid| keep(&rules, laid)))
     }
 
     /// The class a lane of `class` lands in once it carries an adapter: the
@@ -424,11 +478,15 @@ impl Shell {
 /// any chain needs. A tiling's windows count as such a factor at its own
 /// grid, so the block lands whole windows wherever the trace carves them.
 /// Only the nodes `runs` keeps (by index: those that run over a class's
-/// rows) count: a class never takes another reading's strides.
+/// rows) count: a class never takes another reading's strides. A conv
+/// reflecting its pads may need both axes grown, to a plane of at most
+/// `plane` voxels, the most a clip of the class's seat lays: past it no
+/// bucket lays the block, and the load says why ([`Shell::unmirrored`]).
 pub(super) fn voxel_block(
     trace: &poem_ir::Trace,
     makers: &crate::voxels::GridMakers,
     runs: &dyn Fn(usize) -> bool,
+    plane: u32,
 ) -> [u32; 3] {
     use poem_ir::{Conv, Def, GridRule, Operation, RuntimeInput};
 
@@ -488,7 +546,7 @@ pub(super) fn voxel_block(
     // extent of one axis that every rule maps.
     // The rules found once, each probe asks arithmetic alone.
     let rules = crate::voxels::ClipRules::of(trace, makers, runs);
-    let maps = |block: &[u32; 3]| rules.maps(*block);
+    let maps = |block: &[u32; 3]| rules.maps_plane(*block);
     if maps(&block) {
         return block;
     }
@@ -497,6 +555,23 @@ pub(super) fn voxel_block(
         .map(|h| [1, h, w])
         .find(maps)
         .or_else(|| (w..=LONGEST_BLOCK).map(|w| [1, h, w]).find(maps))
+        .or_else(|| {
+            // A conv reflecting its pads bounds both axes from below (a
+            // side mirrored only shorter than its axis), which neither
+            // axis grown alone meets: the least height, then width, that
+            // maps within `plane`.
+            let within = |h: u32, w: u32| u64::from(h) * u64::from(w) <= u64::from(plane);
+            rules.mirrors().then(|| {
+                (h..=LONGEST_BLOCK)
+                    .take_while(|&h| within(h, w))
+                    .find_map(|h| {
+                        (w..=LONGEST_BLOCK)
+                            .take_while(|&w| within(h, w))
+                            .map(|w| [1, h, w])
+                            .find(maps)
+                    })
+            })?
+        })
         .unwrap_or(block)
 }
 
@@ -549,6 +624,41 @@ const LONGEST_BLOCK: u32 = 4096;
 mod tests {
     use poem::star::{Knobs, Program, Source};
 
+    /// A conv reflecting height 2 and width 1 behind (backend-cuda's
+    /// reflect test's `back`): a block mirrors it only 3 high and 2 wide
+    /// together, which neither axis grown alone reaches; a seat whose clips
+    /// lay no plane of 6 voxels gets none of it (the load then says why).
+    #[test]
+    fn a_reflecting_conv_grows_both_axes_of_its_block_within_the_seat() {
+        use poem::ops::conv::{self, ConvShape};
+        use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight};
+        use poem_ir::{InputAxis, PadMode};
+
+        struct Back(Weight);
+        impl ForwardHybrid for Back {
+            fn states(&self) -> StateRows {
+                StateRows::new()
+            }
+            fn forward(&self, inputs: Input) {
+                let g = inputs.grid();
+                let x = inputs.input("voxels", Dtype::Bf16, InputAxis::Voxel, 2, None);
+                let shape = ConvShape::conv3d([1, 3, 3], [1, 1, 1], [0, 0, 0])
+                    .pad_back([0, 2, 1])
+                    .space_pad(PadMode::Reflect);
+                let (y, to) = conv::conv3d(&x, &g, &self.0, None, shape, None);
+                poem::output("y", &y, Some(&to));
+            }
+        }
+        let w = Weight::sym("w", [1, 18], Dtype::Bf16).conv_taps_major(2, 9);
+        let trace = poem::trace_hybrid("back", &Back(w), Platform::Cuda);
+        let makers = crate::voxels::grid_makers(&trace);
+        assert_eq!(
+            super::voxel_block(&trace, &makers, &|_| true, 256),
+            [1, 3, 2]
+        );
+        assert_eq!(super::voxel_block(&trace, &makers, &|_| true, 5), [1, 1, 1]);
+    }
+
     /// The blocks the conformer subsamplers arm over: three strides of 2 and
     /// 16 bands, and Nemotron's, whose padding makes 17 bands of 122 to 129.
     #[test]
@@ -564,7 +674,12 @@ mod tests {
                 .trace(entry, poem::Platform::Cuda, &Knobs::default())
                 .unwrap();
             assert_eq!(
-                super::voxel_block(&trace, &crate::voxels::grid_makers(&trace), &|_| true),
+                super::voxel_block(
+                    &trace,
+                    &crate::voxels::grid_makers(&trace),
+                    &|_| true,
+                    u32::MAX
+                ),
                 block,
                 "{entry}"
             );
@@ -600,11 +715,17 @@ mod tests {
             .iter()
             .position(|node| matches!(node.op, Operation::Conv(Conv::Patchify { .. })))
             .unwrap();
-        let whole = super::voxel_block(&trace, &crate::voxels::grid_makers(&trace), &|_| true);
+        let whole = super::voxel_block(
+            &trace,
+            &crate::voxels::grid_makers(&trace),
+            &|_| true,
+            u32::MAX,
+        );
         assert!(whole[1] >= 8 && whole[2] >= 8, "{whole:?}");
         for class in classes.node_mask[patchify].iter() {
             let runs = |at: usize| crate::voxels::runs_over(&trace, &classes, at, class);
-            let block = super::voxel_block(&trace, &crate::voxels::grid_makers(&trace), &runs);
+            let block =
+                super::voxel_block(&trace, &crate::voxels::grid_makers(&trace), &runs, u32::MAX);
             assert_eq!(
                 super::lay_clips(block, [1, 2, 2], 16, 4),
                 Some((vec![[4, 2, 2]; 4], 64)),
@@ -648,7 +769,12 @@ mod tests {
             .unwrap()
             .trace("wan2.poem", poem::Platform::Cuda, &Knobs::default())
             .unwrap();
-        let block = super::voxel_block(&trace, &crate::voxels::grid_makers(&trace), &|_| true);
+        let block = super::voxel_block(
+            &trace,
+            &crate::voxels::grid_makers(&trace),
+            &|_| true,
+            u32::MAX,
+        );
         assert_eq!(block, [1, 8, 8]);
         let rules =
             crate::voxels::ClipRules::of(&trace, &crate::voxels::grid_makers(&trace), &|_| true);

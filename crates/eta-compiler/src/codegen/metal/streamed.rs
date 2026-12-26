@@ -544,7 +544,10 @@ pub(super) fn direct_wide(
         }
         tags::GATHER => {
             let (d0, d1) = (d0?, d1?);
-            let src = arg(0)?;
+            // Whether it reads elements or rows is its operand's rank as
+            // written, as a broadcast's dims are: an elided view reshape
+            // (`[1, n]` of an `[n]`) is a table of rows, its source is not.
+            let src = *op.args.first()?;
             if value_types
                 .get(src as usize)
                 .is_none_or(|ty| ty.dims.len() > 1)
@@ -968,14 +971,21 @@ impl Scheduler<'_> {
         }
         let o = self.open.as_mut().expect("open");
         o.nodes.retain(|node| !folds.contains(node));
-        o.folds.extend(folds);
+        for node in folds {
+            if !o.folds.contains(&node) {
+                o.folds.push(node);
+            }
+        }
+        // A pass of several loops computes a sunk broadcast in each: a loop's
+        // names are its own.
+        o.passes.push_str("    {\n");
         o.passes.push_str(&pre);
         let _ = writeln!(
             o.passes,
             "    for (uint i = m4_gtid; i < m4_n_\u{1}n{first}; i += m4_gthreads) {{"
         );
         o.passes.push_str(&body);
-        o.passes.push_str("    }\n");
+        o.passes.push_str("    }\n    }\n");
     }
 
     fn flush_open(&mut self) {
@@ -2020,6 +2030,10 @@ pub fn emit_streamed_region(
                         (slots.a0.clone(), slots.o0.clone())
                     };
                     let o = sched.open.as_mut().expect("opened");
+                    // A pass opened for another node, of the same length,
+                    // splits the reduction too: its step says so, or the
+                    // region declares no plane for it.
+                    (o.value, o.kind) = (*input, StepKind::Partial);
                     o.nodes.push(node);
                     let _ = writeln!(
                         o.passes,
@@ -2159,6 +2173,17 @@ pub fn emit_streamed_region(
     source.push_str("  switch (m4_step_index(step.index)) {\n");
     source.push_str(&sched.cases);
     source.push_str("  default: return;\n  }\n}\n");
+    // The partials lie in a plane only a Partial step declares
+    // ([`streamed_temporary_needs`]): without one they would run past the
+    // temporary area.
+    if planes_used > 0
+        && !sched
+            .steps
+            .iter()
+            .any(|&step| step_kind(step) == Some(StepKind::Partial))
+    {
+        return Err(EmitError::StreamedPlaneUndeclared);
+    }
     let mut table = sched.steps;
     // A chain's folded nodes are published in the step that stands for
     // them: the sum's for its centred row, the output pass's for the rest.

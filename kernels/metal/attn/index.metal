@@ -1,6 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#include "../linear/register_mma.h"
 #include "../prim/kv_page.h"
 
 
@@ -16,6 +17,10 @@ constant constexpr int kSmallHeads = 4;
 constant constexpr int kSmallLanes = 8;
 constant constexpr int kSmallMaxDim = 128;
 
+// Its scorer for more heads: the widest key it takes, in whole eights, and
+// the keys a turn scores, one a lane.
+constant constexpr int kTileMaxDim = 128;
+constant constexpr int kTileKeys = 32;
 
 inline float index_tg_sum(float v, threadgroup float* partials,
                           threadgroup float* bcast, uint simd_lane,
@@ -151,7 +156,14 @@ inline void index_rope_pair(device bfloat* row, int i, int rope_dim, int pos,
   }
 }
 
-[[kernel]] void index_topk_paged_bfloat16(
+// How many keys row `t` ranks: its complete blocks, at most the slab's.
+inline int index_keys(const device int* positions, int t, int ratio, int score_stride) {
+  return clamp((positions[t] + 1) / max(ratio, 1), 0, score_stride);
+}
+
+// `index_topk`'s scores: threadgroup `x` of `parts` scores an equal run of
+// row `y`'s keys. A row that ranks no more than the budget is not scored.
+[[kernel]] void index_score_paged_bfloat16(
     const device bfloat* idx_q         [[buffer(0)]],
     const device bfloat* idx_w         [[buffer(1)]],
     const device bfloat* key_pages     [[buffer(2)]],
@@ -160,52 +172,39 @@ inline void index_rope_pair(device bfloat* row, int i, int rope_dim, int pos,
     const device uint* kv_page_indices [[buffer(5)]],
     const device uint* kv_page_indptr  [[buffer(6)]],
     device float* scores               [[buffer(7)]],
-    device int* selection              [[buffer(8)]],
-    const constant int& H              [[buffer(9)]],
-    const constant int& D              [[buffer(10)]],
-    const constant int& page_size      [[buffer(11)]],
-    const constant int& score_stride   [[buffer(12)]],
-    const constant int& topk           [[buffer(13)]],
-
-    const constant int& ratio          [[buffer(14)]],
-    const constant int& has_weights    [[buffer(15)]],
-    const constant int& sel_stride     [[buffer(16)]],
-    const constant int& pitch          [[buffer(17)]],
-    const constant ulong& k_page_stride [[buffer(18)]],
-    const constant ulong& v_page_stride [[buffer(19)]],
-    const constant ulong& k_offset [[buffer(20)]],
-    const constant ulong& v_offset [[buffer(21)]],
+    const constant int& H              [[buffer(8)]],
+    const constant int& D              [[buffer(9)]],
+    const constant int& page_size      [[buffer(10)]],
+    const constant int& score_stride   [[buffer(11)]],
+    const constant int& topk           [[buffer(12)]],
+    const constant int& ratio          [[buffer(13)]],
+    const constant int& has_weights    [[buffer(14)]],
+    const constant int& pitch          [[buffer(15)]],
+    const constant ulong& k_page_stride [[buffer(16)]],
+    const constant ulong& v_page_stride [[buffer(17)]],
+    const constant ulong& k_offset [[buffer(18)]],
+    const constant ulong& v_offset [[buffer(19)]],
     uint3 tgpos     [[threadgroup_position_in_grid]],
+    uint3 groups    [[threadgroups_per_grid]],
     uint3 lid       [[thread_position_in_threadgroup]],
     uint simd_lane  [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
   const int t = int(tgpos.y);
   const int tid = int(lid.x);
-  device int* srow = selection + size_t(t) * size_t(sel_stride);
+  const int nkeys = index_keys(positions, t, ratio, score_stride);
+  if (nkeys <= topk) return;
+  const int run = (nkeys + int(groups.x) * kTileKeys - 1) / (int(groups.x) * kTileKeys) * kTileKeys;
+  const int first = int(tgpos.x) * run;
+  const int last = min(first + run, nkeys);
+  if (first >= last) return;
 
-  threadgroup float partials[kIndexSimds];
-  threadgroup float bcast[1];
-  threadgroup int sg_count[kIndexSimds];
-  threadgroup float key_partials[kIndexSimds];
+  threadgroup float tile_parts[2 * kIndexSimds * kTileKeys];
 
-  const int r = req_of_token[t];
-  const int pages_first = int(kv_page_indptr[r]);
+  const int pages_first = int(kv_page_indptr[req_of_token[t]]);
   // The keys plane as the layout places it, in elements.
   key_pages = pie_kv_plane(key_pages, k_offset);
   const size_t k_page = k_page_stride / sizeof(bfloat);
-  const int stride = (ratio > 0) ? ratio : 1;
-  int nkeys = (positions[t] + 1) / stride;
-  if (nkeys > score_stride) nkeys = score_stride;
-  if (nkeys < 0) nkeys = 0;
-
-  // Every complete block is named, so there is nothing to rank and nothing to
-  // score: below the budget this kernel is only the identity selection.
-  if (nkeys <= topk) {
-    for (int n = tid; n < topk; n += kIndexBlock) {
-      srow[n] = (n < nkeys) ? n : -1;
-    }
-    return;
-  }
+  const int stride = max(ratio, 1);
 
   device float* frow = scores + size_t(t) * size_t(score_stride);
   const device bfloat* qi = idx_q + size_t(t) * size_t(H) * size_t(D);
@@ -231,11 +230,11 @@ inline void index_rope_pair(device bfloat* row, int i, int rope_dim, int pos,
       }
       w[h] = (h < H) ? ((has_weights != 0) ? float(wi[h]) : 1.0f) : 0.0f;
     }
-    for (int j0 = 0; j0 < nkeys; j0 += kKeysPerPass) {
+    for (int j0 = first; j0 < last; j0 += kKeysPerPass) {
       const int j = j0 + slot;
       float part[kSmallHeads];
       for (int h = 0; h < kSmallHeads; ++h) part[h] = 0.0f;
-      if (j < nkeys) {
+      if (j < last) {
         const int cell = (j + 1) * stride - D / pitch;
         const uint page = kv_page_indices[pages_first + cell / page_size];
         const int off = cell % page_size;
@@ -262,7 +261,7 @@ inline void index_rope_pair(device bfloat* row, int i, int rope_dim, int pos,
           part[h] += simd_shuffle_xor(part[h], ushort(m));
         }
       }
-      if (j < nkeys && sub == 0) {
+      if (j < last && sub == 0) {
         float acc = 0.0f;
         for (int h = 0; h < kSmallHeads; ++h) {
           acc += max(part[h], 0.0f) * w[h];
@@ -271,101 +270,171 @@ inline void index_rope_pair(device bfloat* row, int i, int rope_dim, int pos,
       }
     }
   } else {
-    constexpr int kLanesPerKey = 64;
-    constexpr int kKeysPerPass = kIndexBlock / kLanesPerKey;
-    constexpr int kSimdsPerKey = kLanesPerKey / 32;
-    const int slot = tid / kLanesPerKey;
-    const int hh = tid % kLanesPerKey;
-    for (int j0 = 0; j0 < nkeys; j0 += kKeysPerPass) {
-      const int j = j0 + slot;
-      float acc = 0.0f;
-      if (j < nkeys) {
-        const int cell = (j + 1) * stride - D / pitch;
-        const uint page = kv_page_indices[pages_first + cell / page_size];
-        const int off = cell % page_size;
-        const device bfloat* kj =
-            pie_page(key_pages, page, k_page, sizeof(bfloat)) + size_t(off) * size_t(pitch);
-        for (int h = hh; h < H; h += kLanesPerKey) {
-          const device bfloat* qh = qi + size_t(h) * size_t(D);
-          float dot = 0.0f;
-          for (int d = 0; d < D; ++d) {
-            dot += float(qh[d]) * float(kj[d]);
+    // Many heads: a simdgroup scores eight of them as 8x8 blocks, `kTileKeys`
+    // keys a turn, every simdgroup the same keys; the eight simdgroups' parts
+    // of a key are summed past the barrier, a key a lane.
+    constexpr int kBlocks = kTileMaxDim / 8;
+    constexpr int kTurnBlocks = kTileKeys / 8;
+    // A lane holds row `fr`, columns `fc` and `fc + 1` of a block.
+    const int fr = int((simd_lane >> 2) & 4) + int((simd_lane >> 1) & 3);
+    const int fc = int((simd_lane >> 1) & 4) + int((simd_lane & 1) << 1);
+    const int columns = D / 8;
+    for (int h0 = 0; h0 < H; h0 += 8 * kIndexSimds) {
+      const int h = h0 + int(simd_group) * 8 + fr;
+      const float weight = (h < H) ? ((has_weights != 0) ? float(wi[h]) : 1.0f) : 0.0f;
+      bfloat2 qh[kBlocks];
+      for (int i = 0; i < kBlocks; ++i) {
+        const device bfloat* at = qi + size_t(h) * size_t(D) + i * 8 + fc;
+        qh[i] = (h < H && i < columns) ? bfloat2(at[0], at[1]) : bfloat2(0.0bf);
+      }
+      for (int j0 = first, turn = 0; j0 < last; j0 += kTileKeys, turn ^= 1) {
+        threadgroup float* part = tile_parts + turn * kIndexSimds * kTileKeys;
+        for (int t = 0; t < kTurnBlocks; ++t) {
+          float2 dot = float2(0.0f);
+          const device bfloat* k[2];
+          bool2 held;
+          for (int e = 0; e < 2; ++e) {
+            const int j = j0 + t * 8 + fc + e;
+            held[e] = j < last;
+            const int cell = ((held[e] ? j : 0) + 1) * stride - D / pitch;
+            const uint page = kv_page_indices[pages_first + cell / page_size];
+            k[e] = pie_page(key_pages, page, k_page, sizeof(bfloat)) +
+                   size_t(cell % page_size) * size_t(pitch) + fr;
           }
-          acc += max(dot, 0.0f) * ((has_weights != 0) ? float(wi[h]) : 1.0f);
+          for (int i = 0; i < kBlocks; ++i) {
+            const bfloat2 kb =
+                (i < columns) ? bfloat2(k[0][i * 8], k[1][i * 8]) : bfloat2(0.0bf);
+            register_mma::mma(dot, qh[i], kb);
+          }
+          float2 sum = select(float2(0.0f), max(dot, 0.0f) * weight, held);
+          for (ushort m = 2; m <= 16; m = (m == 4) ? 16 : m * 2) {
+            sum += simd_shuffle_xor(sum, m);
+          }
+          if (fr == 0) {
+            part[int(simd_group) * kTileKeys + t * 8 + fc] = sum.x;
+            part[int(simd_group) * kTileKeys + t * 8 + fc + 1] = sum.y;
+          }
         }
-      }
-      const float folded = simd_sum(acc);
-      if (simd_lane == 0) key_partials[simd_group] = folded;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (tid < kKeysPerPass && j0 + tid < nkeys) {
-        float total = 0.0f;
-        for (int g = 0; g < kSimdsPerKey; ++g) {
-          total += key_partials[tid * kSimdsPerKey + g];
+        // The other half of `tile_parts` is read out before this barrier, so
+        // the next turn writes over it.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int j = j0 + int(simd_lane);
+        if (simd_group == 0 && j < last) {
+          float total = 0.0f;
+          for (int g = 0; g < kIndexSimds; ++g) {
+            total += part[g * kTileKeys + int(simd_lane)];
+          }
+          frow[j] = (h0 == 0) ? total : frow[j] + total;
         }
-        frow[j0 + tid] = total;
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
-  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+}
 
-  float lo_l = INFINITY;
-  float hi_l = -INFINITY;
-  for (int j = tid; j < nkeys; j += kIndexBlock) {
-    lo_l = min(lo_l, frow[j]);
-    hi_l = max(hi_l, frow[j]);
+// A score's place in order as an unsigned word: greater scores, greater words.
+inline uint index_rank(float score) {
+  const uint bits = as_type<uint>(score);
+  return bits ^ ((bits >> 31) != 0 ? 0xffffffffu : 0x80000000u);
+}
+
+// `index_topk`'s pick over those scores: the budget's greatest, an equal score
+// to the earlier key, their ids ascending and -1 past them.
+[[kernel]] void index_pick(
+    const device int* positions   [[buffer(0)]],
+    const device float* scores    [[buffer(1)]],
+    device int* selection         [[buffer(2)]],
+    const constant int& score_stride [[buffer(3)]],
+    const constant int& topk      [[buffer(4)]],
+    const constant int& ratio     [[buffer(5)]],
+    const constant int& sel_stride [[buffer(6)]],
+    uint3 tgpos     [[threadgroup_position_in_grid]],
+    uint3 lid       [[thread_position_in_threadgroup]],
+    uint simd_lane  [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  const int t = int(tgpos.y);
+  const int tid = int(lid.x);
+  device int* srow = selection + size_t(t) * size_t(sel_stride);
+  const int nkeys = index_keys(positions, t, ratio, score_stride);
+
+  // Every complete block is named, so there is nothing to rank: below the
+  // budget this kernel is only the identity selection.
+  if (nkeys <= topk) {
+    for (int n = tid; n < topk; n += kIndexBlock) {
+      srow[n] = (n < nkeys) ? n : -1;
+    }
+    return;
   }
-  float lo = index_tg_min(lo_l, partials, bcast, simd_lane, simd_group);
-  float hi = index_tg_max(hi_l, partials, bcast, simd_lane, simd_group);
 
-  float thr = hi;
-  for (int it = 0; it < 40; ++it) {
-    const float mid = 0.5f * (lo + hi);
-    // Adjacent floats: `mid` is `lo` or `hi`, and no pass can move either.
-    if (mid <= lo || mid >= hi) break;
-    float c = 0.0f;
+  // The budget's last score, eight bits of its word a pass from the top: the
+  // words that share the bits found so far are counted by their next eight.
+  threadgroup atomic_uint bins[256];
+  threadgroup uint found[2];
+  const device float* frow = scores + size_t(t) * size_t(score_stride);
+  uint word = 0;
+  int room = topk;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    atomic_store_explicit(&bins[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint above = (shift == 24) ? 0u : word >> (shift + 8);
     for (int j = tid; j < nkeys; j += kIndexBlock) {
-      if (frow[j] >= mid) c += 1.0f;
+      const uint key = index_rank(frow[j]);
+      if (shift == 24 || (key >> (shift + 8)) == above) {
+        atomic_fetch_add_explicit(&bins[(key >> shift) & 255u], 1u, memory_order_relaxed);
+      }
     }
-
-    const int cnt = int(index_tg_sum(c, partials, bcast, simd_lane, simd_group));
-    if (cnt > topk) {
-      lo = mid;
-    } else {
-      hi = mid;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0) {
+      // From the greatest bin down, thirty-two at a time.
+      int left = room;
+      uint bin = 0;
+      for (int from = 255; from >= 0; from -= 32) {
+        const int here =
+            int(atomic_load_explicit(&bins[from - int(simd_lane)], memory_order_relaxed));
+        const int through = simd_prefix_inclusive_sum(here);
+        const int all = simd_sum(here);
+        if (all >= left) {
+          const int lane = int(simd_min((through >= left) ? simd_lane : 32u));
+          left -= simd_shuffle(through - here, ushort(lane));
+          bin = uint(from - lane);
+          break;
+        }
+        left -= all;
+      }
+      if (simd_lane == 0) {
+        found[0] = bin;
+        found[1] = uint(left);
+      }
     }
-    thr = hi;
-    // Exactly the budget at or above `hi`: any lower threshold that still
-    // keeps the count within it names the same set.
-    if (cnt == topk) break;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    word |= found[0] << shift;
+    room = int(found[1]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // Each thread takes a contiguous run of blocks in order, so an exclusive
-  // prefix of the counts puts every id where one thread walking them all
-  // would have: ascending, and the budget's first when a tie overfills it.
+  // `room` of the scores equal to the last fit, the earliest. Each thread
+  // takes a contiguous run of keys in order, so an exclusive prefix of the
+  // counts puts every id where one thread walking them all would have.
+  threadgroup int2 counts[kIndexSimds];
   const int order = int(simd_group) * 32 + int(simd_lane);
   const int chunk = (nkeys + kIndexBlock - 1) / kIndexBlock;
   const int b0 = min(order * chunk, nkeys);
   const int b1 = min(b0 + chunk, nkeys);
-  int mine = 0;
+  int2 mine = int2(0);
   for (int j = b0; j < b1; ++j) {
-    if (frow[j] >= thr) ++mine;
+    const uint key = index_rank(frow[j]);
+    mine += int2(key > word, key == word);
   }
-  const int before = simd_prefix_exclusive_sum(mine);
-  const int simd_total = simd_sum(mine);
-  if (simd_lane == 0) sg_count[simd_group] = simd_total;
+  int2 before = simd_prefix_exclusive_sum(mine);
+  const int2 simd_total = simd_sum(mine);
+  if (simd_lane == 0) counts[simd_group] = simd_total;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  int n = before;
-  int total = 0;
-  for (int g = 0; g < kIndexSimds; ++g) {
-    if (g < int(simd_group)) n += sg_count[g];
-    total += sg_count[g];
-  }
-  for (int j = b0; j < b1 && n < topk; ++j) {
-    if (frow[j] >= thr) srow[n++] = j;
-  }
-  for (int m = min(total, topk) + tid; m < topk; m += kIndexBlock) {
-    srow[m] = -1;
+  for (int g = 0; g < int(simd_group); ++g) before += counts[g];
+  int n = before.x + min(before.y, room);
+  int equal = before.y;
+  for (int j = b0; j < b1; ++j) {
+    const uint key = index_rank(frow[j]);
+    if (key > word || (key == word && equal++ < room)) srow[n++] = j;
   }
 }
 

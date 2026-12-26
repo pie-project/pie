@@ -13,18 +13,28 @@ use wasmtime_wasi::WasiView;
 
 /// Runs `wait` with the process marked idle: a process waiting on its client
 /// is the one whose KV the planner may move off the device first.
-async fn idle_while<T>(pid: crate::inferlet::ProcessId, wait: impl Future<Output = T>) -> T {
-    let planner = crate::planner::planner_of(pid);
-    crate::policy::report(crate::policy::Event::Idle(pid, true));
-    if let Some(planner) = &planner {
-        planner.set_idle(pid, true);
+/// A wait its guest gives up leaves the process idle no more.
+pub(super) async fn idle_while<T>(
+    pid: crate::inferlet::ProcessId,
+    wait: impl Future<Output = T>,
+) -> T {
+    struct Idle(crate::inferlet::ProcessId);
+    impl Idle {
+        fn set(&self, idle: bool) {
+            if let Some(planner) = crate::planner::planner_of(self.0) {
+                planner.set_idle(self.0, idle);
+            }
+            crate::policy::report(crate::policy::Event::Idle(self.0, idle));
+        }
     }
-    let out = process::away_while(pid, wait).await;
-    if let Some(planner) = planner {
-        planner.set_idle(pid, false);
+    impl Drop for Idle {
+        fn drop(&mut self) {
+            self.set(false);
+        }
     }
-    crate::policy::report(crate::policy::Event::Idle(pid, false));
-    out
+    let idle = Idle(pid);
+    idle.set(true);
+    process::away_while(pid, wait).await
 }
 
 impl ProcessCtx {

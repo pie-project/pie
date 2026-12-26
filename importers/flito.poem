@@ -1,0 +1,184 @@
+# How a release of the flito family is read onto the program
+# `models/flito.poem` makes: a generator's checkpoint (its EMA copy, LiTo's
+# decoders within it), and beside it, as each is released, the DINOv2 it
+# reads pictures with (`model.safetensors` of
+# `facebook/dinov2-with-registers-large`) and TRELLIS's structure decoder
+# (`ss_dec_conv3d_16l8_fp16.safetensors` of `microsoft/TRELLIS-image-large`).
+# Each weight is read under its canonical name, the path of its field in the
+# model's state.
+
+load("../models/flito.poem", "config")
+load("./dino2.poem", "read_hf")
+load("./lib/codec.poem", "flattened", "read_wb", "told")
+
+STATE = "state_dict."
+TOKENIZER = STATE + "pretrained_tokenizer."
+GENERATOR = STATE + "velocity_estimator_ema.module."
+
+# The checkpoint of each size.
+FILES = {
+    "1step": "flito_1step.ckpt",
+    "4step_mfinit": "flito_4step_mfinit.ckpt",
+    "4step_dmdinit": "flito_4step_dmdinit.ckpt",
+    "teacher_fm": "flito_teacher_fm.ckpt",
+}
+
+def read_conv(b, cv, stem):
+    name = stem + ".weight"
+    b.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+    b.read(cv.bias, stem + ".bias")
+
+def read_self_attention(b, w, p):
+    read_wb(b, w.qkv, p + "linear_qkv")
+    b.read(w.q_norm.w, p + "rmsnorm_q.scale")
+    b.read(w.k_norm.w, p + "rmsnorm_k.scale")
+    read_wb(b, w.o, p + "linear_out")
+
+def read_cross_attention(b, w, p):
+    read_wb(b, w.norm, p + "layernorm_q")
+    read_wb(b, w.kv_norm, p + "layernorm_kv")
+    read_wb(b, w.q, p + "linear_q")
+    read_wb(b, w.kv, p + "linear_kv")
+    b.read(w.q_norm.w, p + "rmsnorm_q.scale")
+    b.read(w.k_norm.w, p + "rmsnorm_k.scale")
+    read_wb(b, w.o, p + "linear_out")
+
+def read_generator(b, w, c):
+    p = GENERATOR
+    read_wb(b, w.x_embed, p + "z_proj")
+    b.read(w.pos, p + "pos_mtx")
+    read_wb(b, w.context_embed.fc1, p + "cond_embedder.y_proj.fc1")
+    read_wb(b, w.context_embed.fc2, p + "cond_embedder.y_proj.fc2")
+    for l, block in enumerate(w.blocks):
+        n = "{}{}.{}.".format(p, "shared_blocks" if c.joint else "blocks", l)
+        read_self_attention(b, block.attn, n + "attn.")
+        b.read(block.mlp.gate, n + "mlp.w1.weight")
+        b.read(block.mlp.up, n + "mlp.w3.weight")
+        read_wb(b, block.mlp.down, n + "mlp.w2")
+        if c.joint:
+            b.read(block.norm1.w, n + "norm1.scale")
+            b.read(block.attn_scale, n + "attn_scale")
+            b.read(block.norm2.w, n + "norm2.scale")
+            b.read(block.mlp_scale, n + "mlp_scale")
+        else:
+            b.read(block.table, n + "scale_shift_table")
+            read_cross_attention(b, block.cross, n + "cross_attn.")
+    if c.joint:
+        for t, name in zip(w.t_embeds, ["time_start", "time_end", "time_delta"]):
+            read_wb(b, t.fc1, "{}time_embedder_dict.{}.mlp.0".format(p, name))
+            read_wb(b, t.fc2, "{}time_embedder_dict.{}.mlp.2".format(p, name))
+        b.read(w.t_pos, p + "cond_pos_mtx")
+        b.read(w.norm_out.w, p + "modality_final_layers.0.norm.scale")
+        read_wb(b, w.out, p + "modality_final_layers.0.linear")
+    else:
+        read_wb(b, w.x_norm, p + "z_proj_ln")
+        read_wb(b, w.pos_proj, p + "pos_proj")
+        b.read(w.t_freqs, p + "t_embedder.freq_bands")
+        read_wb(b, w.t_embed.fc1, p + "t_proj.0")
+        read_wb(b, w.t_embed.fc2, p + "t_proj.2")
+        read_wb(b, w.t0, p + "t0_proj.1")
+        b.read(w.empty, p + "cond_embedder.y_embedding")
+        read_wb(b, w.t_out, p + "final_layer.adaLN_modulation.0")
+        read_wb(b, w.mod_out, p + "final_layer.adaLN_modulation.2")
+        read_wb(b, w.out, p + "final_layer.linear")
+
+def read_mlp(b, w, p, gated):
+    if gated:
+        b.read(w.fc1, p + "w12.weight")
+        b.read(w.fc2, p + "w3.weight")
+    else:
+        read_wb(b, w.fc1, p + "fc1")
+        read_wb(b, w.fc2, p + "fc2")
+
+def read_head(b, w, p):
+    read_wb(b, w.norm, p + "0")
+    read_mlp(b, w.mlp, p + "1.", True)
+    read_wb(b, w.norm_out, p + "2.norm_final")
+    read_wb(b, w.out, p + "2.linear")
+
+def read_decoder_block(b, w, p, gated):
+    if w.turn != None:
+        b.read(w.turn, p + "kv_linear.weight")
+    read_cross_attention(b, w.cross, p + "ca_layer.")
+    read_wb(b, w.norm, p + "ca_ln")
+    read_mlp(b, w.mlp, p + "ca_mlp.", gated)
+    for i, l in enumerate(w.selves):
+        read_wb(b, l.norm1, "{}ln1_layers.{}".format(p, i))
+        read_self_attention(b, l.attn, "{}sa_layers.{}.".format(p, i))
+        read_wb(b, l.norm2, "{}ln2_layers.{}".format(p, i))
+        read_mlp(b, l.mlp, "{}mlp_layers.{}.".format(p, i), gated)
+
+def read_structure(b, w, c):
+    p = TOKENIZER + "voxel_decoder."
+    read_wb(b, w.latents_embed, p + "input_linear")
+    b.read_expr(w.queries, flattened(p + "net.init_query", list(w.queries.shape)))
+    b.read(w.freqs, p + "net.zyx_pos_encoder.freq_bands")
+    read_wb(b, w.place, p + "net.init_query_linear")
+    for l, block in enumerate(w.blocks):
+        read_decoder_block(b, block, "{}net.encoder.blocks.{}.".format(p, l), False)
+    read_wb(b, w.norm, p + "final_layer.norm_final")
+    read_wb(b, w.out, p + "final_layer.linear")
+
+    # TRELLIS's: its blocks in one list, two a stage and a doubling between.
+    def read_cube(w, p):
+        read_wb(b, w.norm1, p + "norm1")
+        read_conv(b, w.conv1.conv, p + "conv1")
+        read_wb(b, w.norm2, p + "norm2")
+        read_conv(b, w.conv2.conv, p + "conv2")
+
+    read_conv(b, w.cube_in.conv, "input_layer")
+    for i, block in enumerate(w.middle):
+        read_cube(block, "middle_block.{}.".format(i))
+    for i, stage in enumerate(w.stages):
+        for j, block in enumerate(stage):
+            read_cube(block, "blocks.{}.".format(3 * i + j))
+    for i, up in enumerate(w.ups):
+        read_conv(b, up.conv, "blocks.{}.conv".format(3 * i + 2))
+    read_wb(b, w.cube_norm, "out_layer.0")
+    read_conv(b, w.cube_out.conv, "out_layer.2")
+
+def read_gaussians(b, w):
+    p = TOKENIZER + "gs_decoder."
+    b.read(w.freqs, p + "xyz_encoding.freq_bands")
+    read_wb(b, w.point, p + "point_linear")
+    read_head(b, w.point_mlp, p + "point_mlp.")
+    for l, block in enumerate(w.blocks):
+        read_decoder_block(b, block, "{}perceiver.blocks.{}.".format(p, l), True)
+    read_head(b, w.shape, p + "gs_output_shape_mlp.")
+    read_head(b, w.color, p + "gs_output_color_mlp.")
+
+def read_release(b, s, c):
+    read_hf(b, s, c.vit, "")
+    read_conv(b, s.encoder.rgba, STATE + "patch_encoder.learnable_model")
+    b.read(s.encoder.rgba_extra, STATE + "patch_encoder.learnable_paddings")
+    read_generator(b, s.generator, c)
+    read_structure(b, s.structure, c)
+    read_gaussians(b, s.gaussians)
+
+def recognizes(c):
+    """Whether the files hold this size's kind of generator, and the DINOv2
+    and structure decoder beside it."""
+    return (
+        has(GENERATOR + "modality_final_layers.0.linear.weight") == c.joint and
+        has(GENERATOR + "z_proj.weight") and
+        has("embeddings.register_tokens") and
+        has("input_layer.weight")
+    )
+
+def checkpoints(b, s, m):
+    """The formats a release of the family is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    c = config(**m.args)
+    b.read_files([
+        FILES[m.args.get("size", "1step")],
+        "model.safetensors",
+        "ss_dec_conv3d_16l8_fp16.safetensors",
+    ])
+    return [
+        checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda ckpt: recognizes(c),
+            extra = lambda b, s: read_release(b, s, c),
+        ),
+    ]
