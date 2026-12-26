@@ -1342,7 +1342,7 @@ impl Run<'_> {
                 value,
                 y,
             } => {
-                let rows = self.floats(like)?.rows;
+                let rows = self.rows_of(like)?;
                 self.put(y, rows, vec![value; rows * width as usize])
             }
             Elemwise::Cast { x, y } => {
@@ -1426,7 +1426,7 @@ impl Run<'_> {
                 self.put(y, rows, out)
             }
             Elemwise::Iota { like, width, y } => {
-                let rows = self.floats(like)?.rows;
+                let rows = self.rows_of(like)?;
                 let w = width as usize;
                 let mut out = Vec::with_capacity(rows * w);
                 for _ in 0..rows {

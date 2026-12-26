@@ -25,14 +25,16 @@ const fn one_update() -> u32 {
 }
 
 /// Recurrent sequence mixers: each reads and advances a per-request state
-/// held in a cache. Single-token vs. multi-token chunked execution is selected
+/// held in a cache, cleared where the sequence starts and landed at the
+/// cache's dtype when a fire ends. Single-token vs. multi-token chunked execution is selected
 /// by backend `.piepack` `RegimeSplit` (`lane.tokens == 1` vs. `> 1`) or
 /// dynamic window dispatch, never by duplicate `*Chunked` IR ops (Poem v3.5 N4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
 #[op(group = "ssm")]
 pub enum Ssm {
-    /// A depthwise causal conv over the last `conv_width` rows (the state
-    /// holds the earlier ones), followed by `epilogue` (SiLU by default).
+    /// A depthwise causal conv over `conv_width` rows `dilation` apart, the
+    /// last the row's own (the state holds the earlier ones), followed by
+    /// `epilogue` (SiLU by default). `weight` is `[channels, conv_width]`.
     CausalConv1d {
         #[input]
         x: ValueId,
@@ -77,7 +79,10 @@ pub enum Ssm {
     /// The gated delta rule over the convolved rows `qkv` (`q`, `k`, then
     /// `v`), each head's state decayed by `exp(g)` and updated by
     /// `beta (v - S k) kᵀ` from `gates` (`[g | beta]`, f32), its `q` and `k`
-    /// L2-normed and `q` scaled by `1 / sqrt(k_dim)`. With `householder > 1`
+    /// L2-normed (over `sqrt(sum of squares + 1e-6)`, as Qwen3-Next's
+    /// `l2norm`) and `q` scaled by `1 / sqrt(k_dim)`. A key head serves a
+    /// run of `v_heads / k_heads` value heads, a state each. `y` is what `q`
+    /// reads: `z` has no part in it. With `householder > 1`
     /// (Gated DeltaProduct) a row brings that many `k`, `v` and `beta` a
     /// head (`k` is `k_heads * householder * k_dim` wide, `v` and `beta`
     /// likewise, each head's run of them together): the row's decay
@@ -123,7 +128,8 @@ pub enum Ssm {
         y: ValueId,
     },
     /// Mamba-2's selective scan over the convolved rows `xbc` (`x`, then
-    /// `groups` of `B`, then of `C`, each `state_dim` wide): per head, `dt =
+    /// `groups` of `B`, then of `C`, each `state_dim` wide, a group serving
+    /// a run of `heads / groups` heads): per head, `dt =
     /// softplus(dt + dt_bias)`, `S = exp(-exp(a_log) dt) S + dt x B^T`, and
     /// `(C S + d x) * silu(z)`, RMS-normed a group of heads and scaled by
     /// `norm`, landed bf16.

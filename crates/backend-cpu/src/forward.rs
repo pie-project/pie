@@ -32,8 +32,8 @@ use std::sync::Arc;
 use engine::placement::Placement;
 use poem_ir::{
     Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, GeomKind, Guard, Linear,
-    Operands, Operation, RegionRead, RouteGroups, RouteScore, RuntimeInput, Split, Ssm, TapKind,
-    Trace, Turn, Ty, ValueId,
+    Operands, Operation, RegionRead, RouteGroups, RouteScore, RuntimeInput, Split, TapKind, Trace,
+    Turn, Ty, ValueId,
 };
 use poem_loop::skeleton::round_f16;
 
@@ -42,6 +42,7 @@ pub use stream::{Captured, Fire, StreamLane, StreamStep};
 
 mod par;
 mod pictures;
+mod recurrent;
 mod stream;
 
 /// A value as the forward holds it: rows of `width` elements.
@@ -104,7 +105,8 @@ struct Ints<'a> {
 struct Lane {
     k: Vec<Option<Vec<f32>>>,
     v: Vec<Option<Vec<f32>>>,
-    /// A short conv's state (`ssm.short_conv`): its last rows, oldest first.
+    /// A recurrent op's state: a causal conv's last rows, oldest first, or
+    /// what a mixer carries, laid as its cache states it.
     hist: Vec<f32>,
 }
 
@@ -1283,6 +1285,14 @@ impl Run<'_> {
             .ok_or_else(|| format!("value {} is read before it is made", at.0))
     }
 
+    /// The rows of value `id`, of floats or ints.
+    fn rows_of(&self, id: ValueId) -> Result<usize, String> {
+        match self.held(id)? {
+            Held::Floats { rows, .. } | Held::Ints { rows, .. } => Ok(*rows),
+            Held::Opaque => Err(format!("value {} holds no rows", id.0)),
+        }
+    }
+
     fn floats(&self, id: ValueId) -> Result<Rows<'_>, String> {
         match self.held(id)? {
             Held::Floats { rows, width, v } => Ok(Rows {
@@ -1546,92 +1556,6 @@ impl Run<'_> {
             self.put(out, rows, buf)?;
         }
         Ok(())
-    }
-
-    /// A recurrent mixer: a short causal conv (`ssm.causal_conv1d` with `ConvOut::Residual` or
-    /// `ConvOut::Plain`), each channel over its last `conv_width` rows, no activation, its input
-    /// added back (`conv(x) + x`, as every engine's) or not; a row at position 0 starts from a cleared state.
-    fn ssm(&mut self, op: &Ssm) -> Result<(), String> {
-        match *op {
-            Ssm::CausalConv1d {
-                x,
-                weight,
-                bias: None,
-                state,
-                coeff,
-                conv_width,
-                dilation: 1,
-                epilogue: epilogue @ (poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain),
-                y,
-            } => {
-                let Def::Cache(c) = self.trace.values[state.0 as usize].def else {
-                    return Err("a short conv over no state".into());
-                };
-                let (xs, w) = (self.floats(x)?, self.floats(weight)?);
-                let (taps, ch) = (conv_width as usize, xs.width);
-                if w.v.len() != ch * taps {
-                    return Err(format!(
-                        "a short conv's taps: {} values for {ch} x {taps}",
-                        w.v.len()
-                    ));
-                }
-                // A row's own taps, a run of `taps` for each equal run of
-                // channels, added to the weight's.
-                let own = match coeff {
-                    Some(coeff) => {
-                        let k = self.floats(coeff)?;
-                        let groups = k.width / taps;
-                        if k.rows != xs.rows
-                            || groups == 0
-                            || !k.width.is_multiple_of(taps)
-                            || !ch.is_multiple_of(groups)
-                        {
-                            return Err(format!(
-                                "a short conv's own taps: {} wide for {ch} channels of {taps} taps",
-                                k.width
-                            ));
-                        }
-                        Some((k.v.to_vec(), groups))
-                    }
-                    None => None,
-                };
-                let (rows, xv, wv) = (xs.rows, xs.v.to_vec(), w.v.to_vec());
-                let held = (taps - 1) * ch;
-                let mut out = Vec::with_capacity(rows * ch);
-                for r in 0..rows {
-                    let Some(seat) = self.seat(r) else {
-                        out.extend(std::iter::repeat_n(f32::NAN, ch));
-                        continue;
-                    };
-                    let lane = &mut self.seats[seat][c as usize];
-                    if self.positions[r] == 0 || lane.hist.len() != held {
-                        lane.hist = vec![0.0; held];
-                    }
-                    let xr = &xv[r * ch..(r + 1) * ch];
-                    for i in 0..ch {
-                        let tap = |j: usize| match &own {
-                            Some((k, groups)) => {
-                                let g = i / (ch / groups);
-                                wv[i * taps + j] + k[(r * groups + g) * taps + j]
-                            }
-                            None => wv[i * taps + j],
-                        };
-                        let mut acc = tap(taps - 1) * xr[i];
-                        for j in 0..taps - 1 {
-                            acc += tap(j) * lane.hist[j * ch + i];
-                        }
-                        out.push(match epilogue {
-                            poem_ir::ConvOut::Residual => acc + xr[i],
-                            _ => acc,
-                        });
-                    }
-                    lane.hist.drain(..ch.min(held));
-                    lane.hist.extend_from_slice(&xr[..ch.min(held)]);
-                }
-                self.put(y, rows, out)
-            }
-            ref other => Err(format!("`{}` has no host forward", Operands::name(other))),
-        }
     }
 
     fn attn(&mut self, op: &Attn) -> Result<(), String> {
