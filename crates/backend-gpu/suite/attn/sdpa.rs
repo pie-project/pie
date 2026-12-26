@@ -177,6 +177,7 @@ const LOG_ALPHA: f32 = 0.5;
 
 /// Each row's attention over `keys[r]`, and its base-2 LSE; `bias` is
 /// `EXTENT` a head a row.
+#[allow(clippy::too_many_arguments)]
 fn reference(
     b: &Batch,
     keys: &[Vec<usize>],
