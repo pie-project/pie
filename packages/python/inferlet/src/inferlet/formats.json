@@ -4422,6 +4422,199 @@
         }
       }
     },
+    "gemma/nemotron35_bolt": {
+      "bos": {
+        "literal": "<bos>"
+      },
+      "stops": [
+        "<turn|>",
+        "<|tool_response>",
+        "<eos>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>system\n<|think|>\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>system\n<|think|>\n<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "glm/glm45": {
       "bos": null,
       "stops": [

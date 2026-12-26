@@ -46,6 +46,7 @@ pub const NAMES: &[&str] = &[
     "gemma/gemma3",
     "gemma/gemma4",
     "gemma/gemma4_e",
+    "gemma/nemotron35_bolt",
     "glm/glm45",
     "glm/glm47",
     "glm/glm53",
