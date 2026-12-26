@@ -1113,3 +1113,65 @@ fn a_convolution_of_halves_and_a_shuffle_of_full_rows_answer_the_host() {
     assert_close(&b.read_f32(wide), &shuffled, 0.0, 0.0);
     assert_close(&b.read_f32(back), &deep, 0.0, 0.0);
 }
+
+/// A voxel attends its clip's, in bf16 and in f16: the host's answer, a row
+/// of no clip zero.
+#[test]
+fn a_voxel_attends_its_clip_in_either_half() {
+    use dtype::Dtype::{Bf16, F16, F32};
+    let (rows, c, scale) = (17usize, 6usize, 0.4f32);
+    let clips: [Clip; 2] = [[1, 2, 5, 0], [2, 1, 3, 10]];
+    let [q, k, v] = [41, 42, 43].map(|seed| data(rows * c, seed));
+    let mut b = Bench::new();
+    let (r, w) = (rows as u32, c as u32);
+    let grid = b.i32(2, 4, &flat(&clips));
+    let short = [&q, &k, &v].map(|x| b.bf16(r, w, x));
+    let half = [(); 3].map(|()| b.zeros(F16, r, w));
+    let (y, y_half, back) = (b.zeros(Bf16, r, w), b.zeros(F16, r, w), b.zeros(F32, r, w));
+    if !b
+        .run(|ctx| {
+            for (from, to) in short.into_iter().zip(half) {
+                backend_xla::lower::lower(ctx, |l| {
+                    let v = l.read(from)?.f32(l.f());
+                    l.land(to, v)
+                })?;
+            }
+            for ([q, k, v], o) in [(short, y), (half, y_half)] {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (q, k, v) = (l.read(q)?, l.read(k)?, l.read(v)?);
+                    let (g, segment) = (l.read(grid)?, poem_ir::VoxelSegment::Clip);
+                    let to = o.landing();
+                    let y = attn::voxel::attention(l.f(), q, k, v, g, segment, scale, to, 0)?;
+                    l.land(o, y)
+                })?;
+            }
+            backend_xla::lower::lower(ctx, |l| {
+                let v = l.read(y_half)?.f32(l.f());
+                l.land(back, v)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let mut want = vec![0.0f32; rows * c];
+    for clip in clips {
+        let held = clip[3] as usize..(clip[3] + clip[0] * clip[1] * clip[2]) as usize;
+        for row in held.clone() {
+            let score = |key: usize| -> f64 {
+                let dot: f32 = (0..c).map(|i| q[row * c + i] * k[key * c + i]).sum();
+                f64::from(dot * scale).exp()
+            };
+            let sum: f64 = held.clone().map(score).sum();
+            for i in 0..c {
+                let mixed: f64 = held
+                    .clone()
+                    .map(|key| score(key) * f64::from(v[key * c + i]))
+                    .sum();
+                want[row * c + i] = (mixed / sum) as f32;
+            }
+        }
+    }
+    assert_close(&b.read_f32(y), &want, 1e-3, 5e-3);
+    assert_close(&b.read_f32(back), &want, 5e-4, 1e-3);
+}
