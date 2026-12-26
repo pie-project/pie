@@ -2317,10 +2317,14 @@ pub async fn submit_pass_stamped<C: FireContext>(
             if let Some(reservation) = &ticket_reservation {
                 reservation.apply_to(&mut req);
             }
+            let reads = match last {
+                true => host_reads(&cells, &accesses),
+                false => Vec::new(),
+            };
             // A run-ahead fire's rows on a set with a recurrent state or
             // windows wait for the program to take what it publishes.
-            let run_ahead_reads = (last && decode_envelope.is_some() && lags && !final_rows)
-                .then(|| host_reads(&cells, &accesses));
+            let run_ahead_reads =
+                (last && decode_envelope.is_some() && lags && !final_rows).then(|| reads.clone());
 
             let scheduler_clock = crate::scheduler::probe::ProbeClock::start();
             let submit_error =
@@ -2413,6 +2417,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     engine,
                     fwd_rep,
                     cells: cells.clone(),
+                    reads,
                     failure: pipeline_failure.clone(),
                     retired: None,
                     lane: Some(quorum_pipeline_id),
