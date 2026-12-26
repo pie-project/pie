@@ -8040,6 +8040,9 @@ impl<B: Serve> Shell<B> {
         // carries no stream of its own.
         let mut stated_rows: Vec<i32> = Vec::with_capacity(rows as usize);
         let mut slot_ids: Vec<i32> = Vec::with_capacity(lanes.len());
+        // Each lane's own record, by its index in the fire: a clip's frames
+        // are written whatever the lane folds.
+        let mut own_records: Vec<Vec<i32>> = Vec::new();
 
         let mut request_of_token: Vec<i32> = Vec::with_capacity(rows as usize);
         let mut spans: Vec<i32> = Vec::new();
@@ -8274,6 +8277,13 @@ impl<B: Serve> Shell<B> {
             // lane's is none (-1 a piece), so its recurrent layers fold
             // nothing, and so is a lane's that carries no state.
             let mut state = crate::store::slot_entries(&state)?;
+            if self.voxel_seat.is_some() {
+                own_records.push(if seated.pad || stateless {
+                    vec![-1; state.len()]
+                } else {
+                    crate::store::slot_entries(&record)?
+                });
+            }
             if seated.pad || stateless {
                 state.fill(-1);
             } else if fresh {
@@ -9123,7 +9133,7 @@ impl<B: Serve> Shell<B> {
         // grid or rows is refused by name; token rows that read their cells
         // off the token grid read one clip of no rows (as CUDA stages it),
         // where every row is a token's.
-        let (empty_clip, empty_slots) = ([0i32; 4], [0i32; 1]);
+        let (empty_clip, empty_slots) = ([0i32; 4], vec![-1; self.pools.pieces().max(1) as usize]);
         let unclipped = if composition.clips() > 0 {
             None
         } else {
@@ -9155,9 +9165,9 @@ impl<B: Serve> Shell<B> {
             );
             // (a clip's row of the grids where its class's window counts it: in
             // the order its voxels lie, which need not be its tokens')
-            let mut laid: Vec<_> = composition.lanes().iter().collect();
-            laid.sort_by_key(|row| row.clip_offset);
-            for row in laid {
+            let mut laid: Vec<_> = composition.lanes().iter().zip(&own_records).collect();
+            laid.sort_by_key(|(row, _)| row.clip_offset);
+            for (row, record) in laid {
                 let Some(tile) = clips_of[row.source as usize] else {
                     continue;
                 };
@@ -9171,8 +9181,7 @@ impl<B: Serve> Shell<B> {
                         narrow(u64::from(boxed[2])),
                         narrow(u64::from(offset)),
                     ]);
-                    let seated = &lanes[row.source as usize];
-                    voxel_slots.push(seated.lane.slot as i32);
+                    voxel_slots.extend_from_slice(record);
                     offset = offset
                         .saturating_add(boxed[0].saturating_mul(boxed[1]).saturating_mul(boxed[2]));
                     if let Some(p) = patch {

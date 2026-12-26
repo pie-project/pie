@@ -560,8 +560,12 @@ impl<B: GpuApi> Run<'_, B> {
     }
 
     fn conv(&mut self, op: &poem_ir::Conv) -> Result<(), crate::kernels_slang::Error> {
-        use crate::kernels_slang::conv::{conv3d, group_norm, resample, rule, windows};
+        use crate::kernels_slang::conv::{cache, conv3d, group_norm, resample, rule, windows};
         use poem_ir::Conv;
+        let no_records = || crate::kernels_slang::Error::Backend {
+            op: op.name(),
+            detail: "no lane of this fire carries a clip whose frames it keeps".into(),
+        };
         let ctx = self.ctx;
         match op {
             Conv::Grid { grid, rule, y } => {
@@ -659,39 +663,40 @@ impl<B: GpuApi> Run<'_, B> {
                 pad_mode,
                 dilation,
                 depthwise,
-                cache,
+                cache: state,
                 y_grid,
                 y,
             } => {
-                if cache.is_some() {
-                    return Err(crate::kernels_slang::Error::Unsupported {
-                        op: "conv.conv3d (with a frame cache)",
-                    });
-                }
-                if self.try_conv_primitive(
-                    "conv.conv3d",
-                    vec![Some(*x), Some(*grid), Some(*w), *bias, Some(*y_grid)],
-                    vec![Some(*y)],
-                    vec![
-                        poem_ir::BoundAttr::U32(k[0]),
-                        poem_ir::BoundAttr::U32(k[1]),
-                        poem_ir::BoundAttr::U32(k[2]),
-                        poem_ir::BoundAttr::U32(stride[0]),
-                        poem_ir::BoundAttr::U32(stride[1]),
-                        poem_ir::BoundAttr::U32(stride[2]),
-                        poem_ir::BoundAttr::U32(pad[0]),
-                        poem_ir::BoundAttr::U32(pad[1]),
-                        poem_ir::BoundAttr::U32(pad[2]),
-                        poem_ir::BoundAttr::Bool(*causal_t),
-                        poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
-                        poem_ir::BoundAttr::U32(poem_ir::PadMode::reflecting(*pad_mode)),
-                        poem_ir::BoundAttr::U32(dilation[0]),
-                        poem_ir::BoundAttr::U32(dilation[1]),
-                        poem_ir::BoundAttr::U32(dilation[2]),
-                        poem_ir::BoundAttr::Bool(*depthwise),
-                        poem_ir::BoundAttr::Bool(true),
-                    ],
-                )? {
+                let kept = state
+                    .map(|state| self.kept_frames(state).ok_or_else(no_records))
+                    .transpose()?;
+                // (the pack's convolutions keep no frames)
+                if kept.is_none()
+                    && self.try_conv_primitive(
+                        "conv.conv3d",
+                        vec![Some(*x), Some(*grid), Some(*w), *bias, Some(*y_grid)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(k[0]),
+                            poem_ir::BoundAttr::U32(k[1]),
+                            poem_ir::BoundAttr::U32(k[2]),
+                            poem_ir::BoundAttr::U32(stride[0]),
+                            poem_ir::BoundAttr::U32(stride[1]),
+                            poem_ir::BoundAttr::U32(stride[2]),
+                            poem_ir::BoundAttr::U32(pad[0]),
+                            poem_ir::BoundAttr::U32(pad[1]),
+                            poem_ir::BoundAttr::U32(pad[2]),
+                            poem_ir::BoundAttr::Bool(*causal_t),
+                            poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
+                            poem_ir::BoundAttr::U32(poem_ir::PadMode::reflecting(*pad_mode)),
+                            poem_ir::BoundAttr::U32(dilation[0]),
+                            poem_ir::BoundAttr::U32(dilation[1]),
+                            poem_ir::BoundAttr::U32(dilation[2]),
+                            poem_ir::BoundAttr::Bool(*depthwise),
+                            poem_ir::BoundAttr::Bool(true),
+                        ],
+                    )?
+                {
                     return Ok(());
                 }
                 conv3d::conv3d(
@@ -713,7 +718,18 @@ impl<B: GpuApi> Run<'_, B> {
                     self.tensor(*y_grid),
                     self.tensor(*y),
                     [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
-                )
+                    kept.as_ref(),
+                )?;
+                kept.map_or(Ok(()), |state| {
+                    cache::cache_store(
+                        ctx,
+                        self.tensor(*x),
+                        self.tensor(*grid),
+                        pad[0],
+                        &state,
+                        self.grid_base(*grid, *x),
+                    )
+                })
             }
             Conv::GroupNorm {
                 x,
@@ -1000,9 +1016,20 @@ impl<B: GpuApi> Run<'_, B> {
                 self.tensor(*y),
                 [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
             ),
-            Conv::CacheStore { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
+            Conv::CacheStore {
+                x,
+                grid,
+                frames,
+                cache: state,
+                ..
+            } => cache::cache_store(
+                ctx,
+                self.tensor(*x),
+                self.tensor(*grid),
+                *frames,
+                &self.kept_frames(*state).ok_or_else(no_records)?,
+                self.grid_base(*grid, *x),
+            ),
             Conv::Windows {
                 x,
                 grid,

@@ -9,6 +9,7 @@ use crate::kernels_slang::encode::{Grid, refuse};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
 
+pub mod cache;
 pub mod conv3d;
 pub mod group_norm;
 pub mod resample;

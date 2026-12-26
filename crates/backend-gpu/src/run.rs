@@ -1779,6 +1779,31 @@ impl<'c, B: GpuApi> Run<'c, B> {
         }
     }
 
+    /// The frames each of the window's clips keeps in state row `id`, a
+    /// record a clip in the order its grids name them; `None` where no lane
+    /// of the fire carries a clip.
+    pub(crate) fn kept_frames(&self, id: ValueId) -> Option<crate::kernels_slang::ssm::StatePool> {
+        let slots = self.fire.voxels.as_ref()?.slots;
+        let seated = self.window();
+        let slots = if seated.gathered.is_some() {
+            slots
+        } else {
+            self.slice(slots, seated.voxel.lane_offset, seated.voxel.lanes)
+        };
+        let pool = self.recurrent(id);
+        Some(crate::kernels_slang::ssm::StatePool {
+            bank: pool.state,
+            slots,
+            pool: pool.pool,
+            origin: pool.origin,
+            slot_stride: pool.slot_stride,
+            pieces: pool.pieces,
+            piece_first: pool.piece_first,
+            piece_atoms: pool.piece_atoms,
+            snapshots: None,
+        })
+    }
+
     fn cache(&self, id: ValueId) -> &CachePool {
         let at = id.0 as usize;
         match &self.values[at].def {
