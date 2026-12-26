@@ -3937,7 +3937,8 @@ impl Shell {
                     );
                 }
                 let walked_slabs = placed.clone();
-                let laid = placed_at_ledger(placed, &slabs, &streams);
+                let arena = shell.device.ctx().slabs().id();
+                let laid = placed_at_ledger(placed, &slabs, arena, &streams);
                 // (a slab its kernel runs in pieces of is laid at its count,
                 // short of what the walk's fires asked: the only slab laid
                 // below its walk)
