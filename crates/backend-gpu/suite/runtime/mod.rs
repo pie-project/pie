@@ -19,6 +19,7 @@ mod pooled_selection;
 mod port;
 mod prologue_once;
 mod ragged_window;
+mod refused_class;
 mod row_planes;
 mod scores;
 mod settle_key;
