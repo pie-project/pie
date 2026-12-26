@@ -159,7 +159,11 @@ template of its own.
 | `bert(size=bge_base_en_v1p5)` | `driver = "embed.wasm"` | |
 | `bert(size=bge_large_en_v1p5)` | `driver = "embed.wasm"` | |
 | `bert(size=bge_small_en_v1p5)` | `driver = "embed.wasm"` | |
+| `chatterbox` | `driver = "tts.wasm"` (`/v1/audio/speech`) | speaks in the one voice its checkpoint holds |
 | `clip` | `driver = "embed.wasm"` | |
+| `cohere_transcribe` | `driver = "asr.wasm"` (`/v1/audio/transcriptions`) | |
+| `cohere_transcribe2` | `driver = "asr.wasm"` (`/v1/audio/transcriptions`) | `transcript_mode` is `verbatim` or `clean`; times words |
+| `csm` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `voice` is a speaker's number |
 | `deepseek3(size=r1)` | `driver = "deepseek.wasm"` | |
 | `deepseek3(size=v3)` | `driver = "deepseek.wasm"` | |
 | `deepseek3(size=v3p2)` | `driver = "deepseek.wasm"` | |
@@ -173,6 +177,7 @@ template of its own.
 | `dots3_note(size=prev)` | `driver = "invoke.wasm"` | |
 | `ergo` | `driver = "ergo.wasm"` | |
 | `ernie5` | `driver = "invoke.wasm"` | |
+| `f5_tts` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `voice` is one of the route's `references` |
 | `falcon` | `driver = "turns.wasm"` | |
 | `falcon(size=7b_instruct)` | `driver = "turns.wasm"` | |
 | `fish_drama3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `fishaudio/drama-3` with its `codec.pth` written as `codec.safetensors` beside the shards, without which it does not speak; `voice` is a speaker, `0` to `15`, and `input` may turn to another by its tag (`<\|speaker:3\|>`), where a sampled turn can hold a pause of many seconds, as the release's own does; long `input` is spoken in one go, to at most 2048 frames (95 s), where the release speaks it in chunks, and what is cut there says so; no voice is cloned from a clip. [Fish Audio Community License](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE): check its terms before serving |
@@ -216,6 +221,7 @@ template of its own.
 | `inkling2` | `driver = "inkling.wasm"` | |
 | `inkling2(size=neutrino2)` | `driver = "inkling.wasm"` | |
 | `inkling2(size=small)` | `driver = "inkling.wasm"` | |
+| `kandinsky_sr` | `driver = "latent.wasm"` (at `/v1/images/edits`) | its one picture drawn 1, 2 or 4 times larger; the prompt is not read |
 | `kimi_k3(size=2p8t)` | `driver = "kimi.wasm"` | |
 | `kimi_k3(size=k3p1_pro)` | `driver = "kimi.wasm"` | |
 | `kokoro` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `input` is phonemes: IPA as the release's G2P (misaki) writes them |
@@ -245,6 +251,7 @@ template of its own.
 | `mimo2(size=flash)` | `driver = "mimo.wasm"` | |
 | `mimo2(size=pro)` | `driver = "mimo.wasm"` | |
 | `minicpm5` | `driver = "invoke.wasm"` | |
+| `minimax_h3` | `driver = "latent.wasm"` (at `/v1/videos/generations`) | `first_frame` and `last_frame` are pictures the clip starts from and ends on; an `mp4` carries its sound |
 | `minimax_m2(experts=16,layers=4,size=m2p5)` | `driver = "minimax.wasm"` | |
 | `minimax_m2(size=m2p5)` | `driver = "minimax.wasm"` | |
 | `minimax_m2(size=m2p7)` | `driver = "minimax.wasm"` | |
@@ -260,8 +267,10 @@ template of its own.
 | `modernbert(size=base)` | `driver = "embed.wasm"` | |
 | `modernbert(size=large)` | `driver = "embed.wasm"` | |
 | `moondream2` | `driver = "turns.wasm"` | A last user message opening on `<\|md_reserved_0\|>detect<\|md_reserved_1\|> <object>` or `<\|md_reserved_0\|>point<\|md_reserved_1\|> <object>` is answered as boxes or points in the picture's pixels (`places`), as the release reads a task: that message and its picture alone (earlier turns unread; a system message is refused, as in a chat), greedily, at most 50 places within `max_tokens`. |
+| `moonshine` | `driver = "asr.wasm"` (`/v1/audio/transcriptions`) | |
 | `muse_glimmer(size=1p5_30b)` | `driver = "muse.wasm"` | |
 | `nanbeige4` | `driver = "chatml.wasm"` | |
+| `nemotron_asr` | `driver = "asr.wasm"` (`/v1/audio/transcriptions`) | |
 | `nemotron_h(size=nano)` | `driver = "nemotron.wasm"` | |
 | `nemotron_h(size=nano_4b)` | `driver = "nemotron.wasm"` | |
 | `nemotron_h(size=cascade3_30b)` | `driver = "nemotron.wasm"` | |
@@ -273,6 +282,7 @@ template of its own.
 | `omnivoice` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `voice` is `auto`, `female`, `male`, `british_female`, `american_male` or `whisper`; no voice is cloned from a clip. Its weights are CC-BY-NC, its codec under the [Boson Higgs Audio 2 license](https://huggingface.co/k2-fsa/OmniVoice/blob/main/audio_tokenizer/LICENSE): check their terms before serving |
 | `p_image(size=oss)` | `driver = "latent.wasm"` | an edit reads 1 to 8 pictures: the first is edited, the prompt names them `<Picture 1>`, `<Picture 2>`; with no `size` it is drawn at the first one's, 4 megapixels at least. It reads each at about 1000 tokens: four fit the default context, more take a larger one (`[engine] max_context = 9216` for eight) and the memory for it (at `u4g64`, 44 GiB held six, not eight). It edits best told what changes and what stays: `Edit <Picture 1>. The cap is red. Keep the face and the background exactly as they are.` |
 | `paddleocr_vl` | `driver = "turns.wasm"` | |
+| `parakeet` | `driver = "asr.wasm"` (`/v1/audio/transcriptions`) | |
 | `phi2` | `driver = "turns.wasm"` | |
 | `phi4(size=14b)` | `driver = "turns.wasm"` | |
 | `phi4(size=14b_reasoning)` | `driver = "turns.wasm"` | |
@@ -308,6 +318,7 @@ template of its own.
 | `qwen35(size=next_80b_a3b_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=ornith1p5_397b)` | `driver = "chatml.wasm"` | |
 | `qwen36_bonsai(size=27b_2p5)` | `driver = "chatml.wasm"` | |
+| `qwen3_asr` | `driver = "asr.wasm"` (`/v1/audio/transcriptions`) | |
 | `qwen3_embed(size=embedding_0p6b)` | `driver = "embed.wasm"` | |
 | `qwen3_embed(size=embedding_4b)` | `driver = "embed.wasm"` | |
 | `qwen3_embed(size=embedding_8b)` | `driver = "embed.wasm"` | |
@@ -322,6 +333,7 @@ template of its own.
 | `qwen3_moe(size=30b_a3b_2507_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=coder_30b_a3b)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=coder_480b_a35b)` | `driver = "chatml.wasm"` | |
+| `qwen3_tts` | `driver = "tts.wasm"` (`/v1/audio/speech`) | |
 | `qwen3_vl` | `driver = "chatml.wasm"` | |
 | `qwen3_vl(size=235b_a22b_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen3_vl(size=2b_thinking)` | `driver = "chatml.wasm"` | |
@@ -332,11 +344,18 @@ template of its own.
 | `qwen4(size=35b_a3b)` | `driver = "qwen4.wasm"` | |
 | `qwen4(size=3p8_flash_next)` | `driver = "chatml.wasm"` | |
 | `qwen_image(size=2p1)` | `driver = "latent.wasm"` | |
+| `sd15` | `driver = "latent.wasm"` | |
+| `sd35(size=large)` | `driver = "latent.wasm"` | |
+| `sd35(size=medium)` | `driver = "latent.wasm"` | |
+| `sdxl` | `driver = "latent.wasm"` | |
 | `siglip2` | `driver = "embed.wasm"` | |
 | `stable_audio(size=open_1p0)` | `driver = "latent.wasm"` (at `/v1/audio/generations`) | |
 | `t5` | `driver = "seq2seq.wasm"` | |
 | `unlimited_ocr` | `driver = "turns.wasm"` | |
+| `voxcpm2` | `driver = "tts.wasm"` (`/v1/audio/speech`) | speaks in one voice |
 | `wan2(size=t2v_1p3b)` | `driver = "latent.wasm"` (at `/v1/videos/generations`) | |
+| `wav2vec2(size=base_960h)` | `driver = "asr.wasm"` (`/v1/audio/transcriptions`) | English capitals, as its labels are |
+| `whisper` | `driver = "asr.wasm"` (`/v1/audio/transcriptions`) | |
 | `xlm_roberta(size=bge_m3)` | `driver = "embed.wasm"` | |
 | `xlm_roberta(size=bge_reranker_v2_m3)` | `driver = "embed.wasm"` | `/v1/rerank`, its score the sigmoid of its one label. |
 | `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed.wasm"` | |
