@@ -656,7 +656,8 @@ def gemma4(c):
         drafting = ["assistant", "draft", "dflash"],
         parts = parts,
         media = media,
-        exclusive = [drafters] if len(drafters) > 1 else [],
+        # Each drafter left is the one named (`config`): declared alone too.
+        exclusive = [drafters] if drafters else [],
         precisions = precisions,
         meta = published(c, {"draft": draft} if draft else {}),
         # Over an NVFP4 export's routed experts, NVFP4 activations, as its config
