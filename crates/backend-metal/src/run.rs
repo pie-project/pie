@@ -1639,7 +1639,11 @@ impl<'c> Run<'c> {
         if experts == 0 || experts > moe::REGISTER_EXPERTS {
             return Ok(false);
         }
-        let shared = self.shared_tile(x, fold_at, fold, *folded, inter, columns);
+        // The grouping weighs the shared expert's gate beside the fold's
+        // weights, here: a fold whose weights are not yet made runs apart.
+        let shared = (self.made_before(*weights, y))
+            .then(|| self.shared_tile(x, fold_at, fold, *folded, inter, columns))
+            .flatten();
         let tiles = moe::register_tiles(rt.rows, rt.width, experts, shared.is_some());
         let Some(rooms) = self.register_rooms()? else {
             return Ok(false);
@@ -1701,6 +1705,21 @@ impl<'c> Run<'c> {
             region: (self.place.region.get(), self.place.run.get()),
         }));
         Ok(true)
+    }
+
+    /// Whether `value` stands made where the node writing `at` runs.
+    fn made_before(&self, value: ValueId, at: ValueId) -> bool {
+        use poem_ir::Def;
+        let def = |v: ValueId| self.values.get(v.0 as usize).map(|decl| &decl.def);
+        let Some(&Def::Op(here)) = def(at) else {
+            return false;
+        };
+        match def(value) {
+            Some(Def::Op(node)) => *node < here,
+            Some(Def::Merge(arms)) => arms.iter().all(|(arm, _)| self.made_before(*arm, at)),
+            Some(_) => true,
+            None => false,
+        }
     }
 
     /// The shared expert of `x` that rides along as tile 0: the nodes after
