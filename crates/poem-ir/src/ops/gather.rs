@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
+use crate::ops::reads::{Reads, list};
 use crate::value::ValueId;
 
 /// Moving rows and columns: embedding lookups, splits and concatenations,
@@ -238,6 +239,85 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
+}
+
+impl Gather {
+    /// What a row of the output reads of each input.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Carried, Fold, Own, Unrowed, Whole};
+        match self {
+            Gather::Embed {
+                ids,
+                weights,
+                table,
+                scales,
+                ..
+            } => {
+                list(sink, Own, [*ids]);
+                list(sink, Own, *weights);
+                list(sink, Unrowed, [*table]);
+                list(sink, Unrowed, *scales);
+            }
+            Gather::SplitHeads { x, .. }
+            | Gather::SplitQkvPadded { packed: x, .. }
+            | Gather::SplitCols { x, .. }
+            | Gather::Slice { x, .. }
+            | Gather::Transpose { x, .. }
+            | Gather::Pixels { x, .. } => list(sink, Own, [*x]),
+            Gather::ConcatCols { xs, .. } => list(sink, Own, xs.iter().copied()),
+            Gather::GroupRows {
+                csr, groups, lanes, ..
+            } => {
+                list(sink, Whole, [*csr, *groups]);
+                list(sink, Own, [*lanes]);
+            }
+            Gather::GroupFirst {
+                x,
+                csr,
+                groups,
+                lanes,
+                ..
+            } => {
+                list(sink, Whole, [*x, *csr, *groups]);
+                list(sink, Own, [*lanes]);
+            }
+            Gather::Rows { x, rows, .. } => {
+                list(sink, Whole, [*x]);
+                list(sink, Own, [*rows]);
+            }
+            Gather::SegmentPool { x, csr, .. } => list(sink, Whole, [*x, *csr]),
+            Gather::ScatterLiveRows { src, routes, y, .. } => {
+                list(sink, Whole, [*src]);
+                list(sink, Own, [*routes, *y]);
+            }
+            Gather::PoolRows { x, side, .. } | Gather::MergeRows { x, side, .. } => {
+                list(sink, Fold(side * side), [*x]);
+            }
+            Gather::PackRows { x, perm, .. } | Gather::UnpackRows { x, perm, .. } => {
+                list(sink, Whole, [*x, *perm]);
+            }
+            Gather::GridTaps {
+                positions,
+                grids,
+                segments,
+                ..
+            } => {
+                list(sink, Own, [*positions]);
+                list(sink, Whole, [*grids, *segments]);
+            }
+            Gather::NgramIds {
+                ids, state, map, ..
+            } => {
+                list(sink, Carried, [*ids]);
+                list(sink, Unrowed, [*state]);
+                list(sink, Unrowed, *map);
+            }
+            Gather::CodebookLut { indices, table, .. } => {
+                list(sink, Own, [*indices]);
+                list(sink, Unrowed, [*table]);
+            }
+        }
+    }
 }
 
 /// How a patch row's columns are laid out: channel-major over the pixels,

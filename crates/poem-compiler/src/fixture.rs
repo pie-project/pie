@@ -191,7 +191,7 @@ impl Build {
         self
     }
 
-    fn push(&mut self, op: poem_ir::Operation, guard: Guard) {
+    pub(crate) fn push(&mut self, op: poem_ir::Operation, guard: Guard) {
         self.trace.nodes.push(Node { op, guard });
     }
 }

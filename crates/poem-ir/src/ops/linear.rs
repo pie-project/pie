@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
+use crate::ops::reads::{Reads, list};
 use crate::value::ValueId;
 
 /// The precision a product quantizes its bf16 activations to before reading
@@ -226,4 +227,77 @@ pub enum Linear {
         #[output]
         y: ValueId,
     },
+}
+
+impl Linear {
+    /// What a row of the output reads of each input.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Own, Unrowed, Whole};
+        match self {
+            Linear::Matmul {
+                act,
+                w,
+                input_scales,
+                scales,
+                ..
+            } => {
+                list(sink, Own, [*act]);
+                list(sink, Unrowed, [*w]);
+                list(sink, Unrowed, input_scales.iter().chain(scales).copied());
+            }
+            Linear::RelBias { x, w, .. } => {
+                list(sink, Own, [*x]);
+                list(sink, Unrowed, [*w]);
+            }
+            Linear::MoeRoute {
+                ids,
+                table,
+                logits,
+                bias,
+                scale,
+                hint,
+                ..
+            } => {
+                list(sink, Own, [*logits]);
+                list(sink, Own, ids.iter().chain(hint).copied());
+                list(
+                    sink,
+                    Unrowed,
+                    [table, bias, scale].into_iter().copied().flatten(),
+                );
+            }
+            Linear::GroupRoutes { .. } => {}
+            Linear::MatmulGrouped { x, w, routes, .. } => {
+                list(sink, Own, [*x, *routes]);
+                list(sink, Unrowed, [*w]);
+            }
+            // A routed row stands under its token's, or is folded into it, by
+            // a number of routes the op does not state.
+            Linear::IndexedMatmul {
+                x,
+                bank,
+                bias,
+                routes,
+                input_scales,
+                ..
+            } => {
+                list(sink, Whole, [*x, *routes]);
+                list(sink, Unrowed, [*bank]);
+                list(sink, Unrowed, bias.iter().chain(input_scales).copied());
+            }
+            Linear::WeightedSum {
+                routed,
+                weights,
+                shared,
+                ..
+            } => {
+                list(sink, Whole, [*routed]);
+                list(sink, Own, weights.iter().chain(shared).copied());
+            }
+            Linear::BatchedMatmul { act, w, .. } | Linear::MixHeads { act, w, .. } => {
+                list(sink, Own, [*act]);
+                list(sink, Unrowed, [*w]);
+            }
+        }
+    }
 }
