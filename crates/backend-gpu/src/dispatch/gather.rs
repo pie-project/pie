@@ -1,22 +1,12 @@
 use poem_exec::{DispatchGather, KernelError};
-use poem_ir::Gather;
-use poem_ir::Operands;
+use poem_ir::{Gather, Operands, Operation};
 
 use crate::backend::GpuApi;
 use crate::run::Run;
 
 impl<B: GpuApi> DispatchGather for Run<'_, B> {
     fn dispatch(&mut self, op: &Gather) -> Result<(), KernelError> {
-        if !matches!(
-            op,
-            Gather::Slice { .. }
-                | Gather::SplitCols { .. }
-                | Gather::SplitHeads { .. }
-                | Gather::ConcatCols { .. }
-        ) {
-            return self.gather(op).map_err(crate::error::kernel);
-        }
-        self.op_in_runs(op, |run| run.gather(op))
+        self.op_in_pieces(op, || Operation::Gather(op.clone()), |run| run.gather(op))
     }
 }
 

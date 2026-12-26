@@ -9,6 +9,7 @@ pub mod compose;
 pub mod descriptor;
 pub mod fallback;
 pub mod packing;
+pub mod pieces;
 pub mod reach;
 pub mod rows;
 pub mod sink;

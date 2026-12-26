@@ -11,19 +11,10 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
         cover: &poem_ir::Cover,
         rows: u32,
     ) -> Result<bool, KernelError> {
-        // A cover is row-wise where no operand has a clip's or a lane's rows.
-        let (mut ins, mut outs) = (Vec::new(), Vec::new());
-        for call in cover
-            .candidates
-            .iter()
-            .filter_map(|cand| cand.call.as_ref())
-        {
-            ins.extend(call.ins.iter().copied());
-            outs.extend(call.outs.iter().copied());
-        }
-        self.in_runs(
-            &ins,
-            &outs,
+        let nodes = self.nodes();
+        let span = cover.span.start as usize..cover.span.end as usize;
+        self.in_pieces(
+            nodes[span].iter().map(|node| &node.op),
             |run| run.covered(cover, rows),
             || KernelError::Unsupported { op: "a cover" },
         )

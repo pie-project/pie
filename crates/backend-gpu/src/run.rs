@@ -2,8 +2,11 @@ use crate::kernels_slang::attn::mla::MlaPlan;
 use crate::kernels_slang::attn::sdpa::Tables;
 use crate::kernels_slang::linear::moe::select::RoutedScratch;
 use crate::kernels_slang::{Bank, Ctx, KvPool, RaggedTensor, Tensor};
+use poem_exec::fire::pieces::{Limits, Piece, Steps};
 use poem_exec::fire::{At, reach};
-use poem_ir::{Def, Dim, Dtype, GeomKind, Node, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
+use poem_ir::{
+    Def, Dim, Dtype, GeomKind, Node, Operation, RuntimeInput, StructKind, Ty, ValueDecl, ValueId,
+};
 
 use crate::backend::GpuApi;
 use crate::dispatch::copy::CopyPlan;
@@ -284,10 +287,10 @@ struct Split {
 /// (WebGPU's `max_compute_workgroups_per_dimension`, Vulkan's least).
 pub(crate) const GROUPS_AN_AXIS: u32 = 65_535;
 
-/// The rows of one run of a row-wise op ([`Run::in_runs`]): under
-/// [`GROUPS_AN_AXIS`], and whole multiples of 256 bytes at any even width, so
-/// a run starts where a binding may.
-const ROWS_A_RUN: u32 = 65_408;
+const LIMITS: Limits = Limits {
+    groups: GROUPS_AN_AXIS,
+    align: crate::arena::ALIGN as u32,
+};
 
 pub struct Run<'c, B: GpuApi> {
     pub ctx: &'c Ctx<'c>,
@@ -338,9 +341,8 @@ pub struct Run<'c, B: GpuApi> {
 
     copy: CopyPlan,
 
-    /// The run of a row-wise op's voxel rows in hand, its first and its
-    /// count ([`Run::in_runs`]): every voxel value is cut to it.
-    voxel_run: std::cell::Cell<Option<(u32, u32)>>,
+    /// The rows in hand of a launch cut by them ([`Run::in_pieces`]).
+    piece: std::cell::RefCell<Option<Piece>>,
 
     scratch: FireScratch<'c, B>,
 
@@ -412,7 +414,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
             ctx,
             handles,
             values,
-            voxel_run: std::cell::Cell::new(None),
+            piece: std::cell::RefCell::new(None),
             laid: &reach::DECLARED,
             nodes,
             weights,
@@ -772,14 +774,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
             self.read_out(),
             &self.fire.clip_starts,
         )?;
-        let voxels = match &self.values[id.0 as usize].ty {
-            Ty::Tensor { shape, .. } => shape.first().and_then(|dim| dim.voxel_scale()),
-            Ty::Struct(_) => None,
-        };
-        Some(if voxels.is_some() {
-            self.run_of(span)
-        } else {
-            span
+        Some(match &*self.piece.borrow() {
+            Some(piece) => piece.of(id, span),
+            None => span,
         })
     }
 
@@ -790,69 +787,65 @@ impl<'c, B: GpuApi> Run<'c, B> {
         }
     }
 
-    /// `(first, rows)` of a voxel value cut to the run in hand.
-    fn run_of(&self, (first, rows): (u32, u32)) -> (u32, u32) {
-        self.voxel_run.get().map_or((first, rows), |(skip, keep)| {
-            (first + skip, keep.min(rows.saturating_sub(skip)))
-        })
-    }
-
-    /// Fires a row-wise op over `ins` and `outs` in runs of its rows where
-    /// they are voxel rows past the workgroups one axis launches
-    /// ([`ROWS_A_RUN`]), else whole: `fire` says whether it took the op, and
-    /// takes every run or none. A naming walk makes the runs of the most rows
-    /// the load lays.
-    pub(crate) fn in_runs<E>(
+    /// Fires `ops` in pieces of their rows where they are voxel rows past
+    /// the workgroups one axis launches and each row reads its own alone,
+    /// else whole: `fire` says whether it took them, and takes every piece or
+    /// none. A naming walk makes the pieces of the most rows the load lays.
+    pub(crate) fn in_pieces<'o, I, E>(
         &mut self,
-        ins: &[Option<ValueId>],
-        outs: &[Option<ValueId>],
+        ops: I,
         mut fire: impl FnMut(&mut Self) -> std::result::Result<bool, E>,
         torn: impl FnOnce() -> E,
-    ) -> std::result::Result<bool, E> {
-        let Some((rows, most)) = self.voxel_rows(ins, outs) else {
+    ) -> std::result::Result<bool, E>
+    where
+        I: IntoIterator<Item = &'o Operation>,
+        I::IntoIter: DoubleEndedIterator + Clone,
+    {
+        let ops = ops.into_iter();
+        let Some((steps, rows, most)) = self.steps(ops) else {
             return fire(self);
         };
+        let each = steps.most(LIMITS);
         if self.ctx.naming().is_some() {
-            for _ in 1..most.div_ceil(ROWS_A_RUN) {
+            for _ in 1..most.div_ceil(each) {
                 fire(self)?;
             }
             return fire(self);
         }
-        // A run past the first binds each value from a row past its first,
+        let mut piece = |run: &mut Self, first, rows| {
+            *run.piece.borrow_mut() = Some(steps.piece(first, rows));
+            let took = fire(run);
+            *run.piece.borrow_mut() = None;
+            took
+        };
+        // A piece past the first binds each value from a row past its first,
         // which some device's kernels have a form of their own for.
-        if self.ctx.binds_only() && most > GROUPS_AN_AXIS && rows > 2 {
-            self.voxel_run.set(Some((2, (rows - 2).min(ROWS_A_RUN))));
-            let took = fire(self);
-            self.voxel_run.set(None);
-            took?;
+        if self.ctx.binds_only() && rows > 2 {
+            piece(self, 2, (rows - 2).min(each))?;
         }
-        if rows <= GROUPS_AN_AXIS {
+        if rows <= each {
             return fire(self);
         }
-        for first in (0..rows).step_by(ROWS_A_RUN as usize) {
-            self.voxel_run.set(Some((first, ROWS_A_RUN)));
-            let took = fire(self);
-            self.voxel_run.set(None);
-            if !took? {
+        for first in (0..rows).step_by(each as usize) {
+            if !piece(self, first, each)? {
                 return if first == 0 { Ok(false) } else { Err(torn()) };
             }
         }
         Ok(true)
     }
 
-    /// [`Self::in_runs`] of one row-wise `op`.
-    pub(crate) fn op_in_runs(
+    /// [`Self::in_pieces`] of the one `op`, which `whole` names.
+    pub(crate) fn op_in_pieces(
         &mut self,
         op: &impl poem_ir::Operands,
+        whole: impl FnOnce() -> Operation,
         mut fire: impl FnMut(&mut Self) -> std::result::Result<(), crate::kernels_slang::Error>,
     ) -> std::result::Result<(), poem_exec::KernelError> {
-        let (mut ins, mut outs) = (Vec::new(), Vec::new());
-        op.inputs(&mut ins);
-        op.outputs(&mut outs);
-        let some = |ids: Vec<ValueId>| ids.into_iter().map(Some).collect::<Vec<_>>();
-        self.in_runs(
-            &some(ins),
-            &some(outs),
+        if !self.past_an_axis(op) {
+            return fire(self).map_err(crate::error::kernel);
+        }
+        self.in_pieces(
+            [&whole()],
             |run| fire(run).map(|()| true),
             || crate::kernels_slang::Error::Unsupported { op: op.name() },
         )
@@ -860,32 +853,45 @@ impl<'c, B: GpuApi> Run<'c, B> {
         .map_err(crate::error::kernel)
     }
 
-    /// The voxel rows every operand of an op holds, and the most their carve
-    /// lays; `None` where one has rows of another axis or another count.
-    fn voxel_rows(&self, ins: &[Option<ValueId>], outs: &[Option<ValueId>]) -> Option<(u32, u32)> {
-        let mut held: Option<(u32, u32)> = None;
-        for &id in ins.iter().chain(outs).flatten() {
-            let decl = self.values.get(id.0 as usize)?;
-            if matches!(decl.def, Def::Weight(_) | Def::Bank(_)) {
-                continue;
-            }
-            let Ty::Tensor { shape, .. } = &decl.ty else {
-                return None;
-            };
-            match shape.first() {
-                Some(Dim::Voxels | Dim::VoxelsScaled(..)) => {
-                    let (_, rows) = self.span_of(id)?;
-                    let most = self.scratch.capacity(id).max(rows);
-                    if held.is_some_and(|(before, _)| before != rows) {
-                        return None;
-                    }
-                    held = Some((rows, held.map_or(most, |(_, before)| before.max(most))));
-                }
-                Some(Dim::Const(_)) | None => {}
-                Some(_) => return None,
-            }
+    fn voxel_rowed(&self, id: ValueId) -> bool {
+        matches!(
+            self.values.get(id.0 as usize).map(|decl| &decl.ty),
+            Some(Ty::Tensor { shape, .. })
+                if matches!(shape.first(), Some(Dim::Voxels | Dim::VoxelsScaled(..)))
+        )
+    }
+
+    /// Whether a value of `op` holds more voxel rows, here or at the most the
+    /// load lays, than one axis launches groups.
+    fn past_an_axis(&self, op: &impl poem_ir::Operands) -> bool {
+        let mut held = Vec::new();
+        op.inputs(&mut held);
+        op.outputs(&mut held);
+        held.into_iter().any(|id| {
+            self.voxel_rowed(id)
+                && (self.scratch.capacity(id) > LIMITS.groups
+                    || self
+                        .span_of(id)
+                        .is_some_and(|(_, rows)| rows > LIMITS.groups))
+        })
+    }
+
+    /// The steps `ops` may be cut by, the rows they land here and the most
+    /// the load lays; `None` where they fit an axis, or a row reads others.
+    fn steps<'o>(
+        &self,
+        ops: impl DoubleEndedIterator<Item = &'o Operation> + Clone,
+    ) -> Option<(Steps, u32, u32)> {
+        if !ops.clone().any(|op| self.past_an_axis(op)) {
+            return None;
         }
-        held
+        let steps = Steps::of(ops, self.values)?;
+        let rows = steps.rows(|id| {
+            let span = self.voxel_rowed(id).then(|| self.span_of(id))?;
+            span.map(|(_, rows)| rows)
+        })?;
+        let most = steps.room(|id| self.scratch.capacity(id)).max(rows);
+        Some((steps, rows, most))
     }
 
     /// Value `id` as a kernel that adds a first row to its rows binds it

@@ -1,6 +1,6 @@
 use crate::kernels_slang::{Error, Tensor};
 use poem_exec::{DispatchElemwise, KernelError};
-use poem_ir::{Elemwise, MropeForm, Operands};
+use poem_ir::{Elemwise, MropeForm, Operands, Operation};
 use poem_ir::{NormAxis, NormWeight};
 
 use crate::backend::GpuApi;
@@ -8,10 +8,11 @@ use crate::run::Run;
 
 impl<B: GpuApi> DispatchElemwise for Run<'_, B> {
     fn dispatch(&mut self, op: &Elemwise) -> Result<(), KernelError> {
-        if matches!(op, Elemwise::Peer { .. }) {
-            return self.elemwise(op).map_err(crate::error::kernel);
-        }
-        self.op_in_runs(op, |run| run.elemwise(op))
+        self.op_in_pieces(
+            op,
+            || Operation::Elemwise(op.clone()),
+            |run| run.elemwise(op),
+        )
     }
 }
 
