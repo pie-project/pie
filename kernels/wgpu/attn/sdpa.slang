@@ -1880,6 +1880,26 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_sdpa_tiled_rel_ring_l16_r16_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_REL=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_rel_ring_l16_r16_seg1_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_REL=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_rel_ring_l16_r16_seg1_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_REL=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
+// pie:instantiate attn_sdpa_decode_rel_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1 PIE_TIER=subgroup PIE_TARGET=spirv
+// pie:instantiate attn_sdpa_decode_rel_lanes_8_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_MIN_LANES=8
+// pie:instantiate attn_sdpa_decode_rel_t128_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_DECODE_THREADS=128
+// pie:instantiate attn_sdpa_decode_rel_t128_lanes_8_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_DECODE_THREADS=128 PIE_MIN_LANES=8
+// pie:instantiate attn_sdpa_decode_rel_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1
+// pie:instantiate attn_sdpa_decode_rel_t128_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1 PIE_DECODE_THREADS=128
+// pie:instantiate attn_sdpa_tiled_rel_l16_r16_bf16_d_64 PIE_HEAD_DIM=64 PIE_TILED=1 PIE_REL=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16
+// pie:instantiate attn_sdpa_tiled_rel_l16_r16_bf16_d_64 PIE_HEAD_DIM=64 PIE_TILED=1 PIE_REL=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup
+// pie:instantiate attn_sdpa_tiled_rel_l16_r16_seg1_bf16_d_64 PIE_HEAD_DIM=64 PIE_TILED=1 PIE_REL=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
+// pie:instantiate attn_sdpa_tiled_rel_l16_r16_seg1_bf16_d_64 PIE_HEAD_DIM=64 PIE_TILED=1 PIE_REL=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1
+// pie:instantiate attn_sdpa_decode_rel_ring_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_RING=1
+// pie:instantiate attn_sdpa_decode_rel_ring_lanes_8_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_MIN_LANES=8 PIE_RING=1
+// pie:instantiate attn_sdpa_decode_rel_ring_t128_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_DECODE_THREADS=128 PIE_RING=1
+// pie:instantiate attn_sdpa_decode_rel_ring_t128_lanes_8_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_DECODE_THREADS=128 PIE_MIN_LANES=8 PIE_RING=1
+// pie:instantiate attn_sdpa_decode_rel_ring_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1 PIE_RING=1
+// pie:instantiate attn_sdpa_decode_rel_ring_t128_bf16_d_64 PIE_HEAD_DIM=64 PIE_REL=1 PIE_DECODE_THREADS=128 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_rel_ring_l16_r16_bf16_d_64 PIE_HEAD_DIM=64 PIE_TILED=1 PIE_REL=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_rel_ring_l16_r16_bf16_d_64 PIE_HEAD_DIM=64 PIE_TILED=1 PIE_REL=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_rel_ring_l16_r16_seg1_bf16_d_64 PIE_HEAD_DIM=64 PIE_TILED=1 PIE_REL=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_rel_ring_l16_r16_seg1_bf16_d_64 PIE_HEAD_DIM=64 PIE_TILED=1 PIE_REL=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_decode_rel_lse_ring_bf16_d_128 PIE_HEAD_DIM=128 PIE_REL=1 PIE_LSE=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_RING=1
 // pie:instantiate attn_sdpa_decode_rel_lse_ring_lanes_8_bf16_d_128 PIE_HEAD_DIM=128 PIE_REL=1 PIE_LSE=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_MIN_LANES=8 PIE_RING=1
 // pie:instantiate attn_sdpa_decode_rel_lse_ring_t128_bf16_d_128 PIE_HEAD_DIM=128 PIE_REL=1 PIE_LSE=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_DECODE_THREADS=128 PIE_RING=1
