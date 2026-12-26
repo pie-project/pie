@@ -40,6 +40,7 @@ load(
 )
 load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
+load("./lib/ngram.poem", "ngram_hashes")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")
 load("./lib/sizes.poem", "sized", "published")
@@ -434,36 +435,20 @@ def attention(
 
 def engram_memory(c, layer_idx):
     """Engram conditional n-gram memory writing hashed memories into the streams."""
-    which = c.engram_layers.index(layer_idx)
-    i64_max = 9223372036854775807
-    seen = []
-    primes = []
-    offsets = []
-    for mod_idx in range(len(c.engram_layers)):
-        total = 0
-        for _ in range(c.engram_ngram - 1):
-            current = c.engram_base_vocab - 1
-            for _ in range(c.engram_heads):
-                current = prime_after(current)
-                for _ in range(1000000):
-                    if current not in seen:
-                        break
-                    current = prime_after(current)
-                seen.append(current)
-                if mod_idx == which:
-                    primes.append(current)
-                    offsets.append(total)
-                    total += current
-    bound = max(i64_max // max(c.engram_compressed_vocab, 1) // 2, 1)
-    mults = [v * 2 + 1 for v in numpy_integers(10007 * layer_idx, bound, c.engram_ngram)]
-    table_rows = 0
-    for p in primes:
-        table_rows += p
+    hashes = ngram_hashes(
+        c.engram_layers.index(layer_idx),
+        len(c.engram_layers),
+        c.engram_ngram,
+        c.engram_heads,
+        c.engram_base_vocab,
+        c.engram_compressed_vocab,
+        10007 * layer_idx,
+    )
     cols = (c.engram_ngram - 1) * c.engram_heads
 
     s = struct(
         # The hashed n-gram table: a few rows a token, gathered where held.
-        table = embed(table_rows, c.engram_head_dim, group = "table"),
+        table = embed(hashes.rows, c.engram_head_dim, group = "table"),
         wkv = linear(cols * c.engram_head_dim, (c.streams + 1) * c.hidden, group = "proj"),
         q_weight = weight([c.streams, c.hidden]),
         k_weight = weight([c.streams, c.hidden]),
@@ -477,13 +462,13 @@ def engram_memory(c, layer_idx):
             ids,
             st,
             c.engram_pad,
-            mults,
-            primes,
-            offsets,
+            hashes.mults,
+            hashes.primes,
+            hashes.offsets,
             c.engram_heads,
             token_map,
         )
-        fetched = ops.gather.embed_concat(grams, s.table, table_rows)
+        fetched = ops.gather.embed_concat(grams, s.table, hashes.rows)
         kv = s.wkv(fetched)
         key, value = ops.gather.split_cols(kv, c.streams * c.hidden)
         key = rmsnorm_grouped_plus_one(key, s.k_weight, c.hidden, c.norm_eps)
@@ -1117,49 +1102,55 @@ def deepseek4(c, kv_dtype = None):
         precisions = precisions,
         meta = published(c, {"draft": {"depth": 1}} if s.mtp != None else {}),
         # Over the release's FP8 and MXFP4, e4m3 activations in the blocks its
-        # config states: 1x128 for V4, 1x32 for V4.1.
-        acts = [dtype.fp8b32a8g32, dtype.mxfp4a8g32] if single_pass else [dtype.fp8b128a8, dtype.mxfp4a8],
+        # config states: 1x128 for V4, 1x32 for V4.1; over a fine-tune's MXFP8,
+        # 1x32.
+        acts = [dtype.fp8b32a8g32, dtype.mxfp4a8g32] if single_pass else [dtype.fp8b128a8, dtype.mxfp8a8g32, dtype.mxfp4a8],
     )
+
+# DeepSeek-V4-Flash (`deepseek-ai/DeepSeek-V4-Flash`), and an MTP draft head a
+# checkpoint may ship beside it.
+V4_FLASH = struct(
+    drafters = ["mtp"],
+    layers = 43,
+    vocab = 129280,
+    variant = "v4_flash",
+    hidden = 4096,
+    pool = [None, None] + [4 if l % 2 == 0 else 128 for l in range(2, 43)],
+    num_hash_layers = 3,
+    heads = 64,
+    head_dim = 512,
+    q_lora = 1024,
+    kv_latent = 512,
+    o_groups = 8,
+    o_lora = 1024,
+    rope_dim = 64,
+    theta = 10000.0,
+    compress_theta = 160000.0,
+    window = 128,
+    index_heads = 64,
+    index_head_dim = 128,
+    index_top_k = 512,
+    streams = 4,
+    gate_eps = 1e-6,
+    alpha = 2.0,
+    sinkhorn = 20,
+    experts = 256,
+    top_k = 6,
+    moe_inter = 2048,
+    shared_inter = 2048,
+    renorm = True,
+    scaling = 1.5,
+    swiglu_limit = 10.0,
+    norm_eps = 1e-6,
+    draft_experts = 256,
+)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
-    # DeepSeek-V4-Flash (`deepseek-ai/DeepSeek-V4-Flash`), and an MTP draft head a
-    # checkpoint may ship beside it.
-    "v4_flash": struct(
-        drafters = ["mtp"],
-        layers = 43,
-        vocab = 129280,
-        variant = "v4_flash",
-        hidden = 4096,
-        pool = [None, None] + [4 if l % 2 == 0 else 128 for l in range(2, 43)],
-        num_hash_layers = 3,
-        heads = 64,
-        head_dim = 512,
-        q_lora = 1024,
-        kv_latent = 512,
-        o_groups = 8,
-        o_lora = 1024,
-        rope_dim = 64,
-        theta = 10000.0,
-        compress_theta = 160000.0,
-        window = 128,
-        index_heads = 64,
-        index_head_dim = 128,
-        index_top_k = 512,
-        streams = 4,
-        gate_eps = 1e-6,
-        alpha = 2.0,
-        sinkhorn = 20,
-        experts = 256,
-        top_k = 6,
-        moe_inter = 2048,
-        shared_inter = 2048,
-        renorm = True,
-        scaling = 1.5,
-        swiglu_limit = 10.0,
-        norm_eps = 1e-6,
-        draft_experts = 256,
-    ),
+    "v4_flash": V4_FLASH,
+    # INTELLECT-4 (`PrimeIntellect/INTELLECT-4`): V4-Flash tuned, its chat in a
+    # format of its own.
+    "intellect4": V4_FLASH,
     # DeepSeek-V4-Pro (`deepseek-ai/DeepSeek-V4-Pro`): V4-Flash wider and deeper,
     # its first two layers pooling at 128 rather than attending over the window
     # alone.
@@ -1266,7 +1257,7 @@ def cut(size, layers, experts, overrides = {}):
     layers as the release's read its last; each of `overrides` stated over
     the field it names."""
     c = sized("DeepSeek-V4", SIZES, size, overrides = overrides)
-    fields = {}
+    fields = {name: getattr(c, name) for name in overrides}
     if experts != None:
         fields["experts"] = experts
         for drafter in ["draft_experts", "dspark_experts"]:
@@ -1286,7 +1277,7 @@ def cut(size, layers, experts, overrides = {}):
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"v4p1_flash": "v41", "v4_flash": "v4", "v4_pro": "v4"}
+FORMATS = {"intellect4": "intellect4", "v4p1_flash": "v41", "v4_flash": "v4", "v4_pro": "v4"}
 
 def config(size = "v4_flash", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its

@@ -224,13 +224,21 @@ pub fn full(
     interleaved: bool,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
-    if interleaved {
-        return Err(refuse(
-            OP,
-            "interleaved pairs are stated, and every neox arm rotates halves",
-        ));
-    }
     debug_assert_eq!(k.dtype, q.dtype, "`{OP}` rotates q and k in one element");
+    if interleaved {
+        // Pairs `(2i, 2i + 1)` turn by the stated-table arm, its table
+        // `theta^(-i / (head_dim / 2))`, as the host turns them, unscaled.
+        let span = head_dim / 2;
+        let inv_freq: Vec<f32> = (0..span)
+            .map(|i| theta.powf(-(i as f32) / span as f32))
+            .collect();
+        for x in [q, k] {
+            table(
+                ctx, x, positions, window, pos0, head_dim, span, true, None, &inv_freq, 1.0,
+            )?;
+        }
+        return Ok(());
+    }
     let base = theta.log2();
     let span = head_dim / 2;
     rotate(

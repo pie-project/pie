@@ -17,8 +17,6 @@ pub enum Role {
 
     Ba,
 
-    Ids,
-
     KdaF,
 
     KdaB,
@@ -229,15 +227,13 @@ impl Layout {
                     plane(&mut layout, cache, Role::M2Z, *z)?;
                     region(&mut layout, cache, "scan", *y)?;
                 }
-                Operation::Gather(Gather::NgramIds {
-                    ids,
-                    state,
-                    ngram_ids,
-                    ..
-                }) => {
-                    let cache = cache_of(trace, *state)?;
-                    plane(&mut layout, cache, Role::Ids, *ids)?;
-                    region(&mut layout, cache, "ngram", *ngram_ids)?;
+                // Its buffered ids lie in no whole pool rows, and no fire
+                // hashes over the ones a lane holds back.
+                Operation::Gather(Gather::NgramIds { .. }) => {
+                    return Err(Fault::Program {
+                        at: "load",
+                        why: "XLA does not serve a program with an n-gram table yet".to_string(),
+                    });
                 }
                 _ => {}
             }

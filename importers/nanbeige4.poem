@@ -4,6 +4,7 @@
 
 load("../models/nanbeige4.poem", "config")
 load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 # How a Nanbeige 4.3 checkpoint is laid out: Transformers' safetensors under
 # `model.`, as released (bf16).
@@ -35,7 +36,7 @@ def checkpoints(b, s, m):
             recognizes = lambda ckpt: plain_decoder(),
             # A Llama stores the same names: its configuration tells it, the
             # rope's turn under the key of Transformers 4 and that of 5.
-            states = {"rope_theta": c.theta, "rope_parameters.rope_theta": c.theta},
+            states = computes(c.theta, c.eps),
             extra = read_hf,
         ),
     ]

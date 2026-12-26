@@ -46,4 +46,11 @@ SIZES["mini"] = struct(
     vae_layers_per_block = 1,
     vae_groups = 4,
     vae_scale = 0.476986,
+    # (its maker's tiles and runs, past any clip of its own: read whole)
+    vae_tile = 256,
+    vae_tile_stride = 192,
+    vae_tile_blend = 256 - 192,
+    vae_tile_frames = 64,
+    vae_tile_source = "the tests' own",
+    vae_encode_tile_source = "the tests' own",
 )

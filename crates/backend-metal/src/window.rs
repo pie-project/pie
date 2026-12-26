@@ -17,6 +17,9 @@ pub struct Window {
     pub gathered: Option<Gathered>,
     pub patch: MaskSpan,
     pub voxel: MaskSpan,
+    /// The token rows it reads: `span`'s, or a region's on another axis
+    /// ([`fallback::token_reach`]).
+    pub tokens: MaskSpan,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +91,7 @@ pub struct Windows {
 fn seat(windows: &mut Vec<Window>, window: Window) -> u32 {
     let same = |held: &Window| {
         held.span == window.span
+            && [held.patch, held.voxel, held.tokens] == [window.patch, window.voxel, window.tokens]
             && held.gathered.as_ref().map(|g| &g.runs) == window.gathered.as_ref().map(|g| &g.runs)
     };
     let index = match windows.iter().position(same) {
@@ -159,13 +163,15 @@ fn gather_of(runs: &[MaskSpan], indptr_host: &[i32], copies: Copies<'_>) -> Wind
         })
         .collect();
 
+    let span = MaskSpan {
+        row_offset: 0,
+        rows: rows_host.len() as u32,
+        lane_offset: 0,
+        lanes: lanes.len() as u32,
+    };
     Window {
-        span: MaskSpan {
-            row_offset: 0,
-            rows: rows_host.len() as u32,
-            lane_offset: 0,
-            lanes: lanes.len() as u32,
-        },
+        span,
+        tokens: span,
         indptr_host: bounds,
         indptr: Tensor::new(NIL, 0, 1, Dtype::I32),
         gathered: Some(Gathered {
@@ -196,6 +202,7 @@ impl Windows {
         Windows {
             windows: vec![Window {
                 span: row,
+                tokens: row,
                 indptr_host: vec![0, 1],
                 indptr: Tensor::new(NIL, 2, 1, Dtype::I32),
                 gathered: None,
@@ -269,10 +276,13 @@ impl Windows {
                 continue;
             }
 
+            let reach = (axis != poem_ir::RowAxis::Tokens)
+                .then(|| fallback::token_reach(classes, &region.mask));
             of_region.push((runs.len() as u32, spans.len() as u32));
             for &span in &spans {
                 let window = Window {
                     span,
+                    tokens: reach.unwrap_or(span),
                     indptr_host: match axis {
                         poem_ir::RowAxis::Tokens => rebase(indptr_host, span)?,
                         poem_ir::RowAxis::Patches | poem_ir::RowAxis::Voxels => Vec::new(),

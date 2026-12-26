@@ -1501,23 +1501,6 @@ impl Plane {
             .collect())
     }
 
-    pub fn ready(&self, id: InstanceId) -> Result<Option<u32>> {
-        let bound = self
-            .instances
-            .get(&id)
-            .ok_or_else(|| Fault::program("program::plane", format!("no instance {id}")))?;
-        let program = self.programs.get(&bound.program_id).ok_or_else(|| {
-            Fault::program(
-                "program::plane",
-                format!(
-                    "instance {id} names program {}, which is gone",
-                    bound.program_id
-                ),
-            )
-        })?;
-        Ok(bound.session.blocked_channel(&program.plan))
-    }
-
     pub fn fire(&mut self, context: &Context, id: InstanceId) -> Result<Fired> {
         if self.prologue_runs(id) {
             let fired = self.fire_at(context, id, Attach::Prologue)?;

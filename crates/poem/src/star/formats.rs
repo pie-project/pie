@@ -41,7 +41,7 @@ pub(crate) enum Read {
     Rows(Weight, String, i64, i64),
     Gathered(Weight, String, Vec<i64>),
     Scaled(Weight, String, f32),
-    Own(Weight),
+    Own(Weight, Option<crate::import::Within>),
     Push(TensorContract),
     Extend(Vec<TensorContract>),
 }
@@ -63,7 +63,7 @@ impl Read {
             Read::Rows(w, from, start, len) => b.read_rows(&w, from, start, len),
             Read::Gathered(w, from, rows) => b.read_gathered(&w, from, rows),
             Read::Scaled(w, from, factor) => b.read_scaled(&w, from, factor),
-            Read::Own(w) => b.read_own(&w),
+            Read::Own(w, within) => b.read_held(&w, within.as_ref()),
             Read::Push(t) => b.push(t),
             Read::Extend(ts) => b.extend(ts),
         }
@@ -981,7 +981,7 @@ impl Read {
             Read::Concat(w, ns) | Read::ConcatPadded(w, ns) => (w, ns.clone()),
             Read::Stack(w, rows) => (w, rows.iter().flatten().cloned().collect()),
             Read::Expr(w, e) => (w, of(e)),
-            Read::Own(_) | Read::Push(_) | Read::Extend(_) => return None,
+            Read::Own(..) | Read::Push(_) | Read::Extend(_) => return None,
         })
     }
 }
@@ -1066,7 +1066,7 @@ pub(crate) fn resolved(mut w: Weight) -> Weight {
 /// deployment being read cuts it.
 pub(crate) fn own_reads(value: Value<'_>, out: &mut Vec<Read>) {
     if let Some(w) = value.downcast_ref::<crate::star::values::WeightValue>() {
-        out.push(Read::Own(resolved(w.0.clone())));
+        out.push(Read::Own(resolved(w.0.clone()), None));
     } else if let Some(m) = crate::star::module::Module::from_value(value) {
         own_reads(m.state, out);
     } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
@@ -1074,6 +1074,65 @@ pub(crate) fn own_reads(value: Value<'_>, out: &mut Vec<Read>) {
     } else if let Some(l) = starlark::values::list::ListRef::from_value(value) {
         l.iter().for_each(|v| own_reads(v, out));
     }
+}
+
+/// The own reads `reads` as an artifact holding the weights `stored` joins as
+/// one lands them on a rank of `tp`: a joined weight the load joins too
+/// (`joins`) read whole, once, each leg of any other read out of it. So is
+/// each of one the ranks cut whose legs do not all state their heads, which
+/// no one cut of the whole says: the load joins their shares.
+pub(crate) fn joined_reads(
+    reads: Vec<Read>,
+    stored: &[crate::Join],
+    joins: &[crate::Join],
+    tp: u32,
+) -> Result<Vec<Read>, String> {
+    let weights: std::collections::BTreeMap<String, Weight> = reads
+        .iter()
+        .filter_map(|read| match read {
+            Read::Own(w, None) => Some((w.name.clone(), w.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::with_capacity(reads.len());
+    for read in reads {
+        let Read::Own(w, None) = &read else {
+            out.push(read);
+            continue;
+        };
+        let Some((join, at)) = stored.iter().find_map(|join| {
+            let at = join.legs.iter().position(|leg| *leg == w.name)?;
+            Some((join, at))
+        }) else {
+            out.push(read);
+            continue;
+        };
+        let legs = join
+            .legs
+            .iter()
+            .map(|leg| weights.get(leg).cloned())
+            .collect::<Option<Vec<Weight>>>()
+            .ok_or_else(|| format!("`{}` joins a weight the model does not declare", join.name))?;
+        let headed = |leg: &Weight| matches!(&leg.shard, crate::Split::Cut { heads, .. } if !heads.is_empty());
+        let alike = legs.iter().all(|leg| headed(leg) == headed(&legs[0]));
+        if joins.contains(join) && (tp == 1 || alike) {
+            if at == 0 {
+                let whole = Weight::joined_along(&join.name, &legs, Some(join.axis))?;
+                out.push(Read::Own(whole, None));
+            }
+            continue;
+        }
+        let rows = |legs: &[Weight]| legs.iter().map(|leg| leg.shape[join.axis as usize]).sum();
+        let within = crate::import::Within {
+            joined: join.name.clone(),
+            axis: join.axis,
+            start: rows(&legs[..at]),
+            rows: rows(&legs[at..=at]),
+            of: rows(&legs),
+        };
+        out.push(Read::Own(w.clone(), Some(within)));
+    }
+    Ok(out)
 }
 
 /// The weight `value` is, cut as the deployment being read cuts it.
@@ -1426,7 +1485,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] w: Value<'v>,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::Own(w)));
+        READS.with(|r| r.borrow_mut().push(Read::Own(w, None)));
         Ok(NoneType)
     }
 
@@ -1608,6 +1667,31 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             Some(v) => cbor(&v, heap)?,
             None => Value::new_none(),
         })
+    }
+
+    /// What the checkpoint's configuration holds at the dotted `path` (a
+    /// pipeline's components under their prefix: `"vae.latents_mean"`) as
+    /// Starlark spells it (a bool, number, text, or a list of them), or `None`
+    /// where it holds nothing there. Unlike `config(path, want)`, which
+    /// asserts one number and is not held against a checkpoint silent on it,
+    /// it gives the value itself, for the caller to refuse by name where it
+    /// is absent or not what it reads; unlike `attribute_value`, it reads
+    /// into the configuration, not the container's own attributes.
+    fn config_value<'v>(
+        #[starlark(require = pos)] path: &str,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        let found = source(|src| {
+            (src.attributes.as_ref())
+                .and_then(|a| crate::import::format::configured(a, path))
+                .cloned()
+        })?;
+        match found {
+            Some(v) => cbor(&v, heap).map_err(|why| {
+                anyhow::anyhow!("the configuration's `{path}` is no value read here: {why}")
+            }),
+            None => Ok(Value::new_none()),
+        }
     }
 
     /// A tensor the contract states itself: `values` in `shape`, stored as

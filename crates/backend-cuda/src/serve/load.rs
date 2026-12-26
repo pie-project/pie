@@ -1515,7 +1515,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         matches!(
             c.need,
             Some(
-                poem_exec::feeds::VoxelNeed::PerLane(_) | poem_exec::feeds::VoxelNeed::Tiled { .. }
+                poem_exec::feeds::VoxelNeed::PerLane(..) | poem_exec::feeds::VoxelNeed::Tiled { .. }
             )
         )
     });
@@ -3367,10 +3367,11 @@ impl Shell {
         let patch_fold = patch_fold(&boot.trace);
         let voxels = match boot.voxels.as_ref() {
             Some(ladder) if compiled.order_for(poem_ir::RowAxis::Voxels).is_some() => {
-                let classes = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &[]);
-                Some(crate::voxels::Store::reserve(
-                    crate::voxels::Seat::of(&boot.trace, ladder).with_classes(&classes),
-                )?)
+                Some(crate::voxels::Store::reserve(crate::voxels::Seat::laid(
+                    &boot.trace,
+                    &compiled,
+                    ladder,
+                ))?)
             }
             _ => None,
         };
@@ -4862,11 +4863,10 @@ fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u6
         let rows = inputs.get(id).and_then(|input| input.rows);
         // (one whose release states no most, `unbounded()`, the fit reads
         // as stating nothing while it seats no lane of unbounded length)
-        let Some(most) = rows.and_then(poem_ir::RowCount::most) else {
+        let Some(most) = rows.and_then(|rows| most_at(rows, share)) else {
             return uncut_pass(inputs, share);
         };
-        tokens += (u128::from(at_share(u64::from(most), share)) * u128::from(d))
-            .div_ceil(u128::from(n.max(1)));
+        tokens += (u128::from(most) * u128::from(d)).div_ceil(u128::from(n.max(1)));
     }
     u64::try_from(tokens)
         .unwrap_or(u64::MAX)
@@ -5384,8 +5384,7 @@ fn seat_bytes(
     compiled: &poem_compiler::CompiledModel,
     ladder: &poem_compiler::VoxelLadder,
 ) -> u64 {
-    let classes = poem_exec::feeds::lane_classes(trace, compiled, &[]);
-    (crate::voxels::Seat::of(trace, ladder).with_classes(&classes)).payload_bytes()
+    crate::voxels::Seat::laid(trace, compiled, ladder).payload_bytes()
 }
 
 /// `class`'s bound in `bounds` ([`class_bounds`]); none past the end.
@@ -5458,6 +5457,19 @@ fn at_share(most: u64, share: u64) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// The most a lane of `rows` reads at `share / LANE_SCALE` of it
+/// ([`at_share`]): one run of a clip read in runs (`made_for(n, of =
+/// whole)`) the share of the clip, up to the run, at least one; none where
+/// it states no most.
+fn most_at(rows: poem_ir::RowCount, share: u64) -> Option<u64> {
+    match rows {
+        poem_ir::RowCount::Sized { most, of: Some(of) } => {
+            Some(at_share(u64::from(of), share).clamp(1, u64::from(most)))
+        }
+        rows => rows.most().map(|most| at_share(u64::from(most), share)),
+    }
+}
+
 /// The rows of the pass its program states is never cut, at `share /
 /// LANE_SCALE` of a lane's stated needs: each input stating the lanes that
 /// pass carries of it (`lanes = k`: a guided pair, a clip's audio rows),
@@ -5468,9 +5480,9 @@ fn uncut_pass(inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
         .filter_map(|input| {
             let lanes = u64::from(input.lanes?);
             let rows = match input.rows? {
-                poem_ir::RowCount::Most(n)
-                | poem_ir::RowCount::Sized(n)
-                | poem_ir::RowCount::Tiled { most: n, .. } => at_share(u64::from(n), share),
+                rows @ (poem_ir::RowCount::Most(_)
+                | poem_ir::RowCount::Sized { .. }
+                | poem_ir::RowCount::Tiled { .. }) => most_at(rows, share)?,
                 poem_ir::RowCount::Exact(n) => u64::from(n),
                 _ => return None,
             };
@@ -5504,9 +5516,21 @@ fn seated_inputs(
                     let seated = seat_of(u64::from(n), share, LANE_SCALE, whole);
                     poem_ir::RowCount::Most(u32::try_from(seated).unwrap_or(n))
                 }
-                poem_ir::RowCount::Sized(n) if share > 0 => {
+                poem_ir::RowCount::Sized { most: n, of: None } if share > 0 => {
                     let seated = seat_of(u64::from(n), share, LANE_SCALE, whole);
                     poem_ir::RowCount::Most(u32::try_from(seated).unwrap_or(n))
+                }
+                // (one run of a clip read in runs: the clip's share, up to
+                // the run, still a run a pass past which is refused)
+                poem_ir::RowCount::Sized {
+                    most: n,
+                    of: Some(of),
+                } if share > 0 => {
+                    let seated = seat_of(u64::from(of), share, LANE_SCALE, whole);
+                    poem_ir::RowCount::Sized {
+                        most: u32::try_from(seated).unwrap_or(n).min(n),
+                        of: Some(of),
+                    }
                 }
                 poem_ir::RowCount::MultipleUpTo {
                     multiple,
@@ -5561,10 +5585,18 @@ impl VoxelClass {
         use poem_exec::feeds::VoxelNeed;
         let at = |v: u64, k: u64| (u128::from(v) * u128::from(k) / u128::from(of.max(1))) as u64;
         let need = match self.need {
-            Some(VoxelNeed::PerLane(_)) if k == 0 => None,
-            Some(VoxelNeed::PerLane(v)) => Some(VoxelNeed::PerLane(seat_of(v, k, of, whole))),
+            Some(VoxelNeed::PerLane(..)) if k == 0 => None,
+            Some(VoxelNeed::PerLane(v, None)) => {
+                Some(VoxelNeed::PerLane(seat_of(v, k, of, whole), None))
+            }
+            // (one run of a clip read in runs: the clip's share, up to the
+            // run)
+            Some(VoxelNeed::PerLane(run, Some(clip))) => Some(VoxelNeed::PerLane(
+                seat_of(clip, k, of, whole).min(run),
+                None,
+            )),
             Some(VoxelNeed::Tiled { most, tile }) => {
-                Some(VoxelNeed::PerLane(at(most, fire).max(tile)))
+                Some(VoxelNeed::PerLane(at(most, fire).max(tile), None))
             }
             need => need,
         };
@@ -6414,7 +6446,7 @@ mod main_seat_tests {
         let stated = VoxelClass {
             floor: super::clip_floor(clips, growth, true),
             growth,
-            ..class(0, Some(VoxelNeed::PerLane(64)))
+            ..class(0, Some(VoxelNeed::PerLane(64, None)))
         };
         assert_eq!(stated.rows_needed(1, 1), Some(131_072));
         let held = held_to(&[stated], 4_000_000, 1, &[]);
@@ -6452,7 +6484,7 @@ mod lane_share_tests {
         };
         let decode = VoxelClass {
             class: 1,
-            ..class(VoxelNeed::PerLane(65536))
+            ..class(VoxelNeed::PerLane(65536, None))
         };
         let classes = [denoise, decode];
         let inputs = [poem_ir::GuestInput {
@@ -6792,7 +6824,7 @@ mod lane_share_tests {
         let need = 65536u64;
         let share = |room: u64| {
             widest_lane_share(|k| {
-                let at = class(VoxelNeed::PerLane(need)).lane_scaled(k, 0, LANE_SCALE, 0);
+                let at = class(VoxelNeed::PerLane(need, None)).lane_scaled(k, 0, LANE_SCALE, 0);
                 u64::from(at.rows_needed(0, 1).unwrap()) * 1000 <= room
             })
         };
@@ -6825,6 +6857,63 @@ mod lane_share_tests {
         assert!(at <= 32768 && at > 32000, "{at}");
         // what is seated holds in the room it was fitted to
         assert!(u64::from(at) * 1000 <= need * 500);
+    }
+
+    /// One run of a clip read in runs (`made_for(run, of = whole)`) is
+    /// seated the share of the clip up to the run: hunyuan_video's decode,
+    /// a run of 17 latent frames of 32x32 of a clip of 33 frames of 90x160,
+    /// is seated the clip's share below `run / whole` and the run above it,
+    /// as its input states it, still a run a pass.
+    #[test]
+    fn a_run_of_a_clip_is_seated_the_clips_share_up_to_the_run() {
+        let (run, whole) = (17u32 * 32 * 32, 33u32 * 90 * 160);
+        let need = |k: u64| {
+            let at = class(VoxelNeed::PerLane(u64::from(run), Some(u64::from(whole))));
+            at.lane_scaled(k, 0, LANE_SCALE, 0).need
+        };
+        let input = poem_ir::GuestInput {
+            name: "latents".into(),
+            rows: Some(poem_ir::RowCount::Sized {
+                most: run,
+                of: Some(whole),
+            }),
+            lanes: None,
+            default: None,
+            grid: None,
+        };
+        let seated = |k: u64| {
+            let seated = seated_inputs(std::slice::from_ref(&input), k, k, 0);
+            assert_eq!(seated.len(), 1, "{seated:?}");
+            seated[0].2
+        };
+        // (the share at which the clip's share is the run)
+        let even = u64::from(run) * LANE_SCALE / u64::from(whole);
+        let below = even - 1;
+        let at_below = u64::from(whole) * below / LANE_SCALE;
+        assert!(at_below < u64::from(run), "{at_below}");
+        assert_eq!(need(below), Some(VoxelNeed::PerLane(at_below, None)));
+        assert_eq!(
+            seated(below),
+            poem_ir::RowCount::Sized {
+                most: u32::try_from(at_below).unwrap(),
+                of: Some(whole)
+            }
+        );
+        for above in [even + 1, LANE_SCALE / 2, LANE_SCALE] {
+            assert_eq!(need(above), Some(VoxelNeed::PerLane(u64::from(run), None)));
+            assert_eq!(seated(above), input.rows.unwrap(), "{above}");
+        }
+        // (no share: the room seats it, as any lane's own need)
+        assert_eq!(need(0), None);
+        // more of the card is never less of it
+        let mut last = 0;
+        for k in (1..=LANE_SCALE).step_by(97) {
+            let Some(VoxelNeed::PerLane(at, None)) = need(k) else {
+                panic!("{k}");
+            };
+            assert!(at >= last && at <= u64::from(run), "{k}: {at}");
+            last = at;
+        }
     }
 
     /// A decode read a tile a fire (`most(n, tile = t)`) is seated for a
@@ -6894,7 +6983,7 @@ mod lane_share_tests {
             (lane, read)
         };
         let room = 65536 * 1000 + 16384 * 4000;
-        let (whole, whole_read) = fit(VoxelNeed::PerLane(most), room);
+        let (whole, whole_read) = fit(VoxelNeed::PerLane(most, None), room);
         let (share, read) = fit(VoxelNeed::Tiled { most, tile }, room);
         // one fire of the whole picture leaves less than half of it
         assert!(whole < LANE_SCALE / 2, "{whole}");

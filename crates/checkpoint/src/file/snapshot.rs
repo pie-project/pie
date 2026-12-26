@@ -207,21 +207,16 @@ fn containers(path: &Path) -> Result<Vec<PathBuf>, Error> {
             (name.ends_with(".safetensors") || name.ends_with(".zt")).then_some(path)
         })
         .collect();
-    // Bundled speech codec weights (e.g., Qwen3-TTS `speech_tokenizer/model.safetensors`)
-    // live beside the root safetensors without a diffusers `model_index.json`.
-    let speech_tok = path.join("speech_tokenizer");
-    if !found.is_empty()
-        && speech_tok.is_dir()
-        && let Ok(entries) = std::fs::read_dir(&speech_tok)
-    {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".safetensors") || n.ends_with(".zt"))
-            {
-                found.push(p);
-            }
+    if !found.is_empty() {
+        for folder in crate::file::read::CODEC_FOLDERS {
+            let Ok(entries) = std::fs::read_dir(path.join(folder)) else {
+                continue;
+            };
+            found.extend(entries.flatten().map(|entry| entry.path()).filter(|p| {
+                p.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".safetensors") || name.ends_with(".zt"))
+            }));
         }
     }
     found.sort();
@@ -300,5 +295,33 @@ fn cbor(json: &serde_json::Value) -> Value {
                 .map(|(k, v)| (Value::Text(k.clone()), cbor(v)))
                 .collect(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_codec_in_a_folder_of_its_own_is_read_beside_the_root() {
+        for folder in crate::file::read::CODEC_FOLDERS {
+            let dir = std::env::temp_dir().join(format!("pie-{folder}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join(folder)).expect("a release's folders");
+            for (at, name) in [("a.zt", "backbone"), (folder, "decoder")] {
+                let at = dir.join(at);
+                let file = if at.is_dir() { at.join("b.zt") } else { at };
+                let mut writer = ztensor::Writer::create(&file).expect("a container");
+                writer
+                    .add(name, vec![1], ztensor::Leaf::BF16, &[0u8; 2])
+                    .expect("a tensor");
+                writer.finish().expect("the container closes");
+            }
+            let source = open(&dir).expect("the release opens");
+            for name in ["backbone", "decoder"] {
+                assert!(source.get(name).is_some(), "{folder}: {name}");
+            }
+            std::fs::remove_dir_all(&dir).expect("the folders go");
+        }
     }
 }

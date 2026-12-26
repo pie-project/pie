@@ -1,5 +1,6 @@
 mod dense;
 mod kv_append;
+mod mla_loop;
 mod packing_bounds;
 mod pool;
 mod pool_behind;

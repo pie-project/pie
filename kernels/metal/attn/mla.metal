@@ -361,6 +361,38 @@ template <int BC, int BP>
                               sg, parts, nullptr, window);
 }
 
+template <int BC, int BP>
+[[kernel]] void mla_tile_paged_lse(
+    const device bfloat* q_nope     [[buffer(0)]],
+    const device bfloat* q_pe       [[buffer(1)]],
+    const device bfloat* ckv_pages  [[buffer(2)]],
+    const device bfloat* kpe_pages  [[buffer(3)]],
+    device bfloat* o                [[buffer(4)]],
+    const device int* position_ids  [[buffer(5)]],
+    const device int* req_of_token  [[buffer(6)]],
+    const device uint* kv_page_indices [[buffer(7)]],
+    const device uint* kv_page_indptr  [[buffer(8)]],
+    const constant int& page_size   [[buffer(9)]],
+    const constant int& heads       [[buffer(10)]],
+    const constant int& ckv         [[buffer(11)]],
+    const constant int& kpe         [[buffer(12)]],
+    const constant float& sm_scale  [[buffer(13)]],
+    device float* lse               [[buffer(14)]],
+    const constant ulong& k_page_stride [[buffer(15)]],
+    const constant ulong& v_page_stride [[buffer(16)]],
+    const constant ulong& k_offset [[buffer(17)]],
+    const constant ulong& v_offset [[buffer(18)]],
+    const constant int& window     [[buffer(19)]],
+    uint2 gid   [[threadgroup_position_in_grid]],
+    uint lane   [[thread_index_in_simdgroup]],
+    uint sg     [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float2 parts[kTileParts];
+  mla_tile_paged_body<BC, BP>(q_nope, q_pe, ckv_pages, kpe_pages, o, position_ids, req_of_token,
+                              kv_page_indices, kv_page_indptr, (const device int*)nullptr, 0,
+                              page_size, PIE_KV_LAYOUT_ARGS, heads, ckv, kpe, sm_scale, gid, lane,
+                              sg, parts, lse, window);
+}
+
 #define instantiate_mla_tile_paged(name, bc)                                 \
   template [[host_name(#name)]]                                              \
   [[kernel]] void mla_tile_paged<bc, 2>(                                     \
@@ -374,6 +406,20 @@ template <int BC, int BP>
 
 instantiate_mla_tile_paged(mla_tile_paged_bfloat16, 8)
 instantiate_mla_tile_paged(mla_tile_paged_wide_bfloat16, 16)
+
+#define instantiate_mla_tile_paged_lse(name, bc)                             \
+  template [[host_name(#name)]]                                              \
+  [[kernel]] void mla_tile_paged_lse<bc, 2>(                                 \
+      const device bfloat*, const device bfloat*, const device bfloat*,      \
+      const device bfloat*, device bfloat*, const device int*,               \
+      const device int*, const device uint*, const device uint*,             \
+      const constant int&, const constant int&, const constant int&,         \
+      const constant int&, const constant float&, device float*,             \
+      const constant ulong&, const constant ulong&, const constant ulong&,   \
+      const constant ulong&, const constant int&, uint2, uint, uint);
+
+instantiate_mla_tile_paged_lse(mla_tile_paged_lse_bfloat16, 8)
+instantiate_mla_tile_paged_lse(mla_tile_paged_wide_lse_bfloat16, 16)
 
 [[kernel]] void mla_tile_paged_selected_bfloat16(
     const device bfloat* q_nope     [[buffer(0)]],

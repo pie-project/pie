@@ -310,6 +310,45 @@ impl<B: GpuApi> Run<'_, B> {
                 if src.dtype == dst.dtype && self.handles().same_place(src.buf, dst.buf) {
                     return Ok(());
                 }
+                // The bf16 side of an f32 and bf16 cast as it binds by halves:
+                // a window that starts mid-word (a one-wide value past an odd
+                // row) from the word below, which the manifest's kernels,
+                // bound by whole words, do not take.
+                let halves = match (src.dtype, dst.dtype) {
+                    (poem_ir::Dtype::F32, poem_ir::Dtype::Bf16) => Some(self.halves(*y, dst)),
+                    (poem_ir::Dtype::Bf16, poem_ir::Dtype::F32) => Some(self.halves(*x, src)),
+                    _ => None,
+                };
+                let ctx = self.ctx;
+                let fires_halves = |run: &Self, (side, lead): (Tensor, u32)| {
+                    if src.dtype == poem_ir::Dtype::F32 {
+                        crate::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(
+                            run.ctx, src, side, lead,
+                        )
+                    } else {
+                        crate::kernels_slang::elemwise::pointwise::cast_bf16_to_f32(
+                            run.ctx, side, dst, lead,
+                        )
+                    }
+                };
+                // The load names either way: a fire's window picks one.
+                if let (Some(names), Some(halved)) = (ctx.naming(), halves) {
+                    names.fork();
+                    let named = self.try_elemwise_primitive(
+                        "elemwise.cast",
+                        vec![Some(*x)],
+                        vec![Some(*y)],
+                        vec![poem_ir::BoundAttr::Bool(true)],
+                    );
+                    names.or();
+                    let halved = fires_halves(self, halved);
+                    names.join();
+                    named?;
+                    return halved;
+                }
+                if let Some(halved @ (_, 1)) = halves {
+                    return fires_halves(self, halved);
+                }
                 if self.try_elemwise_primitive(
                     "elemwise.cast",
                     vec![Some(*x)],
@@ -318,18 +357,11 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
+                if let Some(halved) = halves {
+                    return fires_halves(self, halved);
+                }
                 match (src.dtype, dst.dtype) {
                     (a, b) if a == b => self.copy_into(src, dst),
-                    (poem_ir::Dtype::F32, poem_ir::Dtype::Bf16) => {
-                        crate::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(
-                            self.ctx, src, dst,
-                        )
-                    }
-                    (poem_ir::Dtype::Bf16, poem_ir::Dtype::F32) => {
-                        crate::kernels_slang::elemwise::pointwise::cast_bf16_to_f32(
-                            self.ctx, src, dst,
-                        )
-                    }
                     (poem_ir::Dtype::I32, poem_ir::Dtype::F32) => {
                         crate::kernels_slang::elemwise::pointwise::cast_i32_to_f32(
                             self.ctx, src, dst,

@@ -42,12 +42,14 @@ def checkpoints(b, s, m):
     prefix (`bert.`, `mpnet.`): one format a spelling."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = {"layer_norm_eps": c.eps}
     formats = []
     for p, mpnet in [("", False), ("bert.", False), ("", True), ("mpnet.", True)]:
         first = p + ("encoder.layer.0.attention.attn.q.weight" if mpnet else "encoder.layer.0.attention.self.query.weight")
         formats.append(checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = (lambda p, first: lambda ckpt: has(p + "embeddings.word_embeddings.weight") and has(first))(p, first),
             extra = (lambda p, mpnet: lambda b, s: read_hf(b, s, c, p, mpnet))(p, mpnet),
         ))

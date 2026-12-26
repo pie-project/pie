@@ -66,16 +66,20 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
             })),
             // A tiled input's driver reads what one fire of it seats; its
             // tiles are the model's meta's.
-            poem_ir::RowCount::Most(n) | poem_ir::RowCount::Tiled { most: n, .. } => {
-                Some(RowCount::Most(n))
-            }
+            // (one run of a clip read in runs bounds a pass at the run)
+            poem_ir::RowCount::Most(n)
+            | poem_ir::RowCount::Tiled { most: n, .. }
+            | poem_ir::RowCount::Sized {
+                most: n,
+                of: Some(_),
+            } => Some(RowCount::Most(n)),
             poem_ir::RowCount::PatchesPlus { rows, patches } => Some(RowCount::PatchesPlus(
                 pie::inferlet::model::RowsPastPatches { rows, patches },
             )),
             // (its makers' largest refuses nothing: a deployment that seats
             // it states its seat as its `Most`; one that does not serves
             // what its rows hold, the guest reading no bound)
-            poem_ir::RowCount::Unbounded | poem_ir::RowCount::Sized(_) => None,
+            poem_ir::RowCount::Unbounded | poem_ir::RowCount::Sized { of: None, .. } => None,
         }),
     }
 }

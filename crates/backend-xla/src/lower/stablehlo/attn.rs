@@ -1,5 +1,6 @@
 pub(crate) mod append;
 pub mod arbiter;
+pub mod channel;
 pub mod dense;
 pub mod flash;
 pub mod index;

@@ -4,28 +4,35 @@
 # build/PieServerCore.xcframework, which Package.swift links. The share/pie the
 # library loads its policies from goes into PieServer's Resources/.
 #
-#   ./build-xcframework.sh [release|dev]
+#   ./build-xcframework.sh [release|dist|dev] [TRIPLE...]
+#
+# Triples named are the only slices built, and no share/pie: what linking the
+# package on one platform takes. Cargo builds in CARGO_TARGET_DIR, or
+# target-apple.
 set -euo pipefail
 cd "$(dirname "$0")"
 root="$(cd ../.. && pwd)"
 
 profile="${1:-release}"
+shift || true
 case "$profile" in
   release) flag="--release"; dir=release ;;
   dist) flag="--profile dist"; dir=dist ;;
   dev) flag=""; dir=debug ;;
-  *) echo "usage: $0 [release|dist|dev]" >&2; exit 2 ;;
+  *) echo "usage: $0 [release|dist|dev] [TRIPLE...]" >&2; exit 2 ;;
 esac
 
 # Package.swift's platforms, for the C dependencies too.
 export IPHONEOS_DEPLOYMENT_TARGET=26.0 IPHONESIMULATOR_DEPLOYMENT_TARGET=26.0 MACOSX_DEPLOYMENT_TARGET=26.0
 
-slices=(aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin)
+target="${CARGO_TARGET_DIR:-$root/target-apple}"
+slices=("$@")
+[ $# -gt 0 ] || slices=(aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin)
 for triple in "${slices[@]}"; do
   echo "== $triple ($profile)"
   rustup target add "$triple" >/dev/null
-  (cd "$root" && CARGO_TARGET_DIR="$root/target-apple" cargo build --target "$triple" -p pie-c --lib $flag \
-    --config "$(CARGO_TARGET_DIR="$root/target-apple" python3 scripts/build-path-audit.py --cargo-config)")
+  (cd "$root" && CARGO_TARGET_DIR="$target" cargo build --target "$triple" -p pie-c --lib $flag \
+    --config "$(CARGO_TARGET_DIR="$target" python3 scripts/build-path-audit.py --cargo-config)")
 done
 
 headers="build/headers"
@@ -42,10 +49,10 @@ MAP
 
 args=()
 for triple in "${slices[@]}"; do
-  args+=(-library "$root/target-apple/$triple/$dir/libpie.a" -headers "$headers")
+  args+=(-library "$target/$triple/$dir/libpie.a" -headers "$headers")
 done
 xcodebuild -create-xcframework "${args[@]}" -output build/PieServerCore.xcframework >/dev/null
 du -sh build/PieServerCore.xcframework/*/libpie.a
 [ "$profile" = dev ] || python3 "$root/scripts/build-path-audit.py" build/PieServerCore.xcframework
 echo "== build/PieServerCore.xcframework"
-bash "$root/scripts/build-share.sh" "$PWD/Sources/PieServer/Resources/share/pie"
+[ $# -gt 0 ] || bash "$root/scripts/build-share.sh" "$PWD/Sources/PieServer/Resources/share/pie"

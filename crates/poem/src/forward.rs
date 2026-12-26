@@ -583,7 +583,7 @@ impl Input {
             "input `{name}` states no most a lane, and reads no clip"
         );
         assert!(
-            axis == InputAxis::Voxel || !matches!(rows, Some(poem_ir::RowCount::Sized(_))),
+            axis == InputAxis::Voxel || !matches!(rows, Some(poem_ir::RowCount::Sized { .. })),
             "input `{name}` states its makers' largest clip, and reads no clip"
         );
         assert!(
@@ -610,7 +610,7 @@ impl Input {
                     rows,
                     Some(
                         poem_ir::RowCount::Most(_)
-                            | poem_ir::RowCount::Sized(_)
+                            | poem_ir::RowCount::Sized { .. }
                             | poem_ir::RowCount::Exact(_)
                     )
                 ),

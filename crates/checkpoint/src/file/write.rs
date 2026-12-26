@@ -55,6 +55,9 @@ pub struct Writer {
     open: Option<Open>,
     groups: BTreeMap<String, Group>,
     member_of: BTreeMap<String, String>,
+    /// What an object's attributes state beside its description
+    /// ([`Writer::state`]).
+    stated: BTreeMap<String, Vec<(Value, Value)>>,
     sharding: Option<Sharding>,
     metadata: BTreeMap<String, String>,
     serving: Option<Records>,
@@ -193,6 +196,7 @@ impl Writer {
             open: None,
             groups: BTreeMap::new(),
             member_of: BTreeMap::new(),
+            stated: BTreeMap::new(),
             sharding: None,
             metadata: carried,
             serving: Some(records),
@@ -223,6 +227,7 @@ impl Writer {
             open: None,
             groups: BTreeMap::new(),
             member_of: BTreeMap::new(),
+            stated: BTreeMap::new(),
             sharding: None,
             metadata: metadata.clone(),
             serving: records,
@@ -251,6 +256,7 @@ impl Writer {
             open: None,
             groups: BTreeMap::new(),
             member_of: BTreeMap::new(),
+            stated: BTreeMap::new(),
             metadata: metadata.clone(),
             serving: None,
             sharding: Some(Sharding {
@@ -263,6 +269,12 @@ impl Writer {
                 profiled: Vec::new(),
             }),
         })
+    }
+
+    /// States `key` of `object` in its attributes, before it is written.
+    pub fn state(&mut self, object: impl Into<String>, key: &str, value: Value) {
+        let stated = (Value::Text(key.to_string()), value);
+        self.stated.entry(object.into()).or_default().push(stated);
     }
 
     pub fn group(
@@ -380,6 +392,12 @@ impl Writer {
         let mut described = object_of(decl)?;
         if let Some(term) = self.groups.get(&decl.name).and_then(|g| g.term.clone()) {
             described.term = Some(term);
+        }
+        if let Some(stated) = self.stated.remove(&decl.name) {
+            match &mut described.attributes {
+                Some(Value::Map(entries)) => entries.extend(stated),
+                none => *none = Some(Value::Map(stated)),
+            }
         }
         let shape: Vec<u64> = decl
             .shape

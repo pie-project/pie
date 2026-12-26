@@ -21,7 +21,7 @@ struct Params {
     uint rank;
     uint slot;
 };
-PIE_PARAMS(2, Params, params);
+PIE_PARAMS_FIRED(2, Params, params);
 
 // Elements `i` and (when `both`) `i + 1` of the band, `i` of either parity:
 // a reduce-scatter's shard of an odd count starts mid-word.
@@ -40,20 +40,20 @@ float2 read_pair(uint i, bool both) {
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
     uint i = 2u * gid.x;
-    if (i >= params.n) {
+    if (i >= PIE_FIRE(n)) {
         return;
     }
-    bool both = i + 1u < params.n;
+    bool both = i + 1u < PIE_FIRE(n);
 #if defined(PIE_PUBLISH)
     pair_put(out_, params.rank * params.slot + i, both, pair_at(in_, i, both));
 #elif defined(PIE_GATHER)
     for (uint r = 0u; r < params.world; ++r) {
-        pair_put(out_, r * params.n + i, both, pair_at(in_, r * params.slot + i, both));
+        pair_put(out_, r * PIE_FIRE(n) + i, both, pair_at(in_, r * params.slot + i, both));
     }
 #elif defined(PIE_SCATTER)
     float2 acc = float2(0.0, 0.0);
     for (uint r = 0u; r < params.world; ++r) {
-        acc += read_pair(r * params.slot + params.rank * params.n + i, both);
+        acc += read_pair(r * params.slot + params.rank * PIE_FIRE(n) + i, both);
     }
     pair_put(out_, i, both, acc);
 #else

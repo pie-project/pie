@@ -53,6 +53,23 @@ LLAMA3_TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
+# DeepSeek's R1 distills': the same vocabulary, DeepSeek's turns among its
+# specials.
+R1_DISTILL_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 128256,
+    split = LLAMA3_SPLIT_REGEX,
+    prefer_whole_token = True,
+    roles = {"bos": "<｜begin▁of▁sentence｜>"},
+    specials = {
+        "<｜begin▁of▁sentence｜>": 128000,
+        "<｜end▁of▁sentence｜>": 128001,
+        "<｜User｜>": 128011,
+        "<｜Assistant｜>": 128012,
+        "<think>": 128013,
+        "</think>": 128014,
+    },
+)
+
 # The trunk layers whose outputs the MTP head fuses.
 MTP_TAPS = [1, 15, 28]
 
@@ -234,19 +251,25 @@ SIZES = {
 for _size in ["8b", "70b"]:
     SIZES["3_" + _size] = amended(SIZES[_size], rope_factor = None, mtp = False, tokenizer = LLAMA3_TOKENIZER)
 
+# DeepSeek-R1-Distill-Llama-8B and -70B (`deepseek-ai/DeepSeek-R1-Distill-Llama-8B`):
+# 3.1's and 3.3's graphs over DeepSeek's tokens.
+for _size in ["8b", "70b"]:
+    SIZES["r1_distill_" + _size] = amended(SIZES[_size], mtp = False, tokenizer = R1_DISTILL_TOKENIZER)
+
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"1b": "llama32", "3b": "llama32", "3_8b": "llama3", "3_70b": "llama3"}
+FORMATS = {"1b": "llama32", "3b": "llama32", "3_8b": "llama3", "3_70b": "llama3", "r1_distill_8b": "r1_distill", "r1_distill_70b": "r1_distill"}
 
-# What the release samples by where a request says nothing
-# (`generation_config.json`).
+# What each release samples by where a request says nothing
+# (`generation_config.json`): the distills otherwise than Meta's.
 SAMPLING = {"temperature": 0.6, "top_p": 0.9}
+R1_DISTILL_SAMPLING = {"temperature": 0.6, "top_p": 0.95}
 
 def config(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size, "llama31"))
+    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = R1_DISTILL_SAMPLING if size.startswith("r1_distill_") else SAMPLING, format = FORMATS.get(size, "llama31"))
 
 def model(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
     """Llama 3 of the size `size` names (`SIZES`), with the one drafter

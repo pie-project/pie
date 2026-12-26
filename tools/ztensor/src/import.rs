@@ -8,7 +8,7 @@ use checkpoint::executor::Progress;
 use checkpoint::executor::sink::TensorSink;
 use checkpoint::file::read::{parse_attributes, parse_metadata};
 use checkpoint::file::serve::{
-    CONFIG_OBJECT, RULES_KEY, SOURCE_ENCODING_KEY, SOURCE_KEY, VERSION_KEY,
+    CONFIG_OBJECT, JOINED_KEY, RULES_KEY, SOURCE_ENCODING_KEY, SOURCE_KEY, VERSION_KEY,
 };
 use checkpoint::file::write::Writer;
 use checkpoint::file::{Attributes, Metadata, RawTensor};
@@ -357,6 +357,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             deployment,
             arch,
             &declared,
+            &serves,
             args.platform,
         ) {
             eprintln!(
@@ -633,6 +634,10 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
                 group.term.clone(),
             )
             .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
+    }
+    for join in serves.stored_joins() {
+        let stated = poem::import::stating_join(&join);
+        writer.state(join.name, JOINED_KEY, stated);
     }
     if consume {
         eprintln!(
@@ -2021,6 +2026,7 @@ fn staleness(
     deployment: &str,
     arch: &runtime::arch::Arch,
     declared: &[poem::Weight],
+    serves: &runtime::catalog::Deployment,
     named: Option<Platform>,
 ) -> Option<String> {
     let attributes = match checkpoint::file::zt::read_attributes(artifact) {
@@ -2039,13 +2045,16 @@ fn staleness(
     }
     // Each weight at the dtype this import lands it at (`--precision`'s, or
     // as stored): an artifact holding one at another is imported again.
-    let formats = checkpoint::file::snapshot::open(artifact)
+    let read = checkpoint::file::snapshot::open(artifact)
         .map_err(|e| format!("{e}"))
-        .and_then(|src| poem_compiler::catalog::artifact_formats(&src));
-    let formats = match formats {
-        Ok(formats) => formats,
+        .and_then(|src| Ok((poem_compiler::catalog::artifact_formats(&src)?, src)));
+    let (formats, src) = match read {
+        Ok(read) => read,
         Err(why) => return Some(format!("cannot read its formats: {why}")),
     };
+    if let Some(apart) = serves.held_apart(&src) {
+        return Some(apart);
+    }
     if let Some(weight) = declared.iter().find(|w| {
         formats
             .get(&w.name)
@@ -3228,8 +3237,8 @@ def model():
                 .unwrap_or_else(|| panic!("`{name}` is declared"))
                 .dtype
         };
-        assert_eq!(at("layers.3.attn.qg_proj"), poem::Dtype::U4g64);
-        assert_eq!(at("layers.0.gdn.in_qkv"), poem::Dtype::U4g64);
+        assert_eq!(at("layers.3.attn.o_proj"), poem::Dtype::U4g64);
+        assert_eq!(at("layers.0.mlp.gate_up"), poem::Dtype::U4g64);
         assert_eq!(at("layers.0.mlp.down"), poem::Dtype::U4g64);
         assert_eq!(at("embed"), poem::Dtype::Bf16);
 

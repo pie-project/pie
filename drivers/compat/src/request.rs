@@ -262,6 +262,10 @@ pub struct ChatRequest {
     pub stop_token_ids: Vec<u32>,
     pub include_stop_str_in_output: bool,
     pub thinking: Thinking,
+    /// [`ChatRequest::thinking`] is off for want of a word on it, as the
+    /// request's API reads that (Messages): a model that always thinks answers
+    /// it, where one asked not to refuses ([`ChatRequest::asks_not_to_think`]).
+    pub thinking_unasked: bool,
     /// None where the request states none: the model's own default.
     pub effort: Option<Effort>,
     /// The request states its effort as `none`, which switched
@@ -348,6 +352,7 @@ impl ChatRequest {
             stop_token_ids: Vec::new(),
             include_stop_str_in_output: false,
             thinking: Thinking::ModelDefault,
+            thinking_unasked: false,
             effort: None,
             effort_none: false,
             effort_minimal: false,
@@ -409,6 +414,12 @@ impl ChatRequest {
                 .collect(),
             ToolChoice::Auto | ToolChoice::Required => self.tools.clone(),
         }
+    }
+
+    /// The request asks by name for an answer without thinking.
+    #[must_use]
+    pub fn asks_not_to_think(&self) -> bool {
+        self.thinking == Thinking::Disabled && !self.thinking_unasked
     }
 
     pub fn forces_tool_call(&self) -> bool {

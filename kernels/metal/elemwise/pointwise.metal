@@ -2,6 +2,14 @@
 #include <metal_simdgroup>
 using namespace metal;
 
+// Floored: x - y·floor(x / y), as Python's `%`, and exact: fast math's
+// quotient of whole numbers past 2^23 can round up to the next one, and the
+// remainder then lands below 0.
+inline float floored_mod(float a, float b) {
+  const float r = precise::fmod(a, b);
+  return (r != 0.0f && (r < 0.0f) != (b < 0.0f)) ? r + b : r;
+}
+
 template <typename T>
 [[kernel]] void binary_add(
     const device T* x  [[buffer(0)]],
@@ -29,16 +37,13 @@ template <typename T>
   o[gid] = static_cast<T>(float(x[gid]) / float(y[gid]));
 }
 
-// Floored: x - y·floor(x / y), as Python's `%`.
 template <typename T>
 [[kernel]] void binary_mod(
     const device T* x  [[buffer(0)]],
     const device T* y  [[buffer(1)]],
     device T* o        [[buffer(2)]],
     uint gid           [[thread_position_in_grid]]) {
-  const float a = float(x[gid]);
-  const float b = float(y[gid]);
-  o[gid] = static_cast<T>(a - b * floor(a / b));
+  o[gid] = static_cast<T>(floored_mod(float(x[gid]), float(y[gid])));
 }
 
 #define instantiate_binary(op, name, itype)                          \
@@ -686,7 +691,7 @@ template <typename X, typename Y, typename O>
     case 1u:  r = a - b; break;
     case 2u:  r = a * b; break;
     case 3u:  r = a / b; break;
-    case 4u:  r = a - b * floor(a / b); break;
+    case 4u:  r = floored_mod(a, b); break;
     case 5u:  r = fmax(a, b); break;
     case 6u:  r = fmin(a, b); break;
     case 7u:  r = safe_pow(a, b); break;

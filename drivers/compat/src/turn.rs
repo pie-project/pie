@@ -18,7 +18,9 @@ use serde_json::Value;
 mod join;
 pub mod sampling;
 
-pub use crate::demux::{Calls, Event, Held, Named, Read, Unnamed, past_thinking};
+pub use crate::demux::{
+    Calls, Event, Held, Named, Read, Unnamed, held_whole, past_thinking, reasons_first,
+};
 use crate::error::reply;
 use crate::models;
 use crate::prompt::Prompt;

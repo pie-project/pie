@@ -1788,7 +1788,11 @@ impl Shell {
         let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
         let mut voxel_payloads: Vec<Vec<u8>> = vec![Vec::new(); voxel_ids.len()];
         if composition.clips() > 0 {
-            for row in composition.lanes() {
+            // (a clip's row of the grids where its class's window counts it: in
+            // the order its voxels lie, which need not be its tokens')
+            let mut laid: Vec<_> = composition.lanes().iter().collect();
+            laid.sort_by_key(|row| row.clip_offset);
+            for row in laid {
                 let Some(tile) = clips_of[row.source as usize] else {
                     continue;
                 };
@@ -1876,6 +1880,17 @@ impl Shell {
                     payload[at as usize..end as usize].copy_from_slice(shot.payload);
                 }
             }
+        } else if (composition.lanes().iter())
+            .any(|row| self.token_patches[row.class as usize].is_some())
+        {
+            // A row off every clip reads its position through the token grid
+            // (`conv.cells`), in a fire of no clips too: one clip of no rows.
+            voxel_grid = vec![0; 4];
+            voxel_token_grid = vec![0; 4];
+            voxel_slots = widths
+                .iter()
+                .map(|&width| vec![0; width as usize])
+                .collect();
         }
 
         let (group_of_lane, packings) = if self.feeds.selections.is_empty() {
@@ -2018,7 +2033,7 @@ impl Shell {
                     places: &patch_places,
                     runs: &run_segments,
                 }),
-                voxels: (composition.clips() > 0).then_some(crate::inputs::VoxelFire {
+                voxels: (!voxel_grid.is_empty()).then_some(crate::inputs::VoxelFire {
                     grid: &voxel_grid,
                     token_grid: &voxel_token_grid,
                     slots: &voxel_slots.concat(),
@@ -3046,6 +3061,11 @@ impl Shell {
             frame.next_pass()?;
         }
         {
+            // The rs scratch is mapped once the fire is encoded.
+            let mapped = || {
+                let seat = p.bindings.rs.as_ref();
+                seat.is_none_or(|seat| self.pools.touched(&seat.touched()))
+            };
             let sink = Sink::new(&self.device, &frame, &self.pipelines, &self.handles);
             #[cfg(target_vendor = "apple")]
             let sink = sink
@@ -3057,7 +3077,7 @@ impl Shell {
                 )
                 .dry(dry)
                 .with_tp(self.tp.as_ref().filter(|_| !dry))
-                .flushing_after(if dry { 0 } else { HEAD_LAUNCHES });
+                .flushing_after(if dry { 0 } else { HEAD_LAUNCHES }, &mapped);
             let host_ran = std::cell::Cell::new(0u64);
             // A routed bank the pool does not seat whole has a fire's routed
             // experts seated before its select reads them: the routes come
@@ -3090,6 +3110,7 @@ impl Shell {
                 crate::run::HostStaging {
                     device: &self.device,
                     slot: &self.comm_coll_staging,
+                    fills: &self.fill_staging,
                     ran: &host_ran,
                 },
             ))

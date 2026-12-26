@@ -60,12 +60,12 @@ struct Cli {
     #[arg(long)]
     no_kernels: bool,
 
-    /// Device memory budget in bytes, overriding `[engine.memory] budget_device`.
-    #[arg(long, value_name = "BYTES")]
+    /// Device memory budget (`6GiB`, or bytes), overriding `[engine.memory] budget_device`.
+    #[arg(long, value_name = "SIZE", value_parser = cli::byte_size)]
     budget_device: Option<u64>,
 
-    /// Pinned host KV budget in bytes, overriding `[engine.memory] budget_host`.
-    #[arg(long, value_name = "BYTES")]
+    /// Pinned host KV budget (`6GiB`, or bytes), overriding `[engine.memory] budget_host`.
+    #[arg(long, value_name = "SIZE", value_parser = cli::byte_size)]
     budget_host: Option<u64>,
 
     /// Yield ratio (`0.0..=1.0`), overriding `[engine.memory] yield`.
@@ -301,6 +301,16 @@ mod tests {
         assert_eq!(cfg.model.name, "qwen3");
         assert_eq!(cfg.engine.max_context, Some(2048));
         assert!(!cfg.engine.measure);
+    }
+
+    #[test]
+    fn a_size_flag_reads_units_or_bytes() {
+        let budget = |size| {
+            Cli::try_parse_from(["pie-server", "--budget-device", size]).map(|c| c.budget_device)
+        };
+        assert_eq!(budget("6GiB").unwrap(), Some(6 << 30));
+        assert_eq!(budget("6442450944").unwrap(), Some(6 << 30));
+        assert!(budget("6GB").is_err());
     }
 
     #[test]

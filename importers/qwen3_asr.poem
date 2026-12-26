@@ -73,10 +73,12 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "vocab.json+merges.txt"])
+    states = {"thinker_config.text_config.rope_theta": c.theta, "thinker_config.text_config.rms_norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has(TOWER + "conv_out.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

@@ -39,6 +39,9 @@ pub struct Deferral {
     /// The ports the host reads off the rings at the next fire
     /// ([`backend_gpu::program::read_at_fire`]): their puts land.
     pub reads: eta_ir::registry::PortMask,
+    /// The pass found no room in its frame's readback buffer beside the
+    /// frame's earlier passes and recorded nothing.
+    pub full: bool,
 }
 
 impl backend_gpu::guest::defer::LandedPass for Pass {
@@ -120,6 +123,43 @@ impl<'a> OnDevice<'a> {
         &self.ran
     }
 
+    /// The values a pass of stage `at` reads back of `wanted`: each its
+    /// puts send to a channel the device does not keep.
+    fn read_list(
+        &self,
+        package: &LaunchPackage,
+        at: usize,
+        wanted: &[u32],
+        deferring: Option<eta_ir::registry::PortMask>,
+    ) -> Result<Vec<u32>> {
+        let mut landed: Vec<u32> = Vec::new();
+        for put in &package.stages[at].puts {
+            let Some(local) = local_of(package, at, put.value)? else {
+                continue;
+            };
+            let bytes = self.session.span(at, local).map_or(0, |(_, l)| l);
+            let on_device = match deferring {
+                Some(reads) => host_reads_not(package, put.channel, reads),
+                None => keeps(package, put.channel, bytes),
+            };
+            if !on_device {
+                landed.push(put.value);
+            }
+        }
+        let mut read: Vec<u32> = Vec::new();
+        for &global in wanted {
+            if !landed.contains(&global) {
+                continue;
+            }
+            if let Some(local) = local_of(package, at, global)?
+                && !read.contains(&local)
+            {
+                read.push(local);
+            }
+        }
+        Ok(read)
+    }
+
     fn stage(
         &mut self,
         package: &LaunchPackage,
@@ -139,6 +179,22 @@ impl<'a> OnDevice<'a> {
                 at: "guest::run",
                 why: "a pass recorded to land later runs one stage".into(),
             });
+        }
+        // A pass recorded into a frame its step's earlier passes read back
+        // through records nothing where it finds no room beside them: the
+        // frame goes first, and the pass into one of its own.
+        if let Some(carried) = self.deferral.as_ref().and_then(|d| d.frame.as_ref()) {
+            let read = self.read_list(package, at, wanted, deferring)?;
+            if !self.session.reads_back_into(carried, at, &read)? {
+                if let Some(deferral) = self.deferral.as_mut() {
+                    deferral.full = true;
+                }
+                return Err(Fault::Program {
+                    at: "guest::run",
+                    why: "no room in its frame's readback buffer beside the passes of its frame"
+                        .into(),
+                });
+            }
         }
         let mut frame = match self.deferral.as_mut().and_then(|d| d.frame.take()) {
             Some(frame) => frame,
@@ -195,8 +251,10 @@ impl<'a> OnDevice<'a> {
                 }
                 continue;
             }
-            if root.source == ValueOrigin::ChannelTake
-                && vals[global as usize].is_empty()
+            if matches!(
+                root.source,
+                ValueOrigin::ChannelTake | ValueOrigin::ChannelRead
+            ) && vals[global as usize].is_empty()
                 && self.session.restore(&mut frame, at, local, root.channel)?
             {
                 continue;

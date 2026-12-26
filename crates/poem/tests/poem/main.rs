@@ -1,6 +1,8 @@
 //! poem's integration tests, one binary: each module was a test file.
 
+mod a_configured_table_lands_as_its_program_stated_it;
 mod a_custom_branch_reads_no_buffer_its_builtin_does_not_vouch_for;
+mod a_format_reads_the_values_its_configuration_states;
 mod a_mistyped_port_is_refused_by_its_field_name;
 mod a_model_states_how_it_computes_over_what_it_stores;
 mod a_number_beside_a_channel_s_weight_keeps_its_shape;
@@ -22,6 +24,7 @@ mod a_program_traces_what_its_knobs_state;
 mod a_quantized_leg_s_reader_states_the_dtype_it_holds;
 mod a_read_laying_its_planes_anew_states_the_dtype_it_yields;
 mod a_read_resizes_a_table_as_torch_does;
+mod a_row_input_read_whole_sizes_the_fire_top;
 mod a_split_must_cover_its_row;
 mod a_switch_whose_arms_one_step_reads_together_is_no_lane;
 mod a_tensor_kept_permuted_is_read_in_its_own_order;
@@ -31,6 +34,7 @@ mod a_value_is_held_unless_its_part_is_served;
 mod a_vocoder_s_kernels_land_as_torch_computes_them;
 mod a_voxel_input_s_most_is_one_bound;
 mod a_weight_is_read_at_one_compute_dtype;
+mod an_artifact_lacking_a_plane_is_imported_again;
 mod an_in_place_fold_is_the_last_read_of_its_operand;
 mod an_input_s_statings_are_each_kept_or_refused;
 mod every_row_permutation_runs_in_every_class_its_guard_admits;

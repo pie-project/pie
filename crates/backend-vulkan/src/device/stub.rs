@@ -259,7 +259,7 @@ pub struct Fill {
     pub image: Image,
     pub cuts: usize,
     pub picks: u64,
-    pub kernels: u64,
+    pub windowed: bool,
     pub room_pasts: Vec<u64>,
 }
 
@@ -299,6 +299,10 @@ impl Frame {
 
     #[must_use]
     pub fn cuts(&self) -> usize {
+        match self.never {}
+    }
+
+    pub(crate) fn bake(&self, _what: &(impl std::hash::Hash + std::fmt::Debug)) {
         match self.never {}
     }
 
@@ -444,11 +448,6 @@ impl Kept {
 
     #[must_use]
     pub fn picks(&self) -> u64 {
-        match self.never {}
-    }
-
-    #[must_use]
-    pub fn kernels(&self) -> u64 {
         match self.never {}
     }
 

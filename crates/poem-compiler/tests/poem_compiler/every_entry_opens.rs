@@ -19,7 +19,7 @@ fn every_entry_opens() {
                 Ok(program) => program,
                 Err(why) => return Some(format!("`{entry}`: {why:#}")),
             };
-            let weights = match program.declared_weights(&Knobs::default()) {
+            let weights = match program.declared_weights(&Knobs::default(), &[]) {
                 Ok(weights) => weights,
                 Err(why) => return Some(format!("`{entry}`: its weights: {why:?}")),
             };

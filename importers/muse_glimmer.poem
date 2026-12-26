@@ -110,7 +110,10 @@ def checkpoints(b, s, m):
     # 1.5's trunk is of the same shapes, over a longer context.
     c = config(**m.args)
     context = 1048576 if hasattr(c, "vision") else 131072
-    states = dict(computes(c.theta, c.norm_eps), **{"text_config.max_position_embeddings": telltale(context)})
+    states = dict(computes(c.theta, c.norm_eps), **{
+        "text_config.post_norm_eps": c.post_norm_eps,
+        "text_config.max_position_embeddings": telltale(context),
+    })
     return [
         checkpoint(
             "hf",

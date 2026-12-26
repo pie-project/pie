@@ -145,7 +145,9 @@ fn serving_artifact_every_case() {
 /// its artifact states; one it reads part of it does not check.
 fn a_walk_checks_what_it_reads() {
     use checkpoint::contract::{Expr, ModelContract, TensorContract};
-    let fixture = Fixture::blocked("walk", 4096);
+    // Planes of many windows of a browser's mount, each of many blocks.
+    let window = ztensor::memfs::LAZY_WINDOW;
+    let fixture = Fixture::sized("walk", 4096, 4 * window);
     let bank = "layer.0.expert_down_bank";
     let scales = format!("{bank}.scales");
     let walk = |path: &Path, names: &[&str]| {
@@ -191,18 +193,18 @@ fn a_walk_checks_what_it_reads() {
         let len = mount();
         assert!(walk(fake, &names).unwrap() == read);
         let asked = ztensor::memfs::lazy_stats(fake).unwrap();
-        let window = ztensor::memfs::LAZY_WINDOW;
         assert!(asked.bytes < len + 4 * window, "{asked:?} of {len}");
         assert!(asked.requests < len / window / 2, "{asked:?} of {len}");
     }
-    flip(&fixture.path, bank, BLOCK + 5);
+    // In the block the codes end and the scales begin in.
+    flip(&fixture.path, bank, 8 * window + 5);
     mount();
     walk(&fixture.path, &["embed", bank]).unwrap();
     for names in [[bank, &scales], [&scales, bank]] {
         for path in [&fixture.path, fake] {
             let why = walk(path, &names).unwrap_err().to_string();
             assert!(
-                why.contains("block 1 of \"layer.0.expert_down_bank\""),
+                why.contains(&format!("block {} of {bank:?}", 8 * window / BLOCK)),
                 "{why}"
             );
         }
@@ -323,6 +325,20 @@ fn a_flipped_byte_is_named_by_its_object_and_its_block() {
     assert_eq!(refused, why);
     assert_eq!(reads(0, BLOCK + 8192).unwrap(), 1);
     assert_eq!(reads(0, BLOCK).unwrap(), 0);
+
+    // A row a fire reads for want of a slot checks the block it lies in; a
+    // cut through the rows checks none it takes a part of.
+    let bank = artifact.manifest().objects["layer.0.expert_down_bank"]
+        .blob
+        .offset;
+    let served = Artifact::open(&fixture.path).unwrap();
+    let mut first = serve::FirstReads::of(std::sync::Arc::new(served), 0);
+    let mut missed = |piece| first.missed(std::iter::once(piece));
+    let row = serve::Piece::rows(bank + BLOCK + 512, 16);
+    missed(serve::Piece::rows(bank + 512, 16)).unwrap();
+    missed(serve::Piece { cut: true, ..row }).unwrap();
+    let refused = missed(row).unwrap_err();
+    assert!(refused.contains(&why), "{refused}");
 
     artifact.verify(&["layer.0.norm", "embed"]).unwrap();
     assert_eq!(

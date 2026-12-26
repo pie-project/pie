@@ -9,7 +9,7 @@
 
 load("../models/glm5.poem", "config")
 load("./lib/codec.poem", "bank", "cuts_experts", "cuts_layers", "layer_after", "dequantized", "kept", "land", "read_cut", "read_tensor", "read_weight", "notes_leaf", "told")
-load("./lib/rope.poem", "turns_at")
+load("./lib/rope.poem", "computes")
 
 def named(a, at):
     """`a`'s weights, each beside the name `at` gives its transformers leaf,
@@ -123,6 +123,6 @@ def checkpoints(b, s, m):
         recognizes = lambda ckpt: has(root + "layers.0.self_attn.kv_a_proj_with_mqa.weight"),
         # DeepSeek-V3.2 stores the same names, and GLM-5 the same names
         # at GLM-5.3's extents: the configuration tells them.
-        states = turns_at(c.theta),
+        states = computes(c.theta, c.norm_eps),
         extra = lambda b, s: read(b, s, root, struct(layers = cuts_layers(m), experts = cuts_experts(m))),
     )]

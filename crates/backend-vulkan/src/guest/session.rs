@@ -1102,14 +1102,16 @@ impl Session {
     /// `wanted` the host may read back (global ids of `package`): a berth of
     /// the guest ring of what its layout ([`backend_gpu::guest::ring::pass_layout`],
     /// the computation the bind sized the stage's most by) lays, taken now
-    /// and given back as the pass drops.
+    /// and given back as the pass drops. Where it may not `wait` (passes of
+    /// its own unsubmitted frame hold the ring), `None` where it has no room.
     pub fn pass(
         &self,
         package: &LaunchPackage,
         stage: usize,
         roots: &[u32],
         wanted: &[u32],
-    ) -> Result<Pass> {
+        wait: bool,
+    ) -> Result<Option<Pass>> {
         let layout = backend_gpu::guest::ring::pass_layout(
             package,
             stage,
@@ -1118,10 +1120,12 @@ impl Session {
             STATUS_SPAN,
             |value| self.span(stage, value).map(|(_, bytes)| bytes),
         )?;
-        Ok(Pass {
-            berth: self.ring.take(layout.bytes())?,
-            layout,
-        })
+        let berth = if wait {
+            Some(self.ring.take(layout.bytes())?)
+        } else {
+            self.ring.try_take(layout.bytes())?
+        };
+        Ok(berth.map(|berth| Pass { berth, layout }))
     }
 
     pub fn stage_in(

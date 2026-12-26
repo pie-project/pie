@@ -1011,18 +1011,20 @@ impl Run<'_> {
         Ok(out)
     }
 
-    /// The fire's clip slot table, or a refusal naming `op`.
+    /// The refusal of a convolution's frame cache, whose place no kernel here
+    /// is told yet: a clip is staged the slot of its record's first piece,
+    /// whichever piece its cache lies in, and a slot of several pool rows is
+    /// read as one.
     fn clip_slot_table(
         &self,
         op: &'static str,
     ) -> Result<crate::handle::Tensor, crate::lower::stablehlo::Error> {
-        self.clip_slots()
-            .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
-                op,
-                detail:
-                    "a frame cache needs the fire's clip slot table, which no lane of it staged"
-                        .to_string(),
-            })
+        Err(crate::lower::stablehlo::Error::Backend {
+            op,
+            detail: "a convolution's frame cache (a streamed decode): XLA does not seat a clip's \
+                     own cache yet"
+                .to_string(),
+        })
     }
 
     /// backend-cuda's `dispatch/spatial.rs`, entry for entry. The lane tables
@@ -1054,11 +1056,6 @@ impl Run<'_> {
                 y_grid,
                 y,
             } => {
-                if *dilation != [1, 1, 1] || *depthwise {
-                    return Err(crate::lower::stablehlo::Error::Unsupported {
-                        op: "conv.conv3d (dilated or depthwise)",
-                    });
-                }
                 let conv = conv::Conv3d {
                     k: *k,
                     stride: *stride,
@@ -1066,12 +1063,15 @@ impl Run<'_> {
                     pad_back: *pad_back,
                     causal_t: *causal_t,
                     pad_mode: *pad_mode,
+                    dilation: *dilation,
+                    depthwise: *depthwise,
                 };
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
                 let x = self.tensor(*x);
                 let grid = self.tensor(*grid);
                 let bias = bias.map(|b| self.tensor(b));
-                let w = self.taps_major(self.tensor(*w), x.width, conv.taps())?;
+                let c_in = if *depthwise { 1 } else { x.width };
+                let w = self.taps_major(self.tensor(*w), c_in, conv.taps())?;
                 let Some(state) = cache else {
                     return crate::lower::lower(self.ctx(), |l| {
                         let y_grid_v = l.read(self.tensor(*y_grid))?;
@@ -1375,18 +1375,100 @@ impl Run<'_> {
                 let v = conv::rule::cells(l.f(), tgrid_v, positions_v, *axis, o_y.landing(), base)?;
                 l.land(o_y, v)
             }),
-            Conv::ResizeBilinear { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
-                op: "conv.resize_bilinear",
+            Conv::ResizeBilinear {
+                x,
+                grid,
+                align_corners,
+                y_grid,
+                y,
+            } => crate::lower::lower(self.ctx(), |l| {
+                let y_grid_v = l.read(self.tensor(*y_grid))?;
+                let grid_v = l.read(self.tensor(*grid))?;
+                let x_v = l.read(self.tensor(*x))?;
+                let o_y = self.tensor(*y);
+                let v = conv::resample::resize_bilinear(
+                    l.f(),
+                    x_v,
+                    grid_v,
+                    *align_corners,
+                    o_y.landing(),
+                    y_grid_v,
+                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                )?;
+                l.land(o_y, v)
             }),
-            Conv::MaxDown { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
-                op: "conv.max_down",
+            Conv::MaxDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                y,
+            } => crate::lower::lower(self.ctx(), |l| {
+                let y_grid_v = l.read(self.tensor(*y_grid))?;
+                let grid_v = l.read(self.tensor(*grid))?;
+                let x_v = l.read(self.tensor(*x))?;
+                let o_y = self.tensor(*y);
+                let v = conv::resample::max_down(
+                    l.f(),
+                    x_v,
+                    grid_v,
+                    *factor,
+                    o_y.landing(),
+                    y_grid_v,
+                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                )?;
+                l.land(o_y, v)
             }),
-            Conv::Windows { .. } => {
-                Err(crate::lower::stablehlo::Error::Unsupported { op: "conv.windows" })
+            Conv::Windows {
+                x,
+                grid,
+                tiling,
+                y,
+                indptr,
+            } => {
+                // (window-major rows start at the first clip's: a cut of them
+                // is no window of a fire-wide grid's)
+                if self.grid_base(*grid, *y) != 0 || self.grid_base(*grid, *indptr) != 0 {
+                    return Err(crate::lower::stablehlo::Error::Unsupported { op: "conv.windows" });
+                }
+                crate::lower::lower(self.ctx(), |l| {
+                    let grid_v = l.read(self.tensor(*grid))?;
+                    let x_v = l.read(self.tensor(*x))?;
+                    let (o_y, o_indptr) = (self.tensor(*y), self.tensor(*indptr));
+                    let (rows, bounds) = conv::windows::windows(
+                        l.f(),
+                        x_v,
+                        grid_v,
+                        tiling.size,
+                        o_y.landing(),
+                        o_indptr.landing(),
+                        self.grid_base(*grid, *x),
+                    )?;
+                    l.land(o_y, rows)?;
+                    l.land(o_indptr, bounds)
+                })
             }
-            Conv::Unwindows { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
-                op: "conv.unwindows",
-            }),
+            Conv::Unwindows { x, grid, tiling, y } => {
+                if self.grid_base(*grid, *x) != 0 {
+                    return Err(crate::lower::stablehlo::Error::Unsupported {
+                        op: "conv.unwindows",
+                    });
+                }
+                crate::lower::lower(self.ctx(), |l| {
+                    let grid_v = l.read(self.tensor(*grid))?;
+                    let x_v = l.read(self.tensor(*x))?;
+                    let o_y = self.tensor(*y);
+                    let v = conv::windows::unwindows(
+                        l.f(),
+                        x_v,
+                        grid_v,
+                        tiling.size,
+                        o_y.landing(),
+                        self.grid_base(*grid, *y),
+                    )?;
+                    l.land(o_y, v)
+                })
+            }
         }
     }
 }
