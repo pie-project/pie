@@ -3564,6 +3564,7 @@ fn scan<B: Serve>(
             raw,
             csr,
             weight,
+            None,
             conv_state,
             s.conv_width,
             1,

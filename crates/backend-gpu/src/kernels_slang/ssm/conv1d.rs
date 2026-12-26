@@ -1,8 +1,12 @@
 //! The causal depthwise conv with its rolling history (`ssm.causal_conv1d`,
 //! its chunked and committed forms), from `kernels/ssm/conv1d.slang`.
 
+use dtype::Dtype;
+
 use super::{Carry, CarryPlane, Committed, Csr, RowSpan, StatePool, rows};
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
+use crate::kernels_slang::encode::{
+    Arg, ArgValue, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated,
+};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
 
@@ -106,13 +110,47 @@ fn landing(
     }
 }
 
+/// Each row's own taps of a short conv (`[rows, groups * conv_width]`, bf16)
+/// as its kernels take them: their binding and their group count; none where
+/// the conv has the weight's alone.
+fn own_taps(
+    op: &'static str,
+    own: Option<Tensor>,
+    x: Tensor,
+    conv_width: u32,
+    epilogue: poem_ir::ConvOut,
+) -> Result<[Vec<ArgValue>; 2], Error> {
+    let Some(own) = own else {
+        return Ok([Vec::new(), Vec::new()]);
+    };
+    let groups = own.width / conv_width.max(1);
+    if own.dtype != Dtype::Bf16
+        || groups == 0
+        || !own.width.is_multiple_of(conv_width)
+        || !x.width.is_multiple_of(groups)
+        || epilogue == poem_ir::ConvOut::Silu
+    {
+        return Err(refuse(
+            op,
+            format!(
+                "a row's own taps are a short conv's, bf16, a run of {conv_width} for each of \
+                 an equal split of {} channels; these are {:?} and {} wide, a {epilogue:?} conv's",
+                x.width, own.dtype, own.width
+            ),
+        ));
+    }
+    Ok([vec![own.arg()], vec![stated(op, groups)?.arg()]])
+}
+
 /// One decode step a row: each row convolved over its slot's history, which
-/// then rolls by the row.
+/// then rolls by the row; `own`, where a row has taps of its own
+/// ([`own_taps`]).
 #[allow(clippy::too_many_arguments)]
 pub fn conv1d(
     ctx: &Ctx<'_>,
     x: Tensor,
     weight: Tensor,
+    own: Option<Tensor>,
     state: &StatePool,
     conv_width: u32,
     dilation: u32,
@@ -122,14 +160,19 @@ pub fn conv1d(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.causal_conv1d";
     let entry = dtype_dispatch!(OP, x.dtype, {
-        Bf16 => landing(epilogue, "ssm_conv1d_bf16", "ssm_conv1d_short_add_bf16", "ssm_conv1d_short_bf16")
+        Bf16 => match own {
+            None => landing(epilogue, "ssm_conv1d_bf16", "ssm_conv1d_short_add_bf16", "ssm_conv1d_short_bf16"),
+            Some(_) => landing(epilogue, "", "ssm_conv1d_short_add_own_bf16", "ssm_conv1d_short_own_bf16"),
+        }
     });
+    let [own, groups] = own_taps(OP, own, x, conv_width, epilogue)?;
     let shape = Shape::of(OP, x, weight, state, conv_width, dilation, y)?;
     let launched = span.rows(OP, &[x, y, state.slots])?;
     ctx.fire(
         Fire::at(CONV1D, entry).apply(shape.grid(launched)),
         &[
             &[x.arg(), weight.arg(), state.slots.arg(), y.arg_mut()][..],
+            &own,
             &state.piece_args(true),
             &[
                 shape.channels.arg(),
@@ -137,6 +180,7 @@ pub fn conv1d(
                 shape.dilation.arg(),
                 span.row0.arg(),
             ],
+            &groups,
         ]
         .concat(),
     )
@@ -150,6 +194,7 @@ pub fn conv1d_chunked(
     x: Tensor,
     csr: Csr,
     weight: Tensor,
+    own: Option<Tensor>,
     state: &StatePool,
     conv_width: u32,
     dilation: u32,
@@ -159,13 +204,22 @@ pub fn conv1d_chunked(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.causal_conv1d_chunked";
     let entry = dtype_dispatch!(OP, x.dtype, {
-        Bf16 => landing(
-            epilogue,
-            "ssm_conv1d_chunked_bf16",
-            "ssm_conv1d_short_add_chunked_bf16",
-            "ssm_conv1d_short_chunked_bf16",
-        )
+        Bf16 => match own {
+            None => landing(
+                epilogue,
+                "ssm_conv1d_chunked_bf16",
+                "ssm_conv1d_short_add_chunked_bf16",
+                "ssm_conv1d_short_chunked_bf16",
+            ),
+            Some(_) => landing(
+                epilogue,
+                "",
+                "ssm_conv1d_short_add_own_chunked_bf16",
+                "ssm_conv1d_short_own_chunked_bf16",
+            ),
+        }
     });
+    let [own, groups] = own_taps(OP, own, x, conv_width, epilogue)?;
     let shape = Shape::of(OP, x, weight, state, conv_width, dilation, y)?;
     rows(OP, x)?;
     ctx.fire(
@@ -178,6 +232,7 @@ pub fn conv1d_chunked(
                 state.slots.arg(),
                 y.arg_mut(),
             ][..],
+            &own,
             &state.snap_table(),
             &state.piece_args(true),
             &[
@@ -188,6 +243,7 @@ pub fn conv1d_chunked(
             ],
             &[csr.at.arg()],
             &state.snap_lane0(OP)?,
+            &groups,
         ]
         .concat(),
     )
