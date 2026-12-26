@@ -56,7 +56,9 @@ fn moe_routing_answers_the_reference() {
     let bt = t(bias, 1, experts, Dtype::F32);
     let (eu, ku) = (experts as u32, k as u32);
     let scaling = 2.5f32;
-    for form in 0..6 {
+    let wide = gpu.up_f32(&lr.iter().map(|v| *v as f32).collect::<Vec<_>>());
+    // Each form over bf16 logits, then the same ones held f32.
+    for (form, f32_logits) in (0..6).flat_map(|form| [(form, false), (form, form != 1)]) {
         let mut want_ids = Vec::new();
         let mut want_w = Vec::new();
         for r in 0..rows {
@@ -116,7 +118,11 @@ fn moe_routing_answers_the_reference() {
         );
         let (it, wt) = (t(ids, rows, k, Dtype::I32), t(wb, rows, k, Dtype::F32));
         let sct = t(sc, 1, experts, Dtype::Bf16);
-        let (lt, bt, it, wt, sct) = (lt, bt, it, wt, sct);
+        let lt = if f32_logits {
+            t(wide, rows, experts, Dtype::F32)
+        } else {
+            lt
+        };
         gpu.run(|c| match form {
             0 => {
                 backend_gpu::kernels_slang::linear::moe::route::topk_softmax(c, lt, eu, ku, it, wt)
@@ -138,7 +144,7 @@ fn moe_routing_answers_the_reference() {
             ),
         });
 
-        let who = format!("moe router {form}");
+        let who = format!("moe router {form} f32 {f32_logits}");
         assert_eq!(ints(&gpu, ids, rows * k), want_ids, "{who}: experts");
         close(&gpu.down_f32(wb, rows * k), &want_w, &who);
     }
