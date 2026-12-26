@@ -1648,11 +1648,19 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     });
     let tiled = (fitted_classes.iter())
         .any(|c| matches!(c.need, Some(poem_exec::feeds::VoxelNeed::Tiled { .. })));
-    let seated_at = |k: u64, fire: u64| -> Vec<VoxelClass> {
+    // (`kept`: the inputs seated whole whatever the share, [`kept_whole`])
+    let seated_with = |kept: &[usize], k: u64, fire: u64| -> Vec<VoxelClass> {
         (fitted_classes.iter())
-            .map(|c| c.lane_scaled(k, fire, LANE_SCALE, u64::from(uncut)))
+            .map(|c| {
+                if !c.read.is_empty() && c.read.iter().all(|id| kept.contains(id)) {
+                    c.clone()
+                } else {
+                    c.lane_scaled(k, fire, LANE_SCALE, u64::from(uncut))
+                }
+            })
             .collect()
     };
+    let seated_at = |k: u64, fire: u64| seated_with(&[], k, fire);
     // (a text stating no length rides at the context, else at what the
     // top leaves of it beside a whole lane's patches: [`riding_beside`]; a
     // text its denoiser reads beside its patches as well, [`lane_text`])
@@ -1876,8 +1884,26 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     };
     // (each as its program states it, for what the boot says of it)
     let stated_classes = fitted_classes.clone();
-    let fitted_classes = seated_at(lane_share, fire_share);
-    let seated = seated_inputs(&boot.trace.inputs, lane_share, fire_share, u64::from(uncut));
+    // An input a class of its own reads (a clip's sound beside its picture)
+    // takes the share only where the room does not hold it whole beside the
+    // rest at theirs.
+    let kept = match voxels.as_ref() {
+        Some(ladder) if derive_voxels && lane_share < LANE_SCALE => {
+            kept_whole(&fitted_classes, &boot.trace.inputs, |kept| {
+                let classes = seated_with(kept, lane_share, fire_share);
+                voxel_bytes(tokens, ladder, &rows_of(&classes, tokens)) <= voxels_room()
+            })
+        }
+        _ => Vec::new(),
+    };
+    let fitted_classes = seated_with(&kept, lane_share, fire_share);
+    let seated = seated_inputs(
+        &boot.trace.inputs,
+        &kept,
+        lane_share,
+        fire_share,
+        u64::from(uncut),
+    );
     if per_lane {
         tracing::info!(
             "voxel fit: a lane seated at s = {lane_share}/{LANE_SCALE} ({:.1}%) of what its \
@@ -5580,6 +5606,54 @@ fn uncut_pass(inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
+/// The inputs seated whole whatever the share, by id: each stating its most
+/// that only classes of a lane's own read (a clip's sound, its decoder's), the
+/// narrowest first, where the room `holds` it whole beside those kept
+/// before it; and the row input of that name and most its denoiser reads.
+/// What a class of patches reads is the picture the share is of, and an
+/// input of its name goes with it. The rows a lane fires together are its
+/// driver's to hold to the top (`model.max-pass-rows()`).
+fn kept_whole(
+    classes: &[VoxelClass],
+    inputs: &[poem_ir::GuestInput],
+    mut holds: impl FnMut(&[usize]) -> bool,
+) -> Vec<usize> {
+    use poem_exec::feeds::VoxelNeed;
+    let readers = |id: usize| classes.iter().filter(move |c| c.read.contains(&id));
+    let own = |name: &str| {
+        (inputs.iter().enumerate())
+            .filter(|(_, input)| input.name == name)
+            .flat_map(|(id, _)| readers(id))
+            .all(|c| matches!(c.need, Some(VoxelNeed::PerLane(_, None))))
+    };
+    let mut stated: Vec<(u32, usize)> = (inputs.iter().enumerate())
+        .filter(|(id, input)| readers(*id).next().is_some() && own(&input.name))
+        .filter_map(|(id, input)| match input.rows? {
+            poem_ir::RowCount::Most(n) | poem_ir::RowCount::Sized { most: n, of: None } => {
+                Some((n, id))
+            }
+            _ => None,
+        })
+        .collect();
+    stated.sort_unstable();
+    let mut kept: Vec<usize> = Vec::new();
+    for (_, id) in stated {
+        kept.push(id);
+        if !holds(&kept) {
+            kept.pop();
+        }
+    }
+    let rows: Vec<usize> = (inputs.iter().enumerate())
+        .filter(|(id, input)| {
+            let twin = |&at: &usize| inputs[at].name == input.name && inputs[at].rows == input.rows;
+            readers(*id).next().is_none() && kept.iter().any(twin)
+        })
+        .map(|(id, _)| id)
+        .collect();
+    kept.extend(rows);
+    kept
+}
+
 /// Each voxel input stating `most(n)` voxels a lane, by id, with what it
 /// states and what a deployment seating `share / LANE_SCALE` of its lanes'
 /// needs serves of it ([`seat_of`]): a tiled input one fire of
@@ -5587,9 +5661,11 @@ fn uncut_pass(inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
 /// whole, or no share at all. An input stating its makers' largest
 /// (`made_for(n)`), which refuses nothing, is stated its seat at any share
 /// but none, the whole too, as the `most` a lane past it is refused by: the
-/// need its classes are laid for.
+/// need its classes are laid for. Those `kept` ([`kept_whole`]) are seated
+/// whole at any share.
 fn seated_inputs(
     inputs: &[poem_ir::GuestInput],
+    kept: &[usize],
     share: u64,
     fire: u64,
     whole: u64,
@@ -5598,6 +5674,11 @@ fn seated_inputs(
     (inputs.iter().enumerate())
         .filter_map(|(id, input)| {
             let stated = input.rows?;
+            let share = if kept.contains(&id) {
+                LANE_SCALE
+            } else {
+                share
+            };
             let seated = match stated {
                 // (at no share a class is seated at what the others leave
                 // ([`VoxelClass::lane_scaled`]), no stated figure of it)
@@ -6715,7 +6796,7 @@ mod lane_share_tests {
                     })
                     .collect();
                 let lane = lane_tokens(&fitted, &trace.inputs, LANE_SCALE);
-                let seated = seated_inputs(&trace.inputs, LANE_SCALE, LANE_SCALE, 0);
+                let seated = seated_inputs(&trace.inputs, &[], LANE_SCALE, LANE_SCALE, 0);
                 Some((row.name.clone(), stated, lane, seated))
             },
         );
@@ -6883,6 +6964,72 @@ mod lane_share_tests {
         assert_eq!(seat_of(15_360_000, 0, LANE_SCALE, 0), 1);
     }
 
+    /// A clip of picture and sound, its picture seated at 21.8% of its
+    /// largest (6488 of 29700 latents, each 8192 rows of its decode): the
+    /// sound's decode at its 500 whole (15360 rows each) lies under the
+    /// picture's, so both readings of it are seated whole, not at 109. Where
+    /// the room does not hold them they take the share.
+    #[test]
+    fn a_sound_the_room_holds_whole_takes_no_share() {
+        use super::kept_whole;
+        use poem_ir::RowCount;
+        let input = |name: &str, rows| poem_ir::GuestInput {
+            name: name.into(),
+            rows: Some(rows),
+            lanes: None,
+            default: None,
+            grid: None,
+        };
+        let picture = RowCount::Sized {
+            most: 29_700,
+            of: None,
+        };
+        // (the denoiser's picture and sound, then the two decoders')
+        let inputs = [
+            input("latents", picture),
+            input("audio", RowCount::Most(500)),
+            input("latents", picture),
+            input("audio", RowCount::Most(500)),
+        ];
+        let reads = |id: usize, growth: u32, need| VoxelClass {
+            growth: (growth, 1),
+            read: vec![id],
+            ..class(need)
+        };
+        let classes = [
+            reads(0, 1, VoxelNeed::PerToken(1, 1)),
+            reads(2, 8192, VoxelNeed::PerLane(29_700, None)),
+            reads(3, 15_360, VoxelNeed::PerLane(500, None)),
+        ];
+        let share = 14_318;
+        let seats = |room: u32| {
+            // (a reading fires apart from the others: the widest is the arena)
+            let kept = kept_whole(&classes, &inputs, |kept| {
+                (classes.iter()).all(|c| {
+                    let whole = c.read.iter().all(|id| kept.contains(id));
+                    let at = if whole { LANE_SCALE } else { share };
+                    c.lane_scaled(at, 0, LANE_SCALE, 0).rows_needed(0, 1) <= Some(room)
+                })
+            });
+            let seated = seated_inputs(&inputs, &kept, share, share, 0);
+            [0, 1, 2, 3].map(|at| {
+                (seated.iter().find(|(id, ..)| *id == at))
+                    .map_or(inputs[at].rows, |(.., seated)| Some(*seated))
+                    .and_then(RowCount::most)
+            })
+        };
+        let picture = 6488 * 8192;
+        assert_eq!(
+            seats(picture),
+            [Some(6488), Some(500), Some(6488), Some(500)]
+        );
+        let sound = 500 * 15_360;
+        assert_eq!(
+            seats(sound - 1),
+            [Some(6488), Some(109), Some(6488), Some(109)]
+        );
+    }
+
     /// A clip's audio rows go to its transcriber in one pass: qwen3_asr's
     /// audio input states the most its longest clip makes (1200 s, 13 rows
     /// a second), one lane a pass, so a lane of the whole needs a top of
@@ -6943,8 +7090,8 @@ mod lane_share_tests {
                 grid: None,
             },
         ];
-        assert!(seated_inputs(&inputs, LANE_SCALE, LANE_SCALE, 0).is_empty());
-        let seated = seated_inputs(&inputs, half, half, 0);
+        assert!(seated_inputs(&inputs, &[], LANE_SCALE, LANE_SCALE, 0).is_empty());
+        let seated = seated_inputs(&inputs, &[], half, half, 0);
         assert_eq!(seated.len(), 1, "{seated:?}");
         let (id, stated, at) = seated[0];
         assert_eq!((id, stated), (0, poem_ir::RowCount::Most(65536)));
@@ -6977,7 +7124,7 @@ mod lane_share_tests {
             grid: None,
         };
         let seated = |k: u64| {
-            let seated = seated_inputs(std::slice::from_ref(&input), k, k, 0);
+            let seated = seated_inputs(std::slice::from_ref(&input), &[], k, k, 0);
             assert_eq!(seated.len(), 1, "{seated:?}");
             seated[0].2
         };
@@ -7073,7 +7220,7 @@ mod lane_share_tests {
                 lane_tokens(&classes, &inputs, k) <= u64::from(top) && bytes(top, k, 0) <= room
             });
             let fire = widest_lane_share(|d| d <= lane && bytes(top, lane, d) <= room);
-            let seated = seated_inputs(&inputs, lane, fire, 0);
+            let seated = seated_inputs(&inputs, &[], lane, fire, 0);
             let read = seated.first().map_or(stated, |(_, _, at)| *at);
             (lane, read)
         };
