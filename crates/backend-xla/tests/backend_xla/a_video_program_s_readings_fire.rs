@@ -11,7 +11,7 @@ use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_ir::{InputAxis, Trace};
 
-fn load(trace: Trace) -> Shell {
+pub fn load(trace: Trace) -> Shell {
     let voxels = poem_compiler::VoxelLadder::of(&trace, None, None, 8);
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
@@ -41,11 +41,11 @@ fn load(trace: Trace) -> Shell {
 }
 
 /// A lane's switches, rows and clip.
-type Fired<'a> = (&'a [(&'a str, &'a str)], u32, Option<[u32; 3]>);
+pub type Fired<'a> = (&'a [(&'a str, &'a str)], u32, Option<[u32; 3]>);
 
 /// Fires `lanes` in one group, every input it reads
 /// fed zeros.
-fn fire(shell: &mut Shell, trace: &Trace, lanes: &[Fired<'_>]) -> Result<(), String> {
+pub fn fire(shell: &mut Shell, trace: &Trace, lanes: &[Fired<'_>]) -> Result<(), String> {
     let decls = shell.input_decls();
     assert_eq!(decls.len(), trace.inputs.len(), "every input is read");
     let classes = shell.classes();

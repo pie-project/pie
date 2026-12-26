@@ -14,6 +14,7 @@ mod clips;
 mod evict;
 #[cfg(test)]
 mod memory_value;
+mod passes;
 #[cfg(test)]
 mod readout_value;
 pub(crate) mod ring;
@@ -747,7 +748,7 @@ impl Shell {
 
     pub fn load_with(boot: Boot<'_>, voxels: Option<poem_compiler::VoxelLadder>) -> Result<Shell> {
         let device = Device::open(boot.device.plugin.as_deref(), boot.device.ordinal as usize)?;
-        Shell::load_on(boot, voxels, device, true)
+        Shell::load_on(boot, voxels, device, None)
     }
 
     /// A shell over a dry device (`Device::dry`): it traces every fire and
@@ -762,15 +763,17 @@ impl Shell {
         let device = Device::dry(
             compile.then_some((boot.device.plugin.as_deref(), boot.device.ordinal as usize)),
         )?;
-        Shell::load_on(boot, voxels, device, true)
+        Shell::load_on(boot, voxels, device, None)
     }
 
     /// What a load of `boot` stages: a stage-only pass over a dry shell of
-    /// the same boot (`size`), its sets as the slab, ring and rungs.
+    /// the same boot (`size`) with the rungs `wide` past its ladder, its sets
+    /// as the slab, ring and rungs, and the bytes of that load's arena.
     fn staging_of(
         boot: &Boot<'_>,
         voxels: Option<poem_compiler::VoxelLadder>,
-    ) -> Result<crate::store::Staging> {
+        wide: &[u32],
+    ) -> Result<(crate::store::Staging, u64)> {
         let started = std::time::Instant::now();
         let dry = Boot {
             trace: boot.trace.clone(),
@@ -778,11 +781,12 @@ impl Shell {
             patches: boot.patches.clone(),
             ..*boot
         };
-        let mut shell = Shell::load_on(dry, voxels, Device::quiet()?, false)?;
+        let mut shell = Shell::load_on(dry, voxels, Device::quiet()?, Some(wide))?;
         if let Some(rules) = boot.steps {
             let stated = shell.stated_steps(rules);
             shell.set_steps(stated.shapes);
         }
+        let arena = shell.compiled.arena.bytes;
         let rungs = shell.staged_sets()?;
         let rows = rungs.iter().map(|&(_, rows)| rows).max().unwrap_or(0);
         let staging = crate::store::Staging {
@@ -799,25 +803,20 @@ impl Shell {
             rungs = ?staging.rungs,
             "xla staged inputs sized: a slab in the pool, a pinned ring on the host"
         );
-        Ok(staging)
+        Ok((staging, arena))
     }
 
-    /// `sized`: the load stages its fires' inputs in a slab the stage-only
-    /// pass sized ([`Shell::staging_of`]); the pass's own shell is not.
+    /// The load stages its fires' inputs in a slab the stage-only pass sized
+    /// ([`Shell::staging_of`]). `pass`: the shell is that pass's own, which
+    /// stages in none, with the rungs past its ladder it is to size.
     fn load_on(
         boot: Boot<'_>,
         voxels: Option<poem_compiler::VoxelLadder>,
         device: Device,
-        sized: bool,
+        pass: Option<&[u32]>,
     ) -> Result<Shell> {
         poem_exec::admit(&boot.trace, SERVES)?;
-        let pass = std::time::Instant::now();
-        let staging = if sized {
-            Shell::staging_of(&boot, voxels.clone())?
-        } else {
-            crate::store::Staging::default()
-        };
-        let pass_ms = pass.elapsed().as_secs_f64() * 1e3;
+        let sized = pass.is_none();
         let (chip, chip_report) = crate::chip::resolve_keyed(
             device.kind(),
             device.platform(),
@@ -850,6 +849,25 @@ impl Shell {
         let tuning = crate::lower::stablehlo::tuning::Tuning::on(&chip, tpu.vmem_bytes());
         let engine = crate::chip::Engine::of(&chip);
         let pad = engine.pad;
+        let weight_floor = boot.trace.params.iter().try_fold(0u64, |sum, p| {
+            crate::weights::plane_bytes(&p.name, p.dtype, &p.shape).map(|b| sum + b)
+        })?;
+        let tied_extra = crate::weights::tied_gemm_bytes(&boot.trace, &engine)?;
+        let weight_floor = if weight_floor + tied_extra < tpu.hbm_bytes() / 8 * 5 {
+            weight_floor + tied_extra
+        } else {
+            weight_floor
+        };
+        let limit = working_room(boot.allowance, &device);
+        // (half of what lies beside the weights: a fire's arena and inputs)
+        let fires =
+            limit.map(|limit| limit.saturating_sub(weight_floor).saturating_sub(headroom) / 2);
+        let started = std::time::Instant::now();
+        let (staging, wide) = match pass {
+            Some(wide) => (crate::store::Staging::default(), wide.to_vec()),
+            None => passes::laid(&boot, voxels.as_ref(), pad.room, fires)?,
+        };
+        let pass_ms = started.elapsed().as_secs_f64() * 1e3;
         let catalog = poem_compiler::fuse::flags::on(&chip, &crate::catalog());
         let mut boot = Boot {
             trace: poem_compiler::fuse::select::annotate_specs(
@@ -862,6 +880,22 @@ impl Shell {
         // The row ladder every fire is padded up to (powers of two to
         // `max_tokens`, as the CUDA shell arms its graphs), and lane room
         // for the padding lanes that fill a decode up to its rung.
+        let stated_rungs = !boot.budget.buckets.is_empty();
+        // A pass no guest cuts runs at a rung of its own past them
+        // (`passes`), and the runtime sends fires as wide.
+        if let Some(&top) = wide.last() {
+            let budget = &mut boot.budget;
+            if !stated_rungs {
+                budget.buckets = pad.ladder(budget.max_tokens);
+            }
+            for &rows in &wide {
+                budget.buckets.push(rows);
+                if rows < top && pad.room > 0 {
+                    budget.buckets.push(rows + pad.room);
+                }
+            }
+            budget.max_tokens = top;
+        }
         // the budget the load asked, before the ladder's padding room
         let asked = boot.budget.clone();
         let mut budget = boot.budget.clone();
@@ -876,7 +910,7 @@ impl Shell {
         if pad.room > 0 {
             budget.max_tokens += pad.room;
             budget.buckets.push(budget.max_tokens);
-            if !asked.buckets.is_empty() {
+            if stated_rungs {
                 tracing::info!(
                     stated = ?asked.buckets,
                     laid = budget.max_tokens,
@@ -899,19 +933,7 @@ impl Shell {
             Some(ladder) => budgets.with_voxels(ladder),
         };
         let profile = crate::chip::compiler_profile(&chip);
-        let weight_floor = boot.trace.params.iter().try_fold(0u64, |sum, p| {
-            crate::weights::plane_bytes(&p.name, p.dtype, &p.shape).map(|b| sum + b)
-        })?;
-        let tied_extra = crate::weights::tied_gemm_bytes(&boot.trace, &engine)?;
-        let weight_floor = if weight_floor + tied_extra < tpu.hbm_bytes() / 8 * 5 {
-            weight_floor + tied_extra
-        } else {
-            weight_floor
-        };
-        let limit = working_room(boot.allowance, &device);
-        let room = limit.map_or(u64::MAX, |limit| {
-            limit.saturating_sub(weight_floor).saturating_sub(headroom) / 2
-        });
+        let room = fires.unwrap_or(u64::MAX);
         let stated = budgets
             .voxels
             .as_ref()
@@ -1763,6 +1785,13 @@ impl Shell {
     #[must_use]
     pub fn patch_element(&self) -> Option<Dtype> {
         self.patch_seat.map(|seat| seat.dtype)
+    }
+
+    /// The most tokens a fire carries: what the load asked, or the widest
+    /// pass no guest cuts that it holds a rung of (`passes`).
+    #[must_use]
+    pub fn fire_tokens(&self) -> u32 {
+        self.asked.max_tokens
     }
 
     #[must_use]

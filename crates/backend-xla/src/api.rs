@@ -697,7 +697,7 @@ impl Engine for Xla {
         if let engine::MixedLanes::Laid(rungs) = shell.mixed_lanes() {
             tracing::info!(
                 pairs = ?rungs.iter().map(|r| (r.prompt_lanes, r.decode_lanes)).collect::<Vec<_>>(),
-                max_tokens = budgets.max_tokens,
+                max_tokens = shell.fire_tokens(),
                 max_lanes = budgets.max_lanes,
                 "xla mixed fires laid: prompt_lanes -> decode_lanes"
             );
@@ -727,7 +727,7 @@ impl Engine for Xla {
             chunks,
             limits: FireLimits {
                 max_lanes: budgets.max_lanes,
-                max_tokens: budgets.max_tokens,
+                max_tokens: shell.fire_tokens(),
                 max_page_refs: paging.pages_per_slot.saturating_mul(budgets.max_lanes),
                 max_context: paging.admits(budgets.max_context),
                 prefill_rows: 0,
