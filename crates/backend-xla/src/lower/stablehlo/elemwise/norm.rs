@@ -412,7 +412,7 @@ fn rms_row(
     axis: u32,
     plus_one: bool,
 ) -> Result<Val, Error> {
-    expect(op, x, &[Dtype::Bf16])?;
+    expect(op, x, &[Dtype::Bf16, Dtype::F32])?;
     if u64::from(weight.rows) * u64::from(weight.width) != u64::from(axis) {
         return Err(refuse(
             op,
@@ -692,7 +692,7 @@ pub fn norm_gate(
 /// `y + x`, the new `y`.
 pub fn residual_add(f: &mut Func, x: Operand, y: Operand) -> Result<Val, Error> {
     const OP: &str = "elemwise.residual_add";
-    expect(OP, y, &[Dtype::Bf16])?;
+    expect(OP, y, &[Dtype::Bf16, Dtype::F32])?;
     let a = x.f32(f);
     let b = y.f32(f);
     Ok(f.add(a, b)?)
@@ -708,7 +708,7 @@ pub(crate) fn row_of(f: &mut Func, t: Operand, rows: u32, width: u32) -> Result<
 /// `out + bias` per column, the new `out`.
 pub fn add_bias(f: &mut Func, bias: Operand, out: Operand) -> Result<Val, Error> {
     const OP: &str = "elemwise.add_bias";
-    expect(OP, out, &[Dtype::Bf16, Dtype::F32])?;
+    expect(OP, out, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     if bias.elements() != u64::from(out.width) {
         return Err(refuse(OP, "the bias is not one value per column"));
     }
@@ -759,7 +759,7 @@ pub fn standardize(
     out: Operand,
 ) -> Result<Val, Error> {
     const OP: &str = "elemwise.standardize";
-    expect(OP, out, &[Dtype::Bf16])?;
+    expect(OP, out, &[Dtype::Bf16, Dtype::F32])?;
     for (what, plane) in [("bias", bias), ("scale", scale)] {
         if plane.elements() != u64::from(out.width) {
             return Err(refuse(

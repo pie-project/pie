@@ -431,14 +431,12 @@ impl DispatchFused for Run<'_> {
                     } else {
                         let (x_t, y_t, out_t) =
                             (self.tensor(x), self.tensor(y), self.tensor(y_out));
-                        let (y_t, out_t) = if x_t.rows < y_t.rows {
-                            (
-                                self.handles().cut(y_t, 0, x_t.rows),
-                                self.handles().cut(out_t, 0, x_t.rows),
-                            )
-                        } else {
-                            (y_t, out_t)
-                        };
+                        // Two voxel values over the same clips may be laid at
+                        // different ceilings (a stride halves no more than its
+                        // clip's rows): past the shorter, neither holds a row.
+                        let rows = x_t.rows.min(y_t.rows);
+                        let [x_t, y_t, out_t] =
+                            [x_t, y_t, out_t].map(|t| self.handles().cut(t, 0, rows));
                         crate::lower::lower(self.ctx(), |l| {
                             let x_v = l.read(x_t)?;
                             let y_v = l.read(y_t)?;

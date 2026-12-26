@@ -995,3 +995,121 @@ fn a_plane_cut_into_windows_is_laid_back() {
         assert_close(&b.read_f32(*back), &raster, 0.0, 0.0);
     }
 }
+
+/// A convolution over f16 rows and weight, by gather and by convolution, and
+/// a clip's blocks shuffled in f32, there and back.
+#[test]
+fn a_convolution_of_halves_and_a_shuffle_of_full_rows_answer_the_host() {
+    use dtype::Dtype::{F16, F32};
+    let clips: Vec<Clip> = vec![[9, 1, 1, 0], [6, 1, 1, 9]];
+    let (rows, c_in, c_out) = (15usize, 4usize, 3usize);
+    let conv = Conv3d {
+        k: [7, 1, 1],
+        stride: [1, 1, 1],
+        pad: [3, 0, 0],
+        pad_back: [3, 0, 0],
+        causal_t: false,
+        pad_mode: [PadMode::Zero; 3],
+        dilation: [1, 1, 1],
+        depthwise: false,
+    };
+    let x = data(rows * c_in, 31);
+    let w: Vec<f32> = data(c_out * 7 * c_in, 32)
+        .iter()
+        .map(|v| round_bf16(v * 0.2))
+        .collect();
+    let mut b = Bench::new();
+    let grid = b.i32(2, 4, &flat(&clips));
+    let host = |v: &[Clip]| -> Vec<[u32; 4]> { v.iter().map(|c| c.map(|n| n as u32)).collect() };
+    let xt = b.bf16(rows as u32, c_in as u32, &x);
+    let wt = b.bf16(c_out as u32, 7 * c_in as u32, &w);
+    let xh = b.zeros(F16, rows as u32, c_in as u32);
+    let wh = b.zeros(F16, c_out as u32, 7 * c_in as u32);
+    let halves = [(); 2].map(|()| b.zeros(F16, rows as u32, c_out as u32));
+    let outs = [(); 2].map(|()| b.zeros(F32, rows as u32, c_out as u32));
+    // Blocks of 3 by 2 by 1, a third of each value past what a half holds.
+    let (packed, whole): (Vec<Clip>, Vec<Clip>) = (
+        vec![[2, 2, 3, 0], [1, 1, 2, 12]],
+        vec![[6, 4, 3, 0], [3, 2, 2, 72]],
+    );
+    let deep: Vec<f32> = data(14 * 12, 33).iter().map(|v| v / 3.0).collect();
+    let (pg, wg) = (b.i32(2, 4, &flat(&packed)), b.i32(2, 4, &flat(&whole)));
+    let deep_t = b.f32(14, 12, &deep);
+    let (wide, back) = (b.zeros(F32, 84, 2), b.zeros(F32, 14, 12));
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                for (from, to) in [(xt, xh), (wt, wh)] {
+                    let v = l.read(from)?.f32(l.f());
+                    l.land(to, v)?;
+                }
+                Ok(())
+            })?;
+            backend_xla::lower::lower(ctx, |l| {
+                let (g, x, w) = (l.read(grid)?, l.read(xh)?, l.read(wh)?);
+                let [y, yb] = halves;
+                let v =
+                    conv::conv3d::conv3d(l.f(), x, g, w, None, conv, None, y.landing(), g, [0, 0])?;
+                l.land(y, v)?;
+                let c = host(&clips);
+                let v = conv::conv3d::conv3d_boxed(
+                    l.f(),
+                    x,
+                    &c,
+                    w,
+                    None,
+                    conv,
+                    None,
+                    yb.landing(),
+                    &c,
+                )?;
+                l.land(yb, v)
+            })?;
+            backend_xla::lower::lower(ctx, |l| {
+                for (from, to) in halves.into_iter().zip(outs) {
+                    let v = l.read(from)?.f32(l.f());
+                    l.land(to, v)?;
+                }
+                let (x, pg, wg) = (l.read(deep_t)?, l.read(pg)?, l.read(wg)?);
+                let v = conv::resample::unpatchify(
+                    l.f(),
+                    x,
+                    pg,
+                    [3, 2, 1],
+                    wide.landing(),
+                    wg,
+                    [0, 0],
+                )?;
+                l.land(wide, v)
+            })?;
+            backend_xla::lower::lower(ctx, |l| {
+                let (x, pg, wg) = (l.read(wide)?, l.read(pg)?, l.read(wg)?);
+                let v =
+                    conv::resample::patchify(l.f(), x, wg, [3, 2, 1], back.landing(), pg, [0, 0])?;
+                l.land(back, v)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let none = vec![0.0; c_out];
+    let want = conv_ref(
+        &x, &clips, &w, &none, &conv, None, c_in, c_out, &clips, rows,
+    );
+    for y in outs {
+        assert_close(&b.read_f32(y), &want, 5e-3, 5e-3);
+    }
+    let mut shuffled = vec![0.0f32; 84 * 2];
+    for m in 0..84 {
+        let (l, og) = lane_of(&whole, m).unwrap();
+        let (t, h, w) = unravel(og, m - og[3]);
+        let row = ravel(packed[l], t / 3, h / 2, w) as usize;
+        for col in 0..2 {
+            let at = col * 6 + (t % 3 * 2 + h % 2) as usize;
+            shuffled[m as usize * 2 + col] = deep[row * 12 + at];
+        }
+    }
+    assert_close(&b.read_f32(wide), &shuffled, 0.0, 0.0);
+    assert_close(&b.read_f32(back), &deep, 0.0, 0.0);
+}

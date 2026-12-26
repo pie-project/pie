@@ -1340,6 +1340,11 @@ impl Func {
     pub fn tanh(&mut self, x: Val) -> Val {
         self.unary("tanh", x)
     }
+    /// The arctangent, in `(-pi/2, pi/2)`.
+    pub fn atan(&mut self, x: Val) -> Built<Val> {
+        let one = self.like_f(x, 1.0);
+        self.binary("atan2", x, one)
+    }
     pub fn sigmoid(&mut self, x: Val) -> Val {
         self.unary("logistic", x)
     }

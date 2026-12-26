@@ -160,3 +160,13 @@ fn a_second_stream_s_clips_are_laid_from_its_own_rows() {
         fire(&mut shell, &trace, lanes).unwrap();
     }
 }
+
+/// A sound's residual adds a value a stride halved, laid at the ceiling of
+/// one it halves no more than the clip's frames, to the clip's own rows.
+#[test]
+fn a_sound_decoder_s_residuals_fire() {
+    let trace = poem_compiler::catalog::trace_of("ltx2", Dtype::Bf16, Dtype::Bf16, Platform::Xla);
+    let mut shell = load(trace.clone());
+    let sound: &[_] = &[("reading", "sound.decode"), ("stream", "audio")];
+    fire(&mut shell, &trace, &[(sound, 1, Some([16, 1, 1]))]).unwrap();
+}

@@ -147,7 +147,7 @@ fn lane_pair(op: &'static str, grid: impl Stored, y_grid: impl Stored) -> Result
 }
 
 fn movable(op: &'static str, x: impl Stored, y: impl Stored) -> Result<(), Error> {
-    if !matches!(x.dtype(), Dtype::Bf16 | Dtype::F16) {
+    if !matches!(x.dtype(), Dtype::Bf16 | Dtype::F16 | Dtype::F32) {
         return Err(Error::DtypeUnsupported {
             op,
             dtype: x.dtype(),

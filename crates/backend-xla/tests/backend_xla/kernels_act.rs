@@ -222,3 +222,29 @@ fn a_short_vector_tiles_its_row_and_a_wider_plane_is_read_at_its_first_rows() {
         .collect();
     assert_close(&b.read_f32(capped), &want, 1e-5, 1e-5);
 }
+
+/// The arctangent over its whole range, signs and the ends included.
+#[test]
+fn an_arctangent_answers_the_host() {
+    let xs: Vec<f32> = [0.0, 1e-4, 0.3, 1.0, 2.5, 40.0, 1e6, f32::INFINITY]
+        .into_iter()
+        .flat_map(|v| [v, -v])
+        .collect();
+    let mut b = Bench::new();
+    let x = b.f32(4, 4, &xs);
+    let y = b.zeros(dtype::Dtype::F32, 4, 4);
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let v = l.read(x)?.val;
+                let v = l.f().atan(v)?;
+                l.land(y, v)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let want: Vec<f32> = xs.iter().map(|v| v.atan()).collect();
+    assert_close(&b.read_f32(y), &want, 1e-6, 1e-6);
+}
