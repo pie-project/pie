@@ -197,10 +197,12 @@ const FORMATS: &[Named] = &[
     ("qwen38", qwen38),
     ("qwen38_max", || Variant {
         always_thinks: true,
+        vision: None,
         ..qwen38()
     }),
     ("ornith15", || Variant {
         preserve_thinking: true,
+        vision: Some(Vision::qwen()),
         ..qwen35()
     }),
     ("nanbeige43", || Variant {
@@ -235,6 +237,7 @@ fn qwen38() -> Variant {
     Variant {
         preserve_thinking: true,
         reasoning_effort: true,
+        vision: Some(Vision::qwen()),
         ..qwen35()
     }
 }
