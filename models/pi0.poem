@@ -212,9 +212,13 @@ def pi0(c):
         parts = {"vision": "tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
-        # What a guest runs it by (`examples/robot-actions`): an action
-        # reads the whole chunk.
+        # Its prefix reads itself both ways, so one fire holds it: the
+        # `cameras` pictures the release reads and the task.
+        #
+        # `policy` is what a guest runs it by (`examples/robot-actions`): an
+        # action reads the whole chunk.
         meta = {
+            "fire_rows": c.cameras * (c.vision.image_size // c.vision.patch) * (c.vision.image_size // c.vision.patch) + c.task_tokens,
             "policy": {
                 "chunk": c.chunk_size,
                 "steps": c.steps,
@@ -243,6 +247,8 @@ SIZES = {
         state_dim = 32,
         chunk_size = 50,
         task_tokens = 48,
+        # A base camera and one on each wrist.
+        cameras = 3,
         steps = 10,
         min_period = 0.004,
         max_period = 4.0,
