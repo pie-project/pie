@@ -407,7 +407,11 @@ impl Attended {
         let asked = sampling
             .max_tokens
             .unwrap_or_else(|| self.meta.transcribe.cap.tokens(seconds, self.prompt.len()));
-        let context = Some(model::max_sequence_tokens() as usize).filter(|&c| c > 0);
+        // A lane holds the memory's rows before its tokens.
+        let rows = memory.len() / self.decoder.width().max(1) as usize;
+        let context = Some(model::max_sequence_tokens() as usize)
+            .filter(|&c| c > 0)
+            .map(|c| c.saturating_sub(rows));
         let most = most_tokens(
             asked,
             self.prompt.len(),
