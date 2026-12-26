@@ -19,6 +19,15 @@ SINGLE_FILE = struct(
     vae = "first_stage_model.",
 )
 
+# What a tune of another schedule states in its single file, a tensor named
+# for it (ComfyUI's `supported_models.SDXL.model_type` reads the same):
+# nothing else in the file tells it from SDXL Base, whose weights it holds.
+OTHER_SCHEDULES = [
+    ("v_pred", "predicts velocity"),
+    ("edm_vpred.sigma_max", "predicts velocity on an EDM schedule"),
+    ("edm_mean", "samples on Playground v2.5's EDM schedule"),
+]
+
 def checkpoints_of(c):
 
     def read_b(reads, proj, stem):
@@ -126,6 +135,9 @@ def checkpoints_of(c):
 
     def read_single_file(reads, m):
         at = SINGLE_FILE
+        for mark, what in OTHER_SCHEDULES:
+            if has(mark):
+                fail("this checkpoint states `{}`: it {}, and this program samples as SDXL Base does, predicting noise on its DDPM schedule; its pictures would be wrong".format(mark, what))
         read_unet(reads, m.unet, stability_names(at.unet, m.unet))
         if has_prefix(at.te1):
             read_clip(reads, m.te1, at.te1)

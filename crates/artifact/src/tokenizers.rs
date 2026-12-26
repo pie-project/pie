@@ -128,8 +128,18 @@ pub fn refuses(program: &poem::star::Program, weights: &Path) -> bool {
 /// checkpoint at `weights` holds.
 pub fn read(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Result<Tokenizer> {
     held(spec, candidates, weights)?.ok_or_else(|| {
+        let shipped: Vec<String> = shipped_dirs()
+            .map(|dir| dir.display().to_string())
+            .collect();
+        let looked = if !candidates.iter().any(|c| c.starts_with(tokenizer::SHIPPED)) {
+            String::new()
+        } else if shipped.is_empty() {
+            "; this pie has no importers, so it ships none".to_string()
+        } else {
+            format!("; pie ships none of them under {}", shipped.join(", "))
+        };
         anyhow!(
-            "the checkpoint at {} holds none of the tokenizer candidates {candidates:?}",
+            "the checkpoint at {} holds none of the tokenizer candidates {candidates:?}{looked}",
             weights.display()
         )
     })
@@ -174,8 +184,23 @@ fn find<'a>(candidates: &'a [String], weights: &Path) -> Result<Option<Place<'a>
         );
     }
     let dir = directory(weights);
+    // A pair the release holds one file of: no shipped file stands in for it.
+    let mut half: Option<(PathBuf, PathBuf)> = None;
     for text in candidates {
-        let place = match Candidate::parse(text)? {
+        let candidate = Candidate::parse(text)?;
+        if let (
+            Candidate::ShippedFile(_) | Candidate::ShippedVocabMerges { .. },
+            Some((has, lacks)),
+        ) = (&candidate, &half)
+        {
+            bail!(
+                "the release holds {} and not {}, which is read with it; pie's own \
+                 ({text:?}) is read for a release that holds neither",
+                has.display(),
+                lacks.display()
+            );
+        }
+        let place = match candidate {
             Candidate::File(relative) => {
                 let path = dir.join(relative);
                 path.is_file().then_some(Place::File(path))
@@ -186,8 +211,18 @@ fn find<'a>(candidates: &'a [String], weights: &Path) -> Result<Option<Place<'a>
             }
             Candidate::VocabMerges { vocab, merges } => {
                 let (vocab, merges) = (dir.join(vocab), dir.join(merges));
-                (vocab.is_file() && merges.is_file())
-                    .then_some(Place::VocabMerges { vocab, merges })
+                match (vocab.is_file(), merges.is_file()) {
+                    (true, true) => Some(Place::VocabMerges { vocab, merges }),
+                    (true, false) => {
+                        half.get_or_insert((vocab, merges));
+                        None
+                    }
+                    (false, true) => {
+                        half.get_or_insert((merges, vocab));
+                        None
+                    }
+                    (false, false) => None,
+                }
             }
             Candidate::CharMap { file, key } => {
                 let file = dir.join(file);
@@ -800,6 +835,7 @@ mod tests {
     fn a_release_of_weights_alone_reads_the_tokenizers_pie_ships() {
         // SDXL's single file holds no tokenizer. Its importer names CLIP's
         // vocabulary, shipped beside the importers, after the release's own.
+        let _catalog = crate::catalog::tests::catalog();
         let program = crate::catalog::open_spec("sdxl").unwrap_or_else(|e| panic!("{e}"));
         let dir = tempfile::tempdir().unwrap();
         let weights = dir.path().join("sdxl.safetensors");
@@ -814,18 +850,27 @@ mod tests {
         // they are CLIP's, and no shipped file stands in for one it cannot read.
         let clip = shipped_dirs().next().unwrap().join("clip");
         let own = dir.path().join("tokenizer");
-        std::fs::create_dir(&own).unwrap();
-        for file in ["vocab.json", "merges.txt"] {
-            std::fs::copy(clip.join(file), own.join(file)).unwrap();
+        for folder in ["tokenizer", "tokenizer_2"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+            for file in ["vocab.json", "merges.txt"] {
+                std::fs::copy(clip.join(file), dir.path().join(folder).join(file)).unwrap();
+            }
         }
         let held = stated(&program, None, &weights).unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(held.identity, shipped.identity);
-        std::fs::write(own.join("vocab.json"), b"{not json").unwrap();
-        let why = match stated(&program, None, &weights) {
-            Ok(_) => panic!("a vocabulary it cannot read starts"),
+        let refused = || match stated(&program, None, &weights) {
+            Ok(_) => panic!("a release's own vocabulary it cannot read starts"),
             Err(why) => format!("{why:#}"),
         };
-        assert!(why.contains(&own.display().to_string()), "{why}");
+        std::fs::write(own.join("vocab.json"), b"{not json").unwrap();
+        let unread = refused();
+        assert!(unread.contains(&own.display().to_string()), "{unread}");
+
+        // Nor for a pair it holds one file of.
+        std::fs::remove_file(own.join("merges.txt")).unwrap();
+        let half = refused();
+        assert!(half.contains("and not"), "{half}");
+        assert!(half.contains("merges.txt"), "{half}");
     }
 
     #[test]

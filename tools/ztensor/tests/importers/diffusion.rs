@@ -640,6 +640,18 @@ fn sdxl_single_file() {
     reads_spelled("sdxl.poem", &[], |params| sdxl_spelled(params, true));
 }
 
+/// A tune that predicts velocity holds SDXL Base's weights and says what it
+/// is by one more tensor, named for it: it is refused, not read as Base.
+#[test]
+#[should_panic(expected = "predicts velocity")]
+fn sdxl_single_file_of_another_schedule_is_refused() {
+    reads_spelled("sdxl.poem", &[], |params| {
+        let mut held = sdxl_spelled(params, true);
+        held.put_as("v_pred", &[0], "F32");
+        held
+    });
+}
+
 /// SDXL Base's release: a diffusers pipeline's components under their
 /// prefixes, or (`single_file`) the one file Stability's code writes.
 fn sdxl_spelled(params: &Params, single_file: bool) -> Tensors {

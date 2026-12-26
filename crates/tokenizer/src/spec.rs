@@ -313,7 +313,9 @@ impl<'a> Candidate<'a> {
             return Ok(Self::Shifted(Self::relative(file, text)?));
         }
         if let Some(files) = text.strip_prefix(SHIPPED) {
-            return match Self::parse(files)? {
+            let named = Self::parse(files)
+                .with_context(|| format!("the tokenizer candidate {text:?}, of what pie ships"))?;
+            return match named {
                 Self::File(file) => Ok(Self::ShippedFile(file)),
                 Self::VocabMerges { vocab, merges } => {
                     Ok(Self::ShippedVocabMerges { vocab, merges })

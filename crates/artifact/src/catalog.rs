@@ -580,12 +580,12 @@ pub fn clear_program() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Held by each test reading the process's catalog: one overlaying it
     /// ([`set_overlay_dir`]) would otherwise show the others its entries.
-    fn catalog() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn catalog() -> std::sync::MutexGuard<'static, ()> {
         static CATALOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
         CATALOG.lock().expect("the catalog lock is poisoned")
     }
