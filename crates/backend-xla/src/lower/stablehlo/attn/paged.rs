@@ -1884,8 +1884,10 @@ pub struct Paged<T, L = T> {
     /// The keys past its own a row that is not causal reads (`None`: every
     /// one its lane holds).
     pub ahead: Option<u32>,
-    /// Each row's last key where that lies past its own (`[rows]` i32), for a
-    /// causal call.
+    /// Each row's first key, where that lies past its window's (`[rows]` i32).
+    pub floor: Option<T>,
+    /// Each row's last key outright, behind its own or past it, -1 its own
+    /// (`[rows]` i32), for a causal call.
     pub ceiling: Option<T>,
     pub head_dim: u32,
     pub sm_scale: f32,
@@ -1901,9 +1903,10 @@ pub struct Paged<T, L = T> {
 
 impl<T, L> Paged<T, L> {
     /// The call, its rows reading past their own keys: `ahead` of them, or
-    /// each on to its `ceiling` (see the fields).
-    pub fn reading_to(mut self, ahead: Option<u32>, ceiling: Option<T>) -> Self {
+    /// each from its `floor` to its `ceiling` (see the fields).
+    pub fn reading(mut self, ahead: Option<u32>, floor: Option<T>, ceiling: Option<T>) -> Self {
         self.ahead = ahead;
+        self.floor = floor;
         self.ceiling = ceiling;
         self
     }
@@ -1914,7 +1917,7 @@ impl<T: Stored> Paged<T> {
     /// `read`, in the order it consumes them: the page tables, the row
     /// tables (the mask's only when masked), the query, the key and value
     /// planes, the relative bias, the selection, the lanes' lengths where a
-    /// row reads past its own key, the ceilings. A plane not read keeps its
+    /// row reads past its own key, the floors, the ceilings. A plane not read keeps its
     /// shape over the query's value, which [`attend`] never reads.
     pub fn try_map<O: Copy, E>(
         self,
@@ -1948,6 +1951,7 @@ impl<T: Stored> Paged<T> {
         } else {
             positions
         };
+        let floor = self.floor.map(&mut read).transpose()?;
         let ceiling = self.ceiling.map(&mut read).transpose()?;
         Ok((
             Paged {
@@ -1965,6 +1969,7 @@ impl<T: Stored> Paged<T> {
                 window: self.window,
                 causal: self.causal,
                 ahead: self.ahead,
+                floor,
                 ceiling,
                 head_dim: self.head_dim,
                 sm_scale: self.sm_scale,
@@ -2080,12 +2085,12 @@ pub fn attend_fresh(
             "a causal row states its last key by a ceiling, any other by the keys ahead of it",
         ));
     }
-    if (call.ahead.is_some() || call.ceiling.is_some())
+    if (call.ahead.is_some() || call.floor.is_some() || call.ceiling.is_some())
         && (call.selection.is_some() || call.rel.is_some())
     {
         return Err(refuse(
             op,
-            "a row that reads past its own key reads a selection of keys, or a relative bias",
+            "a row of a first or last key of its own reads a selection of keys, or a relative bias",
         ));
     }
     if let Some((sel, ratio, per_head)) = call.selection {
@@ -2188,9 +2193,16 @@ pub fn attend_fresh(
     } else {
         f.like_i(qpos, 0)
     };
+    let lo = match call.floor {
+        Some(first) => {
+            let first = read_rows_i32(f, op, first, rows)?;
+            f.max(lo, first)?
+        }
+        None => lo,
+    };
     // Causal end (exclusive); a non-causal row reads every key its lane
     // holds once the fire lands (the plan's `kv_len`), or `ahead` of them
-    // past its own, and a causal one with a ceiling on to that, neither past
+    // past its own, and a causal one with a ceiling to that, neither past
     // what its lane holds: the rows behind those are another's. A causal row whose
     // mask flag is 2 (a wide lane's stated mask) reads to the lane's
     // capacity, its plane bounding it at the lane's keys.
@@ -2206,7 +2218,8 @@ pub fn attend_fresh(
     let own_hi = match (held, call.ceiling, call.ahead) {
         (Some(held), Some(last), _) => {
             let last = read_rows_i32(f, op, last, rows)?;
-            let last = f.max(last, qpos)?;
+            let stated = cmp_i(f, Cmp::Ge, last, 0)?;
+            let last = f.select(stated, last, qpos)?;
             let end = with_i(f, last, 1, Func::add)?;
             f.min(end, held)?
         }
@@ -2572,6 +2585,7 @@ fn plain<T>(
         window,
         causal: true,
         ahead: None,
+        floor: None,
         ceiling: None,
         head_dim,
         sm_scale,

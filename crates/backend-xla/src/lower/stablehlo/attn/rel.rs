@@ -100,6 +100,7 @@ fn rel_call<T>(
         window,
         causal: true,
         ahead: None,
+        floor: None,
         ceiling: None,
         head_dim,
         sm_scale,

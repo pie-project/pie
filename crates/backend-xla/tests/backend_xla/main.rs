@@ -4,6 +4,7 @@ mod a_batched_decode_answers_what_each_lane_answers_alone;
 mod a_beam_step_matches_the_host_replay;
 mod a_binary_lowers_a_grouped_and_a_vector_operand;
 mod a_class_cuts_its_clips_by_its_own_token_patch;
+mod a_clip_is_read_out_of_its_decoder_s_kv;
 mod a_conv_with_its_own_taps_lowers;
 mod a_dilated_convolution_answers_the_host;
 mod a_group_first_run_over_another_stream_s_rows_reads_its_packed_rows;

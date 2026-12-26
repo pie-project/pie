@@ -31,6 +31,7 @@ fn call<T>(
         window,
         causal,
         ahead: None,
+        floor: None,
         ceiling: None,
         head_dim,
         sm_scale,
