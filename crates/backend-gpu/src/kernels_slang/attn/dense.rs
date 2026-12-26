@@ -1,11 +1,11 @@
 //! Dense attention over segments (`attn.dense`, `attn.ragged`) from
-//! `kernels/attn/dense.slang` and, for the common bf16 head widths of the
-//! ragged form, `kernels/attn/dense_tiled.slang`.
+//! `kernels/attn/dense.slang` and, at the common bf16 head widths,
+//! `kernels/attn/dense_tiled.slang`.
 
 use dtype::Dtype;
 
 use crate::kernels_slang::conv::row_grid;
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, nonzero, refuse, stated};
+use crate::kernels_slang::encode::{Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
 
@@ -67,20 +67,12 @@ pub fn bidirectional(
     debug_assert_eq!(v.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     nonzero(OP, "the head width this attention states", head_dim)?;
     super::pairs(OP, head_dim)?;
-    let at = stamp_for(OP, head_dim)?;
-    let entry = match q.dtype {
-        Dtype::Bf16 => [
-            "attn_dense_bf16_d_64",
-            "attn_dense_bf16_d_128",
-            "attn_dense_bf16_d_256",
-        ][at],
-        other => {
-            return Err(Error::DtypeUnsupported {
-                op: OP,
-                dtype: other,
-            });
-        }
-    };
+    if q.dtype != Dtype::Bf16 {
+        return Err(Error::DtypeUnsupported {
+            op: OP,
+            dtype: q.dtype,
+        });
+    }
     let num_q_heads = heads(OP, "query", q.width, head_dim)?;
     let num_kv_heads = heads(OP, "key", k.width, head_dim)?;
     if !num_q_heads.is_multiple_of(num_kv_heads) {
@@ -107,22 +99,53 @@ pub fn bidirectional(
         ));
     }
     let rows = nonzero(OP, "the patch rows this attention answers", q.rows)?;
-    ctx.fire(
-        Fire::at(DENSE, entry).apply(row_grid(num_q_heads * THREADS, rows, THREADS).0),
-        &[
-            q.arg(),
-            k.arg(),
-            v.arg(),
-            o.arg_mut(),
-            segments.arg(),
+    let args = |keys: &[ArgValue]| -> Result<Vec<ArgValue>, Error> {
+        let mut args = vec![q.arg(), k.arg(), v.arg(), o.arg_mut(), segments.arg()];
+        args.extend_from_slice(keys);
+        args.extend([
             stated(OP, images)?.arg(),
             stated(OP, num_q_heads)?.arg(),
             stated(OP, num_kv_heads)?.arg(),
             stated(OP, head_dim)?.arg(),
             sm_scale.arg(),
-            0u32.arg(),
+            u32::from(!keys.is_empty()).arg(),
             stated(OP, seg_base)?.arg(),
-        ],
+        ]);
+        Ok(args)
+    };
+    if let Some(entry) = tiled(head_dim) {
+        return ctx.fire(
+            Fire::at(DENSE_TILED, entry).apply(tiled_grid(num_q_heads, rows)),
+            &args(&[ctx.absent()?])?,
+        );
+    }
+    let entry = [
+        "attn_dense_bf16_d_64",
+        "attn_dense_bf16_d_128",
+        "attn_dense_bf16_d_256",
+    ][stamp_for(OP, head_dim)?];
+    ctx.fire(
+        Fire::at(DENSE, entry).apply(row_grid(num_q_heads * THREADS, rows, THREADS).0),
+        &args(&[])?,
+    )
+}
+
+/// The tiled kernel at a head width it is stamped for.
+fn tiled(head_dim: u32) -> Option<&'static str> {
+    Some(match head_dim {
+        64 => "attn_dense_tiled_ragged_bf16_d_64",
+        72 => "attn_dense_tiled_ragged_bf16_d_72",
+        80 => "attn_dense_tiled_ragged_bf16_d_80",
+        96 => "attn_dense_tiled_ragged_bf16_d_96",
+        128 => "attn_dense_tiled_ragged_bf16_d_128",
+        _ => return None,
+    })
+}
+
+fn tiled_grid(q_heads: u32, rows: u32) -> Grid {
+    Grid::of(
+        [q_heads * TILED_THREADS, rows.div_ceil(TILED_ROWS), 1],
+        [TILED_THREADS, 1, 1],
     )
 }
 
@@ -227,21 +250,18 @@ pub fn ragged(
     }
     let custom = matches!(mask, RaggedMask::Custom(_));
     let biased = matches!(mask, RaggedMask::Biased(_));
-    let (file, entry, grid) = match (q.dtype, head_dim) {
-        (Dtype::Bf16, 64 | 128) if !biased => (
-            DENSE_TILED,
-            match (head_dim, custom) {
-                (64, false) => "attn_dense_tiled_ragged_bf16_d_64",
-                (64, true) => "attn_dense_tiled_ragged_custom_bf16_d_64",
-                (_, false) => "attn_dense_tiled_ragged_bf16_d_128",
-                (_, true) => "attn_dense_tiled_ragged_custom_bf16_d_128",
-            },
-            Grid::of(
-                [q_heads * TILED_THREADS, rows.div_ceil(TILED_ROWS), 1],
-                [TILED_THREADS, 1, 1],
-            ),
-        ),
-        (dtype, _) => {
+    let tile = match (q.dtype, mask) {
+        (Dtype::Bf16, RaggedMask::Segments) => tiled(head_dim),
+        (Dtype::Bf16, RaggedMask::Custom(_)) => match head_dim {
+            64 => Some("attn_dense_tiled_ragged_custom_bf16_d_64"),
+            128 => Some("attn_dense_tiled_ragged_custom_bf16_d_128"),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (file, entry, grid) = match (tile, q.dtype) {
+        (Some(entry), _) => (DENSE_TILED, entry, tiled_grid(q_heads, rows)),
+        (None, dtype) => {
             let at = stamp_for(OP, head_dim)?;
             let entry = match (dtype, custom) {
                 (Dtype::Bf16, _) if biased => [
@@ -314,11 +334,9 @@ pub fn ragged(
         stated(OP, head_dim)?.arg(),
         sm_scale.arg(),
         u32::from(self_kv).arg(),
-    ]);
-    if file == DENSE {
         // (the query CSR counts `q`'s rows: the ragged binds them whole)
-        args.push(0u32.arg());
-    }
+        0u32.arg(),
+    ]);
     if let RaggedMask::Biased(bias) = mask {
         args.push(stated(OP, bias.max_len)?.arg());
         args.push(u32::from(bias.gate.is_some()).arg());
