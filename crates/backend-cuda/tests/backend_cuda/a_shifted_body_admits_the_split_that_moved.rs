@@ -153,6 +153,7 @@ fn windows(trace: &Trace, compiled: &CompiledModel, fire: &Composition) -> Windo
         &boundaries(fire),
         Copies::off(),
         test_slots(),
+        None,
     )
     .expect("every region seats a window")
 }

@@ -10,7 +10,7 @@
 //! disagree. Such a value is found at load ([`poem_ir::readout_rowed`]) and its handle is cut to the fire's readout rows
 //! (`Run::cut`): `k` of them for `TokensTimes(k)`.
 
-use poem_ir::{Def, Dim, Trace, Ty, ValueId};
+use poem_ir::{Def, Dim, Operands, Trace, Ty, ValueId};
 
 fn lead(trace: &Trace, v: ValueId) -> Option<Dim> {
     match &trace.values.get(v.0 as usize)?.ty {

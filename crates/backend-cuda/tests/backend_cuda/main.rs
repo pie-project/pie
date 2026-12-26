@@ -173,6 +173,9 @@ mod every_op_behind_another_classs_rows_answers_as_alone;
 mod every_suite_step_agrees_with_the_host_interpreter;
 mod masked_axis;
 mod no_shell_reads_the_environment;
+#[cfg(feature = "device")]
+#[path = "../../../backend-gpu/suite/paired.rs"]
+mod paired;
 mod relative_position_attention_answers_the_host_reference;
 mod routed_experts_stream;
 #[cfg(feature = "rocm")]
@@ -181,6 +184,3 @@ mod the_operators_fraction_sizes_the_pool;
 mod the_score_rows_are_the_oracles;
 mod two_lanes_rows_read_as_each_alone;
 mod two_voxel_classes_each_read_their_own_rows;
-#[cfg(feature = "device")]
-#[path = "../../../backend-gpu/suite/paired.rs"]
-mod paired;
