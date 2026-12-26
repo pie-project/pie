@@ -1,9 +1,9 @@
 //! An encoder-decoder's two calls: [`encode`] reads an encoder's rows out
 //! of a pass the caller builds (a picture's, a clip's, a text's), and
 //! [`Seated::decode`] writes over them, the rows seated once
-//! ([`Attending::seat`]) as the memory every fire of the decoder reads
-//! beside its own tokens (the stream `memory`, one attention group of two
-//! lanes), as the model states it.
+//! ([`Attending::seat`]) as the first rows of the decoder's own sequence:
+//! one pass of the stream `memory` appends their keys and values to its kv
+//! at slots `0..n`, and every token after (at `n` on) reads them there.
 
 use inferlet::eta::prelude::*;
 use inferlet::model;
@@ -35,6 +35,8 @@ pub struct Attending {
     /// The decoder keeps its rows (a kv cache): a fire carries only its new
     /// tokens. A decoder keeping none is fired over every token so far.
     keeps: bool,
+    /// The memory's lane binds ids (none it reads) where its class embeds.
+    memory_embeds: bool,
 }
 
 impl Attending {
@@ -48,14 +50,16 @@ impl Attending {
             .state;
         let input = lane
             .inputs
-            .into_iter()
-            .find(|i| i.axis == model::InputAxis::Row)
+            .iter()
+            .find(|&i| i.axis == model::InputAxis::Row)
+            .cloned()
             .ok_or("the decoder's memory lane takes no rows")?;
         Ok(Attending {
             reading: reading.to_string(),
             input: input.name,
             width: input.width,
             keeps,
+            memory_embeds: lane.embeds,
         })
     }
 
@@ -70,8 +74,8 @@ impl Attending {
     }
 
     /// The most tokens a decode that opens on `tokens` writes over a memory
-    /// of `rows` rows: each fire holds the whole memory beside its tokens,
-    /// every token so far where the decoder keeps no rows.
+    /// of `rows` rows: the memory's pass holds its rows, and the first fire
+    /// the tokens it opens on; past them a fire holds its new token alone.
     ///
     /// # Errors
     ///
@@ -82,7 +86,9 @@ impl Attending {
     }
 
     /// `rows`, row-major, seated as the memory of a decode of at most
-    /// `slots` tokens. The memory lane binds `filler` for ids it never reads.
+    /// `slots` tokens: the decoder's sequence holds them first. A decoder
+    /// keeping no rows (T5's) binds `filler` for the ids of the memory's
+    /// lane, which it never reads.
     pub fn seat(
         &self,
         rows: &[f32],
@@ -98,21 +104,15 @@ impl Attending {
             ));
         }
         let ws = WorkingSet::new();
-        ws.reserve(slots)
+        ws.reserve(count + slots)
             .map_err(|e| format!("reserve the decoder's slots: {e}"))?;
-        // The memory lane's set: its rows hold slots it never writes.
-        let beside = WorkingSet::new();
-        beside
-            .reserve(count)
-            .map_err(|e| format!("reserve the memory's slots: {e}"))?;
         Ok(Seated {
             at: Cell::new(0),
             fired: RefCell::new(Vec::new()),
             attending: self.clone(),
-            memory: Channel::from_shaped([count, self.width], rows),
+            memory: RefCell::new(Some(Channel::from_shaped([count, self.width], rows))),
             rows: count,
             ws,
-            beside,
             filler,
         })
     }
@@ -146,17 +146,18 @@ pub enum Pick<'a> {
     Banned(&'a mut dyn FnMut(&[u32], &mut [f32])),
 }
 
-/// A decode over seated memory: the decoder's working set and the memory's,
-/// and the slot its next token takes.
+/// A decode over seated memory: the decoder's working set, its memory's
+/// rows (held until the memory pass is fired, with the first fire), and the
+/// count of tokens it has fired.
 pub struct Seated {
     at: Cell<u32>,
-    /// Every token fired so far, where the decoder keeps no rows of them.
+    /// Every token fired so far, where the decoder keeps no rows (T5's,
+    /// until its decoder holds its memory as the others do).
     fired: RefCell<Vec<u32>>,
     attending: Attending,
-    memory: Channel,
+    memory: RefCell<Option<Channel>>,
     rows: u32,
     ws: WorkingSet,
-    beside: WorkingSet,
     filler: u32,
 }
 
@@ -223,7 +224,78 @@ impl Seated {
         Ok(out)
     }
 
-    /// One fire of the decoder over `tokens` at its next slots, beside the
+    /// A fire of a decoder keeping no rows (T5's, until its decoder holds
+    /// its memory as the others do): every token so far, beside the memory's
+    /// lane, one attention group of the two.
+    fn fire_whole(
+        &self,
+        tokens: &[u32],
+        readout: Readout,
+        pipe: &Pipeline,
+    ) -> std::result::Result<Channel, String> {
+        let history = {
+            let mut fired = self.fired.borrow_mut();
+            fired.extend_from_slice(tokens);
+            fired.clone()
+        };
+        let memory = self.memory.borrow();
+        let memory = memory.as_ref().ok_or("the decoder's memory is gone")?;
+        let rows = self.rows;
+        let pass = ForwardPass::new();
+        for (lane, stream) in [(0, "tokens"), (1, "memory")] {
+            pass.switch(lane, "reading", &self.attending.reading)?;
+            pass.switch(lane, "stream", stream)?;
+            pass.group(lane, 0)?;
+        }
+        let k = history.len() as u32;
+        let ids: Vec<i32> = history
+            .iter()
+            .map(|&t| t as i32)
+            .chain(std::iter::repeat_n(self.filler as i32, rows as usize))
+            .collect();
+        pass.embed(&Channel::from(ids), &Channel::from([0u32, k, k + rows]))?;
+        pass.input(1, &self.attending.input, memory)?;
+        pass.readout(&Channel::from([k - 1]))?;
+        let out = read_out(&pass, readout);
+        pass.submit(pipe)
+            .map_err(|e| format!("a decode fire: {e}"))?;
+        self.at.set(k);
+        Ok(out)
+    }
+
+    /// The memory pass: the memory's rows at the decoder's slots `0..n`,
+    /// their keys and values appended once to its kv, nothing read out.
+    fn fire_memory(&self, memory: &Channel, pipe: &Pipeline) -> std::result::Result<(), String> {
+        let n = self.rows;
+        let pass = ForwardPass::new();
+        pass.switch(0, "reading", &self.attending.reading)?;
+        pass.switch(0, "stream", "memory")?;
+        // Its rows are its input's: the ids it binds, where its class
+        // embeds, are none it reads.
+        if self.attending.memory_embeds {
+            pass.embed(
+                &Channel::from(vec![self.filler as i32; n as usize]),
+                &Channel::from([0u32, n]),
+            )?;
+        }
+        pass.input(0, &self.attending.input, memory)?;
+        let at = Channel::from_iter(0..n);
+        let kv_len = Channel::from([n]);
+        pass.state(
+            &[&self.ws],
+            StateGeometry {
+                positions: Some(&at),
+                slots: Some(&at),
+                kv_len: Some(&kv_len),
+                fold: Fold::Count(&kv_len),
+                ..StateGeometry::default()
+            },
+        )?;
+        pass.submit(pipe)
+            .map_err(|e| format!("the memory pass: {e}"))
+    }
+
+    /// One fire of the decoder over `tokens` at its next slots, past the
     /// memory: what `readout` reads of the last token's row.
     pub fn fire(
         &self,
@@ -234,87 +306,87 @@ impl Seated {
         if tokens.is_empty() {
             return Err("a decode fire of no tokens".to_string());
         }
-        // A decoder keeping no rows reads every token so far, from slot 0.
-        let history;
-        let (tokens, from) = if self.attending.keeps {
-            (tokens, self.at.get())
-        } else {
-            let mut fired = self.fired.borrow_mut();
-            fired.extend_from_slice(tokens);
-            history = fired.clone();
-            (history.as_slice(), 0)
-        };
-        let rows = self.rows;
-        let pass = ForwardPass::new();
-        for (lane, stream) in [(0, "tokens"), (1, "memory")] {
-            pass.switch(lane, "reading", &self.attending.reading)?;
-            pass.switch(lane, "stream", stream)?;
-            pass.group(lane, 0)?;
+        if !self.attending.keeps {
+            return self.fire_whole(tokens, readout, pipe);
         }
-        // The memory lane's rows are its input's: the ids it binds are none
-        // it reads.
+        let n = self.rows;
+        if let Some(memory) = self.memory.borrow_mut().take() {
+            self.fire_memory(&memory, pipe)?;
+        }
+        let from = self.at.get();
         let k = tokens.len() as u32;
-        let ids: Vec<i32> = tokens
-            .iter()
-            .map(|&t| t as i32)
-            .chain(std::iter::repeat_n(self.filler as i32, rows as usize))
-            .collect();
-        pass.embed(&Channel::from(ids), &Channel::from([0u32, k, k + rows]))?;
-        pass.input(1, &self.attending.input, &self.memory)?;
-        // The token lane's last row: the memory lane reads out nothing.
-        pass.readout(&Channel::from([k - 1]))?;
-        // The memory lane writes nothing: its rows at its own set's slots
-        // from 0.
         let to = from + k;
-        let at = Channel::from_iter((from..to).chain(0..rows));
-        let kv_len = Channel::from([to, rows]);
-        // The decoder's rows fold; the memory lane's stay unfrozen, its slots
-        // rewritten every fire.
-        let fold = Channel::from([to, 0u32]);
-        if self.attending.keeps {
-            pass.state(
-                &[&self.ws, &self.beside],
-                StateGeometry {
-                    positions: Some(&at),
-                    slots: Some(&at),
-                    kv_len: Some(&kv_len),
-                    fold: Fold::Count(&fold),
-                    ..StateGeometry::default()
-                },
-            )?;
-        }
-        let out = match readout {
-            Readout::Logits => {
-                let vocab = model::output_vocab_size();
-                let out = Channel::new([vocab], dtype::f32);
-                pass.epilogue(move || out.put(reshape(intrinsics::output(0, "logits"), [vocab])));
-                out
-            }
-            Readout::Argmax => {
-                let out = Channel::new([1], dtype::i32);
-                pass.epilogue(move || {
-                    out.put(reshape(reduce_argmax(intrinsics::output(0, "logits")), [1]))
-                });
-                out
-            }
-            Readout::Draw {
-                temperature,
-                seed,
-                draw,
-            } => {
-                let out = Channel::new([1], dtype::i32);
-                let rng = Channel::from([seed, draw]);
-                pass.epilogue(move || {
-                    let logits = intrinsics::output(0, "logits");
-                    out.put(reshape(gumbel_max(&logits / temperature, rng.take()), [1]))
-                });
-                out
-            }
-        };
+        let pass = ForwardPass::new();
+        pass.switch(0, "reading", &self.attending.reading)?;
+        pass.switch(0, "stream", "tokens")?;
+        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        pass.embed(&Channel::from(ids), &Channel::from([0u32, k]))?;
+        // Each token reads the tokens from slot `n` on, and the memory to its
+        // last row.
+        pass.input(
+            0,
+            "memory_rows",
+            &Channel::from_shaped([k, 1], vec![n as i32; k as usize]),
+        )?;
+        pass.input(
+            0,
+            "memory_last",
+            &Channel::from_shaped([k, 1], vec![n as i32 - 1; k as usize]),
+        )?;
+        pass.readout(&Channel::from([k - 1]))?;
+        // A token's position is its count, for the learned table; its slot is
+        // past the memory's.
+        let positions = Channel::from_iter(from..to);
+        let slots = Channel::from_iter(n + from..n + to);
+        let kv_len = Channel::from([n + to]);
+        let fold = Channel::from([n + to]);
+        pass.state(
+            &[&self.ws],
+            StateGeometry {
+                positions: Some(&positions),
+                slots: Some(&slots),
+                kv_len: Some(&kv_len),
+                fold: Fold::Count(&fold),
+                ..StateGeometry::default()
+            },
+        )?;
+        let out = read_out(&pass, readout);
         pass.submit(pipe)
             .map_err(|e| format!("a decode fire: {e}"))?;
         self.at.set(to);
         Ok(out)
+    }
+}
+
+/// What `readout` reads of lane 0's last row of `pass`, put in a channel.
+fn read_out(pass: &ForwardPass, readout: Readout) -> Channel {
+    match readout {
+        Readout::Logits => {
+            let vocab = model::output_vocab_size();
+            let out = Channel::new([vocab], dtype::f32);
+            pass.epilogue(move || out.put(reshape(intrinsics::output(0, "logits"), [vocab])));
+            out
+        }
+        Readout::Argmax => {
+            let out = Channel::new([1], dtype::i32);
+            pass.epilogue(move || {
+                out.put(reshape(reduce_argmax(intrinsics::output(0, "logits")), [1]))
+            });
+            out
+        }
+        Readout::Draw {
+            temperature,
+            seed,
+            draw,
+        } => {
+            let out = Channel::new([1], dtype::i32);
+            let rng = Channel::from([seed, draw]);
+            pass.epilogue(move || {
+                let logits = intrinsics::output(0, "logits");
+                out.put(reshape(gumbel_max(&logits / temperature, rng.take()), [1]))
+            });
+            out
+        }
     }
 }
 
@@ -326,14 +398,18 @@ fn room(
     most: usize,
     keeps: bool,
 ) -> std::result::Result<usize, String> {
-    if let Some(left) = most.checked_sub(rows + tokens) {
-        // The last token written is fired by none.
-        return Ok(if keeps { usize::MAX } else { left + 1 });
+    if !keeps {
+        // Every fire holds the memory beside every token so far; the last
+        // token written is fired by none.
+        if let Some(left) = most.checked_sub(rows + tokens) {
+            return Ok(left + 1);
+        }
+    } else if rows <= most && tokens <= most {
+        return Ok(usize::MAX);
     }
     Err(format!(
-        "[context_length_exceeded] the prompt is {rows} tokens, past the {} one fire of this \
-         engine holds beside the {tokens} the decoder opens on; send fewer tokens",
-        most.saturating_sub(tokens)
+        "[context_length_exceeded] the prompt is {rows} tokens, past the {most} one fire of \
+         this engine holds; send fewer tokens"
     ))
 }
 
@@ -354,12 +430,12 @@ mod tests {
 
     #[test]
     fn a_memory_past_what_one_fire_holds_is_refused_naming_the_most() {
-        assert_eq!(room(1024, 2, 1026, true), Ok(usize::MAX));
+        assert_eq!(room(1024, 2, 1024, true), Ok(usize::MAX));
         assert_eq!(room(1000, 1, 1024, false), Ok(24));
-        let why = room(1023, 2, 1024, true).unwrap_err();
+        let why = room(1025, 2, 1024, true).unwrap_err();
         assert!(why.starts_with("[context_length_exceeded] "), "{why}");
         assert!(
-            why.contains("1023") && why.contains("past the 1022"),
+            why.contains("1025") && why.contains("past the 1024"),
             "{why}"
         );
     }
