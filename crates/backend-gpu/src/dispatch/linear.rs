@@ -508,6 +508,8 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::Bool(false),
                         poem_ir::BoundAttr::F32(1.0),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                     ],
                 )? {
                     return Ok(());
@@ -542,6 +544,8 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::Bool(false),
                         poem_ir::BoundAttr::F32(1.0),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                     ],
                 )? {
                     return Ok(());
@@ -574,21 +578,21 @@ impl<B: GpuApi> Run<'_, B> {
                 groups,
                 ..
             } => {
-                if groups.is_none()
-                    && self.try_linear_primitive(
-                        "linear.moe_route",
-                        vec![Some(*logits), *bias, None, None, None],
-                        vec![Some(*routes), Some(*weights)],
-                        vec![
-                            poem_ir::BoundAttr::Str("sigmoid".into()),
-                            poem_ir::BoundAttr::U32(*experts),
-                            poem_ir::BoundAttr::U32(*top_k),
-                            poem_ir::BoundAttr::Bool(*renormalize),
-                            poem_ir::BoundAttr::F32(*scaling),
-                            poem_ir::BoundAttr::U32(0),
-                        ],
-                    )?
-                {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), *bias, None, None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("sigmoid".into()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(*renormalize),
+                        poem_ir::BoundAttr::F32(*scaling),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |groups| groups.count)),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
                     return Ok(());
                 }
                 match bias {
@@ -638,6 +642,8 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::Bool(false),
                         poem_ir::BoundAttr::F32(1.0),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                     ],
                 )? {
                     return Ok(());
@@ -670,21 +676,21 @@ impl<B: GpuApi> Run<'_, B> {
                 groups,
                 ..
             } => {
-                if groups.is_none()
-                    && self.try_linear_primitive(
-                        "linear.moe_route",
-                        vec![Some(*logits), Some(*bias), None, None, None],
-                        vec![Some(*routes), Some(*weights)],
-                        vec![
-                            poem_ir::BoundAttr::Str("sqrt_softplus".into()),
-                            poem_ir::BoundAttr::U32(*experts),
-                            poem_ir::BoundAttr::U32(*top_k),
-                            poem_ir::BoundAttr::Bool(*renormalize),
-                            poem_ir::BoundAttr::F32(*scaling),
-                            poem_ir::BoundAttr::U32(0),
-                        ],
-                    )?
-                {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), Some(*bias), None, None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("sqrt_softplus".into()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(*renormalize),
+                        poem_ir::BoundAttr::F32(*scaling),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |groups| groups.count)),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
                     return Ok(());
                 }
                 crate::kernels_slang::linear::moe::route::topk_sqrt_softplus(
@@ -729,6 +735,8 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::Bool(*renormalize),
                         poem_ir::BoundAttr::F32(*scaling),
                         poem_ir::BoundAttr::U32(*vocab),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                     ],
                 )? {
                     return Ok(());

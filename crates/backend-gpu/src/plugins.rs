@@ -1733,6 +1733,73 @@ mod tests {
         }
     }
 
+    /// A route picking from its best groups of experts, or taking sinks, is
+    /// declined by both catalogs, for the kernel that takes them to lay: a
+    /// launch of 0 groups would pick from every expert. So is a call that
+    /// does not state it has none.
+    #[test]
+    fn a_grouped_route_is_declined_by_the_catalogs() {
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        use poem_ir::{BoundAttr, Dtype};
+        for target in ["vulkan", "wgpu"] {
+            let packs = LoadedGpuPacks::builtin(target, 8, 16384);
+            let dev = DevSnapshot {
+                target: target.into(),
+                max_smem: 16384,
+                max_smem_optin: 16384,
+                max_storage_buffers: 8,
+                ..Default::default()
+            };
+            let spec = (packs.specs.iter())
+                .find(|spec| spec.symbol == "linear.moe_route")
+                .expect("the catalog routes");
+            let KernelImpl::PoemConfigure(configure) = &spec.impl_ else {
+                panic!("[{target}] a route is laid by its `configure`");
+            };
+            for (kind, bias) in [
+                ("sigmoid", true),
+                ("sigmoid", false),
+                ("sqrt_softplus", true),
+            ] {
+                let lays = |stated: &[(&str, u32)]| {
+                    let mut call = CallSnapshot {
+                        symbol: spec.symbol.clone(),
+                        bucket_rows: 16,
+                        ..Default::default()
+                    };
+                    let mut slots = vec![
+                        ("logits", Dtype::Bf16, 16, 64),
+                        ("routes", Dtype::I32, 16, 4),
+                        ("weights", Dtype::F32, 16, 4),
+                    ];
+                    slots.extend(bias.then_some(("bias", Dtype::F32, 1, 64)));
+                    for (slot, dtype, rows, cols) in slots {
+                        call.dtypes.insert(slot.into(), dtype);
+                        call.rows.insert(slot.into(), rows);
+                        call.cols.insert(slot.into(), cols);
+                    }
+                    (call.attrs).insert("score_kind".into(), BoundAttr::Str(kind.into()));
+                    for &(name, value) in [("experts", 64), ("top_k", 4)].iter().chain(stated) {
+                        call.attrs.insert(name.into(), BoundAttr::U32(value));
+                    }
+                    eval_configure_variants(configure, &call, &dev)
+                        .unwrap_or_else(|why| panic!("[{target}] `{kind}`: {why}"))
+                        .is_some()
+                };
+                assert!(lays(&[("groups", 0), ("sinks", 0)]), "[{target}] `{kind}`");
+                assert!(
+                    !lays(&[("groups", 8), ("sinks", 0)]),
+                    "[{target}] `{kind}`, grouped"
+                );
+                assert!(
+                    !lays(&[("groups", 0), ("sinks", 1)]),
+                    "[{target}] `{kind}`, a sink"
+                );
+                assert!(!lays(&[]), "[{target}] `{kind}`, neither stated");
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn every_vulkan_and_wgpu_poem_spec_matches_and_verifies_slang_abi() {
@@ -2301,6 +2368,8 @@ mod tests {
                         .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
                     c.attrs.insert("experts".into(), BoundAttr::U32(64));
                     c.attrs.insert("top_k".into(), BoundAttr::U32(4));
+                    c.attrs.insert("groups".into(), BoundAttr::U32(0));
+                    c.attrs.insert("sinks".into(), BoundAttr::U32(0));
                 }
                 "fused.lora_shrink_expand" => {
                     set_slot(&mut c, "x", Dtype::Bf16, 8, 256);
