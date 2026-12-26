@@ -330,18 +330,35 @@ impl<B: GpuApi> Run<'_, B> {
                 "fused.moe_bias_sum" => {
                     let bias = call.req_in(1);
                     let routes_t = self.tensor(call.req_in(2));
+                    // The sum is over a token's routes whole: one pass seats
+                    // the bias rows of every expert, or the load is refused.
+                    let pairs = routes_t.rows.saturating_mul(routes_t.width);
+                    if self.expert_passes(None, Some(bias), pairs) > 1 {
+                        return Err(crate::error::kernel(crate::kernels_slang::Error::Backend {
+                            op: "linear.moe_bias_sum",
+                            detail: "a layer's expert biases past one binding".into(),
+                        }));
+                    }
                     let r = match self
-                        .expert_table("linear.moe_bias_sum", None, Some(bias), routes_t)
+                        .expert_table(
+                            "linear.moe_bias_sum",
+                            None,
+                            Some(bias),
+                            routes_t,
+                            (pairs, 0),
+                        )
                         .map_err(crate::error::kernel)?
                     {
-                        Some(table) => crate::kernels_slang::linear::moe::combine::bias_sum_tabled(
-                            self.ctx,
-                            self.tensor(call.req_in(0)),
-                            &table,
-                            routes_t,
-                            self.tensor(call.req_in(3)),
-                            self.tensor(call.req_out(0)),
-                        ),
+                        Some((table, _)) => {
+                            crate::kernels_slang::linear::moe::combine::bias_sum_tabled(
+                                self.ctx,
+                                self.tensor(call.req_in(0)),
+                                &table,
+                                routes_t,
+                                self.tensor(call.req_in(3)),
+                                self.tensor(call.req_out(0)),
+                            )
+                        }
                         None => crate::kernels_slang::linear::moe::combine::bias_sum(
                             self.ctx,
                             self.tensor(call.req_in(0)),

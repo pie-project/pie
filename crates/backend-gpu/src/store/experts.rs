@@ -179,7 +179,10 @@ pub struct ExpertShape {
     pub per_chunk: u32,
     pub count: u32,
     pub floor: u32,
-    /// Experts one layer of a fire may stage at most.
+    /// The routes a fire of the load's most tokens names.
+    pub pairs: u32,
+    /// The seats of a layer's stage: the experts its widest fire names, or
+    /// what one binding holds of them ([`Part`]).
     pub seats: u32,
     pub name: String,
 }
@@ -193,6 +196,7 @@ impl ExpertShape {
         streamed: &[usize],
         first: u32,
         max_tokens: u32,
+        binding: u64,
     ) -> Result<Vec<ExpertShape>> {
         use poem_ir::residency::{Residency, residency};
         let classes = residency(trace);
@@ -259,7 +263,9 @@ impl ExpertShape {
                 atoms = atoms.saturating_add(experts);
             }
             let widest = layers.iter().map(|l| l.experts).max().unwrap_or(0);
-            let seats = widest.min(max_tokens.max(1).saturating_mul(top_k)).max(1);
+            let pairs = max_tokens.max(1).saturating_mul(top_k);
+            let bound = u32::try_from(binding / slot.bytes.max(1)).unwrap_or(u32::MAX);
+            let seats = widest.min(pairs).min(bound).max(1);
             let id = ShapeId(first + u32::try_from(shapes.len()).unwrap_or(u32::MAX));
             shapes.push(ExpertShape {
                 id,
@@ -269,6 +275,7 @@ impl ExpertShape {
                 per_chunk: u32::try_from(slot.per_chunk(recipe.chunk_bytes)).unwrap_or(u32::MAX),
                 count: atoms,
                 floor: u32::try_from(slot.floor).unwrap_or(u32::MAX),
+                pairs,
                 seats,
             });
         }
@@ -327,6 +334,9 @@ struct Cache<B: GpuApi> {
     /// The experts staged for the layer a fire reads now; none while every
     /// atom is resident.
     stage: Option<B::Buffer>,
+    /// A pass's routes ([`Part`]), where some fire names more experts than
+    /// the stage seats.
+    masked: Option<B::Buffer>,
     /// The set is the load's for life.
     held: bool,
     /// The bytes a pool unit of this shape counts: `gcd(chunk, slot)`.
@@ -389,8 +399,33 @@ impl<B: GpuApi> Cache<B> {
 }
 
 /// The routes a fire's layer read back and staged: `(routes handle, rows,
-/// width, cache, layer, region, run)`.
-pub type StageKey = (u32, u32, u32, usize, usize, u32, u32);
+/// width, cache, layer, region, run)`, and the op's first plane and the pass
+/// where it staged in parts.
+pub type StageKey = (u32, u32, u32, usize, usize, u32, u32, Option<(usize, u32)>);
+
+/// How an op stages experts its layer's stage does not hold at once: its own
+/// planes of them alone, the layer's other ops theirs, in passes of what the
+/// stage seats. Each pass runs the op over routes that name its experts and
+/// no others, so every route's row is written by one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Part {
+    /// The op's planes, by their place among the layer's.
+    planes: Vec<usize>,
+    /// Where they start in an atom, and the bytes to their end. A seat holds
+    /// those bytes, the first this far into the stage, so that a plane lies
+    /// as far past a seat's start as past an atom's.
+    from: u64,
+    bytes: u64,
+    seats: u32,
+    /// The experts the fire's routes may name.
+    named: u32,
+}
+
+impl Part {
+    fn passes(&self) -> u32 {
+        self.named.div_ceil(self.seats.max(1)).max(1)
+    }
+}
 
 /// A walk's expert stages: the layer staged last (once a layer of a fire),
 /// and, in order, each stage's host step, which a recorded fire's replay
@@ -409,6 +444,7 @@ pub struct Cut<B: GpuApi> {
     layer: usize,
     routes: Binding<B>,
     bytes: u64,
+    part: Option<(Part, u32)>,
 }
 
 /// The load's routed experts.
@@ -455,6 +491,16 @@ impl<B: GpuApi> ExpertCaches<B> {
                 )?,
                 staged,
                 stage: None,
+                masked: (shape.seats < shape.pairs
+                    && shape.layers.iter().any(|l| l.experts > shape.seats))
+                .then(|| {
+                    B::Buffer::host(
+                        device,
+                        u64::from(shape.pairs) * 4,
+                        crate::books::owners::WEIGHT_CACHE,
+                    )
+                })
+                .transpose()?,
                 held: false,
                 unit: crate::store::layout::gcd(chunk_bytes, shape.slot_bytes),
                 apart: shape.layers.iter().map(|_| Apart::None).collect(),
@@ -1066,13 +1112,55 @@ impl<B: GpuApi> ExpertCaches<B> {
         Ok((uses, held))
     }
 
+    /// How an op reading `planes` stages for a fire of `pairs` routes, where
+    /// the stage may not seat every expert they name.
+    fn part(&self, planes: [Option<usize>; 4], pairs: u32) -> Option<Part> {
+        let lead = planes.iter().flatten().next()?;
+        let &(c, l, _) = self.by_param.get(lead)?;
+        let cache = &self.caches[c];
+        let layer = &cache.shape.layers[l];
+        let named = layer.experts.min(pairs);
+        if named <= cache.shape.seats || !cache.stages(l) {
+            return None;
+        }
+        let held: Vec<usize> = planes
+            .iter()
+            .flatten()
+            .filter_map(|p| self.by_param.get(p).map(|&(_, _, k)| k))
+            .collect();
+        let from = held.iter().map(|&k| layer.planes[k].origin).min()?;
+        let end = held
+            .iter()
+            .map(|&k| layer.planes[k].origin + layer.planes[k].bytes)
+            .max()?;
+        let bytes = (end - from).next_multiple_of(4);
+        let seats = (cache.stage_bytes().saturating_sub(from)) / bytes.max(1);
+        Some(Part {
+            planes: held,
+            from,
+            bytes,
+            seats: u32::try_from(seats).unwrap_or(u32::MAX),
+            named,
+        })
+    }
+
+    /// The passes an op reading `planes` runs in for a fire of `pairs`
+    /// routes: one, but where its layer's stage may not seat every expert
+    /// they name.
+    #[must_use]
+    pub fn passes(&self, planes: [Option<usize>; 4], pairs: u32) -> u32 {
+        self.part(planes, pairs).map_or(1, |part| part.passes())
+    }
+
     /// The expert table a routed op reading `planes` (`[codes or the dense
     /// plane, scales, zero points, the expert bias]`, by param) through
     /// `routes` reads, the pool as `pool` binds it; `count`: its routes
     /// count uses (the layer's first bank). Where some routed expert is in
     /// no slot, the frame so far lands, the routes are read back and those
     /// experts are staged, once a layer of a fire (`key`, held in `read`).
-    /// `None` where the planes are not streamed.
+    /// `None` where the planes are not streamed. Pass `pass` of
+    /// [`Self::passes`] for a fire of `pairs` routes, with the routes it runs
+    /// over.
     #[allow(clippy::too_many_arguments)]
     pub fn table(
         &self,
@@ -1085,7 +1173,8 @@ impl<B: GpuApi> ExpertCaches<B> {
         read: &std::cell::RefCell<Staged<B>>,
         pool: crate::kernels_slang::Segments,
         stages: bool,
-    ) -> Result<Option<ExpertTable>> {
+        (pairs, pass): (u32, u32),
+    ) -> Result<Option<(ExpertTable, Tensor)>> {
         let Some(lead) = planes.iter().flatten().next() else {
             return Ok(None);
         };
@@ -1115,10 +1204,28 @@ impl<B: GpuApi> ExpertCaches<B> {
             origins[k] = u32::try_from(layer.planes[pk].origin / 4).unwrap_or(u32::MAX);
         }
         let count = planes[0].is_some() && planes[0] == Some(layer.planes[0].param);
+        let part = self.part(planes, pairs);
         if cache.stages(l) {
-            let key: StageKey = (routes.buf, routes.rows, routes.width, c, l, at.0, at.1);
+            let apart = part.as_ref().map(|_| (*lead, pass));
+            let key: StageKey = (
+                routes.buf,
+                routes.rows,
+                routes.width,
+                c,
+                l,
+                at.0,
+                at.1,
+                apart,
+            );
             if read.borrow().last != Some(key) {
-                let cut = self.stage(handles, host, host_planes, (c, l), routes, stages)?;
+                let cut = self.stage(
+                    handles,
+                    host,
+                    host_planes,
+                    (c, l),
+                    routes,
+                    (stages, part.clone().map(|part| (part, pass))),
+                )?;
                 let mut read = read.borrow_mut();
                 read.last = Some(key);
                 read.cuts.push(cut);
@@ -1154,11 +1261,22 @@ impl<B: GpuApi> ExpertCaches<B> {
             }
             _ => (pool, cache.unit),
         };
-        let seat = match &cache.apart[l] {
-            Apart::Host(_) => layer.atom_bytes(),
-            _ => cache.shape.slot_bytes,
+        let routes = match (&part, &cache.masked) {
+            (Some(_), Some(masked)) => {
+                let bytes = u64::from(routes.rows) * u64::from(routes.width) * 4;
+                Tensor {
+                    buf: handles.bind(masked, 0, bytes.max(4))?,
+                    ..routes
+                }
+            }
+            _ => routes,
         };
-        Ok(Some(ExpertTable {
+        let seat = match (&part, &cache.apart[l]) {
+            (Some(part), _) => part.bytes,
+            (None, Apart::Host(_)) => layer.atom_bytes(),
+            (None, _) => cache.shape.slot_bytes,
+        };
+        let table = ExpertTable {
             units: bind(&cache.units, atoms)?,
             staged: bind(&cache.staged, atoms)?,
             stage,
@@ -1169,7 +1287,8 @@ impl<B: GpuApi> ExpertCaches<B> {
             atom_first: layer.first,
             origins,
             count,
-        }))
+        };
+        Ok(Some((table, routes)))
     }
 
     /// Lands the frame so far, reads `routes` back and stages each expert
@@ -1182,7 +1301,7 @@ impl<B: GpuApi> ExpertCaches<B> {
         host_planes: &BTreeMap<usize, &HostPlane>,
         at: (usize, usize),
         routes: Tensor,
-        stages: bool,
+        (stages, part): (bool, Option<(Part, u32)>),
     ) -> Result<Cut<B>> {
         // A walk that runs nothing cuts the segment alone: neither waits for
         // the device nor stages, the step its replay repeats.
@@ -1201,6 +1320,7 @@ impl<B: GpuApi> ExpertCaches<B> {
             layer: at.1,
             routes: binding.clone(),
             bytes: u64::from(routes.rows) * u64::from(routes.width) * 4,
+            part,
         };
         // Where the step reads is the frame's as its commands are, so a
         // recording of it serves every fire that stages there; the bytes it
@@ -1209,7 +1329,8 @@ impl<B: GpuApi> ExpertCaches<B> {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             let buffer = crate::backend::Buffer::slab_id(binding.buffer());
-            (cut.cache, cut.layer, buffer, binding.offset()).hash(&mut h);
+            let part = cut.part.as_ref().map(|(part, pass)| (&part.planes, *pass));
+            (cut.cache, cut.layer, buffer, binding.offset(), part).hash(&mut h);
             h.finish()
         };
         B::with_frame(|frame| frame.note_stage(what));
@@ -1244,32 +1365,59 @@ impl<B: GpuApi> ExpertCaches<B> {
             what: "the stage of an expert shape not wholly resident".into(),
         })?;
         let raw = cut.routes.read(cut.bytes)?;
+        let named = |word: &[u8; 4]| {
+            u32::try_from(i32::from_le_bytes(*word))
+                .ok()
+                .filter(|&e| e < layer.experts)
+        };
+        let missed = |e: u32| cache.slots[(layer.first + e) as usize] == NOT_HELD;
         let mut seated: BTreeMap<u32, u32> = BTreeMap::new();
-        for word in raw.as_chunks::<4>().0 {
-            let e = i32::from_le_bytes(*word);
-            let Ok(e) = u32::try_from(e) else {
-                continue;
-            };
-            if e >= layer.experts || cache.slots[(layer.first + e) as usize] != NOT_HELD {
-                continue;
-            }
+        for e in raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter_map(named)
+            .filter(|&e| missed(e))
+        {
             let next = u32::try_from(seated.len()).unwrap_or(u32::MAX);
             seated.entry(e).or_insert(next);
         }
-        if seated.len() as u64 > u64::from(cache.shape.seats) {
+        let (seats, passes) = match &cut.part {
+            Some((part, _)) => (part.seats, part.passes()),
+            None => (cache.shape.seats, 1),
+        };
+        if seated.len() as u64 > u64::from(seats) * u64::from(passes) {
             return Err(Fault::Ceiling {
                 what: "experts one layer of a fire stages",
                 need: seated.len() as u64,
-                have: u64::from(cache.shape.seats),
+                have: u64::from(seats) * u64::from(passes),
             });
         }
         // Nothing missed: no kernel reads the stage, which stays as it was.
-        if seated.is_empty() {
+        if seated.is_empty() && cut.part.is_none() {
             return Ok(());
         }
-        let of: Vec<&Plane> = layer.planes.iter().collect();
+        if let (Some((_, pass)), Some(masked)) = (&cut.part, &cache.masked) {
+            // The first pass runs the experts a slot holds too.
+            let mine = |e: u32| seated.get(&e).map_or(0, |seat| seat / seats) == *pass;
+            let mut routes = raw.clone();
+            for word in routes.as_chunks_mut::<4>().0 {
+                if !named(word).is_some_and(mine) {
+                    *word = (-1i32).to_le_bytes();
+                }
+            }
+            masked.write_shared(0, &routes)?;
+            seated.retain(|_, seat| *seat / seats == *pass);
+            for seat in seated.values_mut() {
+                *seat %= seats;
+            }
+        }
+        let of: Vec<&Plane> = match &cut.part {
+            Some((part, _)) => part.planes.iter().map(|&k| &layer.planes[k]).collect(),
+            None => layer.planes.iter().collect(),
+        };
         let mut pieces = Vec::new();
-        for plane in &layer.planes {
+        for plane in &of {
             if let Some(plane) = host_planes.get(&plane.param) {
                 for &e in seated.keys() {
                     plane.locate(u64::from(e)..u64::from(e) + 1, &mut pieces)?;
@@ -1282,13 +1430,73 @@ impl<B: GpuApi> ExpertCaches<B> {
             entries[e as usize * 4..e as usize * 4 + 4].copy_from_slice(&seat.to_le_bytes());
         }
         let seated: Vec<(u32, u32)> = seated.into_iter().collect();
-        let atom = |e: u32, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>| {
-            Self::pieces(&of, 0, u64::from(e), host, host_planes, put)
+        // Where a seat lies in the stage, and the bytes of an atom it holds.
+        let (at, seat) = match &cut.part {
+            Some((part, _)) => (part.from, part.bytes),
+            None => (0, cache.shape.slot_bytes),
         };
-        Self::copy_seats(atom, 0, cache.shape.slot_bytes, &seated, stage, 1)?;
+        let atom = |e: u32, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>| {
+            Self::pieces(&of, at, u64::from(e), host, host_planes, put)
+        };
+        Self::copy_seats(atom, at, seat, &seated, stage, 1)?;
         cache
             .staged
             .write_shared(u64::from(layer.first) * 4, &entries)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExpertShape, streamed};
+    use poem::Platform;
+    use poem_compiler::{Budget, Budgets};
+
+    /// A fire stages each expert its routes name that no slot holds, a seat
+    /// each of one host buffer that every routed kernel binds whole. GLM-5.4
+    /// (256 experts a layer, 75 MB each) and dots3.note seated every expert of
+    /// their widest layer, 18 GiB and 11.25 GiB in one buffer, past what one
+    /// binding holds on any card: 4 GiB under Vulkan, 2 GiB under wgpu. A
+    /// layer's staged experts lie in one binding, by the sizes alone.
+    #[test]
+    fn a_layers_staged_experts_lie_in_one_binding() {
+        use poem::Dtype::{Bf16, U4g64};
+        for (spelling, weight) in [
+            ("glm5(size=v5p4)", Bf16),
+            ("dots3_note(size=prev)", Bf16),
+            ("deepseek3(size=v3)", U4g64),
+        ] {
+            let deploy = poem_compiler::catalog::one_rank(weight, Bf16);
+            for (platform, binding) in [(Platform::Vulkan, 4u64 << 30), (Platform::Wgpu, 2 << 30)] {
+                let name = format!("{spelling}-{deploy}");
+                let trace = poem_compiler::catalog::deployment(&name)
+                    .unwrap_or_else(|| panic!("`{name}` spells no deployment"))
+                    .trace(platform);
+                let budgets = Budgets::of(Budget::default());
+                let recipe = crate::chunks::recipe(&trace, &budgets, 16, 4096, binding, None)
+                    .unwrap_or_else(|why| panic!("{name}'s chunk recipe: {why}"));
+                let shapes = ExpertShape::of(
+                    &trace,
+                    &recipe,
+                    &streamed(&trace),
+                    crate::store::rows::WEIGHTS,
+                    budgets.tokens.max_tokens,
+                    binding,
+                )
+                .unwrap_or_else(|why| panic!("{name}'s expert shapes: {why}"));
+                assert!(!shapes.is_empty(), "{name} streams a routed bank");
+                for shape in &shapes {
+                    let stage = u64::from(shape.seats) * shape.slot_bytes;
+                    assert!(
+                        stage <= binding,
+                        "{name} on {platform:?}: `{}` stages {} seats of {} bytes, {stage} \
+                         bytes, past the {binding} one binding holds",
+                        shape.name,
+                        shape.seats,
+                        shape.slot_bytes
+                    );
+                }
+            }
+        }
     }
 }

@@ -231,3 +231,41 @@ fn experts_beside_the_pool_answer_as_staged_ones() {
         assert_eq!(spread.unkept_serving(), 0, "every prompt replayed");
     }
 }
+
+/// On a device that binds less than a layer's experts an op stages its own
+/// planes of them in passes: each prompt answers as an unbound load's, eager
+/// and recorded, one shape between two fires of another.
+#[test]
+fn experts_past_one_binding_stage_in_passes() {
+    use crate::model_logits::load;
+    const BINDING: u64 = 40 << 20;
+    let fixture = mini_moe();
+    let narrow = DeviceBoot {
+        max_buffer: Some(BINDING),
+        ..crate::gpu::device_boot()
+    };
+    let residency = engine::load::Residency::default();
+    let runahead = engine::runahead::Runahead::F1;
+    let (Some(mut eager), Some(mut passes)) = (
+        load(&fixture, CONTEXT),
+        load_on(&fixture, PAGE, CONTEXT, &narrow, residency, runahead),
+    ) else {
+        return;
+    };
+    let op = placed_experts(&passes).slot_bytes * 16 / 3;
+    assert!(op > BINDING, "an op's planes of a layer fit one binding");
+    for recorded in [false, true] {
+        if recorded {
+            passes
+                .record_bodies(None)
+                .expect("the load arms its bodies");
+            passes.serving = true;
+            // The eager fires before are no fire served.
+            passes.unkept_serving();
+        }
+        for rows in [9, 1, 40, 9, 1] {
+            answer_alike(&fixture, "in passes", rows, [&mut passes, &mut eager]);
+        }
+    }
+    assert_eq!(passes.unkept_serving(), 0, "every prompt replayed");
+}

@@ -807,16 +807,34 @@ impl<B: GpuApi> Run<'_, B> {
                 ..
             } => {
                 const OP: &str = "linear.indexed_matmul";
+                let pairs = self.route_pairs(*routes);
                 let routes = self.tensor(*routes);
-                match self.expert_table(OP, Some(*bank), None, routes)? {
-                    Some(table) => crate::kernels_slang::linear::moe::select::matmul_select_tabled(
+                for pass in 1..self.expert_passes(Some(*bank), None, pairs) {
+                    let Some((table, routes)) =
+                        self.expert_table(OP, Some(*bank), None, routes, (pairs, pass))?
+                    else {
+                        break;
+                    };
+                    select::matmul_select_tabled(
                         self.ctx,
                         self.tuning().routed_tier(self.tier()),
                         self.tensor(*x),
                         &table,
                         routes,
                         self.tensor(*y),
-                    ),
+                    )?;
+                }
+                match self.expert_table(OP, Some(*bank), None, routes, (pairs, 0))? {
+                    Some((table, routes)) => {
+                        crate::kernels_slang::linear::moe::select::matmul_select_tabled(
+                            self.ctx,
+                            self.tuning().routed_tier(self.tier()),
+                            self.tensor(*x),
+                            &table,
+                            routes,
+                            self.tensor(*y),
+                        )
+                    }
                     None => {
                         let bank_t = if self.is_adapter_bank(*bank) {
                             let t = self.tensor(*bank);
@@ -853,12 +871,19 @@ impl<B: GpuApi> Run<'_, B> {
             } if bias.is_some() != *quantized => {
                 const OP: &str = "linear.indexed_matmul";
                 let routed = self.tensor(*routes);
-                if let Some(table) = self.expert_table(OP, Some(*bank), *bias, routed)? {
+                let pairs = self.route_pairs(*routes);
+                let passes = self.expert_passes(Some(*bank), *bias, pairs);
+                for pass in 0..passes {
+                    let Some((table, routed)) =
+                        self.expert_table(OP, Some(*bank), *bias, routed, (pairs, pass))?
+                    else {
+                        break;
+                    };
                     let scheme = self.scheme(*bank);
                     let experts = self.experts(*routes);
                     let capacity = self.capacity(*y);
                     let (x, y) = (self.tensor(*x), self.tensor(*y));
-                    return self.routed(
+                    self.routed(
                         capacity,
                         y.rows,
                         experts,
@@ -875,6 +900,7 @@ impl<B: GpuApi> Run<'_, B> {
                                 scratch,
                                 y,
                                 batch,
+                                pass > 0,
                             )
                         },
                         || {
@@ -889,7 +915,10 @@ impl<B: GpuApi> Run<'_, B> {
                                 y,
                             )
                         },
-                    );
+                    )?;
+                    if pass + 1 == passes {
+                        return Ok(());
+                    }
                 }
                 let planes = self.planes(*bank);
                 let bias_plane = bias.map(|b| self.tensor(b));
@@ -1040,6 +1069,13 @@ impl<B: GpuApi> Run<'_, B> {
 }
 
 impl<B: GpuApi> Run<'_, B> {
+    /// The most pairs a fire of this walk's commands routes
+    /// ([`Self::tactic_rows`]).
+    fn route_pairs(&self, routes: poem_ir::ValueId) -> u32 {
+        self.tactic_rows(routes)
+            .saturating_mul(self.tensor(routes).width)
+    }
+
     /// A routed matmul of `pairs` pairs: `batched` over sorted expert tiles
     /// at the device's tile rows, sort width and tier where the load
     /// reserved the routed scratch and the shape serves it (it answers

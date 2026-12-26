@@ -2010,6 +2010,7 @@ impl<B: Serve> Shell<B> {
             &crate::store::experts::streamed(&boot.trace),
             crate::store::rows::WEIGHTS + u32::try_from(row_shapes.len()).unwrap_or(u32::MAX),
             boot.budget.max_tokens,
+            device.max_buffer(),
         )?;
         let streamed: Vec<usize> = row_shapes
             .iter()

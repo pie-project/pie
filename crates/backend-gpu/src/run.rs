@@ -1518,17 +1518,49 @@ impl<'c, B: GpuApi> Run<'c, B> {
         self
     }
 
+    /// The planes a routed op reading weight values `bank` and `bias` reads,
+    /// where the weight cache streams them.
+    fn expert_planes(
+        &self,
+        bank: Option<ValueId>,
+        bias: Option<ValueId>,
+    ) -> Option<[Option<usize>; 4]> {
+        let param = |v: Option<ValueId>| {
+            v.and_then(|v| match &self.values[v.0 as usize].def {
+                Def::Weight(w) => Some(*w as usize),
+                _ => None,
+            })
+        };
+        self.expert_caches?.planes_of(param(bank), param(bias))
+    }
+
+    /// The passes a routed op reading weight values `bank` and `bias` runs
+    /// in for a fire of `pairs` routes: more than one where the stage of
+    /// its layer does not seat every expert they may name.
+    #[must_use]
+    pub fn expert_passes(&self, bank: Option<ValueId>, bias: Option<ValueId>, pairs: u32) -> u32 {
+        match (self.expert_caches, self.expert_planes(bank, bias)) {
+            (Some(experts), Some(planes)) => experts.passes(planes, pairs),
+            _ => 1,
+        }
+    }
+
     /// The expert table a routed op reading weight values `bank` and
     /// `bias` through `routes` reads, where the weight cache streams them
-    /// (`op` names it in a fault).
+    /// (`op` names it in a fault), and the routes it runs over: pass `pass`
+    /// of [`Run::expert_passes`] for a fire of `pairs` routes.
     pub fn expert_table(
         &self,
         op: &'static str,
         bank: Option<ValueId>,
         bias: Option<ValueId>,
         routes: Tensor,
+        (pairs, pass): (u32, u32),
     ) -> Result<
-        Option<crate::kernels_slang::linear::moe::select::ExpertTable>,
+        Option<(
+            crate::kernels_slang::linear::moe::select::ExpertTable,
+            Tensor,
+        )>,
         crate::kernels_slang::Error,
     > {
         let (Some(experts), Some(pool), Some(host)) =
@@ -1536,13 +1568,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
         else {
             return Ok(None);
         };
-        let param = |v: Option<ValueId>| {
-            v.and_then(|v| match &self.values[v.0 as usize].def {
-                Def::Weight(w) => Some(*w as usize),
-                _ => None,
-            })
-        };
-        let Some(planes) = experts.planes_of(param(bank), param(bias)) else {
+        let Some(planes) = self.expert_planes(bank, bias) else {
             return Ok(None);
         };
         experts
@@ -1556,6 +1582,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 &self.staged_layer,
                 pool,
                 self.stages,
+                (pairs, pass),
             )
             .map_err(|why| crate::kernels_slang::Error::Backend {
                 op,

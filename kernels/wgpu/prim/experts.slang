@@ -33,7 +33,7 @@
     PIE_POOL_SEGMENTS(StructuredBuffer, uint, first_ + 4)
 
 // The buffer the current expert lies in (0..3 a segment, 4 the stage, 5
-// nowhere: reads land 0), and its slot's first word there.
+// nowhere), and its slot's first word there.
 static uint pie_xt_which;
 static uint pie_xt_base;
 
@@ -75,7 +75,9 @@ uint pie_xt_word(uint i) {
     if (pie_xt_which == 4u) {
         return pie_xt_stage[at];
     }
-    return 0u;
+    // Neither held nor staged: a fault of the host, which stages every
+    // expert a route names. NaN shows it in the rows, where zeros hid it.
+    return 0x7fc07fc0u;
 }
 
 // bf16 element `i` of the plane `origin` words into the current expert.
