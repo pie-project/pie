@@ -10,6 +10,7 @@
 //! too; one lane holding the rest otherwise). A padding lane reads and writes
 //! only the sink page and the sink slot.
 
+mod clips;
 mod evict;
 #[cfg(test)]
 mod readout_value;
@@ -906,7 +907,39 @@ impl Shell {
         let room = limit.map_or(u64::MAX, |limit| {
             limit.saturating_sub(weight_floor).saturating_sub(headroom) / 2
         });
+        let stated = budgets
+            .voxels
+            .as_ref()
+            .is_none_or(|ladder| ladder.max_voxels > 0);
         let mut budgets = poem_compiler::fit_voxels(&boot.trace, budgets, &profile, room);
+        // As many fires as can be outstanding: the frames in flight of at
+        // most `STEPS_MAX` fires each, and the one being written
+        // (`Runahead::staging_depth`, the staging ring's own count). A ring
+        // that deep never comes round to a plane a fire still outstanding
+        // holds; the device orders a plane's reuse after its last reader by
+        // the donation itself. (Four deep, a fire four back was still read
+        // when two frames were in flight across a compile stall.)
+        let frames_in_flight =
+            u8::try_from(boot.device.staging_slots.saturating_sub(1).max(1)).unwrap_or(u8::MAX);
+        let readout_depth = engine::runahead::Runahead::of(frames_in_flight).staging_depth();
+        if let Some(ladder) = budgets.voxels.take_if(|_| !stated) {
+            let at = Budgets {
+                voxels: Some(ladder.clone()),
+                ..budgets.clone()
+            };
+            let compiled = compile_axes(&boot.trace, &at, &profile)?;
+            let outputs = class_outputs(&boot, &compiled)?;
+            let feeds = poem_exec::feeds::Feeds::of(&boot.trace, &compiled);
+            let trace = &boot.trace;
+            budgets.voxels = Some(clips::held(
+                trace,
+                &compiled,
+                &feeds,
+                &outputs,
+                readout_depth,
+                ladder,
+            ));
+        }
         if boot.slots == 0 {
             boot.slots = match limit {
                 Some(_) => poem_compiler::fit_frame_slots(
@@ -1055,25 +1088,26 @@ impl Shell {
         // (`ReadoutFacts::store_rows`), and the runtime cuts a fire's
         // sequence lanes to them (a drafter's verify, up to
         // `readouts_per_lane` rows a lane, fires fewer lanes). A float
-        // output (a kv-less lane's rows, token-shaped) lands in a ring of
-        // the top row rung's rows. Nothing is laid per fire.
+        // output lands in a ring of the most rows its classes' fires hold of
+        // it, by its own axis: the top row rung's, or their voxels'
+        // (`clips::landed`). Nothing is laid per fire.
         let readout_cap =
             poem_exec::fire::rung_of(&budgets.tokens.buckets, budgets.tokens.max_lanes);
-        let readout_exports =
-            poem_exec::feeds::class_outputs(&boot.trace, &compiled, boot.context, boot.page_size)
-                .map_err(|why| Fault::Unbound { what: why })?;
+        let readout_exports = class_outputs(&boot, &compiled)?;
         let top_tokens = budgets.tokens.buckets.last().copied().unwrap_or(0);
-        let readout_specs = fixed_readouts(&boot.trace, &readout_exports, readout_cap, top_tokens);
-        // As many fires as can be outstanding: the frames in flight of at
-        // most `STEPS_MAX` fires each, and the one being written
-        // (`Runahead::staging_depth`, the staging ring's own count). A ring
-        // that deep never comes round to a plane a fire still outstanding
-        // holds; the device orders a plane's reuse after its last reader by
-        // the donation itself. (Four deep, a fire four back was still read
-        // when two frames were in flight across a compile stall.)
-        let frames_in_flight =
-            u8::try_from(boot.device.staging_slots.saturating_sub(1).max(1)).unwrap_or(u8::MAX);
-        let readout_depth = engine::runahead::Runahead::of(frames_in_flight).staging_depth();
+        let class_voxels: Vec<_> =
+            poem_exec::feeds::lane_classes(&boot.trace, &compiled, &readout_exports)
+                .classes
+                .iter()
+                .map(|class| class.voxel_rows)
+                .collect();
+        let readout_specs = fixed_readouts(
+            &boot.trace,
+            &readout_exports,
+            readout_cap,
+            top_tokens,
+            &class_voxels,
+        );
         let readout_bytes: u64 = readout_specs
             .iter()
             .map(|spec| readout_depth as u64 * u64::from(spec.rows) * u64::from(spec.width) * 4)
@@ -5601,14 +5635,23 @@ pub(crate) struct FixedReadout {
     pub width: u32,
 }
 
+/// Every output by the classes writing it (`poem_exec::feeds::class_outputs`).
+fn class_outputs(
+    boot: &Boot<'_>,
+    compiled: &CompiledModel,
+) -> Result<Vec<poem_exec::feeds::ClassOutput>> {
+    poem_exec::feeds::class_outputs(&boot.trace, compiled, boot.context, boot.page_size)
+        .map_err(|why| Fault::Unbound { what: why })
+}
+
 /// The rings a load lays: every output a fire returns as a plane (f32 or
 /// i32 on the device, no clips of its own), outputs of one value sharing a
 /// ring. A sequence readout's ring holds `cap` rows a layer (the rows a
 /// fire's sequence lanes read out, `ReadoutFacts::store_rows`). Past them,
 /// what makes a ring sizeable at load: an output whose row width is fixed by
 /// the model (token-shaped, whatever its class: a DiT's or encoder's
-/// outputs, a beam's device-read logits) gets a ring of `tokens` rows, the
-/// top row rung's, its bytes on the load line; an output whose row grows
+/// outputs, a beam's device-read logits) gets a ring of the most rows a fire
+/// holds of it (`clips::landed`), its bytes on the load line; an output whose row grows
 /// with the keys a row attends (`attn.scores`: layers x keys, written by
 /// `Attn::ScoreCapture`) is a program's term, cut by the guest cut, never a
 /// load's, and a fire reading one is refused by name until the scored
@@ -5618,6 +5661,7 @@ fn fixed_readouts(
     exports: &[poem_exec::feeds::ClassOutput],
     cap: u32,
     tokens: u32,
+    voxels: &[Option<u64>],
 ) -> Vec<FixedReadout> {
     // The values a score capture writes: rows as wide as the keys attended.
     let keyed: Vec<ValueId> = (trace.nodes.iter())
@@ -5635,7 +5679,11 @@ fn fixed_readouts(
         if !decl.readout && export.values.iter().any(|v| keyed.contains(v)) {
             continue;
         }
-        let cap = if decl.readout { cap } else { tokens };
+        let cap = if decl.readout {
+            cap
+        } else {
+            clips::landed(trace, export, voxels, tokens)
+        };
         if export.grid.is_some()
             || !matches!(decl.dtype, Dtype::Bf16 | Dtype::F32 | Dtype::I32)
             || cap == 0
