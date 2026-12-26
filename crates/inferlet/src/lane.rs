@@ -3,12 +3,71 @@
 //! token a marker encodes to, and where a causal prefill is cut into fires.
 
 use core::ops::Range;
+use std::collections::VecDeque;
 
 use eta_dsl::{IntoConst, Shape};
 
-use crate::eta::{Channel, ForwardPass, HeardRun, Pipeline, Run, dtype, intrinsics};
-use crate::model::{self, InputAxis, InputDecl, LaneDecl};
+use crate::eta::{
+    Channel, ForwardPass, HeardRun, Pipeline, Run, broadcast, dtype, gather, intrinsics, iota,
+    reshape,
+};
+use crate::frames::Frames;
+use crate::model::{self, ClipCut, ClipPiece, InputAxis, InputDecl, LaneDecl};
 use crate::{Context, Result};
+
+/// A clip of `extent` cells, a row a cell, along time, then height, then
+/// width.
+#[derive(Clone, Copy)]
+pub struct Clip<'a> {
+    pub rows: Held<'a>,
+    pub extent: [u32; 3],
+    /// The frames of its output not asked for: made before, of a clip this one
+    /// goes on from.
+    pub made: u32,
+}
+
+/// Where a clip's rows are.
+#[derive(Clone, Copy)]
+pub enum Held<'a> {
+    /// In a channel, from its row this on.
+    Channel(Channel, u32),
+    /// In a channel, each cell in the row said for it.
+    Rows(Channel, &'a [u32]),
+    /// With the guest.
+    Host(&'a [f32]),
+}
+
+impl Clip<'_> {
+    /// The whole clip in `channel`, from its row `first` on.
+    #[must_use]
+    pub fn whole(channel: Channel, first: u32, extent: [u32; 3]) -> Clip<'static> {
+        Clip {
+            rows: Held::Channel(channel, first),
+            extent,
+            made: 0,
+        }
+    }
+}
+
+/// What one pass made of an output: its cells `at..at + extent` of the whole
+/// clip's, a row a cell.
+pub struct Part {
+    pub at: [u32; 3],
+    pub extent: [u32; 3],
+    pub values: Vec<f32>,
+}
+
+/// A pass over a piece, on its way: what it reads out, frames of `frame`
+/// cells, and the channels that end with it.
+struct Flying {
+    piece: ClipPiece,
+    frame: [u32; 2],
+    out: Channel,
+    ends: Vec<Channel>,
+}
+
+/// The passes [`Lane::read`] has in flight at most.
+const AHEAD: usize = 2;
 
 /// A lane of reading `reading`, on `stream` where the reading has streams.
 #[derive(Clone)]
@@ -164,6 +223,199 @@ impl Lane {
         self.fire(&inputs, outputs, pipe).await
     }
 
+    /// How output `output` is made of a clip of `extent` cells on `input`,
+    /// from its frame `made` on ([`model::cut_clip`]): in one pass where a
+    /// fire holds it, else in the pieces that make the same. Refused where
+    /// neither can be.
+    pub fn cut(&self, input: &str, output: &str, extent: [u32; 3], made: u32) -> Result<ClipCut> {
+        let mut switches = vec![("reading".to_string(), self.reading.clone())];
+        switches.extend(self.stream.clone().map(|s| ("stream".to_string(), s)));
+        model::cut_clip(&switches, input, output, extent.into(), made)
+    }
+
+    /// Output `output` of `clip` on `input`, whatever the clip's size: read
+    /// in as many passes as [`Lane::cut`] says, each part handed to `each` as
+    /// it lands. The output's extent.
+    pub async fn read(
+        &self,
+        input: &str,
+        clip: Clip<'_>,
+        output: &str,
+        pipe: &Pipeline,
+        mut each: impl FnMut(Part) -> Result<()>,
+    ) -> Result<[u32; 3]> {
+        let cut = self.cut(input, output, clip.extent, clip.made)?;
+        let mut flying: VecDeque<Flying> = VecDeque::new();
+        for piece in &cut.pieces {
+            if flying.len() == AHEAD
+                && let Some(landing) = flying.pop_front()
+            {
+                each(landing.landed().await?)?;
+            }
+            flying.push_back(self.fire_piece(input, clip, output, piece, pipe)?);
+        }
+        for landing in flying {
+            each(landing.landed().await?)?;
+        }
+        Ok(cut.extent.into())
+    }
+
+    /// `clip`'s pixels, three values a cell in `-1..=1`, as frames: read as
+    /// [`Lane::read`] reads them.
+    pub async fn frames(
+        &self,
+        input: &str,
+        clip: Clip<'_>,
+        output: &str,
+        fps: f32,
+        pipe: &Pipeline,
+    ) -> Result<Frames> {
+        let cut = self.cut(input, output, clip.extent, clip.made)?;
+        let (count, height, width) = cut.extent;
+        if let [whole] = cut.pieces.as_slice() {
+            // (one pass: its pixels stay on the host's side)
+            let flying = self.fire_piece(input, clip, output, whole, pipe)?;
+            let frames = flying.out.take_frames(width, height, count, fps);
+            flying.end();
+            return frames;
+        }
+        let mut pixels = vec![0u8; (count * height * width) as usize * 3];
+        self.read(input, clip, output, pipe, |part| {
+            let [frames, h, w] = part.extent;
+            let row = w as usize * 3;
+            for (at, from) in (0..frames * h).zip(part.values.chunks_exact(row)) {
+                let (t, y) = (part.at[0] + at / h, part.at[1] + at % h);
+                let to = (((t * height + y) * width + part.at[2]) * 3) as usize;
+                for (pixel, value) in pixels[to..to + row].iter_mut().zip(from) {
+                    // (as a channel's own pixels are rounded: `take_frames`)
+                    *pixel = (((value + 1.0) * 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        Frames::from_rgb8(&pixels, width, height, count, fps)
+    }
+
+    /// A pass over `piece` of `clip`, reading out the frames it keeps, each
+    /// of the height and width it makes.
+    fn fire_piece(
+        &self,
+        input: &str,
+        clip: Clip<'_>,
+        output: &str,
+        piece: &ClipPiece,
+        pipe: &Pipeline,
+    ) -> Result<Flying> {
+        let [t, h, w]: [u32; 3] = piece.read.extent.into();
+        let made: [u32; 3] = self.cut(input, output, [t, h, w], 0)?.extent.into();
+        let (width, out_width) = (self.input(input)?.width, self.width(output)?);
+        let pass = self.pass()?;
+        let shape = [t, h, w, width];
+        let (part, rows) = match clip.rows {
+            Held::Host(all) => {
+                let cells: Vec<f32> = (rows_of(clip.extent, piece).into_iter())
+                    .flat_map(|row| &all[(row * width) as usize..((row + 1) * width) as usize])
+                    .copied()
+                    .collect();
+                let part = Channel::from_shaped(shape, cells);
+                pass.input(0, input, &part)?;
+                (part, None)
+            }
+            Held::Channel(from, _) | Held::Rows(from, _) => {
+                let part = Channel::new(shape, dtype::f32).queued();
+                pass.input(0, input, &part)?;
+                let held = from.shape().numel() as u32 / width;
+                let rows = rows_of(clip.extent, piece).into_iter();
+                let rows: Vec<u32> = match clip.rows {
+                    Held::Rows(_, at) => rows.map(|cell| at[cell as usize]).collect(),
+                    Held::Channel(_, first) => rows.map(|cell| first + cell).collect(),
+                    Held::Host(_) => rows.collect(),
+                };
+                // (the channel's own rows, in order: none to gather)
+                let rows = (!rows.iter().copied().eq(0..held)).then(|| Channel::from(rows));
+                pass.prologue(move || {
+                    let cells = reshape(from.read(), [held, width]);
+                    let cells = match rows {
+                        Some(rows) => gather(cells, rows.read()),
+                        None => cells,
+                    };
+                    part.put(reshape(cells, shape));
+                });
+                (part, rows)
+            }
+        };
+        let queued = !matches!(clip.rows, Held::Host(_));
+        let frame = made[1] * made[2];
+        let (skip, kept) = (piece.kept.start.0 * frame, piece.kept.extent.0 * frame);
+        let all = made[0] * frame;
+        let out = Channel::new([kept, out_width], dtype::f32);
+        let name = output.to_string();
+        let skip = (kept < all).then(|| Channel::from([skip]));
+        pass.epilogue(move || {
+            if queued {
+                part.take();
+            }
+            let read = intrinsics::output_rows(0, &name, all);
+            out.put(match skip {
+                Some(skip) => gather(read, iota(kept) + &broadcast(skip.read(), [kept])),
+                None => read,
+            });
+        });
+        pass.submit(pipe)
+            .with_context(|| format!("the `{}` fire", self.reading))?;
+        Ok(Flying {
+            piece: *piece,
+            frame: [made[1], made[2]],
+            out,
+            ends: [Some(part), Some(out), rows, skip]
+                .into_iter()
+                .flatten()
+                .collect(),
+        })
+    }
+
+    /// The first channel of `output`, a sound, of `rows`, a row a frame of
+    /// `input`, all but what their first `heard` frames made. Refused where
+    /// more frames would change what those made, which was played.
+    pub async fn sound(
+        &self,
+        input: &str,
+        rows: &[f32],
+        heard: u32,
+        output: &str,
+        pipe: &Pipeline,
+    ) -> Result<Vec<f32>> {
+        let frames = rows.len() as u32 / self.input(input)?.width;
+        let channels = self.width(output)? as usize;
+        let made = match heard {
+            0 => 0,
+            _ => {
+                let before = self.cut(input, output, [heard, 1, 1], 0)?;
+                if before.settled < before.extent.0 {
+                    return Err(format!(
+                        "the `{}` lane reads frames ahead of its own: the {heard} heard don't \
+                         make their sound as it will be",
+                        self.reading
+                    ));
+                }
+                before.extent.0
+            }
+        };
+        let clip = Clip {
+            rows: Held::Host(rows),
+            extent: [frames, 1, 1],
+            made,
+        };
+        let mut wave = Vec::new();
+        self.read(input, clip, output, pipe, |part| {
+            wave.extend(part.values.iter().step_by(channels));
+            Ok(())
+        })
+        .await?;
+        Ok(wave)
+    }
+
     /// The shape `frames` frames of input `name` (`len` values) are fired
     /// in: a voxel input's frames as voxels (`[frames, 1, 1, width]`), any
     /// other's as rows (`[frames, width]`).
@@ -189,6 +441,49 @@ impl Lane {
     }
 }
 
+/// The rows of a clip of `[_, height, width]` cells that `piece` is given.
+fn rows_of([_, height, width]: [u32; 3], piece: &ClipPiece) -> Vec<u32> {
+    let ([t, h, w], [nt, nh, nw]): ([u32; 3], [u32; 3]) =
+        (piece.read.start.into(), piece.read.extent.into());
+    (t..t + nt)
+        .flat_map(|t| (h..h + nh).map(move |h| (t * height + h) * width + w))
+        .flat_map(|row| row..row + nw)
+        .collect()
+}
+
+impl Flying {
+    /// The part it read out, once it lands.
+    async fn landed(self) -> Result<Part> {
+        let read = self.out.take_host::<Vec<f32>>().await?;
+        let part = Part {
+            at: self.piece.at.into(),
+            extent: self.piece.kept.extent.into(),
+            values: cropped(read, self.frame, &self.piece),
+        };
+        self.end();
+        Ok(part)
+    }
+
+    fn end(self) {
+        self.ends.into_iter().for_each(Channel::release);
+    }
+}
+
+/// `read`, frames of `height` by `width` cells, cropped to those `piece` keeps.
+fn cropped(read: Vec<f32>, [height, width]: [u32; 2], piece: &ClipPiece) -> Vec<f32> {
+    let ([_, top, left], [frames, h, w]): ([u32; 3], [u32; 3]) =
+        (piece.kept.start.into(), piece.kept.extent.into());
+    if [h, w] == [height, width] {
+        return read;
+    }
+    let cell = read.len() / (frames * height * width) as usize;
+    (0..frames)
+        .flat_map(|t| (top..top + h).map(move |y| (t * height + y) * width + left))
+        .flat_map(|at| &read[at as usize * cell..(at + w) as usize * cell])
+        .copied()
+        .collect()
+}
+
 /// The one token `text`, a marker, encodes to.
 pub fn one(text: &str) -> Result<u32> {
     match model::encode(text).as_slice() {
@@ -212,7 +507,7 @@ pub fn prefill_cuts(rows: u32, most: u32) -> Vec<Range<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::OutputDecl;
+    use crate::model::{Cells, OutputDecl};
     use crate::pie::inferlet::types::Dtype;
 
     fn lane() -> Lane {
@@ -274,6 +569,24 @@ mod tests {
         let dims = |name| lane.clip_shape(3, name, 12).map(|s| s.dims().to_vec());
         assert_eq!(dims("mel"), Ok(vec![3, 1, 1, 4]));
         assert_eq!(dims("x"), Ok(vec![3, 4]));
+    }
+
+    /// A piece is given its box of the clip and keeps its box of the frames it reads out.
+    #[test]
+    fn a_piece_reads_and_keeps_its_own_cells() {
+        let cells = |start, extent| Cells { start, extent };
+        let piece = ClipPiece {
+            read: cells((1, 0, 1), (2, 2, 2)),
+            kept: cells((3, 1, 0), (2, 1, 2)),
+            at: (4, 1, 1),
+        };
+        assert_eq!(rows_of([3, 2, 3], &piece), [7, 8, 10, 11, 13, 14, 16, 17]);
+        // Two frames of 2 by 3 cells, two values each.
+        let read: Vec<f32> = (0..24u8).map(f32::from).collect();
+        assert_eq!(
+            cropped(read, [2, 3], &piece),
+            [6.0, 7.0, 8.0, 9.0, 18.0, 19.0, 20.0, 21.0]
+        );
     }
 
     /// A prefill within one fire is one piece; a longer one is cut every

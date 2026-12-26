@@ -218,7 +218,7 @@ impl<'a> Talker<'a> {
         let mut kv = Kv::new(self.trunk.clone(), 0)?;
         let mut tower = Kv::new(self.rows.clone(), 0)?;
         let mut frames = Kv::new(Lane::of(CODEC[0])?, 0)?;
-        let mut hearing = Hearing::new(meta.pacing.context, meta.frame_samples)?;
+        let mut hearing = Hearing::new()?;
         let (last, ahead) = turn.split_last().ok_or("nothing to say")?;
         for (i, part) in ahead.chunks(HANDED).enumerate() {
             self.hand(&mut kv, &mut tower, part, (i * HANDED) as u32, &pipe)?;
@@ -413,7 +413,7 @@ mod tests {
     /// `models/fish_drama3.poem`'s meta.
     const DRAMA3: &str = r#"{
         "rate": 44100, "frame_samples": 2048,
-        "pacing": {"context": 10, "first": 12, "every": 24},
+        "pacing": {"first": 12, "every": 24},
         "turn": {"open": "<|im_start|>system\n", "close": "<|voice|>"},
         "speakers": {"tag": "<|speaker:{}|>", "count": 16}, "default_speaker": 0,
         "frame_token": 248099, "max_frames": 2048, "end": {"code": 248046},

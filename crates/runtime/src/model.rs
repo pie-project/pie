@@ -367,6 +367,9 @@ pub struct Lane {
     /// The least voxel rows a fire of some class it lands in carries; `None`
     /// where none reads voxels.
     pub voxel_rows: Option<u64>,
+    /// How far each of its voxel outputs reads, as every class it lands in
+    /// writing that output says it.
+    pub reaches: Vec<poem_ir::ClassReach>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -600,6 +603,12 @@ impl Model {
                 outputs.push(decl.clone());
             }
         }
+        let mut reaches: Vec<poem_ir::ClassReach> = Vec::new();
+        for said in landed.iter().flat_map(|class| &class.reaches) {
+            if !reaches.contains(said) {
+                reaches.push(said.clone());
+            }
+        }
         Ok(Lane {
             switches: switches.to_vec(),
             inputs,
@@ -609,7 +618,66 @@ impl Model {
             outputs,
             patch: landed.iter().find_map(|class| class.patch),
             voxel_rows: landed.iter().filter_map(|class| class.voxel_rows).min(),
+            reaches,
         })
+    }
+
+    /// The output `output` a clip of `extent` cells bound to `input` makes on
+    /// a lane of `switches`: its extent, how many of its frames stay as they
+    /// are where the clip goes on, and the passes that make those from `made`
+    /// on, as one of the whole clip does ([`poem_ir::reach::Reach::pieces`]), each within
+    /// what a fire of the lane carries and what the input is bound at most.
+    pub fn cut_clip(
+        &self,
+        switches: &[(String, String)],
+        input: &str,
+        output: &str,
+        extent: [u32; 3],
+        made: u32,
+    ) -> Result<([u32; 3], u32, Vec<poem_ir::reach::Piece>), String> {
+        use poem_ir::RowCount;
+        let lane = self.lane(switches)?;
+        let decl = |id: u32| &self.inputs[id as usize];
+        let id = (lane.inputs.iter().copied())
+            .find(|&id| decl(id).name == input)
+            .ok_or_else(|| format!("a lane of {switches:?} takes no input `{input}`"))?;
+        let mut said = (lane.reaches.iter())
+            .filter(|said| said.output == output && said.reach.input == id)
+            .map(|said| &said.reach);
+        let (Some(reach), None) = (said.next(), said.next()) else {
+            return Err(format!(
+                "a lane of {switches:?} makes no one `{output}` of the clip on `{input}`"
+            ));
+        };
+        let rows = decl(id).rows;
+        // (an input of a stated grid, or padded to a multiple, is bound whole)
+        let whole = decl(id).grid.is_some()
+            || matches!(
+                rows,
+                Some(
+                    RowCount::Exact(_)
+                        | RowCount::Multiple(_)
+                        | RowCount::MultipleUpTo { .. }
+                        | RowCount::PatchesPlus { .. }
+                )
+            );
+        let most = (lane.voxel_rows.into_iter())
+            .chain(rows.and_then(RowCount::refused_past).map(u64::from))
+            .min()
+            .filter(|_| !whole)
+            .unwrap_or(u64::MAX);
+        let pieces = reach.pieces(extent, made, most).map_err(|why| {
+            crate::planner::lead_code(
+                crate::planner::NEVER_FITS,
+                format!(
+                    "a clip of {extent:?} on `{input}` is past the {most} cells a fire here \
+                     carries, and can't be read in pieces: {why}"
+                ),
+            )
+        })?;
+        let out = reach.out(extent).zip(reach.settled(extent));
+        let (out, settled) = out.ok_or("its output has no extent")?;
+        Ok((out, settled, pieces))
     }
 
     /// What reading output `name` asks of a fire: the runtime switches every

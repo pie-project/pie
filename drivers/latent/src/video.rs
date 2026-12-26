@@ -63,6 +63,7 @@
 
 use compat::{ApiError, images};
 use inferlet::frames::{Encodes, Frames, ImageFormat, Pcm};
+use inferlet::lane::Lane;
 use inferlet::latent::prelude::*;
 use inferlet::model::InputAxis;
 use serde_json::{Map, Value};
@@ -676,13 +677,10 @@ pub fn decode_passes(
 /// How a clip's sound is decoded, as the model's latent states it
 /// (`latent.sound`): the sample of the denoiser's stream `stream` is fired
 /// through the reading `reading` (on that stream), which reads it out as
-/// `hop` rows of `output` a row of it, each `channels` samples, one a
-/// channel, at `rate` Hz; `fewer` rows less in all where its decoder makes
-/// them (a causal one's first latent row decodes to fewer samples than
-/// the rest), 0 where the meta states none. A stream of `tracks` channels
-/// (`latent.stream_channels`, by default one) holds a track's rows after
-/// another's, and `hop` and `fewer` count a track's: each track's latent
-/// row is a frame's (the decode reads `[rows / tracks, tracks, 1]`).
+/// rows of `output`, each `channels` samples, one a channel, at `rate` Hz.
+/// A stream of `tracks` channels (`latent.stream_channels`, by default one)
+/// holds a track's rows after another's: each track's latent row is a
+/// frame's (the decode reads `[rows / tracks, tracks, 1]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundDecode {
     pub stream: String,
@@ -690,8 +688,6 @@ pub struct SoundDecode {
     pub output: String,
     pub rate: u32,
     pub channels: u32,
-    pub hop: u32,
-    pub fewer: u32,
     pub tracks: u32,
 }
 
@@ -732,23 +728,8 @@ impl SoundDecode {
             output: text("output")?,
             rate: count("rate")?,
             channels: count("channels")?,
-            hop: count("hop")?,
-            fewer: match sound.get("fewer") {
-                None => 0,
-                Some(n) => (n.as_u64())
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| {
-                        format!("this model's `latent.sound` states `fewer` of {n}, not a count")
-                    })?,
-            },
             tracks,
         }))
-    }
-
-    /// The samples a channel its decode of `rows` latent rows reads out.
-    #[must_use]
-    pub fn samples(&self, rows: u32) -> u32 {
-        (rows * self.hop).saturating_sub(self.fewer)
     }
 
     /// A track's rows of the stream's `rows`, refused by name where its
@@ -807,57 +788,32 @@ fn sound_stream(
     Ok(at)
 }
 
-/// The sound sample `x` (`rows` rows of `width`) decoded as `sound` states,
-/// its samples read back: a pass on its reading's lane of its stream,
-/// state bound where that lane declares it.
+/// The sound sample `x` (`rows` rows) decoded as `sound` states, its samples
+/// read back: its rows a clip of as many frames, each track's row of a frame
+/// beside the others'.
 async fn decoded_sound(
     pipe: &Pipeline,
     sound: &SoundDecode,
     input: &str,
     x: Channel,
-    (rows, width): (u32, u32),
+    rows: u32,
 ) -> std::result::Result<Pcm, Failed> {
-    let decl = lane(&sound.reading, &sound.stream)?;
-    let pass = ForwardPass::new();
-    on(&pass, 0, &sound.reading, &sound.stream)?;
-    let ws = WorkingSet::new();
-    if decl.state {
-        pass.state(&[&ws], StateGeometry::default())?;
-    }
-    // (a decode of convolutions reads its rows as a clip of as many frames,
-    // each track's row of a frame beside the others')
-    let voxels = (decl.inputs.iter()).any(|i| i.name == input && i.axis == InputAxis::Voxel);
-    let (frames, tracks) = (sound.track_rows(rows)?, sound.tracks);
-    let latent = if voxels {
-        Channel::new([frames, tracks, 1, width], dtype::f32)
-    } else {
-        Channel::new([rows, width], dtype::f32)
-    }
-    .queued();
-    pass.input(0, input, &latent)?;
-    pass.prologue(move || {
-        let mut read = x.read();
-        if tracks > 1 {
-            read = gather(
-                reshape(read, [rows, width]),
-                by_frame(iota(rows), (frames, tracks)),
-            );
-        }
-        latent.put(if voxels {
-            reshape(read, [frames, tracks, 1, width])
-        } else {
-            reshape(read, [rows, width])
-        });
-    });
-    let out = sound.samples(frames);
-    let wave = Channel::new([out, sound.channels], dtype::f32);
-    let output = sound.output.clone();
-    pass.epilogue(move || {
-        latent.take();
-        wave.put(intrinsics::output_rows(0, &output, out));
-    });
-    pass.submit(pipe)?;
-    let samples: Vec<f32> = wave.take_host().await?;
+    let frames = sound.track_rows(rows)?;
+    let at: Vec<u32> = (0..rows)
+        .map(|r| by_frame(r, (frames, sound.tracks)))
+        .collect();
+    let clip = inferlet::lane::Clip {
+        rows: inferlet::lane::Held::Rows(x, &at),
+        extent: [frames, sound.tracks, 1],
+        made: 0,
+    };
+    let mut samples = Vec::new();
+    Lane::on(&sound.reading, Some(&sound.stream))?
+        .read(input, clip, &sound.output, pipe, |part| {
+            samples.extend(part.values);
+            Ok(())
+        })
+        .await?;
     Ok(Pcm::from_f32(&samples, sound.rate, sound.channels)?)
 }
 
@@ -1243,7 +1199,7 @@ pub async fn generate(
     // So is a sound longer than its decode reads, where the reply carries it.
     let sound_lane = match SoundDecode::of(&inferlet::model::meta_value()?)? {
         Some(stated) if req.reply == Reply::Mp4 => {
-            let decode = lane(&stated.reading, &stated.stream)?;
+            let decode = Lane::on(&stated.reading, Some(&stated.stream))?;
             Some((stated, decode))
         }
         _ => None,
@@ -1254,10 +1210,14 @@ pub async fn generate(
         };
         samples_rows_refusal("denoise", sampled(), (frames, fps)).or_else(|| {
             let (stated, decode) = sound_lane.as_ref()?;
-            let sound = sampled()
-                .filter(|(name, ..)| *name == stated.stream)
-                .map(|(name, sample, _)| (name, sample, decode));
-            samples_rows_refusal(&stated.reading, sound, (frames, fps))
+            let (_, sample, _) = sampled().find(|(name, ..)| *name == stated.stream)?;
+            let rows = sample.shape.rows_and_width().0;
+            let clip = [rows / stated.tracks, stated.tracks, 1];
+            let refused = decode.cut(&sample.input, &stated.output, clip, 0).err()?;
+            Some(invalid(
+                refused.trim_start_matches("[never_fits] "),
+                "frames",
+            ))
         })
     };
     if named && let Some(refused) = beside_refusal(&streams, frames) {
@@ -1399,8 +1359,18 @@ pub async fn generate(
             .max()
             .unwrap_or(1),
     };
-    let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| {
-        crate::decode_refusal(tiling, one_fire, widest_pass(l, f), w * h)
+    // A decoder without state, tiles or runs of its release's is read as its
+    // program allows: whole, or in the pieces that make the same.
+    let decoder = Lane::on("vae.decode", Some(&streams[clip_at].name))?;
+    let plain = !vae.state
+        && tiling.is_none()
+        && clip_tiling.is_none()
+        && least == 0
+        && stated_decode_streams()?.is_empty();
+    let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| match plain {
+        true => (decoder.cut("latents", "pixels", [l, h, w], 0).err())
+            .map(|why| invalid(why.trim_start_matches("[never_fits] "), "size")),
+        false => crate::decode_refusal(tiling, one_fire, widest_pass(l, f), w * h),
     };
     let check = |k: u32, (w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
         if let Some(refused) = unseated(grid.at(k), (w, h)) {
@@ -1504,8 +1474,8 @@ pub async fn generate(
         Some((stated, at)) => {
             let sample = streams[at].sample.as_ref().ok_or("the sound's sample")?;
             let x = denoised.samples[0][at].ok_or("the sound's stream holds no sample")?;
-            let shape = sample.shape.rows_and_width();
-            Some(decoded_sound(&pipe, &stated, &sample.input, x, shape).await?)
+            let (rows, _) = sample.shape.rows_and_width();
+            Some(decoded_sound(&pipe, &stated, &sample.input, x, rows).await?)
         }
         None => None,
     };
@@ -1513,6 +1483,19 @@ pub async fn generate(
     // The clip decoded as its VAE reads it (`decode_passes`).
     let clip = &streams[clip_at];
     let x = denoised.samples[0][clip_at].ok_or("the clip's stream holds no sample")?;
+    if plain {
+        let clip = inferlet::lane::Clip::whole(x, 0, [lt, lh, lw]);
+        let frames = decoder
+            .frames("latents", clip, "pixels", fps, &pipe)
+            .await?;
+        pipe.close();
+        return Ok(Clip {
+            frames,
+            sound,
+            smaller,
+            reply: req.reply,
+        });
+    }
     let c = clip
         .sample
         .as_ref()
@@ -1939,7 +1922,7 @@ mod tests {
         assert_eq!(SoundDecode::of(&json!({"latent": {}})), Ok(None));
         let stated = json!({"latent": {"sound": {
             "stream": "audio", "reading": "audio.decode", "output": "audio",
-            "rate": 24000, "channels": 2, "hop": 960,
+            "rate": 24000, "channels": 2,
         }}});
         assert_eq!(
             SoundDecode::of(&stated),
@@ -1949,28 +1932,10 @@ mod tests {
                 output: "audio".into(),
                 rate: 24000,
                 channels: 2,
-                hop: 960,
-                fewer: 0,
                 tracks: 1,
             }))
         );
-        // LTX-2's causal decoder: `4 L - 3` mel frames of 480 samples at
-        // 48 kHz, 1920 a latent row and 1440 fewer in all.
-        let mut causal = stated.clone();
-        causal["latent"]["sound"]["hop"] = json!(1920);
-        causal["latent"]["sound"]["fewer"] = json!(1440);
-        let causal = SoundDecode::of(&causal).unwrap().unwrap();
-        assert_eq!((causal.fewer, causal.samples(9)), (1440, 480 * (4 * 9 - 3)));
-        assert_eq!(
-            SoundDecode::of(&stated).unwrap().unwrap().samples(9),
-            9 * 960
-        );
-        for (key, bad) in [
-            ("reading", json!(null)),
-            ("rate", json!(0)),
-            ("hop", json!("x")),
-            ("fewer", json!(-1)),
-        ] {
+        for (key, bad) in [("reading", json!(null)), ("rate", json!(0))] {
             let mut meta = stated.clone();
             meta["latent"]["sound"][key] = bad;
             let why = SoundDecode::of(&meta).unwrap_err();
@@ -1980,8 +1945,8 @@ mod tests {
 
     /// A sound of a stream of several tracks (MiniMax H3's stereo: 40
     /// rows a second a track, the left's then the right's, each decoded
-    /// alone) is decoded a frame of its tracks a latent row: its samples
-    /// a track's rows' hops, each frame's rows the left's then the right's,
+    /// alone) is decoded a frame of its tracks a latent row: each frame's
+    /// rows the left's then the right's,
     /// never a track's row beside its own next; its rows refused by name
     /// where its tracks don't share them. A stream of one track (LTX-2's)
     /// reads as it did.
@@ -1992,7 +1957,7 @@ mod tests {
                 "stream_channels": channels,
                 "sound": {
                     "stream": "audio", "reading": "sound.decode", "output": "wave",
-                    "rate": 32000, "channels": 2, "hop": 800,
+                    "rate": 32000, "channels": 2,
                 },
             }})
         };
@@ -2001,7 +1966,6 @@ mod tests {
             .unwrap();
         assert_eq!(stereo.tracks, 2);
         assert_eq!(stereo.track_rows(80), Ok(40));
-        assert_eq!(stereo.samples(stereo.track_rows(80).unwrap()), 32000);
         let why = stereo.track_rows(81).unwrap_err();
         assert!(why.contains("`audio`") && why.contains("81"), "{why}");
         // Frame `t` reads the left's row `t`, then the right's (row

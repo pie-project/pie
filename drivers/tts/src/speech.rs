@@ -32,14 +32,11 @@ pub struct Codec {
     pub think_eos: u32,
 }
 
-/// How a stream is cut into pieces, in frames: the frames already decoded a
-/// decode reads ahead of its new ones (the decoder's causal reach), a
-/// stream's first piece, and every piece after it (shorter pieces spend more
+/// How a stream is cut into pieces, in frames: a stream's first piece, and every piece after it (shorter pieces spend more
 /// on the frames they decode again than the audio they add). The last piece
 /// is what is left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct Pacing {
-    pub context: usize,
     pub first: usize,
     pub every: usize,
 }
@@ -242,8 +239,7 @@ impl Books {
 }
 
 /// The codec turning frames into audio as they come: each frame's latent and
-/// prenet row once, then the decoder over the frames not yet heard behind
-/// `context` already decoded.
+/// prenet row once, then the decoder over the frames not yet heard.
 struct Voice {
     books: Books,
     quantize: Lane,
@@ -253,13 +249,13 @@ struct Voice {
 }
 
 impl Voice {
-    fn new(books: Books, context: usize, frame_samples: u32) -> Result<Voice> {
+    fn new(books: Books) -> Result<Voice> {
         Ok(Voice {
             books,
             quantize: Lane::of("codec.quantize")?,
             prenet: Kv::new(Lane::of("codec.prenet")?, 0)?,
             latents: Vec::new(),
-            hearing: Hearing::new(context, frame_samples)?,
+            hearing: Hearing::new()?,
         })
     }
 
@@ -598,7 +594,6 @@ pub struct Talker {
     codec: Codec,
     pacing: Pacing,
     rate: u32,
-    frame_samples: u32,
 }
 
 impl Talker {
@@ -659,7 +654,7 @@ impl Talker {
                 ));
             }
         }
-        Voice::new(books, meta.pacing.context, meta.frame_samples)?;
+        Voice::new(books)?;
         let p = &meta.prompt;
         Ok(Talker {
             talker,
@@ -670,7 +665,6 @@ impl Talker {
             codec: c,
             pacing: meta.pacing,
             rate: meta.rate,
-            frame_samples: meta.frame_samples,
         })
     }
 
@@ -764,7 +758,7 @@ impl Talker {
 
         let n = tokens.len() as u32;
         let mut talk = Kv::new(self.talker.clone(), n)?;
-        let mut voice = Voice::new(g, self.pacing.context, self.frame_samples)?;
+        let mut voice = Voice::new(g)?;
         // The seeds of the device's draws.
         let mut sampler = Rng::new(speech.seed);
         // Each frame's codes, one after another.
@@ -904,7 +898,7 @@ pub(crate) mod tests {
             "think_bos": 2156, "think_eos": 2157},
         "rate": 24000,
         "frame_samples": 1920,
-        "pacing": {"context": 10, "first": 18, "every": 20},
+        "pacing": {"first": 18, "every": 20},
         "speakers": {
             "serena": {"id": 3066}, "vivian": {"id": 3065}, "uncle_fu": {"id": 3010},
             "ryan": {"id": 3061}, "aiden": {"id": 2861}, "ono_anna": {"id": 2873},
@@ -954,7 +948,6 @@ pub(crate) mod tests {
     #[test]
     fn a_clip_is_cut_the_same_however_fast_its_frames_come() {
         let pacing = Pacing {
-            context: 10,
             first: 18,
             every: 20,
         };

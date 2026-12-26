@@ -682,6 +682,10 @@ pub fn lane_classes(
     let voxel_rows =
         poem_compiler::arena::voxel_ceilings(&compiled.voxel_growth, &voxels, compiled.max_voxels);
     let table = &compiled.classes;
+    let reaches = match outputs.is_empty() {
+        true => Vec::new(),
+        false => poem_compiler::reach::reaches(trace),
+    };
     LaneClasses {
         mask: table.mask,
         classes: table
@@ -721,6 +725,21 @@ pub fn lane_classes(
                         positions: (positions(class).into_iter()).chain(most).min(),
                     })
                 },
+                reaches: (outputs.iter())
+                    .filter(|out| out.classes.contains(class))
+                    .flat_map(|out| {
+                        let mine = |reach: &&poem_ir::reach::Reach| {
+                            out.values == [trace.outputs[reach.output as usize].value]
+                        };
+                        reaches
+                            .iter()
+                            .filter(mine)
+                            .map(|reach| poem_ir::ClassReach {
+                                output: out.decl.name.clone(),
+                                reach: reach.clone(),
+                            })
+                    })
+                    .collect(),
             })
             .collect(),
     }
