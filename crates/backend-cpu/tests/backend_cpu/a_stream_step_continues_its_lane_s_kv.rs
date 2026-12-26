@@ -6,6 +6,7 @@
 use backend_cpu::Forward;
 use backend_cpu::forward::{Output, StreamLane, StreamStep, Values};
 use poem::{Dtype, Platform};
+use poem_compiler::testing;
 use poem_ir::{Request, Trace};
 
 const D: usize = 64;
@@ -99,18 +100,13 @@ fn a_stream_step_continues_its_lane_s_kv() {
     for (at, &token) in tokens.iter().enumerate() {
         last = step(&mut fwd, &trace, &[token], &[at as i32]);
     }
-    assert_eq!(whole.len(), last.len());
-    let worst = (whole.iter().zip(&last))
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let worst = testing::worst(&whole, &last);
     // (and the rows before it are read: the last alone reads out other logits)
     let alone = {
         let mut fwd = Forward::new(trace.clone(), None, &plane).expect("the forward builds");
         step(&mut fwd, &trace, &tokens[3..], &[0])
     };
-    let apart = (whole.iter().zip(&alone))
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let apart = testing::worst(&whole, &alone);
     assert!(
         apart > 1e-3,
         "the last row alone reads out what every row does"

@@ -11,6 +11,7 @@ use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::Tensor;
 use backend_metal::kernels_metal::gather;
 use media::front::{Image, Rgb8};
+use poem_compiler::testing;
 use poem_ir::Dtype;
 
 fn bf16_to_f32(bits: u16) -> f32 {
@@ -271,22 +272,11 @@ fn the_tower_reads_pixels_as_the_host_cut_them() {
     .expect("cut");
     let got = run(&device, &handles, &pipelines, &span, 16, true, 2, true, 48);
     let want = qwen_reference(&src.data, h as usize, w as usize, 16, 2, 2);
-    assert_eq!(got.pixels.len(), want.len());
-    let worst = got
-        .pixels
-        .iter()
-        .zip(&want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let worst = testing::worst(&got.pixels, &want);
     assert!(worst < 1.0 / 64.0, "qwen pixels differ by {worst}");
     let (ids, weights) = qwen_taps((h / 16) as usize, (w / 16) as usize, 2, 48);
     assert_eq!(got.ids, ids, "qwen taps");
-    let worst = got
-        .weights
-        .iter()
-        .zip(&weights)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let worst = testing::worst(&got.weights, &weights);
     assert!(worst < 1e-5, "qwen tap weights differ by {worst}");
 
     // Gemma: 16-pixel patches in 3 x 3 blocks, pixel-major, two axis taps
@@ -309,12 +299,7 @@ fn the_tower_reads_pixels_as_the_host_cut_them() {
         .iter()
         .map(|&v| 2.0 * (f32::from(v) / 255.0 - 0.5))
         .collect();
-    let worst = got
-        .pixels
-        .iter()
-        .zip(&want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let worst = testing::worst(&got.pixels, &want);
     assert!(worst < 1.0 / 64.0, "gemma pixels differ by {worst}");
     let ids: Vec<i32> = span
         .positions

@@ -20,6 +20,7 @@ use poem::{
     Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, fact, ops, trace_hybrid,
 };
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::Builtin;
 
 const VOCAB: u32 = 64;
@@ -166,11 +167,7 @@ fn plane(count: u64, seed: u32, scale: f32) -> Vec<u8> {
 }
 
 fn worst(a: &[f32], b: &[f32]) -> (f32, f32) {
-    let worst = a
-        .iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max);
+    let worst = testing::worst(a, b);
     let span =
         b.iter().copied().fold(f32::MIN, f32::max) - b.iter().copied().fold(f32::MAX, f32::min);
     (worst, span)

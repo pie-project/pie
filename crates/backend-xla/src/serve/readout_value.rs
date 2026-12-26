@@ -224,11 +224,8 @@ fn a_readout_program_reads_the_logits_the_host_s_forward_makes() {
             &got[i * vocab..(i + 1) * vocab],
             &logits[at * vocab..(at + 1) * vocab],
         );
-        let worst = (got.iter().zip(want))
-            .map(|(g, w)| (g - w).abs() / (1.0 + w.abs()))
-            .fold(0.0f32, f32::max);
         assert!(
-            worst < 3e-2,
+            (got.iter().zip(want)).all(|(g, w)| (g - w).abs() / (1.0 + w.abs()) < 3e-2),
             "readout row {i} (fire row {at}): got {:?}, want {:?}",
             &got[..6],
             &want[..6]

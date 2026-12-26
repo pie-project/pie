@@ -6,6 +6,7 @@ use crate::common_encoder::{Weights, contract_for};
 use backend_cuda::{Boot, Lane, Shell};
 use poem::{Platform, Request};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::{CacheRow, Trace};
 
 const DEPLOYMENT: &str = "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16";
@@ -31,11 +32,7 @@ fn full_rows(windowed: &Trace) -> Trace {
 fn agree(got: &[Vec<f32>], want: &[Vec<f32>], what: &str) {
     assert_eq!(got.len(), want.len());
     for (step, (got, want)) in got.iter().zip(want).enumerate() {
-        let worst = got
-            .iter()
-            .zip(want)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
+        let worst = testing::worst(got, want);
         assert!(
             worst <= 1e-3,
             "{what} fire {step}: the windowed rows answer {worst} away from the full ones"
@@ -259,11 +256,7 @@ fn a_ring_snapshot_holds_the_rows_before_it() {
         );
         let (bare, seen) = decoded(&trace, &path, &prompt, rows, Some(false));
         assert_eq!(seen.snapshots, 0);
-        let apart = bare
-            .iter()
-            .zip(&want)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
+        let apart = testing::worst(&bare, &want);
         assert!(
             apart > 1e-3,
             "row {rows}: a record with no snapshot answers the same"

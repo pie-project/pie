@@ -21,6 +21,7 @@ use eta_ir::registry::{GeometryClass, PortMask, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 use crate::common_encoder::{Weights, contract_for};
 
@@ -236,14 +237,6 @@ fn fire(
         .unwrap_or_default()
 }
 
-fn worst(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "one row of logits each");
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max)
-}
-
 /// Slot 0 is refused a decode step, slot 1 folds it, slot 2 never fires
 /// it; each then decodes the same token at the same place. What slot 0 and
 /// slot 2 answer, and what slot 1 answers apart.
@@ -287,7 +280,10 @@ fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) -> (f32, f32) {
         after_refused.iter().all(|x| x.is_finite()),
         "{graphs:?}: the step after a refused one answers a non-finite logit"
     );
-    (worst(&after_refused, &alone), worst(&after_folded, &alone))
+    (
+        testing::worst(&after_refused, &alone),
+        testing::worst(&after_folded, &alone),
+    )
 }
 
 #[test]

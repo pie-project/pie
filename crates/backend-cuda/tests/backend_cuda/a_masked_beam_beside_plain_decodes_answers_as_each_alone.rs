@@ -11,6 +11,7 @@ use engine::fire::{Mask, Masking, Readout};
 use eta_compiler::contract::{Drift, near_tie};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -228,11 +229,7 @@ fn serve(graphs: Graphs) {
     fire(&mut shell, &[(spare, &prompt(beam), 0, None)]);
     let token = [first_beam_token];
     let unmasked = fire(&mut shell, &[(spare, &token, PROMPT, None)]).swap_remove(0);
-    let moved = unmasked
-        .iter()
-        .zip(&first_beam_alone)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let moved = testing::worst(&unmasked, &first_beam_alone);
     assert!(
         moved > 1e-3,
         "the beam's first step reads its mask: stating none moves its logits ({moved})"
@@ -296,11 +293,7 @@ fn maskless_through_masked_arms(lanes: u32) {
     };
     let (masked, plain) = (serve(true), serve(false));
     for (step, (a, b)) in masked.iter().zip(&plain).enumerate() {
-        let worst = a
-            .iter()
-            .zip(b)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0f32, f32::max);
+        let worst = testing::worst(a, b);
         let span =
             b.iter().copied().fold(f32::MIN, f32::max) - b.iter().copied().fold(f32::MAX, f32::min);
         eprintln!("step {step}: worst {worst} of a span {span}");

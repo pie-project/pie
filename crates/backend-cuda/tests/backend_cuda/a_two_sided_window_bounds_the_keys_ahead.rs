@@ -8,6 +8,7 @@ use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::{Masking, Readout};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Trace, Weight, fact, ops};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 128;
 const WIDTH: u64 = 128;
@@ -225,11 +226,6 @@ fn written(
     out
 }
 
-fn worst(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    (a.iter().zip(b)).fold(0f32, |worst, (a, b)| worst.max((a - b).abs()))
-}
-
 const NEAR: f32 = 1e-4;
 
 /// Every reading of `micro` over `lanes` agrees, and one a key wider or
@@ -255,12 +251,12 @@ fn agree(micro: Micro, lanes: &[&[u32]]) {
             })
         };
         let want = reads(behind, ahead);
-        let on_host = worst(&host(&trace, &weights, fires), &want);
+        let on_host = testing::worst(&host(&trace, &weights, fires), &want);
         assert!(
             on_host <= NEAR,
             "{micro:?} {fires:?}: the host is {on_host} away"
         );
-        let off = worst(got, &want).max(worst(replayed, &want));
+        let off = testing::worst(got, &want).max(testing::worst(replayed, &want));
         assert!(off <= NEAR, "{micro:?} {fires:?}: the device is {off} away");
         // (one key in a hundred moves a row less than this test can tell)
         let past = |bound: i64| fires.iter().any(|&rows| i64::from(rows) > bound);
@@ -281,7 +277,7 @@ fn agree(micro: Micro, lanes: &[&[u32]]) {
             others.push(("every key ahead", behind, i64::MAX));
         }
         for (what, behind, ahead) in others {
-            let apart = worst(got, &reads(behind, ahead));
+            let apart = testing::worst(got, &reads(behind, ahead));
             assert!(
                 apart > 5.0 * NEAR,
                 "{micro:?} {fires:?}: {what} is only {apart} away"
