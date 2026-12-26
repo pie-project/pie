@@ -581,6 +581,10 @@ def wan2(c):
             # `schedule` reading's).
             "sampling": stated_sampling(c) | {
                 "solver": {"kind": "unipc", "order": 2, "variant": "bh2", "lower_order_final": True},
+                # (a clip drawn over another is noised to 0.8 of the steps where
+                # its request names no `strength`, as diffusers'
+                # WanVideoToVideoPipeline draws)
+                "from_clip": {"strength": 0.8, "steps": "down"},
             },
         }),
     )

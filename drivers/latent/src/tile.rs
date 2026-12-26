@@ -326,6 +326,19 @@ impl Pixels {
             .collect()
     }
 
+    /// Lets go of the first frame.
+    pub fn drop_first(&mut self) {
+        self.values.drain(..self.height * self.width * self.colours);
+        self.frames -= 1;
+    }
+
+    /// Lays `run`'s first `most` frames from frame `at` on, as far as this goes.
+    pub fn lay(&mut self, run: &Pixels, at: usize, most: usize) {
+        let size = self.height * self.width * self.colours;
+        let n = run.frames.min(most).min(self.frames.saturating_sub(at));
+        self.values[at * size..(at + n) * size].copy_from_slice(&run.values[..n * size]);
+    }
+
     /// Its last `rows` rows of every frame (all where it holds fewer): what
     /// the row of tiles below it blends from.
     #[must_use]
@@ -879,8 +892,43 @@ struct Own {
     next: usize,
 }
 
+/// Blends `run`'s first `over` frames over the last of the run `before` it, as
+/// a release's `blend_t`: from the one to the other, frame by frame.
+pub fn blend_on(before: &Pixels, run: &mut Pixels, over: usize) {
+    let over = over.min(before.frames).min(run.frames);
+    let size = run.height * run.width * run.colours;
+    for frame in 0..over {
+        let share = frame as f32 / over as f32;
+        let from = (before.frames - over + frame) * size;
+        for (i, value) in run.values[frame * size..(frame + 1) * size]
+            .iter_mut()
+            .enumerate()
+        {
+            *value = before.values[from + i] * (1.0 - share) + *value * share;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_is_laid_over_the_one_before_it() {
+        let run = |values: &[f32]| super::Pixels {
+            frames: values.len(),
+            height: 1,
+            width: 1,
+            colours: 1,
+            values: values.to_vec(),
+        };
+        let (before, mut next) = (run(&[0.0, 0.0, 4.0, 4.0]), run(&[9.0, 0.0, 0.0, 0.0]));
+        next.drop_first();
+        super::blend_on(&before, &mut next, 2);
+        assert_eq!(next.values, [4.0, 2.0, 0.0]);
+        let mut out = run(&[1.0; 4]);
+        out.lay(&next, 2, 3);
+        assert_eq!(out.values, [1.0, 1.0, 4.0, 2.0]);
+    }
+
     use serde_json::json;
 
     use super::*;

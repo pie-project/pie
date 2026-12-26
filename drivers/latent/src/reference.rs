@@ -532,31 +532,47 @@ pub async fn picture(
     body: &inferlet::serve::Blob,
 ) -> std::result::Result<Frames, ApiError> {
     let refused = |why: String| ApiError::openai(format!("image {i}: {why}"), Some("image"));
-    let blob = match reference {
-        Reference::Part(part) => part.blob(body).map_err(|e| refused(e.0))?,
-        Reference::Picture(Picture::Bytes(bytes)) => inferlet::frames::Blob::from_bytes(bytes, ""),
-        Reference::Picture(Picture::Remote(url)) => {
-            let bytes = compat::fetch::get(url).await.map_err(refused)?;
-            inferlet::frames::Blob::from_bytes(&bytes, "")
-        }
-    };
     let read = lane("vae.encode", "latents").is_ok_and(|vae| colours(&vae) > 3);
-    let frames = if read {
-        Frames::decode_rgba(&blob)
+    decoded(reference, body, read).await.map_err(refused)
+}
+
+/// `reference` decoded, a clip's first frame, its alpha with it where `alpha`.
+pub async fn decoded(
+    reference: &Reference,
+    body: &inferlet::serve::Blob,
+    alpha: bool,
+) -> std::result::Result<Frames, String> {
+    let blob = fetched(reference, body).await?;
+    let frames = if alpha {
+        Frames::decode_rgba(&blob)?
     } else {
-        Frames::decode(&blob)
+        Frames::decode(&blob)?
     };
-    let frames = frames.map_err(refused)?;
     if frames.count() > 1 {
-        return frames.frame(0).map_err(refused);
+        return frames.frame(0);
     }
     Ok(frames)
+}
+
+/// The bytes `reference` names.
+pub async fn fetched(
+    reference: &Reference,
+    body: &inferlet::serve::Blob,
+) -> std::result::Result<inferlet::frames::Blob, String> {
+    Ok(match reference {
+        Reference::Part(part) => part.blob(body).map_err(|e| e.0)?,
+        Reference::Picture(Picture::Bytes(bytes)) => inferlet::frames::Blob::from_bytes(bytes, ""),
+        Reference::Picture(Picture::Remote(url)) => {
+            let bytes = compat::fetch::get(url).await?;
+            inferlet::frames::Blob::from_bytes(&bytes, "")
+        }
+    })
 }
 
 /// What one fire of the model's encode (`vae`) seats of a picture's pixels
 /// (its program's `pixels` input's most), and the tiling its meta states
 /// past it, in latents of `sc` pixels.
-fn encode_seat(
+pub fn encode_seat(
     vae: &model::LaneDecl,
     sc: u32,
 ) -> std::result::Result<(Option<u32>, Option<tile::Tiling>), Failed> {
@@ -570,7 +586,7 @@ fn encode_seat(
 /// Why an encode seating `seat` pixels a fire reads a picture of `pixels`
 /// neither whole nor a tile (`tiling`, `sc` pixels a latent) a fire; `None`
 /// where it reads it either way, or nothing bounds it.
-fn unseated(
+pub fn unseated(
     seat: Option<u32>,
     tiling: Option<tile::Tiling>,
     sc: u32,
@@ -664,7 +680,7 @@ pub async fn encode_pixels(
 
 /// The colours the model's encode (`vae`) reads of a pixel: RGB's three, or
 /// an alpha after them.
-fn colours(vae: &model::LaneDecl) -> u32 {
+pub fn colours(vae: &model::LaneDecl) -> u32 {
     (vae.inputs.iter().find(|i| i.name == "pixels")).map_or(3, |i| i.width.max(3))
 }
 

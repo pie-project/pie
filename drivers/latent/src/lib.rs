@@ -1,9 +1,9 @@
 //! The latent driver: `/v1/images/generations` and
 //! `/v1/images/edits` over a model that states a latent space and its
 //! schedule: its `schedule` reading, or the fact where it has none; an
-//! edit's pictures are read in its `reference` stream ([`reference`]), or,
-//! for a one-step restorer its meta states, restored larger
-//! ([`restore`]);
+//! edit's pictures are read in its `reference` stream ([`reference`]), or
+//! its one picture is where the drawing starts ([`start`]), or, for a
+//! one-step restorer its meta states, restored larger ([`restore`]);
 //! `/v1/audio/generations` ([`audio`]) over one
 //! whose latent decodes to a waveform (its meta's `audio`); and
 //! `/v1/videos/generations` ([`video`]) over one whose latent compresses
@@ -49,6 +49,7 @@ mod ends;
 mod reference;
 mod restore;
 mod sampler;
+mod start;
 mod tile;
 mod video;
 
@@ -1253,7 +1254,11 @@ async fn serve_image(
     // (an edit naming no size still takes its first picture's)
     (req.width, req.height) = picture_size(&req, stated);
     // Each picture the request edits, laid out as the model reads it.
-    let pictures = if req.references.is_empty() {
+    let meta = inferlet::meta::meta_value().map_err(ApiError::openai_server)?;
+    let from = start::asked(&req, &form, &meta, reference::lane_of_model().is_ok())
+        .await
+        .map_err(Failed::into_error)?;
+    let pictures = if req.references.is_empty() || from.is_some() {
         reference::Pictures::default()
     } else {
         reference::lane_of_model()?;
@@ -1267,7 +1272,7 @@ async fn serve_image(
         .map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let (steps, guidance) = picture_sampling(req.steps, req.guidance, pinned, stated)?;
     // (what an edit asks past the deployment's memory, its pictures ask)
-    let drawn = generate(&req, &pictures, template, steps, guidance)
+    let drawn = generate(&req, &pictures, from.as_ref(), template, steps, guidance)
         .await
         .map_err(|failed| match failed {
             Failed::Broke(why) if !req.references.is_empty() && why.contains("[never_fits] ") => {
@@ -1406,6 +1411,7 @@ fn unsized_latents(
 async fn generate(
     req: &images::ImageRequest,
     pictures: &reference::Pictures,
+    from: Option<&start::From>,
     template: &PromptTemplate,
     steps: u32,
     guidance: f32,
@@ -1426,9 +1432,15 @@ async fn generate(
         Some(first) if !req.sized => (first.width(), first.height()),
         _ => (req.width, req.height),
     };
-    let asked = (width, height);
     let meta = inferlet::meta::meta_value()?;
     let step = SizeStep::of(&meta, sc)?;
+    // (a drawing that starts from a picture is its size, cut to the grid)
+    let cut = |side: u32| (side / (step.grid * sc)).max(1) * step.grid * sc;
+    let (width, height) = match from {
+        Some(from) if !req.sized => (cut(from.picture.width()), cut(from.picture.height())),
+        _ => (width, height),
+    };
+    let asked = (width, height);
     // A picture under the least its model draws is drawn on a canvas of its
     // shape and resized to what was asked.
     let least = (meta.pointer("/latent/least_pixels")).and_then(serde_json::Value::as_u64);
@@ -1687,6 +1699,7 @@ async fn generate(
             constants: Vec::new(),
             zeroed: Vec::new(),
             noised: Vec::new(),
+            from: None,
         };
         for reading in &readings {
             if let Some(refused) = sampler::refusal(&d, reading)? {
@@ -1763,6 +1776,17 @@ async fn generate(
     if let Some(refusal) = refusal {
         return Err(refusal.into());
     }
+    let picture = match from {
+        None => None,
+        Some(from) => {
+            sched = sched.skip(from.over.skipped(steps)?);
+            let picture = from.sized(width, height)?;
+            if let Some(refused) = reference::refusal(0, &picture)? {
+                return Err(refused.into());
+            }
+            Some((picture, from.covered([lh, lw], sc)?))
+        }
+    };
     fires.submit(&pipe)?;
     let mut noised = Vec::new();
     let lanes = (streams.iter_mut()).filter(|s| s.name == reference::STREAM);
@@ -1801,6 +1825,13 @@ async fn generate(
     let tiled = tiling.filter(|t| t.always || one_fire.is_some_and(|most| n > most));
     // Its tile is the largest one fire seats, the release's at least.
     let tiled = tiled.map(|tiling| one_fire.map_or(tiling, |most| tiling.seated(most, lh, lw)));
+    let from = match &picture {
+        None => None,
+        Some((picture, drawn)) => Some(sampler::Started {
+            latent: reference::encode(&pipe, picture).await?,
+            drawn: *drawn,
+        }),
+    };
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -1816,6 +1847,7 @@ async fn generate(
             constants: Vec::new(),
             zeroed,
             noised,
+            from,
         },
     )
     .await?;

@@ -500,7 +500,10 @@ def hunyuan_video(c, kv = dtype.bf16):
             # (README.md:320, 540p), not the 1280x720 it defaults to (:302-305).
             # A clip naming no frames is cut to `least_frames` at the fewest,
             # four latent frames past the first: ours, not its release's.
-            "sampling": {"steps": c.steps, "guidance": 6.0, "size": {"width": 960, "height": 544}, "frames": 129, "least_frames": 17},
+            # (a clip drawn over another is noised to 0.8 of the steps where its
+            # request names no `strength`, as diffusers' WanVideoToVideoPipeline
+            # draws: its release has none that starts from one)
+            "sampling": {"steps": c.steps, "guidance": 6.0, "size": {"width": 960, "height": 544}, "frames": 129, "least_frames": 17, "from_clip": {"strength": 0.8, "steps": "down"}},
             "conditions": [
                 {"input": "pooled", "blocks": [[encoding("clip", "tokenizer_2", c.clip_max_pos, rows = "end")]]},
             ],

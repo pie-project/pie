@@ -438,7 +438,10 @@ def krea2(c, kv = dtype.bf16):
             # (`enforced`: its release's code refuses a larger one; else it is
             # its makers' word, and a deployment serves past it what it holds)
             "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
-            "sampling": c.sampling,
+            # (`from_picture`: an edit starts from its picture noised to 0.6 of
+            # the steps where it names no `strength`, as diffusers'
+            # flow pipelines draw: its release has none that starts from one)
+            "sampling": dict(c.sampling, from_picture = {"strength": 0.6, "steps": "up"}),
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,

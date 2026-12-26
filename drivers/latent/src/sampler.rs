@@ -280,6 +280,8 @@ pub struct Denoise<'a> {
     /// The latents the loop's prologue mixes noise into before a lane reads
     /// them.
     pub noised: Vec<Noised>,
+    /// What the first stream's samples start from in place of noise alone.
+    pub from: Option<Started>,
 }
 
 /// A latent `from` of `shape`, mixed as a flow does with `sigma` of noise
@@ -298,6 +300,24 @@ pub struct Noised {
 pub struct Denoised {
     pub samples: Vec<Vec<Option<Channel>>>,
     pub readings: Vec<String>,
+}
+
+/// A latent a drawing starts from, noised to its schedule's first sigma, and
+/// the cells drawn anew (`[rows, 1]`, 1 or 0) where a mask names them: the
+/// others are the latent's after every step, noised to where it lands.
+#[derive(Clone, Copy)]
+pub struct Started {
+    pub latent: Channel,
+    pub drawn: Option<Channel>,
+}
+
+impl Started {
+    /// The latent as `[rows, width]`, `noise` mixed in at `sigma`.
+    fn noised(&self, noise: Tensor, sigma: Tensor, size: [u32; 2]) -> Tensor {
+        let sigma = broadcast(sigma, size);
+        &(&reshape(self.latent.read(), size) * &(1.0f32 - &sigma))
+            + &(&reshape(noise, size) * &sigma)
+    }
 }
 
 /// How a sample's grid steps: the solver's per-step tables.
@@ -800,7 +820,13 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         .collect();
     let model_ts = grids[0].ts;
 
+    let from = d.from;
+    if from.is_some() && grids.len() > 1 {
+        return Err("a drawing starts from what a request sends under one schedule".into());
+    }
+    let first = sched.sigmas.first().copied().unwrap_or(1.0);
     let (seeded, grids_pro, zeroed) = (samples.clone(), grids.clone(), d.zeroed.clone());
+    let seeds_ep = seeds.clone();
     let noised = d.noised.clone();
     let prologue = move || {
         let zero = Tensor::constant([0u32]);
@@ -819,6 +845,31 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             );
             let noise = sample.shape.noise(key);
             let grid = &grids_pro[sample.grid];
+            if let Some(from) = from.filter(|_| sample.j == 0) {
+                for state in [sample.last, sample.d1, sample.d2].into_iter().flatten() {
+                    state.put(&noise * 0.0);
+                }
+                let (rows, width) = sample.shape.rows_and_width();
+                let start = match grid.tables {
+                    // (a v model's sample is its latent and the noise added)
+                    Tables::Dpm(tables, _) => {
+                        let start = &reshape(from.latent.read(), [rows, width])
+                            + &(&reshape(noise, [rows, width]) * first);
+                        let start = sample.shape.reshaped(start);
+                        let x_in = sample.x_in.expect("a DPM sample's input");
+                        x_in.put(sample.shape.scaled(&start, at(&tables[0].read(), &zero)));
+                        start
+                    }
+                    _ => {
+                        let first = Tensor::constant([first]);
+                        sample
+                            .shape
+                            .reshaped(from.noised(noise, first, [rows, width]))
+                    }
+                };
+                sample.x.put(start);
+                continue;
+            }
             match grid.tables {
                 // (the noise at the grid's first sigma: 1 for a flow from
                 // pure noise, below it for an epsilon model's flow)
@@ -879,11 +930,12 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     // (`guided`: the scale the step's velocity is guided at beside its
     // unconditional; none where it runs its conditional alone)
     let epilogue_of = |part: Vec<u32>, last: bool, guided: Option<f32>| {
-        let (stepped, grids_ep, velocities, kept) = (
+        let (stepped, grids_ep, velocities, kept, seeds) = (
             samples.clone(),
             grids.clone(),
             velocities.clone(),
             kept.clone(),
+            seeds_ep.clone(),
         );
         move || {
             // A group's velocity: its lane's output where this pass holds it,
@@ -974,6 +1026,16 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                         let dt = &at(&sig, &next) - &at(&from.read(), &step);
                         began.put(sample.shape.reshaped(&start * 1.0f32));
                         euler_step(&start, &v, &dt)
+                    }
+                };
+                let covered = from.and_then(|from| Some((from, from.drawn?)));
+                let x1 = match covered.filter(|_| sample.j == 0) {
+                    None => x1,
+                    Some((from, drawn)) => {
+                        let noise = sample.shape.noise(seeds[sample.item as usize].read());
+                        let kept = from.noised(noise, at(&sig, &next), [rows, ch]);
+                        let drawn = broadcast(drawn.read(), [rows, ch]);
+                        &(&kept * &(1.0f32 - &drawn)) + &(&x1 * &drawn)
                     }
                 };
                 sample.x.put(sample.shape.reshaped(x1));
