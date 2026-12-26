@@ -8129,10 +8129,21 @@ impl<B: Serve> Shell<B> {
                 }
                 (true, None) => None,
             };
-            let record = self.pools.record(record_ref, seat_slot)?;
+            // A lane that carries no state names the null record, which holds
+            // no slot: its layers of state, none, read and fold nothing.
+            let stateless = self.pools.has_state()
+                && record_ref.is_some_and(|refs| refs.iter().all(|&piece| piece == 0));
+            let record = if stateless {
+                vec![0; self.pools.pieces() as usize]
+            } else {
+                self.pools.record(record_ref, seat_slot)?
+            };
             // The slots the record stands in: where its own frozen position
             // is kept.
-            let record_refs = self.pools.record_refs(record_ref, seat_slot)?;
+            let record_refs = self
+                .pools
+                .record_refs(record_ref, seat_slot)?
+                .filter(|_| !stateless);
             let fresh = match seated.rs_reset {
                 engine::fire::RsReset::Inferred => have == 0,
                 engine::fire::RsReset::Fresh => true,
@@ -8261,9 +8272,9 @@ impl<B: Serve> Shell<B> {
             };
             // The record as the slot tables state it, once a lane; a padding
             // lane's is none (-1 a piece), so its recurrent layers fold
-            // nothing.
+            // nothing, and so is a lane's that carries no state.
             let mut state = crate::store::slot_entries(&state)?;
-            if seated.pad {
+            if seated.pad || stateless {
                 state.fill(-1);
             } else if fresh {
                 beginning.push(record);
