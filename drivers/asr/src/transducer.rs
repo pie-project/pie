@@ -18,6 +18,7 @@
 //! the tokens written but those the tokenizer marks special (a language
 //! tag, say), which the prediction network still reads.
 
+use crate::align::{Said, spelled};
 use crate::ear::Ear;
 use crate::transcriber::Heard;
 use crate::{ctc::argmax, format::unsent};
@@ -25,6 +26,7 @@ use inferlet::eta::prelude::*;
 use inferlet::lane::Lane;
 use inferlet::media::Audio;
 use inferlet::model;
+use inferlet::tokenizer::{self, Tokenizer};
 use serde::Deserialize;
 
 /// How the joint's scores are read: the model's `meta.transducer`.
@@ -81,6 +83,7 @@ pub struct Transducer {
     carries: Vec<(String, u32)>,
     /// The tokens the tokenizer marks special: no part of the transcript.
     specials: Vec<u32>,
+    tokens: Tokenizer,
 }
 
 impl Transducer {
@@ -121,6 +124,7 @@ impl Transducer {
             encode: Lane::of("audio.encode")?,
             decode,
             frame,
+            tokens: tokenizer::only()?,
             specials: model::special_tokens().iter().map(|t| t.id).collect(),
         })
     }
@@ -190,6 +194,7 @@ impl Transducer {
             .collect();
         let mut last = self.rules.blank;
         let mut written: Vec<u32> = Vec::new();
+        let mut rows = Vec::new();
         let mut sent = String::new();
         let (mut at, mut symbols) = (0usize, 0usize);
         while at < frames {
@@ -198,6 +203,12 @@ impl Transducer {
             let step = self.rules.read(&scores, symbols);
             if let Some(token) = step.token {
                 written.push(token);
+                // Spoken for its duration, or one frame of an RNN-T's.
+                let spoken = match self.rules.durations[..] {
+                    [] => 1,
+                    _ => step.frames,
+                };
+                rows.push(at..at + spoken);
                 last = token;
                 state = next;
                 symbols += 1;
@@ -216,14 +227,42 @@ impl Transducer {
         pipe.close();
 
         let text = spell(&written, &self.specials, model::decode)?;
+        let mut said: Vec<Said> = (written.iter().zip(self.tokens.token_bytes(&written)))
+            .zip(rows)
+            .map(|((&token, text), rows)| Said { token, text, rows })
+            .collect();
+        said.retain(|s| !self.specials.contains(&s.token));
+        if !self.rules.durations.is_empty() {
+            follow(&mut said);
+        }
+        let (words, segments) = spelled(&said, self.ear.row_seconds());
         written.retain(|t| !self.specials.contains(t));
         Ok(Heard {
-            language: None,
             text: text.trim().to_string(),
             tokens: written,
-            words: Vec::new(),
-            capped: false,
+            words,
+            segments,
+            ..Heard::default()
         })
+    }
+}
+
+/// Ends each mark of punctuation where the token before it ends: a TDT may
+/// score it only after the silence past its word (NeMo's
+/// `_refine_timestamps_tdt`).
+fn follow(said: &mut [Said]) {
+    for i in 1..said.len() {
+        let marks = |s: &Said| {
+            let text = String::from_utf8_lossy(&s.text);
+            !text.is_empty()
+                && text
+                    .chars()
+                    .all(|c| !c.is_alphanumeric() && !c.is_whitespace())
+        };
+        if marks(&said[i]) {
+            let end = said[i - 1].rows.end;
+            said[i].rows = end..end;
+        }
     }
 }
 

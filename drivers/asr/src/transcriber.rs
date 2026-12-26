@@ -125,7 +125,11 @@ impl Transcriber {
 
     /// Whether the model times its transcripts' words.
     pub fn times_words(&self) -> bool {
-        matches!(self, Transcriber::Attended(a) if a.times_words())
+        match self {
+            Transcriber::Attended(a) => a.times_words(),
+            Transcriber::Ctc(_) | Transcriber::Transducer(_) => true,
+            Transcriber::Spliced(_) => false,
+        }
     }
 
     /// The transcript of `clip`, as [`Spliced::transcribe`] writes it; a
@@ -369,12 +373,15 @@ pub fn pass_chunks(
 }
 
 /// What the model heard: its language and transcript, and their tokens.
+#[derive(Clone, Debug, Default)]
 pub struct Heard {
     pub language: Option<String>,
     pub text: String,
     pub tokens: Vec<u32>,
     /// When each word is spoken, where it was asked ([`Wanted::words`]).
     pub words: Vec<crate::align::Word>,
+    /// Its segments, where the model times them.
+    pub segments: Vec<crate::format::Segment>,
     /// Whether a pass stopped for want of room ([`capped`]), not at its
     /// end: its transcript may stop short of its audio.
     pub capped: bool,
@@ -595,8 +602,8 @@ impl Spliced {
             language,
             text,
             tokens,
-            words: Vec::new(),
             capped,
+            ..Heard::default()
         })
     }
 }

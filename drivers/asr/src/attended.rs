@@ -322,10 +322,7 @@ impl Attended {
         let pipe = Pipeline::new();
         let mut heard = Heard {
             language: language.map(str::to_string),
-            text: String::new(),
-            tokens: Vec::new(),
-            words: Vec::new(),
-            capped: false,
+            ..Heard::default()
         };
         let mut sent = String::new();
         let mut start = 0;

@@ -155,6 +155,7 @@ async fn answer(
         temperature: ask.temperature,
         segments: ask.segments,
         words: ask.words.then_some(heard.words),
+        cues: heard.segments,
     };
     let a_second = f64::from(clip.length()) / duration.max(f64::MIN_POSITIVE);
     // Each piece of the clip heard on its own, the whole where it is one.
@@ -189,6 +190,11 @@ async fn answer(
                 for word in &mut heard.words {
                     word.start += before;
                     word.end += before;
+                }
+                for segment in &mut heard.segments {
+                    segment.seek += before;
+                    segment.start += before;
+                    segment.end += before;
                 }
                 Ok(heard)
             },
@@ -336,6 +342,7 @@ async fn hear_all(
             all.text.push_str(&heard.text);
         }
         all.words.extend(heard.words);
+        all.segments.extend(heard.segments);
         all.language = all.language.take().or(heard.language);
         all.tokens.extend(heard.tokens);
         all.capped |= heard.capped;
@@ -443,11 +450,10 @@ mod tests {
 
     fn heard(text: &str, capped: bool) -> Heard {
         Heard {
-            language: None,
             text: text.to_string(),
             tokens: vec![0; text.split(' ').count()],
-            words: Vec::new(),
             capped,
+            ..Heard::default()
         }
     }
 

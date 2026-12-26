@@ -92,6 +92,12 @@ impl Ear {
         f64::from(self.hop.unwrap_or(1)) / f64::from(self.rate.max(1))
     }
 
+    /// The seconds between two rows of the stem.
+    pub fn row_seconds(&self) -> f64 {
+        let strides: usize = self.convs.iter().map(|c| c.stride).product();
+        self.frame_seconds() * strides as f64
+    }
+
     /// The bound model's, its `meta.audio`.
     pub fn bound() -> Result<Ear> {
         let audio = model::meta_value()?
