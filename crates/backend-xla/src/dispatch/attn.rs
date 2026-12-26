@@ -60,6 +60,19 @@ impl Run<'_> {
             }
             return self.attention(&op);
         }
+        // No kernel here reads a row on to its ceiling (a picture's row to its
+        // picture's end): refused, never read as a causal row's own key.
+        if let Attn::Paged {
+            ceiling: Some(_), ..
+        } = op
+        {
+            return Err(crate::lower::stablehlo::Error::Backend {
+                op: "attn.paged",
+                detail: "a row reads on to its picture's end (`ceiling`), which no kernel of \
+                         this backend serves yet"
+                    .to_string(),
+            });
+        }
         match op {
             // A capturing lane's rows lie in its reading program's guest
             // region (`poem_ir::Dim::Capturing`); this backend lays none
