@@ -551,6 +551,15 @@ pub(super) fn left_by_uniform(claimed: u64, laid: u64, counted: u64) -> u64 {
     claimed.saturating_sub(laid.saturating_sub(counted))
 }
 
+/// The room the uniform fit's sequence is seated in: what it leaves with its
+/// whole scratch laid (`left`, [`left_by_uniform`]) where the stated fit
+/// starts the server (`own_held`, the context it holds, past 0), so a load
+/// that can start is not lost to one the pool may be short of; else its
+/// claim, the load fitted again where the walk's scratch leaves it short.
+pub(super) fn uniform_seated_in(own_held: u32, claimed: u64, left: u64) -> u64 {
+    if own_held > 0 { left } else { claimed }
+}
+
 /// The context in tokens a plan leaving the pool `room` holds one
 /// sequence at, as the pool seats it: the full `pages` where one working
 /// set at them (`set_at`, in bytes, a working set at that many pages a
@@ -587,9 +596,8 @@ pub(super) fn held_context(
 
 /// Which fit may serve, by the context each holds one sequence at
 /// ([`held_context`]: 0 where the server does not start on it): the stated
-/// fit's, or `None` where it refuses the card, and the uniform fit's (of
-/// its claim, as its own pool step sees it, before the scratch
-/// [`left_by_uniform`] takes out). A fit the server starts on is a
+/// fit's, or `None` where it refuses the card, and the uniform fit's (in
+/// [`uniform_seated_in`]). A fit the server starts on is a
 /// candidate, and neither is refused only where neither starts. Of two
 /// that start, one holding `prompt` (the longest text a lane of the
 /// program reads, or the context where it states none) goes before one
@@ -740,6 +748,11 @@ mod tests {
         assert_eq!(seats(None, 0, 512), Seats::Neither);
         // (the scratch the uniform plan leaves uncounted takes its whole room)
         assert_eq!(left_by_uniform(4096 << 20, 6000 << 20, 1000 << 20), 0);
+        // A picture's edit at u4g64 under 36 GiB took the uniform fit by its
+        // claim over a stated fit that started, and its walk's 270 MiB of
+        // scratch left the pool short: the claim stands only alone.
+        assert_eq!(super::uniform_seated_in(12_800, 8303, 6906), 6906);
+        assert_eq!(super::uniform_seated_in(0, 8303, 6906), 8303);
     }
 
     /// A cache room within 2% of the uniform plan's holds as much: a

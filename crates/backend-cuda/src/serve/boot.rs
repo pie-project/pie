@@ -238,6 +238,7 @@ pub enum Golden {
     Body,
 }
 
+#[derive(Clone)]
 pub struct Boot<'a> {
     pub trace: Trace,
     pub contract: &'a ModelContract,

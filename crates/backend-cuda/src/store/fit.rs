@@ -247,7 +247,7 @@ pub fn declared_context_within(
     let window = window_of(trace)?;
     // A sequence as it is held between fires: a windowed row its window
     // alone; a fire's rows past it are the activations' half, weighed per
-    // rung once the rung is ruled (`window_fire_bytes`).
+    // rung once the rung is ruled (`PoolTables::own_rows`).
     let one = |pages: u32| -> Result<u64> {
         let paging = Paging::of(page_size, pages.saturating_mul(page_size), 1, 1)?.held(window);
         one_slot_bytes(trace, paging)
@@ -349,33 +349,6 @@ pub fn one_slot_bytes(trace: &Trace, paging: Paging) -> Result<u64> {
     Ok(bytes)
 }
 
-/// What one fire's rows take in the windowed kv rows past the windows they
-/// land in: every row a fire writes is resident there at once, so this
-/// grows with `max_forward_tokens` as the activation arena does.
-pub fn window_fire_bytes(trace: &Trace, paging: Paging) -> Result<u64> {
-    let Some(window) = paging.window else {
-        return Ok(0);
-    };
-    let cells = u64::from(window.fire_pages) * u64::from(paging.page_size);
-    let mut bytes: u64 = 0;
-    for row in &trace.caches {
-        if let CacheRow::Kv {
-            name,
-            planes,
-            dtype,
-            window: Some(_),
-            ..
-        } = row
-        {
-            let element = elem_bytes(name, *dtype)?;
-            for width in planes {
-                bytes = bytes.saturating_add(cells * width * element);
-            }
-        }
-    }
-    Ok(bytes)
-}
-
 /// One working set's cache rows: its kv pages at the declared context and
 /// its recurrent record, the least `Pools::fit_the_card` seats before
 /// refusing.
@@ -384,12 +357,11 @@ pub fn least_sequence_bytes(trace: &Trace, paging: Paging) -> Result<u64> {
 }
 
 /// What the fires' voxel classes may take of the `after_weights` bytes the
-/// card has past the weights: `percent` of them, less than what one
-/// sequence's cache leaves. A windowed kv row holds its window of that
-/// sequence, not the context.
-pub fn voxel_room(trace: &Trace, paging: Paging, after_weights: u64, percent: u32) -> Result<u64> {
-    let cache = least_sequence_bytes(trace, paging.held(window_of(trace)?))?;
-    Ok((after_weights / 100 * u64::from(percent)).min(after_weights.saturating_sub(cache)))
+/// card has past the weights: `percent` of them, and never what one
+/// `sequence` takes of the pool to start.
+#[must_use]
+pub fn voxel_room(after_weights: u64, percent: u32, sequence: u64) -> u64 {
+    (after_weights / 100 * u64::from(percent)).min(after_weights.saturating_sub(sequence))
 }
 
 pub fn admit_the_card(
@@ -816,6 +788,12 @@ impl Pools {
         self.contiguous = true;
     }
 
+    /// The bytes the last fit lacked of the card, where it refused for them.
+    #[must_use]
+    pub fn short(&self) -> u64 {
+        self.lacked
+    }
+
     /// The pages backing the pool's first `chunks` chunks takes of the card,
     /// as [`Pools::fit`] places them.
     fn grows(&self, chunks: u32, placed: bool, whole: bool) -> Result<u64> {
@@ -1004,6 +982,7 @@ impl Pools {
                 ));
             }
             Err(_) => {
+                self.lacked = need.saturating_sub(room).max(self.chunks.map_unit());
                 return Err(short(format!(
                     "the card does not hold this deployment: {resident}; under the load's \
                      allowance that leaves {room} bytes for the state pool, and one working set \
@@ -1028,6 +1007,7 @@ impl Pools {
             let fitted = most_grown(least, fitted, have, page, chunk, growth)?;
             let grows = growth(fitted)?;
             if grows > have {
+                self.lacked = (grows - have).saturating_mul(page);
                 return Err(short(format!(
                     "the card does not hold this deployment: {resident}; one working set at the \
                      declared context is {need} bytes of the state pool, and backing it beside a \
@@ -1291,7 +1271,11 @@ mod tests {
                 .trace(poem_ir::Platform::Cuda);
         let paging = |context| Paging::of(16, context, 4, 1).expect("the paging");
         let whole = least_sequence_bytes(&trace, paging(262_144)).expect("its rows");
-        let room = |context| voxel_room(&trace, paging(context), whole, 90).expect("the room");
+        let window = window_of(&trace).expect("its window");
+        let room = |context| {
+            let sequence = least_sequence_bytes(&trace, paging(context).held(window));
+            voxel_room(whole, 90, sequence.expect("its rows"))
+        };
         assert_eq!(room(262_144), whole / 100 * 90);
         assert_eq!(room(262_144), room(32_768));
     }
@@ -1443,20 +1427,29 @@ mod tests {
         assert_eq!(claim(need, weights, None, live, programs, MEASURING), need);
     }
 
-    /// A video model's load under 20 GiB: its state's 99 map units of 30 MiB
-    /// and its activation's 106 are 6150 MiB, under the 6184 its fit read
-    /// before its kernels and streams were down and past the 6144 its pool
-    /// opened with. The activation's 131 chunks of 24 MiB alone are 3144.
+    /// What the fit counts of a plan, one working set and its activation, is
+    /// no less than the pool backs to start on it: of 24 MiB chunks, wherever
+    /// the state's range ends and whichever unit it is mapped in, the units
+    /// either touches. A video model's fit under 20 GiB counted its set in
+    /// units of 26 MiB where the pool mapped 32, and was refused for 16 MiB.
     #[test]
-    fn an_activation_is_counted_in_the_units_it_is_backed_in() {
-        use crate::store::span_backed;
+    fn a_plan_is_counted_no_less_than_the_pool_backs_of_it() {
+        use crate::store::{most_backed, span_backed};
         const MIB: u64 = 1 << 20;
-        let (chunk, unit) = (24 * MIB, 30 * MIB);
-        let state = super::backed(123, chunk, unit);
-        let span = span_backed(3121 * MIB, chunk, unit);
-        assert_eq!((state, span), (2970 * MIB, 3180 * MIB));
-        assert!((6144 * MIB..6184 * MIB).contains(&(state + span)));
-        // Chunks of whole units start on one, wherever the pool ends.
-        assert_eq!(span_backed(33 * MIB, 32 * MIB, 32 * MIB), 64 * MIB);
+        let (chunk, units) = (24 * MIB, (24 * MIB, 32 * MIB));
+        for (set, act) in [(123, 131), (123, 139), (3, 1)] {
+            let counted =
+                most_backed(set * chunk, units) + span_backed(act * chunk - MIB, chunk, units);
+            for unit in (24..=32).step_by(2).map(|unit| unit * MIB) {
+                for total in set..set + 64 {
+                    let state = (set * chunk).div_ceil(unit);
+                    let (from, to) = (total * chunk / unit, ((total + act) * chunk).div_ceil(unit));
+                    let backed = (state + (to - from.max(state))) * unit;
+                    assert!(backed <= counted, "{unit} {total}: {backed} of {counted}");
+                }
+            }
+        }
+        assert_eq!(super::backed(123, chunk, 30 * MIB), 2970 * MIB);
+        assert!(most_backed(123 * chunk, units) >= 2976 * MIB);
     }
 }

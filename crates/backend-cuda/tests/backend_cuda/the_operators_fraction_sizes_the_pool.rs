@@ -4,8 +4,7 @@ use backend_cuda::device::elastic::{
 };
 use backend_cuda::store::kv::Paging;
 use backend_cuda::store::{
-    Accounting, MEASURING, decoded_weight_reserve, holds, one_slot_bytes, tokens_within,
-    window_fire_bytes, window_of,
+    Accounting, MEASURING, decoded_weight_reserve, holds, one_slot_bytes, tokens_within, window_of,
 };
 use engine::Allowance;
 
@@ -125,11 +124,6 @@ fn a_sliding_row_holds_its_window_and_not_the_context() {
     // The window straddles 65 pages and one fire's 2048 rows add 129 more.
     assert_eq!(one(34_816), GLOBAL * 34_816 + SLIDING * 16 * (65 + 129));
     assert_eq!(one(6144), GLOBAL * 6144 + SLIDING * 16 * (65 + 129));
-    assert_eq!(
-        window_fire_bytes(&trace, at(34_816)).expect("the rows size"),
-        SLIDING * 16 * 129,
-        "and what one fire's rows add is what `max_forward_tokens` is fitted against"
-    );
     assert_eq!(
         one(1024),
         (GLOBAL + SLIDING) * 1024,
