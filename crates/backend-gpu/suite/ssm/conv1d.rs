@@ -138,6 +138,7 @@ fn the_conv1d_answers_the_reference() {
                                     c,
                                     x,
                                     wt,
+                                    None,
                                     &pool(o[1].0, sb, 2),
                                     W as u32,
                                     dil as u32,
@@ -201,6 +202,7 @@ fn the_conv1d_answers_the_reference() {
                                         x,
                                         csr,
                                         wt,
+                                        None,
                                         &pool(o[1].0, sb, rows),
                                         W as u32,
                                         dil as u32,
@@ -284,6 +286,56 @@ fn the_conv1d_answers_the_reference() {
                 );
             }
         }
+    }
+}
+
+/// A short conv whose rows bring taps of their own, a prompt's rows and then
+/// a step's, lands each row under the weight's taps and the row's.
+#[test]
+fn a_row_s_own_taps_are_added_to_the_weight_s() {
+    use backend_gpu::kernels_slang::ssm::conv1d;
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let t = |buf: u32, r: usize, w: usize, d: Dtype| Tensor::new(buf, r as u32, w as u32, d);
+    let (rows, groups, slab) = (5usize, 3usize, W * C);
+    let f64s = |v: Vec<f32>| v.iter().map(|v| f64::from(*v)).collect::<Vec<f64>>();
+    let (wb, wr) = gpu.up(&noise(41, C * W));
+    let (xb, xr) = gpu.up(&noise(42, rows * C));
+    let (kb, kr) = gpu.up(&noise(43, rows * groups * W));
+    let (wr, xr, kr) = (f64s(wr), f64s(xr), f64s(kr));
+    let want: Vec<f64> = (0..rows * C)
+        .map(|at| {
+            let (row, c) = (at / C, at % C);
+            let taps = (0..W).filter_map(|k| {
+                let src = (row + k + 1).checked_sub(W)?;
+                let own = kr[(row * groups + c / (C / groups)) * W + k];
+                Some(xr[src * C + c] * (wr[c * W + k] + own))
+            });
+            xr[at] + taps.sum::<f64>()
+        })
+        .collect();
+    let (y, bank) = (gpu.zeros(rows * C), gpu.up_f32(&vec![0.0; slab]));
+    let pool = StatePool::bank(
+        t(bank, 1, slab, Dtype::F32),
+        t(gpu.up_u32(&vec![0; rows]), rows, 1, Dtype::U32),
+    );
+    let csr = csr_at(&mut gpu, &[0, rows as i32 - 1], 0);
+    let bf = |buf: u32, w: usize| t(buf, rows, w, Dtype::Bf16);
+    let (x, own) = (bf(xb, C), Some(bf(kb, groups * W)));
+    let (weight, out) = (t(wb, C, W, Dtype::Bf16), ConvOut::Residual);
+    let (taps, row0) = (W as u32, rows as u32 - 1);
+    gpu.run(|c| conv1d::conv1d_chunked(c, x, csr, weight, own, &pool, taps, 1, out, bf(y, C), 0));
+    let step = RowSpan { row0, rows: 1 };
+    gpu.run(|c| conv1d::conv1d(c, x, weight, own, &pool, taps, 1, out, bf(y, C), step));
+    let got = gpu.down(y, rows * C);
+    for (at, (got, want)) in got.iter().zip(&want).enumerate() {
+        let off = (f64::from(*got) - want).abs();
+        assert!(
+            off <= 0.01 * want.abs().max(1.0),
+            "value {at}: {got}, not {want}"
+        );
     }
 }
 
