@@ -142,8 +142,7 @@ fn write<P>(
             match m.role {
                 Role::System if !t.variant.later_systems => {}
                 Role::System => t.system(&mut p, &m.content),
-                Role::User => {
-                    p.control("<|im_start|>user\n");
+                Role::User => super::turn(&mut p, "user", |p| {
                     for run in runs(m, t.variant.trims) {
                         match run {
                             Run::Text(said) => {
@@ -161,8 +160,8 @@ fn write<P>(
                             }
                         }
                     }
-                    p.control("<|im_end|>\n").close();
-                }
+                    Ok::<(), String>(())
+                })?,
                 Role::Assistant => {
                     let current = last_query.is_some_and(|q| at > q);
                     t.assistant(&mut p, m, current, req.preserve_thinking);
