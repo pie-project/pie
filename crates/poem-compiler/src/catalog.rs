@@ -634,6 +634,33 @@ impl Deployment {
         lowered(trace, &self.deploy).map_err(Refused)
     }
 
+    /// Why `trace`, this deployment's on `platform`, does not run there where
+    /// it computes in f16 and the platform's engine has no f16 kernels: the
+    /// op that does, and the arguments of the program that say so, for the
+    /// import to state otherwise.
+    #[must_use]
+    pub fn lacks_f16(&self, platform: Platform, trace: &Trace) -> Option<String> {
+        match platform {
+            Platform::Vulkan | Platform::Wgpu | Platform::Xla | Platform::Cerebras => {}
+            Platform::Cuda | Platform::Metal => return None,
+        }
+        let op = trace.computes_f16()?;
+        let mut why = format!("`{op}` lands f16 rows, and the platform has no f16 kernels");
+        let said: Vec<String> = (self.served.program.arguments())
+            .filter(|(name, value)| {
+                name.ends_with("_dtype") && matches!(value, poem::Arg::Str(said) if said == "f16")
+            })
+            .map(|(name, _)| format!("-a {name}=bf16"))
+            .collect();
+        if !said.is_empty() {
+            why.push_str(&format!(
+                "; import the release for it with `{}`",
+                said.join(" ")
+            ));
+        }
+        Some(why)
+    }
+
     /// [`Deployment::try_trace`], panicking: for a listed deployment, which builds.
     #[must_use]
     pub fn trace(&self, platform: Platform) -> Trace {
@@ -1579,5 +1606,33 @@ mod canonical_reads_tests {
         assert_eq!(landed(Platform::Xla, "layers.0.mlp.down"), Dtype::U2g16k);
         assert_eq!(landed(Platform::Cuda, "embed"), Dtype::U2g16k);
         assert_eq!(landed(Platform::Cuda, "layers.0.mlp.down"), Dtype::U2g16k);
+    }
+
+    /// A model that computes in f16 by an argument of its own is refused
+    /// where no f16 kernel is by the argument that says so.
+    #[test]
+    fn a_program_computing_in_f16_names_the_argument_that_says_so() {
+        let entry = r#"
+def forward(s, inputs):
+    x = inputs.input("x", dtype.f32, "row", 16).cast(getattr(dtype, s.held))
+    output("y", s.proj(x).cast(dtype.f32))
+
+def model(compute_dtype = "f16"):
+    held = getattr(dtype, compute_dtype)
+    return program(struct(proj = linear(16, 8, held), held = compute_dtype), forward, compute = held)
+"#;
+        let source = poem::star::Source::files([("half.poem", entry.to_string())]).unwrap();
+        let lacks = |args: &poem::Args, platform| {
+            let program = Program::open_with_args(&source, "half.poem", args).unwrap();
+            let target = one_rank(Dtype::Bf16, Dtype::Bf16);
+            let served = Deployment::of_target(program, target).unwrap();
+            served.lacks_f16(platform, &served.trace(platform))
+        };
+        let as_released = poem::Args::new();
+        let why = lacks(&as_released, Platform::Vulkan).expect("no f16 kernel is Vulkan's");
+        assert!(why.contains("`-a compute_dtype=bf16`"), "{why}");
+        assert_eq!(lacks(&as_released, Platform::Cuda), None);
+        let half = as_released.with("compute_dtype", poem::Arg::Str("bf16".into()));
+        assert_eq!(lacks(&half, Platform::Vulkan), None);
     }
 }
