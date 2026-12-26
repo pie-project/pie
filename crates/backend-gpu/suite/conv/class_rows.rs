@@ -42,7 +42,13 @@ impl ForwardHybrid for WideAndGrown {
             .declare_switch("reading", &["denoise", "decode"]);
         let arm = inputs.on(fact::switch_is("reading", "denoise"));
         let rows = made_for(LATENTS);
-        let x = arm.input("latents", Dtype::Bf16, InputAxis::Voxel, CHANNELS as u32, rows);
+        let x = arm.input(
+            "latents",
+            Dtype::Bf16,
+            InputAxis::Voxel,
+            CHANNELS as u32,
+            rows,
+        );
         let mut wide = x;
         while wide.width() < WIDE as u64 {
             wide = gather::concat_cols(&[&wide, &wide]);

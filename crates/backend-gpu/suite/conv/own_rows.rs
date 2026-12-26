@@ -275,7 +275,11 @@ fn a_ceiling_under_the_one_size_a_text_program_reads_leaves_its_text() {
     let Some(device) = device() else {
         return;
     };
-    let trace = trace_hybrid("one-size-and-text", &OneSize { text: true }, backend::PLATFORM);
+    let trace = trace_hybrid(
+        "one-size-and-text",
+        &OneSize { text: true },
+        backend::PLATFORM,
+    );
     let mut ladder = VoxelLadder::new(1, 1);
     ladder.max_voxels = 0;
     let (shell, dir) = load(&trace, ladder, &device);
