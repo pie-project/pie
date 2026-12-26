@@ -361,8 +361,32 @@ impl Run<'_> {
                 )?;
                 l.land(o_y, v)
             }),
+            Linear::BatchedMatmul {
+                act,
+                w,
+                heads,
+                k,
+                n,
+                w_transposed,
+                y,
+            } => crate::lower::lower(self.ctx(), |l| {
+                let act_v = l.read(self.tensor(*act))?;
+                let w_v = l.read(self.tensor(*w))?;
+                let o_y = self.tensor(*y);
+                let v = linear::mix::batched_matmul(
+                    l.f(),
+                    act_v,
+                    w_v,
+                    *heads,
+                    *k,
+                    *n,
+                    *w_transposed,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            }),
             // The forms no builder makes.
-            Linear::Matmul { .. } | Linear::BatchedMatmul { .. } => {
+            Linear::Matmul { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
             Linear::RelBias {
