@@ -29,7 +29,7 @@ load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu"
 load("./lib/norm.poem", "rmsnorm_per_head", "standardize")
 load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "stream_flow_sigmas")
-load("./lib/sizes.poem", "amended", "default_voxels", "sized")
+load("./lib/sizes.poem", "amended", "default_voxels", "published", "sized")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 load("./lib/vocoder.poem", "conv1d")
 
@@ -318,7 +318,8 @@ def denoiser(c):
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr(), mask = group_block_diagonal())
 
         def side(rows, stream):
-            t = rows.input("timestep", dtype.f32, "lane", 1)
+            # Its release's time runs from the noise at 0 to the clip at 1.
+            t = rows.input("timestep", dtype.f32, "lane", 1) * -1.0 + 1.0
             e = sinusoid(t, c.t_freq, 10000.0, True, 1.0)
             e = s.t_out(ops.elemwise.silu(s.t_in(e)))
             return struct(stream = stream, stemb = ops.elemwise.silu(e))
@@ -356,13 +357,14 @@ def denoiser(c):
         if s.audio_out != None:
             h_video, rest = rest.on(fact.switch("stream", "latents")), rest.on(~fact.switch("stream", "latents"))
             h_audio = rest.on(fact.switch("stream", "audio"))
-            audio_velocity = s.audio_out(h_audio)
+            audio_velocity = ops.elemwise.scale(-1.0, s.audio_out(h_audio))
             output("audio.velocity", audio_velocity)
         else:
             h_video = rest.on(fact.switch("stream", "latents"))
         # The video head's rows; its voxels are laid after every token row
-        # of the script (`minimax_h3`).
-        return struct(rows = s.video_out(h_video), tgrid = video_tgrid, grid = video_grid)
+        # of the script (`minimax_h3`). The heads give the velocity toward the
+        # clip, where a flow's is toward the noise: read out negated.
+        return struct(rows = ops.elemwise.scale(-1.0, s.video_out(h_video)), tgrid = video_tgrid, grid = video_grid)
 
     return module(s, forward)
 
@@ -561,14 +563,13 @@ def minimax_h3(c):
         s,
         forward,
         precisions = precisions,
-        meta = {
+        meta = published(c, {
             # Its releases read the prompt's ids whole and unpadded, one
             # sequence under an all-ones mask: FL2VA's uncut (diffusers@64e6f041
             # modular_pipelines/minimax_h3/encoders.py:185, :83), Image's prompt
             # ids cut at 4096 (minimax_h3_image/encoders.py:147-148, :84;
             # modular_pipeline.py:81-83).
             "text": {"max_tokens": "none", "pad": "none"} if c.temporal_compression > 1 else {"max_tokens": 4096, "cut": "prompt", "pad": "none"},
-            "sampling": c.sampling,
             "latent": {
                 "channels": c.latent_channels,
                 "spatial_compression": c.spatial_compression,
@@ -629,7 +630,7 @@ def minimax_h3(c):
                     "hop": c.sound.rate // c.audio_rate,
                 },
             } if c.has_audio else {}),
-        },
+        }),
     )
 
 def latents_read(c):
@@ -657,9 +658,11 @@ SIZES = {
         # What a request naming none is sampled at: its release's 50 steps,
         # the default of the `num_inference_steps` its FL2VA denoising reads
         # (diffusers@64e6f041 modular_pipelines/minimax_h3/
-        # modular_blocks_minimax_h3.py:371, before_denoise.py:1152), unguided:
-        # it has no guider (denoise.py:55-56).
-        sampling = {"steps": 50},
+        # modular_blocks_minimax_h3.py:371, before_denoise.py:1152), are 50
+        # sigmas from 1 to the 0 it ends at, so 49 passes
+        # (schedulers/scheduling_minimax_h3.py:171-175); unguided: it has no
+        # guider (denoise.py:55-56).
+        sampling = {"steps": 49},
         dim = 5376,
         heads = 56,
         head_dim = 128,
@@ -767,7 +770,7 @@ def config(size = "fl2va", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniMax H3", SIZES, size, overrides = overrides)
+    return sized("MiniMax H3", SIZES, size, overrides = overrides, format = "plain")
 
 def model(size = "fl2va", **overrides):
     """MiniMax H3 of the size `size` names (`SIZES`)."""
