@@ -104,6 +104,7 @@ fn device(
     trace: &Trace,
     path: &Path,
     graphs: Graphs,
+    chip: Option<&str>,
     lanes: &[(Vec<u32>, Vec<u32>)],
     masks: &[Option<Masking>],
 ) -> Vec<Vec<f32>> {
@@ -113,6 +114,7 @@ fn device(
     let mut shell = Shell::load(Boot {
         knobs: backend_cuda::Knobs {
             pin: Some((graphs, None)),
+            chip: chip.map(backend_cuda::chip::profile),
             ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(
@@ -251,8 +253,8 @@ fn a_row_reads_from_its_floor_to_its_ceiling() {
         let weights = Weights::random(&trace, 4421);
         let path = weights.write(dir.path());
         let masks = vec![None, None];
-        let got = device(&trace, &path, Graphs::Off, &lanes, &masks);
-        let replayed = device(&trace, &path, Graphs::On, &lanes, &masks);
+        let got = device(&trace, &path, Graphs::Off, None, &lanes, &masks);
+        let replayed = device(&trace, &path, Graphs::On, None, &lanes, &masks);
         for (((tokens, fires), got), replayed) in lanes.iter().zip(&got).zip(&replayed) {
             let bounded = |i: usize, j: usize| {
                 let floor = i.saturating_sub(BEHIND as usize);
@@ -269,6 +271,9 @@ fn a_row_reads_from_its_floor_to_its_ceiling() {
         }
     }
 }
+
+/// The tensor-core decode, and its short causal verify of up to eight rows.
+const GQA: &str = "sdpa.decode.gqa = true\n";
 
 // One lane alone, its steps a row each, or eight, over a memory of 60, 590 and 1,500
 // rows that ends mid-page, at both head widths the GQA split bodies serve:
@@ -290,14 +295,19 @@ fn a_lone_row_reads_its_memory_in_splits() {
             let dir = tempfile::tempdir().expect("a scratch directory");
             let weights = Weights::random(&trace, 4423);
             let path = weights.write(dir.path());
-            // Steps of a row alone, and of eight rows (past 128 keys each).
-            for step in [1u32, 8] {
+            // Steps of a row alone, and of eight rows (past 128 keys each),
+            // with the tensor-core decode on too, whose short causal verify
+            // takes eight rows of a step that no floor bounds.
+            for (step, chip) in [1u32, 8]
+                .into_iter()
+                .flat_map(|step| [(step, None), (step, Some(GQA))])
+            {
                 let lanes = [(
                     tokens(rows + 2 + 4 * step),
                     vec![rows + 2, step, step, step, step],
                 )];
-                let got = device(&trace, &path, Graphs::Off, &lanes, &[None]);
-                let replayed = device(&trace, &path, Graphs::On, &lanes, &[None]);
+                let got = device(&trace, &path, Graphs::Off, chip, &lanes, &[None]);
+                let replayed = device(&trace, &path, Graphs::On, chip, &lanes, &[None]);
                 let memory = rows as usize;
                 let causal = |i: usize, j: usize| j <= i;
                 let bounded = |i: usize, j: usize| if i >= memory { j < memory } else { j <= i };
@@ -307,7 +317,7 @@ fn a_lone_row_reads_its_memory_in_splits() {
                 let off = worst(&got[0], &want).max(worst(&replayed[0], &want));
                 assert!(
                     off <= NEAR,
-                    "{micro:?} steps of {step}: the device is {off} away"
+                    "{micro:?} steps of {step} {chip:?}: the device is {off} away"
                 );
             }
         }
