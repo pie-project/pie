@@ -477,6 +477,19 @@ fn boot<'a>(
     }
 }
 
+/// `fixture`'s load named and nothing of it reserved: the kernels it asks for.
+pub fn named(fixture: &Fixture, device: &DeviceBoot) -> Result<usize, String> {
+    let residency = engine::load::Residency {
+        device: engine::Allowance {
+            budget: Some(8 << 30),
+        },
+        ..Default::default()
+    };
+    Shell::named_at(boot(fixture, 16, 256, device, residency), None)
+        .map(|asks| asks.kernels.len())
+        .map_err(|why| why.to_string())
+}
+
 /// `residency` with the device's budget the test's share of the device
 /// (`gpu::share`) where it states none; `None` where no device comes up.
 fn allowed(

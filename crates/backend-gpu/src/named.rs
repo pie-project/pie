@@ -220,10 +220,12 @@ impl<B: Serve> Buffer<Named<B>> for NoBuffer {
     }
 
     fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        crate::recorder::write(self.0.id, self.0.bytes, offset, bytes);
         Buffer::<Named<B>>::span(self, offset, bytes.len() as u64)
     }
 
     fn write_shared(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+        crate::recorder::write(self.0.id, self.0.bytes, offset, bytes);
         Buffer::<Named<B>>::span(self, offset, bytes.len() as u64)
     }
 
@@ -383,7 +385,11 @@ impl<B: Serve> Default for Asked<B> {
 /// thread's recording frame for as long as it lives: what a dispatch does
 /// in the frame's order beside its kernel (a staged table, a settled read)
 /// reaches the frame that records nothing.
-pub struct Naming<'f>(&'f Names, crate::probe::Recording);
+pub struct Naming<'f>(
+    &'f Names,
+    crate::probe::Recording,
+    Box<dyn Fn(u32) -> Option<crate::recorder::Bound> + 'f>,
+);
 
 impl Drop for Naming<'_> {
     fn drop(&mut self) {
@@ -397,6 +403,7 @@ impl crate::kernels_slang::Encode for Naming<'_> {
         fire: crate::kernels_slang::Fire,
         args: &[crate::kernels_slang::ArgValue],
     ) -> std::result::Result<(), crate::kernels_slang::Error> {
+        crate::recorder::launch(fire, args, &self.2);
         self.0.fire(fire, args)
     }
 
@@ -559,12 +566,23 @@ impl<B: Serve> Serve for Named<B> {
         device: &'f Facts,
         frame: &'f NoFrame,
         pipelines: &'f Asked<B>,
-        _handles: &'f Handles<Named<B>>,
+        handles: &'f Handles<Named<B>>,
     ) -> Naming<'f> {
         pipelines.0.binds_overlap.set(device.binds_overlap);
         Naming(
             &pipelines.0,
             crate::probe::set_frame(std::ptr::from_ref(frame)),
+            Box::new(|handle| {
+                let bound = handles.get(handle)?;
+                Some(crate::recorder::Bound {
+                    slab: bound.slab_id(),
+                    bytes: bound.offset() + bound.remaining(),
+                    offset: bound.offset(),
+                    extent: bound.extent(),
+                    origin: bound.origin(),
+                    end: bound.end(),
+                })
+            }),
         )
     }
 

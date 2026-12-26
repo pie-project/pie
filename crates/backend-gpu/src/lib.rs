@@ -46,6 +46,7 @@ pub mod ring;
 pub mod rs;
 pub mod run;
 pub mod scratch;
+pub mod recorder;
 pub mod serve;
 pub mod settle;
 pub mod store;

@@ -13378,6 +13378,7 @@ impl<B: Serve> Shell<Named<B>> {
         found: &mut Found,
         rs: Option<RsWalk>,
     ) -> Result<Option<poem_exec::KernelError>> {
+        crate::recorder::head(&format!(" fire {lanes:?} {}", rs.is_some()));
         let owned = lanes
             .iter()
             .enumerate()
@@ -13474,6 +13475,55 @@ impl<B: Serve> Shell<Named<B>> {
     /// ([`crate::naming::serves_none`]). A mix the kernels refuse of classes
     /// they admit alone refuses the load.
     fn asks(mut self, rung: Option<u32>) -> Result<Asks> {
+        let asked = self.asks_of(rung);
+        crate::recorder::end();
+        asked
+    }
+
+    /// Fires the naming walk does not make, for the recorder: each class of
+    /// some rows and of the whole top, and each pair of classes beside one
+    /// another, their rows changing while the fire's stay, and lanes apart.
+    fn record_mixes(&mut self, unservable: &[crate::naming::Unservable], top: u32) {
+        let classes: Vec<usize> = (0..self.compiled.classes.classes.len())
+            .filter(|&c| !unservable.iter().any(|held| held.class == c))
+            .collect();
+        let seat = self
+            .seat_rows()
+            .map_or(top, |seat| top.min(u32::try_from(seat).unwrap_or(u32::MAX)));
+        let mut mixes: Vec<Vec<(usize, u32)>> = Vec::new();
+        for &a in &classes {
+            for rows in [2, 7, seat] {
+                mixes.push(vec![(a, rows)]);
+            }
+            for &b in classes.iter().filter(|&&b| b > a) {
+                mixes.extend([
+                    vec![(a, 3), (b, 5)],
+                    vec![(a, 5), (b, 3)],
+                    vec![(a, 1), (b, 7)],
+                    vec![(a, 1), (b, 1), (a, 1)],
+                    vec![(a, 2), (b, 3), (a, 3)],
+                ]);
+            }
+        }
+        for mix in mixes {
+            let rows: u32 = mix.iter().map(|lane| lane.1).sum();
+            if rows > top || mix.len() > self.held.len() || !self.media_fit(&mix) {
+                continue;
+            }
+            let mut found = Found::new(self.compiled.template().len());
+            match self.name_fire(&mix, &mut found, None) {
+                Ok(None) => {}
+                Ok(Some(why)) => crate::recorder::head(&format!("  refused: {why}")),
+                Err(why) => {
+                    self.pipelines.0.abandon();
+                    self.pipelines.0.take_dispatches();
+                    crate::recorder::head(&format!("  failed: {why}"));
+                }
+            }
+        }
+    }
+
+    fn asks_of(&mut self, rung: Option<u32>) -> Result<Asks> {
         let regions = self.compiled.template().len();
         let span: Vec<u32> = self.span.rungs().iter().map(|rung| rung.tokens).collect();
         let mixes = self.held.len() >= naming_lanes() as usize;
@@ -13634,6 +13684,9 @@ impl<B: Serve> Shell<Named<B>> {
                 walked[at] |= found.walked[at];
                 cut[at] |= found.cut[at];
             }
+        }
+        if crate::recorder::on() {
+            self.record_mixes(&unservable, span.iter().copied().max().unwrap_or(1));
         }
         if let Some(held) = crate::naming::serves_none(&unservable, &lane_classes) {
             return Err(Fault::Residency(format!(
