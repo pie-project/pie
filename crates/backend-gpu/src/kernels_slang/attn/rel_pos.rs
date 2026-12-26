@@ -14,8 +14,9 @@ const REL_POS: &str = "attn/rel_pos.slang";
 
 const OP: &str = "attn.rel_pos";
 
-/// The widest row the table's workgroup holds a sinusoid of.
-const CHANNELS_MAX: u32 = 1024;
+/// The widest row the table's workgroup holds a sinusoid of: 8 KiB of f32,
+/// half the workgroup memory every device has.
+const CHANNELS_MAX: u32 = 2048;
 
 /// The widest head a workgroup holds the query of.
 const HEAD_MAX: u32 = 256;

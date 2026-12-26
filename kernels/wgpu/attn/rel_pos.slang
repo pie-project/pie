@@ -16,7 +16,7 @@
 
 #if defined(PIE_TABLE)
 
-#define C_MAX 1024
+#define C_MAX 2048
 #define TWO_PI 6.28318530717958647693
 
 [[vk::binding(0)]] StructuredBuffer<uint> rel_k;
