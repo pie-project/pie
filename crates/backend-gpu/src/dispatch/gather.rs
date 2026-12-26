@@ -544,7 +544,7 @@ impl<B: GpuApi> Run<'_, B> {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
                     let x0 = self.tensor(xs[0]);
                     // (a whole-word fan: an odd width lands as any concat)
-                    if x0.dtype == poem_ir::Dtype::Bf16 && x0.width % 2 == 0 {
+                    if x0.dtype == poem_ir::Dtype::Bf16 && x0.width.is_multiple_of(2) {
                         return crate::kernels_slang::elemwise::hc::expand(
                             self.ctx,
                             x0,
