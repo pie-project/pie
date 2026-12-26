@@ -2,7 +2,7 @@
 //! `/v1/images/edits` over a model that states a latent space and its
 //! schedule: its `schedule` reading, or the fact where it has none; an
 //! edit's pictures are read in its `reference` stream ([`reference`]), or
-//! its one picture is where the drawing starts ([`start`]), or, for a
+//! its one picture is where the drawing starts ([`start`]), or both, or, for a
 //! one-step restorer its meta states, restored larger ([`restore`]);
 //! `/v1/audio/generations` ([`audio`]) over one
 //! whose latent decodes to a waveform (its meta's `audio`); and
@@ -1272,7 +1272,8 @@ async fn serve_image(
     let from = start::asked(&req, &form, &meta, reads)
         .await
         .map_err(Failed::into_error)?;
-    let pictures = if req.references.is_empty() || from.is_some() {
+    let unread = from.as_ref().is_some_and(|from| !from.read);
+    let mut pictures = if req.references.is_empty() || unread {
         reference::Pictures::default()
     } else {
         reference::lane_of_model()?;
@@ -1280,6 +1281,12 @@ async fn serve_image(
             .await
             .map_err(Failed::into_error)?
     };
+    // (one drawn over is read as it lies under the drawing: stretched, not cut)
+    if let (Some(from), Some(first)) = (&from, pictures.frames.first_mut()) {
+        *first = from
+            .sized(first.width(), first.height())
+            .map_err(ApiError::openai_server)?;
+    }
     // A model whose schedule is a reading states no fact, and no step count.
     let pinned = model::schedule()
         .map_err(ApiError::openai_server)?
@@ -1449,10 +1456,13 @@ async fn generate(
     };
     let meta = inferlet::meta::meta_value()?;
     let step = SizeStep::of(&meta, sc)?;
-    // (a drawing that starts from a picture is its size, cut to the grid)
+    // (a drawing that starts from a picture is its size, cut to the grid, or
+    // the size it is read at where the model reads it too)
     let cut = |side: u32| (side / (step.grid * sc)).max(1) * step.grid * sc;
     let (width, height) = match from {
-        Some(from) if !req.sized => (cut(from.picture.width()), cut(from.picture.height())),
+        Some(from) if !req.sized && !from.read => {
+            (cut(from.picture.width()), cut(from.picture.height()))
+        }
         _ => (width, height),
     };
     let asked = (width, height);

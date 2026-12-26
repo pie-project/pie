@@ -49,7 +49,10 @@ async fn serve(
   `/v1/images/edits` (its pictures read in the model's `reference` stream;
   for a model with none, or where the request names a `strength`, its one
   picture is where the drawing starts, redrawn as far as `strength` says and
-  only where a `mask` is transparent; for a one-step restorer, a super-resolution model, its one picture drawn
+  only where a `mask` is transparent, the rest encoded and decoded with it, not
+  pasted back, so its pixels move a little; for FLUX.2 [klein], a `mask` draws
+  over the first picture while the model reads it, and any others, as
+  references; for a one-step restorer, a super-resolution model, its one picture drawn
   larger, at a `size` of the picture's sides times a factor the model
   states, its prompt not read),
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`

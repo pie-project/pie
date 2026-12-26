@@ -544,7 +544,14 @@ SIZES = {
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
         # (and its size, 1024x1024: diffusers@64e6f04 pipelines/flux2/pipeline_flux2_klein.py:205, 786-787)
-        sampling = {"steps": 4, "size": {"width": 1024, "height": 1024}},
+        # (`from_picture`: under a mask the first picture is drawn over, noised
+        # to 0.8 of the steps where no `strength` is named, and read as a
+        # reference: diffusers v0.43.0 pipelines/flux2/pipeline_flux2_klein_inpaint.py)
+        sampling = {
+            "steps": 4,
+            "size": {"width": 1024, "height": 1024},
+            "from_picture": {"strength": 0.8, "steps": "up", "reference": True},
+        },
         # Its largest picture, 4 MP (2048x2048): the release states none;
         # BFL's documentation states it for the FLUX.2 family
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
@@ -594,7 +601,14 @@ SIZES = {
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
         # (and its size, 1024x1024: diffusers@64e6f04 pipelines/flux2/pipeline_flux2_klein.py:205, 786-787)
-        sampling = {"steps": 4, "size": {"width": 1024, "height": 1024}},
+        # (`from_picture`: under a mask the first picture is drawn over, noised
+        # to 0.8 of the steps where no `strength` is named, and read as a
+        # reference: diffusers v0.43.0 pipelines/flux2/pipeline_flux2_klein_inpaint.py)
+        sampling = {
+            "steps": 4,
+            "size": {"width": 1024, "height": 1024},
+            "from_picture": {"strength": 0.8, "steps": "up", "reference": True},
+        },
         # Its largest picture, 4 MP (2048x2048): the release states none;
         # BFL's documentation states it for the FLUX.2 family
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).

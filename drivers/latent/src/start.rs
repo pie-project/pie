@@ -7,7 +7,9 @@
 //! `sampling.from_sound`): the `strength` a request naming none is drawn at, and whether the steps a
 //! fraction of them comes to round `up` or `down`, as its release's pipeline
 //! counts them. Where the model reads references too, an edit's pictures are
-//! those unless it names a `strength`.
+//! those unless it names a `strength`; one whose release does both at once
+//! states `reference`: under a `mask`, and only there, the first picture is
+//! drawn over and read, beside any others.
 
 use compat::error::ApiError;
 use compat::images::ImageRequest;
@@ -33,6 +35,8 @@ pub struct From {
     pub picture: Frames,
     pub over: Over,
     mask: Option<Frames>,
+    /// Whether the model reads the edit's pictures too, this one the first.
+    pub read: bool,
 }
 
 /// The start `req` asks of the model of `meta`, which `reads` references or
@@ -59,7 +63,13 @@ pub async fn asked(
         picture,
         over,
         mask,
+        read: stated.is_some_and(both),
     }))
+}
+
+/// Whether a model reads as a reference the picture it draws over.
+fn both(stated: &Value) -> bool {
+    stated.get("reference").and_then(Value::as_bool) == Some(true)
 }
 
 /// Whether `req` starts from its picture, and how much of it is drawn anew, by
@@ -94,6 +104,17 @@ fn chosen(
             false => Ok(None),
         };
     };
+    if both(stated) {
+        return match (&req.mask, req.strength) {
+            (Some(_), strength) => Ok(Some(Over::of(stated, strength)?)),
+            (None, Some(_)) => refused(
+                "this model draws over a picture under a `mask`: send one, or name no \
+                 `strength` for it to read the picture whole",
+                "strength",
+            ),
+            (None, None) => Ok(None),
+        };
+    }
     if reads && req.strength.is_none() {
         return match asks {
             true => refused(
@@ -560,6 +581,11 @@ mod tests {
         );
         assert_eq!(chosen(half, None, true), None);
         let masked = json!({"mask": {"image_url": "data:image/png;base64,AA=="}});
-        assert_eq!(chosen(masked, Some(&stated), true), None);
+        assert_eq!(chosen(masked.clone(), Some(&stated), true), None);
+        // one that reads what it draws over does so under a mask alone
+        let both = json!({"strength": 0.8, "steps": "up", "reference": true});
+        assert_eq!(chosen(masked, Some(&both), true), Some(Some(at(0.8))));
+        assert_eq!(chosen(json!({}), Some(&both), true), Some(None));
+        assert_eq!(chosen(json!({"strength": 0.5}), Some(&both), true), None);
     }
 }
