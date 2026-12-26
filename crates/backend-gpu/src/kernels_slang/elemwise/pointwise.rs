@@ -99,8 +99,10 @@ pub fn residual_add(ctx: &Ctx<'_>, x: Tensor, y: Tensor) -> Result<(), Error> {
 }
 
 /// `out[r, c] += bias[c]`; the bias rides the row's element, or is bf16
-/// under f32 rows.
-pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor) -> Result<(), Error> {
+/// under f32 rows. `lead` is the halves of another window before `out`'s
+/// first value in the word its binding starts at
+/// ([`crate::run::Run::halves`]), which rows of odd width alone have.
+pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor, lead: u32) -> Result<(), Error> {
     const OP: &str = "elemwise.add_bias";
     let entry = match (out.dtype, bias.dtype) {
         (Dtype::Bf16, Dtype::Bf16) => "elemwise_pointwise_add_bias_bf16",
@@ -112,15 +114,30 @@ pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor) -> Result<(), Error> {
     let [width, rows, _] = elementwise_rows(OP, out.width, out.rows)?;
     // A bf16 row of odd width starts or ends mid-word: the rows land flat.
     if out.dtype == Dtype::Bf16 && !width.is_multiple_of(2) {
-        let (_, grid) = flat(OP, out)?;
+        let (n, _) = flat(OP, out)?;
+        // (a word more where the rows start inside one, on every launch: a
+        // recording serves rows that start either way)
+        let grid = crate::kernels_slang::encode::flat_grid(n / 2 + 1);
         let entry = match bias.dtype {
             Dtype::F32 => "elemwise_pointwise_add_bias_halves_bf16_f32",
             _ => "elemwise_pointwise_add_bias_halves_bf16",
         };
         return ctx.fire(
             Fire::at(POINTWISE, entry).apply(grid),
-            &[out.arg_mut(), bias.arg(), rows.arg(), width.arg()],
+            &[
+                out.arg_mut(),
+                bias.arg(),
+                rows.arg(),
+                width.arg(),
+                lead.arg(),
+            ],
         );
+    }
+    if lead != 0 {
+        return Err(refuse(
+            OP,
+            format!("{lead} halves before rows of {width}, which start at a word"),
+        ));
     }
     ctx.fire(
         Fire::at(POINTWISE, entry).apply(Grid::of([width.div_ceil(2), rows, 1], [GROUP, 1, 1])),

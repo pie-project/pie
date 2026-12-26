@@ -531,7 +531,7 @@ pub fn slice(ctx: &Ctx<'_>, x: Tensor, offset: u32, width: u32, y: Tensor) -> Re
         ));
     }
     if halves(x.dtype) && (offset % 2 == 1 || width % 2 == 1 || x.width % 2 == 1) {
-        return take_halves(ctx, OP, x, offset, y);
+        return take_halves(ctx, OP, x, offset, y, 0);
     }
     let slice = words(OP, "slice", x.dtype, width)?;
     let start = words(OP, "slice offset", x.dtype, offset)?;
@@ -548,13 +548,15 @@ fn halves(dtype: Dtype) -> bool {
 }
 
 /// The columns of each row of `x` from `offset` on that `y` holds, 16-bit
-/// values: what no move of whole words cuts.
+/// values: what no move of whole words cuts. `lead` is the halves of another
+/// window before `y`'s first value in the word its binding starts at.
 fn take_halves(
     ctx: &Ctx<'_>,
     op: &'static str,
     x: Tensor,
     offset: u32,
     y: Tensor,
+    lead: u32,
 ) -> Result<(), Error> {
     if y.dtype != x.dtype || x.rows < y.rows {
         return Err(refuse(
@@ -566,7 +568,9 @@ fn take_halves(
     if total == 0 {
         return Ok(());
     }
-    let lanes = u32::try_from(total.div_ceil(2)).map_err(|_| {
+    // (a word more where `y` starts inside one, on every launch: a recording
+    // serves rows that start either way)
+    let lanes = u32::try_from(total / 2 + 1).map_err(|_| {
         refuse(
             op,
             format!("{total} values is more than one launch addresses"),
@@ -582,8 +586,19 @@ fn take_halves(
             y.width.arg(),
             offset.arg(),
             x.width.arg(),
+            lead.arg(),
         ],
     )
+}
+
+/// `y = x`, 16-bit rows of odd width, each bound with the halves of another
+/// window before its first value ([`crate::run::Run::halves`]).
+pub fn copy_halves(ctx: &Ctx<'_>, x: (Tensor, u32), y: (Tensor, u32)) -> Result<(), Error> {
+    const OP: &str = "gather.copy";
+    if x.0.width != y.0.width || !halves(x.0.dtype) {
+        return Err(refuse(OP, "a copy by halves keeps its 16-bit rows' width"));
+    }
+    take_halves(ctx, OP, x.0, x.1, y.0, y.1)
 }
 
 pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error> {
@@ -682,8 +697,8 @@ pub fn split_rows(
         ));
     }
     if halves(x.dtype) && (left.width % 2 == 1 || right.width % 2 == 1) {
-        take_halves(ctx, OP, x, 0, left)?;
-        return take_halves(ctx, OP, x, width, right);
+        take_halves(ctx, OP, x, 0, left, 0)?;
+        return take_halves(ctx, OP, x, width, right, 0);
     }
     let lw = words(OP, "left half", x.dtype, left.width)?;
     let rw = words(OP, "right half", x.dtype, right.width)?;

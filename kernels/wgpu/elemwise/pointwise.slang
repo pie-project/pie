@@ -144,10 +144,13 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #elif defined(PIE_ADD_BIAS_HALVES)
 
 // `out[r, c] += bias[c]` over bf16 rows of odd width, which start or end
-// mid-word: the rows read flat, a pair of values (of one row or of two) a
-// lane, each with its own column's bias (f32 at `PIE_BIAS_F32`).
+// mid-word: the rows read flat, a word of them (two values, of one row or of
+// two) a lane, each with its own column's bias (f32 at `PIE_BIAS_F32`). Rows
+// from an odd one start mid-word too: `out_` is bound from the word below,
+// its first `lead` (0 or 1) halves another window's, and a half that is none
+// of these rows' is kept (`PIE_CAST_HALVES` says why no two fires race it).
 
-[[vk::binding(0)]] RWStructuredBuffer<PIE_ACT> out_;
+[[vk::binding(0)]] RWStructuredBuffer<uint> out_;
 #ifdef PIE_BIAS_F32
 [[vk::binding(1)]] StructuredBuffer<float> bias;
 #define PIE_BIAS_AT(c_) bias[c_]
@@ -159,22 +162,29 @@ void main(uint3 gid : SV_DispatchThreadID) {
 struct Params {
     uint rows;
     uint width;
+    uint lead;
 };
 PIE_PARAMS_FIRED(2, Params, params);
+
+// The rows' value `at`, held in `half_`, with its column's bias.
+uint biased(uint half_, uint at) {
+    return f32_to_bf16(bf16_to_f32(half_) + PIE_BIAS_AT(at % params.width));
+}
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
-    uint n = PIE_FIRE(rows) * params.width;
-    uint i = 2u * PIE_FLAT_LANE(gid);
-    if (i >= n) {
+    uint w = PIE_FLAT_LANE(gid);
+    uint lead = PIE_FIRE(lead);
+    uint end = lead + PIE_FIRE(rows) * params.width;
+    uint h = 2u * w;
+    if (h >= end) {
         return;
     }
-    bool both = i + 1u < n;
-    uint c = i % params.width;
-    uint next = c + 1u < params.width ? c + 1u : 0u;
-    float2 add = float2(PIE_BIAS_AT(c), PIE_BIAS_AT(next));
-    pair_put(out_, i, both, pair_at(out_, i, both) + add);
+    uint was = out_[w];
+    uint lo = h >= lead ? biased(was & 0xffffu, h - lead) : (was & 0xffffu);
+    uint hi = h + 1u < end ? biased(was >> 16u, h + 1u - lead) : (was >> 16u);
+    out_[w] = lo | (hi << 16u);
 }
 
 #elif defined(PIE_SCALE)
