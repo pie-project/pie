@@ -257,7 +257,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 [[vk::binding(5)]] StructuredBuffer<uint> kv_page_indptr;
 [[vk::binding(6)]] RWStructuredBuffer<float> scores;
 [[vk::binding(7)]] RWStructuredBuffer<int> selection;
-// The index key pages, in the chunk pool's segments (`prim/pool.slang`).
+// The index key pages, in the chunk pool's segments (`prim/pool.slang`), a
+// key every `pack` positions.
 PIE_POOL_SEGMENTS(StructuredBuffer, uint, 8)
 
 struct Params {
@@ -272,6 +273,7 @@ struct Params {
     int ratio;
     int has_weights;
     int tokens;
+    int pack;
 };
 PIE_PARAMS(12, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -331,7 +333,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         if (j < nkeys) {
             int cell = (j + 1) * stride - 1;
             uint page = kv_page_indices[pages_first + uint(cell / params.page_size)];
-            uint kj = page * (2u * params.page_stride) + uint(cell % params.page_size) * hd;
+            uint kj = page * (2u * params.page_stride) + uint(cell % params.page_size / params.pack) * hd;
             for (uint h = uint(hh); h < heads; h += uint(LANES_PER_KEY)) {
                 uint qh = qi + h * hd;
                 float d_ = 0.0;
