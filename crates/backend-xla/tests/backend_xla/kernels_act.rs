@@ -140,14 +140,14 @@ fn a_binary_operand_spreads_by_groups_and_by_its_declared_columns() {
             backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let g_v = l.read(grouped)?;
-                let s = spread(l.f(), g_v.val, r, w, None, "elemwise.binary")?;
+                let s = spread(l.f(), g_v.val, r, w, None, true, "elemwise.binary")?;
                 let v = l.f().mul(x_v.val, s)?;
                 l.land(by_group, v)
             })?;
             backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let c_v = l.read(column)?;
-                let s = spread(l.f(), c_v.val, r, w, Some(w), "elemwise.binary")?;
+                let s = spread(l.f(), c_v.val, r, w, Some(w), true, "elemwise.binary")?;
                 let v = l.f().sub(x_v.val, s)?;
                 l.land(by_column, v)
             })
@@ -167,4 +167,58 @@ fn a_binary_operand_spreads_by_groups_and_by_its_declared_columns() {
     let want_column: Vec<f32> = (0..xs.len()).map(|i| xs[i] - cs[at(i).1]).collect();
     assert_close(&b.read_f32(by_group), &want_group, 1e-6, 1e-6);
     assert_close(&b.read_f32(by_column), &want_column, 1e-6, 1e-6);
+}
+
+/// A declared vector shorter than its row is repeated along it where the op
+/// tiles it, and refused where it does not; a plane carved for more rows or
+/// fewer is read at its first; a capped F32 row: the host's answers.
+#[test]
+fn a_short_vector_tiles_its_row_and_a_wider_plane_is_read_at_its_first_rows() {
+    use backend_xla::bench::{Bench, assert_close};
+    use backend_xla::lower::stablehlo::attn::paged::logit_softcap;
+    use backend_xla::lower::stablehlo::elemwise::spread::{first_rows, spread};
+    use dtype::Dtype;
+    let (rows, width, n) = (3usize, 12usize, 4usize);
+    let gains: Vec<f32> = (0..n).map(|i| i as f32 - 1.5).collect();
+    let plane: Vec<f32> = (0..5 * width).map(|i| i as f32 * 0.5 - 7.0).collect();
+    let mut b = Bench::new();
+    let g = b.f32(n as u32, 1, &gains);
+    let p = b.f32(5, width as u32, &plane);
+    let (r, w) = (rows as u32, width as u32);
+    let [tiled, fewer, capped] = [(); 3].map(|()| b.zeros(Dtype::F32, r, w));
+    let more = b.zeros(Dtype::F32, 7, w);
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let (gv, pv) = (l.read(g)?, l.read(p)?);
+                let along = Some(n as i64);
+                let (rows, width) = (rows as i64, width as i64);
+                assert!(spread(l.f(), gv.val, rows, width, along, false, "select").is_err());
+                let v = spread(l.f(), gv.val, rows, width, along, true, "binary")?;
+                l.land(tiled, v)?;
+                let v = first_rows(l.f(), pv.val, rows)?;
+                l.land(fewer, v)?;
+                let v = first_rows(l.f(), pv.val, 7)?;
+                l.land(more, v)
+            })?;
+            backend_xla::lower::lower(ctx, |l| {
+                let x = l.read(fewer)?;
+                let v = logit_softcap(l.f(), x, 3.0)?;
+                l.land(capped, v)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let want: Vec<f32> = (0..rows * width).map(|i| gains[i % width % n]).collect();
+    assert_eq!(b.read_f32(tiled), want);
+    assert_eq!(b.read_f32(fewer), plane[..rows * width]);
+    let zeros = vec![0.0f32; 2 * width];
+    assert_eq!(b.read_f32(more), [plane.clone(), zeros].concat());
+    let want: Vec<f32> = plane[..rows * width]
+        .iter()
+        .map(|x| 3.0 * (x / 3.0).tanh())
+        .collect();
+    assert_close(&b.read_f32(capped), &want, 1e-5, 1e-5);
 }
