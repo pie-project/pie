@@ -1165,6 +1165,12 @@ impl Program {
         self.built.get(key)
     }
 
+    /// Every argument its entry was built with, each the one it was called
+    /// with, else its default.
+    pub fn arguments(&self) -> impl Iterator<Item = (&str, &crate::Arg)> {
+        self.built.iter()
+    }
+
     /// The arguments the entry is called with under `knobs`: its own, and,
     /// where it takes a `kv_dtype` its arguments do not state, the dtype
     /// `knobs` keep the kv at, by its word (`"e4m3"`), as a command line's

@@ -263,6 +263,12 @@ fn request_inner(
             served.recorded(platform)
         }
         .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", served.name))?;
+        if let Some(why) = served.lacks_f16(platform, &trace) {
+            return Err(anyhow!(
+                "`{}` does not serve on {platform:?}: {why}",
+                served.name
+            ));
+        }
         (trace, served.meta())
     } else {
         return Err(refuse_an_artifact_no_program_serves(checkpoint));
