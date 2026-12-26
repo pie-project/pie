@@ -83,7 +83,7 @@ pub fn topk_softmax(
     weights: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "linear.moe_route";
-    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "linear_moe_route_topk_softmax_bf16" });
+    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "linear_moe_route_topk_softmax_bf16", F32 => "linear_moe_route_topk_softmax_f32" });
     let grid = ranked(OP, logits, experts, top_k, routes, weights)?;
     ctx.fire(
         Fire::at(ROUTE, entry).apply(grid),
@@ -147,7 +147,7 @@ pub fn topk_sigmoid(
     weights: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "linear.moe_route";
-    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "linear_moe_route_topk_sigmoid_bf16" });
+    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "linear_moe_route_topk_sigmoid_bf16", F32 => "linear_moe_route_topk_sigmoid_f32" });
     let grid = ranked(OP, logits, experts, top_k, routes, weights)?;
     ctx.fire(
         Fire::at(ROUTE, entry).apply(grid),
@@ -209,11 +209,11 @@ pub fn topk_sigmoid_biased(
     weights: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "linear.moe_route";
-    dtype_dispatch!(OP, logits.dtype, { Bf16 => () });
+    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "linear_moe_route_topk_sigmoid_biased_bf16", F32 => "linear_moe_route_topk_sigmoid_biased_f32" });
     biased_router(
         ctx,
         OP,
-        "linear_moe_route_topk_sigmoid_biased_bf16",
+        entry,
         logits,
         bias,
         experts,
@@ -237,11 +237,11 @@ pub fn topk_sqrt_softplus(
     weights: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "linear.moe_route";
-    dtype_dispatch!(OP, logits.dtype, { Bf16 => () });
+    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "linear_moe_route_topk_sqrt_softplus_bf16", F32 => "linear_moe_route_topk_sqrt_softplus_f32" });
     biased_router(
         ctx,
         OP,
-        "linear_moe_route_topk_sqrt_softplus_bf16",
+        entry,
         logits,
         bias,
         experts,
@@ -263,19 +263,9 @@ pub fn predict_route(
     weights: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "linear.moe_route";
-    dtype_dispatch!(OP, logits.dtype, { Bf16 => () });
+    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "linear_moe_route_topk_sqrt_softplus_bf16", F32 => "linear_moe_route_topk_sqrt_softplus_f32" });
     biased_router(
-        ctx,
-        OP,
-        "linear_moe_route_topk_sqrt_softplus_bf16",
-        logits,
-        bias,
-        experts,
-        top_k,
-        false,
-        1.0,
-        routes,
-        weights,
+        ctx, OP, entry, logits, bias, experts, top_k, false, 1.0, routes, weights,
     )
 }
 
