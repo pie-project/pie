@@ -41,6 +41,7 @@ pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
 pub use stream::{Captured, Fire, StreamLane, StreamStep};
 
 mod par;
+mod pictures;
 mod stream;
 
 /// A value as the forward holds it: rows of `width` elements.
@@ -768,9 +769,14 @@ impl Forward {
                 Dtype::F16 => v.into_iter().map(round_f16).collect(),
                 _ => v.into_iter().map(bf16).collect(),
             };
+            // A weight of one axis is a row, which every row reads.
+            let (rows, width) = match param.shape.len() {
+                1 => (1, rows),
+                _ => (rows, each),
+            };
             weights[id] = Some(Held::Floats {
                 rows,
-                width: each,
+                width,
                 v: std::sync::Arc::new(laid(param.layout, v)),
             });
         }
@@ -1963,39 +1969,33 @@ impl Run<'_> {
             } => {
                 // (a stated table: pair i turns at position * inv_freq[i], its cos and sin
                 // scaled by mscale, as the CUDA rope does)
-                // Pair i is elements (i, i + span) of a head, or (2i, 2i + 1)
-                // interleaved; it turns at `theta^(-i / span)` either way.
                 let hd = head_dim as usize;
-                let (pairs, span, interleaved) = match turn {
-                    Turn::Partial { rotary_dim, span } => {
-                        (rotary_dim as usize / 2, span as usize, false)
-                    }
-                    Turn::Full { interleaved } => (hd / 2, hd / 2, interleaved),
-                    other => return Err(format!("a rotary turn {other:?}")),
+                let stated = freqs.as_ref().map(|f| &f.inv_freq[..]);
+                let pairs = pictures::pairs(turn, hd, theta, stated)?;
+                let m = freqs.as_ref().map_or(1.0, |f| f.mscale);
+                let at = self.ints(positions)?;
+                let axes = if matches!(turn, Turn::Mrope { .. }) {
+                    3
+                } else {
+                    1
                 };
-                let pos = self.ints(positions)?.v.to_vec();
+                if at.width != axes {
+                    return Err(format!(
+                        "positions of {} numbers, turned by {axes}",
+                        at.width
+                    ));
+                }
+                let pos = at.v.to_vec();
                 let turned = |rows: &Rows<'_>| {
                     let mut v = rows.v.to_vec();
-                    for (t, &p) in pos.iter().enumerate().take(rows.rows) {
-                        for head in 0..rows.width / hd {
-                            let at = t * rows.width + head * hd;
-                            for i in 0..pairs {
-                                let (inv, m) = match freqs {
-                                    Some(f) => {
-                                        (f.inv_freq.get(i).copied().unwrap_or(0.0), f.mscale)
-                                    }
-                                    None => (theta.powf(-(i as f32) / span as f32), 1.0),
-                                };
-                                let (sin, cos) = (p as f32 * inv).sin_cos();
+                    for (row, p) in v.chunks_mut(rows.width.max(1)).zip(pos.chunks(axes)) {
+                        for head in row.chunks_exact_mut(hd) {
+                            for pair in &pairs {
+                                let (sin, cos) = (p[pair.axis] as f32 * pair.inv).sin_cos();
                                 let (sin, cos) = (sin * m, cos * m);
-                                let (ia, ib) = if interleaved {
-                                    (at + 2 * i, at + 2 * i + 1)
-                                } else {
-                                    (at + i, at + i + span)
-                                };
-                                let (a, b) = (v[ia], v[ib]);
-                                v[ia] = a * cos - b * sin;
-                                v[ib] = b * cos + a * sin;
+                                let (a, b) = (head[pair.a], head[pair.b]);
+                                head[pair.a] = a * cos - b * sin;
+                                head[pair.b] = b * cos + a * sin;
                             }
                         }
                     }

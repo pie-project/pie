@@ -303,7 +303,8 @@ pub enum Turn {
         interleaved: bool,
     },
     /// Multimodal: a `(t, h, w)` position a row, `sections` naming which
-    /// pairs of the first `rotary_dim` turn by which axis.
+    /// pairs of the first `rotary_dim` turn by which axis, pair `i` being
+    /// `(i, i + rotary_dim/2)` but where `form` says otherwise.
     Mrope {
         sections: [u32; 3],
         form: MropeForm,
@@ -332,13 +333,22 @@ pub enum GateActivation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MropeForm {
+    /// The head's own frequencies, the axes taking turns: pair `i` turns at
+    /// `theta^(-2i / rotary_dim)`, by the row where `i % 3` is 1 and `i` is
+    /// under `3 s1`, by the column where it is 2 and `i` under `3 s2`, by
+    /// time elsewhere (Qwen3-VL's `apply_interleaved_mrope`).
     Interleaved,
+    /// Contiguous sections, the frequencies starting over in each: pair `j`
+    /// of a section of `s` turns at `theta^(-j / s)` (the axial turn of
+    /// Qwen2-VL's vision tower).
     Blocked,
+    /// `Blocked`'s frequencies, each section a run of `2 s` columns of its
+    /// own whose pair `j` is `(j, j + s)` within it, not across the head
+    /// (Gemma 4's vision tower, `apply_multidimensional_rope`).
     Split,
     /// Contiguous sections at the head's own frequencies: pair `i` turns
     /// at `theta^(-2i / rotary_dim)` by the temporal position for the first
     /// `s0` pairs, the row's for the next `s1`, the column's for the next
-    /// `s2` (Qwen2-VL's text `mrope_section`). `Blocked` restarts the
-    /// frequencies in each section, as an axial vision turn does.
+    /// `s2` (Qwen2-VL's text `mrope_section`).
     Sections,
 }

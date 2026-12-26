@@ -140,6 +140,10 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
+    /// `y` with a tower's rows landed on it: of each lane, its `i`-th row of
+    /// `src` over the token row its `i`-th `routes` names, or dropped where
+    /// that is below zero. A lane's routes past its rows of `src` (a tower
+    /// folds its patches) name nothing. Every other row of `y` stands.
     ScatterLiveRows {
         #[input]
         src: ValueId,
@@ -150,6 +154,9 @@ pub enum Gather {
         #[output(alias = y)]
         y_out: ValueId,
     },
+    /// Each `side * side` consecutive rows of `x` as their mean: a square of
+    /// patches as an average pool takes it (Gemma 3's `avg_pool` in
+    /// `transformers`), the patches laid block by block.
     PoolRows {
         #[input]
         x: ValueId,
@@ -157,6 +164,9 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
+    /// Each `side * side` consecutive rows of `x` side by side as one: a
+    /// block of patches, row by row within it, as Qwen2-VL's patch merger
+    /// reads it (its `view(-1, side * side * hidden)`).
     MergeRows {
         #[input]
         x: ValueId,
@@ -320,11 +330,13 @@ impl Gather {
     }
 }
 
-/// How a patch row's columns are laid out: channel-major over the pixels,
-/// or pixel-major with the channels interleaved.
+/// How a patch row's columns are laid out, a frame repeated `temporal`
+/// times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PixelOrder {
+    /// `(channel, frame, row, column)`.
     Chw,
+    /// `(frame, row, column, channel)`.
     Hwc,
 }
 
