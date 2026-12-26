@@ -645,8 +645,8 @@ impl<B: GpuApi> Run<'_, B> {
                 mask,
                 selection: None,
                 bias: None,
-                // This backend splits no prompt's rows, so a replay floor stays 0.
-                floor: _,
+                // (a row with a floor reads from it: below)
+                floor: None,
                 causal: true,
                 selected: None,
                 rel: None,
@@ -927,8 +927,11 @@ impl<B: GpuApi> Run<'_, B> {
                 *sm_scale,
                 self.attended(*o),
             ),
+            // A row bounded by its first key or its last, or both: the rows
+            // of an encoder-decoder's tokens over the memory they hold first
+            // (`attend_tokens`, `attend_memory`), a picture's to its end.
             Attn::Paged {
-                ceiling: Some(ceiling),
+                ceiling,
                 ahead: None,
                 mask,
                 q,
@@ -938,7 +941,7 @@ impl<B: GpuApi> Run<'_, B> {
                 head_dim,
                 kv_heads,
                 causal: true,
-                floor: _,
+                floor,
                 sm_scale,
                 o,
                 selection: None,
@@ -946,14 +949,15 @@ impl<B: GpuApi> Run<'_, B> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } => self.wide_attention(
+            } if ceiling.is_some() || floor.is_some() => self.wide_attention(
                 *q,
                 *plan,
                 mask.map(|mask| self.tensor(mask)),
                 *cache,
                 *window,
-                sdpa::Reach::Last {
-                    rows: self.attended(*ceiling),
+                sdpa::Reach::Bounds {
+                    first: floor.map(|floor| self.attended(floor)),
+                    last: ceiling.map(|ceiling| self.attended(ceiling)),
                 },
                 *head_dim,
                 *kv_heads,

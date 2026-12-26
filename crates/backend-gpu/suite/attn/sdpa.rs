@@ -131,13 +131,35 @@ fn lasts(b: &Batch) -> Vec<i32> {
         .collect()
 }
 
-/// The keys a row stating `lasts` reads: its window's first to that last,
-/// through its mask.
+/// Each row's first key: three behind its own on every fourth row from the
+/// second, half its own on every fourth from the third, 0 on the rest.
+fn firsts(b: &Batch) -> Vec<i32> {
+    (b.positions.iter().enumerate())
+        .map(|(r, &pos)| match r % 4 {
+            1 => (pos - 3).max(0),
+            2 => pos / 2,
+            _ => 0,
+        })
+        .collect()
+}
+
+/// The keys a row stating `lasts` (and, with `first`, `firsts`) reads: its
+/// window's first, or its own first past it, to that last, through its mask.
 fn to_last(b: &Batch, window: Option<usize>) -> Vec<Vec<usize>> {
+    bounded(b, window, false)
+}
+
+fn bounded(b: &Batch, window: Option<usize>, first: bool) -> Vec<Vec<usize>> {
+    let firsts = firsts(b);
     (lasts(b).iter().enumerate())
         .map(|(r, &last)| {
             let pos = b.positions[r] as usize;
             let start = window.map_or(0, |w| (pos + 1).saturating_sub(w));
+            let start = if first {
+                start.max(firsts[r] as usize)
+            } else {
+                start
+            };
             (start..=usize::try_from(last).unwrap_or(pos))
                 .filter(|&kp| {
                     b.masks[r]
@@ -243,6 +265,8 @@ enum Form {
     Stated(Option<u32>),
     /// The tile over each row's last key.
     Last,
+    /// The tile over each row's first key and its last.
+    Bounds,
 }
 
 const SPLITS: usize = 8;
@@ -374,6 +398,7 @@ fn paged_attention_answers_the_reference() {
             // Two i32 a row.
             let sb = gpu.up_i32(&spans(batch));
             let lb = gpu.up_i32(&lasts(batch));
+            let fb = gpu.up_i32(&firsts(batch));
             let near: Vec<f32> = (0..rows * QH * EXTENT)
                 .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
                 .collect();
@@ -390,6 +415,7 @@ fn paged_attention_answers_the_reference() {
                     Form::Stated(None),
                     Form::Stated(Some(4)),
                     Form::Last,
+                    Form::Bounds,
                     Form::BiasedTiled,
                     Form::BiasedDecode,
                 ]
@@ -400,6 +426,7 @@ fn paged_attention_answers_the_reference() {
                     Form::Stated(None),
                     Form::Stated(Some(4)),
                     Form::Last,
+                    Form::Bounds,
                 ]
             } else {
                 &[Form::Decode, Form::Split, Form::Selected]
@@ -414,6 +441,7 @@ fn paged_attention_answers_the_reference() {
                         Form::Selected => selected(batch, &selection),
                         Form::Stated(ahead) => stated(batch, window, ahead),
                         Form::Last => to_last(batch, window),
+                        Form::Bounds => bounded(batch, window, true),
                         _ => causal(batch, window),
                     };
                     let biased = matches!(form, Form::BiasedDecode | Form::BiasedTiled);
@@ -432,7 +460,11 @@ fn paged_attention_answers_the_reference() {
 
                     let tactics: &[(bool, u32, u32, u32)] = if matches!(
                         form,
-                        Form::Tiled | Form::BiasedTiled | Form::Stated(_) | Form::Last
+                        Form::Tiled
+                            | Form::BiasedTiled
+                            | Form::Stated(_)
+                            | Form::Last
+                            | Form::Bounds
                     ) {
                         &[
                             (false, 256, 32, 32),
@@ -476,12 +508,14 @@ fn paged_attention_answers_the_reference() {
                             split_min_keys: MIN_KEYS,
                             prefill_work: 0,
                         };
-                        let lses: &[bool] =
-                            if matches!(form, Form::Selected | Form::Stated(_) | Form::Last) {
-                                &[false]
-                            } else {
-                                &[false, true]
-                            };
+                        let lses: &[bool] = if matches!(
+                            form,
+                            Form::Selected | Form::Stated(_) | Form::Last | Form::Bounds
+                        ) {
+                            &[false]
+                        } else {
+                            &[false, true]
+                        };
                         let works = lses.iter().flat_map(|&lse| [(lse, 0), (lse, 1)]);
                         for (with_lse, prefill_work) in works {
                             let tactic = sdpa::Tactic {
@@ -496,7 +530,8 @@ fn paged_attention_answers_the_reference() {
                                     Form::Tiled
                                     | Form::BiasedTiled
                                     | Form::Stated(_)
-                                    | Form::Last => sdpa::prefill(
+                                    | Form::Last
+                                    | Form::Bounds => sdpa::prefill(
                                         c,
                                         tactic,
                                         qt,
@@ -508,8 +543,13 @@ fn paged_attention_answers_the_reference() {
                                                 rows: t(sb, rows, 2, Dtype::I32),
                                                 ahead,
                                             },
-                                            Form::Last => sdpa::Reach::Last {
-                                                rows: t(lb, rows, 1, Dtype::I32),
+                                            Form::Last => sdpa::Reach::Bounds {
+                                                first: None,
+                                                last: Some(t(lb, rows, 1, Dtype::I32)),
+                                            },
+                                            Form::Bounds => sdpa::Reach::Bounds {
+                                                first: Some(t(fb, rows, 1, Dtype::I32)),
+                                                last: Some(t(lb, rows, 1, Dtype::I32)),
                                             },
                                             _ => sdpa::Reach::Causal,
                                         },

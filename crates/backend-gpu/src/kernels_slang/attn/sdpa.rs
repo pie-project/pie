@@ -107,9 +107,13 @@ pub enum Reach {
     /// Keys `[first, end)` of row `r` of the tables, two i32 a row, and at
     /// most `ahead` past the row's own where stated.
     Span { rows: Tensor, ahead: Option<u32> },
-    /// Keys to the last row `r` of the tables states, an i32 a row, below 0
-    /// to the row's own.
-    Last { rows: Tensor },
+    /// Keys from the first row `r` of the tables states (from the window's
+    /// first where none), to its last (below 0, or none stated: the row's
+    /// own), an i32 a row each.
+    Bounds {
+        first: Option<Tensor>,
+        last: Option<Tensor>,
+    },
 }
 
 /// The width suffix of the kernels `head_dim`-wide heads run, of those
@@ -761,8 +765,8 @@ pub fn prefill(
     let widths: &[u32] = match (reach, bias) {
         (Reach::Causal, None) => &WIDTHS,
         (Reach::Causal, Some(_)) => &BIASED_WIDTHS,
-        (Reach::Span { .. } | Reach::Last { .. }, None) => &SPAN_WIDTHS,
-        (Reach::Span { .. } | Reach::Last { .. }, Some(_)) => {
+        (Reach::Span { .. } | Reach::Bounds { .. }, None) => &SPAN_WIDTHS,
+        (Reach::Span { .. } | Reach::Bounds { .. }, Some(_)) => {
             return Err(refuse(
                 OP,
                 "a relative bias counts back from a row, and this one reads past its own key"
@@ -778,32 +782,48 @@ pub fn prefill(
     if let Some(bias) = bias {
         extra.push(bias.plane(OP, &shape)?);
     }
+    let end = u64::from(shape.table0) + u64::from(shape.rows);
+    let table = |rows: Tensor, ints: u32| -> Result<Tensor, Error> {
+        if lse.is_some()
+            || rows.dtype != Dtype::I32
+            || rows.width != ints
+            || end > u64::from(rows.rows)
+        {
+            return Err(refuse(
+                OP,
+                format!(
+                    "a row's stated keys are {ints} i32 a row, up to row {end}, and land no \
+                     log-sum-exp: {} x {} {:?}",
+                    rows.rows, rows.width, rows.dtype
+                ),
+            ));
+        }
+        Ok(rows)
+    };
+    // (the spans or lasts table, the firsts table, and the words `ahead`,
+    // `lasts` and `firsts`; an unread table binds the other)
     let ahead = match reach {
         Reach::Causal => None,
-        Reach::Span { rows, .. } | Reach::Last { rows } => {
-            let end = u64::from(shape.table0) + u64::from(shape.rows);
-            let (ints, ahead) = match reach {
-                Reach::Span { ahead, .. } => (2, ahead),
-                _ => (1, None),
-            };
-            if lse.is_some()
-                || rows.dtype != Dtype::I32
-                || rows.width != ints
-                || end > u64::from(rows.rows)
-            {
+        Reach::Span { rows, ahead } => {
+            let rows = table(rows, 2)?;
+            extra.extend([rows.arg(), rows.arg()]);
+            Some([ahead.map_or(Ok(-1), |keys| stated(OP, keys))?, 0, 0])
+        }
+        Reach::Bounds { first, last } => {
+            let first = first.map(|rows| table(rows, 1)).transpose()?;
+            let last = last.map(|rows| table(rows, 1)).transpose()?;
+            let (lasts, firsts) = (last.or(first), first.or(last));
+            let (Some(lasts_t), Some(firsts_t)) = (lasts, firsts) else {
                 return Err(refuse(
                     OP,
-                    format!(
-                        "a row's stated keys are {ints} i32 a row, up to row {end}, and land no \
-                         log-sum-exp: {} x {} {:?}",
-                        rows.rows, rows.width, rows.dtype
-                    ),
+                    "a row bounded by neither a first nor a last key",
                 ));
-            }
-            extra.push(rows.arg());
+            };
+            extra.extend([lasts_t.arg(), firsts_t.arg()]);
             Some([
-                ahead.map_or(Ok(-1), |keys| stated(OP, keys))?,
-                i32::from(ints == 1),
+                -1,
+                if last.is_some() { 1 } else { 2 },
+                i32::from(first.is_some()),
             ])
         }
     };
@@ -826,7 +846,7 @@ pub fn prefill(
     let name = format!(
         "attn_sdpa_tiled{}{}{}{}{}{}{}_bf16_d_{}",
         match reach {
-            Reach::Span { .. } | Reach::Last { .. } => "_span",
+            Reach::Span { .. } | Reach::Bounds { .. } => "_span",
             Reach::Causal => "",
         },
         bias_kind(bias),
@@ -858,7 +878,7 @@ pub fn prefill(
                 Reach::Causal => 0,
                 Reach::Span { ahead, .. } => ahead.map_or(keys, u64::from),
                 // (a row past its own in this fire)
-                Reach::Last { .. } => u64::from(shape.rows),
+                Reach::Bounds { .. } => u64::from(shape.rows),
             };
             keys.min(u64::from(window) + past)
         })

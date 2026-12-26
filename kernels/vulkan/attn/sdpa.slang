@@ -25,7 +25,8 @@
 // A tile whose rows read other keys than a causal row's (`PIE_SPAN`) takes
 // each row's keys `[first, end)` from a table, two ints a row, and an
 // `ahead` that ends them that many keys past the row's own; or (`lasts`) its
-// last key alone, an int a row, below 0 its own.
+// last key alone, an int a row, below 0 its own, or none (its own), and
+// (`firsts`) its first key, an int a row of a table of its own.
 // A learned bias by a key's distance behind its row (`PIE_REL`) joins the
 // score before its softmax, `extent` f32 a head a row.
 // `PIE_FOLD` folds the split partials by their LSEs.
@@ -214,9 +215,11 @@ uint mask_byte(uint i) {
 #error "a row's stated keys are the tile's"
 #endif
 // The keys row `r` of the tables may read, `[row_spans[2 r], row_spans[2 r + 1])`,
-// or its last key `row_spans[r]`.
+// or its last key `row_spans[r]` (below 0, its own), and (`firsts`) its first
+// key `row_firsts[r]`.
 [[vk::binding(SDPA_SPANS_AT)]] StructuredBuffer<int> row_spans;
-#define SDPA_RING_AT (SDPA_SPANS_AT + 1)
+[[vk::binding(SDPA_SPANS_AT + 1)]] StructuredBuffer<int> row_firsts;
+#define SDPA_RING_AT (SDPA_SPANS_AT + 2)
 #else
 #define SDPA_RING_AT SDPA_SPANS_AT
 #endif
@@ -280,8 +283,11 @@ struct Params {
 #if defined(PIE_SPAN)
     // The keys past its own a row reads at most; below 0, no such bound.
     int ahead;
-    // The table states each row's last key alone.
+    // The table states each row's last key alone (1), or no row states one,
+    // each reading to its own (2).
     int lasts;
+    // Each row states its first key in `row_firsts`.
+    int firsts;
 #endif
 #if defined(PIE_SPLIT)
     int splits;
@@ -513,6 +519,9 @@ float biased(uint row, uint q_head, Keys at, int q_pos, int kp, float score) {
 // `start`.
 int last_of(uint row, int q_pos) {
 #if defined(PIE_SPAN)
+    if (params.lasts == 2) {
+        return q_pos;
+    }
     if (params.lasts != 0) {
         int stated = row_spans[table_row(row)];
         return stated < 0 ? q_pos : stated;
@@ -526,7 +535,10 @@ int last_of(uint row, int q_pos) {
 
 int first_of(uint row, int start) {
 #if defined(PIE_SPAN)
-    return params.lasts != 0 ? start : max(start, row_spans[2u * table_row(row)]);
+    if (params.lasts == 0) {
+        return max(start, row_spans[2u * table_row(row)]);
+    }
+    return params.firsts != 0 ? max(start, row_firsts[table_row(row)]) : start;
 #else
     return start;
 #endif
