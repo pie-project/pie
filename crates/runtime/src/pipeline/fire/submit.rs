@@ -663,7 +663,8 @@ fn picture_width_refusal(rows: u32, capacity: usize) -> String {
 
 /// Refuses at admission any pass whose media spans or voxel clips can never
 /// fit a fire on `limits`:
-/// - more images than `limits.max_images`,
+/// - more images than `limits.max_images` in one run, or in all of them where
+///   the pass is not cut between its runs,
 /// - any single indivisible image span whose token rows exceed
 ///   `limits.max_forward_tokens` or whose patch rows exceed `limits.max_patch_rows`,
 /// - more voxel clips than `limits.max_clips` (its voxel rows are its
@@ -705,11 +706,14 @@ fn pass_media_fits(
         }
     }
     let total_images = if !matched.is_empty() {
-        matched
-            .iter()
-            .filter(whole)
-            .map(|run| run.run.stills.len())
-            .sum()
+        let counts = (matched.iter().filter(whole)).map(|run| run.run.stills.len());
+        // A pass cut between its runs has them in fires of their own (a
+        // page's tiles): each must fit one.
+        if separable_rows(req) && req.lanes[0].mask.is_none() {
+            counts.max().unwrap_or(0)
+        } else {
+            counts.sum()
+        }
     } else if split_rows {
         0
     } else {
