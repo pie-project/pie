@@ -5,7 +5,9 @@ mod staged;
 pub use self::staged::*;
 mod measure;
 use self::measure::*;
+mod beside;
 mod net;
+use self::beside::*;
 use poem_compiler::arena::{LiveSlot, Peak};
 use poem_compiler::{Budget, Budgets, CompiledModel, DeviceProfile};
 
@@ -733,6 +735,63 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // arena, the same at each top past their rows, once at each rows.
     let stated_asks = room::Asked::default();
     let carves = poem_compiler::Carves::default();
+    // What the load lays in the span beside the working set of a fire of
+    // `budgets`, `attention` of it counted there: the inputs as the load
+    // reserves them, their pool's tables those of a pool of this room.
+    // (once a top: no class's voxel rows move it)
+    let staged_memo: std::sync::Mutex<std::collections::HashMap<u32, u64>> =
+        std::sync::Mutex::default();
+    let staged_at = |budgets: &Budgets, compiled: &CompiledModel, attention: u64| -> Result<u64> {
+        let budget = &budgets.tokens;
+        let laid = (staged_memo.lock().ok()).and_then(|memo| memo.get(&budget.max_tokens).copied());
+        if let Some(laid) = laid {
+            return Ok(laid);
+        }
+        let paging = pool_paging(
+            (boot.page_size, boot.context, boot.slots, 1),
+            window,
+            budget.max_tokens,
+            budget.max_lanes,
+            engine.window_spare,
+        )?;
+        let tables = crate::store::pool_tables(
+            &boot.trace,
+            paging,
+            budgets,
+            boot.knobs.diagnostics.chunk_bytes,
+            if boot.knobs.weight_pin() == super::WeightPin::UntabledExperts {
+                &[]
+            } else {
+                boot.residency.cached_experts()
+            },
+            !boot.knobs.dense_weights(),
+            after_weights,
+        )?;
+        let staged = StagedOf::of(&boot.trace, compiled);
+        let inputs = Inputs::laid(staged.asks(
+            budget,
+            engine.fire_lanes_of(budget.max_lanes),
+            paging,
+            &facts,
+            (device_info, toggles),
+            boot.runahead,
+            patch_seat(&boot.trace, boot.patches.as_ref()),
+            tables,
+            mask_allowance(&boot.knobs),
+        ))?;
+        let predicates = crate::store::rs::Predicate::reserve(
+            budget.max_lanes,
+            snapshots > 0,
+            tables.ids_a_lane,
+        )?;
+        let units = device_info.num_sm;
+        let arenas = crate::program::launch::Arenas::bytes_for(flight_of(units), units);
+        let laid = staged_beside(inputs.bytes(), attention, predicates.bytes(), arenas);
+        if let Ok(mut memo) = staged_memo.lock() {
+            memo.insert(budget.max_tokens, laid);
+        }
+        Ok(laid)
+    };
     let lay = |tokens: u32,
                voxels: &Option<poem_compiler::VoxelLadder>,
                net: bool|
@@ -782,18 +841,20 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         // are down and arming has fired them, counted alike in both plans:
         // the planes its dense gemms decode (bounded by their stated
         // formats), the readout's indices (eight bytes a lane and row), the
-        // recurrences' extended run (`store::rs::extended_run_bytes`). The
-        // graph bodies are not counted: both plans arm the same bodies, out
-        // of the same room. The inputs' reserve and the lane arenas (a few
-        // hundred MiB) are laid after the fit from what it does not know,
-        // alike for both plans, and are not counted. The stated plan is
-        // sized beside them; the uniform plan keeps its working set, and
-        // only what it is compared by drops by them.
+        // recurrences' extended run (`store::rs::extended_run_bytes`), and
+        // the staged runs beside them ([`staged_beside`]: the inputs' slab
+        // and the lane arenas, a few hundred MiB). The graph bodies are not
+        // counted: both plans arm the same bodies, out of the same room.
+        // The stated plan is sized beside them; the uniform plan keeps its
+        // working set, and only what it is compared by drops by them. A
+        // token load's tops count the staged runs alone.
+        let staged = staged_at(&budgets, &compiled, attention).map_err(|e| e.to_string())?;
         let extras = if derive_voxels {
             fit_extras(&boot.trace, &compiled, budget.max_lanes, tokens)
                 .map_err(|e| e.to_string())?
+                .saturating_add(staged)
         } else {
-            0
+            staged
         };
         let bytes = if net {
             bytes
@@ -1433,17 +1494,53 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 }
                 (Err(fault), _) => return Err(fault),
             };
+            // One working set as the pool counts it ([`Pools::working_set`]): its
+            // whole chunks, backed in the map units the state pool's range takes,
+            // at a fit's top and rows ([`crate::store::least_sequence_backed`]).
+            // A fit is a candidate where the server starts on it ([`net::seats`]).
+            let unit = crate::device::elastic::map_unit_on(boot.ordinal, after_weights)?;
+            let one_set_at =
+                |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, context: u32| {
+                    // (as the pool lays it: its windowed rows read through their
+                    // window, a fire of the top's rows past it, the lanes seated)
+                    let paging = pool_paging(
+                        (boot.page_size, context, boot.slots, 1),
+                        window,
+                        tokens,
+                        boot.budget.max_lanes,
+                        engine.window_spare,
+                    )?;
+                    crate::store::least_sequence_backed(
+                        &boot.trace,
+                        paging,
+                        &budgets_at(&budget_at(tokens), voxels),
+                        boot.knobs.diagnostics.chunk_bytes,
+                        if boot.knobs.weight_pin() == super::WeightPin::UntabledExperts {
+                            &[]
+                        } else {
+                            boot.residency.cached_experts()
+                        },
+                        !boot.knobs.dense_weights(),
+                        unit,
+                        after_weights,
+                    )
+                };
             // The derived voxel rung's room is still the configured share of the
             // card past the weights (`engine.working_set_percent`), less one
-            // sequence's cache.
+            // sequence's cache: what the pool takes of it to start, its chunks
+            // whole, so a fit filling this room leaves a server that starts.
             // (a picture's lane short of its whole grows a fit's room from it,
             // from the cache, by what it misses; see the split)
+            let kept_at = |tokens: u32| -> Result<u64> {
+                let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?.held(window);
+                let rows = crate::store::least_sequence_bytes(&boot.trace, paging)?;
+                Ok(one_set_at(tokens, &voxels, boot.context)?.bytes.max(rows))
+            };
             let configured_room = crate::store::voxel_room(
-                &boot.trace,
-                Paging::of(boot.page_size, boot.context, boot.slots, 1)?,
                 after_weights,
                 engine.working_set_percent,
-            )?;
+                kept_at(tokens)?,
+            );
             // One sequence of `tokens`' cache, and a picture's prompts: its texts'
             // sequences summed (none where it reads no text whole), each at its
             // stated length, else the served context, past which no text encoder's
@@ -1979,11 +2076,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                         classes_at(*tokens)?;
                     let lengths = texts(&lengths);
                     let room = crate::store::voxel_room(
-                        &boot.trace,
-                        Paging::of(boot.page_size, boot.context, boot.slots, 1)?,
                         *after_weights,
                         engine.working_set_percent,
-                    )?;
+                        kept_at(*tokens)?,
+                    );
                     let ladder = voxels.clone().ok_or_else(|| {
                         Fault::program("serve::load", "a derived voxel fit states no ladder")
                     })?;
@@ -2145,37 +2241,6 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             let net_fit = net_fit.transpose()?;
             let net_tokens = net_top.as_ref().map_or(0, |top| top.0);
             let riding = own_riding.load(std::sync::atomic::Ordering::Relaxed);
-            // One working set as the pool counts it ([`Pools::working_set`]): its
-            // whole chunks, backed in the map units the state pool's range takes,
-            // at a fit's top and rows ([`crate::store::least_sequence_backed`]).
-            // A fit is a candidate where the server starts on it ([`net::seats`]).
-            let unit = crate::device::elastic::map_unit_on(boot.ordinal, after_weights)?;
-            let one_set_at =
-                |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, context: u32| {
-                    // (as the pool lays it: its windowed rows read through their
-                    // window, a fire of the top's rows past it, the lanes seated)
-                    let paging = pool_paging(
-                        (boot.page_size, context, boot.slots, 1),
-                        window,
-                        tokens,
-                        boot.budget.max_lanes,
-                        engine.window_spare,
-                    )?;
-                    crate::store::least_sequence_backed(
-                        &boot.trace,
-                        paging,
-                        &budgets_at(&budget_at(tokens), voxels),
-                        boot.knobs.diagnostics.chunk_bytes,
-                        if boot.knobs.weight_pin() == super::WeightPin::UntabledExperts {
-                            &[]
-                        } else {
-                            boot.residency.cached_experts()
-                        },
-                        !boot.knobs.dense_weights(),
-                        unit,
-                        after_weights,
-                    )
-                };
             // The context a plan leaving the pool `room` holds one sequence at, as
             // the pool seats it ([`net::held_context`]): the load's, or one the
             // model declares cut to what the room holds, down to one page (the
@@ -3328,32 +3393,7 @@ impl Shell {
         );
         // A page table a kv shape: the full rows' and the windowed rows'.
         let page_tables = pools.geometries();
-        let patch_seat = boot.patches.as_ref().and_then(|ladder| {
-            boot.trace.values.iter().find_map(|decl| {
-                let (
-                    poem_ir::Def::Input(poem_ir::RuntimeInput::Patches),
-                    poem_ir::Ty::Tensor { shape, dtype },
-                ) = (&decl.def, &decl.ty)
-                else {
-                    return None;
-                };
-                let width: u64 = shape
-                    .iter()
-                    .skip(1)
-                    .map(|dim| match dim {
-                        poem_ir::Dim::Const(n) => *n,
-                        _ => 1,
-                    })
-                    .product();
-                let element = poem_compiler::arena::elem_bytes(*dtype).unwrap_or(0);
-                Some(crate::inputs::PatchSeat {
-                    rows: u64::from(ladder.max_patches),
-                    row_bytes: width * element,
-                    images: u64::from(ladder.max_images),
-                    dtype: *dtype,
-                })
-            })
-        });
+        let patch_seat = patch_seat(&boot.trace, boot.patches.as_ref());
         let mrope_seat = boot.trace.values.iter().any(|decl| {
             matches!(
                 decl.def,
@@ -3405,48 +3445,41 @@ impl Shell {
                 crate::device::free_bytes().unwrap_or(0) >> 20
             );
         }
-        let inputs = Inputs::reserve(
+        let tables = pools.tables(buffers.as_ref())?;
+        // (a debug build holds the fit's reading of a pool not yet reserved to
+        // the pool: one read apart would miscount the slab again)
+        debug_assert_eq!(
+            tables,
+            crate::store::PoolTables {
+                seatable: tables.seatable,
+                ..crate::store::pool_tables(
+                    &boot.trace,
+                    paging,
+                    &budgets,
+                    boot.knobs.diagnostics.chunk_bytes,
+                    if boot.knobs.weight_pin() == super::WeightPin::UntabledExperts {
+                        &[]
+                    } else {
+                        boot.residency.cached_experts()
+                    },
+                    !boot.knobs.dense_weights(),
+                    ceiling,
+                )?
+            },
+            "the pool's tables, as the fit reads them"
+        );
+        let staged_of = StagedOf::of(&boot.trace, &compiled);
+        let inputs = Inputs::reserve(staged_of.asks(
             &boot.budget,
             engine.fire_lanes_of(boot.budget.max_lanes),
             paging,
-            page_tables,
             &facts,
-            compiled.classes.classes.len(),
-            compiled.template().len(),
-            poem_exec::fire::max_runs(&compiled),
-            poem_exec::fire::fragmentable(&compiled),
-            device.device(),
-            device.toggles(),
+            (device.device(), device.toggles()),
             boot.runahead,
             patch_seat,
-            mrope_seat,
-            marks_seat,
-            ends_seat,
-            &feeds.seats(),
-            feeds.selections.len(),
-            !mask_read.is_empty() || !wide.is_empty(),
-            &schedule_streams(&boot.trace, &compiled),
-            pools.ids_a_lane(),
-            buffers.as_ref().map(crate::store::rs::Buffers::page_tokens),
-            // A beam's fork copies a page's rows of every kv plane the pool
-            // holds (`Pools::page_planes`).
-            pools.page_planes().len(),
-            // A hybrid beam's fork copies a page's first rows of each
-            // buffered plane.
-            buffers
-                .as_ref()
-                .map(crate::store::rs::Buffers::page_planes)
-                .transpose()?
-                .map_or(0, |planes| planes.len()),
-            // A stretch a packing an attention stating a mask reads.
-            stated_feeds.len(),
-            // A fire's beam work names no more pages than the pool seats.
-            pools.seatable_pages(),
-            // The lanes stating masks are held to an allowance, the runtime
-            // cutting a pass to it; a wide class stages a plane for lanes
-            // stating none, which the runtime does not count.
-            wide.is_empty().then_some(mask_allowance(&boot.knobs)),
-        )?;
+            tables,
+            mask_allowance(&boot.knobs),
+        ))?;
 
         let exports = Exports::of(&boot.trace, &compiled, boot.context, boot.page_size)?;
         // A capturing lane's rows are its reader's; the fire stages only
@@ -3706,7 +3739,7 @@ impl Shell {
         // A guest program's epilogue launches a block a lane, so a flight
         // past the card's SMs runs in waves anyway: a wider group flies in
         // several, and its scratch is held at this width, not at the lanes.
-        let flight = 1 << shell.device.device().num_sm.max(1).ilog2();
+        let flight = flight_of(shell.device.device().num_sm);
         shell.programs.set_flight(flight);
         shell.programs.set_fire_lanes(shell.fire_lanes());
         let voxel_rows = shell.voxels.as_ref().map_or(0, |store| store.seat().rows);
@@ -4279,6 +4312,12 @@ const fn hold_of(records: bool, recorded: Option<u64>, late: bool) -> u64 {
         Some(recorded) if !late => recorded,
         _ => crate::store::MEASURING,
     }
+}
+
+/// The lanes a guest program's launches fly at once on `units`.
+const fn flight_of(units: u32) -> u32 {
+    let units = if units == 0 { 1 } else { units };
+    1 << units.ilog2()
 }
 
 fn patch_fold(trace: &poem_ir::Trace) -> u32 {
@@ -7113,6 +7152,36 @@ mod hold_tests {
         assert_eq!(held(false), recorded, "armed before the last fit");
         assert_eq!(hold_of(true, None, false), MEASURING);
         assert_eq!(hold_of(false, Some(recorded), true), 0);
+    }
+}
+
+#[cfg(test)]
+mod staged_tests {
+    use super::{INPUTS_ALIGN, staged_beside};
+    use crate::store::voxel_room;
+
+    /// A picture's edit at u4g64 under 36 GiB, a stated context of 12800
+    /// tokens. Its fit left the pool 8743666440 bytes by its own count and
+    /// the load 8585595904, short of one sequence by 68 MiB: the inputs'
+    /// slab was in no count. Counted, that plan is past the room, which
+    /// keeps the sequence, and any plan within it leaves one.
+    #[test]
+    fn a_fit_beside_the_staged_runs_leaves_the_pool_its_sequence() {
+        const AFTER_WEIGHTS: u64 = 18_395_739_904;
+        const SEQUENCE: u64 = 8_657_043_456;
+        const LEFT_AS_COUNTED: u64 = 8_743_666_440;
+        const INPUTS: u64 = 148_201_216;
+        let plan = AFTER_WEIGHTS - LEFT_AS_COUNTED;
+        let room = voxel_room(AFTER_WEIGHTS, 65, SEQUENCE);
+        assert_eq!(room, AFTER_WEIGHTS - SEQUENCE);
+        assert!(plan <= room, "as it was counted");
+        let staged = staged_beside(INPUTS, 0, 0, 0);
+        assert!(plan + staged > room, "as it was laid");
+
+        // The workspaces a fit counts in its working set lie in the slab:
+        // they are taken once. Each run starts at a run's place.
+        assert_eq!(staged_beside(INPUTS, 1 << 20, 0, 0), staged - (1 << 20));
+        assert_eq!(staged_beside(0, 0, 1, 1), 2 * INPUTS_ALIGN);
     }
 }
 
