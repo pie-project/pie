@@ -17,13 +17,17 @@ fn softmax(scores: &[f32]) -> (Vec<f32>, f32) {
     (shares, max + sum.ln())
 }
 
-/// The `top` best of `scores`, best first, the lower index before its equal; none past the
-/// finite ones.
+/// The `top` best of `scores`, best first, the lower index before its equal (both zeros
+/// equal); none past the finite ones, and never an unordered one (NaN).
 fn best(scores: &[f32], top: usize) -> Vec<i32> {
     let mut order: Vec<usize> = (0..scores.len())
-        .filter(|&i| scores[i] != f32::NEG_INFINITY)
+        .filter(|&i| scores[i] != f32::NEG_INFINITY && !scores[i].is_nan())
         .collect();
-    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| {
+        (scores[b].partial_cmp(&scores[a]))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
     order.into_iter().take(top).map(|i| i as i32).collect()
 }
 
