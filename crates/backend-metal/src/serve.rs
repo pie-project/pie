@@ -1995,14 +1995,14 @@ impl PreparedLoad<'_> {
         // What the rungs weigh, the load's own top still to choose: under
         // `Top::EveryRung` too, for `pie tune --check-estimate`, which times
         // every rung against it.
+        let room = accounting(0).capacity.saturating_sub(model_bytes.get());
+        let live = boot.kv_budget.map_or(room, |budget| budget.min(room));
         let weighed = if ruled.is_none() {
             let counts = match boot.top {
                 Top::Ruled => Some(crate::top::counts(&boot.trace)?),
                 Top::EveryRung => crate::top::counts(&boot.trace).ok(),
             };
             counts.map(|counts| {
-                let room = accounting(0).capacity.saturating_sub(model_bytes.get());
-                let live = boot.kv_budget.map_or(room, |budget| budget.min(room));
                 // A recording dispatches each node of the plan's launching
                 // regions once, whatever the rung (the rungs share one plan).
                 let launches = u32::try_from(
@@ -2114,15 +2114,11 @@ impl PreparedLoad<'_> {
                     }
                 })?;
             let asked = budgets.tokens.max_tokens;
-            tracing::info!(
-                "{}: {}",
-                device.name(),
-                engine::load::line_of(&pick, pick.tokens, pick.span_bytes, live, chip.tuned())
-            );
             tracing::debug!(act = ?act, ?pick, live, ?counts, "the rungs the top is chosen of");
             picked = Some(pick);
-            if pick.tokens < asked {
+            if pick.tokens < asked || pick.lanes < budgets.tokens.max_lanes.min(asked) {
                 budgets.tokens = crate::top::bounded(&budgets.tokens, pick.tokens);
+                budgets.tokens.max_lanes = budgets.tokens.max_lanes.min(pick.lanes);
                 boot.budget = budgets.tokens.clone();
                 let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
                 drop(scratch);
@@ -2235,6 +2231,14 @@ impl PreparedLoad<'_> {
                 prepared,
             }
             .load();
+        }
+        if let Some(pick) = picked {
+            let span = fire_bytes - ane_fire;
+            tracing::info!(
+                "{}: {}",
+                device.name(),
+                engine::load::line_of(&pick, pick.tokens, span, live, chip.tuned())
+            );
         }
         // Each shape the pool cannot seat whole beside the seats (and the
         // shapes seated whole before it) is ring-filled: its atoms are

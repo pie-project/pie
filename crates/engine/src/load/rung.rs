@@ -727,6 +727,10 @@ fn share(span: u64, live: u64) -> f64 {
 /// (`Facts::picture_rows`), the narrowest feasible rung that holds the still:
 /// refused, naming the still's rows, where no rung does.
 pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, String> {
+    holding_parts(rungs, top, facts).map(|(_, top)| top)
+}
+
+fn holding_parts(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<(u32, u32), String> {
     let feasible = || rungs.iter().filter(|r| r.infeasible.is_none());
     let top = match facts.fire_rows.filter(|&rows| rows > top) {
         Some(rows) => feasible()
@@ -746,13 +750,14 @@ pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, Stri
         None => top,
     };
     let Some(span) = facts.picture_rows.filter(|&span| span > top) else {
-        return Ok(top);
+        return Ok((top, top));
     };
     rungs
         .iter()
         .filter(|r| r.infeasible.is_none() && r.tokens >= span)
         .map(|r| r.tokens)
         .min()
+        .map(|tokens| (top, tokens))
         .ok_or_else(|| {
             format!(
                 "no rung of this load holds the model's largest still, {span} token rows in one \
@@ -770,13 +775,17 @@ pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, Stri
 /// [`holding`] of a chosen rung: `pick`, or the rung that holds the model's
 /// widest fire.
 pub fn holding_top(rungs: &[RungFacts], pick: TopRung, facts: &Facts) -> Result<TopRung, String> {
-    let tokens = holding(rungs, pick.tokens, facts)?;
+    let (fire, tokens) = holding_parts(rungs, pick.tokens, facts)?;
+    let lanes = rungs
+        .iter()
+        .find(|r| r.tokens == fire && fire != pick.tokens)
+        .map_or(pick.lanes, |r| r.lanes);
     Ok(rungs
         .iter()
         .find(|r| r.tokens == tokens && tokens != pick.tokens)
         .map_or(pick, |r| TopRung {
             tokens,
-            lanes: r.lanes,
+            lanes: r.lanes.min(lanes),
             span_bytes: r.span_bytes,
             why: pick.why,
         }))
