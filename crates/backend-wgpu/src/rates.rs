@@ -190,13 +190,11 @@ pub fn shapes_at_load(
 /// one, and the host's clock around submit and wait.
 fn timer() -> impl Fn(Frame) -> Result<(Option<u64>, u64)> {
     |frame: Frame| {
-        crate::encode::reset_kernel_profile();
-        let host = frame.commit_timed()?;
-        let span = crate::encode::kernel_profile()
-            .into_iter()
-            .find(|(name, ..)| name == "frame.span")
-            .map(|(_, ns, _)| ns)
-            .filter(|&ns| ns > 0);
-        Ok((span, (host * 1e9) as u64))
+        let started = crate::device::host::Instant::now();
+        let span = frame.commit_spanned()?;
+        Ok((
+            span.filter(|&ns| ns > 0),
+            started.elapsed().as_nanos() as u64,
+        ))
     }
 }
