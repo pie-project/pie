@@ -84,8 +84,16 @@ fn default_pass(trace: &Trace, at: usize, patch: Option<[u32; 3]>) -> u64 {
     lane.unwrap_or(0) * u64::from(input.lanes.unwrap_or(1))
 }
 
+/// The most voxels of input `at` a lane carries, as its program states them:
+/// `None` where it states none.
+fn lane_most(trace: &Trace, at: usize, patch: Option<[u32; 3]>) -> Option<u64> {
+    let stated = || trace.inputs[at].rows.and_then(RowCount::most);
+    fixed(trace, at, patch).or_else(|| stated().map(u64::from))
+}
+
 /// `ladder` at no more voxels a class than [`SHARE`] lays the inputs and the
-/// output rings of, `depth` planes a ring, or one pass of its default clip.
+/// output rings of, `depth` planes a ring, or one pass of its default clip,
+/// and no more than its clips come to at the largest its program states.
 /// The clips of a fire share its rows: every voxel input is counted, whichever
 /// classes ride together.
 pub(super) fn held(
@@ -128,7 +136,11 @@ pub(super) fn held(
                 .map(|&at| default_pass(trace, at, lane.patch))
                 .max()
                 .unwrap_or(0);
-            let voxels = arena.min(shared.max(pass).max(1));
+            let clips = (voxel.iter().filter(reads))
+                .filter_map(|&at| lane_most(trace, at, lane.patch))
+                .min()
+                .map_or(u64::MAX, |most| most * u64::from(ladder.max_clips));
+            let voxels = arena.min(shared.min(clips).max(pass).max(1));
             let widest = (voxels * u64::from(n)).div_ceil(u64::from(d.max(1)));
             u32::try_from(widest)
                 .unwrap_or(u32::MAX)
@@ -173,12 +185,13 @@ mod tests {
         let voxels: Vec<_> = (lanes.classes.iter())
             .map(|class| class.voxel_rows)
             .collect();
-        let mut least = 0;
+        let (mut least, mut default) = (0, 0);
         for at in 0..trace.inputs.len() {
             let Some(readers) = feeds.readers(at as u32) else {
                 continue;
             };
-            if feeds.seat(at as u32).unwrap().axis != InputAxis::Voxel {
+            let seat = feeds.seat(at as u32).unwrap();
+            if seat.axis != InputAxis::Voxel {
                 continue;
             }
             let mut pass = 0;
@@ -199,7 +212,25 @@ mod tests {
                 read += 1;
             }
             least = least.max(pass);
+            default += pass
+                * u64::from(seat.width)
+                * poem_compiler::arena::elem_bytes(seat.dtype).unwrap();
         }
+        let (clips, pieces) = (64, trace.caches.len());
+        let staged = super::super::size::media_rows(&super::super::size::Media {
+            patches: None,
+            inputs: &feeds.decls(trace, compiled),
+            classes: &lanes,
+            clips,
+            pieces,
+        });
+        let staged = u64::from(staged) * crate::store::layout::ROW_BYTES;
+        let tables =
+            u64::from(clips) * (8 + pieces as u64) * 4 + 2 * crate::store::layout::TILE_BYTES;
+        assert!(
+            staged <= SHARE.max(default) + tables,
+            "{name}: stages {staged} of {default}"
+        );
         for output in outputs.iter().filter(|output| output.grid.is_none()) {
             let Some((n, d)) = scale(trace, output) else {
                 continue;
@@ -217,7 +248,8 @@ mod tests {
     }
 
     /// Every program reads its default clip in one pass, whatever it weighs,
-    /// and lays rings of no more than the share, or than that pass lands.
+    /// and lays a slab and rings of no more than the share, or than that pass
+    /// stages and lands.
     #[test]
     fn every_program_s_default_clip_is_held() {
         let names = catalog::entries();
