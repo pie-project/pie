@@ -412,7 +412,7 @@ fn rms_row(
     axis: u32,
     plus_one: bool,
 ) -> Result<Val, Error> {
-    expect(op, x, &[Dtype::Bf16, Dtype::F32])?;
+    expect(op, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     if u64::from(weight.rows) * u64::from(weight.width) != u64::from(axis) {
         return Err(refuse(
             op,
@@ -481,7 +481,7 @@ pub fn rmsnorm_grouped(
     plus_one: bool,
 ) -> Result<Val, Error> {
     const OP: &str = "elemwise.rmsnorm";
-    expect(OP, x, &[Dtype::Bf16])?;
+    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     let bank = weight.width * weight.rows.max(1);
     if bank != x.width {
         return Err(refuse(
@@ -506,7 +506,7 @@ pub fn rmsnorm_grouped(
 
 pub fn rmsnorm_no_scale(f: &mut Func, x: Operand, head_dim: u32, eps: f32) -> Result<Val, Error> {
     const OP: &str = "elemwise.rmsnorm";
-    expect(OP, x, &[Dtype::Bf16])?;
+    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     if let Some(y) = heads_kernel(f, x.val, i64::from(head_dim), eps, None)? {
         return Ok(y);
     }
@@ -692,7 +692,7 @@ pub fn norm_gate(
 /// `y + x`, the new `y`.
 pub fn residual_add(f: &mut Func, x: Operand, y: Operand) -> Result<Val, Error> {
     const OP: &str = "elemwise.residual_add";
-    expect(OP, y, &[Dtype::Bf16, Dtype::F32])?;
+    expect(OP, y, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     let a = x.f32(f);
     let b = y.f32(f);
     Ok(f.add(a, b)?)
@@ -725,7 +725,7 @@ pub fn layernorm(
     eps: f32,
 ) -> Result<Val, Error> {
     const OP: &str = "elemwise.layernorm";
-    expect(OP, x, &[Dtype::Bf16])?;
+    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     let xv = x.f32(f);
     let n = centered(f, xv, eps)?;
     let w = row_of(f, weight, x.rows, x.width)?;
@@ -759,7 +759,7 @@ pub fn standardize(
     out: Operand,
 ) -> Result<Val, Error> {
     const OP: &str = "elemwise.standardize";
-    expect(OP, out, &[Dtype::Bf16, Dtype::F32])?;
+    expect(OP, out, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     for (what, plane) in [("bias", bias), ("scale", scale)] {
         if plane.elements() != u64::from(out.width) {
             return Err(refuse(
@@ -795,7 +795,7 @@ pub fn mul_scalar(f: &mut Func, s: f32, x: Operand) -> Result<Val, Error> {
 /// `silu(x * s)`, the new `x`.
 pub fn silu_scaled(f: &mut Func, s: f32, x: Operand) -> Result<Val, Error> {
     const OP: &str = "elemwise.binary";
-    expect(OP, x, &[Dtype::Bf16])?;
+    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     let v = x.f32(f);
     let v = f.scale(v, f64::from(s))?;
     Ok(f.silu(v)?)
@@ -804,7 +804,7 @@ pub fn silu_scaled(f: &mut Func, s: f32, x: Operand) -> Result<Val, Error> {
 /// `x * s[0]`, a device scalar; the new `x`.
 pub fn scale(f: &mut Func, s: Operand, x: Operand) -> Result<Val, Error> {
     const OP: &str = "elemwise.binary";
-    expect(OP, x, &[Dtype::Bf16])?;
+    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
     let sv = s.f32(f);
     let n = f.ty(sv).elements();
     let sv = f.reshape(sv, &[n])?;
