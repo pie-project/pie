@@ -1004,7 +1004,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # Matches `w=1` `pie_decode_gqa_paged` MMA orientation, cluster fold & tile
     # geometry so speculative verify (`w=2..8`) reproduces greedy `w=1` attention.
     # -----------------------------------------------------------------------
-    if (not is_decode) and (not ceiled) and fa2_hd_ok and causal_bool and (not hnd_layout) and (softcap == 0.0) and (not kv_fp8) and (call.bucket_rows <= 8):
+    if (not is_decode) and (not ceiled) and (not floored) and fa2_hd_ok and causal_bool and (not hnd_layout) and (softcap == 0.0) and (not kv_fp8) and (call.bucket_rows <= 8):
         gqa_on = call.tuning("decode_gqa", False)
         gqa_min_group = max(call.tuning("decode_gqa_min_group", 1), 1)
         gqa_from_64 = call.tuning("decode_gqa_from_64", 0)

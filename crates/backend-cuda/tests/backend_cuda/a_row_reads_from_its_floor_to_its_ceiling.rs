@@ -3,7 +3,7 @@
 //! `floor` and `ceiling`, its last key outright): an encoder-decoder's token
 //! reads the tokens past its memory, and the memory before it, both from one
 //! kv. Its bounds ride each fire's rows, so a replayed body reads the next
-//! fire's.
+//! fire's. A lone row reads a long memory in splits and merges them.
 
 use std::path::Path;
 
@@ -23,10 +23,13 @@ const BEHIND: u32 = 5;
 /// A row's ceiling, where its position holds it: this many keys behind its own.
 const SHORT: u32 = 2;
 
-/// One attention layer whose rows read from a floor to a ceiling behind them.
+/// One attention layer whose rows read from a floor to a ceiling behind them,
+/// or, past a memory of `memory` rows, that memory, beside a causal read of
+/// every key.
 #[derive(Clone, Copy, Debug)]
 struct Micro {
     head_dim: u32,
+    memory: Option<u32>,
 }
 
 impl ForwardHybrid for Micro {
@@ -38,7 +41,7 @@ impl ForwardHybrid for Micro {
     }
 
     fn forward(&self, inputs: Input) {
-        use ops::elemwise::{cast, fill, ge, max, select, sub};
+        use ops::elemwise::{add, cast, fill, ge, max, select, sub};
         let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
         let plane = u64::from(HEADS * self.head_dim);
         let table = w("embed", u64::from(VOCAB), WIDTH);
@@ -57,29 +60,36 @@ impl ForwardHybrid for Micro {
         );
         let p = cast(&inputs.positions(), Dtype::F32);
         let zero = fill(&p, 0.0);
-        let floor = cast(&max(&sub(&p, &fill(&p, BEHIND as f32)), &zero), Dtype::I32);
-        let short = fill(&p, SHORT as f32);
-        let ceiling = cast(
-            &select(&ge(&p, &short), &sub(&p, &short), &fill(&p, -1.0)),
-            Dtype::I32,
-        );
+        let (floor, ceiling) = match self.memory {
+            None => {
+                let short = fill(&p, SHORT as f32);
+                let ceiling = select(&ge(&p, &short), &sub(&p, &short), &fill(&p, -1.0));
+                (max(&sub(&p, &fill(&p, BEHIND as f32)), &zero), ceiling)
+            }
+            Some(rows) => {
+                let past = ge(&p, &fill(&p, rows as f32));
+                (
+                    zero.clone(),
+                    select(&past, &fill(&p, (rows - 1) as f32), &fill(&p, -1.0)),
+                )
+            }
+        };
+        let (floor, ceiling) = (cast(&floor, Dtype::I32), cast(&ceiling, Dtype::I32));
         let plan = ops::attn::plan(&inputs, HEADS, HEADS, self.head_dim, None);
-        let a = ops::attn::paged(
-            &q,
-            &plan,
-            pages,
-            self.head_dim,
-            HEADS,
-            SM_SCALE,
-            ops::attn::PagedOpts {
+        let read = |bounds: Option<(&poem::Value, &poem::Value)>| {
+            let opts = ops::attn::PagedOpts {
                 causal: true,
-                floor: Some(&floor),
-                ceiling: Some(&ceiling),
+                floor: bounds.map(|b| b.0),
+                ceiling: bounds.map(|b| b.1),
                 ..Default::default()
-            },
-        )
-        .unwrap()
-        .0;
+            };
+            (ops::attn::paged(&q, &plan, pages, self.head_dim, HEADS, SM_SCALE, opts).unwrap()).0
+        };
+        let bounded = read(Some((&floor, &ceiling)));
+        let a = match self.memory {
+            None => bounded,
+            Some(_) => add(&read(None), &bounded),
+        };
         let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
         poem::output("logits", &ops::linear::lm_head(&h, &table), None);
     }
@@ -152,13 +162,14 @@ fn device(
     out
 }
 
-/// A lane's fires written out: row `i` reads key `j` where `reads(i, j)`.
+/// A lane's fires written out: row `i` reads key `j` where `reads(i, j)`, the
+/// reads of each of `reads` summed.
 fn written(
     weights: &Weights,
     head_dim: usize,
     tokens: &[u32],
     fires: &[u32],
-    reads: &dyn Fn(usize, usize) -> bool,
+    reads: &[&dyn Fn(usize, usize) -> bool],
 ) -> Vec<f32> {
     let (width, vocab, heads) = (WIDTH as usize, VOCAB as usize, HEADS as usize);
     let dot = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
@@ -178,18 +189,20 @@ fn written(
         held += fire as usize;
         while at < held {
             let mut a = vec![0f32; heads * head_dim];
-            let keys: Vec<usize> = (0..held).filter(|&j| reads(at, j)).collect();
-            for h in 0..heads {
-                let span = h * head_dim..(h + 1) * head_dim;
-                let score: Vec<f32> = (keys.iter())
-                    .map(|&j| SM_SCALE * dot(&q[at][span.clone()], &k[j][span.clone()]))
-                    .collect();
-                let top = score.iter().copied().fold(f32::MIN, f32::max);
-                let sum: f32 = score.iter().map(|s| (s - top).exp()).sum();
-                for (&j, s) in keys.iter().zip(&score) {
-                    let p = (s - top).exp() / sum;
-                    for (a, v) in a[span.clone()].iter_mut().zip(&v[j][span.clone()]) {
-                        *a += p * v;
+            for reads in reads {
+                let keys: Vec<usize> = (0..held).filter(|&j| reads(at, j)).collect();
+                for h in 0..heads {
+                    let span = h * head_dim..(h + 1) * head_dim;
+                    let score: Vec<f32> = (keys.iter())
+                        .map(|&j| SM_SCALE * dot(&q[at][span.clone()], &k[j][span.clone()]))
+                        .collect();
+                    let top = score.iter().copied().fold(f32::MIN, f32::max);
+                    let sum: f32 = score.iter().map(|s| (s - top).exp()).sum();
+                    for (&j, s) in keys.iter().zip(&score) {
+                        let p = (s - top).exp() / sum;
+                        for (a, v) in a[span.clone()].iter_mut().zip(&v[j][span.clone()]) {
+                            *a += p * v;
+                        }
                     }
                 }
             }
@@ -205,7 +218,15 @@ fn written(
 
 fn worst(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
-    (a.iter().zip(b)).fold(0f32, |worst, (a, b)| worst.max((a - b).abs()))
+    // NaN anywhere is the worst of all (`f32::max` would drop it).
+    (a.iter().zip(b)).fold(0f32, |worst, (a, b)| {
+        let off = (a - b).abs();
+        if off.is_nan() {
+            f32::INFINITY
+        } else {
+            worst.max(off)
+        }
+    })
 }
 
 const NEAR: f32 = 1e-4;
@@ -220,7 +241,10 @@ fn a_row_reads_from_its_floor_to_its_ceiling() {
     }
     let lanes = [(tokens(40), vec![24, 8, 8]), (tokens(33), vec![17, 8, 8])];
     for head_dim in [64, 32] {
-        let micro = Micro { head_dim };
+        let micro = Micro {
+            head_dim,
+            memory: None,
+        };
         let trace = poem::trace_hybrid("bounds-micro", &micro, Platform::Cuda);
         let dir = tempfile::tempdir().expect("a scratch directory");
         let weights = Weights::random(&trace, 4421);
@@ -238,9 +262,53 @@ fn a_row_reads_from_its_floor_to_its_ceiling() {
                 };
                 floor <= j && j <= last
             };
-            let want = written(&weights, head_dim as usize, tokens, fires, &bounded);
+            let want = written(&weights, head_dim as usize, tokens, fires, &[&bounded]);
             let off = worst(got, &want).max(worst(replayed, &want));
             assert!(off <= NEAR, "{micro:?} {fires:?}: the device is {off} away");
+        }
+    }
+}
+
+// One lane alone, its steps a row each, or eight, over a memory of 60, 590 and 1,500
+// rows that ends mid-page, at both head widths the GQA split bodies serve:
+// a lone row reads its memory in several
+// splits, beside a causal read of every key, and merges them, whatever the
+// fire's other kernels left in the scratch.
+#[test]
+fn a_lone_row_reads_its_memory_in_splits() {
+    if !crate::common::require_device() {
+        return;
+    }
+    for head_dim in [64, 128] {
+        for rows in [60u32, 590, 1500] {
+            let micro = Micro {
+                head_dim,
+                memory: Some(rows),
+            };
+            let trace = poem::trace_hybrid("memory-micro", &micro, Platform::Cuda);
+            let dir = tempfile::tempdir().expect("a scratch directory");
+            let weights = Weights::random(&trace, 4423);
+            let path = weights.write(dir.path());
+            // Steps of a row alone, and of eight rows (past 128 keys each).
+            for step in [1u32, 8] {
+                let lanes = [(
+                    tokens(rows + 2 + 4 * step),
+                    vec![rows + 2, step, step, step, step],
+                )];
+                let got = device(&trace, &path, Graphs::Off, &lanes, &[None]);
+                let replayed = device(&trace, &path, Graphs::On, &lanes, &[None]);
+                let memory = rows as usize;
+                let causal = |i: usize, j: usize| j <= i;
+                let bounded = |i: usize, j: usize| if i >= memory { j < memory } else { j <= i };
+                let (tokens, fires) = &lanes[0];
+                let reads: [&dyn Fn(usize, usize) -> bool; 2] = [&causal, &bounded];
+                let want = written(&weights, head_dim as usize, tokens, fires, &reads);
+                let off = worst(&got[0], &want).max(worst(&replayed[0], &want));
+                assert!(
+                    off <= NEAR,
+                    "{micro:?} steps of {step}: the device is {off} away"
+                );
+            }
         }
     }
 }
