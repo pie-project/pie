@@ -903,7 +903,8 @@ mod tests {
         let q = net.build.value(Def::Input(RuntimeInput::Tokens), act(4));
         let plan = net.build.prepare_over(at, Guard::Always);
         let out = net.build.decode(q, plan, Guard::Always);
-        let by = "attn.paged";
+        // (each written where its page says, already a place of its own)
+        let by = "attn.kv_append";
         assert_eq!(net.reach(out).axes, [Axis::Whole { by }; 3]);
     }
 }
