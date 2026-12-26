@@ -61,6 +61,8 @@ pub struct Case {
     pub brings: Brings,
     pub keeps: Keeps,
     states: fn(&mut StateRows),
+    /// What both classes read, made once over the rows of either.
+    shared: fn(&Class) -> Vec<Value>,
     /// What the case compares, a row a token row each.
     body: fn(&Class) -> Vec<Value>,
 }
@@ -69,6 +71,8 @@ pub struct Case {
 pub struct Class {
     inputs: Input,
     name: &'static str,
+    /// The class's rows of what [`Case::shared`] made.
+    shared: Vec<Value>,
 }
 
 impl Class {
@@ -154,6 +158,7 @@ const TOKENS: Case = Case {
     brings: Brings::Tokens,
     keeps: Keeps::Nothing,
     states: none,
+    shared: |_| Vec::new(),
     body: |_| Vec::new(),
 };
 
@@ -778,7 +783,9 @@ pub const CASES: &[Case] = &[
     Case {
         name: "a picture: pixels, grid_taps, merge_rows, pool_rows, scatter_live_rows",
         brings: Brings::Picture,
-        body: |c| {
+        // A tower reads a fire's pictures at once, whatever their lanes'
+        // classes, and its rows land at once.
+        shared: |c| {
             // Only a lane with a picture has these, and lands them.
             let media = || fact::has(fact::Media);
             let i = &c.inputs.on(media());
@@ -807,6 +814,12 @@ pub const CASES: &[Case] = &[
             };
             let merged = linear::matmul(&merged, &c.w("m", W, W * MERGE * MERGE));
             vec![lay(&merged, "under"), lay(&pooled, "over")]
+        },
+        body: |c| {
+            vec![
+                linear::matmul(&c.shared[0], &c.w("under", W, W)),
+                linear::matmul(&c.shared[1], &c.w("over", W, W)),
+            ]
         },
         ..TOKENS
     },
@@ -852,10 +865,17 @@ impl ForwardHybrid for Program<'_> {
 
     fn forward(&self, inputs: Input) {
         inputs.recorder().declare_switch("class", &CLASSES);
+        let shared = (self.0.shared)(&Class {
+            inputs: inputs.clone(),
+            name: "both",
+            shared: Vec::new(),
+        });
         let arms = CLASSES.map(|name| {
+            let of = || fact::switch_is("class", name);
             let class = Class {
-                inputs: inputs.on(fact::switch_is("class", name)),
+                inputs: inputs.on(of()),
                 name,
+                shared: shared.iter().map(|value| value.on(of())).collect(),
             };
             let parts: Vec<Value> = (self.0.body)(&class)
                 .iter()
