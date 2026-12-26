@@ -224,18 +224,22 @@ pub fn keys_at(max_submit: Option<std::time::Duration>) -> Vec<&'static str> {
 /// skips measuring and none does, timed by `time_resident` (milliseconds,
 /// stored nowhere, marked timed in the profile's `tuned`). A stale key's
 /// figure serves until the export round or `pie tune` measures it: its step
-/// needs device buffers of its own, which nothing lays after ready.
+/// needs device buffers of its own, which nothing lays after ready. One
+/// timed on a busy device (`profile::rates::Rates::busy`) is measured again
+/// where `quiet` reads the device free of other work.
 ///
 /// # Errors
 ///
 /// The rates do not resolve, or the profile states no resident workgroups
 /// after the rates step.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_at_load(
     chip: profile::Profile,
     save: Option<engine::rates::SaveTo<'_>>,
     room: u64,
     max_submit: Option<std::time::Duration>,
     measuring: engine::rates::Measuring,
+    quiet: impl FnOnce() -> bool,
     measure: impl FnOnce(Option<std::time::Duration>, &Rates) -> Result<engine::rates::Measured>,
     time_resident: impl FnOnce() -> Result<(f64, u128)>,
 ) -> Result<(profile::Profile, u32)> {
@@ -261,6 +265,12 @@ pub fn resolve_at_load(
         call: "rates at load",
         why,
     };
+    let busy = (chip.rates().stale.as_deref()).is_some_and(Rates::busy);
+    let stale = if busy && measuring == engine::rates::Measuring::Time && quiet() {
+        engine::rates::StaleRates::Measured
+    } else {
+        engine::rates::StaleRates::Served
+    };
     let resolved = engine::rates::resolve_at_load(
         chip.clone(),
         &keys,
@@ -268,7 +278,7 @@ pub fn resolve_at_load(
         Some(room),
         max_submit,
         measuring,
-        engine::rates::StaleRates::Served,
+        stale,
         |max_submit, stated| measure(max_submit, stated).map_err(|e| e.to_string()),
     );
     // A device that could not be measured (a host kept from it, no room for
@@ -1169,6 +1179,9 @@ impl<'a, B: Serve> Rig<'a, B> {
         let mut read = self.fired(timer, count, fire, then)?;
         let mut longest = read.ran;
         for _ in 1..REPEATS {
+            if self.past_deadline() {
+                break;
+            }
             let past = (read.against).is_some_and(|estimate| read.ran > HOST_PAST * estimate);
             if read.device || !past {
                 break;
@@ -2504,10 +2517,11 @@ impl Wanted {
     }
 }
 
-/// The longest a step lengthens and warms its frames: past it, every point
-/// is timed by [`ROUNDS`] single frames, and a warm-up ends at its last
-/// rotation (a busy card's frames that never agree ran a first start's
-/// rates from 143 to 478 s).
+/// The longest a step lengthens and warms its frames: past it, each rate
+/// with no point yet takes one, timed by [`ROUNDS`] single frames, a curve
+/// with a point ends there, and a warm-up ends at its last rotation (a busy
+/// card's frames that never agree ran a first start's rates from 143 to
+/// 478 s).
 pub const STEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The swing of like frames past which a step's device is taken as shared
@@ -2573,6 +2587,10 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
     for w in engine::rates::GEMM_WIDTHS.into_iter().filter(|_| want.gemm) {
         let mut curve = Vec::new();
         for m in engine::rates::GEMM_ROWS {
+            // Past the budget a rate with a point has all it gets.
+            if rig.past_deadline() && !(gemm.is_empty() && curve.is_empty()) {
+                break;
+            }
             let rate = repeated(|| {
                 let rate = matmul(&mut rig, tactics.gemm(tier, m), timer, (m, w, w), launch);
                 rig.release();
@@ -2641,6 +2659,9 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
         Vec::new()
     };
     for keys in attn_keys {
+        if rig.past_deadline() && !attn.is_empty() {
+            break;
+        }
         let shape = engine::rates::ATTN_SHAPE.at(keys);
         let rate = repeated(|| {
             let rate = attention(
@@ -2759,6 +2780,9 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
         for rows in PREFIX_ROWS {
             let mut curve: Vec<(u32, f64)> = Vec::new();
             for keys in engine::rates::ATTN_KEYS.into_iter().filter(|&k| k > rows) {
+                if rig.past_deadline() && !(prefixed.is_empty() && curve.is_empty()) {
+                    break;
+                }
                 let shape = engine::rates::AttnShape {
                     rows,
                     keys,
@@ -4257,6 +4281,20 @@ fn read_clock<B: Serve>(device: &B::Context, probe: &crate::submit::Probe<B>) ->
         fastest_ns: fastest,
         spread: (slowest - fastest) / fastest.max(f64::MIN_POSITIVE),
     })
+}
+
+/// Whether `device` runs free of other work: two reads of its reference
+/// kernel under `tactic`, each fire of both within half of the fastest.
+pub fn quiet<B: Serve>(
+    device: &B::Context,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
+) -> bool {
+    let read = || clock_read::<B>(device, tactic).ok();
+    let (Some(a), Some(b)) = (read(), read()) else {
+        return false;
+    };
+    let slowest = |r: ClockRead| r.fastest_ns * (1.0 + r.spread);
+    slowest(a).max(slowest(b)) <= 1.5 * a.fastest_ns.min(b.fastest_ns)
 }
 
 /// `device`'s clock as a phase starts ([`warmed`]): its reference kernel

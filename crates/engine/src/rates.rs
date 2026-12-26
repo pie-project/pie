@@ -808,8 +808,8 @@ pub struct Measured {
     pub throttled: Option<f64>,
     /// The step ran on a contended device (`Some(why)`: past its budget, or
     /// a fire cut to fit the bound at the ratio contention left): its
-    /// rates err toward smaller fires and serve this load alone, never
-    /// stored, and said so.
+    /// rates err toward smaller fires, are stored as a busy device's
+    /// ([`profile::rates::Rates::as_busy`]), and said so.
     pub contended: Option<String>,
 }
 
@@ -1400,15 +1400,19 @@ pub fn resolve_at_load(
     if let Some(why) = &contended {
         tracing::warn!(
             why = %why,
-            "rates: timed on a busy device: served this load, not stored; a start on an idle \
-             device measures them faster and plans larger fires"
+            "rates: timed on a busy device: stored as that, an estimate later loads serve by; a \
+             start on an idle device measures them faster and plans larger fires"
         );
     }
     let saved_to = match throttled {
-        None if contended.is_some() => None,
-        None => save
-            .map(|save| save_rates(&save, &rates.only(&lacked)))
-            .transpose()?,
+        None => {
+            let measured = rates.only(&lacked);
+            let measured = match contended {
+                Some(_) => measured.as_busy(),
+                None => measured,
+            };
+            save.map(|save| save_rates(&save, &measured)).transpose()?
+        }
         Some(ratio) => {
             tracing::warn!(
                 ratio,
@@ -1423,7 +1427,10 @@ pub fn resolve_at_load(
     tuned.measured_this_load = true;
     tuned.timed.push(match throttled {
         None if contended.is_some() => {
-            format!("rates ({}; device busy: not stored)", lacked.join(", "))
+            format!(
+                "rates ({}; device busy: stored as estimates)",
+                lacked.join(", ")
+            )
         }
         None => format!("rates ({})", lacked.join(", ")),
         Some(ratio) => format!(

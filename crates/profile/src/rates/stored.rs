@@ -16,12 +16,19 @@ pub struct MeasuredBy {
     pub kernels: Vec<(String, u32)>,
 }
 
+/// The method a rate timed on a device busy with other work is stored under
+/// ([`Rates::as_busy`]): no build's, so a later load takes it as an estimate.
+pub const BUSY: u32 = 0;
+
 impl MeasuredBy {
     /// Why a measurement by `self` is not valid under `now`, `None` where
     /// it is: its method's version moved, or a kernel's code changed or left
     /// the build.
     #[must_use]
     pub fn stale(&self, what: &str, now: &dyn Now) -> Option<String> {
+        if self.method == BUSY {
+            return Some("it was timed on a busy device".to_string());
+        }
         match now.method(what) {
             None => return Some(format!("`{what}` is measured by no method of this build")),
             Some(method) if method != self.method => {
@@ -224,7 +231,16 @@ impl Rates {
             }
         }
         stale.measured_on = None;
-        stale.measured_by = None;
+        // (only that a figure is a busy device's: [`Rates::busy`])
+        stale.measured_by = stale
+            .measured_by
+            .take()
+            .map(|by| {
+                by.into_iter()
+                    .filter(|(_, by)| by.method == BUSY)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|by| !by.is_empty());
         self.stale = (stale != Rates::default()).then(|| Box::new(stale));
         said
     }
@@ -271,6 +287,21 @@ impl Rates {
             ));
         }
         said
+    }
+
+    /// Each rate keyed as timed on a busy device ([`BUSY`]).
+    #[must_use]
+    pub fn as_busy(mut self) -> Rates {
+        for (_, by) in self.measured_by.iter_mut().flatten() {
+            by.method = BUSY;
+        }
+        self
+    }
+
+    /// Whether a rate of `self` was timed on a busy device.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        (self.measured_by.iter().flatten()).any(|(_, by)| by.method == BUSY)
     }
 
     /// The first entry of `self` a committed measured profile could not

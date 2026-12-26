@@ -63,6 +63,12 @@ pub fn at_load(
         device.left(),
         max_submit,
         measuring,
+        || {
+            use backend_gpu::backend::Tactics as _;
+            let tier = <Api as backend_gpu::serve::Serve>::tier(device);
+            let reference = tuning.gemm(tier, backend_gpu::submit::PROBE.0);
+            backend_gpu::rates::quiet::<Api>(device, reference)
+        },
         |max_submit, stated| measure(device, &tuning, max_submit, stated),
         || resident_for_skip(device, &tuning, max_submit),
     )?;
