@@ -704,6 +704,18 @@ impl ChannelCell {
             .ok_or(ChannelError::MissingSeed)
     }
 
+    /// The seed, where nothing can have changed it since: no pass writes
+    /// the channel and the host puts nothing to it (no writer's ring), so
+    /// every fire reads the value it was made with. `None` otherwise.
+    pub fn standing_seed(&self) -> Option<Vec<u8>> {
+        let written =
+            self.role == Some(HostRole::Writer) || self.attachments.iter().any(|a| a.writes);
+        if written {
+            return None;
+        }
+        self.peek_seed().ok()
+    }
+
     pub fn commit_seed(&mut self) {
         if self.taken_seed.is_some() {
             if self.is_readonly_seeded_device() {
