@@ -268,10 +268,10 @@ impl Run<'_> {
                 }
                 Ok(())
             }
-            // A picture's rows read on to its last. The fire's masks ride
-            // the plan, as below.
+            // Rows that state their first key or their last (a picture's, an
+            // encoder-decoder's). The fire's masks ride the plan, as below.
             Attn::Paged {
-                ceiling: Some(ceiling),
+                ceiling,
                 ahead: None,
                 mask: _,
                 q,
@@ -281,7 +281,7 @@ impl Run<'_> {
                 head_dim,
                 kv_heads: _,
                 causal: true,
-                floor: None,
+                floor,
                 sm_scale,
                 o,
                 selection: None,
@@ -289,18 +289,21 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } if !self.reads_out(*q) => {
+            } if (floor.is_some() || ceiling.is_some()) && !self.reads_out(*q) => {
                 let plan = if self.is_decode_plan(*plan) {
                     *self.decode_plan(*plan)?
                 } else {
                     let plan = self.prefill_plan(*plan)?;
                     attn::arbiter::as_decode(plan, plan.mask)
                 };
-                attn::ceiled(
+                attn::bounded(
                     self.ctx(),
                     self.tensor(*q)?,
                     &plan,
-                    self.tensor(*ceiling)?,
+                    (
+                        floor.map(|v| self.tensor(v)).transpose()?,
+                        ceiling.map(|v| self.tensor(v)).transpose()?,
+                    ),
                     self.pool(*cache)?,
                     *window,
                     *head_dim,
@@ -456,7 +459,7 @@ impl Run<'_> {
                 sm_scale,
                 o,
                 lse,
-                floor: _,
+                floor: None,
                 mask: _,
                 selection: None,
                 bias: Some(bias),
@@ -492,7 +495,7 @@ impl Run<'_> {
                 sm_scale,
                 o,
                 lse,
-                floor: _,
+                floor: None,
                 mask: None,
                 selection: None,
                 bias: Some(bias),
@@ -687,9 +690,7 @@ impl Run<'_> {
                 o,
                 selection: None,
                 bias: None,
-                // This backend splits no prompt's rows, so a replay floor
-                // stays 0, as in the plain arms.
-                floor: _,
+                floor: None,
                 selected: None,
                 rel: None,
                 lse: None,
@@ -1558,8 +1559,8 @@ impl Run<'_> {
                 self.tensor(*o)?,
                 self.tensor(*lse)?,
             ),
-            // A selection, a window, a relative bias and a mask no kernel here
-            // combines.
+            // A selection, a window, a relative bias, a mask, a floor and a
+            // ceiling no kernel here combines.
             Attn::Paged { .. } | Attn::PoolLse { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }

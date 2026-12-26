@@ -13,10 +13,10 @@ use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, op
 
 use super::a_scattered_pool_serves_the_same_logits::{fixture_from, load_with, seeded};
 
-const VOCAB: u32 = 128;
-const WIDTH: u64 = 128;
-const HEADS: u32 = 2;
-const KV_ROW: &str = "kv";
+pub(crate) const VOCAB: u32 = 128;
+pub(crate) const WIDTH: u64 = 128;
+pub(crate) const HEADS: u32 = 2;
+pub(crate) const KV_ROW: &str = "kv";
 const WINDOW: u32 = 16;
 /// A token at or past this is a picture's row, its distance to the
 /// picture's last row past it.
@@ -34,7 +34,7 @@ struct Micro {
 
 /// A scale at which the seeded planes' scores spread by about one: every
 /// key read weighs.
-fn sm_scale(head_dim: u32) -> f32 {
+pub(crate) fn sm_scale(head_dim: u32) -> f32 {
     4.0e4 / (head_dim as f32).sqrt()
 }
 
@@ -113,7 +113,7 @@ fn tokens(rows: u32, pictures: &[(u32, u32)]) -> Vec<u32> {
 
 /// Row `at` of a lane of which `held` keys are written, reading key `j`
 /// where `reads(j)`.
-fn written(
+pub(crate) fn written(
     planes: &HashMap<String, Vec<f32>>,
     head_dim: usize,
     tokens: &[u32],
@@ -152,7 +152,7 @@ fn written(
 }
 
 /// `a` from `b`, over `b`'s length.
-fn apart(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn apart(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|x| x * x).sum::<f32>().sqrt();
     norm(&mut a.iter().zip(b).map(|(a, b)| a - b)) / norm(&mut b.iter().copied())
