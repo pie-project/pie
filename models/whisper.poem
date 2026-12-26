@@ -19,7 +19,7 @@
 # import to a quantized target keeps at the compute dtype. Norms, the stem
 # and the position tables always compute.
 
-load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows")
+load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/sizes.poem", "sized")
@@ -270,7 +270,7 @@ def decoder_layer(c):
         pages = dec_arm.kv(s.kv)
         ops.attn.kv_append(s.self_k(n1), s.self_v(n1), pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
         plan = ops.attn.plan(dec_arm, c.heads, c.heads, hd, None)
-        so = attend_tokens(s.self_q(n1), plan, pages, c.heads, hd, sm_scale, first)
+        so = attend_tokens(s.self_q(n1), plan, pages, c.heads, hd, sm_scale, first, dec_arm.whole_mask())
         y = residual_add(s.self_o(so), y)
 
         n2 = s.ln2(y)
@@ -290,16 +290,16 @@ def whisper_decoder(c):
     )
 
     def forward(s, arm):
-        # A lane's sequence is its memory's rows (the encoder's, at slots
-        # 0..n, by the stream `memory`), then its tokens (at n on), each
-        # token's position its own count for the learned table.
+        # A lane's sequence is its memory's rows (the encoder's, at 0..n, by
+        # the stream `memory`), then its tokens (at n on), each token's own
+        # count its row of the learned table.
         is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
         mem = mem_arm.input("memory", dtype.bf16, "row", dim)
         first, last = memory_rows(dec_arm)
 
         y = s.tok_embed(dec_arm.tokens())
-        pos = ops.gather.embed(dec_arm.positions(), s.pos_embed, c.max_tgt)
+        pos = ops.gather.embed(token_positions(dec_arm, first), s.pos_embed, c.max_tgt)
         y = residual_add(y, pos)
         for layer in s.layers:
             y = layer(y, dec_arm, mem_arm, mem, first, last)
