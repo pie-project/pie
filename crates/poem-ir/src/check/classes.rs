@@ -522,8 +522,7 @@ fn writes_cache(op: &Operation) -> bool {
         | Operation::Elemwise(_)
         | Operation::Gather(_)
         | Operation::Collective(_)
-        | Operation::Sampling(_)
-        | Operation::Extern(_) => false,
+        | Operation::Sampling(_) => false,
         Operation::Ssm(op) => !matches!(op, Ssm::DynConv { .. }),
     }
 }
@@ -629,7 +628,6 @@ mod tests {
                     drafter: None,
                     inputs: Vec::new(),
                     covers: Vec::new(),
-                    cover_hints: Vec::new(),
                     banks: Vec::new(),
                     drafting: Default::default(),
                     whole_tokens: Vec::new(),
@@ -659,6 +657,7 @@ mod tests {
                 lanes: None,
                 default: None,
                 grid: None,
+                behind: false,
             });
             self.value(Def::Input(which))
         }

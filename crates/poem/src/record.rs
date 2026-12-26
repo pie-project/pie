@@ -37,8 +37,7 @@ primitive!(
     poem_ir::Elemwise,
     poem_ir::Gather,
     poem_ir::Collective,
-    poem_ir::Conv,
-    poem_ir::Extern
+    poem_ir::Conv
 );
 
 /// A value recorded once a trace, by its parts.
@@ -71,6 +70,9 @@ pub struct Recorder {
     /// The dtype each weight's products compute in (their activations'),
     /// by the weight's name: a weight is read dequantized to one.
     computes: Rc<RefCell<std::collections::HashMap<String, Dtype>>>,
+
+    /// How the values' token rows lie, the fire's order or packed.
+    orders: Rc<RefCell<crate::order::Orders>>,
 }
 
 /// [`Recorder::firsts`]: the values read so far, and the first of each
@@ -125,7 +127,6 @@ impl Recorder {
                 facts: poem_ir::Facts::default(),
                 inputs: Vec::new(),
                 covers: Vec::new(),
-                cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting,
                 whole_tokens: Vec::new(),
@@ -137,6 +138,7 @@ impl Recorder {
             firsts: Rc::default(),
             numbers: Rc::default(),
             computes: Rc::default(),
+            orders: Rc::default(),
         }
     }
 
@@ -223,35 +225,6 @@ impl Recorder {
         );
     }
 
-    /// Number of IR nodes recorded so far.
-    #[must_use]
-    pub fn node_len(&self) -> u32 {
-        self.inner.borrow().nodes.len() as u32
-    }
-
-    /// Record a Stage-0 provenance [`poem_ir::CoverHint`] tagging `nodes` with
-    /// an expected `.piepack` Cover role.
-    pub fn push_cover_hint(&self, role: impl Into<String>, nodes: std::ops::Range<u32>) {
-        if nodes.start < nodes.end {
-            self.inner
-                .borrow_mut()
-                .cover_hints
-                .push(poem_ir::CoverHint {
-                    role: role.into(),
-                    nodes,
-                });
-        }
-    }
-
-    /// Run `f` and attach a [`poem_ir::CoverHint`] over all nodes recorded by `f`.
-    pub fn with_cover_hint<R>(&self, role: impl Into<String>, f: impl FnOnce() -> R) -> R {
-        let start = self.node_len();
-        let out = f();
-        let end = self.node_len();
-        self.push_cover_hint(role, start..end);
-        out
-    }
-
     /// The platform this trace is recorded for.
     #[must_use]
     pub fn platform(&self) -> Platform {
@@ -298,6 +271,10 @@ impl Recorder {
         };
         let mut outs = Vec::new();
         op.outputs(&mut outs);
+        if !self.pattern {
+            let trace = self.inner.borrow();
+            self.orders.borrow_mut().land(&trace, &op, &outs);
+        }
         let mut p = self.inner.borrow_mut();
         let index = p.nodes.len() as u32;
         for id in outs {
@@ -588,6 +565,11 @@ impl Recorder {
         ValueId((p.values.len() - 1) as u32)
     }
 
+    /// The rows the model keeps, as its trace declares them.
+    pub(crate) fn caches(&self) -> Vec<CacheRow> {
+        self.inner.borrow().caches.clone()
+    }
+
     /// The patch token grid `id` cuts its clips by, where it is one.
     pub fn token_patch(&self, id: ValueId) -> Option<[u32; 3]> {
         match self.inner.borrow().values.get(id.0 as usize)?.def {
@@ -708,6 +690,10 @@ impl Recorder {
         grid: Option<&Value>,
         planes: &[u32],
     ) {
+        if !self.pattern {
+            let trace = self.inner.borrow();
+            (self.orders.borrow()).in_place(&trace, &[value.id], &format!("output {name}"));
+        }
         self.inner.borrow_mut().outputs.push(Output {
             name: name.to_string(),
             value: value.id,

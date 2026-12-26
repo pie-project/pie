@@ -1,6 +1,7 @@
 //! poem's integration tests, one binary: each module was a test file.
 
 mod a_configured_table_lands_as_its_program_stated_it;
+mod a_conversation_is_served_each_frame_it_hears;
 mod a_custom_branch_reads_no_buffer_its_builtin_does_not_vouch_for;
 mod a_format_reads_the_values_its_configuration_states;
 mod a_mistyped_port_is_refused_by_its_field_name;
@@ -25,6 +26,7 @@ mod a_program_traces_what_its_knobs_state;
 mod a_quantized_leg_s_reader_states_the_dtype_it_holds;
 mod a_read_laying_its_planes_anew_states_the_dtype_it_yields;
 mod a_read_resizes_a_table_as_torch_does;
+mod a_request_s_rows_are_found_by_what_reads_them;
 mod a_split_must_cover_its_row;
 mod a_switch_whose_arms_one_step_reads_together_is_no_lane;
 mod a_tensor_kept_permuted_is_read_in_its_own_order;

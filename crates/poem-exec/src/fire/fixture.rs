@@ -39,6 +39,7 @@ fn guest(trace: &mut Trace, id: u32, width: u64) -> RuntimeInput {
         lanes: None,
         default: None,
         grid: None,
+        behind: false,
     });
     RuntimeInput::Guest {
         id,
@@ -68,7 +69,6 @@ impl Build {
                 drafter: None,
                 inputs: Vec::new(),
                 covers: Vec::new(),
-                cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
                 whole_tokens: Vec::new(),
@@ -263,7 +263,6 @@ fn payload(op: &Operation) -> usize {
         Operation::Sampling(op) => address(op),
         Operation::Ssm(op) => address(op),
         Operation::Conv(op) => address(op),
-        Operation::Extern(op) => address(op),
     }
 }
 

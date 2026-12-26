@@ -303,7 +303,7 @@ def vision_tower(v, out):
         patch = fill_like(is_cls, 1.0) - is_cls
 
         # Sampled at a patch's centre, the taps past the table's edge left out.
-        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), inputs.patch_segments(), "centered", v.grid_side)
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), inputs.patch_segments(), "centres_zeros", v.grid_side)
         weights = weights * weights.sum_row().recip()
         y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), s.patch_embed(x))
         y = (y.cast(dtype.f32) * patch + (is_cls * s.cls + is_cls * s.cls_pos)).cast(y.dtype)

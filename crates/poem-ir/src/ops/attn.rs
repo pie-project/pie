@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Op;
 use crate::check::Expect;
-use crate::operands::Part;
+use crate::operands::{Operands, Part};
 use crate::ops::conv::VoxelSegment;
+use crate::ops::reads::{Along, Reads, list};
 use crate::value::ValueId;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
@@ -185,7 +186,8 @@ pub enum Attn {
     /// query rows and over every query head, added to `into` (an earlier
     /// layer's, the same row) or, with none, to a zeroed row: one row a
     /// capturing lane ([`crate::Dim::Capturing`]). The last layer's is the
-    /// mass summed over the layers, a key.
+    /// mass summed over the layers, a key. The rows are the fire's own: the
+    /// last piece of a cut prompt holds them all (`OutputDecl::tail`).
     ScoreCapture {
         #[input]
         q: ValueId,
@@ -227,6 +229,7 @@ pub enum Attn {
         #[input(I32)]
         write_offset: ValueId,
     },
+    /// [`Attn::Plan`] for latent attention.
     MlaPlan {
         #[input(I32)]
         kv_indptr: ValueId,
@@ -241,6 +244,10 @@ pub enum Attn {
         #[output]
         plan: ValueId,
     },
+    /// Each head's query taken to the latent its keys are made from:
+    /// `q_latent_h = W_kᵀ q_h`, so that `q_latent_h · c = q_h · (W_k c)`.
+    /// `kv_b` (out, in) lays a head's `nope_dim` rows of `W_k`, then its
+    /// `v_head_dim` of `W_v`, head after head.
     MlaAbsorbQ {
         #[input]
         q_nope: ValueId,
@@ -253,6 +260,8 @@ pub enum Attn {
         #[output]
         q_latent: ValueId,
     },
+    /// Each head's value from the latent it attended, `o_h = W_v c_h`, out of
+    /// the same `kv_b` as [`Attn::MlaAbsorbQ`]'s.
     MlaAbsorbOut {
         #[input]
         latent: ValueId,
@@ -284,6 +293,10 @@ pub enum Attn {
     /// KV cache (optional token `selection`, `window`, and per-row `lse`).
     /// Replaces split `Attn::MlaDecode`/`MlaPrefill`; backend regime dispatch
     /// chooses single-token decode vs. multi-token prefill execution.
+    ///
+    /// Head `h` scores key `j` as `sm_scale (q_h · kv_c_j + q_pe_h · k_pe_j)`
+    /// and lands the latents' mean under those scores' softmax: DeepSeek's
+    /// latent attention, its keys and values left unmade.
     MlaPaged {
         #[input]
         q: ValueId,
@@ -291,8 +304,8 @@ pub enum Attn {
         plan: ValueId,
         #[input]
         q_pe: ValueId,
-        /// The latent rows a query reads, where a selection picks them;
-        /// none reads its whole window.
+        /// The latent rows a query reads, by position, where a selection
+        /// picks them (-1 is none); none reads its whole window.
         #[input(I32)]
         selection: Option<ValueId>,
         #[input(CACHE)]
@@ -309,6 +322,10 @@ pub enum Attn {
         #[output(F32)]
         lse: Option<ValueId>,
     },
+    /// The `top_k` blocks of `ratio` keys each row reads, best first by
+    /// `score` over the blocks its position has closed (at `ratio` 1, the
+    /// keys up to its own), -1 where there are fewer. Of two that score
+    /// alike the first is picked.
     IndexTopk {
         #[input]
         q: ValueId,
@@ -325,6 +342,8 @@ pub enum Attn {
         #[output(I32)]
         selection: ValueId,
     },
+    /// The entry each row of `boundary_pos` closes: the plain mean, a column,
+    /// of the `ratio` keys that end at it (Qwen 4's indexer).
     IndexBlockMean {
         #[input(I32)]
         boundary_pos: ValueId,
@@ -342,8 +361,10 @@ pub enum Attn {
     /// `request_of_token`), whichever window the row runs in, and every
     /// reader of it (`attn.pool_kv_append`, `attn.pool_gather`,
     /// `attn.index_block_mean`) looks that lane up in the whole fire's page
-    /// tables. A row that closes no entry has `boundary_pos` -1, and no
-    /// reader looks its request up.
+    /// tables. `boundary_pos` is the row's own position, the entry's last,
+    /// and `boundary_rope` the entry's first, which its rotation turns by. A
+    /// row that closes no entry has `boundary_pos` -1, no reader looks its
+    /// request up, and what an op makes of it is unstated.
     PoolBoundary {
         #[input(I32)]
         positions: ValueId,
@@ -357,6 +378,8 @@ pub enum Attn {
         #[output(I32)]
         boundary_rope: ValueId,
     },
+    /// Each row's part in the pool's entries kept until they close: `kv`, and
+    /// the `score` that weighs it, column by column.
     PoolStateWrite {
         #[input]
         kv: ValueId,
@@ -371,6 +394,13 @@ pub enum Attn {
         head_dim: u32,
         ratio: u32,
     },
+    /// The entry each row of `boundary_pos` closes: a column at a time, the
+    /// rows `attn.pool_state_write` kept of the entry's `ratio` positions,
+    /// weighed by the softmax over them of `score + ape` (`ape` a row a
+    /// position of the block). Where the kept rows are two entries wide, the
+    /// block before counts through their first half and the entry's own
+    /// through their second, one softmax over both; the first entry has only
+    /// its own (DeepSeek-V4's overlapping compression).
     PoolGather {
         #[input(I32)]
         boundary_pos: ValueId,
@@ -385,6 +415,9 @@ pub enum Attn {
         #[output]
         entries: ValueId,
     },
+    /// Each closing row's entry kept in `pool` as the lane's entry
+    /// `boundary_pos / ratio`, `ratio` that of the `attn.pool_boundary` that
+    /// made `boundary_pos`.
     PoolKvAppend {
         #[input]
         entries: ValueId,
@@ -399,6 +432,10 @@ pub enum Attn {
         #[input(I32)]
         write_offset: ValueId,
     },
+    /// Attention of each row over the pool entries its position has closed,
+    /// or those of them `selection` picks: an entry is every head's key and
+    /// its value. A row with none lands zeros and an `lse` of `-inf`, so that
+    /// a merge by `lse` leaves it out.
     PoolLse {
         #[input]
         q: ValueId,
@@ -465,6 +502,213 @@ pub enum Attn {
 }
 
 impl Attn {
+    /// What a row of the output reads of each input.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Carried, Own, Unrowed, Whole};
+        match self {
+            Attn::Paged {
+                q,
+                plan,
+                cache,
+                mask,
+                selection,
+                bias,
+                floor,
+                ceiling,
+                causal,
+                ..
+            } => {
+                let row = if *causal && ceiling.is_none() {
+                    Carried
+                } else {
+                    Whole
+                };
+                list(sink, row, [*q]);
+                let stated = [mask, selection, bias, floor, ceiling];
+                list(sink, row, stated.into_iter().copied().flatten());
+                list(sink, Unrowed, [*plan, *cache]);
+            }
+            Attn::MlaPaged {
+                q,
+                plan,
+                q_pe,
+                selection,
+                cache,
+                ..
+            } => {
+                list(sink, Carried, [*q, *q_pe]);
+                list(sink, Carried, *selection);
+                list(sink, Unrowed, [*plan, *cache]);
+            }
+            Attn::Voxel {
+                q,
+                k,
+                v,
+                grid,
+                segment,
+                ..
+            } => {
+                let time = match segment {
+                    VoxelSegment::Frames(1) => Along::OWN,
+                    VoxelSegment::Clip | VoxelSegment::Frames(_) | VoxelSegment::Causal => {
+                        Along::All
+                    }
+                };
+                list(
+                    sink,
+                    Reads::Cells([time, Along::All, Along::All]),
+                    [*q, *k, *v],
+                );
+                list(sink, Unrowed, [*grid]);
+            }
+            Attn::Channel { q, k, v, grid, .. } => {
+                list(sink, Whole, [*q, *k, *v]);
+                list(sink, Unrowed, [*grid]);
+            }
+            Attn::MlaAbsorbQ {
+                q_nope: x, kv_b, ..
+            }
+            | Attn::MlaAbsorbOut {
+                latent: x, kv_b, ..
+            } => {
+                list(sink, Own, [*x]);
+                list(sink, Unrowed, [*kv_b]);
+            }
+            // What a plan holds, it holds a lane, no row.
+            Attn::Plan {
+                kv_indptr,
+                kv_indices,
+                last_page_len,
+                kv_len,
+                ..
+            }
+            | Attn::MlaPlan {
+                kv_indptr,
+                kv_indices,
+                last_page_len,
+                kv_len,
+                ..
+            } => list(
+                sink,
+                Unrowed,
+                [*kv_indptr, *kv_indices, *last_page_len, *kv_len],
+            ),
+            // The rows an append writes, each from its own.
+            Attn::KvAppend {
+                k,
+                v,
+                cache,
+                write_page,
+                write_offset,
+            } => {
+                list(sink, Own, [*k, *write_page, *write_offset]);
+                list(sink, Own, *v);
+                list(sink, Unrowed, [*cache]);
+            }
+            Attn::MlaKvAppend {
+                kv_c,
+                k_pe,
+                cache,
+                write_page,
+                write_offset,
+            } => {
+                list(sink, Own, [*kv_c, *write_page, *write_offset]);
+                list(sink, Own, *k_pe);
+                list(sink, Unrowed, [*cache]);
+            }
+            Attn::PoolStateWrite {
+                kv,
+                score,
+                pages,
+                write_page,
+                write_offset,
+                ..
+            } => {
+                list(sink, Own, [*kv, *score, *write_page, *write_offset]);
+                list(sink, Unrowed, [*pages]);
+            }
+            Attn::IndexTopk {
+                q, keys, weights, ..
+            } => {
+                list(sink, Carried, [*q]);
+                list(sink, Carried, *weights);
+                list(sink, Unrowed, [*keys]);
+            }
+            Attn::IndexBlockMean {
+                boundary_pos,
+                boundary_req,
+                keys,
+                ..
+            } => {
+                list(sink, Carried, [*boundary_pos, *boundary_req]);
+                list(sink, Unrowed, [*keys]);
+            }
+            Attn::PoolBoundary {
+                positions,
+                row_valid,
+                ..
+            } => list(sink, Own, [*positions, *row_valid]),
+            Attn::PoolGather {
+                boundary_pos,
+                boundary_req,
+                pages,
+                ape,
+                ..
+            } => {
+                list(sink, Carried, [*boundary_pos, *boundary_req]);
+                list(sink, Unrowed, [*pages]);
+                list(sink, Unrowed, *ape);
+            }
+            Attn::PoolKvAppend {
+                entries,
+                boundary_pos,
+                boundary_req,
+                pool,
+                write_page,
+                write_offset,
+            } => {
+                let rows = [
+                    *entries,
+                    *boundary_pos,
+                    *boundary_req,
+                    *write_page,
+                    *write_offset,
+                ];
+                list(sink, Carried, rows);
+                list(sink, Unrowed, [*pool]);
+            }
+            Attn::PoolLse {
+                q,
+                positions,
+                request_of_token,
+                selection,
+                entries,
+                ..
+            } => {
+                list(sink, Carried, [*q, *positions, *request_of_token]);
+                list(sink, Carried, *selection);
+                list(sink, Unrowed, [*entries]);
+            }
+            Attn::ReplayFloor {
+                positions, state, ..
+            } => {
+                list(sink, Carried, [*positions]);
+                list(sink, Unrowed, [*state]);
+            }
+            Attn::Dense { .. }
+            | Attn::Ragged { .. }
+            | Attn::RelPos { .. }
+            | Attn::ScoreCapture { .. }
+            | Attn::ScorePages { .. }
+            | Attn::KvEnds { .. }
+            | Attn::WindowSink { .. } => {
+                let mut ins = Vec::new();
+                self.inputs(&mut ins);
+                list(sink, Whole, ins);
+            }
+        }
+    }
+
     /// Whether the op names a row's request by its lane in the fire and
     /// looks it up in the whole fire's tables (`request_of_token`, or a
     /// table made of it: `attn.pool_boundary`'s `boundary_req`). A gathered
@@ -504,7 +748,8 @@ impl Attn {
 
 /// The blocks a selection reads, `ratio` keys each: one run every head
 /// shares, or (`per_head`) one run per kv head, each head's queries reading
-/// its own.
+/// its own. A row reads none past its position, and always the keys of the
+/// block its position has not closed, picked or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Blocks {
     pub ratio: u32,

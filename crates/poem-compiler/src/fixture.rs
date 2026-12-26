@@ -36,6 +36,7 @@ fn guest(trace: &mut Trace, id: u32, width: u64) -> RuntimeInput {
         lanes: None,
         default: None,
         grid: None,
+        behind: false,
     });
     RuntimeInput::Guest {
         id,
@@ -65,7 +66,6 @@ impl Build {
                 drafter: None,
                 inputs: Vec::new(),
                 covers: Vec::new(),
-                cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
                 whole_tokens: Vec::new(),
@@ -192,7 +192,7 @@ impl Build {
         self
     }
 
-    fn push(&mut self, op: poem_ir::Operation, guard: Guard) {
+    pub(crate) fn push(&mut self, op: poem_ir::Operation, guard: Guard) {
         self.trace.nodes.push(Node { op, guard });
     }
 }

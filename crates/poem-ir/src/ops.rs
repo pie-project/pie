@@ -7,9 +7,9 @@ pub mod attn;
 pub mod collective;
 pub mod conv;
 pub mod elemwise;
-pub mod extern_op;
 pub mod gather;
 pub mod linear;
+pub mod reads;
 pub mod sampling;
 pub mod ssm;
 
@@ -20,9 +20,9 @@ pub use elemwise::{
     BinaryOp, Elemwise, GateActivation, MropeForm, NormAxis, NormWeight, ReduceAxis, ReduceOp,
     RopeForm, RopeFreqs, Turn, UnaryOp, Yarn,
 };
-pub use extern_op::{Extern, ExternOp};
 pub use gather::{Gather, PixelOrder, Pooling, TapKind};
 pub use linear::{ActQuant, GluAct, Linear, RouteGroups, RouteScore};
+pub use reads::{Along, Reads};
 pub use sampling::Sampling;
 pub use ssm::{ConvOut, Ssm};
 
@@ -36,7 +36,6 @@ pub enum Operation {
     Sampling(Sampling),
     Ssm(Ssm),
     Conv(Conv),
-    Extern(Extern),
 }
 
 impl Operation {
@@ -51,7 +50,6 @@ impl Operation {
             Sampling::NAMES,
             Ssm::NAMES,
             Conv::NAMES,
-            Extern::NAMES,
         ]
         .into_iter()
         .flatten()
@@ -71,6 +69,31 @@ impl Operation {
         matches!(self, Self::Attn(op) if op.reads_fire_lanes())
     }
 
+    /// What a row of the op's output reads of each input, in no order; an
+    /// input that stands in two places is listed twice.
+    #[must_use]
+    pub fn reads(&self) -> Vec<(ValueId, Reads)> {
+        let mut said = Vec::new();
+        match self {
+            Self::Attn(op) => op.reads(&mut said),
+            Self::Linear(op) => op.reads(&mut said),
+            Self::Elemwise(op) => op.reads(&mut said),
+            Self::Gather(op) => op.reads(&mut said),
+            Self::Collective(op) => op.reads(&mut said),
+            Self::Sampling(op) => op.reads(&mut said),
+            Self::Ssm(op) => op.reads(&mut said),
+            Self::Conv(op) => op.reads(&mut said),
+        }
+        let mut inputs = Vec::new();
+        self.inputs(&mut inputs);
+        for v in inputs {
+            if !said.iter().any(|(of, _)| *of == v) {
+                said.push((v, Reads::Whole));
+            }
+        }
+        said
+    }
+
     fn operands(&self) -> &dyn Operands {
         match self {
             Self::Attn(op) => op,
@@ -81,7 +104,6 @@ impl Operation {
             Self::Sampling(op) => op,
             Self::Ssm(op) => op,
             Self::Conv(op) => op,
-            Self::Extern(op) => op,
         }
     }
 }
@@ -144,11 +166,6 @@ impl From<Conv> for Operation {
         Self::Conv(op)
     }
 }
-impl From<Extern> for Operation {
-    fn from(op: Extern) -> Self {
-        Self::Extern(op)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -167,7 +184,6 @@ mod tests {
             ("sampling", Sampling::NAMES),
             ("ssm", Ssm::NAMES),
             ("conv", Conv::NAMES),
-            ("extern", Extern::NAMES),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (group, names) in groups {

@@ -2,9 +2,10 @@
 
 //! `gather.grid_taps`'s kernel (`kernels/cuda/gather/pixels.cu`, launched by
 //! `kernels/cuda/gather/gather.poem`) against the host reference, each kind
-//! over stills smaller and larger than the table: bilinear (the grid
-//! stretched corner to corner), axes (a unit tap a coordinate) and centered
-//! (sampled at each patch's centre, a tap off the table weighing nothing).
+//! over stills smaller and larger than the table: corners (the grid
+//! stretched corner to corner), axes (a unit tap a coordinate) and centres
+//! (sampled at each patch's centre, a tap off the table weighing nothing or
+//! reading its edge).
 
 use std::ffi::{CString, c_void};
 
@@ -29,8 +30,8 @@ fn bytes(v: &[i32]) -> Vec<u8> {
 
 /// An axis's two taps and weights, as Transformers' interpolation helper
 /// computes them.
-fn axis(index: i32, size: i32, centered: bool) -> ([i32; 2], [f32; 2]) {
-    let src = if centered {
+fn axis(index: i32, size: i32, kind: TapKind) -> ([i32; 2], [f32; 2]) {
+    let src = if kind != TapKind::Corners {
         (index as f32 + 0.5) * SIDE as f32 / size as f32 - 0.5
     } else {
         index as f32 * (SIDE - 1) as f32 / (size - 1).max(1) as f32
@@ -41,7 +42,7 @@ fn axis(index: i32, size: i32, centered: bool) -> ([i32; 2], [f32; 2]) {
         let raw = floor as i32 + t as i32;
         taps[t] = raw.clamp(0, SIDE - 1);
         weights[t] = (1.0 - (src - floor - t as f32).abs()).max(0.0);
-        if centered && !(0..SIDE).contains(&raw) {
+        if kind == TapKind::CentresZeros && !(0..SIDE).contains(&raw) {
             weights[t] = 0.0;
         }
     }
@@ -55,9 +56,8 @@ fn reference(kind: TapKind, row: i32, col: i32, rows: i32, cols: i32) -> (Vec<i3
             vec![1.0, 1.0],
         );
     }
-    let centered = kind == TapKind::Centered;
-    let (h, hw) = axis(row, rows, centered);
-    let (w, ww) = axis(col, cols, centered);
+    let (h, hw) = axis(row, rows, kind);
+    let (w, ww) = axis(col, cols, kind);
     let (mut ids, mut weights) = (Vec::new(), Vec::new());
     for a in 0..2 {
         for b in 0..2 {
@@ -134,7 +134,12 @@ fn a_grid_tap_answers_the_host_reference() {
         upload(&bytes(&segments)),
     );
 
-    for kind in [TapKind::Bilinear, TapKind::Axes, TapKind::Centered] {
+    for kind in [
+        TapKind::Corners,
+        TapKind::Axes,
+        TapKind::CentresZeros,
+        TapKind::CentresEdge,
+    ] {
         let taps = kind.taps() as usize;
         let d_ids = upload(&vec![0xffu8; patches * taps * 4]);
         let d_w = upload(&vec![0xffu8; patches * taps * 4]);

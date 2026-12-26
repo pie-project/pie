@@ -48,13 +48,13 @@ def tower_block(c, limit):
         down_bias = weight([vh], bf),
     )
 
-    def forward(s, y, segments, grid):
+    def forward(s, y, grid):
         n = s.norm1(y)
         q, k, v = ops.gather.split_qkv(s.qkv(n), vh, vh)
         q = s.q_norm(q)
         k = s.k_norm(k)
         q, k = ops.elemwise.rope(q, grid, head_dim, c.vision_theta, rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim), k = k)
-        o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        o = ops.attention(q, k, v, head_dim, sm_scale)
         y = residual_add(s.proj(o), y)
         n = s.norm2(y)
         gate = add_bias(s.gate_bias, s.gate(n))
@@ -102,11 +102,10 @@ def vision_tower(c, limit = None):
 
     def forward(s, inputs):
         x = ops.gather.pixels(inputs.pixels(3 * patch * patch), MEAN, STD, "chw", temporal)
-        segments = inputs.patch_segments()
         grid = inputs.patch_positions()
         y = s.patch_embed(x)
         for b in s.blocks:
-            y = b(y, segments, grid)
+            y = b(y, grid)
         y = s.post_norm(y)
         folded = ops.gather.merge_rows(y, merge)
         y = s.downsample(folded)

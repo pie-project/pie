@@ -190,7 +190,7 @@ def vision_tower(c, t):
         placed, _ = ops.gather.split_cols(inputs.patch_places().cast(dtype.f32), [1, 3])
         is_cls = placed.ge(0.0)
         patch = fill_like(is_cls, 1.0) - is_cls
-        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), inputs.patch_segments(), "bilinear", grid_side)
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), inputs.patch_segments(), "corners", grid_side)
         y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), s.patch_embed(x))
         y = s.ln_pre((y.cast(dtype.f32) * patch + (is_cls * s.cls + is_cls * s.cls_pos)).cast(y.dtype))
 

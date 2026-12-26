@@ -997,7 +997,7 @@ pub async fn serve(
     if delivery == Delivery::Streamed && pool_target.is_none() {
         match super::stream::expect(&keys, from as usize).await {
             Ok(run) => {
-                tokio::spawn(async move {
+                crate::rt::spawn(async move {
                     let ran = run_prefill(domain, &whole).await.map(drop);
                     super::stream::done(run, ran);
                 });
@@ -1175,7 +1175,7 @@ async fn export(
     );
     let page_bytes = bytes.len() / n;
     let (tx, chunks) = tokio::sync::mpsc::channel(2);
-    tokio::spawn(async move {
+    crate::rt::spawn(async move {
         for chunk in bytes.chunks(CHUNK_PAGES * page_bytes) {
             if tx.send(Ok(chunk.to_vec())).await.is_err() {
                 return;

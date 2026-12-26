@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
+use crate::ops::reads::{Along, Reads, list};
 use crate::value::ValueId;
 
 fn undilated() -> [u32; 3] {
@@ -241,6 +242,43 @@ impl GridRule {
                 })
             }
         }
+    }
+
+    /// What an out cell reads along each axis: the other side of
+    /// [`Self::out_along`]. A `k` here is the span of a dilated kernel.
+    #[must_use]
+    pub fn reads(self) -> [Along; 3] {
+        std::array::from_fn(|axis| match self {
+            GridRule::Conv { k, stride, pad, .. } => Along::Around {
+                behind: pad[axis].cast_signed(),
+                ahead: k[axis].cast_signed() - 1 - pad[axis].cast_signed(),
+                stride: stride[axis],
+            },
+            GridRule::Upsample {
+                factor,
+                keep_first_frame,
+            } => Along::Under {
+                factor: factor[axis],
+                skip: if axis == 0 && keep_first_frame {
+                    factor[0] - 1
+                } else {
+                    0
+                },
+            },
+            GridRule::Shuffle { r, trim_t } => Along::Under {
+                factor: r[axis],
+                skip: if axis == 0 { trim_t } else { 0 },
+            },
+            // (time is padded in front to whole blocks)
+            GridRule::AvgDown { factor } if axis == 0 && factor[0] > 1 => {
+                Along::Blocks { stride: factor[0] }
+            }
+            GridRule::Unshuffle { r: factor } | GridRule::AvgDown { factor } => Along::Around {
+                behind: 0,
+                ahead: factor[axis].cast_signed() - 1,
+                stride: factor[axis],
+            },
+        })
     }
 
     /// The most out rows a rule makes of its in rows, as `num/den`: over
@@ -586,6 +624,153 @@ pub enum Conv {
         #[output]
         y: ValueId,
     },
+}
+
+impl Conv {
+    /// What a row of the output reads of each input.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Cells, Own, Unrowed, Whole};
+        let frame = |space| Cells([Along::OWN, space, space]);
+        match self {
+            Conv::Grid { grid, .. } => list(sink, Whole, [*grid]),
+            Conv::Conv3d {
+                x,
+                grid,
+                w,
+                bias,
+                k,
+                stride,
+                pad,
+                pad_back,
+                causal_t,
+                pad_mode,
+                dilation,
+                cache,
+                y_grid,
+                ..
+            } => {
+                let rule = GridRule::Conv {
+                    k: std::array::from_fn(|at| (k[at] - 1) * dilation[at] + 1),
+                    stride: *stride,
+                    pad: *pad,
+                    pad_back: *pad_back,
+                    causal_t: *causal_t,
+                };
+                let mut axes = rule.reads();
+                for (along, mode) in axes.iter_mut().zip(pad_mode) {
+                    // An edge mirrored reads as far inside as past it.
+                    if let (Along::Around { behind, ahead, .. }, PadMode::Reflect) = (along, mode) {
+                        *behind = (*behind).max(*ahead);
+                        *ahead = *behind;
+                    }
+                }
+                if cache.is_some() {
+                    axes[0] = Along::Carried { stride: stride[0] };
+                }
+                list(sink, Cells(axes), [*x]);
+                list(sink, Unrowed, [*grid, *w, *y_grid]);
+                list(sink, Unrowed, bias.iter().chain(cache).copied());
+            }
+            Conv::GroupNorm {
+                x,
+                grid,
+                weight,
+                bias,
+                ..
+            } => {
+                list(sink, Whole, [*x]);
+                list(sink, Unrowed, [*grid, *weight, *bias]);
+            }
+            Conv::Upsample {
+                x,
+                grid,
+                factor,
+                keep_first_frame,
+                y_grid,
+                ..
+            } => {
+                let rule = GridRule::Upsample {
+                    factor: *factor,
+                    keep_first_frame: *keep_first_frame,
+                };
+                list(sink, Cells(rule.reads()), [*x]);
+                list(sink, Unrowed, [*grid, *y_grid]);
+            }
+            Conv::ResizeBilinear {
+                x, grid, y_grid, ..
+            } => {
+                list(sink, frame(Along::All), [*x]);
+                list(sink, Unrowed, [*grid, *y_grid]);
+            }
+            Conv::PixelShuffle {
+                x,
+                grid,
+                r,
+                trim_t,
+                y_grid,
+                ..
+            } => {
+                let rule = GridRule::Shuffle {
+                    r: *r,
+                    trim_t: *trim_t,
+                };
+                list(sink, Cells(rule.reads()), [*x]);
+                list(sink, Unrowed, [*grid, *y_grid]);
+            }
+            Conv::PixelUnshuffle {
+                x, grid, r, y_grid, ..
+            } => {
+                list(sink, Cells(GridRule::Unshuffle { r: *r }.reads()), [*x]);
+                list(sink, Unrowed, [*grid, *y_grid]);
+            }
+            Conv::AvgDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                ..
+            }
+            | Conv::MaxDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                ..
+            } => {
+                let rule = GridRule::AvgDown { factor: *factor };
+                list(sink, Cells(rule.reads()), [*x]);
+                list(sink, Unrowed, [*grid, *y_grid]);
+            }
+            // The rows run window by window, laid from the clip's corner.
+            Conv::Windows { x, grid, .. } | Conv::Unwindows { x, grid, .. } => {
+                list(sink, frame(Along::All), [*x]);
+                list(sink, Unrowed, [*grid]);
+            }
+            Conv::CacheStore { x, grid, cache, .. } => {
+                list(sink, Own, [*x]);
+                list(sink, Unrowed, [*grid, *cache]);
+            }
+            Conv::Patchify {
+                x, grid, p, tgrid, ..
+            } => {
+                list(sink, Cells(GridRule::Unshuffle { r: *p }.reads()), [*x]);
+                list(sink, Unrowed, [*grid, *tgrid]);
+            }
+            Conv::Unpatchify {
+                x, tgrid, p, grid, ..
+            } => {
+                let rule = GridRule::Shuffle { r: *p, trim_t: 0 };
+                list(sink, Cells(rule.reads()), [*x]);
+                list(sink, Unrowed, [*tgrid, *grid]);
+            }
+            Conv::Cells {
+                tgrid, positions, ..
+            } => {
+                list(sink, Whole, [*tgrid]);
+                list(sink, Own, [*positions]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

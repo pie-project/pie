@@ -191,17 +191,6 @@ pub fn pinned(trace: &Trace, pins: &[(&str, &str)]) -> Result<Trace, String> {
             .map(crate::cover::CoverId)
             .collect();
     }
-    let cover_hints = trace
-        .cover_hints
-        .iter()
-        .filter_map(|h| {
-            let nodes = span(&h.nodes);
-            (!nodes.is_empty()).then(|| crate::trace::CoverHint {
-                role: h.role.clone(),
-                nodes,
-            })
-        })
-        .collect();
 
     Ok(Trace {
         values,
@@ -209,7 +198,6 @@ pub fn pinned(trace: &Trace, pins: &[(&str, &str)]) -> Result<Trace, String> {
         outputs,
         facts,
         covers,
-        cover_hints,
         ..trace.clone()
     })
 }
@@ -433,7 +421,7 @@ mod tests {
     use crate::fact::Builtin;
     use crate::guard::Guard;
     use crate::ops::Elemwise;
-    use crate::trace::{CoverHint, Node, Output, Platform, Trace};
+    use crate::trace::{Node, Output, Platform, Trace};
     use crate::value::{
         Def, Dim, Dtype, GeomKind, RuntimeInput, Selection, Ty, ValueDecl, ValueId,
     };
@@ -580,16 +568,6 @@ mod tests {
                     candidates: vec![realization(RealizeGuard::StaticFact(drafts))],
                 },
             ],
-            cover_hints: vec![
-                CoverHint {
-                    role: "mtp".into(),
-                    nodes: 0..1,
-                },
-                CoverHint {
-                    role: "tail".into(),
-                    nodes: 2..5,
-                },
-            ],
             banks: vec![],
             drafting: Default::default(),
             whole_tokens: Vec::new(),
@@ -635,7 +613,6 @@ mod tests {
             facts,
             inputs: vec![],
             covers: vec![],
-            cover_hints: vec![],
             banks: vec![],
             drafting: Default::default(),
             whole_tokens: Vec::new(),

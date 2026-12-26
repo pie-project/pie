@@ -12,21 +12,20 @@ pub const CONTEXT: &str = "context";
 /// the context beside the decoder's tokens.
 pub const FIRE_ROWS: &str = "fire_rows";
 
-/// The top-level key of a model's meta naming how often a conversation with
-/// it is served, in milliseconds: a fire of it each `period_ms`, late past
-/// that.
-pub const PERIOD: &str = "period_ms";
-
-/// The period `meta` (a model's meta, as JSON) states ([`PERIOD`]), in
-/// microseconds, where it states one.
+/// How often a conversation with the model of `meta` (as JSON) is served, in
+/// microseconds: a fire of it each frame it hears, late past that. A frame is
+/// the samples `duplex.frame_samples` states, or a turn detector's
+/// `turns.frames` hops (`audio.hop`), at `audio.rate`. None where it states
+/// neither.
 #[must_use]
 pub fn period_us(meta: &str) -> Option<u32> {
-    let ms = serde_json::from_str::<serde_json::Value>(meta)
-        .ok()?
-        .get(PERIOD)?
-        .as_f64()
-        .filter(|ms| *ms > 0.0)?;
-    Some((ms * 1e3).round() as u32)
+    let meta: serde_json::Value = serde_json::from_str(meta).ok()?;
+    let count = |of: &str, key: &str| meta.get(of)?.get(key)?.as_u64().filter(|n| *n > 0);
+    let samples = count("duplex", "frame_samples")
+        .or_else(|| count("turns", "frames")?.checked_mul(count("audio", "hop")?))?;
+    let rate = count("audio", "rate")?;
+    let us = (samples.checked_mul(1_000_000)? + rate / 2) / rate;
+    u32::try_from(us).ok()
 }
 
 /// The context `meta` (a model's meta, as JSON) states ([`CONTEXT`]), where
@@ -372,16 +371,5 @@ mod tests {
         let sound = r#"{"latent": {"spatial_compression": 1, "temporal_compression": 2048},
             "sampling": {"size": {"width": 832, "height": 480}, "frames": 17}}"#;
         assert_eq!(latent_rows(sound, None, 1), None);
-    }
-
-    #[test]
-    fn a_period_is_read_in_microseconds_or_is_none() {
-        assert_eq!(
-            super::period_us(r#"{"period_ms": 133.33333}"#),
-            Some(133_333)
-        );
-        for none in ["{}", r#"{"period_ms": 0}"#, "not json"] {
-            assert_eq!(super::period_us(none), None);
-        }
     }
 }

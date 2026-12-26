@@ -153,6 +153,20 @@ impl<'v> Arg<'v> for Row {
     }
 }
 
+/// The rows `v` is on: a value's, or an arm of the forward's.
+pub(crate) fn rows_of(v: Star<'_>, op: &str) -> anyhow::Result<Input> {
+    if let Some(h) = v.downcast_ref::<InputHandle>() {
+        return Ok(input_of(*h));
+    }
+    let v = Value::arg(Some(v)).map_err(|why| anyhow::anyhow!("`{op}`: {why}"))?;
+    anyhow::ensure!(
+        v.rows() == poem_ir::Dim::Tokens,
+        "`{op}` lands on the rows of a request, not {:?}",
+        v.rows()
+    );
+    Ok(Input::of(&v))
+}
+
 /// The name of a state the layout holds, where an op or an input method
 /// finds a row by it.
 pub(crate) struct StateName(pub(crate) String);
@@ -429,9 +443,10 @@ impl<'v> Arg<'v> for TapKind {
             v,
             "a tap kind",
             &[
-                ("bilinear", Bilinear),
+                ("corners", Corners),
                 ("axes", Axes),
-                ("centered", Centered),
+                ("centres_zeros", CentresZeros),
+                ("centres_edge", CentresEdge),
             ],
         )
     }

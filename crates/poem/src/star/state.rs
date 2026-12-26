@@ -206,7 +206,11 @@ impl fmt::Display for StateValue {
 }
 
 #[starlark_value(type = "state")]
-impl<'v> StarlarkValue<'v> for StateValue {}
+impl<'v> StarlarkValue<'v> for StateValue {
+    fn get_methods() -> Option<&'static starlark::environment::Methods> {
+        crate::star::kept::methods()
+    }
+}
 
 /// A positive count, an axis of a state's shape.
 fn count(axis: Star<'_>) -> anyhow::Result<u64> {

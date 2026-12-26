@@ -425,7 +425,7 @@ def vision_tower(c):
         grid = inputs.patch_positions()
 
         y = s.patch_embed(x)
-        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", grid_side)
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "corners", grid_side)
         pos = ops.gather.embed_weighted(ids, weights, s.pos_embed, positions)
         y = residual_add(pos, y)
 

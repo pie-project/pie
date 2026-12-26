@@ -549,19 +549,16 @@ pub(super) fn bake(boot: &mut Boot<'_>, short: u64) -> Result<Baked> {
         rates.cached_gbps,
         !no_kernels,
     )?;
-    // Zero-Cliff Weight Materialization Gate & O(1) CoverHint verification (Poem v3.5 §5.2).
+    // Zero-Cliff Weight Materialization Gate (Poem v3.5 §5.2).
     let zc = poem_compiler::zero_cliff::enforce_zero_cliff(
         &boot.trace,
         poem_compiler::zero_cliff::ZeroCliffPolicy::default(),
     )?;
-    if !zc.load_time_evals.is_empty() || !boot.trace.cover_hints.is_empty() {
-        let hints = poem_compiler::zero_cliff::verify_cover_hints(&boot.trace);
+    if !zc.load_time_evals.is_empty() {
         tracing::info!(
             load_time_evals = zc.load_time_evals.len(),
             covered_weight_nodes = zc.covered_weight_nodes,
-            hints_matched = hints.matched,
-            hints_missed = hints.missed.len(),
-            "zero-cliff weight gate & CoverHint verification complete"
+            "zero-cliff weight gate complete"
         );
     }
     // The tables the weight cache streams by their rows keep their copy on
@@ -6641,6 +6638,7 @@ mod main_seat_tests {
             lanes: None,
             default: None,
             grid: None,
+            behind: false,
         };
         let haru = [input(poem_ir::RowCount::Most(4096))];
         assert!(super::takes_token_top(38968, 4113, &haru));
@@ -6723,6 +6721,7 @@ mod lane_share_tests {
             lanes: None,
             default: None,
             grid: None,
+            behind: false,
         }];
         let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
         // a token costs 1000 bytes, a decoded voxel 100
@@ -7136,6 +7135,7 @@ mod lane_share_tests {
                 lanes: None,
                 default: None,
                 grid: None,
+                behind: false,
             },
             poem_ir::GuestInput {
                 name: "context".into(),
@@ -7143,6 +7143,7 @@ mod lane_share_tests {
                 lanes: None,
                 default: None,
                 grid: None,
+                behind: false,
             },
         ];
         assert!(seated_inputs(&inputs, &[], LANE_SCALE, LANE_SCALE, 0).is_empty());
@@ -7177,6 +7178,7 @@ mod lane_share_tests {
             lanes: None,
             default: None,
             grid: None,
+            behind: false,
         };
         let seated = |k: u64| {
             let seated = seated_inputs(std::slice::from_ref(&input), &[], k, k, 0);
@@ -7246,6 +7248,7 @@ mod lane_share_tests {
                 lanes: None,
                 default: None,
                 grid: None,
+                behind: false,
             }];
             let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
             // a token costs 1000 bytes, a decoded voxel 4000
@@ -7336,6 +7339,7 @@ mod lane_share_tests {
             lanes: None,
             default: None,
             grid: None,
+            behind: false,
         };
         let frame = poem_ir::RowCount::Tiled {
             most: 3520,

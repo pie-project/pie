@@ -2809,7 +2809,6 @@ mod tests {
                     whole_tokens: Vec::new(),
                     patches: None,
                     ragged_axes: vec![],
-                    cover_hints: vec![],
                     covers: vec![],
                     values: vec![],
                     nodes: vec![],

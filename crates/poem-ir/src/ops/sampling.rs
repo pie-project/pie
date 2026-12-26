@@ -1,12 +1,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
+use crate::ops::reads::{Reads, list};
 use crate::value::ValueId;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
 #[op(group = "sampling")]
 pub enum Sampling {
-    /// Each row's argmax over the columns of `xs` laid end to end.
+    /// Each row's argmax over the columns of each of `xs`, a column of `y` an
+    /// `x`; of equals, the first.
     Argmax {
         #[input]
         xs: Vec<ValueId>,
@@ -66,4 +68,41 @@ pub enum Sampling {
         #[output(I32)]
         picks: ValueId,
     },
+}
+
+impl Sampling {
+    /// What a row of the output reads of each input.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Own, Unrowed, Whole};
+        match self {
+            Sampling::Argmax { xs, .. } => list(sink, Own, xs.iter().copied()),
+            Sampling::TopK { x, .. } => list(sink, Own, [*x]),
+            // A row's pick hangs on the pick before it, which no state keeps.
+            Sampling::MarkovWalk {
+                logits,
+                tokens,
+                positions,
+                ends,
+                embed,
+                head,
+                ..
+            } => {
+                list(sink, Whole, [*logits, *tokens, *positions, *ends]);
+                list(sink, Unrowed, [*embed, *head]);
+            }
+            Sampling::SelectorWalk {
+                cand,
+                unary,
+                hp,
+                tokens,
+                pred,
+                succ,
+                ..
+            } => {
+                list(sink, Whole, [*cand, *unary, *tokens]);
+                list(sink, Whole, *hp);
+                list(sink, Unrowed, [*pred, *succ]);
+            }
+        }
+    }
 }

@@ -32,15 +32,19 @@ use std::sync::Arc;
 use engine::placement::Placement;
 use poem_ir::{
     Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, GeomKind, Guard, Linear,
-    Operands, Operation, RegionRead, RouteGroups, RouteScore, RuntimeInput, Split, Ssm, Trace,
+    Operands, Operation, RegionRead, RouteGroups, RouteScore, RuntimeInput, Split, TapKind, Trace,
     Turn, Ty, ValueId,
 };
 use poem_loop::skeleton::round_f16;
 
 pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
-pub use stream::{Captured, StreamLane, StreamStep};
+pub use stream::{Captured, Fire, StreamLane, StreamStep};
 
+mod latent;
 mod par;
+mod pictures;
+mod recurrent;
+mod sampling;
 mod stream;
 
 /// A value as the forward holds it: rows of `width` elements.
@@ -85,8 +89,8 @@ struct Reach {
     ceiling: Option<Vec<i32>>,
 }
 
-impl Rows<'_> {
-    fn row(&self, r: usize) -> &[f32] {
+impl<'a> Rows<'a> {
+    fn row(&self, r: usize) -> &'a [f32] {
         &self.v[r * self.width..(r + 1) * self.width]
     }
 }
@@ -98,13 +102,24 @@ struct Ints<'a> {
     v: &'a [i32],
 }
 
+impl<'a> Ints<'a> {
+    fn row(&self, r: usize) -> &'a [i32] {
+        &self.v[r * self.width..(r + 1) * self.width]
+    }
+}
+
 /// One lane's keys and values for one cache, by position.
 #[derive(Default)]
 struct Lane {
     k: Vec<Option<Vec<f32>>>,
     v: Vec<Option<Vec<f32>>>,
-    /// A short conv's state (`ssm.short_conv`): its last rows, oldest first.
+    /// A recurrent op's state: a causal conv's last rows, oldest first, or
+    /// what a mixer carries, laid as its cache states it.
     hist: Vec<f32>,
+    /// The rows a pool is gathered from: what each brings and its score.
+    raw: Vec<Option<(Vec<f32>, Vec<f32>)>>,
+    /// A pool's closed entries.
+    pool: Vec<Option<Vec<f32>>>,
 }
 
 /// The bytes one fire of `compiled` under `budgets` holds on the host as
@@ -274,7 +289,9 @@ pub struct Forward {
     group: Option<Group>,
     mesh: Option<MeshComm>,
     weights: Vec<Option<Held>>,
-    lanes: Vec<Lane>,
+    /// Each sequence's state, a [`Lane`] a cache: a step's one lane is the
+    /// first's, a stream step's lanes each their own ([`Fire::seats`]).
+    seats: Vec<Vec<Lane>>,
     placed: std::collections::BTreeMap<u32, Placed>,
     /// Synthesized `poem-loop` row regions referenced by `Fused::Region` ops.
     regions: std::collections::BTreeMap<u64, poem_loop::Region>,
@@ -374,21 +391,21 @@ fn width(ty: &Ty) -> usize {
     }
 }
 
+/// A sequence's state before its first row.
+fn empty(trace: &Trace) -> Vec<Lane> {
+    (0..trace.caches.len()).map(|_| Lane::default()).collect()
+}
+
 impl Forward {
     /// Resets per-sequence KV/recurrent state in place while retaining shared weights.
     pub fn reset_state(&mut self) {
-        for lane in &mut self.lanes {
-            *lane = Lane::default();
-        }
+        self.seats = vec![empty(&self.trace)];
     }
 
     /// Creates a new `Forward` slot sharing the exact same immutable `Arc` weights
     /// with fresh empty KV/recurrent state (zero weight re-allocation).
     #[must_use]
     pub fn fork_empty_state(&self) -> Self {
-        let lanes = (0..self.trace.caches.len())
-            .map(|_| Lane::default())
-            .collect();
         Self {
             trace: self.trace.clone(),
             group: self.group.as_ref().map(|g| Group {
@@ -397,7 +414,7 @@ impl Forward {
             }),
             mesh: self.mesh.clone(),
             weights: self.weights.clone(),
-            lanes,
+            seats: vec![empty(&self.trace)],
             placed: self.placed.clone(),
             context: self.context,
             pre_allreduce: self.pre_allreduce.clone(),
@@ -409,7 +426,7 @@ impl Forward {
     /// Returns the number of contiguous cached token positions held in the first KV cache.
     #[must_use]
     pub fn kv_len(&self) -> usize {
-        self.lanes
+        self.seats[0]
             .iter()
             .find(|l| !l.k.is_empty())
             .map_or(0, |l| l.k.len())
@@ -431,7 +448,7 @@ impl Forward {
         let base_pos = page_idx * page_tokens;
         let mut out = Vec::new();
         for layer in &sorted {
-            let Some(lane) = self.lanes.get(layer.layer as usize) else {
+            let Some(lane) = self.seats[0].get(layer.layer as usize) else {
                 continue;
             };
             let dtype_bits = match layer.encoding {
@@ -510,7 +527,7 @@ impl Forward {
     }
 
     /// Imports one canonical [`state::ShardLayout`] KV (+ hybrid recurrent) page into
-    /// `self.lanes` at token positions `page_idx * page_size .. (page_idx + 1) * page_size`.
+    /// its first sequence at token positions `page_idx * page_size .. (page_idx + 1) * page_size`.
     pub fn import_kv_page(
         &mut self,
         page_idx: usize,
@@ -524,7 +541,7 @@ impl Forward {
         let base_pos = page_idx * page_tokens;
         let mut cursor = 0usize;
         for layer in &sorted {
-            let Some(lane) = self.lanes.get_mut(layer.layer as usize) else {
+            let Some(lane) = self.seats[0].get_mut(layer.layer as usize) else {
                 continue;
             };
             let dtype_bits = match layer.encoding {
@@ -766,9 +783,14 @@ impl Forward {
                 Dtype::F16 => v.into_iter().map(round_f16).collect(),
                 _ => v.into_iter().map(bf16).collect(),
             };
+            // A weight of one axis is a row, which every row reads.
+            let (rows, width) = match param.shape.len() {
+                1 => (1, rows),
+                _ => (rows, each),
+            };
             weights[id] = Some(Held::Floats {
                 rows,
-                width: each,
+                width,
                 v: std::sync::Arc::new(laid(param.layout, v)),
             });
         }
@@ -800,13 +822,13 @@ impl Forward {
                 }
             }
         }
-        let lanes = (0..trace.caches.len()).map(|_| Lane::default()).collect();
+        let seats = vec![empty(&trace)];
         Ok(Forward {
             trace,
             group,
             mesh,
             weights,
-            lanes,
+            seats,
             placed,
             regions: std::collections::BTreeMap::new(),
             context: None,
@@ -849,13 +871,13 @@ impl Forward {
     pub fn host(trace: Trace) -> Forward {
         let pre_allreduce = vec![false; trace.values.len()];
         let weights = vec![None; trace.values.len()];
-        let lanes = (0..trace.caches.len()).map(|_| Lane::default()).collect();
+        let seats = vec![empty(&trace)];
         Forward {
             trace,
             group: None,
             mesh: None,
             weights,
-            lanes,
+            seats,
             placed: std::collections::BTreeMap::new(),
             regions: std::collections::BTreeMap::new(),
             context: None,
@@ -1088,7 +1110,7 @@ impl Forward {
             vals,
             word,
             positions: &positions,
-            lanes: &mut self.lanes,
+            seats: &mut self.seats,
             group: self.group.as_ref(),
             mesh: self.mesh.as_ref(),
             placed: &self.placed,
@@ -1098,6 +1120,9 @@ impl Forward {
             exact: self.exact,
             f64_partials: std::collections::HashMap::new(),
             rows: None,
+            live: Vec::new(),
+            packed: vec![None; self.trace.values.len()],
+            spans: vec![None; self.trace.values.len()],
         };
         let mut aliases = Vec::new();
         let mut at = 0usize;
@@ -1220,7 +1245,7 @@ struct Run<'a> {
     vals: Vec<Option<Held>>,
     word: u64,
     positions: &'a [i32],
-    lanes: &'a mut Vec<Lane>,
+    seats: &'a mut Vec<Vec<Lane>>,
     group: Option<&'a Group>,
     mesh: Option<&'a MeshComm>,
     placed: &'a std::collections::BTreeMap<u32, Placed>,
@@ -1231,9 +1256,25 @@ struct Run<'a> {
     f64_partials: std::collections::HashMap<ValueId, Vec<f64>>,
     /// A stream step's lanes ([`Forward::stream`]): each row's lane, the merges made ahead.
     rows: Option<&'a stream::RowLanes>,
+    /// Of those lanes, the ones whose words hold the guard of the op running.
+    live: Vec<bool>,
+    /// The permutation each value's token rows lie in, where they are packed.
+    packed: Vec<Option<ValueId>>,
+    /// Each lane's rows in each value of voxel rows.
+    spans: Vec<Option<Vec<usize>>>,
 }
 
 impl Run<'_> {
+    /// The sequence token row `t` is of, or none where the op running keeps
+    /// from its lane.
+    fn seat(&self, t: usize) -> Option<usize> {
+        let Some(rows) = self.rows else {
+            return Some(0);
+        };
+        let lane = *rows.token.get(t)?;
+        self.live[lane].then(|| rows.seats[lane])
+    }
+
     /// The value `id` reads as: a merge's arm the word takes.
     fn resolve(&self, mut id: ValueId) -> Result<ValueId, String> {
         if self.rows.is_some() {
@@ -1254,6 +1295,14 @@ impl Run<'_> {
         self.vals[at.0 as usize]
             .as_ref()
             .ok_or_else(|| format!("value {} is read before it is made", at.0))
+    }
+
+    /// The rows of value `id`, of floats or ints.
+    fn rows_of(&self, id: ValueId) -> Result<usize, String> {
+        match self.held(id)? {
+            Held::Floats { rows, .. } | Held::Ints { rows, .. } => Ok(*rows),
+            Held::Opaque => Err(format!("value {} holds no rows", id.0)),
+        }
     }
 
     fn floats(&self, id: ValueId) -> Result<Rows<'_>, String> {
@@ -1331,7 +1380,7 @@ impl Run<'_> {
             Operation::Collective(op) => self.collective(op),
             Operation::Conv(op) => self.conv(op),
             Operation::Ssm(op) => self.ssm(op),
-            other => Err(format!("`{}` has no host forward", Operands::name(other))),
+            Operation::Sampling(op) => self.sampling(op),
         }
     }
 
@@ -1521,88 +1570,6 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// A recurrent mixer: a short causal conv (`ssm.causal_conv1d` with `ConvOut::Residual` or
-    /// `ConvOut::Plain`), each channel over its last `conv_width` rows, no activation, its input
-    /// added back (`conv(x) + x`, as every engine's) or not; a row at position 0 starts from a cleared state.
-    fn ssm(&mut self, op: &Ssm) -> Result<(), String> {
-        match *op {
-            Ssm::CausalConv1d {
-                x,
-                weight,
-                bias: None,
-                state,
-                coeff,
-                conv_width,
-                dilation: 1,
-                epilogue: epilogue @ (poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain),
-                y,
-            } => {
-                let Def::Cache(c) = self.trace.values[state.0 as usize].def else {
-                    return Err("a short conv over no state".into());
-                };
-                let (xs, w) = (self.floats(x)?, self.floats(weight)?);
-                let (taps, ch) = (conv_width as usize, xs.width);
-                if w.v.len() != ch * taps {
-                    return Err(format!(
-                        "a short conv's taps: {} values for {ch} x {taps}",
-                        w.v.len()
-                    ));
-                }
-                // A row's own taps, a run of `taps` for each equal run of
-                // channels, added to the weight's.
-                let own = match coeff {
-                    Some(coeff) => {
-                        let k = self.floats(coeff)?;
-                        let groups = k.width / taps;
-                        if k.rows != xs.rows
-                            || groups == 0
-                            || !k.width.is_multiple_of(taps)
-                            || !ch.is_multiple_of(groups)
-                        {
-                            return Err(format!(
-                                "a short conv's own taps: {} wide for {ch} channels of {taps} taps",
-                                k.width
-                            ));
-                        }
-                        Some((k.v.to_vec(), groups))
-                    }
-                    None => None,
-                };
-                let (rows, xv, wv) = (xs.rows, xs.v.to_vec(), w.v.to_vec());
-                let lane = &mut self.lanes[c as usize];
-                let held = (taps - 1) * ch;
-                let mut out = Vec::with_capacity(rows * ch);
-                for r in 0..rows {
-                    if self.positions[r] == 0 || lane.hist.len() != held {
-                        lane.hist = vec![0.0; held];
-                    }
-                    let xr = &xv[r * ch..(r + 1) * ch];
-                    for i in 0..ch {
-                        let tap = |j: usize| match &own {
-                            Some((k, groups)) => {
-                                let g = i / (ch / groups);
-                                wv[i * taps + j] + k[(r * groups + g) * taps + j]
-                            }
-                            None => wv[i * taps + j],
-                        };
-                        let mut acc = tap(taps - 1) * xr[i];
-                        for j in 0..taps - 1 {
-                            acc += tap(j) * lane.hist[j * ch + i];
-                        }
-                        out.push(match epilogue {
-                            poem_ir::ConvOut::Residual => acc + xr[i],
-                            _ => acc,
-                        });
-                    }
-                    lane.hist.drain(..ch.min(held));
-                    lane.hist.extend_from_slice(&xr[..ch.min(held)]);
-                }
-                self.put(y, rows, out)
-            }
-            ref other => Err(format!("`{}` has no host forward", Operands::name(other))),
-        }
-    }
-
     fn attn(&mut self, op: &Attn) -> Result<(), String> {
         match *op {
             Attn::Plan { plan, .. } => {
@@ -1622,14 +1589,11 @@ impl Run<'_> {
                 let rows: Vec<_> = (0..keys.rows)
                     .map(|t| (keys.row(t).to_vec(), values.row(t).to_vec()))
                     .collect();
-                let stream = self.rows.is_some();
-                let lane = &mut self.lanes[c as usize];
                 for (t, (k, v)) in rows.into_iter().enumerate() {
-                    // (a stream step's row of a lane the append's guard keeps from is NaN: not
-                    // the cache's)
-                    if stream && k.iter().any(|x| x.is_nan()) {
+                    let Some(seat) = self.seat(t) else {
                         continue;
-                    }
+                    };
+                    let lane = &mut self.seats[seat][c as usize];
                     let p = self.positions[t] as usize;
                     if lane.k.len() <= p {
                         lane.k.resize(p + 1, None);
@@ -1640,6 +1604,20 @@ impl Run<'_> {
                 }
                 Ok(())
             }
+            // One plane, read as both.
+            Attn::KvAppend {
+                k,
+                v: None,
+                cache,
+                write_page,
+                write_offset,
+            } => self.attn(&Attn::KvAppend {
+                k,
+                v: Some(k),
+                cache,
+                write_page,
+                write_offset,
+            }),
             // A step's lane states no attention mask (`step` takes none): the
             // fire's masks, where an arm reads them, are every lane's "none".
             Attn::Paged {
@@ -1703,6 +1681,9 @@ impl Run<'_> {
                 scores,
             ),
             Attn::ScorePages { keys, pages } => self.score_pages(keys, pages),
+            Attn::Paged {
+                selection: Some(_), ..
+            } => self.latent(op),
             Attn::Paged { mask: Some(_), .. } => {
                 Err("a custom mask, which this forward does not read".into())
             }
@@ -1729,22 +1710,21 @@ impl Run<'_> {
             return Err("attention over no cache".into());
         };
         let q = self.floats(q)?;
-        let lane = &self.lanes[c as usize];
         let heads = q.width / hd;
-        let kv_heads = (lane.k.iter().flatten().next()).map_or(1, |k| k.len() / hd);
-        let group = heads / kv_heads.max(1);
         let mut out = vec![0.0; q.rows * q.width];
         let mut lses = vec![0.0; q.rows * heads];
-        let (streamed, positions) = (self.rows.is_some(), &self.positions);
+        let positions = &self.positions;
+        let seats: Vec<Option<usize>> = (0..q.rows).map(|t| self.seat(t)).collect();
         // each query row on its own, over the host's cores
         let row = |t: usize, out: &mut [f32], lses: &mut [f32]| -> Result<(), String> {
-            // (a stream step's row of a lane the attention's guard keeps from is NaN: it reads
-            // no key, and stays NaN)
-            if streamed && q.row(t).iter().any(|x| x.is_nan()) {
+            let Some(seat) = seats[t] else {
                 out.fill(f32::NAN);
                 lses.fill(f32::NAN);
                 return Ok(());
-            }
+            };
+            let lane = &self.seats[seat][c as usize];
+            let kv_heads = (lane.k.iter().flatten().next()).map_or(1, |k| k.len() / hd);
+            let group = heads / kv_heads.max(1);
             let p = positions[t] as usize;
             for h in 0..heads {
                 let qh = &q.row(t)[h * hd..(h + 1) * hd];
@@ -1831,11 +1811,10 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The lane's attention mass a key of its load's context, averaged over
+    /// Each lane's attention mass a key of its load's context, averaged over
     /// its last `observe` rows and over the model's `q_heads` query heads
     /// (this rank's heads attended, each a `1 / q_heads` share), added to
-    /// `into`'s row, or to a zeroed one: one row for the lane (it captures;
-    /// this forward runs one lane).
+    /// `into`'s row, or to a zeroed one: a row a lane the op runs for.
     #[allow(clippy::too_many_arguments)]
     fn capture(
         &mut self,
@@ -1856,54 +1835,64 @@ impl Run<'_> {
             return Err("a score capture over no cache".into());
         };
         let context = context as usize;
+        let q = self.floats(q)?;
+        // each capturing lane's token rows, in lane order
+        let mut lanes: Vec<(usize, Vec<usize>)> = Vec::new();
+        for t in 0..q.rows {
+            let Some(seat) = self.seat(t) else {
+                continue;
+            };
+            match lanes.iter_mut().find(|(s, _)| *s == seat) {
+                Some((_, rows)) => rows.push(t),
+                None => lanes.push((seat, vec![t])),
+            }
+        }
         let mut out = match into {
             Some(into) => {
                 let prior = self.floats(into)?;
-                if prior.v.len() != context {
+                if prior.v.len() != lanes.len() * context {
                     return Err(format!(
-                        "the row a score capture adds into holds {} keys, and the context {context}",
-                        prior.v.len()
+                        "the rows a score capture adds into hold {} keys, and {} lanes of the \
+                         context {}",
+                        prior.v.len(),
+                        lanes.len(),
+                        lanes.len() * context
                     ));
                 }
                 prior.v.to_vec()
             }
-            None => vec![0.0; context],
+            None => vec![0.0; lanes.len() * context],
         };
-        let q = self.floats(q)?;
-        let lane = &self.lanes[c as usize];
         let heads = q.width / hd;
-        let kv_heads = (lane.k.iter().flatten().next()).map_or(1, |k| k.len() / hd);
-        let group = heads / kv_heads.max(1);
-        let observed = (observe as usize).min(q.rows);
-        let share = 1.0 / (observed as f32 * q_heads as f32);
-        #[allow(
-            clippy::needless_range_loop,
-            reason = "the index addresses more than one table"
-        )]
-        for t in q.rows - observed..q.rows {
-            let p = self.positions[t] as usize;
-            for h in 0..heads {
-                let qh = &q.row(t)[h * hd..(h + 1) * hd];
-                let kh = h / group;
-                let mut s = Vec::with_capacity(p + 1);
-                for at in 0..=p {
-                    let k = lane.k.get(at).and_then(Option::as_ref);
-                    let k = k.ok_or_else(|| format!("no key at position {at}"))?;
-                    s.push(dot(qh, &k[kh * hd..(kh + 1) * hd]) * scale);
-                }
-                let max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let sum: f32 = s.iter().map(|s| (s - max).exp()).sum();
-                for (at, s) in s.iter().enumerate().take(context) {
-                    out[at] += (s - max).exp() / sum * share;
+        for ((seat, rows), out) in lanes.iter().zip(out.chunks_mut(context.max(1))) {
+            let lane = &self.seats[*seat][c as usize];
+            let kv_heads = (lane.k.iter().flatten().next()).map_or(1, |k| k.len() / hd);
+            let group = heads / kv_heads.max(1);
+            let observed = &rows[rows.len().saturating_sub(observe as usize)..];
+            let share = 1.0 / (observed.len() as f32 * q_heads as f32);
+            for &t in observed {
+                let p = self.positions[t] as usize;
+                for h in 0..heads {
+                    let qh = &q.row(t)[h * hd..(h + 1) * hd];
+                    let kh = h / group;
+                    let mut s = Vec::with_capacity(p + 1);
+                    for at in 0..=p {
+                        let k = lane.k.get(at).and_then(Option::as_ref);
+                        let k = k.ok_or_else(|| format!("no key at position {at}"))?;
+                        s.push(dot(qh, &k[kh * hd..(kh + 1) * hd]) * scale);
+                    }
+                    let max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let sum: f32 = s.iter().map(|s| (s - max).exp()).sum();
+                    for (o, s) in out.iter_mut().zip(&s) {
+                        *o += (s - max).exp() / sum * share;
+                    }
                 }
             }
         }
-        let lanes = usize::from(q.rows > 0);
-        out.truncate(lanes * context);
-        self.put(scores, lanes, out)
+        self.put(scores, lanes.len(), out)
     }
 
-    /// The lane's key row `keys` summed a kv page of its load's.
+    /// Each lane's key row `keys` summed a kv page of its load's.
     fn score_pages(&mut self, keys: ValueId, pages: ValueId) -> Result<(), String> {
         let (_, page_size) = self.context.ok_or(
             "a page's score sums the load's pages, and this forward was given no page size \
@@ -1911,9 +1900,8 @@ impl Run<'_> {
         )?;
         let keys = self.floats(keys)?;
         let rows = keys.rows;
-        let summed: Vec<f32> = keys
-            .v
-            .chunks(page_size.max(1) as usize)
+        let summed: Vec<f32> = (0..rows)
+            .flat_map(|row| keys.row(row).chunks(page_size.max(1) as usize))
             .map(|page| page.iter().sum())
             .collect();
         self.put(pages, rows, summed)
@@ -1934,39 +1922,33 @@ impl Run<'_> {
             } => {
                 // (a stated table: pair i turns at position * inv_freq[i], its cos and sin
                 // scaled by mscale, as the CUDA rope does)
-                // Pair i is elements (i, i + span) of a head, or (2i, 2i + 1)
-                // interleaved; it turns at `theta^(-i / span)` either way.
                 let hd = head_dim as usize;
-                let (pairs, span, interleaved) = match turn {
-                    Turn::Partial { rotary_dim, span } => {
-                        (rotary_dim as usize / 2, span as usize, false)
-                    }
-                    Turn::Full { interleaved } => (hd / 2, hd / 2, interleaved),
-                    other => return Err(format!("a rotary turn {other:?}")),
+                let stated = freqs.as_ref().map(|f| &f.inv_freq[..]);
+                let pairs = pictures::pairs(turn, hd, theta, stated)?;
+                let m = freqs.as_ref().map_or(1.0, |f| f.mscale);
+                let at = self.ints(positions)?;
+                let axes = if matches!(turn, Turn::Mrope { .. }) {
+                    3
+                } else {
+                    1
                 };
-                let pos = self.ints(positions)?.v.to_vec();
+                if at.width != axes {
+                    return Err(format!(
+                        "positions of {} numbers, turned by {axes}",
+                        at.width
+                    ));
+                }
+                let pos = at.v.to_vec();
                 let turned = |rows: &Rows<'_>| {
                     let mut v = rows.v.to_vec();
-                    for (t, &p) in pos.iter().enumerate().take(rows.rows) {
-                        for head in 0..rows.width / hd {
-                            let at = t * rows.width + head * hd;
-                            for i in 0..pairs {
-                                let (inv, m) = match freqs {
-                                    Some(f) => {
-                                        (f.inv_freq.get(i).copied().unwrap_or(0.0), f.mscale)
-                                    }
-                                    None => (theta.powf(-(i as f32) / span as f32), 1.0),
-                                };
-                                let (sin, cos) = (p as f32 * inv).sin_cos();
+                    for (row, p) in v.chunks_mut(rows.width.max(1)).zip(pos.chunks(axes)) {
+                        for head in row.chunks_exact_mut(hd) {
+                            for pair in &pairs {
+                                let (sin, cos) = (p[pair.axis] as f32 * pair.inv).sin_cos();
                                 let (sin, cos) = (sin * m, cos * m);
-                                let (ia, ib) = if interleaved {
-                                    (at + 2 * i, at + 2 * i + 1)
-                                } else {
-                                    (at + i, at + i + span)
-                                };
-                                let (a, b) = (v[ia], v[ib]);
-                                v[ia] = a * cos - b * sin;
-                                v[ib] = b * cos + a * sin;
+                                let (a, b) = (head[pair.a], head[pair.b]);
+                                head[pair.a] = a * cos - b * sin;
+                                head[pair.b] = b * cos + a * sin;
                             }
                         }
                     }
@@ -2052,30 +2034,33 @@ impl Run<'_> {
                 return self.put(*y, rows, out);
             }
             Gather::SplitCols { x, widths, outs } => {
-                let p = self.floats(*x)?;
-                let sum: usize = widths.iter().map(|&w| w as usize).sum();
-                if p.width != sum || widths.len() != outs.len() {
-                    return Err(format!(
-                        "a {} wide row cannot split into {:?}",
-                        p.width, widths
-                    ));
+                fn split<T: Copy>(rows: usize, v: &[T], widths: &[u32], i: usize) -> Vec<T> {
+                    let before = |i: usize| widths[..i].iter().map(|&w| w as usize).sum::<usize>();
+                    let wide = before(widths.len()).max(1);
+                    (0..rows)
+                        .flat_map(|t| &v[t * wide..][before(i)..before(i + 1)])
+                        .copied()
+                        .collect()
                 }
-                let rows = p.rows;
-                let mut parts: Vec<Vec<f32>> = widths
-                    .iter()
-                    .map(|&w| Vec::with_capacity(rows * w as usize))
-                    .collect();
-                for t in 0..rows {
-                    let row = p.row(t);
-                    let mut off = 0usize;
-                    for (i, &w) in widths.iter().enumerate() {
-                        let w = w as usize;
-                        parts[i].extend_from_slice(&row[off..off + w]);
-                        off += w;
+                let (rows, width) = match self.held(*x)? {
+                    Held::Floats { rows, width, .. } | Held::Ints { rows, width, .. } => {
+                        (*rows, *width)
                     }
+                    Held::Opaque => return Err("a split of no rows".into()),
+                };
+                if width != widths.iter().map(|&w| w as usize).sum::<usize>()
+                    || widths.len() != outs.len()
+                {
+                    return Err(format!("a {width} wide row cannot split into {widths:?}"));
                 }
-                for (&out, data) in outs.iter().zip(parts) {
-                    self.put(out, rows, data)?;
+                for (i, &out) in outs.iter().enumerate() {
+                    if let Ok(p) = self.ints(*x) {
+                        let part = split(rows, p.v, widths, i);
+                        self.put_ints(out, rows, widths[i] as usize, part);
+                    } else {
+                        let part = split(rows, self.floats(*x)?.v, widths, i);
+                        self.put(out, rows, part)?;
+                    }
                 }
                 return Ok(());
             }
@@ -2135,7 +2120,11 @@ impl Run<'_> {
                     0
                 };
                 let mut out = Vec::with_capacity(ids.rows * table.width);
-                for &id in ids.v {
+                for (r, &id) in ids.v.iter().enumerate() {
+                    if self.dead(y, r) {
+                        out.extend(std::iter::repeat_n(f32::NAN, table.width));
+                        continue;
+                    }
                     let id = usize::try_from(id).map_err(|_| "a negative token id")?;
                     if id >= vocab as usize {
                         return Err(format!("token {id} past the vocabulary"));
@@ -2143,6 +2132,68 @@ impl Run<'_> {
                     match id.checked_sub(first).filter(|at| *at < table.rows) {
                         Some(at) => out.extend_from_slice(table.row(at)),
                         None => out.extend(std::iter::repeat_n(0.0, table.width)),
+                    }
+                }
+                let rows = ids.rows;
+                self.put(y, rows, out)
+            }
+            // Each patch by its own image's grid; the bounds count the rows
+            // of the fire, the first of them the first patch's here.
+            Gather::GridTaps {
+                positions,
+                grids,
+                segments,
+                kind,
+                side,
+                ids,
+                weights,
+            } => {
+                let (at, grids) = (self.ints(positions)?, self.ints(grids)?);
+                let bounds = self.ints(segments)?.v;
+                let (rows, taps) = (at.rows, kind.taps() as usize);
+                let (mut out, mut weighed) = (vec![-1; rows * taps], vec![0.0; rows * taps]);
+                for image in 0..grids.rows.min(bounds.len().saturating_sub(1)) {
+                    let grid = &grids.v[image * 3..][..3];
+                    let first = |bound: i32| ((bound - bounds[0]).max(0) as usize).min(rows);
+                    for r in first(bounds[image])..first(bounds[image + 1]) {
+                        let place = [at.v[r * 3 + 1], at.v[r * 3 + 2]];
+                        for (t, (id, w)) in taps_of(kind, side as i32, place, [grid[1], grid[2]])
+                            .into_iter()
+                            .enumerate()
+                        {
+                            (out[r * taps + t], weighed[r * taps + t]) = (id, w);
+                        }
+                    }
+                }
+                self.put_ints(ids, rows, taps, out);
+                self.put(weights, rows, weighed)
+            }
+            // Each row its ids' table rows, end to end.
+            Gather::Embed {
+                ids,
+                weights: None,
+                table,
+                scales: None,
+                vocab,
+                concat: true,
+                y,
+            } => {
+                let (ids, table) = (self.ints(ids)?, self.floats(table)?);
+                if table.rows != vocab as usize {
+                    return Err("a concatenating gather over a band of its table".into());
+                }
+                let mut out = Vec::with_capacity(ids.v.len() * table.width);
+                for r in 0..ids.rows {
+                    if self.dead(y, r) {
+                        out.extend(std::iter::repeat_n(f32::NAN, ids.width * table.width));
+                        continue;
+                    }
+                    for &id in ids.row(r) {
+                        let id = usize::try_from(id)
+                            .ok()
+                            .filter(|&id| id < table.rows)
+                            .ok_or_else(|| format!("id {id} past the table's {vocab} rows"))?;
+                        out.extend_from_slice(table.row(id));
                     }
                 }
                 let rows = ids.rows;
@@ -2177,6 +2228,9 @@ impl Run<'_> {
                 }
                 let mut out = vec![0.0f32; ids.rows * table.width];
                 for (r, row) in out.chunks_mut(table.width.max(1)).enumerate() {
+                    if self.dead(y, r) {
+                        continue;
+                    }
                     for t in 0..ids.width {
                         let raw = ids.v[r * ids.width + t];
                         let at = usize::try_from(raw)
@@ -2199,16 +2253,24 @@ impl Run<'_> {
                 self.put(y, rows, out)
             }
             Gather::Rows { x, rows, y } => {
-                let (xs, picks) = (self.floats(x)?, self.ints(rows)?);
-                let mut out = Vec::with_capacity(picks.rows * xs.width);
-                for &r in picks.v {
-                    if let Ok(idx) = usize::try_from(r) {
-                        out.extend_from_slice(xs.row(idx));
-                    } else {
-                        out.extend(std::iter::repeat_n(0.0, xs.width));
-                    }
+                // A negative row reads zeros.
+                fn picked<T: Copy + Default>(v: &[T], width: usize, picks: &[i32]) -> Vec<T> {
+                    (picks.iter())
+                        .flat_map(|&r| {
+                            let from = usize::try_from(r).ok().map(|r| &v[r * width..][..width]);
+                            (0..width).map(move |i| from.map_or(T::default(), |row| row[i]))
+                        })
+                        .collect()
                 }
+                let picks = self.ints(rows)?;
                 let rows = picks.rows;
+                if let Ok(xs) = self.ints(x) {
+                    let (width, out) = (xs.width, picked(xs.v, xs.width, picks.v));
+                    self.put_ints(y, rows, width, out);
+                    return Ok(());
+                }
+                let xs = self.floats(x)?;
+                let out = picked(xs.v, xs.width, picks.v);
                 self.put(y, rows, out)
             }
             _ => self.gather_more(op),
@@ -2381,6 +2443,11 @@ impl Run<'_> {
                 let (e, k) = (experts as usize, top_k as usize);
                 let (mut picks, mut ws) = (Vec::new(), Vec::new());
                 for t in 0..l.rows {
+                    if self.dead(routes, t) {
+                        picks.extend(std::iter::repeat_n(-1, k));
+                        ws.extend(std::iter::repeat_n(f32::NAN, k));
+                        continue;
+                    }
                     let mut row = l.row(t)[..e].to_vec();
                     let mut best = Vec::with_capacity(k);
                     for _ in 0..k {
@@ -2430,6 +2497,11 @@ impl Run<'_> {
                 let (e, k) = (experts as usize, top_k as usize);
                 let (mut picks, mut ws) = (Vec::new(), Vec::new());
                 for t in 0..l.rows {
+                    if self.dead(routes, t) {
+                        picks.extend(std::iter::repeat_n(-1, k));
+                        ws.extend(std::iter::repeat_n(f32::NAN, k));
+                        continue;
+                    }
                     let scores: Vec<f32> = l.row(t)[..e].iter().map(|v| sigmoid(*v)).collect();
                     let mut keyed: Vec<f32> = (scores.iter().enumerate())
                         .map(|(i, s)| s + bias.as_ref().map_or(0.0, |b| b[i]))
@@ -2493,6 +2565,11 @@ impl Run<'_> {
                 }
                 let (mut picks, mut ws) = (Vec::new(), Vec::new());
                 for t in 0..l.rows {
+                    if self.dead(routes, t) {
+                        picks.extend(std::iter::repeat_n(-1, k + s));
+                        ws.extend(std::iter::repeat_n(f32::NAN, k + s));
+                        continue;
+                    }
                     let scores: Vec<f32> = l.row(t).iter().map(|v| sigmoid(*v)).collect();
                     let mut keyed: Vec<f32> = (scores[..e].iter().enumerate())
                         .map(|(i, s)| s + bias.as_ref().map_or(0.0, |b| b[i]))
@@ -2600,6 +2677,28 @@ impl Run<'_> {
                     }
                 }
                 let rows = w.rows;
+                self.put(y, rows, out)
+            }
+            // A group's route is its own number, whatever the row: what reads them counts them.
+            Linear::GroupRoutes { routes, .. } => {
+                self.vals[routes.0 as usize] = Some(Held::Opaque);
+                Ok(())
+            }
+            // Each group's slice of the row by its own plane of `w`.
+            Linear::MatmulGrouped {
+                x, w, groups, y, ..
+            } => {
+                let (x, w) = (self.floats(x)?, self.floats(w)?);
+                let groups = groups as usize;
+                let (of, plane) = (x.width / groups, w.rows / groups);
+                let mut out = Vec::with_capacity(x.rows * w.rows);
+                for r in 0..x.rows {
+                    for g in 0..groups {
+                        let slice = &x.row(r)[g * of..][..of];
+                        out.extend((g * plane..(g + 1) * plane).map(|o| dot(slice, w.row(o))));
+                    }
+                }
+                let rows = x.rows;
                 self.put(y, rows, out)
             }
             _ => Err(format!("`{}` has no host forward", Operands::name(op))),
@@ -2884,10 +2983,50 @@ impl Run<'_> {
     }
 }
 
+/// The taps of the patch at `place`, `[row, column]`, of a grid of `of` into a table of `side`:
+/// each entry and its weight, as [`TapKind`] says.
+fn taps_of(kind: TapKind, side: i32, place: [i32; 2], of: [i32; 2]) -> Vec<(i32, f32)> {
+    let last = side - 1;
+    if kind == TapKind::Axes {
+        return vec![(place[1].min(last), 1.0), (side + place[0].min(last), 1.0)];
+    }
+    let axis = |i: i32, n: i32| {
+        let p = match kind {
+            TapKind::Corners => i as f32 * last as f32 / (n - 1).max(1) as f32,
+            _ => (i as f32 + 0.5) * side as f32 / n as f32 - 0.5,
+        };
+        let f = p - p.floor();
+        [(p.floor() as i32, 1.0 - f), (p.floor() as i32 + 1, f)].map(|(entry, w)| {
+            let off = kind == TapKind::CentresZeros && !(0..side).contains(&entry);
+            (entry.clamp(0, last), if off { 0.0 } else { w })
+        })
+    };
+    let (rows, cols) = (axis(place[0], of[0]), axis(place[1], of[1]));
+    rows.iter()
+        .flat_map(|&(r, wr)| cols.map(|(c, wc)| (r * side + c, wr * wc)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use poem_ir::{Output as IrOutput, Param, ParamLayout, ParamPlacement, UnaryOp};
+
+    /// A table of 0, 1, 2 a side read down four patches: torch's `interpolate` for the two it has.
+    #[test]
+    fn a_stretched_table_reads_as_its_kind_says() {
+        for (kind, want) in [
+            (TapKind::Corners, [0.0, 2.0 / 3.0, 4.0 / 3.0, 2.0]),
+            (TapKind::CentresEdge, [0.0, 0.625, 1.375, 2.0]),
+            (TapKind::CentresZeros, [0.0, 0.625, 1.375, 1.75]),
+        ] {
+            for (i, want) in want.into_iter().enumerate() {
+                let taps = taps_of(kind, 3, [i as i32, 1], [4, 3]);
+                let got: f32 = taps.iter().map(|&(id, w)| (id / 3) as f32 * w).sum();
+                assert!((got - want).abs() < 1e-6, "{kind:?} {i}: {got}, not {want}");
+            }
+        }
+    }
 
     #[test]
     fn fused_region_runs_through_poem_loop_interpreter() {
@@ -2904,7 +3043,6 @@ mod tests {
             facts: poem_ir::Facts::default(),
             inputs: Vec::new(),
             covers: Vec::new(),
-            cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
             whole_tokens: Vec::new(),

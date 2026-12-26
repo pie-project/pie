@@ -70,8 +70,6 @@ PARAMS = {
 # Parameters naming a row by text in Rust, by op: a package passes the
 # `state(...)` handle the layout holds, never the name.
 ROW_NAMED = {
-    "attn::capture_scores": "kv",
-    "attn::score_capture": "kv",
     "inputs::kv": "name",
     "inputs::state": "name",
     "inputs::write_offset": "row",

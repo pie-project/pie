@@ -126,7 +126,7 @@ def vision_tower(v, out):
         if v.swapped:
             ids, weights = swapped_taps(grid, inputs.image_grids(), segments, v.grid_side)
         else:
-            ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "centered", v.grid_side)
+            ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "centres_zeros", v.grid_side)
         y = s.ln_pre(residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, table), y))
 
         t, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])

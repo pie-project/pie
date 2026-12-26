@@ -39,10 +39,10 @@ def pixtral_block(t):
         mlp = swiglu(th, t.inter, group = "tower"),
     )
 
-    def forward(s, y, segments, at):
+    def forward(s, y, at):
         n = s.attn_norm(y)
         turned = lambda x: ops.elemwise.rope_axes(x, at, [hd // 2, hd // 2, 0, 0], [t.theta, t.theta, 0.0, 0.0], "neox", hd, hd)
-        o = ops.attn.dense(turned(s.q(n)), turned(s.k(n)), s.v(n), segments, hd, sm_scale)
+        o = ops.attention(turned(s.q(n)), turned(s.k(n)), s.v(n), hd, sm_scale)
         y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.ffn_norm(y)), y)
 
@@ -74,11 +74,10 @@ def vision_tower(c, t):
 
     def forward(s, inputs):
         x = ops.gather.pixels(inputs.pixels(patch_width), MEAN, STD, "chw", 1)
-        segments = inputs.patch_segments()
         at = tower_axes(inputs.patch_positions(), t)
         y = s.ln_pre(s.patch_conv(x))
         for blk in s.blocks:
-            y = blk(y, segments, at)
+            y = blk(y, at)
         folded = ops.gather.merge_rows(s.proj_norm(y), t.merge)
         h = s.merger(folded)
         return s.linear_2(ops.elemwise.gelu(s.linear_1(h), getattr(t, "gelu_tanh", False)))

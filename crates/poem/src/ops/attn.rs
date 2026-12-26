@@ -1042,7 +1042,7 @@ pub fn rel_pos(
 pub fn capture_scores(
     q: &Value,
     inputs: &Input,
-    kv: &str,
+    kv: ValueId,
     q_heads: u32,
     kv_heads: u32,
     head_dim: u32,
@@ -1078,7 +1078,7 @@ pub(crate) const SCORE_ROW: &str = "attn.scores row";
 pub fn score_capture(
     q: &Value,
     inputs: &Input,
-    kv: &str,
+    kv: ValueId,
     q_heads: u32,
     kv_heads: u32,
     head_dim: u32,
@@ -1101,7 +1101,7 @@ pub fn score_capture(
         Attn::ScoreCapture {
             q: q.id(),
             plan: plan.id(),
-            cache: inputs.kv(kv),
+            cache: kv,
             head_dim,
             kv_heads,
             q_heads,

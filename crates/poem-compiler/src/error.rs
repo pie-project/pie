@@ -125,13 +125,8 @@ pub enum Error {
         estimated_bytes: u64,
     },
     #[error(
-        "uncovered Tier-2 extern op `{symbol}` at node {node}: every `extern.call` node MUST be \
-         claimed by a `may_decline = False` Cover from a loaded kernel pack"
-    )]
-    UncoveredExtern { node: u32, symbol: String },
-    #[error(
         "cover {cover} spanning critical op `{op}` at node {node} may decline at runtime: \
-         covers over `extern.call`, `collective.*`, and dequant primitives MUST be total with \
+         covers over `collective.*` and dequant primitives MUST be total with \
          `may_decline = False`"
     )]
     DeclinableCriticalCover {

@@ -600,7 +600,6 @@ mod tests {
             facts: Default::default(),
             inputs: vec![],
             covers: vec![site(0, 0, 2), site(1, 1, 3)],
-            cover_hints: vec![],
             banks: vec![],
             drafting: Default::default(),
             whole_tokens: Vec::new(),

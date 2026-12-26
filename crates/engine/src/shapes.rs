@@ -43,7 +43,7 @@ pub struct StepRules {
     /// many rows, every one read out. Zero for a model that drafts none.
     pub draft_depth: u32,
     /// How often a conversation with the model is served, in microseconds
-    /// (its meta's `period_ms`), which bounds the prompts beside it
+    /// (a frame of its meta's), which bounds the prompts beside it
     /// ([`crate::FireLimits::beside_rows`]). Zero where it states none.
     #[serde(default)]
     pub period_us: u32,

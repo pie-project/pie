@@ -459,7 +459,7 @@ impl Run<'_> {
                     Some(gather::Bilinear {
                         segments,
                         grids: l.read(grids)?,
-                        centered: *kind == poem_ir::TapKind::Centered,
+                        kind: *kind,
                     })
                 } else {
                     None

@@ -14,6 +14,7 @@ pub mod lane;
 pub mod operands;
 pub mod ops;
 pub mod packing;
+pub mod reads;
 pub mod regime;
 pub mod request;
 pub mod residency;
@@ -51,23 +52,23 @@ pub use kernel::{
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
-    ActQuant, Attn, BinaryOp, Blocks, Chunks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
-    ExternOp, GateActivation, Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis,
-    NormWeight, Operation, PadMode, PixelOrder, Pooling, RaggedMask, ReduceAxis, ReduceOp,
-    Relative, RopeForm, RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, Turn,
-    UnaryOp, VoxelSegment, Yarn,
+    ActQuant, Along, Attn, BinaryOp, Blocks, Chunks, Collective, CommId, Conv, ConvOut, Elemwise,
+    GateActivation, Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis, NormWeight,
+    Operation, PadMode, PixelOrder, Pooling, RaggedMask, Reads, ReduceAxis, ReduceOp, Relative,
+    RopeForm, RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, Turn, UnaryOp,
+    VoxelSegment, Yarn,
 };
 pub use packing::{packing_rowed, readout_rowed};
 pub use poem_ir_macros::Op;
+pub use reads::{Bound, Reading, Whole};
 pub use regime::{
     PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,
 };
 pub use request::Request;
 pub use trace::{
-    BankDecl, BankKind, BlockDrafter, CacheRow, CoverHint, ExpertSlots, GuestInput, InputDecl,
-    KvRows, LaneClass, LaneClasses, Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement,
-    Platform, RaggedAxisDecl, RowCount, Split, Trace, WholePass, WholeTokens, gate_up_row,
-    rows_lie_in_place,
+    BankDecl, BankKind, BlockDrafter, CacheRow, ExpertSlots, GuestInput, InputDecl, KvRows,
+    LaneClass, LaneClasses, Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement, Platform,
+    RaggedAxisDecl, RowCount, Split, Trace, WholePass, WholeTokens, gate_up_row, rows_lie_in_place,
 };
 pub use value::{
     AxisId, BIASES, Def, Dim, Dtype, GLOBAL_SCALES, GeomKind, INPUT_SCALES, InputAxis,

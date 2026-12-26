@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
+use crate::ops::reads::{Reads, list};
 use crate::value::ValueId;
 
 /// Moving rows and columns: embedding lookups, splits and concatenations,
@@ -139,6 +140,10 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
+    /// `y` with a tower's rows landed on it: of each lane, its `i`-th row of
+    /// `src` over the token row its `i`-th `routes` names, or dropped where
+    /// that is below zero. A lane's routes past its rows of `src` (a tower
+    /// folds its patches) name nothing. Every other row of `y` stands.
     ScatterLiveRows {
         #[input]
         src: ValueId,
@@ -149,6 +154,9 @@ pub enum Gather {
         #[output(alias = y)]
         y_out: ValueId,
     },
+    /// Each `side * side` consecutive rows of `x` as their mean: a square of
+    /// patches as an average pool takes it (Gemma 3's `avg_pool` in
+    /// `transformers`), the patches laid block by block.
     PoolRows {
         #[input]
         x: ValueId,
@@ -156,6 +164,9 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
+    /// Each `side * side` consecutive rows of `x` side by side as one: a
+    /// block of patches, row by row within it, as Qwen2-VL's patch merger
+    /// reads it (its `view(-1, side * side * hidden)`).
     MergeRows {
         #[input]
         x: ValueId,
@@ -209,7 +220,13 @@ pub enum Gather {
         #[output(F32)]
         weights: ValueId,
     },
-    /// Each row's hashed n-gram ids over its lane's last ids, a step a row.
+    /// Each row's hashed n-gram ids over its lane's last ids: `n` is `mults`'
+    /// count, and for each order from 2 to `n` in turn, `heads_per_ngram`
+    /// heads. Head `h`, of the order `m`, is
+    /// `(mults[0] id_0 ^ .. ^ mults[m-1] id_{m-1}) % primes[h] + offsets[h]`,
+    /// `id_0` the row's own id and `id_k` the `k`th behind it, in unsigned 64
+    /// bits. The ids behind a lane's first, and those behind an `eos` behind
+    /// the row, read `eos` (Qwen 4's per-layer embeddings).
     NgramIds {
         #[input(I32)]
         ids: ValueId,
@@ -240,11 +257,92 @@ pub enum Gather {
     },
 }
 
-/// How a patch row's columns are laid out: channel-major over the pixels,
-/// or pixel-major with the channels interleaved.
+impl Gather {
+    /// What a row of the output reads of each input.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Carried, Fold, Own, Unrowed, Whole};
+        match self {
+            Gather::Embed {
+                ids,
+                weights,
+                table,
+                scales,
+                ..
+            } => {
+                list(sink, Own, [*ids]);
+                list(sink, Own, *weights);
+                list(sink, Unrowed, [*table]);
+                list(sink, Unrowed, *scales);
+            }
+            Gather::SplitHeads { x, .. }
+            | Gather::SplitQkvPadded { packed: x, .. }
+            | Gather::SplitCols { x, .. }
+            | Gather::Slice { x, .. }
+            | Gather::Transpose { x, .. }
+            | Gather::Pixels { x, .. } => list(sink, Own, [*x]),
+            Gather::ConcatCols { xs, .. } => list(sink, Own, xs.iter().copied()),
+            Gather::GroupRows {
+                csr, groups, lanes, ..
+            } => {
+                list(sink, Whole, [*csr, *groups]);
+                list(sink, Own, [*lanes]);
+            }
+            Gather::GroupFirst {
+                x,
+                csr,
+                groups,
+                lanes,
+                ..
+            } => {
+                list(sink, Whole, [*x, *csr, *groups]);
+                list(sink, Own, [*lanes]);
+            }
+            Gather::Rows { x, rows, .. } => {
+                list(sink, Whole, [*x]);
+                list(sink, Own, [*rows]);
+            }
+            Gather::SegmentPool { x, csr, .. } => list(sink, Whole, [*x, *csr]),
+            Gather::ScatterLiveRows { src, routes, y, .. } => {
+                list(sink, Whole, [*src]);
+                list(sink, Own, [*routes, *y]);
+            }
+            Gather::PoolRows { x, side, .. } | Gather::MergeRows { x, side, .. } => {
+                list(sink, Fold(side * side), [*x]);
+            }
+            Gather::PackRows { x, perm, .. } | Gather::UnpackRows { x, perm, .. } => {
+                list(sink, Whole, [*x, *perm]);
+            }
+            Gather::GridTaps {
+                positions,
+                grids,
+                segments,
+                ..
+            } => {
+                list(sink, Own, [*positions]);
+                list(sink, Whole, [*grids, *segments]);
+            }
+            Gather::NgramIds {
+                ids, state, map, ..
+            } => {
+                list(sink, Carried, [*ids]);
+                list(sink, Unrowed, [*state]);
+                list(sink, Unrowed, *map);
+            }
+            Gather::CodebookLut { indices, table, .. } => {
+                list(sink, Own, [*indices]);
+                list(sink, Unrowed, [*table]);
+            }
+        }
+    }
+}
+
+/// How a patch row's columns are laid out, a frame repeated `temporal`
+/// times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PixelOrder {
+    /// `(channel, frame, row, column)`.
     Chw,
+    /// `(frame, row, column, channel)`.
     Hwc,
 }
 
@@ -271,38 +369,54 @@ impl Pooling {
     }
 }
 
-/// Which taps [`Gather::GridTaps`] takes into a position table.
+/// Which taps [`Gather::GridTaps`] takes into a position table: where a
+/// patch, `i` of the `n` its image's grid holds on an axis, lies on the
+/// table. The table is `side` rows of `side` columns, row by row, but where
+/// the kind says otherwise.
+///
+/// All but `Axes` are bilinear. A patch's place `p` on an axis lies between
+/// the entries `floor(p)` and `floor(p) + 1`, which weigh `1 - f` and `f`,
+/// `f = p - floor(p)`; its four taps are the row's two by the column's two,
+/// each at the product of its weights. They are the ways
+/// `transformers` 5.27.1 stretches a learned table bilinearly
+/// (`vision_utils.get_vision_interpolation_indices_and_weights`): its
+/// `align_corners = True`, and its `False` with `padding` `"zeros"` or
+/// `"border"`. They agree only on a grid of the table's own sides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TapKind {
-    /// Four bilinear taps into a `side` × `side` table, the patch grid
-    /// stretched over it.
-    Bilinear,
+    /// Corner to corner: the first and last patch lie on the first and last
+    /// entry, `p = i (side - 1) / (n - 1)`; a lone patch, on the first.
+    Corners,
     /// Two unit taps: the column into the first `side` rows, the row into
-    /// the next `side`.
+    /// the next `side`, either held to the last of them.
     Axes,
-    /// Four bilinear taps into a `side` × `side` table sampled at each
-    /// patch's centre, `(index + 0.5) · side / size - 0.5` an axis (as
-    /// `align_corners = False` samples): a tap off the table weighs nothing,
-    /// its id clamped into the table.
-    Centered,
+    /// Half-pixel centres, `p = (i + 0.5) side / n - 0.5`, a tap off the
+    /// table weighing nothing (its id clamped into it): the outermost of
+    /// more patches than entries weigh less than one in all.
+    CentresZeros,
+    /// The centres of `CentresZeros`, a tap off the table reading its
+    /// nearest entry at its full weight.
+    CentresEdge,
 }
 
 impl TapKind {
     #[must_use]
     pub const fn taps(self) -> u32 {
         match self {
-            TapKind::Bilinear | TapKind::Centered => 4,
+            TapKind::Corners | TapKind::CentresZeros | TapKind::CentresEdge => 4,
             TapKind::Axes => 2,
         }
     }
 
-    /// The kernels' code for it: 0 bilinear, 1 axes, 2 centered.
+    /// The kernels' code for it: 0 corners, 1 axes, 2 centres with zeros past
+    /// the table, 3 with its edge.
     #[must_use]
     pub const fn code(self) -> u32 {
         match self {
-            TapKind::Bilinear => 0,
+            TapKind::Corners => 0,
             TapKind::Axes => 1,
-            TapKind::Centered => 2,
+            TapKind::CentresZeros => 2,
+            TapKind::CentresEdge => 3,
         }
     }
 }

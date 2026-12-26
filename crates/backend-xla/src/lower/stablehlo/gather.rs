@@ -1344,8 +1344,8 @@ pub fn grid_taps(
         let gh = f.reshape(gh, &[n])?;
         let gw = f.slice_axis(g, 1, 2, 3)?;
         let gw = f.reshape(gw, &[n])?;
-        let (ht, hw) = axis_taps(f, row, gh, side, planes.centered)?;
-        let (wt, ww) = axis_taps(f, col, gw, side, planes.centered)?;
+        let (ht, hw) = axis_taps(f, row, gh, side, planes.kind)?;
+        let (wt, ww) = axis_taps(f, col, gw, side, planes.kind)?;
         let stride = f.const_i(Elem::I32, side, &[n]);
         let (mut id_cols, mut w_cols) = (Vec::new(), Vec::new());
         for a in 0..2 {
@@ -1378,30 +1378,30 @@ pub fn grid_taps(
 }
 
 /// The planes a bilinear [`grid_taps`] reads: each image's grid and the
-/// images' segment bounds; `centered`, the table sampled at the patches'
-/// centres, a tap off it weighing nothing.
+/// images' segment bounds; `kind`, how the table is stretched.
 #[derive(Clone, Copy, Debug)]
 pub struct Bilinear {
     pub grids: Operand,
     pub segments: Operand,
-    pub centered: bool,
+    pub kind: poem_ir::TapKind,
 }
 
 /// The two bilinear taps of `index` on a `size`-long axis stretched onto
-/// `side`, or where `centered` sampled at its centre (`(index + 0.5) · side
-/// / size - 0.5`, a tap off the table weighing nothing): `(taps, weights)`,
+/// `side`, or for a `kind` of centres sampled at its centre (`(index + 0.5) ·
+/// side / size - 0.5`, a tap off the table weighing nothing or reading its
+/// edge): `(taps, weights)`,
 /// `[n]` each.
 fn axis_taps(
     f: &mut Func,
     index: Val,
     size: Val,
     side: i64,
-    centered: bool,
+    kind: poem_ir::TapKind,
 ) -> Result<([Val; 2], [Val; 2]), Error> {
     let n = f.dims(index)[0];
     let one_i = f.const_i(Elem::I32, 1, &[n]);
     let i = f.convert(index, Elem::F32);
-    let src = if centered {
+    let src = if kind != poem_ir::TapKind::Corners {
         let size = f.convert(size, Elem::F32);
         let half = f.const_f(Elem::F32, 0.5, &[n]);
         let width = f.const_f(Elem::F32, side as f64, &[n]);
@@ -1435,7 +1435,7 @@ fn axis_taps(
         let d = f.abs(d);
         let w = f.sub(one, d)?;
         let w = f.max(w, zero)?;
-        weights[t as usize] = if centered {
+        weights[t as usize] = if kind == poem_ir::TapKind::CentresZeros {
             let first = f.const_i(Elem::I32, 0, &[n]);
             let last = f.const_i(Elem::I32, side - 1, &[n]);
             let above = f.compare(Cmp::Ge, tap, first)?;

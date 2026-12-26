@@ -5,7 +5,7 @@
 //! reads out the logits one step of every row reads out.
 
 use backend_cpu::Forward;
-use backend_cpu::forward::{Output, StreamLane, StreamStep, Values};
+use backend_cpu::forward::{Fire, Output, StreamLane, StreamStep, Values};
 use poem::{Dtype, Platform};
 use poem_compiler::testing;
 use poem_ir::{Request, Trace};
@@ -129,4 +129,61 @@ fn a_stream_step_continues_its_lane_s_kv() {
         worst < 1e-4,
         "a row at a time reads out what one step does (off by {worst})"
     );
+}
+
+/// Two requests' lanes in one step, each its own sequence of its own length:
+/// each reads out what it reads out alone.
+#[test]
+fn a_request_beside_another_answers_as_alone() {
+    let trace = poem_compiler::catalog::trace_of(
+        "gpt2(size=small, layers=2, vocab=96, hidden=64, heads=2, head_dim=32, inter=128)",
+        Dtype::F32,
+        Dtype::F32,
+        Platform::Cuda,
+    );
+    let requests: [&[u32]; 2] = [&[2, 0, 17, 40], &[9, 33, 5]];
+    // each request's prompt, then one row past it
+    let fires = [
+        requests.map(|r| (0, &r[..r.len() - 1])),
+        requests.map(|r| (r.len() - 1, &r[r.len() - 1..])),
+    ];
+    let run = |of: &[usize]| -> Vec<Vec<f32>> {
+        let mut fwd = Forward::new(trace.clone(), None, &plane).expect("the forward builds");
+        (fires.iter())
+            .map(|fire| {
+                let lanes: Vec<_> = of.iter().map(|&r| fire[r]).collect();
+                let step = StreamStep {
+                    lanes: (lanes.iter())
+                        .map(|(_, tokens)| StreamLane {
+                            word: (trace.facts).word(&Request::new(tokens.len() as u32, false)),
+                            rows: tokens.len(),
+                            clip: None,
+                        })
+                        .collect(),
+                    inputs: Vec::new(),
+                    tokens: lanes.iter().flat_map(|(_, t)| t.to_vec()).collect(),
+                };
+                let positions: Vec<i32> = (lanes.iter())
+                    .flat_map(|(at, tokens)| (0..tokens.len()).map(move |r| (at + r) as i32))
+                    .collect();
+                let fire = Fire {
+                    positions: Some(&positions),
+                    ..Fire::default()
+                };
+                let outs = fwd.stream_fire(&step, &fire).expect("the step runs");
+                match outs.into_iter().find(|out| out.name == "logits") {
+                    Some(Output {
+                        values: Values::F32(v),
+                        ..
+                    }) => v,
+                    other => panic!("the step reads out logits: {other:?}"),
+                }
+            })
+            .collect()
+    };
+    let (first, second, beside) = (run(&[0]), run(&[1]), run(&[0, 1]));
+    for (at, together) in beside.iter().enumerate() {
+        let apart = [&first[at][..], &second[at][..]].concat();
+        assert_eq!(together, &apart, "fire {at}");
+    }
 }

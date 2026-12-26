@@ -1,3 +1,4 @@
+pub mod ahead;
 pub mod analysis;
 pub mod arena;
 pub mod branch;
@@ -23,6 +24,7 @@ pub mod pack;
 mod pq;
 pub mod prefetch;
 pub mod project;
+pub mod reach;
 pub mod regime;
 mod region;
 pub mod rs;

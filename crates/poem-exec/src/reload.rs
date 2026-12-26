@@ -503,7 +503,6 @@ mod tests {
             facts: Default::default(),
             inputs: vec![],
             covers,
-            cover_hints: vec![],
             banks: vec![],
             drafting: Default::default(),
             whole_tokens: Vec::new(),

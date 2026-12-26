@@ -9,6 +9,7 @@
 
 use crate::AdapterWeight;
 use crate::ops;
+use crate::ops::rows::{Kept, Within};
 use crate::star::bind::spelled::*;
 use crate::star::bind::{Arg, Op, Row, result};
 use crate::star::forward::{ValueHandle, dsl, dsl_try, held, root_input};
@@ -95,6 +96,52 @@ impl<'v> Arg<'v> for MulOperand {
     }
 }
 
+/// An attention's keys or values: rows this pass computes, or a state's.
+enum Keys {
+    Rows(Value),
+    Kept(Kept),
+}
+
+impl<'v> Arg<'v> for Keys {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        match Kept::arg(v) {
+            Ok(kept) => Ok(Self::Kept(kept)),
+            Err(_) => Value::arg(v).map(Self::Rows),
+        }
+    }
+}
+
+/// What narrows an attention: the mask its request states (`True`), or one
+/// the model does.
+enum Masked {
+    Own(bool),
+    As(RaggedMask),
+}
+
+impl<'v> Arg<'v> for Masked {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        match v.and_then(|v| v.unpack_bool()) {
+            Some(own) => Ok(Self::Own(own)),
+            None => RaggedMask::arg(v).map(Self::As),
+        }
+    }
+}
+
+impl<'v> Arg<'v> for Within {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        let word = v.and_then(|v| v.unpack_str()).unwrap_or("nothing");
+        crate::star::bind::word(
+            word,
+            "an attention's `within`",
+            &[
+                ("request", Within::Request),
+                ("stream", Within::Stream),
+                ("run", Within::Run),
+            ],
+        )
+    }
+}
+
 pub(crate) static OPS: &[Op] = &[
     Op {
         module: "attn",
@@ -125,6 +172,156 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("attn.kv_append", || {
                     ops::attn::kv_append(&k, v.as_ref(), pages.id, &write_page, &write_offset)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "attn",
+        name: "attention",
+        params: &[
+            "q",
+            "k",
+            "v",
+            "head_dim",
+            "sm_scale",
+            "within",
+            "mask",
+            "grid",
+            "window",
+            "lse",
+            "causal",
+            "ahead",
+            "floor",
+            "ceiling",
+            "selection",
+            "ratio",
+            "per_head",
+            "bias",
+            "extent",
+            "log_scaling",
+            "pictures",
+        ],
+        call: |a, heap| {
+            let q: Value = a.next()?;
+            let (k, v): (Keys, Keys) = (a.next()?, a.next()?);
+            let head_dim: u32 = a.next()?;
+            let sm_scale: f32 = a.next()?;
+            let within: Option<Within> = a.next()?;
+            let mask: Option<Masked> = a.next()?;
+            let grid: Option<Value> = a.next()?;
+            let window: Option<u32> = a.next()?;
+            let lse: Option<bool> = a.next()?;
+            let causal: Option<bool> = a.next()?;
+            let ahead: Option<u32> = a.next()?;
+            let floor: Option<Value> = a.next()?;
+            let ceiling: Option<Value> = a.next()?;
+            let selection: Option<Value> = a.next()?;
+            let ratio: Option<u32> = a.next()?;
+            let per_head: Option<bool> = a.next()?;
+            let bias: Option<Value> = a.next()?;
+            let extent: Option<u32> = a.next()?;
+            let log_scaling: Option<(u32, f32)> = a.next()?;
+            let pictures: Option<bool> = a.next()?;
+            let (k, v) = match (k, v) {
+                (Keys::Rows(k), Keys::Rows(v)) => (k, v),
+                (Keys::Kept(k), Keys::Kept(v)) if k.cache == v.cache => {
+                    anyhow::ensure!(
+                        within.is_none() && grid.is_none(),
+                        "an attention over kept rows reads its sequence's, `within` and `grid` \
+                         say which of the pass's rows one over those reads"
+                    );
+                    let masked = match mask {
+                        None => false,
+                        Some(Masked::Own(masked)) => masked,
+                        Some(Masked::As(_)) => anyhow::bail!(
+                            "an attention over kept rows reads its request's own mask (`mask = \
+                             True`), or none"
+                        ),
+                    };
+                    let opts = ops::attn::PagedOpts {
+                        window,
+                        lse: lse.unwrap_or(false),
+                        mask: None,
+                        causal: causal.unwrap_or(true),
+                        ahead,
+                        floor: floor.as_ref(),
+                        ceiling: ceiling.as_ref(),
+                        selection: selection.as_ref(),
+                        ratio,
+                        per_head: per_head.unwrap_or(false),
+                        bias: bias.as_ref(),
+                        extent,
+                        log_scaling,
+                    };
+                    let reads = ops::rows::Reads {
+                        masked,
+                        pictures: pictures.unwrap_or(false),
+                    };
+                    return result(
+                        heap,
+                        dsl_try("attention", || {
+                            ops::rows::attention_kept(&q, k, head_dim, sm_scale, reads, opts)
+                        })?,
+                    );
+                }
+                _ => anyhow::bail!(
+                    "`k` and `v` are both this pass's rows, or both what one state keeps"
+                ),
+            };
+            anyhow::ensure!(
+                window.is_none()
+                    && lse.is_none()
+                    && causal.is_none()
+                    && ahead.is_none()
+                    && floor.is_none()
+                    && ceiling.is_none()
+                    && selection.is_none()
+                    && ratio.is_none()
+                    && per_head.is_none()
+                    && bias.is_none()
+                    && extent.is_none()
+                    && log_scaling.is_none()
+                    && pictures.is_none(),
+                "only an attention over kept rows is windowed, bounded, biased or causal: one \
+                 over the pass's rows takes a `mask`"
+            );
+            let mask = match mask {
+                None | Some(Masked::Own(false)) => None,
+                Some(Masked::Own(true)) => Some(RaggedMask::Stated),
+                Some(Masked::As(mask)) => Some(mask),
+            };
+            result(
+                heap,
+                dsl_try("attention", || {
+                    ops::rows::attention(
+                        &q,
+                        &k,
+                        &v,
+                        head_dim,
+                        sm_scale,
+                        within.unwrap_or(Within::Request),
+                        mask,
+                        grid.as_ref(),
+                    )
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "attn",
+        name: "capture",
+        params: &["q", "k", "head_dim", "sm_scale", "observe"],
+        call: |a, heap| {
+            let q: Value = a.next()?;
+            let k: Kept = a.next()?;
+            let head_dim: u32 = a.next()?;
+            let sm_scale: f32 = a.next()?;
+            let observe: u32 = a.next()?;
+            result(
+                heap,
+                dsl("attn.capture", || {
+                    ops::rows::capture(&q, k, head_dim, sm_scale, observe)
                 })?,
             )
         },
@@ -469,14 +666,16 @@ pub(crate) static OPS: &[Op] = &[
 
 pub(crate) static INPUTS: &[Op] = &[
     // (`lanes`, the lanes one pass that is never cut carries of it,
-    // `grid`, the `[h, w]` every picture of it is, and `default`, the
-    // voxels a lane reads at the default size its meta publishes, are the
+    // `grid`, the `[h, w]` every picture of it is, `default`, the voxels a
+    // lane reads at the default size its meta publishes, and `behind`, that
+    // each row's value is a slot of its lane's cache behind it, are the
     // package's to state or not, past the rows)
     Op {
         module: "inputs",
         name: "input",
         params: &[
             "inputs", "name", "dtype", "axis", "width", "rows", "lanes", "grid", "default",
+            "behind",
         ],
         call: |a, heap| {
             let inputs: Input = a.next()?;
@@ -488,6 +687,7 @@ pub(crate) static INPUTS: &[Op] = &[
             let lanes: Option<u32> = a.next()?;
             let grid: Option<[u32; 2]> = a.next()?;
             let default: Option<u32> = a.next()?;
+            let behind: Option<bool> = a.next()?;
             result(
                 heap,
                 dsl("inputs.input", || {
@@ -497,6 +697,7 @@ pub(crate) static INPUTS: &[Op] = &[
                         default,
                         lanes,
                         grid,
+                        behind: behind.unwrap_or(false),
                     };
                     inputs.input_passed(stated, dtype, axis, width)
                 })?,

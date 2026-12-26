@@ -4,7 +4,6 @@
 # under Snake activations. A family composes them in its own readings and
 # reads each by `importers/lib/snake_codec.poem`.
 
-load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "copy", "residual_add", "snake")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//lib/norm.poem", "standardize")
@@ -69,8 +68,8 @@ def stream_layer(c, dense):
         x = s.attn_norm(y)
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = attend(q, arm, s.kv, c.heads, c.heads, hd, sm_scale, window = c.window)
+        k, v = s.kv.append(k, v)
+        o = ops.attention(q, k, v, hd, sm_scale, window = c.window)
         y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
