@@ -1378,7 +1378,7 @@ mod tests {
         let routes = buffer(&routes);
         // Each row one value, its number.
         let x = buffer(&halves(&|i| (i / K) as f32, PLANE * K));
-        let mut y = buffer(&halves(&|_| -1.0, PLANE * TOP * K));
+        let y = buffer(&halves(&|_| -1.0, PLANE * TOP * K));
         let win: Vec<u8> = [LIVE as u32, FIRST as u32, 1, 1]
             .iter()
             .flat_map(|w| w.to_le_bytes())
