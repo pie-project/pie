@@ -15,6 +15,8 @@
 // the extended rows), its own rows hashed into the CSR's rows of
 // `ngram_ids`, and the window kept as of row `commit[lane0 + r]` (left as it
 // was when that is zero; no slot when `slots[lane0 + r] < 0`).
+// `PIE_MAP` (with any): each id of a cut window is read through the i64 table
+// `map` before it is hashed; the state keeps the ids as they came.
 
 #define MAX_NGRAM 4
 #define MAX_HEADS 32
@@ -25,7 +27,7 @@
 [[vk::binding(1)]] StructuredBuffer<uint> slots;
 [[vk::binding(2)]] StructuredBuffer<uint> hash;
 [[vk::binding(3)]] RWStructuredBuffer<int> ngram_ids;
-#define NGRAM_SEGMENTS_AT 4
+#define NGRAM_BOUND 4
 #elif defined(PIE_COMMITTED)
 [[vk::binding(1)]] StructuredBuffer<int> indptr;
 [[vk::binding(2)]] StructuredBuffer<int> replay;
@@ -33,15 +35,21 @@
 [[vk::binding(4)]] StructuredBuffer<int> slots;
 [[vk::binding(5)]] StructuredBuffer<uint> hash;
 [[vk::binding(6)]] RWStructuredBuffer<int> ngram_ids;
-#define NGRAM_SEGMENTS_AT 7
+#define NGRAM_BOUND 7
 #elif defined(PIE_CHUNKED)
 [[vk::binding(1)]] StructuredBuffer<int> indptr;
 [[vk::binding(2)]] StructuredBuffer<uint> slots;
 [[vk::binding(3)]] StructuredBuffer<uint> hash;
 [[vk::binding(4)]] RWStructuredBuffer<int> ngram_ids;
-#define NGRAM_SEGMENTS_AT 5
+#define NGRAM_BOUND 5
 #else
 #error "gather/ngram.slang: no kernel selected"
+#endif
+#if defined(PIE_MAP)
+[[vk::binding(NGRAM_BOUND)]] StructuredBuffer<uint> map;
+#define NGRAM_SEGMENTS_AT (NGRAM_BOUND + 1)
+#else
+#define NGRAM_SEGMENTS_AT NGRAM_BOUND
 #endif
 // The id windows, in the chunk pool's segments (`prim/pool.slang`).
 PIE_POOL_SEGMENTS(RWStructuredBuffer, int, NGRAM_SEGMENTS_AT)
@@ -97,6 +105,11 @@ void mask_window(inout int window[MAX_NGRAM]) {
 
 // Hash `window` into row `row` of the ids.
 void hash_row(int window[MAX_NGRAM], uint row) {
+#if defined(PIE_MAP)
+    for (int p = 0; p < params.ngram; p++) {
+        window[p] = int(map[2u * uint(window[p])]);
+    }
+#endif
     for (int order = 2; order <= params.ngram; order++) {
         U64 mixed = u64_mul(u64_from_i32(window[0]), hash_at(0u));
         for (int p = 1; p < order; p++) {
@@ -197,3 +210,6 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate gather_ngram_update PIE_UPDATE=1 PIE_GROUP_X=64
 // pie:instantiate gather_ngram_chunked PIE_CHUNKED=1 PIE_GROUP_X=64
 // pie:instantiate gather_ngram_committed PIE_COMMITTED=1 PIE_GROUP_X=64
+// pie:instantiate gather_ngram_update_mapped PIE_UPDATE=1 PIE_MAP=1 PIE_GROUP_X=64
+// pie:instantiate gather_ngram_chunked_mapped PIE_CHUNKED=1 PIE_MAP=1 PIE_GROUP_X=64
+// pie:instantiate gather_ngram_committed_mapped PIE_COMMITTED=1 PIE_MAP=1 PIE_GROUP_X=64

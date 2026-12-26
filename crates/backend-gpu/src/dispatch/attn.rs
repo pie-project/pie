@@ -22,14 +22,22 @@ impl<B: GpuApi> Run<'_, B> {
     /// ring's geometry in the pools' row order (`Pools::ring_layers`), the
     /// order the cache table binds them in.
     pub fn fold_rings(&self) -> Result<(), crate::kernels_slang::Error> {
-        let layers: Vec<&crate::kernels_slang::KvPool> = self
-            .cache_pools()
+        let rows = self.cache_pools();
+        let mut layers: Vec<crate::kernels_slang::KvPool> = rows
             .iter()
             .filter_map(|pool| match pool {
-                crate::run::CachePool::Kv(pool) if pool.ring.is_some() => Some(pool),
+                crate::run::CachePool::Kv(pool) if pool.ring.is_some() => Some(*pool),
                 _ => None,
             })
             .collect();
+        // Then the compressors' states beside windowed rows, in their order.
+        for (row, state) in self.pool_states() {
+            if let (Some(_), Some(crate::run::CachePool::Kv(pool))) =
+                (state.ring, rows.get(*row as usize))
+            {
+                layers.push(state.as_rows(pool));
+            }
+        }
         if layers.is_empty() {
             return Ok(());
         }
