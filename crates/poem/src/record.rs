@@ -690,6 +690,10 @@ impl Recorder {
         grid: Option<&Value>,
         planes: &[u32],
     ) {
+        if !self.pattern {
+            let trace = self.inner.borrow();
+            (self.orders.borrow()).in_place(&trace, &[value.id], &format!("output {name}"));
+        }
         self.inner.borrow_mut().outputs.push(Output {
             name: name.to_string(),
             value: value.id,

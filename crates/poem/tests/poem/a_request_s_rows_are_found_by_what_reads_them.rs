@@ -20,11 +20,12 @@ def forward(s, inputs):
     switch("stream", ["a", "b"])
     x = s.embed(inputs.tokens()).cast(dtype.f32)
     t = inputs.input("scale", dtype.f32, "lane", 64)
+    pack = lambda x: ops.gather.pack_rows(x, inputs.row_permutation())
 {body}
     output("out", out)
 
 def model():
-    return program(struct(embed = embed(32, 64), slab = state([4, 64], dtype.f32){kv}), forward)
+    return program(struct(embed = embed(32, 64), slab = state([4, 64], dtype.f32), w = weight([64, 4], dtype.f32){kv}), forward)
 "#
     );
     let trace = Program::open(&Source::files([("rows.poem", entry)])?, "rows.poem")?.trace(
@@ -102,8 +103,28 @@ fn rows_that_do_not_meet_are_refused_by_name() {
             "count them packed",
         ),
         (
-            "    a = fact.switch(\"stream\", \"a\")\n    y = merge([ops.gather.pack_rows(x, inputs.row_permutation()).on(a), x.on(~a)])\n    out = ops.attn.dense(y, y, y, inputs.lane_indptr(), 64, 1.0)",
+            "    a = fact.switch(\"stream\", \"a\")\n    y = merge([pack(x).on(a), x.on(~a)])\n    out = ops.attn.dense(y, y, y, inputs.lane_indptr(), 64, 1.0)",
             "packed rows beside rows where they lie",
+        ),
+        (
+            "    k, v = s.kv.append(x, x)\n    out = ops.attention(pack(x), k, v, 64, 1.0)",
+            "finds a row by its place in the fire",
+        ),
+        (
+            "    out = ops.ssm.causal_conv1d(pack(x), s.w, s.slab, 4)",
+            "finds a row by its place in the fire",
+        ),
+        (
+            "    out = pack(x)",
+            "`output out` finds a row by its place in the fire",
+        ),
+        (
+            "    y = x.read()\n    out = ops.attn.dense(y, y, y, inputs.lane_indptr(), 64, 1.0)",
+            "count them packed",
+        ),
+        (
+            "    a = fact.switch(\"stream\", \"a\")\n    ends = merge([inputs.on(a).lane_indptr(), inputs.on(~a).lane_indptr()])\n    out = ops.attn.dense(x, x, x, ends, 64, 1.0)",
+            "bounds joined of others",
         ),
         (
             "    out = ops.attention(x, x, x, 64, 1.0, window = 4)",
