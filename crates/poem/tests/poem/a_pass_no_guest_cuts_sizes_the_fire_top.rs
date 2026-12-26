@@ -48,8 +48,9 @@ fn a_still_at_its_default_and_at_its_most_sizes_the_fire_top() {
         ("sd35", "medium", 4096 + 333, 147456 + 333),
         // (its text states no bound: one row past the picture)
         ("qwen_image", "2p1", 4096 + 1, 16800 + 1),
-        // (2048² in 32-pixel tokens beside its 4096 text tokens, its one size)
-        ("minimax_h3", "image", 4096 + 4096, 4096 + 4096),
+        // (2048² in 32-pixel tokens beside its 4096 text tokens, its one
+        // size, and a reference 2048 a short side)
+        ("minimax_h3", "image", 4096 + 4096, 4096 + 4096 + 4096),
         // (a UNet's tokens are its latents: SD 1.5's 512² (1024² its
         // largest) and SDXL's 1024² over 8-pixel
         // latents, beside CLIP's 77; a guided pair two lanes of one pass at

@@ -46,7 +46,8 @@ pub fn fire_rows(meta: &str) -> Option<u32> {
 /// a still in one pass, where its `latent` states stills
 /// (`temporal_compression` 1) and a default size: its default picture's
 /// (`sampling.size`), and the widest of that, its largest (`largest.pixels`)
-/// and its default with one reference at its most (`reference.max_pixels`).
+/// and its default with one reference at its most (`reference.max_pixels`,
+/// or `reference.short_edge.max` squared where only that bounds it).
 /// A picture's tokens are its pixels over a token's: `spatial_compression`
 /// squared a latent, times `patch`, the latents of a token the program's
 /// token grid cuts (a DiT's 2x2, a UNet's one); where it states no grid,
@@ -90,8 +91,13 @@ pub fn still_rows(meta: &str, patch: Option<u64>, lanes: u32) -> Option<Still> {
             .and_then(Value::as_u64)
     };
     let largest = meta.get("largest").and_then(pixels).map(tokens);
+    // (a reference bounded by its short side alone: the square of it)
+    let square = |at: &Value| {
+        let side = at.get("short_edge")?.get("max")?.as_u64()?;
+        side.checked_mul(side)
+    };
     let reference = (meta.get("reference"))
-        .and_then(pixels)
+        .and_then(|at| pixels(at).or_else(|| square(at)))
         .map(|p| default + tokens(p));
     let most = [Some(default), largest, reference]
         .into_iter()
