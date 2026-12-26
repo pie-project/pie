@@ -249,7 +249,16 @@ impl<B: GpuApi> Run<'_, B> {
                 quant: None,
                 logits: false,
                 ..
-            } if self.tensor(*act).dtype == poem_ir::Dtype::F32 && self.banked(*w).is_none() => {
+            } if [*act, *y]
+                .map(|v| self.tensor(v).dtype)
+                .contains(&poem_ir::Dtype::F32) =>
+            {
+                if self.banked(*w).is_some() {
+                    return Err(crate::kernels_slang::Error::Backend {
+                        op: "linear.matmul",
+                        detail: "a quantized weight reads bf16 rows and lands bf16".to_string(),
+                    });
+                }
                 if self.try_linear_primitive(
                     "linear.matmul",
                     vec![Some(*act), Some(*w)],
@@ -259,8 +268,9 @@ impl<B: GpuApi> Run<'_, B> {
                     return Ok(());
                 }
                 let (act_t, w_t, y_t) = (self.tensor(*act), self.tensor(*w), self.tensor(*y));
-                if w_t.dtype == poem_ir::Dtype::F32
-                    && y_t.dtype == poem_ir::Dtype::F32
+                if [act_t, w_t, y_t]
+                    .iter()
+                    .all(|t| t.dtype == poem_ir::Dtype::F32)
                     && let Some(m) =
                         (1..=8u32).find(|&m| w_t.rows == 2 * m + m * m || w_t.rows == m)
                 {

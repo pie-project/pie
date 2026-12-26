@@ -1,9 +1,9 @@
 //! Dense matmuls (`linear.matmul`, `linear.matmul` over a bf16 weight, and
-//! an f32 activation's lane form). SPIR-V fires `kernels/linear/gemm.slang`
+//! the lane form of an f32 activation or result). SPIR-V fires `kernels/linear/gemm.slang`
 //! (the vector kernels where the rung's tactic takes them, else the tiled
 //! kernel or its cooperative-matrix tier; `gemm_register.slang`'s where the
 //! tactic takes the wide tile without one) and `gemm_lane.slang` for f32
-//! activations; WGSL fires `gemm_pairs.slang`, which lands column pairs as
+//! activations and results; WGSL fires `gemm_pairs.slang`, which lands column pairs as
 //! words (its vector kernel at the subgroup tier where the device has one).
 
 use dtype::Dtype;
@@ -199,6 +199,8 @@ pub fn act_x_wt(
     window: RowSpan,
 ) -> Result<(), Error> {
     dtype_dispatch!(op, act.dtype, { Bf16 => () });
+    dtype_dispatch!(op, w.dtype, { Bf16 => () });
+    dtype_dispatch!(op, y.dtype, { Bf16 => () });
     let (_, n, k) = extent(op, act, w, y)?;
     let target = ctx.target();
     if let Some(names) = ctx.naming() {
@@ -377,8 +379,8 @@ fn kernel(
     })
 }
 
-/// `y = act * w^T` for an f32 activation, an invocation an output:
-/// a bf16 or f32 weight, an f32 or bf16 result.
+/// `y = act * w^T`, an invocation an output: an f32 activation against a
+/// bf16 or f32 weight into f32 or bf16, or a bf16 one into f32.
 pub fn lane(
     ctx: &Ctx<'_>,
     op: &'static str,
@@ -397,6 +399,8 @@ pub fn lane(
     let entry = match (act.dtype, w.dtype, y.dtype) {
         (Dtype::F32, Dtype::Bf16, Dtype::F32) => "linear_gemm_lane_f32_bf16_f32",
         (Dtype::F32, Dtype::F32, Dtype::F32) => "linear_gemm_lane_f32_f32_f32",
+        (Dtype::Bf16, Dtype::Bf16, Dtype::F32) => "linear_gemm_lane_bf16_bf16_f32",
+        (Dtype::Bf16, Dtype::F32, Dtype::F32) => "linear_gemm_lane_bf16_f32_f32",
         (Dtype::F32, Dtype::Bf16, Dtype::Bf16) => "linear_gemm_lane_f32_bf16_bf16",
         (Dtype::F32, Dtype::F32, Dtype::Bf16) => "linear_gemm_lane_f32_f32_bf16",
         (a, weight, out) => {
