@@ -10,6 +10,7 @@ use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::{Segments, Tensor, words_of};
 
 pub mod conv1d;
+pub mod dyn_conv;
 pub mod gdn_prep;
 pub mod gdn_recurrent;
 pub mod kda;

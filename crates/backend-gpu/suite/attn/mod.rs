@@ -2,6 +2,7 @@ mod blocks;
 mod channel;
 mod dense;
 mod kv_append;
+mod kv_ends;
 mod mla_loop;
 mod packing_bounds;
 mod pool;

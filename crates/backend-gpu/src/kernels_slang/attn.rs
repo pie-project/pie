@@ -7,6 +7,7 @@ pub mod channel;
 pub mod dense;
 pub mod index;
 pub mod kv_append;
+pub mod kv_ends;
 pub mod merge;
 pub mod mla;
 pub mod pool;
