@@ -680,8 +680,22 @@ impl<B: GpuApi> Run<'_, B> {
                 lse: None,
                 ..
             } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
-            // Bounded replay's floors are DeepSeek-V4.1's, served on CUDA.
-            Attn::KvEnds { .. } | Attn::WindowSink { .. } | Attn::ReplayFloor { .. } => {
+            // This backend fires no prompt's rows through its encoder alone, so
+            // no lane's floor was ever marked: each is 0, which the reads below
+            // pass over, and the marking op stays unserved.
+            Attn::ReplayFloor {
+                mark: false, floor, ..
+            } => crate::kernels_slang::elemwise::pointwise::fill(
+                self.ctx,
+                0.0,
+                crate::kernels_slang::Tensor {
+                    dtype: poem_ir::Dtype::F32,
+                    ..self.tensor(*floor)
+                },
+            ),
+            Attn::KvEnds { .. }
+            | Attn::WindowSink { .. }
+            | Attn::ReplayFloor { mark: true, .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Attn::Paged {
