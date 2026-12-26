@@ -123,7 +123,7 @@ def vision_tower(v, out):
         segments = inputs.patch_segments()
         grid = inputs.patch_positions()
         y = s.patch_embed(x)
-        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", v.grid_side)
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "corners", v.grid_side)
         y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y)
         stacked = []
         for idx, b in enumerate(s.blocks):

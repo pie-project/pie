@@ -55,7 +55,7 @@ fn reference(kind: TapKind, row: i32, col: i32, rows: i32, cols: i32) -> (Vec<i3
             vec![1.0, 1.0],
         );
     }
-    let centered = kind == TapKind::Centered;
+    let centered = kind == TapKind::CentresZeros;
     let (h, hw) = axis(row, rows, centered);
     let (w, ww) = axis(col, cols, centered);
     let (mut ids, mut weights) = (Vec::new(), Vec::new());
@@ -134,7 +134,7 @@ fn a_grid_tap_answers_the_host_reference() {
         upload(&bytes(&segments)),
     );
 
-    for kind in [TapKind::Bilinear, TapKind::Axes, TapKind::Centered] {
+    for kind in [TapKind::Corners, TapKind::Axes, TapKind::CentresZeros] {
         let taps = kind.taps() as usize;
         let d_ids = upload(&vec![0xffu8; patches * taps * 4]);
         let d_w = upload(&vec![0xffu8; patches * taps * 4]);

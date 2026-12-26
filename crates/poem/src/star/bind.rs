@@ -443,9 +443,10 @@ impl<'v> Arg<'v> for TapKind {
             v,
             "a tap kind",
             &[
-                ("bilinear", Bilinear),
+                ("corners", Corners),
                 ("axes", Axes),
-                ("centered", Centered),
+                ("centres_zeros", CentresZeros),
+                ("centres_edge", CentresEdge),
             ],
         )
     }

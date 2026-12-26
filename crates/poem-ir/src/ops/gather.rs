@@ -271,38 +271,54 @@ impl Pooling {
     }
 }
 
-/// Which taps [`Gather::GridTaps`] takes into a position table.
+/// Which taps [`Gather::GridTaps`] takes into a position table: where a
+/// patch, `i` of the `n` its image's grid holds on an axis, lies on the
+/// table. The table is `side` rows of `side` columns, row by row, but where
+/// the kind says otherwise.
+///
+/// All but `Axes` are bilinear. A patch's place `p` on an axis lies between
+/// the entries `floor(p)` and `floor(p) + 1`, which weigh `1 - f` and `f`,
+/// `f = p - floor(p)`; its four taps are the row's two by the column's two,
+/// each at the product of its weights. They are the ways
+/// `transformers` 5.27.1 stretches a learned table bilinearly
+/// (`vision_utils.get_vision_interpolation_indices_and_weights`): its
+/// `align_corners = True`, and its `False` with `padding` `"zeros"` or
+/// `"border"`. They agree only on a grid of the table's own sides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TapKind {
-    /// Four bilinear taps into a `side` × `side` table, the patch grid
-    /// stretched over it.
-    Bilinear,
+    /// Corner to corner: the first and last patch lie on the first and last
+    /// entry, `p = i (side - 1) / (n - 1)`; a lone patch, on the first.
+    Corners,
     /// Two unit taps: the column into the first `side` rows, the row into
-    /// the next `side`.
+    /// the next `side`, either held to the last of them.
     Axes,
-    /// Four bilinear taps into a `side` × `side` table sampled at each
-    /// patch's centre, `(index + 0.5) · side / size - 0.5` an axis (as
-    /// `align_corners = False` samples): a tap off the table weighs nothing,
-    /// its id clamped into the table.
-    Centered,
+    /// Half-pixel centres, `p = (i + 0.5) side / n - 0.5`, a tap off the
+    /// table weighing nothing (its id clamped into it): the outermost of
+    /// more patches than entries weigh less than one in all.
+    CentresZeros,
+    /// The centres of `CentresZeros`, a tap off the table reading its
+    /// nearest entry at its full weight.
+    CentresEdge,
 }
 
 impl TapKind {
     #[must_use]
     pub const fn taps(self) -> u32 {
         match self {
-            TapKind::Bilinear | TapKind::Centered => 4,
+            TapKind::Corners | TapKind::CentresZeros | TapKind::CentresEdge => 4,
             TapKind::Axes => 2,
         }
     }
 
-    /// The kernels' code for it: 0 bilinear, 1 axes, 2 centered.
+    /// The kernels' code for it: 0 corners, 1 axes, 2 centres with zeros past
+    /// the table, 3 with its edge.
     #[must_use]
     pub const fn code(self) -> u32 {
         match self {
-            TapKind::Bilinear => 0,
+            TapKind::Corners => 0,
             TapKind::Axes => 1,
-            TapKind::Centered => 2,
+            TapKind::CentresZeros => 2,
+            TapKind::CentresEdge => 3,
         }
     }
 }

@@ -32,8 +32,8 @@ use std::sync::Arc;
 use engine::placement::Placement;
 use poem_ir::{
     Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, GeomKind, Guard, Linear,
-    Operands, Operation, RegionRead, RouteGroups, RouteScore, RuntimeInput, Split, Ssm, Trace,
-    Turn, Ty, ValueId,
+    Operands, Operation, RegionRead, RouteGroups, RouteScore, RuntimeInput, Split, Ssm, TapKind,
+    Trace, Turn, Ty, ValueId,
 };
 use poem_loop::skeleton::round_f16;
 
@@ -2181,6 +2181,37 @@ impl Run<'_> {
                 let rows = ids.rows;
                 self.put(y, rows, out)
             }
+            // Each patch by its own image's grid; the bounds count the rows
+            // of the fire, the first of them the first patch's here.
+            Gather::GridTaps {
+                positions,
+                grids,
+                segments,
+                kind,
+                side,
+                ids,
+                weights,
+            } => {
+                let (at, grids) = (self.ints(positions)?, self.ints(grids)?);
+                let bounds = self.ints(segments)?.v;
+                let (rows, taps) = (at.rows, kind.taps() as usize);
+                let (mut out, mut weighed) = (vec![-1; rows * taps], vec![0.0; rows * taps]);
+                for image in 0..grids.rows.min(bounds.len().saturating_sub(1)) {
+                    let grid = &grids.v[image * 3..][..3];
+                    let first = |bound: i32| ((bound - bounds[0]).max(0) as usize).min(rows);
+                    for r in first(bounds[image])..first(bounds[image + 1]) {
+                        let place = [at.v[r * 3 + 1], at.v[r * 3 + 2]];
+                        for (t, (id, w)) in taps_of(kind, side as i32, place, [grid[1], grid[2]])
+                            .into_iter()
+                            .enumerate()
+                        {
+                            (out[r * taps + t], weighed[r * taps + t]) = (id, w);
+                        }
+                    }
+                }
+                self.put_ints(ids, rows, taps, out);
+                self.put(weights, rows, weighed)
+            }
             // Each row the sum of its taps' table rows, each times its
             // weight; a tap past the table is refused.
             Gather::Embed {
@@ -2935,10 +2966,50 @@ impl Run<'_> {
     }
 }
 
+/// The taps of the patch at `place`, `[row, column]`, of a grid of `of` into a table of `side`:
+/// each entry and its weight, as [`TapKind`] says.
+fn taps_of(kind: TapKind, side: i32, place: [i32; 2], of: [i32; 2]) -> Vec<(i32, f32)> {
+    let last = side - 1;
+    if kind == TapKind::Axes {
+        return vec![(place[1].min(last), 1.0), (side + place[0].min(last), 1.0)];
+    }
+    let axis = |i: i32, n: i32| {
+        let p = match kind {
+            TapKind::Corners => i as f32 * last as f32 / (n - 1).max(1) as f32,
+            _ => (i as f32 + 0.5) * side as f32 / n as f32 - 0.5,
+        };
+        let f = p - p.floor();
+        [(p.floor() as i32, 1.0 - f), (p.floor() as i32 + 1, f)].map(|(entry, w)| {
+            let off = kind == TapKind::CentresZeros && !(0..side).contains(&entry);
+            (entry.clamp(0, last), if off { 0.0 } else { w })
+        })
+    };
+    let (rows, cols) = (axis(place[0], of[0]), axis(place[1], of[1]));
+    rows.iter()
+        .flat_map(|&(r, wr)| cols.map(|(c, wc)| (r * side + c, wr * wc)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use poem_ir::{Output as IrOutput, Param, ParamLayout, ParamPlacement, UnaryOp};
+
+    /// A table of 0, 1, 2 a side read down four patches: torch's `interpolate` for the two it has.
+    #[test]
+    fn a_stretched_table_reads_as_its_kind_says() {
+        for (kind, want) in [
+            (TapKind::Corners, [0.0, 2.0 / 3.0, 4.0 / 3.0, 2.0]),
+            (TapKind::CentresEdge, [0.0, 0.625, 1.375, 2.0]),
+            (TapKind::CentresZeros, [0.0, 0.625, 1.375, 1.75]),
+        ] {
+            for (i, want) in want.into_iter().enumerate() {
+                let taps = taps_of(kind, 3, [i as i32, 1], [4, 3]);
+                let got: f32 = taps.iter().map(|&(id, w)| (id / 3) as f32 * w).sum();
+                assert!((got - want).abs() < 1e-6, "{kind:?} {i}: {got}, not {want}");
+            }
+        }
+    }
 
     #[test]
     fn fused_region_runs_through_poem_loop_interpreter() {

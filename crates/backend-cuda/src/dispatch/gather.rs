@@ -1252,6 +1252,13 @@ impl Run<'_> {
                 crate::kernels_cuda::gather::concat_cols(self.ctx(), &xs, &mut self.tensor(*y))
             }
             Gather::GridTaps {
+                kind: poem_ir::TapKind::CentresEdge,
+                ..
+            } => Err(crate::kernels_cuda::Error::Backend {
+                op: op.name(),
+                detail: "no kernel reads a table's edge past it yet".into(),
+            }),
+            Gather::GridTaps {
                 positions,
                 grids,
                 segments,
