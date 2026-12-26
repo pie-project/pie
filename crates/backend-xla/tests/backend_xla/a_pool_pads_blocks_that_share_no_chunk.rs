@@ -3,9 +3,14 @@
 //! programs were refused where their pool is laid. A block is laid padded,
 //! its content at the front.
 
+use std::path::Path;
+
 use backend_xla::store::kv::Paging;
 use backend_xla::store::layout::{ROW_BYTES, TARGET_CHUNK, What, rs_pitch};
 use backend_xla::store::layout_of;
+use backend_xla::{Boot, DeviceBoot, Shell};
+use poem::star::Deploy;
+use poem::{Dtype, Platform};
 use poem_ir::CacheRow;
 
 #[test]
@@ -50,4 +55,42 @@ fn a_buffered_row_fills_whole_pool_rows_a_page() {
         assert_eq!(rs_pitch(width, elem, 16), width);
         assert!((u64::from(width) * elem * 16).is_multiple_of(ROW_BYTES));
     }
+}
+
+/// A chunk is whole pages of a ring too: Zonos 3's voice and codec states
+/// share none with its window's page, and were refused beside it.
+#[test]
+fn a_pool_pads_blocks_that_share_no_chunk_with_a_ring_s_page() {
+    let deploy = Deploy {
+        parts: ["audio", "clip", "codec"].map(String::from).to_vec(),
+        ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
+    };
+    let target = poem_compiler::catalog::target("zonos3(size=small)", deploy).unwrap();
+    let trace = target.try_trace(Platform::Xla).unwrap();
+    let voxels = poem_compiler::VoxelLadder::of(&trace, None, None, 8);
+    let contract = checkpoint::contract::ModelContract {
+        alignment: 1,
+        tensors: Vec::new(),
+        groups: Vec::new(),
+        factors: Default::default(),
+    };
+    let shell = Shell::load_dry(
+        Boot {
+            trace,
+            contract: &contract,
+            checkpoint: Path::new("/dev/null"),
+            budget: poem_compiler::Budget::new(8, 512),
+            patches: None,
+            page_size: 16,
+            context: 2048,
+            slots: 8,
+            kv_budget: None,
+            allowance: engine::Allowance::WHOLE,
+            device: &DeviceBoot::default(),
+            steps: Some(&engine::StepRules::runtime()),
+        },
+        voxels,
+        false,
+    );
+    shell.unwrap_or_else(|why| panic!("the program loads: {why}"));
 }
