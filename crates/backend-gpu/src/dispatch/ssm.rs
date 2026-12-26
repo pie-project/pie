@@ -385,7 +385,9 @@ impl<B: GpuApi> Run<'_, B> {
                 self.row_span(),
             ),
             // No kernel here reads a conv's bias a channel.
-            Ssm::DynConv { .. } | Ssm::CausalConv1d { bias: Some(_), .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            Ssm::DynConv { .. } | Ssm::CausalConv1d { bias: Some(_), .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
             Ssm::CausalConv1d {
                 x,
                 weight,

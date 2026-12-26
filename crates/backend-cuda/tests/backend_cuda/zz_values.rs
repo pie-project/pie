@@ -178,7 +178,11 @@ fn zz_marks() {
                 positions: &still.positions,
                 grids: &[1, 64, 64],
                 token_positions: &[],
-                marks: if std::env::var_os("ZZ_UNMARKED").is_some() { &[] } else { &still.marks },
+                marks: if std::env::var_os("ZZ_UNMARKED").is_some() {
+                    &[]
+                } else {
+                    &still.marks
+                },
                 ends: &[],
                 runs: &[],
                 places: &[],
