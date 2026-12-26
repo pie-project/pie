@@ -222,6 +222,9 @@ struct Fired {
     twin: bool,
     /// Brings no picture, where the case's lanes do.
     bare: bool,
+    /// Brings its clip's voxels in twice the rows, half as long: a plane
+    /// strided down holds other rows of it, a fire's counts being the same.
+    tall: bool,
 }
 
 impl<R: Rig> Fires<'_, R> {
@@ -272,7 +275,10 @@ impl<R: Rig> Fires<'_, R> {
         let step = Step {
             lanes: lanes.iter().map(|&lane| self.lane(lane)).collect(),
             voxels: of(Brings::Clip)
-                .map(|(lane, of)| (lane, of, [1, 2, 2 * of.rows]))
+                .map(|(lane, of)| match of.tall && of.rows.is_multiple_of(2) {
+                    true => (lane, of, [1, 4, of.rows]),
+                    false => (lane, of, [1, 2, 2 * of.rows]),
+                })
                 .chain(of(Brings::ClipApart).map(|(lane, of)| {
                     let longer = if of.twin { 3 } else { 0 };
                     (lane, of, [1, 1, of.rows + longer])
@@ -562,6 +568,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
                     rows,
                     twin: false,
                     bare: false,
+                    tall: false,
                 })
                 .collect();
             // Text lanes of both classes beside their pictures: a class
@@ -578,6 +585,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
                         rows: 2,
                         twin: false,
                         bare: true,
+                        tall: false,
                     });
                 }
             }
@@ -634,6 +642,20 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
                 }
             };
             check(&mut fires, &beside, "beside");
+            // Clips of other shapes and as many voxels, on both sides of what
+            // was recorded of these: what lies by their sizes is the fire's.
+            if case.brings == Brings::Clip {
+                for (tall, when) in [([true, false], "the first taller"), ([true; 2], "taller")] {
+                    let shaped: Vec<Fired> = (beside.iter())
+                        .map(|lane| Fired {
+                            tall: tall[lane.class],
+                            ..*lane
+                        })
+                        .collect();
+                    check(&mut fires, &shaped, when);
+                }
+                check(&mut fires, &beside, "beside again");
+            }
             if keeps {
                 let after: Vec<Fired> = (beside.iter())
                     .map(|lane| Fired {

@@ -1031,19 +1031,20 @@ pub const CASES: &[Case] = &[
         },
         ..TOKENS
     },
-    // A stride of two makes a quarter of a clip's voxels and its rows are
-    // carved at nine sixteenths: where the second class's lie is no share of
-    // the first's voxels, and one grid boxes both once they are merged.
+    // Two strides of two leave a clip rows by its shape, not its voxels, and
+    // they are carved at a share: where the second class's lie is no share
+    // of the first's voxels, and one grid boxes both once they are merged.
     Case {
         name: "a strided conv3d a class, merged and normed on one grid",
         brings: Brings::Clip,
         body: |c| {
             let taps = c.weight("taps", &[8, 8 * 9], Dtype::Bf16);
-            vec![conv::conv3d(&c.clip(8), &c.inputs.grid(), &taps, None, HALVES, None).0]
+            let (x, grid) = conv::conv3d(&c.clip(8), &c.inputs.grid(), &taps, None, HALVES, None);
+            vec![conv::conv3d(&x, &grid, &taps, None, HALVES, None).0]
         },
         after: Some(|c| {
             let (x, grid) = (&c.shared[0], c.inputs.grid());
-            let coarse = conv::grid(&grid, HALVES.rule());
+            let coarse = conv::grid(&conv::grid(&grid, HALVES.rule()), HALVES.rule());
             let gain = c.weight("gain", &[8], Dtype::F32);
             let shift = c.weight("shift", &[8], Dtype::F32);
             let normed = conv::group_norm(x, &coarse, 2, &gain, &shift, 1e-6, false);

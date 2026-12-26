@@ -381,20 +381,37 @@ pub(crate) fn regions_shifting(trace: &Trace, compiled: &CompiledModel) -> Vec<b
             }
         }
     }
+    // A graph's pointers are fixed, and a clip's rows lie by the shapes of the
+    // clips before it, which no key of a recording holds: token rows that
+    // read voxels are recorded only where no class's lie before them.
+    let voxels = |node: u32| {
+        let mut read = Vec::new();
+        if let Some(node) = trace.nodes.get(node as usize) {
+            node.op.inputs(&mut read);
+        }
+        read.iter().any(|id| {
+            matches!(
+                trace.values.get(id.0 as usize).map(|decl| &decl.ty),
+                Some(poem_ir::Ty::Tensor { shape, .. })
+                    if shape.first().and_then(|dim| dim.axis()) == Some(poem_ir::RowAxis::Voxels)
+            )
+        })
+    };
     compiled
         .template()
         .iter()
         .map(|region| {
-            region.nodes.clone().all(|node| {
-                covered_shifting
-                    .get(node as usize)
-                    .copied()
-                    .unwrap_or(false)
-                    || trace.nodes.get(node as usize).is_some_and(|node| {
-                        let name = poem_ir::Operands::name(&node.op);
-                        crate::shifted(&node.op) || crate::PLANNED.contains(&name)
-                    })
-            })
+            region.nodes.clone().all(|node| !voxels(node))
+                && region.nodes.clone().all(|node| {
+                    covered_shifting
+                        .get(node as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        || trace.nodes.get(node as usize).is_some_and(|node| {
+                            let name = poem_ir::Operands::name(&node.op);
+                            crate::shifted(&node.op) || crate::PLANNED.contains(&name)
+                        })
+                })
         })
         .collect()
 }
