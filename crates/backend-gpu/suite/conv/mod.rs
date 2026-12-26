@@ -1,4 +1,5 @@
 mod cells_without_a_clip;
+mod class_rows;
 mod clip_read_on_tokens;
 mod decoder;
 mod kept_frames;
