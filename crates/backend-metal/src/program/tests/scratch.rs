@@ -303,6 +303,50 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
     }
 }
 
+/// A reduction split over the pass another node of its length opened (a
+/// row scaled, its maximum, the row less that) keeps its partials in a
+/// plane of the temporary area: the pass's step says it splits one, so the
+/// area holds the plane.
+#[test]
+fn a_reduction_split_in_another_node_s_pass_has_its_plane() {
+    const WIDTH: u32 = 262_144;
+    let Ok(context) = Context::bind() else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    let input = Channel::seeded([WIDTH], dtype::f32);
+    input.note_host_put();
+    let scores = Channel::new([2], dtype::f32);
+    let mut builder = Builder::new(WIDTH, 256);
+    builder.stage(Stage::Epilogue, || {
+        let row = input.take() * 2.0f32;
+        let largest = reduce_max(&row);
+        scores.put(top_k(row - broadcast(largest, [WIDTH]), 2).0);
+    });
+    let trace = builder.build().unwrap();
+    let bound = bind(trace.container().clone(), vec![vec![]], Default::default()).unwrap();
+    let mut plane = Plane::new();
+    let id = register(&mut plane, &context, &bound);
+    let compiled = &plane.program(id).unwrap().compiled;
+    let plan = &compiled.plans[0];
+    let descs = eta_exec::describe_launched(plan, &Extents::default(), |_| true).unwrap();
+    let region = compiled.stages[0]
+        .regions
+        .iter()
+        .find(|region| {
+            region
+                .steps
+                .iter()
+                .any(|step| step.kind == StepKind::Partial)
+        })
+        .expect("the reduction's step says it splits one");
+    let steps = region.steps.iter().map(|step| (step.kind, step.input));
+    let needs = streamed_temporary_needs(plan, region.region_index as usize, steps);
+    let reserved = eta_exec::stage_temporaries(&descs, &needs).unwrap();
+    // A word a chunk of 32 elements.
+    assert!(reserved >= u64::from(WIDTH / 32) * 4, "{reserved} bytes");
+}
+
 /// A prompt's scoring epilogue, as the compat inferlet writes it: each
 /// row's log-softmax, the target's logprob and rank among the row, and the
 /// row's likeliest tokens. Every `[rows, vocab]` value of it is read where
@@ -374,4 +418,142 @@ fn score_scratch(vocab: u32, read: u32) -> Option<u64> {
         ..Extents::default()
     };
     Some(session::Session::scratch_for(compiled, &extents).expect("the pass is described"))
+}
+
+/// Columns written into a table by way of its transpose leave the others as
+/// they were, where the table is a view of a vector: its rows are gathered as
+/// rows, not the vector's elements.
+#[test]
+fn columns_written_through_a_transpose_keep_the_rest() {
+    const WIDTH: u32 = 2048;
+    const AT: u32 = 768;
+    let Ok(context) = Context::bind() else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    for rows in [1, 2, 33] {
+        let table = Channel::seeded([rows * WIDTH], dtype::f32);
+        let part = Channel::seeded([rows, WIDTH - AT], dtype::f32);
+        table.note_host_put();
+        part.note_host_put();
+        let output = Channel::new([rows, WIDTH], dtype::f32);
+        let mut builder = Builder::new(WIDTH, 256);
+        builder.stage(Stage::Epilogue, || {
+            let (base, part) = (reshape(table.take(), [rows, WIDTH]), part.take());
+            let at = iota(rows);
+            let strip = transpose(gather(&base, &at));
+            let strip = scatter_set(strip, iota(WIDTH - AT) + AT, transpose(part));
+            output.put(scatter_set(base, at, transpose(strip)));
+        });
+        let trace = builder.build().unwrap();
+        let bound = bind(trace.container().clone(), vec![vec![]], Default::default()).unwrap();
+        let mut plane = Plane::new();
+        let id = register(&mut plane, &context, &bound);
+        let pools = Pools::guests_over(&context, CHUNK, GUEST_CHUNKS, GUEST_CHUNKS).unwrap();
+        let (instance, rings) = slots_for(&pools, &plane.facts(id, &pools).unwrap(), 0);
+        let pooled = session::Pooled {
+            pools: &pools,
+            chunks: None,
+            instance: &instance,
+            rings: &rings,
+        };
+        let base = |i: u32| i as f32 + 1.0;
+        let new = |i: u32| -(i as f32) - 1.0;
+        let bytes = |n: u32, of: &dyn Fn(u32) -> f32| -> Vec<u8> {
+            (0..n).flat_map(|i| of(i).to_le_bytes()).collect()
+        };
+        let seeds = [
+            (0, bytes(rows * WIDTH, &base)),
+            (1, bytes(rows * (WIDTH - AT), &new)),
+        ];
+        let instance = plane
+            .bind_placed(
+                &context,
+                id,
+                &seeds,
+                Extents::default(),
+                GeometryClass::Host,
+                PortMask::NONE,
+                &[],
+                pooled,
+            )
+            .unwrap();
+        let fired = plane.fire(&context, instance, Attach::Epilogue).unwrap();
+        assert_eq!(fired, Fired::Committed);
+        let actual = plane.instance_mut(instance).unwrap().take(2).unwrap();
+        let expected = bytes(rows * WIDTH, &|i| match (i % WIDTH).checked_sub(AT) {
+            Some(column) => new(i / WIDTH * (WIDTH - AT) + column),
+            None => base(i),
+        });
+        assert!(
+            actual.as_deref() == Some(expected.as_slice()),
+            "{rows} rows"
+        );
+    }
+}
+
+/// A column spread along its rows is each row's own value, in either of two
+/// loops of one pass that read it.
+#[test]
+fn a_column_is_spread_in_each_loop_that_reads_it() {
+    const WIDTH: u32 = 48;
+    let Ok(context) = Context::bind() else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    for rows in [1, 2, 333] {
+        let column = Channel::seeded([rows], dtype::f32);
+        let table = Channel::seeded([rows, WIDTH], dtype::f32);
+        column.note_host_put();
+        table.note_host_put();
+        let scaled = Channel::new([rows, WIDTH], dtype::f32);
+        let moved = Channel::new([rows, WIDTH], dtype::f32);
+        let mut builder = Builder::new(WIDTH, 256);
+        builder.stage(Stage::Epilogue, || {
+            let spread = broadcast(reshape(column.take(), [rows, 1]), [rows, WIDTH]);
+            let table = table.take();
+            scaled.put(&spread * &table);
+            moved.put(&spread + &table);
+        });
+        let trace = builder.build().unwrap();
+        let bound = bind(trace.container().clone(), vec![vec![]], Default::default()).unwrap();
+        let mut plane = Plane::new();
+        let id = register(&mut plane, &context, &bound);
+        let pools = Pools::guests_over(&context, CHUNK, GUEST_CHUNKS, GUEST_CHUNKS).unwrap();
+        let (instance, rings) = slots_for(&pools, &plane.facts(id, &pools).unwrap(), 0);
+        let pooled = session::Pooled {
+            pools: &pools,
+            chunks: None,
+            instance: &instance,
+            rings: &rings,
+        };
+        let bytes = |n: u32, of: &dyn Fn(u32) -> f32| -> Vec<u8> {
+            (0..n).flat_map(|i| of(i).to_le_bytes()).collect()
+        };
+        let own = |i: u32| (i / WIDTH + 1) as f32;
+        let seeds = [
+            (0, bytes(rows, &|i| i as f32 + 1.0)),
+            (1, bytes(rows * WIDTH, &|i| i as f32)),
+        ];
+        let instance = plane
+            .bind_placed(
+                &context,
+                id,
+                &seeds,
+                Extents::default(),
+                GeometryClass::Host,
+                PortMask::NONE,
+                &[],
+                pooled,
+            )
+            .unwrap();
+        let fired = plane.fire(&context, instance, Attach::Epilogue).unwrap();
+        assert_eq!(fired, Fired::Committed);
+        let instance = plane.instance_mut(instance).unwrap();
+        let mut takes = |chan, of: &dyn Fn(u32) -> f32| {
+            instance.take(chan).unwrap() == Some(bytes(rows * WIDTH, of))
+        };
+        assert!(takes(2, &|i| own(i) * i as f32), "{rows} rows, scaled");
+        assert!(takes(3, &|i| own(i) + i as f32), "{rows} rows, moved");
+    }
 }

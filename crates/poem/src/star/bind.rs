@@ -684,7 +684,8 @@ fn pad_mode(what: &str, mode: &str) -> anyhow::Result<poem_ir::PadMode> {
     match mode {
         "zero" => Ok(poem_ir::PadMode::Zero),
         "replicate" => Ok(poem_ir::PadMode::Replicate),
-        other => anyhow::bail!("a conv's {what} is zero or replicate, not {other}"),
+        "reflect" => Ok(poem_ir::PadMode::Reflect),
+        other => anyhow::bail!("a conv's {what} is zero, replicate or reflect, not {other}"),
     }
 }
 
@@ -703,18 +704,20 @@ fn axes(what: &str, v: Vec<u32>) -> anyhow::Result<[u32; 3]> {
 #[starlark_module]
 pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
     /// A conv of kernel `k`, `stride` and `pad` over 2 (h, w) or 3 (t, h, w)
-    /// axes; `pad_back` pads the far side otherwise, `causal` ("zero" or
-    /// "replicate") pads time on the near side only, as wide as the kernel;
-    /// `space_pad` ("zero" or "replicate") is what height and width read
-    /// past their edges.
+    /// axes; `pad_back` pads the far side otherwise. `time_pad` is what time
+    /// reads past its edges and on which: "zero", "replicate" or "reflect"
+    /// on both sides as `pad` and `pad_back` state, or "causal zero",
+    /// "causal replicate" or "causal reflect" on the near side only (as wide
+    /// as the kernel, or as `pad` states where it states one), reading past
+    /// frames alone. `space_pad` ("zero", "replicate" or "reflect") is what
+    /// height and width read past their edges.
     fn conv<'v>(
         #[starlark(require = pos)] k: Star<'v>,
         #[starlark(require = pos)] stride: Star<'v>,
         #[starlark(require = pos)] pad: Star<'v>,
         #[starlark(require = named, default = starlark::values::none::NoneOr::None)]
         pad_back: starlark::values::none::NoneOr<Star<'v>>,
-        #[starlark(require = named, default = starlark::values::none::NoneOr::None)]
-        causal: starlark::values::none::NoneOr<&str>,
+        #[starlark(require = named, default = "zero")] time_pad: &str,
         #[starlark(require = named, default = "zero")] space_pad: &str,
         #[starlark(require = named, default = 1)] dilation: u32,
         #[starlark(require = named, default = false)] depthwise: bool,
@@ -733,10 +736,10 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         if let Some(back) = pad_back.into_option() {
             conv = conv.pad_back(axes("pad_back", Vec::arg(Some(back))?)?);
         }
-        conv = match causal.into_option() {
-            None => conv,
-            Some(mode) if pad[0] > 0 => conv.causal_pad(pad[0], pad_mode("causal", mode)?),
-            Some(mode) => conv.causal(pad_mode("causal", mode)?),
+        conv = match time_pad.strip_prefix("causal ") {
+            Some(mode) if pad[0] > 0 => conv.causal_pad(pad[0], pad_mode("time_pad", mode)?),
+            Some(mode) => conv.causal(pad_mode("time_pad", mode)?),
+            None => conv.time_pad(pad_mode("time_pad", time_pad)?),
         };
         conv = conv.space_pad(pad_mode("space_pad", space_pad)?);
         // Spaced taps along time, the one axis a dilated conv here spreads.
@@ -815,18 +818,30 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
     /// code refuses none larger (`most` is for what that code refuses past):
     /// nothing refuses a clip past `n` by it; the deployment's seat does.
     /// `tile` and `multiple` as `most`'s (a lane past one fire's seat is
-    /// read in tiles, whatever its size).
+    /// read in tiles, whatever its size). With `of`, `n` is one run of a
+    /// clip of `of` voxels, which a lane reads a run a fire (a VAE's
+    /// decode of a clip in time runs): a deployment seats it what it seats
+    /// the clip, up to the run (a clip under one run, the clip).
     fn made_for(
         #[starlark(require = pos)] n: u32,
         #[starlark(require = named)] tile: Option<u32>,
         #[starlark(require = named)] multiple: Option<u32>,
+        #[starlark(require = named)] of: Option<u32>,
     ) -> anyhow::Result<Whole> {
         anyhow::ensure!(
             n > 0,
             "a lane's need is sized at a positive count of voxels, not 0"
         );
+        if let Some(of) = of {
+            anyhow::ensure!(of > 0, "a clip is a positive count of voxels, not 0");
+            anyhow::ensure!(
+                tile.is_none() && multiple.is_none(),
+                "a run of a clip (`of`) is read a run a fire: `made_for` takes `of` without \
+                 `tile` or `multiple`"
+            );
+        }
         Ok(Whole(Held::Rows(match (tile, multiple) {
-            (None, None) => poem_ir::RowCount::Sized(n),
+            (None, None) => poem_ir::RowCount::Sized { most: n, of },
             (Some(_), Some(_)) => anyhow::bail!(
                 "a lane read a tile a fire pads no tile to a multiple: `made_for` takes `tile` or \
                  `multiple`, not both"
@@ -881,7 +896,7 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
     /// A conv stated whole: kernel `k`, `stride`, `pad` before and
     /// `pad_back` after each (t, h, w) axis, `causal_t` reading only past
     /// frames, its time padded by `time_pad` and its height and width by
-    /// `space_pad` ("zero" or "replicate").
+    /// `space_pad` ("zero", "replicate" or "reflect").
     fn conv3d<'v>(
         #[starlark(require = named)] k: Star<'v>,
         #[starlark(require = named)] stride: Star<'v>,

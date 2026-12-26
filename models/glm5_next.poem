@@ -553,6 +553,10 @@ SIZES = {
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"v5p3_flash": "glm53_flash"}
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"top_p": 0.95}
+
 def config(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
@@ -560,7 +564,7 @@ def config(size = "v5p3_flash", layers = None, experts = None, vision = True, kv
     fields = {"experts": experts} if experts != None else {}
     if not vision:
         fields["vision"] = False
-    return sized("GLM-5.3-Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size), **fields)
+    return sized("GLM-5.3-Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), **fields)
 
 def model(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
     """GLM-5.3-Flash of the size `size` names (`SIZES`), `layers` deep and

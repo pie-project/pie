@@ -822,24 +822,18 @@ impl crate::run::Run<'_> {
             keys: seat.plane(keys_plane),
             u: seat.plane(u_plane),
         };
-        // Its kernel holds each lane's state in the work area; the planes
-        // land at the own rows, which the group's indptr keeps.
-        let work = seat.work();
-        for group in self.work_groups(seat, true)? {
-            ssm::gated_delta_product_committed(
-                self.ctx(),
-                self.rows_on(ext_qkv, group.ext_rows)?,
-                group.indptr,
-                &group.committed(self.rs_committed(seat, state)?),
-                self.rows_on(ext_gates, group.ext_rows)?,
-                &self.recurrent(state)?,
-                work,
-                dims,
-                self.rows_on(ext_y, group.ext_rows)?,
-                planes,
-                group.snapshots(self.rs_snapshots(state)?),
-            )?;
-        }
+        ssm::gated_delta_product_committed(
+            self.ctx(),
+            ext_qkv,
+            self.qo_indptr()?,
+            &self.rs_committed(seat, state)?,
+            ext_gates,
+            &self.recurrent(state)?,
+            dims,
+            ext_y,
+            planes,
+            self.rs_snapshots(state)?,
+        )?;
         self.rs_scatter(OP, seat, keys_plane, planes.keys)?;
         self.rs_scatter(OP, seat, u_plane, planes.u)?;
         self.rs_land(OP, seat, ext_y, y)

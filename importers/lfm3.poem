@@ -4,6 +4,7 @@
 # the table in both. Each weight is read under its canonical name, the path
 # of its field in the model's state.
 
+load("../models/lfm3.poem", "config")
 load("./lib/codec.poem", "read_expr", "read_tensor", "squeezed", "told")
 
 def read_trunk(b, s, trunk):
@@ -37,10 +38,17 @@ def read_trunk(b, s, trunk):
 def checkpoints(b, s, m):
     """Hugging Face's safetensors under `model.`, mlx_lm's under
     `language_model.model.`; the head tied to the table in both."""
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = {
+        "rope_parameters.full_attention.rope_theta": c.theta_full,
+        "rope_parameters.sliding_attention.rope_theta": c.theta_sliding,
+        "norm_eps": c.norm_eps,
+    }
     layout = lambda kind, trunk: checkpoint(
         kind,
         told = told,
+        states = states,
         recognizes = lambda ckpt: has(trunk + "embedding_norm.weight") and has(trunk + "layers.0.post_operator_norm.weight"),
         extra = lambda b, s: read_trunk(b, s, trunk),
     )

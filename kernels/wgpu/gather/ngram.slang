@@ -68,7 +68,7 @@ struct Params {
     uint row0;
 #endif
 };
-PIE_PARAMS(PIE_PARAMS_AT, Params, params);
+PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 PIE_POOL_READ(int, params.seg_words)
 PIE_POOL_WRITE(int, params.seg_words)
 PIE_POOL_VIEW(state, int, params.state_origin)
@@ -116,12 +116,12 @@ void hash_row(int window[MAX_NGRAM], uint row) {
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
     uint r = gid.x;
-    if (r >= uint(params.lanes)) {
+    if (r >= uint(PIE_FIRE(lanes))) {
         return;
     }
     int span = params.ngram - 1;
 #if defined(PIE_UPDATE)
-    uint slab = pie_piece_unit(params.row0 + r, 0u) * params.slot_stride;
+    uint slab = pie_piece_unit(PIE_FIRE(row0) + r, 0u) * params.slot_stride;
     int window[MAX_NGRAM] = { 0, 0, 0, 0 };
     int fresh = ids[r];
     window[0] = fresh;
@@ -135,10 +135,10 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
     state[slab + uint(span - 1)] = fresh + 1;
 #elif defined(PIE_COMMITTED)
-    uint lane = uint(params.lane0) + r;
+    uint lane = uint(PIE_FIRE(lane0)) + r;
     int begin = indptr[r];
     for (uint j = 0; j < r; j++) {
-        begin += replay[uint(params.lane0) + j];
+        begin += replay[uint(PIE_FIRE(lane0)) + j];
     }
     int replayed = replay[lane];
     int rows = (indptr[r + 1u] - indptr[r]) + replayed;
@@ -173,7 +173,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (rows <= 0) {
         return;
     }
-    uint slab = pie_piece_unit(params.row0 + uint(begin), 0u) * params.slot_stride;
+    uint slab = pie_piece_unit(PIE_FIRE(row0) + uint(begin), 0u) * params.slot_stride;
     for (int t = 0; t < rows; t++) {
         int window[MAX_NGRAM] = { 0, 0, 0, 0 };
         window[0] = ids[uint(begin + t)];

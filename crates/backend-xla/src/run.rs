@@ -687,13 +687,6 @@ impl<'c> Run<'c> {
             .copied()
     }
 
-    /// The fire's clip slot table cut to this window's clips.
-    pub(crate) fn clip_slots(&self) -> Option<Tensor> {
-        let voxel = self.window().voxel;
-        let slots = self.fire.clip_slots?;
-        Some(self.slice(slots, voxel.lane_offset, voxel.lanes))
-    }
-
     /// A fresh per-fire array of `rows × width` `dtype`, zeros until
     /// written: the scratch a GPU dispatch would carve from its arena.
     pub(crate) fn temp(&self, rows: u32, width: u32, dtype: Dtype) -> Tensor {
@@ -1095,10 +1088,7 @@ impl<'c> Run<'c> {
         else {
             return None;
         };
-        if !matches!(
-            handle.dtype,
-            Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k
-        ) {
+        if !matches!(handle.dtype, Dtype::U2g16k | Dtype::I3g16k) {
             return None;
         }
         Some(self.cut(id, handle))

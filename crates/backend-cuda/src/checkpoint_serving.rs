@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use checkpoint::contract::ModelContract;
-use checkpoint::file::serve::Artifact;
+use checkpoint::file::serve::{Artifact, FirstReads};
 use checkpoint::stream::Digesting;
 use poem_ir::Trace;
 use ztensor::DigestAlgorithm;
@@ -84,6 +84,15 @@ impl Serving {
     #[must_use]
     pub fn name(&self, id: u32) -> Option<&str> {
         self.names.get(id as usize)?.as_deref()
+    }
+
+    /// What checks the planes the load leaves in the file as they are copied
+    /// out of its mapping.
+    #[must_use]
+    pub fn first_reads(&self) -> FirstReads {
+        let mapped = self.artifact.source().store(ztensor::StoreId(0)).bytes();
+        let base = mapped.map_or(0, |bytes| bytes.as_ptr() as u64);
+        FirstReads::of(Arc::clone(&self.artifact), base)
     }
 
     pub fn verify_planes(&self, params: &[u32]) -> Result<(), String> {

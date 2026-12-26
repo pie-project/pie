@@ -86,6 +86,13 @@ pub fn told(message: &str) -> String {
     "the server failed while answering this request; its log holds why".to_string()
 }
 
+/// `message`, written to the log as well.
+fn logged(message: impl Into<String>) -> String {
+    let message = message.into();
+    eprintln!("{message}");
+    message
+}
+
 /// The code the runtime (`planner::error::CONTEXT_EXCEEDED`) and a
 /// prefill's guest (`inferlet::step::prompt_fits`) lead the refusal of a
 /// prompt past the context with.
@@ -148,6 +155,30 @@ impl ApiError {
             status,
             json!({"error": {"message": said, "type": kind, "param": null, "code": null}}),
         )
+    }
+
+    /// What no request to this deployment can be served, by how its server
+    /// is set up (the route's `args`, what its model states): a 501 in
+    /// OpenAI's server error shape, its reason the driver's own words, for
+    /// the client and the log alike (no host failure to cut).
+    pub fn openai_unservable(message: impl Into<String>) -> Self {
+        Self::new(
+            501,
+            json!({"error": {"message": logged(message), "type": "server_error", "param": null, "code": null}}),
+        )
+    }
+
+    /// [`ApiError::openai_unservable`] in Anthropic's shape: a 501 `api_error`.
+    pub fn anthropic_unservable(message: impl Into<String>) -> Self {
+        Self::new(
+            501,
+            json!({"type": "error", "error": {"type": "api_error", "message": logged(message)}}),
+        )
+    }
+
+    /// [`ApiError::openai_unservable`] in Gemini's shape: a 501 `UNIMPLEMENTED`.
+    pub fn gemini_unservable(message: impl Into<String>) -> Self {
+        Self::gemini(501, "UNIMPLEMENTED", logged(message))
     }
 
     /// A 400 in Anthropic's error shape.
@@ -233,6 +264,33 @@ pub fn reply(body: &str) -> inferlet::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal by how the server is set up is a 501 on every API's
+    /// shape, its reason the client's to read whole.
+    #[test]
+    fn a_refusal_by_the_server_s_setup_is_a_501_with_its_reason() {
+        let why = "this model's tokenizer gives no token the role `eos`: state `args.stop`";
+        for refused in [
+            ApiError::openai_unservable(why),
+            ApiError::anthropic_unservable(why),
+            ApiError::gemini_unservable(why),
+        ] {
+            assert_eq!(refused.status, 501);
+            assert_eq!(refused.message(), why);
+        }
+        assert_eq!(
+            ApiError::openai_unservable(why).body["error"]["type"],
+            "server_error"
+        );
+        assert_eq!(
+            ApiError::anthropic_unservable(why).body["error"]["type"],
+            "api_error"
+        );
+        assert_eq!(
+            ApiError::gemini_unservable(why).body["error"]["status"],
+            "UNIMPLEMENTED"
+        );
+    }
 
     #[test]
     fn a_full_state_pool_is_a_503_and_anything_else_a_500() {

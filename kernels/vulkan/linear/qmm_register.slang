@@ -34,7 +34,7 @@ struct Params {
     int n;
     int m;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 // Workgroup memory is what Adreno pays for most, so both tiles stay packed
 // there: activations as their bf16 bits (four rows of one k in a uint2),
@@ -51,7 +51,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint col0 = group.x * uint(PIE_BN);
     uint k = uint(params.k);
     uint n = uint(params.n);
-    uint m = uint(params.m);
+    uint m = uint(PIE_FIRE(m));
     uint cpw = uint(PIE_CODES_PER_WORD);
     uint wpr = k * uint(PIE_BITS) / 32u;
     uint gpr = k / uint(PIE_GROUP);

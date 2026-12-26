@@ -426,12 +426,13 @@ impl Weight {
         match self.dtype {
             Dtype::U4g64
             | Dtype::U8g64
+            | Dtype::U8g32
             | Dtype::U4g32
             | Dtype::U2g32
             | Dtype::U2g64
             | Dtype::U2g128 => {
                 let group = match self.dtype {
-                    Dtype::U4g32 | Dtype::U2g32 => 32,
+                    Dtype::U8g32 | Dtype::U4g32 | Dtype::U2g32 => 32,
                     Dtype::U4g64 | Dtype::U8g64 | Dtype::U2g64 => 64,
                     Dtype::U2g128 => 128,
                     other => unreachable!("`{other:?}` is not an affine row this arm claims"),
@@ -976,6 +977,7 @@ pub fn compute_dtype(dtype: Dtype) -> Option<Dtype> {
         | Dtype::Nvfp4
         | Dtype::U4g64
         | Dtype::U8g64
+        | Dtype::U8g32
         | Dtype::U4g32
         | Dtype::I4g32
         | Dtype::I8g32

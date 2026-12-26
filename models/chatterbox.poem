@@ -16,7 +16,7 @@ load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "swiglu")
 load("./lib/audio_schedules.poem", "cosine_times")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH")
 load("./lib/sizes.poem", "sized")
-load("./lib/vocoder.poem", "conv_transpose1d", "harmonic_merge", "istft_head")
+load("./lib/vocoder.poem", "conv1d", "conv_transpose1d", "harmonic_merge", "istft_head")
 
 # Chatterbox's tokenizer: BPE over characters, split at word and punctuation
 # runs, each space of the text the token `[SPACE]`. The file wraps no text,
@@ -78,11 +78,6 @@ def voxel_attention(q, k, v, grid, n_heads, hd):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     q, k, v = split_heads(q, n_heads, hd), split_heads(k, n_heads, hd), split_heads(v, n_heads, hd)
     return ops.gather.concat_cols([ops.attn.voxel(q[h], k[h], v[h], grid, sm_scale) for h in range(n_heads)])
-
-def conv1d(k, front, back, dilation = 1):
-    """A conv over time of `k` taps, `front` and `back` frames of zeros
-    around it."""
-    return conv([k, 1, 1], [1, 1, 1], [front, 0, 0], pad_back = [back, 0, 0], dilation = dilation)
 
 # The voice: what a release's `conds.pt` holds, read out by index. T3's
 # prompt tokens, speaker embedding and exaggeration; S3Gen's prompt tokens,

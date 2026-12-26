@@ -171,7 +171,13 @@ pub fn state_seats(inputs: &mut [poem_ir::GuestInput], seats: &[(u32, u64)]) {
         let seated = match input.rows {
             Some(RowCount::Most(most)) => RowCount::Most(most.min(lane)),
             // What refuses nothing by its statement serves what is seated.
-            Some(RowCount::Sized(_) | RowCount::Unbounded) => RowCount::Most(lane),
+            Some(RowCount::Sized { of: None, .. } | RowCount::Unbounded) => RowCount::Most(lane),
+            // (one run of a clip read in runs: a run a pass, of what is
+            // seated)
+            Some(RowCount::Sized { most, of }) => RowCount::Sized {
+                most: most.min(lane),
+                of,
+            },
             Some(RowCount::Tiled { most, tile }) => RowCount::Tiled {
                 most: most.min(lane),
                 tile,
@@ -347,23 +353,35 @@ mod tests {
             rows: Some(rows),
             lanes,
             name: String::new(),
+            default: None,
             grid: None,
         };
         let tiled = |most| RowCount::Tiled { most, tile: 300 };
+        let run = |most| RowCount::Sized {
+            most,
+            of: Some(9000),
+        };
         let mut inputs = [
             stated(RowCount::Most(100), None),
             stated(RowCount::Most(5000), Some(2)),
             stated(tiled(5000), None),
             stated(RowCount::Unbounded, None),
-            stated(RowCount::Sized(100), None),
+            stated(
+                RowCount::Sized {
+                    most: 100,
+                    of: None,
+                },
+                None,
+            ),
             stated(RowCount::Exact(7), None),
+            stated(run(2000), None),
         ];
         // The pass no fire cuts: two lanes of the one input stating them.
         assert_eq!(uncut_pass(&inputs), 10_000);
         inputs[4].lanes = Some(2);
         assert_eq!(uncut_pass(&inputs), 10_200);
         inputs[4].lanes = None;
-        state_seats(&mut inputs, &[0, 1, 2, 3, 4, 5].map(|id| (id, 1000)));
+        state_seats(&mut inputs, &[0, 1, 2, 3, 4, 5, 6].map(|id| (id, 1000)));
         assert_eq!(
             inputs.map(|input| input.rows.unwrap()),
             [
@@ -373,6 +391,7 @@ mod tests {
                 RowCount::Most(1000),
                 RowCount::Most(1000),
                 RowCount::Exact(7),
+                run(1000),
             ]
         );
     }

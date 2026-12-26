@@ -217,8 +217,6 @@ pub struct EngineConfig {
     /// The engine serves windowed layers as ring + buffer
     /// (`Capabilities::windowed_state`, CONTRACT-BC 19, 21).
     pub windowed_state: bool,
-    /// The disk tier is kept for the next run (`disk_kv_persistent`).
-    pub disk_kept: Option<KeptDisk>,
     pub has_attn_page_mask: bool,
     /// [`::engine::Capabilities::pages_per_lane`].
     pub pages_per_lane: bool,
@@ -340,14 +338,6 @@ fn frames_in_flight(engines: &[EngineConfig]) -> Result<u32> {
     Ok(first)
 }
 
-/// A disk tier kept across runs: where its journal is, and whether the
-/// engine found its slot files as the last run left them.
-#[derive(Debug, Clone)]
-pub struct KeptDisk {
-    pub journal: PathBuf,
-    pub kept: bool,
-}
-
 #[derive(Debug, Clone)]
 pub struct SchedulerConfig {
     pub frame_size: u32,
@@ -407,7 +397,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     if !config.skip_tracing {
         init_tracing(config.log_dir.as_deref(), config.verbose, &config.telemetry)?;
     }
-    crate::inferlet::host::forward::set_prefix_caching(config.runtime.prefix_caching);
+    crate::policy::share::set_prefix_caching(config.runtime.prefix_caching);
     let max_upload_bytes = config.runtime.max_upload_mb.saturating_mul(1024 * 1024);
     server::init(
         max_upload_bytes,
@@ -746,8 +736,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             )
         })
         .collect();
-    let arena_disk_kept: Vec<Option<KeptDisk>> =
-        engine_configs.iter().map(|d| d.disk_kept.clone()).collect();
     // Each engine's pools as chunks: the shared pool it states.
     let arena_stores = engine_configs
         .iter()
@@ -977,8 +965,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                     .act_chunks
                     .first()
                     .map_or(u32::MAX, |&(tokens, _)| tokens);
-                let tracker =
-                    std::sync::Arc::new(crate::store::vm::VmTracker::new(initial_max_tokens));
+                let tracker = std::sync::Arc::new(
+                    crate::store::vm::VmTracker::new(initial_max_tokens).over(&d.chunks),
+                );
                 let t_ev = std::sync::Arc::clone(&tracker);
                 d.engine_backend
                     .on_evicted(std::sync::Arc::new(move |kind, pages| {
@@ -1053,17 +1042,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     crate::policy::pressure::install_meter(Some(std::sync::Arc::new(
         crate::store::chunks::SlotMeter,
     )));
-    for (d, kept) in arena_disk_kept.iter().enumerate() {
-        let Some(kept) = kept else { continue };
-        let stores = crate::store::registry::get(arena_model_idx, d);
-        let taken = crate::store::registry::with_kv_lock(&stores.kv, "keep-disk", |kv| {
-            kv.keep_disk(&kept.journal, kept.kept)
-        });
-        if let Err(error) = taken {
-            tracing::warn!(%error, journal = %kept.journal.display(), "disk kv tier not kept");
-        }
-    }
-
     // A planner for each engine: each holds its own kv pages, and a process
     // runs on one of them.
     for engine in 0..engines.len().max(1) {
@@ -1973,6 +1951,7 @@ mod tests {
             embeds: false,
             wide: false,
             voxel_rows: None,
+            positions: None,
             whole: None,
             outputs: outputs
                 .iter()

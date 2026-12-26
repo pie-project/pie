@@ -2071,7 +2071,7 @@
         }
       }
     },
-    "chatml/qwen3_next": {
+    "chatml/qwen3_thinking": {
       "bos": {
         "role": "bos"
       },
@@ -2091,7 +2091,7 @@
                 {
                   "slot": "system",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2104,7 +2104,7 @@
                 {
                   "slot": "user",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2112,7 +2112,7 @@
               ],
               [
                 {
-                  "control": "<|im_start|>assistant\n"
+                  "control": "<|im_start|>assistant\n<think>\n"
                 }
               ]
             ]
@@ -2126,7 +2126,7 @@
                 {
                   "slot": "system",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2139,7 +2139,7 @@
                 {
                   "slot": "user",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2147,45 +2147,13 @@
               ],
               [
                 {
-                  "control": "<|im_start|>assistant\n"
+                  "control": "<|im_start|>assistant\n<think>\n"
                 }
               ]
             ]
           },
           "no_thinking": {
-            "runs": [
-              [
-                {
-                  "control": "<|im_start|>system\n"
-                },
-                {
-                  "slot": "system",
-                  "mark": "data",
-                  "trim": "both"
-                },
-                {
-                  "control": "<|im_end|>\n"
-                }
-              ],
-              [
-                {
-                  "control": "<|im_start|>user\n"
-                },
-                {
-                  "slot": "user",
-                  "mark": "data",
-                  "trim": "both"
-                },
-                {
-                  "control": "<|im_end|>\n"
-                }
-              ],
-              [
-                {
-                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                }
-              ]
-            ]
+            "refused": "Disabling thinking is not supported."
           }
         },
         "user": {
@@ -2198,7 +2166,7 @@
                 {
                   "slot": "user",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2206,7 +2174,7 @@
               ],
               [
                 {
-                  "control": "<|im_start|>assistant\n"
+                  "control": "<|im_start|>assistant\n<think>\n"
                 }
               ]
             ]
@@ -2220,7 +2188,7 @@
                 {
                   "slot": "user",
                   "mark": "data",
-                  "trim": "both"
+                  "trim": "none"
                 },
                 {
                   "control": "<|im_end|>\n"
@@ -2228,32 +2196,13 @@
               ],
               [
                 {
-                  "control": "<|im_start|>assistant\n"
+                  "control": "<|im_start|>assistant\n<think>\n"
                 }
               ]
             ]
           },
           "no_thinking": {
-            "runs": [
-              [
-                {
-                  "control": "<|im_start|>user\n"
-                },
-                {
-                  "slot": "user",
-                  "mark": "data",
-                  "trim": "both"
-                },
-                {
-                  "control": "<|im_end|>\n"
-                }
-              ],
-              [
-                {
-                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                }
-              ]
-            ]
+            "refused": "Disabling thinking is not supported."
           }
         }
       }
@@ -2445,6 +2394,278 @@
         }
       }
     },
+    "chatml/qwen3_vl_thinking": {
+      "bos": {
+        "role": "bos"
+      },
+      "stops": [
+        "<|im_end|>",
+        "<|endoftext|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "refused": "Disabling thinking is not supported."
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "refused": "Disabling thinking is not supported."
+          }
+        }
+      }
+    },
+    "chatml/qwq": {
+      "bos": {
+        "role": "bos"
+      },
+      "stops": [
+        "<|im_end|>",
+        "<|endoftext|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "refused": "Disabling thinking is not supported."
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "refused": "Disabling thinking is not supported."
+          }
+        }
+      }
+    },
     "deepseek/r1": {
       "bos": {
         "literal": "<｜begin▁of▁sentence｜>"
@@ -2617,6 +2838,155 @@
               [
                 {
                   "control": "\n"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
+    "deepseek/r1_0528": {
+      "bos": {
+        "literal": "<｜begin▁of▁sentence｜>"
+      },
+      "stops": [
+        "<｜end▁of▁sentence｜>"
+      ],
+      "optional_stops": [
+        "<|EOT|>"
+      ],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜>"
+                },
+                {
+                  "slot": "system",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜User｜>"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜>"
+                },
+                {
+                  "slot": "system",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜User｜>"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜>"
+                },
+                {
+                  "slot": "system",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜User｜>"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜>"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜User｜>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜User｜>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜User｜>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜>"
                 }
               ]
             ]
@@ -7621,6 +7991,193 @@
         }
       }
     },
+    "llama/llama3": {
+      "bos": {
+        "literal": "<|begin_of_text|>"
+      },
+      "stops": [
+        "<|eot_id|>",
+        "<|end_of_text|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|eot_id|>"
+                }
+              ],
+              [
+                {
+                  "control": "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "llama/llama31": {
       "bos": {
         "literal": "<|begin_of_text|>"
@@ -9767,6 +10324,206 @@
         }
       }
     },
+    "nemotron/cascade3": {
+      "bos": null,
+      "stops": [
+        "<|im_end|>",
+        "</s>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think></think>"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think></think>"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "turns/falcon": {
       "bos": {
         "role": "bos"
@@ -10051,55 +10808,13 @@
       "prompts": {
         "system": {
           "default": {
-            "runs": [
-              [
-                {
-                  "control": "<|endoftext|>"
-                },
-                {
-                  "slot": "user",
-                  "mark": "data",
-                  "trim": "none"
-                },
-                {
-                  "control": "<|md_reserved_2|>"
-                }
-              ]
-            ]
+            "refused": "this model's template writes no system message"
           },
           "thinking": {
-            "runs": [
-              [
-                {
-                  "control": "<|endoftext|>"
-                },
-                {
-                  "slot": "user",
-                  "mark": "data",
-                  "trim": "none"
-                },
-                {
-                  "control": "<|md_reserved_2|>"
-                }
-              ]
-            ]
+            "refused": "this model's template writes no system message"
           },
           "no_thinking": {
-            "runs": [
-              [
-                {
-                  "control": "<|endoftext|>"
-                },
-                {
-                  "slot": "user",
-                  "mark": "data",
-                  "trim": "none"
-                },
-                {
-                  "control": "<|md_reserved_2|>"
-                }
-              ]
-            ]
+            "refused": "this model's template writes no system message"
           }
         },
         "user": {
@@ -10582,6 +11297,210 @@
         }
       }
     },
+    "turns/phi4_mini_reasoning": {
+      "bos": {
+        "role": "bos"
+      },
+      "stops": [
+        "<|end|>",
+        "<|endoftext|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft. "
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|user|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|assistant|>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft. "
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|user|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|assistant|>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft. "
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|user|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|assistant|>"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.<|end|><|user|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|assistant|>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.<|end|><|user|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|assistant|>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.<|end|><|user|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|end|><|assistant|>"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
+    "turns/phi4_reasoning": {
+      "bos": {
+        "role": "bos"
+      },
+      "stops": [
+        "<|im_end|>",
+        "<|endoftext|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "refused": "this model's template writes no system message"
+          },
+          "thinking": {
+            "refused": "this model's template writes no system message"
+          },
+          "no_thinking": {
+            "refused": "this model thinks whatever a request asks"
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system<|im_sep|>You are Phi, a language model trained by Microsoft to help users. Your role as an assistant involves thoroughly exploring questions through a systematic thinking process before providing the final precise and accurate solutions. This requires engaging in a comprehensive cycle of analysis, summarizing, exploration, reassessment, reflection, backtracing, and iteration to develop well-considered thinking process. Please structure your response into two main sections: Thought and Solution using the specified format: <think> {Thought section} </think> {Solution section}. In the Thought section, detail your reasoning process in steps. Each step should include detailed considerations such as analysing questions, summarizing relevant findings, brainstorming new ideas, verifying the accuracy of the current steps, refining any errors, and revisiting previous steps. In the Solution section, based on various attempts, explorations, and reflections from the Thought section, systematically present the final solution that you deem correct. The Solution section should be logical, accurate, and concise and detail necessary steps needed to reach the conclusion. Now, try to solve the following question through the above guidelines:<|im_end|><|im_start|>user<|im_sep|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|><|im_start|>assistant<|im_sep|>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system<|im_sep|>You are Phi, a language model trained by Microsoft to help users. Your role as an assistant involves thoroughly exploring questions through a systematic thinking process before providing the final precise and accurate solutions. This requires engaging in a comprehensive cycle of analysis, summarizing, exploration, reassessment, reflection, backtracing, and iteration to develop well-considered thinking process. Please structure your response into two main sections: Thought and Solution using the specified format: <think> {Thought section} </think> {Solution section}. In the Thought section, detail your reasoning process in steps. Each step should include detailed considerations such as analysing questions, summarizing relevant findings, brainstorming new ideas, verifying the accuracy of the current steps, refining any errors, and revisiting previous steps. In the Solution section, based on various attempts, explorations, and reflections from the Thought section, systematically present the final solution that you deem correct. The Solution section should be logical, accurate, and concise and detail necessary steps needed to reach the conclusion. Now, try to solve the following question through the above guidelines:<|im_end|><|im_start|>user<|im_sep|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|im_end|><|im_start|>assistant<|im_sep|>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "refused": "this model thinks whatever a request asks"
+          }
+        }
+      }
+    },
     "turns/unlimited_ocr": {
       "bos": {
         "role": "bos"
@@ -10593,46 +11512,13 @@
       "prompts": {
         "system": {
           "default": {
-            "runs": [
-              [
-                {
-                  "control": "<｜begin▁of▁sentence｜>"
-                },
-                {
-                  "slot": "user",
-                  "mark": "data",
-                  "trim": "none"
-                }
-              ]
-            ]
+            "refused": "this model's template writes no system message"
           },
           "thinking": {
-            "runs": [
-              [
-                {
-                  "control": "<｜begin▁of▁sentence｜>"
-                },
-                {
-                  "slot": "user",
-                  "mark": "data",
-                  "trim": "none"
-                }
-              ]
-            ]
+            "refused": "this model's template writes no system message"
           },
           "no_thinking": {
-            "runs": [
-              [
-                {
-                  "control": "<｜begin▁of▁sentence｜>"
-                },
-                {
-                  "slot": "user",
-                  "mark": "data",
-                  "trim": "none"
-                }
-              ]
-            ]
+            "refused": "this model's template writes no system message"
           }
         },
         "user": {

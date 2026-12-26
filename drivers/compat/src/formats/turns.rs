@@ -2,9 +2,12 @@
 //! `{}` where the message goes. The patterns are the model's `format`'s, or
 //! the route's `args` over them; a route that states none, for a model that
 //! states no format, has no chat template and serves completions alone.
+//! Where neither states a `stop`, a text ends on the token the model's
+//! tokenizer gives the role `eos`.
 //!
-//! Where an output's thinking or tool calls would be read, there is
-//! nothing: these templates write neither.
+//! Where an output's tool calls would be read, there is nothing: these
+//! templates write none. A model that opens a thinking block itself states
+//! so (`thinks`), and the block is read apart from its answer.
 
 use crate::args::{Args, one_of};
 use crate::vision::Vision;
@@ -39,6 +42,10 @@ impl Pattern {
 pub struct Chat {
     /// What opens the conversation, ahead of its first message.
     pub open: String,
+    /// What closes that opening where the system messages are written inside
+    /// it, all of them, wherever they stand in the conversation; `None`
+    /// writes each where it stands.
+    pub close: Option<String>,
     /// `None` refuses a system message.
     pub system: Option<Pattern>,
     pub user: Pattern,
@@ -63,11 +70,20 @@ pub struct Chat {
 pub struct Template {
     /// `None` for a model with no chat template.
     pub chat: Option<Chat>,
-    /// The literals of the tokens that end the model's turn.
-    pub stops: Vec<String>,
+    /// The literal of the token that ends the model's turn, where the
+    /// format or `args` state one; else the tokenizer's `eos` ends it.
+    pub stop: Option<String>,
+    /// The literal of a token that ends it besides.
+    pub end: Option<String>,
     /// How the release reads a picture; `None` refuses one.
     pub vision: Option<Vision>,
+    /// The model answers inside a `<think>` block of its own first, whatever
+    /// a request asks: one that asks not to is refused.
+    pub thinks: bool,
 }
+
+/// What Phi-4-reasoning's template opens every chat on, word for word.
+const PHI4_REASONING: &str = "<|im_start|>system<|im_sep|>You are Phi, a language model trained by Microsoft to help users. Your role as an assistant involves thoroughly exploring questions through a systematic thinking process before providing the final precise and accurate solutions. This requires engaging in a comprehensive cycle of analysis, summarizing, exploration, reassessment, reflection, backtracing, and iteration to develop well-considered thinking process. Please structure your response into two main sections: Thought and Solution using the specified format: <think> {Thought section} </think> {Solution section}. In the Thought section, detail your reasoning process in steps. Each step should include detailed considerations such as analysing questions, summarizing relevant findings, brainstorming new ideas, verifying the accuracy of the current steps, refining any errors, and revisiting previous steps. In the Solution section, based on various attempts, explorations, and reflections from the Thought section, systematically present the final solution that you deem correct. The Solution section should be logical, accurate, and concise and detail necessary steps needed to reach the conclusion. Now, try to solve the following question through the above guidelines:<|im_end|>";
 
 /// A release's knobs, and how it reads a picture.
 #[derive(Clone, Copy)]
@@ -99,6 +115,37 @@ const FORMATS: &[Named] = &[
                 "cue": "<|im_start|>assistant<|im_sep|>",
                 "stop": "<|im_end|>",
                 "end": "<|endoftext|>",
+            })
+        }),
+    ),
+    // The template writes every system message behind its own, in one turn.
+    (
+        "phi4_mini_reasoning",
+        plain(|| {
+            json!({
+                "open": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.",
+                "system": " {}",
+                "close": "<|end|>",
+                "user": "<|user|>{}<|end|>",
+                "assistant": "<|assistant|>{}<|end|>",
+                "cue": "<|assistant|>",
+                "stop": "<|end|>",
+                "end": "<|endoftext|>",
+            })
+        }),
+    ),
+    // The template drops a system message for its own.
+    (
+        "phi4_reasoning",
+        plain(|| {
+            json!({
+                "open": PHI4_REASONING,
+                "user": "<|im_start|>user<|im_sep|>{}<|im_end|>",
+                "assistant": "<|im_start|>assistant<|im_sep|>{}<|im_end|>",
+                "cue": "<|im_start|>assistant<|im_sep|>",
+                "stop": "<|im_end|>",
+                "end": "<|endoftext|>",
+                "thinks": true,
             })
         }),
     ),
@@ -218,7 +265,7 @@ impl Template {
             Some(Value::String(text)) => Ok(Some(text)),
             Some(value) => Err(format!("`args.{key}` is a string, not {value}")),
         };
-        let (open, cue) = (text("open")?, text("cue")?);
+        let (open, close, cue) = (text("open")?, text("close")?, text("cue")?);
         let (stop, end) = (text("stop")?, text("end")?);
         let mut pattern = |key| text(key)?.map(|text| Pattern::of(key, &text)).transpose();
         let (system, user) = (pattern("system")?, pattern("user")?);
@@ -229,6 +276,7 @@ impl Template {
             Some(value) => Err(format!("`args.{key}` is a boolean, not {value}")),
         };
         let (strip, squeeze) = (flag("strip")?, flag("squeeze")?);
+        let thinks = flag("thinks")?.unwrap_or(false);
         let pictures = match knob("pictures") {
             None => None,
             Some(value) if value == "first" => Some(true),
@@ -248,17 +296,10 @@ impl Template {
             }
         };
         args.finish()?;
-        let stop = stop.ok_or_else(|| {
-            format!(
-                "the turns driver serves a model whose meta states its `format`, {}, or for \
-                 one with no chat template a route whose `args.stop` is the token that ends \
-                 its text",
-                one_of(FORMATS)
-            )
-        })?;
         let chat = match (user, assistant, cue) {
             (Some(user), Some(assistant), Some(cue)) => Some(Chat {
                 open: open.unwrap_or_default(),
+                close,
                 system,
                 user,
                 assistant,
@@ -270,6 +311,7 @@ impl Template {
             }),
             (None, None, None)
                 if open.is_none()
+                    && close.is_none()
                     && system.is_none()
                     && strip.is_none()
                     && squeeze.is_none()
@@ -289,21 +331,38 @@ impl Template {
         };
         Ok(Self {
             chat,
-            stops: std::iter::once(stop).chain(end).collect(),
+            stop,
+            end,
             vision,
+            thinks,
         })
     }
 
-    /// The stops' ids, by `id`.
-    pub fn stop_ids(&self, id: impl Fn(&str) -> Option<u32>) -> Result<Vec<u32>, String> {
-        self.stops
-            .iter()
-            .map(|literal| {
-                id(literal).ok_or_else(|| {
-                    format!("this tokenizer has no `{literal}`, which `args` names a stop")
-                })
+    /// The stops' ids, each literal's by `id`: the stated `stop`, else
+    /// what `eos` reads (the token the tokenizer gives the role `eos`), then
+    /// `end`.
+    pub fn stop_ids(
+        &self,
+        id: impl Fn(&str) -> Option<u32>,
+        eos: impl FnOnce() -> Result<u32, String>,
+    ) -> Result<Vec<u32>, String> {
+        let named = |literal: &String| {
+            id(literal).ok_or_else(|| {
+                format!("this tokenizer has no `{literal}`, which `args` names a stop")
             })
-            .collect()
+        };
+        let stop = match &self.stop {
+            Some(literal) => named(literal)?,
+            None => eos().map_err(|why| {
+                format!(
+                    "{why}: the turns driver ends a text there where neither the model's \
+                     `format` ({}) nor the route's `args.stop` names the token that ends it",
+                    one_of(FORMATS)
+                )
+            })?,
+        };
+        let end = self.end.iter().map(named);
+        std::iter::once(Ok(stop)).chain(end).collect()
     }
 
     /// Why this template cannot hold `req`, where it cannot.
@@ -318,6 +377,9 @@ impl Template {
         }
         if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
             return None;
+        }
+        if self.thinks && req.asks_not_to_think() {
+            return Some("this model thinks whatever a request asks".into());
         }
         let Some(chat) = &self.chat else {
             return Some(
@@ -356,7 +418,20 @@ impl Chat {
                 pieces.control(open);
             }
         };
+        if let Some(close) = &self.close {
+            open(&mut pieces, &mut opening);
+            for m in req.messages.iter().filter(|m| m.role == Role::System) {
+                if let Some(pattern) = &self.system {
+                    pieces.control(&pattern.before).data(&text(m));
+                    pieces.control(&pattern.after);
+                }
+            }
+            pieces.control(close);
+        }
         for m in &req.messages {
+            if self.close.is_some() && m.role == Role::System {
+                continue;
+            }
             let (pattern, squeeze) = match m.role {
                 Role::System => (self.system.as_ref(), false),
                 Role::User => (Some(&self.user), self.squeeze),
@@ -402,7 +477,7 @@ fn text(m: &Message) -> String {
         .iter()
         .filter_map(|part| match part {
             Part::Text(text) => Some(text.as_str()),
-            Part::Image(_) => None,
+            Part::Image(_) | Part::Audio(_) => None,
         })
         .collect()
 }
@@ -473,6 +548,32 @@ mod tests {
         );
     }
 
+    /// Phi-4-mini-reasoning's template writes every system message, wherever
+    /// it stands, behind its own, in the one turn it opens on.
+    #[test]
+    fn a_system_message_is_written_inside_the_opening_that_takes_it() {
+        let t = Template::stated(&json!({"format": "phi4_mini_reasoning"}), &json!({})).unwrap();
+        let written = |messages: &[(Role, &str)]| {
+            let req = request(messages);
+            assert_eq!(t.refuses(&req), None);
+            let chat = t.chat.as_ref().unwrap();
+            chat.write(&req, |_, _, _| Ok(())).unwrap().text()
+        };
+        let own = "<|system|>Your name is Phi, an AI math expert developed by Microsoft.";
+        assert_eq!(
+            written(&[(Role::User, "a")]),
+            format!("{own}<|end|><|user|>a<|end|><|assistant|>")
+        );
+        assert_eq!(
+            written(&[
+                (Role::System, "B."),
+                (Role::User, "a"),
+                (Role::System, "C.")
+            ]),
+            format!("{own} B. C.<|end|><|user|>a<|end|><|assistant|>")
+        );
+    }
+
     /// Granite-Docling's task prompt is its tokens, the user's text around
     /// it the user's.
     #[test]
@@ -527,7 +628,6 @@ mod tests {
     #[test]
     fn args_are_refused_by_name() {
         let refused = |args: Value| Template::stated(&plain(), &args).unwrap_err();
-        assert!(refused(json!({})).contains("args.stop"));
         assert!(refused(json!({"stop": "s", "bos": "x"})).contains("`bos`"));
         assert!(refused(json!({"stop": "s", "strip": "x"})).contains("args.strip"));
         assert!(refused(json!({"stop": "s", "strip": true})).contains("all three"));
@@ -539,8 +639,27 @@ mod tests {
         assert!(refused(json!({"format": "falcon"})).contains("stated by its meta"));
         assert!(refused(json!([1])).contains("table"));
         let t = Template::stated(&plain(), &json!({"stop": "a", "end": "b"})).unwrap();
-        assert_eq!(t.stop_ids(|s| (s == "a").then_some(1)), {
+        assert_eq!(t.stop_ids(|s| (s == "a").then_some(1), || Ok(2)), {
             Err("this tokenizer has no `b`, which `args` names a stop".into())
         });
+    }
+
+    /// A base model's text ends on its tokenizer's `eos` where nothing
+    /// states a `stop`, and on the route's `stop` over it where one does;
+    /// a tokenizer that gives `eos` no token is refused by that role.
+    #[test]
+    fn an_unstated_stop_is_the_tokenizer_s_eos() {
+        let ids = |s: &str| (s == "</s>").then_some(2);
+        let t = Template::stated(&plain(), &json!({})).unwrap();
+        assert_eq!(t.chat, None);
+        assert_eq!(t.stop_ids(ids, || Ok(2)), Ok(vec![2]));
+        let none = || Err("this model's tokenizer gives no token the role `eos`".to_string());
+        let why = t.stop_ids(ids, none).unwrap_err();
+        assert!(
+            why.contains("role `eos`") && why.contains("args.stop"),
+            "{why}"
+        );
+        let t = Template::stated(&plain(), &json!({"stop": "</s>"})).unwrap();
+        assert_eq!(t.stop_ids(ids, || Ok(7)), Ok(vec![2]));
     }
 }

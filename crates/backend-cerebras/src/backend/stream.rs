@@ -826,6 +826,7 @@ impl CerebrasEngine {
                 max_page_refs: paging.pages_per_slot,
                 max_context: paging.admits(budgets.max_context),
                 prefill_rows: 0,
+                beside_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: max_tokens,
                 max_plane_readouts: 0,

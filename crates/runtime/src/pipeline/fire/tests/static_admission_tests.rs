@@ -69,6 +69,7 @@ fn two_passes_putting_one_ring_get_distinct_cells_in_dispatch_order() {
         max_page_refs: 64,
         max_context: 0,
         prefill_rows: 0,
+        beside_rows: 0,
         prefill_lanes: 0,
         max_readouts: 0,
         readout_store: 0,
@@ -197,6 +198,7 @@ fn a_pass_of_voxels_past_its_class_is_refused_as_never_fitting() {
             outputs: Vec::new(),
             patch: None,
             voxel_rows: Some(1000),
+            positions: None,
             whole: None,
         }],
     };
@@ -231,4 +233,95 @@ fn a_pass_of_voxels_past_its_class_is_refused_as_never_fitting() {
             .starts_with("[never_fits] pipeline: pass carries 1200 voxel rows, exceeding the 1000"),
         "{together}"
     );
+}
+
+/// A lane past the learned position table its class reads is refused with the
+/// table's length, though the engine's context would hold it: Whisper's
+/// decoder reads 448 rows beside a memory of 1500, which reads none.
+#[test]
+fn a_lane_past_its_position_table_is_refused_by_its_length() {
+    let class = |word: u64, positions: Option<u32>| poem_ir::LaneClass {
+        words: vec![word],
+        reads_kv: true,
+        reads_state: false,
+        embeds: true,
+        wide: false,
+        outputs: Vec::new(),
+        patch: None,
+        voxel_rows: None,
+        positions,
+        whole: None,
+    };
+    let classes = poem_ir::LaneClasses {
+        mask: 0xff,
+        classes: vec![class(1, Some(448)), class(2, None)],
+    };
+    let pass = |word: u64, held: u32, rows: usize, positions: Vec<u32>| {
+        let mut lane = crate::engine::fire::lane_of(0, vec![0; rows], held, Vec::new());
+        lane.lane.word = word;
+        lane.lane.positions = positions;
+        let req = crate::engine::FireRequest {
+            lanes: vec![lane],
+            ..crate::engine::FireRequest::default()
+        };
+        admit_pass_positions(&req, &classes, |at| req.lanes[at].kv.held)
+    };
+    assert_eq!(pass(2, 0, 1500, Vec::new()), Ok(()));
+    assert_eq!(pass(1, 0, 448, Vec::new()), Ok(()));
+    assert_eq!(pass(1, 447, 1, Vec::new()), Ok(()));
+    for past in [
+        pass(1, 0, 449, Vec::new()),
+        pass(1, 448, 1, Vec::new()),
+        pass(1, 0, 1, vec![448]),
+    ] {
+        assert_eq!(
+            past.unwrap_err(),
+            "[context_length_exceeded] pipeline: lane 0 would hold 449 tokens, past the 448 its \
+             model has positions for; send fewer tokens"
+        );
+    }
+}
+
+/// A lane is held to the table its own reading looks up, in a program with
+/// lanes that read none: FLUX's CLIP holds 77 beside a T5 prompt of 512,
+/// Kokoro's PLBERT 512 beside its text convolutions, whatever context its
+/// operator states.
+#[test]
+fn a_program_s_lanes_are_held_to_the_tables_they_read() {
+    use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
+    for (stem, tabled, rows, free) in [
+        ("flux", "clip", 77, "text"),
+        ("kokoro", "plbert", 512, "text_conv"),
+    ] {
+        let name = format!("{stem}-bf16-kv-bf16");
+        let deployed = poem_compiler::catalog::deployment(&name).expect("it is listed");
+        let trace = deployed
+            .try_trace(poem_ir::Platform::Cuda)
+            .expect("it traces");
+        let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
+        let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default()).unwrap();
+        let classes = poem_exec::feeds::lane_classes(&trace, &compiled, &[]);
+        let pass = |reading: &str, rows: usize| {
+            let mut lane = crate::engine::fire::lane_of(0, vec![0; rows], 0, Vec::new());
+            let request = poem_ir::Request::new(rows as u32, false).switched("reading", reading);
+            lane.lane.word = trace.facts.word(&request);
+            assert!(
+                classes.of(lane.lane.word).is_some(),
+                "{stem} runs {reading}"
+            );
+            let req = crate::engine::FireRequest {
+                lanes: vec![lane],
+                ..crate::engine::FireRequest::default()
+            };
+            admit_pass_positions(&req, &classes, |_| 0)
+        };
+        assert_eq!(pass(tabled, rows), Ok(()), "{stem}");
+        assert_eq!(pass(free, rows.max(511) + 1), Ok(()), "{stem}");
+        let refused = pass(tabled, rows + 1).expect_err(stem);
+        assert!(
+            refused.starts_with("[context_length_exceeded]")
+                && refused.contains(&format!("past the {rows} its model has positions for")),
+            "{refused}"
+        );
+    }
 }

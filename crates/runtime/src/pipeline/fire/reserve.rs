@@ -27,8 +27,8 @@ pub(super) fn prepare_host_kv_reserved(
             crate::planner::CONTEXT_EXCEEDED,
             format!(
                 "pipeline: this fire would grow its sequence to {end} tokens, past the {} tokens \
-                 one sequence holds on this engine; raise `[engine] max_context` or send fewer \
-                 tokens",
+                 one sequence holds on this engine; send fewer tokens, or raise `[engine] \
+                 max_context` where the model has positions past it",
                 stores.context,
             ),
         )));

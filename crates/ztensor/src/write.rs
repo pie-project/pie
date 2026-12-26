@@ -989,7 +989,7 @@ impl Writer {
 
 struct BlobHasher {
     whole: Hasher,
-    block: Option<(u64, Hasher, u64, Vec<Vec<u8>>)>,
+    block: Option<(u64, Hasher, u64, Vec<u8>)>,
 }
 
 impl BlobHasher {
@@ -1013,7 +1013,7 @@ impl BlobHasher {
             bytes = &bytes[take..];
             if *filled == *size {
                 let full = std::mem::replace(hasher, Hasher::new(DigestAlgorithm::Xxh3));
-                digests.push(full.finish().value);
+                digests.extend(full.finish().value);
                 *filled = 0;
             }
         }
@@ -1022,9 +1022,13 @@ impl BlobHasher {
     fn finish(self) -> (Digest, Option<Blocks>) {
         let blocks = self.block.map(|(size, hasher, filled, mut digests)| {
             if filled > 0 {
-                digests.push(hasher.finish().value);
+                digests.extend(hasher.finish().value);
             }
-            Blocks { size, digests }
+            Blocks {
+                size,
+                digests,
+                width: DigestAlgorithm::Xxh3.width(),
+            }
         });
         (self.whole.finish(), blocks)
     }

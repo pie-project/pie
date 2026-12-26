@@ -105,6 +105,7 @@ impl Ctc {
             language: None,
             text,
             tokens,
+            words: Vec::new(),
             capped: false,
         })
     }

@@ -362,10 +362,25 @@ impl Sink<'_> {
             &mut scratch.segments,
             &mut scratch.rooms,
         );
+        // Each view the fire binds past its value's first byte (a class's
+        // window of a fire's plane), by argument: where it lies is no part of
+        // the commands' scalars, so the picks carry it.
+        let mut windows: Vec<(usize, u64)> = Vec::new();
         for arg in args {
             match *arg {
                 ArgValue::Buffer(handle) | ArgValue::BufferMut(handle) => {
                     let mutable = matches!(arg, ArgValue::BufferMut(_));
+                    if handle != NIL {
+                        // (a handle no row answers lies nowhere a family
+                        // was recorded: it picks none)
+                        let lead = self.handles.get(handle).map_or(Some(u64::MAX), |binding| {
+                            (binding.offset() != binding.origin())
+                                .then(|| binding.offset() - binding.origin())
+                        });
+                        if let Some(lead) = lead {
+                            windows.push((infos.len(), lead));
+                        }
+                    }
                     if handle == NIL {
                         infos.push(
                             vk::DescriptorBufferInfo::default()
@@ -410,6 +425,22 @@ impl Sink<'_> {
                         return Err(Sink::backend(
                             fire,
                             format!("argument {} binds an empty view", infos.len()),
+                        ));
+                    }
+                    // A window that starts inside an element of the kernel's
+                    // array (a bf16 row of odd width at an odd row, in a
+                    // kernel of words) binds the element, and the kernel
+                    // would write its other half: refused.
+                    let slot = infos.len();
+                    let step = u64::from(pipeline.stride.get(slot).copied().unwrap_or(0)).min(4);
+                    if step != 0 && !binding.offset().is_multiple_of(step) {
+                        return Err(Sink::backend(
+                            fire,
+                            format!(
+                                "argument {slot} (handle {handle}) is a window at byte {}: not a \
+                                 whole number of the kernel's {step}-byte elements",
+                                binding.offset()
+                            ),
                         ));
                     }
                     let range = u64::from(self.device.core.limits.max_storage_buffer_range);
@@ -588,8 +619,30 @@ impl Sink<'_> {
             ));
         }
 
-        // The kernel, in the frame's picks; a lay-only walk lays no more.
-        self.frame.pick(&key);
+        // The scalars the commands push, the block's words left out (they lie
+        // in the fill's image).
+        let mut pushed = push.clone();
+        if let Some((_, words)) = fired {
+            for &(at, len) in words {
+                pushed[at as usize..(at + len) as usize].fill(0);
+            }
+        }
+        // The kernel, its pushed scalars and where its windows lie, in the
+        // frame's picks: a fire laid into a family by its picks replays that
+        // family's pushed scalars, a row count among them, and its views, so
+        // a fire whose scalars differ names another, and so does one whose
+        // windows lie elsewhere (a class's rows behind another class's lanes
+        // of another length). Such a fire finds no family, and walks live
+        // (`Shell::windows_unlaid`). A lay-only walk binds nothing else: every
+        // view runs from its offset to its slab's end (`storage_view`), so at
+        // equal kernels, scalars, windows, arm and rung a fire binds the
+        // family's views, and the barriers follow from those; the group
+        // counts are held to the recording (`Recording::serves`). A lay-only
+        // walk lays no more.
+        self.frame.pick(&(&key, &pushed, &windows));
+        if !windows.is_empty() {
+            self.frame.windowed();
+        }
         if self.frame.lay_only() {
             self.frame.dispatches.set(self.frame.dispatches.get() + 1);
             return Ok(());
@@ -642,12 +695,6 @@ impl Sink<'_> {
                         }
                     }),
             );
-            let mut pushed = push.clone();
-            if let Some((_, words)) = fired {
-                for &(at, len) in words {
-                    pushed[at as usize..(at + len) as usize].fill(0);
-                }
-            }
             if tracing::enabled!(target: "vkbake", tracing::Level::TRACE) {
                 tracing::trace!(
                     target: "vkbake",

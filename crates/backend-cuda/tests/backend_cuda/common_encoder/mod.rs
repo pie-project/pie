@@ -90,7 +90,7 @@ impl ForwardHybrid for EncoderLayer {
                 } else {
                     RaggedMask::GroupBlockDiagonal
                 },
-                |table| ops::attn::relative_bias(&table, MAX_LEN).unwrap(),
+                |table| ops::attn::relative_bias(&table, MAX_LEN, None).unwrap(),
             ),
         )
         .unwrap();

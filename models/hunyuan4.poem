@@ -6,19 +6,25 @@
 # lightning indexer ranking keys at the first layer and every fourth from
 # the second, the layers between reading the last ranking), a dense layer
 # then routed clamped-SwiGLU experts beside a shared one; where `c.drafters`
-# names `mtp` (`drafter = "mtp"`), a multi-token draft head (the part `mtp`). Its weights state
+# names `mtp` (`drafter = "mtp"`), a multi-token draft head (the part `mtp`).
+# Hy4.1-flash (`c.engram_layers`) has most layers read a sliding window at
+# heads of their own, the rest rank keys pooled four tokens each; its experts
+# run in a latent width, a norm closes each sublayer, and Engram memories, rows
+# hashed from the last tokens' n-grams, are added to the streams ahead of
+# four layers. Its weights state
 # no dtype: the deployment's precisions hold them. Its latent rows and index
 # keys are kept at the deployment's kv dtype, under an e4m3 kv the latent as
 # vLLM's fp8 rows and the index keys bf16. Groups: the projections and the
 # shared and dense MLPs (`proj`); the tables, the latent up-projection, the
 # attention gate and the indexer's weights (`dense`); the routed experts
-# (`experts`) and the draft head's (`draft_experts`); the router (`router`)
+# (`experts`) and the draft head's (`draft_experts`); Engram's tables
+# (`table`); the router (`router`)
 # and the draft head's input projections (`fusion`), always at the compute
 # dtype.
 
 load("./lib/attn.poem", "attend_mla", "index_rope")
 load("./lib/drafters.poem", "mtp")
-load("./lib/elemwise.poem", "gate_sigmoid_mul")
+load("./lib/elemwise.poem", "gate_sigmoid_mul", "ple_gate", "residual_add")
 load(
     "./lib/hyper.poem",
     "hc_collapse",
@@ -28,9 +34,12 @@ load(
     "hc_project",
     "hc_rmsnorm_f32",
 )
-load("./lib/peft.poem", "lora")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/ngram.poem", "ngram_hashes")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/norm.poem", "rmsnorm_no_scale", "rmsnorm_per_head")
+load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "amended", "published", "sized")
 
 # Hy4's tokenizer: byte-level BPE, its 120000 merges' vocabulary then 832
 # added tokens, each pinned where the release spells it: 35 named, and
@@ -45,59 +54,78 @@ SPLIT = [
 
 PLACEHOLDER = "<｜hy_place▁holder▁no▁{}｜>"
 
-# The numbers the placeholders 120018 past theirs skip: those named tokens
-# hold their ids.
-NAMED_AT = [7, 11, 12] + list(range(15, 26)) + list(range(108, 122))
+SPECIALS = {
+    "<｜hy_start:opensource｜>": 120000,
+    "<｜hy_middle:opensource｜>": 120001,
+    "<｜hy_pad:opensource｜>": 120002,
+    "<｜hy_fim▁hole｜>": 120003,
+    "<｜hy_fim▁begin｜>": 120004,
+    "<｜hy_fim▁end｜>": 120005,
+    "<｜hy_EOT｜>": 120008,
+    "<｜hy_end:opensource｜>": 120025,
+    "<think:opensource>": 120029,
+    "</think:opensource>": 120030,
+    "<tool_call:opensource>": 120033,
+    "</tool_call:opensource>": 120034,
+    "<tool_calls:opensource>": 120035,
+    "</tool_calls:opensource>": 120036,
+    "<tool_response:opensource>": 120037,
+    "</tool_response:opensource>": 120038,
+    "<｜reasoning_mode:opensource｜>": 120039,
+    "<arg_key:opensource>": 120040,
+    "</arg_key:opensource>": 120041,
+    "<arg_value:opensource>": 120042,
+    "</arg_value:opensource>": 120043,
+}
 
-SPECIALS = dict(
-    {
-        "<｜hy_start:opensource｜>": 120000,
-        "<｜hy_middle:opensource｜>": 120001,
-        "<｜hy_pad:opensource｜>": 120002,
-        "<｜hy_fim▁hole｜>": 120003,
-        "<｜hy_fim▁begin｜>": 120004,
-        "<｜hy_fim▁end｜>": 120005,
-        "<｜hy_EOT｜>": 120008,
-        "<｜hy_end:opensource｜>": 120025,
-        "<think:opensource>": 120029,
-        "</think:opensource>": 120030,
-        "<tool_call:opensource>": 120033,
-        "</tool_call:opensource>": 120034,
-        "<tool_calls:opensource>": 120035,
-        "</tool_calls:opensource>": 120036,
-        "<tool_response:opensource>": 120037,
-        "</tool_response:opensource>": 120038,
-        "<｜reasoning_mode:opensource｜>": 120039,
-        "<arg_key:opensource>": 120040,
-        "</arg_key:opensource>": 120041,
-        "<arg_value:opensource>": 120042,
-        "</arg_value:opensource>": 120043,
-        "<box:opensource>": 120126,
-        "</box:opensource>": 120127,
-        "<quad:opensource>": 120128,
-        "</quad:opensource>": 120129,
-        "<ref:opensource>": 120130,
-        "</ref:opensource>": 120131,
-        "<pFig:opensource>": 120132,
-        "</pFig:opensource>": 120133,
-        "<det:opensource>": 120134,
-        "</det:opensource>": 120135,
-        "<point:opensource>": 120136,
-        "</point:opensource>": 120137,
-        "<mask:opensource>": 120138,
-        "</mask:opensource>": 120139,
-    },
-    **dict(
-        {PLACEHOLDER.format(n): n for n in [120006, 120007] + list(range(120009, 120018))},
-        **{PLACEHOLDER.format(n): 120018 + n for n in range(814) if n not in NAMED_AT}
+# What a picture's parts are marked by.
+GROUNDING = {
+    "<box:opensource>": 120126,
+    "</box:opensource>": 120127,
+    "<quad:opensource>": 120128,
+    "</quad:opensource>": 120129,
+    "<ref:opensource>": 120130,
+    "</ref:opensource>": 120131,
+    "<pFig:opensource>": 120132,
+    "</pFig:opensource>": 120133,
+    "<det:opensource>": 120134,
+    "</det:opensource>": 120135,
+    "<point:opensource>": 120136,
+    "</point:opensource>": 120137,
+    "<mask:opensource>": 120138,
+    "</mask:opensource>": 120139,
+}
+
+# Hy4.1's pictures and clips, where Hy4 has placeholders; Hy4's marks are
+# placeholders there.
+PICTURES = {
+    "<｜hy_image▁start:opensource｜>": 120118,
+    "<｜hy_image▁end:opensource｜>": 120119,
+    "<｜hy_image▁pad:opensource｜>": 120120,
+    "<｜hy_image▁newline:opensource｜>": 120121,
+    "<｜hy_video▁start:opensource｜>": 120122,
+    "<｜hy_video▁end:opensource｜>": 120123,
+    "<｜hy_video▁pad:opensource｜>": 120124,
+}
+
+def hy4_tokenizer(marks):
+    """The tokenizer whose tokens past the common ones are `marks`: every id
+    from 120018 on that no name holds is a placeholder 120018 past its
+    number."""
+    named = dict(SPECIALS, **marks)
+    held = named.values()
+    placeholders = [(n, n) for n in [120006, 120007] + list(range(120009, 120018))]
+    placeholders += [(n, 120018 + n) for n in range(814) if 120018 + n not in held]
+    return tokenizer.byte_bpe(
+        vocab = 120832,
+        split = SPLIT,
+        specials = dict(named, **{PLACEHOLDER.format(n): at for n, at in placeholders}),
     )
-)
 
-TOKENIZER = tokenizer.byte_bpe(
-    vocab = 120832,
-    split = SPLIT,
-    specials = SPECIALS,
-)
+TOKENIZER = hy4_tokenizer(GROUNDING)
+
+# The epsilon of a norm that states none: f32's.
+F32_EPS = 1.1920929e-7
 
 def hc_mix(c):
     """A sublayer's mix over `streams` streams `hidden` wide: the pre and post
@@ -163,10 +191,60 @@ def indexer(c, keys):
 
     return module(s, forward)
 
-def attention(c, kv, ix = None, adapted = False):
+def pooled_indexer(c, keys):
+    """Lightning indexer over keys pooled `index_ratio` tokens each, a gate a
+    channel weighing them: the tokens of the groups it ranks first, and of the
+    row's own open group."""
+    hd = c.index_head_dim
+    turn = rotary.last(c.qk_rope_head_dim, interleaved = True)
+    s = struct(
+        wq_b = linear(c.q_lora_rank, c.index_heads * hd, group = "proj"),
+        wk = linear(c.hidden, hd, group = "proj"),
+        weights_proj = linear(c.hidden, c.index_heads, group = "dense"),
+        k_norm = rmsnorm(hd, eps = c.norm_eps),
+        value = linear(hd, hd, group = "dense"),
+        gate = linear(hd, hd, group = "dense"),
+        ape = weight([c.index_ratio, hd], dtype.f32),
+        pooled_norm = rmsnorm(hd, eps = c.norm_eps),
+        keys = keys,
+    )
+
+    def forward(s, x, q_a, inputs, positions):
+        cached = inputs.kv(s.keys)
+        write_page = inputs.write_page(s.keys)
+        write_offset = inputs.write_offset(s.keys)
+        k = s.k_norm(s.wk(x))
+        ops.attn.pool_state_write(s.value(k), s.gate(k), cached, write_page, write_offset, hd, c.index_ratio)
+        bpos, breq, first = ops.attn.pool_boundary(positions, inputs.row_valid(), c.index_ratio)
+        pooled = s.pooled_norm(ops.attn.pool_gather(bpos, breq, cached, s.ape, hd, c.index_ratio, dtype.bf16))
+        pooled = ops.elemwise.rope(pooled, first, hd, c.theta, turn)
+        ops.attn.pool_kv_append(pooled, bpos, breq, cached, write_page, write_offset)
+        q = ops.elemwise.rope(s.wq_b(q_a), positions, hd, c.theta, turn)
+        # The row's own group is always read, closed or not, and the budget's
+        # other groups are the first of those before it: the first `groups` of
+        # all the closed ones where its own is among them, else one fewer and
+        # its own.
+        groups, ratio = c.index_top_k // c.index_ratio, c.index_ratio
+        weights = s.weights_proj(x)
+        ranked = lambda n: ops.attn.index_topk(q, weights, cached, c.index_heads, hd, n, ratio, "pooled").cast(dtype.f32)
+        at = positions.cast(dtype.f32)
+        own = (at * (1.0 / ratio)).floor()
+        first = ranked(groups)
+        held = first.eq(own).max_row()
+        picked = held.select(first, ops.gather.concat_cols([ranked(groups - 1), own]))
+        # Each group its tokens, none past the row; -1 where there is none.
+        slot = iota_like(picked, groups * ratio)
+        tokens = picked.gather_cols((slot * (1.0 / ratio)).floor()) * float(ratio) + slot % float(ratio)
+        seen = tokens.ge(0.0) * tokens.le(at)
+        return seen.select(tokens, fill_like(tokens, -1.0)).cast(dtype.i32)
+
+    return module(s, forward)
+
+def attention(c, kv, ix = None, adapted = False, window = None):
     """Gated latent attention, its latent rows the state `kv`; `ix` ranks
-    its keys, or with none it reads the last ranking. Its latent
-    up-projection and gate are `dense`, the rest `proj`."""
+    its keys, or with none it reads the last ranking, or the last `window`
+    rows where given. Its latent up-projection and gate are `dense`, the
+    rest `proj`."""
     qk_head_dim = c.qk_nope_head_dim + c.qk_rope_head_dim
     v_width = c.heads * c.v_head_dim
     sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
@@ -182,9 +260,11 @@ def attention(c, kv, ix = None, adapted = False):
         gate = linear(c.hidden, v_width, group = "dense"),
         sink = weight([c.heads], dtype.f32),
         o_proj = lora(o_proj) if adapted else o_proj,
+        after = rmsnorm(c.hidden, eps = c.norm_eps) if c.closes else None,
         kv = kv,
         indexer = ix,
     )
+    turn = rotary.last(rope_dim, interleaved = True) if c.interleaved else rotary.partial(rope_dim)
 
     def forward(s, x, inputs, positions, selection = None, prefill_only = False):
         pages = inputs.kv(s.kv)
@@ -197,27 +277,29 @@ def attention(c, kv, ix = None, adapted = False):
 
         if s.indexer != None:
             selection = s.indexer(x, q_a, inputs, positions)
+        elif window != None:
+            selection = None
         elif selection == None:
             fail("a layer reading the last ranking follows no layer that ranked")
 
         kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, c.kv_lora_rank)
         kv_c = s.kv_a_norm(kv_c_raw)
-        k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.partial(rope_dim))
+        k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, turn)
         ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
 
         q_nope, q_pe = ops.attn.mla_split_q_b(q_b, c.heads, c.qk_nope_head_dim, rope_dim)
-        q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.partial(rope_dim))
+        q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, turn)
         q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
 
         # The picked keys, the sinks folded in once over both kinds of lane.
         scored = attend_mla(
             q, q_pe, inputs, s.kv, c.heads, c.kv_lora_rank, sm_scale,
-            selection = selection, sinks = s.sink, prefill_only = prefill_only,
+            window = window, selection = selection, sinks = s.sink, prefill_only = prefill_only,
         )
 
         o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
-        o = gate_sigmoid_mul(o, s.gate(x))
-        return s.o_proj(o), selection
+        o = s.o_proj(gate_sigmoid_mul(o, s.gate(x)))
+        return s.after(o) if s.after != None else o, selection
 
     return module(s, forward)
 
@@ -235,22 +317,140 @@ def hy4_moe(c, banks):
         router_group = "router",
     )
 
+def latent_moe(c):
+    """Routed clamped-SwiGLU experts of a latent width, the router and the
+    shared expert beside them reading the row whole, and the norm that closes
+    them."""
+    s = struct(
+        router = linear(c.hidden, c.experts, group = "router"),
+        bias = weight([c.experts], dtype.f32),
+        down_latent = linear(c.hidden, c.latent, group = "proj"),
+        up_latent = linear(c.latent, c.hidden, group = "proj"),
+        gate_up = expert_bank(c.experts, 2 * c.moe_inter, c.latent, group = "experts"),
+        down = expert_bank(c.experts, c.latent, c.moe_inter, group = "experts"),
+        shared = swiglu(c.hidden, c.shared_inter, group = "proj"),
+        after = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, x):
+        top_k = min(c.top_k, c.experts)
+        routes, weights = ops.linear.moe_route(
+            ops.linear.matmul_f32(x, s.router),
+            c.experts,
+            top_k,
+            routing.sigmoid(renormalize = c.renorm, scaling = c.scaling),
+            bias = s.bias,
+        )
+        h = ops.linear.indexed_matmul(s.down_latent(x), s.gate_up, routes, top_k)
+        h = glu(h, gating.swiglu(), c.moe_inter, limit = c.swiglu_limit)
+        h = ops.linear.weighted_sum(ops.linear.indexed_matmul(h, s.down, routes, top_k), weights)
+        return s.after(residual_add(s.shared(x), s.up_latent(h)))
+
+    return module(s, forward)
+
+def closed_mlp(c):
+    """A dense layer's SwiGLU MLP and the norm that closes it."""
+    s = struct(
+        mlp = swiglu(c.hidden, c.dense_inter, group = "proj"),
+        after = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, x):
+        return s.after(s.mlp(x))
+
+    return module(s, forward)
+
+def as_e4m3(x, width):
+    """Each `width`-wide vector of `x` as e4m3 codes under one scale hold it,
+    its longest channel at the largest code: how a memory's rows were
+    trained to be read."""
+    ln2 = 0.6931471805599453
+    xf = x.cast(dtype.f32)
+    scale = xf.abs().max_head(width).max(1e-12) * (1.0 / 448.0)
+    v = xf * scale.recip()
+    # The step between codes at `v`: an eighth of its power of two, and of
+    # 2^-6 below it.
+    exponent = (v.abs().max(1e-12).log() * (1.0 / ln2)).floor().max(-6.0) - 3.0
+    step = (exponent * ln2).exp()
+    return ((v * step.recip() + 0.5).floor() * step * scale).cast(x.dtype)
+
+def engram_memory(c, l):
+    """Engram's memory ahead of layer `l`: the rows its token's n-grams hash
+    to, gated into each stream by how the stream's row agrees with them."""
+    hashes = ngram_hashes(
+        c.engram_layers.index(l),
+        len(c.engram_layers),
+        c.engram_ngram,
+        c.engram_heads,
+        c.engram_base_vocab,
+        c.engram_compressed_vocab,
+        10007 * (l + 1),
+    )
+    hd = c.engram_head_dim
+    heads = (c.engram_ngram - 1) * c.engram_heads
+    s = struct(
+        # A few rows a token, gathered where the table is held.
+        table = embed(hashes.rows, hd, group = "table"),
+        row_norm = weight([heads, hd]),
+        value = linear(heads * hd, c.hidden, group = "proj", bias = True),
+        key = linear(heads * hd, c.streams * c.hidden, group = "proj", bias = True),
+        key_norm = weight([c.streams, c.hidden]),
+        query_norm = weight([c.streams, c.hidden]),
+        gamma = weight([c.hidden]),
+        scales = weight([c.streams * c.hidden]),
+        # The last `ngram - 1` tokens a lane read.
+        ids_state = state([c.engram_ngram - 1], dtype.i32),
+    )
+
+    def forward(s, streams, ids, inputs, token_map):
+        grams = ops.gather.ngram_ids(
+            ids,
+            inputs.state(s.ids_state),
+            c.engram_pad,
+            hashes.mults,
+            hashes.primes,
+            hashes.offsets,
+            c.engram_heads,
+            token_map,
+        )
+        e = as_e4m3(ops.gather.embed_concat(grams, s.table, hashes.rows), hd)
+        e = rmsnorm_per_head(e, s.row_norm, hd, F32_EPS)
+        key = rmsnorm_per_head(s.key(e), s.key_norm, c.hidden, F32_EPS)
+        query = rmsnorm_per_head(streams, s.query_norm, c.hidden, F32_EPS)
+        value = rmsnorm_no_scale(s.value(e), c.hidden, F32_EPS).cast(dtype.f32) * s.gamma
+        gated = ple_gate(key, query, value, c.streams)
+        scaled = value.gather_cols(iota_like(streams, c.streams * c.hidden) % c.hidden) * s.scales
+        return (streams.cast(dtype.f32) + gated + scaled).cast(streams.dtype)
+
+    return module(s, forward)
+
 def decoder_layer(l, c, kv, keys):
     """Hyper-connected MLA decoder layer: gated latent attention (LoRA-adapted)
     and dense or routed SwiGLU MLP folded across four residual streams."""
-    ix = indexer(c, keys) if keys != None else None
-    mlp = swiglu(c.hidden, c.dense_inter, group = "proj") if l < c.dense_layers else hy4_moe(c, "experts")
+    window = None
+    if c.engram_layers != None:
+        ix = pooled_indexer(c, keys) if keys != None else None
+        mlp = closed_mlp(c) if l < c.dense_layers else latent_moe(c)
+        if keys == None:
+            window = c.window
+            c = amended(c, heads = c.window_heads, theta = c.window_theta)
+    else:
+        ix = indexer(c, keys) if keys != None else None
+        mlp = swiglu(c.hidden, c.dense_inter, group = "proj") if l < c.dense_layers else hy4_moe(c, "experts")
     s = struct(
+        engram = engram_memory(c, l) if l in (c.engram_layers or []) else None,
         attn_mix = hc_mix(c),
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        attn = attention(c, kv, ix = ix, adapted = True),
+        attn = attention(c, kv, ix = ix, adapted = True, window = window),
         mlp_mix = hc_mix(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = mlp,
     )
 
-    def forward(s, carried, inputs, positions):
+    def forward(s, carried, inputs, positions, token_map = None):
         streams, selection = carried
+        if s.engram != None:
+            streams = s.engram(streams, inputs.tokens(), inputs, token_map)
         x, post_mix, comb_mix = s.attn_mix(streams)
         x = s.attn_norm(x)
         o, selection = s.attn(x, inputs, positions, selection)
@@ -292,6 +492,7 @@ def hunyuan4(c):
     ranks = lambda l: l == 0 or (l - 1) % 4 == 0
     drafts = "mtp" in getattr(c, "drafters", [])
 
+    remembers = [l for l in c.engram_layers or [] if l < c.layers]
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "dense"),
         head = linear(c.hidden, c.vocab, group = "dense"),
@@ -299,7 +500,9 @@ def hunyuan4(c):
         layers = [decoder_layer(l, c, latent(), index_keys() if ranks(l) else None) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mtp = mtp_drafter(c, latent(), index_keys()) if drafts else None,
-        tokenizer = TOKENIZER,
+        # Each token's id among those whose text reads alike: Engram hashes it.
+        token_map = weight([c.vocab], dtype.i64) if remembers else None,
+        tokenizer = getattr(c, "tokenizer", TOKENIZER),
     )
 
     def forward(s, inputs):
@@ -308,7 +511,7 @@ def hunyuan4(c):
 
         carried = (streams, None)
         for layer in s.layers:
-            carried = layer(carried, inputs, positions)
+            carried = layer(carried, inputs, positions, s.token_map)
         streams, _ = carried
 
         y = s.hc_head(streams)
@@ -328,6 +531,8 @@ def hunyuan4(c):
     def precisions(target):
         held = compute(target)
         laid = {"router": held}
+        if remembers:
+            laid["table"] = held
         if drafts:
             laid["fusion"] = held
         if target == dtype.mxfp8:
@@ -343,7 +548,7 @@ def hunyuan4(c):
         drafting = ["mtp"],
         parts = {"mtp": "mtp"} if drafts else {},
         precisions = precisions,
-        meta = {"draft": {"depth": 1}} if drafts else {},
+        meta = published(c, {"draft": {"depth": 1}} if drafts else {}),
         # Over MXFP8, e4m3 activations in blocks of 32, as the FP8 release's config
         # states.
         acts = [dtype.mxfp8a8g32],
@@ -385,15 +590,71 @@ SIZES = {
         swiglu_limit = 10.0,
         norm_eps = 1e-5,
         experts_under = {dtype.u4g64: dtype.u2g64},
+        interleaved = False,
+        closes = False,
+        engram_layers = None,
+    ),
+    # Tencent Hy4.1-flash (tencent/Hy4.1-flash): 42 layers, the first, the
+    # second and every fourth after it over the whole context, the others over
+    # 512 rows; one dense layer, then 512 experts of a 1536-wide latent,
+    # sixteen a token; Engram memories ahead of four. Its tower and its draft
+    # layers are not read.
+    "v4p1_flash": struct(
+        drafters = [],
+        layers = 42,
+        vocab = 120832,
+        hidden = 3072,
+        dense_layers = 1,
+        heads = 32,
+        q_lora_rank = 1024,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 192,
+        qk_rope_head_dim = 64,
+        v_head_dim = 256,
+        theta = 10000000.0,
+        window = 512,
+        window_heads = 64,
+        window_theta = 10000.0,
+        index_heads = 16,
+        index_head_dim = 128,
+        index_top_k = 2048,
+        index_ratio = 4,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        dense_inter = 13824,
+        experts = 512,
+        top_k = 16,
+        latent = 1536,
+        moe_inter = 1536,
+        shared_inter = 1536,
+        renorm = True,
+        scaling = 3.998,
+        swiglu_limit = 10.0,
+        norm_eps = 1e-5,
+        interleaved = True,
+        tokenizer = hy4_tokenizer(PICTURES),
+        closes = True,
+        engram_layers = [1, 11, 21, 31],
+        engram_ngram = 3,
+        engram_heads = 8,
+        engram_head_dim = 96,
+        engram_base_vocab = 10312000,
+        engram_compressed_vocab = 92620,
+        engram_pad = 120002,
     ),
 }
+
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"temperature": 0.9}
 
 def config(size = "preview", drafter = None, layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     stated = {"experts": experts} if experts != None else {}
-    c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
+    c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, **stated)
     if drafter != None and drafter not in c.drafters:
         fail("Hy4 `{}` drafts by {}, not `{}`".format(size, c.drafters, drafter))
     return amended(c, drafters = [drafter] if drafter != None else [])

@@ -120,6 +120,18 @@ pub(super) fn host_wrote(
     });
 }
 
+/// What a fire landing at `slots` writes, where they are of the rows a pass
+/// from slot `base` keys (`named`). Known whether or not they could be
+/// hashed as the pass was made: the rows before them may be on their way
+/// still, and these seal once those are logged.
+pub(super) fn known_rows(named: &Rows, base: u64, slots: &std::ops::Range<u64>) -> Option<LogRows> {
+    let within = !named.is_empty() && base <= slots.start && slots.end <= base + named.len() as u64;
+    within.then(|| LogRows::Known {
+        start: slots.start,
+        rows: named.cut((slots.start - base) as usize, (slots.end - base) as usize),
+    })
+}
+
 /// The lags of the media runs `lanes` carry that start in `slots`.
 pub(super) fn lagging_spans(
     landings: &[geometry::Landing],
@@ -739,6 +751,36 @@ pub(crate) fn voxel_ceiling(
         })
 }
 
+/// Refuses at admission a pass with a lane past the learned position table
+/// its class reads (`poem_ir::LaneClass::positions`), whose rows past it a
+/// device reads as the table's first. A lane stating no positions runs on
+/// from the rows it is known to hold (`held`).
+pub(crate) fn admit_pass_positions(
+    req: &crate::engine::FireRequest,
+    classes: &poem_ir::LaneClasses,
+    held: impl Fn(usize) -> u32,
+) -> Result<(), String> {
+    for (at, lane) in req.lanes.iter().enumerate() {
+        let Some(rows) = classes.of(lane.word).and_then(|class| class.positions) else {
+            continue;
+        };
+        let end = match lane.positions.iter().max() {
+            Some(&last) => u64::from(last) + 1,
+            None => u64::from(held(at)) + lane.tokens.len() as u64,
+        };
+        if end > u64::from(rows) {
+            return Err(crate::planner::lead_code(
+                crate::planner::CONTEXT_EXCEEDED,
+                format!(
+                    "pipeline: lane {at} would hold {end} tokens, past the {rows} its model has \
+                     positions for; send fewer tokens"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses at admission a pass whose voxels can never fit a fire: a clip,
 /// or all of them, past the rows its lanes' classes carry
 /// ([`voxel_ceiling`]). Checked once its lanes' words are stamped. Led by
@@ -1110,7 +1152,12 @@ pub async fn submit_pass_stamped<C: FireContext>(
             ));
         }
         stamp_lane_words(&mut req, &switched, &lanes_of, fire_wide_mask, None);
-        if let Err(refusal) = admit_pass_voxels(&req, crate::model::model().classes()) {
+        let served = crate::model::model();
+        let classes = served.classes();
+        if let Err(refusal) = admit_pass_positions(&req, classes, |at| req.lanes[at].kv.held) {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = admit_pass_voxels(&req, classes) {
             return Ok(Err(refusal));
         }
         let wide = reads_each_other(&req);
@@ -1227,10 +1274,62 @@ pub async fn submit_pass_stamped<C: FireContext>(
             && !fire_wide_mask
             && (folds_all || window_only);
         let mut full = req;
-        let keyed = if keyable { keyed_rows(&full) } else { 0 };
+        let held_before = full.lanes[0].kv.held;
+        let lag = crate::inferlet::host::working_set::lag(&pass_lanes.places[0].spans, held_before);
+        // A lane that hears a clip reads no token: its rows are what the
+        // program states they are.
+        let heard = {
+            let lanes = &ctx.resources().get(&fwd)?.bindings.lanes;
+            let hears = decode_envelope.is_none()
+                && !wide
+                && groups.len() == 1
+                && !adapted
+                && !fire_wide_mask
+                && heard_rows(&full, lag);
+            lanes
+                .first()
+                .and_then(|lane| lane.heard.clone())
+                .filter(|_| hears)
+        };
+        let keyed = match &heard {
+            Some(_) => u32::try_from(full.lanes[0].tokens.len()).unwrap_or(u32::MAX),
+            None if keyable => keyed_rows(&full, lag),
+            None => 0,
+        };
+        // What a picture is, is hashed only for a set that shares.
+        let keyed = match first_media_row(&full) {
+            Some(first)
+                if keyed > 0
+                    && !crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+                        kv.shares(ws.id)
+                    }) =>
+            {
+                keyed.min(first)
+            }
+            _ => keyed,
+        };
+        let runs: Vec<_> = matched
+            .iter()
+            .filter(|run| run.anchor < keyed)
+            .map(|run| {
+                let lag = run.rows.saturating_sub(run.run.position_span());
+                (run.anchor, run.rows, run.run.name(), lag)
+            })
+            .collect();
+        let named = match &heard {
+            Some(heard) => {
+                let switches = switched.lanes.first().map_or(&[][..], Vec::as_slice);
+                let name = heard_name(&heard.program, &heard.clip, switches, &heard.how);
+                Rows::of_run(keyed, lag, name, heard.first)
+            }
+            None => Rows::holding(&full.lanes[0].tokens[..keyed as usize], lag, &runs),
+        };
         // Keyed under the set's domain: its scope's, resolved again now,
         // where it asked to share (`working-set.share`); else its own.
         let mut shares = false;
+        // Whether the set shares, though the rows before this pass are on
+        // their way and nothing names its own yet.
+        let mut asked_to_share = false;
         let mut key_domain = None;
         let mut pass_slots = (keyed > 0)
             .then(|| {
@@ -1239,17 +1338,14 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 let root = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
                     let (domain, shared) = kv.pass_domain(ws.id)?;
                     kv.chain_root(ws.id, start, page_size)
-                        .map(|root| root.map(|prev| (domain, shared, prev)))
+                        .map(|root| (domain, shared, root))
                 });
-                let (domain, shared, prev) = root.ok().flatten()?;
+                let (domain, shared, root) = root.ok()?;
+                asked_to_share = shared;
+                let prev = root?;
                 shares = shared;
                 key_domain = Some(domain);
-                Some(crate::store::kv::hash::chain_slots(
-                    &domain,
-                    prev,
-                    start,
-                    &lane.tokens[..keyed as usize],
-                ))
+                Some(named.chain(&domain, prev, start, 0, keyed as usize))
             })
             .flatten();
         // A window's pages are checkpointed like a folded state: a fork
@@ -1382,7 +1478,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 };
                 let cached = held.as_ref().map(super::promote::HeldRun::run);
                 super::promote::supply_async(
-                    ws.engine, &stores, ws.id, &full, slots, attach, folds, page_size, cached,
+                    ws.engine, &stores, ws.id, &full, &named, slots, attach, folds, page_size,
+                    cached,
                 )
                 .await
             }
@@ -1427,6 +1524,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
             pass_lanes.cursors[0].lock().unwrap().wrote(mapped);
             let rows = u32::try_from(full.lanes[0].tokens.len()).unwrap_or(u32::MAX);
             full = rows_of_lanes(&full, &[Some((supplied, rows))], true, page_size);
+            if carries_media {
+                apply_piece_media(&mut full, &matched, supplied, rows);
+            }
             for lane in &mut full.lanes {
                 lane.kv.readable = lane.kv.readable.max(mapped);
             }
@@ -1435,6 +1535,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
         }
         let pass_matched: Vec<crate::pipeline::media::BoundRun> = matched
             .iter()
+            .filter(|run| run.lane != 0 || run.anchor >= supplied)
             .map(|run| crate::pipeline::media::BoundRun {
                 lane: run.lane,
                 anchor: if run.lane == 0 {
@@ -1446,7 +1547,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 run: Arc::clone(&run.run),
             })
             .collect();
-        let lane0_spans = media_spans_from_matched(&matched, supplied, split_images);
+        let lane0_spans = media_spans_from_matched(&pass_matched, 0, split_images);
         let media_caps = spec
             .as_ref()
             .map_or_else(MediaCutCaps::default, |spec| MediaCutCaps {
@@ -1454,7 +1555,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 max_patch_rows: u32::try_from(spec.limits.max_patch_rows).unwrap_or(u32::MAX),
                 split_rows: split_images,
             });
-        let keyed_after_map = keyed.saturating_sub(supplied);
         // Where the pass keeps its state: the checkpoint rows it reaches,
         // floored to whole pages it keys, each the end of a fire of its own.
         let held = u64::from(full.lanes[0].kv.held);
@@ -1473,12 +1573,24 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // Only on a set that shares: a later pass resumes from one only
         // through its scope. Asking on one that never did is refused at the
         // ask; one whose scope moved past its rows keeps none.
+        let keyed_pages = match &pass_slots {
+            Some(_) => keys.len(),
+            None => {
+                (u64::from(held_before.saturating_add(keyed)) / u64::from(page_size.max(1)))
+                    as usize
+            }
+        };
         let checkpoints: Vec<u64> = match state {
-            Some(_) if shares => checkpoint_rows(
+            Some(_) if asked_to_share => checkpoint_rows(
                 &ctx.resources().get(&fwd)?.bindings.checkpoints,
                 held..reach,
                 page_size,
-                keys.len(),
+                keyed_pages,
+                |row| {
+                    let base = u64::from(held_before);
+                    let rows = row.saturating_sub(base);
+                    base + named.whole(base, rows, u64::from(page_size.max(1)))
+                },
             ),
             _ => Vec::new(),
         };
@@ -1884,7 +1996,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     snapshot,
                     declined: false,
                     pages,
-                    key: keys[pages as usize - 1],
+                    page_size,
+                    key: keys.get(pages as usize - 1).copied(),
                 }
             };
             let mut checkpoints_here: Vec<TakeCheckpoint> = match state {
@@ -1993,7 +2106,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 && decode_envelope.is_some()
                 && !wide
                 && plain
-                && plain_decode(&req, adapted, fire_wide_mask);
+                && plain_decode(&req, adapted, fire_wide_mask)
+                && at_its_slots(&req.lanes[0], lag);
             let mut parts = Vec::with_capacity(group_sets.len());
             for (&group, (lease, kvtxn)) in present.iter().zip(leases.into_iter().zip(kvtxns)) {
                 let (set, (slots, written)) = (&group_sets[group], &spans[group]);
@@ -2060,22 +2174,13 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
                     return Ok(Err(reason));
                 };
-                // A piece carrying media — or text rows after a media span in
-                // the same pass — is not its tokens' alone.
-                let rows = match (&pass_slots, pages) {
+                let base = u64::from(held_before);
+                let known = known_rows(&named, base, slots);
+                let rows = match (known, pages) {
                     // A lane's own page list holds its slots apart from the
                     // set's: the set's rows there are no one token's.
                     _ if paged_reserve.is_some() => LogRows::Unknown,
-                    (_, _)
-                        if !req.media.is_empty()
-                            || (carries_media && slots.end > held + u64::from(keyed_after_map)) =>
-                    {
-                        LogRows::Unknown
-                    }
-                    (Some(_), _) => LogRows::Known {
-                        start: slots.start,
-                        tokens: req.lanes[0].tokens.clone(),
-                    },
+                    (Some(known), _) => known,
                     (None, Some(pages)) => LogRows::Reported {
                         tag: report_on(&mut req, 0, &mut tags),
                         pages,

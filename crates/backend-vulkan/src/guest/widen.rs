@@ -6,7 +6,7 @@ use ash::vk;
 use crate::device::Context;
 use crate::device::alloc::{Buffer, Memory};
 use crate::device::ctx::{Core, Frame};
-use backend_gpu::guest::widen::{Cfg, STORAGE_SOURCE, WG, config_bytes, word};
+use backend_gpu::guest::widen::{Cfg, STORAGE_SOURCE, WG, config_bytes, half, word};
 
 use backend_gpu::error::Result;
 
@@ -105,17 +105,14 @@ impl Widen {
         dst_at: u64,
         lanes: u32,
     ) -> Result<()> {
-        if !src_at.is_multiple_of(4) || !dst_at.is_multiple_of(4) {
+        if !dst_at.is_multiple_of(4) {
             return Err(backend_gpu::error::Fault::Program {
                 at: "guest::widen",
-                why: format!(
-                    "a widen reads and writes whole words, and was offered byte offsets \
-                     {src_at} and {dst_at}"
-                ),
+                why: format!("a widen writes whole words, and was offered byte offset {dst_at}"),
             });
         }
         let cfg = Cfg {
-            src_word: word(src_at)?,
+            src_half: half(src_at)?,
             dst_word: word(dst_at)?,
             lanes,
             pad: 0,
@@ -244,4 +241,41 @@ fn buffer_info(buffer: &Buffer) -> vk::DescriptorBufferInfo {
         .buffer(buffer.slab().buffer)
         .offset(0)
         .range(buffer.bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Widen;
+    use crate::device::{Buffer, Context, Memory};
+
+    /// A bf16 row of an odd width starts mid-word, as a logits row past the
+    /// first of a fire's lanes does: it widens from its own first value.
+    #[test]
+    fn a_row_starting_mid_word_widens_from_its_own_first_value() {
+        let bound = Context::bind(&crate::api::DeviceBoot::default(), engine::Allowance::WHOLE);
+        let Ok(ctx) = bound else {
+            eprintln!("not asked: {:?}", bound.err());
+            return;
+        };
+        let owner = backend_gpu::books::owners::GUEST;
+        let halves: Vec<u8> = (0..8u32)
+            .flat_map(|i| ((i as f32).to_bits() >> 16).to_le_bytes()[..2].to_vec())
+            .collect();
+        let mut src = Buffer::with(&ctx, 16, Memory::Host, owner).expect("source");
+        src.write(0, &halves).expect("source written");
+        let dst = Buffer::with(&ctx, 12, Memory::Host, owner).expect("destination");
+        let widen = Widen::new(&ctx).expect("widen");
+        let frame = ctx.frame().expect("frame");
+        widen.encode(&frame, &src, 6, &dst, 0, 3).expect("encoded");
+        frame.commit().expect("ran");
+        let mut out = [0u8; 12];
+        dst.read(0, &mut out).expect("read back");
+        let got: Vec<f32> = out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| f32::from_le_bytes(*w))
+            .collect();
+        assert_eq!(got, [3.0, 4.0, 5.0]);
+    }
 }

@@ -33,7 +33,9 @@
 //!
 //! A model whose meta states `delayed` draws a row of every book's codes at
 //! once ([`delayed`]) and decodes them by its codec's stages ([`codec`]), in
-//! a voice its checkpoint holds.
+//! a voice its checkpoint holds, or, where it holds none, in that of a clip
+//! of the route's `references` where it hears one ([`clip`]), or in one the
+//! seed's draws find, which `instructions` may describe.
 //!
 //! A model whose meta states `durations` is spoken whole instead, by the
 //! non-autoregressive path [`durations`] reads: its `input` the phonemes
@@ -62,6 +64,7 @@
 //!   (by default its meta's `sampling`: its Euler steps, their guidance,
 //!   its schedule's sway).
 
+pub mod clip;
 pub mod codec;
 pub mod delayed;
 pub mod depth;
@@ -81,8 +84,8 @@ pub mod tower;
 pub mod unmask;
 pub mod voiced;
 
-use compat::ApiError;
-use inferlet::serve::{BodyStream, Method};
+use compat::{ApiError, voices};
+use inferlet::serve::{BodyStream, Message, Method};
 use inferlet::{Request, Response};
 use request::SpeechRequest;
 use serde::Deserialize;
@@ -113,12 +116,6 @@ pub struct Reference {
     pub audio: String,
     pub text: String,
 }
-
-/// OpenAI's own voices, which a client names without knowing the model.
-const OPENAI_VOICES: &[&str] = &[
-    "alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage",
-    "shimmer", "verse",
-];
 
 /// The speakers and languages a model's meta states.
 pub trait Voices {
@@ -173,13 +170,43 @@ pub fn voice<'m, M: Voices>(
     let name = match args.voices.get(voice) {
         Some(mapped) => mapped.as_str(),
         None if meta.speaker(voice).is_some() => voice,
-        None if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) => args
+        None if voices::is_openai(voice) => args
             .default_voice
             .as_deref()
             .unwrap_or(meta.default_speaker()),
         None => return Err(unknown(voice)),
     };
     meta.speaker(name).ok_or_else(|| unknown(name))
+}
+
+/// Whether `voice` is one of the route's references, a clip the model hears,
+/// and none of its own: of a model that holds no voice, any but `default`.
+fn cloned<M: Voices>(voice: &str, args: &Args, meta: &M) -> bool {
+    if meta.names().is_empty() {
+        return !args.references.is_empty() && !voice.eq_ignore_ascii_case("default");
+    }
+    let held = |name: &str| (args.references.keys()).any(|n| n.eq_ignore_ascii_case(name));
+    match args.voices.get(voice) {
+        Some(mapped) => held(mapped),
+        None if held(voice) => true,
+        None => voices::is_openai(voice) && args.default_voice.as_deref().is_some_and(held),
+    }
+}
+
+/// The voice of a model that holds none: `default`, or any of OpenAI's names,
+/// is the one its draws find.
+fn drawn_voice<T>(voice: &str) -> Result<Option<T>, ApiError> {
+    let name = voice.to_ascii_lowercase();
+    if name == "default" || voices::is_openai(&name) {
+        return Ok(None);
+    }
+    Err(ApiError::openai(
+        format!(
+            "this model holds no voice `{voice}`: it speaks as `default`, a voice the seed draws \
+             and `instructions` describe"
+        ),
+        Some("voice"),
+    ))
 }
 
 /// The meta key of the language the request says, none for the model to
@@ -214,7 +241,7 @@ pub fn sampling(args: &Args, own: Sampling) -> Result<Sampling, ApiError> {
         top_p: own.top_p,
         repetition_penalty: args.repetition_penalty.unwrap_or(own.repetition_penalty),
     };
-    let wrong = |what: String| ApiError::openai_server(format!("the route's args: {what}"));
+    let wrong = |what: String| ApiError::openai_unservable(format!("the route's args: {what}"));
     if by.temperature.is_nan() || by.temperature < 0.0 || by.temperature.is_infinite() {
         return Err(wrong(format!(
             "temperature {} is not 0 or more",
@@ -284,15 +311,22 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         )
         .with_status(404));
     }
-    let ask = request::parse(&req.bytes())?;
+    let ask = request::parse(&compat::incoming::whole(&req).await?.bytes())?;
+    // What the artifact lacks, not what failed: a 501 whose reason the
+    // client reads.
     let unread = |why: String| {
-        ApiError::openai_server(format!(
+        ApiError::openai_unservable(format!(
             "this model has no speech program the tts driver reads: {why}"
         ))
     };
-    // What the artifact lacks, not what failed.
-    let unheld = |why: String| unread(why).with_status(501);
     let stated = inferlet::meta::meta_value().map_err(unread)?;
+    let delayed = delayed::Meta::of(&stated).map_err(unread)?;
+    if ask.instructions.is_some() && !delayed.as_ref().is_some_and(delayed::Meta::instructed) {
+        return Err(ApiError::openai(
+            "instructions are not read by this model",
+            Some("instructions"),
+        ));
+    }
     if let Some(meta) = durations::Meta::of(&stated) {
         return speak_durations(&ask, &args, &meta.map_err(unread)?).await;
     }
@@ -313,7 +347,6 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let program = unmask::Unmasker::bind(&meta).map_err(unread)?;
         return speak_unmasked(&ask, &args, &program).await;
     }
-    let delayed = delayed::Meta::of(&stated).map_err(unread)?;
     let tower = tower::Meta::of(&stated).transpose().map_err(unread)?;
     let seed = seed(&ask);
     let headers = headers(&ask, seed);
@@ -335,11 +368,11 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             None => {
                 let body = Response::stream(200, &answered(&stopped))
                     .map_err(|_| "the host opens no stream".to_string())?;
-                body.write(&encode::stream_head(ask.encoding, rate));
+                body.write(&Message::Binary(encode::stream_head(ask.encoding, rate)));
                 stream.insert(body)
             }
         };
-        body.write(&encode::pcm16(piece));
+        body.write(&Message::Binary(encode::pcm16(piece)));
         Ok(())
     };
     // A causal prefill is cut a fire at a time, so only the sequence bounds
@@ -347,7 +380,12 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     let sequence = inferlet::model::max_sequence_tokens() as usize;
     let rate = if let Some(meta) = &delayed {
         // Told no language: the text's own is what it speaks.
-        let reference = voice(&ask.voice, &args, meta)?;
+        let clip = (meta.clip.as_ref()).filter(|_| cloned(&ask.voice, &args, meta));
+        let reference = match (clip, meta.voices.is_empty()) {
+            (Some(_), _) => None,
+            (None, true) => drawn_voice(&ask.voice)?,
+            (None, false) => Some(*voice(&ask.voice, &args, meta)?),
+        };
         language(&ask, meta)?;
         let own = meta.sampling;
         let by = sampling(
@@ -366,13 +404,29 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             ..own
         };
         let stages = meta.codec.stages.iter().map(String::as_str);
-        hear::held(stages, &meta.codec.release).map_err(unheld)?;
+        hear::held(stages, &meta.codec.release).map_err(unread)?;
         let program = delayed::Talker::bind(meta).map_err(unread)?;
+        let heard = match clip {
+            Some(clip) => {
+                hear::held(clip.readings(), &meta.codec.release).map_err(unread)?;
+                let (samples, rate, text) = stated_clip(&ask.voice, &args)?;
+                let samples = media::clip::resample(&samples, rate, clip.rate());
+                let bounds = clip.bounds(inferlet::model::max_pass_rows());
+                if let Some(why) = clip.refusal(samples.len(), bounds) {
+                    let why = format!("the clip of the voice `{}` is {why}", ask.voice);
+                    return Err(ApiError::openai(why, Some("voice")));
+                }
+                let heard = clip.hear(&samples, text).await;
+                Some(heard.map_err(ApiError::openai_server)?)
+            }
+            None => None,
+        };
+        let instructions = ask.instructions.as_deref();
         let prompt = program
-            .prompt(&ask.input, *reference)
+            .prompt(&ask.input, reference, heard.as_ref(), instructions)
             .await
             .map_err(ApiError::openai_server)?;
-        let most = max_frames(&args, meta.max_frames);
+        let most = max_frames(&args, meta.frames_of(&ask.input));
         let most = fits(prompt.rows(), most, 0, sequence)?;
         program
             .speak(
@@ -399,7 +453,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             ));
         }
         if args.repetition_penalty.is_some() {
-            return Err(ApiError::openai_server(
+            return Err(ApiError::openai_unservable(
                 "the route's args: repetition_penalty is not how this model draws its codes",
             ));
         }
@@ -418,7 +472,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             top_k: by.top_k as usize,
             top_p: own.top_p,
         };
-        hear::held(tower::CODEC, &meta.codec.release).map_err(unheld)?;
+        hear::held(tower::CODEC, &meta.codec.release).map_err(unread)?;
         let program = tower::Talker::bind(meta).map_err(unread)?;
         let turn = program
             .turn(speaker, &ask.input)
@@ -506,52 +560,21 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     })
 }
 
-/// The reference `voice` names among the route's: by the route's `voices`
-/// map, by its own name, or (for one of OpenAI's) the route's default, else
-/// the route's one reference.
+/// The reference `voice` names among the route's ([`voices::reference`]).
 pub fn reference<'a>(voice: &str, args: &'a Args) -> Result<(&'a str, &'a Reference), ApiError> {
-    let find = |name: &str| {
-        args.references
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(n, r)| (n.as_str(), r))
-    };
-    let known = || {
-        if args.references.is_empty() {
-            "the route's args state no `references`".to_string()
-        } else {
-            format!(
-                "it speaks as {}",
-                args.references
-                    .keys()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        }
-    };
-    let unknown = |name: &str| {
-        ApiError::openai(
-            format!(
-                "this model speaks in a reference voice, and has none `{name}`: {}",
-                known()
-            ),
-            Some("voice"),
-        )
-    };
-    let name = match args.voices.get(voice) {
-        Some(mapped) => mapped.as_str(),
-        None if find(voice).is_some() => voice,
-        None if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) => {
-            match (&args.default_voice, args.references.len()) {
-                (Some(default), _) => default.as_str(),
-                (None, 1) => args.references.keys().next().map_or(voice, String::as_str),
-                (None, _) => return Err(unknown(voice)),
-            }
-        }
-        None => return Err(unknown(voice)),
-    };
-    find(name).ok_or_else(|| unknown(name))
+    let default = args.default_voice.as_deref();
+    voices::reference(voice, &args.voices, default, &args.references)
+}
+
+/// The clip `voice` names among the route's references ([`reference`]): its
+/// samples, their rate and what it says.
+fn stated_clip<'a>(voice: &str, args: &'a Args) -> Result<(Vec<f32>, u32, &'a str), ApiError> {
+    let (name, stated) = reference(voice, args)?;
+    let broken =
+        |why: String| ApiError::openai_unservable(format!("the route's reference `{name}`: {why}"));
+    let wav = compat::image::base64(stated.audio.trim()).map_err(broken)?;
+    let (samples, rate) = media::clip::wav_as_sent(&wav).map_err(|f| broken(f.to_string()))?;
+    Ok((samples, rate, &stated.text))
 }
 
 /// The name of the one voice a flow model holds.
@@ -570,7 +593,7 @@ async fn speak_flow(
         .get(&ask.voice)
         .unwrap_or(&ask.voice)
         .to_ascii_lowercase();
-    if name != FLOW_VOICE && !OPENAI_VOICES.contains(&name.as_str()) {
+    if name != FLOW_VOICE && !voices::is_openai(&name) {
         return Err(ApiError::openai(
             format!("this model has no voice `{name}`: it speaks as {FLOW_VOICE}"),
             Some("voice"),
@@ -585,7 +608,7 @@ async fn speak_flow(
         ));
     }
     if args.top_k.is_some() {
-        return Err(ApiError::openai_server(
+        return Err(ApiError::openai_unservable(
             "the route's args: top_k is not how this model draws its codes",
         ));
     }
@@ -640,13 +663,13 @@ async fn speak_depth(
     untold(ask)?;
     let speaker = depth_speaker(&ask.voice, args, meta.default_speaker)?;
     if args.repetition_penalty.is_some() {
-        return Err(ApiError::openai_server(
+        return Err(ApiError::openai_unservable(
             "the route's args: repetition_penalty is not how this model draws its codes",
         ));
     }
     let by = sampling(args, meta.sampling)?;
     let books = sampling(args, meta.depth.sampling)?;
-    let program = depth::Backbone::bind(meta).map_err(ApiError::openai_server)?;
+    let program = depth::Backbone::bind(meta).map_err(ApiError::openai_unservable)?;
     let tokens = program
         .turn(speaker, &ask.input)
         .map_err(ApiError::openai_server)?;
@@ -682,7 +705,7 @@ pub fn durations_voice(
     let name = match args.voices.get(voice) {
         Some(mapped) => mapped.as_str(),
         None if meta.voice(voice).is_some() => voice,
-        None if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) => {
+        None if voices::is_openai(voice) => {
             args.default_voice.as_deref().unwrap_or(&meta.default_voice)
         }
         None => voice,
@@ -718,7 +741,7 @@ fn untold(ask: &SpeechRequest) -> Result<(), ApiError> {
 fn depth_speaker(voice: &str, args: &Args, default_speaker: u32) -> Result<u32, ApiError> {
     let number = |said: &str, what: &str| {
         said.trim().parse::<u32>().map_err(|_| {
-            ApiError::openai_server(format!(
+            ApiError::openai_unservable(format!(
                 "the route's args: {what} `{said}` is no speaker number"
             ))
         })
@@ -729,7 +752,7 @@ fn depth_speaker(voice: &str, args: &Args, default_speaker: u32) -> Result<u32, 
     if let Ok(n) = voice.trim().parse::<u32>() {
         return Ok(n);
     }
-    if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) {
+    if voices::is_openai(voice) {
         return match &args.default_voice {
             Some(d) => number(d, "default_voice"),
             None => Ok(default_speaker),
@@ -802,21 +825,17 @@ async fn speak_referenced(
     by.guidance = args.cfg.unwrap_or(by.guidance);
     if let Some(sway) = args.sway {
         if !by.schedule.contains_key("sway") {
-            return Err(ApiError::openai_server(
+            return Err(ApiError::openai_unservable(
                 "the route's args: this model's schedule is not swayed",
             ));
         }
         by.schedule.insert("sway".into(), sway);
     }
-    let (name, stated) = reference(&ask.voice, args)?;
-    let broken =
-        |why: String| ApiError::openai_server(format!("the route's reference `{name}`: {why}"));
-    let wav = compat::image::base64(stated.audio.trim()).map_err(broken)?;
-    let (samples, rate) = media::clip::wav_as_sent(&wav).map_err(|f| broken(f.to_string()))?;
+    let (samples, rate, text) = stated_clip(&ask.voice, args)?;
     let voice = reference::Reference {
         samples,
         rate,
-        text: stated.text.clone(),
+        text: text.to_string(),
     };
     // Both lanes of a step ride one fire.
     let frames = voiced.frames(&voice, &ask.input);
@@ -854,14 +873,14 @@ async fn speak_unmasked(
     let speaker = voice(&ask.voice, args, meta)?;
     let language = language(ask, meta)?;
     if args.top_k.is_some() || args.repetition_penalty.is_some() {
-        return Err(ApiError::openai_server(
+        return Err(ApiError::openai_unservable(
             "the route's args: an unmasked clip draws by its temperature alone, not \
              top_k or repetition_penalty",
         ));
     }
     let temperature = args.temperature.unwrap_or(meta.unmask.temperature);
     if temperature.is_nan() || temperature < 0.0 || temperature.is_infinite() {
-        return Err(ApiError::openai_server(format!(
+        return Err(ApiError::openai_unservable(format!(
             "the route's args: temperature {temperature} is not 0 or more"
         )));
     }
@@ -1032,6 +1051,7 @@ mod tests {
             language: language.map(str::to_string),
             speed: 1.0,
             seed: None,
+            instructions: None,
         }
     }
 
@@ -1134,7 +1154,10 @@ mod tests {
             r#"{"repetition_penalty": 0}"#,
         ] {
             let args: Args = serde_json::from_str(bad).unwrap();
-            assert_eq!(sampling(&args, own).unwrap_err().status, 500, "{bad}");
+            // the server's setup: a 501 whose reason the client reads
+            let refused = sampling(&args, own).unwrap_err();
+            assert_eq!(refused.status, 501, "{bad}");
+            assert!(refused.message().starts_with("the route's args: "), "{bad}");
         }
     }
 

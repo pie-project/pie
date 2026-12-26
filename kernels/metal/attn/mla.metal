@@ -1,12 +1,10 @@
 #include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
 #include <metal_stdlib>
 using namespace metal;
 
 #include "../prim/kv_page.h"
 
-
-constant constexpr int kMaxCkvPer = 16;
-constant constexpr int kMaxKpePer = 4;
 
 constant constexpr int kMlaSplit = 8;
 
@@ -155,11 +153,27 @@ constant constexpr int kMlaSplit = 8;
   o[(size_t(t) * heads + h) * size_t(v_dim) + j] = bfloat(acc);
 }
 
-// A query's reading split over `SPLIT` simdgroups, its latent up to `PER`
-// lanes' strips wide: the split halves where the strips double, so the
-// partial sums stay within a threadgroup's memory.
-template <int PER = kMaxCkvPer, int SPLIT = kMlaSplit>
-inline void mla_naive_paged_body(
+// The latents a row attends to, by matrix products: a threadgroup reads one
+// row for `kTileHeads` heads at once, so its keys are fetched once for the
+// eight, `KT` eights of them at a time. The simdgroups cut the key's
+// width between them, eight columns a block, and add their parts of the
+// scores up through threadgroup memory; each then weighs its own columns.
+// `BC` and `BP`: the latent's and the rope's blocks a simdgroup holds at most.
+constant constexpr int kTileHeads = 8;
+constant constexpr int kTileKeys = 2;
+constant constexpr int kTileParts = 2 * kMlaSplit * kTileKeys * 32;
+
+inline void mla_tile_mma(thread float2& d, float2 a, float2 b) {
+  simdgroup_float8x8 A, B, D;
+  reinterpret_cast<thread float2&>(A.thread_elements()) = a;
+  reinterpret_cast<thread float2&>(B.thread_elements()) = b;
+  reinterpret_cast<thread float2&>(D.thread_elements()) = d;
+  simdgroup_multiply_accumulate(D, A, B, D);
+  d = reinterpret_cast<thread float2&>(D.thread_elements());
+}
+
+template <int BC, int BP>
+inline void mla_tile_paged_body(
     const device bfloat* q_nope,
     const device bfloat* q_pe,
     const device bfloat* ckv_pages,
@@ -180,104 +194,144 @@ inline void mla_naive_paged_body(
     uint2 gid,
     uint lane,
     uint sg,
-    threadgroup float* part_m,
-    threadgroup float* part_l,
-    threadgroup float* part_acc,
-    device float* lse = nullptr,
-    int window = 0) {
-  const int h   = int(gid.x);
+    threadgroup float2* parts,
+    device float* lse,
+    int window) {
+  // A lane holds row `fr`, columns `fc` and `fc + 1` of an 8x8 block; the
+  // lane that holds row `r`, column 0 is `lane_of(r)`.
+  const int fr = int((lane >> 2) & 4) + int((lane >> 1) & 3);
+  const int fc = int((lane >> 1) & 4) + int((lane & 1) << 1);
+  const auto lane_of = [](int r) { return ushort((r & 4) * 4 + (r & 3) * 2); };
+  const ushort2 of_cols(lane_of(fc), lane_of(fc + 1));
+  const ushort across = lane_of(fc) + ushort((fr & 4) * 2 + ((fr >> 1) & 1));
+  const ushort across_next = across - of_cols.x + of_cols.y;
+
+  const int h0 = int(gid.x) * kTileHeads;
   const int row = int(gid.y);
-  const int per  = ckv / 32;
-  const int pper = kpe / 32;
-
-  const int r      = req_of_token[row];
-  const int q_pos  = position_ids[row];
-  const int j_end  = q_pos + 1;
-  const int page_base = int(kv_page_indptr[r]);
-
+  const int bc = ckv / 8;
+  const int bp = kpe / 8;
+  const int j_end = position_ids[row] + 1;
+  const int page_base = int(kv_page_indptr[req_of_token[row]]);
   const device int* srow =
       (selection != nullptr) ? selection + size_t(row) * size_t(top_k) : nullptr;
 
-  const device bfloat* qn = q_nope + (size_t(row) * heads + h) * size_t(ckv);
-  const device bfloat* qp = q_pe   + (size_t(row) * heads + h) * size_t(kpe);
-  float qn_r[PER];
-  float qp_r[kMaxKpePer];
-  for (int i = 0; i < per; ++i)  qn_r[i] = float(qn[lane + i * 32]);
-  for (int i = 0; i < pper; ++i) qp_r[i] = float(qp[lane + i * 32]);
+  // Heads by columns.
+  float2 qc[BC];
+  float2 qp[BP];
+  const bool head = h0 + fr < heads;
+  const size_t q_row = size_t(row) * size_t(heads) + size_t(h0 + fr);
+  for (int i = 0; i < BC; ++i) {
+    const int b = i * kMlaSplit + int(sg);
+    qc[i] = (head && b < bc)
+                ? float2(*(const device packed_bfloat2*)(q_nope + q_row * size_t(ckv) + b * 8 + fc))
+                : float2(0.0f);
+  }
+  for (int i = 0; i < BP; ++i) {
+    const int b = i * kMlaSplit + int(sg);
+    qp[i] = (head && b < bp)
+                ? float2(*(const device packed_bfloat2*)(q_pe + q_row * size_t(kpe) + b * 8 + fc))
+                : float2(0.0f);
+  }
 
-  float acc[PER];
-  for (int i = 0; i < per; ++i) acc[i] = 0.0f;
+  // Columns by heads.
+  float2 acc[BC];
+  for (int i = 0; i < BC; ++i) acc[i] = float2(0.0f);
   float m = -3.0e38f, lsum = 0.0f;
 
-  // A window's tokens end at the query's own; none (0) reads every row.
-  const int j_first = (srow == nullptr && window > 0) ? max(j_end - window, 0) : 0;
+  const int first = (srow == nullptr && window > 0) ? max(j_end - window, 0) : 0;
   const int steps = (srow != nullptr) ? top_k : j_end;
-  for (int n = j_first + int(sg); n < steps; n += SPLIT) {
-    int j = n;
-    if (srow != nullptr) {
-      j = srow[n];
-
-      if (j < 0) break;
-      if (j >= j_end) continue;
+  constexpr int step = kTileKeys * 8;
+  for (int n0 = first, turn = 0; n0 < steps; n0 += step, turn ^= 1) {
+    if (srow != nullptr && srow[n0] < 0) break;
+    // Columns by keys, this simdgroup's.
+    bfloat2 kc[kTileKeys][BC];
+    float2 s[kTileKeys];
+    bool2 held[kTileKeys];
+    for (int t = 0; t < kTileKeys; ++t) {
+      s[t] = float2(0.0f);
+      const device bfloat* c[2];
+      const device bfloat* p[2];
+      for (int e = 0; e < 2; ++e) {
+        const int n = n0 + t * 8 + fc + e;
+        int j = (n < steps) ? ((srow != nullptr) ? srow[n] : n) : -1;
+        held[t][e] = j >= 0 && j < j_end;
+        j = held[t][e] ? j : 0;
+        const uint page = kv_page_indices[page_base + j / page_size];
+        const size_t in_page = size_t(j % page_size);
+        c[e] = pie_page(pie_kv_plane(ckv_pages, kvl.k_offset), page,
+                        kvl.k_page / sizeof(bfloat), sizeof(bfloat)) +
+               in_page * size_t(ckv);
+        p[e] = pie_page(pie_kv_plane(kpe_pages, kvl.v_offset), page,
+                        kvl.v_page / sizeof(bfloat), sizeof(bfloat)) +
+               in_page * size_t(kpe);
+      }
+      for (int i = 0; i < BC; ++i) {
+        const int b = i * kMlaSplit + int(sg);
+        kc[t][i] = (b < bc) ? bfloat2(c[0][b * 8 + fr], c[1][b * 8 + fr]) : bfloat2(0.0bf);
+        mla_tile_mma(s[t], qc[i], float2(kc[t][i]));
+      }
+      for (int i = 0; i < BP; ++i) {
+        const int b = i * kMlaSplit + int(sg);
+        const float2 k = (b < bp) ? float2(p[0][b * 8 + fr], p[1][b * 8 + fr]) : float2(0.0f);
+        mla_tile_mma(s[t], qp[i], k);
+      }
+      parts[(((turn * kMlaSplit) + int(sg)) * kTileKeys + t) * 32 + int(lane)] = s[t];
     }
-    const uint page = kv_page_indices[page_base + j / page_size];
-    const size_t in_page = size_t(j % page_size);
-    const device bfloat* ckv_j = pie_page(pie_kv_plane(ckv_pages, kvl.k_offset), page,
-                                          kvl.k_page / sizeof(bfloat), sizeof(bfloat)) +
-                                 in_page * size_t(ckv);
-    const device bfloat* kpe_j = pie_page(pie_kv_plane(kpe_pages, kvl.v_offset), page,
-                                          kvl.v_page / sizeof(bfloat), sizeof(bfloat)) +
-                                 in_page * size_t(kpe);
-
-    float kv[PER];
-    float pd = 0.0f;
-    for (int i = 0; i < per; ++i) {
-      kv[i] = float(ckv_j[lane + i * 32]);
-      pd += qn_r[i] * kv[i];
+    // The other half of `parts` is read out by every simdgroup before this
+    // barrier, so the next turn writes over it.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float top = m;
+    for (int t = 0; t < kTileKeys; ++t) {
+      float2 whole = float2(0.0f);
+      for (int g = 0; g < kMlaSplit; ++g) {
+        whole += parts[((turn * kMlaSplit + g) * kTileKeys + t) * 32 + int(lane)];
+      }
+      s[t] = select(float2(-3.0e38f), whole * sm_scale, held[t]);
+      top = max(top, max(s[t].x, s[t].y));
     }
-    for (int i = 0; i < pper; ++i) {
-      pd += qp_r[i] * float(kpe_j[lane + i * 32]);
+    // A head's scores lie across four lanes.
+    top = max(top, simd_shuffle_xor(top, ushort(1)));
+    top = max(top, simd_shuffle_xor(top, ushort(8)));
+    const float decay = fast::exp(m - top);
+    m = top;
+    float sum = 0.0f;
+    for (int t = 0; t < kTileKeys; ++t) {
+      s[t] = select(float2(0.0f), fast::exp(s[t] - top), held[t]);
+      sum += s[t].x + s[t].y;
     }
-    pd = simd_sum(pd);
-    const float score = pd * sm_scale;
-    const float m_new = max(m, score);
-    const float corr = fast::exp(m - m_new);
-    const float p = fast::exp(score - m_new);
-    lsum = lsum * corr + p;
-    for (int i = 0; i < per; ++i) acc[i] = acc[i] * corr + p * kv[i];
-    m = m_new;
+    sum += simd_shuffle_xor(sum, ushort(1));
+    sum += simd_shuffle_xor(sum, ushort(8));
+    lsum = lsum * decay + sum;
+    const float2 by_col(simd_shuffle(decay, of_cols.x), simd_shuffle(decay, of_cols.y));
+    for (int i = 0; i < BC; ++i) acc[i] *= by_col;
+    for (int t = 0; t < kTileKeys; ++t) {
+      // Keys by heads.
+      const float2 a = simd_shuffle(s[t], across);
+      const float2 b = simd_shuffle(s[t], across_next);
+      const float2 weight = (fr & 1) ? float2(a.y, b.y) : float2(a.x, b.x);
+      for (int i = 0; i < BC; ++i) mla_tile_mma(acc[i], float2(kc[t][i]), weight);
+    }
   }
 
-  if (lane == 0) {
-    part_m[sg] = m;
-    part_l[sg] = lsum;
+  const float inv = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+  const float2 by_col(simd_shuffle(inv, of_cols.x), simd_shuffle(inv, of_cols.y));
+  for (int i = 0; i < BC; ++i) {
+    const int b = i * kMlaSplit + int(sg);
+    if (b >= bc) break;
+    for (int e = 0; e < 2; ++e) {
+      if (h0 + fc + e < heads) {
+        o[(size_t(row) * size_t(heads) + size_t(h0 + fc + e)) * size_t(ckv) + b * 8 + fr] =
+            bfloat(acc[i][e] * by_col[e]);
+      }
+    }
   }
-  for (int i = 0; i < per; ++i) part_acc[sg * (PER * 32) + lane + i * 32] = acc[i];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg != 0) return;
-
-  float M = part_m[0];
-  for (int s = 1; s < SPLIT; ++s) M = max(M, part_m[s]);
-  float L = 0.0f;
-  float out[PER];
-  for (int i = 0; i < per; ++i) out[i] = 0.0f;
-  for (int s = 0; s < SPLIT; ++s) {
-    const float w = fast::exp(part_m[s] - M);
-    L += part_l[s] * w;
-    for (int i = 0; i < per; ++i) out[i] += part_acc[s * (PER * 32) + lane + i * 32] * w;
-  }
-  const float inv = (L > 0.0f) ? (1.0f / L) : 0.0f;
-  device bfloat* orow = o + (size_t(row) * heads + h) * size_t(ckv);
-  for (int i = 0; i < per; ++i) orow[lane + i * 32] = bfloat(out[i] * inv);
-  // The log-sum-exp a sink rescales by, base 2 as the sink reads it.
-  if (lse != nullptr && lane == 0) {
-    lse[size_t(row) * size_t(heads) + size_t(h)] =
-        (L > 0.0f) ? (M + precise::log(L)) * 1.4426950408889634f : -INFINITY;
+  if (lse != nullptr && sg == 0 && fc == 0 && head) {
+    lse[q_row] = (lsum > 0.0f) ? (m + precise::log(lsum)) * 1.4426950408889634f : -INFINITY;
   }
 }
 
-template <int PER, int SPLIT>
-[[kernel]] void mla_naive_paged(
+template <int BC, int BP>
+[[kernel]] void mla_tile_paged(
     const device bfloat* q_nope     [[buffer(0)]],
     const device bfloat* q_pe       [[buffer(1)]],
     const device bfloat* ckv_pages  [[buffer(2)]],
@@ -300,19 +354,48 @@ template <int PER, int SPLIT>
     uint2 gid   [[threadgroup_position_in_grid]],
     uint lane   [[thread_index_in_simdgroup]],
     uint sg     [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float part_m[SPLIT];
-  threadgroup float part_l[SPLIT];
-  threadgroup float part_acc[SPLIT * PER * 32];
-  mla_naive_paged_body<PER, SPLIT>(q_nope, q_pe, ckv_pages, kpe_pages, o, position_ids,
-                       req_of_token, kv_page_indices, kv_page_indptr,
-                       (const device int*)nullptr, 0, page_size, PIE_KV_LAYOUT_ARGS, heads, ckv,
-                       kpe, sm_scale, gid, lane, sg,
-                       part_m, part_l, part_acc, nullptr, window);
+  threadgroup float2 parts[kTileParts];
+  mla_tile_paged_body<BC, BP>(q_nope, q_pe, ckv_pages, kpe_pages, o, position_ids, req_of_token,
+                              kv_page_indices, kv_page_indptr, (const device int*)nullptr, 0,
+                              page_size, PIE_KV_LAYOUT_ARGS, heads, ckv, kpe, sm_scale, gid, lane,
+                              sg, parts, nullptr, window);
 }
 
-#define instantiate_mla_naive_paged(name, per, split)                        \
+template <int BC, int BP>
+[[kernel]] void mla_tile_paged_lse(
+    const device bfloat* q_nope     [[buffer(0)]],
+    const device bfloat* q_pe       [[buffer(1)]],
+    const device bfloat* ckv_pages  [[buffer(2)]],
+    const device bfloat* kpe_pages  [[buffer(3)]],
+    device bfloat* o                [[buffer(4)]],
+    const device int* position_ids  [[buffer(5)]],
+    const device int* req_of_token  [[buffer(6)]],
+    const device uint* kv_page_indices [[buffer(7)]],
+    const device uint* kv_page_indptr  [[buffer(8)]],
+    const constant int& page_size   [[buffer(9)]],
+    const constant int& heads       [[buffer(10)]],
+    const constant int& ckv         [[buffer(11)]],
+    const constant int& kpe         [[buffer(12)]],
+    const constant float& sm_scale  [[buffer(13)]],
+    device float* lse               [[buffer(14)]],
+    const constant ulong& k_page_stride [[buffer(15)]],
+    const constant ulong& v_page_stride [[buffer(16)]],
+    const constant ulong& k_offset [[buffer(17)]],
+    const constant ulong& v_offset [[buffer(18)]],
+    const constant int& window     [[buffer(19)]],
+    uint2 gid   [[threadgroup_position_in_grid]],
+    uint lane   [[thread_index_in_simdgroup]],
+    uint sg     [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float2 parts[kTileParts];
+  mla_tile_paged_body<BC, BP>(q_nope, q_pe, ckv_pages, kpe_pages, o, position_ids, req_of_token,
+                              kv_page_indices, kv_page_indptr, (const device int*)nullptr, 0,
+                              page_size, PIE_KV_LAYOUT_ARGS, heads, ckv, kpe, sm_scale, gid, lane,
+                              sg, parts, lse, window);
+}
+
+#define instantiate_mla_tile_paged(name, bc)                                 \
   template [[host_name(#name)]]                                              \
-  [[kernel]] void mla_naive_paged<per, split>(                               \
+  [[kernel]] void mla_tile_paged<bc, 2>(                                     \
       const device bfloat*, const device bfloat*, const device bfloat*,      \
       const device bfloat*, device bfloat*, const device int*,               \
       const device int*, const device uint*, const device uint*,             \
@@ -321,10 +404,24 @@ template <int PER, int SPLIT>
       const constant ulong&, const constant ulong&, const constant ulong&,   \
       const constant int&, uint2, uint, uint);
 
-instantiate_mla_naive_paged(mla_naive_paged_bfloat16, kMaxCkvPer, kMlaSplit)
-instantiate_mla_naive_paged(mla_naive_paged_wide_bfloat16, 2 * kMaxCkvPer, kMlaSplit / 2)
+instantiate_mla_tile_paged(mla_tile_paged_bfloat16, 8)
+instantiate_mla_tile_paged(mla_tile_paged_wide_bfloat16, 16)
 
-[[kernel]] void mla_naive_paged_selected_bfloat16(
+#define instantiate_mla_tile_paged_lse(name, bc)                             \
+  template [[host_name(#name)]]                                              \
+  [[kernel]] void mla_tile_paged_lse<bc, 2>(                                 \
+      const device bfloat*, const device bfloat*, const device bfloat*,      \
+      const device bfloat*, device bfloat*, const device int*,               \
+      const device int*, const device uint*, const device uint*,             \
+      const constant int&, const constant int&, const constant int&,         \
+      const constant int&, const constant float&, device float*,             \
+      const constant ulong&, const constant ulong&, const constant ulong&,   \
+      const constant ulong&, const constant int&, uint2, uint, uint);
+
+instantiate_mla_tile_paged_lse(mla_tile_paged_lse_bfloat16, 8)
+instantiate_mla_tile_paged_lse(mla_tile_paged_wide_lse_bfloat16, 16)
+
+[[kernel]] void mla_tile_paged_selected_bfloat16(
     const device bfloat* q_nope     [[buffer(0)]],
     const device bfloat* q_pe       [[buffer(1)]],
     const device bfloat* ckv_pages  [[buffer(2)]],
@@ -348,16 +445,14 @@ instantiate_mla_naive_paged(mla_naive_paged_wide_bfloat16, 2 * kMaxCkvPer, kMlaS
     uint2 gid   [[threadgroup_position_in_grid]],
     uint lane   [[thread_index_in_simdgroup]],
     uint sg     [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float part_m[kMlaSplit];
-  threadgroup float part_l[kMlaSplit];
-  threadgroup float part_acc[kMlaSplit * kMaxCkvPer * 32];
-  mla_naive_paged_body(q_nope, q_pe, ckv_pages, kpe_pages, o, position_ids,
-                       req_of_token, kv_page_indices, kv_page_indptr, selection,
-                       top_k, page_size, PIE_KV_LAYOUT_ARGS, heads, ckv, kpe, sm_scale, gid, lane, sg,
-                       part_m, part_l, part_acc);
+  threadgroup float2 parts[kTileParts];
+  mla_tile_paged_body<8, 2>(q_nope, q_pe, ckv_pages, kpe_pages, o, position_ids, req_of_token,
+                            kv_page_indices, kv_page_indptr, selection, top_k, page_size,
+                            PIE_KV_LAYOUT_ARGS, heads, ckv, kpe, sm_scale, gid, lane, sg, parts,
+                            nullptr, 0);
 }
 
-[[kernel]] void mla_naive_paged_selected_lse_bfloat16(
+[[kernel]] void mla_tile_paged_selected_lse_bfloat16(
     const device bfloat* q_nope     [[buffer(0)]],
     const device bfloat* q_pe       [[buffer(1)]],
     const device bfloat* ckv_pages  [[buffer(2)]],
@@ -382,11 +477,9 @@ instantiate_mla_naive_paged(mla_naive_paged_wide_bfloat16, 2 * kMaxCkvPer, kMlaS
     uint2 gid   [[threadgroup_position_in_grid]],
     uint lane   [[thread_index_in_simdgroup]],
     uint sg     [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float part_m[kMlaSplit];
-  threadgroup float part_l[kMlaSplit];
-  threadgroup float part_acc[kMlaSplit * kMaxCkvPer * 32];
-  mla_naive_paged_body(q_nope, q_pe, ckv_pages, kpe_pages, o, position_ids,
-                       req_of_token, kv_page_indices, kv_page_indptr, selection,
-                       top_k, page_size, PIE_KV_LAYOUT_ARGS, heads, ckv, kpe, sm_scale, gid, lane, sg,
-                       part_m, part_l, part_acc, lse);
+  threadgroup float2 parts[kTileParts];
+  mla_tile_paged_body<8, 2>(q_nope, q_pe, ckv_pages, kpe_pages, o, position_ids, req_of_token,
+                            kv_page_indices, kv_page_indptr, selection, top_k, page_size,
+                            PIE_KV_LAYOUT_ARGS, heads, ckv, kpe, sm_scale, gid, lane, sg, parts,
+                            lse, 0);
 }

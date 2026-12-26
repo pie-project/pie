@@ -131,8 +131,7 @@ pub(crate) mod naive {
 
         // A selection reads on the tensor cores as a dense window does: a
         // tile is the selection's positions rather than the window's.
-        if shape.window == 0
-            && (!selected || shape.top_k > 0)
+        if (!selected || shape.top_k > 0)
             && mma_supported(shape.kv_lora_rank, shape.rope_dim, shape.num_heads)
         {
             #[allow(clippy::cast_sign_loss)]
@@ -196,6 +195,7 @@ pub(crate) mod naive {
                     shape.kpe_stride.arg(),
                     shape.sm_scale.arg(),
                     shape.causal.arg(),
+                    shape.window.arg(),
                     ctx.stage(),
                 ],
             )?;
@@ -226,7 +226,7 @@ pub(crate) mod naive {
             return Err(refuse(
                 op,
                 "fp8 latent rows are read by the tensor-core kernels alone (a 512-wide \
-                 latent, a 64-wide rotated part or none, heads in whole MMA tiles, no window)",
+                 latent, a 64-wide rotated part or none, heads in whole MMA tiles)",
             ));
         }
         let ckv = shape.kv_lora_rank;
@@ -647,5 +647,130 @@ pub(crate) mod fa2 {
             Fire::at(kernel(DECODE_SM80, row[usize::from(causal)])).apply(launch),
             &[crate::kernels_cuda::jit::ArgValue::of(params)],
         )
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::naive::{Ptrs, Shape, fire};
+    use crate::device::{Buffer, Context};
+
+    const HEADS: usize = 16;
+    const RANK: usize = 512;
+    const ROPE: usize = 64;
+    const PAGE: usize = 16;
+
+    /// A windowed row reads its last `window` keys: what it answers is what a
+    /// selection that names them answers, over a prompt's rows (more keys than
+    /// one tile) and over few, whose keys are dealt over splits.
+    #[test]
+    fn a_windowed_row_answers_as_its_window_selected() {
+        const WINDOW: usize = 70;
+        const KEYS: usize = 200;
+        if !crate::device::present() {
+            eprintln!("skipping: no CUDA device on this machine");
+            return;
+        }
+        let device = Context::bind(0, None).expect("a device");
+        let upload = |bytes: Vec<u8>| {
+            let mut buffer = Buffer::zeroed(bytes.len()).expect("a buffer");
+            buffer.write(0, &bytes).expect("the bytes land");
+            buffer
+        };
+        let mut seed = 7u64;
+        let mut noise = |n: usize| {
+            let mut bf16 = || {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let v = (seed >> 33) as f32 / (1u64 << 31) as f32 - 0.5;
+                ((v.to_bits() >> 16) as u16).to_le_bytes()
+            };
+            upload((0..n).flat_map(|_| bf16()).collect())
+        };
+        let words = |xs: &[i32]| upload(xs.iter().flat_map(|x| x.to_le_bytes()).collect());
+        let (ckv, kpe) = (
+            noise(KEYS.next_multiple_of(PAGE) * RANK),
+            noise(KEYS.next_multiple_of(PAGE) * ROPE),
+        );
+        let pages: Vec<i32> = (0..KEYS.div_ceil(PAGE) as i32).rev().collect();
+        let last = words(&[(KEYS - (pages.len() - 1) * PAGE) as i32]);
+        let (indptr, pages) = (words(&[0, pages.len() as i32]), words(&pages));
+        for rows in [150usize, 3] {
+            let (q, q_pe) = (noise(rows * HEADS * RANK), noise(rows * HEADS * ROPE));
+            let qo = words(&[0, rows as i32]);
+            let picked: Vec<i32> = (KEYS - rows..KEYS)
+                .flat_map(|at| {
+                    (0..WINDOW)
+                        .map(move |k| (at as i32) - k as i32)
+                        .map(|j| j.max(-1))
+                })
+                .collect();
+            let picked = words(&picked);
+            let answer = |window: usize, selection: u64| {
+                let o = Buffer::zeroed(rows * HEADS * RANK * 2).expect("the output");
+                let lse = Buffer::zeroed(rows * HEADS * 4).expect("its log-sums");
+                let ptrs = Ptrs {
+                    q_nope: q.ptr(),
+                    q_pe: q_pe.ptr(),
+                    ckv_pages: ckv.ptr(),
+                    kpe_pages: kpe.ptr(),
+                    qo_indptr: qo.ptr(),
+                    kv_page_indices: pages.ptr(),
+                    kv_page_indptr: indptr.ptr(),
+                    kv_last_page_lens: last.ptr(),
+                    o: o.ptr(),
+                    lse: lse.ptr(),
+                    selection,
+                };
+                let shape = Shape {
+                    kv_lora_rank: RANK as i32,
+                    rope_dim: ROPE as i32,
+                    page_size: PAGE as i32,
+                    ckv_stride: (PAGE * RANK) as i64,
+                    kpe_stride: (PAGE * ROPE) as i64,
+                    total_tokens: rows as i32,
+                    num_requests: 1,
+                    num_heads: HEADS as i32,
+                    sm_scale: 0.25,
+                    causal: true,
+                    top_k: if selection == 0 { 0 } else { WINDOW as i32 },
+                    window: window as i32,
+                    fp8: false,
+                };
+                let launch =
+                    || fire(device.ctx(), "attn.mla_prefill", ptrs, shape).expect("it launches");
+                let _scratch = crate::sizing::laid(launch).expect("the split rows' scratch");
+                launch();
+                device.synchronize().expect("the stream drains");
+                let mut bytes = vec![0u8; rows * HEADS * 4];
+                lse.read(0, &mut bytes).expect("the log-sums read");
+                let mut values: Vec<f32> = bytes
+                    .chunks(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .collect();
+                let mut bytes = vec![0u8; rows * HEADS * RANK * 2];
+                o.read(0, &mut bytes).expect("the output reads");
+                values.extend(bytes.chunks(2).map(|b| {
+                    f32::from_bits(u32::from(u16::from_le_bytes(b.try_into().unwrap())) << 16)
+                }));
+                values
+            };
+            let apart = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max)
+            };
+            let got = answer(WINDOW, 0);
+            let worst = apart(&got, &answer(0, picked.ptr()));
+            assert!(
+                worst <= 0.01,
+                "{rows} rows: {worst} from the window selected"
+            );
+            let whole = apart(&got, &answer(0, 0));
+            assert!(
+                whole > 0.1,
+                "{rows} rows: the whole prefix answers as the window"
+            );
+        }
     }
 }

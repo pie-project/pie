@@ -440,8 +440,10 @@ pub struct Shell {
     voxel_inputs: Vec<poem_exec::feeds::Seat>,
     /// The classes that read each of `voxel_inputs`.
     voxel_readers: Vec<poem_ir::ClassSet>,
-    /// The classes whose passes read the token grid (as backend-gpu keeps).
-    token_gridded: poem_ir::ClassSet,
+    /// The token patch each class cuts its clips by, where it reads one.
+    token_patches: Vec<Option<[u32; 3]>>,
+    /// The classes whose passes read either grid of a clip.
+    gridded: poem_ir::ClassSet,
     /// The classes whose passes read or fold a state row.
     stateful: poem_ir::ClassSet,
     patch_fold: u32,
@@ -485,6 +487,8 @@ pub struct Shell {
     /// Shared staging a host-bridged collective (cross-host TP over `comm`)
     /// blits a private arena operand through.
     comm_coll_staging: std::cell::RefCell<Option<Buffer>>,
+    /// The shared staging held fills' ids go through (`Run::fill_staged`).
+    fill_staging: std::cell::RefCell<Option<Buffer>>,
     /// Host-bridged collectives run since last taken (each a host round
     /// trip: the device drained, the operand reduced over `comm`), and the
     /// fires that ran one, for the live tallies.
@@ -495,6 +499,9 @@ pub struct Shell {
     /// True when `resolve_step_control` already ran guest prologues for the next
     /// submitted step so `FrameShell::prepare` does not fire them twice.
     pre_resolved_prologues: bool,
+    /// The prologues a step refused other lanes after they ran holds back
+    /// for its retry ([`poem_exec::prologue::Held`]).
+    prologues: poem_exec::prologue::Held,
     /// The tensor-parallel group this rank's collectives exchange through.
     #[cfg(target_vendor = "apple")]
     tp: Option<crate::tp::TpGroup>,
@@ -512,15 +519,6 @@ const ANE_COMPILE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20
 const RING_SEATED: &[engine::chunk::WeightKind] = &[
     engine::chunk::WeightKind::Expert,
     engine::chunk::WeightKind::Rows,
-];
-
-/// What a trace may ask of this backend beyond the ops every backend runs.
-const SERVES: &[poem_exec::Feature] = &[
-    poem_exec::Feature::RelPosAttn,
-    poem_exec::Feature::ChannelAttn,
-    poem_exec::Feature::SegmentPool,
-    poem_exec::Feature::ImageMarks,
-    poem_exec::Feature::PatchPlaces,
 ];
 
 impl Shell {
@@ -754,20 +752,10 @@ impl Shell {
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
         let boot = Boot {
-            trace: crate::legs::a16(boot.trace),
+            trace: poem_exec::metal::a16(boot.trace),
             ..boot
         };
-        poem_exec::admit(&boot.trace, SERVES)?;
-        if let Some(found) = crate::dispatch::unserved(&boot.trace) {
-            let op = found.op;
-            if !found.some_served {
-                return Err(poem_exec::KernelError::Unsupported { op }.into());
-            }
-            tracing::warn!(
-                "no kernel of this backend runs `{op}`: a request whose reading needs it fails, \
-                 the model's others are served"
-            );
-        }
+        crate::dispatch::admit(&boot.trace)?;
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
@@ -1469,9 +1457,8 @@ impl PreparedLoad<'_> {
 
         let facts = kv::probe(&boot.trace)?;
         crate::window::no_schedule_straddles_its_readers(&boot.trace, &compiled)?;
-        let token_gridded = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
-            matches!(def, poem_ir::Def::Input(RuntimeInput::TokenGrid { .. }))
-        });
+        let token_patches = poem_exec::feeds::token_patches(&boot.trace, &compiled.classes);
+        let gridded = pipelines::gridded(&boot.trace, &compiled.classes);
         let stateful = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
             matches!(def, poem_ir::Def::Cache(row) if matches!(
                 boot.trace.caches.get(*row as usize),
@@ -2612,8 +2599,16 @@ impl PreparedLoad<'_> {
         // A load whose weights the runtime holds seats every atom in pool
         // slots itself, from the serving file where it reads them there,
         // and states where (`WeightShape::seated`); the runtime adopts it.
-        if boot.residency.weights_held() && pools.weight_caches().iter().any(|c| !c.ringed()) {
-            match pools.preseat_plan() {
+        let held =
+            boot.residency.weights_held() && pools.weight_caches().iter().any(|c| !c.ringed());
+        let preseat = held.then(|| pools.preseat_plan()).flatten();
+        let streamed: std::collections::BTreeSet<usize> = (pools.weight_caches().iter())
+            .filter(|cache| cache.ringed() || preseat.is_none())
+            .flat_map(|cache| cache.shape.planes.iter().map(|plane| plane.param))
+            .collect();
+        let first_reads = weights.check_filed(&streamed)?;
+        if held {
+            match preseat {
                 Some(plan) => {
                     let started = std::time::Instant::now();
                     let mut frame = device.frame()?;
@@ -2633,6 +2628,9 @@ impl PreparedLoad<'_> {
                 ),
             }
         }
+        // What was seated above is checked whole; every later fill checks the
+        // blocks it is the first to read.
+        pools.check_fills(first_reads);
         Shell::hold_weight_hosts(&device, &handles, &mut weights, &mut pools)?;
         let rs_buffers = rs_at.zip(layout.rs).map(|(at, slots)| {
             crate::rs::Buffers::in_pool(
@@ -2732,7 +2730,8 @@ impl PreparedLoad<'_> {
             voxel_seat,
             voxel_inputs,
             voxel_readers,
-            token_gridded,
+            token_patches,
+            gridded,
             stateful,
             patch_fold,
             drops_patch_rows,
@@ -2782,9 +2781,11 @@ impl PreparedLoad<'_> {
             comm_recv_staging: std::cell::RefCell::new(None),
             comm_send_staging: std::cell::RefCell::new(None),
             comm_coll_staging: std::cell::RefCell::new(None),
+            fill_staging: std::cell::RefCell::new(None),
             host_bridged: std::cell::Cell::new((0, 0)),
             weights_read: std::cell::Cell::new(0),
             pre_resolved_prologues: false,
+            prologues: poem_exec::prologue::Held::default(),
             #[cfg(target_vendor = "apple")]
             tp: None,
             tp_rank: 0,
@@ -2900,16 +2901,29 @@ impl Shell {
         out
     }
 
+    /// The engine refused `lanes` of a step before the shell was asked of
+    /// it: where its prologues ran ahead (`resolve_step_control`), the
+    /// passes beside the lanes, submitted again, run theirs once, and the
+    /// next step runs its own.
+    pub fn refused_lanes(&mut self, lanes: &[u32]) {
+        if std::mem::take(&mut self.pre_resolved_prologues) {
+            self.prologues.refused(lanes);
+        }
+    }
+
+    /// `passes`: what each attached pass is
+    /// ([`poem_exec::prologue::attached`]).
     pub fn resolve_step_control(
         &mut self,
         attachments: &[Attached],
+        passes: &[u64],
         mut control: engine::wire::StepControl,
     ) -> Result<engine::wire::StepControl> {
         if attachments.is_empty() {
             return Ok(control);
         }
         self.drain()?;
-        self.fire_prologues(attachments)?;
+        self.fire_prologues(attachments, passes)?;
         self.pre_resolved_prologues = true;
         for attached in attachments {
             if attached.adapter_only {
@@ -4072,18 +4086,36 @@ impl engine::frame::Shell for Shell {
         Self: 'a,
     {
         let _ = prev;
+        // Taken first: a step refused before its prologues takes the ones
+        // run ahead for it with it, and the next step runs its own.
+        let resolved = std::mem::take(&mut self.pre_resolved_prologues);
         self.pools.weights_ready()?;
         self.admit_attachments(step.lanes, step.attachments)?;
-        if std::mem::take(&mut self.pre_resolved_prologues) {
+        if resolved {
             // Prologues were already run in `resolve_step_control` for this step.
         } else {
-            self.fire_prologues(step.attachments)?;
+            let lanes = step.lanes;
+            let passes: Vec<u64> = (step.attachments.iter())
+                .map(|attached| {
+                    let span = attached.lane..attached.lane + attached.lanes.max(1);
+                    poem_exec::prologue::pass(span.filter_map(|lane| {
+                        let seated = lanes.get(lane as usize)?;
+                        Some((seated.lane.slot, seated.lane.tokens, seated.positions))
+                    }))
+                })
+                .collect();
+            self.fire_prologues(step.attachments, &passes)?;
         }
         // A step refused here carries no set's written end.
         let written = self.written.clone();
         let staged = self.stage(step);
-        if staged.is_err() {
+        if let Err(fault) = &staged {
             self.written = written;
+            // A lane refused after the prologues ran: the passes beside it,
+            // submitted again, run theirs once.
+            if let Some(lane) = fault.lane() {
+                self.prologues.refused(&[lane]);
+            }
         }
         staged
     }
@@ -4114,6 +4146,15 @@ impl engine::frame::Shell for Shell {
         crate::encode::reset_kernel_profile();
         // What the fire touches of the carve is mapped before it runs.
         self.pools.touch(&prepared.touched)?;
+        // A fire that commits its work in parts as it is encoded (the host
+        // reads or fills between them, or each kernel is timed) can't map
+        // its rs scratch after: all of it is mapped here.
+        let parts = self.pools.rings() || self.host_comm.is_some();
+        #[cfg(target_vendor = "apple")]
+        let parts = parts || self.tp.is_some() || crate::encode::profiling();
+        if let Some(seat) = prepared.bindings.rs.as_ref().filter(|_| parts) {
+            self.pools.touch(&seat.laid())?;
+        }
         let walked = self.walk_once(&prepared)?;
         // What its kernels were handed of the rs scratch, mapped before the
         // frame is committed: the slots the fire's path binds, at its rows.
@@ -4648,15 +4689,14 @@ impl Shell {
             ));
         }
         let fire = |fault| Fault::from(poem_exec::Error::Fire(fault));
-        let patch = self.voxel_seat.and_then(|seat| seat.token_patch);
         let mut guests = vec![poem_exec::fire::GuestRows::default(); lanes.len()];
         for row in composition.lanes() {
-            let gridded = self.token_gridded.contains(row.class as usize);
+            let patch = self.token_patches[row.class as usize];
             let clips = clips_of
                 .get(row.source as usize)
                 .copied()
                 .flatten()
-                .filter(|_| gridded)
+                .filter(|_| patch.is_some())
                 .map(|clips| clips.boxes);
             guests[row.source as usize] =
                 poem_exec::fire::guest_rows(row, clips, patch).map_err(fire)?;

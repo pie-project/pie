@@ -1,7 +1,9 @@
 use crate::kernels_metal::error::Error;
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
+use crate::kernels_metal::encode::{
+    Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated, unstamped,
+};
 use crate::kernels_metal::tensor::Tensor;
 
 pub mod selector_walk;
@@ -63,7 +65,7 @@ pub fn topk(
         (Dtype::F32, 8, true) => "topk_rows_wide_float32_k_8",
         (Dtype::F32, 16, true) => "topk_rows_wide_float32_k_16",
         (dtype, k, _) => {
-            return Err(refuse(
+            return Err(unstamped(
                 OP,
                 format!(
                     "no point is stamped for {dtype:?} rows at k = {k}; the plane stamps bf16 and f32 at 8 and 16"

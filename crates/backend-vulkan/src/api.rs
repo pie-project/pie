@@ -426,13 +426,13 @@ fn lane_seats<'a>(
                     },
                 )
                 .collect();
-            if let Some((seat, at, width, output)) = shell.pixels_row(landed, lane) {
+            if let Some((seat, at, width, dtype, output)) = shell.pixels_row(landed, lane) {
                 seats.push(crate::guest::run::Readout {
                     output,
                     seat,
                     at,
                     width,
-                    dtype: poem_ir::Dtype::Bf16,
+                    dtype,
                 });
             }
             seats

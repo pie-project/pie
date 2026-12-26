@@ -67,6 +67,7 @@ def model():
             ]),
             roles: BTreeMap::new(),
             text: BTreeSet::new(),
+            shown: BTreeSet::new(),
             offset: 0,
         }
     );

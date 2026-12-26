@@ -1,0 +1,97 @@
+# How a release of the Cohere Transcribe 2 family is read onto the program
+# `models/cohere_transcribe2.poem` makes: its safetensors under NeMo's names.
+
+load("../models/cohere_transcribe2.poem", "config")
+load("./cohere_transcribe.poem", "NAMES")
+load("./lib/codec.poem", "read_expr", "told")
+load("./lib/conformer.poem", "read_biased", "read_bn_rstd", "read_conv", "read_pointwise", "read_subsampler")
+
+def read_glu(b, mlp, stem, biased = False):
+    for w, leaf in [(mlp.gate, "gate_proj"), (mlp.up, "up_proj"), (mlp.down, "down_proj")]:
+        if biased:
+            read_biased(b, w, stem + "." + leaf)
+        else:
+            b.read(w, stem + "." + leaf + ".weight")
+
+def read_hf(b, s):
+    """NeMo's names, as the release stores them."""
+    read_subsampler(b, s.conv, ["encoder.pre_encode.conv.{}".format(i) for i in [0, 2, 3, 5, 6]], names = NAMES)
+    read_biased(b, s.conv.out, "encoder.pre_encode.out")
+    for l, layer in enumerate(s.encoder.layers):
+        p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
+        b.read(layer.norm_ff1.w, p("norm_feed_forward1.weight"))
+        read_glu(b, layer.ff1, p("feed_forward1"), biased = True)
+        b.read(layer.norm_attn.w, p("norm_self_att.weight"))
+        for w, leaf in [(layer.q, "linear_q"), (layer.k, "linear_k"), (layer.v, "linear_v"), (layer.q_norm.w, "q_norm"), (layer.k_norm.w, "k_norm")]:
+            b.read(w, p("self_attn." + leaf + ".weight"))
+        read_biased(b, layer.out, p("self_attn.linear_out"))
+        b.read(layer.conv.norm.w, p("norm_conv.weight"))
+        read_pointwise(b, layer.conv.pw1, p("conv.pointwise_conv1"), biased = True)
+        read_conv(b, layer.conv.dw, p("conv.depthwise_conv"))
+        b.read(layer.conv.bn_weight, p("conv.batch_norm.weight"))
+        b.read(layer.conv.bn_bias, p("conv.batch_norm.bias"))
+        b.read(layer.conv.bn_mean, p("conv.batch_norm.running_mean"))
+        read_bn_rstd(b, layer.conv.bn_rstd, p("conv.batch_norm.running_var"))
+        read_pointwise(b, layer.conv.pw2, p("conv.pointwise_conv2"), biased = True)
+        b.read(layer.norm_ff2.w, p("norm_feed_forward2.weight"))
+        read_glu(b, layer.ff2, p("feed_forward2"), biased = True)
+    b.read(s.encoder.norm.w, "encoder.final_norm.weight")
+    b.read(s.encoder.proj, "transf_decoder._decoder.encoder_bridge.weight")
+
+    d = s.decoder
+    b.read(d.tok_embed, "transf_decoder._decoder.embedding.token_embedding.weight")
+    for l, layer in enumerate(d.layers):
+        p = lambda leaf: "transf_decoder._decoder.layers.{}.{}.weight".format(l, leaf)
+        for w, leaf in [
+            (layer.self_norm.w, "self_norm"),
+            (layer.self_q, "self_attention.q_proj"),
+            (layer.self_k, "self_attention.k_proj"),
+            (layer.self_v, "self_attention.v_proj"),
+            (layer.self_o, "self_attention.o_proj"),
+            (layer.self_q_norm.w, "self_attention.q_norm"),
+            (layer.self_k_norm.w, "self_attention.k_norm"),
+            (layer.cross_norm.w, "cross_norm"),
+            (layer.cross_q, "cross_attention.q_proj"),
+            (layer.cross_k, "cross_attention.k_proj"),
+            (layer.cross_v, "cross_attention.v_proj"),
+            (layer.cross_o, "cross_attention.o_proj"),
+            (layer.cross_q_norm.w, "cross_attention.q_norm"),
+            (layer.cross_k_norm.w, "cross_attention.k_norm"),
+            (layer.ffn_norm.w, "ffn_norm"),
+        ]:
+            b.read(w, p(leaf))
+        read_glu(b, layer.ffn, "transf_decoder._decoder.layers.{}.ffn".format(l))
+    b.read(d.norm.w, "transf_decoder._decoder.final_norm.weight")
+
+def read_heads(b, s, words_layer):
+    """The alignment heads, `aux_ctc`: the vocabulary's by its layer's
+    number, and the word edges'."""
+    read_pointwise(b, s.encoder.words, "aux_ctc.heads.{}.net.1".format(words_layer), biased = True)
+    at = "aux_ctc.boundary_head."
+    read_biased(b, s.encoder.near, at + "enc_proj")
+    read_expr(b, s.encoder.near_at, at + "sub", lambda: src(at + "sub").transmute(s.encoder.near_at.shape, stored(at + "sub")))
+    read_conv(b, s.edges.mel, at + "mel_proj")
+    for i, block in enumerate(s.edges.blocks):
+        p = at + "blocks.{}.".format(i)
+        read_biased(b, block.norm, p + "norm")
+        read_conv(b, block.conv, p + "conv")
+        read_pointwise(b, block.out, p + "pw", biased = True)
+    read_pointwise(b, s.edges.out, at + "out", biased = True)
+
+def checkpoints(b, s, m):
+    """The formats a release of the family is read in, onto the model `m`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.read_tokenizer(s.words_tokenizer, ["alignment_tokenizer/tokenizer.json"])
+
+    def read(b, s):
+        read_hf(b, s)
+        read_heads(b, s, config(**m.args).words_layer)
+
+    return [
+        checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda ckpt: has("transf_decoder._decoder.encoder_bridge.weight") and has("aux_ctc.boundary_head.sub"),
+            extra = read,
+        ),
+    ]

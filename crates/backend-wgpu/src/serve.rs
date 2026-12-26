@@ -509,13 +509,15 @@ impl Serve for Api {
                 layout: layout.to_vec(),
                 seat: shell.readout[arm].clone(),
                 mirror: shell.shelf.mirror[arm].clone(),
-                pixels: (pixels.values > 0).then(|| {
-                    (
+                pixels: match (pixels.values > 0, shell.pixel_dtype(pixels.plane)) {
+                    (true, Some(dtype)) => Some((
                         shell.pixel_out[arm].clone(),
                         shell.pixel_output(pixels.plane).to_string(),
+                        dtype,
                         pixels.spans.clone(),
-                    )
-                }),
+                    )),
+                    _ => None,
+                },
                 guests: prepared.guests.take(),
                 beam_tail,
                 fed,

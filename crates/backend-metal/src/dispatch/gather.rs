@@ -1,6 +1,7 @@
 use crate::kernels_metal::elemwise::gate;
 use crate::kernels_metal::gather;
 use poem_exec::{DispatchGather, KernelError};
+use poem_ir::Dtype;
 use poem_ir::Gather;
 use poem_ir::Operands;
 
@@ -62,9 +63,7 @@ impl Run<'_> {
             } if self.rs_seat().is_some() => {
                 const OP: &str = "gather.ngram_ids_committed";
                 let seat = self.rs_seat().expect("guarded");
-                let Some(hash) = self.ple_hash(mults, primes, offsets)? else {
-                    return Err(crate::kernels_metal::Error::Unsupported { op: op.name() });
-                };
+                let hash = self.ple_hash(mults, primes, offsets)?;
                 // Each n-gram window buffers the ids in its own state's row.
                 let window = match self.values().get(state.0 as usize).map(|d| &d.def) {
                     Some(poem_ir::Def::Cache(row)) => Some(*row),
@@ -98,9 +97,7 @@ impl Run<'_> {
                 map,
                 ngram_ids,
             } => {
-                let Some(hash) = self.ple_hash(mults, primes, offsets)? else {
-                    return Err(crate::kernels_metal::Error::Unsupported { op: op.name() });
-                };
+                let hash = self.ple_hash(mults, primes, offsets)?;
                 if self.is_step_window() {
                     gather::ngram::ngram_ids(
                         self.ctx(),
@@ -141,6 +138,14 @@ impl Run<'_> {
                 concat: false,
                 ..
             } => match self.banked(*table)? {
+                // (never streamed, so its rows lie in the bound plane)
+                Some(bank) if bank.codes.dtype == Dtype::Ptq1_0 => gather::embed_ptq1_0(
+                    self.ctx(),
+                    self.tensor(*ids)?,
+                    bank.codes,
+                    *vocab,
+                    self.tensor(*y)?,
+                ),
                 Some(bank) => {
                     if self.bank_rows(*table).is_none()
                         && self.try_gather_primitive(
@@ -318,29 +323,33 @@ impl Run<'_> {
                 None => {
                     let plane = self.tensor(*table)?;
                     let guard = plane.rows.min(*vocab);
-                    if self.try_gather_primitive(
-                        "gather.embed",
-                        vec![Some(*ids), Some(*table), None],
-                        vec![Some(*y)],
-                        vec![
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(guard),
-                            poem_ir::BoundAttr::Bool(true),
-                            poem_ir::BoundAttr::Bool(true),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                        ],
-                    )? {
+                    let rows = self.row_table(*table);
+                    if rows.is_none()
+                        && self.try_gather_primitive(
+                            "gather.embed",
+                            vec![Some(*ids), Some(*table), None],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(guard),
+                                poem_ir::BoundAttr::Bool(true),
+                                poem_ir::BoundAttr::Bool(true),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                            ],
+                        )?
+                    {
                         return Ok(());
                     }
                     gather::embed_concat(
                         self.ctx(),
                         self.tensor(*ids)?,
                         plane,
+                        rows,
                         guard,
                         self.tensor(*y)?,
                     )
@@ -790,7 +799,10 @@ impl Run<'_> {
                     self.tensor(*y)?,
                 )
             }
-            Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
+            Gather::Transpose { x, dims, perm, y } => {
+                gather::transpose(self.ctx(), self.tensor(*x)?, dims, perm, self.tensor(*y)?)
+            }
+            Gather::CodebookLut { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
         }

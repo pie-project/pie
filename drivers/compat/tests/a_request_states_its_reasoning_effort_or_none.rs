@@ -58,6 +58,7 @@ fn a_request_states_its_reasoning_effort_or_none() {
                 (effort, thinking),
                 "{at} {stated}"
             );
+            assert_eq!(req.effort_minimal, stated == "minimal", "{at} {stated}");
         }
     }
 }

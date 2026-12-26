@@ -374,6 +374,8 @@ pub struct Pools {
     /// The caches' host copies are the serving file's mapping, which no
     /// fire may read in place ([`Pools::file_weights`]).
     weights_filed: bool,
+    /// What checks the bytes the caches copy out of that mapping.
+    first_reads: Option<checkpoint::file::serve::FirstReads>,
     /// The MXFP4 banks ROCm lays in the matrix core's lane order
     /// ([`Pools::lane_banks`]): a slot filled from the serving file, or a
     /// copy pinned from it, is laid in that order once filled.
@@ -728,6 +730,7 @@ impl Pools {
             walk_streamed: false,
             hosts_dropped: false,
             weights_filed: false,
+            first_reads: None,
             lanes: Vec::new(),
             fp8: Vec::new(),
             miss_copy: None,
@@ -2295,7 +2298,6 @@ impl Pools {
         };
         facts.host_chunks = self.tier_chunks();
         facts.disk_chunks = self.disk_chunks();
-        facts.disk_kept = self.disk_kept();
         Ok(facts)
     }
 

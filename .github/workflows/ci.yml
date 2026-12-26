@@ -63,7 +63,7 @@ jobs:
         run: cargo clippy --no-deps --all-targets -p server --no-default-features -- -D warnings
 
   apple:
-    name: "apple: backend-metal clippy + libpie for iOS"
+    name: "apple: backend-metal clippy + libpie for iOS + Swift package"
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -77,6 +77,15 @@ jobs:
         run: cargo clippy --no-deps --all-targets -p backend-metal -- -D warnings
       - name: cargo check (libpie for iOS)
         run: cargo check -p pie-c --target aarch64-apple-ios
+      # An app links the frameworks libpie calls by what Package.swift names,
+      # which no cargo build reads.
+      - name: swift build (macOS)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          packages/swift/build-xcframework.sh dev aarch64-apple-darwin
+          swift build --package-path packages/swift
 
   workspace-test:
     name: "workspace: build + test"
@@ -165,6 +174,10 @@ jobs:
           cargo nextest run -p backend-cuda --features cuda --no-fail-fast
           cargo nextest run -p backend-cuda --lib
           cargo check -p backend-cuda --tests
+      # The kernels' manifests against the modules slangc builds, which the
+      # workspace's own build of the crate has none of.
+      - name: cargo test (backend-gpu, its shaders built)
+        run: cargo nextest run -p backend-gpu --features spirv,wgsl --lib
       - name: audits
         run: |
           python3 scripts/dag-audit.py
@@ -282,11 +295,17 @@ jobs:
           python -m pip install pytest -e packages/python/client
           PYTHONPATH=packages/python/inferlet/src python -m pytest -q packages/python/inferlet/tests
           python -m pytest -q packages/python/client/tests
-      - name: javascript
+      - uses: astral-sh/setup-uv@v7
+      - name: the python bindings are the WIT's
+        run: |
+          packages/python/inferlet/generate-bindings.sh
+          bash scripts/ci/unchanged.sh packages/python/inferlet/src/inferlet/bindings
+      - name: javascript, its bindings the WIT's
         working-directory: packages/javascript
         run: |
           npm ci --include=dev --ignore-scripts
           npm run generate-bindings -w inferlet
+          bash ../../scripts/ci/unchanged.sh inferlet/src/bindings inferlet/tsconfig.json
           npm run -s formats -w inferlet
           npx -w inferlet tsc --noEmit
           npm test --workspaces --if-present

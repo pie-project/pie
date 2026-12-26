@@ -2,7 +2,7 @@ use crate::kernels_metal::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_metal::encode::{
-    Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise_rows, nonzero, refuse, stated,
+    Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise_rows, nonzero, refuse, stated, unstamped,
 };
 use crate::kernels_metal::tensor::{Bank, Tensor};
 
@@ -57,7 +57,11 @@ pub fn embed_tabled(
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
-    let entry = dtype_dispatch!(OP, table.dtype, { Bf16 => "embed_bfloat16" });
+    let entry = dtype_dispatch!(OP, table.dtype, {
+        Bf16 => "embed_bfloat16",
+        F16 => "embed_bfloat16",
+        F32 => "embed_float32",
+    });
     nonzero(OP, "the row count this embedding table states", vocab)?;
     // Routed ids (`[Tokens, k]`) hold `k` routes a token, each a row landed.
     debug_assert_eq!(
@@ -81,6 +85,44 @@ pub fn embed_tabled(
             block_rows,
             hits,
             counting,
+        ],
+    )
+}
+
+/// [`embed`] of a PTQ1_0 table (`g128_t3_f16_n`), its rows' ternary blocks
+/// decoded to bf16 as they land.
+pub fn embed_ptq1_0(
+    ctx: &Ctx<'_>,
+    ids: Tensor,
+    table: Tensor,
+    vocab: u32,
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    debug_assert_eq!(table.dtype, Dtype::Ptq1_0, "a ternary table");
+    let entry = dtype_dispatch!(OP, y.dtype, { Bf16 => "embed_ptq1_0_bfloat16" });
+    if table.width != y.width || !y.width.is_multiple_of(128) {
+        return Err(refuse(
+            OP,
+            format!(
+                "a PTQ1_0 table {} wide lands {}-wide rows: its rows are whole \
+                 128-weight blocks of them",
+                table.width, y.width
+            ),
+        ));
+    }
+    nonzero(OP, "the row count this embedding table states", vocab)?;
+    ctx.fire(
+        Fire::at("gather/embed_ptq1_0.metal", entry).apply(Grid::of(
+            elementwise_rows(OP, y.width, y.rows)?,
+            [256, 1, 1],
+        )),
+        &[
+            ids.arg(),
+            table.arg(),
+            y.arg_mut(),
+            stated(OP, y.width)?.arg(),
+            stated(OP, vocab)?.arg(),
         ],
     )
 }
@@ -192,31 +234,38 @@ fn concat_slices(op: &'static str, ids: Tensor, y: Tensor) -> Result<(u32, u32),
     Ok((slices, y.width / heads))
 }
 
+/// [`embed_tabled`] landing each row's ids side by side.
 pub fn embed_concat(
     ctx: &Ctx<'_>,
     ids: Tensor,
     table: Tensor,
+    rows: Option<RowTable>,
     vocab: u32,
     y: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
-    let entry = dtype_dispatch!(OP, table.dtype, { Bf16 => "embed_concat_bfloat16" });
+    let entry = dtype_dispatch!(OP, table.dtype, {
+        Bf16 => "embed_concat_bfloat16",
+        F16 => "embed_concat_bfloat16",
+        F32 => "embed_concat_float32",
+    });
     nonzero(OP, "the row count this embedding table states", vocab)?;
     let (slices, width) = concat_slices(OP, ids, y)?;
+    let [rows_at, block_rows, hits, counting] = row_args(ctx, OP, rows)?;
     ctx.fire(
         Fire::at("gather/embed.metal", entry)
             .apply(Grid::of(elementwise_rows(OP, width, slices)?, [256, 1, 1])),
         &[
             ids.arg(),
-            table.arg(),
+            rows.map_or(table, |rows| rows.at).arg(),
             y.arg_mut(),
             stated(OP, width)?.arg(),
             stated(OP, vocab)?.arg(),
-            ctx.absent()?,
-            0i32.arg(),
-            ctx.absent()?,
-            0i32.arg(),
+            rows_at,
+            block_rows,
+            hits,
+            counting,
         ],
     )
 }
@@ -448,6 +497,7 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
     const OP: &str = "gather.concat_cols";
     let entry = dtype_dispatch!(OP, y.dtype, {
         Bf16 => "place_cols_bfloat16",
+        F16 => "place_cols_bfloat16",
         F32 => "place_cols_float32",
         I32 => "place_cols_int32",
     });
@@ -521,20 +571,93 @@ pub fn slice(ctx: &Ctx<'_>, x: Tensor, offset: u32, width: u32, y: Tensor) -> Re
     )
 }
 
+/// Each row of `x` read as `dims`, its axes permuted by `perm`: axis `o` of
+/// `y`'s row is axis `perm[o]` of `x`'s. At most four axes.
+pub fn transpose(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    dims: &[u32],
+    perm: &[u8],
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.transpose";
+    let entry = [
+        "transpose_row_b8",
+        "transpose_row_b16",
+        "transpose_row_b32",
+        "transpose_row_b64",
+    ][moved(OP, x.dtype)?];
+    let rank = dims.len();
+    if !(1..=4).contains(&rank) {
+        return Err(refuse(OP, format!("{rank} axes a row (1 to 4)")));
+    }
+    if perm.len() != rank || (0..rank).any(|axis| !perm.contains(&(axis as u8))) {
+        return Err(refuse(
+            OP,
+            format!("{perm:?} is no permutation of {rank} axes"),
+        ));
+    }
+    let width = dims.iter().try_fold(1u32, |n, &d| n.checked_mul(d));
+    if width != Some(x.width) || y.width != x.width || y.rows != x.rows || y.dtype != x.dtype {
+        return Err(refuse(
+            OP,
+            format!(
+                "rows of {dims:?} from {} of {} {:?} to {} of {} {:?}",
+                x.rows, x.width, x.dtype, y.rows, y.width, y.dtype
+            ),
+        ));
+    }
+    let (mut shape, mut strides) = ([1i32; 4], [0i32; 4]);
+    for (o, &axis) in perm.iter().enumerate() {
+        let axis = usize::from(axis);
+        shape[4 - rank + o] = stated(OP, dims[axis])?;
+        strides[4 - rank + o] = stated(OP, dims[axis + 1..].iter().product())?;
+    }
+    let last = shape[3].unsigned_abs();
+    ctx.fire(
+        Fire::at("gather/deinterleave.metal", entry).apply(Grid::of(
+            [
+                nonzero(OP, "the row width", last)?,
+                y.width / last,
+                nonzero(OP, "rows", y.rows)?,
+            ],
+            [last.min(64), (y.width / last).min(4), 1],
+        )),
+        &[
+            x.arg(),
+            y.arg_mut(),
+            stated(OP, x.width)?.arg(),
+            shape[1].arg(),
+            shape[2].arg(),
+            shape[3].arg(),
+            strides[0].arg(),
+            strides[1].arg(),
+            strides[2].arg(),
+            strides[3].arg(),
+        ],
+    )
+}
+
 fn affine_point(op: &'static str, group: i32, bits: i32) -> Result<usize, Error> {
     let g = match group {
         32 => 0,
         64 => 1,
         128 => 2,
         _ => {
-            return Err(refuse(op, format!("no affine point at group size {group}")));
+            return Err(unstamped(
+                op,
+                format!("no affine point at group size {group}"),
+            ));
         }
     };
     let b = match bits {
         4 => 0,
         8 => 1,
         _ => {
-            return Err(refuse(op, format!("no affine point at bit width {bits}")));
+            return Err(unstamped(
+                op,
+                format!("no affine point at bit width {bits}"),
+            ));
         }
     };
     Ok(g * 2 + b)
@@ -579,7 +702,7 @@ fn gather_mb_4bit(
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{op}` gathers by i32 token ids");
     nonzero(op, "the row count this embedding table states", vocab)?;
     let Some(biases) = table.biases else {
-        return Err(refuse(
+        return Err(unstamped(
             op,
             format!(
                 "the table is a symmetric {}-bit bank in groups of {}, and \
@@ -687,6 +810,7 @@ pub fn gather_rows(ctx: &Ctx<'_>, wide: Tensor, index: Tensor, tight: Tensor) ->
     const OP: &str = "gather.rows";
     let entry = dtype_dispatch!(OP, tight.dtype, {
         Bf16 => "row_gather_bfloat16",
+        F16 => "row_gather_bfloat16",
         F32 => "row_gather_float32",
         I32 => "row_gather_int32",
     });
@@ -702,6 +826,7 @@ pub fn scatter_rows(
     const OP: &str = "gather.scatter_rows";
     let entry = dtype_dispatch!(OP, tight.dtype, {
         Bf16 => "row_scatter_bfloat16",
+        F16 => "row_scatter_bfloat16",
         F32 => "row_scatter_float32",
     });
     move_rows(ctx, OP, entry, wide, tight, index, [tight, wide])
@@ -765,6 +890,7 @@ pub fn pack_rows(ctx: &Ctx<'_>, x: Tensor, perm: Tensor, o: Tensor) -> Result<()
     const OP: &str = "gather.pack_rows";
     let entry = dtype_dispatch!(OP, o.dtype, {
         Bf16 => "row_gather_bfloat16",
+        F16 => "row_gather_bfloat16",
         F32 => "row_gather_float32",
     });
     permute_rows(ctx, OP, entry, x, perm, o, [x, o], o.rows)
@@ -774,6 +900,7 @@ pub fn unpack_rows(ctx: &Ctx<'_>, x: Tensor, perm: Tensor, o: Tensor) -> Result<
     const OP: &str = "gather.unpack_rows";
     let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "row_scatter_bfloat16",
+        F16 => "row_scatter_bfloat16",
         F32 => "row_scatter_float32",
     });
     permute_rows(ctx, OP, entry, x, perm, o, [x, o], x.rows)
@@ -1201,11 +1328,11 @@ mod tests {
         let probe = Probe::default();
         let why = gather_rows(
             &probe,
-            Tensor::new(1, 64, 8, Dtype::F16),
+            Tensor::new(1, 64, 8, Dtype::U8),
             map(8),
-            Tensor::new(2, 8, 8, Dtype::F16),
+            Tensor::new(2, 8, 8, Dtype::U8),
         )
-        .expect_err("this plane stamps the row copy for bf16 and f32");
+        .expect_err("this plane stamps the row copy for elements of 16 and 32 bits");
         assert!(matches!(why, Error::DtypeUnsupported { .. }), "{why}");
     }
 

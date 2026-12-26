@@ -8,6 +8,7 @@ from abc import abstractmethod
 import weakref
 
 from componentize_py_types import Result, Ok, Err, Some
+from ..imports import media
 from ..imports import pipeline
 import componentize_py_async_support
 from componentize_py_async_support.streams import StreamReader, StreamWriter, ByteStreamReader, ByteStreamWriter
@@ -37,6 +38,36 @@ process's authenticated tenant, never a tenant the inferlet names:
 process alone); `tenant` within the tenant; `group(name)` within the
 named group, which crosses tenants only where the operator's grant
 covers this tenant, and is the tenant's own otherwise.
+"""
+
+
+@dataclass
+class HeardRun:
+    """
+    `rows` rows of `clip` from its first, heard on a lane set to
+    `switches` (a switch at its default may be left out), `how` as the
+    pass stated it.
+    """
+    clip: media.Audio
+    rows: int
+    switches: List[Tuple[str, str]]
+    how: bytes
+
+
+@dataclass
+class Run_Tokens:
+    value: List[int]
+
+
+@dataclass
+class Run_Heard:
+    value: HeardRun
+
+
+Run = Union[Run_Tokens, Run_Heard]
+"""
+Rows of a sequence: tokens a pass embeds, or a clip's as
+`forward-pass.heard` stated them.
 """
 
 
@@ -86,6 +117,20 @@ class WorkingSet:
         Publishes this set's frozen slots under `scope` and lets its passes
         map, wait on, fetch and resume from what that scope holds. Unasked:
         private. Asked before the set's first pass; refused after it.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def hold(self, on: pipeline.Pipeline, prefix: List[Run]) -> int:
+        """
+        Maps in, frozen, what the set's scope holds of the sequence
+        `prefix` begins, and answers how many of its rows the set now
+        holds: the program goes on from there, and neither encodes nor
+        reads what lies before. Never the last row, nor a part of a
+        clip; on a model with a recurrent state, up to a slot one was
+        kept at (`forward-pass.checkpoints`). 0, with nothing mapped,
+        where the scope holds none of it and on a set that shares
+        nothing. Asked before the set's first pass; refused after it.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """

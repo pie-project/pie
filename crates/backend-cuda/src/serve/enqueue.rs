@@ -166,6 +166,7 @@ impl Shell {
             .chain(p.ring_work.refills.iter().copied())
             .collect();
         self.copy_ring_runs(&fills)?;
+        let pad = self.pads();
         let mut fire = FireCtx {
             live: &self.live,
             tapping: tapping.as_ref(),
@@ -196,7 +197,7 @@ impl Shell {
             inputs: &mut self.inputs,
             facts: &self.facts,
             graphs: self.graphs,
-            pad: self.pad,
+            pad,
             arming: self.arming,
             arm_cold: self.arm_cold,
             size_bypass_packs: self.size_bypass_packs,
@@ -353,10 +354,20 @@ struct Staged {
 
 impl Shell {
     /// Runs before the fire resolves its ports, which may read what a prologue put.
-    pub(super) fn prologue(&mut self, attachments: &[super::Attached]) -> Result<()> {
-        let runs =
-            |a: &&super::Attached| !a.adapter_only && self.programs.prologue_runs(a.instance);
-        let prologues: Vec<super::Attached> = attachments.iter().filter(runs).copied().collect();
+    /// `pass` is what each attached pass is ([`super::Attached::pass`]).
+    pub(super) fn prologue(
+        &mut self,
+        attachments: &[super::Attached],
+        pass: impl Fn(&super::Attached) -> u64,
+    ) -> Result<()> {
+        // A pass whose prologue ran for the step before, refused other
+        // lanes, runs it once ([`poem_exec::prologue::Held`]).
+        let held = &mut self.prologues;
+        let prologues: Vec<super::Attached> = (attachments.iter())
+            .filter(|a| !a.adapter_only && self.programs.prologue_runs(a.instance))
+            .filter(|a| held.runs(a.instance, pass(a), a.span()))
+            .copied()
+            .collect();
         // A batch a step that never settled left owed tells no sink.
         for batch in self.owed.iter_mut().filter(|batch| batch.told.is_none()) {
             batch.told = Some(false);
@@ -640,6 +651,22 @@ impl FireCtx<'_> {
                     ),
                 })?;
                 let row_bytes = feed.bytes / u64::from(feed.rows.max(1));
+                // (the fire's rows of it lie in its store rectangle, which
+                // holds the widest class reading it: a feed past them would
+                // write the next input's)
+                if u64::from(feed.first) + u64::from(feed.rows) > u64::from(dest.rows) {
+                    return Err(Fault::Unbound {
+                        what: format!(
+                            "lane {}'s voxel input {} feed: rows {}..{} past the fire's {} \
+                             of it",
+                            feed.lane,
+                            feed.input,
+                            feed.first,
+                            u64::from(feed.first) + u64::from(feed.rows),
+                            dest.rows
+                        ),
+                    });
+                }
                 let at = dest.ptr + u64::from(feed.first) * row_bytes;
                 let (source, _) = self.programs.feed_cell(feed.instance, feed.channel)?;
                 if feed.cast {
@@ -652,6 +679,19 @@ impl FireCtx<'_> {
                     )
                     .map_err(Fault::from)?;
                 } else {
+                    let elem = poem_compiler::arena::elem_bytes(dest.dtype).unwrap_or(0);
+                    let held = (u64::from(dest.rows) - u64::from(feed.first))
+                        * u64::from(dest.width)
+                        * elem;
+                    if feed.bytes > held {
+                        return Err(Fault::Unbound {
+                            what: format!(
+                                "lane {}'s voxel input {} feed: {} bytes past row {}, and the \
+                                 fire's rows of it hold {held}",
+                                feed.lane, feed.input, feed.bytes, feed.first
+                            ),
+                        });
+                    }
                     crate::device::alloc::copy_any(
                         self.device.stream(),
                         at,
@@ -717,8 +757,7 @@ impl FireCtx<'_> {
         ));
         // A fire that runs the side streams carves the arena laid out for
         // them (`CompiledModel::arena_forked`); the rest the one in order.
-        let forks = !self.device.side_ctx().is_empty()
-            && record::forks(self.compiled, p.composition.bucket(), &p.key.islands);
+        let forks = !self.device.side_ctx().is_empty() && record::forks(self.compiled, &p.key);
         let (map, forked) = match &self.compiled.arena_forked {
             Some(forked) if forks => (forked, true),
             _ => (&self.compiled.arena, false),
@@ -1182,7 +1221,7 @@ impl FireCtx<'_> {
         );
         let walked = if records && crate::sizing::active() {
             let schedules = match forked {
-                Some(_) => record::walked_schedules(self.compiled, p.composition.bucket()),
+                Some(_) => record::walked_schedules(self.compiled, &p.key),
                 None => &[false],
             };
             schedules.iter().try_for_each(|&across| {
@@ -1218,9 +1257,7 @@ impl FireCtx<'_> {
                     stream: self.device.stream(),
                     // Side streams for the fires narrow enough to leave the
                     // card room for them (`compiler.dag_streams_until`).
-                    lanes: forked.filter(|_| {
-                        record::forks(self.compiled, p.composition.bucket(), &p.key.islands)
-                    }),
+                    lanes: forked.filter(|_| record::forks(self.compiled, &p.key)),
                     conditionals,
                     ceilings,
                     key: &p.key,
@@ -1812,6 +1849,9 @@ impl FireCtx<'_> {
 struct AirborneFires {
     launched: Vec<Flying>,
     rings: Vec<usize>,
+    /// The host's rings a fire of the wave moves an end of: the device checks
+    /// a wave's fires before it moves any, so another over one waits.
+    moved: std::collections::HashSet<usize>,
     settled: Vec<(Flying, Fired)>,
     flown: bool,
 }
@@ -1829,7 +1869,10 @@ impl AirborneFires {
             programs.abandon_wave();
         }
         let rings = programs.shared_rings(instance);
-        if rings.iter().any(|ring| self.rings.contains(ring)) {
+        let moved = !self.moved.is_empty()
+            && (programs.instance(instance))
+                .is_some_and(|s| s.host_rings().any(|ring| self.moved.contains(&ring)));
+        if moved || rings.iter().any(|ring| self.rings.contains(ring)) {
             self.flush(device, programs)?;
         }
         let mut flying = Flying {
@@ -1840,9 +1883,10 @@ impl AirborneFires {
         };
         match programs.stage(instance, at)? {
             crate::program::Launched::Airborne => {
-                flying.commit = programs
-                    .instance(instance)
-                    .map_or(0, |session| session.commit_word());
+                if let Some(session) = programs.instance(instance) {
+                    flying.commit = session.commit_word();
+                    self.moved.extend(session.moved_rings());
+                }
                 self.rings.extend(rings);
                 self.launched.push(flying);
                 Ok(None)
@@ -1864,6 +1908,7 @@ impl AirborneFires {
     fn flush(&mut self, device: &Context, programs: &mut ProgramPlane) -> Result<()> {
         if self.launched.is_empty() {
             self.rings.clear();
+            self.moved.clear();
             return Ok(());
         }
         self.fly(device, programs)?;
@@ -1873,6 +1918,7 @@ impl AirborneFires {
             self.settled.push((flying, fired));
         }
         self.rings.clear();
+        self.moved.clear();
         self.flown = false;
         Ok(())
     }
@@ -1889,6 +1935,7 @@ impl AirborneFires {
         into.append(&mut self.settled);
         if self.launched.is_empty() {
             self.rings.clear();
+            self.moved.clear();
             return Ok(None);
         }
         let landed = match spare_events.pop() {
@@ -1903,6 +1950,7 @@ impl AirborneFires {
             told: None,
         };
         self.rings.clear();
+        self.moved.clear();
         self.flown = false;
         Ok(Some(batch))
     }

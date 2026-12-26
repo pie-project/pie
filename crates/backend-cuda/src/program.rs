@@ -299,6 +299,9 @@ pub struct Plane {
     /// rows where wider): no fire carries more lanes of a program than
     /// their sampled rows fill; 0 where unbounded.
     fire_readouts: u32,
+    /// The most bytes one run of a guest's state holds: a segment's
+    /// (`store::Pools::guest_state`); 0 where unbounded.
+    run_bytes: u64,
     /// The engine's lane arenas, where a sampler's blocks meet
     /// ([`launch::Arenas`]): laid at load ([`Plane::set_arenas`]).
     arenas: launch::Arenas,
@@ -375,6 +378,28 @@ pub struct PairRoom {
 }
 
 impl PairRoom {
+    /// This room, laid for no more lanes than its tables fit beside an
+    /// instance where its flight's would not fit one run of `run_bytes`
+    /// (0: unbounded): a guest's state is claimed as one run of the larger
+    /// of the instance's place and the pair's, so tables no larger than the
+    /// instance's place lie in the run it takes anyway. One lane at least:
+    /// its group then flies in several flights, as a group past its lanes
+    /// does ([`Plane::fly`]). A room that fits keeps every lane; one whose
+    /// single lane's tables are past the run is refused at its claim, as
+    /// before.
+    #[must_use]
+    pub fn within(self, run_bytes: u64) -> PairRoom {
+        if run_bytes == 0 || self.bytes() <= run_bytes || self.flight.a_lane == 0 {
+            return self;
+        }
+        let place = self.resident_bytes() + self.instance_bytes();
+        let fit = u32::try_from(place / self.flight.a_lane).unwrap_or(u32::MAX);
+        PairRoom {
+            lanes: self.lanes.min(fit).max(1),
+            ..self
+        }
+    }
+
     /// The pair's bytes: the wave's room and a flight's tables at
     /// [`Self::lanes`], and the alignment its first byte may take.
     #[must_use]
@@ -495,6 +520,7 @@ impl Plane {
             fan: fan::Fan::default(),
             fire_lanes: 0,
             fire_readouts: 0,
+            run_bytes: 0,
             arenas: launch::Arenas::default(),
             score_bytes: 0,
             beam_bounds: (0, 1),
@@ -562,6 +588,11 @@ impl Plane {
     /// The most rows one fire reads out ([`Plane::fire_readouts`]).
     pub fn set_fire_readouts(&mut self, rows: u32) {
         self.fire_readouts = rows;
+    }
+
+    /// The most bytes one run of a guest's state holds ([`Plane::run_bytes`]).
+    pub fn set_run_bytes(&mut self, bytes: u64) {
+        self.run_bytes = bytes;
     }
 
     /// What a (program, extents) pair holds while bound ([`PairRoom`]):
@@ -643,7 +674,8 @@ impl Plane {
             beam,
             lanes: flight.max_lanes.min(fire_lanes).min(readable).max(1),
             wave: (lane * u64::from(fire_lanes) + fixed).next_multiple_of(launch::SPAN_ALIGN),
-        })
+        }
+        .within(self.run_bytes))
     }
 
     /// What [`Plane::pair_room`] holds: each instance's scratch, its
@@ -1469,23 +1501,6 @@ impl Plane {
             .collect())
     }
 
-    pub fn ready(&self, id: InstanceId) -> Result<Option<u32>> {
-        let bound = self
-            .instances
-            .get(&id)
-            .ok_or_else(|| Fault::program("program::plane", format!("no instance {id}")))?;
-        let program = self.programs.get(&bound.program_id).ok_or_else(|| {
-            Fault::program(
-                "program::plane",
-                format!(
-                    "instance {id} names program {}, which is gone",
-                    bound.program_id
-                ),
-            )
-        })?;
-        Ok(bound.session.blocked_channel(&program.plan))
-    }
-
     pub fn fire(&mut self, context: &Context, id: InstanceId) -> Result<Fired> {
         if self.prologue_runs(id) {
             let fired = self.fire_at(context, id, Attach::Prologue)?;
@@ -2231,5 +2246,68 @@ fn release_seats(endpoints: &[Option<std::sync::Arc<Endpoint>>]) {
         if endpoint.role() == HostRole::None {
             endpoint.detach();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FireBytes, PairRoom};
+
+    /// A segment of the server profile's: one run of a guest's state.
+    const SEGMENT: u64 = 1 << 30;
+
+    fn room(a_lane: u64, scratch: u64, wave: u64) -> PairRoom {
+        PairRoom {
+            flight: FireBytes {
+                a_lane,
+                fixed: 4096,
+                scratch,
+                max_lanes: 128,
+            },
+            beam: None,
+            lanes: 128,
+            wave,
+        }
+    }
+
+    /// A pair whose flight's tables fit one run keeps every lane, not a
+    /// byte changed: a sampler's (a few hundred bytes a lane), and a
+    /// scoring program's of many rows a lane, 4 MB of tables each.
+    #[test]
+    fn a_pair_that_fits_a_run_keeps_its_lanes() {
+        for fits in [room(338, 768, 94_464), room(4 << 20, 8 << 20, 205_056)] {
+            assert!(fits.bytes() <= SEGMENT, "{fits:?}");
+            assert_eq!(fits.within(SEGMENT), fits);
+        }
+        // and a load stating no run, every pair
+        let wide = room(26_215_635, 39_321_856, 205_056);
+        assert_eq!(wide.within(0), wide);
+    }
+
+    /// A clip's decode reading out two 256-pixel tiles of 25 frames a fire
+    /// (two output slots of 1,638,400 rows, 26 MB of row tables a lane) was
+    /// laid for 128 lanes, 3.36 GB, past the 1 GiB run its claim must lie
+    /// in: its tables now fit beside its instance's 39 MB, a lane; one
+    /// instance of four times the place, four.
+    #[test]
+    fn a_pair_past_a_run_lays_what_fits_beside_its_instance() {
+        let decode = room(26_215_635, 39_321_856, 205_056);
+        assert!(decode.bytes() > SEGMENT);
+        let laid = decode.within(SEGMENT);
+        assert_eq!(laid.lanes, 1);
+        assert!(laid.bytes() <= SEGMENT, "{laid:?}");
+        assert_eq!((laid.flight, laid.wave), (decode.flight, decode.wave));
+        assert_eq!(
+            laid.instance_bytes(),
+            decode.instance_bytes(),
+            "the instance's place is its own"
+        );
+        let wider = room(26_215_635, 4 * 26_215_635, 205_056).within(SEGMENT);
+        assert_eq!(wider.lanes, 4);
+        // A lane's tables past the instance's place: that one lane, which the
+        // claim refuses where it is past the run.
+        let thin = room(2 * SEGMENT, 1 << 20, 205_056).within(SEGMENT);
+        assert_eq!(thin.lanes, 1);
+        assert!(thin.bytes() > SEGMENT);
     }
 }

@@ -7,6 +7,7 @@
 use crate::kv::Kv;
 use inferlet::eta::prelude::*;
 use inferlet::lane::Lane;
+use inferlet::model::max_pass_rows;
 use inferlet::vocoder::{Mix, Overlap, Resample, Resampler, Stft, limit};
 use serde::Deserialize;
 
@@ -105,6 +106,20 @@ impl Decoder {
     /// The audio the stream's next `codes` complete, a frame's after
     /// another's.
     pub async fn decode(&mut self, codes: &[u32], pipe: &Pipeline) -> Result<Vec<f32>> {
+        // As many frames a fire as the stage of most rows a frame takes.
+        let widest = self.stages.iter().map(|s| s.a_frame).max().unwrap_or(1);
+        let frames = match max_pass_rows() / widest {
+            0 => codes.len(),
+            most => (most * self.stages[0].width) as usize,
+        };
+        let mut out = Vec::new();
+        for codes in codes.chunks(frames.max(1)) {
+            out.extend(self.piece(codes, pipe).await?);
+        }
+        Ok(out)
+    }
+
+    async fn piece(&mut self, codes: &[u32], pipe: &Pipeline) -> Result<Vec<f32>> {
         let books = self.stages[0].width;
         let n = codes.len() as u32 / books;
         if n == 0 {
