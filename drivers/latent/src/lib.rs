@@ -481,11 +481,16 @@ struct Sampling {
     guidance: Option<f32>,
     /// `size`, `{"width", "height"}` in pixels: read by pictures and clips.
     size: Option<(u32, u32)>,
+    /// `frames`: a clip's, where a request names none.
+    frames: Option<u32>,
+    /// `least_frames`: the fewest such a clip is cut to.
+    least_frames: Option<u32>,
 }
 
 impl Sampling {
     fn of(meta: &serde_json::Value) -> std::result::Result<Sampling, String> {
         let at = |key: &str| meta.get("sampling").and_then(|s| s.get(key)).cloned();
+        let count = |key: &str| (at(key)?.as_u64()).and_then(|v| u32::try_from(v).ok());
         let size = match at("size") {
             None => None,
             Some(size) => {
@@ -504,14 +509,14 @@ impl Sampling {
             }
         };
         Ok(Sampling {
-            steps: at("steps")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u32::try_from(v).ok()),
+            steps: count("steps"),
             guidance: guidance_by_expert(meta)?
                 .first()
                 .copied()
                 .or_else(|| at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32)),
             size,
+            frames: count("frames"),
+            least_frames: count("least_frames"),
         })
     }
 }
@@ -2104,6 +2109,8 @@ mod tests {
             steps: Some(50),
             guidance: Some(7.5),
             size: Some((512, 512)),
+            frames: None,
+            least_frames: None,
         };
         assert_eq!(picture_sampling(None, None, 0, stated), Ok((50, 7.5)));
         assert_eq!(

@@ -52,7 +52,9 @@ async fn serve(
   states, its prompt not read),
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
   where it sings them), and
-  `/v1/videos/generations` for one whose latent is a clip
+  `/v1/videos/generations` for one whose latent is a clip (one naming no
+  length is its release's, cut to what the load seats, then, naming no size
+  either, drawn smaller: the clip's own size and length say what was drawn)
 - `florence`: Florence-2 tasks over the chat API
 - `seq2seq`: a text encoder-decoder (T5, BART) over the chat and completions APIs
 - `asr`: `/v1/audio/transcriptions`, `/v1/audio/translations`

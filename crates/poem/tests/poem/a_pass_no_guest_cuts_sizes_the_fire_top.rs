@@ -31,7 +31,7 @@ fn a_pass_no_guest_cuts_is_its_programs_fire_rows() {
     }
 }
 
-/// A latent program's still is one pass: its default picture beside its
+/// A latent program's still or clip is one pass: its default picture beside its
 /// longest text is what a fire top must hold (`Facts::default_pass`), its
 /// largest (or its default beside a reference at its most) what it holds
 /// where a rung can (`Facts::fire_rows`).
@@ -60,6 +60,21 @@ fn a_still_at_its_default_and_at_its_most_sizes_the_fire_top() {
         // its most)
         ("sd15", "base", 4096 + 77, 2 * (16384 + 77)),
         ("sdxl", "base_1p0", 16384 + 77, 2 * (16384 + 77)),
+        // (a clip: its shortest at its default size, which a load must hold,
+        // and its default, which it is cut from; a token 16 pixels a side,
+        // 32 of TI2V 5B's, LTX 2.5's and MiniMax-H3's, beside its sound;
+        // LTX's prompt in two streams)
+        ("wan2", "t2v_1p3b", 1560 * 5 + 512, 1560 * 21 + 512),
+        ("wan2", "t2v_a14b", 1560 * 5 + 512, 1560 * 21 + 512),
+        ("wan2", "ti2v_5b", 880 * 5 + 512, 880 * 31 + 512),
+        ("hunyuan_video", "13b", 2040 * 5 + 351, 2040 * 33 + 351),
+        ("ltx2", "2p5", 384 * 5 + 34 + 2048, 384 * 16 + 126 + 2048),
+        (
+            "minimax_h3",
+            "fl2va",
+            1008 * 7 + 74 + 1,
+            1008 * 37 + 414 + 1,
+        ),
     ] {
         let args = poem::Args::parse([format!("size={size}").as_str()]).unwrap();
         let program = Program::open_with_args(&source, &format!("{file}.poem"), &args)

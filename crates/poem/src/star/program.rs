@@ -1478,19 +1478,19 @@ impl Program {
             traced.facts.picture_rows = image.as_ref().and_then(Image::largest_span);
             let meta = self.meta();
             let picture = traced.picture_patch();
-            let still = crate::meta::still_rows(
+            let latent = crate::meta::latent_rows(
                 &meta,
                 picture.map(|(patch, _)| patch),
                 picture.map_or(1, |(_, lanes)| lanes),
             );
             traced.facts.fire_rows = crate::meta::fire_rows(&meta)
                 .max(whole_pass(&traced))
-                .max(still.map(|still| still.most));
-            // A still whose largest or reference pass is past its default:
+                .max(latent.map(|latent| latent.most));
+            // A still or a clip whose largest pass is past its default:
             // the default a fire top must hold (`Facts::default_pass`); a
             // pass of one size leaves it to `fire_rows`.
-            traced.facts.default_rows = still
-                .map(|still| still.default)
+            traced.facts.default_rows = latent
+                .map(|latent| latent.default)
                 .filter(|&default| Some(default) < traced.facts.fire_rows);
             traced.facts.picture_ceilings = traced.values.iter().any(|decl| {
                 matches!(
