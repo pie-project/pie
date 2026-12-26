@@ -831,6 +831,62 @@ impl Trace {
         self.patches.and_then(RowCount::most)
     }
 
+    /// The voxels of a picture's one token, where a class reads a voxel
+    /// input of a stated default (a picture) beside a token grid: that
+    /// grid's patch (a DiT's 2x2 latents, a UNet's one), the widest such;
+    /// and the lanes that input states one pass carries (`lanes = k`: a
+    /// guided pair), 1 where it states none.
+    #[must_use]
+    pub fn picture_patch(&self) -> Option<(u64, u32)> {
+        use crate::Operands as _;
+        let mut pictures = Vec::new();
+        let mut cut = Vec::new();
+        for (at, decl) in self.values.iter().enumerate() {
+            let id = ValueId(at as u32);
+            match decl.def {
+                Def::Input(RuntimeInput::Guest { id: input, .. }) => {
+                    if let Some(input) = self.inputs.get(input as usize)
+                        && input.default.is_some()
+                    {
+                        pictures.push((id, input.lanes.unwrap_or(1).max(1)));
+                    }
+                }
+                Def::Input(RuntimeInput::TokenGrid { p }) => {
+                    cut.push((id, p.iter().copied().map(u64::from).product::<u64>()));
+                }
+                _ => {}
+            }
+        }
+        if pictures.is_empty() || cut.is_empty() {
+            return None;
+        }
+        let readers: Vec<(&Node, Vec<ValueId>)> = (self.nodes.iter())
+            .map(|node| {
+                let mut reads = Vec::new();
+                node.op.inputs(&mut reads);
+                (node, reads)
+            })
+            .collect();
+        let classes = crate::resolve_classes(self).map_or(Vec::new(), |table| table.classes);
+        (classes.iter().flat_map(|class| &class.words))
+            .filter_map(|&word| {
+                let read = |id: ValueId| {
+                    (readers.iter())
+                        .any(|(node, reads)| node.guard.holds(word) && reads.contains(&id))
+                };
+                let lanes = (pictures.iter())
+                    .filter(|(id, _)| read(*id))
+                    .map(|&(_, lanes)| lanes)
+                    .max()?;
+                let patch = (cut.iter())
+                    .filter(|(id, _)| read(*id))
+                    .map(|&(_, patch)| patch)
+                    .max()?;
+                Some((patch, lanes))
+            })
+            .max()
+    }
+
     /// The token rows of one lane whose every voxel input states its
     /// picture's one size (`grid = [h, w]`): the patches of those pictures,
     /// together, and the rows the program makes past them
