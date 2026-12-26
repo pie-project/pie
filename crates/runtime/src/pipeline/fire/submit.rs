@@ -73,6 +73,23 @@ pub(super) fn pass_lanes<C: FireContext>(
 pub(super) type CursorCell =
     std::sync::Arc<std::sync::Mutex<crate::inferlet::host::working_set::Cursor>>;
 
+/// Why this engine does not serve a model's pictures, where they read their
+/// own rows ahead (`attn.paged`'s `ceiling`) and its attention does not: said
+/// at the load, and to each request that carries one.
+pub(crate) const PICTURES_READ_AHEAD: &str = "this model's pictures read their own rows ahead \
+     (`attn.paged`'s `ceiling`), which this engine's attention does not; it serves the model's \
+     text alone";
+
+/// The refusal of a pass carrying a picture this engine cannot read: the
+/// request's own to change (its text alone is served), so its client reads
+/// it ([`::engine::REQUEST_REFUSED`]).
+pub(crate) fn pictures_refused() -> String {
+    format!(
+        "[{}] pipeline: {PICTURES_READ_AHEAD}",
+        ::engine::REQUEST_REFUSED
+    )
+}
+
 /// The token a working set's lanes name it by to the engine
 /// ([`::engine::KvDelta::set`]): never 0, which names no set.
 pub(super) fn set_token(ws: crate::store::kv::page_table::WorkingSetId) -> u64 {
@@ -1144,12 +1161,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
             && crate::model::model().picture_ceilings()
             && !spec.as_ref().is_some_and(|spec| spec.picture_ceilings)
         {
-            return Ok(Err(
-                "pipeline: this model's pictures read their own rows ahead (`attn.paged`'s \
-                 `ceiling`), which this engine's attention does not; it serves the model's \
-                 text alone"
-                    .to_owned(),
-            ));
+            return Ok(Err(pictures_refused()));
         }
         stamp_lane_words(&mut req, &switched, &lanes_of, fire_wide_mask, None);
         let served = crate::model::model();
@@ -2737,4 +2749,19 @@ pub(super) async fn pipeline_close_inner<C: FireContext>(
 
 pub async fn pipeline_close<C: FireContext>(ctx: &mut C, this: Resource<Pipeline>) -> Anyhow<()> {
     pipeline_close_inner(ctx, &this).await
+}
+
+#[cfg(test)]
+mod tests {
+    /// A pass carrying a picture this engine's attention cannot read ahead is
+    /// refused as the request's own to change, led by its code
+    /// ([`::engine::REQUEST_REFUSED`]): a client is told the sentence with a
+    /// 400, not that the server failed.
+    #[test]
+    fn a_picture_this_engine_cannot_read_ahead_is_the_request_s_own_refusal() {
+        let refused = super::pictures_refused();
+        let code = format!("[{}] ", ::engine::REQUEST_REFUSED);
+        assert!(refused.starts_with(&code), "{refused}");
+        assert!(refused.ends_with(super::PICTURES_READ_AHEAD), "{refused}");
+    }
 }

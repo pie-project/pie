@@ -311,7 +311,8 @@ mod tests {
     /// A refusal the host leads with a request's own code is a 400 naming
     /// it, however wrapped: a picture of a size the model's grid does not
     /// divide (sd15 at 504 pixels a side), a clip past an input's most, a
-    /// pass that never fits a fire.
+    /// pass that never fits a fire, a picture this engine's attention cannot
+    /// read ahead (the model's text alone served).
     #[test]
     fn a_refusal_of_what_the_request_states_is_a_400() {
         for (message, code) in [
@@ -332,6 +333,12 @@ mod tests {
                  pass of 390 rows would run 390 in one fire, past the 332 rows this \
                  deployment's fire holds (the deployment's bound, not the model's)",
                 "never_fits",
+            ),
+            (
+                "[invalid_request] pipeline: this model's pictures read their own rows ahead \
+                 (`attn.paged`'s `ceiling`), which this engine's attention does not; it serves \
+                 the model's text alone",
+                "invalid_request",
             ),
         ] {
             let refused = ApiError::openai_server(message);

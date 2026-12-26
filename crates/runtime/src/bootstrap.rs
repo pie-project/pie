@@ -982,6 +982,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             } else {
                 None
             };
+            if let Some(why) = pictures_unserved(&d.facts, d.picture_ceilings) {
+                tracing::warn!("{why}");
+            }
             let engine = engine::register_engine_backend(
                 engine::EngineSpec {
                     device_domain: ::engine::MemoryDomain::HostPinned,
@@ -1385,6 +1388,19 @@ pub fn committed_cover(text: &str, key: &str) -> Option<HeldCover> {
                 turnaround_us: field("turnaround_us")?,
             })
         })
+}
+
+/// The line a load says where the model's pictures read their own rows ahead
+/// ([`poem_ir::Facts::picture_ceilings`]) and the engine's attention does not
+/// (`reads_ahead`, [`::engine::Capabilities::picture_ceilings`]): its text is
+/// served, its pictures are refused.
+fn pictures_unserved(facts: &poem_ir::Facts, reads_ahead: bool) -> Option<String> {
+    (facts.picture_ceilings && !reads_ahead).then(|| {
+        format!(
+            "pictures are not served: {}",
+            crate::pipeline::fire::PICTURES_READ_AHEAD
+        )
+    })
 }
 
 /// Whether the warm run's lanes decode: its prompt's and its decode's, each
@@ -1935,6 +1951,27 @@ fn below_device(host: bool, disk: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    /// A model whose pictures read their own rows ahead, on an engine whose
+    /// attention does not: the load says its pictures are not served, and
+    /// why. On an engine that reads them, or for a model whose pictures do
+    /// not read so, it says nothing.
+    #[test]
+    fn a_load_says_its_pictures_are_not_served_where_the_engine_reads_none_ahead() {
+        let ahead = poem_ir::Facts {
+            picture_ceilings: true,
+            ..poem_ir::Facts::default()
+        };
+        let said = super::pictures_unserved(&ahead, false)
+            .unwrap_or_else(|| panic!("a load whose engine reads no picture ahead says so"));
+        assert!(said.starts_with("pictures are not served: "), "{said}");
+        assert!(said.contains("`attn.paged`'s `ceiling`"), "{said}");
+        assert_eq!(super::pictures_unserved(&ahead, true), None);
+        assert_eq!(
+            super::pictures_unserved(&poem_ir::Facts::default(), false),
+            None
+        );
+    }
 
     /// A speech model's first reading hears audio: its default lanes read
     /// out no `logits`, though its decode reading does; an encoder's
