@@ -7,6 +7,7 @@
 //! Every engine's suite holds this file.
 
 use std::collections::BTreeSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use engine::Engine;
@@ -19,6 +20,7 @@ use poem::{Dtype, Platform, Trace};
 use poem_compiler::testing::paired::{Brings, CASES, Case, Keeps, MERGE, SIDE, VOCAB};
 
 /// How a fire ran.
+#[allow(dead_code, reason = "an engine that keeps no body runs one way")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ran {
     /// Walked over pointers cut at its windows.
@@ -42,6 +44,9 @@ pub trait Rig {
     fn device() -> engine::Allowance;
     /// Sets a loaded engine to its way, where opening it could not.
     fn loaded(_engine: &mut Self::Engine, _way: usize) {}
+    /// The ops this engine has no kernel for: a case that holds one is passed
+    /// over, and says so.
+    const LACKS: &'static [&'static str] = &[];
     /// How the last fire ran.
     fn ran(engine: &mut Self::Engine, way: usize) -> Ran;
 }
@@ -80,7 +85,10 @@ fn unit(at: u32, seed: u32) -> f32 {
 /// `trace`'s planes, each drawn by its name: the second class's larger.
 fn write(path: &Path, trace: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("the container opens");
-    for param in &trace.params {
+    // The container takes its planes in the order of their names.
+    let mut params: Vec<_> = trace.params.iter().collect();
+    params.sort_by(|a, b| a.name.cmp(&b.name));
+    for param in params {
         let seed = param
             .name
             .bytes()
@@ -266,9 +274,15 @@ fn picture(lane: u32, rows: u32, draw: u32) -> StepMedia {
 }
 
 /// The parts of `got` that stand past [`BAR`] from `want`, rows of `widths`
-/// side by side.
-fn apart(widths: &[u32], got: &[f32], want: &[f32]) -> Vec<String> {
+/// side by side, `rows` of them.
+fn apart(widths: &[u32], rows: u32, got: &[f32], want: &[f32]) -> Vec<String> {
     let width = widths.iter().sum::<u32>() as usize;
+    // Two empty readouts agree, and compare nothing.
+    assert_eq!(
+        want.len(),
+        rows as usize * width,
+        "alone, a lane reads out every row it fires"
+    );
     assert_eq!(got.len(), want.len(), "the rows read out");
     assert!(
         want.iter().all(|v| v.is_finite()),
@@ -329,7 +343,7 @@ fn run<R: Rig>(case: &Case, way: usize, wrong: &mut Vec<String>) -> BTreeSet<Ran
                 slots: 2 * LANES,
                 max_patches: pictures.then_some(16 * MERGE * MERGE),
                 max_images: pictures.then_some(LANES),
-                max_voxels: clips.then_some(64),
+                max_voxels: clips.then_some(256),
                 max_clips: clips.then_some(LANES),
                 ..Budgets::default()
             },
@@ -350,6 +364,12 @@ fn run<R: Rig>(case: &Case, way: usize, wrong: &mut Vec<String>) -> BTreeSet<Ran
         let pool = engine.pool().expect("the engine keeps a pool");
         pool.commit(segments).expect("the first segment commits");
         facts.segments.committed = segments;
+    }
+    // An engine starts at its least rung; the table's fires want its widest.
+    if let [(least, _), .., (widest, _)] = facts.act_chunks[..] {
+        let pool = engine.pool().expect("the engine keeps a pool");
+        pool.set_rung(least, widest)
+            .expect("the widest rung is backed");
     }
     let sets = match case.keeps {
         Keeps::Nothing => (0..2 * LANES)
@@ -402,7 +422,7 @@ fn run<R: Rig>(case: &Case, way: usize, wrong: &mut Vec<String>) -> BTreeSet<Ran
                     .collect();
                 let together = fires.fire(lanes);
                 for (lane, (got, want)) in together.iter().zip(&alone).enumerate() {
-                    for found in apart(&widths, got, want) {
+                    for found in apart(&widths, lanes[lane].rows, got, want) {
                         wrong.push(format!(
                             "{} (way {way}, round {round}, mix {at}, {what}) lane {lane}: {found}",
                             case.name
@@ -442,15 +462,30 @@ pub fn fire_all<R: Rig>() {
         {
             continue;
         }
+        if let Some(op) = R::LACKS.iter().find(|op| case.holds(op, R::PLATFORM)) {
+            eprintln!("{}: passed over, no `{op}` here", case.name);
+            continue;
+        }
         for way in 0..R::WAYS {
-            let took = run::<R>(case, way, &mut wrong);
+            // A case that panics is a line among the others, which still run.
+            let fired = AssertUnwindSafe(|| run::<R>(case, way, &mut wrong));
+            let took = match catch_unwind(fired) {
+                Ok(took) => took,
+                Err(why) => {
+                    let why = (why.downcast_ref::<String>().map(String::as_str))
+                        .or_else(|| why.downcast_ref::<&str>().copied())
+                        .unwrap_or("a panic of no message");
+                    wrong.push(format!("{} (way {way}): {why}", case.name));
+                    continue;
+                }
+            };
             eprintln!("{} (way {way}): {took:?}", case.name);
             ran.extend(took);
         }
     }
     assert!(
         wrong.is_empty(),
-        "{} rows apart:\n{}",
+        "{} rows apart or cases refused:\n{}",
         wrong.len(),
         wrong.join("\n")
     );
