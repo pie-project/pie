@@ -7,7 +7,8 @@ use crate::run::Run;
 
 impl<B: GpuApi> DispatchLinear for Run<'_, B> {
     fn dispatch(&mut self, op: &Linear) -> Result<(), KernelError> {
-        self.linear(op).map_err(crate::error::kernel)
+        let done = self.linear(op).map_err(crate::error::kernel);
+        crate::zz::note(op, done)
     }
 }
 
