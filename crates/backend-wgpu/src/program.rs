@@ -1514,16 +1514,16 @@ impl Plane {
             })?;
             let stride = backend_gpu::guest::session::step_stride(place.device.table_align());
             if let Some(library) = &self.library {
-                let room = library.outbox_bytes();
                 let reads = crate::guest::session::stage_read_bytes(&plan.package)
                     .map_err(|why| Refusal::Program(format!("program {}: {why}", program.0)))?;
                 for (stage, bytes) in reads.into_iter().enumerate() {
-                    if bytes > room {
-                        return Err(Refusal::Program(format!(
-                            "program {} stage {stage} reads back {bytes} bytes (its status and                              puts), past the {room} a guest thread's readback buffer holds",
+                    (library.outboxes().make_room(place.device, bytes)).map_err(|why| {
+                        Refusal::Program(format!(
+                            "program {} stage {stage} reads back {bytes} bytes (its status and \
+                             puts): {why}",
                             program.0
-                        )));
-                    }
+                        ))
+                    })?;
                 }
             }
             backend_gpu::guest::session::instance_table_sizes(
@@ -1831,8 +1831,8 @@ impl backend_gpu::program::Programs<crate::device::Api> for Plane {
         #[cfg(feature = "wgpu")]
         {
             // A frame's passes read back through a readback buffer of the
-            // shelf's, a chunk each (a program whose stage reads back more is
-            // refused at registration). The buffers, and the widen's table,
+            // shelf's, a chunk each (a program whose stage reads back more has
+            // one made at registration). The buffers, and the widen's table,
             // are the shelf's: reserved before the pool was sized.
             let (outboxes, table) = &place.shelf.guest;
             tracing::info!("after load phases: the guest library builds");

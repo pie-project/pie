@@ -1181,14 +1181,15 @@ pub struct Frame {
 
 impl Frame {
     /// The buffer the frame's guest passes read back into: taken of `pool`
-    /// by the first.
+    /// by the first, one that holds the `need` bytes that pass reads back.
     pub(crate) fn guest_outbox(
         &self,
         pool: &Arc<crate::guest::outbox::Pool>,
+        need: u64,
     ) -> Result<Arc<crate::guest::outbox::Outbox>> {
         let mut guest = self.inner.guest.lock().expect("guest lock poisoned");
         if guest.outbox.is_none() {
-            guest.outbox = Some(pool.take()?);
+            guest.outbox = Some(pool.take(need)?);
         }
         Ok(Arc::clone(guest.outbox.as_ref().expect("just taken")))
     }
