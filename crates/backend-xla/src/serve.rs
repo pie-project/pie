@@ -48,6 +48,7 @@ use crate::store::{Pools, TableSeat};
 use crate::trace::{Handles, Root, Source, Tracer};
 use crate::weights::Weights;
 use crate::window::Windows;
+use poem_exec::fire::rows::{CacheIndex, Cell, Memory, RowPlan, Stated, Writes, ints};
 
 pub use crate::dit::{Clips, InputCell, Pixels};
 
@@ -3645,6 +3646,81 @@ impl Shell {
         let in_place = |class: usize| poem_exec::feeds::rows_in_place(&self.exports, class);
         let (mut readout_rows, readout_layout, readout_indptr) =
             readout_table(&composition, lanes, real, &in_place)?;
+        // STEP 3, BOTH WAYS: the plan beside what this function worked out.
+        {
+            let plan = self.row_plan(
+                &composition,
+                lanes,
+                real,
+                &lane_pages,
+                &lane_windows,
+                [sink_page, window_sink],
+                &in_place,
+            )?;
+            let same = |what: &str, new: &[i32], old: &[i32]| {
+                assert!(
+                    new == old,
+                    "step 3: {what}: the plan {new:?}, the engine {old:?}"
+                );
+            };
+            let index = |held: &[Option<CacheIndex>]| -> Vec<i32> {
+                held.iter()
+                    .map(|at| at.map_or(-1, |at| at.0 as i32))
+                    .collect()
+            };
+            same("cache rows", &index(&plan.index), &cache_rows);
+            let stated: Vec<i32> = plan.position.iter().map(|p| p.0 as i32).collect();
+            same("positions", &stated, &positions);
+            same("lanes", &ints(&plan.lanes, "lanes")?, &request_of_token);
+            assert_eq!(plan.tables.len(), geometries.len(), "step 3: tables");
+            for (table, old) in plan.tables.iter().zip(&geometries) {
+                same("page bounds", &ints(&table.bounds, "")?, &old.indptr);
+                same("pages", &ints(&table.pages, "")?, &old.indices);
+                same(
+                    "last pages",
+                    &ints(&table.last_page, "")?,
+                    &old.last_page_len,
+                );
+                same("kept", &ints(&table.kept, "")?, &old.kv_len);
+                // (what no lane is written to keeps the engine's own marks)
+                let held = |cell| matches!(cell, Cell::At { .. });
+                let [pages, offsets] = table.written(|_, _| [-1, -1])?;
+                for (row, &cell) in table.writes.iter().enumerate() {
+                    if held(cell) {
+                        same("write page", &pages[row..=row], &old.write_page[row..=row]);
+                        same(
+                            "write row",
+                            &offsets[row..=row],
+                            &old.write_offset[row..=row],
+                        );
+                    }
+                }
+            }
+            same(
+                "readout rows",
+                &ints(&plan.read_out.rows, "")?,
+                &readout_rows,
+            );
+            assert_eq!(plan.read_out.bounds, readout_indptr, "step 3: readouts");
+            for (row, read) in (composition.lanes().iter()).zip(plan.read_out.bounds.windows(2)) {
+                if let Some(&old) = readout_layout.get(row.source as usize) {
+                    assert_eq!(
+                        (read[0], read[1] - read[0]),
+                        old,
+                        "step 3: a lane's readouts"
+                    );
+                }
+            }
+            if self.states_ends {
+                let old = picture_ends(&composition, lanes, &cache_rows)?;
+                same("last keys", &index(&plan.last), &old);
+            }
+            tracing::info!(
+                rows,
+                lanes = lane_count,
+                "step 3: the plan and the engine agree"
+            );
+        }
         // Every lane's readout rows as its submitter asked, the readout
         // program's pick (the store's rows, in lane order) and each lane's
         // place in it.
@@ -5691,6 +5767,121 @@ impl Shell {
             places: (mosaics.as_ref()).map(|(places, _)| inputs.i32s(handles, places, 4)),
             run_segments: (mosaics.as_ref()).map(|(_, runs)| inputs.i32s(handles, runs, 1)),
         }))
+    }
+
+    /// The fire's rows and pages: what its lanes state, their pages (`pages`,
+    /// and `windows` of the windowed layers) as this pool's grains. `sinks`
+    /// are the pages padding lanes read of the two.
+    #[allow(clippy::too_many_arguments)]
+    fn row_plan(
+        &self,
+        composition: &poem_exec::fire::Composition,
+        lanes: &[Seated<'_>],
+        real: usize,
+        pages: &[Vec<u32>],
+        windows: &[Vec<u32>],
+        sinks: [u32; 2],
+        in_place: &dyn Fn(usize) -> bool,
+    ) -> Result<RowPlan> {
+        let paging = self.pools.paging();
+        let tables = self.pools.tables();
+        let sinks: Vec<u32> = (tables.iter())
+            .map(|&windowed| sinks[usize::from(windowed)])
+            .collect();
+        // Each lane's rows before the fire, its run where it names no page,
+        // and the pages it states its rows are written to.
+        let mut kept: Vec<(u32, Vec<u32>, Option<Vec<u32>>)> = Vec::with_capacity(real);
+        for (at, seated) in lanes.iter().enumerate().take(real) {
+            let slot = seated.lane.slot;
+            let have = match seated.held {
+                _ if seated.kv_less => 0,
+                Some(held) => held,
+                None => self
+                    .held
+                    .get(slot as usize)
+                    .copied()
+                    .ok_or(Fault::Ceiling {
+                        what: "slots",
+                        need: u64::from(slot) + 1,
+                        have: self.held.len() as u64,
+                    })?,
+            };
+            let run = if seated.kv_less || !pages[at].is_empty() || tables.is_empty() {
+                Vec::new()
+            } else {
+                paging.run(slot, have + seated.lane.tokens.len() as u32)?
+            };
+            let writes = match (seated.writes, self.pools.kv_shape()) {
+                (Some((pages, _)), Some(id)) => Some(self.pools.grains(id, pages)?),
+                (Some((pages, _)), None) => Some(pages.to_vec()),
+                (None, _) => None,
+            };
+            kept.push((have, run, writes));
+        }
+        let held: Vec<Vec<&[u32]>> = (kept.iter().enumerate())
+            .map(|(at, (_, run, _))| {
+                (tables.iter())
+                    .map(|&windowed| {
+                        let named = if windowed { &windows[at] } else { &pages[at] };
+                        if named.is_empty() { run } else { named }.as_slice()
+                    })
+                    .collect()
+            })
+            .collect();
+        let page_sizes = vec![paging.page_size; tables.len()];
+        let plan = RowPlan::of(composition, &page_sizes, |row| {
+            let at = row.source as usize;
+            let Some((have, run, stated)) = kept.get(at) else {
+                return Stated {
+                    memory: Memory::Padding { sinks: &sinks },
+                    positions: &[],
+                    triples: &[],
+                    ends: &[],
+                    reads: &[],
+                    in_place: false,
+                };
+            };
+            let seated = &lanes[at];
+            let writes = match (seated.beam.is_some(), stated, seated.writes) {
+                (true, ..) => Writes::Device,
+                (false, Some(stated), Some((_, offsets))) => Writes::Stated {
+                    pages: stated,
+                    offsets,
+                    of: if pages[at].is_empty() {
+                        run
+                    } else {
+                        &pages[at]
+                    },
+                    page_size: paging.page_size,
+                },
+                _ => Writes::Behind,
+            };
+            Stated {
+                memory: if seated.kv_less {
+                    Memory::Nothing
+                } else {
+                    Memory::Kept {
+                        have: *have,
+                        pages: &held[at],
+                        writes,
+                    }
+                },
+                positions: seated.positions,
+                triples: seated.media.map_or(&[], |shot| shot.token_positions),
+                ends: seated.media.map_or(&[], |shot| shot.ends),
+                reads: seated.readout.unwrap_or(&[]),
+                in_place: in_place(row.class as usize),
+            }
+        })?;
+        // (a ladder's fires share scratch slots, and nothing reads them back)
+        if (!self.laddered || cfg!(debug_assertions)) && !self.scratch_fire && self.sizing.is_none()
+        {
+            plan.check().map_err(|why| Fault::Program {
+                at: "fire::rows",
+                why,
+            })?;
+        }
+        Ok(plan)
     }
 
     /// Every arena value of this fire as a handle over its root, sized at the
