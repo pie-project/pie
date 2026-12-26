@@ -58,16 +58,12 @@ def read_tower(b, t, depth):
     tensor = lambda path, name: read_weight(b, at(t, path), name, part = "vision")
     tensor("patch_embed", "vision_model.patch_embedding.linear.weight")
     pos_name = "vision_model.positional_embedding_vlm"
-    pos = at(t, "pos_embed")
+    pos, cls_pos = at(t, "pos_embed"), at(t, "cls_pos")
 
-    def positions():
-        # Stored with a class token's row first, which no patch reads.
-        rows = pos.shape[0]
-        if shape(pos_name)[0] == rows + 1:
-            return src(pos_name).slice(0, 1, rows)
-        return src(pos_name)
-
-    read_expr(b, pos, pos_name, positions, part = "vision")
+    # The class row's position is stored after the patches'.
+    read_expr(b, pos, pos_name, lambda: src(pos_name).slice(0, 0, pos.shape[0]), part = "vision")
+    read_expr(b, cls_pos, pos_name, lambda: src(pos_name).slice(0, pos.shape[0], 1).transmute(cls_pos.shape, stored(pos_name)), part = "vision")
+    tensor("cls", "vision_model.class_embedding")
     tensor("ln_pre.w", "vision_model.layernorm_pre.weight")
     tensor("ln_pre.bias", "vision_model.layernorm_pre.bias")
     tensor("ln_post.w", "vision_model.layernorm_post.weight")

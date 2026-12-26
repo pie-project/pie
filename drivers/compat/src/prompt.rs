@@ -121,8 +121,8 @@ pub fn picture(
     Ok(span)
 }
 
-/// Each message's pictures as their spans, message by message, each kept
-/// in `images` in that order.
+/// Each message's pictures as their spans, message by message, one that is
+/// cut into tiles a span each, each kept in `images` in that order.
 pub fn pictures(
     vision: Option<&Vision>,
     req: &ChatRequest,
@@ -131,10 +131,19 @@ pub fn pictures(
     req.messages
         .iter()
         .map(|m| {
-            m.images
-                .iter()
-                .map(|bytes| picture(vision, bytes, images))
-                .collect()
+            let mut spans = Vec::new();
+            for bytes in &m.images {
+                match vision.filter(|vision| vision.tiles.is_some()) {
+                    Some(vision) => {
+                        for (span, still) in vision.stills(bytes, &mut None)? {
+                            images.push(still);
+                            spans.push(span);
+                        }
+                    }
+                    None => spans.push(picture(vision, bytes, images)?),
+                }
+            }
+            Ok(spans)
         })
         .collect()
 }
