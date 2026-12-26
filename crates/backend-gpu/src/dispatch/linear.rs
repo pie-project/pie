@@ -380,11 +380,45 @@ impl<B: GpuApi> Run<'_, B> {
                 }
             }
 
+            Linear::BatchedMatmul {
+                act,
+                w,
+                heads,
+                k,
+                n,
+                w_transposed,
+                y,
+            } => crate::kernels_slang::linear::heads::batched_matmul(
+                self.ctx,
+                self.tensor(*act),
+                self.tensor(*w),
+                *heads,
+                *k,
+                *n,
+                *w_transposed,
+                self.tensor(*y),
+            ),
+            Linear::MixHeads {
+                act,
+                w,
+                heads,
+                n,
+                d,
+                w_transposed,
+                y,
+            } => crate::kernels_slang::linear::heads::mix_heads(
+                self.ctx,
+                self.tensor(*act),
+                self.tensor(*w),
+                *heads,
+                *n,
+                *d,
+                *w_transposed,
+                self.tensor(*y),
+            ),
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
             Linear::RelBias { .. }
-            | Linear::BatchedMatmul { .. }
-            | Linear::MixHeads { .. }
             | Linear::MoeRoute {
                 score: poem_ir::RouteScore::SigmoidSink { .. },
                 ..
