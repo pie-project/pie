@@ -271,7 +271,7 @@ template of its own.
 | `nomic_embed(size=snowflake_arctic_embed_l_v2p0)` | `driver = "embed.wasm"` | |
 | `nomic_embed(size=text_v1p5)` | `driver = "embed.wasm"` | |
 | `omnivoice` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `voice` is `auto`, `female`, `male`, `british_female`, `american_male` or `whisper`; no voice is cloned from a clip. Its weights are CC-BY-NC, its codec under the [Boson Higgs Audio 2 license](https://huggingface.co/k2-fsa/OmniVoice/blob/main/audio_tokenizer/LICENSE): check their terms before serving |
-| `p_image(size=oss)` | `driver = "latent.wasm"` | an edit reads 1 to 8 pictures: the first is edited, the prompt names them `<Picture 1>`, `<Picture 2>`; with no `size` it is drawn at the first one's, 4 megapixels at least. A deployment reads its pictures at about 1000 tokens each: eight take `[engine] max_context = 9216`. It edits best told what changes and what stays: `Edit <Picture 1>. The cap is red. Keep the face and the background exactly as they are.` |
+| `p_image(size=oss)` | `driver = "latent.wasm"` | an edit reads 1 to 8 pictures: the first is edited, the prompt names them `<Picture 1>`, `<Picture 2>`; with no `size` it is drawn at the first one's, 4 megapixels at least. It reads each at about 1000 tokens: four fit the default context, more take a larger one (`[engine] max_context = 9216` for eight) and the memory for it (at `u4g64`, 44 GiB held six, not eight). It edits best told what changes and what stays: `Edit <Picture 1>. The cap is red. Keep the face and the background exactly as they are.` |
 | `paddleocr_vl` | `driver = "turns.wasm"` | |
 | `phi2` | `driver = "turns.wasm"` | |
 | `phi4(size=14b)` | `driver = "turns.wasm"` | |

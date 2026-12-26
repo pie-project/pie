@@ -212,11 +212,11 @@ fn encode(
         indptr.push(indptr[i] + total);
         lens.push((total, len, rows));
         out.push(Encoded {
-            hidden: Channel::new([rows, width], dtype::f32).queued(),
+            hidden: once([rows, width]),
             length: Channel::from([len as f32]),
             beside: (beside.iter())
                 .map(|(name, width)| {
-                    let ch = Channel::new([rows, *width], dtype::f32).queued();
+                    let ch = once([rows, *width]);
                     (name.clone(), ch)
                 })
                 .collect(),
@@ -319,6 +319,13 @@ impl TextReading {
     }
 }
 
+/// A channel one pass puts and later passes read, put but once: one cell, not
+/// a ring of them, as a prompt's rows are megabytes a cell, an edit's
+/// hundreds.
+fn once(shape: [u32; 2]) -> Channel {
+    Channel::new(shape, dtype::f32).capacity(1).queued()
+}
+
 /// [`encode`] of an edit's `prompt` after its pictures (`seen`), as their
 /// release writes them, whole and unpadded: a picture a pass over one
 /// state, the prompt in the last's, so a deployment seats one picture's
@@ -372,10 +379,9 @@ fn encode_seen(
         .chain(text.beside.iter().cloned())
         .collect();
     let whole: Vec<Channel> = (outs.iter())
-        .map(|(_, width)| Channel::new([rows, *width], dtype::f32).queued())
+        .map(|(_, width)| once([rows, *width]))
         .collect();
     let set = WorkingSet::new();
-    let mut read: Vec<(u32, u32, Vec<Channel>)> = Vec::new();
     let last = seen.stills.len() - 1;
     let mut from = 0;
     for (k, still) in seen.stills.iter().enumerate() {
@@ -399,30 +405,20 @@ fn encode_seen(
         if text.lane.state {
             pass.state(&[&set], StateGeometry::default())?;
         }
-        let names = outs.clone();
-        if k == last {
-            let (parts, whole) = (std::mem::take(&mut read), whole.clone());
-            pass.epilogue(move || {
-                for (o, ((name, width), ch)) in names.iter().zip(&whole).enumerate() {
-                    let mut all = broadcast(Tensor::constant([0f32]), [rows, *width]);
-                    for (at, n, part) in &parts {
-                        all = scatter_set(all, &iota(*n) + *at, part[o].take());
-                    }
-                    let own = intrinsics::output_rows(0, name, n);
-                    ch.put(scatter_set(all, &iota(n) + from, own));
-                }
-            });
-        } else {
-            let part: Vec<Channel> = (outs.iter())
-                .map(|(_, width)| Channel::new([n, *width], dtype::f32).queued())
-                .collect();
-            read.push((from, n, part.clone()));
-            pass.epilogue(move || {
-                for ((name, _), ch) in names.iter().zip(&part) {
-                    ch.put(intrinsics::output_rows(0, name, n));
-                }
-            });
-        }
+        // (each pass lays its rows among those before it: gathered from parts
+        // at the last, the whole would be held once for every part)
+        let (names, whole) = (outs.clone(), whole.clone());
+        pass.epilogue(move || {
+            for ((name, width), ch) in names.iter().zip(&whole) {
+                let held = if k == 0 {
+                    broadcast(Tensor::constant([0f32]), [rows, *width])
+                } else {
+                    ch.take()
+                };
+                let own = intrinsics::output_rows(0, name, n);
+                ch.put(scatter_set(held, &iota(n) + from, own));
+            }
+        });
         pass.submit(pipe)?;
         if let Some(trace) = trace {
             trace.passes.push("text".into());
@@ -1224,8 +1220,15 @@ async fn serve_image(
         .map_err(ApiError::openai_server)?
         .map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let (steps, guidance) = picture_sampling(req.steps, req.guidance, pinned, stated)?;
+    // (what an edit asks past the deployment's memory, its pictures ask)
     let drawn = generate(&req, &pictures, template, steps, guidance)
         .await
+        .map_err(|failed| match failed {
+            Failed::Broke(why) if !req.references.is_empty() && why.contains("[never_fits] ") => {
+                Failed::Broke(format!("{why}; send fewer pictures"))
+            }
+            failed => failed,
+        })
         .map_err(Failed::into_error)?;
     let trace = (drawn.trace)
         .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
@@ -1547,24 +1550,15 @@ async fn generate(
 
     // Each reference picture's latent and its place, read in its own lane of
     // the `reference` stream: a picture a lane in every picture's group.
-    let mut noised = Vec::new();
+    // (its latent a stand-in until the edit is known to be drawn: encoding
+    // a large one takes a fire a tile)
     if !pictures.is_empty() {
         let ref_lane = reference::lane_of_model()?;
-        let noise = reference::noise()?;
         for (k, picture) in pictures.iter().enumerate() {
-            let mut latent = reference::encode(&pipe, picture).await?;
-            if let Some(sigma) = noise {
-                let shape = [1, picture.height() / sc, picture.width() / sc, c];
-                let to = Channel::new(shape, dtype::f32).queued();
-                noised.push(sampler::Noised {
-                    from: latent,
-                    to,
-                    shape: sampler::Shape::Clip(shape),
-                    sigma,
-                    key: [req.seed, REFERENCE_NOISE + k as u32],
-                });
-                latent = to;
-            }
+            let latent = Channel::new(
+                [1, picture.height() / sc, picture.width() / sc, c],
+                dtype::f32,
+            );
             streams.push(sampler::Stream {
                 name: reference::STREAM.into(),
                 decl: ref_lane.clone(),
@@ -1706,6 +1700,26 @@ async fn generate(
     shape(&mut streams, lat);
     if let Some(refusal) = refusal {
         return Err(refusal.into());
+    }
+    let mut noised = Vec::new();
+    let lanes = (streams.iter_mut()).filter(|s| s.name == reference::STREAM);
+    for (k, (stream, picture)) in lanes.zip(pictures).enumerate() {
+        let mut latent = reference::encode(&pipe, picture).await?;
+        if let Some(sigma) = reference::noise()? {
+            let shape = [1, picture.height() / sc, picture.width() / sc, c];
+            let to = Channel::new(shape, dtype::f32).queued();
+            noised.push(sampler::Noised {
+                from: latent,
+                to,
+                shape: sampler::Shape::Clip(shape),
+                sigma,
+                key: [req.seed, REFERENCE_NOISE + k as u32],
+            });
+            latent = to;
+        }
+        for (_, held) in stream.given.iter_mut().filter(|(n, _)| n == "latents") {
+            *held = latent;
+        }
     }
     if let Some(trace) = &mut trace {
         let mut ts = sched.timesteps();
