@@ -141,6 +141,8 @@ def vjepa2(c, layers = None):
             },
             "steps": [{"reading": "encode", "input": "video", "output": "hidden"}],
         },
+        # The rows of the longest clip, in one fire.
+        "fire_rows": c.frames_per_clip // c.tubelet_size * (c.image_size // c.patch_size) * (c.image_size // c.patch_size),
     }
 
     return program(

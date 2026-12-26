@@ -1470,8 +1470,7 @@ impl Program {
             traced.facts.image_block = image.as_ref().map(|image| image.block);
             traced.facts.split_picture_rows = image.as_ref().is_some_and(|image| image.split_rows);
             traced.facts.picture_rows = image.as_ref().and_then(Image::largest_span);
-            traced.facts.fire_rows =
-                crate::meta::fire_rows(&self.meta()).max(whole_row_inputs(&traced));
+            traced.facts.fire_rows = crate::meta::fire_rows(&self.meta()).max(whole_pass(&traced));
             traced.facts.picture_ceilings = traced.values.iter().any(|decl| {
                 matches!(
                     decl.def,
@@ -4179,28 +4178,38 @@ fn affine_group(dtype: Dtype) -> Option<u64> {
     }
 }
 
-/// The rows of the widest row input a lane reads whole, where the program
-/// bounds one (`rows = most(n)`, `n` times its stated `lanes`): a float lane
-/// reads such an input out in one fire, which no guest cuts (Whisper's
-/// encoder over its 1500 rows), so a fire top must hold it.
-fn whole_row_inputs(trace: &poem_ir::Trace) -> Option<u32> {
-    trace
-        .values
-        .iter()
+/// The rows of the widest pass no guest cuts, as the program's inputs state
+/// it, which a fire top must hold: a row input it bounds (`rows = most(n)`,
+/// Whisper's encoder over its 1500 rows), which a float lane reads out in one
+/// fire; those stating the lanes that pass carries (`lanes = k`) together (a
+/// decoder's queries beside the latents they read); or a picture of its one
+/// size ([`poem_ir::Trace::whole_pictures`]).
+fn whole_pass(trace: &poem_ir::Trace) -> Option<u32> {
+    let read: std::collections::BTreeSet<u32> = (trace.values.iter())
         .filter_map(|decl| match decl.def {
             poem_ir::Def::Input(poem_ir::RuntimeInput::Guest {
                 id,
                 axis: poem_ir::InputAxis::Row,
                 ..
-            }) => {
-                let input = trace.inputs.get(id as usize)?;
-                let rows = match input.rows? {
-                    poem_ir::RowCount::Exact(n) => n,
-                    rows => rows.most()?,
-                };
-                Some(rows.saturating_mul(input.lanes.unwrap_or(1).max(1)))
-            }
+            }) => Some(id),
             _ => None,
         })
-        .max()
+        .collect();
+    let (mut widest, mut together) = (trace.whole_pictures(), 0u64);
+    for id in read {
+        let Some(input) = trace.inputs.get(id as usize) else {
+            continue;
+        };
+        let rows = match input.rows {
+            Some(poem_ir::RowCount::Exact(n)) => Some(n),
+            rows => rows.and_then(poem_ir::RowCount::most),
+        };
+        let Some(rows) = rows.map(u64::from) else {
+            continue;
+        };
+        widest = widest.max(rows);
+        together += rows * u64::from(input.lanes.unwrap_or(0));
+    }
+    let rows = widest.max(together);
+    (rows > 0).then(|| u32::try_from(rows).unwrap_or(u32::MAX))
 }

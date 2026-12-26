@@ -830,6 +830,66 @@ impl Trace {
     pub fn stated_patches(&self) -> Option<u32> {
         self.patches.and_then(RowCount::most)
     }
+
+    /// The token rows of one lane whose every voxel input states its
+    /// picture's one size (`grid = [h, w]`): the patches of those pictures,
+    /// together, and the rows the program makes past them
+    /// ([`RowCount::PatchesPlus`]: a class token). A fire that holds fewer
+    /// serves none of them; 0 where no such lane attends its patches.
+    #[must_use]
+    pub fn whole_pictures(&self) -> u64 {
+        use crate::Operands as _;
+        let mut sized = Vec::new();
+        let mut cut = Vec::new();
+        for (at, decl) in self.values.iter().enumerate() {
+            let id = ValueId(at as u32);
+            match decl.def {
+                Def::Input(RuntimeInput::Guest { id: input, .. }) => {
+                    let Some(input) = self.inputs.get(input as usize) else {
+                        continue;
+                    };
+                    let past = match input.rows {
+                        Some(RowCount::PatchesPlus { rows, .. }) => u64::from(rows),
+                        _ => 0,
+                    };
+                    if let Some([h, w]) = input.grid {
+                        sized.push((id, u64::from(h) * u64::from(w), past));
+                    }
+                }
+                Def::Input(RuntimeInput::TokenGrid { p }) => {
+                    cut.push((id, p.iter().copied().map(u64::from).product::<u64>()));
+                }
+                _ => {}
+            }
+        }
+        if sized.is_empty() || cut.is_empty() {
+            return 0;
+        }
+        let readers: Vec<(&Node, Vec<ValueId>)> = (self.nodes.iter())
+            .map(|node| {
+                let mut reads = Vec::new();
+                node.op.inputs(&mut reads);
+                (node, reads)
+            })
+            .collect();
+        // A trace whose readings do not resolve is refused by the compiler.
+        let classes = crate::resolve_classes(self).map_or(Vec::new(), |table| table.classes);
+        (classes.iter().flat_map(|class| &class.words))
+            .filter_map(|&word| {
+                let read = |id: ValueId| {
+                    (readers.iter())
+                        .any(|(node, reads)| node.guard.holds(word) && reads.contains(&id))
+                };
+                let patch = cut.iter().find(|(id, _)| read(*id))?.1;
+                let (voxels, past) = (sized.iter().filter(|(id, ..)| read(*id)))
+                    .fold((0, 0), |(voxels, past), (_, more, rows)| {
+                        (voxels + more, past.max(*rows))
+                    });
+                (voxels > 0).then(|| voxels.div_ceil(patch.max(1)) + past)
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 impl RowCount {

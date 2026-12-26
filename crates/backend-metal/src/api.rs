@@ -1010,8 +1010,7 @@ impl Engine for Metal {
         // its program reads: the top offered holds them, and narrows below
         // as any other. A narrower fire asked is kept.
         if budgets.max_tokens >= FIRE_CEILING.tokens {
-            let pass =
-                crate::voxels::uncut_pass(&trace.inputs).max(crate::voxels::whole_pictures(&trace));
+            let pass = crate::voxels::uncut_pass(&trace.inputs).max(trace.whole_pictures());
             let pass = u32::try_from(pass).unwrap_or(u32::MAX);
             // A clip whose program states no most a lane is read whole too:
             // its fire is as wide as the room leaves, to this top.
