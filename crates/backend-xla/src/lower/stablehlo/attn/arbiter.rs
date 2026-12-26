@@ -30,6 +30,8 @@ fn call<T>(
         masked: true,
         window,
         causal,
+        ahead: None,
+        ceiling: None,
         head_dim,
         sm_scale,
         o,

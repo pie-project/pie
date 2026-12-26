@@ -121,6 +121,9 @@ pub struct Media<'a> {
     /// Each token row's image mark, or none marked.
     pub marks: &'a [i32],
 
+    /// Each token row of a picture, and the row its picture ends at.
+    pub ends: &'a [[i32; 2]],
+
     /// The run of the lane each image is a still of.
     pub runs: &'a [u32],
 
@@ -445,6 +448,8 @@ pub struct Shell {
     states_mrope: bool,
     /// Whether the plan reads each token row's image mark.
     states_marks: bool,
+    /// Whether the plan reads where each token row's picture ends.
+    states_ends: bool,
     /// Whether the plan reads where a run's stills are placed.
     states_places: bool,
     patch_seat: Option<PatchSeat>,
@@ -611,6 +616,45 @@ fn image_marks(composition: &poem_exec::fire::Composition, lanes: &[Seated<'_>])
         }
     }
     marks
+}
+
+/// The last key each token row reads, by cache row (`cache_rows`, a row's own):
+/// a picture's rows its last row's. A picture is held whole by its fire.
+fn picture_ends(
+    composition: &poem_exec::fire::Composition,
+    lanes: &[Seated<'_>],
+    cache_rows: &[i32],
+) -> Result<Vec<i32>> {
+    let mut ends = cache_rows.to_vec();
+    for row in composition.lanes() {
+        let Some(shot) = lanes.get(row.source as usize).and_then(|s| s.media) else {
+            continue;
+        };
+        let own = |at: i32| {
+            let at = u32::try_from(at).ok().filter(|&at| at < row.rows)?;
+            Some((row.row_offset + at) as usize)
+        };
+        for &[from, to] in shot.ends {
+            // (a row with no place in the fire, or no end, states none)
+            if from < 0 || to < 0 {
+                continue;
+            }
+            match (own(from), own(to)) {
+                (Some(from), Some(to)) if from <= to => ends[from] = cache_rows[to],
+                _ => {
+                    return Err(Fault::Program {
+                        at: "serve::prepare",
+                        why: format!(
+                            "lane {}'s picture reads on to its row {to} from row {from}, past \
+                             this fire's {} rows of it: a fire holds a picture whole",
+                            row.source, row.rows
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(ends)
 }
 
 /// Each of `patch_rows` patch rows' place in its run's mosaic, `-1` where no
@@ -1341,6 +1385,7 @@ impl Shell {
                 .any(|v| matches!(&v.def, poem_ir::Def::Input(input) if which.contains(input)))
         };
         let states_marks = reads(&[poem_ir::RuntimeInput::ImageMarks]);
+        let states_ends = reads(&[poem_ir::RuntimeInput::PictureEnds]);
         let states_places = reads(&[
             poem_ir::RuntimeInput::PatchPlaces,
             poem_ir::RuntimeInput::RunSegments,
@@ -1453,6 +1498,7 @@ impl Shell {
             held: vec![0; slots as usize],
             states_mrope,
             states_marks,
+            states_ends,
             states_places,
             patch_seat,
             patch_fold,
@@ -3710,6 +3756,13 @@ impl Shell {
         });
         let marks_t =
             (self.states_marks).then(|| inputs.i32s(handles, &image_marks(&composition, lanes), 1));
+        let ends_t = match self.states_ends {
+            true => {
+                let ends = picture_ends(&composition, lanes, &cache_rows)?;
+                Some(inputs.i32s(handles, &ends, 1))
+            }
+            false => None,
+        };
         let patch_bindings = self.stage_patches(&composition, lanes, &mut inputs)?;
         let feeds: Vec<crate::dit::Feed<'_>> = lanes
             .iter()
@@ -3950,6 +4003,7 @@ impl Shell {
             adapter_planes,
             mrope_positions: mrope_t,
             image_marks: marks_t,
+            picture_ends: ends_t,
             patches: patch_bindings,
             clip_slots,
             geometry,
@@ -4829,6 +4883,7 @@ impl Shell {
             adapter_planes: None,
             mrope_positions: None,
             image_marks: None,
+            picture_ends: None,
             clip_slots: Vec::new(),
             patches: None,
             geometry: Vec::new(),
@@ -6074,6 +6129,11 @@ mod mosaic_tests {
             grids: &[],
             token_positions: &[],
             marks,
+            ends: if marks.is_empty() {
+                &[]
+            } else {
+                &[[0, 1], [1, 1]]
+            },
             runs,
             places,
         };
@@ -6092,6 +6152,23 @@ mod mosaic_tests {
             })
         });
         let marks = image_marks(&fire, &lanes);
+        // (each lane has read a hundred keys and more before this fire)
+        let mut own = vec![-1; fire.rows() as usize];
+        for row in fire.lanes() {
+            for at in 0..row.rows {
+                own[(row.row_offset + at) as usize] = (100 * (row.source + 1) + at) as i32;
+            }
+        }
+        let ends = picture_ends(&fire, &lanes, &own).unwrap();
+        for row in fire.lanes() {
+            let at = row.row_offset as usize;
+            let got = &ends[at..at + row.rows as usize];
+            match row.source {
+                0 => assert_eq!(got, [101, 101, 102]),
+                1 => assert_eq!(got, [200, 201]),
+                _ => assert_eq!(got, [300, 301]),
+            }
+        }
         let mut per_image = vec![0; fire.images() as usize];
         for row in fire.lanes() {
             let shot = lanes.get(row.source as usize).and_then(|lane| lane.media);

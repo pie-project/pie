@@ -99,6 +99,8 @@ fn rel_call<T>(
         masked: false,
         window,
         causal: true,
+        ahead: None,
+        ceiling: None,
         head_dim,
         sm_scale,
         o,
