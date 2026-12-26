@@ -18,6 +18,7 @@
 //! short last chunk as a clip of its own; the windows likewise.
 
 use crate::format::unsent;
+use crate::request::Task;
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, one};
 use inferlet::media::Audio;
@@ -132,9 +133,20 @@ impl Transcriber {
         }
     }
 
+    /// Whether the model writes English of speech in another language.
+    pub fn translates(&self) -> bool {
+        matches!(self, Transcriber::Attended(a) if a.translates())
+    }
+
+    /// Whether one [`transcribe`](Self::transcribe) of `clip` hears all of
+    /// it, however long: a model that times its segments moves on by them.
+    pub fn follows(&self, clip: &Audio, wanted: Wanted<'_>) -> bool {
+        matches!(self, Transcriber::Attended(a) if a.follows(clip, wanted))
+    }
+
     /// The transcript of `clip`, as [`Spliced::transcribe`] writes it; a
-    /// decoder over memory reads no `context`, and a CTC head or a
-    /// transducer takes each step's best.
+    /// decoder over memory reads `context` where its prompt has a place for
+    /// it, and a CTC head or a transducer takes each step's best.
     pub async fn transcribe(
         &self,
         clip: &Audio,
@@ -150,7 +162,7 @@ impl Transcriber {
                     .await
             }
             Transcriber::Attended(a) => {
-                a.transcribe(clip, language, wanted, sampling, on_text)
+                a.transcribe(clip, language, context, wanted, sampling, on_text)
                     .await
             }
             Transcriber::Ctc(c) => c.transcribe(clip, on_text).await,
@@ -615,6 +627,10 @@ pub struct Wanted<'a> {
     pub mode: Option<&'a str>,
     /// Whether its words are timed.
     pub words: bool,
+    /// Whether its segments are.
+    pub segments: bool,
+    /// What the clip is written as.
+    pub task: Task,
 }
 
 /// How the transcript's tokens are drawn.

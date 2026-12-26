@@ -252,12 +252,12 @@ impl Seated {
     /// A fire of a decoder keeping no rows (T5's, until its decoder holds
     /// its memory as the others do): every token so far, beside the memory's
     /// lane, one attention group of the two.
-    fn fire_whole(
+    fn fire_whole<R>(
         &self,
         tokens: &[u32],
-        readout: Readout,
         pipe: &Pipeline,
-    ) -> std::result::Result<Channel, String> {
+        read: impl FnOnce(&ForwardPass) -> R,
+    ) -> std::result::Result<R, String> {
         let history = {
             let mut fired = self.fired.borrow_mut();
             fired.extend_from_slice(tokens);
@@ -281,7 +281,7 @@ impl Seated {
         pass.embed(&Channel::from(ids), &Channel::from([0u32, k, k + rows]))?;
         pass.input(1, &self.attending.input, memory)?;
         pass.readout(&Channel::from([k - 1]))?;
-        let out = read_out(&pass, readout);
+        let out = read(&pass);
         pass.submit(pipe)
             .map_err(|e| format!("a decode fire: {e}"))?;
         self.at.set(k);
@@ -328,11 +328,22 @@ impl Seated {
         readout: Readout,
         pipe: &Pipeline,
     ) -> std::result::Result<Channel, String> {
+        self.fire_with(tokens, pipe, |pass| read_out(pass, readout))
+    }
+
+    /// [`Self::fire`], its last token's row read by the stage `read` puts
+    /// on the pass: what `read` answers.
+    pub fn fire_with<R>(
+        &self,
+        tokens: &[u32],
+        pipe: &Pipeline,
+        read: impl FnOnce(&ForwardPass) -> R,
+    ) -> std::result::Result<R, String> {
         if tokens.is_empty() {
             return Err("a decode fire of no tokens".to_string());
         }
         if !self.attending.keeps {
-            return self.fire_whole(tokens, readout, pipe);
+            return self.fire_whole(tokens, pipe, read);
         }
         let n = self.rows;
         if let Some(memory) = self.memory.borrow_mut().take() {
@@ -374,7 +385,7 @@ impl Seated {
                 ..StateGeometry::default()
             },
         )?;
-        let out = read_out(&pass, readout);
+        let out = read(&pass);
         pass.submit(pipe)
             .map_err(|e| format!("a decode fire: {e}"))?;
         self.at.set(to);
