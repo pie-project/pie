@@ -210,13 +210,15 @@ def rows_seen(c, axes, starts, inputs):
     three differ."""
     slots = slots_of(inputs)
     # Each position in digits a bf16 state holds exactly, taken as the
-    # group's first row of the window left them.
+    # group's first row of the window left them; a column of zeros keeps the
+    # bf16 row an even number wide, whole words on every device.
     at = inputs.mrope_positions().cast(dtype.f32)
     base = 128.0
     low, rest = at % base, (at * (1.0 / base)).floor()
-    digits = ops.gather.concat_cols([low, rest % base, (rest * (1.0 / base)).floor()]).cast(dtype.bf16)
+    none = ops.gather.slice(low, 0, 1) * 0.0
+    digits = ops.gather.concat_cols([low, rest % base, (rest * (1.0 / base)).floor(), none]).cast(dtype.bf16)
     held = ops.ssm.short_conv(digits, starts.taps, inputs.state(starts.state), c.index_ratio)
-    low, mid, high = ops.gather.split_cols(held.cast(dtype.f32) - digits.cast(dtype.f32), [3, 3, 3])
+    low, mid, high, _ = ops.gather.split_cols(held.cast(dtype.f32) - digits.cast(dtype.f32), [3, 3, 3, 1])
     first = (high * base + mid) * base + low
     t, h, w = ops.gather.split_cols(first, [1, 1, 1])
     return struct(axes = axes, slots = slots, starts = first, start = t.cast(dtype.i32), apart = (t.ne(h) + t.ne(w)).min(1.0))
@@ -764,8 +766,8 @@ def hunyuan4(c):
         tower = vision_tower(c.vision, c.hidden) if c.vision != None else None,
         # The positions of the last tokens, as a pooled key's group begins.
         starts = struct(
-            taps = weight([9, c.index_ratio]),
-            state = state([c.index_ratio, 9], dtype.bf16),
+            taps = weight([10, c.index_ratio]),
+            state = state([c.index_ratio, 10], dtype.bf16),
         ) if c.vision != None else None,
         dfly = block_dfly(c, c.dfly) if blocks else None,
         tokenizer = getattr(c, "tokenizer", TOKENIZER),
