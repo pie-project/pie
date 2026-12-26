@@ -58,6 +58,7 @@ const FORMATS: &[(&str, (&str, u32))] = &[
         ("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", 0),
     ),
     ("minimax_h3", ("{}", 0)),
+    ("minimax_h3_image", ("{}", 0)),
     ("p_image", ("{}", 0)),
     ("plain", ("{}", 0)),
 ];
@@ -83,6 +84,19 @@ const SEEN: &[(&str, Seen)] = &[
         "minimax_h3",
         Seen {
             label: "<Picture {}>: ",
+            open: "<|vision_start|>",
+            pad: "<|image_pad|>",
+            close: "<|vision_end|>",
+            opening: "",
+            opened: &[],
+        },
+    ),
+    // diffusers@64e6f041 modular_pipelines/minimax_h3_image/encoders.py:
+    // 241-256
+    (
+        "minimax_h3_image",
+        Seen {
+            label: "Picture {}: ",
             open: "<|vision_start|>",
             pad: "<|image_pad|>",
             close: "<|vision_end|>",

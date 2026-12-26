@@ -333,21 +333,33 @@ fn encode_seen(
     trace: &mut Option<Trace>,
 ) -> std::result::Result<Encoded, Failed> {
     let text = TextReading::of(context, inputs)?;
-    if model::text_pad()?.is_some() || model::text_cut()?.is_some() || template.drop > 0 {
-        return Err("an edit's text is read with its pictures whole, not padded or cut".into());
+    // (a release's cut of the prompt is of its own ids, its pictures' whole)
+    let most = match model::text_cut()? {
+        None => None,
+        Some(model::TextCut {
+            tokens,
+            span: model::CutSpan::Prompt,
+        }) if *template == PromptTemplate::default() => Some(tokens),
+        Some(_) => return Err("an edit's text is read with its pictures whole, not cut".into()),
+    };
+    if model::text_pad()?.is_some() || template.drop > 0 {
+        return Err("an edit's text is read with its pictures whole, not padded".into());
     }
     let tok = model::text_tokenizer()?;
-    let encoded = seen.tokens(template, prompt, |run| {
+    let mut encoded = seen.tokens(template, prompt, |run| {
         Ok(inferlet::pieces::encode_marked_by(&tok, run))
     })?;
-    let rows = encoded.tokens.len() as u32;
-    if let Some(trace) = trace {
-        trace.prompts.push(encoded.tokens.clone());
-    }
     // (each run is closed by a token, its picture's last row)
     let ends: Vec<u32> = (encoded.media.iter().zip(&seen.stills))
         .map(|(&at, still)| at + still.token_count() + 1)
         .collect();
+    if let (Some(most), Some(&end)) = (most, ends.last()) {
+        encoded.tokens.truncate((end + most) as usize);
+    }
+    let rows = encoded.tokens.len() as u32;
+    if let Some(trace) = trace {
+        trace.prompts.push(encoded.tokens.clone());
+    }
     seen_refusal(
         rows,
         &ends,
@@ -1036,11 +1048,14 @@ fn size_refusal(
 }
 
 /// The largest square side, in pixels, a reference is staged at: under its
-/// layout's `max_pixels` (a megapixel for FLUX.2, as its release scales a
-/// larger one), each side a whole `multiple`; `None` where it states none.
+/// layout's `short_edge` or `max_pixels` (a megapixel for FLUX.2, as its
+/// release scales a larger one), each side a whole `multiple`; `None` where it states none.
 fn largest_reference(layout: reference::Layout) -> Option<u32> {
     let m = layout.multiple.max(1);
-    let side = u32::try_from(layout.max_pixels?.isqrt()).unwrap_or(u32::MAX);
+    let side = match layout.short_edge {
+        Some(edge) => edge.max,
+        None => u32::try_from(layout.max_pixels?.isqrt()).unwrap_or(u32::MAX),
+    };
     Some((side / m).max(1) * m)
 }
 

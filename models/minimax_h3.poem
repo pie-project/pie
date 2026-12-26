@@ -99,7 +99,9 @@ def qwen3_encoder(c):
     """Qwen3-VL's first `te_layers` layers, its vision tower and DeepStack
     rows its own."""
     s = struct(
-        tower = vision_tower(c.te_vision, c.te_hidden),
+        # An edit's picture up to four times as long as its 1024 pixels short
+        # is read whole, 16 a side a patch.
+        tower = vision_tower(c.te_vision, c.te_hidden, rows = most(4 * 64 * 64) if c.temporal_compression == 1 else None),
         embed = embed(c.te_vocab, c.te_hidden, group = "proj"),
         layers = [
             qwen3_layer(
@@ -232,7 +234,8 @@ def rope_positions(c):
     """The reference's 3-D rope positions: one timeline in audio ticks (1/40 s)
     after the text rows, spatial grids aspect-normalised onto [0, 32) about 16;
     a conditioned frame (`reference`) at the clip's first frame where its
-    lane's `reference` is 0, at its last where 1."""
+    lane's `reference` is 0, at its last where 1. A still's reference
+    pictures take a tick each in their order, and the still the next."""
     grid_centre = 16.0
     frame_ticks = 17.0 / 3.0
     rope_axes = 3
@@ -278,11 +281,15 @@ def rope_positions(c):
         area = root(nh, nw)
         h = grid_axis(i, nh, area)
         w = grid_axis(j, nw, area)
-        video_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, frames_time(k)), h, w])
-
-        last = add_bias(s.minus_span, frames_time(v_frames))
-        end = ops.gather.rows(arm.input("reference", dtype.f32, "lane", 1), lanes)
-        reference_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, ops.elemwise.mul(end, last)), h, w])
+        place = ops.gather.rows(arm.input("reference", dtype.f32, "lane", 1), lanes)
+        if c.temporal_compression > 1:
+            since = frames_time(k)
+            last = add_bias(s.minus_span, frames_time(v_frames))
+            place = ops.elemwise.mul(place, last)
+        else:
+            since = ops.gather.rows(arm.input("references", dtype.f32, "lane", 1), lanes)
+        video_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, since), h, w])
+        reference_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, place), h, w])
 
         t, v = [fact.switch("stream", name) for name in ["context", "latents"]]
         if audio != None:
@@ -756,7 +763,20 @@ def minimax_h3(c):
                     "max_ratio": 4,
                 },
             },
-        } if c.temporal_compression > 1 else {})),
+        } if c.temporal_compression > 1 else {
+            # An edit's pictures, each kept at its size where its shorter
+            # side is within the bounds, else scaled to the nearer; its text
+            # encoder reads each at 1024 a short side (diffusers@64e6f041
+            # modular_pipelines/minimax_h3_image/before_encoder.py:28-49,
+            # :77-84, :126-145), and its denoiser with `noise` of it noise
+            # (modular_pipeline.py:97-100).
+            "reference": {
+                "short_edge": {"min": 1024, "max": 2048},
+                "multiple": c.spatial_compression * c.patch[1],
+                "noise": c.reference_noise,
+                "text": {"short_edge": {"min": 1024, "max": 1024}, "multiple": 32},
+            },
+        })),
     )
 
 def latents_read(c):
@@ -922,7 +942,7 @@ def config(size = "fl2va", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniMax H3", SIZES, size, overrides = overrides, format = "minimax_h3")
+    return sized("MiniMax H3", SIZES, size, overrides = overrides, format = "minimax_h3_image" if size == "image" else "minimax_h3")
 
 def model(size = "fl2va", **overrides):
     """MiniMax H3 of the size `size` names (`SIZES`)."""

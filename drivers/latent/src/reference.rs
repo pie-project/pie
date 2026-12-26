@@ -14,8 +14,11 @@
 //! latent's `spatial_compression`) ([`Layout::fit`]); or, where the model
 //! states `min_pixels` too, scaled into both with its sides rounded to the
 //! multiple, nothing cut, the first of an edit of no size to
-//! `canvas_min_pixels` at least ([`Within`]). A model whose text encoder
-//! reads the pictures too states the pixels it reads each at (`text`), and
+//! `canvas_min_pixels` at least ([`Within`]); or, where it states its
+//! `short_edge`, scaled so its shorter side is within it, and cut from its
+//! corner ([`ShortEdge`]). A model whose text encoder
+//! reads the pictures too states the pixels or the short edge it reads each
+//! at (`text`), and
 //! its format how they are written ([`compat::formats::latent::seen`]); one
 //! that reads a picture's latent with noise in it states how much (`noise`).
 //! A model that lays a
@@ -54,6 +57,8 @@ pub struct Layout {
     /// The least pixels of a picture resized whole, where the model states
     /// them.
     pub within: Option<Within>,
+    /// The bounds of a picture's shorter side, where the model states them.
+    pub short_edge: Option<ShortEdge>,
     /// How a lone picture is laid out, where the model states it apart.
     pub alone: Option<Alone>,
 }
@@ -64,6 +69,52 @@ pub struct Layout {
 pub struct Within {
     pub min_pixels: u64,
     pub canvas_min_pixels: u64,
+}
+
+/// The least and the most pixels a picture's shorter side is read at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortEdge {
+    pub min: u32,
+    pub max: u32,
+}
+
+impl ShortEdge {
+    /// The bounds a meta's `short_edge` states: `{"min", "max"}`.
+    fn of(stated: &Value) -> std::result::Result<ShortEdge, String> {
+        let side = |key: &str| {
+            (stated.get(key).and_then(Value::as_u64)).and_then(|n| u32::try_from(n).ok())
+        };
+        match (side("min"), side("max")) {
+            (Some(min), Some(max)) if min > 0 && min <= max => Ok(ShortEdge { min, max }),
+            _ => Err(format!(
+                "a `short_edge` is a `min` to a `max`, not {stated}"
+            )),
+        }
+    }
+
+    /// `width` x `height`, its own where its shorter side is within the
+    /// bounds; else scaled to the nearer one, each side rounded (half to
+    /// even) to a multiple of `multiple`, at least one.
+    fn fit(self, width: u32, height: u32, multiple: u32) -> (u32, u32) {
+        let short = width.min(height);
+        let to = short.clamp(self.min, self.max);
+        if to == short {
+            return (width, height);
+        }
+        let scale = f64::from(to) / f64::from(short);
+        let side = |v: u32| {
+            let of = (f64::from(v) * scale / f64::from(multiple)).round_ties_even() as u32;
+            of.max(1) * multiple
+        };
+        (side(width), side(height))
+    }
+}
+
+/// What the model's text encoder reads each picture at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeenAt {
+    Pixels(u64),
+    ShortEdge(ShortEdge),
 }
 
 /// `width` x `height` scaled to `pixels`, each side rounded (half to even)
@@ -169,6 +220,9 @@ impl Layout {
         Ok(Layout {
             max_pixels: int(meta, "max_pixels").filter(|&n| n > 0),
             within,
+            short_edge: (meta.and_then(|m| m.get("short_edge")))
+                .map(ShortEdge::of)
+                .transpose()?,
             multiple: int(meta, "multiple")
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|&n| n > 0)
@@ -181,7 +235,7 @@ impl Layout {
     /// `sqrt(max_pixels / pixels)`, each side floored; then its centre cut to
     /// whole multiples. A side shorter than one multiple is refused. `within`
     /// its pixels, it is resized whole instead (`canvas`: it makes the edit's
-    /// canvas).
+    /// canvas); by its `short_edge`, scaled into it and cut from its corner.
     pub fn fit(
         &self,
         width: u32,
@@ -202,11 +256,17 @@ impl Layout {
                 place: Place::Cut(0, 0, w, h),
             });
         }
-        let resize = self.max_pixels.filter(|&max| pixels > max).map(|max| {
-            let scale = (max as f64 / pixels as f64).sqrt();
-            let side = |v: u32| ((f64::from(v) * scale) as u32).max(1);
-            (side(width), side(height))
-        });
+        let resize = match self.short_edge {
+            Some(edge) => {
+                let to = edge.fit(width, height, self.multiple);
+                (to != (width, height)).then_some(to)
+            }
+            None => self.max_pixels.filter(|&max| pixels > max).map(|max| {
+                let scale = (max as f64 / pixels as f64).sqrt();
+                let side = |v: u32| ((f64::from(v) * scale) as u32).max(1);
+                (side(width), side(height))
+            }),
+        };
         let (w, h) = resize.unwrap_or((width, height));
         let m = self.multiple;
         let (cw, ch) = (w / m * m, h / m * m);
@@ -215,18 +275,23 @@ impl Layout {
                 "a picture of {width}x{height} is under the {m} pixels a side this model reads"
             ));
         }
+        let (left, top) = match self.short_edge {
+            Some(_) => (0, 0),
+            None => ((w - cw) / 2, (h - ch) / 2),
+        };
         Ok(Fitted {
             resize,
-            place: Place::Cut((w - cw) / 2, (h - ch) / 2, cw, ch),
+            place: Place::Cut(left, top, cw, ch),
         })
     }
 
     /// The side a square picture of `side` pixels is staged at: its own, or
-    /// what it is resized to `within` the model's pixels.
+    /// what it is resized to `within` the model's pixels or its short edge.
     #[must_use]
     pub fn staged(&self, side: u32, canvas: bool) -> u32 {
-        match (self.within, self.fit(side, side, canvas)) {
-            (Some(_), Ok(fitted)) => fitted.resize.map_or(side, |(side, _)| side),
+        let scaled = self.within.is_some() || self.short_edge.is_some();
+        match self.fit(side, side, canvas) {
+            Ok(fitted) if scaled => fitted.resize.map_or(side, |(side, _)| side),
             _ => side,
         }
     }
@@ -376,17 +441,21 @@ pub async fn pictures(
         )
         .into());
     }
-    // The pixels its text encoder reads each picture at, its sides' multiple
+    // The size its text encoder reads each picture at, its sides' multiple
     // and how its format writes them, where it reads them.
-    let sight = match int("/text/pixels") {
+    let edge = (stated.and_then(|m| m.pointer("/text/short_edge")))
+        .map(ShortEdge::of)
+        .transpose()?;
+    let read_at = (edge.map(SeenAt::ShortEdge)).or(int("/text/pixels").map(SeenAt::Pixels));
+    let sight = match read_at {
         None => None,
-        Some(pixels) => {
+        Some(read_at) => {
             let multiple = int("/text/multiple").and_then(|n| u32::try_from(n).ok());
             let written = seen(&meta).ok_or(
                 "this model's text encoder reads an edit's pictures, and its `format` does not \
                  say how they are written",
             )?;
-            Some((pixels, multiple.filter(|&n| n > 0).unwrap_or(1), written))
+            Some((read_at, multiple.filter(|&n| n > 0).unwrap_or(1), written))
         }
     };
     let refused =
@@ -402,9 +471,12 @@ pub async fn pictures(
     };
     for (i, reference) in req.references.iter().enumerate() {
         let mut frames = picture(i, reference, body).await?;
-        if let (Some((pixels, multiple, _)), Some(sights)) = (sight, &mut out.seen) {
+        if let (Some((read_at, multiple, _)), Some(sights)) = (sight, &mut out.seen) {
             let (w, h) = (frames.width(), frames.height());
-            let at = seen_at(w, h, pixels, multiple);
+            let at = match read_at {
+                SeenAt::Pixels(pixels) => seen_at(w, h, pixels, multiple),
+                SeenAt::ShortEdge(edge) => edge.fit(w, h, multiple),
+            };
             let still = if at == (w, h) {
                 Image::from_frames(&frames)
             } else {
@@ -704,6 +776,7 @@ mod tests {
                 max_pixels: None,
                 multiple: 8,
                 within: None,
+                short_edge: None,
                 alone: None,
             }
         );
@@ -738,6 +811,28 @@ mod tests {
         );
         assert_eq!(seen_at(658, 438, 1_000_000, 32), (1216, 800));
         assert_eq!(seen_at(1024, 1024, 1_000_000, 32), (1024, 1024));
+    }
+
+    #[test]
+    fn a_picture_is_scaled_by_its_short_edge_and_cut_from_its_corner() {
+        let stated = serde_json::json!({
+            "short_edge": {"min": 1024, "max": 2048}, "multiple": 32,
+        });
+        let layout = Layout::of(Some(&stated), 16).unwrap();
+        // (diffusers' `bound_short_edge` of each, then whole patches)
+        for (size, resize, cut) in [
+            ((1100, 1500), None, (1088, 1472)),
+            ((658, 438), Some((1536, 1024)), (1536, 1024)),
+            ((6000, 4000), Some((3072, 2048)), (3072, 2048)),
+        ] {
+            let fitted = layout.fit(size.0, size.1, true).unwrap();
+            assert_eq!(fitted.resize, resize, "{size:?}");
+            assert_eq!(fitted.place, Place::Cut(0, 0, cut.0, cut.1), "{size:?}");
+        }
+        assert_eq!(
+            [64, 1600, 9000].map(|s| layout.staged(s, false)),
+            [1024, 1600, 2048]
+        );
     }
 
     #[test]
