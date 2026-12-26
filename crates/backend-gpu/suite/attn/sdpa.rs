@@ -567,7 +567,10 @@ fn paged_attention_answers_the_reference() {
                                         &spool,
                                         hd as u32,
                                         scale as f32,
-                                        RATIO as u32,
+                                        poem_ir::Blocks {
+                                            ratio: RATIO as u32,
+                                            per_head: false,
+                                        },
                                         t(sel, rows, TOP_K, Dtype::I32),
                                         ot,
                                     ),
