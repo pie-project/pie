@@ -287,12 +287,12 @@ impl Attended {
         self.tasks.1.is_some()
     }
 
-    /// Whether `clip` is heard a window at a time, each from where the
-    /// segments of the one before it end: where its segments are asked, or
-    /// it is longer than a window.
-    pub fn follows(&self, clip: &Audio, wanted: Wanted<'_>) -> bool {
-        (self.stamps.as_ref())
-            .is_some_and(|stamps| wanted.segments || clip.length() > stamps.window_samples())
+    /// Whether a clip is heard a window at a time, each from where the
+    /// segments of the one before it end: where its segments are asked. A
+    /// transcript of none is written without timestamps, a tenth fewer
+    /// tokens for the same words.
+    pub fn follows(&self, wanted: Wanted<'_>) -> bool {
+        self.stamps.is_some() && wanted.segments
     }
 
     /// The encoder's rows for `len` frames of `clip` from `start`, and
@@ -397,7 +397,7 @@ impl Attended {
             context => self.tokens.encode(&format!(" {context}")),
         };
         if let Some(stamps) = &self.stamps
-            && self.follows(clip, wanted)
+            && self.follows(wanted)
         {
             let mut heard = self
                 .windows(stamps, clip, language, context, said, sampling, on_text)

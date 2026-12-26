@@ -138,10 +138,10 @@ impl Transcriber {
         matches!(self, Transcriber::Attended(a) if a.translates())
     }
 
-    /// Whether one [`transcribe`](Self::transcribe) of `clip` hears all of
-    /// it, however long: a model that times its segments moves on by them.
-    pub fn follows(&self, clip: &Audio, wanted: Wanted<'_>) -> bool {
-        matches!(self, Transcriber::Attended(a) if a.follows(clip, wanted))
+    /// Whether one [`transcribe`](Self::transcribe) hears all of a clip,
+    /// however long: a model timing its segments moves on by them.
+    pub fn follows(&self, wanted: Wanted<'_>) -> bool {
+        matches!(self, Transcriber::Attended(a) if a.follows(wanted))
     }
 
     /// The transcript of `clip`, as [`Spliced::transcribe`] writes it; a
