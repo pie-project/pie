@@ -9,8 +9,9 @@ use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
 use poem::star::Deploy;
 use poem::{Dtype, Platform, Request};
 
-/// Fires one still of `side` by `side` patches of `patch` bytes on `name`.
-fn fire_a_picture(name: &str, side: u32, patch: usize) -> Result<(), String> {
+/// Fires one still of `side` by `side` patches of `patch` bytes on `name`, its
+/// rows reading on to row `last`.
+fn fire_a_picture(name: &str, side: u32, patch: usize, last: i32) -> Result<(), String> {
     let deploy = Deploy {
         parts: vec!["vision".to_string()],
         ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
@@ -59,6 +60,7 @@ fn fire_a_picture(name: &str, side: u32, patch: usize) -> Result<(), String> {
     let positions: Vec<i32> = (0..patches)
         .flat_map(|at| [0, (at / side) as i32, (at % side) as i32])
         .collect();
+    let ends: Vec<[i32; 2]> = (0..live as i32).map(|at| [at, last]).collect();
     let lane = Seated {
         pages: &scratch.pages,
         fixed: &scratch.fixed,
@@ -71,6 +73,7 @@ fn fire_a_picture(name: &str, side: u32, patch: usize) -> Result<(), String> {
             grids: &[1, side as i32, side as i32],
             token_positions: &[],
             marks: &[],
+            ends: &ends,
             runs: &[0],
             places: &[],
         }),
@@ -86,13 +89,14 @@ fn fire_a_picture(name: &str, side: u32, patch: usize) -> Result<(), String> {
 
 #[test]
 fn a_picture_normed_with_no_gain_fires() {
-    fire_a_picture("gemma4(size=e2b)", 24, 768).unwrap();
+    fire_a_picture("gemma4(size=e2b)", 24, 768, 63).unwrap();
 }
 
-/// Gemma 3 reads each row of a picture on to the picture's last, which no
-/// kernel here does: it was read as a causal row, silently.
+/// Gemma 3 reads each row of a picture on to the picture's last; an end past
+/// the rows its fire holds is refused by name.
 #[test]
-fn a_picture_read_on_to_its_end_is_refused_by_name() {
-    let why = fire_a_picture("gemma3(size=4b)", 16, 588).unwrap_err();
-    assert!(why.contains("picture's end (`ceiling`)"), "{why}");
+fn a_picture_read_on_to_its_end_fires() {
+    fire_a_picture("gemma3(size=4b)", 16, 588, 15).unwrap();
+    let why = fire_a_picture("gemma3(size=4b)", 16, 588, 18).unwrap_err();
+    assert!(why.contains("a fire holds a picture whole"), "{why}");
 }

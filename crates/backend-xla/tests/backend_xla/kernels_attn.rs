@@ -1187,3 +1187,133 @@ fn a_lanes_mask_hides_its_keys_among_the_blocks_selected() {
         }
     }
 }
+
+/// A row reads past its own key: a fixed number of keys (the window and as
+/// many ahead), or on to its ceiling, never past what its lane holds (the
+/// pages behind hold other keys here). Every key lies in the pages; a long
+/// fire walks row blocks, a short one each row's own window.
+#[test]
+fn a_row_reads_past_its_own_key_to_its_bound() {
+    let mut rng = Rng(67);
+    let (qh, kvh, d, window) = (4usize, 2usize, 64usize, 65u32);
+    let lane0: Vec<i32> = (0..45).map(|i| (i * 7 + 3) % 50).collect();
+    let lanes = vec![lane0, vec![50, 45, 46, 47, 48, 49, 51, 52]];
+    // (a span of whole 128-key chunks, which a window's walk then reads by)
+    let pool = Pool::new(&mut rng, 16, kvh, d, 53, lanes, 48);
+    let (w, scale) = ((qh * d) as u32, 0.125f32);
+    // (a lane that has read before, and one from its first row)
+    for runs in [
+        [(0i32, 300i32, 380i32), (1, 0, 110)],
+        // (a window that starts on its page's last key)
+        [(0, 639, 3), (1, 40, 1)],
+        [(0, 111, 1), (1, 60, 3)],
+    ] {
+        // (a few rows a lane, the padded ones counted, walk row by row)
+        let live = runs.iter().map(|r| r.2 as usize).sum::<usize>();
+        let pad = if live > 100 { 4 } else { 0 };
+        let mut fire = Fire::plain(&prefill_rows(&runs, pad));
+        let rows = live + pad;
+        // (the short fires' lanes hold keys past their last row)
+        let more = if rows > 100 { 0 } else { 70 };
+        fire.kv_len = (runs.iter().enumerate())
+            .map(|(lane, r)| (r.1 + r.2 + more).min(pool.capacity(lane) as i32))
+            .collect();
+        // Two pictures a lane: a third of a run's rows each, a text row
+        // before, between and after them.
+        let ceiling: Vec<i32> = (0..rows)
+            .map(|r| {
+                let (lane, p) = (fire.req[r] as usize, fire.positions[r]);
+                let (first, n) = (runs[lane].1, runs[lane].2);
+                let third = n / 3;
+                match p - first {
+                    at if p < 0 || at < 1 => p,
+                    at if at < third => first + third - 1,
+                    at if at > third && at < 2 * third => first + 2 * third - 1,
+                    _ if more > 0 => p + 30,
+                    _ => p,
+                }
+            })
+            .collect();
+        let q = rng.bf16s(rows * qh * d, 1.0);
+        let mut b = Bench::new();
+        let kv = pool.bind(&mut b);
+        let plan = fire.prefill(&mut b);
+        let last = b.i32(rows as u32, 1, &ceiling);
+        let qt = b.bf16(rows as u32, w, &q);
+        let qr = ragged(&mut b, &runs, qt);
+        let cases = [
+            (Some(window), Some(64u32), false),
+            (None, Some(7), false),
+            (Some(window), None, false),
+            (Some(window), None, true),
+            (None, None, true),
+        ];
+        let outs = cases.map(|_| b.zeros(Dtype::Bf16, rows as u32, w));
+        let lse = b.zeros(Dtype::F32, rows as u32, qh as u32);
+        if !b
+            .run(|ctx| {
+                for ((window, ahead, one_way), o) in cases.into_iter().zip(outs) {
+                    let call = arbiter::masked(
+                        qr, &plan, plan.mask, window, one_way, d as u32, scale, o, 2,
+                    )?;
+                    low::attend(ctx, call.reading_to(ahead, one_way.then_some(last)), kv)?;
+                }
+                let call = arbiter::masked_lse(
+                    qr,
+                    &plan,
+                    plan.mask,
+                    Some(window),
+                    false,
+                    d as u32,
+                    scale,
+                    outs[0],
+                    lse,
+                    2,
+                )?;
+                low::attend(ctx, call.reading_to(Some(64), None), kv)
+            })
+            .unwrap()
+        {
+            return;
+        }
+        for (at, ((window, ahead, one_way), o)) in cases.into_iter().zip(outs).enumerate() {
+            let (want, want_lse) = sdpa(
+                &q,
+                rows,
+                qh,
+                kvh,
+                d,
+                d,
+                &pool.keys,
+                &pool.values,
+                f64::from(scale),
+                &|r| {
+                    let (lane, p) = (fire.req[r] as usize, fire.positions[r]);
+                    if p < 0 {
+                        return Vec::new();
+                    }
+                    let end = match (one_way, ahead) {
+                        (true, _) => ceiling[r] + 1,
+                        (false, Some(ahead)) => p + ahead as i32 + 1,
+                        (false, None) => i32::MAX,
+                    };
+                    let first = window.map_or(0, |w| (p + 1 - w as i32).max(0));
+                    (first..end.min(fire.kv_len[lane]))
+                        .map(|key| pool.slot(lane, key as usize))
+                        .collect()
+                },
+                &no_bias,
+                &unit,
+            );
+            check_rows(&b.read_f32(o), &want, qh * d, live, 2e-3);
+            if at == 0 {
+                assert_close(
+                    &b.read_f32(lse)[..live * qh],
+                    &want_lse[..live * qh],
+                    2e-3,
+                    1e-4,
+                );
+            }
+        }
+    }
+}

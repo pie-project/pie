@@ -1876,6 +1876,12 @@ pub struct Paged<T, L = T> {
     pub masked: bool,
     pub window: Option<u32>,
     pub causal: bool,
+    /// The keys past its own a row that is not causal reads (`None`: every
+    /// one its lane holds).
+    pub ahead: Option<u32>,
+    /// Each row's last key where that lies past its own (`[rows]` i32), for a
+    /// causal call.
+    pub ceiling: Option<T>,
     pub head_dim: u32,
     pub sm_scale: f32,
     pub o: L,
@@ -1888,11 +1894,22 @@ pub struct Paged<T, L = T> {
     pub rel: Option<(T, u32, u32, f32)>,
 }
 
+impl<T, L> Paged<T, L> {
+    /// The call, its rows reading past their own keys: `ahead` of them, or
+    /// each on to its `ceiling` (see the fields).
+    pub fn reading_to(mut self, ahead: Option<u32>, ceiling: Option<T>) -> Self {
+        self.ahead = ahead;
+        self.ceiling = ceiling;
+        self
+    }
+}
+
 impl<T: Stored> Paged<T> {
     /// The call and its pool with every plane [`attend`] consumes read by
     /// `read`, in the order it consumes them: the page tables, the row
     /// tables (the mask's only when masked), the query, the key and value
-    /// planes, the relative bias, the selection. A plane not read keeps its
+    /// planes, the relative bias, the selection, the lanes' lengths where a
+    /// row reads past its own key, the ceilings. A plane not read keeps its
     /// shape over the query's value, which [`attend`] never reads.
     pub fn try_map<O: Copy, E>(
         self,
@@ -1921,11 +1938,12 @@ impl<T: Stored> Paged<T> {
             None => None,
         };
         let (mask, mask_enabled) = masks.unwrap_or((positions, positions));
-        let kv_len = if !self.causal {
+        let kv_len = if !self.causal || self.ceiling.is_some() {
             read(self.tables.kv_len)?
         } else {
             positions
         };
+        let ceiling = self.ceiling.map(&mut read).transpose()?;
         Ok((
             Paged {
                 op: self.op,
@@ -1941,6 +1959,8 @@ impl<T: Stored> Paged<T> {
                 masked: self.masked,
                 window: self.window,
                 causal: self.causal,
+                ahead: self.ahead,
+                ceiling,
                 head_dim: self.head_dim,
                 sm_scale: self.sm_scale,
                 o: self.o.shape(),
@@ -2049,6 +2069,20 @@ pub fn attend_fresh(
             ));
         }
     }
+    if call.ahead.is_some() && call.causal || call.ceiling.is_some() && !call.causal {
+        return Err(refuse(
+            op,
+            "a causal row states its last key by a ceiling, any other by the keys ahead of it",
+        ));
+    }
+    if (call.ahead.is_some() || call.ceiling.is_some())
+        && (call.selection.is_some() || call.rel.is_some())
+    {
+        return Err(refuse(
+            op,
+            "a row that reads past its own key reads a selection of keys, or a relative bias",
+        ));
+    }
     if let Some((sel, ratio, per_head)) = call.selection {
         if call.window.is_some() {
             return Err(refuse(
@@ -2150,27 +2184,52 @@ pub fn attend_fresh(
         f.like_i(qpos, 0)
     };
     // Causal end (exclusive); a non-causal row reads every key its lane
-    // holds once the fire lands (the plan's `kv_len`). A causal row whose
+    // holds once the fire lands (the plan's `kv_len`), or `ahead` of them
+    // past its own, and a causal one with a ceiling on to that, neither past
+    // what its lane holds: the rows behind those are another's. A causal row whose
     // mask flag is 2 (a wide lane's stated mask) reads to the lane's
     // capacity, its plane bounding it at the lane's keys.
     let upto = with_i(f, qpos, 1, Func::add)?;
     let causal_hi = f.min(upto, cap)?;
-    let hi = match (call.causal, enabled) {
-        (false, _) => {
-            let kv = flat_i32(f, t.kv_len.val)?;
-            let kv = take(f, kv, lane)?;
-            f.min(kv, cap)?
+    let held = if !call.causal || call.ceiling.is_some() {
+        let kv = flat_i32(f, t.kv_len.val)?;
+        let kv = take(f, kv, lane)?;
+        Some(f.min(kv, cap)?)
+    } else {
+        None
+    };
+    let own_hi = match (held, call.ceiling, call.ahead) {
+        (Some(held), Some(last), _) => {
+            let last = read_rows_i32(f, op, last, rows)?;
+            let last = f.max(last, qpos)?;
+            let end = with_i(f, last, 1, Func::add)?;
+            f.min(end, held)?
         }
-        (true, Some(en)) => {
+        (Some(held), None, Some(ahead)) => {
+            // (no lane is longer than its pages: a longer reach is theirs)
+            let end = with_i(f, upto, i64::from(ahead).min(geom.span), Func::add)?;
+            f.min(end, held)?
+        }
+        (Some(held), None, None) => held,
+        (None, ..) => causal_hi,
+    };
+    let hi = match enabled.filter(|_| call.causal) {
+        Some(en) => {
             let wide = cmp_i(f, Cmp::Eq, en, 2)?;
-            f.select(wide, cap, causal_hi)?
+            f.select(wide, cap, own_hi)?
         }
-        (true, None) => causal_hi,
+        None => own_hi,
     };
     let hi = f.max(hi, lo)?;
     let mut rule = Rule {
         bound: i64::from(t.mask_stride),
-        window: (window > 0).then_some(window),
+        // the keys one row admits, where its call bounds them on both sides
+        window: match (call.causal, call.ahead) {
+            _ if window == 0 || call.ceiling.is_some() => None,
+            (true, _) => Some(window),
+            (false, Some(ahead)) => Some(window + i64::from(ahead)),
+            (false, None) => None,
+        },
         ..Rule::default()
     };
     let planes = Planes::Paged {
@@ -2507,6 +2566,8 @@ fn plain<T>(
         masked: true,
         window,
         causal: true,
+        ahead: None,
+        ceiling: None,
         head_dim,
         sm_scale,
         o,

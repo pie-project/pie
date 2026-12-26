@@ -157,6 +157,10 @@ pub struct FireBindings {
     /// Each token row's image mark, where the plan reads them.
     pub image_marks: Option<Tensor>,
 
+    /// The last key each token row reads (`inputs.picture_ends()`), where the
+    /// plan reads them: a picture's rows its last row's, any other its own.
+    pub picture_ends: Option<Tensor>,
+
     /// The slot of each clip (voxel lane), i32, of each record piece, for
     /// the frame caches of causal video convolutions; none when the fire
     /// stages no voxels.
@@ -865,9 +869,7 @@ impl<'c> Run<'c> {
         match &self.values[at].def {
             Def::Input(RuntimeInput::Tokens) => self.fire.tokens,
             Def::Input(RuntimeInput::ReadoutRows) => self.fire.readout_rows,
-            // (a text row's last key is its own; the runtime refuses this
-            // backend the pictures that read further)
-            Def::Input(RuntimeInput::Positions | RuntimeInput::PictureEnds) => self.fire.positions,
+            Def::Input(RuntimeInput::Positions) => self.fire.positions,
             Def::Input(RuntimeInput::Mask) => self.fire.tables.mask,
             Def::Input(RuntimeInput::AdapterRoutes) => {
                 self.fire.adapter_routes.unwrap_or_else(|| {
@@ -933,6 +935,9 @@ impl<'c> Run<'c> {
                     )
                 })
             }
+            Def::Input(RuntimeInput::PictureEnds) => self.fire.picture_ends.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's picture ends, which it staged none of")
+            }),
             Def::Input(RuntimeInput::ImageMarks) => self.fire.image_marks.unwrap_or_else(|| {
                 panic!("value {at} reads this fire's image marks, which it staged none of")
             }),

@@ -763,7 +763,7 @@ impl Engine for Xla {
             windowed_state: shell.serves_windowed_state(),
             rs_snapshots: shell.snapshots(),
             picture_row_cuts: false,
-            picture_ceilings: false,
+            picture_ceilings: true,
             bidirectional_attention: true,
             adapter_attachments: true,
             facts: shell.trace().facts.clone(),
@@ -2080,6 +2080,7 @@ impl Xla {
                 grids: &row.grids,
                 token_positions: &row.token_positions,
                 marks: &row.marks,
+                ends: &row.ends,
                 runs: &row.runs,
                 places: &row.places,
             });

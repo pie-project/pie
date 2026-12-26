@@ -60,16 +60,22 @@ impl Run<'_> {
             }
             return self.attention(&op);
         }
-        // No kernel here reads a row on to its ceiling (a picture's row to its
-        // picture's end): refused, never read as a causal row's own key.
+        // (A decode plan's lanes fire a row each: it is the last its lane holds,
+        // so its ceiling is its own key, and the arms below read none.)
+        //
+        // A readout row attends by the fire's tables, which hold no ceiling a
+        // row: refused, never read as a causal row's own key.
         if let Attn::Paged {
-            ceiling: Some(_), ..
+            ceiling: Some(_),
+            q,
+            ..
         } = op
+            && self.reads_out(*q)
         {
             return Err(crate::lower::stablehlo::Error::Backend {
                 op: "attn.paged",
-                detail: "a row reads on to its picture's end (`ceiling`), which no kernel of \
-                         this backend serves yet"
+                detail: "a readout row reads on to its picture's end (`ceiling`), which no \
+                         kernel of this backend serves yet"
                     .to_string(),
             });
         }
@@ -275,7 +281,7 @@ impl Run<'_> {
             }
 
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -408,7 +414,7 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -583,7 +589,7 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -628,8 +634,8 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
-                ceiling: _,
-                ahead: None,
+                ceiling,
+                ahead,
                 q,
                 plan,
                 mask,
@@ -646,7 +652,7 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } if mask.is_some() || !*causal => {
+            } if mask.is_some() || !*causal || ceiling.is_some() => {
                 let pool = *self.pool(*cache);
                 let call = attn::arbiter::masked(
                     self.ragged(*q),
@@ -658,7 +664,8 @@ impl Run<'_> {
                     *sm_scale,
                     self.tensor(*o),
                     self.requests(),
-                )?;
+                )?
+                .reading_to(*ahead, ceiling.map(|last| self.tensor(last)));
                 crate::lower::attn::attend_fresh(self.ctx(), call, pool, self.fresh(*cache))
             }
             Attn::Paged {
@@ -695,8 +702,8 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
-                ceiling: _,
-                ahead: None,
+                ceiling,
+                ahead,
                 q,
                 plan,
                 mask,
@@ -713,7 +720,7 @@ impl Run<'_> {
                 floor: None,
                 selected: None,
                 rel: None,
-            } if mask.is_some() || !*causal => {
+            } if mask.is_some() || !*causal || ceiling.is_some() => {
                 let pool = *self.pool(*cache);
                 let call = attn::arbiter::masked_lse(
                     self.ragged(*q),
@@ -726,11 +733,12 @@ impl Run<'_> {
                     self.tensor(*o),
                     self.tensor(*lse),
                     self.requests(),
-                )?;
+                )?
+                .reading_to(*ahead, ceiling.map(|last| self.tensor(last)));
                 crate::lower::attn::attend_fresh(self.ctx(), call, pool, self.fresh(*cache))
             }
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
