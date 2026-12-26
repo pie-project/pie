@@ -1583,6 +1583,8 @@ pub struct Shell<B: Serve> {
     /// The classes an attention that is not causal runs in: their rows read
     /// their lane's keys to its last.
     wide: poem_ir::ClassSet,
+    /// The classes that read a recurrent state.
+    stateful: poem_ir::ClassSet,
 
     corrected: poem_ir::ClassSet,
 
@@ -3157,6 +3159,12 @@ impl<B: Serve> Shell<B> {
             carrying
         };
 
+        let mut stateful = poem_ir::ClassSet::default();
+        let classes = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &[]).classes;
+        for (class, _) in (classes.iter().enumerate()).filter(|(_, class)| class.reads_state) {
+            stateful.insert(class);
+        }
+
         let mut corrected = poem_ir::ClassSet::default();
         for region in compiled.template() {
             let runs_correction = region.nodes.clone().any(|node| {
@@ -3652,6 +3660,7 @@ impl<B: Serve> Shell<B> {
             masked,
             wide,
             states_ends,
+            stateful,
             corrected,
             carrying,
             adapter_fact,
@@ -8153,6 +8162,15 @@ impl<B: Serve> Shell<B> {
             // no slot: its layers of state, none, read and fold nothing.
             let stateless = self.pools.has_state()
                 && record_ref.is_some_and(|refs| refs.iter().all(|&piece| piece == 0));
+            if stateless && self.stateful.contains(row.class as usize) {
+                return Err(program(
+                    "serve::rs",
+                    format!(
+                        "lane {} reads recurrent state and names the null record, which holds none",
+                        row.source
+                    ),
+                ));
+            }
             let record = if stateless {
                 vec![0; self.pools.pieces() as usize]
             } else {
