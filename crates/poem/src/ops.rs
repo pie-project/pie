@@ -12,7 +12,6 @@ pub mod collective;
 pub(crate) mod compat;
 pub mod conv;
 pub mod elemwise;
-pub mod extern_op;
 pub mod gather;
 pub mod linear;
 pub mod sampling;

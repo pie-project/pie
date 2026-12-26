@@ -780,7 +780,7 @@ pub struct KernelSpec {
     pub unconditional: bool,
     /// Whether this kernel realization is allowed to return `Declined` at runtime.
     ///
-    /// Covers over `Operation::Extern`, `Operation::Collective`, and weight-dequant
+    /// Covers over `Operation::Collective` and weight-dequant
     /// ops (`BitUnpack`/`CodebookLut`/`MinifloatCast`) MUST have `may_decline == false`.
     #[serde(default)]
     pub may_decline: bool,

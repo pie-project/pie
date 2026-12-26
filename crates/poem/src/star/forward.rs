@@ -929,39 +929,6 @@ pub(crate) fn forward(builder: &mut GlobalsBuilder) {
             .collect::<anyhow::Result<_>>()?;
         dsl("merge", || Value::merge(arms)).map(hold)
     }
-
-    /// Tag every IR node emitted while calling `body()` with a Stage-0
-    /// provenance [`poem_ir::CoverHint`] for O(1) `.piepack` Cover anchoring
-    /// and pinpoint miss diagnostics.
-    fn cover_hint<'v>(
-        #[starlark(require = pos)] role: &str,
-        #[starlark(require = pos)] body: Star<'v>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> anyhow::Result<Star<'v>> {
-        crate::star::module::require_forward("cover_hint")?;
-        let start = with(|t| {
-            t.inputs
-                .first()
-                .map(|i| i.recorder().node_len())
-                .or_else(|| t.values.first().map(|v| v.rec().node_len()))
-                .unwrap_or(0)
-        });
-        let out = eval
-            .eval_function(body, &[], &[])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        with(|t| {
-            if let Some(rec) = t
-                .inputs
-                .first()
-                .map(|i| i.recorder().clone())
-                .or_else(|| t.values.first().map(|v| v.rec().clone()))
-            {
-                let end = rec.node_len();
-                rec.push_cover_hint(role, start..end);
-            }
-        });
-        Ok(out)
-    }
 }
 
 /// The `ops` namespace: the DSL's ops a forward writes.
@@ -987,7 +954,6 @@ pub(crate) fn ops(builder: &mut GlobalsBuilder) {
                 ops.set(name, crate::star::bind::OpValue(op));
             }
         }
-        extern_op_fn(ops);
     });
     builder.namespace("fact", |ns| {
         ns.set("adapter", PredicateValue(fact::has(fact::Adapter)));
@@ -995,7 +961,6 @@ pub(crate) fn ops(builder: &mut GlobalsBuilder) {
         ns.set("media", PredicateValue(fact::has(fact::Media)));
         ns.set("drafts", PredicateValue(fact::drafts()));
         ns.set("scores", PredicateValue(fact::scores()));
-        ns.set("single_token", PredicateValue(fact::single_token()));
         ns.set("encode", PredicateValue(fact::encode()));
         ns.set("fresh", PredicateValue(fact::fresh()));
         facts(ns);
@@ -1032,157 +997,5 @@ fn pattern_helpers(builder: &mut GlobalsBuilder) {
             anyhow::bail!("`pattern.fill_any` is only valid inside fusion patterns");
         }
         dsl("pattern.fill_any", || ew::fill_any(&v)).map(hold)
-    }
-}
-
-#[starlark_module]
-fn extern_op_fn(builder: &mut GlobalsBuilder) {
-    /// Emits a Tier-2 [`poem_ir::Operation::Extern`] node.
-    ///
-    /// - `symbol`: namespaced symbol matched by drop-in `optim.star` (e.g. `"acme.custom_op"`).
-    /// - `ins`: list of input values (`Value`, `Weight`, or `Cache`).
-    /// - `outs`: list of output specs — each item is either a `Value` (copies its `Ty`) or
-    ///   a `(width, dtype)` tuple using the first input's leading row dimension.
-    /// - `attrs`: optional dict of named scalar attributes (`bool`, `int`, `float`, `str`).
-    /// - `aliases`: optional list of `(out_idx, in_idx)` pairs permitting in-place aliasing.
-    fn extern_op<'v>(
-        #[starlark(require = pos)] symbol: &str,
-        #[starlark(require = pos)] ins: UnpackList<Star<'v>>,
-        #[starlark(require = pos)] outs: UnpackList<Star<'v>>,
-        #[starlark(default = NoneOr::None)] attrs: NoneOr<
-            starlark::values::dict::UnpackDictEntries<String, Star<'v>>,
-        >,
-        #[starlark(default = NoneOr::None)] aliases: NoneOr<UnpackList<(i32, i32)>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> anyhow::Result<Star<'v>> {
-        use poem_ir::{BoundAttr, Dim, Ty};
-        use starlark::values::float::StarlarkFloat;
-        use starlark::values::tuple::TupleRef;
-
-        let mut val_ins: Vec<Value> = Vec::new();
-        let mut extra_ids: Vec<ValueId> = Vec::new();
-        for item in ins.items {
-            if let Some(h) = item.downcast_ref::<ValueHandle>() {
-                val_ins.push(held(*h));
-            } else if let Some(w) = item.downcast_ref::<crate::star::values::WeightValue>() {
-                let first = val_ins.first().ok_or_else(|| {
-                    anyhow::anyhow!("`ops.extern_op`: first input must be a tensor Value")
-                })?;
-                extra_ids.push(first.rec().weight(&w.0));
-            } else if let Some(c) = item.downcast_ref::<CacheHandle>() {
-                extra_ids.push(c.0);
-            } else {
-                anyhow::bail!(
-                    "`ops.extern_op` input must be a Value, Weight, or Cache, not {}",
-                    item.get_type()
-                );
-            }
-        }
-        let first = val_ins.first().ok_or_else(|| {
-            anyhow::anyhow!("`ops.extern_op` requires at least one tensor Value input")
-        })?;
-        let lead_rows = first.rows();
-
-        let mut out_tys: Vec<Ty> = Vec::with_capacity(outs.items.len());
-        for spec in outs.items {
-            if let Some(h) = spec.downcast_ref::<ValueHandle>() {
-                out_tys.push(held(*h).ty().clone());
-            } else if let Some(tup) = TupleRef::from_value(spec) {
-                let items = tup.content();
-                if items.len() != 2 {
-                    anyhow::bail!("`ops.extern_op` output tuple must be `(width, dtype)`");
-                }
-                let width = items[0]
-                    .unpack_i32()
-                    .ok_or_else(|| anyhow::anyhow!("output width must be an int"))?;
-                let width = u64::try_from(width)
-                    .map_err(|_| anyhow::anyhow!("output width must be non-negative"))?;
-                let dt = items[1]
-                    .downcast_ref::<crate::star::values::DtypeValue>()
-                    .map(|d| d.0)
-                    .ok_or_else(|| anyhow::anyhow!("output dtype must be a Dtype"))?;
-                out_tys.push(Ty::Tensor {
-                    shape: vec![lead_rows, Dim::Const(width)],
-                    dtype: dt,
-                });
-            } else {
-                anyhow::bail!(
-                    "`ops.extern_op` output spec must be a Value or `(width, dtype)`, not {}",
-                    spec.get_type()
-                );
-            }
-        }
-
-        let bound_attrs: Vec<(String, BoundAttr)> = match attrs {
-            NoneOr::None => Vec::new(),
-            NoneOr::Other(d) => d
-                .entries
-                .into_iter()
-                .map(|(k, v)| {
-                    let attr = if let Some(b) = v.unpack_bool() {
-                        BoundAttr::Bool(b)
-                    } else if let Some(n) = v.unpack_i32() {
-                        if n >= 0 {
-                            BoundAttr::U32(n as u32)
-                        } else {
-                            BoundAttr::I32(n)
-                        }
-                    } else if let Some(f) = v.downcast_ref::<StarlarkFloat>() {
-                        BoundAttr::F32(f.0 as f32)
-                    } else if let Some(s) = v.unpack_str() {
-                        BoundAttr::Str(s.to_owned())
-                    } else if v.is_none() {
-                        BoundAttr::None
-                    } else {
-                        anyhow::bail!(
-                            "`ops.extern_op` attr `{k}` has unsupported type {}",
-                            v.get_type()
-                        );
-                    };
-                    Ok((k, attr))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?,
-        };
-
-        let alias_pairs: Vec<(usize, usize)> = match aliases {
-            NoneOr::None => Vec::new(),
-            NoneOr::Other(list) => list
-                .items
-                .into_iter()
-                .map(|(o, i)| {
-                    Ok((
-                        usize::try_from(o)
-                            .map_err(|_| anyhow::anyhow!("negative alias out index"))?,
-                        usize::try_from(i)
-                            .map_err(|_| anyhow::anyhow!("negative alias in index"))?,
-                    ))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?,
-        };
-
-        let val_refs: Vec<&Value> = val_ins.iter().collect();
-        let produced = dsl("extern.call", || {
-            crate::ops::extern_op::call(
-                symbol,
-                &val_refs,
-                &extra_ids,
-                &out_tys,
-                bound_attrs,
-                &alias_pairs,
-            )
-        })?;
-        if produced.len() == 1 {
-            Ok(eval
-                .heap()
-                .alloc(hold(produced.into_iter().next().unwrap())))
-        } else {
-            let handles: Vec<Star<'v>> = produced
-                .into_iter()
-                .map(|v| eval.heap().alloc(hold(v)))
-                .collect();
-            Ok(eval
-                .heap()
-                .alloc(starlark::values::tuple::AllocTuple(handles)))
-        }
     }
 }

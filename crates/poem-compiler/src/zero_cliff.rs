@@ -247,31 +247,16 @@ fn estimate_tensor_bytes(ty: &Ty) -> u64 {
     }
 }
 
-/// Enforces compile-time safety gates on `Cover` realizations (N6.1b):
-/// 1. Every `Operation::Extern` node MUST be covered by a `Cover`.
-/// 2. Any `Cover` spanning `Operation::Extern`, `Operation::Collective`, or
-///    weight-dequant primitives (`BitUnpack`/`MinifloatCast`/`CodebookLut`)
-///    MUST be class-and-bucket-total with `may_decline = false`.
+/// Enforces the compile-time safety gate on `Cover` realizations (N6.1b): any
+/// `Cover` spanning `Operation::Collective` or weight-dequant primitives
+/// (`BitUnpack`/`MinifloatCast`/`CodebookLut`) MUST be class-and-bucket-total
+/// with `may_decline = false`.
 pub fn enforce_cover_safety_gates(
     trace: &Trace,
     classes: &poem_ir::ClassTable,
 ) -> Result<(), Error> {
-    let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
-
-    // Gate 1: every `Operation::Extern` must be covered.
-    for (ni, node) in trace.nodes.iter().enumerate() {
-        if let Operation::Extern(ext) = &node.op
-            && cover_of[ni].is_none()
-        {
-            return Err(Error::UncoveredExtern {
-                node: ni as u32,
-                symbol: ext.symbol().to_owned(),
-            });
-        }
-    }
-
-    // Gate 2: covers spanning Extern, Collective, or weight-dequant ops MUST be
-    // non-declining and total (`is_class_total == true`).
+    // Covers spanning Collective or weight-dequant ops MUST be non-declining and
+    // total (`is_class_total == true`).
     for (ci, cover) in trace.covers.iter().enumerate() {
         let mut critical: Option<(u32, &'static str)> = None;
         for ni in cover.span.start..cover.span.end {
@@ -280,8 +265,7 @@ pub fn enforce_cover_safety_gates(
             };
             let is_critical = matches!(
                 node.op,
-                Operation::Extern(_)
-                    | Operation::Collective(_)
+                Operation::Collective(_)
                     | Operation::Elemwise(Elemwise::BitUnpack { .. })
                     | Operation::Gather(Gather::CodebookLut { .. })
             );
@@ -581,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn safety_gates_reject_uncovered_extern_and_declinable_critical_covers() {
+    fn safety_gates_reject_declinable_critical_covers() {
         let mut trace = weight_unpack_trace(true, false);
         let classes = poem_ir::resolve_classes(&trace).unwrap();
 
@@ -598,56 +582,5 @@ mod tests {
                 op: "elemwise.bit_unpack"
             })
         ));
-
-        // Now test Operation::Extern uncovered vs covered with may_decline = true/false.
-        let mut ext_trace = trace.clone();
-        ext_trace.covers.clear();
-        ext_trace.nodes[0].op = Operation::Extern(poem_ir::Extern::Call(poem_ir::ExternOp {
-            symbol: "acme.custom_op".into(),
-            ins: vec![ValueId(2)],
-            outs: vec![ValueId(1)],
-            attrs: vec![],
-            aliases: vec![],
-        }));
-        let ext_classes = poem_ir::resolve_classes(&ext_trace).unwrap();
-        assert!(matches!(
-            enforce_cover_safety_gates(&ext_trace, &ext_classes),
-            Err(Error::UncoveredExtern {
-                node: 0,
-                ref symbol
-            }) if symbol == "acme.custom_op"
-        ));
-
-        // Adding a cover with `may_decline = true` must still be rejected.
-        ext_trace.covers.push(Cover {
-            span: 0..1,
-            children: vec![],
-            ins: vec![ValueId(2)],
-            outs: vec![ValueId(1)],
-            candidates: vec![Realization {
-                binding: poem_ir::Binding::Pack(poem_ir::BindingId(0)),
-                guard: poem_ir::RealizeGuard::Unconditional,
-                mode: poem_ir::ExecCapability::CaptureSafe,
-                may_decline: true,
-                scratch: Default::default(),
-                aliases: vec![],
-                layout_reqs: vec![],
-                synth: None,
-                call: None,
-                cost_us: 1.0,
-            }],
-        });
-        assert!(matches!(
-            enforce_cover_safety_gates(&ext_trace, &ext_classes),
-            Err(Error::DeclinableCriticalCover {
-                cover: 0,
-                node: 0,
-                op: "extern.call"
-            })
-        ));
-
-        // Setting `may_decline = false` passes!
-        ext_trace.covers[0].candidates[0].may_decline = false;
-        enforce_cover_safety_gates(&ext_trace, &ext_classes).unwrap();
     }
 }

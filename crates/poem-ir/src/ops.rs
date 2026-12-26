@@ -7,7 +7,6 @@ pub mod attn;
 pub mod collective;
 pub mod conv;
 pub mod elemwise;
-pub mod extern_op;
 pub mod gather;
 pub mod linear;
 pub mod sampling;
@@ -20,7 +19,6 @@ pub use elemwise::{
     BinaryOp, Elemwise, GateActivation, MropeForm, NormAxis, NormWeight, ReduceAxis, ReduceOp,
     RopeForm, RopeFreqs, Turn, UnaryOp, Yarn,
 };
-pub use extern_op::{Extern, ExternOp};
 pub use gather::{Gather, PixelOrder, Pooling, TapKind};
 pub use linear::{ActQuant, GluAct, Linear, RouteGroups, RouteScore};
 pub use sampling::Sampling;
@@ -36,7 +34,6 @@ pub enum Operation {
     Sampling(Sampling),
     Ssm(Ssm),
     Conv(Conv),
-    Extern(Extern),
 }
 
 impl Operation {
@@ -51,7 +48,6 @@ impl Operation {
             Sampling::NAMES,
             Ssm::NAMES,
             Conv::NAMES,
-            Extern::NAMES,
         ]
         .into_iter()
         .flatten()
@@ -81,7 +77,6 @@ impl Operation {
             Self::Sampling(op) => op,
             Self::Ssm(op) => op,
             Self::Conv(op) => op,
-            Self::Extern(op) => op,
         }
     }
 }
@@ -144,11 +139,6 @@ impl From<Conv> for Operation {
         Self::Conv(op)
     }
 }
-impl From<Extern> for Operation {
-    fn from(op: Extern) -> Self {
-        Self::Extern(op)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -167,7 +157,6 @@ mod tests {
             ("sampling", Sampling::NAMES),
             ("ssm", Ssm::NAMES),
             ("conv", Conv::NAMES),
-            ("extern", Extern::NAMES),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (group, names) in groups {
