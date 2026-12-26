@@ -307,7 +307,7 @@ pub struct Csr {
 impl Csr {
     /// The lanes the CSR spans, at least one, refused where its boundaries
     /// pass the table or are not i32.
-    fn lanes(&self, op: &'static str) -> Result<u32, Error> {
+    pub(crate) fn lanes(&self, op: &'static str) -> Result<u32, Error> {
         let lanes = csr_lanes(
             op,
             "window",

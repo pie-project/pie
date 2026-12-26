@@ -1647,6 +1647,9 @@ pub struct Shell<B: Serve> {
 
     out: Option<ValueId>,
     readouts: Vec<ReadoutPlane>,
+    /// The classes that walk a drafted block's rows by the fire's lanes: a
+    /// lane of one reads out every row it brings.
+    block_walks: poem_ir::ClassSet,
     feeds: poem_exec::feeds::Feeds,
     voxel_seat: Option<crate::inputs::VoxelSeat>,
     /// Each voxel input, by id.
@@ -3298,6 +3301,20 @@ impl<B: Serve> Shell<B> {
             stateful.insert(class);
         }
 
+        let mut block_walks = poem_ir::ClassSet::default();
+        for region in compiled.template() {
+            use poem_ir::Sampling;
+            let walks = region.nodes.clone().any(|node| {
+                let op = boot.trace.nodes.get(node as usize).map(|n| &n.op);
+                matches!(op, Some(Operation::Sampling(Sampling::SelectorWalk { .. })))
+            });
+            if walks {
+                for class in region.mask.iter() {
+                    block_walks.insert(class);
+                }
+            }
+        }
+
         let mut corrected = poem_ir::ClassSet::default();
         for region in compiled.template() {
             let runs_correction = region.nodes.clone().any(|node| {
@@ -3830,6 +3847,7 @@ impl<B: Serve> Shell<B> {
             rs_held,
             out,
             readouts,
+            block_walks,
             feeds,
             voxel_seat,
             voxel_inputs,
@@ -8976,6 +8994,17 @@ impl<B: Serve> Shell<B> {
             |class| self.readout_for(class),
             |plane| self.gathers_readout && self.readouts[plane].seam == Kind::Readout,
         )?;
+        // (a load's own fires read out one row a lane, and answer none)
+        for (row, read) in composition.lanes().iter().zip(readout_indptr.windows(2)) {
+            let walks = self.block_walks.contains(row.class as usize);
+            if walks && self.serving && !self.arming && read[1] - read[0] != row.rows {
+                return Err(Fault::Ceiling {
+                    what: "rows a drafted block's lane reads out, which its walk reads whole",
+                    need: u64::from(row.rows),
+                    have: u64::from(read[1] - read[0]),
+                });
+            }
+        }
         // The readouts are the table's rows, and a row for each lane that
         // goes through the table at least (a lane of a readout plane reads
         // out its last row where it names none, and a lane of a class with

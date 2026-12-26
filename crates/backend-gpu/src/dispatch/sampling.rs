@@ -1,7 +1,8 @@
 use poem_exec::{DispatchSampling, KernelError};
-use poem_ir::{Operands, Sampling};
+use poem_ir::Sampling;
 
 use crate::backend::GpuApi;
+use crate::kernels_slang::sampling::{markov_walk, selector_walk, topk};
 use crate::run::Run;
 
 impl<B: GpuApi> DispatchSampling for Run<'_, B> {
@@ -63,9 +64,61 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 Ok(())
             }
-            Sampling::TopK { .. } | Sampling::MarkovWalk { .. } | Sampling::SelectorWalk { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
+            Sampling::TopK {
+                x,
+                k,
+                values,
+                indices,
+            } => topk::top_k(
+                self.ctx,
+                self.halves(*x, self.tensor(*x)),
+                *k,
+                self.tensor(*values),
+                self.tensor(*indices),
+            ),
+            Sampling::MarkovWalk {
+                logits,
+                tokens,
+                positions,
+                ends,
+                embed,
+                head,
+                block,
+                biased,
+                picks,
+            } => markov_walk::markov_walk(
+                self.ctx,
+                self.halves(*logits, self.tensor(*logits)),
+                self.tensor(*tokens),
+                self.tensor(*positions),
+                self.tensor(*ends),
+                self.tensor(*embed),
+                self.tensor(*head),
+                *block,
+                self.halves(*biased, self.tensor(*biased)),
+                self.tensor(*picks),
+            ),
+            Sampling::SelectorWalk {
+                cand,
+                unary,
+                hp,
+                tokens,
+                pred,
+                succ,
+                first,
+                picks,
+            } => selector_walk::selector_walk(
+                self.ctx,
+                self.tensor(*cand),
+                self.csr(),
+                self.tensor(*unary),
+                hp.map(|hp| self.halves(hp, self.tensor(hp))),
+                self.tensor(*tokens),
+                self.tensor(*pred),
+                self.tensor(*succ),
+                *first,
+                self.tensor(*picks),
+            ),
         }
     }
 }
