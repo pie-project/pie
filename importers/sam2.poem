@@ -128,6 +128,10 @@ def read_hf(b, s, c):
         read_wb(b, l.linear1, lp + "linear1")
         read_wb(b, l.linear2, lp + "linear2")
     read_wb(b, ma.norm, "memory_attention.layer_norm")
+    b.read_expr(ma.ages, flattened("memory_temporal_positional_encoding", [c.mem_frames, c.mem_kv_dim]))
+    read_wb(b, ma.pointer_age, "temporal_positional_encoding_projection_layer")
+    b.read_expr(ma.absent_cell, flattened("occlusion_spatial_embedding_parameter", [c.mem_kv_dim]))
+    b.read_expr(ma.absent_pointer, flattened("no_object_pointer", [c.mem_dim // c.mem_kv_dim, c.mem_kv_dim]))
 
     me = s.mem_enc
     for i in range(4):
