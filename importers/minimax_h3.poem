@@ -202,15 +202,17 @@ def checkpoints_of(c, m):
 
         reads.read(dit.final_norm.w, at("norm_out.norm.weight"))
         modulation(reads, dit.final_adaln, at("norm_out.linear"), adaln_order(2), c.dim)
-        read_biased(reads, dit.video_out, at("proj_out"))
+        if dit.video_out != None:
+            read_biased(reads, dit.video_out, at("proj_out"))
+        for i, head in enumerate(dit.step_out):
+            read_biased(reads, head, at("pdd_proj_out.{}".format(i)))
         if dit.audio_out != None:
             read_biased(reads, dit.audio_out, at("audio_proj_out"))
 
         read_te(reads, m.te, "te.model.language_model.")
         read_tower(builder, m.te.tower, "te.model.visual.", False)
-        if m.vae != None:
-            read_vae(reads, m.vae, "vae.")
-            read_encoder(reads, m.enc, "vae.")
+        read_vae(reads, m.vae, "vae.")
+        read_encoder(reads, m.enc, "vae.")
         if m.snd != None:
             read_sound(builder, reads, m.snd, "avae.")
 

@@ -1363,11 +1363,22 @@ async fn generate(
         _ => (req.width, req.height),
     };
     let asked = (width, height);
+    let meta = inferlet::meta::meta_value()?;
+    let step = SizeStep::of(&meta, sc)?;
+    // A picture under the least its model draws is drawn on a canvas of its
+    // shape and resized to what was asked.
+    let canvas = (meta
+        .pointer("/latent/least_pixels")
+        .and_then(serde_json::Value::as_u64))
+    .map(|least| {
+        let pixels = u64::from(width) * u64::from(height);
+        reference::scaled(width, height, pixels.max(least) as f64, step.grid * sc)
+    })
+    .filter(|&canvas| canvas != asked);
+    let (width, height) = canvas.unwrap_or(asked);
     let (mut lh, mut lw) = ((height / sc).max(1), (width / sc).max(1));
     // (a size the model's grid does not divide is refused with the sizes
     // beside it that are drawn, by the size check before the loop)
-    let meta = inferlet::meta::meta_value()?;
-    let step = SizeStep::of(&meta, sc)?;
     // A reference picture this deployment encodes neither whole nor a tile
     // a fire is refused before anything is encoded or denoised.
     for (i, picture) in pictures.iter().enumerate() {
@@ -1729,10 +1740,18 @@ async fn generate(
         return Err(format!("`vae.decode` reads out {colours}-wide pixels, not RGB").into());
     }
     let (appended, stateful) = decode_appended(vae.state)?;
+    // (an edit naming no size answers its window, a canvas the size asked)
+    let answered = |picture: media::Frames| -> std::result::Result<media::Frames, String> {
+        match (window, canvas) {
+            (Some((left, top, w, h)), _) => picture.crop(left as i32, top as i32, w, h, (0, 0, 0)),
+            (None, Some(_)) => picture.resize(asked.0, asked.1, media::Filter::Lanczos),
+            (None, None) => Ok(picture),
+        }
+    };
     let mut pngs = Vec::with_capacity(images);
     for &x in &xs {
         if let Some(tiling) = tiled {
-            let mut picture = decode_tiled(
+            let picture = decode_tiled(
                 &pipe,
                 &tiling,
                 x,
@@ -1742,11 +1761,7 @@ async fn generate(
                 &mut trace,
             )
             .await?;
-            // (tiled as whole, an edit naming no size answers its window)
-            if let Some((left, top, w, h)) = window {
-                picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
-            }
-            pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
+            pngs.push(answered(picture)?.encode(ImageFormat::Png, None)?.bytes());
             continue;
         }
         let (pixels, _held) =
@@ -1754,15 +1769,17 @@ async fn generate(
         if let Some(trace) = &mut trace {
             trace.passes.push("vae.decode".into());
         }
-        let mut picture = pixels.take_frames(width, height, 1, 24.0)?;
-        if let Some((left, top, w, h)) = window {
-            picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
-        }
+        let picture = answered(pixels.take_frames(width, height, 1, 24.0)?)?;
         // The reply carries each PNG as base64 JSON, so it reads the bytes.
         pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
     }
     pipe.close();
-    let size = window.map_or((width, height), |(_, _, w, h)| (w, h));
+    let drawn = if canvas.is_some() {
+        asked
+    } else {
+        (width, height)
+    };
+    let size = window.map_or(drawn, |(_, _, w, h)| (w, h));
     Ok(Drawn { pngs, size, trace })
 }
 

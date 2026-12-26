@@ -326,7 +326,9 @@ def denoiser(c):
         blocks = [denoiser_block(c) for _ in range(c.blocks)],
         final_norm = rmsnorm(c.dim, eps = c.eps),
         final_adaln = linear(c.t_dim, 2 * c.dim, group = "proj", bias = True),
-        video_out = linear(c.dim, video_features, group = "proj", bias = True),
+        # (one a step where its release was distilled so)
+        video_out = linear(c.dim, video_features, group = "proj", bias = True) if c.pinned_sigmas == None else None,
+        step_out = [linear(c.dim, video_features, group = "proj", bias = True) for _ in (c.pinned_sigmas or [])],
         audio_out = linear(c.dim, c.audio_channels, group = "proj", bias = True) if c.has_audio else None,
         rope = rope_positions(c),
     )
@@ -396,7 +398,17 @@ def denoiser(c):
         # The video head's rows; its voxels are laid after every token row
         # of the script (`minimax_h3`). The heads give the velocity toward the
         # clip, where a flow's is toward the noise: read out negated.
-        return struct(rows = ops.elemwise.scale(-1.0, s.video_out(h_video)), tgrid = video_tgrid, grid = video_grid)
+        if s.video_out != None:
+            rows = s.video_out(h_video)
+        else:
+            rows = s.step_out[0](h_video)
+            # Each lane's head is its step's: the last whose sigma, less half
+            # the way to the next, is not under the lane's.
+            sigma = ops.gather.rows(arm.input("timestep", dtype.f32, "lane", 1), lanes).on(~fact.switch("stream", "context")).on(fact.switch("stream", "latents"))
+            for i, head in enumerate(s.step_out[1:]):
+                past = sigma.lt(0.5 * (c.pinned_sigmas[i] + c.pinned_sigmas[i + 1]))
+                rows = ops.gather.reshape(past, [1]).select(head(h_video), rows)
+        return struct(rows = ops.elemwise.scale(-1.0, rows), tgrid = video_tgrid, grid = video_grid)
 
     return module(s, forward)
 
@@ -427,14 +439,16 @@ def vae_block(c):
     hd = c.vae_head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     axis = 2 * c.vae_rope_freqs
-    rotary_dim = 3 * axis
+    rotary_dim = c.vae_rope_axes * axis
+    axes = [axis] * c.vae_rope_axes + [0] * (4 - c.vae_rope_axes)
+    thetas = [c.vae_rope_theta] * len(axes)
 
     def forward(s, x, joint, positions):
         h = s.norm1(x).cast(dtype.bf16)
         q = rmsnorm_per_head(s.q(h).cast(dtype.f32), s.unit, hd, c.vae_eps).cast(dtype.bf16)
         k = rmsnorm_per_head(s.k(h).cast(dtype.f32), s.unit, hd, c.vae_eps).cast(dtype.bf16)
-        q = ops.elemwise.rope_axes(q, positions, [axis, axis, axis, 0], [c.vae_rope_theta] * 4, "neox", rotary_dim, hd)
-        k = ops.elemwise.rope_axes(k, positions, [axis, axis, axis, 0], [c.vae_rope_theta] * 4, "neox", rotary_dim, hd)
+        q = ops.elemwise.rope_axes(q, positions, axes, thetas, "neox", rotary_dim, hd)
+        k = ops.elemwise.rope_axes(k, positions, axes, thetas, "neox", rotary_dim, hd)
         o = ops.attn.ragged(
             ops.gather.pack_rows(q, joint.perm),
             ops.gather.pack_rows(k, joint.perm),
@@ -491,7 +505,10 @@ def vae_decoder(c):
         cells, size = ops.gather.split_cols(ops.conv.cells(arm.token_grid([1, 1, 1]), arm.positions(), 0), 3)
         # (a register's size is none, held at 1 so its row stays finite)
         at = (cells * 2.0 - size + 1.0) / size.max(1.0) * (2.0 * pi)
-        positions = merge([at.on(fact.switch("stream", "latents")), ops.elemwise.fill_width(at.on(~fact.switch("stream", "latents")), 3, 0.0)])
+        if c.vae_rope_axes < 3:
+            # (a still's decoder reads no time)
+            _, at = ops.gather.split_cols(at, 3 - c.vae_rope_axes)
+        positions = merge([at.on(fact.switch("stream", "latents")), ops.elemwise.fill_width(at.on(~fact.switch("stream", "latents")), c.vae_rope_axes, 0.0)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr(), mask = group_block_diagonal())
         for b in s.blocks:
@@ -601,16 +618,15 @@ def minimax_h3(c):
         tokenizer = QWEN3_TEXT_TOKENIZER,
         dit = denoiser(c),
         te = qwen3_encoder(c),
-        # The image transformer's VAE is another, a still's.
-        vae = vae_decoder(c) if c.temporal_compression > 1 else None,
-        enc = vae_encoder(c) if c.temporal_compression > 1 else None,
+        vae = vae_decoder(c),
+        enc = vae_encoder(c),
         snd = sound_decoder(c) if c.has_audio else None,
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "schedule"] + (["vae.decode", "vae.encode"] if s.vae != None else []) + (["sound.decode"] if s.snd != None else []))
+        switch("reading", ["text", "denoise", "schedule"] + ["vae.decode", "vae.encode"] + (["sound.decode"] if s.snd != None else []))
         streams = ["context", "latents"] + (["audio"] if c.has_audio else []) + ["reference"]
-        switch("stream", streams + (["registers"] if s.vae != None else []))
+        switch("stream", streams + ["registers"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # Ahead of the towers, as FLUX.2's.
@@ -619,25 +635,23 @@ def minimax_h3(c):
         # Every token row, then every voxel: each axis is one stretch of the script.
         # The decoder's registers are no stream of the denoiser's.
         denoised = reading("denoise")
-        d = s.dit(denoised.on(~fact.switch("stream", "registers")) if s.vae != None else denoised)
-        pixels = s.vae(reading("vae.decode")) if s.vae != None else None
+        d = s.dit(denoised.on(~fact.switch("stream", "registers")))
+        pixels = s.vae(reading("vae.decode"))
         if s.snd != None:
             s.snd(reading("sound.decode").on(fact.switch("stream", "audio")))
         output("velocity", ops.conv.unpatchify(d.rows, d.tgrid, c.patch, d.grid))
-        if pixels != None:
-            pixels()
-            s.enc(reading("vae.encode"))
+        pixels()
+        s.enc(reading("vae.encode"))
 
     # Imported to a target, the denoiser blocks' attention projections and
     # feed-forwards and the Qwen3-VL text encoder's layers' projections are
     # held at it; the blocks' modulation (which scales and shifts whole
     # layers) at 8 bits under a narrower target; the token refiner, the
     # patch, condition, timestep and final projections, the encoder's table
-    # and FL2VA's VAE wide. MiniMax publishes no quantized export of H3: the set
+    # and the VAE wide. MiniMax publishes no quantized export of H3: the set
     # is ours, P-Image's, whose transformer this is.
     def precisions(target):
-        stated = {"proj": compute(target), "tower": compute(target), "modulation": at_least_8_bits(target)}
-        return stated | {"vae": compute(target)} if s.vae != None else stated
+        return {"proj": compute(target), "tower": compute(target), "modulation": at_least_8_bits(target), "vae": compute(target)}
 
     return program(
         s,
@@ -669,6 +683,19 @@ def minimax_h3(c):
                 # minimax_h3/modular_pipeline.py:166-167, "no guider, no
                 # `negative_prompt` and no `guidance_scale`").
                 "guidance": "none",
+                # Its release decodes every frame, and every picture, in
+                # tiles of 256 pixels, as few as overlap by at least 64, each
+                # blended over its overlap: tiling on by default, its
+                # released frames the blended ones (diffusers 0.43.0
+                # models/autoencoders/autoencoder_kl_minimax_h3.py:619-626,
+                # `_split_tiles` :656-677, `_stitch_tiles` :699-719,
+                # `_decode_clip` :746-771; autoencoder_kl_minimax_h3_image.py:
+                # 598-606, `_decode` :729-757), and encodes one so.
+                "decode_tile": {"pixels": c.vae_tile, "min_overlap": c.vae_tile_min_overlap, "always": True},
+                "encode_tile": {"pixels": c.vae_tile, "min_overlap": c.vae_tile_min_overlap, "always": True},
+                "decode_streams": {"registers": c.vae_registers},
+                # (its `canvas_multiple`)
+                "size_multiple": c.spatial_compression * c.patch[1],
             } | ({
                 "first_frames": c.first_frames,
                 "first_latents": c.first_latents,
@@ -689,16 +716,14 @@ def minimax_h3(c):
                 # (diffusers 0.43.0 models/autoencoders/
                 # autoencoder_kl_minimax_h3.py:566-567, :604-610, :804-853).
                 "decode_clip_chunks": {"frames": c.vae_chunk_frames, "dropped": c.vae_token_drop},
-                # And every frame in tiles of 256 pixels, as few as overlap
-                # by at least 64, each blended over its overlap: tiling on
-                # by default, its released frames the blended ones
-                # (:619-626, `_split_tiles` :656-677, `_stitch_tiles`
-                # :699-719, `_decode_clip` :746-771).
-                "decode_tile": {"pixels": c.vae_tile, "min_overlap": c.vae_tile_min_overlap, "always": True},
-                # (and its encoder's, a frame's: `_encode_clip` :721-744)
-                "encode_tile": {"pixels": c.vae_tile, "min_overlap": c.vae_tile_min_overlap, "always": True},
-                "decode_streams": {"registers": c.vae_registers},
-            } if c.temporal_compression > 1 else {}) | ({
+            } if c.temporal_compression > 1 else {
+                # A picture of fewer pixels is drawn in its shape on a canvas
+                # of these, each side rounded to the grid, and resized to
+                # what was asked (diffusers@64e6f041 modular_pipelines/
+                # minimax_h3_image/before_denoise.py:94-108; decoders.py:
+                # 162-170).
+                "least_pixels": c.least,
+            }) | ({
                 "stream_rates": {"audio": c.audio_rate},
                 "stream_channels": {"audio": c.audio_tracks},
                 # Its sound, decoded as its release decodes it ("sound.decode"
@@ -737,7 +762,9 @@ def minimax_h3(c):
 def latents_read(c):
     """The most latents a lane reads: the largest clip's, `spatial_compression`
     pixels a side and `latent_period` latent frames each `frame_period` past
-    its first `first_frames`."""
+    its first `first_frames`; a still's one frame."""
+    if c.temporal_compression == 1:
+        return c.largest // (c.spatial_compression * c.spatial_compression)
     periods = (c.largest_frames - c.first_frames) // c.frame_period
     return (c.first_latents + periods * c.latent_period) * (c.largest // (c.spatial_compression * c.spatial_compression))
 
@@ -809,6 +836,7 @@ SIZES = {
         vae_ffn_mult = 4,
         vae_registers = 5,
         vae_rope_freqs = 8,
+        vae_rope_axes = 3,
         vae_rope_theta = 100.0,
         vae_eps = 1e-5,
         vae_enc_blocks = [128, 256, 256, 512, 512, 1024],
@@ -871,6 +899,17 @@ def image_of(c):
         temporal_compression = 1,
         pinned_sigmas = IMAGE_SIGMAS,
         has_audio = False,
+        # Its own VAE, a still's: its decoder a ViT over height and width
+        # (`AutoencoderKLMiniMaxH3Image`, its `vae_diffusers/config.json`).
+        vae_layers = 24,
+        vae_heads = 16,
+        vae_rope_axes = 2,
+        vae_clip = 1,
+        vae_pre_pad = 0,
+        # "The effective working range of MiniMax-H3-Image is about 4 MP to
+        # 20 MP" (its README, Sizes).
+        largest = 20000000,
+        least = 2048 * 2048,
         # (its six sigmas, as its release samples a picture; its least area
         # 2048² a picture, `min_generation_area`)
         sampling = {"steps": 6, "size": {"width": 2048, "height": 2048}},

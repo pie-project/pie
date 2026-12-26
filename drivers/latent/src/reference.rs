@@ -68,7 +68,7 @@ pub struct Within {
 
 /// `width` x `height` scaled to `pixels`, each side rounded (half to even)
 /// to a multiple of `multiple`, at least one.
-fn scaled(width: u32, height: u32, pixels: f64, multiple: u32) -> (u32, u32) {
+pub fn scaled(width: u32, height: u32, pixels: f64, multiple: u32) -> (u32, u32) {
     let scale = (pixels / (f64::from(width) * f64::from(height))).sqrt();
     let side = |v: u32| {
         let of = (f64::from(v) * scale / f64::from(multiple)).round_ties_even() as u32;
