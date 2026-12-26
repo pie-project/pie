@@ -981,7 +981,7 @@ pub struct MemoryConfig {
     pub budget_host: Option<ByteSize>,
     /// The most host memory pinned for routed experts the device does not
     /// hold (`"16GiB"`), so that it reads one in place where a fire asks
-    /// for it. `0` pins none: each is then copied from the model's file as a
+    /// for it. `"0B"` pins none: each is then copied from the model's file as a
     /// fire asks, which is several times slower. Omit to pin them where that
     /// leaves at least half of the host's free memory. vulkan only.
     pub pinned_experts: Option<ByteSize>,
