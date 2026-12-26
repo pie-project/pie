@@ -76,8 +76,10 @@ extern "C" __global__ void pie_paged_step_prepare(
     uint32_t* __restrict__ prepare_counter,
     const int32_t* __restrict__ ceiling  // each q row's last key, read on to past its own (null: none)
 ) {
-    // The most keys a row reads (0: every one its lane holds).
-    const uint32_t reach = ceiling != nullptr ? 0u
+    // The most keys a row reads (0: every one its lane holds). A lane whose
+    // mask is wide reads past its own key to its lane's end, so a window
+    // bounds none of its rows' keys there.
+    const uint32_t reach = (meta->mask_bits != 0u || ceiling != nullptr) ? 0u
         : causal != 0u ? window_len
         : (window_len > 0u && ahead >= 0 ? window_len + static_cast<uint32_t>(ahead) : 0u);
     __shared__ uint32_t s_max_kv;
@@ -277,7 +279,9 @@ extern "C" __global__ void pie_paged_step_prepare(
                 if (splits > max_sp) max_sp = splits;
                 // No split is ever dropped, so a merge that counts its
                 // splits always finishes: a row's span lies within its lane's
-                // keys (or its reach), so its splits are at most
+                // keys, or within its reach where one is set (a causal row's
+                // window, or a window and its keys ahead; none where a mask
+                // could widen a row or a bound move it), so its splits are at most
                 // ceil(eff / chunk), whose sum over the rows the search held
                 // to max_work_items (the whole lane, one split a row, fits:
                 // the bucket's rows are at most max_work_items), and the
