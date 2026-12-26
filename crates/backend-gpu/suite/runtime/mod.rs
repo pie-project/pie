@@ -20,6 +20,7 @@ mod port;
 mod prologue_once;
 mod ragged_window;
 mod row_planes;
+mod scaled_cuts;
 mod scores;
 mod settle_key;
 mod slots;
