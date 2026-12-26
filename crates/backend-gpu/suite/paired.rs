@@ -78,16 +78,16 @@ const MIXES: &[Mix] = &[
     &[(1, 6, 1), (0, 27, 1), (1, 41, 1)],
     &[(0, 0, 41), (1, 0, 23)],
 ];
-const PAGE: u32 = 16;
+pub const PAGE: u32 = 16;
 const CONTEXT: u32 = 128;
 /// The most rows a mix fires.
 const ROWS: u32 = 64;
 const LANES: u32 = 4;
 /// How far a lane may stand from what it answers alone, of the largest
 /// value of the part compared: the rounding of another kernel of its op.
-const BAR: f32 = 0.05;
+pub const BAR: f32 = 0.05;
 
-fn mixed(at: u32, seed: u32) -> u32 {
+pub fn mixed(at: u32, seed: u32) -> u32 {
     let x = (at + 1)
         .wrapping_mul(0x9e37_79b1)
         .wrapping_add(seed.wrapping_mul(0x85eb_ca77));
@@ -144,21 +144,27 @@ fn write(path: &Path, trace: &Trace) {
     writer.finish().expect("the container closes");
 }
 
-/// A sequence's slots: its pages of each list and its record's pieces.
-struct Set {
-    slot: u32,
-    lists: Vec<(ShapeId, u32, Vec<u32>)>,
-    fixed: Vec<(ShapeId, Vec<[u32; 2]>)>,
+/// A sequence's slots: its pages of each list and its record's pieces, and
+/// those of the buffers it leaves rows in to fold later.
+pub struct Set {
+    pub slot: u32,
+    pub lists: Vec<(ShapeId, u32, Vec<u32>)>,
+    pub fixed: Vec<(ShapeId, Vec<[u32; 2]>)>,
+    pub buffers: Vec<(ShapeId, SlotRole, u32, Vec<u32>)>,
 }
 
+/// The chunks left behind the sets' for a guest's tables and channels.
+pub const GUEST: u32 = 2;
+
 /// `count` sets of `facts`' state shapes, each shape's slots from a chunk of
-/// its own on, and the segments they lie in.
+/// its own on, and the first chunk past them.
 fn sets(facts: &ChunkFacts, count: u32) -> (Vec<Set>, u32) {
     let mut sets: Vec<Set> = (0..count)
         .map(|slot| Set {
             slot,
             lists: Vec::new(),
             fixed: Vec::new(),
+            buffers: Vec::new(),
         })
         .collect();
     let mut chunk = facts
@@ -168,7 +174,9 @@ fn sets(facts: &ChunkFacts, count: u32) -> (Vec<Set>, u32) {
         .sum::<u32>()
         .max(1);
     let state = |role| matches!(role, SlotRole::State | SlotRole::Ring);
-    for shape in facts.shapes.iter().filter(|s| state(s.role)) {
+    let buffer = |role| matches!(role, SlotRole::RsBuffer | SlotRole::WindowBuffer);
+    let shapes = facts.shapes.iter();
+    for shape in shapes.filter(|s| state(s.role) || buffer(s.role)) {
         let need = match shape.kind {
             SlotKind::Fixed { pieces } => pieces,
             SlotKind::List { tokens, .. } => CONTEXT.div_ceil(tokens),
@@ -180,23 +188,22 @@ fn sets(facts: &ChunkFacts, count: u32) -> (Vec<Set>, u32) {
                 SlotKind::Fixed { .. } => {
                     set.fixed.push((shape.id, own.map(|s| [s, s]).collect()));
                 }
+                SlotKind::List { tokens, .. } if buffer(shape.role) => {
+                    let own = own.collect();
+                    set.buffers.push((shape.id, shape.role, tokens, own));
+                }
                 SlotKind::List { tokens, .. } => set.lists.push((shape.id, tokens, own.collect())),
             }
         }
         chunk += (need * count).div_ceil(shape.slots_per_chunk);
     }
-    (sets, chunk.div_ceil(facts.segment_chunks.max(1)))
+    (sets, chunk)
 }
 
 struct Fires<'a, R: Rig> {
     case: &'a Case,
-    trace: &'a Trace,
-    engine: R::Engine,
+    opened: &'a mut Opened<R::Engine>,
     way: usize,
-    sets: Vec<Set>,
-    /// The rows a page of the windowed layers holds, where the load keeps
-    /// them in rings.
-    windowed: Option<u32>,
     laid: Laid,
     /// How the fires of several lanes, one of several rows, ran.
     ran: BTreeSet<Ran>,
@@ -220,11 +227,11 @@ struct Fired {
 impl<R: Rig> Fires<'_, R> {
     fn lane(&self, of: Fired) -> Lane {
         let Fired { held, rows, .. } = of;
-        let set = &self.sets[of.set];
+        let set = &self.opened.sets[of.set];
         let end = held + rows;
         Lane {
             slot: set.slot,
-            word: self.case.word(self.trace, of.class, rows, of.bare),
+            word: self.case.word(&self.opened.trace, of.class, rows, of.bare),
             tokens: (held..end).map(|at| mixed(at, of.draw) % VOCAB).collect(),
             kv: KvDelta {
                 held,
@@ -248,7 +255,7 @@ impl<R: Rig> Fires<'_, R> {
                 LaneRecord::Pieces(set.fixed.clone())
             },
             // Every row folds into its layer's ring as it is fired.
-            window: self.windowed.map(|page| WindowFold {
+            window: self.opened.windowed.map(|page| WindowFold {
                 base: end - end % page,
                 fold: FoldLen::Host(rows),
                 lineage: Lineage::Set,
@@ -290,18 +297,18 @@ impl<R: Rig> Fires<'_, R> {
                 .collect(),
             ..Step::default()
         };
-        let mut ticket = (self.engine)
+        let mut ticket = (self.opened.engine)
             .submit(&FrameSubmission::of(step))
             .map_err(|why| format!("refused: {why}"))?;
         if !ticket.refused.is_empty() {
             return Err(format!("refused: {:?}", ticket.refused));
         }
-        (self.engine)
+        (self.opened.engine)
             .settle_frame(&mut ticket)
             .map_err(|why| format!("refused as it settles: {why}"))?;
-        let ran = R::ran(&mut self.engine, self.way);
+        let ran = R::ran(&mut self.opened.engine, self.way);
         if lanes.len() > 1 {
-            self.late |= R::late(&mut self.engine);
+            self.late |= R::late(&mut self.opened.engine);
             if lanes.iter().any(|lane| lane.rows > 1) {
                 self.ran.insert(ran);
             }
@@ -416,8 +423,30 @@ struct Took {
     values: usize,
 }
 
-/// Every pair of `case` one way: what stood apart, into `wrong`.
-fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> Took {
+/// A case's program loaded, and slots for two lanes of each a fire holds.
+pub struct Opened<E> {
+    pub engine: E,
+    pub trace: Trace,
+    /// The columns of each part, side by side in a row it reads out.
+    pub widths: Vec<u32>,
+    pub sets: Vec<Set>,
+    /// The rows a page of the windowed layers holds, where the load keeps
+    /// them in rings.
+    pub windowed: Option<u32>,
+    pub facts: ChunkFacts,
+    /// The first of [`GUEST`] committed chunks no set's slots lie in.
+    pub guest: u32,
+    dir: std::path::PathBuf,
+}
+
+impl<E> Drop for Opened<E> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Loads `case`, or says why the engine refuses it.
+pub fn open<R: Rig>(case: &Case, laid: Laid, way: usize) -> Result<Opened<R::Engine>, String> {
     let (trace, widths) = case.trace(R::PLATFORM, laid);
     let dir = std::env::temp_dir().join(format!(
         "pie-paired-{:?}-{}",
@@ -455,16 +484,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
         steps: Default::default(),
         contract: None,
     });
-    let loaded = match loaded {
-        Ok(loaded) => loaded,
-        Err(why) => {
-            wrong.push(format!(
-                "{} {laid:?} (way {way}): the load refused: {why}",
-                case.name
-            ));
-            return Took::default();
-        }
-    };
+    let loaded = loaded.map_err(|why| format!("the load refused: {why}"))?;
     R::loaded(&mut engine, way);
     let facts = &loaded.caps.chunks;
     // An engine starts at its least rung; the table's fires want its widest.
@@ -473,29 +493,53 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
         pool.set_rung(least, widest)
             .expect("the widest rung is backed");
     }
-    let sets = match case.keeps {
-        Keeps::Nothing => (0..2 * LANES)
-            .map(|slot| Set {
-                slot,
-                lists: Vec::new(),
-                fixed: Vec::new(),
-            })
-            .collect(),
+    let (sets, guest) = match case.keeps {
+        Keeps::Nothing => (
+            (0..2 * LANES)
+                .map(|slot| Set {
+                    slot,
+                    lists: Vec::new(),
+                    fixed: Vec::new(),
+                    buffers: Vec::new(),
+                })
+                .collect(),
+            0,
+        ),
         Keeps::Kv | Keeps::Record => {
-            let (sets, segments) = sets(facts, 2 * LANES);
+            let (sets, guest) = sets(facts, 2 * LANES);
+            let segments = (guest + GUEST).div_ceil(facts.segment_chunks.max(1));
             let pool = engine.pool().expect("the engine keeps a pool");
             pool.commit(segments.max(facts.segments.committed))
                 .expect("the sets' segments commit");
-            sets
+            (sets, guest)
         }
     };
+    Ok(Opened {
+        windowed: (!facts.windowed.is_empty()).then(|| facts.page_tokens()),
+        facts: facts.clone(),
+        guest,
+        engine,
+        trace,
+        widths,
+        sets,
+        dir,
+    })
+}
+
+/// Every pair of `case` one way: what stood apart, into `wrong`.
+fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> Took {
+    let mut opened = match open::<R>(case, laid, way) {
+        Ok(opened) => opened,
+        Err(why) => {
+            wrong.push(format!("{} {laid:?} (way {way}): {why}", case.name));
+            return Took::default();
+        }
+    };
+    let widths = opened.widths.clone();
     let mut fires = Fires::<R> {
         case,
-        trace: &trace,
-        engine,
+        opened: &mut opened,
         way,
-        sets,
-        windowed: (!facts.windowed.is_empty()).then(|| facts.page_tokens()),
         laid,
         ran: BTreeSet::new(),
         late: false,
@@ -524,7 +568,7 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
             // without patches that lies between two with them parts their
             // token rows, never their patches.
             let rows: u32 = beside.iter().map(|lane| lane.rows).sum();
-            if pictures && beside.len() == 2 && rows + 4 <= ROWS {
+            if case.brings == Brings::Picture && beside.len() == 2 && rows + 4 <= ROWS {
                 for class in 0..2 {
                     beside.push(Fired {
                         set: 2 + class,
@@ -605,7 +649,6 @@ fn run<R: Rig>(case: &Case, laid: Laid, way: usize, wrong: &mut Vec<String>) -> 
     let ran = std::mem::take(&mut fires.ran);
     let late = fires.late;
     drop(fires);
-    let _ = std::fs::remove_dir_all(&dir);
     for hollow in compared.hollow() {
         wrong.push(format!("{} {laid:?} (way {way}): {hollow}", case.name));
     }

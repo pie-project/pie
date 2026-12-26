@@ -153,5 +153,8 @@ pub(crate) fn guest_places(
     places
 }
 #[cfg(target_vendor = "apple")]
+#[path = "../../../backend-gpu/suite/folds.rs"]
+mod folds;
+#[cfg(target_vendor = "apple")]
 #[path = "../../../backend-gpu/suite/paired.rs"]
 mod paired;

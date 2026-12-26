@@ -171,6 +171,9 @@ mod every_op_agrees_with_the_host_interpreter;
 mod every_op_behind_another_classs_rows_answers_as_alone;
 #[cfg(feature = "device")]
 mod every_suite_step_agrees_with_the_host_interpreter;
+#[cfg(feature = "device")]
+#[path = "../../../backend-gpu/suite/folds.rs"]
+mod folds;
 mod masked_axis;
 mod no_shell_reads_the_environment;
 #[cfg(feature = "device")]

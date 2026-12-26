@@ -1,4 +1,5 @@
 mod beam;
+mod beams;
 mod behind;
 mod bounded_measuring;
 mod churn;
