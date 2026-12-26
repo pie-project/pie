@@ -71,6 +71,13 @@ const UNIFORM_CHUNK: u64 = 1 << 20;
 /// buffers in one, beside the pool, at most a reservation's bound.
 const SCRATCH_CHUNK: u64 = 8 << 20;
 
+/// The frames guest passes record of their own at once ([`Context::guest_frame`]):
+/// each a uniform region and a scratch chunk of the load's stock, beside
+/// those the engine's frames take. Two: the engine's thread may wait on a
+/// landing with one held open for the passes it records next, and the passes
+/// that landing runs go through the other, each giving it back at its submit.
+pub(crate) const GUEST_FRAMES: usize = 2;
+
 /// The timestamps a frame's query set holds: the most wgpu allows a set.
 const TIMING_QUERIES: u32 = wgpu::QUERY_SET_MAX_QUERIES;
 
@@ -209,6 +216,9 @@ pub(crate) struct Core {
     /// The uniform regions and scratch chunks stocked, free or held.
     uniform_stock: std::sync::atomic::AtomicUsize,
     scratch_stock: std::sync::atomic::AtomicUsize,
+    /// The guest frames that may still open ([`GUEST_FRAMES`]), and the wait
+    /// for one to be submitted.
+    guest_places: (Mutex<usize>, std::sync::Condvar),
 
     pub(crate) last_error: Arc<Mutex<Option<String>>>,
     /// The device's loss, once seen ([`Lost`]): every call after fails by
@@ -387,9 +397,10 @@ impl Core {
     /// with the device: one buffer of a region a frame, so a bind group made
     /// once binds every frame's scalars at a dynamic offset into its region,
     /// for the most frames in flight any load of this engine takes
-    /// ([`engine::runahead::Runahead::MAX_FRAMES`]) and the one beside them.
+    /// ([`engine::runahead::Runahead::MAX_FRAMES`]), the one beside them, and
+    /// the guests' own ([`GUEST_FRAMES`]).
     pub(crate) fn stock_uniforms(&self) {
-        let frames = u64::from(engine::runahead::Runahead::MAX_FRAMES) + 1;
+        let frames = u64::from(engine::runahead::Runahead::MAX_FRAMES) + 1 + GUEST_FRAMES as u64;
         let buffer = self.held(
             &wgpu::BufferDescriptor {
                 label: Some("pie uniforms"),
@@ -426,6 +437,32 @@ impl Core {
         });
         self.scratch_stock.fetch_add(frames, Ordering::Relaxed);
         self.return_scratch(scratch.collect());
+    }
+
+    /// A place among the guest frames open at once, waited for where each is
+    /// taken: a guest frame gives its own back as it is submitted, and waits
+    /// for none while it holds one. In the tab, whose one thread runs a guest
+    /// pass to its submit before the next, none is ever wanting.
+    fn take_guest_place(&self) -> Result<()> {
+        let (places, freed) = &self.guest_places;
+        let mut free = places.lock().expect("guest places lock poisoned");
+        #[cfg(not(target_arch = "wasm32"))]
+        while *free == 0 {
+            free = freed.wait(free).expect("guest places lock poisoned");
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = freed;
+        *free = free.checked_sub(1).ok_or(Fault::Device {
+            call: "guest frame",
+            why: format!("each of {GUEST_FRAMES} is open"),
+        })?;
+        Ok(())
+    }
+
+    fn give_guest_place(&self) {
+        let (places, freed) = &self.guest_places;
+        *places.lock().expect("guest places lock poisoned") += 1;
+        freed.notify_one();
     }
 
     /// The uniform buffer's region a frame takes, its first byte.
@@ -750,6 +787,7 @@ impl Context {
             scratch: Mutex::new(Vec::new()),
             uniform_stock: std::sync::atomic::AtomicUsize::new(0),
             scratch_stock: std::sync::atomic::AtomicUsize::new(0),
+            guest_places: (Mutex::new(GUEST_FRAMES), std::sync::Condvar::new()),
             last_error,
             lost,
             books: Arc::new(backend_gpu::Books::new()),
@@ -964,6 +1002,7 @@ impl Context {
                 encoder: Mutex::new(Some(encoder)),
                 uniforms: Mutex::new(UniformRegion::default()),
                 scratch: Mutex::new(UniformRing::default()),
+                guest_place: AtomicBool::new(false),
                 index: Mutex::new(None),
                 done: AtomicBool::new(false),
                 timing: Mutex::new(Vec::new()),
@@ -978,6 +1017,17 @@ impl Context {
             dispatches: std::cell::Cell::new(0),
             bind_only: false,
         })
+    }
+
+    /// A frame a guest pass records of its own, beside the fires': as many
+    /// passes as a step holds lanes ask for one at once, and one past
+    /// [`GUEST_FRAMES`] waits for one before it to be submitted, so that each
+    /// finds its uniforms and its scratch in the load's stock.
+    pub fn guest_frame(&self) -> Result<Frame> {
+        self.core.take_guest_place()?;
+        let frame = self.frame().inspect_err(|_| self.core.give_guest_place())?;
+        frame.inner.guest_place.store(true, Ordering::Release);
+        Ok(frame)
     }
 
     /// A frame whose device time [`Frame::commit_spanned`] reads back: a
@@ -1108,6 +1158,8 @@ pub(crate) struct Inner {
     encoder: Mutex<Option<wgpu::CommandEncoder>>,
     uniforms: Mutex<UniformRegion>,
     scratch: Mutex<UniformRing>,
+    /// Whether it holds a guest frame's place ([`Context::guest_frame`]).
+    guest_place: AtomicBool,
     index: Mutex<Option<wgpu::SubmissionIndex>>,
     done: AtomicBool,
     timing: Mutex<Vec<Timing>>,
@@ -1148,13 +1200,16 @@ impl Inner {
 
 impl Inner {
     /// Gives the frame's uniform region and scratch chunk back to the
-    /// load's stock: once it is submitted, or where it is dropped
+    /// load's stock, and a guest's its place: once it is submitted, or where it is dropped
     /// unsubmitted.
     fn release(&self) {
         let ring = std::mem::take(&mut *self.uniforms.lock().expect("uniforms lock poisoned"));
         self.core.return_uniforms(ring.region.into_iter().collect());
         let scratch = std::mem::take(&mut *self.scratch.lock().expect("scratch lock poisoned"));
         self.core.return_scratch(scratch.chunks);
+        if self.guest_place.swap(false, Ordering::AcqRel) {
+            self.core.give_guest_place();
+        }
     }
 }
 
@@ -1935,6 +1990,60 @@ mod tests {
         lost_by_name(buffer.write(0, &[1, 2, 3, 4]).expect_err("refused"));
         let mut got = [0u8; 4];
         lost_by_name(buffer.read(0, &mut got).expect_err("refused"));
+    }
+
+    /// A step of more guest passes than the load stocks scratch or uniforms
+    /// for, each in a frame of its own: one past the places waits for a frame
+    /// before it to be submitted, and each lands its value.
+    #[test]
+    fn guest_frames_past_their_places_wait_and_each_lands_its_value() {
+        if !present() {
+            return;
+        }
+        let allowance = engine::Allowance {
+            budget: Some(1 << 30),
+        };
+        let device = Context::bind(&DeviceBoot::default(), allowance).unwrap();
+        device.core().stock_rings(GUEST_FRAMES);
+        let passes = GUEST_FRAMES as u64 + u64::from(engine::runahead::Runahead::MAX_FRAMES) + 5;
+        let half = passes * 4;
+        let owner = backend_gpu::books::owners::TEST;
+        let mut buffer = Buffer::zeroed(&device, 2 * half, owner).unwrap();
+        let ramp: Vec<u8> = (1..=passes as u32).flat_map(u32::to_le_bytes).collect();
+        buffer.write(0, &ramp).unwrap();
+        // (a copy within one buffer goes through the frame's scratch)
+        let open = |at: u64| -> Result<Frame> {
+            let mut frame = device.guest_frame()?;
+            frame.uniform_slot(256)?;
+            frame.copy(&buffer, 4 * at, &buffer, half + 4 * at, 4)?;
+            Ok(frame)
+        };
+        let places = GUEST_FRAMES as u64;
+        let held: Vec<Frame> = (0..places).map(|at| open(at).expect("a place")).collect();
+        let (told, opened) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let late: Vec<_> = (places..passes)
+                .map(|at| {
+                    let (told, open) = (told.clone(), &open);
+                    scope.spawn(move || {
+                        let frame = open(at);
+                        told.send(at).unwrap();
+                        frame.and_then(|frame| frame.commit())
+                    })
+                })
+                .collect();
+            let early = opened.recv_timeout(std::time::Duration::from_millis(300));
+            for frame in held {
+                frame.commit().unwrap();
+            }
+            for (at, pass) in (places..passes).zip(late) {
+                (pass.join().unwrap()).unwrap_or_else(|why| panic!("pass {at} lands: {why}"));
+            }
+            assert!(early.is_err(), "a frame opened past the places, each held");
+        });
+        let mut got = vec![0u8; ramp.len()];
+        buffer.read(half, &mut got).unwrap();
+        assert_eq!(got, ramp, "each pass's value");
     }
 
     #[test]

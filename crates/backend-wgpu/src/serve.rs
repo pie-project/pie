@@ -338,12 +338,14 @@ impl Serve for Api {
         guest: backend_gpu::serve::GuestRoom,
     ) -> Result<Shelf> {
         // A frame takes a scratch chunk from the ring: stocked for each frame
-        // in flight (an arm a readout seat) and the one a settle or a walk
-        // holds beside them, here at the load, before the pool is sized past
+        // in flight (an arm a readout seat), the one a settle or a walk holds
+        // beside them and the guests' own, here at the load, before the pool is sized past
         // them. A shell fires frames with or without a guest program. Its
         // uniforms are the device's, made with it.
         #[cfg(feature = "wgpu")]
-        device.core().stock_rings(readout.len() + 1);
+        device
+            .core()
+            .stock_rings(readout.len() + 1 + crate::device::ctx::GUEST_FRAMES);
         #[cfg(not(feature = "wgpu"))]
         let _ = (device, guest);
         let _ = pipelines;
