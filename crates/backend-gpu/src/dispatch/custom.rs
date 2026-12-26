@@ -399,14 +399,27 @@ impl<B: GpuApi> Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.add_bias" => {
-                    let src = self.tensor(call.req_in(0));
-                    let dst = self.tensor(call.req_out(0));
-                    self.copy_into(src, dst)
+                    let (x, y) = (call.req_in(0), call.req_out(0));
+                    let (src, dst) = (self.tensor(x), self.tensor(y));
+                    // Rows of odd width from an odd one start mid-word.
+                    let odd = dst.dtype == poem_ir::Dtype::Bf16 && !dst.width.is_multiple_of(2);
+                    let (out, lead) = if odd { self.halves(y, dst) } else { (dst, 0) };
+                    let copied = if odd
+                        && src.dtype == dst.dtype
+                        && !self.handles().same_place(src.buf, dst.buf)
+                    {
+                        let src = self.halves(x, src);
+                        crate::kernels_slang::gather::rows::copy_halves(self.ctx, src, (out, lead))
+                    } else {
+                        self.copy_into(src, dst)
+                    };
+                    copied
                         .and_then(|()| {
                             crate::kernels_slang::elemwise::pointwise::add_bias(
                                 self.ctx,
                                 self.tensor(call.req_in(1)),
-                                dst,
+                                out,
+                                lead,
                             )
                         })
                         .map_err(crate::error::kernel)?;

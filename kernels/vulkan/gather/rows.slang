@@ -349,26 +349,33 @@ struct Params {
     uint width;
     uint offset;
     uint stride;
+    // The halves of another window before `y`'s first in its first word.
+    uint lead;
 };
 PIE_PARAMS_FIRED(2, Params, params);
 
 uint taken(uint at) {
     uint row = at / params.width;
-    uint from = row * params.stride + params.offset + (at - row * params.width);
+    uint from = row * params.stride + PIE_FIRE(offset) + (at - row * params.width);
     return (x[from >> 1u] >> ((from & 1u) * 16u)) & 0xffffu;
 }
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
-    uint total = PIE_FIRE(rows) * params.width;
+    uint lead = PIE_FIRE(lead);
+    uint end = lead + PIE_FIRE(rows) * params.width;
     uint lane = PIE_FLAT_LANE(gid);
     uint lo = 2u * lane;
-    if (lo >= total) {
+    if (lo >= end) {
         return;
     }
-    uint high = lo + 1u < total ? taken(lo + 1u) << 16u : y[lane] & 0xffff0000u;
-    y[lane] = taken(lo) | high;
+    bool ours_lo = lo >= lead;
+    bool ours_hi = lo + 1u < end;
+    uint was = (ours_lo && ours_hi) ? 0u : y[lane];
+    uint low = ours_lo ? taken(lo - lead) : (was & 0xffffu);
+    uint high = ours_hi ? taken(lo + 1u - lead) : (was >> 16u);
+    y[lane] = low | (high << 16u);
 }
 
 #elif defined(PIE_PLACE_HALVES)
