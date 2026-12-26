@@ -9,6 +9,7 @@ load("./lib/configured.poem", "configured_numbers", "read_configured")
 load("../models/minimax_h3.poem", "config")
 load("./lib/staged.poem", "reads")
 load("./lib/vocoder.poem", "read_conv_transpose", "read_weight_normed")
+load("./qwen3_vl.poem", "read_tower")
 
 # How a MiniMax H3 release is laid out: a diffusers pipeline's components
 # under `dit.` and `te.`. Its q, k and v are apart where the program holds
@@ -96,6 +97,40 @@ def checkpoints_of(c, m):
         reads.read(v.norm_out.bias, at("decoder.norm_out.bias"))
         read_biased(reads, v.proj_out, at("decoder.proj_out"))
 
+    def read_encoder(reads, v, prefix):
+        at = lambda tail: prefix + tail
+
+        def whole(cv, stem):
+            name = stem + ".weight"
+            reads.read_over(cv.w, name, lambda e: e.transmute(cv.w.shape, stored(name)))
+            reads.read(cv.bias, stem + ".bias")
+
+        def normed(n, stem):
+            reads.read(n.w, stem + ".weight")
+            reads.read(n.bias, stem + ".bias")
+
+        whole(v.conv_in, at("encoder.conv_in"))
+        for i, (stage, halves) in enumerate(zip(v.down, v.strided)):
+            for j, r in enumerate(stage):
+                stem = at("encoder.down_blocks.{}.resnets.{}".format(i, j))
+                normed(r.norm1, stem + ".norm1")
+                whole(r.conv1, stem + ".conv1")
+                normed(r.norm2, stem + ".norm2")
+                whole(r.conv2, stem + ".conv2")
+                if r.shortcut != None:
+                    whole(r.shortcut, stem + ".conv_shortcut")
+            if halves != None:
+                whole(halves, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
+        normed(v.norm_out, at("encoder.norm_out"))
+        whole(v.conv_out, at("encoder.conv_out"))
+        # Its moments' means, the first half of what it makes.
+        n = c.latent_channels
+        name = at("quant_conv.weight")
+        reads.read_over(v.quant.w, name, lambda e: e.transmute([2 * n, 2 * n], stored(name)).slice(0, 0, n))
+        reads.read_over(v.quant.bias, at("quant_conv.bias"), lambda e: e.slice(0, 0, n))
+        read_configured(reads, v.norm_bias, configured_numbers(at("latents_mean"), n))
+        read_configured(reads, v.norm_scale, [1.0 / sd for sd in configured_numbers(at("latents_std"), n, past_zero = True)])
+
     def read_denorm(reads, v, prefix, n):
         """`v`'s denormalization of its latent's `n` channels, of the
         statistics its VAE's config at `prefix` states."""
@@ -172,8 +207,10 @@ def checkpoints_of(c, m):
             read_biased(reads, dit.audio_out, at("audio_proj_out"))
 
         read_te(reads, m.te, "te.model.language_model.")
+        read_tower(builder, m.te.tower, "te.model.visual.", False)
         if m.vae != None:
             read_vae(reads, m.vae, "vae.")
+            read_encoder(reads, m.enc, "vae.")
         if m.snd != None:
             read_sound(builder, reads, m.snd, "avae.")
 

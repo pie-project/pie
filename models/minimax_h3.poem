@@ -23,6 +23,7 @@
 # release is read onto it by importers/minimax_h3.poem.
 
 load("./lib/bigvgan.poem", "aa_generator")
+load("./lib/conditioned.poem", "held", "modulating_lanes")
 load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
@@ -31,7 +32,9 @@ load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "stream_flow_sigmas")
 load("./lib/sizes.poem", "amended", "default_voxels", "published", "sized")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/vae.poem", "group_norm", "vae_resnet")
 load("./lib/vocoder.poem", "conv1d")
+load("./qwen3_vl.poem", "IMAGE", "seated", "seated_over", "vision_tower", QWEN3_VL = "SIZES")
 
 # Qwen3-VL's, the text encoder's: byte-level BPE, its 151643 merges'
 # vocabulary then 26 added tokens.
@@ -58,7 +61,7 @@ PIXEL_STD = [0.229, 0.224, 0.225]
 # MLP, refiner and per-modality adaLN denoiser blocks, and 3-D RoPE position
 # computation.
 
-def qwen3_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps):
+def qwen3_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, sections, eps):
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         attn_norm = rmsnorm(hidden, eps = eps),
@@ -73,13 +76,14 @@ def qwen3_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps):
         kv = state([tokens, 2, kv_heads, head_dim]),
     )
 
-    def forward(s, y, arm, plan, positions):
+    def forward(s, y, arm, plan, positions, vision):
+        mode = rotary.mrope(sections, "interleaved", head_dim) if vision else rotary.full()
         pages = arm.kv(s.kv)
         x = s.attn_norm(y)
         q = s.q_norm(s.q(x))
         k = s.k_norm(s.k(x))
         v = s.v(x)
-        q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotary.full(), k = k)
+        q, k = ops.elemwise.rope(q, positions, head_dim, theta, mode, k = k)
         ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
         o = ops.attn.paged(q, plan, pages, None, head_dim, kv_heads, sm_scale)
         y = residual_add(s.o(o), y)
@@ -87,8 +91,15 @@ def qwen3_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps):
 
     return module(s, forward)
 
+# The ids a picture stands as in a prompt: `<|vision_start|>`, `<|vision_end|>`
+# and `<|image_pad|>`.
+PICTURE_TOKENS = [151652, 151653, 151655]
+
 def qwen3_encoder(c):
+    """Qwen3-VL's first `te_layers` layers, its vision tower and DeepStack
+    rows its own."""
     s = struct(
+        tower = vision_tower(c.te_vision, c.te_hidden),
         embed = embed(c.te_vocab, c.te_hidden, group = "proj"),
         layers = [
             qwen3_layer(
@@ -98,22 +109,35 @@ def qwen3_encoder(c):
                 c.te_head_dim,
                 c.te_inter,
                 c.te_theta,
+                c.te_mrope_sections,
                 c.te_eps,
             )
             for _ in range(c.te_layers)
         ],
     )
 
-    def forward(s, arm):
+    def forward(s, arm, reading):
         plan = ops.attn.plan(arm, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None)
-        positions = arm.positions()
-        y = s.embed(arm.tokens())
-        last = len(s.layers) - 1
-
+        vision = s.tower != None
+        positions = arm.mrope_positions() if vision else arm.positions()
+        ids = arm.tokens()
+        y = s.embed(ids)
+        towered, stacked = s.tower(arm) if vision else (None, [])
+        if vision:
+            y = seated(towered, arm, y, reading)
         for l, layer in enumerate(s.layers):
-            y = layer(y, arm, plan, positions)
-            if l == last:
-                output("hidden", y)
+            y = layer(y, arm, plan, positions, vision)
+            if l < len(stacked):
+                y = seated_over(stacked[l], arm, y, reading)
+        output("hidden", y)
+
+        # The rows a picture stands in, its tokens and those that open and
+        # close it, are modulated as a picture's by the denoiser.
+        pictured = ops.elemwise.fill_width(y, 1, 0.0).cast(dtype.f32)
+        for id in PICTURE_TOKENS:
+            is_id = ops.gather.reshape(ids.cast(dtype.f32).eq(float(id)), [1])
+            pictured = is_id.select(pictured * 0.0 + 1.0, pictured)
+        output("pictured", pictured)
         return y
 
     return module(s, forward)
@@ -178,7 +202,8 @@ def refiner_block(c):
     return module(s, forward)
 
 def denoiser_block(c):
-    modality = {"latents": 0, "reference": 0, "audio": 2, "context": 1}
+    """A block, its modulation a projection a modality: a picture's (the
+    clip's, its frames'), the text's and the sound's."""
     s = struct(
         norm1 = rmsnorm(c.dim, eps = c.eps),
         norm2 = rmsnorm(c.dim, eps = c.eps),
@@ -187,8 +212,12 @@ def denoiser_block(c):
         adaln = [linear(c.t_dim, 6 * c.dim, group = "modulation", bias = True) for _ in range(3 if c.has_audio else 2)],
     )
 
-    def forward(s, x, sides, lanes, joint, positions):
-        mods = merge([s.adaln[modality[side.stream]](side.stemb) for side in sides])
+    def forward(s, x, stemb, lanes, joint, positions):
+        text = fact.switch("stream", "context")
+        audio = fact.switch("stream", "audio")
+        rest = stemb.on(~text)
+        seen = merge([s.adaln[2](rest.on(audio)), s.adaln[0](rest.on(~audio))]) if c.has_audio else s.adaln[0](rest)
+        mods = merge([s.adaln[1](stemb.on(text)), seen])
         attn_ss, rest = ops.gather.split_cols(mods, 2 * c.dim)
         attn_gate, rest = ops.gather.split_cols(rest, c.dim)
         mlp_ss, mlp_gate = ops.gather.split_cols(rest, 2 * c.dim)
@@ -201,7 +230,9 @@ def denoiser_block(c):
 
 def rope_positions(c):
     """The reference's 3-D rope positions: one timeline in audio ticks (1/40 s)
-    after the text rows, spatial grids aspect-normalised onto [0, 32) about 16."""
+    after the text rows, spatial grids aspect-normalised onto [0, 32) about 16;
+    a conditioned frame (`reference`) at the clip's first frame where its
+    lane's `reference` is 0, at its last where 1."""
     grid_centre = 16.0
     frame_ticks = 17.0 / 3.0
     rope_axes = 3
@@ -250,7 +281,8 @@ def rope_positions(c):
         video_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, frames_time(k)), h, w])
 
         last = add_bias(s.minus_span, frames_time(v_frames))
-        reference_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, ops.elemwise.mul(k, last)), h, w])
+        end = ops.gather.rows(arm.input("reference", dtype.f32, "lane", 1), lanes)
+        reference_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, ops.elemwise.mul(end, last)), h, w])
 
         t, v = [fact.switch("stream", name) for name in ["context", "latents"]]
         if audio != None:
@@ -303,7 +335,7 @@ def denoiser(c):
         # (a clip's latents its largest clip's: what a lane of FL2VA's reads)
         read = made_for(latents_read(c)) if c.temporal_compression > 1 else None
 
-        def patched(rows, name, grid, tgrid, default = None):
+        def patched(rows, name, grid, tgrid, default = None, read = read):
             return ops.conv.patchify(rows.input(name, dtype.bf16, "voxel", c.latent_channels, rows = read, default = default), grid, c.patch, tgrid)
 
         text, rest = arm.on(fact.switch("stream", "context")), arm.on(~fact.switch("stream", "context"))
@@ -317,17 +349,14 @@ def denoiser(c):
         positions = s.rope(arm, (text, video, audio, reference))
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr(), mask = group_block_diagonal())
 
-        def side(rows, stream):
-            # Its release's time runs from the noise at 0 to the clip at 1.
-            t = rows.input("timestep", dtype.f32, "lane", 1) * -1.0 + 1.0
-            e = sinusoid(t, c.t_freq, 10000.0, True, 1.0)
-            e = s.t_out(ops.elemwise.silu(s.t_in(e)))
-            return struct(stream = stream, stemb = ops.elemwise.silu(e))
-
-        sides = [side(text, "context"), side(video, "latents")]
-        if audio != None:
-            sides.append(side(audio, "audio"))
-        sides.append(side(reference, "reference"))
+        # A conditioned frame is held at its own noise, or the step's where
+        # less. Its release's time runs from the noise at 0 to the clip at 1.
+        t = held(arm.input("timestep", dtype.f32, "lane", 1), fact.switch("stream", "reference"), c.reference_noise)
+        temb = s.t_out(ops.elemwise.silu(s.t_in(sinusoid(t * -1.0 + 1.0, c.t_freq, 10000.0, True, 1.0))))
+        # (as its release reads it into each modulation: at the weights' own
+        # bf16, which codes of them are read at)
+        stemb = ops.elemwise.silu(temb).cast(dtype.bf16)
+        pictured = text.input("pictured", dtype.f32, "row", 1).eq(1.0)
 
         ctx = s.condition(text.input("context", dtype.bf16, "row", c.text_dim))
         geom = struct(perm = text.row_permutation(), csr = text.lane_indptr(), mask = unmasked())
@@ -341,17 +370,20 @@ def denoiser(c):
         # drawn at; a clip's count its frames, which no size states)
         at_default = default_voxels(c.sampling, c.spatial_compression) if c.temporal_compression == 1 else None
         video_rows = s.video_patch(patched(video, "latents", video_grid, video_tgrid, default = at_default))
-        reference_rows = s.video_patch(patched(reference, "reference", reference.grid(), reference.token_grid(c.patch)))
+        reference_rows = s.video_patch(patched(reference, "latents", reference.grid(), reference.token_grid(c.patch), read = made_for(c.largest // (c.spatial_compression * c.spatial_compression))))
         if s.audio_patch != None:
             audio_rows = s.audio_patch(audio.input("audio", dtype.bf16, "row", c.audio_channels))
             x = merge([text_rows, video_rows, audio_rows, reference_rows])
         else:
             x = merge([text_rows, video_rows, reference_rows])
 
+        # A prompt's rows that stand for its frames are modulated as a
+        # picture's by the blocks, not by the final layer.
+        modulating = modulating_lanes(arm, fact.switch("stream", "context"), video, pictured)
         for b in s.blocks:
-            x = b(x, sides, lanes, joint, positions)
+            x = b(x, stemb, modulating, joint, positions)
 
-        final_mod = merge([s.final_adaln(side_i.stemb) for side_i in sides])
+        final_mod = s.final_adaln(stemb)
         h = modulate(s.final_norm(x), final_mod, lanes, "scale_shift")
         rest = h.on(~fact.switch("stream", "context"))
         if s.audio_out != None:
@@ -369,7 +401,7 @@ def denoiser(c):
     return module(s, forward)
 
 def sampling_schedule(arm, c):
-    streams = [("audio", c.audio_shift), ("reference", c.reference_shift)] if c.has_audio else [("reference", c.reference_shift)]
+    streams = [("audio", c.audio_shift)] if c.has_audio else []
     if c.pinned_sigmas != None:
         stream_flow_sigmas(arm, SCHEDULE_WIDTH, c.train_steps, pinned = c.pinned_sigmas, streams = streams)
     else:
@@ -479,6 +511,52 @@ def vae_decoder(c):
 
     return module(s, forward)
 
+def vae_encoder(c):
+    """The video VAE's encoder of a frame, a clip's one frame long, from its
+    pixels in [-1, 1] to its latents: a causal 3D ResNet, reflected past its
+    height and width, its temporal strides nothing to one frame."""
+    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal zero", space_pad = "reflect")
+    shape_down = conv([3, 3, 3], [1, 2, 2], [0, 0, 0], pad_back = [0, 1, 1], time_pad = "causal zero", space_pad = "reflect")
+    shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    z, top = c.latent_channels, c.vae_enc_blocks[-1]
+    c_prev, down, strided = c.vae_enc_blocks[0], [], []
+    for ch, halved in zip(c.vae_enc_blocks, c.vae_enc_down):
+        stage = []
+        for _ in range(c.vae_enc_resnets):
+            stage.append(vae_resnet(c_prev, ch, c.vae_enc_eps, c.vae_enc_groups, causal = "zero", space_pad = "reflect"))
+            c_prev = ch
+        down.append(stage)
+        strided.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if halved else None)
+    s = struct(
+        # ImageNet's statistics, of pixels in [-1, 1].
+        pixel_bias = weight([3], dtype.f32, values = [f32(2.0 * m - 1.0) for m in PIXEL_MEAN]),
+        pixel_scale = weight([3], dtype.f32, values = [f32(1.0 / (2.0 * sd)) for sd in PIXEL_STD]),
+        conv_in = conv3d(3, c.vae_enc_blocks[0], 27, dtype.bf16, bias = dtype.f32),
+        down = down,
+        strided = strided,
+        norm_out = group_norm(top, c.vae_enc_groups, c.vae_enc_eps),
+        conv_out = conv3d(top, 2 * z, 27, dtype.bf16, bias = dtype.f32),
+        # (its moments' mean alone)
+        quant = conv3d(2 * z, z, 1, dtype.bf16, bias = dtype.f32),
+        # Of the latent's statistics its release's VAE config states.
+        norm_bias = weight([z], dtype.f32),
+        norm_scale = weight([z], dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        pixels = arm.input("pixels", dtype.bf16, "voxel", 3, rows = made_for(c.largest, tile = c.vae_tile * c.vae_tile))
+        h = s.conv_in(standardize(pixels, s.pixel_bias, s.pixel_scale), grid, shape3)[0]
+        for stage, halves in zip(s.down, s.strided):
+            for resnet in stage:
+                h = resnet(h, grid)
+            if halves != None:
+                h, grid = halves(h, grid, shape_down)
+        h = s.conv_out(s.norm_out(h, grid, True), grid, shape3)[0]
+        output("pixels", standardize(s.quant(h, grid, shape1)[0], s.norm_bias, s.norm_scale), grid = grid)
+
+    return module(s, forward)
+
 def sound_decoder(c):
     """A clip's sound from its audio latents (diffusers 0.43.0
     modular_pipelines/minimax_h3/decoders.py:123-126, :247-253;
@@ -525,18 +603,19 @@ def minimax_h3(c):
         te = qwen3_encoder(c),
         # The image transformer's VAE is another, a still's.
         vae = vae_decoder(c) if c.temporal_compression > 1 else None,
+        enc = vae_encoder(c) if c.temporal_compression > 1 else None,
         snd = sound_decoder(c) if c.has_audio else None,
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "schedule"] + (["vae.decode"] if s.vae != None else []) + (["sound.decode"] if s.snd != None else []))
+        switch("reading", ["text", "denoise", "schedule"] + (["vae.decode", "vae.encode"] if s.vae != None else []) + (["sound.decode"] if s.snd != None else []))
         streams = ["context", "latents"] + (["audio"] if c.has_audio else []) + ["reference"]
         switch("stream", streams + (["registers"] if s.vae != None else []))
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # Ahead of the towers, as FLUX.2's.
         sampling_schedule(reading("schedule"), c)
-        s.te(reading("text"))
+        s.te(reading("text"), fact.switch("reading", "text"))
         # Every token row, then every voxel: each axis is one stretch of the script.
         # The decoder's registers are no stream of the denoiser's.
         denoised = reading("denoise")
@@ -547,6 +626,7 @@ def minimax_h3(c):
         output("velocity", ops.conv.unpatchify(d.rows, d.tgrid, c.patch, d.grid))
         if pixels != None:
             pixels()
+            s.enc(reading("vae.encode"))
 
     # Imported to a target, the denoiser blocks' attention projections and
     # feed-forwards and the Qwen3-VL text encoder's layers' projections are
@@ -556,12 +636,14 @@ def minimax_h3(c):
     # and FL2VA's VAE wide. MiniMax publishes no quantized export of H3: the set
     # is ours, P-Image's, whose transformer this is.
     def precisions(target):
-        held = {"proj": compute(target), "modulation": at_least_8_bits(target)}
-        return held | {"vae": compute(target)} if s.vae != None else held
+        stated = {"proj": compute(target), "tower": compute(target), "modulation": at_least_8_bits(target)}
+        return stated | {"vae": compute(target)} if s.vae != None else stated
 
     return program(
         s,
         forward,
+        parts = {"vision": "te.tower"},
+        media = {"vision": IMAGE},
         precisions = precisions,
         meta = published(c, {
             # Its releases read the prompt's ids whole and unpadded, one
@@ -613,6 +695,8 @@ def minimax_h3(c):
                 # (:619-626, `_split_tiles` :656-677, `_stitch_tiles`
                 # :699-719, `_decode_clip` :746-771).
                 "decode_tile": {"pixels": c.vae_tile, "min_overlap": c.vae_tile_min_overlap, "always": True},
+                # (and its encoder's, a frame's: `_encode_clip` :721-744)
+                "encode_tile": {"pixels": c.vae_tile, "min_overlap": c.vae_tile_min_overlap, "always": True},
                 "decode_streams": {"registers": c.vae_registers},
             } if c.temporal_compression > 1 else {}) | ({
                 "stream_rates": {"audio": c.audio_rate},
@@ -630,7 +714,24 @@ def minimax_h3(c):
                     "hop": c.sound.rate // c.audio_rate,
                 },
             } if c.has_audio else {}),
-        }),
+        } | ({
+            # A clip's first and last frames, each a lane of the `reference`
+            # stream: the first is stretched onto the clip's canvas and the
+            # other covers it, cut about its centre; a clip of no size takes
+            # the first one's shape, `short_edge` a side at least within
+            # `max_pixels` (diffusers@64e6f041 modular_pipelines/minimax_h3/
+            # before_encoder.py:119-160; modular_pipeline.py:42-94). Its text
+            # encoder reads each at the canvas (encoders.py:262-291).
+            "reference": {
+                "noise": c.reference_noise,
+                "canvas": {
+                    "short_edge": c.canvas_short_edge,
+                    "max_pixels": c.largest,
+                    "multiple": c.spatial_compression * c.patch[1],
+                    "max_ratio": 4,
+                },
+            },
+        } if c.temporal_compression > 1 else {})),
     )
 
 def latents_read(c):
@@ -683,7 +784,11 @@ SIZES = {
         temporal_compression = 4,
         video_shift = 12.0,
         audio_shift = 3.0,
-        reference_shift = 1.0,
+        # A conditioned frame's noise: its latent is mixed once to the
+        # release's time 0.999 and held there, or at the clip's own past it
+        # (diffusers@64e6f041 modular_pipelines/minimax_h3/
+        # before_denoise.py:971, :1268; modular_pipeline.py:288-295).
+        reference_noise = 0.001,
         train_steps = 1,
         pinned_sigmas = None,
         has_audio = True,
@@ -696,6 +801,8 @@ SIZES = {
         te_theta = 5000000.0,
         te_eps = 1e-6,
         te_layers = 50,
+        te_mrope_sections = [24, 20, 20],
+        te_vision = QWEN3_VL["32b"].vision,
         vae_layers = 36,
         vae_heads = 32,
         vae_head_dim = 64,
@@ -704,6 +811,11 @@ SIZES = {
         vae_rope_freqs = 8,
         vae_rope_theta = 100.0,
         vae_eps = 1e-5,
+        vae_enc_blocks = [128, 256, 256, 512, 512, 1024],
+        vae_enc_down = [True, True, True, True, False, False],
+        vae_enc_resnets = 2,
+        vae_enc_groups = 32,
+        vae_enc_eps = 1e-6,
         vae_clip = 7,
         vae_pre_pad = 3,
         vae_chunk_frames = 17,
@@ -726,6 +838,7 @@ SIZES = {
         # refuses a longer clip but no larger canvas a caller names.
         largest = 768 * 1344,
         largest_frames = 345,
+        canvas_short_edge = 768,
         audio_rate = 40,
         audio_tracks = 2,
         # Its audio VAE's decoder (`AutoencoderKLMiniMaxH3Audio`, its
@@ -770,7 +883,7 @@ def config(size = "fl2va", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniMax H3", SIZES, size, overrides = overrides, format = "plain")
+    return sized("MiniMax H3", SIZES, size, overrides = overrides, format = "minimax_h3")
 
 def model(size = "fl2va", **overrides):
     """MiniMax H3 of the size `size` names (`SIZES`)."""

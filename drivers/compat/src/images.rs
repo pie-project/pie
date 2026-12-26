@@ -115,6 +115,25 @@ fn uint(body: &Map<String, Value>, key: &str) -> Result<Option<u32>, ApiError> {
     }
 }
 
+/// The picture `image` names (`{"image_url": ...}`), `what` the request
+/// calls it, a 400 naming `param` where it names none.
+pub fn named_picture(image: &Value, what: &str, param: &str) -> Result<Reference, ApiError> {
+    let url = match image.get("image_url") {
+        Some(Value::String(url)) => Some(url.as_str()),
+        Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
+        _ => None,
+    };
+    let url = url.ok_or_else(|| {
+        invalid(
+            format!("{what} is `{{\"image_url\": ...}}`, a `data:` or http(s) URL"),
+            param,
+        )
+    })?;
+    crate::image::url(url)
+        .map(Reference::Picture)
+        .map_err(|why| invalid(why, param))
+}
+
 /// `WIDTHxHEIGHT`, or `auto`.
 fn size(text: &str) -> Option<(u32, u32)> {
     if text == "auto" {
@@ -227,22 +246,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(images)) => images
             .iter()
-            .map(|image| {
-                let url = match image.get("image_url") {
-                    Some(Value::String(url)) => Some(url.as_str()),
-                    Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
-                    _ => None,
-                };
-                let url = url.ok_or_else(|| {
-                    invalid(
-                        "each of `images` is `{\"image_url\": ...}`, a `data:` or http(s) URL",
-                        "images",
-                    )
-                })?;
-                crate::image::url(url)
-                    .map(Reference::Picture)
-                    .map_err(|why| invalid(why, "images"))
-            })
+            .map(|image| named_picture(image, "each of `images`", "images"))
             .collect::<Result<_, _>>()?,
         Some(_) => return Err(invalid("`images` must be an array", "images")),
     };

@@ -332,7 +332,7 @@ fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
 /// MiniMax H3's decode reads, a lane, the latents of the largest clip its
 /// release generates, 15 s (345 frames, 102 latent frames) on its 768x1344
 /// canvas of 48x84 latents, a run of one tile a fire; its denoiser, which
-/// attends their patches, reads them a token at a time, 2x2 a patch.
+/// attends their patches (and its frames'), reads them a token at a time, 2x2 a patch.
 #[test]
 fn a_clip_decode_reads_its_largest_clip_a_run_a_fire() {
     let classes = needs("minimax_h3-bf16-kv-bf16");
@@ -350,12 +350,7 @@ fn a_clip_decode_reads_its_largest_clip_a_run_a_fire() {
         }),
         "{classes:?}"
     );
-    for input in ["latents", "reference"] {
-        assert!(
-            of(input).contains(&VoxelNeed::PerToken(4, 1)),
-            "{input}: {classes:?}"
-        );
-    }
+    assert!(latents.contains(&VoxelNeed::PerToken(4, 1)), "{classes:?}");
 }
 
 /// A clip model's VAE reads, a lane, the latents and pixels of the largest

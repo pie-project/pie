@@ -12,7 +12,10 @@
 //! it is not read in chunks; `decode_pixels` a side) refused
 //! ([`within_decode`]); `fps`, what the
 //! clip is played at (by default the latent's `fps`, else 24); `steps` and
-//! `guidance` (by default the model's `sampling`); `seed` (0); and
+//! `guidance` (by default the model's `sampling`); `seed` (0);
+//! `first_frame` and `last_frame`, each `{"image_url": ...}` as an edit's
+//! `images` are, the frames the clip starts from and ends on ([`ends`]), a
+//! clip naming no size then taking the first's shape; and
 //! `response_format`: `mp4` (H.264, the default), `y4m`, or `png`, every
 //! frame a base64 PNG as `/v1/images/generations` replies.
 //!
@@ -62,7 +65,7 @@ use inferlet::model::InputAxis;
 use serde_json::{Map, Value};
 
 pub use crate::sampler::{Sample, Shape};
-use crate::{Failed, MORE_MEMORY, SizeStep, lane, most_below, on, sampler, sampling, tile};
+use crate::{Failed, MORE_MEMORY, SizeStep, ends, lane, most_below, on, sampler, sampling, tile};
 
 /// The size a request that names none gets: Wan's and LTX's 480p.
 pub const DEFAULT_SIZE: (u32, u32) = (832, 480);
@@ -94,6 +97,9 @@ pub struct VideoRequest {
     pub guidance: Option<f32>,
     pub seed: u32,
     pub reply: Reply,
+    /// The frames it is asked to start from and to end on.
+    pub first_frame: Option<images::Reference>,
+    pub last_frame: Option<images::Reference>,
 }
 
 /// A 400 naming `param` as the request's to fix.
@@ -167,6 +173,10 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
             ));
         }
     };
+    let frame = |key: &str| match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(image) => images::named_picture(image, &format!("`{key}`"), key).map(Some),
+    };
     Ok(VideoRequest {
         prompt,
         negative_prompt: text("negative_prompt")?,
@@ -179,6 +189,8 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
         guidance: number(body, "guidance")?,
         seed: uint(body, "seed")?.unwrap_or(0),
         reply,
+        first_frame: frame("first_frame")?,
+        last_frame: frame("last_frame")?,
     })
 }
 
@@ -841,7 +853,8 @@ pub const BESIDE_A_CLIP: (&str, &str) = ("the clip", "latent.stream_rates");
 /// own name with a velocity of its own (`<stream>.velocity`), `rows` (the
 /// rows the model states the stream takes beside `beside`, by the key
 /// `stated_by`, which a stream stating none is refused naming) its rows.
-/// A stream reading neither conditions the samples (`None`). A sample's
+/// A stream reading neither, or a value of its own name beside latents and
+/// no velocity of its own, conditions the samples (`None`). A sample's
 /// velocity is `<stream>.velocity` where the lane reads one out, else
 /// `velocity`.
 pub fn sample_of(
@@ -854,6 +867,14 @@ pub fn sample_of(
 ) -> std::result::Result<Option<Sample>, String> {
     let own = format!("{stream}.velocity");
     let reads_own = outputs.contains(&own.as_str());
+    // (latents it is given beside a value of its own name)
+    if !reads_own
+        && inputs
+            .iter()
+            .any(|(name, ..)| *name == stream && *name != "latents")
+    {
+        return Ok(None);
+    }
     let Some(&(input, axis, width)) =
         inputs
             .iter()
@@ -1042,7 +1063,21 @@ pub async fn generate(
     // A clip naming no size is its release's (`sampling.size`), else the
     // API's default; one naming any of it is as asked.
     let stated = sampling()?;
-    let (width, height) = clip_size(req, stated);
+    // One asked to start from a picture, or to end on one, takes that one's
+    // shape ([`ends`]).
+    let canvas = ends::Canvas::stated(&inferlet::model::meta_value()?)?;
+    let sent = ends::Ends::of(
+        [
+            ("first_frame", 0.0, req.first_frame.as_ref()),
+            ("last_frame", 1.0, req.last_frame.as_ref()),
+        ],
+        canvas,
+    )
+    .await?;
+    let (width, height) = match sent.size(canvas)? {
+        Some(size) if !req.sized => size,
+        _ => clip_size(req, stated),
+    };
     let mut width = (width / sc).max(1) * sc;
     let mut height = (height / sc).max(1) * sc;
     // A clip its release decodes in chunks is read so at any length; else
@@ -1131,7 +1166,18 @@ pub async fn generate(
     if cfg {
         texts.push(negative);
     }
-    let made = sampler::prompted(&pipe, &streams, template, &texts, None, &mut None)?;
+    let mut put = sent.put(width, height)?;
+    let prompted = |streams: &[sampler::Stream], put: &ends::Put| {
+        sampler::prompted(
+            &pipe,
+            streams,
+            template,
+            &texts,
+            put.seen.as_ref(),
+            &mut None,
+        )
+    };
+    let made = prompted(&streams, &put)?;
     // A stream conditioning on a value nothing here makes is left out.
     let kept = |mut streams: Vec<sampler::Stream>| {
         streams.retain(|stream| {
@@ -1143,6 +1189,16 @@ pub async fn generate(
         streams
     };
     let mut streams = kept(streams);
+    let channels = |streams: &[sampler::Stream]| {
+        (streams.iter())
+            .filter_map(|s| s.sample.as_ref())
+            .find_map(|s| match s.shape {
+                Shape::Clip([.., c]) => Some(c),
+                Shape::Rows(_) => None,
+            })
+            .ok_or("`denoise` reads no `latents` of voxels")
+    };
+    let wide = channels(&streams)?;
     // A clip longer than this deployment denoises at this size is the
     // request's to fix: a 400 naming the most frames it does, found by the
     // check the loop refuses by ([`sampler::refusal`]), its passes built
@@ -1239,11 +1295,10 @@ pub async fn generate(
         if let Some(refused) = unseated(grid.at(k), (w, h)) {
             return Ok(Some(refused));
         }
-        if (k, (w, h)) == (asked, (lw, lh)) {
-            return refused(&streams, cells);
-        }
         let (f, l) = grid.at(k);
-        refused(&kept(lay(f, l, (w, h))?), l * h * w)
+        let mut at = kept(lay(f, l, (w, h))?);
+        at.extend(sent.stand_ins((h, w), wide)?);
+        refused(&at, l * h * w)
     };
     let refusal = clip_refusal(
         &grid,
@@ -1264,6 +1319,7 @@ pub async fn generate(
             })?,
         _ => None,
     };
+    let mut shrunk = false;
     match (refusal, smaller) {
         (_, Some(at)) => {
             (lw, lh) = at;
@@ -1271,6 +1327,7 @@ pub async fn generate(
             cells = clip_cells(lt, (lw, lh), (width, height))?;
             sched = SamplingSchedule::of_model(steps, cells).await?;
             streams = kept(lay(frames, lt, (lw, lh))?);
+            shrunk = true;
         }
         (Some(refusal), None) => return Err(refusal.into()),
         (None, None) => {}
@@ -1285,6 +1342,15 @@ pub async fn generate(
         }
         _ => None,
     };
+    // (the prompt's rows hold the frames as they are put)
+    let made = if shrunk && put.seen.is_some() {
+        put = sent.put(width, height)?;
+        prompted(&streams, &put)?
+    } else {
+        made
+    };
+    let (lanes, noised) = put.lanes(&pipe, (lh, lw), wide, req.seed).await?;
+    streams.extend(lanes);
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -1299,7 +1365,7 @@ pub async fn generate(
             cfg,
             constants: vec![("fps", fps)],
             zeroed: Vec::new(),
-            noised: Vec::new(),
+            noised,
         },
     )
     .await?;

@@ -117,9 +117,41 @@ fn release() -> Vec<Held> {
     put(l("mlp.gate_proj.weight"), vec![25_600, TE], "BF16");
     put(l("mlp.up_proj.weight"), vec![25_600, TE], "BF16");
     put(l("mlp.down_proj.weight"), vec![TE, 25_600], "BF16");
-    for (name, shape) in audio_vae() {
+    for (name, shape) in audio_vae().into_iter().chain(video_encoder()) {
         put(name, shape, "F32");
     }
+    t
+}
+
+/// Its video VAE's encoder as its release holds it, f32.
+fn video_encoder() -> Vec<(String, Vec<u64>)> {
+    let mut t = Vec::new();
+    let mut held = |stem: String, shape: Vec<u64>| {
+        t.push((format!("vae.{stem}.bias"), vec![shape[0]]));
+        t.push((format!("vae.{stem}.weight"), shape));
+    };
+    held("encoder.conv_in".into(), vec![128, 3, 3, 3, 3]);
+    let mut c_in = 128;
+    for (i, ch) in [128, 256, 256, 512, 512, 1024].into_iter().enumerate() {
+        let down = format!("encoder.down_blocks.{i}");
+        for r in 0..2 {
+            let at = |leaf: &str| format!("{down}.resnets.{r}.{leaf}");
+            held(at("norm1"), vec![c_in]);
+            held(at("conv1"), vec![ch, c_in, 3, 3, 3]);
+            held(at("norm2"), vec![ch]);
+            held(at("conv2"), vec![ch, ch, 3, 3, 3]);
+            if c_in != ch {
+                held(at("conv_shortcut"), vec![ch, c_in, 1, 1, 1]);
+            }
+            c_in = ch;
+        }
+        if i < 4 {
+            held(format!("{down}.downsamplers.0.conv"), vec![ch, ch, 3, 3, 3]);
+        }
+    }
+    held("encoder.norm_out".into(), vec![1024]);
+    held("encoder.conv_out".into(), vec![48, 1024, 3, 3, 3]);
+    held("quant_conv".into(), vec![48, 48, 1, 1, 1]);
     t
 }
 

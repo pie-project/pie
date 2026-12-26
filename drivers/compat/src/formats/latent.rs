@@ -57,6 +57,7 @@ const FORMATS: &[(&str, (&str, u32))] = &[
         "z_image",
         ("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", 0),
     ),
+    ("minimax_h3", ("{}", 0)),
     ("p_image", ("{}", 0)),
     ("plain", ("{}", 0)),
 ];
@@ -77,6 +78,18 @@ pub struct Seen {
 
 /// The formats whose release's text encoder reads an edit's pictures.
 const SEEN: &[(&str, Seen)] = &[
+    // diffusers 0.43.0 modular_pipelines/minimax_h3/encoders.py:270-291
+    (
+        "minimax_h3",
+        Seen {
+            label: "<Picture {}>: ",
+            open: "<|vision_start|>",
+            pad: "<|image_pad|>",
+            close: "<|vision_end|>",
+            opening: "",
+            opened: &[],
+        },
+    ),
     // diffusers 0.43.0 modular_pipelines/p_h3_image/encoders.py:238-255
     (
         "p_image",

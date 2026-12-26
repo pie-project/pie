@@ -45,6 +45,7 @@ use compat::formats::latent as template;
 
 mod audio;
 mod compose;
+mod ends;
 mod reference;
 mod restore;
 mod sampler;
