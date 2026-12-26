@@ -1,7 +1,7 @@
 //! The dense matmuls on the first device against an f64 host reference: the
 //! vector kernels at 1 to 16 rows on each workgroup's rows (an even
-//! contraction in eight-wide loads, an odd one; odd column counts on
-//! SPIR-V; at the subgroup tier too where every subgroup is 32 lanes), the
+//! contraction in eight-wide loads, an odd one; odd column counts, one
+//! column among them; at the subgroup tier too where every subgroup is 32 lanes), the
 //! tiled kernel over ragged tiles, the register tile part-filled and past one at its
 //! 64- and 32-column forms, the cooperative-matrix tier where the device has
 //! one, and the f32 lane form at every weight and result dtype (f32 results
@@ -64,6 +64,14 @@ fn the_dense_matmuls_answer_the_reference() {
             2,
             22,
             61,
+            backend_gpu::kernels_slang::Tier::Baseline,
+            4,
+            false,
+        ),
+        (
+            5,
+            1,
+            64,
             backend_gpu::kernels_slang::Tier::Baseline,
             4,
             false,
@@ -163,9 +171,6 @@ fn the_dense_matmuls_answer_the_reference() {
         ));
     }
     for (m, n, k, tier, vector, wide) in cases {
-        if !crate::gpu::lands(n) {
-            continue;
-        }
         let (x, xr) = gpu.up(&noise(1 + m as u64, m * k));
         let (w, wr) = gpu.up(&noise(2 + n as u64, n * k));
         let (xt, wt) = (t(x, m, k, Dtype::Bf16), t(w, n, k, Dtype::Bf16));
@@ -233,5 +238,43 @@ fn the_dense_matmuls_answer_the_reference() {
                 g.run(|c| gemm::lane(c, "linear.matmul", xt, wt, y));
             },
         );
+    }
+}
+
+/// A window of rows of an odd column count, whose first and last values
+/// share a word with the rows beside it: they answer as the whole's do, and
+/// the rows beside them keep every bit.
+#[test]
+fn an_odd_matmul_over_a_window_keeps_the_rows_beside_it() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    const KEPT: f32 = 1234.0;
+    let (m, k) = (6usize, 64usize);
+    for n in [1usize, 5] {
+        let (x, xr) = gpu.up(&noise(1, m * k));
+        let (w, wr) = gpu.up(&noise(2, n * k));
+        let want = reference(&xr, &wr, (m, n, k), |v| v);
+        let (y, kept) = gpu.up(&vec![KEPT; m * n]);
+        let tactic = Tactic {
+            tier: backend_gpu::kernels_slang::Tier::Baseline,
+            vector: 4,
+            wide: false,
+        };
+        let window = backend_gpu::kernels_slang::ssm::RowSpan { row0: 1, rows: 3 };
+        gpu.run(|c| {
+            gemm::matmul(
+                c,
+                tactic,
+                t(x, m, k, Dtype::Bf16),
+                t(w, n, k, Dtype::Bf16),
+                t(y, m, n, Dtype::Bf16),
+                window,
+            )
+        });
+        let got = gpu.down(y, m * n);
+        crate::gpu::close(&got[n..4 * n], &want[n..4 * n], &format!("{n} columns"));
+        assert_eq!((&got[..n], &got[4 * n..]), (&kept[..n], &kept[4 * n..]));
     }
 }

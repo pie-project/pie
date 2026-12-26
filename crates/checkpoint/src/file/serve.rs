@@ -26,6 +26,11 @@ pub const SOURCE_ENCODING_KEY: &str = "pie_source_encoding";
 /// (`poem::star::rules`).
 pub const RULES_KEY: &str = "pie_import_rules";
 
+/// The attribute of a stored weight an import joined from several of its
+/// program's: their names (`legs`), in the order their rows lie, and the
+/// `axis` those rows run along.
+pub const JOINED_KEY: &str = "joined";
+
 /// The object an artifact carries its release's configuration under
 /// (`ztensor::vocab::CONFIG`).
 pub const CONFIG_OBJECT: &str = "model/config";
@@ -412,6 +417,32 @@ impl Reads {
     }
 }
 
+/// The largest block a read checks that takes a part of it: hashed in well
+/// under a millisecond, so a fire may wait on one.
+const WIDENED: u64 = 4 << 20;
+
+/// Bytes a load reads of the planes it left in the serving file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    pub at: u64,
+    pub bytes: u64,
+    /// One of a cut through the rows: the bytes beside it are no read of
+    /// this load's.
+    pub cut: bool,
+}
+
+impl Piece {
+    /// A run of whole rows.
+    #[must_use]
+    pub fn rows(at: u64, bytes: u64) -> Piece {
+        Piece {
+            at,
+            bytes,
+            cut: false,
+        }
+    }
+}
+
 /// The planes a load leaves in the serving file, each block checked against
 /// its digest when bytes of it are first read.
 #[derive(Debug)]
@@ -461,59 +492,25 @@ impl FirstReads {
         let _ = store.evict(0, store.len());
     }
 
-    /// Runs `read`, which reads `spans` (`(address, bytes)`), and beside it
-    /// checks the blocks of the file among them that were not yet read; one
-    /// that is not what the file states is refused through `refused`.
+    /// Runs `read`, which fills weight slots from `pieces`, and beside it
+    /// checks the blocks they lie in that were not yet; one that is not what
+    /// the file states is refused through `refused`.
     #[allow(
         clippy::disallowed_methods,
         reason = "a tab's artifact is a memory mount, checked on the caller's thread"
     )]
     pub fn beside<T, E>(
         &mut self,
-        spans: impl Iterator<Item = (u64, u64)>,
+        pieces: impl Iterator<Item = Piece>,
         read: impl FnOnce() -> Result<T, E>,
         refused: impl FnOnce(String) -> E,
     ) -> Result<T, E> {
-        let mut new = BTreeSet::new();
-        let mut parts = 0usize;
-        let spans: Vec<Range<u64>> = spans
-            .filter(|(_, bytes)| *bytes > 0)
-            .map(|(at, bytes)| at..at + bytes)
-            .collect();
-        let reads = Reads::of(spans.clone());
-        for Range { start: at, end } in spans {
-            let nth = self.objects.partition_point(|(span, _)| span.end <= at);
-            let Some((span, name)) = self.objects.get(nth).filter(|(span, _)| span.start <= at)
-            else {
-                continue;
-            };
-            let block = match self.artifact.blocks(name) {
-                Ok(blocks) => blocks.block_bytes(),
-                Err(why) => return Err(refused(why.to_string())),
-            };
-            let (from, upto) = (at - span.start, end - span.start - 1);
-            new.extend((from / block..=upto / block).map(|which| (nth, which, block)));
-        }
-        let new: Vec<(usize, u64)> = new
-            .into_iter()
-            .filter(|&(nth, which, _)| !self.checked.contains(&(nth, which)))
-            .filter(|&(nth, which, block)| {
-                let object = &self.objects[nth].0;
-                let from = object.start + which * block;
-                let whole = reads.whole(&(from..object.end.min(from + block))) == Some(true);
-                parts += usize::from(!whole);
-                whole
-            })
-            .map(|(nth, which, _)| (nth, which))
-            .collect();
-        if parts > 0 && !self.said {
-            self.said = true;
-            tracing::info!(
-                "{parts} of the {} blocks of {} these weights are copied from are read in part, \
-                 and could not be checked against their digests",
-                parts + new.len(),
-                self.artifact.path().display(),
-            );
+        let new = match self.unchecked(pieces, u64::MAX) {
+            Ok(new) => new,
+            Err(why) => return Err(refused(why.to_string())),
+        };
+        if new.is_empty() {
+            return read();
         }
         let blocks: Vec<(&str, u64)> = new
             .iter()
@@ -534,14 +531,96 @@ impl FirstReads {
             })
         };
         if let Err(why) = checked {
-            return Err(refused(format!(
-                "a weight left in the checkpoint does not read back ({why}). {}",
-                rebuild(None),
-            )));
+            return Err(refused(unreadable(&why)));
         }
         self.checked.extend(new);
         read
     }
+
+    /// Checks, before a fire reads `pieces` for atoms no slot holds, the
+    /// blocks they lie in that were not yet: those a fire may wait on.
+    ///
+    /// # Errors
+    ///
+    /// A block that is not what the file states.
+    pub fn missed(&mut self, pieces: impl Iterator<Item = Piece>) -> Result<(), String> {
+        let new = self
+            .unchecked(pieces, WIDENED)
+            .map_err(|why| why.to_string())?;
+        if new.is_empty() {
+            return Ok(());
+        }
+        let blocks: Vec<(&str, u64)> = new
+            .iter()
+            .map(|&(nth, which)| (self.objects[nth].1.as_str(), which))
+            .collect();
+        self.artifact
+            .verify_blocks(&blocks)
+            .map_err(|why| unreadable(&why))?;
+        self.checked.extend(new);
+        Ok(())
+    }
+
+    /// The blocks of at most `most` bytes that `pieces` lie in and that were
+    /// not checked: each its object's place in `objects` and which. One read
+    /// in part is among them where it is small and the read is of whole rows;
+    /// the load says once that others go unchecked.
+    fn unchecked(
+        &mut self,
+        pieces: impl Iterator<Item = Piece>,
+        most: u64,
+    ) -> Result<BTreeSet<(usize, u64)>, Error> {
+        let pieces: Vec<Piece> = pieces.filter(|piece| piece.bytes > 0).collect();
+        // Each block touched, its bytes, and whether whole rows touch it.
+        let mut touched: BTreeMap<(usize, u64), (Range<u64>, bool)> = BTreeMap::new();
+        for piece in &pieces {
+            let (at, end) = (piece.at, piece.at + piece.bytes);
+            let nth = self.objects.partition_point(|(span, _)| span.end <= at);
+            let Some((span, name)) = self.objects.get(nth).filter(|(span, _)| span.start <= at)
+            else {
+                continue;
+            };
+            let block = self.artifact.blocks(name)?.block_bytes();
+            for which in (at - span.start) / block..=(end - span.start - 1) / block {
+                if self.checked.contains(&(nth, which)) {
+                    continue;
+                }
+                let from = span.start + which * block;
+                let of = from..span.end.min(from + block);
+                touched.entry((nth, which)).or_insert((of, false)).1 |= !piece.cut;
+            }
+        }
+        if touched.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let reads = Reads::of(pieces.iter().map(|p| p.at..p.at + p.bytes).collect());
+        let all = touched.len();
+        let new: BTreeSet<(usize, u64)> = touched
+            .into_iter()
+            .filter(|(_, (of, rows))| {
+                let bytes = of.end - of.start;
+                bytes <= most && (*rows && bytes <= WIDENED || reads.whole(of) == Some(true))
+            })
+            .map(|(block, _)| block)
+            .collect();
+        if new.len() < all && !self.said {
+            self.said = true;
+            tracing::info!(
+                "blocks of {} that these weights lie in are not checked against their digests, \
+                 where a read takes a part of one: by a cut, or one of more than {} MiB",
+                self.artifact.path().display(),
+                WIDENED >> 20,
+            );
+        }
+        Ok(new)
+    }
+}
+
+fn unreadable(why: &Error) -> String {
+    format!(
+        "a weight left in the checkpoint does not read back ({why}). {}",
+        rebuild(None),
+    )
 }
 
 /// What a block whose bytes are not the ones its artifact states is refused
@@ -646,15 +725,12 @@ impl<'a> Blocks<'a> {
 
     #[must_use]
     pub fn count(&self) -> u64 {
-        self.blocks.digests.len() as u64
+        self.blocks.len()
     }
 
     #[must_use]
     pub fn digest(&self, which: u64) -> Option<&'a [u8]> {
-        self.blocks
-            .digests
-            .get(usize::try_from(which).ok()?)
-            .map(Vec::as_slice)
+        self.blocks.digest(which)
     }
 
     #[must_use]

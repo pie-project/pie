@@ -762,6 +762,7 @@ impl<B: GpuApi> Run<'_, B> {
                             poem_ir::BoundAttr::F32(*sm_scale),
                             poem_ir::BoundAttr::Bool(self_kv),
                             poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::U32(self.uncut(*q).rows),
                         ],
                     )? {
                         return Ok(());
@@ -1057,39 +1058,35 @@ impl<B: GpuApi> Run<'_, B> {
                 }
             }
 
-            // The per-head log-sum-exp a sink rescales by is landed on CUDA alone.
-            Attn::MlaPaged { lse: Some(_), .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
-            Attn::MlaPaged {
-                window: Some(_),
-                selection: None,
-                ..
-            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Attn::MlaPaged {
                 q,
                 plan: _,
                 q_pe,
                 cache,
-                window: None,
+                window,
                 heads,
                 kv_lora_rank,
                 sm_scale,
                 o,
-                lse: _,
+                lse,
                 selection: None,
             } => {
-                if self.try_attn_primitive(
-                    "attn.mla_paged",
-                    vec![Some(*q), Some(*q_pe), None, Some(*cache)],
-                    vec![Some(*o)],
-                    vec![
-                        poem_ir::BoundAttr::U32(*heads),
-                        poem_ir::BoundAttr::U32(*kv_lora_rank),
-                        poem_ir::BoundAttr::F32(*sm_scale),
-                        poem_ir::BoundAttr::U32(0),
-                    ],
-                )? {
+                // The manifests' kernels land no log-sum-exp and read every
+                // key.
+                if lse.is_none()
+                    && window.is_none()
+                    && self.try_attn_primitive(
+                        "attn.mla_paged",
+                        vec![Some(*q), Some(*q_pe), None, Some(*cache)],
+                        vec![Some(*o)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*heads),
+                            poem_ir::BoundAttr::U32(*kv_lora_rank),
+                            poem_ir::BoundAttr::F32(*sm_scale),
+                            poem_ir::BoundAttr::U32(0),
+                        ],
+                    )?
+                {
                     return Ok(());
                 }
                 let (positions, request_of_token) = {
@@ -1108,6 +1105,8 @@ impl<B: GpuApi> Run<'_, B> {
                         *kv_lora_rank,
                         *sm_scale,
                         self.tensor(*o),
+                        lse.map(|l| self.tensor(l)),
+                        *window,
                     )
                 } else {
                     crate::kernels_slang::attn::mla::attention_prefill(
@@ -1121,6 +1120,8 @@ impl<B: GpuApi> Run<'_, B> {
                         *kv_lora_rank,
                         *sm_scale,
                         self.tensor(*o),
+                        lse.map(|l| self.tensor(l)),
+                        *window,
                     )
                 }
             }
@@ -1134,20 +1135,23 @@ impl<B: GpuApi> Run<'_, B> {
                 kv_lora_rank,
                 sm_scale,
                 o,
-                lse: _,
+                lse,
                 window: None,
             } => {
-                if self.try_attn_primitive(
-                    "attn.mla_paged",
-                    vec![Some(*q), Some(*q_pe), Some(*selection), Some(*cache)],
-                    vec![Some(*o)],
-                    vec![
-                        poem_ir::BoundAttr::U32(*heads),
-                        poem_ir::BoundAttr::U32(*kv_lora_rank),
-                        poem_ir::BoundAttr::F32(*sm_scale),
-                        poem_ir::BoundAttr::U32(0),
-                    ],
-                )? {
+                // The manifests' kernels land no log-sum-exp.
+                if lse.is_none()
+                    && self.try_attn_primitive(
+                        "attn.mla_paged",
+                        vec![Some(*q), Some(*q_pe), Some(*selection), Some(*cache)],
+                        vec![Some(*o)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*heads),
+                            poem_ir::BoundAttr::U32(*kv_lora_rank),
+                            poem_ir::BoundAttr::F32(*sm_scale),
+                            poem_ir::BoundAttr::U32(0),
+                        ],
+                    )?
+                {
                     return Ok(());
                 }
                 let (positions, request_of_token) = {
@@ -1167,6 +1171,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *kv_lora_rank,
                         *sm_scale,
                         self.tensor(*o),
+                        lse.map(|l| self.tensor(l)),
                     )
                 } else {
                     crate::kernels_slang::attn::mla::attention_prefill_selected(
@@ -1181,6 +1186,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *kv_lora_rank,
                         *sm_scale,
                         self.tensor(*o),
+                        lse.map(|l| self.tensor(l)),
                     )
                 }
             }

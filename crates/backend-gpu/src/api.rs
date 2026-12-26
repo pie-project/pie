@@ -496,6 +496,14 @@ impl<B: Host> Gpu<B> {
         if laid > 0 {
             self.live.tally(engine::live::Tally::LaidAtFirstFire, laid);
         }
+        let windowed = self
+            .shell
+            .as_mut()
+            .map_or(0, Shell::walked_for_window_serving);
+        if windowed > 0 {
+            self.live
+                .tally(engine::live::Tally::WalkedForWindow, windowed);
+        }
         let filled = self.shell.as_mut().map_or(0, Shell::filled_serving);
         if filled > 0 {
             self.live.tally(engine::live::Tally::FilledInFire, filled);

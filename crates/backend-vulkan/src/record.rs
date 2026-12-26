@@ -96,6 +96,10 @@ pub(crate) struct Fill {
     /// ([`crate::device::Kept::bind_room`]).
     pub(crate) room_pasts: Arc<Vec<u64>>,
 
+    /// The host step of each segment the family's expert stages cut, as
+    /// this shape's fires take it (the routes bytes they read).
+    pub(crate) cuts: Arc<Vec<backend_gpu::store::experts::Cut<crate::device::Api>>>,
+
     used: std::cell::Cell<u64>,
 }
 
@@ -107,6 +111,7 @@ impl Fill {
         layout: Vec<backend_gpu::serve::ReadSpan>,
         launches: u32,
         room_pasts: Arc<Vec<u64>>,
+        cuts: Arc<Vec<backend_gpu::store::experts::Cut<crate::device::Api>>>,
     ) -> Fill {
         Fill {
             family,
@@ -115,6 +120,7 @@ impl Fill {
             layout,
             launches,
             room_pasts,
+            cuts,
             used: std::cell::Cell::new(0),
         }
     }

@@ -11,7 +11,7 @@
 //! `base64` source, or a `url` one, fetched), `tools` (custom tools with
 //! `input_schema`), `tool_choice` (`auto`/`any`/`tool`/`none`), `thinking`
 //! (`enabled` or `adaptive` on, `disabled` off, another type refused; off
-//! when absent, as the API says),
+//! when absent, as the API says, but for a model that always thinks),
 //! `stop_sequences`, `temperature`, `top_p`, `top_k`, `max_tokens`
 //! (required), `stream`.
 //!
@@ -310,8 +310,11 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
     if req.tools.is_empty() && req.forces_tool_call() {
         return Err(invalid("tool_choice forces a call but `tools` is empty"));
     }
-    req.thinking = match body.thinking.as_ref().and_then(|t| t.get("type")) {
-        None | Some(Value::Null) => Thinking::Disabled,
+    let thinking = body.thinking.as_ref().and_then(|t| t.get("type"));
+    let thinking = thinking.filter(|t| !t.is_null());
+    req.thinking_unasked = thinking.is_none();
+    req.thinking = match thinking {
+        None => Thinking::Disabled,
         Some(Value::String(t)) if t == "enabled" || t == "adaptive" => Thinking::Enabled,
         Some(Value::String(t)) if t == "disabled" => Thinking::Disabled,
         Some(other) => {

@@ -60,7 +60,7 @@ struct Params {
     int dh;
     int dw;
 };
-PIE_PARAMS(6, Params, params);
+PIE_PARAMS_FIRED(6, Params, params);
 
 // A step's operands as scalars, four a float4: a lane writing one component
 // of a shared vector would race its neighbours on WGSL, which lowers it to a
@@ -137,13 +137,13 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         int row = row0 + int(r);
         int4 at = int4(0, 0, 0, -1);
         int4 box = int4(1, 1, 1, 0);
-        if (row < params.rows_out) {
+        if (row < PIE_FIRE(rows_out)) {
             Clip og;
-            int fire_row = row + params.o_base;
-            int l = clip_of(o_grid, params.clips, fire_row, og);
+            int fire_row = row + PIE_FIRE(o_base);
+            int l = clip_of(o_grid, PIE_FIRE(clips), fire_row, og);
             if (l >= 0) {
                 Clip in_ = clip_at(grid, l);
-                in_.off -= params.x_base;
+                in_.off -= PIE_FIRE(x_base);
                 Voxel v = unravel(og, fire_row - og.off);
                 at = int4(v.t * params.st - params.pt, v.h * params.sh - params.ph, v.w * params.sw - params.pw, l);
                 box = int4(in_.t, in_.h, in_.w, in_.off);
@@ -239,7 +239,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
     [ForceUnroll] for (uint r = 0u; r < uint(RM); r++) {
         int row = row0 + int(local.y * uint(RM) + r);
-        if (row >= params.rows_out) {
+        if (row >= PIE_FIRE(rows_out)) {
             continue;
         }
         if (corner[local.y * uint(RM) + r].w < 0) {

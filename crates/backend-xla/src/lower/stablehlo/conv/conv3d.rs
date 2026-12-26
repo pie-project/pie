@@ -33,17 +33,33 @@ fn conv_checks(
     for (i, a) in ["kt", "kh", "kw"].into_iter().enumerate() {
         nonzero(op, a, conv.k[i])?;
         nonzero(op, ["st", "sh", "sw"][i], conv.stride[i])?;
+        nonzero(op, ["dt", "dh", "dw"][i], conv.dilation[i])?;
     }
-    let taps = u64::from(conv.taps());
-    if w.rows() != y.width() || u64::from(w.width()) != taps * u64::from(x.width()) {
+    if conv.depthwise && x.width() != y.width() {
         return Err(refuse(
             op,
             format!(
-                "the weight is {}x{}; this convolution reads [{}, {}] = [C_out, kt*kh*kw*C_in]",
+                "{} channels convolved each alone land {}",
+                x.width(),
+                y.width()
+            ),
+        ));
+    }
+    let read = u64::from(conv.taps())
+        * if conv.depthwise {
+            1
+        } else {
+            u64::from(x.width())
+        };
+    if w.rows() != y.width() || u64::from(w.width()) != read {
+        return Err(refuse(
+            op,
+            format!(
+                "the weight is {}x{}; this convolution reads [{}, {read}], a tap's channels \
+                 together",
                 w.rows(),
                 w.width(),
                 y.width(),
-                taps * u64::from(x.width())
             ),
         ));
     }
@@ -182,7 +198,8 @@ pub fn conv3d(
     parts.push(zero);
     let table = f.concat(&parts, 0)?;
 
-    let [_, kh, kw] = conv.k.map(i64::from);
+    let [_, kh, kw] = conv.held().map(i64::from);
+    let [dt, dh, dw] = conv.dilation.map(i64::from);
     let [st, sh, sw] = conv.stride.map(i64::from);
     let [pt, ph, pw] = conv.pad.map(i64::from);
     let replicate = conv.pad_mode[0] == PadMode::Replicate;
@@ -192,9 +209,9 @@ pub fn conv3d(
         let (it, rest) = (tap / (kh * kw), tap % (kh * kw));
         let (ih, iw) = (rest / kw, rest % kw);
         let hi = mul_k(f, o.v.h, sh)?;
-        let hi = add_k(f, hi, ih - ph)?;
+        let hi = add_k(f, hi, ih * dh - ph)?;
         let wi = mul_k(f, o.v.w, sw)?;
-        let wi = add_k(f, wi, iw - pw)?;
+        let wi = add_k(f, wi, iw * dw - pw)?;
         // Past a spatial edge: the edge voxel where the axis replicates,
         // the voxel mirrored inside it where it reflects, else a zero.
         let mut oks = vec![o.valid];
@@ -216,7 +233,7 @@ pub fn conv3d(
         let hi = edge(f, hi, inb.h, conv.pad_mode[1])?;
         let wi = edge(f, wi, inb.w, conv.pad_mode[2])?;
         let ti = mul_k(f, o.v.t, st)?;
-        let ti = add_k(f, ti, it - pt)?;
+        let ti = add_k(f, ti, it * dt - pt)?;
         let before = cmp_k(f, Cmp::Lt, ti, 0)?;
         let after = f.compare(Cmp::Ge, ti, inb.t)?;
         let mut ok = all(f, &oks)?;
@@ -277,9 +294,16 @@ pub fn conv3d(
         let idx = f.slice_axis(index, 1, t0 as i64, t0 as i64 + n)?;
         let idx = f.reshape(idx, &[rows * n])?;
         let a = f.take_rows(table, idx)?;
-        let a = f.reshape(a, &[rows, n * c_in])?;
-        let wt = f.slice_axis(wv, 1, t0 as i64 * c_in, (t0 as i64 + n) * c_in)?;
-        let part = f.matmul_nt(a, wt, Elem::F32)?;
+        let part = if conv.depthwise {
+            let a = f.reshape(a, &[rows, n, c_in])?;
+            let wt = f.slice_axis(wv, 1, t0 as i64, t0 as i64 + n)?;
+            let part = f.dot_general(a, wt, &[2], &[0], &[1], &[1], Elem::F32)?;
+            f.transpose(part, &[1, 0])?
+        } else {
+            let a = f.reshape(a, &[rows, n * c_in])?;
+            let wt = f.slice_axis(wv, 1, t0 as i64 * c_in, (t0 as i64 + n) * c_in)?;
+            f.matmul_nt(a, wt, Elem::F32)?
+        };
         acc = f.add(acc, part)?;
         t0 += n as usize;
     }
@@ -356,9 +380,11 @@ pub fn conv3d_boxed(
     }
     let c_in = i64::from(x.width);
     let c_out = i64::from(y.width);
-    let [kt, kh, kw] = conv.k.map(i64::from);
+    let [kt, kh, kw] = conv.held().map(i64::from);
+    let [dt, dh, dw] = conv.dilation;
+    let (groups, read) = if conv.depthwise { (c_in, 1) } else { (1, c_in) };
     let wv = w.val;
-    let kernel = f.reshape(wv, &[c_out, kt, kh, kw, c_in])?;
+    let kernel = f.reshape(wv, &[c_out, kt, kh, kw, read])?;
     let xv = x.val;
     let cv = cache.map(|c| c.val);
     let mut out = f.const_f(Elem::F32, 0.0, &[i64::from(y.rows), c_out]);
@@ -477,7 +503,7 @@ pub fn conv3d_boxed(
         let [_, sh, sw] = conv.stride.map(i64::from);
         let st = i64::from(conv.stride[0]);
         let attrs = format!(
-            "window_strides = array<i64: {st}, {sh}, {sw}>, padding = dense<[[0, 0], [{}, {}], [{}, {}]]> : tensor<3x2xi64>, lhs_dilation = array<i64: 1, 1, 1>, rhs_dilation = array<i64: 1, 1, 1>, dimension_numbers = #stablehlo.conv<[b, 0, 1, 2, f]x[o, 0, 1, 2, i]->[b, 0, 1, 2, f]>, feature_group_count = 1 : i64, batch_group_count = 1 : i64",
+            "window_strides = array<i64: {st}, {sh}, {sw}>, padding = dense<[[0, 0], [{}, {}], [{}, {}]]> : tensor<3x2xi64>, lhs_dilation = array<i64: 1, 1, 1>, rhs_dilation = array<i64: {dt}, {dh}, {dw}>, dimension_numbers = #stablehlo.conv<[b, 0, 1, 2, f]x[o, 0, 1, 2, i]->[b, 0, 1, 2, f]>, feature_group_count = {groups} : i64, batch_group_count = 1 : i64",
             zero_pad[0][0], zero_pad[0][1], zero_pad[1][0], zero_pad[1][1]
         );
         let (ot, oh, ow) = (i64::from(ot), i64::from(oh), i64::from(ow));

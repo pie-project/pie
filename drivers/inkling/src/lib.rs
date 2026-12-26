@@ -117,7 +117,7 @@ impl Hold for Framed {
     fn mask(&self) -> Vec<u32> {
         match (&self.matcher, self.frame.need()) {
             (Some(matcher), _) => matcher.mask(),
-            (None, Need::Tokens(allowed)) => only(&allowed, self.words),
+            (None, Need::Tokens(allowed)) => compat::guide::only(&allowed, self.words),
             (None, _) => Vec::new(),
         }
     }
@@ -145,15 +145,6 @@ impl Hold for Framed {
     fn ended(&self) -> bool {
         self.frame.need() == Need::Nothing
     }
-}
-
-/// A packed bitmask of `words` words that allows `ids` alone.
-fn only(ids: &[u32], words: usize) -> Vec<u32> {
-    let mut mask = vec![0; words];
-    for &id in ids {
-        mask[id as usize / 32] |= 1 << (id % 32);
-    }
-    mask
 }
 
 /// The grammar a request holds the output to, live.
@@ -331,6 +322,6 @@ mod tests {
 
     #[test]
     fn a_mask_of_tokens_allows_them_alone() {
-        assert_eq!(only(&[1, 33, 34], 2), [2, 6]);
+        assert_eq!(compat::guide::only(&[1, 33, 34], 2), [2, 6]);
     }
 }

@@ -281,6 +281,8 @@ pub struct KvStore {
     owners: HashMap<ProcessId, Vec<u64>>,
     /// Not on a model with recurrent state, whose KV alone resumes nothing.
     keeps: bool,
+    /// [`crate::policy::share::prefix_caching`], as the store was made.
+    prefix_caching: bool,
     /// The readers outside the fleet, and who is told as one ends.
     readers: usize,
     reader_signal: Option<super::slots::RoomSignal>,
@@ -506,6 +508,7 @@ impl KvStore {
             splits: HashSet::new(),
             owners: HashMap::new(),
             keeps: false,
+            prefix_caching: crate::policy::share::prefix_caching(),
             readers: 0,
             reader_signal: None,
             kept: 0,
@@ -573,13 +576,17 @@ impl KvStore {
 
     /// `ws` shares as `ask` says (`working-set.share`): asked before it
     /// keys anything, since its keys chain from its domain. Asking what it
-    /// shares as already is no change.
+    /// shares as already is no change. Where the deployment caches no
+    /// prefixes the set shares nothing, but for a peer whose pass it runs.
     pub fn share(
         &mut self,
         ws: WorkingSetId,
         ask: crate::policy::share::ShareAs,
     ) -> Result<(), String> {
         use crate::policy::share::{ShareAs, ShareScope};
+        if !self.prefix_caching && matches!(ask, ShareAs::Scope(..)) {
+            return Ok(());
+        }
         let domain = crate::policy::share::domain_now(&self.domain, &ask);
         let unkeyed = self.unkeyed(ws).map_err(|error| error.to_string())?;
         let Some(entry) = self.scopes.get_mut(&ws) else {

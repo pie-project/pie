@@ -25,6 +25,10 @@ pub struct Sink<'a> {
     /// Launches left before the borrowed frame commits its head and goes on
     /// in a fresh buffer; zero never.
     flush_in: std::cell::Cell<u32>,
+    /// Whether all the launches so far read and write is mapped: the head
+    /// is held until it is.
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    mapped: Option<&'a dyn Fn() -> bool>,
     /// The tensor-parallel group a live frame's exchanges split through.
     #[cfg(target_vendor = "apple")]
     tp: Option<&'a crate::tp::TpGroup>,
@@ -51,6 +55,7 @@ impl<'a> Sink<'a> {
             #[cfg(target_vendor = "apple")]
             dry: false,
             flush_in: std::cell::Cell::new(0),
+            mapped: None,
             #[cfg(target_vendor = "apple")]
             tp: None,
             groups: std::cell::Cell::new(0),
@@ -206,8 +211,11 @@ impl Encode for Sink<'_> {
             // The head waits on for the memory mapped for the fire, its
             // backing landing behind the encode: committed now it would
             // hold the encode until it lands, which the launches encoded
-            // meanwhile hide (the GPU could not start before it either).
-            if left > 1 || (left == 1 && self.frame.settled()) {
+            // meanwhile hide (the GPU could not start before it either). And
+            // for what the fire maps once it is encoded: a write to memory
+            // not mapped yet is lost, silently.
+            let ready = || self.frame.settled() && self.mapped.is_none_or(|mapped| mapped());
+            if left > 1 || (left == 1 && ready()) {
                 self.flush_in.set(left - 1);
                 if left == 1 {
                     self.frame
@@ -340,11 +348,13 @@ impl Encode for Sink<'_> {
 }
 
 impl<'a> Sink<'a> {
-    /// Commits the borrowed frame's head once `launches` are encoded, so the
-    /// device starts on them while the rest of the fire is still encoding.
+    /// Commits the borrowed frame's head once `launches` are encoded and
+    /// `mapped` answers for them, so the device starts on them while the
+    /// rest of the fire is still encoding.
     #[must_use]
-    pub fn flushing_after(self, launches: u32) -> Self {
+    pub fn flushing_after(mut self, launches: u32, mapped: &'a dyn Fn() -> bool) -> Self {
         self.flush_in.set(launches);
+        self.mapped = Some(mapped);
         self
     }
 

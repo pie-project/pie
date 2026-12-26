@@ -420,12 +420,19 @@ pub fn fire(
 
     match arm {
         Arm::Nax(split) | Arm::NaxF16(split) => {
-            // The heads a threadgroup's four simdgroups hold together.
-            let heads = (1..=4 / split)
-                .rev()
-                .find(|n| s.q_heads.is_multiple_of(*n))
-                .unwrap_or(1);
-            let lanes = s.q_heads.checked_mul(32 * split).ok_or_else(|| {
+            // A threadgroup's four simdgroups: one head's rows, or the shares
+            // of as many heads as they hold.
+            let (heads, tiles) = if split == 1 {
+                (1, 4)
+            } else {
+                let heads = (1..=4 / split)
+                    .rev()
+                    .find(|n| s.q_heads.is_multiple_of(*n))
+                    .unwrap_or(1);
+                (heads, 1)
+            };
+            let threads = 32 * split * heads * tiles;
+            let across = (s.q_heads / heads).checked_mul(threads).ok_or_else(|| {
                 refuse(
                     OP,
                     format!("the grid will not launch: {} query heads", s.q_heads),
@@ -434,8 +441,8 @@ pub fn fire(
             let rows = i32::try_from(s.rows).expect("a checked row count");
             ctx.fire(
                 kernel.apply(Grid::of(
-                    [lanes, s.rows.div_ceil(NAX_ROWS), 1],
-                    [32 * split * heads, 1, 1],
+                    [across, s.rows.div_ceil(NAX_ROWS * tiles), 1],
+                    [threads, 1, 1],
                 )),
                 &[
                     q.arg(),

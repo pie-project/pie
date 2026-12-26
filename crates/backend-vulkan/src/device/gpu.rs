@@ -171,6 +171,10 @@ impl backend_gpu::backend::Frame<Api> for Frame {
         Frame::flush(self)
     }
 
+    fn note_stage(&self, what: u64) {
+        self.bake(&what);
+    }
+
     fn flush_settled(&self) -> Result<()> {
         Frame::flush_settled(self)
     }

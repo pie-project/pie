@@ -488,6 +488,8 @@ pub struct Shell {
     /// Shared staging a host-bridged collective (cross-host TP over `comm`)
     /// blits a private arena operand through.
     comm_coll_staging: std::cell::RefCell<Option<Buffer>>,
+    /// The shared staging held fills' ids go through (`Run::fill_staged`).
+    fill_staging: std::cell::RefCell<Option<Buffer>>,
     /// Host-bridged collectives run since last taken (each a host round
     /// trip: the device drained, the operand reduced over `comm`), and the
     /// fires that ran one, for the live tallies.
@@ -2605,7 +2607,7 @@ impl PreparedLoad<'_> {
             .filter(|cache| cache.ringed() || preseat.is_none())
             .flat_map(|cache| cache.shape.planes.iter().map(|plane| plane.param))
             .collect();
-        weights.check_filed(&streamed)?;
+        let first_reads = weights.check_filed(&streamed)?;
         if held {
             match preseat {
                 Some(plan) => {
@@ -2627,6 +2629,9 @@ impl PreparedLoad<'_> {
                 ),
             }
         }
+        // What was seated above is checked whole; every later fill checks the
+        // blocks it is the first to read.
+        pools.check_fills(first_reads);
         Shell::hold_weight_hosts(&device, &handles, &mut weights, &mut pools)?;
         let rs_buffers = rs_at.zip(layout.rs).map(|(at, slots)| {
             crate::rs::Buffers::in_pool(
@@ -2778,6 +2783,7 @@ impl PreparedLoad<'_> {
             comm_recv_staging: std::cell::RefCell::new(None),
             comm_send_staging: std::cell::RefCell::new(None),
             comm_coll_staging: std::cell::RefCell::new(None),
+            fill_staging: std::cell::RefCell::new(None),
             host_bridged: std::cell::Cell::new((0, 0)),
             weights_read: std::cell::Cell::new(0),
             pre_resolved_prologues: false,
@@ -4147,6 +4153,15 @@ impl engine::frame::Shell for Shell {
         crate::encode::reset_kernel_profile();
         // What the fire touches of the carve is mapped before it runs.
         self.pools.touch(&prepared.touched)?;
+        // A fire that commits its work in parts as it is encoded (the host
+        // reads or fills between them, or each kernel is timed) can't map
+        // its rs scratch after: all of it is mapped here.
+        let parts = self.pools.rings() || self.host_comm.is_some();
+        #[cfg(target_vendor = "apple")]
+        let parts = parts || self.tp.is_some() || crate::encode::profiling();
+        if let Some(seat) = prepared.bindings.rs.as_ref().filter(|_| parts) {
+            self.pools.touch(&seat.laid())?;
+        }
         let walked = self.walk_once(&prepared)?;
         // What its kernels were handed of the rs scratch, mapped before the
         // frame is committed: the slots the fire's path binds, at its rows.

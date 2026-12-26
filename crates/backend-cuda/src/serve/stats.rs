@@ -361,19 +361,10 @@ impl Shell {
         // its scratch is always compact), are at most that many.
         if let Some(buffers) = &self.buffers {
             let row = buffers.ext_row_bytes();
-            let rows = u64::from(crate::store::rs::Buffers::rows_ext(max_tokens));
             facts.act_replay = facts
                 .act_chunks
                 .iter()
-                .map(|&(tokens, _)| engine::RungReplay {
-                    own_max: Some(tokens),
-                    carried_max: Some(max_tokens),
-                    scratch: engine::ScratchBytes {
-                        slot_bytes: vec![row],
-                        room_bytes: rows.saturating_mul(row),
-                        ..engine::ScratchBytes::default()
-                    },
-                })
+                .map(|&(tokens, _)| crate::store::rs::rung_replay(row, tokens, max_tokens))
                 .collect();
             facts.rs_compact = true;
             facts.rs_scratch_per_fire = false;

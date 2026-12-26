@@ -48,7 +48,8 @@ async fn serve(
   for a one-step restorer, a super-resolution model, its one picture drawn
   larger, at a `size` of the picture's sides times a factor the model
   states, its prompt not read),
-  `/v1/audio/generations` for one whose latent decodes to audio, and
+  `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
+  where it sings them), and
   `/v1/videos/generations` for one whose latent is a clip
 - `florence`: Florence-2 tasks over the chat API
 - `seq2seq`: a text encoder-decoder (T5, BART) over the chat and completions APIs
@@ -151,6 +152,7 @@ template of its own.
 
 | Model | | |
 |---|---|---|
+| `ace_music(size=v1_flash)` | `driver = "latent.wasm"` (at `/v1/audio/generations`) | `prompt` is the style and `lyrics` the words, with `[Verse]` tags; none, or tags alone, make an instrumental; `seconds` at most 600, or none for the length the song's own plan gives it, and a sequence holds the whole song (`max_context = 20480` for the longest); `decoder_dtype=f16` is the release's own decoder (CUDA), nearer its sound than the bf16 every backend runs; no score, cover or voice is read. [ACE Music Community License](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE): offering it to others as a music service, or past 500,000 USD of revenue a year, takes a licence of its makers, a product shows "ACE Music" with a link to `https://acemusic.ai`, and its songs train no other model |
 | `bart` | `driver = "seq2seq.wasm"` | |
 | `bert(size=all_minilm_l6_v2)` | `driver = "embed.wasm"` | |
 | `bert(size=all_mpnet_base_v2)` | `driver = "embed.wasm"` | Serves 512 tokens; its library cuts a text at 384, past which its makers did not train it. |
@@ -161,6 +163,7 @@ template of its own.
 | `deepseek3(size=r1)` | `driver = "deepseek.wasm"` | |
 | `deepseek3(size=v3)` | `driver = "deepseek.wasm"` | |
 | `deepseek3(size=v3p2)` | `driver = "deepseek.wasm"` | |
+| `deepseek4(size=intellect4)` | `driver = "intellect.wasm"` | |
 | `deepseek4(size=v4p1_flash)` | `driver = "deepseek.wasm"` | |
 | `deepseek4(size=v4_flash)` | `driver = "deepseek.wasm"` | |
 | `deepseek4(size=v4_pro)` | `driver = "deepseek.wasm"` | |
@@ -206,10 +209,13 @@ template of its own.
 | `granite_docling` | `driver = "turns.wasm"` | |
 | `haru` | `driver = "realtime.wasm"` (`/v1/realtime`) | import `higurashi-ai/Haru-4B`; `voice` is a clip of the route's `references` |
 | `hunyuan4(size=preview)` | `driver = "hunyuan.wasm"` | |
+| `hunyuan4(size=v4p1_flash)` | `driver = "hunyuan.wasm"` | |
+| `hunyuan_video(size=13b)` | `driver = "latent.wasm"` (at `/v1/videos/generations`) | |
 | `infix` | `driver = "turns.wasm"` | |
 | `inkling` | `driver = "inkling.wasm"` | |
 | `inkling2` | `driver = "inkling.wasm"` | |
 | `inkling2(size=neutrino2)` | `driver = "inkling.wasm"` | |
+| `inkling2(size=small)` | `driver = "inkling.wasm"` | |
 | `kimi_k3(size=2p8t)` | `driver = "kimi.wasm"` | |
 | `kimi_k3(size=k3p1_pro)` | `driver = "kimi.wasm"` | |
 | `kokoro` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `input` is phonemes: IPA as the release's G2P (misaki) writes them |
@@ -231,6 +237,8 @@ template of its own.
 | `llama3(size=3_70b)` | `driver = "llama.wasm"` | |
 | `llama3(size=3_8b)` | `driver = "llama.wasm"` | |
 | `llama3(size=3b)` | `driver = "llama.wasm"` | |
+| `llama3(size=r1_distill_70b)` | `driver = "deepseek.wasm"` | |
+| `llama3(size=r1_distill_8b)` | `driver = "deepseek.wasm"` | |
 | `llama4` | `driver = "llama.wasm"` | |
 | `ltx2(size=2p5)` | `driver = "latent.wasm"` (at `/v1/videos/generations`) | its distilled DiT, on its eight sigmas, unguided; an `mp4` carries the clip's sound, 48 kHz stereo |
 | `mimo2(layers=6,size=flash)` | `driver = "mimo.wasm"` | |
@@ -262,11 +270,14 @@ template of its own.
 | `nomic_embed(size=gte_multilingual_base)` | `driver = "embed.wasm"` | |
 | `nomic_embed(size=snowflake_arctic_embed_l_v2p0)` | `driver = "embed.wasm"` | |
 | `nomic_embed(size=text_v1p5)` | `driver = "embed.wasm"` | |
+| `omnivoice` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `voice` is `auto`, `female`, `male`, `british_female`, `american_male` or `whisper`; no voice is cloned from a clip. Its weights are CC-BY-NC, its codec under the [Boson Higgs Audio 2 license](https://huggingface.co/k2-fsa/OmniVoice/blob/main/audio_tokenizer/LICENSE): check their terms before serving |
 | `p_image(size=oss)` | `driver = "latent.wasm"` | |
 | `paddleocr_vl` | `driver = "turns.wasm"` | |
 | `phi2` | `driver = "turns.wasm"` | |
 | `phi4(size=14b)` | `driver = "turns.wasm"` | |
+| `phi4(size=14b_reasoning)` | `driver = "turns.wasm"` | |
 | `phi4(size=mini_3p8b)` | `driver = "turns.wasm"` | |
+| `phi4(size=mini_reasoning)` | `driver = "turns.wasm"` | |
 | `qwen25(size=0p5b)` | `driver = "chatml.wasm"` | |
 | `qwen25(size=14b)` | `driver = "chatml.wasm"` | |
 | `qwen25(size=1p5b)` | `driver = "chatml.wasm"` | |
@@ -274,7 +285,11 @@ template of its own.
 | `qwen25(size=3b)` | `driver = "chatml.wasm"` | |
 | `qwen25(size=72b)` | `driver = "chatml.wasm"` | |
 | `qwen25(size=7b)` | `driver = "chatml.wasm"` | |
+| `qwen25(size=qwq_32b)` | `driver = "chatml.wasm"` | |
+| `qwen25(size=r1_distill_14b)` | `driver = "deepseek.wasm"` | |
 | `qwen25(size=r1_distill_1p5b)` | `driver = "deepseek.wasm"` | |
+| `qwen25(size=r1_distill_32b)` | `driver = "deepseek.wasm"` | |
+| `qwen25(size=r1_distill_7b)` | `driver = "deepseek.wasm"` | |
 | `qwen25_vl` | `driver = "chatml.wasm"` | |
 | `qwen3(size=0p6b)` | `driver = "chatml.wasm"` | |
 | `qwen3(size=14b)` | `driver = "chatml.wasm"` | |
@@ -284,6 +299,7 @@ template of its own.
 | `qwen3(size=4b_2507)` | `driver = "chatml.wasm"` | |
 | `qwen3(size=4b_2507_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen3(size=8b)` | `driver = "chatml.wasm"` | |
+| `qwen3(size=r1_0528_8b)` | `driver = "deepseek.wasm"` | |
 | `qwen35` | `driver = "chatml.wasm"` | |
 | `qwen35(size=d4b)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=3p8_27b)` | `driver = "chatml.wasm"` | |
@@ -307,6 +323,12 @@ template of its own.
 | `qwen3_moe(size=coder_30b_a3b)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=coder_480b_a35b)` | `driver = "chatml.wasm"` | |
 | `qwen3_vl` | `driver = "chatml.wasm"` | |
+| `qwen3_vl(size=235b_a22b_thinking)` | `driver = "chatml.wasm"` | |
+| `qwen3_vl(size=2b_thinking)` | `driver = "chatml.wasm"` | |
+| `qwen3_vl(size=30b_a3b_thinking)` | `driver = "chatml.wasm"` | |
+| `qwen3_vl(size=32b_thinking)` | `driver = "chatml.wasm"` | |
+| `qwen3_vl(size=4b_thinking)` | `driver = "chatml.wasm"` | |
+| `qwen3_vl(size=8b_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen4(size=35b_a3b)` | `driver = "qwen4.wasm"` | |
 | `qwen4(size=3p8_flash_next)` | `driver = "chatml.wasm"` | |
 | `qwen_image(size=2p1)` | `driver = "latent.wasm"` | |

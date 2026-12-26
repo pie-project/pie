@@ -8,6 +8,7 @@
 
 load("../models/glm5_next.poem", "config")
 load("./lib/codec.poem", "bank", "cuts_layers", "layer_after", "dequantized", "flattened", "kept", "land", "product", "read_expr", "read_tensor", "read_weight", "squeezed", "notes_leaf", "told")
+load("./lib/rope.poem", "computes")
 
 # Reading a checkpoint: each weight from its tensor, as the release keeps it
 # (`hf`, its FP8 dequantized where the deployment holds another dtype) or
@@ -228,16 +229,19 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = computes(c.theta, c.norm_eps)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: released(),
             extra = lambda b, s: read(b, s, c, reader(True), cuts_layers(m)),
         ),
         checkpoint(
             "mlx",
             told = told,
+            states = states,
             # Its streams' mix is its own: every multimodal release under
             # `model.language_model.` holds the table.
             recognizes = lambda ckpt: has("model.language_model.layers.0.hc_attn_base") and not released(),

@@ -34,7 +34,8 @@ pub fn thinks(req: &ChatRequest, t: &Template) -> bool {
     match req.thinking {
         Thinking::ModelDefault => t.variant.think_default,
         Thinking::Enabled => true,
-        Thinking::Disabled => false,
+        // Refused by name where asked for ([`build`]).
+        Thinking::Disabled => t.variant.always_thinks,
     }
 }
 
@@ -114,7 +115,7 @@ fn write<P>(
         {
             return Err("this model's template writes no tools, calls or results".into());
         }
-        if t.variant.always_thinks && !thinks(req, t) {
+        if t.variant.always_thinks && req.asks_not_to_think() {
             return Err("Disabling thinking is not supported.".into());
         }
         // The template opens on one system turn: the first system message
@@ -298,6 +299,25 @@ mod tests {
         }
     }
 
+    /// QwQ's template drops every past turn's reasoning, the current tool
+    /// loop's too, where Qwen 3's Thinkings replay that one; and its tools
+    /// open on an empty system text's blank line.
+    #[test]
+    fn a_template_that_replays_no_loop_drops_its_reasoning() {
+        let mut call = Message::text(Role::Assistant, "Look.");
+        call.reasoning = "hm".into();
+        let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi"), call]);
+        let written = |format, req: &ChatRequest| build(req, &of(format)).unwrap().tokens;
+        let blocks = |tokens: &[u32]| tokens.iter().filter(|t| **t == 1003).count();
+        assert_eq!(blocks(&written("qwen3_thinking", &req)), 2);
+        assert_eq!(blocks(&written("qwq", &req)), 1);
+        req.messages.truncate(1);
+        assert_eq!(written("qwq", &req), written("qwen3_thinking", &req));
+        req.tools = vec!["{}".into()];
+        let [ours, plain] = ["qwq", "qwen3_thinking"].map(|format| written(format, &req));
+        assert_eq!(ours.len(), plain.len() + 2);
+    }
+
     #[test]
     fn a_template_that_always_thinks_refuses_a_request_not_to() {
         let t = of("qwen38_max");
@@ -305,6 +325,28 @@ mod tests {
         assert!(build(&req, &t).is_ok());
         req.thinking = Thinking::Disabled;
         assert!(build(&req, &t).is_err());
+    }
+
+    /// Messages that say nothing of thinking are answered without by a model
+    /// that can, and by one that always thinks as it always does.
+    #[test]
+    fn a_messages_request_silent_on_thinking_has_it_only_where_the_model_always_thinks() {
+        let written = |format: &str, thinking: serde_json::Value| {
+            let body = serde_json::json!({"model": "m", "max_tokens": 8, "thinking": thinking,
+                "messages": [{"role": "user", "content": "hi"}]});
+            let body = serde_json::json!({ "body": body }).to_string();
+            let body = crate::Incoming::parse(&body).unwrap();
+            let req = crate::parse_chat_as(&crate::ChatProtocol::Anthropic, &body).unwrap();
+            build(&req, &of(format)).map(|prompt| prompt.thinking)
+        };
+        let (silent, off) = (
+            serde_json::Value::Null,
+            serde_json::json!({"type": "disabled"}),
+        );
+        assert_eq!(written("qwen35", silent.clone()), Ok(false));
+        assert_eq!(written("qwen35", off.clone()), Ok(false));
+        assert_eq!(written("qwen38_max", silent), Ok(true));
+        assert!(written("qwen38_max", off).is_err());
     }
 
     /// Qwen 3.5's template but for `args`, over the bytes of a text.

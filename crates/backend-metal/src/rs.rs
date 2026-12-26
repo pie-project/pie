@@ -400,14 +400,15 @@ impl Layout {
                         }
                     }
                     region(&mut layout, cache, "scan", *y)?;
-                    layout.work_elems = layout
-                        .work_elems
-                        .max(u64::from(*v_heads) * u64::from(*v_dim) * u64::from(*k_dim));
-                    layout.read_work(if *householder > 1 {
-                        crate::kernels_metal::ssm::recurrence_work_lane_groups(*v_heads)
-                    } else {
-                        crate::kernels_metal::ssm::gdn_work_lane_groups(*v_heads, *k_dim, *v_dim)
-                    });
+                    // The product holds its state in registers.
+                    if *householder == 1 {
+                        layout.work_elems = layout
+                            .work_elems
+                            .max(u64::from(*v_heads) * u64::from(*v_dim) * u64::from(*k_dim));
+                        layout.read_work(crate::kernels_metal::ssm::gdn_work_lane_groups(
+                            *v_heads, *k_dim, *v_dim,
+                        ));
+                    }
                 }
                 Operation::Ssm(Ssm::Kda {
                     f,
@@ -1059,6 +1060,14 @@ impl Seat {
         crate::arena::merged(self.taken.borrow().clone())
     }
 
+    /// All the rs scratch the fire's rows lay, as [`Seat::touched`] gives it:
+    /// what a fire maps that commits its work part by part as it is encoded.
+    #[must_use]
+    pub fn laid(&self) -> Vec<(u64, u64)> {
+        let rows = self.ext_in.iter().chain(&self.ext_out);
+        crate::arena::merged(rows.chain([&self.work]).map(|&(_, range)| range).collect())
+    }
+
     /// The buffer of the plane `value` is read into, as a verify arm reads
     /// it through the page table; `None` without a page table or a plane.
     pub fn paged(
@@ -1066,8 +1075,16 @@ impl Seat {
         handles: &Handles,
         value: ValueId,
     ) -> Option<crate::kernels_metal::ssm::Paged> {
+        self.paged_plane(handles, *self.layout.in_of.get(&value.0)?)
+    }
+
+    /// [`Seat::paged`] of plane `plane`.
+    pub fn paged_plane(
+        &self,
+        handles: &Handles,
+        plane: usize,
+    ) -> Option<crate::kernels_metal::ssm::Paged> {
         let pages = self.pages?;
-        let plane = *self.layout.in_of.get(&value.0)?;
         let at = self.plane_at[plane];
         let view = handles
             .cut(*self.pool.first()?, at, self.first_bytes.checked_sub(at)?)

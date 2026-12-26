@@ -440,7 +440,8 @@ pub fn export_reporting(
 }
 
 /// [`export_reporting`] of `rates` (a home's measured entries, merged over
-/// what of a committed profile still holds: [`merge_committed`]).
+/// what of a committed profile still holds: [`merge_committed`]), each curve
+/// without its points timed once.
 pub fn export_rates(
     registry: &Registry,
     device: &str,
@@ -448,6 +449,9 @@ pub fn export_rates(
     origin: &str,
 ) -> Result<(String, Vec<String>), String> {
     let mut rates = rates.ordered();
+    for curve in rates.kernel_curves.iter_mut().flatten() {
+        curve.drop_timed_once();
+    }
     let report = settles_carried(&mut rates);
     if rates == crate::rates::Rates::default() {
         return Err(format!("{origin}: stores no measurement of `{device}`"));

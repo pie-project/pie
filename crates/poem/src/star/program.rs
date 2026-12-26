@@ -1470,7 +1470,8 @@ impl Program {
             traced.facts.image_block = image.as_ref().map(|image| image.block);
             traced.facts.split_picture_rows = image.as_ref().is_some_and(|image| image.split_rows);
             traced.facts.picture_rows = image.as_ref().and_then(Image::largest_span);
-            traced.facts.fire_rows = crate::meta::fire_rows(&self.meta());
+            traced.facts.fire_rows =
+                crate::meta::fire_rows(&self.meta()).max(whole_row_inputs(&traced));
             traced.facts.picture_ceilings = traced.values.iter().any(|decl| {
                 matches!(
                     decl.def,
@@ -1514,25 +1515,35 @@ impl Program {
 
     /// The canonical artifact `src` (as [`Program::import_canonical`] reads
     /// a release to) loaded on `platform` by `tp` ranks: each weight read by
-    /// its own name, then laid out as `lowering` lays the deployment's
-    /// weights (joined, tiled, and cut to each rank's share).
+    /// its own name, or out of the one it is stored joined in (`stored`,
+    /// [`Program::import_canonical`]'s), then laid out as `lowering` lays the
+    /// deployment's weights (joined, tiled, and cut to each rank's share).
     pub fn import_own(
         &self,
         src: &ztensor::Source,
         platform: Platform,
         knobs: &Knobs,
         lowering: &crate::Lowering,
+        stored: &[crate::Join],
         tp: u32,
     ) -> Result<ModelContract, crate::import::Error> {
-        self.import_reading(src, Some(platform), knobs, lowering, None, Some(tp))
+        self.import_reading(
+            src,
+            Some(platform),
+            knobs,
+            lowering,
+            None,
+            Some((tp, stored)),
+        )
     }
 
     /// Each weight the program declares under `knobs`, served as they state,
-    /// by its canonical name at its declared dtype: what a canonical artifact
-    /// stores of it.
+    /// by its canonical name at its declared dtype, those `stored` joins as
+    /// the one weight they make: what a canonical artifact stores of it.
     pub fn declared_weights(
         &self,
         knobs: &Knobs,
+        stored: &[crate::Join],
     ) -> Result<Vec<crate::Weight>, crate::import::Error> {
         struct Declaring;
         impl Drop for Declaring {
@@ -1553,7 +1564,7 @@ impl Program {
             knobs,
             &crate::Lowering::default(),
             None,
-            Some(1),
+            Some((1, stored)),
         )?;
         Ok(crate::star::formats::DECLARING
             .with(|d| d.borrow_mut().take())
@@ -1562,15 +1573,16 @@ impl Program {
 
     /// The release `src` read onto the program under `knobs`, each weight by
     /// its canonical name (the path of its field in the state) at the dtype
-    /// the program declares it: placed for no platform, joined, cut and tiled
-    /// nowhere, what a platform's lowering then lays out. Read by the
-    /// importer at `importer`, else by the entry's own ([`Program::importer`]),
+    /// the program declares it, those `lowering` joins made one: placed for no
+    /// platform, cut nowhere, what a load's own lowering then lays out. Read
+    /// by the importer at `importer`, else by the entry's own ([`Program::importer`]),
     /// else by the model's own `checkpoints(b, s)`.
     pub fn import_canonical(
         &self,
         src: &ztensor::Source,
         knobs: &Knobs,
         importer: Option<&std::path::Path>,
+        lowering: &crate::Lowering,
     ) -> Result<ModelContract, crate::import::Error> {
         let importer = match importer {
             Some(file) => Some(imported_by(file, &self.source).map_err(|e| {
@@ -1581,14 +1593,7 @@ impl Program {
             })?),
             None => self.importer.clone(),
         };
-        self.import_reading(
-            src,
-            None,
-            knobs,
-            &crate::Lowering::default(),
-            importer,
-            None,
-        )
+        self.import_reading(src, None, knobs, lowering, importer, None)
     }
 
     /// Whether anything reads a release onto this program: an importer, or its
@@ -1632,7 +1637,7 @@ impl Program {
         knobs: &Knobs,
         lowering: &crate::Lowering,
         importer: Option<OwnedFrozenValue>,
-        own: Option<u32>,
+        own: Option<(u32, &[crate::Join])>,
     ) -> Result<ModelContract, crate::import::Error> {
         use crate::star::formats;
         let illegible = |detail: String| crate::import::Error::Illegible {
@@ -1727,7 +1732,9 @@ impl Program {
             let tiled = formats::TILED.with(|t| t.borrow().clone());
             let build = |reads: Vec<formats::Read>| -> Result<ModelContract, crate::import::Error> {
                 let mut built = match platform {
-                    Some(platform) => crate::import::Builder::new(src, own.unwrap_or(1), platform),
+                    Some(platform) => {
+                        crate::import::Builder::new(src, own.map_or(1, |(tp, _)| tp), platform)
+                    }
                     None => crate::import::Builder::canonical(src),
                 }
                 .tiling(&tiled);
@@ -1744,15 +1751,18 @@ impl Program {
                 Some(name) => crate::import::Error::Missing(name),
                 None => illegible(format!("{e}")),
             };
-            if own.is_some() {
+            if let Some((tp, stored)) = own {
                 let mut reads = Vec::new();
                 formats::own_reads(named, &mut reads);
                 let declaring = formats::DECLARING.with(|d| d.borrow().is_some());
+                let joins = if declaring { stored } else { &lowering.joins };
+                let mut reads =
+                    formats::joined_reads(reads, stored, joins, tp).map_err(illegible)?;
                 if declaring {
                     let weights = reads
                         .into_iter()
                         .filter_map(|read| match read {
-                            formats::Read::Own(w) => Some(w),
+                            formats::Read::Own(w, _) => Some(w),
                             _ => None,
                         })
                         .collect();
@@ -1767,10 +1777,23 @@ impl Program {
                 // A weight whose values the program states is pushed from
                 // them (above), not read again as stored.
                 reads.retain(|read| match read {
-                    formats::Read::Own(w) => !stated.iter().any(|t| t.name == w.name),
+                    formats::Read::Own(w, _) => !stated.iter().any(|t| t.name == w.name),
                     _ => true,
                 });
-                return build(reads);
+                // The program states each weight whole; a rank reads its share.
+                let reads = (reads.into_iter())
+                    .map(|read| match read {
+                        formats::Read::Own(w, within) => {
+                            crate::import::share_of(w, tp).map(|w| formats::Read::Own(w, within))
+                        }
+                        read => Ok(read),
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(illegible)?;
+                return build(reads).map_err(|e| match e {
+                    crate::import::Error::Missing(name) => crate::import::Error::Unimported(name),
+                    e => e,
+                });
             }
             formats::READS.with(|r| r.borrow_mut().clear());
             formats::YIELDED.with(|y| y.borrow_mut().clear());
@@ -2947,7 +2970,7 @@ fn layouts_of<'v>(
             | Read::Scaled(w, leg, _) => (w, vec![leg]),
             Read::Concat(w, legs) | Read::ConcatPadded(w, legs) => (w, legs.iter().collect()),
             Read::Stack(w, rows) => (w, rows.iter().flatten().collect()),
-            Read::Expr(..) | Read::Own(_) | Read::Push(_) | Read::Extend(_) => continue,
+            Read::Expr(..) | Read::Own(..) | Read::Push(_) | Read::Extend(_) => continue,
         };
         for leg in legs {
             // A leg the checkpoint holds under no name of its own (AWQ's
@@ -4154,4 +4177,30 @@ fn affine_group(dtype: Dtype) -> Option<u64> {
         Dtype::U2g128 => Some(128),
         _ => None,
     }
+}
+
+/// The rows of the widest row input a lane reads whole, where the program
+/// bounds one (`rows = most(n)`, `n` times its stated `lanes`): a float lane
+/// reads such an input out in one fire, which no guest cuts (Whisper's
+/// encoder over its 1500 rows), so a fire top must hold it.
+fn whole_row_inputs(trace: &poem_ir::Trace) -> Option<u32> {
+    trace
+        .values
+        .iter()
+        .filter_map(|decl| match decl.def {
+            poem_ir::Def::Input(poem_ir::RuntimeInput::Guest {
+                id,
+                axis: poem_ir::InputAxis::Row,
+                ..
+            }) => {
+                let input = trace.inputs.get(id as usize)?;
+                let rows = match input.rows? {
+                    poem_ir::RowCount::Exact(n) => n,
+                    rows => rows.most()?,
+                };
+                Some(rows.saturating_mul(input.lanes.unwrap_or(1).max(1)))
+            }
+            _ => None,
+        })
+        .max()
 }

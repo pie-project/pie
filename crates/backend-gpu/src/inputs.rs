@@ -8,6 +8,251 @@ use crate::error::{Fault, Result};
 use crate::store::TableSeat;
 use crate::store::kv::{Geometry, Paging};
 
+/// The most bytes a store's 32-bit word offsets address: every input lies
+/// at a word `u32` names and runs no further than the last one.
+pub const WORD_BYTES: u64 = u32::MAX as u64 * 4;
+
+/// The 32-bit word at byte `bytes` of a laid store: [`Laid::lay`] refuses
+/// a store past [`WORD_BYTES`], so every place in one names a word.
+fn word_of(bytes: u64) -> u32 {
+    u32::try_from(bytes / 4).expect("`Laid::lay` refuses a store past 32-bit words")
+}
+
+/// What bounds a voxel ceiling a load fits to memory: the least of one
+/// binding of the device (`binding`, which holds a fire's whole inputs
+/// store) and what the store's 32-bit word offsets address
+/// ([`WORD_BYTES`]), and which of the two it is.
+#[must_use]
+pub fn voxel_store_limit(binding: u64) -> (u64, &'static str) {
+    if binding < WORD_BYTES {
+        (binding, "one binding of the device")
+    } else {
+        (WORD_BYTES, "the inputs store's 32-bit word offsets")
+    }
+}
+
+/// The refusal of a voxel ceiling a load states (`rows`) whose payload
+/// (each of `inputs` inputs `rows` rows of `row_bytes`) is past
+/// [`voxel_store_limit`]: by name, with the bytes it asks and the limit.
+#[must_use]
+pub fn voxel_ceiling_refusal(
+    rows: u32,
+    row_bytes: u64,
+    inputs: u64,
+    binding: u64,
+) -> Option<Fault> {
+    let (limit, what) = voxel_store_limit(binding);
+    let asked = u64::from(rows) * row_bytes.max(1) * inputs.max(1);
+    (asked > limit).then(|| {
+        Fault::Residency(format!(
+            "the voxel ceiling this load states, {rows} rows of {} voxel input(s) of {row_bytes} \
+             bytes a row, stages {asked} bytes a fire, past {what}: {limit} bytes; state a \
+             ceiling of at most {} rows",
+            inputs.max(1),
+            limit / (row_bytes.max(1) * inputs.max(1))
+        ))
+    })
+}
+
+/// The ladder a [`VoxelSearch`] compiles at `rows`: the ladder as fitted
+/// (`fitted`) at those rows. Each try comes of the fitted one, not the try
+/// before: a ladder at one row clamps its clips to one, which a ladder made
+/// wider from it would keep, and its fires of more clips would be refused.
+#[must_use]
+pub fn voxel_try(
+    fitted: Option<&poem_compiler::VoxelLadder>,
+    rows: u32,
+) -> Option<poem_compiler::VoxelLadder> {
+    fitted.map(|ladder| ladder.clone().at(rows))
+}
+
+/// What a voxel ceiling fitted to memory is searched down for: its widest
+/// token rung feasible, else any rung.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoxelAim {
+    Widest,
+    Any,
+}
+
+/// A compile's reservations at some rows, as [`VoxelSearch::step`] reads
+/// them: the widest reservation (span, store or pool against one binding)
+/// of its widest token rung and of its least.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoxelMeasure {
+    pub rows: u32,
+    pub widest: u64,
+    pub least: u64,
+}
+
+impl VoxelMeasure {
+    fn of(&self, aim: VoxelAim) -> u64 {
+        match aim {
+            VoxelAim::Widest => self.widest,
+            VoxelAim::Any => self.least,
+        }
+    }
+}
+
+/// The search a voxel ceiling fitted to memory takes where no rung of it is
+/// feasible (its activation span, its inputs store or its pool past what one
+/// binding and the pool's segments hold). Each compile costs the model's
+/// plan again, so it first compiles at one row: where no rung is feasible
+/// even there, nothing serves and the load is refused at once; where the
+/// widest rung is not, it aims at the largest rows with any rung feasible,
+/// else at the largest whose widest rung is (no token rung lost). Between
+/// the rows known to serve and those known not to it steps where a
+/// reservation linear in its rows meets the binding, halving the bracket's
+/// ratio instead where that lands twice on one side, and stops within
+/// [`VoxelSearch::CLOSE`] of the largest. Each [`VoxelSearch::step`] reads
+/// how the rows last compiled fared and names the rows to compile at next,
+/// or none where it is done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoxelSearch {
+    state: Option<Bracket>,
+    done: bool,
+    compiles: u32,
+}
+
+/// The rows a [`VoxelSearch`] was fitted at, its aim, the most rows known
+/// to serve and the least known not to (each as measured), the end the
+/// last step moved (`true`: the low) and how many steps in a row moved it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bracket {
+    fitted: u32,
+    aim: VoxelAim,
+    lo: VoxelMeasure,
+    hi: VoxelMeasure,
+    moved: (bool, u8),
+}
+
+impl VoxelSearch {
+    /// How near the largest rows that serve a search stops: within this
+    /// part of them (1/32).
+    pub const CLOSE: u32 = 32;
+
+    /// The rows to compile at next, of `at` (the rows just compiled, with
+    /// their reservations): whether their widest rung is feasible and
+    /// whether any is, against `binding`. None where the search is not
+    /// entered (a rung feasible at the fitted rows) or is done: the rows it
+    /// ends at compiled last, the largest that serve, or (none serving even
+    /// at one row) one row, whose refusal names the limit.
+    pub fn step(
+        &mut self,
+        at: VoxelMeasure,
+        widest_ok: bool,
+        any_ok: bool,
+        binding: u64,
+    ) -> Option<u32> {
+        if self.done {
+            return None;
+        }
+        self.compiles += 1;
+        let Some(mut bracket) = self.state else {
+            if any_ok || at.rows <= 1 {
+                self.done = true;
+                return None;
+            }
+            // The fitted rows, measured; one row next.
+            self.state = Some(Bracket {
+                fitted: at.rows,
+                aim: VoxelAim::Widest,
+                lo: VoxelMeasure::default(),
+                hi: at,
+                moved: (false, 0),
+            });
+            return Some(1);
+        };
+        if bracket.lo.rows == 0 {
+            // One row, measured: nothing serves there, or the aim is set.
+            if !any_ok {
+                self.done = true;
+                return None;
+            }
+            if !widest_ok {
+                bracket.aim = VoxelAim::Any;
+            }
+            bracket.lo = at;
+        } else {
+            let serves = match bracket.aim {
+                VoxelAim::Widest => widest_ok,
+                VoxelAim::Any => any_ok,
+            };
+            if serves {
+                bracket.lo = at;
+            } else {
+                bracket.hi = at;
+            }
+            // (once stalled, it stays halving: a reservation that bends
+            // once bends again)
+            bracket.moved = match bracket.moved {
+                (_, streak) if streak >= 2 => (serves, streak),
+                (last, streak) if last == serves => (serves, streak.saturating_add(1)),
+                _ => (serves, 1),
+            };
+        }
+        self.state = Some(bracket);
+        let (lo, hi) = (bracket.lo, bracket.hi);
+        let near = lo.of(bracket.aim) >= binding - binding / u64::from(Self::CLOSE);
+        if hi.rows - lo.rows <= (hi.rows / Self::CLOSE).max(1) || near {
+            self.done = true;
+            return (lo.rows != at.rows).then_some(lo.rows);
+        }
+        Some(self.toward(binding))
+    }
+
+    fn toward(&self, binding: u64) -> u32 {
+        let b = self.state.expect("a bracket");
+        let (lo, hi) = (b.lo, b.hi);
+        let (lo_w, hi_w) = (lo.of(b.aim), hi.of(b.aim));
+        let target = u128::from(binding - binding / 64);
+        let geometric = || {
+            let mean = (f64::from(lo.rows.max(1)) * f64::from(hi.rows)).sqrt();
+            mean as u32
+        };
+        let at = if self.stalled() || hi_w <= lo_w {
+            geometric()
+        } else {
+            let per = u128::from(hi_w - lo_w) / u128::from(hi.rows - lo.rows).max(1);
+            let past = target.saturating_sub(u128::from(lo_w)) / per.max(1);
+            u32::try_from(u128::from(lo.rows) + past).unwrap_or(u32::MAX)
+        };
+        at.clamp(lo.rows + 1, hi.rows.saturating_sub(1).max(lo.rows + 1))
+    }
+
+    /// Whether the last two steps moved one end of the bracket: the
+    /// interpolation lands on one side, as where a reservation bends.
+    fn stalled(&self) -> bool {
+        self.state.is_some_and(|b| b.moved.1 >= 2)
+    }
+
+    /// The aim it is on.
+    #[must_use]
+    pub fn aim(&self) -> VoxelAim {
+        self.state.map_or(VoxelAim::Widest, |b| b.aim)
+    }
+
+    /// The rows it was fitted at, the aim it ended on, the rows it stopped
+    /// at (0 where none served) and the compiles it asked for, once done
+    /// and entered.
+    #[must_use]
+    pub fn ended(&self) -> Option<(u32, VoxelAim, u32, u32)> {
+        self.done
+            .then_some(self.state)
+            .flatten()
+            .map(|b| (b.fitted, b.aim, b.lo.rows, self.compiles))
+    }
+}
+
+/// `n` of `what` as the 32-bit count a kernel reads, or the fire refused
+/// by name with the count it asks and the most one holds.
+pub(crate) fn count(what: &'static str, n: u64) -> Result<u32> {
+    u32::try_from(n).map_err(|_| Fault::Ceiling {
+        what,
+        need: n,
+        have: u64::from(u32::MAX),
+    })
+}
+
 const ALIGN: u64 = 256;
 
 const AXES: u64 = 3;
@@ -352,6 +597,44 @@ pub struct BeamFacts {
     pub frames: u32,
 }
 
+/// A [`BeamRoom`] as [`Laid::lay`] lays it, each part's first word and
+/// words in u64 until the store is known to lie within 32-bit words.
+#[derive(Debug, Clone, Copy)]
+struct BeamWords {
+    parents: (u64, u64),
+    faults: (u64, u64),
+    commons: (u64, u64),
+    steps: (u64, u64),
+    lists: (u64, u64),
+    rs_lists: (u64, u64),
+    copies: (u64, u64),
+    rs_copies: (u64, u64),
+    planes: (u64, u64),
+    trans: (u64, u64),
+    rs_bases: (u64, u64),
+}
+
+impl BeamWords {
+    /// As the 32-bit words a beam's kernels read, of a store within them:
+    /// each part lies in the store, so its first word and its words do.
+    fn room(self) -> BeamRoom {
+        let at = |(word, words): (u64, u64)| (word_of(word * 4), word_of(words * 4));
+        BeamRoom {
+            parents: at(self.parents),
+            faults: at(self.faults),
+            commons: at(self.commons),
+            steps: at(self.steps),
+            lists: at(self.lists),
+            rs_lists: at(self.rs_lists),
+            copies: at(self.copies),
+            rs_copies: at(self.rs_copies),
+            planes: at(self.planes),
+            trans: at(self.trans),
+            rs_bases: at(self.rs_bases),
+        }
+    }
+}
+
 /// Where a fire's beam groups' parts lie in the store, each its first u32
 /// word (from the store's first byte) and the words laid for it: a fire's
 /// most, its lanes all beams of groups.
@@ -400,8 +683,13 @@ impl Laid {
     /// Lays a fire's inputs for fires of `budget`: where each lies in the
     /// store, and the store's bytes; no one input past `binding`, the most
     /// one reservation of the device binds.
+    ///
+    /// # Errors
+    ///
+    /// A store past what its 32-bit word offsets address ([`WORD_BYTES`]),
+    /// refused by name with its bytes: its kernels could not name a place
+    /// in it.
     #[allow(clippy::too_many_arguments)]
-    #[must_use]
     pub fn lay(
         budget: &Budget,
         paging: Paging,
@@ -420,7 +708,7 @@ impl Laid {
         rings: Option<u32>,
         binding: u64,
         beams: Option<BeamFacts>,
-    ) -> Laid {
+    ) -> Result<Laid> {
         let pieces = pieces.max(1);
         let rows = u64::from(budget.max_tokens);
         let lanes = u64::from(budget.max_lanes);
@@ -564,20 +852,15 @@ impl Laid {
                 let per_page = u64::from(paging.page_size).div_ceil(u64::from(tokens.max(1)));
                 lanes * (frames + 2) * (per_page + 1) + rows.div_ceil(u64::from(tokens.max(1)))
             });
-            let mut word = |words: u64| {
-                let at = take(words.max(1) * 4);
-                (
-                    u32::try_from(at / 4).unwrap_or(u32::MAX),
-                    u32::try_from(words).unwrap_or(u32::MAX),
-                )
-            };
+            // (each a first word and its words, as u64 until the store is
+            // known to lie within 32-bit words)
+            let mut word = |words: u64| (take(words.max(1) * 4) / 4, words);
             let parents = word(lanes);
             let both = word(2 * lanes);
-            let lanes32 = u32::try_from(lanes).unwrap_or(u32::MAX);
-            BeamRoom {
+            BeamWords {
                 parents,
-                faults: (both.0, lanes32),
-                commons: (both.0 + lanes32, lanes32),
+                faults: (both.0, lanes),
+                commons: (both.0 + lanes, lanes),
                 steps: word(lanes * u64::from(kb::STEP_WORDS)),
                 lists: word(lanes * tables * u64::from(kb::LIST_WORDS)),
                 rs_lists: word(if rs_page_tokens.is_some() {
@@ -605,8 +888,17 @@ impl Laid {
             (lanes_at, jobs_at, most, rings)
         });
         let total = at;
+        if total > WORD_BYTES {
+            return Err(Fault::Residency(format!(
+                "a fire's inputs for this load's budget ({} lanes, {} tokens) lay {total} \
+                 bytes, and their kernels name a place in them by a 32-bit word: at most \
+                 {WORD_BYTES} bytes",
+                budget.max_lanes, budget.max_tokens
+            )));
+        }
+        let beams = beams.map(BeamWords::room);
 
-        Laid {
+        Ok(Laid {
             ring,
             rooms,
             total,
@@ -639,7 +931,7 @@ impl Laid {
             voxels,
             capture,
             beams,
-        }
+        })
     }
 
     /// Where a fire's beam groups' parts lie, where the load lays them.
@@ -653,16 +945,18 @@ impl Laid {
     #[must_use]
     pub fn table_words(&self, table: usize) -> Option<(u32, u32, u32)> {
         let at = self.page_tables.get(table)?;
-        let word = |bytes: u64| u32::try_from(bytes / 4).unwrap_or(u32::MAX);
-        Some((word(at.indices), word(at.write_page), word(at.write_offset)))
+        Some((
+            word_of(at.indices),
+            word_of(at.write_page),
+            word_of(at.write_offset),
+        ))
     }
 
     /// Where the beam groups' folds' rs table lies: its first u32 word in
     /// the store.
     #[must_use]
     pub fn rs_folds_word(&self) -> Option<u32> {
-        self.rs_folds
-            .map(|((at, _), _)| u32::try_from(at / 4).unwrap_or(u32::MAX))
+        self.rs_folds.map(|((at, _), _)| word_of(at))
     }
 
     /// The ints the rs table and the folds' table each hold a fire.
@@ -677,8 +971,7 @@ impl Laid {
     /// Where the rs table lies: its first u32 word in the store.
     #[must_use]
     pub fn rs_carry_word(&self) -> Option<u32> {
-        self.rs_carry
-            .map(|(at, _)| u32::try_from(at / 4).unwrap_or(u32::MAX))
+        self.rs_carry.map(|(at, _)| word_of(at))
     }
 
     /// The store's bytes.
@@ -762,7 +1055,7 @@ impl<B: GpuApi> Inputs<B> {
                     kv: *kv,
                     bits: Tensor::new(
                         handles.bind(buffer, bits as u64, words * 4)?,
-                        u32::try_from(words * 4).unwrap_or(u32::MAX),
+                        count("mask bytes of a group", words * 4)?,
                         1,
                         Dtype::U8,
                     ),
@@ -770,7 +1063,7 @@ impl<B: GpuApi> Inputs<B> {
                         handles,
                         buffer,
                         indptr as u64,
-                        u32::try_from(mask.indptr.len()).unwrap_or(u32::MAX),
+                        count("mask offsets of a group", mask.indptr.len() as u64)?,
                         mask.indptr.len() as u64 * 4,
                     )?,
                 })
@@ -898,7 +1191,7 @@ impl<B: GpuApi> Inputs<B> {
                 handles,
                 &self.store,
                 at,
-                u32::try_from(fire.capture.len()).unwrap_or(u32::MAX),
+                count("captured score ints", fire.capture.len() as u64)?,
                 self.laid.room(at)?,
             )?)
         };
@@ -939,7 +1232,7 @@ impl<B: GpuApi> Inputs<B> {
                         handles,
                         &self.store,
                         jobs_at,
-                        u32::try_from(room / 4).unwrap_or(u32::MAX),
+                        count("ring job ints", room / 4)?,
                         room,
                     )?,
                     most,
@@ -993,7 +1286,7 @@ impl<B: GpuApi> Inputs<B> {
                     handles,
                     &self.store,
                     at,
-                    u32::try_from(ints).unwrap_or(u32::MAX),
+                    count("rs table ints", ints)?,
                     self.laid.room(at)?,
                 )?)
             }
@@ -1023,14 +1316,14 @@ impl<B: GpuApi> Inputs<B> {
                         handles,
                         &self.store,
                         table_at,
-                        u32::try_from(table_ints).unwrap_or(u32::MAX),
+                        count("rs fold table ints", table_ints)?,
                         self.laid.room(table_at)?,
                     )?,
                     i32s(
                         handles,
                         &self.store,
                         slots_at,
-                        u32::try_from(slots_ints).unwrap_or(u32::MAX),
+                        count("rs fold slot ints", slots_ints)?,
                         self.laid.room(slots_at)?,
                     )?,
                 ))
@@ -1135,10 +1428,12 @@ impl<B: GpuApi> Inputs<B> {
                 self.store.write(at.grids, bytes_of(staged.grids))?;
                 self.store.write(at.places, bytes_of(staged.places))?;
                 self.store.write(at.runs, bytes_of(staged.runs))?;
-                let rows32 = u32::try_from(rows).unwrap_or(u32::MAX);
+                let rows32 = count("patch rows", rows)?;
                 let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(1);
-                let width = u32::try_from(seat.row_bytes.checked_div(element).unwrap_or(0))
-                    .unwrap_or(u32::MAX);
+                let width = count(
+                    "patch row elements",
+                    seat.row_bytes.checked_div(element).unwrap_or(0) as u64,
+                )?;
                 Some(PatchHandles {
                     patches: Tensor::new(
                         handles.bind(&self.store, at.payload, self.laid.room(at.payload)?)?,
@@ -1384,15 +1679,15 @@ impl<B: GpuApi> Inputs<B> {
                         id,
                         Tensor::new(
                             handles.bind(&self.store, first, self.laid.room(first)?)?,
-                            u32::try_from(seat.rows).unwrap_or(u32::MAX),
+                            count("voxel rows", seat.rows)?,
                             // Its bytes: the input reads them at its own
                             // width and element.
-                            u32::try_from(seat.row_bytes).unwrap_or(u32::MAX),
+                            count("voxel row bytes", seat.row_bytes)?,
                             Dtype::U8,
                         ),
                     ));
                 }
-                let clips32 = u32::try_from(clips).unwrap_or(u32::MAX);
+                let clips32 = count("voxel clips", clips)?;
                 Some(VoxelHandles {
                     payloads,
                     grid: Tensor::new(
@@ -1569,7 +1864,7 @@ impl<B: GpuApi> Inputs<B> {
                     self.laid.room(self.laid.mask_planes)?,
                 )?,
                 1,
-                u32::try_from(self.laid.mask_plane_bytes.max(4)).unwrap_or(u32::MAX),
+                count("mask plane bytes", self.laid.mask_plane_bytes.max(4))?,
                 Dtype::U8,
             ),
             mask_words: Tensor::new(
@@ -1724,4 +2019,205 @@ fn rows_table(into: &mut Vec<i32>, staged: &[i32], rows: u32) {
     into.clear();
     into.extend_from_slice(staged);
     into.resize(rows as usize, -1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fire's inputs laid for 4 lanes of 256 tokens, its beams' room
+    /// among them, and `rows` voxel rows of 128 bytes; the device's binding
+    /// no bound.
+    fn laid(rows: u64) -> Result<Laid> {
+        laid_at(256, rows)
+    }
+
+    /// [`laid`] for fires of `tokens` tokens: a token rung of the load.
+    fn laid_at(tokens: u32, rows: u64) -> Result<Laid> {
+        Laid::lay(
+            &Budget::new(4, tokens),
+            Paging {
+                page_size: 16,
+                pages_per_slot: 4,
+                slots: 4,
+                pages: 16,
+                window: None,
+            },
+            1,
+            4,
+            1,
+            0,
+            None,
+            false,
+            &[],
+            0,
+            Some(VoxelSeat {
+                rows,
+                clips: 1,
+                row_bytes: 128,
+                inputs: 1,
+                token_grid: false,
+            }),
+            1,
+            false,
+            None,
+            None,
+            u64::MAX,
+            Some(BeamFacts {
+                planes: 2,
+                rs_planes: 0,
+                frames: 1,
+            }),
+        )
+    }
+
+    /// Runs a [`VoxelSearch`] from `fitted` rows whose least rung reserves
+    /// `least(rows)` bytes and widest `extra` more, against `binding`: the
+    /// rows it ends at (0 where none served) and the compiles it took.
+    fn searched(fitted: u32, least: impl Fn(u32) -> u64, extra: u64, binding: u64) -> (u32, u32) {
+        let mut search = VoxelSearch::default();
+        let mut rows = fitted;
+        loop {
+            let at = VoxelMeasure {
+                rows,
+                widest: least(rows) + extra,
+                least: least(rows),
+            };
+            let next = search.step(at, at.widest <= binding, at.least <= binding, binding);
+            match next {
+                Some(next) => rows = next,
+                None => {
+                    return search
+                        .ended()
+                        .map_or((rows, 1), |(_, _, served, compiles)| (served, compiles));
+                }
+            }
+        }
+    }
+
+    /// A search's tries each keep the clips the ladder was fitted with,
+    /// its one-row try among them: a try made from the try before would
+    /// keep the one clip the one-row ladder clamped to (a load of three
+    /// clips then refused every fire of more than one).
+    #[test]
+    fn each_try_of_a_voxel_search_keeps_the_clips_it_was_fitted_with() {
+        let fitted = poem_compiler::VoxelLadder {
+            max_voxels: 9_975_792,
+            buckets: Vec::new(),
+            max_clips: 3,
+            class_rows: Vec::new(),
+        };
+        let one = voxel_try(Some(&fitted), 1).expect("a ladder");
+        assert_eq!(one.max_clips, 1, "one row holds one clip");
+        let wide = voxel_try(Some(&fitted), 3_172_327).expect("a ladder");
+        assert_eq!((wide.max_voxels, wide.max_clips), (3_172_327, 3));
+        assert_eq!(
+            one.clone().at(3_172_327).max_clips,
+            1,
+            "made from the try before"
+        );
+        assert!(voxel_try(None, 1).is_none());
+    }
+
+    /// A voxel ceiling fitted to memory whose reservation lies past one
+    /// binding stops within 1/32 under the largest rows whose widest rung
+    /// is feasible, in a few compiles: about linear, from the fitted rows
+    /// and one row; bending, halving the bracket's ratio where the line
+    /// lands on one side. A fit with a rung feasible is not searched; where
+    /// the widest rung is not feasible at one row, the largest with any
+    /// rung feasible; where none is at one row, it stops there, two
+    /// compiles in, none served.
+    #[test]
+    fn a_voxel_ceiling_fitted_past_one_binding_stops_at_the_largest_that_lays_a_rung() {
+        // Z-Image on an L40S's Vulkan: fitted at 43.5M rows, a span of some
+        // 300 bytes a row, three times one 4 GiB binding.
+        let binding = 4095u64 << 20;
+        let fitted = 43_514_715u32;
+        let linear = |rows: u32| (64u64 << 20) + 300 * u64::from(rows);
+        let largest = |f: &dyn Fn(u32) -> u64, extra: u64| {
+            (1..=fitted)
+                .rev()
+                .step_by(1 << 10)
+                .find(|&r| f(r) + extra <= binding)
+                .unwrap()
+        };
+        let close = |rows: u32, of: u32| rows <= of + (1 << 10) && rows + of / 32 + (1 << 10) >= of;
+        let (rows, compiles) = searched(fitted, linear, 0, binding);
+        let of = largest(&linear, 0);
+        assert!(close(rows, of), "{rows} of {of}");
+        assert!(compiles <= 4, "{compiles} compiles");
+
+        // Bending: a reservation quadratic in its rows, and one that jumps.
+        let mut worst = compiles;
+        let bends: [(&dyn Fn(u32) -> u64, &str); 3] = [
+            (&|r| (u64::from(r) * u64::from(r)) / (1 << 18), "quadratic"),
+            (
+                &|r| {
+                    if r > 1 << 20 {
+                        8 << 30
+                    } else {
+                        256 * u64::from(r)
+                    }
+                },
+                "a jump",
+            ),
+            (
+                &|r| 64 * u64::from(r) + (u64::from(r) / 4096).pow(3),
+                "cubic",
+            ),
+        ];
+        for (f, what) in bends {
+            let (rows, compiles) = searched(fitted, f, 0, binding);
+            let of = largest(f, 0);
+            assert!(close(rows, of), "{what}: {rows} of {of}");
+            worst = worst.max(compiles);
+        }
+        assert!(worst <= 13, "{worst} compiles at worst");
+
+        // A rung feasible as fitted: kept, one compile.
+        assert_eq!(searched(1 << 20, u64::from, 0, binding), (1 << 20, 1));
+
+        // The widest rung never feasible (its tokens alone past the
+        // binding): the largest rows with any rung feasible.
+        let (rows, _) = searched(fitted, linear, binding, binding);
+        let of = largest(&linear, 0);
+        assert!(close(rows, of), "{rows} of {of}");
+
+        // Nothing at one row: two compiles, none served.
+        assert_eq!(searched(fitted, |_| binding * 2, 0, binding), (0, 2));
+    }
+
+    /// Voxel rows staged past 16 GiB are refused by name, with the bytes the
+    /// store asks and the most its words address, and a stated ceiling past
+    /// the limit with the rows it may state: never a place clamped to the
+    /// last word, nor a sum past it.
+    #[test]
+    fn a_store_past_its_32_bit_words_is_refused_by_name() {
+        let rows = (WORD_BYTES / 128) + 1;
+        let Err(Fault::Residency(why)) = laid(rows) else {
+            panic!("{} rows of 128 bytes lay past 32-bit words", rows);
+        };
+        assert!(
+            why.contains(&format!("at most {WORD_BYTES} bytes")),
+            "{why}"
+        );
+        assert!(why.contains("32-bit word"), "{why}");
+
+        let stated = u32::try_from(rows).unwrap();
+        let Some(Fault::Residency(why)) = voxel_ceiling_refusal(stated, 128, 1, u64::MAX) else {
+            panic!("a stated ceiling past the store's words is refused");
+        };
+        assert!(why.contains(&format!("{stated} rows")), "{why}");
+        assert!(why.contains(&format!("{WORD_BYTES} bytes")), "{why}");
+        assert!(
+            why.contains(&format!("at most {} rows", WORD_BYTES / 128)),
+            "{why}"
+        );
+        assert!(voxel_ceiling_refusal(4096, 128, 1, u64::MAX).is_none());
+        assert_eq!(
+            voxel_store_limit(u64::MAX).1,
+            "the inputs store's 32-bit word offsets"
+        );
+        assert_eq!(voxel_store_limit(2 << 30).1, "one binding of the device");
+    }
 }

@@ -397,7 +397,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     if !config.skip_tracing {
         init_tracing(config.log_dir.as_deref(), config.verbose, &config.telemetry)?;
     }
-    crate::inferlet::host::forward::set_prefix_caching(config.runtime.prefix_caching);
+    crate::policy::share::set_prefix_caching(config.runtime.prefix_caching);
     let max_upload_bytes = config.runtime.max_upload_mb.saturating_mul(1024 * 1024);
     server::init(
         max_upload_bytes,
@@ -965,8 +965,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                     .act_chunks
                     .first()
                     .map_or(u32::MAX, |&(tokens, _)| tokens);
-                let tracker =
-                    std::sync::Arc::new(crate::store::vm::VmTracker::new(initial_max_tokens));
+                let tracker = std::sync::Arc::new(
+                    crate::store::vm::VmTracker::new(initial_max_tokens).over(&d.chunks),
+                );
                 let t_ev = std::sync::Arc::clone(&tracker);
                 d.engine_backend
                     .on_evicted(std::sync::Arc::new(move |kind, pages| {
@@ -1950,6 +1951,7 @@ mod tests {
             embeds: false,
             wide: false,
             voxel_rows: None,
+            positions: None,
             whole: None,
             outputs: outputs
                 .iter()

@@ -1455,6 +1455,7 @@ mod tests {
                         call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
                         call.attrs.insert("self_kv".into(), BoundAttr::Bool(true));
                         call.attrs.insert("has_mask".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("fire_rows".into(), BoundAttr::U32(16));
                     }
                     "attn.kv_append" => {
                         set_slot(&mut call, "k", Dtype::Bf16, 16, 1024);

@@ -3,6 +3,7 @@
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use checkpoint::file::serve::Piece;
 
 impl Pools {
     /// The params of the routed banks streamed an expert at a time.
@@ -617,7 +618,9 @@ impl Pools {
             match self.first_reads.as_mut() {
                 Some(reads) => {
                     reads.beside(
-                        spans.iter().map(|&(at, bytes)| (at, bytes as u64)),
+                        spans
+                            .iter()
+                            .map(|&(at, bytes)| Piece::rows(at, bytes as u64)),
                         copy,
                         Fault::Residency,
                     )?;
@@ -998,7 +1001,7 @@ impl Pools {
         match self.first_reads.as_mut() {
             Some(reads) => {
                 reads.beside(
-                    spans.iter().map(|&(_, at, bytes)| (at, bytes)),
+                    spans.iter().map(|&(_, at, bytes)| Piece::rows(at, bytes)),
                     copy,
                     Fault::Residency,
                 )?;

@@ -321,7 +321,7 @@ fn emit_op_msl(
             }
             Binary::Rem => {
                 if elem == Elem::F32 {
-                    format!("fmod(v{a}, v{c})")
+                    format!("precise::fmod(v{a}, v{c})")
                 } else {
                     format!("(v{a} % v{c})")
                 }

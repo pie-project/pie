@@ -2332,6 +2332,7 @@ mod tests {
                     c.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
                     c.attrs.insert("self_kv".into(), BoundAttr::Bool(true));
                     c.attrs.insert("has_mask".into(), BoundAttr::Bool(false));
+                    c.attrs.insert("fire_rows".into(), BoundAttr::U32(16));
                 }
                 "attn.voxel" => {
                     set_slot(&mut c, "q", Dtype::Bf16, 16, 256);

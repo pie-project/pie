@@ -167,8 +167,8 @@ def attend_mla(
         prefill_only = False):
     """Unified absorbed MLA paged attention (backend/regime chooses decode vs. prefill)."""
     pages = inputs.kv(kv)
-    if selection == None and sinks != None:
-        fail("attend_mla: sinks require a selection")
+    if selection == None and window == None and sinks != None:
+        fail("attend_mla: sinks require a selection or a window")
     eff_window = None if selection != None else window
     p = ops.attn.mla_plan(inputs, heads, kv_lora_rank)
     res = ops.attn.mla_paged(

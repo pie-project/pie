@@ -341,10 +341,31 @@ fn flash(
     kv_lora_rank: u32,
     sm_scale: f32,
     o: Tensor,
+    lse: Option<Tensor>,
+    window: Option<u32>,
 ) -> Result<(), Error> {
-    let entry = match selection {
-        None => dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_bf16" }),
-        Some(_) => dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_selected_bf16" }),
+    let ring = pool.ring.is_some();
+    if ring && selection.is_some() {
+        return Err(refuse(
+            op,
+            "a selection reads keys by score, and a ring is a window's",
+        ));
+    }
+    let entry = match (selection, lse) {
+        (None, None) if ring => {
+            dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_ring_bf16" })
+        }
+        (None, Some(_)) if ring => {
+            dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_lse_ring_bf16" })
+        }
+        (None, None) => dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_bf16" }),
+        (Some(_), None) => {
+            dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_selected_bf16" })
+        }
+        (None, Some(_)) => dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_lse_bf16" }),
+        (Some(_), Some(_)) => {
+            dtype_dispatch!(op, q.dtype, { Bf16 => "attn_mla_paged_selected_lse_bf16" })
+        }
     };
     if pool.page_size <= 0 {
         return Err(refuse(op, "the kv page size is zero"));
@@ -398,6 +419,15 @@ fn flash(
         kpe.arg(),
         sm_scale.arg(),
     ];
+    if selection.is_some() && window.is_some() {
+        return Err(refuse(
+            op,
+            "a selection reads the keys it names, through no window",
+        ));
+    }
+    if selection.is_none() {
+        args.push(stated(op, window.unwrap_or(0))?.arg());
+    }
     if let Some(selection) = selection {
         debug_assert!(
             selection.dtype == Dtype::I32,
@@ -411,6 +441,19 @@ fn flash(
         }
         args.push(selection.arg());
         args.push(stated(op, nonzero(op, "the selection budget", selection.width)?)?.arg());
+    }
+    if let Some(lse) = lse {
+        if lse.dtype != Dtype::F32 || lse.rows != o.rows || lse.width != heads {
+            return Err(refuse(
+                op,
+                "the log-sum-exp is one f32 a head, one row per query row",
+            ));
+        }
+        args.push(lse.arg_mut());
+    }
+    if let Some(ring) = &pool.ring {
+        args.push(ring.lanes.arg());
+        args.extend(super::sdpa::ring_params(op, pool)?);
     }
     // The segments bind after every other buffer.
     args.extend(pool.pool.args(false));
@@ -445,6 +488,8 @@ pub fn attention_decode(
     kv_lora_rank: u32,
     sm_scale: f32,
     o: Tensor,
+    lse: Option<Tensor>,
+    window: Option<u32>,
 ) -> Result<(), Error> {
     flash(
         ctx,
@@ -459,6 +504,8 @@ pub fn attention_decode(
         kv_lora_rank,
         sm_scale,
         o,
+        lse,
+        window,
     )
 }
 
@@ -473,6 +520,8 @@ pub fn attention_prefill(
     kv_lora_rank: u32,
     sm_scale: f32,
     o: Tensor,
+    lse: Option<Tensor>,
+    window: Option<u32>,
 ) -> Result<(), Error> {
     flash(
         ctx,
@@ -487,6 +536,8 @@ pub fn attention_prefill(
         kv_lora_rank,
         sm_scale,
         o,
+        lse,
+        window,
     )
 }
 
@@ -502,6 +553,7 @@ pub fn attention_decode_selected(
     kv_lora_rank: u32,
     sm_scale: f32,
     o: Tensor,
+    lse: Option<Tensor>,
 ) -> Result<(), Error> {
     flash(
         ctx,
@@ -516,6 +568,8 @@ pub fn attention_decode_selected(
         kv_lora_rank,
         sm_scale,
         o,
+        lse,
+        None,
     )
 }
 
@@ -531,6 +585,7 @@ pub fn attention_prefill_selected(
     kv_lora_rank: u32,
     sm_scale: f32,
     o: Tensor,
+    lse: Option<Tensor>,
 ) -> Result<(), Error> {
     flash(
         ctx,
@@ -545,5 +600,7 @@ pub fn attention_prefill_selected(
         kv_lora_rank,
         sm_scale,
         o,
+        lse,
+        None,
     )
 }

@@ -32,7 +32,10 @@ pub const NAMES: &[&str] = &[
     "chatml/qwen3_instruct",
     "chatml/qwen3_thinking",
     "chatml/qwen3_vl",
+    "chatml/qwen3_vl_thinking",
+    "chatml/qwq",
     "deepseek/r1",
+    "deepseek/r1_0528",
     "deepseek/r1_distill",
     "deepseek/v3",
     "deepseek/v32",
@@ -80,6 +83,8 @@ pub const NAMES: &[&str] = &[
     "turns/paddleocr_vl",
     "turns/phi4",
     "turns/phi4_mini",
+    "turns/phi4_mini_reasoning",
+    "turns/phi4_reasoning",
     "turns/unlimited_ocr",
 ];
 
@@ -340,15 +345,25 @@ impl Format {
     ///
     /// # Errors
     ///
-    /// What the template refuses of the request, or `see` of a picture.
+    /// What the template refuses of the request, or `see` of a picture, the
+    /// format named.
     pub fn render(
+        &self,
+        req: &ChatRequest,
+        see: impl FnMut(&[u8]) -> Result<Span, String>,
+    ) -> Result<Encoded, String> {
+        self.rendered(req, see)
+            .map_err(|why| format!("`{}`: {why}", self.name))
+    }
+
+    fn rendered(
         &self,
         req: &ChatRequest,
         see: impl FnMut(&[u8]) -> Result<Span, String>,
     ) -> Result<Encoded, String> {
         let see = RefCell::new(see);
         let see = |bytes: &[u8]| (see.borrow_mut())(bytes);
-        if let Some(tokens) = self.encoded_as_written(req, &Tokenizer::model(), &see) {
+        if let Some(tokens) = self.encoded_as_written(req, Tokenizer::model, &see) {
             return tokens;
         }
         let text = |raw: &str| {
@@ -378,10 +393,11 @@ impl Format {
     fn encoded_as_written(
         &self,
         req: &ChatRequest,
-        tokenizer: &Tokenizer,
+        tokenizer: impl Fn() -> Tokenizer,
         see: See<'_>,
     ) -> Option<Result<Encoded, String>> {
         let chatml = |variant: &chatml::Variant| {
+            let tokenizer = tokenizer();
             let specials = chatml::Specials::find(tokenizer.id)?;
             let mut t = chatml::Template::new(tokenizer.marked, specials, variant.clone())?;
             t.bos = tokenizer.bos;
@@ -394,8 +410,9 @@ impl Format {
         };
         let deepseek = |variant: &deepseek::Variant| {
             if req.messages.iter().any(|m| !m.images.is_empty()) {
-                return Err(format!("`{}` writes no pictures", self.name));
+                return Err("this model's template writes no pictures".into());
             }
+            let tokenizer = tokenizer();
             let specials = deepseek::Specials::find(tokenizer.id)?;
             let t = deepseek::Template::new(tokenizer.plain, specials, *variant)?;
             deepseek::prompt::tools_written(req, &t)?;
@@ -449,6 +466,9 @@ impl Format {
             Family::Minimax(v) => v.write(req)?,
             Family::Nemotron(v) => v.write(req)?,
             Family::Turns(t) => {
+                if let Some(why) = t.refuses(req) {
+                    return Err(why);
+                }
                 let chat = t
                     .chat
                     .as_ref()
@@ -586,6 +606,20 @@ mod tests {
     /// What the program `spelling` publishes of itself (its meta).
     fn meta(spelling: &str) -> Value {
         serde_json::from_str(&program(spelling).meta()).expect("meta is JSON")
+    }
+
+    /// A format whose template writes no system message refuses one to an
+    /// inferlet too, by the format's name, not writing the prompt without it.
+    #[test]
+    fn a_message_a_template_cannot_hold_is_refused_not_left_out() {
+        let format = Format::named("turns/phi4_reasoning").unwrap();
+        let user = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+        let written = format.pieces(&user, &[], 0).unwrap().text();
+        assert!(written.contains("hi"), "{written}");
+        assert_eq!(
+            format.prompt(Some("Be brief."), "hi", None).unwrap_err(),
+            "`turns/phi4_reasoning`: this model's template writes no system message"
+        );
     }
 
     /// A program the turns driver serves with no chat format states the

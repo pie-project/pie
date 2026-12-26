@@ -12,7 +12,22 @@
 //! is resolved when a set asks and again each time a pass computes keys, so a
 //! revoked or reissued grant (a new [`GrantId`]) is seen on the next pass.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::store::kv::hash::{Hash256, cache_domain};
+
+/// `[runtime] prefix_caching`: set at bootstrap, before any store is made.
+static PREFIX_CACHING: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_prefix_caching(on: bool) {
+    PREFIX_CACHING.store(on, Ordering::Relaxed);
+}
+
+/// Whether a prompt may resume from what another left. Off, a set shares
+/// nothing it asks to share, and a pass keeps no checkpoint.
+pub(crate) fn prefix_caching() -> bool {
+    PREFIX_CACHING.load(Ordering::Relaxed)
+}
 
 /// A tenant as the gateway authenticated it ([`crate::policy::Arrival`]),
 /// never as an inferlet names one.

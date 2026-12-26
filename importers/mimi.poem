@@ -11,10 +11,12 @@ def checkpoints(b, s, m):
     """The formats a release of Mimi is read in, onto the model `m` (`config(**m.args)`
     its dimensions)."""
     c = config(**m.args)
+    states = {"rope_theta": c.theta, "norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("encoder_transformer.layers.0.self_attn.q_proj.weight") and has("quantizer.semantic_residual_vector_quantizer.output_proj.weight") and has("upsample.conv.weight"),
             extra = lambda b, s: read_mimi(b, s, c),
         ),
