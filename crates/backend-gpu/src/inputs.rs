@@ -428,6 +428,9 @@ pub struct Handles {
 
     pub adapter_routes: Option<Tensor>,
 
+    /// Each token row's image mark (`inputs.image_marks()`).
+    pub image_marks: Option<Tensor>,
+
     pub request_of_token: Tensor,
 
     /// The mask plane, bound whole whatever the fire stages: a recorded
@@ -520,6 +523,9 @@ pub struct Fire<'a> {
 
     pub adapter_routes: Option<&'a [i32]>,
 
+    /// Each token row's image mark, where the model reads them.
+    pub image_marks: Option<&'a [i32]>,
+
     pub request_of_token: &'a [i32],
 
     pub page_tables: &'a [Geometry],
@@ -591,6 +597,7 @@ pub struct Laid {
     /// The units a slot entry holds: a record's pieces.
     pieces: u32,
     adapter_routes: u64,
+    image_marks: u64,
     request_of_token: u64,
     mask_planes: u64,
     mask_plane_bytes: u64,
@@ -789,6 +796,7 @@ impl Laid {
         let slot_of_row = take(rows * u64::from(pieces) * 4);
 
         let adapter_routes = take(rows * 4);
+        let image_marks = take(rows * 4);
         let request_of_token = take(rows * 4);
 
         let context = u64::from(paging.pages_per_slot) * u64::from(paging.page_size);
@@ -960,6 +968,7 @@ impl Laid {
             slot_of_row,
             pieces,
             adapter_routes,
+            image_marks,
             request_of_token,
             mask_planes,
             mask_plane_bytes,
@@ -1387,6 +1396,9 @@ impl<B: GpuApi> Inputs<B> {
                 Some(routes.len() as u32)
             }
         };
+        if let Some(marks) = fire.image_marks {
+            self.store.write(self.laid.image_marks, bytes_of(marks))?;
+        }
 
         if !fire.spans.is_empty() {
             self.store.write(self.laid.spans, bytes_of(fire.spans))?;
@@ -1889,6 +1901,16 @@ impl<B: GpuApi> Inputs<B> {
                 self.laid.pieces,
                 self.laid.room(self.laid.slot_of_row)?,
             )?,
+            image_marks: match fire.image_marks {
+                None => None,
+                Some(marks) => Some(i32s(
+                    handles,
+                    &self.store,
+                    self.laid.image_marks,
+                    marks.len() as u32,
+                    self.laid.room(self.laid.image_marks)?,
+                )?),
+            },
             adapter_routes: match adapter_routes {
                 None => None,
                 Some(rows) => Some(i32s(

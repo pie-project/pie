@@ -745,7 +745,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #elif defined(PIE_SELECT)
 
 // 2D broadcast select: `out = (cond != 0.0) ? a : b`, a flat pair per lane.
-// `flags`: bit 0 = a_eq_cond, bit 1 = b_eq_cond, bit 2 = b_eq_a.
+// `flags`: bit 0 = a_eq_cond, bit 1 = b_eq_cond, bit 2 = b_eq_a, bits 3 and 4
+// = a's and b's values are f32 ones, else bf16, whatever the landing's.
 
 #ifdef PIE_COND_F32
 [[vk::binding(0)]] StructuredBuffer<float> cond;
@@ -755,8 +756,8 @@ float read_cond(uint idx) { return cond[idx]; }
 float read_cond(uint idx) { return bf16_at(cond, idx); }
 #endif
 
-[[vk::binding(1)]] StructuredBuffer<PIE_ACT> a_buf;
-[[vk::binding(2)]] StructuredBuffer<PIE_ACT> b_buf;
+[[vk::binding(1)]] StructuredBuffer<uint> a_buf;
+[[vk::binding(2)]] StructuredBuffer<uint> b_buf;
 [[vk::binding(3)]] RWStructuredBuffer<PIE_ACT> out_;
 
 struct Params {
@@ -778,22 +779,30 @@ uint sel_idx(uint row, uint col, uint out_w, uint in_rows, uint in_w) {
     return r * in_w + c;
 }
 
+float a_at(uint i) {
+    return (params.flags & 8u) != 0u ? asfloat(a_buf[i]) : bf16_at(a_buf, i);
+}
+
+float b_at(uint i) {
+    return (params.flags & 16u) != 0u ? asfloat(b_buf[i]) : bf16_at(b_buf, i);
+}
+
 float select_at(uint idx) {
     uint row = idx / params.out_w;
     uint col = idx % params.out_w;
     float cv = read_cond(sel_idx(row, col, params.out_w, PIE_FIRE(c_rows), params.c_w));
     if (cv != 0.0) {
         uint ai = sel_idx(row, col, params.out_w, PIE_FIRE(a_rows), params.a_w);
-        return (params.flags & 1u) != 0u ? read_cond(ai) : act_at(a_buf, ai);
+        return (params.flags & 1u) != 0u ? read_cond(ai) : a_at(ai);
     }
     uint bi = sel_idx(row, col, params.out_w, PIE_FIRE(b_rows), params.b_w);
     if ((params.flags & 2u) != 0u) {
         return read_cond(bi);
     }
     if ((params.flags & 4u) != 0u) {
-        return act_at(a_buf, bi);
+        return a_at(bi);
     }
-    return act_at(b_buf, bi);
+    return b_at(bi);
 }
 
 [shader("compute")]
