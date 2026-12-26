@@ -139,10 +139,12 @@ def audio_rows(c):
     log-mel frames a second, in chunks)."""
     return c.largest * 100 // c.audio_chunk * chunk_rows(c)
 
-def audio_convolver(c):
+def audio_convolver(c, together = 1):
     """A clip of log-mel chunks, the bands down each and time across, through
     the three strided convolutions; then each time step's bands, projected,
-    as one row."""
+    as one row. Its guest sends as many chunks a pass as a deployment seats,
+    `together` of them at the least."""
+    chunk = c.audio_mels * c.audio_chunk
     s = struct(
         conv1 = strided_conv(c.audio_channels, 1),
         conv2 = strided_conv(c.audio_channels, c.audio_channels),
@@ -153,7 +155,7 @@ def audio_convolver(c):
     def forward(s, arm):
         grid = arm.grid()
         # A pass's chunks, each its bands by its frames.
-        x = arm.input("mel", dtype.bf16, "voxel", 1, rows = most(c.audio_conv_chunks * c.audio_mels * c.audio_chunk))
+        x = arm.input("mel", dtype.bf16, "voxel", 1, rows = most(c.audio_conv_chunks * chunk, tile = together * chunk))
         for conv_layer in [s.conv1, s.conv2, s.conv3]:
             x, grid = conv_layer(x, grid)
             x = ops.elemwise.gelu(x, False)
