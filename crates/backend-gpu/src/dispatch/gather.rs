@@ -556,9 +556,22 @@ impl<B: GpuApi> Run<'_, B> {
                 let xs: Vec<_> = xs.iter().map(|x| self.tensor(*x)).collect();
                 crate::kernels_slang::gather::rows::concat_cols(self.ctx, &xs, self.tensor(*y))
             }
-            Gather::SplitQkvPadded { .. } => Err(crate::kernels_slang::Error::Unsupported {
-                op: "gather.split_qkv_padded",
-            }),
+            Gather::SplitQkvPadded {
+                packed,
+                heads,
+                widths,
+                head_dim,
+                q,
+                k,
+                v,
+            } => crate::kernels_slang::gather::qkv_padded::split_qkv_padded(
+                self.ctx,
+                self.tensor(*packed),
+                *heads,
+                *widths,
+                *head_dim,
+                [self.tensor(*q), self.tensor(*k), self.tensor(*v)],
+            ),
             Gather::GridTaps {
                 positions,
                 grids,
