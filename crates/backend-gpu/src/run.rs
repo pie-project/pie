@@ -202,6 +202,13 @@ pub struct FireBindings {
 
     pub readout_rows: Tensor,
 
+    /// Where each lane's rows read out start, in the fire's lane order, and
+    /// their end: `lanes + 1` entries.
+    pub readout_indptr: Vec<u32>,
+
+    /// The rows a value over the readouts is laid at in this fire.
+    pub readouts: u32,
+
     pub adapter_routes: Option<Tensor>,
     /// Each token row's image mark, staged where the model reads them.
     pub image_marks: Option<Tensor>,
@@ -289,6 +296,10 @@ pub struct Run<'c, B: GpuApi> {
     /// Per value: a selection's packing table, or made of them alone
     /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
     packing_rowed: &'c [bool],
+
+    /// Per value: declared over tokens, its rows those read out
+    /// ([`poem_ir::readout_rowed`]).
+    readout_rowed: &'c [bool],
 
     nodes: &'c [Node],
 
@@ -405,6 +416,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
             values,
             voxel_run: std::cell::Cell::new(None),
             packing_rowed: &[],
+            readout_rowed: &[],
             nodes,
             weights,
             rows,
@@ -763,7 +775,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
 
     /// The rows of value `id` a window of the fire's own rows cuts, its
     /// first and its count; `None` where it binds the value whole (no row
-    /// dimension, the capture's rows, the readouts).
+    /// dimension, the capture's rows).
     fn span_of(&self, id: ValueId) -> Option<(u32, u32)> {
         let at = id.0 as usize;
         let Ty::Tensor { shape, .. } = &self.values[at].ty else {
@@ -774,12 +786,20 @@ impl<'c, B: GpuApi> Run<'c, B> {
         let tokens = seated.tokens;
 
         let patch = seated.patch;
+        if self.readout_rowed.get(at).copied().unwrap_or(false) {
+            let (first, rows) = self.readouts_of(window.lane_offset, window.lanes);
+            let each = match shape.first() {
+                Some(Dim::TokensTimes(k)) => *k,
+                _ => 1,
+            };
+            return Some((first * each, rows * each));
+        }
         Some(match shape.first() {
             Some(Dim::Tokens) => (tokens.row_offset, tokens.rows),
             Some(Dim::TokensTimes(k)) => (tokens.row_offset * k, tokens.rows * k),
             Some(Dim::Lanes) => (window.lane_offset, window.lanes),
             Some(Dim::LanesPlus(k)) => (window.lane_offset, window.lanes + k),
-            Some(Dim::Readouts) => return None,
+            Some(Dim::Readouts) => self.readouts_of(window.lane_offset, window.lanes),
             // A capture's rows are the fire's capturing lanes, whatever the
             // window: its kernels walk them through the capture table.
             Some(Dim::Capturing | Dim::ContextTimes(_) | Dim::ContextPages) => return None,
@@ -800,6 +820,18 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 poem_ir::value::scaled_span(num, den, window.row_offset, window.rows)
             }
         })
+    }
+
+    /// The rows read out of the `lanes` lanes from lane `first` on, their
+    /// first and their count; every one where the lanes are the fire's.
+    fn readouts_of(&self, first: u32, lanes: u32) -> (u32, u32) {
+        let bounds = &self.fire.readout_indptr;
+        let at = |lane: u32| bounds.get(lane as usize).or(bounds.last()).copied();
+        if first == 0 && lanes as usize + 1 >= bounds.len() {
+            return (0, self.fire.readouts);
+        }
+        let (from, to) = (at(first).unwrap_or(0), at(first + lanes).unwrap_or(0));
+        (from, to - from)
     }
 
     /// `(first, rows)` of a voxel value cut to the run in hand.
@@ -903,7 +935,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
     /// Value `id` as a kernel that adds a first row to its rows binds it
     /// (that row the fire's data, not its commands'): whole, the row of it
     /// the window's first is, and the rows of it the window holds (what a
-    /// cut of it holds). A value no window cuts (a readout row, the mask, a
+    /// cut of it holds). A value no window cuts (the mask, a
     /// weight) is whole from row 0; in a gathered window, its compacted
     /// column, from row 0.
     pub fn rowed(&self, id: ValueId) -> (Tensor, u32, u32) {
@@ -1484,6 +1516,14 @@ impl<'c, B: GpuApi> Run<'c, B> {
     #[must_use]
     pub fn with_packing_rowed(mut self, rowed: &'c [bool]) -> Self {
         self.packing_rowed = rowed;
+        self
+    }
+
+    /// The values declared over tokens whose rows are those read out
+    /// ([`poem_ir::readout_rowed`]).
+    #[must_use]
+    pub fn with_readout_rowed(mut self, rowed: &'c [bool]) -> Self {
+        self.readout_rowed = rowed;
         self
     }
 
