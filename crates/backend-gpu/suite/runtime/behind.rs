@@ -7,7 +7,7 @@ use crate::paired::{Ran, Rig, fire_all};
 /// Whether the backend keeps a fire's commands to replay.
 const RECORDS: bool = <backend::Api as backend_gpu::serve::Serve>::RECORDS;
 
-struct Suite;
+pub struct Suite;
 
 impl Rig for Suite {
     type Engine = backend::Engine;
@@ -71,4 +71,13 @@ fn every_op_behind_another_classs_rows_answers_as_alone() {
         return;
     }
     fire_all::<Suite>();
+}
+
+#[test]
+fn a_lane_folding_behind_its_rows_answers_as_one_folding_them_all() {
+    if crate::gpu::bound(&crate::gpu::device_boot()).is_none() {
+        eprintln!("not asked: no device");
+        return;
+    }
+    crate::folds::fold_all::<Suite>();
 }

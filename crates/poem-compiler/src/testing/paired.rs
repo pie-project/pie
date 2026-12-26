@@ -195,6 +195,9 @@ impl Class {
 /// A plane halved along both its sides.
 const HALVES: conv::ConvShape = conv::ConvShape::conv2d([3, 3], [2, 2], [1, 1]);
 
+/// The keys a windowed row reads, its own among them.
+const WINDOW: u32 = 16;
+
 /// The keys behind a drafted block's last that its rows read.
 const SUNK: u32 = 8;
 
@@ -566,6 +569,37 @@ pub const CASES: &[Case] = &[
                 )
             };
             vec![read(None), read(Some(5))]
+        },
+        ..TOKENS
+    },
+    // Keys kept no further back than they are read, in rings.
+    Case {
+        name: "a windowed attention over its rings",
+        keeps: Keeps::Kv,
+        states: |spec| {
+            let plane = u64::from(PLANE);
+            spec.kv("kv", Dtype::Bf16, [plane, plane], HEAD)
+                .window(WINDOW);
+        },
+        body: |c| {
+            c.append("kv", PLANE, Some(PLANE));
+            vec![attn::attend(
+                &c.turned("q", PLANE),
+                &c.inputs,
+                "kv",
+                HEADS,
+                HEADS,
+                HEAD,
+                SCALE,
+                Some(WINDOW),
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                false,
+            )]
         },
         ..TOKENS
     },

@@ -41,3 +41,13 @@ fn every_op_behind_another_classs_rows_answers_as_alone() {
     }
     fire_all::<Suite>();
 }
+
+#[test]
+fn a_lane_folding_behind_its_rows_answers_as_one_folding_them_all() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    crate::folds::fold_all::<Suite>();
+}
