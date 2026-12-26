@@ -361,7 +361,7 @@ pub fn parse_metadata(snapshot_dir: &Path) -> Result<Metadata, Error> {
 /// The metadata of the files `files` under `dir` alone: the checkpoint an
 /// import naming the files it reads reads ([`crate::file::snapshot::open_files`]).
 pub fn parse_metadata_files(dir: &Path, files: &[String]) -> Result<Metadata, Error> {
-    zt::parse_files(&crate::file::snapshot::named_files(dir, files)?)
+    zt::describe(&crate::file::snapshot::open_files(dir, files)?)
 }
 
 pub fn parse_groups(snapshot_dir: &Path) -> Result<Vec<(String, Vec<String>)>, Error> {
