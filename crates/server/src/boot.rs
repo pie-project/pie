@@ -223,13 +223,16 @@ fn load_engines(
                 measure: e.measure,
                 overrides: &model_overrides,
             };
-            group_engines.push(crate::backend::create_cpu_shard_group(
-                opts,
-                pp_degree,
-                tp_degree,
-                ctx,
-                &mut prepared_mesh,
-            )?);
+            group_engines.push(
+                crate::backend::create_cpu_shard_group(
+                    opts,
+                    pp_degree,
+                    tp_degree,
+                    ctx,
+                    &mut prepared_mesh,
+                )
+                .map_err(|why| naming_patches(why, e.max_patches))?,
+            );
             continue;
         }
         #[cfg(feature = "net")]
@@ -248,28 +251,34 @@ fn load_engines(
                 measure: e.measure,
                 overrides: &model_overrides,
             };
-            group_engines.push(crate::backend::create_gpu_shard_group(
-                &embedded_base_opts,
-                ctx,
-                &mut prepared_mesh,
-            )?);
+            group_engines.push(
+                crate::backend::create_gpu_shard_group(
+                    &embedded_base_opts,
+                    ctx,
+                    &mut prepared_mesh,
+                )
+                .map_err(|why| naming_patches(why, e.max_patches))?,
+            );
             continue;
         }
-        group_engines.push(create_engine_group(
-            user_cfg,
-            residency,
-            group_idx,
-            group,
-            flavor,
-            &embedded_base_opts,
-            &snapshot_dir,
-            &cache_dir,
-            &profiles_path,
-            shard_snapshot_dir.as_deref(),
-            tp_degree,
-            frames_in_flight,
-            opened.take(),
-        )?);
+        group_engines.push(
+            create_engine_group(
+                user_cfg,
+                residency,
+                group_idx,
+                group,
+                flavor,
+                &embedded_base_opts,
+                &snapshot_dir,
+                &cache_dir,
+                &profiles_path,
+                shard_snapshot_dir.as_deref(),
+                tp_degree,
+                frames_in_flight,
+                opened.take(),
+            )
+            .map_err(|why| naming_patches(why, e.max_patches))?,
+        );
     }
     let engine_groups = ModelEngines {
         groups: group_engines,
@@ -641,6 +650,18 @@ fn create_engine_group(
         opened,
     )
     .with_context(|| format!("creating engine for model {:?} group {group_idx}", m.name,))
+}
+
+/// A load's refusal, naming the `[engine] max_patches` it stated: every fire
+/// is laid for that many, which an engine's own words count as its span.
+fn naming_patches(why: anyhow::Error, max_patches: Option<u32>) -> anyhow::Error {
+    match max_patches {
+        Some(patches) => why.context(format!(
+            "with [engine] max_patches = {patches} (every fire has room for that many: a lower \
+             one takes less memory)"
+        )),
+        None => why,
+    }
 }
 
 fn embedded_opts_for_device(base_opts: &EngineOptions, device: String) -> EngineOptions {
