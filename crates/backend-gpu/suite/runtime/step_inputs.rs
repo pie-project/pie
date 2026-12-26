@@ -182,7 +182,7 @@ fn a_forward_reads_the_input_the_pass_of_the_frame_before_put() {
             extents: EXTENTS,
             ..InstanceBinding::default()
         };
-        let binding = slots.binding(&mut loaded.engine, binding, &channels);
+        let binding = slots.binding(&loaded.engine, binding, &channels);
         engine::Programs::bind(&mut loaded.engine, &binding)
             .expect("the instance binds")
             .id
