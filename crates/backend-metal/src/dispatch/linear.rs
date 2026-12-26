@@ -619,6 +619,13 @@ impl Run<'_> {
         let ([cut, _], [left, right]) = (widths.as_slice(), outs.as_slice()) else {
             return Ok(false);
         };
+        let Some(&poem_ir::Def::Op(product)) = self.values().get(y.0 as usize).map(|d| &d.def)
+        else {
+            return Ok(false);
+        };
+        if !self.lands_ahead(product, &[*left, *right]) {
+            return Ok(false);
+        }
         // Both halves are read: a half the compiler cut has no slot to land in.
         if *x != y || !nodes.contains(at) || !self.slotted(*left) || !self.slotted(*right) {
             return Ok(false);
@@ -711,7 +718,8 @@ impl Run<'_> {
             }
             at += 1;
         }
-        if members.len() < 2 || !nodes.contains(&first) {
+        let later: Vec<poem_ir::ValueId> = members.iter().skip(1).map(|m| m.1).collect();
+        if members.len() < 2 || !nodes.contains(&first) || !self.lands_ahead(first, &later) {
             return Ok(false);
         }
         let x = self.tensor(act)?;
@@ -766,6 +774,7 @@ impl Run<'_> {
                             && self.readers_of(y).len() == 1
                             && nodes.contains(&at)
                             && !self.covered(at)
+                            && self.lands_ahead(first, outs)
                             && at > last
                             && widths[0] % 64 == 0
                             && widths[0] < out.width =>

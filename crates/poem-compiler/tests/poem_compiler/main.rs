@@ -65,5 +65,6 @@ mod the_mimi_codec_s_downsample_pads_time_by_its_first_frame;
 mod the_qwen35_mlx_checkpoint_is_served_as_stored;
 mod the_second_row_axis_costs_the_first_nothing;
 mod the_third_row_axis_carves_its_own_arena;
+mod what_a_launch_lands_ahead_holds_its_slot_from_it;
 mod windowed_layers_pack_as_ring_and_buffer;
 mod zonos3_s_release_gates_b_then_a_and_turns_in_halves;

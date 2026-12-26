@@ -1,3 +1,4 @@
+pub mod ahead;
 pub mod analysis;
 pub mod arena;
 pub mod branch;
