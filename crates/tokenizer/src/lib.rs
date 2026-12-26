@@ -18,7 +18,9 @@ use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 use bpe::BpeTable;
 pub use marked::Mark;
 use marked::{AddedMatcher, Marked};
-pub use spec::{Candidate, GGUF_JSON, GGUF_METADATA, Kind, Prepend, Source, Split, TokenizerSpec};
+pub use spec::{
+    Candidate, GGUF_JSON, GGUF_METADATA, Kind, Prepend, SHIPPED, Source, Split, TokenizerSpec,
+};
 
 #[derive(Debug, Clone)]
 pub struct AddedToken {

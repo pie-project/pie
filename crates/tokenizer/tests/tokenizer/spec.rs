@@ -274,12 +274,27 @@ fn a_candidate_is_a_relative_path_or_the_gguf_metadata() {
         Candidate::parse("shifted:tokenizer.json").unwrap(),
         Candidate::Shifted("tokenizer.json")
     );
+    assert_eq!(
+        Candidate::parse("shipped:t5/tokenizer.json").unwrap(),
+        Candidate::ShippedFile("t5/tokenizer.json")
+    );
+    assert_eq!(
+        Candidate::parse("shipped:clip/vocab.json+clip/merges.txt").unwrap(),
+        Candidate::ShippedVocabMerges {
+            vocab: "clip/vocab.json",
+            merges: "clip/merges.txt"
+        }
+    );
     for (text, why) in [
         ("gguf:tokenizer", "other than"),
         ("gguf:", "other than"),
         ("", "no file"),
         ("/etc/tokenizer.json", "inside"),
         ("../tokenizer.json", "inside"),
+        ("shipped:", "no file"),
+        ("shipped:../clip/vocab.json", "inside"),
+        ("shipped:gguf:tokenizer.ggml", "ships no file of"),
+        ("shipped:config.json#vocab", "ships no file of"),
     ] {
         let err = refusal(Candidate::parse(text));
         assert!(err.contains(why), "{text:?}: {err}");
