@@ -970,10 +970,10 @@ fn product_shape(
     Ok(n)
 }
 
-/// The planes a buffering fire's gated delta product lands its own rows'
-/// keys and corrected values in, laid by the fire's rows
-/// ([`gated_delta_product_committed`]): the raw keys (`householder` a key
-/// head, bf16) and `u` (`householder` a value head, f32).
+/// The planes a buffering fire's gated delta product or KDA lands its own
+/// rows' keys and corrected values in, laid by the fire's rows
+/// ([`gated_delta_product_committed`], [`kda_committed`]): the raw keys
+/// (`householder` a key head, bf16) and `u` (`householder` a value head, f32).
 #[derive(Clone, Copy, Debug)]
 pub struct ProductPlanes {
     pub keys: Tensor,
@@ -1288,6 +1288,9 @@ pub fn kda_chunked(
     )
 }
 
+/// KDA over a buffering fire's extended rows: the state stored as it stands
+/// after each lane's commit, each own row's keys and corrected values landed
+/// in `planes` at its own row, for the fire to scatter into its buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn kda_committed(
     ctx: &Ctx<'_>,
@@ -1305,6 +1308,7 @@ pub fn kda_committed(
     norm_eps: f32,
     gate_floor: f32,
     y: Tensor,
+    planes: ProductPlanes,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.kda_committed";
     let entry = dtype_dispatch!(OP, mixed.dtype, { Bf16 => "kda_committed_bfloat16" });
@@ -1312,6 +1316,19 @@ pub fn kda_committed(
     debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Kda::of(OP, mixed, f, b, y, heads, head_dim)?;
+    let width = u64::from(heads) * u64::from(head_dim);
+    dtype_dispatch!(OP, planes.keys.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, planes.u.dtype, { F32 => () });
+    if u64::from(planes.keys.width) != width || u64::from(planes.u.width) != width {
+        return Err(refuse(
+            OP,
+            format!(
+                "planes of {} keys and {} corrected values a row, where {heads} heads of \
+                 {head_dim} land {width} of each",
+                planes.keys.width, planes.u.width
+            ),
+        ));
+    }
     let lanes = committed_lanes(OP, indptr)?;
     ctx.fire(
         Fire::at("ssm/kda.metal", entry).apply(recurrence_grid(shape.heads, lanes)),
@@ -1334,6 +1351,61 @@ pub fn kda_committed(
             norm_eps.arg(),
             gate_floor.arg(),
             state.segments.arg(),
+            planes.keys.arg_mut(),
+            planes.u.arg_mut(),
+        ],
+    )
+}
+
+/// Each beam group's KDA fold before the layer's step (`kda_group_fold`):
+/// the rows every live beam shares, read through the group's first lane's
+/// page table row from its buffered forget rows, keys and `u`, for the groups
+/// whose lane lies in this window (`lane0`, `lanes`).
+#[allow(clippy::too_many_arguments)]
+pub fn kda_group_fold(
+    ctx: &Ctx<'_>,
+    folds: GroupFolds,
+    (lane0, lanes): (u32, u32),
+    slots: Tensor,
+    [f, keys, u]: [Paged; 3],
+    dt_bias: Tensor,
+    a_log: Tensor,
+    state: &RecurrentPool,
+    (heads, head_dim): (u32, u32),
+    norm_eps: f32,
+    gate_floor: f32,
+) -> Result<(), Error> {
+    const OP: &str = "ssm.kda_group_fold";
+    if folds.count == 0 {
+        return Ok(());
+    }
+    nonzero(OP, "the heads this statement states", heads)?;
+    head_width(OP, head_dim, "the head width")?;
+    ctx.fire(
+        Fire::at("ssm/kda.metal", "kda_group_fold_bfloat16").apply(recurrence_grid(heads, 1)),
+        &[
+            folds.table.arg(),
+            stated(OP, lane0)?.arg(),
+            stated(OP, lanes)?.arg(),
+            slots.arg(),
+            dt_bias.arg(),
+            a_log.arg(),
+            state.state.arg_mut(),
+            stated(OP, heads)?.arg(),
+            stated(OP, head_dim)?.arg(),
+            norm_eps.arg(),
+            gate_floor.arg(),
+            f.slab.arg_mut(),
+            f.pages.arg(),
+            f.page_tokens.arg(),
+            f.page_bytes.arg(),
+            f.row_bytes.arg(),
+            keys.slab.arg_mut(),
+            keys.row_bytes.arg(),
+            u.slab.arg_mut(),
+            u.row_bytes.arg(),
+            state.segments.arg(),
+            f.page_ints.arg(),
         ],
     )
 }
@@ -1911,7 +1983,7 @@ fn short_record_floats(k_heads: u32, v_heads: u32) -> u64 {
 /// per-head table's prepass. A load that buffers recurrent rows builds them
 /// before ready, a beam's long carry being one its warm walk does not reach.
 #[must_use]
-pub fn carried_pipelines() -> [Fire; 13] {
+pub fn carried_pipelines() -> [Fire; 14] {
     [
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_short_bfloat16_s_8_v_4"),
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_prep_bfloat16"),
@@ -1924,6 +1996,7 @@ pub fn carried_pipelines() -> [Fire; 13] {
         Fire::at(GDN_SCAN_FILE, "gated_delta_group_fold_bfloat16"),
         Fire::at("ssm/conv1d.metal", "causal_conv1d_group_fold_bfloat16"),
         Fire::at("ssm/gated_delta.metal", "gdn_product_group_fold_bfloat16"),
+        Fire::at("ssm/kda.metal", "kda_group_fold_bfloat16"),
         Fire::at("ssm/mamba2.metal", "mamba2_group_fold_p64_bfloat16"),
         Fire::at("ssm/mamba2.metal", "mamba2_group_fold_p80_bfloat16"),
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_bfloat16_s_8_v_2"),

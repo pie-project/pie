@@ -27,6 +27,11 @@ pub enum Role {
     Ids,
     KdaF,
     KdaB,
+    /// A KDA row's keys (the conv output's key heads, bf16, as convolved):
+    /// what a beam group's fold reads a buffered row's keys by.
+    KdaKeys,
+    /// A KDA row's corrected values `u` (f32): what a beam group's fold adds.
+    KdaU,
     /// A gated delta product's (several updates a row) gates (f32, each
     /// value head's log-decay, then its `householder` betas): what a
     /// replayed row is re-stepped by and a beam group's fold decays by.
@@ -451,6 +456,7 @@ impl Layout {
                     )?;
                 }
                 Operation::Ssm(Ssm::Kda {
+                    mixed,
                     f,
                     b,
                     state,
@@ -462,6 +468,23 @@ impl Layout {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::KdaF, *f, None)?;
                     plane(&mut layout, cache, Role::KdaB, *b, None)?;
+                    if poem_compiler::chunk::ChunkProfile::ON_DEVICE_METAL.rs_corrected {
+                        let width = heads * head_dim;
+                        plane(
+                            &mut layout,
+                            cache,
+                            Role::KdaKeys,
+                            *mixed,
+                            Some((width, Dtype::Bf16, u64::from(width) * 2)),
+                        )?;
+                        plane(
+                            &mut layout,
+                            cache,
+                            Role::KdaU,
+                            *y,
+                            Some((width, Dtype::F32, u64::from(width) * 4)),
+                        )?;
+                    }
                     region(&mut layout, cache, "scan", *y)?;
                     layout.work_elems = layout
                         .work_elems

@@ -657,6 +657,48 @@ impl Run<'_> {
                 let ext_mixed = self.rs_ext_of(OP, &seat, *mixed)?;
                 let ext_f = self.rs_extend(OP, &seat, *f)?;
                 let ext_b = self.rs_extend(OP, &seat, *b)?;
+                // The beam groups' folds first: each group's state takes the
+                // rows its beams share before any of its lanes reads it.
+                if let Some(folds) = seat.folds {
+                    let paged = |id: poem_ir::ValueId| {
+                        seat.paged(self.handles(), id).ok_or_else(|| {
+                            crate::kernels_metal::Error::Backend {
+                                op: OP,
+                                detail: "a beam group folds rows it reads through no page table"
+                                    .to_string(),
+                            }
+                        })
+                    };
+                    ssm::kda_group_fold(
+                        self.ctx(),
+                        folds,
+                        self.window_lanes()?,
+                        self.rs_committed(&seat, *state)?.slots,
+                        [paged(*f)?, paged(*mixed)?, paged(*y)?],
+                        self.tensor(*dt_bias)?,
+                        self.tensor(*a_log)?,
+                        &self.recurrent(*state)?,
+                        (*heads, *head_dim),
+                        *norm_eps,
+                        *gate_floor,
+                    )?;
+                }
+                let plane = |id: poem_ir::ValueId| {
+                    seat.layout.in_of.get(&id.0).copied().ok_or_else(|| {
+                        crate::kernels_metal::Error::Backend {
+                            op: OP,
+                            detail: format!(
+                                "value {} keeps no plane in this load's rs buffer",
+                                id.0
+                            ),
+                        }
+                    })
+                };
+                let (keys_plane, u_plane) = (plane(*mixed)?, plane(*y)?);
+                let planes = ssm::ProductPlanes {
+                    keys: seat.plane(keys_plane),
+                    u: seat.plane(u_plane),
+                };
                 let ext_y = self.rs_out(OP, &seat, *y)?;
                 // Its kernel holds each lane's state in the work area.
                 let work = seat.work();
@@ -677,8 +719,11 @@ impl Run<'_> {
                         *norm_eps,
                         *gate_floor,
                         self.rows_on(ext_y, group.ext_rows)?,
+                        planes,
                     )?;
                 }
+                self.rs_scatter(OP, &seat, keys_plane, planes.keys)?;
+                self.rs_scatter(OP, &seat, u_plane, planes.u)?;
                 self.rs_land(OP, &seat, ext_y, *y)
             }
             Ssm::Kda {
