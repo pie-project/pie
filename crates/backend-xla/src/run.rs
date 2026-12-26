@@ -749,7 +749,7 @@ impl<'c> Run<'c> {
             }
         }
         let seated = self.window();
-        let window = seated.span;
+        let window = seated.tokens;
         let patch = seated.patch;
         let voxel = seated.voxel;
         let (skip, keep) = match shape.first() {
@@ -793,7 +793,7 @@ impl<'c> Run<'c> {
     /// lanes hold fewer than all of them; `None` when they hold every one.
     fn readout_span(&self) -> Option<(u32, u32)> {
         let indptr = &self.fire.readout_indptr;
-        let span = self.window().span;
+        let span = self.window().tokens;
         let at = |lane: u32| {
             indptr
                 .get(lane as usize)
