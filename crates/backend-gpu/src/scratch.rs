@@ -102,6 +102,8 @@ pub struct Rooms {
     /// The softmaxes a channel attention lands: a row a (clip, channel), an
     /// f32 a channel of its group.
     channels: Option<Room>,
+    /// The distances a relative-position attention projects, a row each.
+    distances: Option<Room>,
 
     /// A score capture's normalisers: a maximum and an inverse sum for each
     /// (capturing lane, query head, observed row), a lane of the rung's
@@ -285,6 +287,18 @@ impl Rooms {
                 Room::lay(&mut 0, clips, floats, Dtype::F32)
             });
 
+        let distances = (trace.nodes.iter())
+            .filter_map(|node| match &node.op {
+                Operation::Attn(Attn::RelPos { q, chunks, .. }) => {
+                    let rect = of(*q)?;
+                    let rows = crate::kernels_slang::attn::rel_pos::table_rows(rect.rows, *chunks);
+                    Some((u64::from(rows), u64::from(rect.width)))
+                }
+                _ => None,
+            })
+            .max_by_key(|(rows, width)| rows * width)
+            .map(|(rows, width)| Room::lay(&mut 0, rows, width, Dtype::F32));
+
         let score = trace
             .nodes
             .iter()
@@ -342,6 +356,7 @@ impl Rooms {
             .max(split.map_or(0, |r| r.part_lse.at + r.part_lse.bytes()))
             .max(spatial.map_or(0, |r| r.at + r.bytes()))
             .max(channels.map_or(0, |r| r.at + r.bytes()))
+            .max(distances.map_or(0, |r| r.at + r.bytes()))
             .max(score.map_or(0, |r| r.at + r.bytes()))
             .max(logits.map_or(0, |r| r.at + r.bytes()));
 
@@ -359,6 +374,7 @@ impl Rooms {
             split,
             spatial,
             channels,
+            distances,
             score,
             logits,
             copy,
@@ -476,6 +492,18 @@ impl<'a, B: GpuApi> FireScratch<'a, B> {
             ..room
         };
         (weights.bytes() <= room.bytes()).then(|| self.bind(handles, weights))
+    }
+
+    /// The table of `rows` distances of a `width`-wide relative-position
+    /// attention; `None` where the load reserved no room for them.
+    pub fn distances(&self, handles: &Handles<B>, rows: u32, width: u32) -> Option<Result<Tensor>> {
+        let room = self.rooms.distances?;
+        let table = Room {
+            rows,
+            width,
+            ..room
+        };
+        (table.bytes() <= room.bytes()).then(|| self.bind(handles, table))
     }
 
     #[must_use]

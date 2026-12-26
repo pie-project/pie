@@ -441,9 +441,50 @@ impl<B: GpuApi> Run<'_, B> {
                     page_size,
                 )
             }
-            // No Slang kernel runs relative-position attention yet: refused by name, never
-            // read as a plain attention over the clip.
-            Attn::RelPos { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            Attn::RelPos {
+                q,
+                k,
+                v,
+                grid,
+                rel_k,
+                bias_u,
+                bias_v,
+                heads,
+                sm_scale,
+                base,
+                chunks,
+                o,
+            } => {
+                use crate::kernels_slang::attn::rel_pos;
+                let tq = self.tensor(*q);
+                let rows = rel_pos::table_rows(tq.rows, *chunks);
+                let table = self.distances(rows, tq.width).ok_or_else(|| {
+                    crate::kernels_slang::Error::Backend {
+                        op: "attn.rel_pos",
+                        detail: format!(
+                            "the load reserved no room for {rows} distances of {} channels",
+                            tq.width
+                        ),
+                    }
+                })?;
+                rel_pos::attention(
+                    self.ctx,
+                    [tq, self.tensor(*k), self.tensor(*v)],
+                    self.tensor(*grid),
+                    rel_pos::Weights {
+                        rel_k: self.slang_of(*rel_k),
+                        bias_u: self.slang_of(*bias_u),
+                        bias_v: self.slang_of(*bias_v),
+                    },
+                    *heads,
+                    *sm_scale,
+                    *base,
+                    *chunks,
+                    table,
+                    self.tensor(*o),
+                    self.grid_base(*grid, *q),
+                )
+            }
             Attn::Channel {
                 q,
                 k,
