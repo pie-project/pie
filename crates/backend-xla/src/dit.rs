@@ -64,6 +64,8 @@ pub struct Dit {
     /// a clip's own grid or rows (`poem_exec::feeds`), where it has one.
     token_patches: Vec<Option<[u32; 3]>>,
     clip_reads: Vec<Option<u32>>,
+    /// The classes that keep a convolution's frames in a lane's record.
+    frame_caches: ClassSet,
 }
 
 /// One lane's feeds, as the fire hands them to [`Dit::stage`].
@@ -173,6 +175,15 @@ impl Dit {
             feeds: Feeds::of(trace, compiled),
             token_patches: poem_exec::feeds::token_patches(trace, &compiled.classes),
             clip_reads: poem_exec::feeds::clip_reads(trace, &compiled.classes),
+            frame_caches: poem_exec::feeds::classes_running(trace, compiled, |op| {
+                matches!(
+                    op,
+                    poem_ir::Operation::Conv(
+                        poem_ir::Conv::Conv3d { cache: Some(_), .. }
+                            | poem_ir::Conv::CacheStore { .. }
+                    )
+                )
+            }),
             ..Dit::default()
         };
         if let Some(value) = dit.feeds.unlanded.first() {
@@ -654,6 +665,14 @@ impl Dit {
                 return Err(program(format!(
                     "lane {}: the clips composed are not the clips submitted",
                     row.source
+                )));
+            }
+            if shot.clips.len() > 1 && self.frame_caches.contains(row.class as usize) {
+                return Err(program(format!(
+                    "lane {} carries {} clips, and its record keeps one clip's frames for its \
+                     convolutions' next fire: a streamed clip takes a lane of its own",
+                    row.source,
+                    shot.clips.len()
                 )));
             }
             if feed.shots.iter().any(|other| other.clips != shot.clips) {

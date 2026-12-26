@@ -46,11 +46,22 @@ pub type Fired<'a> = (&'a [(&'a str, &'a str)], u32, Option<[u32; 3]>);
 /// Fires `lanes` in one group, every input it reads
 /// fed zeros.
 pub fn fire(shell: &mut Shell, trace: &Trace, lanes: &[Fired<'_>]) -> Result<(), String> {
+    let lanes: Vec<Laid<'_>> = (lanes.iter())
+        .map(|(switches, rows, clip)| (*switches, *rows, clip.as_slice()))
+        .collect();
+    fire_clips(shell, trace, &lanes)
+}
+
+/// A lane's switches, rows and clips.
+type Laid<'a> = (&'a [(&'a str, &'a str)], u32, &'a [[u32; 3]]);
+
+/// [`fire`], of any count of clips a lane.
+fn fire_clips(shell: &mut Shell, trace: &Trace, lanes: &[Laid<'_>]) -> Result<(), String> {
     let decls = shell.input_decls();
     assert_eq!(decls.len(), trace.inputs.len(), "every input is read");
     let classes = shell.classes();
     let mut held = Vec::new();
-    for (at, (switches, rows, clip)) in lanes.iter().enumerate() {
+    for (at, (switches, rows, clips)) in lanes.iter().enumerate() {
         let request = (switches.iter()).fold(Request::new(*rows, false), |r, (name, value)| {
             r.switched(name, value)
         });
@@ -58,7 +69,7 @@ pub fn fire(shell: &mut Shell, trace: &Trace, lanes: &[Fired<'_>]) -> Result<(),
         let (mut cells, mut shots) = (Vec::new(), Vec::new());
         for (id, decl) in (0u32..).zip(&decls).filter(|(_, d)| d.read_by(word)) {
             let count = match decl.axis {
-                InputAxis::Voxel => clip.map_or(0, |clip| clip.iter().product()),
+                InputAxis::Voxel => clips.iter().map(|clip| clip.iter().product::<u32>()).sum(),
                 InputAxis::Row => *rows,
                 _ => 1,
             };
@@ -100,11 +111,11 @@ pub fn fire(shell: &mut Shell, trace: &Trace, lanes: &[Fired<'_>]) -> Result<(),
         })
         .collect();
     let mut clips = Vec::new();
-    for (at, ((_, _, clip), (_, _, _, shots, _))) in lanes.iter().zip(&held).enumerate() {
+    for (at, ((_, _, held), (_, _, _, shots, _))) in lanes.iter().zip(&held).enumerate() {
         for (input, payload) in shots {
             clips.push(Clips {
                 lane: at as u32,
-                clips: clip.as_slice(),
+                clips: held,
                 payload,
                 input: *input,
             });
@@ -137,6 +148,27 @@ fn a_video_program_s_readings_fire() {
     for lanes in fires {
         fire(&mut shell, &trace, lanes).unwrap_or_else(|why| panic!("{:?}: {why}", lanes[0].0));
     }
+}
+
+/// A lane's record keeps one clip's frames for its convolutions' next fire:
+/// of two clips a lane, the second's frames would be read as the first's.
+#[test]
+fn a_streamed_clip_takes_a_lane_of_its_own() {
+    let trace = poem_compiler::catalog::trace_of("wan2", Dtype::Bf16, Dtype::Bf16, Platform::Xla);
+    let mut shell = load(trace.clone());
+    let decode: &[_] = &[("reading", "vae.decode")];
+    let clip = [1, 16, 16];
+    let why = fire_clips(&mut shell, &trace, &[(decode, 2, &[clip, clip])]).unwrap_err();
+    assert!(
+        why.contains("lane 0 carries 2 clips") && why.contains("a lane of its own"),
+        "{why}"
+    );
+    fire_clips(
+        &mut shell,
+        &trace,
+        &[(decode, 1, &[clip]), (decode, 1, &[clip])],
+    )
+    .unwrap();
 }
 
 /// Two streams each cut and lay their own clips: the second's token rows
