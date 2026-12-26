@@ -1321,6 +1321,16 @@ impl<'c, B: GpuApi> Run<'c, B> {
         )
     }
 
+    pub fn blend_run(&self, rows: u32, width: u32) -> Option<Tensor> {
+        Some(
+            self.scratch
+                .blend_run(self.handles, rows, width)?
+                .unwrap_or_else(|fault| {
+                    panic!("the blend's room this load reserved does not mint: {fault}")
+                }),
+        )
+    }
+
     /// The fire's voxel handles: a fire with no clip carries them where its
     /// token rows read the token grid (one clip of no rows), and one whose
     /// lane reads a clip's own grid or rows is refused before it is staged

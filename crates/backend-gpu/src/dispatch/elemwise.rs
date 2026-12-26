@@ -1088,61 +1088,77 @@ impl<B: GpuApi> Run<'_, B> {
         &self,
         m: &poem_ir::ResBlendMatch,
     ) -> Result<(), crate::kernels_slang::Error> {
-        let y = self.tensor(m.y);
-        let blocks: Vec<_> = self.stacked_blocks(&m.blocks, y)?;
-        crate::kernels_slang::elemwise::norm::res_blend(
-            self.ctx,
-            self.tensor(m.prefix),
-            &blocks,
-            self.tensor(m.weight),
-            m.eps,
-            self.tensor(m.proj),
-            y,
-        )
+        let (y, prefix) = (self.tensor(m.y), self.tensor(m.prefix));
+        let (weight, proj) = (self.tensor(m.weight), self.tensor(m.proj));
+        let blocks: Vec<Tensor> = m.blocks.iter().map(|b| self.tensor(*b)).collect();
+        let stacked = |blocks: &[Tensor]| {
+            crate::kernels_slang::elemwise::norm::res_blend(
+                self.ctx, prefix, blocks, weight, m.eps, proj, y,
+            )
+        };
+        let scattered = || {
+            let width = y.width + crate::kernels_slang::elemwise::blend::HEAD;
+            let run = self
+                .blend_run(y.rows, width)
+                .ok_or_else(|| Error::Backend {
+                    op: "elemwise.res_blend",
+                    detail: format!(
+                        "the load reserved no room for a blend of {} rows of {}",
+                        y.rows, y.width
+                    ),
+                })?;
+            let mut cands = blocks.clone();
+            cands.push(prefix);
+            crate::kernels_slang::elemwise::blend::scattered(
+                self.ctx, &cands, weight, m.eps, proj, run, y,
+            )
+        };
+        if blocks.len() < 2 {
+            return stacked(&blocks);
+        }
+        // Where the blocks lie is each rung's own: a naming sink is told both.
+        if let Some(names) = self.ctx.naming() {
+            names.fork();
+            stacked(&blocks)?;
+            names.or();
+            scattered()?;
+            names.join();
+            return Ok(());
+        }
+        match self.stacked_blocks(&blocks, y)? {
+            Some(blocks) => stacked(&blocks),
+            None => scattered(),
+        }
     }
 }
 
 impl<B: GpuApi> Run<'_, B> {
-    fn stacked_blocks(
-        &self,
-        blocks: &[poem_ir::ValueId],
-        y: Tensor,
-    ) -> Result<Vec<Tensor>, crate::kernels_slang::Error> {
+    /// `blocks` as one stack of planes `y`'s size from the first's row 0;
+    /// `None` where they do not lie so.
+    fn stacked_blocks(&self, blocks: &[Tensor], y: Tensor) -> Result<Option<Vec<Tensor>>, Error> {
         const OP: &str = "elemwise.res_blend";
-        let mut out: Vec<Tensor> = blocks.iter().map(|b| self.tensor(*b)).collect();
-        let Some(first) = out.first().copied() else {
-            return Ok(out);
-        };
-        let plane = u64::from(y.rows) * u64::from(y.width) * y.dtype.bytes_ceil();
-        let mut want = self.address(first.buf).ok_or(Error::Backend {
-            op: OP,
-            detail: "the first candidate block has no minted handle".to_string(),
-        })?;
-        for block in &out {
-            let at = self.address(block.buf).ok_or(Error::Backend {
+        let at = |block: &Tensor| {
+            self.address(block.buf).ok_or(Error::Backend {
                 op: OP,
                 detail: "a candidate block has no minted handle".to_string(),
-            })?;
-            if at != want {
-                return Err(Error::Backend {
-                    op: OP,
-                    detail: "the candidate blocks do not land as stacked planes; the shader \
-                             walks `blocks[(j * rows + t) * hidden]` and cannot gather \
-                             scattered slots"
-                        .to_string(),
-                });
+            })
+        };
+        let plane = u64::from(y.rows) * u64::from(y.width) * y.dtype.bytes_ceil();
+        let mut want = at(&blocks[0])?;
+        for block in blocks {
+            if at(block)? != want {
+                return Ok(None);
             }
             want.1 += plane;
         }
-        let span = plane * out.len() as u64;
-        let stack = self
-            .handles()
-            .cut(first.buf, 0, span)
+        let stack = (self.handles())
+            .cut(blocks[0].buf, 0, plane * blocks.len() as u64)
             .map_err(|fault| Error::Backend {
                 op: OP,
                 detail: fault.to_string(),
             })?;
+        let mut out = blocks.to_vec();
         out[0] = Tensor::new(stack, y.rows, y.width, y.dtype);
-        Ok(out)
+        Ok(Some(out))
     }
 }
