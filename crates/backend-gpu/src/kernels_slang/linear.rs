@@ -8,6 +8,7 @@ pub mod lora;
 pub mod moe;
 pub mod qmm;
 pub mod qmv;
+pub mod rel_bias;
 
 #[cfg(test)]
 mod dispatch_tests;

@@ -416,10 +416,25 @@ impl<B: GpuApi> Run<'_, B> {
                 *w_transposed,
                 self.tensor(*y),
             ),
+            Linear::RelBias {
+                x,
+                w,
+                heads,
+                d_rel,
+                extent,
+                y,
+            } => crate::kernels_slang::linear::rel_bias::rel_bias(
+                self.ctx,
+                self.tensor(*x),
+                self.tensor(*w),
+                *heads,
+                *d_rel,
+                *extent,
+                self.tensor(*y),
+            ),
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
-            Linear::RelBias { .. }
-            | Linear::MoeRoute {
+            Linear::MoeRoute {
                 score: poem_ir::RouteScore::SigmoidSink { .. },
                 ..
             }
