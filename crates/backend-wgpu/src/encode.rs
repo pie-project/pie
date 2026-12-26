@@ -336,6 +336,9 @@ impl Sink<'_> {
         // offset here ([`crate::device::pipelines::Rebased`]).
         let mut twin: Option<std::sync::Arc<crate::device::pipelines::Rebased>> = None;
         let mut rebase: Vec<u32> = Vec::new();
+        // Whether another fire binds one of the views from past its first
+        // row, whatever row this one starts at.
+        let mut late = false;
         let mut words: Vec<u8> = Vec::with_capacity(64);
         for arg in args {
             match *arg {
@@ -404,6 +407,12 @@ impl Sink<'_> {
                     let at = binding.offset();
                     let origin = binding.origin().min(at);
                     let base = origin - origin % storage_align;
+                    late |= binding.late()
+                        && pipeline.used.get(views.len()).copied().unwrap_or(false)
+                        && pipeline
+                            .stride
+                            .get(views.len())
+                            .is_some_and(|&step| step != 0);
                     if at == base {
                         views.push((binding.buffer().slab().buffer.clone(), at, whole(at, view)));
                         writes.push(mutable);
@@ -564,6 +573,13 @@ impl Sink<'_> {
             self.pipelines
                 .bind_group(core, &pipeline, &views, uniform_bytes, rebased.as_deref())
                 .map_err(|fault| Sink::refuse(fire, fault))?;
+            if late && rebased.is_none() {
+                let twin = (self.pipelines.rebased(self.device, &pipeline, true))
+                    .map_err(|fault| Sink::refuse(fire, fault))?;
+                self.pipelines
+                    .bind_group(core, &pipeline, &views, uniform_bytes, Some(&twin))
+                    .map_err(|fault| Sink::refuse(fire, fault))?;
+            }
             return Ok(());
         }
         let group = self

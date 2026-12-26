@@ -1596,6 +1596,9 @@ pub struct Shell<B: Serve> {
     /// Each class's first read of a clip's own grid or rows, where it reads
     /// one: a fire of the class that carries no clip has none to give it.
     clip_reads: Vec<Option<u32>>,
+    /// Per region and row axis: whether a fire starts its rows past the
+    /// fire's first ([`Shell::late_regions`]), for the bind walk alone.
+    late: Vec<[bool; poem_ir::RowAxis::COUNT]>,
 
     gathers_readout: bool,
 
@@ -3820,6 +3823,7 @@ impl<B: Serve> Shell<B> {
             states_marks,
             token_patches,
             clip_reads,
+            late: Vec::new(),
             gathers_readout,
             page_tables,
 
@@ -10238,6 +10242,7 @@ impl<B: Serve> Shell<B> {
             )
             .with_packing_rowed(&self.packing_rowed)
             .with_readout_rowed(&self.readout_rowed)
+            .with_late(if bind_only { &self.late } else { &[] })
             .with_stages(!dry && !self.arming)
             .with_cache(
                 &self.row_caches,
@@ -11711,9 +11716,6 @@ struct NamingLane<B: Serve> {
     /// The rows it holds before its own (its first row's position), which
     /// an rs lane folded at 0 replays from its buffer.
     carried: u32,
-    /// The rows it names to read out: of a lane ahead of another class's,
-    /// two that make no run, which go through the table of rows read out.
-    names: Option<[u32; 2]>,
     /// The rows it lands its state as of: a prompt's lane that snapshots,
     /// whose scans take their snapshot twins.
     snapshots: Vec<engine::fire::RsSnapshot>,
@@ -11847,7 +11849,6 @@ fn lane_views<B: Serve>(
             record: lane.by_ref.as_ref().map(|(_, record)| record.as_slice()),
             rs: &lane.rs,
             rs_snapshots: &lane.snapshots,
-            readout: lane.names.as_ref().map(|names| &names[..]),
             ..Seated::of(Lane {
                 slot: at as u32,
                 word: lane.word,
@@ -12001,9 +12002,47 @@ impl<B: Serve> Shell<B> {
         // and what was built before it stays owed to the next count.
         let owed = self.built_serving();
         self.built_owed.extend(owed);
+        self.late = self.late_regions();
         let walked = self.walk_binds_of_load();
         self.built = B::compiled(&self.pipelines);
+        tracing::info!(
+            pipelines = self.built,
+            late = self.late.iter().filter(|late| late.contains(&true)).count(),
+            regions = self.late.len(),
+            "the bind walk: the pipelines the load holds, and the regions whose rows a fire \
+             starts past its first"
+        );
         walked
+    }
+
+    /// Per region and row axis, whether a fire starts the region's rows past
+    /// its own first: where, in the order the axis lays classes in, one that
+    /// brings such rows and is not the region's lies ahead of one that is.
+    fn late_regions(&self) -> Vec<[bool; poem_ir::RowAxis::COUNT]> {
+        use poem_ir::RowAxis;
+        let classes = poem_ir::ClassSet::of(0..self.compiled.classes.classes.len());
+        let regions = self.compiled.template();
+        let mut late = vec![[false; RowAxis::COUNT]; regions.len()];
+        for axis in RowAxis::ALL {
+            let Some(order) = self.compiled.order_for(axis) else {
+                continue;
+            };
+            let order: Vec<usize> = (order.class_order(&classes).into_iter())
+                .map(usize::from)
+                .filter(|&class| match axis {
+                    RowAxis::Tokens => true,
+                    RowAxis::Patches => self.class_runs(class, axis),
+                    RowAxis::Voxels => self.carries_clip(class),
+                })
+                .collect();
+            for (region, late) in regions.iter().zip(&mut late) {
+                let other = order.iter().position(|&class| !region.mask.contains(class));
+                late[axis as usize] = other.is_some_and(|other| {
+                    (order[other..].iter()).any(|&class| region.mask.contains(class))
+                });
+            }
+        }
+        late
     }
 
     fn walk_binds_of_load(&mut self) -> Result<u64> {
@@ -12972,15 +13011,6 @@ impl<B: Serve> Shell<B> {
                     }
                     None => {}
                 }
-                // A lane whose rows are read where they lie puts none into
-                // the table of rows read out: ahead of another class's lane
-                // it names two that make no run, so that the rows read out
-                // behind it start past the table's first.
-                let rowed = (self.readout_for(class))
-                    .is_some_and(|plane| self.readouts[plane].seam == Kind::Rows);
-                if rowed && rows > 1 && at + 1 < lanes.len() && lanes[at + 1].0 != class {
-                    lane.names = Some([1, 0]);
-                }
                 Ok(lane)
             })
             .collect::<Result<Vec<NamingLane<B>>>>()?;
@@ -13283,7 +13313,6 @@ impl<B: Serve> Shell<B> {
             by_ref: None,
             rs: engine::fire::RsVerb::Fold,
             carried: 0,
-            names: None,
             snapshots: Vec::new(),
         })
     }
