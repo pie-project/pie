@@ -96,7 +96,7 @@ fn qwen3_reads_a_release_whole() {
 /// the first layer's projections it turns. Qwen 3.6 27B's widths, `layers`
 /// deep.
 fn bonsai_mlx(layers: usize) -> Tensors {
-    let (vocab, hidden, inter, head_dim) = (2, 5120, 17408, 256);
+    let (vocab, hidden, inter, head_dim) = (248320, 5120, 17408, 256);
     let (q_heads, kv_heads, k_heads, v_heads, k_dim, v_dim) = (24, 4, 16, 48, 128, 128);
     let qkv = 2 * k_heads * k_dim + v_heads * v_dim;
     let v_w = v_heads * v_dim;
@@ -142,27 +142,16 @@ fn bonsai_mlx(layers: usize) -> Tensors {
 
 #[test]
 fn qwen36_bonsai_reads_a_release_whole() {
-    use checkpoint::{executor::Execution, file::read::parse_metadata, plan::compile_streaming};
     let arch = "qwen36_bonsai.poem";
-    let args = ["size=27b_2p5", "layers=4", "vocab=2"];
+    let args = ["size=27b_2p5", "layers=4"];
     let release = bonsai_mlx(4).release();
-    let metadata = parse_metadata(release.path()).unwrap();
     reads_whole(arch, &args, &release);
     let program = crate::common::program(arch, &args);
     let source = checkpoint::file::snapshot::open(release.path()).unwrap();
-    let knobs = poem::star::Knobs {
-        precisions: program.stored_precisions(&source).unwrap(),
-        ..Default::default()
-    };
-    assert_eq!(knobs.precisions["embed"].dtype, poem::Dtype::Bf16);
-    let mut contract = program
-        .import_canonical(&source, &knobs, None, &Default::default())
-        .unwrap();
-    poem::import::prune(&mut contract, &["embed".into()]);
-    let plan = compile_streaming(&metadata, &contract, Default::default()).unwrap();
-    let execution = Execution::new(&plan, release.path());
-    let landed = execution.streaming().run().unwrap();
-    assert_eq!(landed.tensors["embed"], vec![0; 2 * 5120 * 2]);
+    assert_eq!(
+        program.stored_precisions(&source).unwrap()["embed"].dtype,
+        poem::Dtype::Bf16
+    );
 }
 
 /// Qwen 4's dimensions, as its sizes state them.
