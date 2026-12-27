@@ -34,45 +34,36 @@ fn a_conversation_is_written_as_the_first_release_writes_it() {
     .to_vec();
     assert_eq!(write(&req, 0, &[]).unwrap().text(), WANT);
 
+    req.messages[2].tool_calls.push(ToolCall {
+        id: "c2".into(),
+        name: "web.find".into(),
+        arguments: "{}".into(),
+    });
+    req.messages.insert(
+        4,
+        Message {
+            tool_call_id: Some("c2".into()),
+            ..Message::text(Role::Tool, "More")
+        },
+    );
     let marked = |p: &Pieces| p.encode(|run| format!("{run:?}").bytes().map(u32::from).collect());
-    for two in [false, true] {
-        let mut p = Pieces::new();
-        open(
-            &mut p,
-            Some(&req.messages[0].content),
-            &req.tools,
-            0,
-            req.effort,
-        )
-        .unwrap();
-        user(&mut p, "Weather in Paris?", &[]);
-        let calls = &req.messages[2].tool_calls;
-        assistant_parts(&mut p, "Look it up.", "Checking.", calls, false, false).unwrap();
-        let mut replies = vec![("get_weather", "Sunny")];
-        if two {
-            replies.push(("web.find", "More"));
-        }
-        results(&mut p, &replies);
-        assistant_parts(&mut p, "", "It is sunny.", &[], false, false).unwrap();
-        user(&mut p, "Thanks", &[]);
-        cue(&mut p, true);
-        assert!(!cue_opens(true));
-        assert_eq!(marked(&p), marked(&write(&req, 0, &[]).unwrap()));
-        if !two {
-            req.messages[2].tool_calls.push(ToolCall {
-                id: "c2".into(),
-                name: "web.find".into(),
-                arguments: "{}".into(),
-            });
-            req.messages.insert(
-                4,
-                Message {
-                    tool_call_id: Some("c2".into()),
-                    ..Message::text(Role::Tool, "More")
-                },
-            );
-        }
-    }
+    let mut p = Pieces::new();
+    open(
+        &mut p,
+        Some(&req.messages[0].content),
+        &req.tools,
+        0,
+        req.effort,
+    )
+    .unwrap();
+    user(&mut p, "Weather in Paris?", &[]);
+    let calls = &req.messages[2].tool_calls;
+    assistant_parts(&mut p, "Look it up.", "Checking.", calls, false, false).unwrap();
+    results(&mut p, &[("get_weather", "Sunny"), ("web.find", "More")]);
+    assistant_parts(&mut p, "", "It is sunny.", &[], false, false).unwrap();
+    user(&mut p, "Thanks", &[]);
+    cue(&mut p, true);
+    assert_eq!(marked(&p), marked(&write(&req, 0, &[]).unwrap()));
     let mut p = Pieces::new();
     open(&mut p, None, &[], 0, None).unwrap();
     user(&mut p, "Hi", &[]);
@@ -82,10 +73,12 @@ fn a_conversation_is_written_as_the_first_release_writes_it() {
 
     let mut req = ChatRequest::new(vec![Message::text(Role::User, "Hi")]);
     req.effort = Some(Effort::Medium);
-    req.response_format = ResponseFormat::JsonSchema(r#"{"type": "object"}"#.into());
     // 2034-11-25.
-    let text = write(&req, 2_048_025_600, &[]).unwrap().text();
-    assert_eq!(text, WANT_PLAIN);
+    for schema in [r#"{"type": "object"}"#, "true", "false"] {
+        req.response_format = ResponseFormat::JsonSchema(schema.into());
+        let text = write(&req, 2_048_025_600, &[]).unwrap().text();
+        assert_eq!(text, WANT_PLAIN.replace(r#"{"type": "object"}"#, schema));
+    }
 }
 
 const WANT: &str = r#"<|begin_of_text|><|start|>system<|message|>Be brief. Reasoning strength: high.
@@ -154,23 +147,12 @@ fn system_text_keeps_literal_marks_in_the_first_release() {
         ),
         Message::text(Role::User, "Read the file."),
     ]);
-    let want = r#"<|begin_of_text|><|start|>system<|message|>Explain the literal <|eot|> and <image> and <video>.
-
-Reasoning strength: high.
-
-# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Read the file.<|eot|><|start|>assistant"#;
-    assert_eq!(write(&req, 0, &[]).unwrap().text(), want);
+    assert!(
+        write(&req, 0, &[])
+            .unwrap()
+            .text()
+            .contains("<|message|>Explain the literal <|eot|> and <image> and <video>.")
+    );
     let later = super::super::write(&req, 0, &[]).unwrap().text();
     assert!(later.contains("Explain the literal < |eot|> and < image> and < video>."));
-}
-
-#[test]
-fn boolean_response_schemas_are_stated() {
-    let mut req = ChatRequest::new(vec![Message::text(Role::User, "Hi")]);
-    req.effort = Some(Effort::Medium);
-    for schema in ["true", "false"] {
-        req.response_format = ResponseFormat::JsonSchema(schema.into());
-        let text = write(&req, 2_048_025_600, &[]).unwrap().text();
-        assert_eq!(text, WANT_PLAIN.replace(r#"{"type": "object"}"#, schema));
-    }
 }

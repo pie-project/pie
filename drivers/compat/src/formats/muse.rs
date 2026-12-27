@@ -205,7 +205,6 @@ pub fn write(req: &ChatRequest, time: u64, spans: &[Vec<Span>]) -> Result<Pieces
     Ok(p)
 }
 
-/// A system message's reasoning effort spelled as the strength the model knows.
 fn instructions(text: &str) -> String {
     text.replace("Reasoning effort", "Reasoning strength")
         .replace("Reasoning Effort", "Reasoning Strength")

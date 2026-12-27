@@ -4,7 +4,7 @@
 //! 1.5's are framed.
 
 use super::{BOS, EOM, EOT, MESSAGE, START, instructions, tool_name};
-use crate::tools::xml::{arguments, tojson};
+use crate::tools::xml::{arguments, spelled, tojson};
 use crate::{ChatRequest, Effort, Message, Part, ResponseFormat, Role, ToolCall};
 use inferlet::date::ymd;
 use inferlet::pieces::{Pieces, Span};
@@ -250,10 +250,7 @@ pub fn assistant_parts(
         p.data(&call.name).control("\">\n");
         for (key, value) in &arguments(&call.name, &call.arguments)? {
             p.control("<atem:parameter name=\"").data(key);
-            p.control("\">").data(&match value {
-                Value::String(text) => text.clone(),
-                other => tojson(other),
-            });
+            p.control("\">").data(&spelled(value));
             p.control("</atem:parameter>\n");
         }
         p.control("</atem:invoke>\n</atem:function_calls>");
