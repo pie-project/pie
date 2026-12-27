@@ -6,9 +6,9 @@
 //! so bits are not the claim. The rows stress the chunk's triangular solve
 //! `(I + A)^-1`: seeded rows; a run of one repeated row (keys exactly
 //! parallel) at beta 1; keys nearly parallel; beta 1 with no decay; a decay
-//! that underflows within a chunk. The requests are ragged (one row, a part
-//! chunk, several chunks and a part), over the 4B's and 0.8B's head shapes
-//! and three value heads a key head.
+//! that underflows within a chunk, and strong varying decay in a part chunk.
+//! Ragged requests (one row, a part chunk, several chunks and a part) run
+//! over the 4B's and 0.8B's head shapes and three value heads a key head.
 
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
@@ -62,6 +62,7 @@ enum Rows {
     NearParallelKeys,
     BetaOneNoDecay,
     UnderflowingDecay,
+    StrongVaryingDecay,
 }
 
 /// Row `t`'s `[q | k | v]` and its `[g | beta]`.
@@ -90,6 +91,19 @@ fn row(rows: Rows, t: u32, kh: u32, vh: u32) -> (Vec<f32>, Vec<f32>) {
         Rows::RepeatedRun => ((0..vh).map(gate).collect(), vec![1.0; vh as usize]),
         Rows::BetaOneNoDecay => (vec![0.0; vh as usize], vec![1.0; vh as usize]),
         Rows::UnderflowingDecay => (vec![-30.0; vh as usize], (0..vh).map(beta).collect()),
+        Rows::StrongVaryingDecay => {
+            // Slightly differing strong decays make the final update dominate
+            // the bank and expose a rounded prefix at a padded row.
+            const DECAYS: [f32; 20] = [
+                -75.04582, -75.048096, -75.04721, -75.04744, -75.04653, -75.04733, -75.048035,
+                -75.0487, -75.04812, -75.04852, -75.047264, -75.04371, -75.04721, -75.04582,
+                -75.048096, -75.04721, -75.04733, -75.04852, -75.04752, -75.04717,
+            ];
+            (
+                vec![DECAYS[t as usize % DECAYS.len()]; vh as usize],
+                (0..vh).map(beta).collect(),
+            )
+        }
     };
     (x, [g, b].concat())
 }
@@ -119,18 +133,19 @@ impl Gpu {
 }
 
 /// The bank each request leaves and the rows' output, from one prompt fire
-/// of `REQUESTS` on `tuning`; and the kernel files it fired.
+/// of `requests` on `tuning`; and the kernel files it fired.
 fn scan(
     gpu: &Gpu,
     tuning: &Tuning,
     rows: Rows,
     kh: u32,
     vh: u32,
+    requests: &[u32],
 ) -> (Vec<f32>, Vec<f32>, Vec<&'static str>) {
-    let total: u32 = REQUESTS.iter().sum();
+    let total: u32 = requests.iter().sum();
     let width = 2 * kh * DIM + vh * DIM;
     let bank = u64::from(vh * DIM * DIM);
-    let lanes = REQUESTS.len() as u32;
+    let lanes = requests.len() as u32;
     let (mut qkv, mut gates) = (Vec::new(), Vec::new());
     for t in 0..total {
         let (x, g) = row(rows, t, kh, vh);
@@ -149,12 +164,12 @@ fn scan(
         .write(0, &StateMap::whole(bank).bytes())
         .expect("write map");
     let mut bounds = vec![0i32];
-    for r in REQUESTS {
+    for &r in requests {
         bounds.push(bounds.last().unwrap() + r as i32);
     }
     let (_indptr_b, indptr) = gpu.ints(&bounds, Dtype::I32);
     // Each request's rows carry its own slot.
-    let slots: Vec<i32> = REQUESTS
+    let slots: Vec<i32> = requests
         .iter()
         .enumerate()
         .flat_map(|(lane, &r)| std::iter::repeat_n(lane as i32, r as usize))
@@ -224,16 +239,22 @@ fn the_chunked_gated_delta_scan_agrees() {
         "[kernel]\ngdn.scan = \"staged\"\ngdn.prompt = \"chunked\"",
         false,
     );
-    for (kh, vh) in [(16, 32), (16, 16), (16, 48)] {
-        for rows in [
-            Rows::Seeded,
-            Rows::RepeatedRun,
-            Rows::NearParallelKeys,
-            Rows::BetaOneNoDecay,
-            Rows::UnderflowingDecay,
-        ] {
-            let (want_bank, want_y, want_fired) = scan(&gpu, &sequential, rows, kh, vh);
-            let (bank, y, fired) = scan(&gpu, &chunked, rows, kh, vh);
+    let ragged = [
+        Rows::Seeded,
+        Rows::RepeatedRun,
+        Rows::NearParallelKeys,
+        Rows::BetaOneNoDecay,
+        Rows::UnderflowingDecay,
+    ];
+    for (kh, vh, requests, patterns) in [
+        (16, 32, REQUESTS.as_slice(), ragged.as_slice()),
+        (16, 16, REQUESTS.as_slice(), ragged.as_slice()),
+        (16, 48, REQUESTS.as_slice(), ragged.as_slice()),
+        (16, 32, &[20], &[Rows::StrongVaryingDecay]),
+    ] {
+        for &rows in patterns {
+            let (want_bank, want_y, want_fired) = scan(&gpu, &sequential, rows, kh, vh, requests);
+            let (bank, y, fired) = scan(&gpu, &chunked, rows, kh, vh, requests);
             assert!(
                 !want_fired.contains(&"ssm/gdn_chunk.metal"),
                 "{want_fired:?}"
