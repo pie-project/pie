@@ -145,9 +145,7 @@ fn every_served_program_states_a_format_its_driver_holds() {
             continue;
         }
         if !drivers.contains(driver.as_str()) {
-            // A driver of one format reads none, and its program
-            // states that driver's own.
-            if ["qwen4", "harmony"].contains(&driver.as_str()) {
+            if driver == "harmony" {
                 assert_eq!(meta["format"], driver.as_str(), "{program}");
             }
             continue;
@@ -220,4 +218,20 @@ fn an_unknown_name_is_refused_listing_every_format() {
     }
     let why = Format::asked(None).unwrap_err();
     assert!(NAMES.iter().all(|n| why.contains(n)), "{why}");
+}
+
+#[test]
+fn qwen4_keeps_message_ends_and_picture_offsets() {
+    let mut req = ChatRequest::new(vec![Message::text(Role::User, "before")]);
+    req.messages[0].push_image(vec![7]);
+    req.messages[0].push_text("after");
+    let tokenizer = || Tokenizer {
+        marked: |_| Ok(vec![0]),
+        plain: |_| unreachable!(),
+        id: |_| unreachable!(),
+        bos: None,
+    };
+    let format = Format::named("qwen4").unwrap();
+    let built = format.encoded_as_written(&req, tokenizer, &|_| Ok(Span::new(&[1], 2, 1, &[3])));
+    assert!(matches!(built, Some(Ok(e)) if e.ends == [3, 10] && e.media == [6]));
 }
