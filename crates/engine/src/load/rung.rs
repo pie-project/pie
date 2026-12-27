@@ -917,7 +917,8 @@ mod tests {
         assert_eq!(holding(&rungs, 256, &still(Some(273))), Ok(512));
         assert_eq!(holding(&rungs, 1024, &still(Some(273))), Ok(1024));
         let selected = pick(&rungs[..1], &[1.0], u64::MAX).unwrap();
-        assert_eq!(holding_top(&rungs, selected, &Facts::default()), Ok(selected));
+        let unchanged = holding_top(&rungs, selected, &Facts::default());
+        assert_eq!(unchanged, Ok(selected));
         let held = [None, Some(128)].map(|fire_rows| {
             let facts = Facts {
                 fire_rows,
