@@ -1,7 +1,7 @@
 //! Llama's template as the releases write it: turns
 //! `<|start_header_id|>{role}<|end_header_id|>\n\n{body}<|eot_id|>` after
 //! one `<|begin_of_text|>`, a system turn with the model's dates, tools
-//! described in the first user turn and called with a JSON object, results
+//! described by default in the first user turn and called with a JSON object, results
 //! in `ipython` turns. Llama 4 renames the markers, writes no dates,
 //! describes tools in the system turn and calls them as Python
 //! ([`Variant`], the route's `args`, never the model).
@@ -23,6 +23,7 @@ const PYTHON_END: &str = "<|python_end|>";
 
 /// The release's words ahead of the tools, in the first user turn.
 const JSON_TOOLS: &str = "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n";
+const JSON_SYSTEM_TOOLS: &str = "You have access to the following functions. To call a function, please respond with JSON for a function call.Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n";
 
 /// Llama 4's words between a system message and the tools.
 const PYTHONIC_TOOLS: &str = "\nHere is a list of functions in JSON format that you can invoke. Use exact format: [func_name1(param1=value1, param2=value2), func_name2(...)]\n";
@@ -82,8 +83,6 @@ const HEADER_START: Markers = Markers {
     trims: false,
 };
 
-/// Where the releases differ, as `args` state it:
-/// `{ headers, date, pythonic_tools }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// `"start_header_id"` (Llama 3) or `"header_start"` (Llama 4): the
@@ -95,8 +94,9 @@ pub struct Variant {
     /// dates, and then no system turn but the request's own (Llama 3, Llama 4).
     pub date: String,
     /// Tools are described in the system turn and called as Python
-    /// (Llama 4); otherwise in the first user turn, and called with JSON.
+    /// (Llama 4); otherwise called with JSON.
     pub pythonic_tools: bool,
+    pub tools_in_user_message: bool,
     /// How the release reads a picture, where it reads any.
     pub vision: Option<Vision>,
 }
@@ -114,6 +114,7 @@ const FORMATS: &[Named] = &[
         },
         date: String::new(),
         pythonic_tools: false,
+        tools_in_user_message: true,
         vision: None,
     }),
     // Llama 3.3's too. Its template writes 26 Jul 2024 given no date; the
@@ -122,18 +123,21 @@ const FORMATS: &[Named] = &[
         markers: START_HEADER_ID,
         date: "today".into(),
         pythonic_tools: false,
+        tools_in_user_message: true,
         vision: None,
     }),
     ("llama32", || Variant {
         markers: START_HEADER_ID,
         date: "today".into(),
         pythonic_tools: false,
+        tools_in_user_message: true,
         vision: None,
     }),
     ("llama4", || Variant {
         markers: HEADER_START,
         date: String::new(),
         pythonic_tools: true,
+        tools_in_user_message: true,
         vision: Some(Vision::llama4()),
     }),
 ];
@@ -159,6 +163,7 @@ impl Variant {
             variant.date = date;
         }
         args.flag("pythonic_tools", &mut variant.pythonic_tools)?;
+        args.flag("tools_in_user_message", &mut variant.tools_in_user_message)?;
         args.finish()?;
         Ok(variant)
     }
@@ -182,9 +187,9 @@ impl Variant {
             _ => (None, req.messages.as_slice()),
         };
         self.open(&mut p, system, &req.tools, time)?;
-        // Llama 3 describes the tools in the first user turn.
         let mut tools =
-            (!self.pythonic_tools && !req.tools.is_empty()).then_some(req.tools.as_slice());
+            (!self.pythonic_tools && self.tools_in_user_message && !req.tools.is_empty())
+                .then_some(req.tools.as_slice());
         let skipped = req.messages.len() - rest.len();
         for (at, m) in rest.iter().enumerate() {
             let pics = spans.get(skipped + at).map_or(&[][..], Vec::as_slice);
@@ -222,7 +227,7 @@ impl Variant {
             .control("\n\n");
     }
 
-    /// The beginning of the prompt and its opening system turn.
+    /// The opening system turn, where the template writes one.
     pub fn open(
         &self,
         p: &mut Pieces,
@@ -252,6 +257,9 @@ impl Variant {
                 p.control("Environment: ipython\n");
             }
             self.dates(p, time);
+            if !self.tools_in_user_message && !tools.is_empty() {
+                Self::json_tools(p, tools, JSON_SYSTEM_TOOLS);
+            }
             p.data(message.unwrap_or_default());
         }
         p.control(self.markers.end).close();
@@ -263,16 +271,19 @@ impl Variant {
         self.body(p, text, &[]);
     }
 
-    /// Tools are given to the first user turn only.
     pub fn user(&self, p: &mut Pieces, text: &str, tools: &[String], pictures: &[Span]) {
         self.header(p, "user");
-        if !self.pythonic_tools && !tools.is_empty() {
-            p.control(JSON_TOOLS);
-            for tool in tools {
-                p.data(&indented(tool)).control("\n\n");
-            }
+        if !self.pythonic_tools && self.tools_in_user_message && !tools.is_empty() {
+            Self::json_tools(p, tools, JSON_TOOLS);
         }
         self.body(p, text, pictures);
+    }
+
+    fn json_tools(p: &mut Pieces, tools: &[String], instruction: &str) {
+        p.control(instruction);
+        for tool in tools {
+            p.data(&indented(tool)).control("\n\n");
+        }
     }
 
     pub fn results(&self, p: &mut Pieces, results: &[(&str, &str)]) {
@@ -542,23 +553,25 @@ mod tests {
     fn single_turns_match_the_request() {
         let v = variant("llama32");
         let time = 1798329600;
-        let user = Message::text(Role::User, "Hello, world!");
-        let mut req = ChatRequest::new(vec![user.clone()]);
+        let mut req = ChatRequest::new(vec![Message::text(Role::User, "Hello, world!")]);
         let mut p = Pieces::new();
         v.open(&mut p, None, &[], time).unwrap();
-        v.user(&mut p, &user.content, &[], &[]);
+        v.user(&mut p, "Hello, world!", &[], &[]);
         v.cue(&mut p, false);
-        assert_eq!(
-            p.text(),
-            concat!(
-                "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n",
-                "Cutting Knowledge Date: December 2023\nToday Date: 27 Dec 2026\n\n<|eot_id|>",
-                "<|start_header_id|>user<|end_header_id|>\n\nHello, world!<|eot_id|>",
-                "<|start_header_id|>assistant<|end_header_id|>\n\n"
-            )
+        let expected = concat!(
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n",
+            "Cutting Knowledge Date: December 2023\nToday Date: 27 Dec 2026\n\n<|eot_id|>",
+            "<|start_header_id|>user<|end_header_id|>\n\nHello, world!<|eot_id|>",
+            "<|start_header_id|>assistant<|end_header_id|>\n\n"
         );
+        assert_eq!(p.text(), expected);
         let encode = |p: Pieces| p.try_encode(marked::encode).unwrap();
         assert_eq!(encode(p), encode(v.write(&req, time, &[]).unwrap()));
+        let v = Variant::stated(
+            &json!({"format": "llama32"}),
+            &json!({"tools_in_user_message": false}),
+        )
+        .unwrap();
         req.tools.push("{}".into());
         let mut reply = Message::text(Role::Assistant, "Found it.");
         reply.reasoning = "Think first.".into();
@@ -570,7 +583,8 @@ mod tests {
         req.messages.push(reply.clone());
         let mut p = Pieces::new();
         v.open(&mut p, None, &req.tools, time).unwrap();
-        v.user(&mut p, &user.content, &req.tools, &[]);
+        assert!(p.text().ends_with("You have access to the following functions. To call a function, please respond with JSON for a function call.Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n{}\n\n<|eot_id|>"));
+        v.user(&mut p, "Hello, world!", &req.tools, &[]);
         let calls = &reply.tool_calls;
         v.assistant_parts(&mut p, "Think first.", "Found it.", calls, true)
             .unwrap();
