@@ -2,7 +2,7 @@
 //! with a thinking block, and calls as `<function>` elements whose tags are
 //! special tokens.
 
-use crate::{ChatRequest, Message, Role, Thinking};
+use crate::{ChatRequest, Role, Thinking, ToolCall};
 use inferlet::pieces::Pieces;
 
 use super::calls::{CDATA, CDATA_END, Shape, arguments, definition, spelled};
@@ -33,82 +33,136 @@ const TOOLS_TAIL: &str = "\n</tools>\n\nTool usage guidelines:\n- You may call z
 
 pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
     let mut p = Pieces::new();
-    let (system, rest) = super::split_system(req);
+    let (initial, rest) = super::split_system(req);
+    open(&mut p, initial, &req.tools)?;
+    for group in rest.chunk_by(|a, b| a.role == Role::Tool && b.role == Role::Tool) {
+        let m = &group[0];
+        match m.role {
+            Role::System => system(&mut p, &m.content),
+            Role::User => user(&mut p, &m.content),
+            Role::Assistant => {
+                let (thought, answer) = super::reasoned(m);
+                if thought.is_empty() && (answer.contains("<think>") || answer.contains("</think>"))
+                {
+                    assistant(&mut p, None, answer, &m.tool_calls)?;
+                } else {
+                    assistant_parts(&mut p, thought, answer, &m.tool_calls, true)?;
+                }
+            }
+            Role::Tool => {
+                let group: Vec<_> = group
+                    .iter()
+                    .map(|m| (m.tool_name.as_deref().unwrap_or(""), m.content.as_str()))
+                    .collect();
+                results(&mut p, &group);
+            }
+        }
+    }
+    cue(&mut p, req.thinking != Thinking::Disabled);
+    Ok(p)
+}
+
+/// The conversation's beginning, with its optional system text and tools.
+pub fn open(p: &mut Pieces, system: Option<&str>, tools: &[String]) -> Result<(), String> {
     p.control(BOS);
-    if system.is_some() || !req.tools.is_empty() {
+    if system.is_some() || !tools.is_empty() {
         p.control("<|im_start|>system\n");
-        let tools = |p: &mut Pieces| {
+        let definitions = |p: &mut Pieces| {
             p.control(TOOLS_HEAD);
-            for tool in &req.tools {
+            for tool in tools {
                 p.control("\n").data(&definition(tool));
             }
             p.control(TOOLS_TAIL);
         };
         match system {
-            Some(system) if req.tools.is_empty() => {
+            Some(system) if tools.is_empty() => {
                 p.data(system);
             }
             Some(system) if system.contains(TOOLS_HERE) => {
                 for (at, part) in system.split(TOOLS_HERE).enumerate() {
                     if at > 0 {
-                        tools(&mut p);
+                        definitions(p);
                     }
                     p.data(part);
                 }
             }
             Some(system) => {
                 p.data(system).control("\n\n");
-                tools(&mut p);
+                definitions(p);
             }
-            None => tools(&mut p),
+            None => definitions(p),
         }
         p.control(END).close();
     }
-    for (at, m) in rest.iter().enumerate() {
-        match m.role {
-            Role::System | Role::User => {
-                if m.role == Role::User {
-                    p.control("<|im_start|>user\n").user(&m.content, &SWITCHES);
-                } else {
-                    p.control("<|im_start|>system\n").data(&m.content);
-                }
-            }
-            Role::Assistant => assistant(&mut p, m)?,
-            Role::Tool => {
-                if at == 0 || rest[at - 1].role != Role::Tool {
-                    p.control("<|im_start|>user");
-                }
-                p.control("\n<tool_response>\n")
-                    .data(&m.content)
-                    .control("\n</tool_response>");
-                if rest.get(at + 1).is_some_and(|next| next.role == Role::Tool) {
-                    continue;
-                }
-            }
-        }
-        p.control(END).close();
-    }
-    p.control("<|im_start|>assistant\n<think>\n");
-    if req.thinking == Thinking::Disabled {
-        p.control("\n</think>\n\n");
-    }
-    Ok(p)
+    Ok(())
 }
 
-/// An assistant turn up to its end marker.
-fn assistant(p: &mut Pieces, m: &Message) -> Result<(), String> {
-    let (reasoning, content) = super::reasoned(m);
-    p.control("<|im_start|>assistant\n");
-    if reasoning.is_empty() && (content.contains("<think>") || content.contains("</think>")) {
-        p.data(content);
-    } else {
-        p.control("<think>\n")
-            .data(reasoning.trim_matches('\n'))
-            .control("\n</think>\n\n")
-            .data(content.trim_start_matches('\n'));
+/// A later system turn.
+pub fn system(p: &mut Pieces, text: &str) {
+    p.control("<|im_start|>system\n").data(text);
+    p.control(END).close();
+}
+
+/// A user turn, including the user's thinking switches.
+pub fn user(p: &mut Pieces, text: &str) {
+    p.control("<|im_start|>user\n").user(text, &SWITCHES);
+    p.control(END).close();
+}
+
+/// Consecutive results form one user turn.
+pub fn results(p: &mut Pieces, results: &[(&str, &str)]) {
+    if results.is_empty() {
+        return;
     }
-    for (at, call) in m.tool_calls.iter().enumerate() {
-        if at > 0 || !content.is_empty() {
+    p.control("<|im_start|>user");
+    for (_, text) in results {
+        p.control("\n<tool_response>\n").data(text);
+        p.control("\n</tool_response>");
+    }
+    p.control(END).close();
+}
+
+/// The cue opens a thinking block when thinking is enabled.
+pub fn cue(p: &mut Pieces, thinking: bool) {
+    p.control("<|im_start|>assistant\n<think>\n");
+    if !cue_opens(thinking) {
+        p.control("\n</think>\n\n");
+    }
+}
+
+pub fn cue_opens(thinking: bool) -> bool {
+    thinking
+}
+
+/// A finished assistant turn, with its reasoning and answer given apart.
+/// The template keeps past reasoning as well as the current turn's.
+pub fn assistant_parts(
+    p: &mut Pieces,
+    thought: &str,
+    answer: &str,
+    calls: &[ToolCall],
+    _current: bool,
+) -> Result<(), String> {
+    assistant(p, Some(thought), answer, calls)
+}
+
+fn assistant(
+    p: &mut Pieces,
+    thought: Option<&str>,
+    answer: &str,
+    calls: &[ToolCall],
+) -> Result<(), String> {
+    p.control("<|im_start|>assistant\n");
+    if let Some(thought) = thought {
+        p.control("<think>\n")
+            .data(thought.trim_matches('\n'))
+            .control("\n</think>\n\n")
+            .data(answer.trim_start_matches('\n'));
+    } else {
+        p.data(answer);
+    }
+    for (at, call) in calls.iter().enumerate() {
+        if at > 0 || !answer.is_empty() {
             p.control("\n");
         }
         p.control("<function name=\"")
@@ -126,5 +180,47 @@ fn assistant(p: &mut Pieces, m: &Message) -> Result<(), String> {
         }
         p.control(FUNCTION_END);
     }
+    p.control(END).close();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Message;
+    use inferlet::pieces::Mark;
+
+    #[test]
+    fn joined_turns_are_the_whole_request() {
+        for with_tools in [false, true] {
+            let mut req = ChatRequest::new(vec![Message::text(Role::User, "Go /no_think")]);
+            let mut p = Pieces::new();
+            if with_tools {
+                req.tools.push(r#"{"name":"f"}"#.into());
+                req.thinking = Thinking::Disabled;
+            }
+            open(&mut p, None, &req.tools).unwrap();
+            user(&mut p, &req.messages[0].content);
+            if with_tools {
+                let mut m = Message::text(Role::Assistant, "Calling");
+                m.reasoning = "Plan".into();
+                m.tool_calls.push(crate::ToolCall {
+                    id: "1".into(),
+                    name: "f".into(),
+                    arguments: r#"{"x":"a\nb"}"#.into(),
+                });
+                assistant_parts(&mut p, &m.reasoning, &m.content, &m.tool_calls, true).unwrap();
+                req.messages.extend([
+                    m,
+                    Message::text(Role::Tool, "one"),
+                    Message::text(Role::Tool, ""),
+                ]);
+                results(&mut p, &[("f", "one"), ("f", "")]);
+            }
+            results(&mut p, &[]);
+            cue(&mut p, req.thinking != Thinking::Disabled);
+            let encode = |run: &[(Mark, &str)]| format!("{run:?}").bytes().map(u32::from).collect();
+            assert_eq!(p.encode(encode), write(&req).unwrap().encode(encode));
+        }
+    }
 }
