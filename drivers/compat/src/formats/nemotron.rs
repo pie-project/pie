@@ -5,6 +5,7 @@
 //! kept. Cascade 3 keeps it all, and has the results in a turn of their own.
 
 use crate::args::Args;
+use crate::tools::xml::{arguments, tojson};
 use crate::{ChatRequest, Effort, Message, Role, Thinking, ToolCall};
 use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
@@ -141,13 +142,7 @@ impl Variant {
         let last_user = turns.iter().rposition(|m| m.role == Role::User);
         for (at, m) in turns.iter().enumerate() {
             match m.role {
-                Role::System => {
-                    p.control(TURN)
-                        .control("system\n")
-                        .data(&m.content)
-                        .control(TURN_END)
-                        .close();
-                }
+                Role::System => self.system(&mut p, &m.content),
                 Role::User => self.user(
                     &mut p,
                     &m.content,
@@ -192,6 +187,14 @@ impl Variant {
         }
         p.control(TURN_END).close();
         Ok(())
+    }
+
+    pub fn system(&self, p: &mut Pieces, text: &str) {
+        p.control(TURN)
+            .control("system\n")
+            .data(text)
+            .control(TURN_END)
+            .close();
     }
 
     /// A user turn. Only the last user has an explicitly requested effort.
@@ -356,19 +359,6 @@ tool-name ::= {names}"#
     }
 }
 
-/// A past call's arguments, in order.
-fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, String> {
-    if arguments.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_str(arguments) {
-        Ok(Value::Object(map)) => Ok(map),
-        _ => Err(format!(
-            "the arguments of the call to `{name}` are not a JSON object"
-        )),
-    }
-}
-
 /// A call's name and arguments from between its `<tool_call>` tokens, each
 /// value the text the model wrote ([`typed`] reads it); none where it is no
 /// call.
@@ -517,25 +507,6 @@ fn string(value: &Value) -> String {
     }
 }
 
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
-    }
-}
-
 impl crate::tagged::Family for Variant {
     const DRIVER: &'static str = "Nemotron";
     const STOPS: &'static [&'static str] = &STOPS;
@@ -574,5 +545,53 @@ impl crate::tagged::Family for Variant {
 
     fn held(&self, name: String, arguments: String, tools: &[String]) -> Vec<(String, String)> {
         crate::tagged::one(typed, name, &arguments, tools)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn separated_turns_match_the_whole_prompt() {
+        let nano = Variant::default();
+        let mut assistant = Message::text(Role::Assistant, "I will call the tool.");
+        assistant.reasoning = "A thought".into();
+        assistant.tool_calls.push(ToolCall {
+            id: "1".into(),
+            name: "ping".into(),
+            arguments: "{}".into(),
+        });
+        let mut req = ChatRequest::new(vec![
+            Message::text(Role::User, "Hello"),
+            assistant.clone(),
+            Message::text(Role::Tool, "one"),
+            Message::text(Role::Tool, ""),
+            Message::text(Role::System, "Be brief."),
+            Message::text(Role::User, "Again"),
+        ]);
+        req.tools.push(r#"{"name":"ping"}"#.into());
+        req.thinking = Thinking::Disabled;
+        let mut p = Pieces::new();
+        nano.open(&mut p, None, &req.tools).unwrap();
+        nano.user(&mut p, "Hello", None);
+        nano.assistant_parts(
+            &mut p,
+            "A thought",
+            "I will call the tool.",
+            &assistant.tool_calls,
+            false,
+        )
+        .unwrap();
+        nano.results(&mut p, &[("ping", "one"), ("ping", "")]);
+        nano.results(&mut p, &[]);
+        nano.system(&mut p, "Be brief.");
+        nano.user(&mut p, "Again", None);
+        nano.cue(&mut p, false);
+        let encode = |p: &Pieces| p.try_encode(marked::encode).unwrap();
+        assert_eq!(encode(&p), encode(&nano.write(&req).unwrap()));
+        let mut quote = Pieces::new();
+        nano.assistant_parts(&mut quote, "thought", "Quote </think> here.", &[], false)
+            .unwrap();
+        assert!(marked::shown(&encode(&quote).tokens).contains("Quote </think> here."));
     }
 }
