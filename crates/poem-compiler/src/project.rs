@@ -1909,9 +1909,8 @@ mod tests {
             .recorded(Platform::Cuda)
             .unwrap_or_else(|e| panic!("{}", e.0));
         assert!(plain.drafting.is_empty(), "{:?}", plain.drafting);
-        // A family whose size keeps only the drafter named drafts by it.
-        let gemma = "gemma4(drafter=dflash,size=26b_a4b)-dflash-u4g64-kv-bf16";
-        let gemma = crate::testing::deployment(gemma);
+        let gemma =
+            crate::testing::deployment("gemma4(drafter=dflash,size=26b_a4b)-dflash-u4g64-kv-bf16");
         assert_eq!(gemma.deploy.drafter.as_deref(), Some("dflash"));
     }
 }
