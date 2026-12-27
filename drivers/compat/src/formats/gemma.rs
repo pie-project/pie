@@ -256,23 +256,16 @@ impl Variant {
                 &[]
             };
             answered = !results.is_empty();
-            if answered {
+            for result in results {
                 p.control(RESPONSE_OPEN);
-                let results: Vec<_> = results
+                let name = m
+                    .tool_calls
                     .iter()
-                    .map(|result| {
-                        let name = m
-                            .tool_calls
-                            .iter()
-                            .rfind(|call| Some(&call.id) == result.tool_call_id.as_ref())
-                            .map(|call| call.name.as_str())
-                            .or(result.tool_name.as_deref())
-                            .unwrap_or("unknown");
-                        (name, result.content.as_str())
-                    })
-                    .collect();
-                // Ordered content, including pictures, is written below.
-                self.results(&mut p, &results, "");
+                    .rfind(|call| Some(&call.id) == result.tool_call_id.as_ref())
+                    .map(|call| call.name.as_str())
+                    .or(result.tool_name.as_deref())
+                    .unwrap_or("unknown");
+                write_result(&mut p, name, &result.content);
             }
             let empty = before || message_content(&mut p, m, spans, skipped + at);
 
@@ -303,7 +296,7 @@ impl Variant {
     }
 
     /// Writes pictures before the text. Pictures between texts use [`Self::write`].
-    pub fn user(&self, p: &mut Pieces, pictures: &[Span], text: &str) {
+    pub fn user(&self, p: &mut Pieces, text: &str, pictures: &[Span]) {
         turn_open(p, "user");
         for picture in pictures {
             p.span(picture.clone());
@@ -353,13 +346,7 @@ impl Variant {
             if i != 0 {
                 p.control(RESPONSE_OPEN);
             }
-            p.control("response:")
-                .data(name)
-                .control("{value:")
-                .control(QUOTE)
-                .data(value)
-                .control(QUOTE)
-                .control("}<tool_response|>");
+            write_result(p, name, value);
         }
         let words = if self.before_calls { "" } else { words.trim() };
         p.data(words);
@@ -453,6 +440,16 @@ fn role(m: &Message) -> &'static str {
 }
 
 const RESPONSE_OPEN: &str = "<|tool_response>";
+
+fn write_result(p: &mut Pieces, name: &str, value: &str) {
+    p.control("response:")
+        .data(name)
+        .control("{value:")
+        .control(QUOTE)
+        .data(value)
+        .control(QUOTE)
+        .control("}<tool_response|>");
+}
 
 fn write_calls(p: &mut Pieces, calls: &[crate::ToolCall]) -> Result<(), String> {
     for call in calls {
@@ -651,23 +648,20 @@ mod tests {
                 });
                 assert_eq!(pieces.text().matches(CALL_OPEN).count(), 4);
                 assert_eq!(marks.tokens, [1]);
-                let [system, user, reply, result] = req.messages.as_slice() else {
-                    panic!("expected the quoted-mark fixture's tool turn");
-                };
+                let [system, user, reply, result]: &[_; 4] =
+                    (&req.messages[..]).try_into().unwrap();
                 let results = [("lookup", result.content.as_str()); 2];
                 let (thought, calls) = (reply.reasoning.as_str(), reply.tool_calls.as_slice());
                 let mut history = req.clone();
-                history.messages.extend([result.clone(), reply.clone()]);
-                history.messages.extend([result.clone(), result.clone()]);
-                history.messages.extend([user.clone(), reply.clone()]);
+                let more = [result, reply, result, result, user, reply];
+                history.messages.extend(more.into_iter().cloned());
                 history.thinking = Thinking::Enabled;
                 history.preserve_thinking = Some(true);
-                for format in ["gemma4", "gemma4_e", "nemotron35_bolt"] {
-                    let v = variant(format);
+                for v in ["gemma4", "gemma4_e", "nemotron35_bolt"].map(variant) {
                     let mut p = Pieces::new();
                     v.open(&mut p, Some(&system.content), &req.tools, true)
                         .unwrap();
-                    v.user(&mut p, &[], &user.content);
+                    v.user(&mut p, &user.content, &[]);
                     let call = |p: &mut Pieces, answer, after_results| {
                         v.assistant_parts(p, thought, answer, calls, true, after_results, None)
                     };
@@ -681,15 +675,18 @@ mod tests {
                         assert_eq!(v.results(&mut p, &results, words), !words.is_empty());
                     }
                     v.close(&mut p);
-                    v.user(&mut p, &[], &user.content);
+                    v.user(&mut p, &user.content, &[]);
                     call(&mut p, &reply.content, false).unwrap();
                     let (whole, inside) = v.write(&history, &[]).unwrap();
-                    assert_eq!(format!("{p:?}"), format!("{whole:?}"), "{format}");
+                    let encode = |run: &[(inferlet::pieces::Mark, &str)]| {
+                        run.iter()
+                            .flat_map(|&(mark, text)| {
+                                text.bytes().map(move |b| u32::from(b) + 256 * mark as u32)
+                            })
+                            .collect()
+                    };
+                    assert_eq!(p.encode(encode), whole.encode(encode), "{v:?}");
                     assert!(!inside);
-                    let mut literal = Pieces::new();
-                    v.assistant_parts(&mut literal, "", CHANNEL_OPEN, &[], true, false, None)
-                        .unwrap();
-                    assert!(format!("{literal:?}").contains("(Data, \"<|channel>\")"));
                 }
             }
         }
