@@ -220,5 +220,5 @@ fn qwen4_keeps_message_ends_and_picture_offsets() {
     };
     let format = Format::named("qwen4").unwrap();
     let built = format.encoded_as_written(&req, tokenizer, &|_| Ok(Span::new(&[1], 2, 1, &[3])));
-    assert_eq!(built.unwrap().map(|e| (e.ends, e.media)), Ok((vec![3, 10], vec![6])));
+    assert!(matches!(built, Some(Ok(e)) if e.ends == [3, 10] && e.media == [6]));
 }
