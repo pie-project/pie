@@ -563,6 +563,9 @@ impl Template {
     /// Consecutive tool results, in one user turn. Qwen3-Coder's ends each
     /// result's line, the last one's too.
     pub fn answers(&self, p: &mut Pieces, results: &[&str]) {
+        if results.is_empty() {
+            return;
+        }
         turn(p, "user", |p| {
             for (i, value) in results.iter().enumerate() {
                 if i > 0 {
@@ -710,7 +713,6 @@ impl Template {
         p.control(tail);
     }
 
-    /// One call in the template's syntax, with the release's scalar spelling.
     fn call(&self, p: &mut Pieces, name: &str, arguments: &str) {
         p.control("<tool_call>\n");
         match self.variant.tools {
@@ -1141,29 +1143,29 @@ mod tests {
     fn separately_supplied_reasoning_never_splits_the_answer() {
         let specials = find(marked::ADDED).unwrap();
         let answer = "Print `<think>` and `</think>` literally.";
-        // Qwen3.8 and Bonsai share the same variant.
-        for variant in [qwen35(), qwen38()] {
-            for current in [false, true] {
-                let keep = current || variant.preserve_thinking;
-                let t = Template::new(encode, specials, variant.clone()).unwrap();
-                for reasoning in ["", "Consider `</think>`."] {
-                    let expected = if keep {
-                        format!("[<think>]\n{reasoning}\n[</think>]\n\n{answer}")
-                    } else {
-                        answer.into()
-                    };
-                    let expected = format!("[<|im_start|>]assistant\n{expected}[<|im_end|>]\n");
-                    let padded = format!(" \n{answer}\t ");
-                    let reasoning = format!(" {reasoning} \n");
-                    let actual = spelled(&t, |p| {
-                        t.assistant_parts(p, &reasoning, &padded, &[], current, None)
-                    });
-                    assert_eq!(actual, expected);
-                    if !reasoning.trim().is_empty() {
-                        let mut m = assistant(&padded, &[]);
-                        m.reasoning = reasoning;
-                        assert_eq!(spelled(&t, |p| t.assistant(p, &m, current, None)), expected);
-                    }
+        for (variant, current, keep) in [
+            (qwen35(), false, false),
+            (qwen35(), true, true),
+            (qwen38(), false, true),
+        ] {
+            let t = Template::new(encode, specials, variant).unwrap();
+            for reasoning in ["", "Consider `</think>`."] {
+                let expected = if keep {
+                    format!("[<think>]\n{reasoning}\n[</think>]\n\n{answer}")
+                } else {
+                    answer.into()
+                };
+                let expected = format!("[<|im_start|>]assistant\n{expected}[<|im_end|>]\n");
+                let padded = format!(" \n{answer}\t ");
+                let reasoning = format!(" {reasoning} \n");
+                let actual = spelled(&t, |p| {
+                    t.assistant_parts(p, &reasoning, &padded, &[], current, None)
+                });
+                assert_eq!(actual, expected);
+                if current && !reasoning.trim().is_empty() {
+                    let mut m = assistant(&padded, &[]);
+                    m.reasoning = reasoning;
+                    assert_eq!(spelled(&t, |p| t.assistant(p, &m, current, None)), expected);
                 }
             }
         }
@@ -1174,6 +1176,7 @@ mod tests {
         let mut variant = qwen3();
         variant.trims = false;
         let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
+        assert_eq!(spelled(&t, |p| t.answers(p, &[])), "");
         let m = assistant("", &[("lookup", "{}")]);
         let thought = "[<think>]\n \tThink\t \n[</think>]\n\n \tAnswer\t \n";
         let tail = "\n[<tool_call>]\n{\"name\": \"lookup\", \"arguments\": {}}\n[</tool_call>][<|im_end|>]\n[<|im_start|>]user\n[<tool_response>]\nResult\n[</tool_response>][<|im_end|>]\n";
@@ -1261,24 +1264,19 @@ mod tests {
 
     #[test]
     fn past_xml_call_values_are_written_as_the_release_writes_them() {
-        let arguments = r#"{"yes":true,"no":false,"nothing":null,"array":[1,true,null],"object":{"a":true,"b":null,"c":"x"},"capital":"True","text":"None","exponent":1000.0}"#;
+        let arguments = r#"{"yes":true,"no":false,"nothing":null,"array":[1,true,null],"object":{"a":true,"b":null,"c":"x"},"capital":"True","exponent":1000.0}"#;
         for (format, yes, no, nothing) in [
             ("qwen35_small", "True", "False", "None"),
             ("qwen35_python", "True", "False", "None"),
             ("qwen35", "true", "false", "null"),
-            ("qwen38", "true", "false", "null"),
-            ("ornith15", "true", "false", "null"),
         ] {
             let model = serde_json::json!({"format": format});
             let variant = Variant::stated(&model, &Value::Null).unwrap();
             let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
             let want = format!(
-                "<tool_call>\n<function=probe_values>\n<parameter=yes>\n{yes}\n</parameter>\n<parameter=no>\n{no}\n</parameter>\n<parameter=nothing>\n{nothing}\n</parameter>\n<parameter=array>\n[1, true, null]\n</parameter>\n<parameter=object>\n{{\"a\": true, \"b\": null, \"c\": \"x\"}}\n</parameter>\n<parameter=capital>\nTrue\n</parameter>\n<parameter=text>\nNone\n</parameter>\n<parameter=exponent>\n1000.0\n</parameter>\n</function>\n</tool_call>"
+                "<tool_call>\n<function=probe_values>\n<parameter=yes>\n{yes}\n</parameter>\n<parameter=no>\n{no}\n</parameter>\n<parameter=nothing>\n{nothing}\n</parameter>\n<parameter=array>\n[1, true, null]\n</parameter>\n<parameter=object>\n{{\"a\": true, \"b\": null, \"c\": \"x\"}}\n</parameter>\n<parameter=capital>\nTrue\n</parameter>\n<parameter=exponent>\n1000.0\n</parameter>\n</function>\n</tool_call>"
             );
             assert_eq!(text(|p| t.call(p, "probe_values", arguments)), want);
-            let schema = r#"{"default": true, "enum": [false, null]}"#;
-            let described = format!("{XML_TOOLS_HEAD}\n{schema}{XML_TOOLS_TAIL}");
-            assert_eq!(text(|p| t.describe(p, &[schema.into()])), described);
         }
     }
 

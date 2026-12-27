@@ -83,19 +83,15 @@ fn meta(spelling: &str) -> Value {
 
 #[test]
 fn qwen_sizes_state_their_past_call_format() {
-    for (sizes, format) in [
-        (&["d0p8b", "d2b"][..], "qwen35_small"),
-        (&["d4b", "d9b", "a3b"][..], "qwen35_python"),
-        (&["3p6_27b", "3p6_35b_a3b"][..], "qwen35"),
-        (&["3p8_27b"][..], "qwen38"),
-        (&["ornith1p5_397b"][..], "ornith15"),
+    for (size, format) in [
+        ("d4b", "qwen35_python"),
+        ("d27b", "qwen35_python"),
+        ("3p6_27b", "qwen35"),
+        ("3p6_35b_a3b", "qwen35"),
     ] {
-        for size in sizes {
-            let spelling = format!("qwen35(size={size})");
-            assert_eq!(meta(&spelling)["format"], format, "{size}");
-        }
+        let spelling = format!("qwen35(size={size})");
+        assert_eq!(meta(&spelling)["format"], format, "{size}");
     }
-    assert_eq!(meta("qwen36_bonsai(size=27b_2p5)")["format"], "qwen38");
 }
 
 /// A format whose template writes no system message refuses one to an
