@@ -172,7 +172,7 @@ impl Variant {
         Ok(p)
     }
 
-    /// Opens a Gemma 4 conversation, including its initial system instruction.
+    /// Opens a Gemma 4 conversation. Several system text parts use [`Self::write`].
     pub fn open(
         &self,
         p: &mut Pieces,
@@ -180,10 +180,11 @@ impl Variant {
         tools: &[String],
         thinks: bool,
     ) -> Result<(), String> {
-        Self::opening(p, system.map(str::trim), tools, thinks)
+        self.opening(p, system.map(str::trim), tools, thinks)
     }
 
     fn opening(
+        &self,
         p: &mut Pieces,
         system: Option<&str>,
         tools: &[String],
@@ -201,7 +202,7 @@ impl Variant {
                 notation::declaration(p, tool)?;
                 p.control("<tool|>");
             }
-            turn_end(p, false, false);
+            self.close(p);
         }
         Ok(())
     }
@@ -217,7 +218,7 @@ impl Variant {
             }
             _ => None,
         };
-        Self::opening(&mut p, system.as_deref(), &req.tools, thinks)?;
+        self.opening(&mut p, system.as_deref(), &req.tools, thinks)?;
 
         let skipped = req.messages.len() - messages.len();
         let last_user = messages.iter().rposition(|m| m.role == Role::User);
@@ -282,7 +283,7 @@ impl Variant {
                 .find(|m| m.role != Role::Tool)
                 .map(|m| m.role);
             let goes_on = model && next == Some(Role::Assistant) && (!called || answered);
-            turn_end(
+            self.turn_end(
                 &mut p,
                 called && !answered,
                 goes_on || (answered && empty && next.is_none()),
@@ -298,17 +299,17 @@ impl Variant {
     pub fn system(&self, p: &mut Pieces, text: &str) {
         turn_open(p, "system");
         p.data(text.trim());
-        turn_end(p, false, false);
+        self.close(p);
     }
 
-    /// Writes the pictures before the text.
+    /// Writes pictures before the text. Pictures between texts use [`Self::write`].
     pub fn user(&self, p: &mut Pieces, pictures: &[Span], text: &str) {
         turn_open(p, "user");
         for picture in pictures {
             p.span(picture.clone());
         }
         p.data(text.trim());
-        turn_end(p, false, false);
+        self.close(p);
     }
 
     pub fn words_before_calls(&self) -> bool {
@@ -317,7 +318,7 @@ impl Variant {
 
     /// A calling reply ends at the first result opener. When results are
     /// known, give Gemma 4's words to [`Self::results`] instead.
-    /// Join consecutive plain replies in the caller or use [`Self::write`].
+    /// Other consecutive replies without results between them use [`Self::write`].
     #[allow(clippy::too_many_arguments)]
     pub fn assistant_parts(
         &self,
@@ -340,14 +341,14 @@ impl Variant {
         if self.before_calls {
             write_calls(p, calls)?;
         }
-        turn_end(p, !calls.is_empty(), false);
+        self.turn_end(p, !calls.is_empty(), false);
         Ok(())
     }
 
     /// Pass all results of one reply in one call, with its first opener
     /// already written. Gemma 4's deferred words follow; Bolt passes empty words.
-    /// The model's turn stays open for its next reply.
-    pub fn results(&self, p: &mut Pieces, results: &[(&str, &str)], words: &str) {
+    /// Returns true when words were written; then [`Self::close`] before a cue.
+    pub fn results(&self, p: &mut Pieces, results: &[(&str, &str)], words: &str) -> bool {
         for (i, &(name, value)) in results.iter().enumerate() {
             if i != 0 {
                 p.control(RESPONSE_OPEN);
@@ -360,8 +361,23 @@ impl Variant {
                 .control(QUOTE)
                 .control("}<tool_response|>");
         }
-        if !self.before_calls {
-            p.data(words.trim());
+        let words = if self.before_calls { "" } else { words.trim() };
+        p.data(words);
+        !words.is_empty()
+    }
+
+    /// Closes the model's turn and records its checkpoint.
+    /// After results the model's turn is open. Append a reply or cue with
+    /// `after_results` true, or close before a user or system turn.
+    pub fn close(&self, p: &mut Pieces) {
+        p.control("<turn|>\n").close();
+    }
+
+    fn turn_end(&self, p: &mut Pieces, waiting: bool, goes_on: bool) {
+        if waiting {
+            p.control(RESPONSE_OPEN);
+        } else if !goes_on {
+            self.close(p);
         }
     }
 
@@ -449,14 +465,6 @@ fn write_calls(p: &mut Pieces, calls: &[crate::ToolCall]) -> Result<(), String> 
 
 fn turn_open(p: &mut Pieces, role: &str) {
     p.control("<|turn>").control(role).control("\n");
-}
-
-fn turn_end(p: &mut Pieces, waiting: bool, goes_on: bool) {
-    if waiting {
-        p.control(RESPONSE_OPEN);
-    } else if !goes_on {
-        p.control("<turn|>\n").close();
-    }
 }
 
 fn thought(
@@ -650,10 +658,10 @@ mod tests {
                 let (thought, calls) = (reply.reasoning.as_str(), reply.tool_calls.as_slice());
                 let mut history = req.clone();
                 history.messages.extend([result.clone(), reply.clone()]);
-                history
-                    .messages
-                    .extend([result.clone(), result.clone(), reply.clone()]);
+                history.messages.extend([result.clone(), result.clone()]);
+                history.messages.extend([user.clone(), reply.clone()]);
                 history.thinking = Thinking::Enabled;
+                history.preserve_thinking = Some(true);
                 for format in ["gemma4", "gemma4_e", "nemotron35_bolt"] {
                     let v = variant(format);
                     let mut p = Pieces::new();
@@ -670,9 +678,11 @@ mod tests {
                     };
                     for after_results in [false, true] {
                         call(&mut p, answer, after_results).unwrap();
-                        v.results(&mut p, &results, words);
+                        assert_eq!(v.results(&mut p, &results, words), !words.is_empty());
                     }
-                    call(&mut p, &reply.content, true).unwrap();
+                    v.close(&mut p);
+                    v.user(&mut p, &[], &user.content);
+                    call(&mut p, &reply.content, false).unwrap();
                     let (whole, inside) = v.write(&history, &[]).unwrap();
                     assert_eq!(format!("{p:?}"), format!("{whole:?}"), "{format}");
                     assert!(!inside);
