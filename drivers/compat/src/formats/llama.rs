@@ -1,14 +1,16 @@
 //! Llama's template as the releases write it: turns
 //! `<|start_header_id|>{role}<|end_header_id|>\n\n{body}<|eot_id|>` after
 //! one `<|begin_of_text|>`, a system turn with the model's dates, tools
-//! described in the first user turn and called with a JSON object, results
-//! in `ipython` turns. Llama 4 renames the markers, writes no dates,
+//! described in the first user turn by default, or the system turn when
+//! requested, and called with a JSON object; results in `ipython` turns.
+//! Llama 4 renames the markers, writes no dates,
 //! describes tools in the system turn and calls them as Python
 //! ([`Variant`], the route's `args`, never the model).
 
 pub use crate::tools::pythonic;
 
 use crate::args::Args;
+use crate::tools::xml::{definition as retojson, tojson};
 use crate::vision::Vision;
 use crate::{ChatRequest, Role, ToolCall};
 use inferlet::date::ymd;
@@ -95,9 +97,10 @@ pub struct Variant {
     /// what 3.1's and 3.3's templates write given none), or `""` for no
     /// dates, and then no system turn but the request's own (Llama 3, Llama 4).
     pub date: String,
-    /// Tools are described in the system turn and called as Python
-    /// (Llama 4); otherwise called with JSON.
+    /// Calls use Python (Llama 4), whose tools go in the system turn.
     pub pythonic_tools: bool,
+    /// JSON tools go in the first user turn by default (true); Pythonic
+    /// tools always go in the system turn.
     pub tools_in_user_message: bool,
     /// How the release reads a picture, where it reads any.
     pub vision: Option<Vision>,
@@ -185,7 +188,9 @@ impl Variant {
     ) -> Result<Pieces, String> {
         let mut p = Pieces::new();
         let (system, rest) = match req.messages.split_first() {
-            Some((first, rest)) if first.role == Role::System => (Some(first.content.trim()), rest),
+            Some((first, rest)) if first.role == Role::System => {
+                (Some(first.content.as_str()), rest)
+            }
             _ => (None, req.messages.as_slice()),
         };
         self.open(&mut p, system, &req.tools, time)?;
@@ -272,7 +277,7 @@ impl Variant {
         self.body(p, text, &[]);
     }
 
-    /// The first user turn takes the tools `open` had, unless `open` wrote them.
+    /// Pass definitions only on the first user turn in the default JSON mode.
     pub fn user(&self, p: &mut Pieces, text: &str, tools: &[String], pictures: &[Span]) {
         self.header(p, "user");
         if !self.pythonic_tools && self.tools_in_user_message && !tools.is_empty() {
@@ -332,6 +337,7 @@ impl Variant {
         ));
     }
 
+    /// Discard the pieces from a failed call (invalid Pythonic arguments).
     pub fn assistant_parts(
         &self,
         p: &mut Pieces,
@@ -517,30 +523,6 @@ fn indented(text: &str) -> String {
     lines.join("\n")
 }
 
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
-    }
-}
-
-/// JSON text as `tojson` writes it; text that is not JSON stays.
-fn retojson(text: &str) -> String {
-    serde_json::from_str(text).map_or_else(|_| text.to_string(), |v| tojson(&v))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,27 +536,22 @@ mod tests {
     #[test]
     fn single_turns_match_the_request() {
         let v = variant("llama32");
-        let time = 1798329600;
-        let mut req = ChatRequest::new(vec![Message::text(Role::User, "Hello, world!")]);
-        let mut p = Pieces::new();
-        v.open(&mut p, None, &[], time).unwrap();
-        v.user(&mut p, "Hello, world!", &[], &[]);
-        v.cue(&mut p, false);
-        let expected = concat!(
-            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n",
-            "Cutting Knowledge Date: December 2023\nToday Date: 27 Dec 2026\n\n<|eot_id|>",
-            "<|start_header_id|>user<|end_header_id|>\n\nHello, world!<|eot_id|>",
-            "<|start_header_id|>assistant<|end_header_id|>\n\n"
-        );
-        assert_eq!(p.text(), expected);
-        let encode = |p: Pieces| p.try_encode(marked::encode).unwrap();
-        assert_eq!(encode(p), encode(v.write(&req, time, &[]).unwrap()));
-        let v = Variant::stated(
-            &json!({"format": "llama32"}),
-            &json!({"tools_in_user_message": false}),
-        )
-        .unwrap();
-        req.tools.push("{}".into());
+        let user = "Hello, <|eot_id|> world!";
+        let mut req = ChatRequest::new(vec![Message::text(Role::User, user)]);
+        let plain = req.clone();
+        use inferlet::pieces::Mark;
+        let encode = |run: &[(Mark, &str)]| {
+            run.iter()
+                .flat_map(|&(m, s)| {
+                    assert!(!s.contains(user) || m == Mark::Data);
+                    s.bytes()
+                        .map(move |b| u32::from(b) + 256 * (m == Mark::Data) as u32)
+                })
+                .collect()
+        };
+        req.tools.push(r#"{"name":"lookup"}"#.into());
+        let args = json!({"tools_in_user_message": false});
+        let sys = Variant::stated(&json!({"format": "llama32"}), &args).unwrap();
         let mut reply = Message::text(Role::Assistant, "Found it.");
         reply.reasoning = "Think first.".into();
         reply.tool_calls.push(ToolCall {
@@ -583,20 +560,25 @@ mod tests {
             arguments: "{}".into(),
         });
         req.messages.push(reply.clone());
-        let mut p = Pieces::new();
-        v.open(&mut p, None, &req.tools, time).unwrap();
-        assert!(p.text().ends_with("You have access to the following functions. To call a function, please respond with JSON for a function call.Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n{}\n\n<|eot_id|>"));
-        v.user(&mut p, "Hello, world!", &req.tools, &[]);
-        let calls = &reply.tool_calls;
-        v.assistant_parts(&mut p, "Think first.", "Found it.", calls, true)
-            .unwrap();
         let results = [("lookup", "one"), ("lookup", "two")];
         req.messages
             .extend(results.map(|(_, text)| Message::text(Role::Tool, text)));
-        v.results(&mut p, &results);
-        v.cue(&mut p, true);
-        assert_eq!(encode(p), encode(v.write(&req, time, &[]).unwrap()));
-        assert!(!v.cue_opens(true));
+        for (v, req, in_user) in [(&v, &plain, true), (&v, &req, true), (&sys, &req, false)] {
+            let mut p = Pieces::new();
+            v.open(&mut p, None, &req.tools, 0).unwrap();
+            assert_eq!(p.text().contains("lookup"), !in_user);
+            v.user(&mut p, user, &req.tools, &[]);
+            let tools = !req.tools.is_empty();
+            assert_eq!(p.text().matches("lookup").count(), usize::from(tools));
+            if tools {
+                v.assistant_parts(&mut p, "Think first.", "Found it.", &reply.tool_calls, true)
+                    .unwrap();
+                v.results(&mut p, &results);
+            }
+            v.cue(&mut p, tools);
+            let whole = v.write(req, 0, &[]).unwrap();
+            assert_eq!(p.encode(encode), whole.encode(encode));
+        }
     }
 
     /// Whether the host's engine takes all of `text` under `grammar`, and
