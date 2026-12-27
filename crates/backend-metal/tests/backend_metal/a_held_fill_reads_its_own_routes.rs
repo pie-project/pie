@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use backend_metal::{rates::KEYS, stored::measured_on as chip_id};
 use checkpoint::file::emit::{self, Object, Payload};
 use checkpoint::layout::Records;
 use engine::Engine;
@@ -164,13 +165,12 @@ fn a_held_fill_reads_its_own_routes() {
             contract: None,
         })
         .expect("the miniature loads");
-    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
     let shell = engine.shell_mut().unwrap();
-    let device = backend_metal::stored::measured_on(shell.device_name(), shell.cores());
-    assert_eq!(value["device"], device);
-    let untimed = value["untimed"].as_array().unwrap();
+    assert_eq!(json["device"], chip_id(shell.device_name(), shell.cores()));
+    let untimed = json["untimed"].as_array().unwrap();
     assert!(untimed.contains(&"dense curves at 256x256".into()));
-    let keys = shell.tuning().profile().rates().missing(&backend_metal::rates::KEYS);
+    let keys = shell.tuning().profile().rates().missing(&KEYS);
     assert!(keys.into_iter().all(|key| untimed.contains(&key.into())));
     let mut fire = || {
         let step = Step {
