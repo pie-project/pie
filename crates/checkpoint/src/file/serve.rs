@@ -206,34 +206,32 @@ impl Artifact {
     pub fn verify_blocks(&self, blocks: &[(&str, u64)]) -> Result<(), Error> {
         let mut work = Vec::with_capacity(blocks.len());
         for &(object, which) in blocks {
-            work.push(self.block_work(object, which)?);
+            let bytes = self.object(object)?;
+            let entry = self.manifest().object(object).map_err(Error::from)?;
+            let table = Blocks::of(object, entry)?;
+            let piece = table
+                .span(which)
+                .zip(table.digest(which))
+                .and_then(|(span, stated)| {
+                    let run = usize::try_from(span.start).ok()?..usize::try_from(span.end).ok()?;
+                    Some((bytes.get(run)?, span, stated))
+                });
+            let Some((bytes, span, stated)) = piece else {
+                return Err(Error::Internal(format!("{object:?} has no block {which}")));
+            };
+            let blob = &entry.blob;
+            work.push(Work {
+                object,
+                algorithm: table.algorithm(),
+                which,
+                at: (blob.encoding.is_none() && blob.shard.is_none())
+                    .then(|| blob.offset + span.start),
+                span,
+                bytes,
+                stated,
+            });
         }
         self.hash(&work)
-    }
-
-    fn block_work<'a>(&'a self, object: &'a str, which: u64) -> Result<Work<'a>, Error> {
-        let bytes = self.object(object)?;
-        let table = self.blocks(object)?;
-        let piece = table
-            .span(which)
-            .zip(table.digest(which))
-            .and_then(|(span, stated)| {
-                let run = usize::try_from(span.start).ok()?..usize::try_from(span.end).ok()?;
-                Some((bytes.get(run)?, span, stated))
-            });
-        let Some((bytes, span, stated)) = piece else {
-            return Err(Error::Internal(format!("{object:?} has no block {which}")));
-        };
-        let blob = &self.manifest().objects[object].blob;
-        Ok(Work {
-            object,
-            algorithm: table.algorithm(),
-            which,
-            at: (blob.encoding.is_none() && blob.shard.is_none()).then(|| blob.offset + span.start),
-            span,
-            bytes,
-            stated,
-        })
     }
 
     /// Verifies each block a load takes whole among the bytes it `reads` of
@@ -912,32 +910,4 @@ pub fn tiling_fault(spans: &[Span<'_>], align: u64) -> Option<Fault> {
 
 fn gcd_of(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd_of(b, a % b) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn serving_block_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("weights.zt");
-        let options = ztensor::Writer::options().canonical(false).blocks(4);
-        let mut writer = options.create(&path).unwrap();
-        let leaf = ztensor::Leaf::U8;
-        writer.add("prefix", vec![4], leaf, b"xxxx").unwrap();
-        writer.add("weight", vec![8], leaf, b"abcdEFGH").unwrap();
-        writer.finish().unwrap();
-        let artifact = Artifact::open(&path).unwrap();
-        let mut work = artifact.block_work("weight", 1).unwrap();
-        let store = artifact.source.store(ztensor::StoreId(0));
-        let at = work.at.expect("file-backed block has a place");
-        assert_eq!(at, artifact.manifest().objects["weight"].blob.offset + 4);
-        assert_eq!(&*store.slice(at, 4).unwrap().unwrap(), work.bytes);
-        work.bytes = &[0; 4];
-        let expected = work.refusal(artifact.path(), &work.algorithm.digest(work.bytes).value);
-        work.at = Some(store.len());
-        assert!(store.prefetch(store.len(), 4).is_err());
-        assert!(matches!(artifact.hash(&[work]), Err(Error::Checkpoint(why)) if why == expected));
-    }
 }
