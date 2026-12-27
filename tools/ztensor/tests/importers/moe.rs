@@ -48,7 +48,8 @@ fn gigachat4_reads_its_split_latent_projection() {
     let stored = program("gigachat4.poem", &["layers=1", "mla_every=1"])
         .stored_precisions(&source)
         .unwrap_or_else(|why| panic!("{why}"));
-    assert_eq!(stored["layers.0.mixer.kv_b_proj"].dtype, poem::Dtype::Bf16);
+    // The model already states this projection's bf16 dtype.
+    assert!(!stored.contains_key("layers.0.mixer.kv_b_proj"));
 }
 
 mod deepseek3 {
