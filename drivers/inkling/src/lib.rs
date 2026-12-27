@@ -153,7 +153,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
     let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
     let framed = |kind, grammars| {
-        let frame = Framing::new(model.marks, kind, model.format.cue(req));
+        let frame = Framing::new(model.marks, kind, model.format.request_cue(req));
         Framed::new(frame, grammars, model.marks.end).map(|framed| Some(Guide::by(framed)))
     };
     if let Some(forced) = compat::guide::forced(req)? {
@@ -216,7 +216,8 @@ impl Model {
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let callable = !req.callable_tools().is_empty();
         let bytes = |token| inferlet::model::token_bytes(&[token]).concat();
-        let demux = Demux::new(self.marks, bytes, self.format.cue(req), callable, raw);
+        let cue = self.format.request_cue(req);
+        let demux = Demux::new(self.marks, bytes, cue, callable, raw);
         Ok(Opened {
             prompt,
             guide,
