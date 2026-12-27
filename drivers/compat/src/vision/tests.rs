@@ -31,7 +31,10 @@ fn a_still_is_framed_as_qwen_s_processor_frames_it() {
     assert!(u64::from(h) * u64::from(w) <= 16_777_216 && h % 32 == 0 && w % 32 == 0);
     assert!(QWEN.size(1, 201).is_err());
     assert!(QWEN.size(0, 10).is_err());
-    assert_eq!(frame_of("qwen35"), QWEN);
+    assert_eq!(Vision::qwen().frame, QWEN);
+    for format in ["qwen35", "qwen38", "ornith15", "qwen4"] {
+        assert_eq!(vision_of(format), Some(Vision::qwen()));
+    }
     assert_eq!(QWEN.size(120, 200).unwrap(), (224, 352));
 }
 
