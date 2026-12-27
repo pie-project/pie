@@ -6,7 +6,7 @@
 pub use crate::tools::pythonic;
 
 use crate::args::Args;
-use crate::{ChatRequest, Message, Role, Thinking};
+use crate::{ChatRequest, Role, Thinking, ToolCall};
 use inferlet::demux::CallList;
 use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
@@ -81,11 +81,11 @@ impl Variant {
     }
 
     /// The cue leaves a thinking block open. LFM2.5's always does.
-    pub fn cue_opens(&self, req: &ChatRequest) -> bool {
+    pub fn cue_opens(&self, thinking: bool) -> bool {
         match self.format {
             Format::Lfm2 => false,
             Format::Lfm25 => true,
-            Format::Lfm3 => req.thinking != Thinking::Disabled,
+            Format::Lfm3 => thinking,
         }
     }
 
@@ -95,12 +95,56 @@ impl Variant {
             return Err("this model takes no pictures".into());
         }
         let mut p = Pieces::new();
-        p.control(BOS);
         let (system, turns) = match req.messages.split_first() {
-            Some((first, rest)) if first.role == Role::System => (first.content.as_str(), rest),
-            _ => ("", req.messages.as_slice()),
+            Some((m, rest)) if m.role == Role::System => (Some(m.content.as_str()), rest),
+            _ => (None, req.messages.as_slice()),
         };
-        let tools = self.tools(&req.tools)?;
+        self.open(&mut p, system, &req.tools)?;
+        let last_user = turns.iter().rposition(|m| m.role == Role::User);
+        for (at, m) in turns.iter().enumerate() {
+            match m.role {
+                Role::System => self.system(&mut p, &m.content),
+                Role::User => self.user(&mut p, &m.content),
+                Role::Assistant => {
+                    let current = req.preserve_thinking == Some(true)
+                        || last_user.is_none_or(|last| at > last);
+                    let (thought, calls) = (m.reasoning.as_str(), &m.tool_calls);
+                    let mut answer = m.content.as_str();
+                    // Keep reading the whole request's inline thinking as before.
+                    if self.thinks() && answer.contains(THINK_CLOSE) {
+                        if current {
+                            p.control(TURN).control("assistant\n");
+                            if !thought.is_empty() {
+                                p.control(THINK_OPEN).data(thought).control(THINK_CLOSE);
+                            }
+                            p.answer(answer, THINK_OPEN, THINK_CLOSE);
+                            self.finish_assistant(&mut p, calls)?;
+                            continue;
+                        }
+                        answer = answer.rsplit(THINK_CLOSE).next().unwrap_or("").trim();
+                    }
+                    self.assistant_parts(&mut p, thought, answer, calls, current)?;
+                }
+                Role::Tool => self.results(
+                    &mut p,
+                    &[(m.tool_name.as_deref().unwrap_or(""), &m.content)],
+                ),
+            }
+        }
+        self.cue(&mut p, req.thinking != Thinking::Disabled);
+        Ok(p)
+    }
+
+    /// The beginning of a conversation, including its system text and tools.
+    pub fn open(
+        &self,
+        p: &mut Pieces,
+        system: Option<&str>,
+        tools: &[String],
+    ) -> Result<(), String> {
+        p.control(BOS);
+        let system = system.unwrap_or("");
+        let tools = self.tools(tools)?;
         if !system.is_empty() || tools.is_some() {
             p.control(TURN).control("system\n").data(system);
             if let Some([open, tools, close]) = &tools {
@@ -115,44 +159,52 @@ impl Variant {
             }
             p.control(TURN_END).close();
         }
-        let last_user = turns.iter().rposition(|m| m.role == Role::User);
-        for (at, m) in turns.iter().enumerate() {
-            let role = match m.role {
-                Role::System => "system\n",
-                Role::User => "user\n",
-                Role::Assistant => "assistant\n",
-                Role::Tool => "tool\n",
-            };
-            p.control(TURN).control(role);
-            match (m.role, self.format) {
-                (Role::Assistant, _) => {
-                    let kept = req.preserve_thinking == Some(true)
-                        || last_user.is_none_or(|last| at > last);
-                    self.assistant(&mut p, m, kept)?;
-                }
-                (Role::Tool, Format::Lfm2) => {
+        Ok(())
+    }
+
+    /// A later system turn.
+    pub fn system(&self, p: &mut Pieces, text: &str) {
+        p.control(TURN).control("system\n").data(text);
+        p.control(TURN_END).close();
+    }
+
+    /// A user turn.
+    pub fn user(&self, p: &mut Pieces, text: &str) {
+        p.control(TURN).control("user\n").data(text);
+        p.control(TURN_END).close();
+    }
+
+    /// A group of tool results, each in its own tool turn.
+    pub fn results(&self, p: &mut Pieces, results: &[(&str, &str)]) {
+        for &(_, text) in results {
+            p.control(TURN).control("tool\n");
+            match self.format {
+                Format::Lfm2 => {
                     p.control("<|tool_response_start|>")
-                        .data(&m.content)
+                        .data(text)
                         .control("<|tool_response_end|>");
                 }
-                (Role::Tool, Format::Lfm3) if !m.content.contains("<tool_response>") => {
+                Format::Lfm3 if !text.contains("<tool_response>") => {
                     p.control("<tool_response>\n")
-                        .data(&m.content)
+                        .data(text)
                         .control("\n</tool_response>");
                 }
                 _ => {
-                    p.data(&m.content);
+                    p.data(text);
                 }
             }
             p.control(TURN_END).close();
         }
+    }
+
+    /// The cue for the next assistant turn.
+    pub fn cue(&self, p: &mut Pieces, thinking: bool) {
         p.control(TURN).control("assistant\n");
-        if self.cue_opens(req) {
+        if self.cue_opens(thinking) {
             p.control(THINK_OPEN);
         } else if self.format == Format::Lfm3 {
             p.control("<think></think>");
         }
-        Ok(p)
     }
 
     /// The tools between what opens and what closes them, if any is told.
@@ -191,41 +243,34 @@ impl Variant {
         Ok(Some([open.into(), told.join(between), close.into()]))
     }
 
-    /// An assistant's turn, its reasoning `kept` past the last user's, or
-    /// wherever the request preserves thinking.
-    fn assistant(&self, p: &mut Pieces, m: &Message, kept: bool) -> Result<(), String> {
-        let after = |content: &str| match content.rsplit_once(THINK_CLOSE) {
-            Some((_, answer)) => answer.trim().to_string(),
-            None => content.to_string(),
-        };
-        match self.format {
-            Format::Lfm2 => {
-                p.data(&m.content);
-            }
-            Format::Lfm25 | Format::Lfm3 if kept => {
-                let empty = self.format == Format::Lfm3 && !m.content.contains(THINK_CLOSE);
-                if !m.reasoning.is_empty() || empty {
-                    p.control(THINK_OPEN)
-                        .data(&m.reasoning)
-                        .control(THINK_CLOSE);
-                }
-                p.answer(&m.content, THINK_OPEN, THINK_CLOSE);
-            }
-            Format::Lfm25 => {
-                p.data(&after(&m.content));
-            }
-            Format::Lfm3 => {
-                p.control("<think></think>").data(&after(&m.content));
-            }
+    /// An assistant turn whose thought and answer are already separate.
+    pub fn assistant_parts(
+        &self,
+        p: &mut Pieces,
+        thought: &str,
+        answer: &str,
+        calls: &[ToolCall],
+        current: bool,
+    ) -> Result<(), String> {
+        p.control(TURN).control("assistant\n");
+        let thought = if current { thought } else { "" };
+        if self.format == Format::Lfm3 || (self.thinks() && !thought.is_empty()) {
+            p.control(THINK_OPEN).data(thought).control(THINK_CLOSE);
         }
-        if m.tool_calls.is_empty() {
+        p.data(answer);
+        self.finish_assistant(p, calls)
+    }
+
+    fn finish_assistant(&self, p: &mut Pieces, calls: &[ToolCall]) -> Result<(), String> {
+        if calls.is_empty() {
+            p.control(TURN_END).close();
             return Ok(());
         }
         let xml = self.format == Format::Lfm3;
         if !xml {
             p.control(LIST_OPEN).control("[");
         }
-        for (at, call) in m.tool_calls.iter().enumerate() {
+        for (at, call) in calls.iter().enumerate() {
             let arguments = arguments(&call.name, &call.arguments)?;
             if xml {
                 p.control(if at > 0 { "\n\n" } else { "" });
@@ -252,6 +297,7 @@ impl Variant {
         if !xml {
             p.control("]").control(LIST_CLOSE);
         }
+        p.control(TURN_END).close();
         Ok(())
     }
 
@@ -460,7 +506,7 @@ impl crate::tagged::Family for Variant {
     }
 
     fn cue_opens(&self, req: &ChatRequest) -> bool {
-        Variant::cue_opens(self, req)
+        Variant::cue_opens(self, req.thinking != Thinking::Disabled)
     }
 
     fn write(
@@ -489,5 +535,33 @@ impl crate::tagged::Family for Variant {
     fn held(&self, name: String, arguments: String, tools: &[String]) -> Vec<(String, String)> {
         let _ = name;
         Variant::calls(self, &arguments, tools)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inferlet::pieces::Mark;
+
+    #[test]
+    fn quoted_marks_in_separate_turns_are_data() {
+        let v = Variant {
+            format: Format::Lfm3,
+        };
+        let answer = "quote </think> and <|im_end|>";
+        let result = "quote <tool_response> and <|im_end|>";
+        let mut p = Pieces::new();
+        v.assistant_parts(&mut p, "cut", answer, &[], false)
+            .unwrap();
+        v.results(&mut p, &[("f", result)]);
+        let marked = p.encode(|run| {
+            run.iter()
+                .filter(|(_, text)| [answer, result].contains(text))
+                .map(|(mark, _)| u32::from(*mark == Mark::Data))
+                .collect()
+        });
+        assert_eq!(marked.tokens, [1, 1]);
+        assert!(p.text().contains(&format!("<think></think>{answer}")));
+        assert!(p.text().contains(&format!("tool\n{result}<|im_end|>")));
     }
 }
