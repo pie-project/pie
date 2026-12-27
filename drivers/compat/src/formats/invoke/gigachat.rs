@@ -116,6 +116,9 @@ pub fn cue(p: &mut Pieces, thinking: bool) {
 }
 
 pub fn results(p: &mut Pieces, results: &[(&str, &str)]) {
+    if results.is_empty() {
+        return;
+    }
     p.control("function result").control(ROLE_END);
     for (nth, (call, text)) in results.iter().enumerate() {
         p.control(if nth > 0 { "\n" } else { "" })
@@ -320,6 +323,7 @@ mod tests {
                     Message::text(Role::Tool, "second"),
                 ]);
             }
+            results(&mut p, &[]);
             user(&mut p, "Again?");
             req.messages.push(Message::text(Role::User, "Again?"));
             cue(&mut p, thinking);
