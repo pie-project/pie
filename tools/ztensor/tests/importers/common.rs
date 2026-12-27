@@ -119,16 +119,6 @@ impl Tensors {
         self.put(format!("{}.weight", stem.as_ref()), &[out, inp]);
     }
 
-    /// mlx_lm's packed codes beside groups of scale and bias factors.
-    pub fn mlx(&mut self, stem: impl AsRef<str>, shape: &[usize], bits: usize, group: usize) {
-        let (stem, (cols, lead)) = (stem.as_ref(), shape.split_last().expect("a shape"));
-        let words = [lead, &[cols * bits / 32]].concat();
-        let groups = [lead, &[cols / group]].concat();
-        self.put_as(format!("{stem}.weight"), &words, Dtype::U32);
-        self.put(format!("{stem}.scales"), &groups);
-        self.put(format!("{stem}.biases"), &groups);
-    }
-
     /// A linear's `.weight` `[out, inp]` and `.bias` `[out]`.
     pub fn biased(&mut self, stem: impl AsRef<str>, out: usize, inp: usize) {
         self.linear(stem.as_ref(), out, inp);
