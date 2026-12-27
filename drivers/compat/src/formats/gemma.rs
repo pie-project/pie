@@ -172,10 +172,43 @@ impl Variant {
         Ok(p)
     }
 
+    /// Opens a Gemma 4 conversation, including its initial system instruction.
+    pub fn open(
+        &self,
+        p: &mut Pieces,
+        system: Option<&str>,
+        tools: &[String],
+        thinks: bool,
+    ) -> Result<(), String> {
+        Self::opening(p, system.map(str::trim), tools, thinks)
+    }
+
+    fn opening(
+        p: &mut Pieces,
+        system: Option<&str>,
+        tools: &[String],
+        thinks: bool,
+    ) -> Result<(), String> {
+        p.control(BOS);
+        if thinks || system.is_some() || !tools.is_empty() {
+            turn_open(p, "system");
+            if thinks {
+                p.control("<|think|>\n");
+            }
+            p.data(system.unwrap_or_default());
+            for tool in tools {
+                p.control("<|tool>");
+                notation::declaration(p, tool)?;
+                p.control("<tool|>");
+            }
+            turn_end(p, false, false);
+        }
+        Ok(())
+    }
+
     fn gemma4(&self, req: &ChatRequest, spans: &[Vec<Span>]) -> Result<(Pieces, bool), String> {
         let thinks = req.thinking == Thinking::Enabled;
         let mut p = Pieces::new();
-        p.control(BOS);
         let mut messages = req.messages.as_slice();
         let system = match messages.split_first() {
             Some((first, rest)) if first.role == Role::System => {
@@ -184,19 +217,7 @@ impl Variant {
             }
             _ => None,
         };
-        if thinks || system.is_some() || !req.tools.is_empty() {
-            p.control("<|turn>system\n");
-            if thinks {
-                p.control("<|think|>\n");
-            }
-            p.data(&system.unwrap_or_default());
-            for tool in &req.tools {
-                p.control("<|tool>");
-                notation::declaration(&mut p, tool)?;
-                p.control("<tool|>");
-            }
-            p.control("<turn|>\n").close();
-        }
+        Self::opening(&mut p, system.as_deref(), &req.tools, thinks)?;
 
         let skipped = req.messages.len() - messages.len();
         let last_user = messages.iter().rposition(|m| m.role == Role::User);
@@ -211,25 +232,20 @@ impl Variant {
             }
             let model = m.role == Role::Assistant;
             if !(model && previous == Some(Role::Assistant)) {
-                p.control("<|turn>").control(role(m)).control("\n");
+                turn_open(&mut p, role(m));
             }
-            let preserved = req.preserve_thinking == Some(true) && !m.tool_calls.is_empty();
-            if !m.reasoning.is_empty() && (preserved || last_user.is_none_or(|user| at > user)) {
-                p.control(CHANNEL_OPEN)
-                    .control("thought\n")
-                    .data(&m.reasoning)
-                    .control("\n")
-                    .control(CHANNEL_CLOSE);
-            }
+            thought(
+                &mut p,
+                &m.reasoning,
+                &m.tool_calls,
+                last_user.is_none_or(|user| at > user),
+                req.preserve_thinking,
+            );
             let before = self.before_calls && model && !m.tool_calls.is_empty();
             if before {
                 message_content(&mut p, m, spans, skipped + at);
             }
-            for call in &m.tool_calls {
-                p.control(CALL_OPEN);
-                notation::call(&mut p, &call.name, &call.arguments)?;
-                p.control(CALL_CLOSE);
-            }
+            write_calls(&mut p, &m.tool_calls)?;
             called = !m.tool_calls.is_empty();
             let results = if called {
                 let rest = &messages[at + 1..];
@@ -239,21 +255,22 @@ impl Variant {
                 &[]
             };
             answered = !results.is_empty();
-            for result in results {
-                let name = m
-                    .tool_calls
+            if answered {
+                p.control(RESPONSE_OPEN);
+                let results: Vec<_> = results
                     .iter()
-                    .rfind(|call| Some(&call.id) == result.tool_call_id.as_ref())
-                    .map(|call| call.name.as_str())
-                    .or(result.tool_name.as_deref())
-                    .unwrap_or("unknown");
-                p.control("<|tool_response>response:")
-                    .data(name)
-                    .control("{value:")
-                    .control(QUOTE)
-                    .data(&result.content)
-                    .control(QUOTE)
-                    .control("}<tool_response|>");
+                    .map(|result| {
+                        let name = m
+                            .tool_calls
+                            .iter()
+                            .rfind(|call| Some(&call.id) == result.tool_call_id.as_ref())
+                            .map(|call| call.name.as_str())
+                            .or(result.tool_name.as_deref())
+                            .unwrap_or("unknown");
+                        (name, result.content.as_str())
+                    })
+                    .collect();
+                self.results(&mut p, &results);
             }
             let empty = before || message_content(&mut p, m, spans, skipped + at);
 
@@ -264,26 +281,100 @@ impl Variant {
                 .find(|m| m.role != Role::Tool)
                 .map(|m| m.role);
             let goes_on = model && next == Some(Role::Assistant) && (!called || answered);
-            if called && !answered {
-                p.control("<|tool_response>");
-            } else if !goes_on && !(answered && empty && next.is_none()) {
-                p.control("<turn|>\n").close();
-            }
+            turn_end(
+                &mut p,
+                called && !answered,
+                goes_on || (answered && empty && next.is_none()),
+            );
             previous = Some(m.role);
         }
+        if !called || answered {
+            self.cue(&mut p, thinks, answered);
+        }
+        Ok((p, self.cue_opens(thinks, answered)))
+    }
 
-        if !called {
-            p.control("<|turn>model\n");
-            if !thinks && self.thought_cue {
+    pub fn system(&self, p: &mut Pieces, text: &str) {
+        turn_open(p, "system");
+        p.data(text.trim());
+        turn_end(p, false, false);
+    }
+
+    pub fn user(&self, p: &mut Pieces, pictures: &[Span], text: &str) {
+        turn_open(p, "user");
+        for picture in pictures {
+            p.span(picture.clone());
+        }
+        p.data(text.trim());
+        turn_end(p, false, false);
+    }
+
+    pub fn words_before_calls(&self) -> bool {
+        self.before_calls
+    }
+
+    /// A calling reply ends at the first result opener. Gemma 4's words
+    /// follow the results in a separate reply with `after_results` set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assistant_parts(
+        &self,
+        p: &mut Pieces,
+        reasoning: &str,
+        answer: &str,
+        calls: &[crate::ToolCall],
+        current: bool,
+        after_results: bool,
+        preserve: Option<bool>,
+    ) -> Result<(), String> {
+        if !self.before_calls && !calls.is_empty() && !answer.trim().is_empty() {
+            return Err("this template writes a calling reply's words after its results".into());
+        }
+        if !after_results {
+            turn_open(p, "model");
+        }
+        thought(p, reasoning, calls, current, preserve);
+        if !calls.is_empty() {
+            p.data(answer.trim());
+        }
+        write_calls(p, calls)?;
+        if calls.is_empty() {
+            p.data(answer.trim());
+        }
+        turn_end(p, !calls.is_empty(), false);
+        Ok(())
+    }
+
+    /// The first result's opener was written by the calling reply.
+    pub fn results(&self, p: &mut Pieces, results: &[(&str, &str)]) {
+        for (i, &(name, value)) in results.iter().enumerate() {
+            if i != 0 {
+                p.control(RESPONSE_OPEN);
+            }
+            p.control("response:")
+                .data(name)
+                .control("{value:")
+                .control(QUOTE)
+                .data(value)
+                .control(QUOTE)
+                .control("}<tool_response|>");
+        }
+    }
+
+    pub fn cue(&self, p: &mut Pieces, thinking: bool, after_results: bool) {
+        if !after_results {
+            turn_open(p, "model");
+            if !thinking && self.thought_cue {
                 p.control(CHANNEL_OPEN)
                     .control("thought\n")
                     .control(CHANNEL_CLOSE);
             }
-        } else if answered && thinks {
+        } else if self.cue_opens(thinking, after_results) {
             p.control(CHANNEL_OPEN).control("thought\n");
-            return Ok((p, true));
         }
-        Ok((p, false))
+    }
+
+    pub fn cue_opens(&self, thinking: bool, after_results: bool) -> bool {
+        thinking && after_results
     }
 
     /// The grammar a forced call is held to: calls to the tools named, a
@@ -337,6 +428,45 @@ fn role(m: &Message) -> &'static str {
         Role::User => "user",
         Role::Assistant => "model",
         Role::Tool => "tool",
+    }
+}
+
+const RESPONSE_OPEN: &str = "<|tool_response>";
+
+fn write_calls(p: &mut Pieces, calls: &[crate::ToolCall]) -> Result<(), String> {
+    for call in calls {
+        p.control(CALL_OPEN);
+        notation::call(p, &call.name, &call.arguments)?;
+        p.control(CALL_CLOSE);
+    }
+    Ok(())
+}
+
+fn turn_open(p: &mut Pieces, role: &str) {
+    p.control("<|turn>").control(role).control("\n");
+}
+
+fn turn_end(p: &mut Pieces, waiting: bool, goes_on: bool) {
+    if waiting {
+        p.control(RESPONSE_OPEN);
+    } else if !goes_on {
+        p.control("<turn|>\n").close();
+    }
+}
+
+fn thought(
+    p: &mut Pieces,
+    text: &str,
+    calls: &[crate::ToolCall],
+    current: bool,
+    preserve: Option<bool>,
+) {
+    if !text.is_empty() && (current || (preserve == Some(true) && !calls.is_empty())) {
+        p.control(CHANNEL_OPEN)
+            .control("thought\n")
+            .data(text)
+            .control("\n")
+            .control(CHANNEL_CLOSE);
     }
 }
 
@@ -508,6 +638,43 @@ mod tests {
                 });
                 assert_eq!(pieces.text().matches(CALL_OPEN).count(), 4);
                 assert_eq!(marks.tokens, [1]);
+                let mut req = req.clone();
+                req.messages.push(req.messages.last().unwrap().clone());
+                req.thinking = Thinking::Enabled;
+                let [system, user, reply, result, _] = req.messages.as_slice() else {
+                    panic!("expected the quoted-mark fixture's tool turn");
+                };
+                let results = [("lookup", result.content.as_str()); 2];
+                let (thought, calls) = (reply.reasoning.as_str(), reply.tool_calls.as_slice());
+                for format in ["gemma4", "gemma4_e", "nemotron35_bolt"] {
+                    let v = variant(format);
+                    let mut p = Pieces::new();
+                    v.open(&mut p, Some(&system.content), &req.tools, true)
+                        .unwrap();
+                    v.user(&mut p, &[], &user.content);
+                    let call = |p: &mut Pieces, answer| {
+                        v.assistant_parts(p, thought, answer, calls, true, false, None)
+                    };
+                    if v.words_before_calls() {
+                        call(&mut p, &reply.content).unwrap();
+                    } else {
+                        assert!(call(&mut p, &reply.content).is_err());
+                        call(&mut p, "").unwrap();
+                    }
+                    v.results(&mut p, &results);
+                    if !v.words_before_calls() {
+                        v.assistant_parts(&mut p, "", &reply.content, &[], true, true, None)
+                            .unwrap();
+                    }
+                    v.cue(&mut p, true, true);
+                    let (whole, inside) = v.write(&req, &[]).unwrap();
+                    assert_eq!(format!("{p:?}"), format!("{whole:?}"), "{format}");
+                    assert_eq!(v.cue_opens(true, true), inside);
+                    let mut literal = Pieces::new();
+                    v.assistant_parts(&mut literal, "", CHANNEL_OPEN, &[], true, false, None)
+                        .unwrap();
+                    assert!(format!("{literal:?}").contains("(Data, \"<|channel>\")"));
+                }
             }
         }
     }
