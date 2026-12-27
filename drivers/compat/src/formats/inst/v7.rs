@@ -35,7 +35,6 @@ impl Variant {
         }
     }
 
-    /// A V7 system turn.
     pub fn system(&self, p: &mut Pieces, text: &str) {
         p.control("[SYSTEM_PROMPT]")
             .data(text)
@@ -43,7 +42,7 @@ impl Variant {
             .close();
     }
 
-    /// A V7 user turn, its pictures ahead of its text.
+    /// Join adjacent user messages with a blank line before writing; pictures precede text.
     pub fn user(&self, p: &mut Pieces, text: &str, pictures: &[Span]) {
         self.user_parts(p, &[(pictures, text)]);
     }

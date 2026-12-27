@@ -5,20 +5,19 @@
 
 pub mod ids;
 pub mod system;
-mod v15;
 mod v7;
 
 use crate::args::Args;
+use crate::tools::xml::{definition as retojson, tojson};
 use crate::vision::Vision;
-use crate::{ChatRequest, Message, Role, ToolCall, ToolChoice};
+use crate::{ChatRequest, Effort, Message, ResponseFormat, Role, ToolCall, ToolChoice};
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::{Pieces, Span};
-use inferlet::stand_in::CHARS;
+use inferlet::stand_in::{CHARS, literal};
 use serde_json::{Value, json};
 
 use ids::Ids;
-use v15::{parse_v15_calls, v15, v15_grammar, v15_settings};
 
 pub const BOS: &str = "<s>";
 const EOS: &str = "</s>";
@@ -125,6 +124,9 @@ const FORMATS: &[Named] = &[
     }),
 ];
 
+/// The reasoning effort the V15 releases take where a request states none.
+const V15_EFFORT: &str = "high";
+
 impl Variant {
     fn of(format: Format) -> Self {
         Self {
@@ -191,7 +193,7 @@ impl Variant {
         if matches!(self.format, Format::V7 | Format::V15) {
             self.opening(&mut p, default.as_deref());
             if self.format == Format::V15 {
-                v15(&mut p, &turns, tools, &v15_settings(req)?);
+                v15(self, &mut p, &turns, tools, &v15_settings(req)?);
             } else {
                 self.v7(&mut p, &turns, tools)?;
             }
@@ -482,6 +484,142 @@ fn v1(p: &mut Pieces, turns: &[Turn], system: Option<&str>) {
     }
 }
 
+/// V15's turns: V7's, with the tools and the `settings` ahead of the first
+/// user turn, reasoning replayed, calls without ids and each run of results
+/// in the order of the calls they answer.
+fn v15(variant: &Variant, p: &mut Pieces, turns: &[Turn], tools: &[String], settings: &str) {
+    let first_user = turns.iter().position(|t| t.role == Role::User);
+    let mut called: Vec<&str> = Vec::new();
+    let mut at = 0;
+    while at < turns.len() {
+        let turn = &turns[at];
+        match turn.role {
+            Role::System => variant.system(p, &turn.text()),
+            Role::User => {
+                if first_user == Some(at) {
+                    if !tools.is_empty() {
+                        let tools = tools.iter().map(|tool| v7_tool(tool)).collect();
+                        p.control("[AVAILABLE_TOOLS]")
+                            .data(&tojson(&Value::Array(tools)))
+                            .control("[/AVAILABLE_TOOLS]");
+                    }
+                    p.control("[MODEL_SETTINGS]")
+                        .data(settings)
+                        .control("[/MODEL_SETTINGS]");
+                }
+                variant.user_parts(p, &turn.parts);
+            }
+            Role::Assistant => {
+                let reasoning = &turn.message.reasoning;
+                let text = turn.text();
+                if reasoning.is_empty() {
+                    // Text alone loses its trailing spaces.
+                    p.data(text.trim_end_matches(' '));
+                } else {
+                    p.control(THINK)
+                        .data(reasoning)
+                        .control(END_THINK)
+                        .data(&text);
+                }
+                for call in &turn.calls {
+                    p.control(TOOL_CALLS)
+                        .data(&call.name)
+                        .control(ARGS)
+                        .data(&v15_arguments(&call.arguments));
+                }
+                p.control(EOS).close();
+                called = turn.calls.iter().map(|c| c.id.as_str()).collect();
+            }
+            Role::Tool => {
+                let run = turns[at..].iter().take_while(|t| t.role == Role::Tool);
+                let mut results: Vec<&Turn> = run.collect();
+                let place = |t: &&Turn| {
+                    let id = t.message.tool_call_id.as_deref();
+                    id.and_then(|id| called.iter().position(|c| *c == id))
+                        .unwrap_or(usize::MAX)
+                };
+                results.sort_by_key(place);
+                at += results.len();
+                for result in results {
+                    p.control("[TOOL_RESULTS]")
+                        .data(&result.text())
+                        .control("[/TOOL_RESULTS]");
+                }
+                continue;
+            }
+        }
+        at += 1;
+    }
+}
+
+/// The model settings V15 writes of `req`, top-level keys sorted: a JSON
+/// `response_format`'s schema, and the reasoning effort, `low`, `high` (where
+/// the request states none) or `max`; the release takes no other.
+fn v15_settings(req: &ChatRequest) -> Result<String, String> {
+    let effort = match req.effort {
+        _ if req.effort_none => None,
+        None | Some(Effort::High) => Some(V15_EFFORT),
+        Some(Effort::Low) => Some("low"),
+        Some(Effort::Xhigh) => Some("max"),
+        Some(Effort::Medium) => None,
+    };
+    let effort = effort
+        .ok_or("`reasoning_effort`: this model takes `low`, `high` or `max`, and no other")?;
+    let mut settings = serde_json::Map::new();
+    match &req.response_format {
+        ResponseFormat::JsonObject => {
+            let any = json!({"anyOf": [{"type": "object"}, {"type": "array"}]});
+            settings.insert("json_schema".into(), any);
+        }
+        ResponseFormat::JsonSchema(schema) => {
+            let schema =
+                serde_json::from_str(schema).map_err(|e| format!("response_format schema: {e}"))?;
+            settings.insert("json_schema".into(), schema);
+        }
+        _ => {}
+    }
+    settings.insert("reasoning_effort".into(), json!(effort));
+    Ok(tojson(&Value::Object(settings)))
+}
+
+/// A call's arguments as V15 writes them: their JSON as `tojson` writes
+/// it, `{}` for none, and text that is not JSON as a JSON string.
+fn v15_arguments(text: &str) -> String {
+    if text.is_empty() {
+        return "{}".into();
+    }
+    let value = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.into()));
+    tojson(&value)
+}
+
+/// The whole answer of a forced V15 call: a reasoning block if the model
+/// opens one, then the calls to the tools named, each marker by its
+/// stand-in.
+fn v15_grammar(tools: &[String], one: bool) -> Option<String> {
+    let names: Vec<String> = tools
+        .iter()
+        .filter_map(|tool| {
+            let tool: Value = serde_json::from_str(tool).ok()?;
+            literal(function(&tool)["name"].as_str()?).ok()
+        })
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let names = names.join(" | ");
+    // Each stand-in is a literal of its own: an escape takes every hex
+    // digit behind it.
+    let [think, end_think, calls, args] = CHARS.map(|c| format!("\\x{:02x}", c as u32));
+    let more = if one { "" } else { " call*" };
+    Some(format!(
+        r#"root ::= think? call{more}
+think ::= "{think}" [^{think}-{args}]* "{end_think}"
+call ::= "{calls}" tool-name "{args}" json-object
+tool-name ::= {names}
+{JSON_GRAMMAR}"#
+    ))
+}
+
 /// A turn's calls, as the list that follows `[TOOL_CALLS]`.
 fn calls(p: &mut Pieces, calls: &[&ToolCall], ids: &mut Ids) {
     p.control("[");
@@ -568,28 +706,20 @@ fn parse_calls(text: &str) -> Option<CallList> {
         .collect()
 }
 
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
-    }
-}
-
-/// JSON text as `tojson` writes it; text that is not JSON stays.
-fn retojson(text: &str) -> String {
-    serde_json::from_str(text).map_or_else(|_| text.to_string(), |v| tojson(&v))
+/// V15's `name[ARGS]{…}` calls, each after its own `[TOOL_CALLS]`, and
+/// nothing else.
+fn parse_v15_calls(text: &str) -> Option<CallList> {
+    text.split(TOOL_CALLS)
+        .map(|call| {
+            let (name, arguments) = call.split_once(ARGS)?;
+            let name = name.trim();
+            let arguments: Value = serde_json::from_str(arguments.trim()).ok()?;
+            if name.is_empty() || !arguments.is_object() {
+                return None;
+            }
+            Some((name.to_string(), arguments.to_string()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
