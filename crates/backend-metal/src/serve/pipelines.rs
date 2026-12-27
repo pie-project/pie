@@ -362,25 +362,15 @@ impl Shell {
             shape.map_or(0, |s| s.per_chunk * past_tables)
         };
         let page_size = self.paging().page_size.max(1);
-        // A walked lane holds at most one row and brings at most the load's
-        // token budget: its page lists need only reach that far.
-        let reach = context.min(self.budgets.tokens.max_tokens.saturating_add(1));
+        // A lane holds one previous row at most and a fire brings at most its token budget.
+        let held = 1u32;
+        let reach = context.min(self.budgets.tokens.max_tokens.saturating_add(held));
         let kv_pages = vec![first(layout.list); reach.div_ceil(page_size) as usize];
         let record = vec![first(layout.fixed); layout.pieces as usize];
-        let windows: Vec<Vec<u32>> = layout
-            .window_lists()
-            .map(|window| {
-                vec![
-                    window.slots.per_chunk * past_tables;
-                    context.div_ceil(window.tokens.max(1)) as usize
-                ]
-            })
-            .collect();
         let verbs: Vec<(engine::fire::RsVerb, u32)> = if self.serves_rs_verbs() {
             let per = layout.rs_tokens.max(1);
             let rs_ref = first(layout.rs);
             let pages = |tokens: u32| vec![rs_ref; tokens.div_ceil(per).max(1) as usize];
-            let held = 1u32;
             vec![
                 (engine::fire::RsVerb::Fold, 0),
                 (
@@ -639,7 +629,6 @@ impl Shell {
                             refs: true,
                             pages: &kv_pages,
                             record: (!record.is_empty()).then_some(&record[..]),
-                            windows: &windows,
                             readout: (tail.len() > 1).then_some(&tail[..]),
                             ..Seated::of(Lane {
                                 slot: at,
@@ -727,7 +716,6 @@ impl Shell {
                     refs: true,
                     pages: &kv_pages,
                     record: (!record.is_empty()).then_some(&record[..]),
-                    windows: &windows,
                     ..Seated::of(Lane {
                         slot: 0,
                         word: form,
