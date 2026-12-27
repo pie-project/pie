@@ -901,7 +901,6 @@ SIZES = {
 SIZES["next_80b_a3b_thinking"] = SIZES["next_80b_a3b"]
 # Ornith-1.5 397B: Qwen 3.5 397B-A17B's configuration, its own release.
 SIZES["ornith1p5_397b"] = amended(SIZES["397b_a17b"], family = "Ornith 1.5")
-# Ornith-1.5 9B and 35B-A3B: Qwen 3.5 9B's and A3B's, their own releases.
 SIZES["ornith1p5_9b"] = amended(SIZES["d9b"], family = "Ornith 1.5")
 SIZES["ornith1p5_35b_a3b"] = amended(SIZES["a3b"], family = "Ornith 1.5")
 
