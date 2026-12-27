@@ -41,6 +41,16 @@ enum ConvOut {
     Plain,
 }
 
+impl From<poem_ir::ConvOut> for ConvOut {
+    fn from(epilogue: poem_ir::ConvOut) -> Self {
+        match epilogue {
+            poem_ir::ConvOut::Silu => Self::Silu,
+            poem_ir::ConvOut::Residual => Self::Residual,
+            poem_ir::ConvOut::Plain => Self::Plain,
+        }
+    }
+}
+
 impl ConvOut {
     /// A short conv's epilogue: its input added back, or the conv alone.
     const fn short(adds_input: bool) -> Self {
@@ -342,6 +352,7 @@ pub fn causal_conv1d_chunked(
     state: &RecurrentPool,
     conv_width: u32,
     dilation: u32,
+    epilogue: poem_ir::ConvOut,
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.causal_conv1d_chunked";
@@ -355,7 +366,7 @@ pub fn causal_conv1d_chunked(
         conv_width,
         dilation,
         y,
-        ConvOut::Silu,
+        epilogue.into(),
     )
 }
 
@@ -548,6 +559,7 @@ pub fn causal_conv1d_carried(
     state: &RecurrentPool,
     conv_width: u32,
     dilation: u32,
+    epilogue: poem_ir::ConvOut,
     y: &mut Tensor,
     carry: &Carry,
     keys: Option<(u32, u32)>,
@@ -563,7 +575,7 @@ pub fn causal_conv1d_carried(
         conv_width,
         dilation,
         y,
-        ConvOut::Silu,
+        epilogue.into(),
         carry,
         keys,
     )

@@ -33,8 +33,9 @@ pub enum Attn {
     /// `ceiling`, `window`, and optional per-row `lse`). Replaces split `Attn::Decode`/`Prefill`.
     ///
     /// The row at position `p` reads the keys from `p - window + 1` (from the
-    /// first where `window` is None) up to `p` where `causal` (to its
-    /// `ceiling` where that lies past `p`), up to
+    /// first where `window` is None, from its `floor` where that lies past
+    /// it) up to `p` where `causal` (to its `ceiling` where it states one,
+    /// behind `p` or past it), up to
     /// `p + ahead` where not, and up to the last key its lane holds where not
     /// causal and `ahead` is None.
     Paged {
@@ -52,9 +53,11 @@ pub enum Attn {
         bias: Option<ValueId>,
         #[input(I32)]
         floor: Option<ValueId>,
-        /// Each row's last key, where past its own: a causal row reads on to
-        /// it (a picture's row to its picture's end, `inputs.picture_ends()`),
-        /// its window bounding it below as ever.
+        /// Each row's last key outright, behind its own or past it (-1: its
+        /// own): a causal row reads to it (a picture's row on to its
+        /// picture's end, `inputs.picture_ends()`; an encoder-decoder's token
+        /// to its memory's last row), its window and floor bounding it below
+        /// as ever.
         #[input(I32)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ceiling: Option<ValueId>,

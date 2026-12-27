@@ -79,8 +79,9 @@ fn a_grid_tap_answers_the_host_reference() {
         Tensor::new(handle, rows, cols, Dtype::I32)
     };
 
-    // Each still's patches row by row, `(t, row, col)`, after the last's.
-    let (mut positions, mut grids, mut segments, mut owner) = (vec![], vec![], vec![0], vec![]);
+    // Each still's patches row by row, `(t, row, col)`, after the last's, the
+    // first's behind 700 of the fire's that the kernel is not bound.
+    let (mut positions, mut grids, mut segments, mut owner) = (vec![], vec![], vec![700], vec![]);
     for (i, &(rows, cols)) in GRIDS.iter().enumerate() {
         grids.extend([1, rows, cols]);
         for r in 0..rows {

@@ -76,11 +76,11 @@ const SDPA_TILED_LSE: [&str; 4] = [
     "sdpa_paged_tiled_lse_bfloat16_d_512",
 ];
 
-const SDPA_CEILED: [&str; 4] = [
-    "sdpa_paged_ceiled_bfloat16_d_64",
-    "sdpa_paged_ceiled_bfloat16_d_128",
-    "sdpa_paged_ceiled_bfloat16_d_256",
-    "sdpa_paged_ceiled_bfloat16_d_512",
+const SDPA_BOUNDED: [&str; 4] = [
+    "sdpa_paged_bounded_bfloat16_d_64",
+    "sdpa_paged_bounded_bfloat16_d_128",
+    "sdpa_paged_bounded_bfloat16_d_256",
+    "sdpa_paged_bounded_bfloat16_d_512",
 ];
 
 // C2c — the packed 4-bit KV reads. A packed kv head is one whole head_dim-block,
@@ -940,14 +940,16 @@ fn tiled(
     )
 }
 
-/// Causal rows, each read on to its `ceiling` where that lies past its own
-/// key (a picture's rows to its last): over a pool stored as it was written.
+/// Causal rows, each read from its `floor` (where that lies past its window's
+/// first key) to its `ceiling`, its last key outright (-1, or none stated: its
+/// own): a picture's rows, an encoder-decoder's memory and the tokens past it.
+/// Over a pool stored as it was written.
 #[allow(clippy::too_many_arguments)]
-pub fn ceiled(
+pub fn bounded(
     ctx: &Ctx<'_>,
     q: Tensor,
     plan: &DecodePlan,
-    ceiling: Tensor,
+    (floor, ceiling): (Option<Tensor>, Option<Tensor>),
     pool: &KvPool,
     window: Option<u32>,
     head_dim: u32,
@@ -960,17 +962,23 @@ pub fn ceiled(
     if q8::enabled(pool, head_dim) {
         return Err(refuse(
             OP,
-            "no shader reads a q8 pool on to a row's ceiling",
+            "no shader reads a q8 pool within a row's bounds",
         ));
     }
-    if ceiling.rows != q.rows || ceiling.width != 1 || ceiling.dtype != Dtype::I32 {
-        return Err(refuse(
-            OP,
-            format!(
-                "{} ceilings beside {} rows; each row states one i32",
-                ceiling.rows, q.rows
-            ),
-        ));
+    let stated_bounds = u32::from(floor.is_some()) | u32::from(ceiling.is_some()) << 1;
+    let Some(either) = floor.or(ceiling) else {
+        return Err(refuse(OP, "a bounded read states no bound"));
+    };
+    for bound in [floor, ceiling].into_iter().flatten() {
+        if bound.rows != q.rows || bound.width != 1 || bound.dtype != Dtype::I32 {
+            return Err(refuse(
+                OP,
+                format!(
+                    "{} bounds beside {} rows; each row states one i32",
+                    bound.rows, q.rows
+                ),
+            ));
+        }
     }
     let shape = Paged::of(OP, q, pool, window, Front::Causal, head_dim)?;
     let mut args = vec![
@@ -990,15 +998,20 @@ pub fn ceiled(
         plan.mask_stride.arg(),
         plan.mask_enabled.arg(),
         shape.window.arg(),
-        ceiling.arg(),
+        // (a bound no row states is bound as the other, and read by neither)
+        floor.unwrap_or(either).arg(),
+        ceiling.unwrap_or(either).arg(),
         stated(OP, shape.rows)?.arg(),
     ];
     args.extend(pool.page_args());
+    args.push(stated_bounds.arg());
     ctx.fire(
-        Fire::at(FILE, SDPA_CEILED[shape.at]).apply(Grid::of(
-            tiled_grid(OP, shape.q_heads, shape.rows)?,
-            [SDPA_THREADS, 1, 1],
-        )),
+        Fire::at(FILE, SDPA_BOUNDED[shape.at])
+            .function_constants(head_constants(head_dim))
+            .apply(Grid::of(
+                tiled_grid(OP, shape.q_heads, shape.rows)?,
+                [SDPA_THREADS, 1, 1],
+            )),
         &args,
     )
 }

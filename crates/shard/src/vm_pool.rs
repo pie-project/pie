@@ -951,9 +951,11 @@ impl VmPool {
         // Held only where the widest fire's rows fit beside them
         // ([`engine::chunk::holds_whole`]), as the engine that seated them judged.
         // With none but the engine's own caches, nothing the runtime names
-        // is evicted: the set is held.
+        // is evicted: the set is held. One the engine states reclaimable
+        // is lent its chunks instead, which state takes back.
         let held = (weights.is_empty() && !rings.is_empty())
             || (chunks_all > 0
+                && !weights.iter().any(|w| w.reclaimable)
                 && engine::chunk::holds_whole(avail, chunks_all, self.facts.fire_chunks));
         if !held && chunks_floor > avail {
             return Err(Error::Impossible(format!(
@@ -7258,6 +7260,7 @@ mod tests {
             name: "routed".into(),
             seated: None,
             lendable: 30,
+            reclaimable: false,
         }])
     }
 
@@ -7332,6 +7335,7 @@ mod tests {
             name: "routed".into(),
             seated: None,
             lendable: 0,
+            reclaimable: false,
         };
         for (fire, held) in [(0, true), (2, true), (3, false)] {
             let (mut pool, mut eng) = lending_pool_of(vec![experts.clone()]);
@@ -7342,6 +7346,23 @@ mod tests {
             assert_eq!(told.resident.len(), if held { 34 } else { 28 });
             assert_eq!(told.staging.is_empty(), held);
         }
+        // One stated reclaimable is lent its chunks instead, every atom in
+        // one, and state growing past the rest takes them back.
+        let (mut pool, mut eng) = lending_pool_of(vec![WeightShape {
+            floor_slots: 0,
+            reclaimable: true,
+            ..experts
+        }]);
+        pool.boot_weights(&mut eng).unwrap();
+        let told = eng.residencies.last().unwrap();
+        assert!(!told.held);
+        assert_eq!((told.resident.len(), pool.lent.len()), (34, 17));
+        for page in 1..=pool.target_kv_capacity_pages() {
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[page], &mut Vec::new())
+                .unwrap_or_else(|why| panic!("page {page}: {why}"));
+        }
+        assert!(pool.lent.len() < 17, "state took chunks back");
+        assert!(eng.residencies.last().unwrap().resident.len() < 34);
     }
 
     /// A pool of 40 chunks and a mixture of 10 layers of 10 experts, two a
@@ -7359,6 +7380,7 @@ mod tests {
                 name: "routed".into(),
                 seated: None,
                 lendable: 0,
+                reclaimable: false,
             }],
         )
     }

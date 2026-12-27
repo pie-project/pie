@@ -249,3 +249,55 @@ fn a_picture_is_cropped_as_moondream_s_select_tiling_crops_it() {
         assert_eq!(crops.tiling(h, w), tiling, "{h} x {w}");
     }
 }
+
+#[test]
+fn a_still_is_framed_and_its_rows_closed_as_mistral_common_does() {
+    // Its `ImageEncoder` at 14-pixel patches, 2 x 2 to a token, 1540 a side.
+    let pixtral = vision_of("inst/mistral_small_3p1").unwrap();
+    for ((h, w), size) in [
+        ((480, 640), (504, 644)),
+        ((336, 336), (336, 336)),
+        ((337, 336), (364, 336)),
+        ((1080, 1920), (868, 1540)),
+        ((50, 2000), (56, 1540)),
+        ((2000, 3000), (1036, 1540)),
+        ((1540, 1541), (1540, 1540)),
+        ((28, 29), (28, 56)),
+        ((4000, 3), (1540, 28)),
+    ] {
+        assert_eq!(pixtral.laid(h, w).unwrap().canvas, size, "{h} x {w}");
+    }
+    let encode = |text: &[(Mark, &str)]| match text[0].1 {
+        "[IMG]" => Ok(vec![10]),
+        "[IMG_BREAK]" => Ok(vec![12]),
+        "[IMG_END]" => Ok(vec![13]),
+        other => Err(format!("`{other}`")),
+    };
+    let mut span = pixtral.span(2 * 4, encode).unwrap();
+    pixtral.close_rows(&mut span, (2, 3), encode).unwrap();
+    assert_eq!(span.tokens, [10, 10, 10, 12, 10, 10, 10, 13]);
+}
+
+#[test]
+fn a_page_is_laid_on_the_grid_llama_4_s_processor_picks() {
+    let tiles = vision_of("llama/llama4").unwrap().tiles.unwrap();
+    // `(columns, rows)`, and what the page is resized to on them
+    // (transformers' `Llama4ImageProcessor`, 16 tiles of 336).
+    for ((h, w), grid, laid) in [
+        ((480, 640), (2, 2), (480, 640)),
+        ((100, 100), (1, 1), (336, 336)),
+        ((337, 336), (1, 2), (337, 336)),
+        ((1080, 1920), (5, 3), (945, 1680)),
+        ((3000, 1000), (2, 6), (2016, 672)),
+        ((50, 2000), (6, 1), (50, 2000)),
+        ((2000, 3000), (5, 3), (1008, 1512)),
+        ((700, 500), (2, 3), (700, 500)),
+        ((1540, 1541), (4, 4), (1343, 1344)),
+        ((28, 29), (1, 1), (324, 336)),
+        ((4000, 3), (1, 12), (4000, 3)),
+        ((5000, 5000), (4, 4), (1344, 1344)),
+    ] {
+        assert_eq!(tiles.grid(h, w), Some(grid), "{h} x {w}");
+        assert_eq!(tiles.laid(h, w, grid.0, grid.1), laid, "{h} x {w}");
+    }
+}

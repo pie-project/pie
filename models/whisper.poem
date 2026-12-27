@@ -13,13 +13,14 @@
 # log-mel of the clip padded to 30 seconds, each 30-second window a frame
 # row of bands (`grid`) through the stem's convolutions (`convs`, kernel,
 # stride and padding over the frames), and the decoder's prompt, which
-# names the clip's language or, unsaid, lets the model name it.
+# names the clip's language or, unsaid, lets the model name it, whether it
+# is transcribed or translated into English, and how segments are timed.
 #
 # Its projections are the group `proj`, its token table `table`, which an
 # import to a quantized target keeps at the compute dtype. Norms, the stem
 # and the position tables always compute.
 
-load("./lib/attn.poem", "attend")
+load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/sizes.poem", "sized")
@@ -128,6 +129,17 @@ LANGUAGES = [
     ("jw", "Javanese"),
     ("su", "Sundanese"),
     ("yue", "Cantonese"),
+]
+
+# The tokens no transcript is written of: the speaker tags and the music and
+# annotation marks of `whisper/tokenizer.py`'s `non_speech_tokens`, as each
+# release's `generation_config.json` lists them (`suppress_tokens`).
+NON_SPEECH = [
+    1, 2, 7, 8, 9, 10, 14, 25, 26, 27, 28, 29, 31, 58, 59, 60, 61, 62, 63, 90, 91, 92, 93, 359, 503, 522, 542, 873,
+    893, 902, 918, 922, 931, 1350, 1853, 1982, 2460, 2627, 3246, 3253, 3268, 3536, 3846, 3961, 4183, 4667, 6585, 6647,
+    7273, 9061, 9383, 10428, 10929, 11938, 12033, 12331, 12562, 13793, 14157, 14635, 15265, 15618, 16553, 16604, 18362,
+    18956, 20075, 21675, 22520, 26130, 26161, 26435, 28279, 29464, 31650, 32302, 32470, 36865, 42863, 47425, 49870,
+    50254,
 ]
 
 def languages(ids):
@@ -260,28 +272,22 @@ def decoder_layer(c):
         fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
     )
 
-    def forward(s, y, dec_arm, mem, dec_g, mem_g):
+    def forward(s, y, dec_arm, mem_arm, mem, first, last):
+        # The memory's rows: each layer's cross keys and values, appended once
+        # to its kv at the lane's first slots, read by every token after.
+        pages = mem_arm.kv(s.kv)
+        ops.attn.kv_append(s.cross_k(mem), s.cross_v(mem), pages, mem_arm.write_page(s.kv), mem_arm.write_offset(s.kv))
+
         n1 = s.ln1(y)
         pages = dec_arm.kv(s.kv)
         ops.attn.kv_append(s.self_k(n1), s.self_v(n1), pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
-        so = attend(s.self_q(n1), dec_arm, s.kv, c.heads, c.heads, hd, sm_scale, mask = True)
+        plan = ops.attn.plan(dec_arm, c.heads, c.heads, hd, None)
+        so = attend_tokens(s.self_q(n1), plan, pages, c.heads, hd, sm_scale, first, dec_arm.whole_mask())
         y = residual_add(s.self_o(so), y)
 
         n2 = s.ln2(y)
-        cq = s.cross_q(n2)
-        ck = s.cross_k(mem)
-        cv = s.cross_v(mem)
-        co = ops.attn.ragged(
-            ops.gather.pack_rows(cq, dec_g.perm),
-            ops.gather.pack_rows(ck, mem_g.perm),
-            ops.gather.pack_rows(cv, mem_g.perm),
-            dec_g.csr,
-            mem_g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        y = residual_add(s.cross_o(ops.gather.unpack_rows(co, dec_g.perm)), y)
+        co = attend_memory(s.cross_q(n2), plan, pages, c.heads, hd, sm_scale, first, last)
+        y = residual_add(s.cross_o(co), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.ln3(y)), False)), y)
 
     return module(s, forward)
@@ -296,17 +302,19 @@ def whisper_decoder(c):
     )
 
     def forward(s, arm):
+        # A lane's sequence is its memory's rows (the encoder's, at 0..n, by
+        # the stream `memory`), then its tokens (at n on), each token's own
+        # count its row of the learned table.
         is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
         mem = mem_arm.input("memory", dtype.bf16, "row", dim)
-        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
-        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
+        first, last = memory_rows(dec_arm)
 
         y = s.tok_embed(dec_arm.tokens())
-        pos = ops.gather.embed(dec_arm.positions(), s.pos_embed, c.max_tgt)
+        pos = ops.gather.embed(token_positions(dec_arm, first), s.pos_embed, c.max_tgt)
         y = residual_add(y, pos)
         for layer in s.layers:
-            y = layer(y, dec_arm, mem, dec_g, mem_g)
+            y = layer(y, dec_arm, mem_arm, mem, first, last)
         x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())
         output("logits", ops.linear.lm_head(x, s.tok_embed))
 
@@ -334,20 +342,24 @@ def whisper(c):
     def precisions(target):
         return {"table": compute(target)}
 
-    prompt = ["<|startoftranscript|>", "{language}", "<|transcribe|>", "<|notimestamps|>"]
+    prompt = ["<|startoftranscript|>", "{language}", "{task}", "<|notimestamps|>"]
+    tasks = {"transcribe": "<|transcribe|>"}
+    if c.translates:
+        tasks["translate"] = "<|translate|>"
+    # The first of the 1501 timestamps that end the vocabulary, the markers
+    # before it.
+    begin = c.tokenizer_vocab - 1501
 
     # Its release's `whisper/decoding.py`: `sample_len =
     # options.sample_len or model.dims.n_text_ctx // 2`, 224 a window.
     cap = c.max_tgt // 2
 
-    # The context it serves: the encoder's rows (the memory, `max_src` of
-    # a 30 s window) and the decoder's tokens (its prompt, the transcript
-    # its release caps, and the stop) each fill a set of their own, and
-    # the context holds the larger, 1500 tokens. Its config's
-    # `max_target_positions` (448) bounds the tokens alone, and would read
-    # as a context that holds not even the memory.
+    # The context it serves: a lane holds the encoder's rows (the memory,
+    # `max_src` of a 30 s window) first and the decoder's tokens after them
+    # (what came before the window, the prompt, the transcript and the stop),
+    # as many as its learned table of `max_target_positions` (448) places.
     meta = {
-        "context": max(c.max_src, len(prompt) + cap + 1),
+        "context": c.max_src + c.max_tgt + 1,
         "audio": {
             "rate": 16000,
             "mels": c.mel_bins,
@@ -360,6 +372,21 @@ def whisper(c):
         },
         "transcribe": {
             "prompt": prompt,
+            "tasks": tasks,
+            "previous": "<|startofprev|>",
+            # `whisper/decoding.py`: a timestamp every 20 ms (two log-mel
+            # frames), the first within a second (`max_initial_timestamp`);
+            # `<|nospeech|>` read after the first marker, and never written,
+            # as the tasks, `<|startoftranscript|>`, `<|startoflm|>`,
+            # `<|startofprev|>` and `<|notimestamps|>` are not.
+            "timestamps": {
+                "off": "<|notimestamps|>",
+                "begin": "<|0.00|>",
+                "frames": 2,
+                "first": 50,
+                "silence": begin - 2,
+                "suppress": NON_SPEECH + [50258] + [begin - i for i in range(1, 7)],
+            },
             "stops": ["<|endoftext|>"],
             "cap": {"most": cap},
             # The tokens its decoder's learned position table indexes, the
@@ -385,6 +412,7 @@ SIZES = {
         max_tgt = 448,
         eps = 1e-5,
         tokenizer_vocab = 51865,
+        translates = True,
     ),
     # Whisper small (`openai/whisper-small`).
     "small": struct(
@@ -399,6 +427,7 @@ SIZES = {
         max_tgt = 448,
         eps = 1e-5,
         tokenizer_vocab = 51865,
+        translates = True,
     ),
     # Whisper large-v3 (`openai/whisper-large-v3`).
     "large_v3": struct(
@@ -413,6 +442,7 @@ SIZES = {
         max_tgt = 448,
         eps = 1e-5,
         tokenizer_vocab = 51866,
+        translates = True,
     ),
     # Whisper large-v3-turbo (`openai/whisper-large-v3-turbo`): large-v3's encoder, four decoder layers.
     "large_v3_turbo": struct(
@@ -427,6 +457,8 @@ SIZES = {
         max_tgt = 448,
         eps = 1e-5,
         tokenizer_vocab = 51866,
+        # Its release: "the `turbo` model is not trained for translation tasks".
+        translates = False,
     ),
 }
 

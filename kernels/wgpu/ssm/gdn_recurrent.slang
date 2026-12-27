@@ -28,6 +28,12 @@
 // the state as of up to `PIE_RS_SNAPSHOTS` rows inside it in records of
 // their own (`prim/pool.slang`, CONTRACT-BC 16).
 //
+// `PIE_PRODUCT` steps a gated delta product: a row brings `updates` keys,
+// values and betas a head (each head's run of them together, `[q | k.. |
+// v..]` and `[g | beta..]`), its decay applied once, its updates in order,
+// and `q` reads the state after the last. It lands no row in the rs buffer:
+// no later step reads one but extended.
+//
 // `PIE_DK_REG` holds a lane's state row in registers, for `k_dim ==
 // PIE_DK_REG` and `v_dim <= PIE_GROUP_X`; without it the state is walked in
 // memory. The `subgroup` tier folds the norms through subgroups.
@@ -98,6 +104,9 @@ struct Params {
     int v_heads;
     int k_dim;
     int v_dim;
+#if defined(PIE_PRODUCT)
+    int updates;
+#endif
     // The fire row a window's row 0 is: `qkv`, `gates`, `y` and the slots
     // table are the fire's whole, bound once whatever window a fire cuts
     // (0 for the committed form, whose extended planes are the window's).
@@ -176,6 +185,12 @@ uint state_at(uint at, uint hv, uint head) {
     return pie_state_atom(at, hv, head);
 }
 
+#if defined(PIE_PRODUCT)
+#define UPDATES uint(params.updates)
+#else
+#define UPDATES 1u
+#endif
+
 groupshared float sq[KMAX];
 groupshared float sk[KMAX];
 groupshared int gdn_lo;
@@ -186,42 +201,49 @@ groupshared int gdn_keep;
 static float st[PIE_DK_REG];
 #endif
 
-// Token `t` of value head `hv` (key head `hk`), its state at `state_base`.
-void token(uint tid, uint window_t, uint hv, uint hk, uint state_base) {
-    uint t = fired_row0 + window_t;
+// Update `n` of token `t` of value head `hv` (key head `hk`), its state at
+// `state_base`: `q` staged and the state decayed at the first, the output
+// landed at the last.
+void update(uint tid, uint t, uint n, uint hv, uint hk, uint state_base) {
     uint dk = uint(params.k_dim);
     uint dv = uint(params.v_dim);
     uint keys = uint(params.k_heads) * dk;
-    uint pitch = 2u * keys + uint(params.v_heads) * dv;
+    uint pitch = keys + UPDATES * (keys + uint(params.v_heads) * dv);
     uint row = t * pitch;
     uint qbase = row + hk * dk;
-    uint kbase = qbase + keys;
-    uint vbase = row + 2u * keys + hv * dv;
+    uint kbase = row + keys + (hk * UPDATES + n) * dk;
+    uint vbase = row + keys + UPDATES * keys + (hv * UPDATES + n) * dv;
 
-    float qsum = 0.0;
     float ksum = 0.0;
     for (uint i = tid; i < dk; i += uint(PIE_GROUP_X)) {
-        float qv = bf16_at(qkv, qbase + i);
         float kv = bf16_at(qkv, kbase + i);
-        sq[i] = qv;
         sk[i] = kv;
-        qsum += qv * qv;
         ksum += kv * kv;
     }
-    float qtot = pie_workgroup_sum(qsum, tid);
+    if (n == 0u) {
+        float qsum = 0.0;
+        for (uint i = tid; i < dk; i += uint(PIE_GROUP_X)) {
+            float qv = bf16_at(qkv, qbase + i);
+            sq[i] = qv;
+            qsum += qv * qv;
+        }
+        float qtot = pie_workgroup_sum(qsum, tid);
+        float qinv = rsqrt(qtot + 1e-6) * (1.0 / sqrt(float(dk)));
+        for (uint i = tid; i < dk; i += uint(PIE_GROUP_X)) {
+            sq[i] *= qinv;
+        }
+    }
     float ktot = pie_workgroup_sum(ksum, tid);
-    float scale = 1.0 / sqrt(float(dk));
-    float qinv = rsqrt(qtot + 1e-6) * scale;
     float kinv = rsqrt(ktot + 1e-6);
     for (uint i = tid; i < dk; i += uint(PIE_GROUP_X)) {
-        sq[i] *= qinv;
         sk[i] *= kinv;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint fused = t * 2u * uint(params.v_heads) + hv;
-    float decay = exp(gates[fused]);
-    float beta = gates[fused + uint(params.v_heads)];
+    uint fused = t * (1u + UPDATES) * uint(params.v_heads);
+    float decay = n == 0u ? exp(gates[fused + hv]) : 1.0;
+    float beta = gates[fused + uint(params.v_heads) + hv * UPDATES + n];
+    bool last = n + 1u == UPDATES;
     uint out = (t * uint(params.v_heads) + hv) * dv;
 #if defined(PIE_DK_REG)
     if (tid < dv) {
@@ -241,7 +263,9 @@ void token(uint tid, uint window_t, uint hv, uint hk, uint state_base) {
             st[i] += sk[i] * delta;
             acc += st[i] * sq[i];
         }
-        y[out + tid] = acc;
+        if (last) {
+            y[out + tid] = acc;
+        }
     }
 #else
     for (uint c = tid; c < dv; c += uint(PIE_GROUP_X)) {
@@ -264,10 +288,20 @@ void token(uint tid, uint window_t, uint hv, uint hk, uint state_base) {
             STATE[cell + i] = s;
             acc += s * sq[i];
         }
-        y[out + c] = acc;
+        if (last) {
+            y[out + c] = acc;
+        }
     }
 #endif
     GroupMemoryBarrierWithGroupSync();
+}
+
+// Token `t` of value head `hv` (key head `hk`), its state at `state_base`.
+void token(uint tid, uint window_t, uint hv, uint hk, uint state_base) {
+    uint t = fired_row0 + window_t;
+    for (uint n = 0u; n < UPDATES; n++) {
+        update(tid, t, n, hv, hk, state_base);
+    }
 }
 
 #if defined(PIE_COMMITTED)
@@ -276,6 +310,9 @@ void token(uint tid, uint window_t, uint hv, uint hk, uint state_base) {
 // keys, landed here by its key head's first value head.
 void land_at(CarryLane cl, int replay, int t, uint tid, uint row, uint hv, uint hk) {
     u_into = CARRY_NONE;
+#if defined(PIE_PRODUCT)
+    return;
+#else
     int e = t - replay;
     if (cl.at < 0 || e < 0) {
         return;
@@ -292,6 +329,7 @@ void land_at(CarryLane cl, int replay, int t, uint tid, uint row, uint hv, uint 
             pie_pool_set(into + w, qkv[from + w]);
         }
     }
+#endif
 }
 #endif
 
@@ -542,3 +580,23 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate ssm_gdn_recurrent_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_TIER=subgroup PIE_TARGET=spirv
 // pie:instantiate ssm_gdn_recurrent_chunked_snap_r128_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_DK_REG=128 PIE_SNAPS=1 PIE_TIER=subgroup PIE_TARGET=spirv
 // pie:instantiate ssm_gdn_recurrent_committed_snap_r128_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_DK_REG=128 PIE_SNAPS=1 PIE_TIER=subgroup PIE_TARGET=spirv
+// pie:instantiate ssm_gdn_recurrent_product_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1
+// pie:instantiate ssm_gdn_recurrent_product_chunked_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_CHUNKED=1
+// pie:instantiate ssm_gdn_recurrent_product_committed_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_COMMITTED=1
+// pie:instantiate ssm_gdn_recurrent_product_r128_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_DK_REG=128
+// pie:instantiate ssm_gdn_recurrent_product_chunked_r128_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_CHUNKED=1 PIE_DK_REG=128
+// pie:instantiate ssm_gdn_recurrent_product_committed_r128_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_COMMITTED=1 PIE_DK_REG=128
+// pie:instantiate ssm_gdn_recurrent_product_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_TIER=subgroup PIE_TARGET=spirv
+// pie:instantiate ssm_gdn_recurrent_product_chunked_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_CHUNKED=1 PIE_TIER=subgroup PIE_TARGET=spirv
+// pie:instantiate ssm_gdn_recurrent_product_committed_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_COMMITTED=1 PIE_TIER=subgroup PIE_TARGET=spirv
+// pie:instantiate ssm_gdn_recurrent_product_r128_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_DK_REG=128 PIE_TIER=subgroup PIE_TARGET=spirv
+// pie:instantiate ssm_gdn_recurrent_product_chunked_r128_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_CHUNKED=1 PIE_DK_REG=128 PIE_TIER=subgroup PIE_TARGET=spirv
+// pie:instantiate ssm_gdn_recurrent_product_committed_r128_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_COMMITTED=1 PIE_DK_REG=128 PIE_TIER=subgroup PIE_TARGET=spirv
+// pie:instantiate ssm_gdn_recurrent_product_chunked_snap_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_CHUNKED=1 PIE_SNAPS=1
+// pie:instantiate ssm_gdn_recurrent_product_committed_snap_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_COMMITTED=1 PIE_SNAPS=1
+// pie:instantiate ssm_gdn_recurrent_product_chunked_snap_r128_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_CHUNKED=1 PIE_DK_REG=128 PIE_SNAPS=1
+// pie:instantiate ssm_gdn_recurrent_product_committed_snap_r128_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_COMMITTED=1 PIE_DK_REG=128 PIE_SNAPS=1
+// pie:instantiate ssm_gdn_recurrent_product_chunked_snap_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_TIER=subgroup PIE_TARGET=spirv
+// pie:instantiate ssm_gdn_recurrent_product_committed_snap_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_TIER=subgroup PIE_TARGET=spirv
+// pie:instantiate ssm_gdn_recurrent_product_chunked_snap_r128_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_CHUNKED=1 PIE_DK_REG=128 PIE_SNAPS=1 PIE_TIER=subgroup PIE_TARGET=spirv
+// pie:instantiate ssm_gdn_recurrent_product_committed_snap_r128_bf16 PIE_GROUP_X=128 PIE_PRODUCT=1 PIE_COMMITTED=1 PIE_DK_REG=128 PIE_SNAPS=1 PIE_TIER=subgroup PIE_TARGET=spirv

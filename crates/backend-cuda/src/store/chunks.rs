@@ -1158,6 +1158,7 @@ impl Chunks {
                     name: rows.name.clone(),
                     seated: None,
                     lendable: 0,
+                    reclaimable: false,
                 })
                 .chain(
                     layout
@@ -1180,6 +1181,7 @@ impl Chunks {
                             ),
                             seated: None,
                             lendable: 0,
+                            reclaimable: false,
                         }),
                 )
                 .collect(),

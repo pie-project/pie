@@ -74,10 +74,13 @@ extern "C" __global__ void pie_paged_step_prepare(
     int32_t ahead,  // a row that is not causal: the keys past its own it reads (-1: every one)
     uint32_t max_splits_cap,
     uint32_t* __restrict__ prepare_counter,
-    const int32_t* __restrict__ ceiling  // each q row's last key, read on to past its own (null: none)
+    const int32_t* __restrict__ ceiling,  // each q row's last key outright, below or past its own (null, or a row's -1: none)
+    const int32_t* __restrict__ floor_   // each q row's first key (null: none)
 ) {
-    // The most keys a row reads (0: every one its lane holds).
-    const uint32_t reach = ceiling != nullptr ? 0u
+    // The most keys a row reads (0: every one its lane holds). A lane whose
+    // mask is wide reads past its own key to its lane's end, so a window
+    // bounds none of its rows' keys there.
+    const uint32_t reach = (meta->mask_bits != 0u || ceiling != nullptr || floor_ != nullptr) ? 0u
         : causal != 0u ? window_len
         : (window_len > 0u && ahead >= 0 ? window_len + static_cast<uint32_t>(ahead) : 0u);
     __shared__ uint32_t s_max_kv;
@@ -113,8 +116,10 @@ extern "C" __global__ void pie_paged_step_prepare(
     const uint32_t* mask_origin_arr = reinterpret_cast<const uint32_t*>(meta->mask_origin);
     const int64_t* mask_indptr_arr = reinterpret_cast<const int64_t*>(meta->mask_indptr);
 
+    // Rows bounded one by one take the general plan.
+    const bool bounded = ceiling != nullptr || floor_ != nullptr;
     // Fast path 1: single-sequence 1-token decode (zero binary search, zero barriers).
-    if (num_seqs == 1u && total_q == 1u) {
+    if (!bounded && num_seqs == 1u && total_q == 1u) {
         if (tid == 0u) {
             auto* hdr = reinterpret_cast<pie::attn::PagedStepPlanHeader*>(step_plan_slab);
             auto* items = reinterpret_cast<pie::attn::PagedWorkItem*>(hdr + 1);
@@ -152,7 +157,7 @@ extern "C" __global__ void pie_paged_step_prepare(
     // Fast path 2: medium/large batch decode (`total_q > 16`, 1 token/seq):
     // SMs are already saturated across sequences so `splits = 1` always;
     // populate all work items in parallel across all 256 threads (zero serial loop).
-    if (total_q == num_seqs && total_q > 16u) {
+    if (!bounded && total_q == num_seqs && total_q > 16u) {
         auto* hdr = reinterpret_cast<pie::attn::PagedStepPlanHeader*>(step_plan_slab);
         auto* items = reinterpret_cast<pie::attn::PagedWorkItem*>(hdr + 1);
         const uint32_t count = (num_seqs < max_work_items) ? num_seqs : max_work_items;
@@ -264,17 +269,30 @@ extern "C" __global__ void pie_paged_step_prepare(
                 const uint32_t q_abs = (kv_len >= q_len) ? (kv_len - q_len + qi) : qi;
                 uint32_t k_hi_all = eff_causal ? (q_abs + 1u) : kv_len;
                 if (causal == 0u && ahead >= 0) k_hi_all = q_abs + 1u + static_cast<uint32_t>(ahead);
-                if (ceiling != nullptr && ceiling[q_row] >= 0 &&
-                    static_cast<uint32_t>(ceiling[q_row]) >= k_hi_all) {
+                if (ceiling != nullptr && ceiling[q_row] >= 0) {
                     k_hi_all = static_cast<uint32_t>(ceiling[q_row]) + 1u;
                 }
                 if (k_hi_all > kv_len) k_hi_all = kv_len;
                 const uint32_t win_ref = q_abs + 1u;
-                const uint32_t k_lo_all =
+                uint32_t k_lo_all =
                     (window_len > 0u && win_ref > window_len) ? (win_ref - window_len) : 0u;
+                if (floor_ != nullptr && floor_[q_row] > 0 &&
+                    static_cast<uint32_t>(floor_[q_row]) > k_lo_all) {
+                    k_lo_all = static_cast<uint32_t>(floor_[q_row]);
+                }
                 const uint32_t span = (k_hi_all > k_lo_all) ? (k_hi_all - k_lo_all) : 0u;
                 const uint32_t splits = (span == 0u) ? 1u : ((span + s_chosen_chunk - 1u) / s_chosen_chunk);
                 if (splits > max_sp) max_sp = splits;
+                // No split is ever dropped, so a merge that counts its
+                // splits always finishes: a row's span lies within its lane's
+                // keys, or within its reach where one is set (a causal row's
+                // window, or a window and its keys ahead; none where a mask
+                // could widen a row or a bound move it), so its splits are at most
+                // ceil(eff / chunk), whose sum over the rows the search held
+                // to max_work_items (the whole lane, one split a row, fits:
+                // the bucket's rows are at most max_work_items), and the
+                // chunk is at least ceil(s_max_kv / cap), so none passes the
+                // cap either.
                 for (uint32_t sp = 0u; sp < splits; ++sp) {
                     if (cursor < max_work_items) {
                         const uint32_t klo = k_lo_all + sp * s_chosen_chunk;
@@ -307,6 +325,7 @@ extern "C" __global__ void pie_paged_attn_bf16(
     const void* __restrict__ step_plan_slab,
     const float* __restrict__ sinks,
     float* __restrict__ partial_buf,
+    uint32_t* __restrict__ split_counters,
     pie::bf16* __restrict__ out,
     uint32_t bucket_rows,
     uint32_t q_heads,
@@ -472,6 +491,7 @@ extern "C" __global__ void pie_paged_attn_bf16_warp(
     const void* __restrict__ step_plan_slab,
     const float* __restrict__ sinks,
     float* __restrict__ partial_buf,
+    uint32_t* __restrict__ split_counters,
     pie::bf16* __restrict__ out,
     uint32_t bucket_rows,
     uint32_t q_heads,
@@ -642,11 +662,10 @@ extern "C" __global__ void pie_paged_attn_bf16_warp(
 
 namespace pie::attn {
 
-// Fixed zero-initialized counter prefix at offset 0 of `partial_buf` for the
-// in-kernel atomic split-KV merge (`use_gqa`). Keeping counters at a fixed
-// bucket-independent prefix ensures a larger bucket's `partial_o` never
-// overlaps a smaller bucket's `split_counters`.
-constexpr size_t kSplitCounterFloats = 65536u;
+// The in-kernel atomic split-KV merge (`use_gqa`) counts a row's finished
+// splits in `split_counters`, a slab of its own that starts at zero and that
+// the last split of each row leaves at zero again: no other kernel's scratch
+// can leave a count there that no split then reaches.
 
 // Compile-time specialized 4-warp (128-thread) KV-parallel + GQA-shared paged
 // attention body. Template-parameterizing `GROUP` and `ELEMS` guarantees every
@@ -661,6 +680,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_impl(
     const void* __restrict__ step_plan_slab,
     const float* __restrict__ sinks,
     float* __restrict__ partial_buf,
+    uint32_t* __restrict__ split_counters,
     pie::bf16* __restrict__ out,
     uint32_t bucket_rows,
     uint32_t q_heads,
@@ -910,7 +930,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_impl(
                     reinterpret_cast<uint32_t*>(orow)[lane] = *reinterpret_cast<const uint32_t*>(out2);
                 }
             } else if (item.split_idx < max_splits_cap) {
-                float* partial_o = partial_buf + kSplitCounterFloats;
+                float* partial_o = partial_buf;
                 float* partial_lse = partial_o
                     + static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap * head_dim;
                 const uint32_t scratch_row = item.q_row - item._pad0;
@@ -932,8 +952,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_impl(
     if (item.num_splits > 1u && item.split_idx < max_splits_cap) {
         const uint32_t scratch_row = item.q_row - item._pad0;
         const size_t total_slots = static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap;
-        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_buf);
-        float* partial_o = partial_buf + kSplitCounterFloats;
+        float* partial_o = partial_buf;
         float* partial_lse = partial_o + total_slots * head_dim;
         __threadfence();
         __shared__ uint32_t s_is_last;
@@ -1007,6 +1026,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
     const void* __restrict__ step_plan_slab,
     const float* __restrict__ sinks,
     float* __restrict__ partial_buf,
+    uint32_t* __restrict__ split_counters,
     pie::bf16* __restrict__ out,
     uint32_t bucket_rows,
     uint32_t q_heads,
@@ -1215,7 +1235,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
                 for (uint32_t e = 0u; e < 8u; ++e) out8[e] = pie::f32_to_bf16(out_f[e] * inv_l);
                 reinterpret_cast<uint4*>(orow)[slane] = *reinterpret_cast<const uint4*>(out8);
             } else if (item.split_idx < max_splits_cap) {
-                float* partial_o = partial_buf + kSplitCounterFloats;
+                float* partial_o = partial_buf;
                 float* partial_lse = partial_o
                     + static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap * 128u;
                 const uint32_t scratch_row = item.q_row - item._pad0;
@@ -1278,7 +1298,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
                     for (uint32_t e = 0u; e < 8u; ++e) out8[e] = pie::f32_to_bf16(out_f[e] * inv_l);
                     reinterpret_cast<uint4*>(orow)[slane] = *reinterpret_cast<const uint4*>(out8);
                 } else if (item.split_idx < max_splits_cap) {
-                    float* partial_o = partial_buf + kSplitCounterFloats;
+                    float* partial_o = partial_buf;
                     float* partial_lse = partial_o
                         + static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap * 128u;
                     const uint32_t scratch_row = item.q_row - item._pad0;
@@ -1304,8 +1324,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
         __syncthreads();
         const uint32_t scratch_row = item.q_row - item._pad0;
         const size_t total_slots = static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap;
-        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_buf);
-        float* partial_o = partial_buf + kSplitCounterFloats;
+        float* partial_o = partial_buf;
         float* partial_lse = partial_o + total_slots * 128u;
         __threadfence();
         __shared__ uint32_t s_is_last;
@@ -1374,6 +1393,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
     const void* __restrict__ step_plan_slab,                                          \
     const float* __restrict__ sinks,                                                  \
     float* __restrict__ partial_buf,                                                  \
+    uint32_t* __restrict__ split_counters,                                            \
     pie::bf16* __restrict__ out,                                                      \
     uint32_t bucket_rows,                                                             \
     uint32_t q_heads,                                                                 \
@@ -1391,7 +1411,7 @@ extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g
     pie::pdl_wait();
     pie::pdl_launch();
     (void)head_dim;
-    pie::attn::paged_attn_bf16_gqa_d128_impl<1u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+    pie::attn::paged_attn_bf16_gqa_d128_impl<1u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, split_counters, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g2(PIE_PAGED_GQA_ARGS) {
     // A programmatic dependent (`kernel.pdl`): touch nothing until the
@@ -1399,7 +1419,7 @@ extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g
     pie::pdl_wait();
     pie::pdl_launch();
     (void)head_dim;
-    pie::attn::paged_attn_bf16_gqa_d128_impl<2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+    pie::attn::paged_attn_bf16_gqa_d128_impl<2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, split_counters, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g4(PIE_PAGED_GQA_ARGS) {
     // A programmatic dependent (`kernel.pdl`): touch nothing until the
@@ -1407,7 +1427,7 @@ extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g
     pie::pdl_wait();
     pie::pdl_launch();
     (void)head_dim;
-    pie::attn::paged_attn_bf16_gqa_d128_impl<4u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+    pie::attn::paged_attn_bf16_gqa_d128_impl<4u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, split_counters, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g8(PIE_PAGED_GQA_ARGS) {
     // A programmatic dependent (`kernel.pdl`): touch nothing until the
@@ -1415,35 +1435,35 @@ extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g
     pie::pdl_wait();
     pie::pdl_launch();
     (void)head_dim;
-    pie::attn::paged_attn_bf16_gqa_d128_impl<8u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+    pie::attn::paged_attn_bf16_gqa_d128_impl<8u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, split_counters, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g1(PIE_PAGED_GQA_ARGS) {
     // A programmatic dependent (`kernel.pdl`): touch nothing until the
     // producer is done; this kernel's own dependents may launch from here.
     pie::pdl_wait();
     pie::pdl_launch();
-    pie::attn::paged_attn_bf16_gqa_impl<1u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+    pie::attn::paged_attn_bf16_gqa_impl<1u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, split_counters, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g2(PIE_PAGED_GQA_ARGS) {
     // A programmatic dependent (`kernel.pdl`): touch nothing until the
     // producer is done; this kernel's own dependents may launch from here.
     pie::pdl_wait();
     pie::pdl_launch();
-    pie::attn::paged_attn_bf16_gqa_impl<2u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+    pie::attn::paged_attn_bf16_gqa_impl<2u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, split_counters, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g4(PIE_PAGED_GQA_ARGS) {
     // A programmatic dependent (`kernel.pdl`): touch nothing until the
     // producer is done; this kernel's own dependents may launch from here.
     pie::pdl_wait();
     pie::pdl_launch();
-    pie::attn::paged_attn_bf16_gqa_impl<4u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+    pie::attn::paged_attn_bf16_gqa_impl<4u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, split_counters, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g8(PIE_PAGED_GQA_ARGS) {
     // A programmatic dependent (`kernel.pdl`): touch nothing until the
     // producer is done; this kernel's own dependents may launch from here.
     pie::pdl_wait();
     pie::pdl_launch();
-    pie::attn::paged_attn_bf16_gqa_impl<8u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+    pie::attn::paged_attn_bf16_gqa_impl<8u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, split_counters, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 
 #undef PIE_PAGED_GQA_ARGS

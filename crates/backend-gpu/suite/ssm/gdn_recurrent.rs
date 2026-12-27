@@ -2,7 +2,8 @@
 //! host reference: the decode step, the chunked walk (an empty request among
 //! them) and the committed window (replayed rows, a partial commit, a commit
 //! of none, a lane with no slot), with 128-wide keys (the register-state
-//! kernels) and 32-wide ones (the state walked in memory), at the baseline and (on SPIR-V) the subgroup tier.
+//! kernels) and 32-wide ones (the state walked in memory), one update a row
+//! and several (a gated delta product), at the baseline and (on SPIR-V) the subgroup tier.
 //! The f32 outputs and every slot's state are compared.
 
 use backend_gpu::kernels_slang::Tensor;
@@ -19,11 +20,13 @@ struct Shape {
     v_heads: usize,
     dk: usize,
     dv: usize,
+    /// The updates a row brings a head.
+    n: usize,
 }
 
 impl Shape {
     fn pitch(self) -> usize {
-        2 * self.k_heads * self.dk + self.v_heads * self.dv
+        (1 + self.n) * self.k_heads * self.dk + self.n * self.v_heads * self.dv
     }
 
     fn head(self) -> usize {
@@ -42,43 +45,46 @@ impl Shape {
         for hv in 0..self.v_heads {
             let hk = hv / (self.v_heads / self.k_heads);
             let q = &row[hk * self.dk..][..self.dk];
-            let k = &row[keys + hk * self.dk..][..self.dk];
-            let v = &row[2 * keys + hv * self.dv..][..self.dv];
             let qinv = 1.0
                 / (q.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt()
                 / (self.dk as f64).sqrt();
-            let kinv = 1.0 / (k.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt();
-            let decay = gates[t * 2 * self.v_heads + hv].exp();
-            let beta = gates[t * 2 * self.v_heads + self.v_heads + hv];
+            let gates = &gates[t * (1 + self.n) * self.v_heads..];
             let state = &mut s[hv * self.head()..][..self.head()];
+            for cell in state.iter_mut() {
+                *cell *= gates[hv].exp();
+            }
+            for j in 0..self.n {
+                let k = &row[keys + (hk * self.n + j) * self.dk..][..self.dk];
+                let v = &row[(1 + self.n) * keys + (hv * self.n + j) * self.dv..][..self.dv];
+                let kinv = 1.0 / (k.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt();
+                let beta = gates[self.v_heads + hv * self.n + j];
+                for c in 0..self.dv {
+                    let cell = &mut state[c * self.dk..][..self.dk];
+                    let mem: f64 = cell.iter().zip(k).map(|(s, k)| s * k * kinv).sum();
+                    let delta = (v[c] - mem) * beta;
+                    for (s, k) in cell.iter_mut().zip(k) {
+                        *s += k * kinv * delta;
+                    }
+                }
+            }
             for c in 0..self.dv {
-                let cell = &mut state[c * self.dk..][..self.dk];
-                let mut mem = 0.0;
-                for i in 0..self.dk {
-                    cell[i] *= decay;
-                    mem += cell[i] * k[i] * kinv;
-                }
-                let delta = (v[c] - mem) * beta;
-                let mut acc = 0.0;
-                for i in 0..self.dk {
-                    cell[i] += k[i] * kinv * delta;
-                    acc += cell[i] * q[i] * qinv;
-                }
-                y[(t * self.v_heads + hv) * self.dv + c] = acc;
+                let cell = &state[c * self.dk..][..self.dk];
+                y[(t * self.v_heads + hv) * self.dv + c] =
+                    cell.iter().zip(q).map(|(s, q)| s * q * qinv).sum();
             }
         }
     }
 }
 
-fn gates_of(seed: u64, rows: usize, v_heads: usize) -> Vec<f32> {
-    let raw = noise(seed, rows * 2 * v_heads);
-    let mut g = vec![0.0; raw.len()];
-    for t in 0..rows {
-        for h in 0..v_heads {
-            let at = t * 2 * v_heads;
-            g[at + h] = -0.25 * raw[at + h].abs();
-            g[at + v_heads + h] = 1.0 / (1.0 + (-raw[at + v_heads + h]).exp());
-        }
+fn gates_of(seed: u64, rows: usize, v_heads: usize, n: usize) -> Vec<f32> {
+    let width = (1 + n) * v_heads;
+    let mut g = noise(seed, rows * width);
+    for (at, v) in g.iter_mut().enumerate() {
+        *v = if at % width < v_heads {
+            -0.25 * v.abs()
+        } else {
+            1.0 / (1.0 + (-*v).exp())
+        };
     }
     g
 }
@@ -100,12 +106,28 @@ fn the_gdn_recurrence_answers_the_reference() {
             v_heads: 2,
             dk: 128,
             dv: 64,
+            n: 1,
         },
         Shape {
             k_heads: 2,
             v_heads: 4,
             dk: 32,
             dv: 48,
+            n: 1,
+        },
+        Shape {
+            k_heads: 2,
+            v_heads: 2,
+            dk: 128,
+            dv: 64,
+            n: 3,
+        },
+        Shape {
+            k_heads: 1,
+            v_heads: 2,
+            dk: 32,
+            dv: 48,
+            n: 2,
         },
     ];
     for (n, sh) in shapes.into_iter().enumerate() {
@@ -114,7 +136,8 @@ fn the_gdn_recurrence_answers_the_reference() {
                 tier,
                 register_min_rows: 0,
             };
-            let what = |form: &str| format!("gdn {form}, k {} at {tier:?}", sh.dk);
+            let what =
+                |form: &str| format!("gdn {form}, k {}, {} update(s) at {tier:?}", sh.dk, sh.n);
             let slab = sh.slab();
             let bank0: Vec<f32> = noise(5 + n as u64, SLOTS * slab)
                 .iter()
@@ -140,12 +163,12 @@ fn the_gdn_recurrence_answers_the_reference() {
             };
             let inputs = |g: &mut Gpu, seed: u64, rows: usize| {
                 let (qb, qr) = g.up(&noise(seed, rows * sh.pitch()));
-                let gr = gates_of(seed + 1, rows, sh.v_heads);
+                let gr = gates_of(seed + 1, rows, sh.v_heads, sh.n);
                 let gb = g.up_f32(&gr);
                 (
                     t(qb, rows, sh.pitch(), Dtype::Bf16),
                     f64s(&qr),
-                    t(gb, rows, 2 * sh.v_heads, Dtype::F32),
+                    t(gb, rows, (1 + sh.n) * sh.v_heads, Dtype::F32),
                     f64s(&gr),
                 )
             };
@@ -186,6 +209,7 @@ fn the_gdn_recurrence_answers_the_reference() {
                                     vh,
                                     dk,
                                     dv,
+                                    sh.n as u32,
                                     y(o[0].0, 2),
                                     span,
                                 )?;
@@ -236,6 +260,7 @@ fn the_gdn_recurrence_answers_the_reference() {
                                         vh,
                                         dk,
                                         dv,
+                                        sh.n as u32,
                                         y(o[0].0, rows),
                                         span,
                                     )?;
@@ -308,6 +333,7 @@ fn the_gdn_recurrence_answers_the_reference() {
                                         vh,
                                         dk,
                                         dv,
+                                        sh.n as u32,
                                         y(o[0].0, rows),
                                         span,
                                     )?;
@@ -408,6 +434,7 @@ fn the_gdn_recurrence_answers_the_reference() {
                                         vh,
                                         dk,
                                         dv,
+                                        sh.n as u32,
                                         y(o[0].0, rows),
                                         row0,
                                         &backend_gpu::kernels_slang::ssm::Carry {

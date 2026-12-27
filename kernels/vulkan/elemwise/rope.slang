@@ -354,7 +354,9 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // its own position and `thetas[a]`. The pair is adjacent channels
 // (interleaved, `form` 0), halves of the prefix (neox, 1), halves of the
 // axis's own block (split, 2), or, the split ladder (3), axes cycling over
-// the rotated channels of every head after a centred pad. Positions are f32,
+// the rotated channels of every head after a centred pad; or adjacent
+// channels each at its own angle (interleaved tiled, 4), channel `k` of an
+// axis at that of `k` modulo half the axis's block. Positions are f32,
 // one row of `axes` a token. A pair may sit a bf16 half from a neighbour's,
 // so bf16 halves are written through atomics on their words.
 
@@ -452,6 +454,18 @@ void main(uint3 gid : SV_DispatchThreadID) {
             return;
         }
         uint within = angle - first_angle;
+        if (params.form == 4) {
+            uint k = 2u * within;
+            uint tile = params.dims[axis] / 2u;
+            float t0 = positions[pos + axis] * theta_pow(params.thetas[axis], -2.0 * float(k % tile) / float(params.dims[axis]));
+            float t1 = positions[pos + axis] * theta_pow(params.thetas[axis], -2.0 * float((k + 1u) % tile) / float(params.dims[axis]));
+            uint at = xh + first_channel + k;
+            float va = x_at(at);
+            float vb = x_at(at + 1u);
+            x_put(at, va * cos(t0) - vb * sin(t0));
+            x_put(at + 1u, vb * cos(t1) + va * sin(t1));
+            return;
+        }
         float freq = theta_pow(params.thetas[axis], -2.0 * float(within) / float(params.dims[axis]));
         float a = positions[pos + axis] * freq;
         sin_v = sin(a);

@@ -21,9 +21,10 @@
 # `def model(size, ...)` is the program its arguments name (`-a size=v5p3`); a
 # release is read onto it by importers/glm5.poem.
 
-load("./lib/attn.poem", "attend_mla", "index_rope", "merge_lse")
+load("./lib/attn.poem", "attend_mla", "index_rope", "merge_lse", "pair_axes", "rope_pictured")
 load("./lib/drafters.poem", "mtp")
 load("./lib/elemwise.poem", "residual_add")
+load("./lib/glm_vision.poem", "image", "vision_tower")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "lora")
@@ -34,6 +35,12 @@ FP8 = [dtype.e4m3tile128a8, dtype.mxfp8a8g32]
 
 # The epsilon of a norm that states none: f32's.
 F32_EPS = 1.1920929e-7
+
+def turned(c, x, inputs, positions, heads, head_dim, text):
+    """`x`'s rotated channels turned as `text` turns them at `positions.at`; a
+    picture's rows by their three positions where `positions.axes` says which
+    turns each pair."""
+    return rope_pictured(x, inputs, positions.at, heads, head_dim, 0, c.theta, positions.axes, text)
 
 def indexer(c, keys):
     """Lightning indexer picking the `index_top_k` keys each query reads.
@@ -49,13 +56,17 @@ def indexer(c, keys):
         keys = keys,
     )
 
+    def turn(q, inputs, positions, heads):
+        text = lambda q, at: index_rope(q, at, heads, c.index_head_dim, rope_dim, c.theta)
+        return turned(c, q, inputs, positions, heads, c.index_head_dim, text)
+
     def forward(s, x, inputs, positions, q_a = None, cached = None):
         if q_a == None:
             cached_keys = inputs.kv(s.keys)
-            k = index_rope(s.k_norm(s.k_proj(x)), positions, 1, c.index_head_dim, rope_dim, c.theta)
+            k = turn(s.k_norm(s.k_proj(x)), inputs, positions, 1)
             ops.attn.index_kv_append(k, cached_keys, inputs.write_page(s.keys), inputs.write_offset(s.keys))
             return cached_keys
-        q = index_rope(s.q_proj(q_a), positions, c.index_heads, c.index_head_dim, rope_dim, c.theta)
+        q = turn(s.q_proj(q_a), inputs, positions, c.index_heads)
         scores = s.weights_proj(x)
         return ops.attn.index_topk(q, scores, cached, c.index_heads, c.index_head_dim, c.index_top_k, 1)
 
@@ -92,6 +103,7 @@ def attention(c, kv, ix = None, adapted = False, later = []):
         later = later,
         indexer = ix,
     )
+    turn = lambda x, at: ops.elemwise.rope(x, at, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
 
     def forward(s, x, inputs, positions, selection = None, prefill_only = False, p = 0):
         cached = None
@@ -115,11 +127,11 @@ def attention(c, kv, ix = None, adapted = False, later = []):
 
         kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, c.kv_lora_rank)
         kv_c = s.kv_a_norm(kv_c_raw)
-        k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
+        k_pe = turned(c, k_pe_raw, inputs, positions, 1, rope_dim, turn)
         ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
 
         q_nope, q_pe = ops.attn.mla_split_q_b(q_b, c.heads, c.qk_nope_head_dim, rope_dim)
-        q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
+        q_pe = turned(c, q_pe, inputs, positions, c.heads, rope_dim, turn)
 
         # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_paged -> mla_absorb_out`
         # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
@@ -197,7 +209,7 @@ def mtp_drafter(c, experts):
         glm5_moe(c, experts, "draft"),
         lambda: rmsnorm(c.hidden, eps = c.norm_eps),
         dtype = dtype.bf16,
-        attend = lambda attn, x, rows, positions: attn(x, rows, positions, prefill_only = True)[0],
+        attend = lambda attn, x, rows, positions: attn(x, rows, struct(at = positions, axes = None), prefill_only = True)[0],
         picks = 1,
     )
 
@@ -218,8 +230,13 @@ def glm5(c, experts = None):
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = GLM5_TOKENIZER,
     )
+    parts = {}
     if drafts:
         fields["mtp"] = mtp_drafter(c, experts)
+        parts["mtp"] = "mtp"
+    if c.vision:
+        fields["tower"] = vision_tower(c)
+        parts["vision"] = "tower"
     loops = c.loop_start < c.loop_end
     if loops:
         # What share of its change to the rows each pass keeps, read off the
@@ -228,8 +245,13 @@ def glm5(c, experts = None):
     s = struct(**fields)
 
     def forward(s, inputs):
-        positions = inputs.positions()
+        tower = getattr(s, "tower", None)
+        positions = struct(at = inputs.positions(), axes = pair_axes(c.mrope_sections) if tower != None else None)
+        # The tower runs ahead of the trunk that reads its rows.
+        towered = tower(inputs) if tower != None else None
         y = s.embed(inputs.tokens())
+        if towered != None:
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), y.on(fact.media)).everywhere()
 
         carried = (y, None)
         for layer in s.layers[:c.loop_start]:
@@ -254,16 +276,23 @@ def glm5(c, experts = None):
         x = s.final_norm(y)
         logits = ops.linear.lm_head(x, s.head)
         if getattr(s, "mtp", None) != None:
-            s.mtp(inputs, y, logits, s.embed, s.head, positions = positions)
+            # A drafted row is text: past a picture, the first of its three
+            # positions is each of them.
+            at = positions.at
+            if tower != None:
+                at = ops.gather.rows(ops.gather.split_cols(inputs.mrope_positions(), [1, 2])[0], inputs.readout_rows())
+            s.mtp(inputs, y, logits, s.embed, s.head, positions = at)
         output("logits", logits)
 
     return program(
         s,
         forward,
         drafting = ["mtp"],
-        parts = {"mtp": "mtp"} if drafts else {},
-        # GLM-5.4's tower is not read: its format takes no pictures here.
-        meta = published(c, dict({"draft": {"depth": 1}} if drafts else {}, vision = False)),
+        parts = parts,
+        media = {"vision": image(c, mrope = True)} if c.vision else {},
+        # Whether it takes pictures: a program built without its tower
+        # takes none.
+        meta = published(c, dict({"draft": {"depth": 1}} if drafts else {}, vision = c.vision)),
         # Over FP8, e4m3 activations in 1x128 blocks (GLM-5.3's) or 1x32 ones
         # (GLM-5.4's MXFP8); over an NVFP4 export's routed experts, NVFP4 ones,
         # as its config states.
@@ -311,18 +340,31 @@ SIZES = {
         loop_start = 0,
         loop_end = 0,
         passes = 1,
+        vision = False,
         drafters = ["mtp"],
     ),
 }
 
 # GLM-5.4 (zai-org/GLM-5.4): GLM-5.3's layers, the 28 after the first 26 run
-# twice.
+# twice; its vision tower the part `vision`, a picture's rows turned by three
+# axes.
 SIZES["v5p4"] = amended(
     SIZES["v5p3"],
     loop_start = 26,
     loop_end = 54,
     passes = 2,
     loop_window = 128,
+    vision = True,
+    mrope_sections = [8, 12, 12],
+    vision_hidden = 1024,
+    vision_heads = 16,
+    vision_depth = 24,
+    vision_inter = 4096,
+    vision_merger_inter = 10240,
+    vision_patch = 14,
+    vision_temporal = 2,
+    vision_merge = 2,
+    vision_theta = 10000.0,
 )
 
 # The chat format each size's release writes its prompts in, by its name
@@ -333,17 +375,20 @@ FORMATS = {"v5p3": "glm53", "v5p4": "glm53_flash"}
 # (`generation_config.json`).
 SAMPLING = {"top_p": 0.95}
 
-def config(size = "v5p3", layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "v5p3", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     c = sized("GLM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size))
+    if not vision:
+        c = amended(c, vision = False)
     # A cut ahead of the loop's end keeps the looped layers it reaches.
     return amended(c, loop_start = min(c.loop_start, c.layers), loop_end = min(c.loop_end, c.layers))
 
-def model(size = "v5p3", layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "v5p3", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
     """GLM-5 of the size `size` names (`SIZES`), `layers` deep and `experts`
     routed experts wide where they are given (a miniature reading its
-    checkpoint's first layers and experts); its latent rows at the dtype
-    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return glm5(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), experts = experts)
+    checkpoint's first layers and experts), with the tower of a size that has
+    one unless `vision` is false; its latent rows at the dtype `kv_dtype`
+    names (`"e4m3"`), the deployment's where none."""
+    return glm5(config(size = size, layers = layers, vision = vision, kv_dtype = kv_dtype, **overrides), experts = experts)

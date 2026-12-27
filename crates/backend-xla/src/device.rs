@@ -423,6 +423,8 @@ impl Device {
                 text_bytes: text.len(),
                 memory,
             });
+            #[cfg(test)]
+            crate::exec::ran::traced(&program, text);
             self.cache
                 .lock()
                 .expect("cache lock poisoned")
