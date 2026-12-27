@@ -31,9 +31,10 @@ pub(crate) fn fork_with(
 
     let touches = Touches::of(trace, regions, profile);
     let ordered = closure(regions, &touches);
+    let owner = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
     let costs: Vec<f32> = regions
         .iter()
-        .map(|region| crate::lowering::region_us(trace, region, profile))
+        .map(|region| crate::lowering::region_us(trace, &owner, region, profile))
         .collect();
 
     let mut forks = StreamPlan {
@@ -91,9 +92,10 @@ pub(crate) fn fork_dag(
     let lanes = 1 + profile.side_streams as usize;
     let touches = Touches::of(trace, regions, profile);
     let ordered = closure(regions, &touches);
+    let owner = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
     let costs: Vec<f32> = regions
         .iter()
-        .map(|region| crate::lowering::region_us(trace, region, profile).max(0.5))
+        .map(|region| crate::lowering::region_us(trace, &owner, region, profile).max(0.5))
         .collect();
     let eligible: Vec<bool> = regions
         .iter()

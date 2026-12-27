@@ -180,20 +180,12 @@ impl Deployment {
             program.contradicted(&knobs).map_err(|e| said(&e))
         };
         if let Some(why) = refused(target)? {
-            let mut takes = Vec::new();
-            if program.states_precisions() {
-                for at in Dtype::ALL {
-                    if refused(at)?.is_none() {
-                        takes.push(word(at));
-                    }
-                }
-            }
-            let takes = if takes.is_empty() {
-                "it takes none".to_string()
+            let taken = if program.states_precisions() {
+                takes(refused)?
             } else {
-                format!("it takes {}", takes.join(", "))
+                "it takes none".to_string()
             };
-            return Err(said(&format!("no {} target: {why}; {takes}", word(target))));
+            return Err(said(&format!("no {} target: {why}; {taken}", word(target))));
         }
         let knobs = knobs(target);
         let mut weights = stated_weights(&program, &kept).map_err(|e| said(&e))?;
@@ -450,13 +442,35 @@ impl Deployment {
         }
         // A grouped target holds every weight it quantizes in whole groups:
         // one with a weight contracting over less is no target of the program.
-        if let Some(why) = program.ungrouped(&knobs).map_err(|e| said(&e))? {
-            return Err(said(&format!("no {:?} target: {why}", target.dtype)));
-        }
-        // A weight the program declares at a quantized dtype is held at it:
-        // a target that would quantize it otherwise is no target of it.
-        if let Some(why) = program.contradicted(&knobs).map_err(|e| said(&e))? {
-            return Err(said(&format!("no {:?} target: {why}", target.dtype)));
+        // A weight the program declares at a quantized dtype is held at it: a
+        // target that would quantize it otherwise is no target of it either.
+        // Either is refused with the targets the program takes.
+        let held = |at: Dtype| -> Result<Option<String>, Refused> {
+            let knobs = Knobs {
+                weights: Some(at),
+                ..knobs.clone()
+            };
+            if let Some(why) = program.ungrouped(&knobs).map_err(|e| said(&e))? {
+                return Ok(Some(why));
+            }
+            program.contradicted(&knobs).map_err(|e| said(&e))
+        };
+        if let Some(why) = held(target.dtype)? {
+            let taken = takes(|at| {
+                // A weight is held at a float it computes in, or at a code an
+                // import writes.
+                let computed = poem::compute_dtype(at);
+                let float = matches!(computed, Some(Dtype::Bf16 | Dtype::F16 | Dtype::F32));
+                if float && (computed == Some(at) || poem::import::encoded_on_import(at)) {
+                    held(at)
+                } else {
+                    Ok(Some(format!("no weight is held at {}", word(at))))
+                }
+            })?;
+            return Err(said(&format!(
+                "no {:?} target: {why}; {taken}",
+                target.dtype
+            )));
         }
         let digest = program.digest().map_err(|e| said(&e))?;
         let served =
@@ -618,6 +632,33 @@ impl Deployment {
     pub fn try_trace(&self, platform: Platform) -> Result<Trace, Refused> {
         let trace = self.recorded(platform)?;
         lowered(trace, &self.deploy).map_err(Refused)
+    }
+
+    /// Why `trace`, this deployment's on `platform`, does not run there where
+    /// it computes in f16 and the platform's engine has no f16 kernels: the
+    /// op that does, and the arguments of the program that say so, for the
+    /// import to state otherwise.
+    #[must_use]
+    pub fn lacks_f16(&self, platform: Platform, trace: &Trace) -> Option<String> {
+        match platform {
+            Platform::Vulkan | Platform::Wgpu | Platform::Xla | Platform::Cerebras => {}
+            Platform::Cuda | Platform::Metal => return None,
+        }
+        let op = trace.computes_f16()?;
+        let mut why = format!("`{op}` lands f16 rows, and the platform has no f16 kernels");
+        let said: Vec<String> = (self.served.program.arguments())
+            .filter(|(name, value)| {
+                name.ends_with("_dtype") && matches!(value, poem::Arg::Str(said) if said == "f16")
+            })
+            .map(|(name, _)| format!("-a {name}=bf16"))
+            .collect();
+        if !said.is_empty() {
+            why.push_str(&format!(
+                "; import the release for it with `{}`",
+                said.join(" ")
+            ));
+        }
+        Some(why)
     }
 
     /// [`Deployment::try_trace`], panicking: for a listed deployment, which builds.
@@ -813,6 +854,23 @@ fn served_image(s: &Served) -> Option<poem::star::Image> {
             image
         })
         .next()
+}
+
+/// The targets a program takes, each by its word, of every dtype: those
+/// `refused` names no refusal for. A refused target is told these, so the
+/// one asking learns the forms that would pass.
+fn takes(refused: impl Fn(Dtype) -> Result<Option<String>, Refused>) -> Result<String, Refused> {
+    let mut takes = Vec::new();
+    for at in Dtype::ALL {
+        if refused(at)?.is_none() {
+            takes.push(word(at));
+        }
+    }
+    Ok(if takes.is_empty() {
+        "it takes none".to_string()
+    } else {
+        format!("it takes {}", takes.join(", "))
+    })
 }
 
 /// An import reads a whole checkpoint; a split rank bands its share out of an
@@ -1486,6 +1544,8 @@ mod canonical_reads_tests {
     use poem::star::{Knobs, Program, Source};
     use poem::{Dtype, Platform};
 
+    use super::{Deployment, one_rank};
+
     /// Qwen3 0.6B one layer deep, its table tied as its head.
     fn program() -> Program {
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
@@ -1548,5 +1608,33 @@ mod canonical_reads_tests {
         assert_eq!(landed(Platform::Xla, "layers.0.mlp.down"), Dtype::U2g16k);
         assert_eq!(landed(Platform::Cuda, "embed"), Dtype::U2g16k);
         assert_eq!(landed(Platform::Cuda, "layers.0.mlp.down"), Dtype::U2g16k);
+    }
+
+    /// A model that computes in f16 by an argument of its own is refused
+    /// where no f16 kernel is by the argument that says so.
+    #[test]
+    fn a_program_computing_in_f16_names_the_argument_that_says_so() {
+        let entry = r#"
+def forward(s, inputs):
+    x = inputs.input("x", dtype.f32, "row", 16).cast(getattr(dtype, s.held))
+    output("y", s.proj(x).cast(dtype.f32))
+
+def model(compute_dtype = "f16"):
+    held = getattr(dtype, compute_dtype)
+    return program(struct(proj = linear(16, 8, held), held = compute_dtype), forward, compute = held)
+"#;
+        let source = poem::star::Source::files([("half.poem", entry.to_string())]).unwrap();
+        let lacks = |args: &poem::Args, platform| {
+            let program = Program::open_with_args(&source, "half.poem", args).unwrap();
+            let target = one_rank(Dtype::Bf16, Dtype::Bf16);
+            let served = Deployment::of_target(program, target).unwrap();
+            served.lacks_f16(platform, &served.trace(platform))
+        };
+        let as_released = poem::Args::new();
+        let why = lacks(&as_released, Platform::Vulkan).expect("no f16 kernel is Vulkan's");
+        assert!(why.contains("`-a compute_dtype=bf16`"), "{why}");
+        assert_eq!(lacks(&as_released, Platform::Cuda), None);
+        let half = as_released.with("compute_dtype", poem::Arg::Str("bf16".into()));
+        assert_eq!(lacks(&half, Platform::Vulkan), None);
     }
 }

@@ -373,6 +373,11 @@ pub struct Lane {
     /// The lane takes no seat; the state it carries, if any, is the record its fixed table names.
     #[serde(default)]
     pub kv_less: bool,
+    /// The lane's class is read at its own rows
+    /// (`poem_ir::LaneClass::rows_in_place`): its rows, where they are one
+    /// run, are read where they lie ([`Self::table_rows`]).
+    #[serde(default)]
+    pub rows_in_place: bool,
     /// An engine that cannot report says nothing, and the step is plainly
     /// committed.
     #[serde(default)]
@@ -451,6 +456,25 @@ pub struct InputFeed {
 }
 
 impl Lane {
+    /// The rows the lane takes of the engine's table of readout rows: its
+    /// last, those it names, or none; one of a run read where it lies.
+    #[must_use]
+    pub fn table_rows(&self) -> usize {
+        match &self.readout {
+            Readout::Last => 1,
+            Readout::Rows(rows)
+                if self.rows_in_place
+                    && rows
+                        .windows(2)
+                        .all(|pair| pair[1] == pair[0].wrapping_add(1)) =>
+            {
+                rows.len().min(1)
+            }
+            Readout::Rows(rows) => rows.len(),
+            Readout::None => 0,
+        }
+    }
+
     #[must_use]
     pub fn decode(slot: u32, word: u64, token: u32, held: u32) -> Lane {
         Lane {
@@ -1662,9 +1686,15 @@ impl Step {
     /// in a channel the next pass embeds) reach the embed unchecked, which
     /// reads row 0 for one past its table.
     pub fn refuse_out_of_range_tokens(&self, vocab: u32) -> Result<()> {
+        self.refuse_lanes(|lane| crate::ports::out_of_range(&lane.tokens, vocab))
+    }
+
+    /// Refuses each lane `why` says a refusal of, with every lane of the
+    /// attachment it is of, its instance named, or itself alone.
+    pub fn refuse_lanes(&self, why: impl Fn(&Lane) -> Option<String>) -> Result<()> {
         let mut faults: Vec<crate::LaneFault> = Vec::new();
         for (at, lane) in self.lanes.iter().enumerate() {
-            let Some(what) = crate::ports::out_of_range(&lane.tokens, vocab) else {
+            let Some(what) = why(lane) else {
                 continue;
             };
             let at = u32::try_from(at).unwrap_or(u32::MAX);

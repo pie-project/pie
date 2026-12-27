@@ -8,7 +8,10 @@ use crate::run::Run;
 
 impl<B: GpuApi> DispatchElemwise for Run<'_, B> {
     fn dispatch(&mut self, op: &Elemwise) -> Result<(), KernelError> {
-        self.elemwise(op).map_err(crate::error::kernel)
+        if matches!(op, Elemwise::Peer { .. }) {
+            return self.elemwise(op).map_err(crate::error::kernel);
+        }
+        self.op_in_runs(op, |run| run.elemwise(op))
     }
 }
 
@@ -171,11 +174,7 @@ impl<B: GpuApi> Run<'_, B> {
                     poem_ir::UnaryOp::Silu => ("silu", 14),
                     poem_ir::UnaryOp::Gelu { tanh: false } => ("gelu", 15),
                     poem_ir::UnaryOp::Gelu { tanh: true } => ("gelu_tanh", 16),
-                    // No Slang kernel computes an arctangent yet: refused
-                    // by name.
-                    poem_ir::UnaryOp::Atan => {
-                        return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
-                    }
+                    poem_ir::UnaryOp::Atan => ("atan", 17),
                 };
                 if self.try_elemwise_primitive(
                     "elemwise.unary",
@@ -272,7 +271,8 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
-                let same_shape_dtype = xt.dtype == zt.dtype
+                let same_shape_dtype = xt.dtype != poem_ir::Dtype::I32
+                    && xt.dtype == zt.dtype
                     && yt.dtype == zt.dtype
                     && xr == zt.rows
                     && xw == zt.width
@@ -345,6 +345,16 @@ impl<B: GpuApi> Run<'_, B> {
                     names.join();
                     named?;
                     return halved;
+                }
+                // A load's bind walk builds the form by halves as well, of
+                // rows another fire starts inside a word: behind an odd count
+                // of another class's, which the walk's own may never lay.
+                if let Some((side, 0)) = halves
+                    && ctx.binds_only()
+                    && !side.width.is_multiple_of(2)
+                    && (self.handles().get(side.buf)).is_some_and(|rows| rows.late())
+                {
+                    fires_halves(self, (side, 1))?;
                 }
                 if let Some(halved @ (_, 1)) = halves {
                     return fires_halves(self, halved);
@@ -503,11 +513,7 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::RopeForm::Neox => 1,
                         poem_ir::RopeForm::Split => 2,
                         poem_ir::RopeForm::SplitLadder => 3,
-                        poem_ir::RopeForm::InterleavedTiled => {
-                            return Err(crate::kernels_slang::Error::Unsupported {
-                                op: "elemwise.rope_axes",
-                            });
-                        }
+                        poem_ir::RopeForm::InterleavedTiled => 4,
                     };
                     if self.try_elemwise_primitive(
                         "elemwise.rope_axes",
@@ -552,9 +558,7 @@ impl<B: GpuApi> Run<'_, B> {
                             crate::kernels_slang::elemwise::rope::RopeForm::SplitLadder
                         }
                         poem_ir::RopeForm::InterleavedTiled => {
-                            return Err(crate::kernels_slang::Error::Unsupported {
-                                op: "elemwise.rope_axes",
-                            });
+                            crate::kernels_slang::elemwise::rope::RopeForm::InterleavedTiled
                         }
                     },
                     *rotary_dim,
@@ -1046,11 +1050,7 @@ impl<B: GpuApi> Run<'_, B> {
         &self,
         m: &poem_ir::RmsnormGatedMatch,
     ) -> Result<(), crate::kernels_slang::Error> {
-        let Some(weight) = m.weight else {
-            return Err(crate::kernels_slang::Error::Unsupported {
-                op: "elemwise.rmsnorm_gated",
-            });
-        };
+        let weight = m.weight.map(|weight| self.tensor(weight));
         let x = self.attended(m.x);
         if matches!(m.act, poem_ir::GateActivation::Sigmoid)
             && x.dtype == poem_ir::Dtype::F32
@@ -1061,7 +1061,7 @@ impl<B: GpuApi> Run<'_, B> {
                 self.ctx,
                 x,
                 self.attended(m.gate),
-                self.tensor(weight),
+                weight,
                 x.width / m.head_dim,
                 m.eps,
                 self.attended(m.y),
@@ -1072,7 +1072,7 @@ impl<B: GpuApi> Run<'_, B> {
             self.ctx,
             x,
             self.attended(m.gate),
-            self.tensor(weight),
+            weight,
             m.head_dim,
             m.eps,
             matches!(m.act, poem_ir::GateActivation::Sigmoid),
@@ -1085,61 +1085,77 @@ impl<B: GpuApi> Run<'_, B> {
         &self,
         m: &poem_ir::ResBlendMatch,
     ) -> Result<(), crate::kernels_slang::Error> {
-        let y = self.tensor(m.y);
-        let blocks: Vec<_> = self.stacked_blocks(&m.blocks, y)?;
-        crate::kernels_slang::elemwise::norm::res_blend(
-            self.ctx,
-            self.tensor(m.prefix),
-            &blocks,
-            self.tensor(m.weight),
-            m.eps,
-            self.tensor(m.proj),
-            y,
-        )
+        let (y, prefix) = (self.tensor(m.y), self.tensor(m.prefix));
+        let (weight, proj) = (self.tensor(m.weight), self.tensor(m.proj));
+        let blocks: Vec<Tensor> = m.blocks.iter().map(|b| self.tensor(*b)).collect();
+        let stacked = |blocks: &[Tensor]| {
+            crate::kernels_slang::elemwise::norm::res_blend(
+                self.ctx, prefix, blocks, weight, m.eps, proj, y,
+            )
+        };
+        let scattered = || {
+            let width = y.width + crate::kernels_slang::elemwise::blend::HEAD;
+            let run = self
+                .blend_run(y.rows, width)
+                .ok_or_else(|| Error::Backend {
+                    op: "elemwise.res_blend",
+                    detail: format!(
+                        "the load reserved no room for a blend of {} rows of {}",
+                        y.rows, y.width
+                    ),
+                })?;
+            let mut cands = blocks.clone();
+            cands.push(prefix);
+            crate::kernels_slang::elemwise::blend::scattered(
+                self.ctx, &cands, weight, m.eps, proj, run, y,
+            )
+        };
+        if blocks.len() < 2 {
+            return stacked(&blocks);
+        }
+        // Where the blocks lie is each rung's own: a naming sink is told both.
+        if let Some(names) = self.ctx.naming() {
+            names.fork();
+            stacked(&blocks)?;
+            names.or();
+            scattered()?;
+            names.join();
+            return Ok(());
+        }
+        match self.stacked_blocks(&blocks, y)? {
+            Some(blocks) => stacked(&blocks),
+            None => scattered(),
+        }
     }
 }
 
 impl<B: GpuApi> Run<'_, B> {
-    fn stacked_blocks(
-        &self,
-        blocks: &[poem_ir::ValueId],
-        y: Tensor,
-    ) -> Result<Vec<Tensor>, crate::kernels_slang::Error> {
+    /// `blocks` as one stack of planes `y`'s size from the first's row 0;
+    /// `None` where they do not lie so.
+    fn stacked_blocks(&self, blocks: &[Tensor], y: Tensor) -> Result<Option<Vec<Tensor>>, Error> {
         const OP: &str = "elemwise.res_blend";
-        let mut out: Vec<Tensor> = blocks.iter().map(|b| self.tensor(*b)).collect();
-        let Some(first) = out.first().copied() else {
-            return Ok(out);
-        };
-        let plane = u64::from(y.rows) * u64::from(y.width) * y.dtype.bytes_ceil();
-        let mut want = self.address(first.buf).ok_or(Error::Backend {
-            op: OP,
-            detail: "the first candidate block has no minted handle".to_string(),
-        })?;
-        for block in &out {
-            let at = self.address(block.buf).ok_or(Error::Backend {
+        let at = |block: &Tensor| {
+            self.address(block.buf).ok_or(Error::Backend {
                 op: OP,
                 detail: "a candidate block has no minted handle".to_string(),
-            })?;
-            if at != want {
-                return Err(Error::Backend {
-                    op: OP,
-                    detail: "the candidate blocks do not land as stacked planes; the shader \
-                             walks `blocks[(j * rows + t) * hidden]` and cannot gather \
-                             scattered slots"
-                        .to_string(),
-                });
+            })
+        };
+        let plane = u64::from(y.rows) * u64::from(y.width) * y.dtype.bytes_ceil();
+        let mut want = at(&blocks[0])?;
+        for block in blocks {
+            if at(block)? != want {
+                return Ok(None);
             }
             want.1 += plane;
         }
-        let span = plane * out.len() as u64;
-        let stack = self
-            .handles()
-            .cut(first.buf, 0, span)
+        let stack = (self.handles())
+            .cut(blocks[0].buf, 0, plane * blocks.len() as u64)
             .map_err(|fault| Error::Backend {
                 op: OP,
                 detail: fault.to_string(),
             })?;
+        let mut out = blocks.to_vec();
         out[0] = Tensor::new(stack, y.rows, y.width, y.dtype);
-        Ok(out)
+        Ok(Some(out))
     }
 }

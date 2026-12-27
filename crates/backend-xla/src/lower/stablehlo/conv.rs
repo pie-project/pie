@@ -60,7 +60,7 @@ pub enum GridRule {
     },
 }
 
-/// A 3-d convolution's geometry, `k` the extent its taps span and `dilation`
+/// A 3-d convolution's geometry, `k` its taps along each axis and `dilation`
 /// their spacing. The weight is `[C_out, taps*C_in]`, tap-major (tap
 /// `(it*h + ih)*w + iw` outer, input channel inner), or `[C, taps]` where
 /// each channel is convolved alone.
@@ -79,13 +79,13 @@ pub struct Conv3d {
 impl Conv3d {
     #[must_use]
     pub fn taps(&self) -> u32 {
-        self.held().iter().product()
+        self.k.iter().product()
     }
 
-    /// The taps along each axis: `k` spans `(taps - 1) * dilation + 1`.
+    /// The extent the taps span along each axis.
     #[must_use]
-    pub fn held(&self) -> [u32; 3] {
-        std::array::from_fn(|i| self.k[i].saturating_sub(1) / self.dilation[i].max(1) + 1)
+    pub fn spread(&self) -> [u32; 3] {
+        std::array::from_fn(|i| self.k[i].saturating_sub(1) * self.dilation[i] + 1)
     }
 
     /// The time padding after the clip: none under `causal_t`.
@@ -101,10 +101,11 @@ impl Conv3d {
                 .checked_sub(k)
                 .map(|span| span / s.max(1) + 1)
         };
+        let k = self.spread();
         Some([
-            axis(t, self.k[0], self.stride[0], self.pad[0], self.back_t())?,
-            axis(h, self.k[1], self.stride[1], self.pad[1], self.pad_back[1])?,
-            axis(w, self.k[2], self.stride[2], self.pad[2], self.pad_back[2])?,
+            axis(t, k[0], self.stride[0], self.pad[0], self.back_t())?,
+            axis(h, k[1], self.stride[1], self.pad[1], self.pad_back[1])?,
+            axis(w, k[2], self.stride[2], self.pad[2], self.pad_back[2])?,
         ])
     }
 }
@@ -146,7 +147,7 @@ fn lane_pair(op: &'static str, grid: impl Stored, y_grid: impl Stored) -> Result
 }
 
 fn movable(op: &'static str, x: impl Stored, y: impl Stored) -> Result<(), Error> {
-    if !matches!(x.dtype(), Dtype::Bf16 | Dtype::F16) {
+    if !matches!(x.dtype(), Dtype::Bf16 | Dtype::F16 | Dtype::F32) {
         return Err(Error::DtypeUnsupported {
             op,
             dtype: x.dtype(),

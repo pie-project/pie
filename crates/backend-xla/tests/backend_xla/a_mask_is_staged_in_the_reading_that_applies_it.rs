@@ -57,7 +57,7 @@ fn fire(shell: &mut Shell, reading: &str, lanes: u32, rows: u32, memory: u32) ->
     let facts = shell.trace().facts.clone();
     let decls = shell.input_decls();
     let mut refs = Refs::of_facts(shell.chunk_facts());
-    let tokens = vec![0; CONTEXT as usize];
+    let tokens = vec![0; rows.max(memory) as usize];
     let asked = Request::new(rows, true).switched("reading", reading);
     let word = facts.word(&asked);
     let beside = facts.word(
@@ -139,14 +139,15 @@ fn fire(shell: &mut Shell, reading: &str, lanes: u32, rows: u32, memory: u32) ->
 }
 
 /// Every fire fills the load's top rung, which sizes its slab: one lane, then
-/// every slot, of one row beside its memory and of half its share.
+/// every slot, of one row beside its memory and of half its share (its
+/// context at most).
 fn fires_masked(name: &str, reading: &str, memory: bool) {
     let mut shell = shell(name);
     let top = shell.staging_facts().rungs.last().expect("a rung").0;
     for lanes in [1, SLOTS] {
         let share = top / lanes;
         for rows in if memory {
-            vec![1, share / 2]
+            vec![1, (share / 2).min(CONTEXT)]
         } else {
             vec![share]
         } {

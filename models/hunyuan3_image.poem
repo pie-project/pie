@@ -21,6 +21,15 @@ load("./lib/vae.poem", "group_norm")
 NORM_GROUPS = 32
 NORM_EPS = 1e-5
 
+def pair_step(theta, head_dim):
+    """What a rotary pair's frequency falls by from the one before it,
+    `theta ** (-2 / head_dim)`, of a head a power of two wide."""
+    step, pairs = 1.0 / theta, head_dim // 2
+    for _ in range(32):
+        if pairs > 1:
+            step, pairs = sqrt(step), pairs // 2
+    return step
+
 def resblock(c_in, c_out, emb):
     conv3 = conv([1, 3, 3], [1, 1, 1], [0, 1, 1])
     conv1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
@@ -164,6 +173,11 @@ def trunk(c, kv_dtype):
         mask = canvas_in.mask()
 
         positions = all.input("positions", dtype.f32, "row", c.rope_axes)
+        # A head's frequencies fall evenly from pair to pair, the pairs dealt to
+        # the row axis and the column axis by turns: the column's are the
+        # row's one step on, which its positions carry.
+        down, across = ops.gather.split_cols(positions, 1)
+        positions = ops.gather.concat_cols([down, across * f32(pair_step(c.rope_theta, c.head_dim))])
         y = s.embed(all.tokens())
         encoded = y.on(~on_canvas)
         y = merge([s.canvas(den), encoded])

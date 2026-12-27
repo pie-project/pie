@@ -2010,21 +2010,33 @@ impl CpuBackend {
                 .stream_served(&stream, &readout, &at_rows)
                 .map_err(Error::Device)?,
         };
-        let trace = self.trace.as_ref();
-        let axis_of = |name: &str| {
-            let trace = trace?;
-            let output = trace.outputs.iter().find(|output| output.name == name)?;
-            match &trace.values[output.value.0 as usize].ty {
-                poem_ir::Ty::Tensor { shape, .. } => shape.first().copied(),
-                _ => None,
-            }
-        };
         let rows = MemberRows {
             tokens: rows_of,
             readouts: readouts_of,
             voxels: voxels_of,
         };
-        Ok(split_outputs(outs, axis_of, &rows))
+        Ok(split_outputs(outs, |name| self.axis_of(name), &rows))
+    }
+
+    /// The row axis the output `name` declares.
+    fn axis_of(&self, name: &str) -> Option<poem_ir::Dim> {
+        let trace = self.trace.as_ref()?;
+        let output = trace.outputs.iter().find(|output| output.name == name)?;
+        match &trace.values[output.value.0 as usize].ty {
+            poem_ir::Ty::Tensor { shape, .. } => shape.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// The rows of `out` a lane reading `readout` takes: every one of an
+    /// output on the readout axis, whose rows are the named ones already.
+    fn rows_read(&self, out: &crate::forward::Output, readout: &Readout) -> Readout {
+        match (readout, self.axis_of(&out.name)) {
+            (Readout::Rows(_), Some(poem_ir::Dim::Readouts)) => {
+                Readout::Rows((0..out.rows as u32).collect())
+            }
+            _ => readout.clone(),
+        }
     }
 
     fn fire_inner(&mut self, packet: FramePacket) -> Result<FrameAck> {
@@ -2182,9 +2194,11 @@ impl CpuBackend {
                     first_tokens = ?&tokens[..tokens.len().min(6)],
                     "cpu forward step"
                 );
-                let outs = self.on_slot(lane, start_pos, tokens.len(), |fwd| {
-                    fwd.step(tokens, start_pos, lane.word)
-                })?;
+                let outs =
+                    self.on_slot(lane, start_pos, tokens.len(), |fwd| match &lane.readout {
+                        Readout::Rows(read) => fwd.step_reading(tokens, start_pos, lane.word, read),
+                        Readout::Last | Readout::None => fwd.step(tokens, start_pos, lane.word),
+                    })?;
                 let mut direct_taps: Vec<engine::Tapped> = Vec::new();
                 for out in &outs {
                     if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
@@ -2193,7 +2207,9 @@ impl CpuBackend {
                             group: port_id.0,
                             bytes: Ok(output_to_le_bytes(out)),
                         });
-                    } else if let Some(ro) = select_readout(out, &lane.readout) {
+                    } else if let Some(ro) =
+                        select_readout(out, &self.rows_read(out, &lane.readout))
+                    {
                         step_readouts.push(ro);
                     }
                 }
@@ -2229,7 +2245,8 @@ impl CpuBackend {
                             let value = if streamed[abs_lane] {
                                 eta_value(out)
                             } else {
-                                read_out_eta_value(out, &step_pkt.step.lanes[abs_lane].readout)
+                                let readout = &step_pkt.step.lanes[abs_lane].readout;
+                                read_out_eta_value(out, &self.rows_read(out, readout))
                             };
                             pass_outputs.push((name, rel_lane, value));
                         }
@@ -2431,6 +2448,43 @@ mod tests {
             l2.steps[0].readouts[0].values.as_slice(),
             ref_d_vals.as_slice()
         );
+    }
+
+    /// A table's rows, those read out alone through its head.
+    struct TinyHead;
+
+    impl ForwardHybrid for TinyHead {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let table = Weight::sym("embed", [u64::from(VOCAB), WIDTH], Dtype::F32);
+            let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
+            let y = ops::gather::gather_rows(&x, &inputs.readout_rows());
+            poem::output("logits", &ops::linear::lm_head(&y, &table), None);
+        }
+    }
+
+    /// A lane that reads several rows out has the logits of each, not the
+    /// last row's alone.
+    #[test]
+    fn a_lane_reads_out_the_logits_of_every_row_it_names() {
+        let trace = poem::trace_hybrid("tiny-head", &TinyHead, Platform::Cuda);
+        let mut local = Shard::local(Box::new(CpuBackend::with_weights(deterministic_weights(
+            42,
+        ))));
+        local.load(load_request(trace)).expect("local load");
+        let mut read = |tokens: Vec<u32>, readout: Readout| {
+            let positions = (0..tokens.len() as u32).collect();
+            let mut step = step_for(0, tokens, positions, 0);
+            step.lanes[0].readout = readout;
+            let ticket = local.submit(&FrameSubmission::of(step)).expect("a step");
+            ticket.steps[0].readouts[0].values.to_vec()
+        };
+        let named = read(vec![1, 4, 9, 12], Readout::Rows(vec![0, 2]));
+        let each = [read(vec![1], Readout::Last), read(vec![9], Readout::Last)];
+        assert_eq!(named, each.concat());
     }
 
     /// A slot continuing a sequence another slot wrote, from a position

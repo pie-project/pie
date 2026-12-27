@@ -103,9 +103,10 @@ pub struct PagedOpts<'a> {
     /// holds where None.
     pub causal: bool,
     pub ahead: Option<u32>,
-    /// Bounds each row's keys below.
+    /// Each row's first key, where it reads none before it.
     pub floor: Option<&'a Value>,
-    /// Each row's last key where past its own: a causal row reads on to it.
+    /// Each row's last key outright, behind its own or past it (a row's -1:
+    /// its own): a causal row reads to it.
     pub ceiling: Option<&'a Value>,
     /// Block selection, `ratio` keys a block, one run per kv head where
     /// `per_head`.

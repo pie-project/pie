@@ -6,9 +6,11 @@
 
 use dtype::Dtype;
 
+use super::cache::kept_args;
 use super::{clip_pair, row_grid};
 use crate::kernels_slang::encode::{Arg, ArgValue, Ctx, Fire, Grid, Target, refuse, stated};
 use crate::kernels_slang::error::Error;
+use crate::kernels_slang::ssm::StatePool;
 use crate::kernels_slang::tensor::Tensor;
 
 const CONV3D: &str = "conv/conv3d.slang";
@@ -82,6 +84,8 @@ impl Conv3d {
 /// c_in]`) over the clips of `grid`, the output voxels those of `o_grid`;
 /// `w` is `[c_out, taps * c_in]`, taps-major, `bias` an f32 per output
 /// channel. `bases` (`[x, y]`): `x`'s and `y`'s row 0 in the grids' fire-wide rows.
+/// `kept`: where each clip's last fire left the `pad[0]` frames before its
+/// first, a record a clip.
 #[allow(clippy::too_many_arguments)]
 pub fn conv3d(
     ctx: &Ctx<'_>,
@@ -93,6 +97,7 @@ pub fn conv3d(
     o_grid: Tensor,
     y: Tensor,
     bases: [u32; 2],
+    kept: Option<&StatePool>,
 ) -> Result<(), Error> {
     for t in [x, w, y] {
         if t.dtype != Dtype::Bf16 {
@@ -146,6 +151,16 @@ pub fn conv3d(
             ),
         ));
     }
+    if kept.is_some() && !conv.causal_t {
+        return Err(refuse(
+            OP,
+            "a convolution that keeps frames reads none ahead",
+        ));
+    }
+    let (frames, frame_scalars) = match kept {
+        Some(state) => kept_args(OP, state, clips, c_in)?,
+        None => (Vec::new(), Vec::new()),
+    };
     let rows_out = y.rows;
     if rows_out == 0 {
         return Ok(());
@@ -161,6 +176,7 @@ pub fn conv3d(
         y.arg_mut(),
         o_grid.arg(),
     ];
+    args.extend(frames);
     args.extend(conv.scalars(c_in, c_out, clips, rows_out)?);
     args.push(u32::from(bias.is_some()).arg());
     let dilation = conv
@@ -196,6 +212,15 @@ pub fn conv3d(
         }
         args.extend(bases);
         args.extend(dilation);
+        args.extend(frame_scalars);
+        let entry = match (kept, entry) {
+            (None, entry) => entry,
+            (Some(_), "conv_conv3d_tiled_bm_256_bn_32_bf16") => {
+                "conv_conv3d_tiled_cached_bm_256_bn_32_bf16"
+            }
+            (Some(_), "conv_conv3d_tiled_bm_256_bf16") => "conv_conv3d_tiled_cached_bm_256_bf16",
+            (Some(_), _) => "conv_conv3d_tiled_cached_bf16",
+        };
         return ctx.fire(
             Fire::at(CONV3D_TILED, entry).apply(Grid::of(
                 [c_out.div_ceil(cols) * tx, tiles * ty, 1],
@@ -217,10 +242,13 @@ pub fn conv3d(
         args.extend(bases);
         args.extend(dilation);
         args.push(i32::from(conv.depthwise).arg());
-        return ctx.fire(
-            Fire::at(CONV3D, "conv_conv3d_flat_bf16").apply(shape),
-            &args,
-        );
+        args.extend(frame_scalars);
+        let entry = if kept.is_some() {
+            "conv_conv3d_cached_flat_bf16"
+        } else {
+            "conv_conv3d_flat_bf16"
+        };
+        return ctx.fire(Fire::at(CONV3D, entry).apply(shape), &args);
     }
     let columns = c_out.div_ceil(STRIPS);
     let lanes = columns.checked_mul(THREADS).ok_or_else(|| {
@@ -234,5 +262,11 @@ pub fn conv3d(
     args.extend(bases);
     args.extend(dilation);
     args.push(i32::from(conv.depthwise).arg());
-    ctx.fire(Fire::at(CONV3D, "conv_conv3d_bf16").apply(shape), &args)
+    args.extend(frame_scalars);
+    let entry = if kept.is_some() {
+        "conv_conv3d_cached_bf16"
+    } else {
+        "conv_conv3d_bf16"
+    };
+    ctx.fire(Fire::at(CONV3D, entry).apply(shape), &args)
 }

@@ -9,13 +9,15 @@ use poem::star::{Knobs, Program, Source};
 use poem_ir::{Def, GeomKind, InputAxis, Platform, RowCount, RuntimeInput};
 
 /// What the driver binds of a denoiser's lanes.
-const BOUND: [&str; 10] = [
+const BOUND: [&str; 12] = [
     "latents",
     "timestep",
     "fps",
     "target_timestep",
     "guidance",
     "image_size",
+    "references",
+    "pictured",
     "context",
     "length",
     "seconds_start",
@@ -649,7 +651,11 @@ fn each_stated_size_is_one_the_program_reads() {
             "sd35(size=large)",
             "sdxl(size=base_1p0)",
             "z_image(size=turbo)",
+            "wan2(size=t2v_1p3b)",
+            "hunyuan_video(size=13b)",
             "ltx2(size=2p5)",
+            "wan2(size=t2v_a14b)",
+            "wan2(size=ti2v_5b)",
             "minimax_h3(size=image)",
         ]
     );
@@ -1077,6 +1083,19 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
     );
 }
 
+/// What a program states of its sampling beside its size's (Wan 2's solver) is published with
+/// it, neither in the other's place.
+#[test]
+fn a_program_s_own_sampling_is_published_beside_its_size_s() {
+    let sampling = &meta(&opened("wan2(size=t2v_1p3b)"))["sampling"];
+    assert_eq!(sampling["solver"]["kind"], "unipc", "{sampling}");
+    assert_eq!(
+        (&sampling["steps"], &sampling["frames"]),
+        (&50.into(), &81.into()),
+        "{sampling}"
+    );
+}
+
 /// Wan 2.2 T2V-A14B states its card's guidance one an expert, 4.0 its high-noise expert's and
 /// 3.0 its low-noise one's, at 40 steps; the same size as one denoiser (`experts=1`) stating
 /// two is refused as it opens, naming both counts.
@@ -1182,26 +1201,12 @@ fn each_latent_program_answers_a_prompt_alone_with_a_step_count() {
 /// The voxel inputs of a program that state no rows yet, by its entry, each with why. A load
 /// seats them at the uniform fit; an entry no longer true fails the test, so that it leaves the
 /// list.
-const ROWS_UNSTATED: [(&str, &str, &str); 3] = [
-    (
-        "flux3",
-        "latents",
-        "its release makes any multiple of 16 a side, and its denoiser's stated a lane seats less \
-         than the uniform fit's",
-    ),
-    (
-        "minimax_h3",
-        "latents",
-        "its release bounds no canvas a caller asks, and its 15 s clip at its default canvas is \
-         411264 latents, 102816 tokens of 2x2 patches, past the 65536 a fire takes",
-    ),
-    (
-        "minimax_h3",
-        "reference",
-        "its release bounds no canvas a caller asks, and its 15 s clip at its default canvas is \
-         411264 latents, 102816 tokens of 2x2 patches, past the 65536 a fire takes",
-    ),
-];
+const ROWS_UNSTATED: [(&str, &str, &str); 1] = [(
+    "flux3",
+    "latents",
+    "its release makes any multiple of 16 a side, and its denoiser's stated a lane seats less \
+     than the uniform fit's",
+)];
 
 /// Each voxel input of each program of the catalog, at its default size and with all its parts,
 /// states the rows a request makes of it (`most`, `made_for`, or a `grid` it is read on): a

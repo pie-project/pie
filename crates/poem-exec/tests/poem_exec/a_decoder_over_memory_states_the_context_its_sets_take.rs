@@ -1,60 +1,12 @@
-use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
-use poem_ir::{Def, Fact, InputAxis, RuntimeInput, ValueId};
-
-/// The switch values every word of a lane class holds.
-fn switches(facts: &poem_ir::Facts, words: &[u64]) -> Vec<(String, String)> {
-    (facts.table.iter().enumerate())
-        .filter_map(|(bit, fact)| match fact {
-            Fact::Switch { name, value } if words.iter().all(|w| w & (1 << bit) != 0) => {
-                Some((name.clone(), value.clone()))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// A decoder over memory: a lane class that reads a guest's rows and
-/// neither kv nor tokens, its words those of a class that reads kv and one
-/// switch's value more (the stream `memory` beside the decoder's tokens).
-/// Its lane is seated in a working set of its own beside the decoder's
-/// (`compat::seq2seq`), and each set fills a slot the context bounds.
-/// Each such program of `stem`, by its memory's input names.
-fn memories(stem: &str) -> Option<Vec<String>> {
+/// Whether `stem`'s decoder reads a memory: its tokens state the memory's
+/// rows, which lie ahead of them in its lane's kv (`memory_rows`,
+/// `compat::seq2seq`).
+fn reads_memory(stem: &str) -> bool {
     let name = format!("{stem}-bf16-kv-bf16");
-    let trace = poem_compiler::catalog::deployment(&name)?.trace(poem_ir::Platform::Cuda);
-    let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
-    let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default()).ok()?;
-    let classes = poem_exec::feeds::lane_classes(&trace, &compiled, &[]);
-    let said: Vec<_> = (classes.classes.iter())
-        .map(|class| switches(&trace.facts, &class.words))
-        .collect();
-    let mut found = Vec::new();
-    for (i, decl) in trace.values.iter().enumerate() {
-        let Def::Input(RuntimeInput::Guest {
-            id,
-            axis: InputAxis::Row,
-            ..
-        }) = decl.def
-        else {
-            continue;
-        };
-        let readers = poem_exec::feeds::reader_classes(&trace, &compiled, ValueId(i as u32));
-        let beside = readers.iter().any(|m| {
-            let memory = &classes.classes[m];
-            !memory.reads_kv
-                && !memory.embeds
-                && (classes.classes.iter().enumerate()).any(|(d, decoder)| {
-                    decoder.reads_kv
-                        && !said[d].is_empty()
-                        && said[m].len() == said[d].len() + 1
-                        && said[d].iter().all(|s| said[m].contains(s))
-                })
-        });
-        if beside {
-            found.push(trace.inputs[id as usize].name.clone());
-        }
-    }
-    Some(found)
+    poem_compiler::catalog::deployment(&name).is_some_and(|deployment| {
+        let trace = deployment.trace(poem_ir::Platform::Cuda);
+        trace.inputs.iter().any(|input| input.name == "memory_rows")
+    })
 }
 
 /// The rows its encoder writes of the most audio one pass hears, where
@@ -109,45 +61,37 @@ fn decoder_tokens(meta: &serde_json::Value) -> Option<i64> {
     Some((largest * rate).floor() as i64 + 1)
 }
 
-/// Every program whose decoder reads a memory lane beside its tokens
-/// states the context it serves: a checkpoint's config bounds a decoder's
-/// positions alone, and read as the context it held not even the memory of
-/// a clip (Whisper's 1500 rows against 448, Moonshine's against 194). The
-/// memory and the decoder's tokens each fill a set of their own, so the
-/// context holds the larger: the rows its encoder writes of its window or
-/// its longest clip, where the program states them, and its prompt, the
-/// transcript its release caps and the stop, where its meta states them.
+/// Every program whose decoder reads a memory ahead of its tokens states the
+/// context it serves: a checkpoint's config bounds a decoder's positions
+/// alone, and read as the context it held not even the memory of a clip
+/// (Whisper's 1500 rows against 448, Moonshine's against 194). One lane's kv
+/// holds both, so the context holds them together: the rows its encoder
+/// writes of its window or its longest clip, where the program states them,
+/// and its prompt, the transcript its release caps and the stop, where its
+/// meta states them.
 #[test]
 fn a_decoder_over_memory_states_the_context_its_sets_take() {
     let mut seen = Vec::new();
     let mut unstated = Vec::new();
     for stem in poem_compiler::catalog::entries() {
-        let Some(memory) = memories(stem) else {
-            continue;
-        };
-        if memory.is_empty() {
+        if !reads_memory(stem) {
             continue;
         }
         seen.push(stem.to_string());
         let name = format!("{stem}-bf16-kv-bf16");
         let meta = poem_compiler::catalog::deployment(&name).unwrap().meta();
         let Some(context) = poem::meta::context(&meta) else {
-            unstated.push(format!("{stem} (memory {memory:?})"));
+            unstated.push(stem.to_string());
             continue;
         };
         let meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
-        if let Some(rows) = encoder_rows(&meta) {
-            assert!(
-                context >= rows,
-                "`{stem}` serves {context}: its memory of {rows} rows fills a set"
-            );
-        }
-        if let Some(tokens) = decoder_tokens(&meta) {
-            assert!(
-                context >= tokens,
-                "`{stem}` serves {context}: its decoder's {tokens} tokens fill a set"
-            );
-        }
+        let rows = encoder_rows(&meta).unwrap_or(0);
+        let tokens = decoder_tokens(&meta).unwrap_or(0);
+        assert!(
+            context >= rows + tokens,
+            "`{stem}` serves {context}: its memory of {rows} rows and its decoder's {tokens} \
+             tokens fill one lane"
+        );
     }
     for stem in [
         "whisper",

@@ -43,6 +43,7 @@ rustc-hash = "2.1"
 poem = { package = "pie-poem", path = "../poem", features = ["star"] }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["star"] }
 memmap2 = "0.9"
+ztensor = { workspace = true }
 libc = "0.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

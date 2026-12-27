@@ -11,6 +11,7 @@ pub mod pages;
 pub mod pool;
 pub mod ragged;
 pub mod rel;
+pub mod rel_pos;
 pub mod replay;
 pub mod score;
 pub mod voxel;

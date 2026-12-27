@@ -9,6 +9,7 @@ use checkpoint::contract::ModelContract;
 use engine::Engine;
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use poem::{Dtype, Platform};
+use poem_compiler::testing;
 use poem_ir::Trace;
 
 use crate::drawn::{drawn, laid};
@@ -171,11 +172,7 @@ pub fn close(got: &[f32], want: &[f32], what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: the vocabularies differ");
     let spread = want.iter().copied().fold(f32::NEG_INFINITY, f32::max)
         - want.iter().copied().fold(f32::INFINITY, f32::min);
-    let worst = got
-        .iter()
-        .zip(want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let worst = testing::worst(got, want);
     assert!(
         spread > 1e-3,
         "{what}: the logits are a rectangle nothing wrote"

@@ -10,7 +10,10 @@
 //! any other; `seconds`, the clip's length (by default 10, or as long as a
 //! song's plan says); `seconds_start`, where in a longer piece it starts
 //! (0); `steps` and `guidance` (by default the model's `sampling`); `seed`
-//! (0); and `response_format`, `wav` (the default) or `pcm` (raw
+//! (0); `audio` (`{"audio_url": ...}`, a WAV at the model's rate) and
+//! `strength`, the sound it is made over and how much of it anew
+//! ([`crate::start`]), as long as it where the request names no `seconds`; and
+//! `response_format`, `wav` (the default) or `pcm` (raw
 //! little-endian f32, interleaved).
 //!
 //! The latent is `ceil(seconds · rate / hop)` frames, one row each. The
@@ -29,13 +32,14 @@
 use std::collections::BTreeMap;
 
 use compat::ApiError;
+use compat::images::{self, Reference};
 use inferlet::frames::{AudioFormat, Pcm};
 use inferlet::latent::prelude::*;
 use inferlet::vocoder::{Master, Overlap, Stft};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{Failed, compose, lane, on, sampler, sampling};
+use crate::{Failed, compose, lane, on, sampler, sampling, start};
 
 /// The clip length a request that names none gets, in seconds.
 pub const DEFAULT_SECONDS: f32 = 10.0;
@@ -51,6 +55,9 @@ pub struct AudioRequest {
     pub guidance: Option<f32>,
     pub seed: u32,
     pub raw: bool,
+    /// The sound it is made over, and how much of it anew ([`crate::start`]).
+    pub audio: Option<Reference>,
+    pub strength: Option<f64>,
 }
 
 fn invalid(message: impl Into<String>, param: &str) -> ApiError {
@@ -123,6 +130,11 @@ pub fn parse(body: &Value) -> std::result::Result<AudioRequest, ApiError> {
         guidance: number(body, "guidance")?,
         seed: uint(body, "seed")?.unwrap_or(0),
         raw,
+        audio: match body.get("audio") {
+            None | Some(Value::Null) => None,
+            Some(clip) => Some(images::named_clip(clip, "audio_url", "audio")?),
+        },
+        strength: images::strength(body)?,
     })
 }
 
@@ -154,6 +166,7 @@ pub async fn generate(
     let space = inferlet::model::latent()?.ok_or("this model states no latent space")?;
     let audio = inferlet::model::audio()?
         .ok_or("this model's latent decodes to no audio: its meta states no `audio`")?;
+    let peak = compat::peak::stated(inferlet::model::meta_value()?.get("audio"), "audio")?;
     let stated = sampling()?;
     let (stated_steps, stated_guidance) = (stated.steps, stated.guidance);
     let steps = req
@@ -201,7 +214,9 @@ pub async fn generate(
             Some(compose::compose(song, &req.prompt, lyrics, req.seconds, req.seed).await?)
         }
     };
-    let seconds = req.seconds.unwrap_or(DEFAULT_SECONDS);
+    let over = start::Sound::asked(req, &inferlet::model::meta_value()?, &audio).await?;
+    let held = over.as_ref().map(start::Sound::seconds);
+    let seconds = req.seconds.or(held).unwrap_or(DEFAULT_SECONDS);
     let mut wanted = (seconds * audio.sample_rate as f32).round().max(1.0) as u32;
     let mut frames = wanted.div_ceil(hop);
     if let Some(composed) = &composed {
@@ -228,7 +243,7 @@ pub async fn generate(
         }
     }
 
-    let sched = SamplingSchedule::of_model(steps, frames).await?;
+    let mut sched = SamplingSchedule::of_model(steps, frames).await?;
 
     // The denoiser's lanes, one a stream it states: the one reading
     // `latents` denoises the clip's latent, `[frames, channels]`, behind
@@ -272,9 +287,19 @@ pub async fn generate(
             streams[latents_at].given = laid.given;
             vec![BTreeMap::new(); texts.len()]
         }
-        None => sampler::prompted(&pipe, &streams, template, &texts, &mut None)?,
+        None => sampler::prompted(&pipe, &streams, template, &texts, None, &mut None)?,
     };
     let (made, zeroed) = crate::beside_zeros(made, zeros);
+    let from = match &over {
+        None => None,
+        Some(over) => {
+            sched = sched.skip(over.over.skipped(steps)?);
+            Some(sampler::Started {
+                latent: over.encoded(&pipe, [rows, c], hop)?,
+                drawn: None,
+            })
+        }
+    };
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -292,6 +317,10 @@ pub async fn generate(
                 ("seconds_total", req.seconds_start + seconds),
             ],
             zeroed,
+            noised: Vec::new(),
+            from,
+            edit: None,
+            stored: Vec::new(),
         },
     )
     .await?;
@@ -305,6 +334,9 @@ pub async fn generate(
         samples.truncate((wanted * audio.channels) as usize);
         if let Some(master) = &chunk.master {
             master.level(&mut samples, audio.channels as usize, audio.sample_rate);
+        }
+        if let Some(peak) = peak {
+            compat::peak::to_peak(&mut samples, peak);
         }
         return Ok(Clip {
             samples,
@@ -336,6 +368,9 @@ pub async fn generate(
     let mut samples: Vec<f32> = wave.take_host().await?;
     pipe.close();
     samples.truncate((wanted * ch) as usize);
+    if let Some(peak) = peak {
+        compat::peak::to_peak(&mut samples, peak);
+    }
     Ok(Clip {
         samples,
         rate: audio.sample_rate,

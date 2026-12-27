@@ -139,11 +139,11 @@ impl Seq2seq {
         let mut ids: Vec<u32> = self.bos.into_iter().collect();
         ids.extend(model::encode(text));
         ids.push(self.eos);
-        // The encoder's rows fill a set of their own, the decoder's tokens
-        // another: a text past one is refused, an answer that fills one ends.
-        inferlet::step::prompt_fits(ids.len())?;
+        // A lane holds the encoder's rows, then the decoder's tokens: a text
+        // past the table it is read by is refused, an answer stops where the
+        // context or the table does.
         let max_tokens = max_tokens
-            .min(inferlet::step::answer_room(self.start.len())?)
+            .min(self.attending.answer_room(ids.len(), self.start.len())?)
             .min(self.attending.room(ids.len(), self.start.len())?);
         let n = ids.len() as u32;
         let pipe = Pipeline::new();

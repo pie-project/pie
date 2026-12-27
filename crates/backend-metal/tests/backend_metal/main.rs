@@ -49,6 +49,7 @@ mod a_refused_lane_is_refused_alone;
 mod a_relative_position_attention_answers_its_host_reference;
 mod a_remainder_answers_the_host_s;
 mod a_resampled_plane_answers_its_host_reference;
+mod a_row_reads_from_its_floor_to_its_ceiling;
 mod a_row_reads_its_position_in_a_fire_of_no_clips;
 mod a_scattered_pool_serves_the_same_logits;
 mod a_segment_pool_answers_the_host_reference;
@@ -71,6 +72,8 @@ mod buffered_rows_go_through_the_page_table;
 mod common;
 mod each_stream_s_clips_lie_in_their_own_boxes;
 mod every_unit_compiles;
+mod kda_replays_its_buffered_rows;
+mod mamba2_replays_its_buffered_rows;
 mod mma_attention_matches_fp64;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;

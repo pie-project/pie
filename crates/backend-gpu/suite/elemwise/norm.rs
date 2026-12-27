@@ -300,3 +300,112 @@ fn a_windowed_norm_lands_from_its_first_row() {
         "windowed layernorm no scale",
     );
 }
+
+/// A per-head RMS norm of more runs than one dimension launches (4,095
+/// rows of 32 heads: 131,040 workgroups, a text encoder's queries at a top
+/// of 4,096): its runs ride y, each normed as the reference, and the
+/// workgroups past the last write nothing.
+#[test]
+fn a_per_head_norm_past_one_dimension_of_workgroups_answers_the_reference() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    use backend_gpu::kernels_slang::elemwise::norm as slang;
+    use backend_gpu::kernels_slang::ssm::RowSpan;
+    let (rows, head, heads, eps) = (4095usize, 4usize, 32usize, 1e-6f32);
+    let width = head * heads;
+    let n = rows * width;
+    let (x, xv) = gpu.up(&noise(47, n));
+    let (hw, hwv) = gpu.up(&noise(53, head));
+    let st = |buf: u32, rows: usize, width: usize| {
+        Tensor::new(buf, rows as u32, width as u32, Dtype::Bf16)
+    };
+    let xs = st(x, rows, width);
+    // One row past the output's rows, kept zero: no idle workgroup writes.
+    let y = gpu.zeros(n + width);
+    gpu.run(|s| {
+        slang::rmsnorm_per_head(
+            s,
+            xs,
+            st(hw, 1, head),
+            head as u32,
+            eps,
+            st(y, rows, width),
+            RowSpan::whole(xs),
+        )
+    });
+    let got = gpu.down(y, n + width);
+    close(
+        &got[..n],
+        &reference(&xv, width, head, eps, |c| f64::from(hwv[c % head])),
+        "rmsnorm per head, 131040 runs",
+    );
+    assert!(
+        got[n..].iter().all(|&v| v == 0.0),
+        "the workgroups past the last run write nothing"
+    );
+}
+
+/// Two lanes' rows in one plane, each normed by its own window as a fire
+/// of two classes is: one past one dimension of workgroups (3,000 rows of
+/// 32 heads, 96,000 runs) beside one within it (1,095 rows), in either
+/// order. Each window lands its own rows as the reference, from its first
+/// row, and leaves the other lane's rows as they were.
+#[test]
+fn a_folded_norm_lands_its_own_window_beside_another_lane_in_either_order() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    use backend_gpu::kernels_slang::elemwise::norm as slang;
+    use backend_gpu::kernels_slang::ssm::RowSpan;
+    let (wide, narrow, head, heads, eps) = (3000usize, 1095usize, 4usize, 32usize, 1e-6f32);
+    let width = head * heads;
+    let rows = wide + narrow;
+    let n = rows * width;
+    let (x, xv) = gpu.up(&noise(61, n));
+    let (hw, hwv) = gpu.up(&noise(67, head));
+    let st = |buf: u32, rows: usize, width: usize| {
+        Tensor::new(buf, rows as u32, width as u32, Dtype::Bf16)
+    };
+    let want = reference(&xv, width, head, eps, |c| f64::from(hwv[c % head]));
+    for order in [[wide, narrow], [narrow, wide]] {
+        let y = gpu.zeros(n);
+        let mut row0 = 0usize;
+        for (at, &lane) in order.iter().enumerate() {
+            let span = RowSpan {
+                row0: row0 as u32,
+                rows: lane as u32,
+            };
+            gpu.run(|s| {
+                slang::rmsnorm_per_head(
+                    s,
+                    st(x, rows, width),
+                    st(hw, 1, head),
+                    head as u32,
+                    eps,
+                    st(y, rows, width),
+                    span,
+                )
+            });
+            let got = gpu.down(y, n);
+            let (from, to) = (row0 * width, (row0 + lane) * width);
+            close(
+                &got[from..to],
+                &want[from..to],
+                &format!("rmsnorm per head, lane {at} of {order:?} rows"),
+            );
+            // The rows no window has normed yet are as they were.
+            assert!(
+                got[to..].iter().all(|&v| v == 0.0),
+                "lane {at} of {order:?} rows writes past its window"
+            );
+            assert!(
+                at > 0 || got[..from].iter().all(|&v| v == 0.0),
+                "lane {at} of {order:?} rows writes before its window"
+            );
+            row0 += lane;
+        }
+    }
+}

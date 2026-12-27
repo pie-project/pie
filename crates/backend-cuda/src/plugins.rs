@@ -673,7 +673,13 @@ impl LoadedPacks {
         self.slots
             .entry("attn.paged".to_owned())
             .or_insert_with(|| SlotNames {
-                ins: vec!["q".into(), "kv".into(), "sinks".into(), "ceiling".into()],
+                ins: vec![
+                    "q".into(),
+                    "kv".into(),
+                    "sinks".into(),
+                    "ceiling".into(),
+                    "floor".into(),
+                ],
                 outs: vec!["out".into(), "lse".into()],
                 attrs: vec![
                     "head_dim".into(),

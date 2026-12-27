@@ -19,14 +19,22 @@ fn conv_checks(
     cache: Option<impl Stored>,
     y: impl Stored,
 ) -> Result<(), Error> {
-    if x.dtype() != Dtype::Bf16 {
+    if !matches!(x.dtype(), Dtype::Bf16 | Dtype::F16) {
         return Err(Error::DtypeUnsupported {
             op,
             dtype: x.dtype(),
         });
     }
-    if w.dtype() != Dtype::Bf16 || y.dtype() != Dtype::Bf16 {
-        return Err(refuse(op, "the weight and the landing are bf16"));
+    if w.dtype() != x.dtype() || y.dtype() != x.dtype() {
+        return Err(refuse(
+            op,
+            format!(
+                "the weight is {:?} and the landing {:?}; both are the rows' {:?}",
+                w.dtype(),
+                y.dtype(),
+                x.dtype()
+            ),
+        ));
     }
     nonzero(op, "the input channels", x.width())?;
     nonzero(op, "the output channels", y.width())?;
@@ -88,7 +96,7 @@ fn conv_checks(
             return Err(refuse(
                 op,
                 format!(
-                    "the cache is {}x{} {:?}; it holds `[frames, C_in]` bf16",
+                    "the cache is {}x{} {:?}; it holds `[frames, C_in]` of the rows' element",
                     c.rows(),
                     c.width(),
                     c.dtype()
@@ -194,11 +202,11 @@ pub fn conv3d(
         parts.push(c.val);
     }
     let dead = cache_at + cache.map_or(0, |c| i64::from(c.rows));
-    let zero = f.const_i(Elem::Bf16, 0, &[1, c_in]);
+    let zero = f.const_i(f.elem(xv), 0, &[1, c_in]);
     parts.push(zero);
     let table = f.concat(&parts, 0)?;
 
-    let [_, kh, kw] = conv.held().map(i64::from);
+    let [_, kh, kw] = conv.k.map(i64::from);
     let [dt, dh, dw] = conv.dilation.map(i64::from);
     let [st, sh, sw] = conv.stride.map(i64::from);
     let [pt, ph, pw] = conv.pad.map(i64::from);
@@ -380,7 +388,7 @@ pub fn conv3d_boxed(
     }
     let c_in = i64::from(x.width);
     let c_out = i64::from(y.width);
-    let [kt, kh, kw] = conv.held().map(i64::from);
+    let [kt, kh, kw] = conv.k.map(i64::from);
     let [dt, dh, dw] = conv.dilation;
     let (groups, read) = if conv.depthwise { (c_in, 1) } else { (1, c_in) };
     let wv = w.val;
@@ -399,7 +407,7 @@ pub fn conv3d_boxed(
         let fill = |f: &mut Func, src: Option<Val>, n: i64| -> Result<Val, Error> {
             Ok(match src {
                 Some(fq) => f.broadcast(fq, &[1, n, h, wd, c_in], &[0, 1, 2, 3, 4])?,
-                None => f.const_i(Elem::Bf16, 0, &[1, n, h, wd, c_in]),
+                None => f.const_i(f.elem(xv), 0, &[1, n, h, wd, c_in]),
             })
         };
         let replicate = conv.pad_mode[0] == PadMode::Replicate;

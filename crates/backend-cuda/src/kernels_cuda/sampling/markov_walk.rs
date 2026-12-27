@@ -24,7 +24,7 @@ const STEP_SMEM: u32 = (128 + 32) * (MARKOV_RANK + 8) * 2 + 32 * (128 + 4) * 4;
 /// at depth 0 `t` is its own token in `tokens`, past it the token the
 /// readout before it (the block's previous row) picked from its own biased
 /// row. `picks` (i32 a readout): each one's pick, its biased row's argmax
-/// taken in f32.
+/// taken in f32. A readout outside its block keeps its logits and picks -1.
 #[allow(clippy::too_many_arguments)]
 pub fn markov_walk(
     ctx: &Ctx,
@@ -122,6 +122,7 @@ pub fn markov_walk(
                 biased.arg(),
                 ArgValue::Ptr(lists),
                 ArgValue::Ptr(counts),
+                ArgValue::Ptr(depth),
                 ArgValue::Ptr(keys),
                 int(readouts).arg(),
                 int(logits.width).arg(),

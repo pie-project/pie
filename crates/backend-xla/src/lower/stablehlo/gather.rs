@@ -1324,6 +1324,10 @@ pub fn grid_taps(
         let seg = planes.segments.val;
         let seg = f.reshape(seg, &[segments.elements() as i64])?;
         let seg = f.slice_axis(seg, 0, 0, img)?;
+        // The segments count the fire's patches, the first the row 0 bound.
+        let first = f.slice_axis(seg, 0, 0, 1)?;
+        let first = f.broadcast(first, &[img], &[0])?;
+        let seg = f.sub(seg, first)?;
         let seg = f.broadcast(seg, &[n, img], &[1])?;
         let at = f.iota(Elem::I32, &[n, img], 0);
         let past = f.compare(Cmp::Ge, at, seg)?;

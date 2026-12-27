@@ -73,6 +73,23 @@ pub(super) fn pass_lanes<C: FireContext>(
 pub(super) type CursorCell =
     std::sync::Arc<std::sync::Mutex<crate::inferlet::host::working_set::Cursor>>;
 
+/// Why this engine does not serve a model's pictures, where they read their
+/// own rows ahead (`attn.paged`'s `ceiling`) and its attention does not: said
+/// at the load, and to each request that carries one.
+pub(crate) const PICTURES_READ_AHEAD: &str = "this model's pictures read their own rows ahead \
+     (`attn.paged`'s `ceiling`), which this engine's attention does not; it serves the model's \
+     text alone";
+
+/// The refusal of a pass carrying a picture this engine cannot read: the
+/// request's own to change (its text alone is served), so its client reads
+/// it ([`::engine::REQUEST_REFUSED`]).
+pub(crate) fn pictures_refused() -> String {
+    format!(
+        "[{}] pipeline: {PICTURES_READ_AHEAD}",
+        ::engine::REQUEST_REFUSED
+    )
+}
+
 /// The token a working set's lanes name it by to the engine
 /// ([`::engine::KvDelta::set`]): never 0, which names no set.
 pub(super) fn set_token(ws: crate::store::kv::page_table::WorkingSetId) -> u64 {
@@ -256,6 +273,32 @@ pub(super) fn pass_fold(
         cursor.lock().unwrap().accept_all();
     }
     fold
+}
+
+/// Why a pass cannot run on state that folds every row a fire writes
+/// (`RsStore::folds_as_run`): it holds rows back, or several of its lanes
+/// write one set. A draft's rejected rows, a sibling beam's would stay in
+/// the state, and every row after them be answered over it. `rows` is each
+/// lane's.
+pub(super) fn holds_back<'a>(
+    fold: &geometry::Fold,
+    mut groups: impl Iterator<Item = &'a [usize]>,
+    rows: &[usize],
+) -> Option<String> {
+    let kept = |lane: usize| {
+        fold.of(lane)
+            .is_none_or(|count| (count as usize) < rows[lane])
+    };
+    let (what, lane) = groups.find_map(|group| match *group {
+        [lane] => kept(lane).then_some(("holds rows back from its state", lane)),
+        [lane, ..] => Some(("shares its working set with other lanes", lane)),
+        [] => None,
+    })?;
+    Some(format!(
+        "lane {lane} {what}, and this model's recurrent state (short convolutions no buffer \
+         carries) folds every row as it runs: a draft's verify, a beam or a pass that may be \
+         taken back would be answered wrongly on it; fold every row a pass writes, a lane a set"
+    ))
 }
 
 /// The outputs a fire just reserved its moves for publishes to the host:
@@ -620,7 +663,8 @@ fn picture_width_refusal(rows: u32, capacity: usize) -> String {
 
 /// Refuses at admission any pass whose media spans or voxel clips can never
 /// fit a fire on `limits`:
-/// - more images than `limits.max_images`,
+/// - more images than `limits.max_images` in one run, or in all of them where
+///   the pass is not cut between its runs,
 /// - any single indivisible image span whose token rows exceed
 ///   `limits.max_forward_tokens` or whose patch rows exceed `limits.max_patch_rows`,
 /// - more voxel clips than `limits.max_clips` (its voxel rows are its
@@ -662,11 +706,14 @@ fn pass_media_fits(
         }
     }
     let total_images = if !matched.is_empty() {
-        matched
-            .iter()
-            .filter(whole)
-            .map(|run| run.run.stills.len())
-            .sum()
+        let counts = (matched.iter().filter(whole)).map(|run| run.run.stills.len());
+        // A pass cut between its runs has them in fires of their own (a
+        // page's tiles): each must fit one.
+        if separable_rows(req) && req.lanes[0].mask.is_none() {
+            counts.max().unwrap_or(0)
+        } else {
+            counts.sum()
+        }
     } else if split_rows {
         0
     } else {
@@ -754,20 +801,40 @@ pub(crate) fn voxel_ceiling(
 /// Refuses at admission a pass with a lane past the learned position table
 /// its class reads (`poem_ir::LaneClass::positions`), whose rows past it a
 /// device reads as the table's first. A lane stating no positions runs on
-/// from the rows it is known to hold (`held`).
+/// from the rows it is known to hold (`held`). A class reading its table at
+/// its positions less a row input of the guest's
+/// (`poem_ir::LaneClass::positions_less`) holds that many past the lane's
+/// value of it (`staged`, its first row's as the host stages it).
 pub(crate) fn admit_pass_positions(
     req: &crate::engine::FireRequest,
     classes: &poem_ir::LaneClasses,
     held: impl Fn(usize) -> u32,
+    staged: impl Fn(usize, u32) -> Option<u32>,
 ) -> Result<(), String> {
     for (at, lane) in req.lanes.iter().enumerate() {
-        let Some(rows) = classes.of(lane.word).and_then(|class| class.positions) else {
+        let Some(class) = classes.of(lane.word) else {
             continue;
         };
-        let end = match lane.positions.iter().max() {
+        let Some(rows) = class.positions else {
+            continue;
+        };
+        let mut end = match lane.positions.iter().max() {
             Some(&last) => u64::from(last) + 1,
             None => u64::from(held(at)) + lane.tokens.len() as u64,
         };
+        if let Some(input) = class.positions_less {
+            let Some(less) = staged(at, input) else {
+                return Err(crate::planner::lead_code(
+                    crate::planner::CONTEXT_EXCEEDED,
+                    format!(
+                        "pipeline: lane {at} reads its position table at its positions less its \
+                         input #{input}, whose rows the host does not hold here; feed that \
+                         input's rows from the host"
+                    ),
+                ));
+            };
+            end = end.saturating_sub(u64::from(less));
+        }
         if end > u64::from(rows) {
             return Err(crate::planner::lead_code(
                 crate::planner::CONTEXT_EXCEEDED,
@@ -1144,17 +1211,17 @@ pub async fn submit_pass_stamped<C: FireContext>(
             && crate::model::model().picture_ceilings()
             && !spec.as_ref().is_some_and(|spec| spec.picture_ceilings)
         {
-            return Ok(Err(
-                "pipeline: this model's pictures read their own rows ahead (`attn.paged`'s \
-                 `ceiling`), which this engine's attention does not; it serves the model's \
-                 text alone"
-                    .to_owned(),
-            ));
+            return Ok(Err(pictures_refused()));
         }
         stamp_lane_words(&mut req, &switched, &lanes_of, fire_wide_mask, None);
         let served = crate::model::model();
         let classes = served.classes();
-        if let Err(refusal) = admit_pass_positions(&req, classes, |at| req.lanes[at].kv.held) {
+        if let Err(refusal) = admit_pass_positions(
+            &req,
+            classes,
+            |at| req.lanes[at].kv.held,
+            |at, input| staged_row_value(&cells, &req.lanes[at].inputs, input),
+        ) {
             return Ok(Err(refusal));
         }
         if let Err(refusal) = admit_pass_voxels(&req, classes) {
@@ -1242,6 +1309,16 @@ pub async fn submit_pass_stamped<C: FireContext>(
             &groups,
             &landings,
         );
+        if !rs_ws_ids.is_empty() && stores.rs.lock().unwrap().folds_as_run() {
+            let rows: Vec<usize> = req.lanes.iter().map(|lane| lane.tokens.len()).collect();
+            if let Some(why) = holds_back(
+                &fold,
+                groups.iter().map(|(_, group)| group.as_slice()),
+                &rows,
+            ) {
+                return Ok(Err(format!("pipeline: {why}")));
+            }
+        }
         let window_state = crate::model::model().rs_caps().window_state;
         let window_only = window_only(&stores, window_state);
         // A long host pass runs as several fires; all but the last run the
@@ -2240,10 +2317,14 @@ pub async fn submit_pass_stamped<C: FireContext>(
             if let Some(reservation) = &ticket_reservation {
                 reservation.apply_to(&mut req);
             }
+            let reads = match last {
+                true => host_reads(&cells, &accesses),
+                false => Vec::new(),
+            };
             // A run-ahead fire's rows on a set with a recurrent state or
             // windows wait for the program to take what it publishes.
-            let run_ahead_reads = (last && decode_envelope.is_some() && lags && !final_rows)
-                .then(|| host_reads(&cells, &accesses));
+            let run_ahead_reads =
+                (last && decode_envelope.is_some() && lags && !final_rows).then(|| reads.clone());
 
             let scheduler_clock = crate::scheduler::probe::ProbeClock::start();
             let submit_error =
@@ -2336,6 +2417,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     engine,
                     fwd_rep,
                     cells: cells.clone(),
+                    reads,
                     failure: pipeline_failure.clone(),
                     retired: None,
                     lane: Some(quorum_pipeline_id),
@@ -2737,4 +2819,56 @@ pub(super) async fn pipeline_close_inner<C: FireContext>(
 
 pub async fn pipeline_close<C: FireContext>(ctx: &mut C, this: Resource<Pipeline>) -> Anyhow<()> {
     pipeline_close_inner(ctx, &this).await
+}
+
+/// The first row of guest input `input` among a lane's `feeds`, as the host
+/// holds it in one of `cells` (put, set, or seeded where nothing writes it
+/// after); `None` where the host holds none of it.
+pub(crate) fn staged_row_value(
+    cells: &crate::pipeline::channel::BoundCells,
+    feeds: &[::engine::fire::InputFeed],
+    input: u32,
+) -> Option<u32> {
+    let feed = feeds.iter().find(|feed| feed.id == input)?;
+    let cell = cells
+        .iter()
+        .find(|cell| cell.lock().unwrap().global_id == feed.channel)?;
+    // (put by the host, set over it, or seeded where it was made)
+    let bytes = crate::pipeline::channel::staged_put_bytes(cell).or_else(|| {
+        let cell = cell.lock().unwrap();
+        cell.front_override().or_else(|| cell.standing_seed())
+    })?;
+    let first: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    u32::try_from(i32::from_le_bytes(first)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    /// On state that folds as it runs a pass folds every row it writes, a
+    /// lane a set; one that would keep a row back is refused.
+    #[test]
+    fn a_pass_that_holds_rows_back_from_state_that_cannot_is_refused() {
+        use super::super::geometry::Fold;
+        let refused = |fold: Fold, lanes: &[&[usize]], rows: &[usize]| {
+            super::holds_back(&fold, lanes.iter().copied(), rows).is_some()
+        };
+        let all = || Fold::Host(vec![u32::MAX]);
+        assert!(!refused(all(), &[&[0], &[1]], &[8, 1]));
+        assert!(!refused(Fold::Host(vec![8]), &[&[0]], &[8]));
+        assert!(refused(Fold::Host(vec![4]), &[&[0]], &[8]));
+        assert!(refused(Fold::Device, &[&[0]], &[1]));
+        assert!(refused(all(), &[&[0, 1]], &[1, 1]));
+    }
+
+    /// A pass carrying a picture this engine's attention cannot read ahead is
+    /// refused as the request's own to change, led by its code
+    /// ([`::engine::REQUEST_REFUSED`]): a client is told the sentence with a
+    /// 400, not that the server failed.
+    #[test]
+    fn a_picture_this_engine_cannot_read_ahead_is_the_request_s_own_refusal() {
+        let refused = super::pictures_refused();
+        let code = format!("[{}] ", ::engine::REQUEST_REFUSED);
+        assert!(refused.starts_with(&code), "{refused}");
+        assert!(refused.ends_with(super::PICTURES_READ_AHEAD), "{refused}");
+    }
 }

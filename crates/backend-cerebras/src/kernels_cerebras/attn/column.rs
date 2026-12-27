@@ -189,6 +189,17 @@ impl UnitKernel for Attention {
             }) => {
                 appended.push((*cache, r.cols(*k), r.cols(*v)));
             }
+            Operation::Attn(Attn::Paged { floor, ceiling, .. })
+                if floor.is_some() || ceiling.is_some() =>
+            {
+                return Err(refuse(
+                    at,
+                    "attn.paged bounding its rows' keys by a floor or a ceiling (an \
+                     encoder-decoder's memory read from its kv, a picture's end): a column reads \
+                     a window either side of a row"
+                        .to_string(),
+                ));
+            }
             Operation::Attn(Attn::Paged {
                 q,
                 cache,

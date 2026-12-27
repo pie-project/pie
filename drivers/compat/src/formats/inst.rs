@@ -7,6 +7,7 @@ pub mod ids;
 pub mod system;
 
 use crate::args::Args;
+use crate::vision::Vision;
 use crate::{ChatRequest, Effort, Message, ResponseFormat, Role, ToolCall, ToolChoice};
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
@@ -83,6 +84,8 @@ pub struct Variant {
     /// The release's template describes tools. A format that has none
     /// cannot.
     pub tools: bool,
+    /// How the release reads a picture, where it reads any.
+    pub vision: Option<Vision>,
 }
 
 /// Messages of one role in a row, which the templates read as one.
@@ -110,9 +113,13 @@ const FORMATS: &[Named] = &[
     }),
     ("mistral_small_3p1", || Variant {
         default_system: system::MISTRAL_SMALL_3P1.into(),
+        vision: Some(Vision::pixtral()),
         ..Variant::of(Format::V7)
     }),
-    ("v15", || Variant::of(Format::V15)),
+    ("v15", || Variant {
+        vision: Some(Vision::pixtral()),
+        ..Variant::of(Format::V15)
+    }),
 ];
 
 /// The reasoning effort the V15 releases take where a request states none.
@@ -124,6 +131,7 @@ impl Variant {
             format,
             default_system: String::new(),
             tools: format.calls_tools(),
+            vision: None,
         }
     }
 

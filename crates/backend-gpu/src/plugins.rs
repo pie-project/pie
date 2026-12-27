@@ -566,11 +566,13 @@ impl LoadedGpuPacks {
                 return Ok(None);
             };
             // Enforce storage buffer (accounting for WGPU `.s1` one-segment pool builds)
-            // and workgroup memory caps on every pass before firing.
+            // and workgroup memory caps on every pass before firing, and the
+            // workgroups one axis launches (a picture's rows may pass them).
             for op in &plan.passes {
                 if let poem_ir::PassOp::Launch(pass) = op
                     && (count_storage_buffers_for(pass, one_segment) > self.max_storage_buffers
-                        || pass.shared_mem_bytes > self.max_workgroup_mem)
+                        || pass.shared_mem_bytes > self.max_workgroup_mem
+                        || pass.grid.iter().any(|&groups| groups > crate::run::GROUPS_AN_AXIS))
                 {
                     return Ok(None);
                 }
@@ -594,6 +596,18 @@ impl LoadedGpuPacks {
                 .filter(|&r| r >= 1 && r <= most_rows)
                 .collect();
             probes.push(bucket_rows);
+            // A voxel op's rows are its clips', past any token rung: where
+            // its plan launches a group a row, the kernels it falls to.
+            let voxels = call.ins.iter().chain(&call.outs).flatten().any(|vid| {
+                matches!(
+                    run.values().get(vid.0 as usize).map(|decl| &decl.ty),
+                    Some(poem_ir::Ty::Tensor { shape, .. })
+                        if shape.first().is_some_and(|dim| dim.axis() == Some(poem_ir::RowAxis::Voxels))
+                )
+            });
+            if voxels {
+                probes.push(crate::run::GROUPS_AN_AXIS + 1);
+            }
             probes.sort_unstable();
             probes.dedup();
 
@@ -1719,6 +1733,312 @@ mod tests {
         }
     }
 
+    /// The entries no made-up call of
+    /// [`every_vulkan_and_wgpu_poem_spec_matches_and_verifies_slang_abi`]
+    /// reaches, by target: each is named here, never passed over in silence.
+    #[cfg(not(target_arch = "wasm32"))]
+    const UNREACHED: &[(&str, &str)] = &[
+        // Vulkan binds overlapping views, so its append never leaves the values
+        // a slot of their own: the module is wgpu's alone.
+        ("vulkan", "attn_kv_append_shared_bf16"),
+    ];
+
+    /// The names and words a kernel's `configure` asks its call about, read
+    /// off its source: the slots it reads, the attributes and tunings, and
+    /// the strings it compares with.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Asked {
+        slots: Vec<String>,
+        attrs: Vec<String>,
+        tunings: Vec<String>,
+        words: Vec<String>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Asked {
+        fn of(spec: &poem_ir::PoemConfigureSpec) -> Asked {
+            let source = &spec.manifest_source;
+            let body_of = |name: &str| {
+                let (_, body) = source.split_once(format!("def {name}(").as_str())?;
+                let end = body
+                    .find("\nkernel(")
+                    .into_iter()
+                    .chain(body.find("\ndef "));
+                Some(&body[..end.min().unwrap_or(body.len())])
+            };
+            let mut body = String::new();
+            for variant in &spec.variants {
+                let own = body_of(&variant.configure_fn).unwrap_or_default();
+                body += own;
+                // (a helper it hands its call to)
+                for called in own.split("(call,").filter_map(|before| {
+                    before
+                        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                        .next()
+                }) {
+                    body += body_of(called).unwrap_or_default();
+                }
+            }
+            let after = |leads: &[&str]| {
+                let mut names: Vec<String> = (leads.iter())
+                    .flat_map(|lead| body.split(lead).skip(1))
+                    .filter_map(|rest| Some(rest.split('"').next()?.to_string()))
+                    .collect();
+                names.sort();
+                names.dedup();
+                names
+            };
+            Asked {
+                slots: after(&[
+                    "call.dtype(\"",
+                    "call.has(\"",
+                    "call.rows(\"",
+                    "call.cols(\"",
+                ]),
+                attrs: after(&["call.attr(\""]),
+                tunings: after(&["call.tuning(\""]),
+                words: after(&["== \"", "in [\"", "in (\""]),
+            }
+        }
+    }
+
+    /// Calls around `base`: one thing `asked` of it changed at a time (a
+    /// slot's element, width or rows, or whether it is there; an attribute's
+    /// or a tuning's value; the rows), every slot at one element, and two
+    /// things at a time but for sizes, since a kind of call asks inputs and
+    /// elements of its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spread(
+        base: &poem::star::pattern::CallSnapshot,
+        asked: &Asked,
+    ) -> Vec<poem::star::pattern::CallSnapshot> {
+        use poem::star::pattern::CallSnapshot;
+        use poem_ir::{BoundAttr, Dtype};
+        type Edit = Box<dyn Fn(&mut CallSnapshot)>;
+        let lands = |slot: &str, dtype: Dtype| -> Edit {
+            let slot = slot.to_string();
+            Box::new(move |call| {
+                call.dtypes.insert(slot.clone(), dtype);
+                call.rows.entry(slot.clone()).or_insert(16);
+                call.cols.entry(slot.clone()).or_insert(64);
+            })
+        };
+        let (mut kinds, mut sizes): (Vec<Edit>, Vec<Edit>) = (Vec::new(), Vec::new());
+        // Each thing asked, as the run of `kinds` that change it.
+        let mut alike: Vec<std::ops::Range<usize>> = Vec::new();
+        for slot in &asked.slots {
+            let of = kinds.len();
+            for dtype in [Dtype::Bf16, Dtype::F32, Dtype::I32] {
+                kinds.push(lands(slot, dtype));
+            }
+            let gone = slot.clone();
+            kinds.push(Box::new(move |call| {
+                call.dtypes.remove(&gone);
+                call.rows.remove(&gone);
+                call.cols.remove(&gone);
+            }));
+            alike.push(of..kinds.len());
+            for n in [1, 4, 32, 64, 128, 256] {
+                let (rows, cols) = (slot.clone(), slot.clone());
+                sizes.push(Box::new(move |call| {
+                    call.rows.insert(rows.clone(), n);
+                }));
+                sizes.push(Box::new(move |call| {
+                    call.cols.insert(cols.clone(), n);
+                }));
+            }
+        }
+        for dtype in [Dtype::Bf16, Dtype::F32] {
+            let all: Vec<Edit> = asked.slots.iter().map(|slot| lands(slot, dtype)).collect();
+            kinds.push(Box::new(move |call| all.iter().for_each(|edit| edit(call))));
+        }
+        // (a value of the kind the kernel's own call states it at, any where
+        // it states none)
+        let values = |stated: Option<&BoundAttr>| -> Vec<BoundAttr> {
+            let numbers = [0u32, 1, 2, 4, 64].map(BoundAttr::U32);
+            let flags = [true, false].map(BoundAttr::Bool);
+            let words = asked.words.iter().cloned().map(BoundAttr::Str);
+            (numbers
+                .into_iter()
+                .chain(flags)
+                .chain([BoundAttr::F32(0.5)]))
+            .chain(words)
+            .filter(|value| {
+                stated.is_none_or(|stated| {
+                    std::mem::discriminant(stated) == std::mem::discriminant(value)
+                })
+            })
+            .collect()
+        };
+        for name in &asked.attrs {
+            let of = kinds.len();
+            for value in values(base.attrs.get(name)) {
+                let name = name.clone();
+                kinds.push(Box::new(move |call| {
+                    call.attrs.insert(name.clone(), value.clone());
+                }));
+            }
+            alike.push(of..kinds.len());
+        }
+        for name in &asked.tunings {
+            let of = kinds.len();
+            for value in values(base.tuning.get(name)) {
+                if matches!(value, BoundAttr::Str(_)) {
+                    continue;
+                }
+                let name = name.clone();
+                kinds.push(Box::new(move |call| {
+                    call.tuning.insert(name.clone(), value.clone());
+                }));
+            }
+            alike.push(of..kinds.len());
+        }
+        for rows in [1, 4095, 100_000] {
+            sizes.push(Box::new(move |call| call.bucket_rows = rows));
+        }
+        let with = |edits: &[&Edit]| {
+            let mut call = base.clone();
+            edits.iter().for_each(|edit| edit(&mut call));
+            call
+        };
+        let mut calls: Vec<CallSnapshot> = Vec::new();
+        calls.extend(sizes.iter().chain(&kinds).map(|edit| with(&[edit])));
+        for (at, first) in alike.iter().enumerate() {
+            for second in &alike[at + 1..] {
+                for one in &kinds[first.clone()] {
+                    calls.extend(kinds[second.clone()].iter().map(|two| with(&[one, two])));
+                }
+            }
+        }
+        calls
+    }
+
+    /// The calls of `symbol` that reach the entries [`spread`] does not, each
+    /// asking more than two things of a call at once: `(slots, attributes,
+    /// tunings)` laid over the kernel's own call.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn made_up(
+        symbol: &str,
+        base: &poem::star::pattern::CallSnapshot,
+    ) -> Vec<poem::star::pattern::CallSnapshot> {
+        use poem_ir::BoundAttr::{self, Bool, F32, Str, U32};
+        use poem_ir::Dtype::{self, Bf16, F32 as Float, I32};
+        type Slots<'a> = &'a [(&'a str, Dtype, u32, u32)];
+        type Values<'a> = &'a [(&'a str, BoundAttr)];
+        let call = |slots: Slots<'_>, attrs: Values<'_>, tunings: Values<'_>| {
+            let mut call = base.clone();
+            for &(slot, dtype, rows, cols) in slots {
+                call.dtypes.insert(slot.into(), dtype);
+                call.rows.insert(slot.into(), rows);
+                call.cols.insert(slot.into(), cols);
+            }
+            let named = |(name, value): &(&str, BoundAttr)| (name.to_string(), value.clone());
+            call.attrs.extend(attrs.iter().map(named));
+            call.tuning.extend(tunings.iter().map(named));
+            call
+        };
+        let matmul = |m: u32, n: u32, dtype: Dtype, tunings: Values<'_>| {
+            let slots = [
+                ("act", dtype, m, 256),
+                ("w", dtype, n, 256),
+                ("y", dtype, m, n),
+            ];
+            call(&slots, &[], tunings)
+        };
+        match symbol {
+            "conv.conv3d" => [33, 64]
+                .map(|out| {
+                    let slots = [
+                        ("w", Bf16, out, 16),
+                        ("bias", Float, 1, out),
+                        ("y", Bf16, 16, out),
+                    ];
+                    call(&slots, &[], &[])
+                })
+                .into(),
+            "elemwise.rope" => {
+                let kinds = ["interleaved", "blocked", "split", "sections"];
+                let at = [("s0", U32(16)), ("s1", U32(8)), ("s2", U32(8))];
+                (kinds.into_iter())
+                    .map(|kind| {
+                        let mut attrs = at.to_vec();
+                        attrs.push(("mode", Str(format!("mrope_{kind}"))));
+                        call(&[("positions", I32, 16, 3)], &attrs, &[])
+                    })
+                    .collect()
+            }
+            "fused.clamp" | "fused.clamp_learned" => {
+                let mut bound = call(&[("lo", Bf16, 1, 1), ("hi", Bf16, 1, 1)], &[], &[]);
+                bound.attrs.remove("lo");
+                bound.attrs.remove("hi");
+                vec![bound]
+            }
+            "gather.embed" => vec![call(
+                &[
+                    ("ids", I32, 16, 2),
+                    ("weights", Float, 16, 2),
+                    ("table", Bf16, 64, 128),
+                    ("y", Bf16, 16, 128),
+                ],
+                &[("mode", U32(1)), ("vocab", U32(64))],
+                &[],
+            )],
+            "gather.split_cols" => {
+                let slots = [
+                    ("x", Bf16, 16, 128),
+                    ("o0", Bf16, 16, 64),
+                    ("o1", Bf16, 16, 64),
+                ];
+                let mut two = call(&slots, &[], &[]);
+                two.dtypes.remove("o2");
+                two.rows.remove("o2");
+                two.cols.remove("o2");
+                vec![two]
+            }
+            "gather.split_heads" => {
+                let slots = [
+                    ("x", Bf16, 16, 2 * 96),
+                    ("left", Bf16, 16, 2 * 64),
+                    ("right", Bf16, 16, 2 * 32),
+                ];
+                let attrs = [("left_dim", U32(64)), ("right_dim", U32(32))];
+                let mut attrs = attrs.to_vec();
+                attrs.push(("heads", U32(2)));
+                vec![call(&slots, &attrs, &[])]
+            }
+            "linear.matmul" => vec![
+                matmul(8, 128, Bf16, &[]),
+                matmul(64, 32, Bf16, &[]),
+                matmul(64, 48, Bf16, &[]),
+                matmul(64, 128, Bf16, &[("has_coopmat", Bool(true))]),
+                matmul(16, 8, Float, &[]),
+            ],
+            "linear.moe_route" => vec![call(
+                &[("ids", I32, 16, 1), ("table", I32, 64, 8)],
+                &[
+                    ("score_kind", Str("hash".into())),
+                    ("vocab", U32(64)),
+                    ("scaling", F32(1.0)),
+                ],
+                &[],
+            )],
+            "ssm.gated_delta" => vec![call(
+                &[],
+                &[
+                    ("chunked", Bool(true)),
+                    ("lanes", U32(1)),
+                    ("k_dim", U32(64)),
+                ],
+                &[],
+            )],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Every kernel the two catalogs hold lays launches whose buffers, scalar
+    /// bytes and threads are its module's, over a call of its own and a
+    /// spread around it ([`spread`], [`made_up`]); and every entry a catalog names is
+    /// launched by one of them, or stands in [`UNREACHED`].
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn every_vulkan_and_wgpu_poem_spec_matches_and_verifies_slang_abi() {
@@ -1771,6 +2091,22 @@ mod tests {
                 }
             }
             (storage, scalar_bytes)
+        }
+
+        fn slang_sources(root: &Path) -> Vec<String> {
+            let mut dirs = vec![root.to_path_buf()];
+            let mut sources = Vec::new();
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "slang") {
+                        sources.push(std::fs::read_to_string(path).expect("a kernel's source"));
+                    }
+                }
+            }
+            sources
         }
 
         fn slang_defines_for_entry(
@@ -2287,6 +2623,8 @@ mod tests {
                         .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
                     c.attrs.insert("experts".into(), BoundAttr::U32(64));
                     c.attrs.insert("top_k".into(), BoundAttr::U32(4));
+                    c.attrs.insert("groups".into(), BoundAttr::U32(0));
+                    c.attrs.insert("sinks".into(), BoundAttr::U32(0));
                 }
                 "fused.lora_shrink_expand" => {
                     set_slot(&mut c, "x", Dtype::Bf16, 8, 256);
@@ -2416,6 +2754,7 @@ mod tests {
         type ReflKey = (String, String, String, u8);
         type ReflVal = (usize, usize, [u32; 3]);
         let mut refl_cache: HashMap<ReflKey, ReflVal> = HashMap::new();
+        let mut faults: Vec<String> = Vec::new();
         let tmp_dir = std::env::temp_dir().join(format!("pie-gpu-abi-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
 
@@ -2436,49 +2775,100 @@ mod tests {
                 "[{target}] expected >= 79 specs, got {}",
                 packs.specs.len()
             );
+            // The entries the catalog's files name.
+            let mut text = String::new();
+            for family in std::fs::read_dir(kernels_root.join(target)).expect("the catalog") {
+                let dir = family.expect("a family").path();
+                for file in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    if file.path().extension().is_some_and(|ext| ext == "poem") {
+                        text += &std::fs::read_to_string(file.path()).expect("a catalog file");
+                    }
+                }
+            }
+            let quoted: Vec<&str> = (text.lines())
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .flat_map(|line| line.split('"').skip(1).step_by(2))
+                .collect();
+            // (an entry's module for this target, as the catalog's own
+            // sources instantiate it)
+            let sources = slang_sources(&kernels_root.join(target));
+            let keyed = |entry: &str, tier: u8| {
+                (sources.iter())
+                    .any(|src| slang_defines_for_entry(src, entry, target, tier).is_some())
+            };
+            let excused = |entry: &str| UNREACHED.contains(&(target, entry));
+            let mut named: Vec<&str> = (quoted.iter().copied())
+                .filter(|entry| {
+                    let line = format!("// pie:instantiate {entry} ");
+                    sources.iter().any(|src| src.contains(&line))
+                })
+                .collect();
+            named.sort_unstable();
+            named.dedup();
+            let mut launched: std::collections::BTreeSet<String> = Default::default();
             for spec in &packs.specs {
                 let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
                     continue;
                 };
-                let call = make_snapshot(&spec.symbol);
-                let plan = eval_configure_variants(cfg, &call, &dev)
+                let base = make_snapshot(&spec.symbol);
+                let own = eval_configure_variants(cfg, &base, &dev)
                     .unwrap_or_else(|e| panic!("[{target}] `{}` errored: {e}", spec.symbol))
                     .unwrap_or_else(|| panic!("[{target}] `{}` declined", spec.symbol));
-                assert!(!plan.passes.is_empty());
-                for op in &plan.passes {
-                    let PassOp::Launch(pass) = op else { continue };
-                    if target == "wgpu" {
+                assert!(!own.passes.is_empty());
+                // (a call no trace makes may err or be declined: neither
+                // launches)
+                let mut calls = made_up(&spec.symbol, &base);
+                calls.extend(spread(&base, &Asked::of(cfg)));
+                let plans = std::iter::once(own).chain(
+                    (calls.iter())
+                        .filter_map(|call| eval_configure_variants(cfg, call, &dev).ok()?),
+                );
+                let mut seen: std::collections::HashSet<(String, usize, usize, [u32; 3])> =
+                    Default::default();
+                for plan in plans {
+                    for op in &plan.passes {
+                        let PassOp::Launch(pass) = op else { continue };
+                        if excused(&pass.entry) && !keyed(&pass.entry, pass.tier) {
+                            continue;
+                        }
+                        launched.insert(pass.entry.clone());
+                        let (buffers, scalars) = pass_gpu_abi(pass);
+                        if !seen.insert((pass.entry.clone(), buffers, scalars, pass.block)) {
+                            continue;
+                        }
+                        if target == "wgpu" {
+                            assert!(
+                                count_storage_buffers_for(pass, true)
+                                    <= WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS,
+                                "[wgpu] `{}` entry `{}` exceeded 8 storage buffers in .s1 mode",
+                                spec.symbol,
+                                pass.entry
+                            );
+                            assert!(pass.shared_mem_bytes <= 16384);
+                        }
+                        let fire = launch_pass_to_gpu_fire(pass);
                         assert!(
-                            count_storage_buffers_for(pass, true)
-                                <= WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS,
-                            "[wgpu] `{}` entry `{}` exceeded 8 storage buffers in .s1 mode",
+                            crate::kernels_slang::sources::key(fire.entrypoint, fire.tier)
+                                .is_some(),
+                            "[{target}] `{}` missing compiled key `{}` ({:?})",
                             spec.symbol,
-                            pass.entry
+                            fire.entrypoint,
+                            fire.tier
                         );
-                        assert!(pass.shared_mem_bytes <= 16384);
-                    }
-                    let fire = launch_pass_to_gpu_fire(pass);
-                    assert!(
-                        crate::kernels_slang::sources::key(fire.entrypoint, fire.tier).is_some(),
-                        "[{target}] `{}` missing compiled key `{}` ({:?})",
-                        spec.symbol,
-                        fire.entrypoint,
-                        fire.tier
-                    );
-                    if let Some(ref sc) = slangc {
-                        let slang_root = kernels_root.join(target);
-                        let rel = pass
-                            .source
-                            .strip_prefix("vulkan/")
-                            .or_else(|| pass.source.strip_prefix("wgpu/"))
-                            .unwrap_or(pass.source.as_str());
-                        let key = (
-                            target.to_owned(),
-                            rel.to_owned(),
-                            pass.entry.clone(),
-                            pass.tier,
-                        );
-                        let (exp_storage, exp_params, exp_threads) =
+                        if let Some(ref sc) = slangc {
+                            let slang_root = kernels_root.join(target);
+                            let rel = pass
+                                .source
+                                .strip_prefix("vulkan/")
+                                .or_else(|| pass.source.strip_prefix("wgpu/"))
+                                .unwrap_or(pass.source.as_str());
+                            let key = (
+                                target.to_owned(),
+                                rel.to_owned(),
+                                pass.entry.clone(),
+                                pass.tier,
+                            );
+                            let (exp_storage, exp_params, exp_threads) =
                             *refl_cache.entry(key).or_insert_with(|| {
                                 let slang_file = slang_root.join(rel);
                                 let src = std::fs::read_to_string(&slang_file)
@@ -2525,26 +2915,53 @@ mod tests {
                                 let json = std::fs::read_to_string(&refl_json).expect("read refl");
                                 parse_refl(&json)
                             });
-                        let (got_storage, got_params) = pass_gpu_abi(pass);
-                        assert_eq!(
-                            got_storage, exp_storage,
-                            "[{target}] `{}` entry `{}` storage_bindings mismatch (poem={got_storage}, slang={exp_storage})",
-                            spec.symbol, pass.entry
-                        );
-                        assert_eq!(
-                            got_params, exp_params,
-                            "[{target}] `{}` entry `{}` params_bytes mismatch (poem={got_params}, slang={exp_params})",
-                            spec.symbol, pass.entry
-                        );
-                        assert_eq!(
-                            pass.block, exp_threads,
-                            "[{target}] `{}` entry `{}` threads mismatch (poem={:?}, slang={:?})",
-                            spec.symbol, pass.entry, pass.block, exp_threads
-                        );
+                            let at = format!("[{target}] `{}` entry `{}`", spec.symbol, pass.entry);
+                            // (a slot the launch leaves open may be one its
+                            // module does not bind)
+                            let open = (pass.args.iter())
+                                .filter(|arg| matches!(arg, LaunchArg::NullPtr))
+                                .count();
+                            if !(buffers - open..=buffers).contains(&exp_storage) {
+                                faults.push(format!(
+                                    "{at} binds {buffers} buffers, its module {exp_storage}"
+                                ));
+                            }
+                            if scalars != exp_params {
+                                faults.push(format!(
+                                    "{at} passes {scalars} bytes of scalars, its module declares \
+                                 {exp_params}"
+                                ));
+                            }
+                            if pass.block != exp_threads {
+                                faults.push(format!(
+                                    "{at} states threads {:?}, its module {exp_threads:?}",
+                                    pass.block
+                                ));
+                            }
+                        }
                     }
+                }
+            }
+            for entry in named {
+                match (launched.contains(entry), excused(entry)) {
+                    (false, false) => faults.push(format!(
+                        "[{target}] no call here launches `{entry}`, which the catalog names"
+                    )),
+                    (true, true) => faults.push(format!(
+                        "[{target}] `{entry}` is launched, and need not stand in `UNREACHED`"
+                    )),
+                    _ => {}
                 }
             }
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        faults.sort();
+        faults.dedup();
+        assert!(
+            faults.is_empty(),
+            "{} faults:\n{}",
+            faults.len(),
+            faults.join("\n")
+        );
     }
 }
