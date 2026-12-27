@@ -1874,7 +1874,8 @@ impl PreparedLoad<'_> {
             .map(|&(tokens, chunks)| (tokens, chunks.saturating_add(own_chunks)))
             .collect();
         let span = act.last().map_or(0, |&(_, chunks)| chunks);
-        let fire_bytes = u64::from(span) * rows.chunk_bytes + ane_fire;
+        let span_bytes = u64::from(span) * rows.chunk_bytes;
+        let fire_bytes = span_bytes + ane_fire;
         let accounting = |pool: u64| {
             crate::store::accounting::Accounting::of(
                 working_set,
@@ -2002,8 +2003,8 @@ impl PreparedLoad<'_> {
         // offers, the one the ruling picks by the estimate from the device's
         // rates, over the live range kv and activation share at load. A
         // rung whose span passes what one buffer binds is no rung of this
-        // device: the span lies in the pool's last buffer. Picked narrower
-        // than asked, the axes are compiled again at it and the load laid
+        // device: the span lies in the pool's last buffer. With fewer tokens
+        // or lanes than asked, the axes are compiled again and the load laid
         // again under them (the rung's own carve, scratch and staged rows),
         // the weights kept: they do not depend on the fire's size.
         // What the rungs weigh, the load's own top still to choose: under
@@ -2079,9 +2080,7 @@ impl PreparedLoad<'_> {
         let unweighed = boot.measure == engine::rates::Measuring::Skip
             && !chip.rates().complete(&crate::rates::KEYS);
         let mut picked = ruled;
-        if let Some((counts, rungs, live, _)) = weighed.as_ref().filter(|_| boot.top == Top::Ruled)
-        {
-            let (live, rungs) = (*live, rungs.clone());
+        if let Some((counts, rungs, _, _)) = weighed.as_ref().filter(|_| boot.top == Top::Ruled) {
             let pick = if unweighed {
                 let lanes = budgets.tokens.max_lanes.max(1);
                 let feasible = || rungs.iter().filter(|r| r.infeasible.is_none());
@@ -2109,10 +2108,10 @@ impl PreparedLoad<'_> {
                     why: engine::load::TopWhy::OnlyFeasible,
                 }
             } else if boot.voxels.is_some() {
-                crate::top::widest(&rungs, u64::from(part_chunks) * rows.chunk_bytes)?
+                crate::top::widest(rungs, u64::from(part_chunks) * rows.chunk_bytes)?
             } else {
                 crate::top::choose(
-                    &rungs,
+                    rungs,
                     live,
                     boot.context,
                     &chip.tuned().rates,
@@ -2121,7 +2120,7 @@ impl PreparedLoad<'_> {
                 )?
             };
             let pick =
-                engine::load::holding_top(&rungs, pick, &boot.trace.facts).map_err(|why| {
+                engine::load::holding_top(rungs, pick, &boot.trace.facts).map_err(|why| {
                     Fault::Device {
                         call: "the fire top",
                         why,
@@ -2164,11 +2163,10 @@ impl PreparedLoad<'_> {
             }
         }
         if let Some(pick) = picked {
-            let span = fire_bytes - ane_fire;
             tracing::info!(
                 "{}: {}",
                 device.name(),
-                engine::load::line_of(&pick, pick.tokens, span, live, chip.tuned())
+                engine::load::line_of(&pick, pick.tokens, span_bytes, live, chip.tuned())
             );
         }
         let room = |tables_chunks: u32| PoolRoom {
