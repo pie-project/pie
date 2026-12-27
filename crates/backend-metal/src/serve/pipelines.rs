@@ -69,8 +69,8 @@ impl Shell {
     /// budgets, the paging, the step set the walk fires, what routes among
     /// the kernels ([`routing`]), the compiled plan (its regions and copies
     /// are priced by the device's measured rates, which no decision states),
-    /// weight placement and caches, and whether the load splits work with the
-    /// Neural Engine or checks for NaN. A later boot with the same key builds
+    /// weight caches, and whether the load splits work with the Neural Engine
+    /// or checks for NaN. A later boot with the same key builds
     /// the same keys; any change and it walks again.
     #[must_use]
     pub fn pipeline_cache_key(&self, steps: &engine::StepShapes) -> String {
@@ -98,12 +98,6 @@ impl Shell {
             .unwrap_or_default();
         let trace = fnv(format!("{:?}", self.trace).as_bytes());
         let paging = self.paging();
-        let weights: Vec<_> = self
-            .weights
-            .lines()
-            .into_iter()
-            .map(|(owner, _)| owner)
-            .collect();
         let mut tables = Vec::new();
         for cache in self.pools.weight_caches() {
             let planes: Vec<_> = cache
@@ -115,7 +109,7 @@ impl Shell {
             tables.push((cache.shape.id, cache.shape.kind, cache.ringed(), planes));
         }
         let shape = format!(
-            "{:?}|{:?}|{}:{}:{}|{steps:?}|{}|{:016x}|{weights:?}|{tables:?}|ane {} nan {}",
+            "{:?}|{:?}|{}:{}:{}|{steps:?}|{}|{:016x}|{tables:?}|ane {} nan {}",
             self.arena.rung_tokens(),
             self.budgets.tokens,
             paging.page_size,
