@@ -25,10 +25,10 @@ pub const STOPS: [&str; 2] = ["<|eot|>", "<|end_of_text|>"];
 
 pub const BOS: &str = "<|begin_of_text|>";
 
-const START: &str = "<|start|>";
-const MESSAGE: &str = "<|message|>";
+pub const START: &str = "<|start|>";
+pub const MESSAGE: &str = "<|message|>";
 const EOT: &str = "<|eot|>";
-const EOM: &str = "<|eom|>";
+pub const EOM: &str = "<|eom|>";
 
 /// How a call is spelled in a message to its tool.
 pub const SHAPE: Shape = Shape {

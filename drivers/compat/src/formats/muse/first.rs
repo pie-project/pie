@@ -5,7 +5,7 @@
 
 use super::{BOS, EOM, EOT, MESSAGE, START, instructions, tool_name};
 use crate::tools::xml::{arguments, tojson};
-use crate::{ChatRequest, Effort, Message, Part, ResponseFormat, Role};
+use crate::{ChatRequest, Effort, Message, Part, ResponseFormat, Role, ToolCall};
 use inferlet::date::ymd;
 use inferlet::pieces::{Pieces, Span};
 use serde_json::Value;
@@ -28,48 +28,89 @@ to=example_tool_name.example_function_name\n\n\
 
 /// The conversation and the cue, as [`super::write`] writes 1.5's.
 pub fn write(req: &ChatRequest, time: u64, spans: &[Vec<Span>]) -> Result<Pieces, String> {
-    let system = System::of(req)?;
+    if req.effort_none {
+        return Err("this model reasons at a `low`, `medium`, `high` or `xhigh` effort".into());
+    }
+    let system = System::of(&req.tools, req.effort, &req.response_format)?;
     let mut p = Pieces::new();
     p.control(BOS);
     if req.messages.iter().all(|m| m.role != Role::System) {
-        let (year, month, day) = ymd(time);
-        p.control(START).control("system").control(MESSAGE);
-        p.control(&format!(
-            "{SYSTEM}\nCurrent date: {year:04}-{month:02}-{day:02}."
-        ));
-        system.close(&mut p, "");
+        system.message(&mut p, None, time);
     }
     for (at, m) in req.messages.iter().enumerate() {
         let spans = spans.get(at);
+        let next = req.messages.get(at + 1);
         match m.role {
-            Role::System => {
-                let text = instructions(&m.content);
-                p.control(START).control("system").control(MESSAGE);
-                p.data(&text);
-                system.close(&mut p, &text);
-            }
-            Role::User => {
-                p.control(START).control("user").control(MESSAGE);
-                content(&mut p, m, spans);
-                p.control(EOT);
-            }
+            Role::System => system.message(&mut p, Some(&m.content), time),
+            Role::User => user_message(&mut p, |p| content(p, m, spans)),
             Role::Tool => {
                 let name = tool_name(&req.messages, m)?;
-                p.control(START).control("tool ").data(&name);
-                p.control(MESSAGE).control("<tool_output name=\"");
-                p.data(&name).control("\">\n");
-                content(&mut p, m, spans);
-                p.control("\n</tool_output>").control(EOT);
+                result_message(&mut p, &name, |p| content(p, m, spans));
             }
-            Role::Assistant => {
-                let next = req.messages.get(at + 1);
-                assistant(&mut p, m, next.is_some_and(|next| next.role == m.role))?;
-            }
+            Role::Assistant => assistant_parts(
+                &mut p,
+                &m.reasoning,
+                &m.content,
+                &m.tool_calls,
+                false,
+                next.is_some_and(|next| next.role == m.role),
+            )?,
         }
-        p.close();
     }
-    p.control(START).control("assistant");
+    cue(&mut p, true);
     Ok(p)
+}
+
+/// The opening system turn, with the release's default dated by Unix seconds.
+pub fn open(
+    p: &mut Pieces,
+    system: Option<&str>,
+    tools: &[String],
+    time: u64,
+    effort: Option<Effort>,
+) -> Result<(), String> {
+    let meta = System::of(tools, effort, &ResponseFormat::Text)?;
+    meta.message(p.control(BOS), system, time);
+    Ok(())
+}
+
+pub fn user(p: &mut Pieces, text: &str, spans: &[Span]) {
+    user_message(p, |p| {
+        p.data(text);
+        for span in spans {
+            p.span(span.clone());
+        }
+    });
+}
+
+fn user_message(p: &mut Pieces, body: impl FnOnce(&mut Pieces)) {
+    p.control(START).control("user").control(MESSAGE);
+    body(p);
+    p.control(EOT).close();
+}
+
+pub fn results(p: &mut Pieces, results: &[(&str, &str)]) {
+    for (name, text) in results {
+        result_message(p, name, |p| {
+            p.data(text);
+        });
+    }
+}
+
+fn result_message(p: &mut Pieces, name: &str, body: impl FnOnce(&mut Pieces)) {
+    p.control(START).control("tool ").data(name);
+    p.control(MESSAGE).control("<tool_output name=\"");
+    p.data(name).control("\">\n");
+    body(p);
+    p.control("\n</tool_output>").control(EOT).close();
+}
+
+pub fn cue(p: &mut Pieces, _thinking: bool) {
+    p.control(START).control("assistant");
+}
+
+pub fn cue_opens(_thinking: bool) -> bool {
+    false
 }
 
 /// What closes a system message.
@@ -82,17 +123,14 @@ struct System {
 }
 
 impl System {
-    fn of(req: &ChatRequest) -> Result<Self, String> {
-        if req.effort_none {
-            return Err("this model reasons at a `low`, `medium`, `high` or `xhigh` effort".into());
-        }
-        let strength = match req.effort {
+    fn of(tools: &[String], effort: Option<Effort>, fmt: &ResponseFormat) -> Result<Self, String> {
+        let strength = match effort {
             Some(Effort::Low) => "low",
             Some(Effort::Medium) => "medium",
             None | Some(Effort::High) => "high",
             Some(Effort::Xhigh) => "xhigh",
         };
-        let schema = match &req.response_format {
+        let schema = match fmt {
             ResponseFormat::JsonSchema(schema) => serde_json::from_str::<Value>(schema)
                 .ok()
                 .map(|schema| tojson(&schema)),
@@ -100,7 +138,7 @@ impl System {
         };
         let mut spaces: Vec<String> = Vec::new();
         let mut functions = String::new();
-        for tool in &req.tools {
+        for tool in tools {
             let tool: Value = serde_json::from_str(tool).map_err(|e| format!("a tool: {e}"))?;
             if tool["type"] == "namespace" {
                 return Err("this model lists functions, no namespaces of them".into());
@@ -132,14 +170,22 @@ impl System {
         Ok(Self {
             strength,
             schema,
-            tools: (!req.tools.is_empty()).then_some(listed),
+            tools: (!tools.is_empty()).then_some(listed),
             recipients,
         })
     }
 
-    /// After a system message's `text`: the strength where it states none,
-    /// the schema of the answer, the tools and the recipients.
-    fn close(&self, p: &mut Pieces, text: &str) {
+    fn message(&self, p: &mut Pieces, system: Option<&str>, time: u64) {
+        p.control(START).control("system").control(MESSAGE);
+        let text = instructions(system.unwrap_or_default());
+        if system.is_some() {
+            p.data(&text);
+        } else {
+            let (year, month, day) = ymd(time);
+            p.control(&format!(
+                "{SYSTEM}\nCurrent date: {year:04}-{month:02}-{day:02}."
+            ));
+        }
         if !text.to_lowercase().contains("reasoning strength") {
             p.control(&format!("\n\nReasoning strength: {}.", self.strength));
         }
@@ -173,22 +219,29 @@ fn content(p: &mut Pieces, m: &Message, spans: Option<&Vec<Span>>) {
 
 /// An assistant's turn: its reasoning to itself, then its calls, its text
 /// left out beside them, or its answer to the user.
-fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String> {
-    if !m.reasoning.is_empty() {
+pub fn assistant_parts(
+    p: &mut Pieces,
+    thought: &str,
+    answer: &str,
+    calls: &[ToolCall],
+    _current: bool,
+    continues: bool,
+) -> Result<(), String> {
+    if !thought.is_empty() {
         p.control(START)
             .control("assistant to=self")
             .control(MESSAGE);
-        p.data(&m.reasoning).control(EOM);
+        p.data(thought).control(EOM);
     }
-    if m.tool_calls.is_empty() {
+    if calls.is_empty() {
         p.control(START)
             .control("assistant to=user")
             .control(MESSAGE);
-        p.data(&m.content).control(EOT);
+        p.data(answer).control(EOT).close();
         return Ok(());
     }
-    let last = m.tool_calls.len() - 1;
-    for (at, call) in m.tool_calls.iter().enumerate() {
+    let last = calls.len() - 1;
+    for (at, call) in calls.iter().enumerate() {
         p.control(START)
             .control("assistant to=")
             .data(&call.name)
@@ -206,6 +259,7 @@ fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String>
         p.control("</atem:invoke>\n</atem:function_calls>");
         p.control(if at == last && !continues { EOT } else { EOM });
     }
+    p.close();
     Ok(())
 }
 
