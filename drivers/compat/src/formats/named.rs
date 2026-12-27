@@ -26,6 +26,7 @@ pub const NAMES: &[&str] = &[
     "chatml/qwen25_vl",
     "chatml/qwen3",
     "chatml/qwen35",
+    "chatml/qwen35_python",
     "chatml/qwen35_small",
     "chatml/qwen38",
     "chatml/qwen38_max",

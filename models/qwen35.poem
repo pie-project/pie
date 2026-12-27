@@ -904,7 +904,7 @@ SIZES["ornith1p5_397b"] = amended(SIZES["397b_a17b"], family = "Ornith 1.5")
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"3p8_27b": "qwen38", "3p8_max": "qwen38_max", "next_80b_a3b": "qwen3_instruct", "next_80b_a3b_thinking": "qwen3_thinking", "ornith1p5_397b": "ornith15", "d0p8b": "qwen35_small", "d2b": "qwen35_small"}
+FORMATS = {"3p8_27b": "qwen38", "3p8_max": "qwen38_max", "next_80b_a3b": "qwen3_instruct", "next_80b_a3b_thinking": "qwen3_thinking", "ornith1p5_397b": "ornith15", "d0p8b": "qwen35_small", "d2b": "qwen35_small", "d4b": "qwen35_python", "d9b": "qwen35_python", "a3b": "qwen35_python"}
 
 # What each release samples by where a request says nothing
 # (`generation_config.json`), of the sizes whose release says.

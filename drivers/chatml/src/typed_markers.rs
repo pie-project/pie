@@ -25,6 +25,7 @@ const FORMATS: &[&str] = &[
     "qwen3_vl_thinking",
     "qwen3_thinking",
     "qwen35",
+    "qwen35_python",
     "qwen35_small",
     "qwen38",
     "qwen38_max",

@@ -88,6 +88,8 @@ pub struct Variant {
     /// 27B and 35B-A3B, Qwen3.8), not only the current tool loop's.
     pub preserve_thinking: bool,
     pub tools: ToolSyntax,
+    /// XML call scalars written as Python's `str`, with lists and tables as JSON.
+    pub python_scalars: bool,
     /// A thinking request's system turn opens with its reasoning-effort
     /// instruction, and an empty system message writes no turn (Qwen3.8).
     pub reasoning_effort: bool,
@@ -190,6 +192,12 @@ const FORMATS: &[Named] = &[
     }),
     ("qwen35_small", || Variant {
         think_default: false,
+        python_scalars: true,
+        vision: Some(Vision::qwen()),
+        ..qwen35()
+    }),
+    ("qwen35_python", || Variant {
+        python_scalars: true,
         vision: Some(Vision::qwen()),
         ..qwen35()
     }),
@@ -219,6 +227,7 @@ fn qwen35() -> Variant {
     Variant {
         preserve_thinking: false,
         tools: ToolSyntax::Xml,
+        python_scalars: false,
         reasoning_effort: false,
         think_cue: true,
         think_default: true,
@@ -701,8 +710,7 @@ impl Template {
         p.control(tail);
     }
 
-    /// One call in the template's syntax, its arguments written as `tojson`
-    /// writes them however the client spaced them.
+    /// One call in the template's syntax, with the release's scalar spelling.
     fn call(&self, p: &mut Pieces, name: &str, arguments: &str) {
         p.control("<tool_call>\n");
         match self.variant.tools {
@@ -710,6 +718,9 @@ impl Template {
                 p.control("{\"name\": \"").data(name);
                 p.control("\", \"arguments\": ");
                 p.data(&retojson(arguments)).control("}");
+            }
+            ToolSyntax::Xml if self.variant.python_scalars => {
+                xml_call(p, name, arguments, coder_value)
             }
             ToolSyntax::Xml | ToolSyntax::HermesXml => xml_call(p, name, arguments, tojson),
             ToolSyntax::Coder => xml_call(p, name, arguments, coder_value),
@@ -1246,6 +1257,29 @@ mod tests {
             text(|p| xml_call(p, "f", r#"{"a":true,"b":null,"c":{"d":true}}"#, coder_value)),
             "<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nNone\n</parameter>\n<parameter=c>\n{\"d\": true}\n</parameter>\n</function>"
         );
+    }
+
+    #[test]
+    fn past_xml_call_values_are_written_as_the_release_writes_them() {
+        let arguments = r#"{"yes":true,"no":false,"nothing":null,"array":[1,true,null],"object":{"a":true,"b":null,"c":"x"},"capital":"True","text":"None","exponent":1000.0}"#;
+        for (format, yes, no, nothing) in [
+            ("qwen35_small", "True", "False", "None"),
+            ("qwen35_python", "True", "False", "None"),
+            ("qwen35", "true", "false", "null"),
+            ("qwen38", "true", "false", "null"),
+            ("ornith15", "true", "false", "null"),
+        ] {
+            let model = serde_json::json!({"format": format});
+            let variant = Variant::stated(&model, &Value::Null).unwrap();
+            let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
+            let want = format!(
+                "<tool_call>\n<function=probe_values>\n<parameter=yes>\n{yes}\n</parameter>\n<parameter=no>\n{no}\n</parameter>\n<parameter=nothing>\n{nothing}\n</parameter>\n<parameter=array>\n[1, true, null]\n</parameter>\n<parameter=object>\n{{\"a\": true, \"b\": null, \"c\": \"x\"}}\n</parameter>\n<parameter=capital>\nTrue\n</parameter>\n<parameter=text>\nNone\n</parameter>\n<parameter=exponent>\n1000.0\n</parameter>\n</function>\n</tool_call>"
+            );
+            assert_eq!(text(|p| t.call(p, "probe_values", arguments)), want);
+            let schema = r#"{"default": true, "enum": [false, null]}"#;
+            let described = format!("{XML_TOOLS_HEAD}\n{schema}{XML_TOOLS_TAIL}");
+            assert_eq!(text(|p| t.describe(p, &[schema.into()])), described);
+        }
     }
 
     #[test]
