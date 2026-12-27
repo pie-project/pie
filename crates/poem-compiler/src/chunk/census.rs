@@ -435,7 +435,9 @@ fn atom(slab: &[u64], bytes: u64, read: &Read, shard: &Split) -> Atom {
 /// conv), its input alone; then a row an n-gram id window, its unfolded
 /// token ids (as Metal's rs layout buffers them, in their own dtype).
 /// `RowId::Rs(n)`: the recurrences and lone convs in node order, then the
-/// windows in the order their first reader stands. Which convs are buffered
+/// windows in the order their first reader stands. A state several
+/// recurrences step (a trunk run by several readings) has the first's row,
+/// which every reading of it lands in and replays. Which convs are buffered
 /// is [`crate::rs::buffered_convs`], the rule every backend reads.
 fn rs_rows(
     trace: &Trace,
@@ -612,6 +614,7 @@ fn rs_rows(
         ));
     };
     let mut max_recurrence_layer: Option<u32> = None;
+    let mut stepped: HashMap<u32, u64> = HashMap::new();
     for (values, state, fallback_layer) in recurrences {
         let mut planes = Vec::with_capacity(values.len());
         let mut width = 0u64;
@@ -624,6 +627,9 @@ fn rs_rows(
             planes.push(RsPlane { value, bytes });
         }
         let row = cache(state);
+        if row.is_some_and(|row| stepped.insert(row, width) == Some(width)) {
+            continue;
+        }
         let layer = row
             .and_then(|row| readers.get(row as usize))
             .and_then(|r| r.layer)

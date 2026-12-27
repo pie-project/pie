@@ -142,6 +142,7 @@ pattern_def(
     patterns = [_pat_matmul_glu(gating.geglu_tanh())],
     ins = ["act", "w"],
     outs = ["y"],
+    attrs = ["act", "param", "up_cap", "limit", "inter", "quant"],
     priority = 590,
 )
 
@@ -654,14 +655,14 @@ def _rocm_mlp_down(m, n, inter, cus):
 # add) the rows norm first, a block each, into scratch past the gated rows:
 # staged in every block of the product, the two norms' reductions held its
 # weight stream back longer than the separate pass takes.
-def _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
+def _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre_eps = None):
     if k <= 0 or k % 8 != 0 or k // 8 > 1024 or 2 * inter < _ROCM_QUAD_MIN_ROWS:
         return None
     cus = max(dev.sm_count, 1)
     eps = call.attr("eps", 1e-5)
     plus_one = 1 if call.attr("plus_one", False) else 0
     gated = m * inter * 2
-    if pre:
+    if pre_eps != None:
         packs = k // 8
         block = 64
         for _ in range(3):
@@ -687,7 +688,7 @@ def _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
                 WINDOW,
                 LIVE_ROWS,
                 k,
-                call.attr("pre_eps", 1e-5),
+                pre_eps,
                 0,
                 eps,
                 plus_one,
@@ -777,10 +778,10 @@ def _rocm_residual_add_rmsnorm_mlp_bf16(call, dev):
     return _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi)
 
 # One to four rows of a normed MLP: the gate_up on the skinny kernel, the
-# residual add and RMSNorm (under `pre`, the sublayer norm ahead of them too)
+# residual add and RMSNorm (under `pre_eps`, the sublayer norm ahead of them too)
 # staging its rows and the gating in its store, into scratch; the down pass
 # on the skinny kernel.
-def _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
+def _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre_eps = None):
     if m <= 0 or m > 4 or k <= 0 or inter <= 0 or n <= 0 or k % 8 != 0 or inter % 8 != 0 or k > 8192:
         return None
     if m * k * 2 + m * 16 > 65536:
@@ -796,10 +797,10 @@ def _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
     smem2 = 0 if act_g2 else (m * inter * 2)
     eps = call.attr("eps", 1e-5)
     plus_one = 1 if call.attr("plus_one", False) else 0
-    if pre:
+    if pre_eps != None:
         name = "pie_skinny_prenorm_bf16"
         rows = [IN("x"), IN("y"), IN("pre_weight", offset = False), IN("weight", offset = False), OUT("t")]
-        norm = [call.attr("pre_eps", 1e-5), 0, eps, plus_one]
+        norm = [pre_eps, 0, eps, plus_one]
     else:
         name = "pie_skinny_norm_bf16"
         rows = [IN("x"), IN("y"), IN("weight", offset = False)]
@@ -860,12 +861,12 @@ def _rocm_rmsnorm_residual_add_rmsnorm_mlp_bf16(call, dev):
     inter = call.attr("intermediate", 0)
     n = call.cols("z")
     if m <= 4:
-        return _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre = True)
+        return _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre_eps = call.attr("pre_eps", 1e-5))
     if m > 8 or inter <= 0 or n <= 0 or inter % 8 != 0 or 2 * inter >= 65536:
         return None
     if _rocm_turned_norm_mlp(call, dev, m, k, inter, n) != None:
         return None
-    return _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre = True)
+    return _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre_eps = call.attr("pre_eps", 1e-5))
 
 kernel(
     "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul",

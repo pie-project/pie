@@ -697,7 +697,7 @@ impl Engine for Xla {
         if let engine::MixedLanes::Laid(rungs) = shell.mixed_lanes() {
             tracing::info!(
                 pairs = ?rungs.iter().map(|r| (r.prompt_lanes, r.decode_lanes)).collect::<Vec<_>>(),
-                max_tokens = budgets.max_tokens,
+                max_tokens = shell.fire_tokens(),
                 max_lanes = budgets.max_lanes,
                 "xla mixed fires laid: prompt_lanes -> decode_lanes"
             );
@@ -727,7 +727,7 @@ impl Engine for Xla {
             chunks,
             limits: FireLimits {
                 max_lanes: budgets.max_lanes,
-                max_tokens: budgets.max_tokens,
+                max_tokens: shell.fire_tokens(),
                 max_page_refs: paging.pages_per_slot.saturating_mul(budgets.max_lanes),
                 max_context: paging.admits(budgets.max_context),
                 prefill_rows: 0,
@@ -763,7 +763,7 @@ impl Engine for Xla {
             windowed_state: shell.serves_windowed_state(),
             rs_snapshots: shell.snapshots(),
             picture_row_cuts: false,
-            picture_ceilings: false,
+            picture_ceilings: true,
             bidirectional_attention: true,
             adapter_attachments: true,
             facts: shell.trace().facts.clone(),
@@ -1999,7 +1999,8 @@ impl Xla {
         let records: Vec<engine::chunk::ShapeId> =
             shell.pools().fixed_shapes().map(|(id, _)| id).collect();
         let bits = crate::snapshot::Bits::of(&shell.trace().facts);
-        let pieces = crate::snapshot::pieces(step, bits, &records).map_err(fault)?;
+        let pieces = crate::snapshot::pieces(step, bits, &records, shell.paging().page_size)
+            .map_err(fault)?;
         let last = pieces.len() - 1;
         for (at, piece) in pieces.into_iter().enumerate() {
             let fired = self.fire_step(&piece.step, latch)?;
@@ -2028,6 +2029,13 @@ impl Xla {
                 .collect(),
         );
         self.run_prologues(submission, latch)?;
+        if let Some(shell) = &mut self.shell {
+            let attached: Vec<InstanceId> = (submission.attachments.iter())
+                .map(|a| a.instance)
+                .collect();
+            let (_, pool) = shell.device_and_pool();
+            (self.programs.bring_home(&attached, pool.as_ref())).map_err(refusal)?;
+        }
         let fed = self.lane_feeds(submission)?;
         let input_cells: Vec<Vec<crate::serve::InputCell<'_>>> = fed
             .cells
@@ -2078,6 +2086,10 @@ impl Xla {
                 positions: &row.positions,
                 grids: &row.grids,
                 token_positions: &row.token_positions,
+                marks: &row.marks,
+                ends: &row.ends,
+                runs: &row.runs,
+                places: &row.places,
             });
         }
         let id = FireId(self.next_fire);

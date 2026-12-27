@@ -669,6 +669,7 @@ pub(crate) fn create_engine_backend(
     frames_in_flight: u8,
     residency: engine::Residency,
     max_context: Option<u32>,
+    max_patches: Option<u32>,
     measure: bool,
     overrides: &runtime::engine::load::Overrides,
     opened: Option<DriverBox>,
@@ -692,6 +693,7 @@ pub(crate) fn create_engine_backend(
                 frames_in_flight,
                 residency,
                 max_context,
+                max_patches,
                 measure,
                 overrides,
             },
@@ -699,7 +701,7 @@ pub(crate) fn create_engine_backend(
         );
     }
 
-    let (raw_backend, budgets, platform, _kind) = open_local_engine(
+    let (raw_backend, mut budgets, platform, _kind) = open_local_engine(
         options,
         snapshot_dir,
         profiles_path,
@@ -710,6 +712,7 @@ pub(crate) fn create_engine_backend(
         overrides,
         opened,
     )?;
+    budgets.max_patches = max_patches;
     #[cfg_attr(
         not(feature = "backend-cuda"),
         allow(
@@ -919,6 +922,7 @@ pub(crate) struct ShardGroupContext<'a> {
     pub frames_in_flight: u8,
     pub residency: engine::Residency,
     pub max_context: Option<u32>,
+    pub max_patches: Option<u32>,
     pub measure: bool,
     pub overrides: &'a runtime::engine::load::Overrides,
 }
@@ -1444,6 +1448,9 @@ fn open_gpu_endpoints(
             budgets.push(b);
         }
     }
+    for budgets in &mut budgets {
+        budgets.max_patches = ctx.max_patches;
+    }
     Ok(OpenedEndpoints {
         shards,
         kinds,
@@ -1689,7 +1696,7 @@ pub(crate) fn create_cpu_shard_group(
             .unwrap_or(2048)
             .max(page_size),
         context_from: Default::default(),
-        max_patches: None,
+        max_patches: ctx.max_patches,
         max_images: None,
         max_voxels: None,
         max_clips: None,

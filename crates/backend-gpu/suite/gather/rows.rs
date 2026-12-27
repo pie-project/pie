@@ -345,3 +345,27 @@ fn a_copy_lands_its_run_at_its_offsets_and_no_further() {
         Ok(())
     });
 }
+
+/// Rows of an odd count of bf16 values start or end mid-word: each named row
+/// is gathered value for value, and the value past an odd output's last kept.
+#[test]
+fn rows_of_an_odd_width_are_gathered() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    for width in [1usize, 3, 257] {
+        let (x, held) = gpu.up(&noise(31, (7 * width).next_multiple_of(2)));
+        let pick = [4i32, 0, 6];
+        let index = gpu.up_i32(&pick);
+        let (y, was) = gpu.up(&noise(32, 3 * width + 1));
+        let t = |b, rows: u32| Tensor::new(b, rows, width as u32, Dtype::Bf16);
+        let it = Tensor::new(index, 3, 1, Dtype::I32);
+        gpu.run(|c| backend_gpu::kernels_slang::gather::rows::gather_rows(c, t(x, 7), it, t(y, 3)));
+        let mut want: Vec<f32> = (pick.iter())
+            .flat_map(|&r| held[r as usize * width..][..width].to_vec())
+            .collect();
+        want.push(was[3 * width]);
+        assert_eq!(gpu.down(y, 3 * width + 1), want, "rows of {width}");
+    }
+}

@@ -282,6 +282,7 @@ fn a_random_activation_answers_the_host_decoded_weights(
     for v in 0..m {
         for r in 0..n {
             let got = f64::from(f32_at(&yf, v * n + r));
+            assert!(got.is_finite(), "row {v}, {r}: {got}");
             let want = reference[v * n + r];
             let scale = want.abs().max(got.abs()).max(1.0);
             worst_f32 = worst_f32.max((want - got).abs() / scale);
@@ -337,6 +338,7 @@ fn a_random_activation_answers_the_host_decoded_weights(
     for v in 0..m {
         for r in 0..n {
             let got = f64::from(bf16_at(&yb, v * n + r));
+            assert!(got.is_finite(), "row {v}, {r}: {got}");
             let want = reference[v * n + r];
             let scale = want.abs().max(got.abs()).max(1.0);
             worst_bf16 = worst_bf16.max((want - got).abs() / scale);

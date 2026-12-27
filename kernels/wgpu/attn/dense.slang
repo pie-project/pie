@@ -98,7 +98,9 @@ bool mask_keeps(int seg, int row, int j) {
 [numthreads(PIE_THREADS, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int head = int(group.x);
-    int row = int(group.y);
+    // (rows past the groups one axis launches ride z; one past the last lies
+    // in no segment)
+    int row = int(group.y + group.z * 65535u);
     uint tid = local.x;
     uint strip = tid / uint(PIE_LANES);
     uint lane = tid % uint(PIE_LANES);

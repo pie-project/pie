@@ -451,6 +451,23 @@ impl Gpu {
         self.fires(f).expect("the kernel fires");
     }
 
+    /// [`Gpu::run`] of kernels over windows of values, bound first as a load's
+    /// bind walk binds them where the backend has one: what a window past a
+    /// value's first byte binds through is built there, never in a fire.
+    pub fn run_windowed(
+        &self,
+        f: impl Fn(&Sink<'_>) -> Result<(), backend_gpu::kernels_slang::Error>,
+    ) {
+        use backend_gpu::serve::Serve;
+        if <crate::backend::Api as Serve>::BINDS_AT_LOAD {
+            let frame =
+                <crate::backend::Api as Serve>::bind_frame(&self.device).expect("a bind frame");
+            let sink = Sink::new(&self.device, &frame, &self.pipelines, &self.handles);
+            f(&sink).expect("the kernel binds");
+        }
+        self.run(f);
+    }
+
     /// [`Gpu::run`], a kernel's refusal answered in place of a panic.
     pub fn fires(
         &self,

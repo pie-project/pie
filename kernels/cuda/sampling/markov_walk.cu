@@ -172,8 +172,17 @@ __device__ __forceinline__ void step_impl(
     const T* __restrict__ logits,
     const __nv_bfloat16* __restrict__ gathered, const __nv_bfloat16* __restrict__ head,
     T* __restrict__ biased, const int* __restrict__ lists, const int* __restrict__ counts,
+    const int* __restrict__ depth,
     unsigned long long* __restrict__ keys, int readouts, int vocab, int s,
     unsigned char* smem) {
+    if (s == 0 && threadIdx.x < kTileV) {
+        // Outside any block: its row as it was, once.
+        const int v = static_cast<int>(blockIdx.x * kTileV + threadIdx.x);
+        for (int r = 0; v < vocab && r < readouts; ++r) {
+            const long long at = static_cast<long long>(r) * vocab + v;
+            if (depth[r] < 0) biased[at] = logits[at];
+        }
+    }
     const int n = counts[s];
     if (n == 0) return;
     const int* list = lists + s * readouts;
@@ -308,9 +317,10 @@ __global__ void __launch_bounds__(kThreads, 2) step(
     const T* __restrict__ logits,
     const __nv_bfloat16* __restrict__ gathered, const __nv_bfloat16* __restrict__ head,
     T* __restrict__ biased, const int* __restrict__ lists, const int* __restrict__ counts,
+    const int* __restrict__ depth,
     unsigned long long* __restrict__ keys, int readouts, int vocab, int s) {
     extern __shared__ __align__(128) unsigned char smem[];
-    step_impl<T>(logits, gathered, head, biased, lists, counts, keys, readouts, vocab, s, smem);
+    step_impl<T>(logits, gathered, head, biased, lists, counts, depth, keys, readouts, vocab, s, smem);
 }
 
 // Each readout's pick, out of its key.
@@ -390,7 +400,7 @@ extern "C" __global__ __launch_bounds__(::pie::sampling::kThreads, 2) void pie_m
     extern __shared__ __align__(128) unsigned char smem[];
     const auto sc = ::pie::sampling::markov_scratch(scratch, readouts, steps);
     ::pie::sampling::step_impl<__nv_bfloat16>(
-        logits, sc.gathered, head, biased, sc.lists, sc.counts, sc.keys, readouts, vocab, s, smem);
+        logits, sc.gathered, head, biased, sc.lists, sc.counts, sc.depth, sc.keys, readouts, vocab, s, smem);
 }
 
 extern "C" __global__ __launch_bounds__(::pie::sampling::kThreads, 2) void pie_markov_step_f32(
@@ -405,7 +415,7 @@ extern "C" __global__ __launch_bounds__(::pie::sampling::kThreads, 2) void pie_m
     extern __shared__ __align__(128) unsigned char smem[];
     const auto sc = ::pie::sampling::markov_scratch(scratch, readouts, steps);
     ::pie::sampling::step_impl<float>(
-        logits, sc.gathered, head, biased, sc.lists, sc.counts, sc.keys, readouts, vocab, s, smem);
+        logits, sc.gathered, head, biased, sc.lists, sc.counts, sc.depth, sc.keys, readouts, vocab, s, smem);
 }
 
 extern "C" __global__ void pie_markov_picks(

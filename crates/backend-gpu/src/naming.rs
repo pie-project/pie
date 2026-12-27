@@ -212,7 +212,87 @@ impl crate::kernels_slang::Naming for Names {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unservable {
     pub class: usize,
+    /// The class in a request's own terms ([`plainly`]).
+    pub what: String,
     pub why: String,
+}
+
+impl Unservable {
+    /// What a request that needs the class is told.
+    #[must_use]
+    pub fn told(&self) -> String {
+        format!(
+            "[{}] this deployment cannot serve {}: {}",
+            engine::UNSERVED,
+            self.what,
+            self.why
+        )
+    }
+}
+
+/// The class of `words` that writes `outputs`, as a request asks for it: the
+/// switches and the parts of a request that every lane of it states.
+#[must_use]
+pub fn plainly(facts: &poem_ir::Facts, words: &[u64], outputs: &[poem_ir::OutputDecl]) -> String {
+    use poem_ir::{Builtin, Fact};
+    let states: Vec<String> = (facts.table.iter().enumerate())
+        .filter(|&(bit, _)| !words.is_empty() && words.iter().all(|word| (word >> bit) & 1 == 1))
+        .filter_map(|(_, fact)| match fact {
+            Fact::Switch { name, value } => Some(format!("`{name}` = `{value}`")),
+            Fact::Builtin(builtin) => Some(
+                match builtin {
+                    Builtin::Masked => "an attention mask",
+                    Builtin::Adapted => "an adapter",
+                    Builtin::Media => "a picture or a clip",
+                    Builtin::SingleToken => "one token",
+                    Builtin::Drafts => "drafted tokens",
+                    Builtin::Scores => "its attention scores read",
+                    Builtin::Encode => "an encoder's rows",
+                    Builtin::Fresh => "a fresh state",
+                }
+                .to_string(),
+            ),
+            Fact::ScalarInterval { .. } => None,
+        })
+        .collect();
+    let mut said = "a pass".to_string();
+    if !states.is_empty() {
+        said = format!("{said} with {}", states.join(", "));
+    }
+    if !outputs.is_empty() {
+        let names: Vec<String> = (outputs.iter())
+            .map(|output| format!("`{}`", output.name))
+            .collect();
+        said = format!("{said}, which writes {}", names.join(", "));
+    }
+    said
+}
+
+/// Whether a request may ask for the class of `words`: not where every one
+/// of them holds the fact a backend alone states, of the prompt rows it sends
+/// through an encoder ([`poem_ir::Builtin::Encode`]). A program's own switch
+/// is a request's to state, whatever its name.
+#[must_use]
+pub fn asked_for(facts: &poem_ir::Facts, words: &[u64]) -> bool {
+    let encode = poem_ir::Builtin::Encode;
+    words.is_empty() || !words.iter().all(|&word| facts.holds(word, encode))
+}
+
+/// The refused class where the load can serve no request at all: every class
+/// that writes an output is one the kernels refuse. Where another writes
+/// one, a request may be served by it, as far as the program states (what it
+/// reads may be a refused class's, which no program says), and the load
+/// stands.
+#[must_use]
+pub fn serves_none<'a>(
+    unservable: &'a [Unservable],
+    classes: &poem_ir::LaneClasses,
+) -> Option<&'a Unservable> {
+    let held = |class: usize| unservable.iter().find(|held| held.class == class);
+    let mut writers =
+        (0..classes.classes.len()).filter(|&class| !classes.classes[class].outputs.is_empty());
+    let first = held(writers.next()?)?;
+    writers.all(|class| held(class).is_some()).then_some(first)
 }
 
 /// Why an instance that reads `reads` (each an output and the lane of its
@@ -253,8 +333,8 @@ pub fn refuses(
         (refused.len() == writers.len()).then(|| {
             format!(
                 "lane {lane} reads {names:?}, which only the lane classes {writers:?} write, \
-                 and this load holds each unservable: the kernels refuse a fire of it ({})",
-                first.why
+                 and the kernels refuse a fire of each: {}",
+                first.told()
             )
         })
     })
@@ -273,6 +353,7 @@ mod tests {
             wide: false,
             voxel_rows: None,
             positions: None,
+            positions_less: None,
             whole: None,
             outputs: outputs
                 .iter()
@@ -289,6 +370,47 @@ mod tests {
                 .collect(),
             patch: None,
         }
+    }
+
+    /// A load is refused where every class that writes an output is refused,
+    /// and stands where one is not: a text side beside a tower, or a half
+    /// that may only feed a refused one, which no program says. The refused
+    /// class is named in the request's terms.
+    #[test]
+    fn a_load_no_class_of_which_can_answer_is_refused() {
+        let classes = |outputs: &[&[&str]]| poem_ir::LaneClasses {
+            mask: 0,
+            classes: outputs.iter().map(|names| class(names)).collect(),
+        };
+        let held = |of: &[usize]| -> Vec<Unservable> {
+            of.iter()
+                .map(|&class| Unservable {
+                    class,
+                    what: String::new(),
+                    why: "refused".to_string(),
+                })
+                .collect()
+        };
+        let refused = |of: &[usize], outputs: &[&[&str]]| {
+            serves_none(&held(of), &classes(outputs)).map(|held| held.class)
+        };
+        assert_eq!(refused(&[0, 2], &[&["logits"], &[], &["hidden"]]), Some(0));
+        assert_eq!(refused(&[1], &[&["hidden"], &["logits"]]), None);
+        assert_eq!(refused(&[1], &[&["logits"], &[]]), None);
+        assert_eq!(refused(&[], &[&["logits"]]), None);
+        assert_eq!(refused(&[0], &[&[]]), None);
+
+        let mut facts = poem_ir::Facts::default();
+        facts
+            .declare("reading", &["encode", "decode"])
+            .expect("a switch");
+        let _ = facts.switch("reading", "encode");
+        let _ = facts.switch("reading", "decode");
+        let _ = facts.builtin(poem_ir::Builtin::SingleToken);
+        assert_eq!(
+            plainly(&facts, &[0b010, 0b110], &class(&["logits"]).outputs),
+            "a pass with `reading` = `decode`, which writes `logits`"
+        );
     }
 
     /// A bind is refused where every class that writes what a lane of it
@@ -311,6 +433,7 @@ mod tests {
             of.iter()
                 .map(|&class| Unservable {
                     class,
+                    what: "a pass with `reading` = `score`".to_string(),
                     why: why.to_string(),
                 })
                 .collect()
@@ -331,7 +454,8 @@ mod tests {
             ),
             Some(format!(
                 "lane 1 reads [\"attn.scores\"], which only the lane classes [1, 2] write, \
-                 and this load holds each unservable: the kernels refuse a fire of it ({why})"
+                 and the kernels refuse a fire of each: [unserved] this deployment cannot serve \
+                 a pass with `reading` = `score`: {why}"
             ))
         );
         // A lane that reads them beside what every class writes lands in

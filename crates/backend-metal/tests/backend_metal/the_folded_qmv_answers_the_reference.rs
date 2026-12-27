@@ -280,7 +280,7 @@ fn the_folded_qmv_answers_the_reference() {
                                 let rel = err / want.abs().max(have.abs()).max(1e-6);
                                 worst_rel = worst_rel.max(rel);
                                 worst_ratio = worst_ratio.max(err / allowed.max(f64::MIN_POSITIVE));
-                                if err > allowed && failures.len() < 12 {
+                                if (err.is_nan() || err > allowed) && failures.len() < 12 {
                                     failures.push(format!(
                                         "{} m={m} row={r} col={col}: want {want:.6} got {have:.6} \
                                          (err {err:.3e} > allowed {allowed:.3e})",

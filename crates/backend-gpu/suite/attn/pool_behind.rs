@@ -14,6 +14,7 @@ use poem::{
     Dtype, ForwardHybrid, Input, Request, StateRows, Trace, Weight, fact, ops, trace_hybrid,
 };
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 64;
 const WIDTH: u32 = 128;
@@ -159,14 +160,6 @@ fn write_checkpoint(path: &Path) {
     writer.finish().expect("the container closes");
 }
 
-fn worst(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "one row of logits each");
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max)
-}
-
 fn serve(ratio: u32, trace: &Trace, container: &Path) {
     let device = crate::gpu::device_boot();
     let source = ztensor::Source::open(container).expect("the container opens");
@@ -258,11 +251,11 @@ fn serve(ratio: u32, trace: &Trace, container: &Path) {
         fire(&mut shell, &[(2, &one, PROMPT)], false).swap_remove(0),
         fire(&mut shell, &[(3, &other, PROMPT)], false).swap_remove(0),
     ];
-    let apart = worst(&alone[0], &alone[1]);
+    let apart = testing::worst(&alone[0], &alone[1]);
     assert!(apart > 0.0, "pool at {ratio}: the two decodes answer alike");
     let behind = fire(&mut shell, &[(0, &one, PROMPT), (1, &other, PROMPT)], true);
     for (lane, (alone, behind)) in alone.iter().zip(&behind).enumerate() {
-        let off = worst(alone, behind);
+        let off = testing::worst(alone, behind);
         eprintln!("pool at {ratio} behind lane {lane}: {off} (apart {apart})");
         assert!(
             off <= apart * BAR,
@@ -272,7 +265,7 @@ fn serve(ratio: u32, trace: &Trace, container: &Path) {
     }
     let twin = fire(&mut shell, &[(2, &again, PROMPT + 1)], false).swap_remove(0);
     let after = fire(&mut shell, &[(0, &again, PROMPT + 1)], false).swap_remove(0);
-    let off = worst(&twin, &after);
+    let off = testing::worst(&twin, &after);
     eprintln!("pool at {ratio} the first decode after: {off} (apart {apart})");
     assert!(
         off <= apart * BAR,

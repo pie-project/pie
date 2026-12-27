@@ -302,7 +302,7 @@ impl Shell {
 
     /// [`Self::evacuate`], all or nothing: every check it makes (the table
     /// it leaves, each guest's state where it then lies and its claims
-    /// there, each channel span of `channels`, `(slots, bytes)`) is made
+    /// there, each landed adapter's planes, each channel span of `channels`, `(slots, bytes)`) is made
     /// before anything moves, and an `Err` leaves the pool, the claims and
     /// every ring as they were. Past the copy's enqueue nothing fails but
     /// the device. Answers each channel's address after.
@@ -315,7 +315,9 @@ impl Shell {
         self.pools.fence_all_swaps(stream)?;
         let mut evacuated = self.pools.prepare_evacuation(evacuation)?;
         let programs = &self.programs;
-        let (rebase, at) = self.pools.as_if(&mut evacuated, |pools| {
+        let landings = &self.landings;
+        let landed = super::landed_planes(landings, &self.pools)?;
+        let (rebase, at, landing) = self.pools.as_if(&mut evacuated, |pools| {
             // A guest's rings bind their slots' chunks by place.
             let rebase = programs.plan_rebase(&|item, bytes| pools.guest_item(item, bytes))?;
             let at = channels
@@ -324,7 +326,7 @@ impl Shell {
                     pools.guest_span(engine::chunk::SlotRole::Channel, slots, *bytes)
                 })
                 .collect::<crate::Result<Vec<u64>>>()?;
-            crate::Result::Ok((rebase, at))
+            crate::Result::Ok((rebase, at, super::landed_planes(landings, pools)?))
         })?;
         let before = self.programs.claim_rebase(&rebase)?;
         if let Err(fault) = self.pools.move_chunks(stream, evacuated) {
@@ -334,6 +336,14 @@ impl Shell {
         drop(before);
         self.programs.apply_rebase(rebase);
         self.pools.restage_after_move(stream)?;
+        if landed != landing {
+            // The fires before the move read the banks' tables as they
+            // stand; the host's write into them waits those out.
+            crate::device::ctx::sync(stream)?;
+            for (bank, id, at) in landing {
+                self.weights.point_adapter(&bank, id, Some(at))?;
+            }
+        }
         Ok(at)
     }
 

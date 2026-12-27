@@ -54,6 +54,13 @@ impl Exports {
             .last()
     }
 
+    /// Whether a lane of `class` is read at its own rows
+    /// ([`poem_ir::rows_lie_in_place`]).
+    #[must_use]
+    pub(crate) fn rows_in_place(&self, class: usize) -> bool {
+        poem_exec::feeds::rows_in_place(&self.outputs, class)
+    }
+
     /// Whether some output of the load is read out at the readout rows.
     #[must_use]
     pub(crate) fn reads_readout_rows(&self) -> bool {

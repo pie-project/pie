@@ -71,6 +71,12 @@ pub struct WeightShape {
     /// shape, not what the shape holds in all).
     #[serde(default)]
     pub lendable: u32,
+    /// The part of a weight the pool could not hold whole, its rest being on
+    /// the device outside the pool: the runtime lends it the chunks no state
+    /// needs and state takes them back, where a shape held whole for life
+    /// would leave conversations only what the weights do not take.
+    #[serde(default)]
+    pub reclaimable: bool,
 }
 
 impl WeightShape {

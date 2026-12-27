@@ -17,6 +17,8 @@ pub enum FrameStore {
 #[derive(Clone)]
 pub struct Frames {
     pub store: FrameStore,
+    /// Each pixel's alpha, a byte a pixel, where the frames have one.
+    pub alpha: Option<Arc<Vec<u8>>>,
     pub width: u32,
     pub height: u32,
     pub count: u32,
@@ -117,6 +119,17 @@ fn nvenc_device() -> usize {
     MEDIA_DEVICE.load(std::sync::atomic::Ordering::Relaxed) as usize
 }
 
+/// `bytes` as RGB and an alpha where they are the RGBA of `want` bytes of
+/// RGB, else as they are.
+fn split_alpha(bytes: Vec<u8>, want: u64) -> (Vec<u8>, Option<Vec<u8>>) {
+    if bytes.len() as u64 != want / 3 * 4 {
+        return (bytes, None);
+    }
+    let pixels = bytes.as_chunks::<4>().0;
+    let rgb = pixels.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+    (rgb, Some(pixels.iter().map(|&[.., a]| a).collect()))
+}
+
 impl Frames {
     pub fn rgb8(&self) -> Result<&[u8], String> {
         match &self.store {
@@ -129,6 +142,15 @@ impl Frames {
         match &self.store {
             FrameStore::Host(v) => Some(Arc::as_ptr(v) as usize),
         }
+    }
+
+    /// [`decode`](Self::decode), a still's alpha kept.
+    pub fn decode_rgba(bytes: &[u8]) -> Result<Self, String> {
+        let frames = Self::decode(bytes)?;
+        if frames.count > 1 || bytes.starts_with(b"GIF8") || bytes.starts_with(b"YUV4MPEG2 ") {
+            return Ok(frames);
+        }
+        Ok(frames.with_alpha(still::alpha(bytes)?))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
@@ -147,6 +169,7 @@ impl Frames {
         };
         Ok(Frames {
             store: FrameStore::Host(Arc::new(rgb)),
+            alpha: None,
             width,
             height,
             count,
@@ -178,6 +201,48 @@ impl Frames {
         Ok((rgb, width, height, count, fps))
     }
 
+    /// These frames with `alpha`, a byte a pixel.
+    fn with_alpha(self, alpha: Option<Vec<u8>>) -> Self {
+        Self {
+            alpha: alpha.map(Arc::new),
+            ..self
+        }
+    }
+
+    /// The alpha as frames of its own, grey, or none.
+    fn grey(&self) -> Result<Option<Self>, String> {
+        let Some(alpha) = &self.alpha else {
+            return Ok(None);
+        };
+        let grey = alpha.iter().flat_map(|&a| [a; 3]).collect();
+        Self::from_rgb8(grey, self.width, self.height, self.count, self.fps).map(Some)
+    }
+
+    /// [`each`](Self::each) of the frames and of their alpha alike.
+    fn alike(
+        &self,
+        to: (u32, u32),
+        each: impl Fn(&media::front::Rgb8, bool) -> media::front::Rgb8,
+    ) -> Result<Self, String> {
+        let alpha = match self.grey()? {
+            None => None,
+            Some(grey) => {
+                let grey = grey.each(to, |rgb| each(rgb, true))?;
+                Some(grey.rgb8()?.iter().step_by(3).copied().collect())
+            }
+        };
+        Ok(self.each(to, |rgb| each(rgb, false))?.with_alpha(alpha))
+    }
+
+    /// The frames set over the colour `fill`, opaque.
+    pub fn over(&self, fill: [u8; 3]) -> Result<Self, String> {
+        let Some(alpha) = &self.alpha else {
+            return Ok(self.clone());
+        };
+        let rgb = still::over(self.rgb8()?, alpha, fill);
+        Self::from_rgb8(rgb, self.width, self.height, self.count, self.fps)
+    }
+
     /// Each frame, as `each` makes it of a frame's `Rgb8`, into a handle of
     /// `width` x `height` frames.
     fn each(
@@ -206,8 +271,27 @@ impl Frames {
                 "frames.resize: to {width}x{height}, which is no picture"
             ));
         }
-        self.each((width, height), |rgb| {
+        if let Some(alpha) = &self.alpha
+            && (width, height) != (self.width, self.height)
+        {
+            let one = self.width as usize * self.height as usize;
+            let (mut rgb, mut out) = (Vec::new(), Vec::new());
+            for (frame, alpha) in (self.rgb8()?.chunks_exact(one * 3)).zip(alpha.chunks_exact(one))
+            {
+                let from = (self.width, self.height);
+                let (colours, a) = still::resize_rgba(frame, alpha, from, (width, height), filter)?;
+                rgb.extend(colours);
+                out.extend(a);
+            }
+            let sized = Self::from_rgb8(rgb, width, height, self.count, self.fps)?;
+            return Ok(sized.with_alpha(Some(out)));
+        }
+        let sized = self.each((width, height), |rgb| {
             super::media::decode::resized(rgb, (height, width), filter)
+        })?;
+        Ok(Self {
+            alpha: self.alpha.clone(),
+            ..sized
         })
     }
 
@@ -224,12 +308,13 @@ impl Frames {
                 "frames.crop: to {width}x{height}, which is no picture"
             ));
         }
-        self.each((width, height), |rgb| {
+        // (past the picture `fill` is opaque)
+        self.alike((width, height), |rgb, alpha| {
             super::media::decode::cropped(
                 rgb,
                 (i64::from(top), i64::from(left)),
                 (height, width),
-                fill,
+                if alpha { [255; 3] } else { fill },
             )
         })
     }
@@ -247,7 +332,7 @@ impl Frames {
                 "frames.mirror: to {width}x{height}, which is no picture"
             ));
         }
-        self.each((width, height), |rgb| {
+        self.alike((width, height), |rgb, _| {
             let data = still::mirror(&rgb.data, rgb.w, rgb.h, left, top, width, height, edge)
                 .expect("an Rgb8 always holds h · w · 3 bytes");
             media::front::Rgb8 {
@@ -269,7 +354,8 @@ impl Frames {
         let one = self.width as usize * self.height as usize * 3;
         let at = index as usize * one;
         let bytes = self.rgb8()?[at..at + one].to_vec();
-        Self::from_rgb8(bytes, self.width, self.height, 1, 0.0)
+        let alpha = (self.alpha.as_ref()).map(|a| a[at / 3..(at + one) / 3].to_vec());
+        Ok(Self::from_rgb8(bytes, self.width, self.height, 1, 0.0)?.with_alpha(alpha))
     }
 
     pub fn concat(parts: &[&Frames]) -> Result<Self, String> {
@@ -278,6 +364,8 @@ impl Frames {
         };
         let mut bytes = Vec::new();
         let mut count = 0u32;
+        // (a part with no alpha beside one that has it is opaque)
+        let mut alpha = parts.iter().any(|p| p.alpha.is_some()).then(Vec::new);
         for (i, part) in parts.iter().enumerate() {
             if (part.width, part.height) != (first.width, first.height) {
                 return Err(format!(
@@ -292,10 +380,17 @@ impl Frames {
                 ));
             }
             bytes.extend_from_slice(part.rgb8()?);
+            if let Some(alpha) = &mut alpha {
+                match &part.alpha {
+                    Some(own) => alpha.extend_from_slice(own),
+                    None => alpha.resize(bytes.len() / 3, 255),
+                }
+            }
             count += part.count;
         }
         Ok(Self {
             store: FrameStore::Host(Arc::new(bytes)),
+            alpha: alpha.map(Arc::new),
             width: first.width,
             height: first.height,
             count,
@@ -303,12 +398,19 @@ impl Frames {
         })
     }
 
-    pub fn to_pixels(&self) -> Result<Vec<f32>, String> {
-        Ok(self
-            .rgb8()?
-            .iter()
-            .map(|b| f32::from(*b) / 255.0 * 2.0 - 1.0)
-            .collect())
+    /// The pixels in [-1, 1], RGB, or with `alpha` RGBA, an opaque frame's
+    /// alpha 1.
+    pub fn to_pixels(&self, alpha: bool) -> Result<Vec<f32>, String> {
+        let level = |b: &u8| f32::from(*b) / 255.0 * 2.0 - 1.0;
+        let rgb = self.rgb8()?;
+        if !alpha {
+            return Ok(rgb.iter().map(level).collect());
+        }
+        let rgba = match &self.alpha {
+            Some(alpha) => still::rgba(rgb, alpha),
+            None => still::rgba(rgb, &vec![255; rgb.len() / 3]),
+        };
+        Ok(rgba.iter().map(level).collect())
     }
 
     pub fn from_rgb8(
@@ -325,15 +427,17 @@ impl Frames {
             ));
         }
         let want = (width as u64) * (height as u64) * (count as u64) * 3;
+        let (bytes, alpha) = split_alpha(bytes, want);
         if bytes.len() as u64 != want {
             return Err(format!(
                 "frames.from-rgb8: {} bytes for {count} frames of {width}x{height} RGB8 \
-                 (expected {want})",
+                 (expected {want}, or a fourth more with an alpha)",
                 bytes.len()
             ));
         }
         Ok(Self {
             store: FrameStore::Host(Arc::new(bytes)),
+            alpha: alpha.map(Arc::new),
             width,
             height,
             count,
@@ -355,11 +459,11 @@ impl Frames {
             ));
         }
         let want = (width as u64) * (height as u64) * (count as u64) * 3;
-        if values.len() as u64 != want {
+        if values.len() as u64 != want && values.len() as u64 != want / 3 * 4 {
             return Err(format!(
                 "frames.from-channel: the cell holds {} f32 and {count} frame(s) of \
                  {width}x{height} RGB is {want}; a `pixels` seam lands one row per \
-                 output voxel, three wide",
+                 output voxel, three wide, or four with an alpha",
                 values.len()
             ));
         }
@@ -367,8 +471,10 @@ impl Frames {
             .iter()
             .map(|v| (((v + 1.0) * 0.5).clamp(0.0, 1.0) * 255.0).round() as u8)
             .collect();
+        let (bytes, alpha) = split_alpha(bytes, want);
         Ok(Self {
             store: FrameStore::Host(Arc::new(bytes)),
+            alpha: alpha.map(Arc::new),
             width,
             height,
             count,
@@ -386,7 +492,16 @@ impl Frames {
                 image_extension(format)
             ));
         }
-        let rgb = self.rgb8()?;
+        // (a format that carries no alpha shows the picture over white)
+        let flat;
+        let rgb = match format {
+            ImageFormat::Png | ImageFormat::Webp | ImageFormat::RawRgb8 => self.rgb8()?,
+            _ => {
+                flat = self.over([255; 3])?;
+                flat.rgb8()?
+            }
+        };
+        let alpha = self.alpha.as_ref().map(|a| a.as_slice());
         let still_only = |what: &str| {
             format!(
                 "{what} is a still format and this handle has {} frames; \
@@ -399,7 +514,7 @@ impl Frames {
                 if self.count != 1 {
                     return Err(still_only("png"));
                 }
-                still::png(rgb, self.width, self.height)
+                still::png(rgb, alpha, self.width, self.height)
             }
             ImageFormat::Jpeg => {
                 if self.count != 1 {
@@ -411,7 +526,7 @@ impl Frames {
                 if self.count != 1 {
                     return Err(still_only("webp"));
                 }
-                still::webp(rgb, self.width, self.height)
+                still::webp(rgb, alpha, self.width, self.height)
             }
             ImageFormat::RawRgb8 => Ok(rgb.to_vec()),
             ImageFormat::Y4m => y4m::encode(rgb, self.width, self.height, self.count, self.fps),
@@ -608,6 +723,14 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
         }
     }
 
+    async fn decode_rgba(&mut self, b: Resource<Blob>) -> Result<Result<Resource<Frames>, String>> {
+        let decoded = Frames::decode_rgba(&self.ctx().table.get(&b)?.data);
+        match decoded {
+            Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
+            Err(why) => Ok(Err(why)),
+        }
+    }
+
     async fn concat(
         &mut self,
         parts: Vec<Resource<Frames>>,
@@ -628,7 +751,19 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
         this: Resource<Frames>,
         ch: Resource<super::forward::Channel>,
     ) -> Result<Result<(), String>> {
-        let values = match self.ctx().table.get(&this)?.to_pixels() {
+        let cell = self.ctx().table.get(&ch)?.cell.clone();
+        let frames = self.ctx().table.get(&this)?;
+        // (a cell four wide reads the alpha too)
+        let pixels = frames.width as usize * frames.height as usize * frames.count as usize;
+        let alpha = cell
+            .lock()
+            .unwrap()
+            .shape
+            .iter()
+            .map(|&n| n as usize)
+            .product::<usize>()
+            == pixels * 4;
+        let values = match frames.to_pixels(alpha) {
             Ok(values) => values,
             Err(why) => return Ok(Err(why)),
         };
@@ -636,7 +771,6 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
         for v in &values {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        let cell = self.ctx().table.get(&ch)?.cell.clone();
         let result = cell
             .lock()
             .unwrap()
@@ -659,6 +793,7 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
             Filter::Bicubic => still::Filter::Bicubic,
             Filter::Lanczos => still::Filter::Lanczos,
             Filter::BilinearNoAntialias => still::Filter::BilinearNoAntialias,
+            Filter::BicubicNoAntialias => still::Filter::BicubicNoAntialias,
         };
         match self.ctx().table.get(&this)?.resize(width, height, filter) {
             Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
@@ -709,6 +844,15 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
             Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
             Err(why) => Ok(Err(why)),
         }
+    }
+
+    async fn over(
+        &mut self,
+        this: Resource<Frames>,
+        fill: (u8, u8, u8),
+    ) -> Result<Resource<Frames>> {
+        let over = self.ctx().table.get(&this)?.over(fill.into());
+        Ok(self.ctx().table.push(over.map_err(anyhow::Error::msg)?)?)
     }
 
     async fn frame(

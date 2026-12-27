@@ -776,6 +776,46 @@ impl Run<'_> {
                 }
                 self.put(y, heads, out)
             }
+            Elemwise::Binary { x, y, op, z }
+                if matches!(
+                    &self.trace.values[z.0 as usize].ty,
+                    Ty::Tensor {
+                        dtype: Dtype::I32,
+                        ..
+                    }
+                ) =>
+            {
+                // Rows of ints (a token's bounds): each pair at its row and
+                // column, a one-column side read across its row.
+                let (xs, ys) = (self.ints(x)?, self.ints(y)?);
+                let rows = xs.rows.max(ys.rows);
+                let width = xs.width.max(ys.width);
+                let at = |side: &super::Ints<'_>, t: usize, c: usize| -> i32 {
+                    let r = if side.rows == 1 { 0 } else { t };
+                    let c = if side.width == 1 { 0 } else { c };
+                    side.v[r * side.width + c]
+                };
+                let mut out = Vec::with_capacity(rows * width);
+                for t in 0..rows {
+                    for c in 0..width {
+                        let (a, b) = (at(&xs, t, c), at(&ys, t, c));
+                        out.push(match op {
+                            BinaryOp::Add => a.wrapping_add(b),
+                            BinaryOp::Sub => a.wrapping_sub(b),
+                            BinaryOp::Mul => a.wrapping_mul(b),
+                            BinaryOp::Max => a.max(b),
+                            BinaryOp::Min => a.min(b),
+                            other => {
+                                return Err(format!(
+                                    "an i32 `{other:?}` this engine has no rows for"
+                                ));
+                            }
+                        });
+                    }
+                }
+                self.put_ints(z, rows, width, out);
+                Ok(())
+            }
             Elemwise::Binary { x, y, op, z } => {
                 let is_const_row = |id: ValueId| -> Result<bool, String> {
                     let decl = &self.trace.values[self.resolve(id)?.0 as usize];

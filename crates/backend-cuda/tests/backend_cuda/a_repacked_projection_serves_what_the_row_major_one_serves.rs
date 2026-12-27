@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::common::bf16_bits;
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
+use poem_compiler::testing;
 use poem_ir::Trace;
 
 const VOCAB: u32 = 1000;
@@ -215,11 +216,7 @@ fn a_tiled_projection_answers_what_the_row_major_one_answers() {
     let tiled = logits(Arm::Tiled, &prompt);
     let spread = row_major.iter().copied().fold(f32::NEG_INFINITY, f32::max)
         - row_major.iter().copied().fold(f32::INFINITY, f32::min);
-    let worst = row_major
-        .iter()
-        .zip(&tiled)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let worst = testing::worst(&row_major, &tiled);
     eprintln!("tiled vs row-major: worst gap {worst} over a spread of {spread}");
     assert!(spread > 1e-3, "the logits are a rectangle nothing wrote");
     assert!(

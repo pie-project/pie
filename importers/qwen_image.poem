@@ -4,7 +4,8 @@
 
 load("./lib/codec.poem", "told")
 load("../models/qwen_image.poem", "config")
-load("./lib/staged.poem", "via")
+load("./lib/staged.poem", "reads")
+load("./qwen3_vl.poem", "read_tower")
 
 def checkpoints_of(c):
     def read_conv(reads, cv, stem):
@@ -96,6 +97,11 @@ def checkpoints_of(c):
         reads.read(d.norm_out, p + "norm_out.linear.weight")
         reads.read(d.proj_out, p + "proj_out.weight")
 
+    def read_whole(b, m):
+        read(reads(b), m, "dit." if has("dit.txt_in.text_norm.weight") else "")
+        if c.edit and has_prefix("te."):
+            read_tower(b, m.te.tower, "te.model.visual.", False)
+
     def read(reads, m, p):
         read_dit(reads, m.dit, p)
         if has_prefix("te."):
@@ -108,7 +114,7 @@ def checkpoints_of(c):
             "hf",
             told = told,
             recognizes = lambda chk: has("dit.txt_in.text_norm.weight") or has("txt_in.text_norm.weight"),
-            extra = via(lambda reads, m: read(reads, m, "dit." if has("dit.txt_in.text_norm.weight") else "")),
+            extra = read_whole,
         ),
     ]
 

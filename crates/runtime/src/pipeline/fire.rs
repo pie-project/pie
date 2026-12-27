@@ -118,19 +118,20 @@ impl PendingFireQueue {
         }
     }
 
-    /// How many of `cell`'s unread cells can still be a pending fire's. A
-    /// fire writes at most one cell of a channel (its one ring ticket) and
-    /// the pending fires are the newest, so unread cells beyond this count
-    /// are the oldest ones, and their fires are finalized.
-    pub(crate) fn writers_of(
+    /// Whether the fire that writes `cell`'s value `index` (counted from its
+    /// first) is still to be finalized. Fires are finalized in order, so
+    /// once it isn't, neither is any before it: what one of those failed by
+    /// has poisoned the value. Asked under the finalizer gate, or a fire off
+    /// the queue whose failure isn't written yet goes unseen.
+    pub(crate) fn owes(
         &self,
         cell: &Arc<Mutex<crate::pipeline::channel::ChannelCell>>,
-    ) -> usize {
+        index: u64,
+    ) -> bool {
         self.lock()
             .unwrap()
             .iter()
-            .filter(|op| op.binds(cell))
-            .count()
+            .any(|PendingOp::Fire(fire)| fire.reads.iter().any(|read| read.of(cell, index)))
     }
 
     pub(crate) fn try_finalize_guard(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -676,12 +677,6 @@ impl PendingOp {
     pub(crate) fn is_settled(&self) -> bool {
         match self {
             PendingOp::Fire(fire) => fire.completion.is_settled(),
-        }
-    }
-
-    fn binds(&self, cell: &Arc<Mutex<crate::pipeline::channel::ChannelCell>>) -> bool {
-        match self {
-            PendingOp::Fire(fire) => fire.cells.iter().any(|bound| Arc::ptr_eq(bound, cell)),
         }
     }
 
@@ -1252,6 +1247,9 @@ pub struct PendingFire {
     engine: usize,
     fwd_rep: u32,
     cells: BoundCells,
+    /// The values it publishes to the host: none for a piece of a pass before
+    /// its last, which binds the channels and writes none.
+    reads: Vec<crate::inferlet::host::working_set::HostRead>,
     failure: PipelineFailure,
     /// A dropped pass whose last fire this is; it closes when the fire settles.
     retired: Option<Box<crate::pipeline::instance::BoundForwardPass>>,

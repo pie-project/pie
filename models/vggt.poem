@@ -20,7 +20,8 @@
 # deployment's precisions hold the rest. The ViT blocks' projections are
 # the group `proj`; the heads, the tracker and the patch embedding
 # (`dense`) are held at the compute dtype whatever the import's target. It is
-# given pixels and track state; it states no media.
+# given pixels and track state; it states no media. `track` is one iteration of
+# the tracker, its samples of the maps and its embeddings the guest's.
 
 load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "relu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
@@ -302,7 +303,8 @@ def dpt_head(in_dim, stage_dims, feat_dim, mid1, mid2, out_ch, act, pos_embed, d
     tracker feature map): given each patch's four tapped layers
     (`pyramid`, a frame's patch grid), the frame's pixels' prediction, its
     last channel the confidence (`act` the rest's activation), or its
-    `feat_dim` features (`act` None), at `1 / down_ratio` of its pixels.
+    `feat_dim` features through `norm` (`act` None), at `1 / down_ratio` of
+    its pixels.
     A frame is `side` patches square."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
     shape1 = conv([1, 1], [1, 1], [0, 0])
@@ -332,7 +334,7 @@ def dpt_head(in_dim, stage_dims, feat_dim, mid1, mid2, out_ch, act, pos_embed, d
         out_conv2_2 = conv3d(mid2, out_ch, 1, dtype.bf16, bias = dtype.f32) if act != None else None,
     )
 
-    def forward(s, arm):
+    def forward(s, arm, norm = None):
         grid = arm.grid()
         # A lane reads one frame's patches, of the frame its `pixels` state
         # (`img_size` square, as the release's code preprocesses it).
@@ -398,7 +400,7 @@ def dpt_head(in_dim, stage_dims, feat_dim, mid1, mid2, out_ch, act, pos_embed, d
             uv_o = (base.cast(dtype.f32) * float(up) + sub.cast(dtype.f32)) * (2.0 / (n_o - 1.0)) - 1.0
             h = (h.cast(dtype.f32) + uv_embed(uv_o, sqrt(0.5) * (n_o - 1.0) / n_o, mid1) * 0.1).cast(h.dtype)
         if act == None:
-            output(out_name, h, grid = og)
+            output(out_name, norm(h), grid = og)
             return
         h = relu(s.out_conv2_0(h, og, shape3)[0])
         h = s.out_conv2_2(h, og, shape1)[0].cast(dtype.f32)
@@ -412,10 +414,56 @@ def dpt_head(in_dim, stage_dims, feat_dim, mid1, mid2, out_ch, act, pos_embed, d
 
     return module(s, forward)
 
-def tracker_self_block(dim, heads, eps):
-    """CoTracker UpdateFormer self-attention block (time or virtual-track attention)."""
+# A scene's tracks lie on one clip: a row a frame of the scene, a column a
+# track. A track's frames are a column of it, a frame's tracks a row.
+IN_TIME = [0, 1]
+IN_SPACE = [1, 0]
+
+# Columns a head takes past its own, and what the first of them holds in a key
+# that is not read: a score lower by `-UNREAD / sqrt(hd)`, 4,730 at the
+# release's 48-wide heads, where its weights bound every other score's size by
+# 286 (each head's largest singular values over the norms' longest rows).
+HEAD_PAD = 16
+UNREAD = -32768.0
+
+def tracker_attend(q, k, v, bounds, dim, heads, unread = None):
+    """`heads` heads of the packed rows of each window over its rows: all of
+    them, or but those `unread` says (`[.., 1]`, 1 at a key no row reads). A
+    query's added columns hold a 1 and zeros, a read key's zeros alone: its
+    score is its head's own, exactly, at the scale of the head's own width."""
     hd = dim // heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
+    if unread == None:
+        return ops.attn.dense(q, k, v, bounds, hd, sm_scale)
+    # (the added columns' first alone)
+    at_first = iota_like(q.cast(dtype.f32), HEAD_PAD).lt(0.5)
+    none = iota_like(q.cast(dtype.f32), HEAD_PAD) * 0.0
+
+    def widened(x, pad):
+        cols = []
+        for head in ops.gather.split_cols(x, [hd] * heads):
+            cols += [head, pad]
+        return ops.gather.concat_cols(cols)
+
+    o = ops.attn.dense(
+        widened(q, (none + at_first).cast(q.dtype)),
+        widened(k, (none + at_first * unread * UNREAD).cast(k.dtype)),
+        widened(v, none.cast(v.dtype)),
+        bounds,
+        hd + HEAD_PAD,
+        sm_scale,
+    )
+    return ops.gather.concat_cols(ops.gather.split_cols(o, [hd, HEAD_PAD] * heads)[::2])
+
+def tracker_mlp(s, y):
+    """A CoTracker block's MLP (`fc1`, `fc2`) after its `norm2`."""
+    return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+def tracker_self_block(dim, heads, eps):
+    """CoTracker UpdateFormer self-attention block: the rows of each `window`
+    of the tracks' `grid` attend one another (those not `unread`). Its first
+    residual is the row `norm1` normed, as the release's block overwrites its
+    input."""
     s = struct(
         norm1 = layernorm(dim, eps = eps),
         qkv = linear(dim, 3 * dim, bias = True, group = "dense"),
@@ -425,28 +473,20 @@ def tracker_self_block(dim, heads, eps):
         fc2 = linear(4 * dim, dim, bias = True, group = "dense"),
     )
 
-    def forward(s, y, g):
-        q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), dim, dim)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(q, g.perm),
-            ops.gather.pack_rows(k, g.perm),
-            ops.gather.pack_rows(v, g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        o = ops.gather.unpack_rows(o, g.perm)
-        y = residual_add(s.out(o), y)
-        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+    def forward(s, y, grid, window, unread = None):
+        y = s.norm1(y)
+        rows, bounds = ops.conv.windows(y, grid, window, [1, 1])
+        q, k, v = ops.gather.split_qkv(s.qkv(rows), dim, dim)
+        o = tracker_attend(q, k, v, bounds, dim, heads, unread)
+        y = residual_add(s.out(ops.conv.unwindows(o, grid, window, [1, 1])), y)
+        return tracker_mlp(s, y)
 
     return module(s, forward)
 
 def tracker_cross_block(dim, heads, eps):
-    """CoTracker UpdateFormer cross-attention block (point <-> virtual track exchange)."""
-    hd = dim // heads
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    """CoTracker UpdateFormer cross-attention block: each row reads its
+    frame's tracks but the `unread`. Its first residual is the row `norm1`
+    normed, as its self-attention block's."""
     s = struct(
         norm1 = layernorm(dim, eps = eps),
         norm_ctx = layernorm(dim, eps = eps),
@@ -458,32 +498,35 @@ def tracker_cross_block(dim, heads, eps):
         fc2 = linear(4 * dim, dim, bias = True, group = "dense"),
     )
 
-    def forward(s, y, ctx, q_g, kv_g):
-        q = s.q(s.norm1(y))
-        k, v = ops.gather.split_cols(s.kv(s.norm_ctx(ctx)), dim)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(q, q_g.perm),
-            ops.gather.pack_rows(k, kv_g.perm),
-            ops.gather.pack_rows(v, kv_g.perm),
-            q_g.csr,
-            kv_g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        o = ops.gather.unpack_rows(o, q_g.perm)
-        y = residual_add(s.out(o), y)
-        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+    def forward(s, y, grid, unread):
+        rows, bounds = ops.conv.windows(y, grid, IN_SPACE, [1, 1])
+        k, v = ops.gather.split_cols(s.kv(s.norm_ctx(rows)), dim)
+        y = s.norm1(y)
+        q, _ = ops.conv.windows(s.q(y), grid, IN_SPACE, [1, 1])
+        o = tracker_attend(q, k, v, bounds, dim, heads, unread)
+        y = residual_add(s.out(ops.conv.unwindows(o, grid, IN_SPACE, [1, 1])), y)
+        return tracker_mlp(s, y)
 
     return module(s, forward)
 
 def point_tracker(c, track_layers):
-    """CoTracker UpdateFormer iterative point-track refiner with virtual tracks."""
+    """One iteration of the CoTracker UpdateFormer point tracker. A lane is a
+    scene, its rows (at most `track_rows`) a clip of one frame: a row a frame
+    of the scene, a column a track, its points' first and then the virtual
+    ones. A row is given (`tracks`), side by side: its `flow` from the first
+    frame (embedded), its features' correlation with the maps about it, its
+    features, the embedding of the place it starts from, 1 where its frame is
+    a later one, and 0 for a point, `k + 1` for virtual track `k` (whose
+    other columns are nothing). It returns `moved`: how far the row moves on
+    the map, its new features, and its visibility and confidence by them; a
+    virtual row's are nothing."""
     td = c.track_dim
     tf = c.track_feat
+    eps = c.eps
     s = struct(
-        fmap_norm = layernorm(tf, eps = c.dino_eps),
-        ffeat_norm = layernorm(tf, eps = c.dino_eps),
+        # The maps', read by `track_feat`.
+        fmap_norm = layernorm(tf, eps = eps),
+        ffeat_norm = layernorm(tf, eps = eps),
         ffeat_updater = linear(tf, tf, bias = True, group = "dense"),
         corr_fc1 = linear(c.track_corr_in, td, bias = True, group = "dense"),
         corr_fc2 = linear(td, tf, bias = True, group = "dense"),
@@ -491,38 +534,51 @@ def point_tracker(c, track_layers):
         vis_pred = linear(tf, 1, bias = True, group = "dense"),
         query_ref_token = weight([2, c.track_in]),
         virtual_tracks = weight([c.track_virtual, td]),
-        input_norm = layernorm(c.track_in, eps = c.dino_eps),
+        input_norm = layernorm(c.track_in, eps = eps),
         input_transform = linear(c.track_in, td, bias = True, group = "dense"),
-        time_blocks = [tracker_self_block(td, c.track_heads, c.dino_eps) for _ in range(track_layers)],
-        p2v_blocks = [tracker_cross_block(td, c.track_heads, c.dino_eps) for _ in range(track_layers)],
-        sv_blocks = [tracker_self_block(td, c.track_heads, c.dino_eps) for _ in range(track_layers)],
-        v2p_blocks = [tracker_cross_block(td, c.track_heads, c.dino_eps) for _ in range(track_layers)],
-        output_norm = layernorm(td, eps = c.dino_eps),
+        time_blocks = [tracker_self_block(td, c.track_heads, eps) for _ in range(track_layers)],
+        # Named as the release names them, the row that reads first: a point's
+        # of the virtual tracks (`p2v`), a virtual track's of the points.
+        p2v_blocks = [tracker_cross_block(td, c.track_heads, eps) for _ in range(track_layers)],
+        sv_blocks = [tracker_self_block(td, c.track_heads, eps) for _ in range(track_layers)],
+        v2p_blocks = [tracker_cross_block(td, c.track_heads, eps) for _ in range(track_layers)],
+        output_norm = layernorm(td, eps = eps),
         flow_head = linear(td, c.track_flow_out, bias = True, group = "dense"),
     )
 
     def forward(s, arm):
-        is_virt = fact.switch("stream", "virtual")
-        pt_arm, vt_arm = arm.on(~is_virt), arm.on(is_virt)
-        pt_g = struct(perm = pt_arm.row_permutation(), csr = pt_arm.group_indptr())
-        vt_g = struct(perm = vt_arm.row_permutation(), csr = vt_arm.group_indptr())
+        grid = arm.grid()
+        # Side by side in one input: a lane's rows are its clips', one an input.
+        widths = [c.track_in - 2 * tf, c.track_corr_in, tf, c.track_in, 1, 1]
+        given = arm.input("tracks", dtype.f32, "voxel", 2 * c.track_in - tf + c.track_corr_in + 2, rows = most(c.track_rows))
+        flow, corr, features, place, later, virtual = ops.gather.split_cols(given, widths)
+        is_virtual = virtual.ge(0.5)
 
-        corr_h = s.corr_fc2(ops.elemwise.gelu(s.corr_fc1(pt_arm.input("corr", dtype.bf16, "row", c.track_corr_in)), False))
-        fmap_h = s.fmap_norm(pt_arm.input("fmap", dtype.bf16, "row", tf))
-        ffeat = s.ffeat_updater(s.ffeat_norm(residual_add(fmap_h, corr_h)))
-        raw_in = pt_arm.input("track_in", dtype.bf16, "row", c.track_in)
-        pt_h = s.input_transform(s.input_norm(residual_add(raw_in, ops.gather.embed(pt_arm.tokens(lanes = 1), s.query_ref_token, 2))))
-        vt_h = ops.gather.embed(vt_arm.tokens(lanes = 1), s.virtual_tracks, c.track_virtual)
+        corr = s.corr_fc2(ops.elemwise.gelu(s.corr_fc1(corr.cast(dtype.bf16)), False))
+        x = ops.gather.concat_cols([flow, corr.cast(dtype.f32), features])
+        x = x + place + ops.gather.embed(later.cast(dtype.i32), s.query_ref_token, 2).cast(dtype.f32)
+        point = s.input_transform(s.input_norm(x.cast(dtype.bf16)))
+        of = (virtual - 1.0).max(0.0).cast(dtype.i32)
+        first = is_virtual.select(ops.gather.embed(of, s.virtual_tracks, c.track_virtual), point)
 
+        # The keys a frame's row does not read, window by window.
+        kinds = ops.gather.concat_cols([is_virtual, virtual.lt(0.5)]).cast(dtype.bf16)
+        kinds, _ = ops.conv.windows(kinds, grid, IN_SPACE, [1, 1])
+        virtuals, points = ops.gather.split_cols(kinds.cast(dtype.f32), [1, 1])
+        y = first
         for i in range(track_layers):
-            pt_h = s.time_blocks[i](pt_h, pt_g)
-            vt_h = s.p2v_blocks[i](vt_h, pt_h, vt_g, pt_g)
-            vt_h = s.sv_blocks[i](vt_h, vt_g)
-            pt_h = s.v2p_blocks[i](pt_h, vt_h, pt_g, vt_g)
+            y = s.time_blocks[i](y, grid, IN_TIME)
+            y = is_virtual.select(s.v2p_blocks[i](y, grid, virtuals), y)
+            y = is_virtual.select(s.sv_blocks[i](y, grid, IN_SPACE, points), y)
+            y = is_virtual.select(y, s.p2v_blocks[i](y, grid, points))
 
-        flow = s.flow_head(s.output_norm(pt_h))
-        packed = ops.gather.concat_cols([flow, s.conf_pred(ffeat), s.vis_pred(ffeat)])
-        output("tracks", ops.gather.rows(packed, pt_arm.readout_rows()))
+        moved = s.flow_head(s.output_norm(residual_add(y, first)))
+        delta, update = ops.gather.split_cols(moved, [c.track_flow_out - tf, tf])
+        update = ops.elemwise.gelu(s.ffeat_updater(s.ffeat_norm(update)), False)
+        features = features + update.cast(dtype.f32)
+        seen = ops.gather.concat_cols([s.vis_pred(features.cast(dtype.bf16)), s.conf_pred(features.cast(dtype.bf16))])
+        seen = ops.elemwise.sigmoid(seen.cast(dtype.f32))
+        output("moved", ops.gather.concat_cols([delta.cast(dtype.f32), features, seen]), grid = grid)
 
     return module(s, forward)
 
@@ -544,14 +600,13 @@ def vggt(c, layers = None):
 
     def forward(s, inputs):
         switch("reading", ["patch", "encode", "camera", "depth", "point", "track_feat", "track"])
-        switch("stream", ["points", "virtual"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         s.stem(reading("patch"))
         s.aggregator(reading("encode"))
         s.camera(reading("camera"))
         s.depth(reading("depth"))
         s.point(reading("point"))
-        s.track_feat(reading("track_feat"))
+        s.track_feat(reading("track_feat"), s.tracker.fmap_norm)
         s.tracker(reading("track"))
 
     def precisions(target):
@@ -560,7 +615,8 @@ def vggt(c, layers = None):
     # How one picture is read, as the release's `pad` preprocessing does:
     # aspect kept, its longer side the frame's, padded square with white,
     # its pixels in [0, 1] (the program normalizes them). It is its scene's
-    # first frame, its special tokens' rows before its patches'.
+    # first frame, or a `later` one, its special tokens' rows before its
+    # patches'.
     head = lambda reading, output, columns: {
         "reading": reading,
         "input": "pyramid",
@@ -583,10 +639,34 @@ def vggt(c, layers = None):
                 "output": "features",
                 "lead": 1 + c.registers,
                 "given": {"frame_kind": 0},
+                "later": {"frame_kind": 1},
             },
             "heads": {
                 "depth": dict(head("depth", "depth", ["depth"]), nearer = "less"),
                 "points": head("point", "points", ["x", "y", "z"]),
+            },
+            "camera": {
+                "reading": "camera",
+                "input": "camera_tokens",
+                "output": "pose",
+                "refine": "refine",
+                "encoding": "pose_enc",
+                "steps": 4,
+            },
+            # Points of the first picture followed through the scene, as the
+            # release's track head does: four passes of `track`, a point
+            # looked for on seven halvings of each picture's map, four cells
+            # about it.
+            "tracks": {
+                "maps": {"reading": "track_feat", "input": "pyramid", "output": "track_fmap"},
+                "down": 2,
+                "reading": "track",
+                "input": "tracks",
+                "output": "moved",
+                "steps": 4,
+                "levels": 7,
+                "radius": 4,
+                "beside": c.track_virtual,
             },
         },
     }
@@ -628,6 +708,10 @@ SIZES = {
         track_corr_in = 567,
         track_flow_out = 130,
         track_virtual = 64,
+        # A scene's rows an iteration holds, its frames by its tracks: the
+        # release states no bound. 8 frames of 192 points beside the virtual
+        # tracks, or 16 of 64; a wider pass takes its room from the depth's.
+        track_rows = 2048,
         rope_theta = 100.0,
         eps = 1e-5,
         dino_eps = 1e-6,
