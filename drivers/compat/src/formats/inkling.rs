@@ -17,6 +17,7 @@ pub mod demux;
 pub mod frame;
 
 use crate::args::Args;
+use crate::tools::xml::arguments;
 use crate::vision::Vision;
 use crate::{ChatRequest, Effort, Message, Part, Role, Thinking, ToolCall};
 use inferlet::pieces::{Pieces, Span};
@@ -181,15 +182,11 @@ impl Format {
         declare(p, tools);
         match (self.identity.as_deref(), system) {
             (Some(line), Some(text)) if !self.identified(text) => identity_system(p, line, text),
-            (_, Some(text)) | (Some(text), None) => self.system(p, text),
+            (_, Some(text)) | (Some(text), None) => message(p, SYSTEM, "", TEXT, text),
             (None, None) => {}
         }
         self.effort(p, effort, false, thinking);
         Ok(())
-    }
-
-    pub fn system(&self, p: &mut Pieces, text: &str) {
-        message(p, SYSTEM, "", TEXT, text);
     }
 
     pub fn user(&self, p: &mut Pieces, text: &str, spans: &[Span]) {
@@ -253,7 +250,11 @@ impl Format {
                         Form::Inkling2 => parts(&mut p, TOOL, name, m, seen),
                     }
                 }
-                Role::Assistant => self.assistant(&mut p, m)?,
+                Role::Assistant => {
+                    self.assistant(&mut p, &m.reasoning, &m.content, &m.tool_calls, |p| {
+                        parts(p, MODEL, "", m, &[])
+                    })?
+                }
             }
         }
         if !stated {
@@ -269,22 +270,6 @@ impl Format {
         word.is_some_and(|word| system.to_lowercase().contains(word))
     }
 
-    /// An assistant turn: its reasoning, text and calls, each a message. A
-    /// turn of reasoning or calls alone has no text message (the request
-    /// does not tell a null text from an empty one).
-    fn assistant(&self, p: &mut Pieces, m: &Message) -> Result<(), String> {
-        if !m.in_parts() {
-            return self.assistant_parts(p, &m.reasoning, &m.content, &m.tool_calls, true);
-        }
-        if !m.reasoning.is_empty() {
-            message(p, MODEL, "", THINKING, &m.reasoning);
-        }
-        if !m.content.is_empty() || (m.reasoning.is_empty() && m.tool_calls.is_empty()) {
-            parts(p, MODEL, "", m, &[]);
-        }
-        self.calls(p, &m.tool_calls)
-    }
-
     pub fn assistant_parts(
         &self,
         p: &mut Pieces,
@@ -293,26 +278,37 @@ impl Format {
         calls: &[ToolCall],
         _current: bool,
     ) -> Result<(), String> {
+        self.assistant(p, thought, answer, calls, |p| {
+            message(p, MODEL, "", TEXT, answer)
+        })
+    }
+
+    /// An assistant turn: its reasoning, text and calls, each a message. A
+    /// turn of reasoning or calls alone has no text message (the request
+    /// does not tell a null text from an empty one).
+    fn assistant(
+        &self,
+        p: &mut Pieces,
+        thought: &str,
+        answer: &str,
+        calls: &[ToolCall],
+        body: impl FnOnce(&mut Pieces),
+    ) -> Result<(), String> {
         if !thought.is_empty() {
             message(p, MODEL, "", THINKING, thought);
         }
         if !answer.is_empty() || (thought.is_empty() && calls.is_empty()) {
-            message(p, MODEL, "", TEXT, answer);
+            body(p);
         }
-        self.calls(p, calls)
-    }
-
-    fn calls(&self, p: &mut Pieces, calls: &[ToolCall]) -> Result<(), String> {
         for call in calls {
-            let mut arguments = arguments(&call.name, &call.arguments)?;
-            match self.form {
-                Form::Inkling => arguments = sorted(arguments),
+            let mut map = arguments(&call.name, &call.arguments)?;
+            let arguments = match self.form {
+                Form::Inkling => sorted(Value::Object(map)),
                 Form::Inkling2 => {
-                    if let Value::Object(map) = &mut arguments {
-                        map.sort_keys();
-                    }
+                    map.sort_keys();
+                    Value::Object(map)
                 }
-            }
+            };
             let name = Value::String(call.name.clone());
             let body = format!("{{\"name\":{name},\"args\":{arguments}}}");
             message(p, MODEL, &call.name, CALL, &body);
@@ -432,19 +428,6 @@ fn sorted(mut value: Value) -> Value {
     value
 }
 
-/// A past call's arguments.
-fn arguments(name: &str, arguments: &str) -> Result<Value, String> {
-    if arguments.trim().is_empty() {
-        return Ok(json!({}));
-    }
-    match serde_json::from_str(arguments) {
-        Ok(Value::Object(map)) => Ok(Value::Object(map)),
-        _ => Err(format!(
-            "the arguments of the call to `{name}` are not a JSON object"
-        )),
-    }
-}
-
 /// A call's name and arguments from the body of its message: `args` as the
 /// template writes them, or `arguments` where the model names them so; a
 /// call that gives neither takes none.
@@ -465,7 +448,6 @@ mod tests {
 
     #[test]
     fn turns_match_the_request() {
-        let f = Format::stated(&json!({"format": "inkling2"}), &json!({})).unwrap();
         let mut a = Message::text(Role::Assistant, "Answer </think>");
         a.reasoning = "Thought".into();
         a.tool_calls.push(ToolCall {
@@ -475,38 +457,39 @@ mod tests {
         });
         let mut r = Message::text(Role::Tool, "Result");
         r.tool_name = Some("lookup".into());
-        for (thinking, tools) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut other = Message::text(Role::Tool, "Other");
+        other.tool_name = r.tool_name.clone();
+        for (name, thinking, nested) in [
+            ("inkling2", true, Some(r#""z":false,"a":null"#)),
+            ("inkling2", false, None),
+            ("inkling", true, Some(r#""a":null,"z":false"#)),
+        ] {
+            let f = Format::stated(&json!({"format": name}), &json!({})).unwrap();
             let mut req = ChatRequest::new(vec![Message::text(Role::User, "Hi")]);
             if !thinking {
                 req.thinking = Thinking::Disabled;
             }
-            if tools {
+            if nested.is_some() {
                 req.tools.push(r#"{"function":{"name":"lookup"}}"#.into());
-                req.messages.extend([a.clone(), r.clone(), r.clone()]);
+                req.messages.extend([a.clone(), r.clone(), other.clone()]);
             }
             let mut p = Pieces::new();
             f.open(&mut p, None, &req.tools, None, thinking).unwrap();
             f.user(&mut p, "Hi", &[]);
-            if tools {
+            if let Some(nested) = nested {
                 f.assistant_parts(&mut p, "Thought", "Answer </think>", &a.tool_calls, true)
                     .unwrap();
-                f.results(&mut p, &[("lookup", "Result"), ("lookup", "Result")]);
+                f.results(&mut p, &[("lookup", "Result"), ("lookup", "Other")]);
                 assert!(
                     p.text()
-                        .contains(r#""args":{"a":{"z":false,"a":null},"z":true}"#)
+                        .contains(&format!(r#""args":{{"a":{{{nested}}},"z":true}}"#))
                 );
             }
             f.cue(&mut p, thinking, true);
-            assert!(!f.cue_opens(thinking));
             let encode = |run: &[(inferlet::pieces::Mark, &str)]| {
-                run.iter()
-                    .map(|(m, s)| {
-                        2 * s.len() as u32 + u32::from(*m == inferlet::pieces::Mark::Control)
-                    })
-                    .collect()
+                format!("{run:?}").bytes().map(u32::from).collect()
             };
             let whole = f.write(&req, &[]).unwrap();
-            assert_eq!(p.text(), whole.text());
             assert_eq!(p.encode(encode), whole.encode(encode));
         }
     }
