@@ -1,4 +1,4 @@
-//! Muse Glimmer 1.5's chat template: one system message that states the
+//! Muse Glimmer's chat templates: its first release's ([`first`]), and 1.5's: one system message that states the
 //! model, the day, the request's instructions, its tools, the reasoning
 //! strength and the recipients a message may go to; then the turns, each
 //! `<|start|>` who `<|message|>` text and `<|eot|>`, or `<|eom|>` where the
@@ -8,7 +8,9 @@
 //! no special token.
 
 pub mod demux;
+pub mod first;
 
+use crate::args::Args;
 use crate::tools::xml::{Shape, tojson};
 use crate::vision::{Frame, Vision};
 use crate::{ChatRequest, Effort, Message, Part, ResponseFormat, Role};
@@ -64,16 +66,18 @@ You can only invoke one tool call in a single message. To invoke multiple tools 
 const DEFERRED_FUNCTION: &str = "[deferred: use tool_search to load full schema]";
 const DEFERRED_NAMESPACE: &str = "[deferred: use tool_search to discover functions]";
 
-/// This driver serves one form: its `args` are none.
-pub fn read_args(args: &Value) -> Result<(), String> {
-    match args {
-        Value::Null => Ok(()),
-        Value::Object(args) => match args.keys().next() {
-            None => Ok(()),
-            Some(key) => Err(format!("the muse driver reads no `args.{key}`")),
-        },
-        other => Err(format!("the muse driver's `args` is a table, not {other}")),
-    }
+/// Writes a conversation as a release's template does.
+pub type Write = fn(&ChatRequest, u64, &[Vec<Span>]) -> Result<Pieces, String>;
+
+/// What a model's `format` names.
+const FORMATS: &[(&str, Write)] = &[("glimmer", first::write), ("glimmer15", write)];
+
+/// The template the model's meta states; `args` states nothing over it.
+pub fn stated(model: &Value, args: &Value) -> Result<Write, String> {
+    let args = Args::of("muse", model, args)?;
+    let write = args.format(FORMATS)?;
+    args.finish()?;
+    Ok(write)
 }
 
 /// How the release reads a still: 14-pixel patches in 2 x 2 blocks, the
@@ -92,6 +96,8 @@ pub fn vision() -> Vision {
         suffix: "<|image_end|>",
         tiles: None,
         crops: None,
+        class: None,
+        closed: None,
     }
 }
 

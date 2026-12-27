@@ -11,6 +11,7 @@ use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
 use poem::ops::{attn, conv};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows};
+use poem_compiler::testing;
 use poem_ir::{InputAxis, RaggedMask};
 
 const C: usize = 8;
@@ -143,11 +144,7 @@ fn a_windowed_attention_pools_its_queries() {
             want.len(),
             "pool {pool}: each clip's rows, cropped"
         );
-        let worst = got
-            .iter()
-            .zip(&want)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let worst = testing::worst(got, &want);
         // (bf16 rows: the attention's output rounds)
         assert!(worst < 1e-2, "pool {pool}: max |delta| {worst}");
     }

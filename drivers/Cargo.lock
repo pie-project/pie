@@ -83,6 +83,7 @@ name = "asr"
 version = "0.1.0"
 dependencies = [
  "compat",
+ "flate2",
  "inferlet",
  "serde",
  "serde_json",

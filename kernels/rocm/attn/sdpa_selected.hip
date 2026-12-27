@@ -28,6 +28,14 @@ __global__ __launch_bounds__(kBlock) void sdpa_paged_selected_kernel(
     if (!window.live(t)) return;
     const long long t_row = window.plane(t);
     R = window.lanes(R);
+    // The tables are the fire's: the window's lanes start at `win[3]`, and its
+    // rows at that lane's first.
+    if (win != nullptr) {
+        qo_indptr += win[3];
+        page_indptr += win[3];
+        last_page_lens += win[3];
+    }
+    const int qo_base = static_cast<int>(qo_indptr[0]);
 
     const int sub = static_cast<int>(threadIdx.x) % kLanes;
     const int group = static_cast<int>(threadIdx.x) / kLanes;
@@ -42,11 +50,11 @@ __global__ __launch_bounds__(kBlock) void sdpa_paged_selected_kernel(
     int lo = 0, hi = R - 1;
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
-        if (t < static_cast<int>(qo_indptr[mid + 1])) hi = mid;
+        if (t < static_cast<int>(qo_indptr[mid + 1]) - qo_base) hi = mid;
         else lo = mid + 1;
     }
-    const int qo_lo = static_cast<int>(qo_indptr[lo]);
-    const int fresh = static_cast<int>(qo_indptr[lo + 1]) - qo_lo;
+    const int qo_lo = static_cast<int>(qo_indptr[lo]) - qo_base;
+    const int fresh = static_cast<int>(qo_indptr[lo + 1]) - qo_base - qo_lo;
     const int pages_first = static_cast<int>(page_indptr[lo]);
     const int pages = static_cast<int>(page_indptr[lo + 1]) - pages_first;
     const int kv_len = (pages - 1) * page_size + static_cast<int>(last_page_lens[lo]);
@@ -209,6 +217,14 @@ __global__ __launch_bounds__(kSelThreads) void sdpa_selected_mfma(
     if (!window.live(t)) return;
     const long long t_row = window.plane(t);
     R = window.lanes(R);
+    // The tables are the fire's: the window's lanes start at `win[3]`, and its
+    // rows at that lane's first.
+    if (win != nullptr) {
+        qo_indptr += win[3];
+        page_indptr += win[3];
+        last_page_lens += win[3];
+    }
+    const int qo_base = static_cast<int>(qo_indptr[0]);
     const int kv_head = static_cast<int>(blockIdx.y);
     const int wave = static_cast<int>(threadIdx.x) / kWave, l = lane();
     const int g = l % 16, quad = l / 16;
@@ -217,11 +233,11 @@ __global__ __launch_bounds__(kSelThreads) void sdpa_selected_mfma(
     int lo = 0, hi = R - 1;
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
-        if (t < static_cast<int>(qo_indptr[mid + 1])) hi = mid;
+        if (t < static_cast<int>(qo_indptr[mid + 1]) - qo_base) hi = mid;
         else lo = mid + 1;
     }
-    const int qo_lo = static_cast<int>(qo_indptr[lo]);
-    const int fresh = static_cast<int>(qo_indptr[lo + 1]) - qo_lo;
+    const int qo_lo = static_cast<int>(qo_indptr[lo]) - qo_base;
+    const int fresh = static_cast<int>(qo_indptr[lo + 1]) - qo_base - qo_lo;
     const int pages_first = static_cast<int>(page_indptr[lo]);
     const int pages = static_cast<int>(page_indptr[lo + 1]) - pages_first;
     const int kv_len = (pages - 1) * page_size + static_cast<int>(last_page_lens[lo]);

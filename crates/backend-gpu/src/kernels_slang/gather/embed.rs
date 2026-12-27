@@ -36,7 +36,12 @@ pub fn embed(
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
-    let entry = dtype_dispatch!(OP, table.dtype, { Bf16 => "gather_embed_bf16" });
+    // The gather moves words: an f32 column is one, two bf16 columns are one.
+    let halves = dtype_dispatch!(OP, table.dtype, { Bf16 => y.width, F32 => 2 * y.width });
+    debug_assert_eq!(
+        table.dtype, y.dtype,
+        "`{OP}` lands the table's rows as they are"
+    );
     nonzero(OP, "the row count this embedding table states", vocab)?;
     // Routed ids (`[Tokens, k]`) hold `k` routes a token, each a row landed.
     debug_assert_eq!(
@@ -44,9 +49,9 @@ pub fn embed(
         y.rows,
         "the token ids handed over are the rows this gather lands"
     );
-    let words = words(OP, "embedding row", y.width)?;
+    let words = words(OP, "embedding row", halves)?;
     ctx.fire(
-        Fire::at(EMBED, entry).apply(Grid::of(
+        Fire::at(EMBED, "gather_embed_bf16").apply(Grid::of(
             elementwise_rows(OP, words, y.rows)?,
             [GROUP, 1, 1],
         )),
@@ -54,7 +59,7 @@ pub fn embed(
             ids.arg(),
             table.arg(),
             y.arg_mut(),
-            stated(OP, y.width)?.arg(),
+            stated(OP, halves)?.arg(),
             stated(OP, vocab)?.arg(),
         ],
     )

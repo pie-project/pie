@@ -150,7 +150,7 @@ impl Budget {
     /// The tokens a nanosecond the lane's latest rounds emitted; `None`
     /// before any.
     pub fn rate(&self) -> Option<f64> {
-        (self.time > 0.0).then(|| self.tokens / self.time)
+        (self.time > 0.0).then_some(self.tokens / self.time)
     }
 
     /// The width, from 1 to `widest`, worth the most at the lane's rate,

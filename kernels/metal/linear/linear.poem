@@ -429,7 +429,7 @@ kernel(
     stage = "pre",
     ins = ["x", "bias", "routes", "weights"],
     outs = ["y"],
-    attrs = [],
+    attrs = ["top_k"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _metal_moe_bias_sum),
     ],

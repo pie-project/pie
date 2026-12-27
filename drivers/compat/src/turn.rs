@@ -53,7 +53,8 @@ pub struct Call {
 /// model `load` makes of the route's `args` (all but the `model` the list
 /// names) at the request's arrival time;
 /// or the response that already answers it: the model list a
-/// `GET /v1/models` asks for, the request's mistake in its protocol's
+/// `GET /v1/models` asks for, whether the model is served at all, which an
+/// `OPTIONS` asks (the server asks it once, as it starts), the request's mistake in its protocol's
 /// shape, or `load`'s refusal (the server's setup, which no request
 /// changes) as a 501 in that shape, its reason the client's to read
 /// ([`ChatProtocol::unservable`]).
@@ -67,6 +68,12 @@ pub async fn open<M>(
     if models::asked(&incoming) {
         let id = models::id(args, &inferlet::model::name());
         return Err(reply(&models::list(&id, incoming.time).to_string()));
+    }
+    if incoming.asks_options() {
+        return Err(load(&family(args), incoming.time).map_or_else(
+            |why| ApiError::openai_unservable(why).into(),
+            |_| crate::served(),
+        ));
     }
     let parse = if pictured {
         parse_chat_pictured
@@ -82,14 +89,8 @@ pub async fn open<M>(
         .filter(|c| c.is_ascii_alphanumeric())
         .take(12)
         .collect();
-    // The deployment's model: its config, never the request. The route's
-    // `model` is the id the list gives, no family's to read.
-    let mut family = args.clone();
-    if let Some(table) = family.as_object_mut() {
-        table.remove("model");
-    }
-    let model =
-        load(&family, incoming.time).map_err(|why| Response::from(protocol.unservable(why)))?;
+    let model = load(&family(args), incoming.time)
+        .map_err(|why| Response::from(protocol.unservable(why)))?;
     let call = Call {
         incoming,
         protocol,
@@ -97,6 +98,16 @@ pub async fn open<M>(
         short_id,
     };
     Ok((call, model))
+}
+
+/// The deployment's model: its config, never the request. The route's
+/// `model` is the id the list gives, no family's to read.
+fn family(args: &Value) -> Value {
+    let mut family = args.clone();
+    if let Some(table) = family.as_object_mut() {
+        table.remove("model");
+    }
+    family
 }
 
 /// `call` served: its pictures and clips given by URL fetched, each choice opened by

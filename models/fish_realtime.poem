@@ -188,7 +188,7 @@ def fish_realtime(c, drafter = None):
         head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
         layers = [decoder_layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        conv = audio_convolver(c),
+        conv = audio_convolver(c, together = c.audio_together),
         encoder = audio_encoder(c, c.hidden),
     )
     if drafter:
@@ -294,6 +294,7 @@ SIZES = {
         format = "qwen35",
         tokenizer = THINKER_TOKENIZER,
         meta = thinker_meta,
+        audio_together = 1,
         **TRUNK
     ),
     # Realtime1-Mini-ATD (`fishaudio/realtime1-mini-atd`), the turn detector:
@@ -307,6 +308,8 @@ SIZES = {
         drafters = [],
         tokenizer = DETECTOR_TOKENIZER,
         meta = detector_meta,
+        # Its window of 300 frames is one pass.
+        audio_together = 3,
         **TRUNK
     ),
 }

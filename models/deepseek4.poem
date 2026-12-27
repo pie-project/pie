@@ -661,7 +661,8 @@ def mtp_head(c):
         drafted = inputs.on(fact.drafts)
         plan = ops.attn.plan(drafted, c.heads, rows.kv_heads, c.head_dim, c.window)
         hidden = ops.gather.rows(streams, inputs.readout_rows()).on(fact.drafts)
-        positions = rows.positions.on(fact.drafts)
+        # Every row here is one read out, at its own token's position.
+        positions = ops.gather.rows(rows.positions, inputs.readout_rows()).on(fact.drafts)
         token = ops.sampling.argmax([logits.on(fact.drafts)])
 
         e = hc_expand(s.e_proj(s.enorm(embed_mod(token))), c.streams)
@@ -681,7 +682,7 @@ def mtp_head(c):
         )
         out, _ = s.block(draft_rows, fused, struct(mix = None, selection = None))
         y = s.norm(s.hc_head(out))
-        proposal = ops.linear.lm_head(ops.gather.rows(y, drafted.readout_rows()), head_mod)
+        proposal = ops.linear.lm_head(y, head_mod)
         output("mtp.logits", proposal)
         output("mtp.drafts", ops.sampling.argmax([proposal]))
 

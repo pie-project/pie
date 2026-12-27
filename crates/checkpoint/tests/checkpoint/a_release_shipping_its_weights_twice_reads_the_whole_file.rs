@@ -40,6 +40,24 @@ fn a_release_shipping_its_weights_twice_reads_the_whole_file() {
 }
 
 #[test]
+fn an_index_naming_the_whole_file_among_its_shards_reads_them_all() {
+    let dir = tempfile::tempdir().unwrap();
+    safetensors(&dir.path().join("model.safetensors"), "a", &[1.0]);
+    safetensors(&dir.path().join("more.safetensors"), "b", &[2.0]);
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        r#"{"weight_map": {"a": "model.safetensors", "b": "more.safetensors"}}"#,
+    )
+    .unwrap();
+    let source = checkpoint::file::snapshot::open(dir.path()).unwrap();
+    let mut names: Vec<_> = source.names().collect();
+    names.sort();
+    assert_eq!(names, vec!["a", "b"]);
+    let files = checkpoint::file::read::discover_safetensors_files(dir.path()).unwrap();
+    assert_eq!(files.len(), 2);
+}
+
+#[test]
 fn a_stray_index_that_does_not_parse_leaves_the_whole_file_read() {
     let dir = tempfile::tempdir().unwrap();
     safetensors(

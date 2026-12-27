@@ -263,6 +263,12 @@ fn request_inner(
             served.recorded(platform)
         }
         .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", served.name))?;
+        if let Some(why) = served.lacks_f16(platform, &trace) {
+            return Err(anyhow!(
+                "`{}` does not serve on {platform:?}: {why}",
+                served.name
+            ));
+        }
         (trace, served.meta())
     } else {
         return Err(refuse_an_artifact_no_program_serves(checkpoint));
@@ -350,8 +356,10 @@ mod tests {
     /// lane of another reading is longer than the table's. Each one's driver
     /// states its lanes' positions from the host, or none, so admission holds
     /// a lane to the table it reads (`admit_pass_positions`).
-    const HOST_POSITIONS: [&str; 8] = [
+    const HOST_POSITIONS: [&str; 10] = [
+        "bart",          // its decoder's tokens counted past a memory of up to 1024
         "flito",         // its cube's cells and its latents; its picture reads none
+        "florence2",     // its decoder's tokens counted past its picture and prompt
         "flux",          // CLIP's 77 beside T5, which reads no table
         "hunyuan_video", // CLIP's 77 beside its LLaMA
         "kokoro",        // PLBERT's 512; its text convolutions read none

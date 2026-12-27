@@ -129,6 +129,7 @@ impl Run<'_> {
                             *state,
                             *conv_width,
                             *dilation,
+                            poem_ir::ConvOut::Silu,
                             *y,
                         );
                     }
@@ -168,6 +169,7 @@ impl Run<'_> {
                         *state,
                         *conv_width,
                         *dilation,
+                        poem_ir::ConvOut::Silu,
                         *y,
                     );
                 }
@@ -207,6 +209,7 @@ impl Run<'_> {
                     &self.recurrent_absolute(*state),
                     *conv_width,
                     *dilation,
+                    poem_ir::ConvOut::Silu,
                     &mut self.tensor(*y),
                 )?;
                 let Some(tail) = tail else { return Ok(()) };
@@ -218,6 +221,7 @@ impl Run<'_> {
                     &tail,
                     *conv_width,
                     *dilation,
+                    poem_ir::ConvOut::Silu,
                     &mut self.tensor(*y),
                 )
             }
@@ -282,6 +286,33 @@ impl Run<'_> {
                 y,
             } => {
                 let adds_input = *epilogue == poem_ir::ConvOut::Residual;
+                // In a load that keeps an rs buffer it is a lone conv of it
+                // (`poem_compiler::rs::buffered_convs`).
+                if self.rs_buffered(*x) && self.is_step_window() {
+                    return self.conv1d_carried(
+                        *x,
+                        *weight,
+                        None,
+                        *state,
+                        *conv_width,
+                        1,
+                        *epilogue,
+                        *y,
+                    );
+                }
+                if self.rs_buffered(*x) && self.rs_extended() {
+                    return self.conv1d_extended(
+                        "ssm.causal_conv1d",
+                        *x,
+                        *weight,
+                        None,
+                        *state,
+                        *conv_width,
+                        1,
+                        *epilogue,
+                        *y,
+                    );
+                }
                 if self.is_step_window() {
                     let pool = one_token(self.recurrent_absolute(*state));
                     if self.try_causal_conv1d_primitive(
@@ -1055,11 +1086,11 @@ impl Run<'_> {
                 Operation::Ssm(Ssm::CausalConv1d {
                     x,
                     state,
+                    coeff: None,
                     conv_width,
                     dilation,
-                    epilogue: poem_ir::ConvOut::Silu,
                     ..
-                }) if first(*state) => {
+                }) if self.rs_buffered(*x) && first(*state) => {
                     self.conv1d_group_fold(*x, *state, *conv_width, *dilation)?;
                 }
                 Operation::Gather(poem_ir::Gather::NgramIds { state, mults, .. })
@@ -1375,6 +1406,7 @@ impl Run<'_> {
         state: ValueId,
         conv_width: u32,
         dilation: u32,
+        epilogue: poem_ir::ConvOut,
         y: ValueId,
     ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "ssm.causal_conv1d";
@@ -1403,6 +1435,7 @@ impl Run<'_> {
             &one_token(pool),
             conv_width,
             dilation,
+            epilogue,
             &mut self.tensor(y),
             &carry,
             keys,
@@ -1646,6 +1679,7 @@ impl Run<'_> {
         state: ValueId,
         conv_width: u32,
         dilation: u32,
+        epilogue: poem_ir::ConvOut,
         y: ValueId,
     ) -> Result<(), crate::kernels_cuda::Error> {
         let bias = bias.map(|b| self.tensor(b));
@@ -1670,6 +1704,7 @@ impl Run<'_> {
             &self.recurrent_absolute(state),
             conv_width,
             dilation,
+            epilogue,
             &mut y_ext,
         )?;
         if let Some(tail) = tail {
@@ -1684,6 +1719,7 @@ impl Run<'_> {
                 &tail,
                 conv_width,
                 dilation,
+                epilogue,
                 &mut y_ext,
             )?;
         }
@@ -1956,12 +1992,14 @@ pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<crate::kernels_cuda::ss
             folds.push(fold);
         }
     };
+    if poem_compiler::rs::buffered_convs(trace, true)
+        .next()
+        .is_some()
+    {
+        add(FoldKernel::Conv1d);
+    }
     for node in &trace.nodes {
         match &node.op {
-            Operation::Ssm(Ssm::CausalConv1d {
-                epilogue: poem_ir::ConvOut::Silu,
-                ..
-            }) => add(FoldKernel::Conv1d),
             Operation::Gather(poem_ir::Gather::NgramIds { .. }) => add(FoldKernel::NgramIds),
             Operation::Ssm(Ssm::GatedDelta {
                 state, householder, ..

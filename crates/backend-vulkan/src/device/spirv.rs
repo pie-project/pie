@@ -481,4 +481,110 @@ mod tests {
             declared(&words).unwrap_or_else(|why| panic!("{key}: {why}"));
         }
     }
+
+    /// The scalar bytes a launch of the kernel catalog passes: each of its
+    /// arguments that is no buffer is a word.
+    fn scalar_bytes(pass: &poem_ir::LaunchPass) -> u32 {
+        use poem_ir::LaunchArg as A;
+        let words = pass.args.iter().filter(|arg| {
+            matches!(
+                arg,
+                A::ConstU32(_)
+                    | A::ConstI32(_)
+                    | A::ConstF32(_)
+                    | A::Attr { .. }
+                    | A::Cols { .. }
+                    | A::Stride { .. }
+                    | A::LiveRows
+                    | A::BucketRows
+                    | A::DeviceWindowPtr
+                    | A::GridBase { .. }
+            )
+        });
+        4 * u32::try_from(words.count()).unwrap_or(u32::MAX)
+    }
+
+    /// The catalog's RMS norm (`fused.rmsnorm`, Vulkan's and wgpu's), plain,
+    /// grouped and unscaled, passes the scalars its module declares, and its
+    /// runs past the 65,535 workgroups one axis launches ride y: 64 rows of
+    /// 8 heads, and 4,095 rows of 32 (a text encoder's queries at a top of
+    /// 4,096, 131,040 runs).
+    #[test]
+    fn the_catalog_s_rms_norm_passes_its_module_s_scalars_and_folds_past_one_axis() {
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        use poem_ir::BoundAttr;
+        const HEAD: u32 = 128;
+        for target in ["vulkan", "wgpu"] {
+            let spec = poem_compiler::kernels::builtin_specs(target)
+                .iter()
+                .find(|spec| spec.symbol == "fused.rmsnorm")
+                .unwrap_or_else(|| panic!("{target}'s catalog has no `fused.rmsnorm`"));
+            let poem_ir::KernelImpl::PoemConfigure(configure) = &spec.impl_ else {
+                panic!("{target}'s `fused.rmsnorm` is laid by no `configure`");
+            };
+            for (axis, weight) in [("per_head", true), ("grouped", true), ("per_head", false)] {
+                for (rows, heads) in [(64u32, 8u32), (4095, 32)] {
+                    let mut call = CallSnapshot {
+                        symbol: spec.symbol.clone(),
+                        bucket_rows: rows,
+                        ..CallSnapshot::default()
+                    };
+                    call.cols.insert("x".into(), heads * HEAD);
+                    call.dtypes.insert("x".into(), poem_ir::Dtype::Bf16);
+                    if weight {
+                        call.dtypes.insert("weight".into(), poem_ir::Dtype::Bf16);
+                    }
+                    call.attrs
+                        .insert("axis".into(), BoundAttr::Str(axis.into()));
+                    call.attrs.insert("head_dim".into(), BoundAttr::U32(HEAD));
+                    call.attrs.insert("group_dim".into(), BoundAttr::U32(HEAD));
+                    let dev = DevSnapshot {
+                        target: target.into(),
+                        ..DevSnapshot::default()
+                    };
+                    let case = format!("{target}, {axis}, weight {weight}, {rows} rows of {heads}");
+                    let plan = eval_configure_variants(configure, &call, &dev)
+                        .unwrap_or_else(|why| panic!("{case}: {why}"))
+                        .unwrap_or_else(|| panic!("{case}: the catalog lays no launch"));
+                    for op in &plan.passes {
+                        let poem_ir::PassOp::Launch(pass) = op else {
+                            continue;
+                        };
+                        let key = backend_gpu::kernels_slang::key(
+                            &pass.entry,
+                            backend_gpu::kernels_slang::Tier::Baseline,
+                        )
+                        .unwrap_or_else(|| panic!("{case}: no module of `{}`", pass.entry));
+                        let code = backend_gpu::kernels_slang::spirv(key)
+                            .unwrap_or_else(|| panic!("{case}: no SPIR-V of `{key}`"));
+                        let module = declared(&words(code).unwrap()).unwrap();
+                        let declares = module
+                            .fire
+                            .as_ref()
+                            .map_or(0, |fire| fire.bytes)
+                            .max(module.push_bytes);
+                        assert_eq!(
+                            scalar_bytes(pass),
+                            declares,
+                            "{case}: `{}` passes the bytes of scalars its module declares",
+                            pass.entry
+                        );
+                        assert!(
+                            pass.grid.iter().all(|&groups| groups <= 65_535),
+                            "{case}: `{}` launches {:?} workgroups",
+                            pass.entry,
+                            pass.grid
+                        );
+                        let runs = rows * heads;
+                        assert!(
+                            pass.grid[0] * pass.grid[1] >= runs,
+                            "{case}: `{}` launches {:?} workgroups for {runs} runs",
+                            pass.entry,
+                            pass.grid
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

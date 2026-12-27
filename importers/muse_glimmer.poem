@@ -5,6 +5,7 @@
 # projections as stored). Each weight is read under its canonical name, the
 # path of its field in the model's state.
 # Read against, by its config and every tensor's name and shape:
+#   30b      meta-models/Muse-Glimmer-30B@1b461a26
 #   1p5_30b  meta-models/Muse-Glimmer-1.5-30B@4bc2b405
 
 load("../models/muse_glimmer.poem", "config")
@@ -107,9 +108,10 @@ def gated(trunk):
 
 def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    # 1.5's trunk is of the same shapes, over a longer context.
+    # Both releases' tensors are of the same names and shapes; 1.5's context
+    # is longer.
     c = config(**m.args)
-    context = 1048576 if hasattr(c, "vision") else 131072
+    context = 131072 if c.vision.swapped else 1048576
     states = dict(computes(c.theta, c.norm_eps), **{
         "text_config.post_norm_eps": c.post_norm_eps,
         "text_config.max_position_embeddings": telltale(context),

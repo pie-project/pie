@@ -122,6 +122,30 @@ impl Image {
     }
 }
 
+/// What an arm's staging slice, zeroed when made, holds.
+#[derive(Default)]
+struct Staged {
+    /// The sealed image written last, where every byte past its runs is zero.
+    image: Option<Image>,
+    /// How far any image ever written reached: past it the slice is zero.
+    reach: u64,
+}
+
+impl Staged {
+    /// The bytes to zero, each `(from, to)`, for the slice to hold `image`
+    /// once its runs are written: what the image before had there, or, where
+    /// none is known, all ever written, past `image`'s own extent too (the
+    /// next image may be longer, and lays no zeros of its own). None is
+    /// known until [`Self::image`] is set again.
+    fn zeros(&mut self, image: &Image) -> Vec<(u64, u64)> {
+        self.reach = self.reach.max(image.extent);
+        match self.image.take() {
+            Some(held) => stale(&held.runs, &image.runs),
+            None => gaps(&image.runs, self.reach),
+        }
+    }
+}
+
 /// An arm's fire block: device memory every dispatch of the arm's fires
 /// reads, and the host-visible slice a fire's image reaches it through.
 /// One fire of an arm is in flight at most, so the two are the arm's alone
@@ -132,7 +156,7 @@ pub struct ArmBlock {
     /// The bytes of the sealed image the staging slice holds (and, every
     /// write being followed by a head that copies the slice, the block),
     /// with their hash: a fire's image that matches both needs no head.
-    staged: Mutex<Option<Image>>,
+    staged: Mutex<Staged>,
     /// The heads recordings of the arm share ([`super::Frame`]'s head), by
     /// the bytes each copies (a power of two, at most the block's): one
     /// command buffer for every recording whose image fits, not one each.
@@ -141,6 +165,13 @@ pub struct ArmBlock {
 
 impl ArmBlock {
     pub fn new(device: &Context, bytes: u64) -> Result<Arc<ArmBlock>> {
+        let staging = Buffer::with(
+            device,
+            bytes,
+            Memory::Staging,
+            backend_gpu::books::owners::UNIFORMS,
+        )?;
+        fill(&staging, 0, bytes, 0)?;
         Ok(Arc::new(ArmBlock {
             block: Buffer::with(
                 device,
@@ -148,14 +179,9 @@ impl ArmBlock {
                 Memory::Device,
                 backend_gpu::books::owners::UNIFORMS,
             )?,
-            staging: Buffer::with(
-                device,
-                bytes,
-                Memory::Staging,
-                backend_gpu::books::owners::UNIFORMS,
-            )?,
+            staging,
             heads: Mutex::new(std::collections::HashMap::new()),
-            staged: Mutex::new(None),
+            staged: Mutex::default(),
         }))
     }
 
@@ -173,40 +199,34 @@ impl ArmBlock {
         let mut staged = self.staged.lock().expect("staged lock poisoned");
         if image.hash != 0
             && staged
+                .image
                 .as_ref()
                 .is_some_and(|held| held.hash == image.hash && held.same(image))
         {
+            #[cfg(debug_assertions)]
+            self.holds(image, staged.reach)?;
             return Ok(false);
         }
+        // What is not known to lie in the slice is taken to be anything.
+        #[cfg(debug_assertions)]
+        if staged.image.is_none() {
+            fill(&self.staging, 0, staged.reach, 0xa5)?;
+        }
         // Forgotten first: a write that fails leaves the slice unknown, and
-        // the next stage writes it whole.
-        let before = staged.take();
+        // the next stage zeros it as far as it was ever written.
+        let stale = staged.zeros(image);
         // Each run, then zeros where the image the slice held had bytes the
         // new one does not cover (between its runs the block is zero).
         for (at, run) in image.runs() {
             self.staging.write_shared(at, run)?;
         }
-        let zeros = |from: u64, to: u64| -> Result<()> {
-            const ZEROS: [u8; 4096] = [0; 4096];
-            let mut at = from;
-            while at < to {
-                let len = (to - at).min(ZEROS.len() as u64);
-                self.staging.write_shared(at, &ZEROS[..len as usize])?;
-                at += len;
-            }
-            Ok(())
-        };
-        let stale = match &before {
-            Some(held) => stale(&held.runs, &image.runs),
-            // Nothing known of what the slice holds: zeros between the runs
-            // through the image's extent.
-            None => gaps(&image.runs, image.extent),
-        };
         for (from, to) in stale {
-            zeros(from, to)?;
+            fill(&self.staging, from, to, 0)?;
         }
+        #[cfg(debug_assertions)]
+        self.holds(image, staged.reach)?;
         if image.hash != 0 {
-            *staged = Some(Image {
+            staged.image = Some(Image {
                 chunks: Vec::new(),
                 bytes: image.bytes.clone(),
                 runs: image.runs.clone(),
@@ -217,11 +237,38 @@ impl ArmBlock {
         Ok(true)
     }
 
+    /// The slice through `reach` is `image`, byte for byte: its runs, and
+    /// zeros where it has none.
+    #[cfg(debug_assertions)]
+    fn holds(&self, image: &Image, reach: u64) -> Result<()> {
+        let mut want = vec![0u8; reach as usize];
+        for (at, run) in image.runs() {
+            want[at as usize..at as usize + run.len()].copy_from_slice(run);
+        }
+        let mut held = vec![0u8; reach as usize];
+        self.staging.read(0, &mut held)?;
+        let parts = held.iter().zip(&want).position(|(held, want)| held != want);
+        assert_eq!(parts, None, "a fire block's slice parts from its image");
+        Ok(())
+    }
+
     /// The slice's image may not have reached the block (its head was not
     /// submitted): the next fire writes and copies it again.
     pub(crate) fn forget_staged(&self) {
-        *self.staged.lock().expect("staged lock poisoned") = None;
+        self.staged.lock().expect("staged lock poisoned").image = None;
     }
+}
+
+/// Writes `byte` over `into`'s bytes `from..to`.
+fn fill(into: &Buffer, from: u64, to: u64, byte: u8) -> Result<()> {
+    let bytes = [byte; 4096];
+    let mut at = from;
+    while at < to {
+        let len = (to - at).min(bytes.len() as u64);
+        into.write_shared(at, &bytes[..len as usize])?;
+        at += len;
+    }
+    Ok(())
 }
 
 enum Place {
@@ -476,7 +523,7 @@ fn past(
 
 #[cfg(test)]
 mod tests {
-    use super::{Image, gaps, stale};
+    use super::{Image, Staged, gaps, stale};
 
     #[test]
     fn a_lay_keeps_its_bytes_through_the_last_non_zero_and_joins_its_neighbour() {
@@ -492,6 +539,35 @@ mod tests {
         joined.lay_sparse(0, &[1, 1]);
         joined.lay_sparse(2, &[2]);
         assert_eq!(joined.runs, vec![(0, 3)]);
+    }
+
+    /// A walk run once, a shorter block, then a longer one with zeros where
+    /// the walk had values: the slice holds the longer one's zeros.
+    #[test]
+    fn a_longer_block_past_a_shorter_one_holds_no_older_walk_s_bytes() {
+        let image = |bytes: &[u8]| {
+            let mut image = Image::default();
+            image.lay_sparse(0, bytes);
+            image
+        };
+        let mut slice = vec![0u8; 24];
+        let mut staged = Staged::default();
+        let mut stage = |image: Image, known: bool| {
+            let zeros = staged.zeros(&image);
+            for (at, run) in image.runs() {
+                slice[at as usize..at as usize + run.len()].copy_from_slice(run);
+            }
+            for (from, to) in zeros {
+                slice[from as usize..to as usize].fill(0);
+            }
+            staged.image = known.then_some(image);
+            slice.clone()
+        };
+        stage(image(&[9; 16]), false);
+        stage(image(&[2; 4]), true);
+        let held = stage(image(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), true);
+        assert_eq!(held[0], 3);
+        assert_eq!(held[1..], [0; 23]);
     }
 
     #[test]

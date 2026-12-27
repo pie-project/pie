@@ -656,8 +656,9 @@ pub fn lane_media(matched: &[BoundRun], lane_rows: &[u32], lane_base: &[u32]) ->
             match runs.get(next).filter(|r| r.anchor == p) {
                 Some(run) => {
                     let start = cursor;
-                    let g = run.run.stills[0].span.grid;
-                    let (gh, gw) = (g.h.max(1), g.w.max(1));
+                    let span = &run.run.stills[0].span;
+                    // The tokens closing a row are its last columns.
+                    let (gh, gw) = (span.grid.h.max(1), span.grid.w.max(1) + span.row_end);
                     let hw = gh * gw;
                     for k in 0..run.rows.min(rows - p) {
                         let t = k / hw;
@@ -716,6 +717,32 @@ mod tests {
         overlapping_runs_are_refused_by_name();
         a_still_s_blocks_route_past_its_marked_rows();
         a_run_s_stills_land_where_each_is_laid();
+        a_row_s_end_is_its_last_column_by_m_rope();
+    }
+
+    // A frame of 2 x 2 blocks, each row closed by a newline, between two
+    // text tokens: the numbers of a release whose tower lays its rows so.
+    fn a_row_s_end_is_its_last_column_by_m_rope() {
+        let image = media::front::Image {
+            patch: 1,
+            block: 1,
+            mrope: true,
+            row_end: 1,
+            end: 0,
+        };
+        let rgb = media::front::Rgb8::new(2, 2, vec![0; 12]).expect("a frame");
+        let span = Arc::new(image.cut(&rgb).expect("cuts"));
+        assert_eq!((span.token_count, span.position_span), (6, 3));
+        let bound = bind(0, 8, &[at(1, &span)]).expect("binds");
+        let laid = lane_media(&bound, &[8], &[5]);
+        #[rustfmt::skip]
+        let want = [
+            5, 5, 5,
+            6, 6, 6,  6, 6, 7,  6, 6, 8,
+            6, 7, 6,  6, 7, 7,  6, 7, 8,
+            9, 9, 9,
+        ];
+        assert_eq!(laid[0].token_positions, want);
     }
 
     fn marked_span() -> Arc<EncodedSpan> {

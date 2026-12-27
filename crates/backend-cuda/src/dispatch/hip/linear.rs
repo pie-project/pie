@@ -80,9 +80,42 @@ impl Run<'_> {
     fn linear(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Linear::Matmul { .. } | Linear::RelBias { .. } => self.linear_matmul(op),
-            Linear::BatchedMatmul { .. } | Linear::MixHeads { .. } => {
-                Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
-            }
+            Linear::BatchedMatmul {
+                act,
+                w,
+                heads,
+                k,
+                n,
+                w_transposed,
+                y,
+            } => crate::kernels_cuda::linear::heads::batched_matmul(
+                self.ctx(),
+                self.tensor(*act),
+                self.tensor(*w),
+                *heads,
+                *k,
+                *n,
+                *w_transposed,
+                &mut self.tensor(*y),
+            ),
+            Linear::MixHeads {
+                act,
+                w,
+                heads,
+                n,
+                d,
+                w_transposed,
+                y,
+            } => crate::kernels_cuda::linear::heads::mix_heads(
+                self.ctx(),
+                self.tensor(*act),
+                self.tensor(*w),
+                *heads,
+                *n,
+                *d,
+                *w_transposed,
+                &mut self.tensor(*y),
+            ),
             Linear::MoeRoute { .. } | Linear::GroupRoutes { .. } => self.linear_moe_route(op),
             Linear::IndexedMatmul { .. } => self.linear_moe_select(op),
             Linear::MatmulGrouped { .. } => self.linear_moe_grouped(op),

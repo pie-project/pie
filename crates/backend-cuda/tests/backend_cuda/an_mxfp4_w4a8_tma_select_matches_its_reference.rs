@@ -16,6 +16,7 @@ use checkpoint::contract::ModelContract;
 use engine::live::Tally;
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::{ActQuant, RouteScore, Trace};
 
 const VOCAB: u32 = 64;
@@ -255,13 +256,6 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     dot / (na.sqrt() * nb.sqrt()).max(1e-30)
 }
 
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
-}
-
 fn spread(a: &[f32]) -> f32 {
     a.iter().copied().fold(f32::NEG_INFINITY, f32::max)
         - a.iter().copied().fold(f32::INFINITY, f32::min)
@@ -342,15 +336,15 @@ fn verify_gran(gran: u32) -> Vec<f32> {
         "gran={gran}: degenerate reference logits spread={ref_spread}"
     );
     let cos_tma_nontma = cosine(&tma, &non_tma);
-    let diff_tma_nontma = max_abs_diff(&tma, &non_tma);
+    let diff_tma_nontma = testing::worst(&tma, &non_tma);
     let cos_ws_tma = cosine(&ws, &tma);
-    let diff_ws_tma = max_abs_diff(&ws, &tma);
+    let diff_ws_tma = testing::worst(&ws, &tma);
     let cos_tma_ref = cosine(&tma, &bf16_ref);
-    let diff_tma_ref = max_abs_diff(&tma, &bf16_ref);
+    let diff_tma_ref = testing::worst(&tma, &bf16_ref);
     let cos_ws_ref = cosine(&ws, &bf16_ref);
-    let diff_ws_ref = max_abs_diff(&ws, &bf16_ref);
+    let diff_ws_ref = testing::worst(&ws, &bf16_ref);
     let cos_def_ws = cosine(&default_graphs, &ws);
-    let diff_def_ws = max_abs_diff(&default_graphs, &ws);
+    let diff_def_ws = testing::worst(&default_graphs, &ws);
 
     eprintln!(
         "gran={gran}: spread={ref_spread:.4} | \
@@ -418,7 +412,7 @@ fn an_mxfp4_w4a8_tma_select_matches_its_reference() {
     drop(ctx);
     let g32 = verify_gran(32);
     let g128 = verify_gran(128);
-    let gran_gap = max_abs_diff(&g32, &g128);
+    let gran_gap = testing::worst(&g32, &g128);
     eprintln!("gran=32 vs gran=128 max_diff={gran_gap:.6}");
     assert!(
         gran_gap > 0.0,

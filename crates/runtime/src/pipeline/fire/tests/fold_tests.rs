@@ -636,6 +636,7 @@ fn stage(
         engine: kv.engine,
         fwd_rep: u32::MAX,
         cells: Vec::new(),
+        reads: Vec::new(),
         failure: failure.clone(),
         retired: None,
         lane: None,

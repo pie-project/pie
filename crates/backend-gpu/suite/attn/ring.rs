@@ -5,7 +5,8 @@
 //! window-buffer slots, and the fire's own rows from the fire's slots, under
 //! one mask (a lane masked past its folded index) and one softmax: decode
 //! (whole and split, every walk and tier) and prefill (tiled and walked, a
-//! lane's rows past the window). Then the fold: the rows a lane folds land
+//! lane's rows past the window; and tiled, each row reading some of its
+//! lane's keys past its own). Then the fold: the rows a lane folds land
 //! in its ring at `r % R` from the buffer and the fire's slots, the rows of
 //! the fire it does not fold in its buffer slots, every other ring row left
 //! as it was; and a lane that folds nothing leaves its ring untouched.
@@ -191,22 +192,32 @@ fn admits(l: usize, p: usize, c: usize) -> bool {
     !(c * 5 + l * 3 + p).is_multiple_of(4)
 }
 
-/// The keys row `p` of `lane` reads: its window, and past its folded index
-/// its mask where it states one (its own key always).
-fn keys_of(w: usize, l: usize, lane: &Lane, p: usize) -> Vec<usize> {
-    ((p + 1).saturating_sub(w)..=p)
-        .filter(|&kp| !lane.masked || kp < lane.folded || kp == p || admits(l, p, kp - lane.folded))
+/// The keys past its own a row of the two-sided form reads at most.
+const AHEAD: usize = 5;
+
+/// The keys row `p` of `lane` reads: its window and `ahead` of its lane's
+/// keys past its own, and past its folded index its mask where it states one
+/// (its own key and those after it always).
+fn keys_of(w: usize, l: usize, lane: &Lane, p: usize, ahead: usize) -> Vec<usize> {
+    ((p + 1).saturating_sub(w)..(p + ahead + 1).min(lane.first + lane.rows))
+        .filter(|&kp| !lane.masked || kp < lane.folded || kp >= p || admits(l, p, kp - lane.folded))
         .collect()
 }
 
-fn reference(g: &Geometry, lanes: &[Lane], laid: &Laid, q: &[f64]) -> (Vec<f64>, Vec<f64>) {
+fn reference(
+    g: &Geometry,
+    lanes: &[Lane],
+    laid: &Laid,
+    q: &[f64],
+    ahead: usize,
+) -> (Vec<f64>, Vec<f64>) {
     let scale = 1.0 / (g.hd as f64).sqrt();
     let mut o = Vec::new();
     let mut lse = Vec::new();
     let mut row = 0;
     for (l, lane) in lanes.iter().enumerate() {
         for p in lane.first..lane.first + lane.rows {
-            let keys = keys_of(g.w, l, lane, p);
+            let keys = keys_of(g.w, l, lane, p, ahead);
             for h in 0..QH {
                 let kh = h / (QH / KVH);
                 let qv = &q[(row * QH + h) * g.hd..][..g.hd];
@@ -471,7 +482,12 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
             let rows = staged.tables.rows as usize;
             let (q, qr) = gpu.up(&noise(hd as u64 + 3, rows * QH * hd));
             let qr: Vec<f64> = qr.iter().map(|x| f64::from(*x)).collect();
-            let (want_o, want_l) = reference(&g, &lanes, &laid, &qr);
+            let (want_o, want_l) = reference(&g, &lanes, &laid, &qr, 0);
+            let (want_ahead, _) = reference(&g, &lanes, &laid, &qr, AHEAD);
+            let spans: Vec<i32> = (lanes.iter())
+                .flat_map(|lane| [0, (lane.first + lane.rows) as i32].repeat(lane.rows))
+                .collect();
+            let spans = t(gpu.up_i32(&spans), rows, 2, Dtype::I32);
             let qt = t(q, rows, QH * hd, Dtype::Bf16);
             let n = rows * QH * hd;
             let (part_out, part_lse) = (
@@ -514,8 +530,16 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
                     split_min_keys: 8,
                     prefill_work: 0,
                 };
-                // Split (decode), its LSE, and the pool past 8 GiB of words.
-                for (splitting, with_lse, past) in [(false, false, false), (!tiled, true, true)] {
+                // Split (decode), its LSE, the pool past 8 GiB of words, and
+                // keys past a row's own (the tile's).
+                for (splitting, with_lse, past, ahead) in [
+                    (false, false, false, false),
+                    (!tiled, true, true, false),
+                    (false, false, true, true),
+                ] {
+                    if ahead && !tiled {
+                        continue;
+                    }
                     let kv = if past {
                         high(&staged.pool)
                     } else {
@@ -534,6 +558,15 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
                                 &staged.tables,
                                 &kv,
                                 win,
+                                if ahead {
+                                    sdpa::Reach::Span {
+                                        rows: spans,
+                                        ahead: Some(AHEAD as u32),
+                                    }
+                                } else {
+                                    sdpa::Reach::Causal
+                                },
+                                None,
                                 hd as u32,
                                 scale,
                                 ot,
@@ -548,6 +581,7 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
                                 &staged.tables,
                                 &kv,
                                 win,
+                                None,
                                 hd as u32,
                                 scale,
                                 ot,
@@ -557,9 +591,10 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
                         }
                     });
                     let label = format!(
-                        "ring {what} d {hd} subgroup {subgroup} tile {tile}x{lanes_a_row} split {splitting} past 8 GiB {past}"
+                        "ring {what} d {hd} subgroup {subgroup} tile {tile}x{lanes_a_row} split {splitting} past 8 GiB {past} ahead {ahead}"
                     );
-                    close(&gpu.down(o, n), &want_o, &label);
+                    let want = if ahead { &want_ahead } else { &want_o };
+                    close(&gpu.down(o, n), want, &label);
                     if with_lse {
                         close(
                             &gpu.down_f32(l, rows * QH),

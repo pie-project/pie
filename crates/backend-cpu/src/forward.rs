@@ -78,6 +78,11 @@ struct Reach {
     /// Of those past the row's position, how many it reads (None: every one).
     ahead: Option<usize>,
     rel: Option<(Vec<f32>, poem_ir::Relative)>,
+    /// Each row's first key, where stated.
+    floor: Option<Vec<i32>>,
+    /// Each row's last key outright, behind its own or past it (below 0: its
+    /// own), where stated.
+    ceiling: Option<Vec<i32>>,
 }
 
 impl Rows<'_> {
@@ -958,8 +963,21 @@ impl Forward {
     /// the trace's arms chosen by `word`. Returns every output the word's
     /// arms write, in the order the trace first names them.
     pub fn step(&mut self, tokens: &[u32], start: u32, word: u64) -> Result<Vec<Output>, String> {
+        let last = tokens.len().checked_sub(1).map(|row| row as u32);
+        self.step_reading(tokens, start, word, last.as_slice())
+    }
+
+    /// Like [`Forward::step`], reading out the rows `read` names rather than
+    /// the last.
+    pub fn step_reading(
+        &mut self,
+        tokens: &[u32],
+        start: u32,
+        word: u64,
+        read: &[u32],
+    ) -> Result<Vec<Output>, String> {
         let routes = vec![-1i32; tokens.len()];
-        self.step_adapted(tokens, start, word, &routes)
+        self.step_routed(tokens, start, word, &routes, read)
     }
 
     /// Like [`Forward::step`], with explicit per-token adapter slot routes
@@ -970,6 +988,18 @@ impl Forward {
         start: u32,
         word: u64,
         adapter_routes: &[i32],
+    ) -> Result<Vec<Output>, String> {
+        let last = tokens.len().checked_sub(1).map(|row| row as u32);
+        self.step_routed(tokens, start, word, adapter_routes, last.as_slice())
+    }
+
+    fn step_routed(
+        &mut self,
+        tokens: &[u32],
+        start: u32,
+        word: u64,
+        adapter_routes: &[i32],
+        read: &[u32],
     ) -> Result<Vec<Output>, String> {
         let n = tokens.len();
         if adapter_routes.len() != n {
@@ -1000,13 +1030,9 @@ impl Forward {
                     v: adapter_routes.to_vec(),
                 },
                 Def::Input(RuntimeInput::ReadoutRows) => Held::Ints {
-                    rows: usize::from(n > 0),
+                    rows: read.len(),
                     width: 1,
-                    v: if n > 0 {
-                        vec![n as i32 - 1]
-                    } else {
-                        Vec::new()
-                    },
+                    v: read.iter().map(|&row| row as i32).collect(),
                 },
                 // one lane: its rows in order, packed whole where it is selected
                 Def::Input(RuntimeInput::RowPermutation { .. }) => Held::Ints {
@@ -1622,7 +1648,8 @@ impl Run<'_> {
                 mask: _,
                 selection: None,
                 bias,
-                floor: None,
+                floor,
+                ceiling,
                 window,
                 head_dim,
                 causal,
@@ -1646,6 +1673,12 @@ impl Run<'_> {
                         (None, None) => None,
                         _ => return Err("a relative bias without its extent".into()),
                     },
+                    floor: floor
+                        .map(|f| self.ints(f).map(|v| v.v.to_vec()))
+                        .transpose()?,
+                    ceiling: ceiling
+                        .map(|c| self.ints(c).map(|v| v.v.to_vec()))
+                        .transpose()?,
                 };
                 self.attend(q, cache, head_dim as usize, sm_scale, &reach, o, lse)
             }
@@ -1717,6 +1750,10 @@ impl Run<'_> {
                 let qh = &q.row(t)[h * hd..(h + 1) * hd];
                 let kh = h / group;
                 let first = reach.window.map_or(0, |w| (p + 1).saturating_sub(w));
+                let first = match &reach.floor {
+                    Some(floor) => first.max(usize::try_from(floor[t]).unwrap_or(0)),
+                    None => first,
+                };
                 let tau = match &reach.rel {
                     Some((_, rel)) if rel.log_alpha != 0.0 && rel.log_floor != 0 => {
                         let ratio = (p + 1) as f32 / rel.log_floor as f32;
@@ -1733,8 +1770,16 @@ impl Run<'_> {
                     let held = lane.k.len().saturating_sub(1).max(p);
                     reach.ahead.map_or(held, |keys| held.min(p + keys))
                 } else {
-                    p
+                    match &reach.ceiling {
+                        Some(ceiling) if ceiling[t] >= 0 => ceiling[t] as usize,
+                        _ => p,
+                    }
                 };
+                if last < first {
+                    out[h * hd..][..hd].fill(0.0);
+                    lses[h] = f32::NEG_INFINITY;
+                    continue;
+                }
                 let mut scores = Vec::with_capacity(last + 1 - first);
                 for at in first..=last {
                     let k = lane.k.get(at).and_then(Option::as_ref);

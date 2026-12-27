@@ -936,6 +936,23 @@ pub(crate) fn carve_for_classes(
     carve_filtered(trace, budgets, classes, conc, Some(active))
 }
 
+/// Each value's rectangle, no column placed yet: a value sharing another's
+/// column (written in place over it, joined by its merge) an alias of it.
+pub fn columns(
+    trace: &Trace,
+    budgets: &Budgets,
+    classes: &ClassTable,
+    conc: &Concurrency,
+) -> Result<Vec<Placement>, Error> {
+    let mut placements = rectangles(trace, budgets, classes)?;
+    fold_in_place(trace, classes, &mut placements)?;
+    fold_merges(trace, &mut placements)?;
+    flatten(&mut placements);
+    fold_dead_pointwise_in_place(trace, conc, &mut placements);
+    flatten(&mut placements);
+    Ok(placements)
+}
+
 /// Returns `(blind_1d_bytes, shared_2d_bytes)` for evaluating 2D Class Aliasing.
 pub fn carve_blind_vs_shared(
     trace: &Trace,
@@ -943,12 +960,7 @@ pub fn carve_blind_vs_shared(
     classes: &ClassTable,
     conc: &Concurrency,
 ) -> Result<(u64, u64), Error> {
-    let mut placements = rectangles(trace, budgets, classes)?;
-    fold_in_place(trace, classes, &mut placements)?;
-    fold_merges(trace, &mut placements)?;
-    flatten(&mut placements);
-    fold_dead_pointwise_in_place(trace, conc, &mut placements);
-    flatten(&mut placements);
+    let mut placements = columns(trace, budgets, classes, conc)?;
     let (mut spans, live_in) = lives(trace, &placements, classes);
     outlive_the_region(trace, conc, &mut spans);
     let stacks = stacks(trace, &placements);
@@ -984,12 +996,10 @@ fn carve_filtered(
     conc: &Concurrency,
     active: Option<&ClassSet>,
 ) -> Result<ArenaMap, Error> {
-    let mut placements = rectangles(trace, budgets, classes)?;
-    fold_in_place(trace, classes, &mut placements)?;
-    fold_merges(trace, &mut placements)?;
-    flatten(&mut placements);
-    fold_dead_pointwise_in_place(trace, conc, &mut placements);
-    flatten(&mut placements);
+    let mut placements = columns(trace, budgets, classes, conc)?;
+    if let Some(read) = crate::overwrite::overwritten(trace, classes, &placements).first() {
+        return Err(Error::overwritten(trace, read));
+    }
     let (mut spans, live_in) = lives(trace, &placements, classes);
     outlive_the_region(trace, conc, &mut spans);
     if let Some(active) = active {
@@ -1755,7 +1765,7 @@ fn share(
     Ok(())
 }
 
-fn root(placements: &[Placement], mut value: ValueId) -> ValueId {
+pub(crate) fn root(placements: &[Placement], mut value: ValueId) -> ValueId {
     for _ in 0..=placements.len() {
         match placements.get(value.0 as usize) {
             Some(Placement::Alias(to)) => value = *to,
