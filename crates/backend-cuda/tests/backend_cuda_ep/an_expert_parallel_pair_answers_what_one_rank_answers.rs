@@ -15,6 +15,7 @@
 //! on): the routes are checked first, exactly where they are made, so a
 //! wrong route is told apart from a kernel that rounds another way.
 
+use poem_compiler::testing;
 use std::path::Path;
 
 use backend_cuda::ep::{EpRank, Wire, wire};
@@ -438,9 +439,8 @@ fn routes_return(
                 let want = expert(e, &row);
                 let got = &routed[s][(t * k + j) * width..][..width];
                 let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-                let worst = (got.iter().zip(&want))
-                    .map(|(&g, w)| (bf16(g) - w).abs())
-                    .fold(0.0f32, f32::max);
+                let got: Vec<f32> = got.iter().map(|&g| bf16(g)).collect();
+                let worst = testing::worst(&got, &want);
                 // A bf16 step or two on a few of the products' sums.
                 assert!(
                     worst <= 0.02 * scale,

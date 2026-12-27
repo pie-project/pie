@@ -471,9 +471,13 @@ pub(crate) fn select_tc5_with(
     let (n, k) = (y.width, x.width);
     // The routers this select serves name an expert once a token.
     let layout = act_quant::lay_out(ctx, op, routes, experts, gemm_sm100::GROUP_ALIGN, true)?;
-    let div = if fan.by_token { routes.width } else { 1 };
+    let rows = if fan.by_token {
+        (routes.width, 1)
+    } else {
+        (1, routes.width)
+    };
     let xs = ctx.scratch_stream(op, GROUPED_X, layout.rows as usize * k as usize * 2)? as u64;
-    act_quant::scatter_rows(ctx, op, x, div, layout.pos, count, xs)?;
+    act_quant::scatter_rows(ctx, op, x, rows, layout.pos, count, xs)?;
     let ys = ctx.scratch_stream(op, GROUPED_Y, layout.rows as usize * n as usize * 2)? as u64;
     gemm_sm100::grouped_gemm_epi(
         ctx,

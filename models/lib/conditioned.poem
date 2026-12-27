@@ -1,0 +1,32 @@
+# How a denoiser over one packed sequence reads the pictures it is conditioned
+# on (`load("./lib/conditioned.poem", ...)`): the MiniMax-H3 backbone's rule,
+# for its conditioned frames and references. Each picture is mixed once with a
+# little noise, as a flow mixes it, before it is read (the meta's
+# `reference.noise`), and its rows are held at that noise at every step
+# (`held`); a prompt's rows that stand for its pictures keep the prompt's
+# timestep, the target's, and take a picture's modulation
+# (`modulating_lanes`).
+
+def held(sigma, conditioned, noise):
+    """Each lane's `sigma` (the noise in its latent: 1 all noise, 0 clean), a
+    lane of `conditioned` (a fact) at `noise`, or at the step's own where that
+    is less. A release counting the other way, from noise at 0 to clean at 1,
+    states it as `max(t, 1 - noise)`."""
+    return merge([sigma.on(conditioned).min(noise), sigma.on(~conditioned)])
+
+def modulating_lanes(rows, text, target, pictured):
+    """The lane each of `rows` (an arm) takes its adaLN modulation of: its
+    own, but a row of `text` (a fact) that is `pictured` (a row's flag) the
+    lane of its group's `target` (the arm of the latents denoised), whose
+    modulation is a picture's at the target's timestep."""
+    column = lambda lanes: ops.gather.reshape(lanes.cast(dtype.f32) + 0.0, [1])
+    own = rows.request_of_token()
+    targets = ops.gather.group_first(
+        ops.gather.pack_rows(column(target.request_of_token()), target.row_permutation()),
+        target.group_indptr(),
+        rows.group_of_lane(),
+        own,
+    )
+    lane = column(own)
+    lane = merge([pictured.select(targets.on(text), lane.on(text)), lane.on(~text)])
+    return lane.cast(dtype.i32)

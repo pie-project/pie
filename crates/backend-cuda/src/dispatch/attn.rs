@@ -261,8 +261,7 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                // (only the CUDA pack's `cuda/attn/rel_pos.cu` runs it: ROCm ships none, and no
-                // other attention stands in for it)
+                // (a shape its pack declines: no other attention stands in for it)
                 let _ = (
                     q, k, v, grid, rel_k, bias_u, bias_v, heads, sm_scale, base, chunks, o,
                 );
@@ -613,7 +612,7 @@ impl Run<'_> {
                 causal,
                 selection: None,
                 bias: None,
-                floor: None,
+                floor,
                 selected: None,
                 rel: None,
             } => {
@@ -622,7 +621,8 @@ impl Run<'_> {
                 //   prefill (SM100a tcgen05 / FA2 Tensor Core) across ALL prompt lengths
                 //   (`span_rows`), BF16 & E4M3 KV pools, padded live widths, sliding window,
                 //   causal & non-causal, and fire-staged custom/tree/wide masks.
-                // - ROCm: unchanged (`is_decode_plan || span_rows <= 16` over BF16 pools).
+                // - ROCm: a decode, up to 16 rows, and any fire that reads past its rows'
+                //   own keys (`ahead`, `ceiling`), over BF16 pools.
                 let mask_supported = match *mask {
                     None => true,
                     Some(m) => self.is_port_value(m),
@@ -633,14 +633,11 @@ impl Run<'_> {
                     self.is_decode_plan(*plan)
                         || (span_rows > 0 && span_rows <= 16)
                         || ahead.is_some()
+                        || ceiling.is_some()
+                        || floor.is_some()
                 };
                 #[cfg(not(feature = "rocm"))]
                 let use_poem_paged = true;
-                // (ROCm's packs know no ceiling)
-                #[cfg(feature = "rocm")]
-                if ceiling.is_some() {
-                    return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
-                }
                 if mask_supported
                     && use_poem_paged
                     && let Some(packs) = self.loaded_packs()
@@ -721,8 +718,13 @@ impl Run<'_> {
                         }
                     }
                 }
-                // (the arms below know no bound ahead of a row, nor a ceiling)
-                if self.is_device_planned(*plan) || ahead.is_some() || ceiling.is_some() {
+                // (the arms below know no bound ahead of a row, nor a ceiling or a
+                // floor)
+                if self.is_device_planned(*plan)
+                    || ahead.is_some()
+                    || ceiling.is_some()
+                    || floor.is_some()
+                {
                     return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
                 }
                 if self.is_decode_plan(*plan) {
@@ -2290,9 +2292,18 @@ impl Run<'_> {
                 mask,
                 o,
             } => {
-                if self.run_index() > 0 {
+                // Rows packed by a fire's tables are attended once, whole. A
+                // clip's are cut to the window's, as its windows' bounds are
+                // written: past them the plane as laid may hold a row more
+                // (`scaled_span`), and in a table of bounds that is no bound.
+                let clips = self.voxel_shaped(*q);
+                if self.run_index() > 0 && !clips {
                     return Ok(());
                 }
+                let laid = |id| match clips {
+                    true => self.tensor(id),
+                    false => self.fire_wide(id),
+                };
                 let packing = |id: poem_ir::ValueId| match self.values()[id.0 as usize].def {
                     poem_ir::Def::Input(poem_ir::RuntimeInput::Geometry {
                         kind: poem_ir::GeomKind::GroupIndptr { select },
@@ -2344,20 +2355,20 @@ impl Run<'_> {
                     ) => crate::kernels_cuda::attn::ragged::RaggedMask::RelativeBias {
                         table: self.tensor(*table),
                         max_len: *max_len,
-                        gate: gate.map(|gate| self.fire_wide(gate)),
+                        gate: gate.map(laid),
                     },
                 };
                 crate::kernels_cuda::attn::ragged::ragged(
                     self.ctx(),
-                    self.fire_wide(*q),
-                    self.fire_wide(*k),
-                    self.fire_wide(*v),
-                    self.fire_wide(*q_indptr),
-                    self.fire_wide(*kv_indptr),
+                    laid(*q),
+                    laid(*k),
+                    laid(*v),
+                    laid(*q_indptr),
+                    laid(*kv_indptr),
                     *head_dim,
                     *sm_scale,
                     mask,
-                    &mut self.fire_wide(*o),
+                    &mut laid(*o),
                 )
             }
             // A selection, a window, a relative bias and a mask no kernel here

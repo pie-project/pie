@@ -3,6 +3,7 @@
 //! (`logits`); the transcript is each row's best class, repeats collapsed
 //! and the blank dropped, each spelled as the model's `meta.ctc` spells it.
 
+use crate::align::{Said, spelled};
 use crate::ear::{Ear, rows_for};
 use crate::transcriber::Heard;
 use inferlet::eta::prelude::*;
@@ -20,18 +21,23 @@ pub struct Spelling {
 }
 
 impl Spelling {
-    /// The classes `best`, one a row, stand for: repeats collapsed and the
-    /// blank dropped.
-    pub fn collapse(&self, best: &[u32]) -> Vec<u32> {
-        let mut out = Vec::new();
-        let mut last = None;
-        for &class in best {
-            if last != Some(class) && class != self.blank {
-                out.push(class);
-            }
-            last = Some(class);
-        }
-        out
+    /// The classes `best`, one a row, stand for, each with the rows it is
+    /// the best of: repeats collapsed and the blank dropped.
+    pub fn collapse(&self, best: &[u32]) -> Vec<Said> {
+        let mut at = 0;
+        best.chunk_by(|a, b| a == b)
+            .filter_map(|run| {
+                let rows = at..at + run.len();
+                at = rows.end;
+                let text =
+                    (self.spell.get(run[0] as usize)).map_or(Vec::new(), |s| s.clone().into());
+                (run[0] != self.blank).then_some(Said {
+                    token: run[0],
+                    text,
+                    rows,
+                })
+            })
+            .collect()
     }
 
     /// The text of the classes `ids`, its spaces single.
@@ -96,17 +102,19 @@ impl Ctc {
             .chunks_exact(classes as usize)
             .map(|row| argmax(row) as u32)
             .collect();
-        let tokens = self.spelling.collapse(&best);
+        let said = self.spelling.collapse(&best);
+        let (words, segments) = spelled(&said, self.ear.row_seconds());
+        let tokens: Vec<u32> = said.iter().map(|s| s.token).collect();
         let text = self.spelling.text(&tokens);
         if !text.is_empty() {
             on_text(&text);
         }
         Ok(Heard {
-            language: None,
             text,
             tokens,
-            words: Vec::new(),
-            capped: false,
+            words,
+            segments,
+            ..Heard::default()
         })
     }
 }
@@ -139,11 +147,20 @@ mod tests {
         let s = spelling();
         // T T _ H E E | | L L _ L O  ->  "THE LLO"
         let best = [6, 6, 0, 11, 5, 5, 4, 4, 15, 15, 0, 15, 8];
-        let ids = s.collapse(&best);
+        let ids = |best: &[u32]| -> Vec<u32> { s.collapse(best).iter().map(|s| s.token).collect() };
+        let said = s.collapse(&best);
+        assert_eq!((said[1].rows.clone(), said[2].rows.clone()), (3..4, 4..6));
+        let (words, _) = spelled(&said, 0.02);
+        assert_eq!(
+            (words[0].word.as_str(), words[1].word.as_str()),
+            ("THE", "LLO")
+        );
+        let ids_of = ids;
+        let ids = ids_of(&best);
         assert_eq!(ids, [6, 11, 5, 4, 15, 15, 8]);
         assert_eq!(s.text(&ids), "THE LLO");
-        assert_eq!(s.text(&s.collapse(&[4, 0, 4, 6, 4])), "T");
-        assert_eq!(s.collapse(&[0, 0, 0]), Vec::<u32>::new());
+        assert_eq!(s.text(&ids_of(&[4, 0, 4, 6, 4])), "T");
+        assert_eq!(ids_of(&[0, 0, 0]), Vec::<u32>::new());
     }
 
     #[test]

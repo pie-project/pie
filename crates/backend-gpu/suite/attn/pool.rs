@@ -1,6 +1,7 @@
 //! The compressed KV pool on the first device, against an f64 host
 //! reference: block boundaries, the compressor's state write, the gated
-//! pooling of each closed block (with and without a learned position bias),
+//! pooling of each closed block (with and without a learned position bias,
+//! its rows in list pages or in a window's ring, buffer and fire slots),
 //! the block mean, the entry store, and the attention over pooled entries
 //! with its LSE, causal and selected.
 
@@ -139,6 +140,7 @@ fn the_compressed_pool_answers_the_reference() {
             origin: [0, words],
             page_stride: (PAGE * width / 2) as u32,
             pitch: width as u32,
+            ring: None,
         }
     };
     let u = |b: u32| t(b, 3, 1, Dtype::U32);
@@ -418,6 +420,218 @@ fn the_compressed_pool_answers_the_reference() {
                     scale as f32,
                     ot(o[0].0),
                     lt(o[1].0),
+                )
+            })
+        },
+    );
+}
+
+/// A pool that keeps an entry every few positions, its pages that much
+/// smaller, is written, read and ranked as one a whole row a position is.
+#[test]
+fn a_packed_pool_answers_as_one_a_row_a_position() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let t = |b: u32, r: usize, w: usize, d: Dtype| Tensor::new(b, r as u32, w as u32, d);
+    let (bf, int) = (Dtype::Bf16, Dtype::I32);
+    let (heads, rows, blocks) = (3usize, 2usize, 2 * PAGE / RATIO);
+    let (table, spans) = (gpu.up_u32(&[1, 0]), gpu.up_u32(&[0, 2]));
+    let closed: Vec<i32> = (1..=blocks).map(|b| (b * RATIO - 1) as i32).collect();
+    let (at, zeros) = (gpu.up_i32(&closed), gpu.up_i32(&vec![0; blocks]));
+    let (entries, _) = gpu.up(&noise(21, blocks * HD));
+    let (q, _) = gpu.up(&noise(22, rows * heads * HD));
+    let positions = gpu.up_i32(&[15, 9]);
+    let mut answers = Vec::new();
+    for wide in [HD, HD / RATIO] {
+        let plane = t(gpu.zeros(2 * PAGE * wide), 2 * PAGE, wide, bf);
+        let (table, spans) = (t(table, 2, 1, Dtype::U32), t(spans, 2, 1, Dtype::U32));
+        let pool = KvPool::planes(
+            plane,
+            plane,
+            table,
+            spans,
+            PAGE as i32,
+            wide as u64,
+            wide as u64,
+        );
+        let (o, lse) = (gpu.zeros(rows * heads * HD), gpu.zeros(2 * rows * heads));
+        let (scores, picked) = (gpu.zeros(2 * rows * blocks), gpu.up_i32(&[-9; 4]));
+        let (asked, own) = (t(q, rows, heads * HD, bf), t(zeros, rows, 1, int));
+        let (hs, hd, ratio) = (heads as u32, HD as u32, RATIO as u32);
+        gpu.run(|c| {
+            let (at, own) = (t(at, blocks, 1, int), t(zeros, blocks, 1, int));
+            backend_gpu::kernels_slang::attn::pool::kv_append(
+                c,
+                t(entries, blocks, HD, bf),
+                at,
+                own,
+                &pool,
+                table,
+                table,
+            )
+        });
+        gpu.run(|c| {
+            backend_gpu::kernels_slang::attn::pool::attention_lse(
+                c,
+                asked,
+                t(positions, rows, 1, int),
+                own,
+                &pool,
+                ratio,
+                hs,
+                hd,
+                0.125,
+                t(o, rows, heads * HD, bf),
+                t(lse, rows, heads, Dtype::F32),
+            )
+        });
+        gpu.run(|c| {
+            backend_gpu::kernels_slang::attn::index::topk(
+                c,
+                asked,
+                None,
+                &pool,
+                t(positions, rows, 1, int),
+                own,
+                t(scores, rows, blocks, Dtype::F32),
+                hs,
+                hd,
+                2,
+                ratio,
+                false,
+                t(picked, rows, 2, int),
+            )
+        });
+        answers.push([
+            gpu.down_f32(o, rows * heads * HD / 2),
+            gpu.down_f32(lse, rows * heads),
+            gpu.down_f32(scores, rows * blocks),
+            gpu.down_f32(picked, rows * 2),
+        ]);
+    }
+    let bits = |planes: &[Vec<f32>; 4]| {
+        planes
+            .concat()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<u32>>()
+    };
+    assert!(
+        answers[0][1].iter().any(|lse| *lse != 0.0),
+        "nothing was read"
+    );
+    assert_eq!(bits(&answers[0]), bits(&answers[1]));
+}
+
+/// Two lanes each close a block whose eight rows lie in the ring in the
+/// lane's record, its buffer's slots and the fire's; the second's lineage
+/// skips four buffered rows of its set.
+#[test]
+fn a_block_closed_over_a_ring_pools_the_rows_of_its_lineage() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let t = |b: u32, r: usize, w: usize, d: Dtype| Tensor::new(b, r as u32, w as u32, d);
+    let (width, pages, rows) = (2 * HD, 5usize, 2 * RATIO);
+    let plane = pages * PAGE * width;
+    let record = 2 * PAGE * width;
+    // Folded, base, first, folded after, skipped, the run's first slot, the
+    // record's unit (records lie past both planes).
+    let lanes = [[10i32, 8, 12, 12, 0, 10, 5], [2, 0, 10, 2, 4, 4, 6]];
+    // Where each row of a block lies: ring place `r`, or row `r` of page `p`.
+    let ring = |lane: usize, r: usize| 2 * plane + lane * record + r * width;
+    let paged = |p: usize, r: usize| (p * PAGE + r) * width;
+    let at: [[usize; 8]; 2] = [
+        [
+            ring(0, 0),
+            ring(0, 1),
+            paged(0, 2),
+            paged(0, 3),
+            paged(1, 0),
+            paged(1, 1),
+            paged(1, 2),
+            paged(1, 3),
+        ],
+        [
+            ring(1, 0),
+            ring(1, 1),
+            paged(2, 4),
+            paged(2, 5),
+            paged(2, 6),
+            paged(2, 7),
+            paged(4, 0),
+            paged(4, 1),
+        ],
+    ];
+    let (state, held) = gpu.up(&noise(11, 2 * plane + 2 * record));
+    let held = f64s(&held);
+    let want: Vec<f64> = (0..2 * HD)
+        .map(|x| {
+            let (c, d) = (x / HD, x % HD);
+            let terms: Vec<(f64, f64)> = (0..rows)
+                .map(|i| {
+                    let col = if i >= RATIO { HD } else { 0 } + d;
+                    let kv = at[c][i];
+                    let score = if kv < plane {
+                        kv + plane
+                    } else {
+                        kv + PAGE * width
+                    };
+                    (held[score + col], held[kv + col])
+                })
+                .collect();
+            let top = terms.iter().map(|t| t.0).fold(f64::NEG_INFINITY, f64::max);
+            let z: f64 = terms.iter().map(|t| (t.0 - top).exp()).sum();
+            terms.iter().map(|t| (t.0 - top).exp() * t.1).sum::<f64>() / z
+        })
+        .collect();
+    let words = |elements: usize| (elements / 2) as u32;
+    let kept = PoolState {
+        pool: Segments::one(state, words(2 * plane + 2 * record)),
+        origin: [0, words(plane)],
+        page_stride: words(PAGE * width),
+        pitch: width as u32,
+        ring: Some(backend_gpu::kernels_slang::Ring {
+            lanes: t(gpu.up_i32(&lanes.concat()), 2, 7, Dtype::I32),
+            rows: PAGE as u32,
+            piece: 0,
+            values_piece: 0,
+            pieces: 1,
+            keys: 0,
+            values: words(PAGE * width),
+            slot_stride: words(record),
+        }),
+    };
+    let window = KvPool::planes(
+        t(state, pages * PAGE, width, Dtype::Bf16),
+        t(state, pages * PAGE, width, Dtype::Bf16),
+        t(gpu.up_u32(&[0, 1, 2, 3, 4]), pages, 1, Dtype::U32),
+        t(gpu.up_u32(&[0, 2, 5]), 3, 1, Dtype::U32),
+        PAGE as i32,
+        width as u64,
+        width as u64,
+    );
+    let (bpos, breq) = (gpu.up_i32(&[15, 11]), gpu.up_i32(&[0, 1]));
+    landed(
+        &mut gpu,
+        "pool gather over a ring",
+        &|g| vec![(g.zeros(2 * HD), 2 * HD, false)],
+        &[want],
+        &|g, o| {
+            g.run(|c| {
+                backend_gpu::kernels_slang::attn::pool::gather(
+                    c,
+                    t(bpos, 2, 1, Dtype::I32),
+                    t(breq, 2, 1, Dtype::I32),
+                    &window,
+                    HD as u32,
+                    RATIO as u32,
+                    kept,
+                    None,
+                    t(o[0].0, 2, HD, Dtype::Bf16),
                 )
             })
         },

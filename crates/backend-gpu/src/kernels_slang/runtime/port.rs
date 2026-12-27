@@ -4,14 +4,11 @@
 
 use dtype::Dtype;
 
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, refuse};
+use crate::kernels_slang::encode::{Arg, Ctx, Fire, flat_grid, refuse};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
 
 const PORT: &str = "runtime/port.slang";
-
-/// The workgroup width every instantiation is built at.
-const GROUP: u32 = 256;
 
 /// `store[at + i] = bf16(x[i])` for each of `x`'s values, `store` the whole
 /// input store as bf16 elements; the store's other elements are left alone,
@@ -43,7 +40,7 @@ pub fn cast(ctx: &Ctx<'_>, x: Tensor, store: Tensor, at: u32) -> Result<(), Erro
         u32::try_from(end).map_err(|_| refuse(OP, format!("a seat ending at element {end}")))?;
     let words = end.div_ceil(2) - at / 2;
     ctx.fire(
-        Fire::at(PORT, "runtime_port_cast_bf16").threads([words, 1, 1], [GROUP, 1, 1]),
+        Fire::at(PORT, "runtime_port_cast_bf16").apply(flat_grid(words)),
         &[x.arg(), store.arg_mut(), at.arg(), (end - at).arg()],
     )
 }

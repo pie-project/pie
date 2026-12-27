@@ -1146,11 +1146,12 @@ impl Plane {
     /// found them, its claims made ([`Programs::claim_rebase`]): after an
     /// evacuation moved chunks, ahead of the next fire staged.
     pub fn apply_rebase(&mut self, rebase: Rebase) {
+        let score_bytes = self.score_bytes;
         for planned in rebase.instances {
             let Some(bound) = self.instances.get_mut(&planned.id) else {
                 continue;
             };
-            bound.scores = planned.scores;
+            bound.move_scores(planned.scores, score_bytes);
             bound.session.rebase_to(&planned.place, planned.cells);
             if let Some((resident, scratch)) = planned.laid {
                 bound.resident = resident;
@@ -1325,11 +1326,7 @@ impl Plane {
                 ),
             ));
         }
-        // The score seats a fire bound inside the rows move with them.
-        if let (Some(from), Some(to)) = (bound.scores, scores) {
-            bound.session.move_seats(from, self.score_bytes, to);
-        }
-        bound.scores = scores;
+        bound.move_scores(scores, self.score_bytes);
         bound.scratch = scratch;
         bound.resident = resident;
         bound.slots = slots;
@@ -1974,6 +1971,17 @@ struct Bound {
     /// kept }`): they stay claimed, and an evacuation moves them, claim and
     /// rings, as a live instance's.
     kept: bool,
+}
+
+impl Bound {
+    /// Its score rows (`bytes` of them) lie at `to` now: the seats a fire
+    /// bound inside them move with them.
+    fn move_scores(&mut self, to: Option<u64>, bytes: u64) {
+        if let (Some(from), Some(to)) = (self.scores, to) {
+            self.session.move_seats(from, bytes, to);
+        }
+        self.scores = to;
+    }
 }
 
 /// Where a guest item lies in the pool, as a binding names it.

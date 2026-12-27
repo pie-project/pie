@@ -160,8 +160,9 @@ pub type Result<T> = std::result::Result<T, Fault>;
 
 /// How a model cuts a still: `patch` × `patch` pixel patches, taken
 /// in `block` × `block` blocks so the tower's row folds land on them, each
-/// block one token; `mrope` places the tokens on the merged grid;
-/// `row_end` tokens close each row of blocks and `end` the still.
+/// block one token; `mrope` places the tokens on the merged grid, a row's
+/// `row_end` tokens its last columns; `row_end` tokens close each row of
+/// blocks and `end` the still.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Image {
     pub patch: u32,
@@ -192,7 +193,11 @@ impl Image {
         let (payload, positions) = cut(&src.data, fw, p, b, gh, gw);
         Ok(EncodedSpan {
             token_count,
-            position_span: if self.mrope { bh.max(bw) } else { token_count },
+            position_span: if self.mrope {
+                bh.max(bw + self.row_end)
+            } else {
+                token_count
+            },
             grid: Grid::still(bh, bw),
             patch_grid: Grid::still(gh, gw),
             uses_mrope: self.mrope,

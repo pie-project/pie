@@ -94,6 +94,9 @@ struct Params {
     float hc_eps;
     float alpha;
     int sinkhorn;
+    // 1: a row's mixes end in the combine's `m * m` logits. 0: they are the
+    // pre and post logits alone, and the combine is the identity.
+    int combined;
 };
 PIE_PARAMS_FIRED(7, Params, params);
 
@@ -123,20 +126,22 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint tid = local.x;
     uint m = uint(max(params.m, 0));
     uint h = uint(max(params.h, 0));
-    uint row = n * (2u * m + m * m);
+    bool combined = params.combined != 0;
+    uint row = n * (2u * m + (combined ? m * m : 0u));
 
     if (tid < m) {
         pre[tid] = sigmoid(mixes[row + tid] * scale[0] + base[tid]) + params.hc_eps;
-        post_mix[n * m + tid] = sigmoid(mixes[row + m + tid] * scale[1] + base[m + tid]) * params.alpha;
+        float post = sigmoid(mixes[row + m + tid] * scale[1] + base[m + tid]) * params.alpha;
+        post_mix[n * m + tid] = combined ? post : post + params.hc_eps;
     }
-    if (tid < m * m) {
+    if (combined && tid < m * m) {
         comb[tid] = mixes[row + 2u * m + tid] * scale[2] + base[2u * m + tid];
     }
     GroupMemoryBarrierWithGroupSync();
 
     // A softmax along each row, then Sinkhorn: columns, then rows and
     // columns `sinkhorn - 1` more times.
-    if (tid < m) {
+    if (combined && tid < m) {
         float top = -1e30;
         for (uint j = 0u; j < m; j++) {
             top = max(top, comb[tid * m + j]);
@@ -159,7 +164,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     }
 
     if (tid < m * m) {
-        comb_mix[n * m * m + tid] = comb[tid];
+        comb_mix[n * m * m + tid] = combined ? comb[tid] : (tid / m == tid % m ? 1.0 : 0.0);
     }
 
     uint res = n * m * h;

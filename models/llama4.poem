@@ -14,7 +14,7 @@
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
-load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
+load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu", "widened_heads", "windowed_dense")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/sizes.poem", "amended", "sized", "published")
@@ -132,7 +132,8 @@ def decoder_layer(l, c, experts, top_k):
     return module(s, forward)
 
 def vision_block(t):
-    """One ViT encoder block: pre-LayerNorm 2D-RoPE attention, GELU MLP."""
+    """One ViT encoder block: pre-LayerNorm attention, turned by a patch's
+    column and row, GELU MLP."""
     th, ti = t.hidden, t.inter
     hd = th // t.heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
@@ -148,18 +149,20 @@ def vision_block(t):
         fc2 = linear(ti, th, bias = True, group = g),
     )
 
-    def forward(s, y, segments, grid):
+    def forward(s, y, at, keys, segments):
         n = s.norm1(y)
-        q, k, v = s.q_proj(n), s.k_proj(n), s.v_proj(n)
-        q, k = ops.elemwise.rope(q, grid, hd, t.theta, rotary.mrope([0, hd // 4, hd // 4], "interleaved", hd), k = k)
-        o = ops.attn.dense(q, k, v, segments, hd, sm_scale)
+        turned = lambda x: ops.elemwise.rope_axes(x, at, [hd // 2, hd // 2, 0, 0], [t.theta, t.theta, 0.0, 0.0], "interleaved", hd, hd)
+        o = windowed_dense(turned(s.q_proj(n)), turned(s.k_proj(n)), s.v_proj(n), segments, hd, sm_scale, keys)
         y = residual_add(s.o_proj(o), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
 
     return module(s, forward)
 
 def vision_tower(c, t):
-    """The Llama 4 ViT, its 2x2 pixel-shuffle adapter and projector."""
+    """The Llama 4 ViT, its 2x2 pixel-shuffle adapter and projector. A tile's
+    class row, which its patches attend, takes a still of its own in the
+    tile's run (one block, all four of its patches the class, one of them a
+    key), placed at no row of the run, so that its rows land nowhere."""
     th = t.hidden
     patch_width = 3 * t.patch * t.patch
     grid_side = t.image_size // t.patch
@@ -169,6 +172,9 @@ def vision_tower(c, t):
     s = struct(
         patch_embed = linear(patch_width, th, group = g),
         pos_embed = weight([positions, th]),
+        # The class row and its position.
+        cls = weight([th]),
+        cls_pos = weight([th]),
         ln_pre = layernorm(th, eps = t.norm_eps),
         blocks = [vision_block(t) for _ in range(t.depth)],
         ln_post = layernorm(th, eps = t.norm_eps),
@@ -179,13 +185,23 @@ def vision_tower(c, t):
 
     def forward(s, inputs):
         x = ops.gather.pixels(inputs.pixels(patch_width), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
-        segments = inputs.patch_segments()
         grid = inputs.patch_positions()
-        y = s.patch_embed(x)
-        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", grid_side)
-        y = s.ln_pre(residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y))
+        _, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+        placed, _ = ops.gather.split_cols(inputs.patch_places().cast(dtype.f32), [1, 3])
+        is_cls = placed.ge(0.0)
+        patch = fill_like(is_cls, 1.0) - is_cls
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), inputs.patch_segments(), "bilinear", grid_side)
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), s.patch_embed(x))
+        y = s.ln_pre((y.cast(dtype.f32) * patch + (is_cls * s.cls + is_cls * s.cls_pos)).cast(y.dtype))
+
+        # A patch turns by its column and its row from one, the class by none.
+        at = ops.gather.concat_cols([(col + 1.0) * patch, (row + 1.0) * patch])
+        key = patch + is_cls * (row + col).eq(0.0)
+        big = 32.0
+        none = fill_like(key, 0.0)
+        keys = widened_heads(th, t.heads, ops.gather.concat_cols([fill_like(key, big), none]), ops.gather.concat_cols([(key - 1.0) * big, none]))
         for blk in s.blocks:
-            y = blk(y, segments, grid)
+            y = blk(y, at, keys, inputs.run_segments())
         y = s.ln_post(y)
         folded = ops.gather.merge_rows(y, t.merge)
         h = ops.elemwise.gelu(s.adapter_fc1(folded), False)

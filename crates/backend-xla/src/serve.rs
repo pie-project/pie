@@ -10,13 +10,21 @@
 //! too; one lane holding the rest otherwise). A padding lane reads and writes
 //! only the sink page and the sink slot.
 
+mod clips;
 mod evict;
+#[cfg(test)]
+mod memory_value;
+mod passes;
 #[cfg(test)]
 mod readout_value;
 pub(crate) mod ring;
 mod size;
 mod stream;
+#[cfg(test)]
+mod streams_value;
 mod warm;
+#[cfg(test)]
+mod whole_fires;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -117,6 +125,19 @@ pub struct Media<'a> {
     pub grids: &'a [i32],
 
     pub token_positions: &'a [i32],
+
+    /// Each token row's image mark, or none marked.
+    pub marks: &'a [i32],
+
+    /// Each token row of a picture, and the row its picture ends at.
+    pub ends: &'a [[i32; 2]],
+
+    /// The run of the lane each image is a still of.
+    pub runs: &'a [u32],
+
+    /// Each patch row's `(row, col, rows, cols)` in its run's mosaic, or no
+    /// still placed.
+    pub places: &'a [i32],
 }
 
 /// What the plan's patch input looks like.
@@ -426,10 +447,19 @@ pub struct Shell {
     corrected: poem_ir::ClassSet,
     /// The classes whose lanes read kv (`poem_ir::LaneClass::reads_kv`).
     kv_classes: poem_ir::ClassSet,
+    /// The classes whose lanes keep a recurrent state, a frame cache too
+    /// (`poem_ir::LaneClass::reads_state`): what the runtime binds one by.
+    state_classes: poem_ir::ClassSet,
     adapter_fact: Option<u32>,
     adapters: crate::adapter::Landings,
     held: Vec<u32>,
     states_mrope: bool,
+    /// Whether the plan reads each token row's image mark.
+    states_marks: bool,
+    /// Whether the plan reads where each token row's picture ends.
+    states_ends: bool,
+    /// Whether the plan reads where a run's stills are placed.
+    states_places: bool,
     patch_seat: Option<PatchSeat>,
     patch_fold: u32,
     drops_patch_rows: bool,
@@ -583,12 +613,90 @@ fn declared_width(trace: &Trace, want: poem_ir::RuntimeInput) -> u64 {
         .unwrap_or(0)
 }
 
-/// What a trace may ask of this backend beyond the ops every backend runs: no
-/// kernel here runs relative-position attention, and no stage fills a fire's
-/// image marks.
+/// Each token row's image mark: 0 but where a lane's media marks it.
+fn image_marks(composition: &poem_exec::fire::Composition, lanes: &[Seated<'_>]) -> Vec<i32> {
+    let mut marks = vec![0i32; composition.rows() as usize];
+    for row in composition.lanes() {
+        let shot = lanes.get(row.source as usize).and_then(|s| s.media);
+        if let Some(shot) = shot {
+            let at = row.row_offset as usize;
+            marks[at..at + shot.marks.len()].copy_from_slice(shot.marks);
+        }
+    }
+    marks
+}
+
+/// The last key each token row reads, by cache row (`cache_rows`, a row's own):
+/// a picture's rows its last row's. A picture is held whole by its fire.
+fn picture_ends(
+    composition: &poem_exec::fire::Composition,
+    lanes: &[Seated<'_>],
+    cache_rows: &[i32],
+) -> Result<Vec<i32>> {
+    let mut ends = cache_rows.to_vec();
+    for row in composition.lanes() {
+        let Some(shot) = lanes.get(row.source as usize).and_then(|s| s.media) else {
+            continue;
+        };
+        let own = |at: i32| {
+            let at = u32::try_from(at).ok().filter(|&at| at < row.rows)?;
+            Some((row.row_offset + at) as usize)
+        };
+        for &[from, to] in shot.ends {
+            // (a row with no place in the fire, or no end, states none)
+            if from < 0 || to < 0 {
+                continue;
+            }
+            match (own(from), own(to)) {
+                (Some(from), Some(to)) if from <= to => ends[from] = cache_rows[to],
+                _ => {
+                    return Err(Fault::Program {
+                        at: "serve::prepare",
+                        why: format!(
+                            "lane {}'s picture reads on to its row {to} from row {from}, past \
+                             this fire's {} rows of it: a fire holds a picture whole",
+                            row.source, row.rows
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(ends)
+}
+
+/// Each of `patch_rows` patch rows' place in its run's mosaic, `-1` where no
+/// still is placed, and the patch rows by run (`engine::fire::run_segments`)
+/// over the images' rows `per_image`.
+fn patch_places(
+    composition: &poem_exec::fire::Composition,
+    lanes: &[Seated<'_>],
+    patch_rows: usize,
+    per_image: &[u32],
+) -> (Vec<i32>, Vec<i32>) {
+    let mut places = vec![-1i32; patch_rows * 4];
+    let mut runs = vec![None; per_image.len()];
+    for row in composition.lanes() {
+        let Some(shot) = lanes.get(row.source as usize).and_then(|s| s.media) else {
+            continue;
+        };
+        for (i, &run) in shot.runs.iter().enumerate() {
+            runs[row.image_offset as usize + i] = Some((row.source, run));
+        }
+        let at = row.patch_offset as usize * 4;
+        places[at..at + shot.places.len()].copy_from_slice(shot.places);
+    }
+    (places, engine::fire::run_segments(per_image, &runs))
+}
+
+/// What a trace may ask of this backend beyond the ops every backend runs,
+/// by name: a feature added later is refused until it is written here.
 const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::RelPosAttn,
     poem_exec::Feature::ChannelAttn,
     poem_exec::Feature::SegmentPool,
+    poem_exec::Feature::ImageMarks,
+    poem_exec::Feature::PatchPlaces,
 ];
 
 impl Shell {
@@ -641,7 +749,7 @@ impl Shell {
 
     pub fn load_with(boot: Boot<'_>, voxels: Option<poem_compiler::VoxelLadder>) -> Result<Shell> {
         let device = Device::open(boot.device.plugin.as_deref(), boot.device.ordinal as usize)?;
-        Shell::load_on(boot, voxels, device, true)
+        Shell::load_on(boot, voxels, device, None)
     }
 
     /// A shell over a dry device (`Device::dry`): it traces every fire and
@@ -656,15 +764,17 @@ impl Shell {
         let device = Device::dry(
             compile.then_some((boot.device.plugin.as_deref(), boot.device.ordinal as usize)),
         )?;
-        Shell::load_on(boot, voxels, device, true)
+        Shell::load_on(boot, voxels, device, None)
     }
 
     /// What a load of `boot` stages: a stage-only pass over a dry shell of
-    /// the same boot (`size`), its sets as the slab, ring and rungs.
+    /// the same boot (`size`) with the rungs `wide` past its ladder, its sets
+    /// as the slab, ring and rungs, and the bytes of that load's arena.
     fn staging_of(
         boot: &Boot<'_>,
         voxels: Option<poem_compiler::VoxelLadder>,
-    ) -> Result<crate::store::Staging> {
+        wide: &[u32],
+    ) -> Result<(crate::store::Staging, u64)> {
         let started = std::time::Instant::now();
         let dry = Boot {
             trace: boot.trace.clone(),
@@ -672,11 +782,12 @@ impl Shell {
             patches: boot.patches.clone(),
             ..*boot
         };
-        let mut shell = Shell::load_on(dry, voxels, Device::quiet()?, false)?;
+        let mut shell = Shell::load_on(dry, voxels, Device::quiet()?, Some(wide))?;
         if let Some(rules) = boot.steps {
             let stated = shell.stated_steps(rules);
             shell.set_steps(stated.shapes);
         }
+        let arena = shell.compiled.arena.bytes;
         let rungs = shell.staged_sets()?;
         let rows = rungs.iter().map(|&(_, rows)| rows).max().unwrap_or(0);
         let staging = crate::store::Staging {
@@ -693,25 +804,20 @@ impl Shell {
             rungs = ?staging.rungs,
             "xla staged inputs sized: a slab in the pool, a pinned ring on the host"
         );
-        Ok(staging)
+        Ok((staging, arena))
     }
 
-    /// `sized`: the load stages its fires' inputs in a slab the stage-only
-    /// pass sized ([`Shell::staging_of`]); the pass's own shell is not.
+    /// The load stages its fires' inputs in a slab the stage-only pass sized
+    /// ([`Shell::staging_of`]). `pass`: the shell is that pass's own, which
+    /// stages in none, with the rungs past its ladder it is to size.
     fn load_on(
         boot: Boot<'_>,
         voxels: Option<poem_compiler::VoxelLadder>,
         device: Device,
-        sized: bool,
+        pass: Option<&[u32]>,
     ) -> Result<Shell> {
         poem_exec::admit(&boot.trace, SERVES)?;
-        let pass = std::time::Instant::now();
-        let staging = if sized {
-            Shell::staging_of(&boot, voxels.clone())?
-        } else {
-            crate::store::Staging::default()
-        };
-        let pass_ms = pass.elapsed().as_secs_f64() * 1e3;
+        let sized = pass.is_none();
         let (chip, chip_report) = crate::chip::resolve_keyed(
             device.kind(),
             device.platform(),
@@ -744,6 +850,25 @@ impl Shell {
         let tuning = crate::lower::stablehlo::tuning::Tuning::on(&chip, tpu.vmem_bytes());
         let engine = crate::chip::Engine::of(&chip);
         let pad = engine.pad;
+        let weight_floor = boot.trace.params.iter().try_fold(0u64, |sum, p| {
+            crate::weights::plane_bytes(&p.name, p.dtype, &p.shape).map(|b| sum + b)
+        })?;
+        let tied_extra = crate::weights::tied_gemm_bytes(&boot.trace, &engine)?;
+        let weight_floor = if weight_floor + tied_extra < tpu.hbm_bytes() / 8 * 5 {
+            weight_floor + tied_extra
+        } else {
+            weight_floor
+        };
+        let limit = working_room(boot.allowance, &device);
+        // (half of what lies beside the weights: a fire's arena and inputs)
+        let fires =
+            limit.map(|limit| limit.saturating_sub(weight_floor).saturating_sub(headroom) / 2);
+        let started = std::time::Instant::now();
+        let (staging, wide) = match pass {
+            Some(wide) => (crate::store::Staging::default(), wide.to_vec()),
+            None => passes::laid(&boot, voxels.as_ref(), pad.room, fires)?,
+        };
+        let pass_ms = started.elapsed().as_secs_f64() * 1e3;
         let catalog = poem_compiler::fuse::flags::on(&chip, &crate::catalog());
         let mut boot = Boot {
             trace: poem_compiler::fuse::select::annotate_specs(
@@ -756,6 +881,22 @@ impl Shell {
         // The row ladder every fire is padded up to (powers of two to
         // `max_tokens`, as the CUDA shell arms its graphs), and lane room
         // for the padding lanes that fill a decode up to its rung.
+        let stated_rungs = !boot.budget.buckets.is_empty();
+        // A pass no guest cuts runs at a rung of its own past them
+        // (`passes`), and the runtime sends fires as wide.
+        if let Some(&top) = wide.last() {
+            let budget = &mut boot.budget;
+            if !stated_rungs {
+                budget.buckets = pad.ladder(budget.max_tokens);
+            }
+            for &rows in &wide {
+                budget.buckets.push(rows);
+                if rows < top && pad.room > 0 {
+                    budget.buckets.push(rows + pad.room);
+                }
+            }
+            budget.max_tokens = top;
+        }
         // the budget the load asked, before the ladder's padding room
         let asked = boot.budget.clone();
         let mut budget = boot.budget.clone();
@@ -770,7 +911,7 @@ impl Shell {
         if pad.room > 0 {
             budget.max_tokens += pad.room;
             budget.buckets.push(budget.max_tokens);
-            if !asked.buckets.is_empty() {
+            if stated_rungs {
                 tracing::info!(
                     stated = ?asked.buckets,
                     laid = budget.max_tokens,
@@ -793,20 +934,40 @@ impl Shell {
             Some(ladder) => budgets.with_voxels(ladder),
         };
         let profile = crate::chip::compiler_profile(&chip);
-        let weight_floor = boot.trace.params.iter().try_fold(0u64, |sum, p| {
-            crate::weights::plane_bytes(&p.name, p.dtype, &p.shape).map(|b| sum + b)
-        })?;
-        let tied_extra = crate::weights::tied_gemm_bytes(&boot.trace, &engine)?;
-        let weight_floor = if weight_floor + tied_extra < tpu.hbm_bytes() / 8 * 5 {
-            weight_floor + tied_extra
-        } else {
-            weight_floor
-        };
-        let limit = working_room(boot.allowance, &device);
-        let room = limit.map_or(u64::MAX, |limit| {
-            limit.saturating_sub(weight_floor).saturating_sub(headroom) / 2
-        });
+        let room = fires.unwrap_or(u64::MAX);
+        let stated = budgets
+            .voxels
+            .as_ref()
+            .is_none_or(|ladder| ladder.max_voxels > 0);
         let mut budgets = poem_compiler::fit_voxels(&boot.trace, budgets, &profile, room);
+        // As many fires as can be outstanding: the frames in flight of at
+        // most `STEPS_MAX` fires each, and the one being written
+        // (`Runahead::staging_depth`, the staging ring's own count). A ring
+        // that deep never comes round to a plane a fire still outstanding
+        // holds; the device orders a plane's reuse after its last reader by
+        // the donation itself. (Four deep, a fire four back was still read
+        // when two frames were in flight across a compile stall.)
+        let frames_in_flight =
+            u8::try_from(boot.device.staging_slots.saturating_sub(1).max(1)).unwrap_or(u8::MAX);
+        let readout_depth = engine::runahead::Runahead::of(frames_in_flight).staging_depth();
+        if let Some(ladder) = budgets.voxels.take_if(|_| !stated) {
+            let at = Budgets {
+                voxels: Some(ladder.clone()),
+                ..budgets.clone()
+            };
+            let compiled = compile_axes(&boot.trace, &at, &profile)?;
+            let outputs = class_outputs(&boot, &compiled)?;
+            let feeds = poem_exec::feeds::Feeds::of(&boot.trace, &compiled);
+            let trace = &boot.trace;
+            budgets.voxels = Some(clips::held(
+                trace,
+                &compiled,
+                &feeds,
+                &outputs,
+                readout_depth,
+                ladder,
+            ));
+        }
         if boot.slots == 0 {
             boot.slots = match limit {
                 Some(_) => poem_compiler::fit_frame_slots(
@@ -917,6 +1078,41 @@ impl Shell {
             rs_layout.as_deref(),
             target,
         )?;
+        let patch_seat = boot.patches.as_ref().and_then(|ladder| {
+            boot.trace.values.iter().find_map(|decl| {
+                let (
+                    poem_ir::Def::Input(poem_ir::RuntimeInput::Patches),
+                    poem_ir::Ty::Tensor { shape, dtype },
+                ) = (&decl.def, &decl.ty)
+                else {
+                    return None;
+                };
+                let width: u64 = shape
+                    .iter()
+                    .skip(1)
+                    .map(|dim| match dim {
+                        poem_ir::Dim::Const(n) => *n,
+                        _ => 1,
+                    })
+                    .product();
+                Some(PatchSeat {
+                    width: u32::try_from(width).unwrap_or(u32::MAX),
+                    row_bytes: width * poem_compiler::arena::elem_bytes(*dtype).unwrap_or(0),
+                    dtype: *dtype,
+                    images: ladder.max_images,
+                })
+            })
+        });
+        let reads = |which: &[poem_ir::RuntimeInput]| {
+            (boot.trace.values.iter())
+                .any(|v| matches!(&v.def, poem_ir::Def::Input(input) if which.contains(input)))
+        };
+        let states_marks = reads(&[poem_ir::RuntimeInput::ImageMarks]);
+        let states_ends = reads(&[poem_ir::RuntimeInput::PictureEnds]);
+        let states_places = reads(&[
+            poem_ir::RuntimeInput::PatchPlaces,
+            poem_ir::RuntimeInput::RunSegments,
+        ]);
         // The staging slab is pool bytes past the pages, as the null and
         // sink are: counted before the pages are fit. It holds a fire's
         // inputs and a maintenance program's index list, a chunk's worth of
@@ -937,6 +1133,25 @@ impl Shell {
         )
         .unwrap_or(u32::MAX);
         let mut staging = staging;
+        let readout_exports = class_outputs(&boot, &compiled)?;
+        let lane_classes = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &readout_exports);
+        // What the pictures and clips a fire admits stage, past its tokens'.
+        let media_rows = if sized {
+            let ladder = boot.patches.as_ref().zip(patch_seat);
+            size::media_rows(&size::Media {
+                patches: ladder.map(|(ladder, seat)| (ladder, seat.row_bytes, states_places)),
+                inputs: &dit.feeds().decls(&boot.trace, &compiled),
+                classes: &lane_classes,
+                clips: budgets.max_clips(),
+                pieces: boot.trace.caches.len(),
+            })
+        } else {
+            0
+        };
+        staging.rows = staging.rows.saturating_add(media_rows);
+        for (_, rows) in &mut staging.rungs {
+            *rows = rows.saturating_add(media_rows);
+        }
         staging.rows = staging.rows.max(listed_rows);
         let slab = crate::store::slab_bytes(
             &boot.trace,
@@ -955,25 +1170,22 @@ impl Shell {
         // (`ReadoutFacts::store_rows`), and the runtime cuts a fire's
         // sequence lanes to them (a drafter's verify, up to
         // `readouts_per_lane` rows a lane, fires fewer lanes). A float
-        // output (a kv-less lane's rows, token-shaped) lands in a ring of
-        // the top row rung's rows. Nothing is laid per fire.
+        // output lands in a ring of the most rows its classes' fires hold of
+        // it, by its own axis: the top row rung's, or their voxels'
+        // (`clips::landed`). Nothing is laid per fire.
         let readout_cap =
             poem_exec::fire::rung_of(&budgets.tokens.buckets, budgets.tokens.max_lanes);
-        let readout_exports =
-            poem_exec::feeds::class_outputs(&boot.trace, &compiled, boot.context, boot.page_size)
-                .map_err(|why| Fault::Unbound { what: why })?;
         let top_tokens = budgets.tokens.buckets.last().copied().unwrap_or(0);
-        let readout_specs = fixed_readouts(&boot.trace, &readout_exports, readout_cap, top_tokens);
-        // As many fires as can be outstanding: the frames in flight of at
-        // most `STEPS_MAX` fires each, and the one being written
-        // (`Runahead::staging_depth`, the staging ring's own count). A ring
-        // that deep never comes round to a plane a fire still outstanding
-        // holds; the device orders a plane's reuse after its last reader by
-        // the donation itself. (Four deep, a fire four back was still read
-        // when two frames were in flight across a compile stall.)
-        let frames_in_flight =
-            u8::try_from(boot.device.staging_slots.saturating_sub(1).max(1)).unwrap_or(u8::MAX);
-        let readout_depth = engine::runahead::Runahead::of(frames_in_flight).staging_depth();
+        let class_voxels: Vec<_> = (lane_classes.classes.iter())
+            .map(|class| class.voxel_rows)
+            .collect();
+        let readout_specs = fixed_readouts(
+            &boot.trace,
+            &readout_exports,
+            readout_cap,
+            top_tokens,
+            &class_voxels,
+        );
         let readout_bytes: u64 = readout_specs
             .iter()
             .map(|spec| readout_depth as u64 * u64::from(spec.rows) * u64::from(spec.width) * 4)
@@ -988,6 +1200,7 @@ impl Shell {
                 * crate::store::layout::ROW_BYTES
                 * u64::from(staging.slots),
             rungs: staging.rungs.clone(),
+            media_rows,
             // The bulk ring's pinned host bytes, once the pool lays it.
             bulk_bytes: 0,
             maintenance: (0, 0.0),
@@ -1247,31 +1460,6 @@ impl Shell {
                     .next_back()
             })
             .collect();
-        let patch_seat = boot.patches.as_ref().and_then(|ladder| {
-            boot.trace.values.iter().find_map(|decl| {
-                let (
-                    poem_ir::Def::Input(poem_ir::RuntimeInput::Patches),
-                    poem_ir::Ty::Tensor { shape, dtype },
-                ) = (&decl.def, &decl.ty)
-                else {
-                    return None;
-                };
-                let width: u64 = shape
-                    .iter()
-                    .skip(1)
-                    .map(|dim| match dim {
-                        poem_ir::Dim::Const(n) => *n,
-                        _ => 1,
-                    })
-                    .product();
-                Some(PatchSeat {
-                    width: u32::try_from(width).unwrap_or(u32::MAX),
-                    row_bytes: width * poem_compiler::arena::elem_bytes(*dtype).unwrap_or(0),
-                    dtype: *dtype,
-                    images: ladder.max_images,
-                })
-            })
-        });
         let patch_fold = boot.trace.patch_fold();
         let drops_patch_rows = boot.trace.nodes.iter().any(|node| {
             matches!(
@@ -1340,17 +1528,16 @@ impl Shell {
             crate::rows::readout_probe(&boot.trace),
         );
         let packing_rowed = std::sync::Arc::new(poem_ir::packing_rowed(&boot.trace));
+        let lane_classes = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &exports);
+        let classes_where = |holds: fn(&poem_ir::LaneClass) -> bool| {
+            let classes = lane_classes.classes.iter().enumerate();
+            poem_ir::ClassSet::of(classes.filter(|(_, c)| holds(c)).map(|(at, _)| at))
+        };
         // the classes whose lanes read kv: a lane of another (a float lane,
         // an encoder's or a DiT's) reads its every row out through the
         // readout planes, with no final hidden rows to read again
-        let kv_classes = poem_ir::ClassSet::of(
-            poem_exec::feeds::lane_classes(&boot.trace, &compiled, &exports)
-                .classes
-                .iter()
-                .enumerate()
-                .filter(|(_, class)| class.reads_kv)
-                .map(|(at, _)| at),
-        );
+        let kv_classes = classes_where(|class| class.reads_kv);
+        let state_classes = classes_where(|class| class.reads_state);
         Ok(Shell {
             tuning,
             pad,
@@ -1383,10 +1570,14 @@ impl Shell {
             wide,
             corrected,
             kv_classes,
+            state_classes,
             adapter_fact,
             adapters,
             held: vec![0; slots as usize],
             states_mrope,
+            states_marks,
+            states_ends,
+            states_places,
             patch_seat,
             patch_fold,
             drops_patch_rows,
@@ -1593,6 +1784,13 @@ impl Shell {
     #[must_use]
     pub fn patch_element(&self) -> Option<Dtype> {
         self.patch_seat.map(|seat| seat.dtype)
+    }
+
+    /// The most tokens a fire carries: what the load asked, or the widest
+    /// pass no guest cuts that it holds a rung of (`passes`).
+    #[must_use]
+    pub fn fire_tokens(&self) -> u32 {
+        self.asked.max_tokens
     }
 
     #[must_use]
@@ -2914,7 +3112,13 @@ impl Shell {
                         .filter(|r| r.as_ref() == Some(&ring_refs))
                         .count()
                         == 1;
+                    // (what a sizing or a ladder fire writes no lane reads: one
+                    // past the runtime's largest takes the pages again)
+                    let again = self.sizing.is_some() || self.scratch_fire;
                     let mut own = || -> Result<u32> {
+                        if again && !own_grains.is_empty() {
+                            own_taken %= own_grains.len();
+                        }
                         let page = own_grains.get(own_taken).copied().ok_or(Fault::Ceiling {
                             what: "own-row pages of a windowed fire",
                             need: own_taken as u64 + 1,
@@ -2962,7 +3166,20 @@ impl Shell {
                 engine::fire::RsReset::Fresh => true,
                 engine::fire::RsReset::Held => false,
             };
-            for &(id, piece) in &records {
+            // A lane that names no record (the runtime's null one), its class
+            // keeping no state: no node of its class reads or writes a state
+            // row, so it is staged the padding lanes' slot, in the sink
+            // chunk, past every chunk the runtime seats a record in.
+            // However many lanes share it, none is copied or zeroed.
+            let stateless = seated.fixed.is_empty()
+                && (self.compiled.classes)
+                    .class_of(seated.lane.word & self.compiled.classes.mask)
+                    .is_some_and(|class| !self.state_classes.contains(class));
+            for (&(id, piece), &sink) in records.iter().zip(&record_sinks) {
+                if stateless {
+                    slots.push(sink);
+                    continue;
+                }
                 let pair = seated
                     .fixed
                     .iter()
@@ -3429,14 +3646,15 @@ impl Shell {
         let mask = inputs.raw(handles, Dtype::U8, rows, columns, mask_bytes);
         let mask_enabled = inputs.raw(handles, Dtype::U8, rows, 1, enabled_bytes);
 
+        let in_place = |class: usize| poem_exec::feeds::rows_in_place(&self.exports, class);
         let (mut readout_rows, readout_layout, readout_indptr) =
-            readout_table(&composition, lanes, real)?;
+            readout_table(&composition, lanes, real, &in_place)?;
         // Every lane's readout rows as its submitter asked, the readout
         // program's pick (the store's rows, in lane order) and each lane's
         // place in it.
         let full_table = if every_row {
             let store = self.readout_store_rows().unwrap_or(0);
-            let (full_rows, full_layout, _) = readout_table(&composition, &full, real)?;
+            let (full_rows, full_layout, _) = readout_table(&composition, &full, real, &in_place)?;
             let mut pick: Vec<i32> = Vec::new();
             let mut placed = vec![(0u32, 0u32); real];
             for (source, &(first, count)) in full_layout.iter().enumerate().take(real) {
@@ -3456,7 +3674,7 @@ impl Shell {
             if let Some(&last) = pick.last() {
                 pick.resize(store as usize, last);
             }
-            Some((full_rows, full_layout, placed, pick))
+            Some((full_layout, placed, pick))
         } else {
             None
         };
@@ -3622,13 +3840,22 @@ impl Shell {
             }
             inputs.i32s(handles, &triples, 3)
         });
+        let marks_t =
+            (self.states_marks).then(|| inputs.i32s(handles, &image_marks(&composition, lanes), 1));
+        let ends_t = match self.states_ends {
+            true => {
+                let ends = picture_ends(&composition, lanes, &cache_rows)?;
+                Some(inputs.i32s(handles, &ends, 1))
+            }
+            false => None,
+        };
         let patch_bindings = self.stage_patches(&composition, lanes, &mut inputs)?;
         let feeds: Vec<crate::dit::Feed<'_>> = lanes
             .iter()
             .zip(&clips_of)
             .enumerate()
             .map(|(at, (s, shot))| crate::dit::Feed {
-                slot: lane_records[at].first().copied().unwrap_or(0),
+                slots: &lane_records[at],
                 group: s.group,
                 inputs: s.inputs,
                 clips: *shot,
@@ -3861,6 +4088,8 @@ impl Shell {
             adapter_routes: adapter_t,
             adapter_planes,
             mrope_positions: mrope_t,
+            image_marks: marks_t,
+            picture_ends: ends_t,
             patches: patch_bindings,
             clip_slots,
             geometry,
@@ -4115,6 +4344,29 @@ impl Shell {
         }
         let t2 = std::time::Instant::now();
         if self.device.is_dry() {
+            #[cfg(test)]
+            {
+                crate::exec::ran::log(&program.sig, &program, &inputs);
+                if !ring_folds.is_empty() {
+                    self.pools
+                        .copy_pages(&self.device, &self.handles, &ring_folds)?;
+                }
+                // (which rows are each lane's, with no planes to read them of)
+                return Ok(Fired {
+                    kept: self.kept(
+                        &composition,
+                        lanes,
+                        &planes,
+                        Vec::new(),
+                        (&readout_layout, &plane_layout),
+                        &[],
+                        real,
+                        Vec::new(),
+                    ),
+                    ..Fired::default()
+                });
+            }
+            #[cfg(not(test))]
             return Ok(Fired {
                 rows: vec![Vec::new(); real],
                 ..Fired::default()
@@ -4228,7 +4480,7 @@ impl Shell {
         // A fire with a lane reading every row reads its readout rows again
         // from the hidden rows its forward returned: the readout program's
         // planes are the fire's.
-        if let Some((_, _, _, pick)) = &full_table {
+        if let Some((_, _, pick)) = &full_table {
             let uncovered = (planes.iter()).find(|plane| {
                 self.exports[plane.export].decl.readout
                     && !self.readout_slice.1.contains(&plane.export)
@@ -4298,20 +4550,22 @@ impl Shell {
             Vec::new()
         };
         let kept = match &full_table {
-            Some((full_rows, full_layout, placed, _)) => self.kept(
+            Some((full_layout, placed, _)) => self.kept(
                 &composition,
+                &full,
                 &planes,
                 buffers,
-                (full_rows, full_layout, placed),
+                (full_layout, placed),
                 &pixels,
                 real,
                 Vec::new(),
             ),
             None => self.kept(
                 &composition,
+                lanes,
                 &planes,
                 buffers,
-                (&readout_rows, &readout_layout, &plane_layout),
+                (&readout_layout, &plane_layout),
                 &pixels,
                 real,
                 host,
@@ -4561,9 +4815,10 @@ impl Shell {
     fn kept(
         &self,
         composition: &poem_exec::fire::Composition,
+        lanes: &[Seated<'_>],
         planes: &[PlaneShape],
         buffers: Vec<std::sync::Arc<crate::pjrt::Buffer>>,
-        (readout_rows, readout_layout, plane_layout): (&[i32], &[(u32, u32)], &[(u32, u32)]),
+        (readout_layout, plane_layout): (&[(u32, u32)], &[(u32, u32)]),
         pixels: &[Pixels],
         real: usize,
         host: Vec<(HostTable, crate::pjrt::Buffer)>,
@@ -4580,7 +4835,7 @@ impl Shell {
             if source >= real {
                 continue;
             }
-            let (first, count) = readout_layout[source];
+            let (_, count) = readout_layout[source];
             let (on_plane, _) = plane_layout[source];
             for (p, plane) in planes.iter().enumerate() {
                 let out = &self.exports[plane.export];
@@ -4611,11 +4866,15 @@ impl Shell {
             readback[source] = read.and_then(|p| {
                 let seat = seats[source][p]?;
                 let out = &self.exports[planes[p].export];
+                // A row output's rows where they lie: those the lane names,
+                // else its last.
                 let rows: Vec<u32> = if out.decl.axis == InputAxis::Row && !out.decl.readout {
-                    readout_rows[first as usize..(first + count) as usize]
-                        .iter()
-                        .map(|&row| row as u32)
-                        .collect()
+                    match lanes.get(source).and_then(|seated| seated.readout) {
+                        Some(named) if !named.is_empty() => {
+                            named.iter().map(|&at| row.row_offset + at).collect()
+                        }
+                        _ => vec![(row.row_offset + row.rows).saturating_sub(1)],
+                    }
                 } else {
                     (seat.first..seat.first + seat.count).collect()
                 };
@@ -4739,7 +4998,9 @@ impl Shell {
             adapter_routes: None,
             adapter_planes: None,
             mrope_positions: None,
-            clip_slots: None,
+            image_marks: None,
+            picture_ends: None,
+            clip_slots: Vec::new(),
             patches: None,
             geometry: Vec::new(),
             window_table: 0,
@@ -5046,6 +5307,7 @@ impl Shell {
                 })?;
             }
         }
+        let clip_grids = (bindings.dit.grid, bindings.dit.token_grid);
         let probed = {
             let mut run = Run::new(
                 &tracer,
@@ -5151,7 +5413,14 @@ impl Shell {
         }
         if let Some(seat) = pixels {
             for (value, what) in [(seat.plane, "plane"), (seat.grid, "grid")] {
-                let handle = slots.0[value.0 as usize].ok_or_else(|| Fault::Unbound {
+                // A plane that keeps its clips' boxes answers on the fire's
+                // own grid.
+                let staged = match self.trace.values[value.0 as usize].def {
+                    poem_ir::Def::Input(poem_ir::RuntimeInput::Grid) => clip_grids.0,
+                    poem_ir::Def::Input(poem_ir::RuntimeInput::TokenGrid { .. }) => clip_grids.1,
+                    _ => slots.0[value.0 as usize],
+                };
+                let handle = staged.ok_or_else(|| Fault::Unbound {
                     what: format!(
                         "value {}, the pixels output's {what}, which the carve gave no rectangle",
                         value.0
@@ -5287,6 +5556,19 @@ impl Shell {
                     want: rows_here * 3,
                 });
             }
+            for (what, have, want) in [
+                ("image marks", shot.marks.len() as u64, rows_here),
+                ("patch places", shot.places.len() as u64, patch_rows * 4),
+            ] {
+                if have != 0 && have != want {
+                    return Err(Fault::PatchPayload {
+                        lane: at as u32,
+                        what,
+                        have,
+                        want,
+                    });
+                }
+            }
             let drop = self.drops_patch_rows;
             if let Some((j, &route)) = shot.routes.iter().enumerate().find(|&(_, &route)| {
                 !(drop && route == PATCH_ROUTE_DROP) && (route < 0 || route as u64 >= rows_here)
@@ -5358,6 +5640,9 @@ impl Shell {
                 per_image[row.image_offset as usize + i] = rows;
             }
         }
+        let mosaics = self
+            .states_places
+            .then(|| patch_places(composition, lanes, patch_rows, &per_image));
         let mut segments = Vec::with_capacity(per_image.len() + 1);
         let mut at = 0i32;
         segments.push(at);
@@ -5372,6 +5657,8 @@ impl Shell {
             routes: inputs.i32s(handles, &routes, 1),
             positions: inputs.i32s(handles, &positions, 3),
             grids: inputs.i32s(handles, &grids, 3),
+            places: (mosaics.as_ref()).map(|(places, _)| inputs.i32s(handles, places, 4)),
+            run_segments: (mosaics.as_ref()).map(|(_, runs)| inputs.i32s(handles, runs, 1)),
         }))
     }
 
@@ -5430,14 +5717,23 @@ pub(crate) struct FixedReadout {
     pub width: u32,
 }
 
+/// Every output by the classes writing it (`poem_exec::feeds::class_outputs`).
+fn class_outputs(
+    boot: &Boot<'_>,
+    compiled: &CompiledModel,
+) -> Result<Vec<poem_exec::feeds::ClassOutput>> {
+    poem_exec::feeds::class_outputs(&boot.trace, compiled, boot.context, boot.page_size)
+        .map_err(|why| Fault::Unbound { what: why })
+}
+
 /// The rings a load lays: every output a fire returns as a plane (f32 or
 /// i32 on the device, no clips of its own), outputs of one value sharing a
 /// ring. A sequence readout's ring holds `cap` rows a layer (the rows a
 /// fire's sequence lanes read out, `ReadoutFacts::store_rows`). Past them,
 /// what makes a ring sizeable at load: an output whose row width is fixed by
 /// the model (token-shaped, whatever its class: a DiT's or encoder's
-/// outputs, a beam's device-read logits) gets a ring of `tokens` rows, the
-/// top row rung's, its bytes on the load line; an output whose row grows
+/// outputs, a beam's device-read logits) gets a ring of the most rows a fire
+/// holds of it (`clips::landed`), its bytes on the load line; an output whose row grows
 /// with the keys a row attends (`attn.scores`: layers x keys, written by
 /// `Attn::ScoreCapture`) is a program's term, cut by the guest cut, never a
 /// load's, and a fire reading one is refused by name until the scored
@@ -5447,6 +5743,7 @@ fn fixed_readouts(
     exports: &[poem_exec::feeds::ClassOutput],
     cap: u32,
     tokens: u32,
+    voxels: &[Option<u64>],
 ) -> Vec<FixedReadout> {
     // The values a score capture writes: rows as wide as the keys attended.
     let keyed: Vec<ValueId> = (trace.nodes.iter())
@@ -5464,7 +5761,11 @@ fn fixed_readouts(
         if !decl.readout && export.values.iter().any(|v| keyed.contains(v)) {
             continue;
         }
-        let cap = if decl.readout { cap } else { tokens };
+        let cap = if decl.readout {
+            cap
+        } else {
+            clips::landed(trace, export, voxels, tokens)
+        };
         if export.grid.is_some()
             || !matches!(decl.dtype, Dtype::Bf16 | Dtype::F32 | Dtype::I32)
             || cap == 0
@@ -5507,11 +5808,14 @@ struct HostTable {
 /// The token rows whose logits come back, per real lane where its rows
 /// sit in that list, and where each of the fire's lanes' rows start in it
 /// (then their end). Padding lanes read their last row so the table is as
-/// long as the fire's lanes (its length is part of the program).
+/// long as the fire's lanes (its length is part of the program), and so does
+/// a lane of a class `in_place` holds of, however many rows it names: they
+/// are read where they lie (`Shell::kept`).
 fn readout_table(
     composition: &poem_exec::fire::Composition,
     lanes: &[Seated<'_>],
     real: usize,
+    in_place: &dyn Fn(usize) -> bool,
 ) -> Result<ReadoutTable> {
     let mut table: Vec<i32> = Vec::with_capacity(composition.lanes().len());
     let mut layout: Vec<(u32, u32)> = vec![(0, 0); real];
@@ -5534,7 +5838,11 @@ fn readout_table(
                         });
                     }
                 }
-                list.iter().map(|&at| row.row_offset + at).collect()
+                if in_place(row.class as usize) {
+                    vec![row.row_offset + row.rows - 1]
+                } else {
+                    list.iter().map(|&at| row.row_offset + at).collect()
+                }
             }
             _ => vec![row.row_offset + row.rows - 1],
         };
@@ -5611,6 +5919,8 @@ pub struct StagingFacts {
     pub ring_bytes: u64,
     /// `(rung tokens, rows)` each rung's fires stage.
     pub rungs: Vec<(u32, u32)>,
+    /// Of the slab's rows, those laid for a fire's pictures and clips.
+    pub media_rows: u32,
     /// The bulk ring's pinned host bytes (slots of a chunk each): what a
     /// maintenance program lands comes from there, nothing beside the
     /// pool on the device.
@@ -5904,5 +6214,128 @@ mod append_runs_tests {
             .expect_err("a skipped offset")
             .to_string();
         assert!(why.contains("not the next offset"), "{why}");
+    }
+}
+
+#[cfg(test)]
+mod mosaic_tests {
+    use poem::ops::{elemwise, gather};
+    use poem::{ForwardHybrid, Input, Platform, StateRows, Weight, output};
+    use poem_compiler::{Budget, Budgets, DeviceProfile, PatchLadder, compile_axes};
+    use poem_exec::fire::{Lane as FireLane, compose_axes};
+
+    use super::*;
+
+    struct Marked;
+
+    impl ForwardHybrid for Marked {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let table = Weight::sym("embed", [8, 4], Dtype::Bf16);
+            let rows = gather::embed(&inputs.image_marks(), &table, 8);
+            let places = elemwise::cast(&inputs.patch_places(), Dtype::Bf16);
+            let rows = gather::scatter_live_rows(&places, &inputs.patch_routes(), &rows);
+            output("rows", &rows, None);
+        }
+    }
+
+    /// Two lanes of pictures and one of none: each row's mark and each
+    /// patch's place lie where the composition seats its lane, and a run's
+    /// stills are one segment, no other lane's run of that number in it.
+    #[test]
+    fn a_fire_s_marks_and_places_lie_at_its_lanes_rows() {
+        let trace = poem::trace_hybrid("marks", &Marked, Platform::Xla);
+        let budgets = Budgets::of(Budget::new(4, 16)).with_patches(PatchLadder::new(16, 8));
+        let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default()).unwrap();
+        let fire = compose_axes(
+            &compiled,
+            &budgets,
+            &[
+                FireLane::with_images(0, 3, 2, 3),
+                FireLane::new(0, 2),
+                FireLane::with_images(0, 2, 1, 1),
+            ],
+        )
+        .unwrap();
+        let media = |rows, marks, runs, places| Media {
+            rows,
+            patches: &[],
+            routes: &[],
+            positions: &[],
+            grids: &[],
+            token_positions: &[],
+            marks,
+            ends: if marks.is_empty() {
+                &[]
+            } else {
+                &[[0, 1], [1, 1]]
+            },
+            runs,
+            places,
+        };
+        let first = [0, 0, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2];
+        let shots = [
+            Some(media(&[1, 2], &[0, 1, 2], &[0, 0], &first)),
+            None,
+            Some(media(&[1], &[], &[0], &[])),
+        ];
+        let lanes = shots.map(|media| Seated {
+            media,
+            ..Seated::of(Lane {
+                slot: 0,
+                word: 0,
+                tokens: &[],
+            })
+        });
+        let marks = image_marks(&fire, &lanes);
+        // (each lane has read a hundred keys and more before this fire)
+        let mut own = vec![-1; fire.rows() as usize];
+        for row in fire.lanes() {
+            for at in 0..row.rows {
+                own[(row.row_offset + at) as usize] = (100 * (row.source + 1) + at) as i32;
+            }
+        }
+        let ends = picture_ends(&fire, &lanes, &own).unwrap();
+        for row in fire.lanes() {
+            let at = row.row_offset as usize;
+            let got = &ends[at..at + row.rows as usize];
+            match row.source {
+                0 => assert_eq!(got, [101, 101, 102]),
+                1 => assert_eq!(got, [200, 201]),
+                _ => assert_eq!(got, [300, 301]),
+            }
+        }
+        let mut per_image = vec![0; fire.images() as usize];
+        for row in fire.lanes() {
+            let shot = lanes.get(row.source as usize).and_then(|lane| lane.media);
+            for (i, rows) in shot.map_or(&[][..], |shot| shot.rows).iter().enumerate() {
+                per_image[row.image_offset as usize + i] = *rows;
+            }
+        }
+        let (places, segments) =
+            patch_places(&fire, &lanes, fire.patch_rows() as usize, &per_image);
+        for row in fire.lanes() {
+            let rows = row.row_offset as usize..(row.row_offset + row.rows) as usize;
+            let at = row.patch_offset as usize;
+            match row.source {
+                0 => {
+                    assert_eq!(marks[rows], [0, 1, 2]);
+                    assert_eq!(places[4 * at..4 * (at + 3)], first);
+                    // Its two stills, of one patch and two, are one run.
+                    let open = segments.iter().position(|&s| s == at as i32).unwrap();
+                    assert_eq!(segments[open + 1], at as i32 + 3);
+                }
+                1 => assert_eq!(marks[rows], [0, 0]),
+                2 => {
+                    assert_eq!(marks[rows], [0, 0]);
+                    assert_eq!(places[4 * at..4 * (at + 1)], [-1; 4]);
+                    assert!(segments.windows(2).any(|w| w == [at as i32, at as i32 + 1]));
+                }
+                _ => {}
+            }
+        }
     }
 }

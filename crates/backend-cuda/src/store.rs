@@ -1726,6 +1726,10 @@ impl Pools {
         if !self.has_state() || keys.is_empty() {
             return Ok(keys.to_vec());
         }
+        for &key in keys {
+            let held = key >= 0 && self.state_row(key as u32)?;
+            snapshot_lands(key, held)?;
+        }
         let entries = self.snap_entries as usize;
         self.expand(keys, entries)
     }
@@ -2780,6 +2784,18 @@ fn ref_row(has_record: bool, slot: u32) -> bool {
     has_record && slot != 0
 }
 
+/// Refuses a snapshot whose slot `key` is no record (`held`): its kernels
+/// write the slot they are named, and an unset one lies below the pool.
+fn snapshot_lands(key: i32, held: bool) -> Result<()> {
+    if held {
+        return Ok(());
+    }
+    Err(Fault::program(
+        "store::snapshots",
+        format!("a snapshot of a lane's recurrent state names slot {key}, which holds no record"),
+    ))
+}
+
 /// Whether a slab holds a row for the seat. The runtime seats a kv-only
 /// model with no ceiling, so the slot count only binds a model with a slab.
 fn slab_row(has_state: bool, slots: u32, slot: u32) -> Result<bool> {
@@ -3055,6 +3071,9 @@ mod tests {
         assert!(!ref_row(true, 0), "the null record");
         assert!(ref_row(true, 7), "a lane's record");
         assert!(!ref_row(false, 7), "a load of no records");
+        let refused = snapshot_lands(0, ref_row(true, 0)).unwrap_err();
+        assert!(refused.to_string().contains("slot 0"), "{refused}");
+        assert!(snapshot_lands(7, ref_row(true, 7)).is_ok());
     }
 
     // The claim is what backing the stated chunks grows the range by, and

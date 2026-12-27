@@ -1,10 +1,10 @@
 #include "prim/bf16.slang"
 #include "prim/params.slang"
 
-// Ragged dense attention, tiled: 32 query rows of one head a workgroup, four
+// Dense attention over segments, tiled: 32 query rows of one head a workgroup, four
 // lanes a row each holding a quarter of the head, keys streamed four at a
 // time through workgroup memory. Query row `r` of segment `s` attends keys
-// `kv_seg(s)..kv_seg(s + 1)`; with `PIE_CUSTOM`, only where bit
+// `kv_seg(s)..kv_seg(s + 1)` (its own segment's where `self_kv`); with `PIE_CUSTOM`, only where bit
 // `qo * kv_len + kv` (each within the segment) of `mask_bits`, from byte
 // `mask_indptr[s]`, is set. bf16 rows; a lane's quarter is an even number of
 // columns, so it lands whole words. A row of no segment is another lane's,
@@ -42,12 +42,19 @@ struct Params {
     float sm_scale;
     // The key CSR is the query's (self-attention): `kv_segments` is a stand-in.
     int self_kv;
+    // The row `segments` counts `q`'s row 0 at.
+    int seg_base;
 };
 PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 
+// Boundary `i` of the query CSR, counted from `q`'s row 0.
+int q_seg(uint i) {
+    return segments[i] - PIE_FIRE(seg_base);
+}
+
 // Boundary `i` of the key CSR.
 int kv_seg(uint i) {
-    return params.self_kv != 0 ? segments[i] : kv_segments[i];
+    return params.self_kv != 0 ? q_seg(i) : kv_segments[i];
 }
 
 groupshared float kt[PIE_BKEY * PIE_D];
@@ -59,14 +66,14 @@ groupshared int tile_lo;
 groupshared int tile_hi;
 
 int segment_of(int row) {
-    if (row < segments[0] || row >= segments[uint(PIE_FIRE(num_segments))]) {
+    if (row < q_seg(0u) || row >= q_seg(uint(PIE_FIRE(num_segments)))) {
         return -1;
     }
     int lo = 0;
     int hi = PIE_FIRE(num_segments) - 1;
     while (lo < hi) {
         int mid = (lo + hi + 1) >> 1;
-        if (segments[uint(mid)] <= row) {
+        if (q_seg(uint(mid)) <= row) {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -77,7 +84,7 @@ int segment_of(int row) {
 
 #ifdef PIE_CUSTOM
 bool mask_keeps(int seg, int row, int j) {
-    uint qo = uint(row - segments[uint(seg)]);
+    uint qo = uint(row - q_seg(uint(seg)));
     uint kv = uint(j - kv_seg(uint(seg)));
     uint kv_len = uint(kv_seg(uint(seg) + 1u) - kv_seg(uint(seg)));
     uint bit = uint(mask_indptr[uint(seg)]) * 8u + qo * kv_len + kv;
@@ -200,6 +207,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 }
 
 // pie:instantiate attn_dense_tiled_ragged_bf16_d_64 PIE_D=64
+// pie:instantiate attn_dense_tiled_ragged_bf16_d_72 PIE_D=72
+// pie:instantiate attn_dense_tiled_ragged_bf16_d_80 PIE_D=80
+// pie:instantiate attn_dense_tiled_ragged_bf16_d_96 PIE_D=96
 // pie:instantiate attn_dense_tiled_ragged_bf16_d_128 PIE_D=128
 // pie:instantiate attn_dense_tiled_ragged_custom_bf16_d_64 PIE_D=64 PIE_CUSTOM=1
 // pie:instantiate attn_dense_tiled_ragged_custom_bf16_d_128 PIE_D=128 PIE_CUSTOM=1

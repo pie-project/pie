@@ -12,6 +12,7 @@ use backend_cuda::serve::{Clips, Seated};
 use backend_cuda::{Boot, Graphs, Knobs, Lane, Recording, Shell};
 use poem::ops::{attn, gather};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Trace, trace_hybrid};
+use poem_compiler::testing;
 use poem_compiler::{Budget, VoxelLadder};
 use poem_ir::InputAxis;
 
@@ -140,12 +141,7 @@ fn a_channel_attention_answers_the_host_reference() {
         let answered = shell.fire_voxels(&lanes, &fired).expect("the step fires");
         got.extend(answered.iter().flat_map(|(o, _)| o.clone()));
     }
-    assert_eq!(got.len(), want.len(), "each clip's rows");
-    let worst = got
-        .iter()
-        .zip(&want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let worst = testing::worst(&got, &want);
     eprintln!("max |delta| {worst:.3e}");
     // (bf16 rows below 1: the output rounds at 2^-9)
     assert!(worst < 4e-3, "max |delta| {worst}");

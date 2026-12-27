@@ -280,6 +280,24 @@ def omnivoice(c):
             "whisper": {"voice": "whisper"},
         },
         "default_speaker": "auto",
+        # What a voice may be described by, one of each kind
+        # (`omnivoice/utils/voice_design.py`): sex, age, pitch, style,
+        # accent (of English speech) and dialect (of Chinese).
+        "attributes": {
+            "categories": [
+                [{"en": en, "zh": zh} for en, zh in kind]
+                for kind in [
+                    [("male", "男"), ("female", "女")],
+                    [("child", "儿童"), ("teenager", "少年"), ("young adult", "青年"), ("middle-aged", "中年"), ("elderly", "老年")],
+                    [("very low pitch", "极低音调"), ("low pitch", "低音调"), ("moderate pitch", "中音调"), ("high pitch", "高音调"), ("very high pitch", "极高音调")],
+                    [("whisper", "耳语")],
+                ]
+            ] + [
+                [{"en": "%s accent" % of} for of in ["american", "british", "australian", "chinese", "canadian", "indian", "korean", "portuguese", "russian", "japanese"]],
+                [{"zh": "%s话" % of} for of in ["河南", "陕西", "四川", "贵州", "云南", "桂林", "济南", "石家庄", "甘肃", "宁夏", "青岛", "东北"]],
+            ],
+            "join": [", ", "，"],
+        },
         "languages": {
             "zh": {"name": "chinese"},
             "en": {"name": "english"},

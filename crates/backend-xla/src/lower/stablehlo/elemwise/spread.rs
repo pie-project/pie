@@ -10,7 +10,9 @@ use crate::lower::stablehlo::hlo::{Elem, Func, Val};
 /// would otherwise read as one value a row). Otherwise its dims tell: the
 /// whole result, a value a row (`[rows, 1]`, `[rows]`), a value a column
 /// (`[width]`, `[1, width]`), one value, or `g` values a row each over its
-/// own `width / g` adjacent columns (`[rows, g]`).
+/// own `width / g` adjacent columns (`[rows, g]`). `tiled`: a declared
+/// vector of `n` columns, `n` a whole part of `width`, is repeated along
+/// them (a head's gains over every head).
 ///
 /// # Errors
 ///
@@ -21,6 +23,7 @@ pub fn spread(
     rows: i64,
     width: i64,
     columns: Option<i64>,
+    tiled: bool,
     op: &'static str,
 ) -> Result<Val, Error> {
     let v = f.convert(v, Elem::F32);
@@ -32,6 +35,10 @@ pub fn spread(
         } else if n == 1 {
             let s = f.reshape(v, &[])?;
             f.splat(s, &[rows, width]).map_err(Into::into)
+        } else if tiled && n > 0 && width % n == 0 {
+            let s = f.reshape(v, &[n])?;
+            let s = f.broadcast(s, &[rows, width / n, n], &[2])?;
+            f.reshape(s, &[rows, width]).map_err(Into::into)
         } else {
             Err(Error::Unsupported { op })
         };
@@ -57,5 +64,18 @@ pub fn spread(
         f.reshape(b, &[rows, width]).map_err(Into::into)
     } else {
         Err(Error::Unsupported { op })
+    }
+}
+
+/// `v`'s first `rows` rows, zeros past those it has.
+pub fn first_rows(f: &mut Func, v: Val, rows: i64) -> Result<Val, Error> {
+    let held = f.dims(v)[0];
+    if held == rows {
+        Ok(v)
+    } else if held > rows {
+        Ok(f.slice_axis(v, 0, 0, rows)?)
+    } else {
+        let zero = f.const_f(f.elem(v), 0.0, &[]);
+        Ok(f.pad(v, zero, &[0, 0], &[rows - held, 0], &[0, 0])?)
     }
 }

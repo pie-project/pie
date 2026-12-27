@@ -87,8 +87,8 @@ fn sweep_idle() {
         return;
     }
     let every = prefill::LEASE_TTL.min(stream::UNTAKEN_TTL) / 2;
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(every);
+    crate::rt::spawn(async move {
+        let mut tick = crate::rt::time::interval(every);
         loop {
             tick.tick().await;
             prefill::expire_leases();

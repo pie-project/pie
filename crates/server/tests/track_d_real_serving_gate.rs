@@ -18,6 +18,7 @@ use engine::wire::{
 };
 use poem::{Dtype, ForwardHybrid, Input, Platform, Split, StateRows, Trace, Weight, ops};
 use poem_compiler::project::{MeshPlan, project_all_stages};
+use poem_compiler::testing;
 use runtime::scheduler::ProcessId;
 use runtime::scheduler::cohort::{CohortScheduler, StepKind};
 use runtime::store::vm::VmTracker;
@@ -226,11 +227,7 @@ fn wave_vals(group: &mut ShardGroup, wave: u32, sub: &FrameSubmission) -> Vec<f3
 
 fn assert_tp_close(got: &[f32], expected: &[f32], label: &str) {
     assert_eq!(got.len(), expected.len(), "{label}");
-    let max_diff = got
-        .iter()
-        .zip(expected)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_diff = testing::worst(got, expected);
     assert!(max_diff <= 1e-5, "{label}: max diff {max_diff} > 1e-5");
     assert_eq!(argmax(got), argmax(expected), "{label}: argmax mismatch");
 }

@@ -401,3 +401,51 @@ fn a_rotation_at_stated_frequencies_answers_the_reference() {
         }
     }
 }
+
+/// The tiled form in place: three axes of 20 channels of a 64-wide head,
+/// channel `k` of an axis turning with its neighbour `k ^ 1` at the angle of
+/// `k mod 10`, the four channels past them untouched.
+#[test]
+fn a_tiled_rope_turns_each_channel_at_its_own_angle() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let (head, block) = (64usize, 20usize);
+    let width = HEADS * head;
+    let n = ROWS * width;
+    let at: Vec<f32> = (0..ROWS * 3).map(|at| (at * 7 % 16) as f32).collect();
+    let positions = gpu.up_f32(&at);
+    let pt = Tensor::new(positions, ROWS as u32, 3, Dtype::F32);
+    let (x, xr) = gpu.up(&noise(91, n));
+    let xt = Tensor::new(x, ROWS as u32, width as u32, Dtype::Bf16);
+    gpu.run(|c| {
+        backend_gpu::kernels_slang::elemwise::rope::axes(
+            c,
+            xt,
+            pt,
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(xt),
+            0,
+            [20, 20, 20, 0],
+            [1.0e4; 4],
+            backend_gpu::kernels_slang::elemwise::rope::RopeForm::InterleavedTiled,
+            60,
+            head as u32,
+        )
+    });
+    let xr: Vec<f64> = xr.iter().map(|v| f64::from(*v)).collect();
+    let want: Vec<f64> = (0..n)
+        .map(|i| {
+            let (row, c) = (i / width, i % head);
+            let (axis, k) = (c / block, c % block);
+            if axis == 3 {
+                return xr[i];
+            }
+            let freq = 1.0e4f64.powf(-2.0 * (k % (block / 2)) as f64 / block as f64);
+            let (sin, cos) = (f64::from(at[row * 3 + axis]) * freq).sin_cos();
+            let other = if k % 2 == 0 { -xr[i + 1] } else { xr[i - 1] };
+            xr[i] * cos + other * sin
+        })
+        .collect();
+    close(&gpu.down(x, n), &want, "tiled rope");
+}

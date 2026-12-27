@@ -3,6 +3,7 @@ use crate::common::{bytes, f32s, mask_bits, mask_words, u32s, vals};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::{KvPool, PrefillPlan, RaggedTensor, Tensor, attn};
+use poem_compiler::testing;
 use poem_ir::Dtype;
 
 #[test]
@@ -200,11 +201,8 @@ fn mma_attention_matches_fp64() {
                     .iter()
                     .map(|b| f32::from_le_bytes(*b))
                     .collect();
-                let worst = lse
-                    .iter()
-                    .zip(&reference_lse)
-                    .map(|(a, b)| (*a as f64 - b).abs())
-                    .fold(0f64, f64::max);
+                let want: Vec<f32> = reference_lse.iter().map(|&v| v as f32).collect();
+                let worst = testing::worst(&lse, &want);
                 assert!(
                     worst < 0.02,
                     "d={d} rows={m} window={window:?}: lse off by {worst}"
