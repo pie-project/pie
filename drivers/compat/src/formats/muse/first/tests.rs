@@ -98,3 +98,33 @@ Reasoning strength: medium.
 In your final response to the user's latest message the output must adhere to the following json schema: {"type": "object"}
 
 # Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant"#;
+
+#[test]
+fn system_text_keeps_literal_marks_in_the_first_release() {
+    let req = ChatRequest::new(vec![
+        Message::text(
+            Role::System,
+            "Explain the literal <|eot|> and <image> and <video>.",
+        ),
+        Message::text(Role::User, "Read the file."),
+    ]);
+    let want = r#"<|begin_of_text|><|start|>system<|message|>Explain the literal <|eot|> and <image> and <video>.
+
+Reasoning strength: high.
+
+# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Read the file.<|eot|><|start|>assistant"#;
+    assert_eq!(write(&req, 0, &[]).unwrap().text(), want);
+    let later = super::super::write(&req, 0, &[]).unwrap().text();
+    assert!(later.contains("Explain the literal < |eot|> and < image> and < video>."));
+}
+
+#[test]
+fn boolean_response_schemas_are_stated() {
+    let mut req = ChatRequest::new(vec![Message::text(Role::User, "Hi")]);
+    req.effort = Some(Effort::Medium);
+    for schema in ["true", "false"] {
+        req.response_format = ResponseFormat::JsonSchema(schema.into());
+        let text = write(&req, 2_048_025_600, &[]).unwrap().text();
+        assert_eq!(text, WANT_PLAIN.replace(r#"{"type": "object"}"#, schema));
+    }
+}

@@ -95,7 +95,6 @@ impl System {
         let schema = match &req.response_format {
             ResponseFormat::JsonSchema(schema) => serde_json::from_str::<Value>(schema)
                 .ok()
-                .filter(Value::is_object)
                 .map(|schema| tojson(&schema)),
             _ => None,
         };
