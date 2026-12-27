@@ -11,7 +11,7 @@
 
 use crate::args::{Args, one_of};
 use crate::vision::Vision;
-use crate::{ChatRequest, Message, Part, Role, ToolCall, ToolChoice};
+use crate::{ChatRequest, Role, ToolCall, ToolChoice};
 use inferlet::pieces::Pieces;
 use serde_json::{Value, json};
 
@@ -491,7 +491,7 @@ impl Chat {
         if let Some(close) = &self.close {
             open(&mut pieces, &mut opening);
             for m in req.messages.iter().filter(|m| m.role == Role::System) {
-                self.system(&mut pieces, &text(m));
+                self.system(&mut pieces, &m.content);
             }
             pieces.control(close);
         }
@@ -507,14 +507,14 @@ impl Chat {
             };
             // A role with no pattern was refused ([`Template::refuses`]).
             let Some(pattern) = pattern else { continue };
-            let said = text(m);
+            let said = m.content.as_str();
             if m.images.is_empty() {
                 open(&mut pieces, &mut opening);
                 match m.role {
-                    Role::System => self.system(&mut pieces, &said),
-                    Role::User => self.user(&mut pieces, &said),
+                    Role::System => self.system(&mut pieces, said),
+                    Role::User => self.user(&mut pieces, said),
                     Role::Assistant => {
-                        self.assistant_parts(&mut pieces, &m.reasoning, &said, &m.tool_calls, false)
+                        self.assistant_parts(&mut pieces, &m.reasoning, said, &m.tool_calls, false)
                     }
                     Role::Tool => {}
                 }
@@ -529,24 +529,12 @@ impl Chat {
                 open(&mut pieces, &mut opening);
             }
             open(&mut pieces, &mut opening);
-            self.body(&mut pieces, pattern, &said, m.role);
+            self.body(&mut pieces, pattern, said, m.role);
         }
         open(&mut pieces, &mut opening);
         self.cue(&mut pieces, false);
         Ok(pieces)
     }
-}
-
-/// A message's text, its parts one after another with nothing between, as
-/// the templates write them.
-fn text(m: &Message) -> String {
-    m.parts
-        .iter()
-        .filter_map(|part| match part {
-            Part::Text(text) => Some(text.as_str()),
-            Part::Image(_) | Part::Audio(_) => None,
-        })
-        .collect()
 }
 
 #[cfg(test)]
