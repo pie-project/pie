@@ -64,6 +64,7 @@ enum Rows {
     NearParallelKeys,
     BetaOneNoDecay,
     UnderflowingDecay,
+    StrongVaryingDecay,
 }
 
 /// Row `t`'s `[q | k | v]` and its `[g | beta]`.
@@ -92,6 +93,19 @@ fn row(rows: Rows, t: u32, kh: u32, vh: u32) -> (Vec<f32>, Vec<f32>) {
         Rows::RepeatedRun => ((0..vh).map(gate).collect(), vec![1.0; vh as usize]),
         Rows::BetaOneNoDecay => (vec![0.0; vh as usize], vec![1.0; vh as usize]),
         Rows::UnderflowingDecay => (vec![-30.0; vh as usize], (0..vh).map(beta).collect()),
+        Rows::StrongVaryingDecay => {
+            // Slightly differing strong decays make the final update dominate
+            // the bank and expose a rounded prefix at a padded row.
+            const DECAYS: [f32; 20] = [
+                -75.04582, -75.048096, -75.04721, -75.04744, -75.04653, -75.04733, -75.048035,
+                -75.0487, -75.04812, -75.04852, -75.047264, -75.04371, -75.04721, -75.04582,
+                -75.048096, -75.04721, -75.04733, -75.04852, -75.04752, -75.04717,
+            ];
+            (
+                vec![DECAYS[t as usize % DECAYS.len()]; vh as usize],
+                (0..vh).map(beta).collect(),
+            )
+        }
     };
     (x, [g, b].concat())
 }
@@ -121,18 +135,19 @@ impl Gpu {
 }
 
 /// The bank each request leaves and the rows' output, from one prompt fire
-/// of `REQUESTS` on `tuning`; and the kernel files it fired.
+/// of `requests` on `tuning`; and the kernel files it fired.
 fn scan(
     gpu: &Gpu,
     tuning: &Tuning,
     rows: Rows,
     kh: u32,
     vh: u32,
+    requests: &[u32],
 ) -> (Vec<f32>, Vec<f32>, Vec<&'static str>) {
-    let total: u32 = REQUESTS.iter().sum();
+    let total: u32 = requests.iter().sum();
     let width = 2 * kh * DIM + vh * DIM;
     let bank = u64::from(vh * DIM * DIM);
-    let lanes = REQUESTS.len() as u32;
+    let lanes = requests.len() as u32;
     let (mut qkv, mut gates) = (Vec::new(), Vec::new());
     for t in 0..total {
         let (x, g) = row(rows, t, kh, vh);
@@ -151,12 +166,12 @@ fn scan(
         .write(0, &StateMap::whole(bank).bytes())
         .expect("write map");
     let mut bounds = vec![0i32];
-    for r in REQUESTS {
+    for &r in requests {
         bounds.push(bounds.last().unwrap() + r as i32);
     }
     let (_indptr_b, indptr) = gpu.ints(&bounds, Dtype::I32);
     // Each request's rows carry its own slot.
-    let slots: Vec<i32> = REQUESTS
+    let slots: Vec<i32> = requests
         .iter()
         .enumerate()
         .flat_map(|(lane, &r)| std::iter::repeat_n(lane as i32, r as usize))
@@ -236,8 +251,8 @@ fn the_chunked_gated_delta_scan_agrees() {
             Rows::BetaOneNoDecay,
             Rows::UnderflowingDecay,
         ] {
-            let (want_bank, want_y, want_fired) = scan(&gpu, &sequential, rows, kh, vh);
-            let (bank, y, fired) = scan(&gpu, &chunked, rows, kh, vh);
+            let (want_bank, want_y, want_fired) = scan(&gpu, &sequential, rows, kh, vh, &REQUESTS);
+            let (bank, y, fired) = scan(&gpu, &chunked, rows, kh, vh, &REQUESTS);
             assert!(
                 !want_fired.contains(&"ssm/gdn_chunk.metal"),
                 "{want_fired:?}"
@@ -259,5 +274,33 @@ fn the_chunked_gated_delta_scan_agrees() {
                  {bank_rms:.2e} rms in the bank and {y_rms:.2e} in the output"
             );
         }
+    }
+}
+
+#[test]
+fn a_partial_chunk_ends_at_its_last_real_row() {
+    let _device = crate::device_alone();
+    let Ok(device) = Context::bind() else {
+        eprintln!("not asked: no Metal device");
+        return;
+    };
+    let gpu = Gpu {
+        device,
+        handles: Handles::new(),
+        pipelines: Pipelines::new(),
+    };
+    let sequential = backend_metal::chip::tuning("[kernel]\ngdn.scan = \"staged\"", false);
+    let chunked = backend_metal::chip::tuning(
+        "[kernel]\ngdn.scan = \"staged\"\ngdn.prompt = \"chunked\"",
+        false,
+    );
+    for length in [32, 20] {
+        let rows = Rows::StrongVaryingDecay;
+        let (want_bank, want_y, _) = scan(&gpu, &sequential, rows, 16, 32, &[length]);
+        let (bank, y, fired) = scan(&gpu, &chunked, rows, 16, 32, &[length]);
+        assert_eq!(fired, ["ssm/gdn_chunk.metal"]);
+        let (bank_rms, y_rms) = (rms(&want_bank, &bank), rms(&want_y, &y));
+        eprintln!("{length} rows: bank {bank_rms:.2e} rms, output {y_rms:.2e}");
+        assert!(bank_rms <= FLOOR && y_rms <= FLOOR, "{length} rows");
     }
 }
