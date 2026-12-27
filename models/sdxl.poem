@@ -117,7 +117,10 @@ def sdxl(c, kv = dtype.bf16):
                 "negative": "zeros",
             },
             # (what its release's pipeline samples a plain request at: `sampling` above)
-            "sampling": sampling,
+            # (`from_picture`: an edit starts from its picture noised to 0.3 of
+            # the steps where it names no `strength`, as diffusers'
+            # StableDiffusionXLImg2ImgPipeline draws)
+            "sampling": dict(sampling, from_picture = {"strength": 0.3, "steps": "down"}),
             "conditions": [
                 {"input": "context", "blocks": [[
                     encoding("text", "tokenizer", c.te1_max_pos, output = "penultimate"),

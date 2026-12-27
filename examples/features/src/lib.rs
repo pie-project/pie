@@ -1,6 +1,6 @@
 //! The features of a medium: frames (y4m, GIF, or a picture) or a sound
 //! (WAV) in, the model's output for each of its tokens or frames out, as raw
-//! f32 rows.
+//! f32 rows; and, of a model that predicts, those of the frames to come.
 //!
 //! The model is read by its meta's `features`: the medium it takes, how a
 //! frame is sized, cropped and normalized (a sound is heard as its `audio`
@@ -17,18 +17,22 @@ use serde::{Deserialize, Serialize};
 struct Input {
     /// The attached medium's name (`pie run --file input=clip.y4m`).
     input: String,
+    /// The tokens of time to predict past the clip's end.
+    predict: u32,
 }
 
 impl Default for Input {
     fn default() -> Self {
         Input {
             input: "input".into(),
+            predict: 0,
         }
     }
 }
 
 /// `features.f32` is `shape`: a clip's `[time, height, width, channels]`, a
-/// sound's `[time, channels]`.
+/// sound's `[time, channels]`. `predicted.f32` is its frames to come, as many
+/// in time as were asked for.
 #[derive(Serialize)]
 struct Output {
     file: &'static str,
@@ -40,6 +44,7 @@ struct Output {
 struct Spec {
     medium: Medium,
     steps: Vec<Step>,
+    predict: Option<Predict>,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +59,18 @@ struct Step {
     reading: String,
     input: String,
     output: String,
+}
+
+/// The reading that predicts a clip's tokens from others of it: the ones
+/// given as `input`, and of every one its `[time, row, column, mask]` as
+/// `places`, `mask` -1 for one given and the mask token for one to predict.
+#[derive(Deserialize)]
+struct Predict {
+    reading: String,
+    input: String,
+    places: String,
+    output: String,
+    mask: u32,
 }
 
 #[derive(Deserialize)]
@@ -143,7 +160,7 @@ fn sound(heard: &Heard, blob: &Blob) -> Result<(Channel, Vec<u32>)> {
 }
 
 #[inferlet::main]
-async fn main(input: Input) -> Result<Output> {
+async fn main(input: Input) -> Result<Vec<Output>> {
     let meta = inferlet::meta::meta_value()?;
     let spec = meta
         .get("features")
@@ -160,7 +177,7 @@ async fn main(input: Input) -> Result<Output> {
             sound(&heard, &blob)?
         }
     };
-    let rows = shape.iter().product();
+    let rows: u32 = shape.iter().product();
     let pipe = Pipeline::new();
     let (mut features, mut channels) = (Vec::new(), 0);
     for (i, step) in spec.steps.iter().enumerate() {
@@ -174,11 +191,61 @@ async fn main(input: Input) -> Result<Output> {
             .remove(0);
         channels = lane.width(&step.output)?;
     }
+    let mut outputs = Vec::new();
+    if input.predict > 0 {
+        let (Some(predict), Medium::Frames(clip)) = (&spec.predict, &spec.medium) else {
+            return Err("the model predicts no frames to come".into());
+        };
+        let [time, height, width] = shape[..] else {
+            return Err("a clip's tokens are by time, row and column".into());
+        };
+        let end = time + input.predict;
+        if end > clip.most / clip.tubelet {
+            return Err(format!(
+                "the clip's {time} tokens of time and {} predicted are past the model's {}",
+                input.predict,
+                clip.most / clip.tubelet
+            ));
+        }
+        let places: Vec<f32> = (0..end)
+            .flat_map(|t| (0..height).flat_map(move |h| (0..width).map(move |w| (t, h, w))))
+            .flat_map(|(t, h, w)| {
+                let mask = if t < time { -1.0 } else { predict.mask as f32 };
+                [t as f32, h as f32, w as f32, mask]
+            })
+            .collect();
+        let all = end * height * width;
+        let mut given = features.clone();
+        given.resize((all * channels) as usize, 0.0);
+        let given = Channel::from_shaped([all, channels], given);
+        let places = Channel::from_shaped([all, 4], places);
+        let lane = Lane::of(&predict.reading)?;
+        let ahead = lane
+            .fire(
+                &[(&predict.input, &given), (&predict.places, &places)],
+                &[(&predict.output, all)],
+                &pipe,
+            )
+            .await?
+            .remove(0);
+        let wide = lane.width(&predict.output)?;
+        let shape = vec![input.predict, height, width, wide];
+        outputs.push(send(
+            "predicted.f32",
+            &ahead[(rows * wide) as usize..],
+            shape,
+        ));
+    }
     pipe.close();
     shape.push(channels);
-    let bytes: Vec<u8> = features.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let file = "features.f32";
+    outputs.insert(0, send("features.f32", &features, shape));
+    Ok(outputs)
+}
+
+/// Sends `rows` as the file `file`.
+fn send(file: &'static str, rows: &[f32], shape: Vec<u32>) -> Output {
+    let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
     let blob = Blob::from_bytes(&bytes, "application/octet-stream");
     inferlet::session::send_file(&blob, Some(file));
-    Ok(Output { file, shape })
+    Output { file, shape }
 }

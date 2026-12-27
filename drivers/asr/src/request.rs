@@ -10,9 +10,10 @@ use compat::ApiError;
 use compat::multipart::{Form, Part, Source};
 
 /// What the audio is turned into.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Task {
     /// Text in the language spoken.
+    #[default]
     Transcribe,
     /// English text.
     Translate,

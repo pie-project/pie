@@ -11,6 +11,7 @@
 # path of its field in the model's state.
 
 load("../models/mistral5.poem", "config")
+load("./lib/pixtral.poem", "merger_rows")
 load("./lib/codec.poem", "flattened", "notes_leaf", "read_expr", "read_tensor", "read_weight", "told")
 
 F32_ = raw(dtype.f32)
@@ -143,7 +144,8 @@ def read_tower(b, s, t):
     read_expr(b, at("patch_conv"), patch, lambda: flattened(patch, v.patch_conv.shape), part = "vision")
     tensor("ln_pre.w", "vision_encoder.ln_pre.weight")
     tensor("proj_norm.w", "pre_mm_projector_norm.weight")
-    tensor("patch_merger", "patch_merger.merging_layer.weight")
+    merger = "patch_merger.merging_layer.weight"
+    read_expr(b, at("merger"), merger, lambda: merger_rows(merger, t.merge), part = "vision")
     tensor("linear_1", "vision_language_adapter.w_in.weight")
     tensor("linear_2", "vision_language_adapter.w_out.weight")
     for l in range(t.depth):

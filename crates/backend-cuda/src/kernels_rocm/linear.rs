@@ -23,6 +23,8 @@ pub mod lora;
 
 pub mod glu;
 
+pub mod heads;
+
 pub mod moe;
 
 pub mod moe_route;

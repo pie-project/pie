@@ -88,12 +88,11 @@ impl Model {
         // A grammar that cannot be built is the request's mistake, a 400 in
         // its protocol's shape; what the template cannot hold is too.
         let guide = guide(req, self).map_err(|e| protocol.invalid(e))?;
-        // A completion's text after the model's bos; the releases' pictures
-        // are none the driver reads.
+        // A completion's text after the model's bos.
         let text =
             |raw: &str| compat::prompt::after_bos(raw, Some(self.bos), inferlet::model::encode);
         let prompt = compat::prompt::build(req, text, |images| {
-            let spans = compat::prompt::pictures(None, req, images)?;
+            let spans = compat::prompt::pictures(self.variant.vision.as_ref(), req, images)?;
             self.variant.write(req, self.time, &spans)
         })
         .map_err(|e| protocol.invalid(e))?;

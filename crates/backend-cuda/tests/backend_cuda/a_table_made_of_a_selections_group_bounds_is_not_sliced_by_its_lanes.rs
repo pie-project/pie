@@ -10,6 +10,7 @@ use poem::{
     Dtype, ForwardHybrid, Input, Platform, RaggedMask, Request, StateRows, Trace, Weight, fact,
     ops, trace_hybrid,
 };
+use poem_compiler::testing;
 use poem_compiler::{Budget, VoxelLadder};
 use poem_ir::InputAxis;
 
@@ -171,11 +172,7 @@ fn a_table_made_of_a_selections_group_bounds_is_not_sliced_by_its_lanes() {
         want.iter().any(|x| x.abs() > 1e-3),
         "the stood bounds attend the context"
     );
-    let off = want
-        .iter()
-        .zip(&got)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let off = testing::worst(&want, &got);
     assert!(
         off <= 1e-3,
         "the made bounds answer {off} away from the bounds they are made of"

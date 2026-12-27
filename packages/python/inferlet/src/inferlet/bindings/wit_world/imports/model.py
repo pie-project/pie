@@ -166,6 +166,14 @@ def max_pass_clips() -> int:
     The voxel clips one fire binds, 0 for no bound.
     """
     raise NotImplementedError
+def max_pass_voxels(switches: List[Tuple[str, str]]) -> int:
+    """
+    The voxel rows one pass of lanes of these switches binds, across all
+    its clips; 0 for a lane that reads none. Static.
+    
+    Raises: `componentize_py_types.Err(wit_world.imports.str)`
+    """
+    raise NotImplementedError
 def max_picture_blocks() -> int:
     """
     The most blocks (one token each) one picture's run may carry: the

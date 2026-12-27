@@ -220,7 +220,10 @@ impl Format {
             Family::Chatml(v) => v.vision.clone(),
             Family::Gemma(v) => v.vision.clone(),
             Family::Glm(v) => v.vision.clone(),
+            Family::Inkling(f) => f.vision.clone(),
             Family::Turns(t) => t.vision.clone(),
+            Family::Inst(v) => v.vision.clone(),
+            Family::Llama(v) => v.vision.clone(),
             Family::Qwen4 => Some(crate::vision::Vision::qwen()),
             _ => None,
         }
@@ -472,7 +475,7 @@ impl Format {
                         .ok_or_else(|| "a picture past those seen".to_string())
                 })?
             }
-            Family::Inkling(f) => f.write(req)?,
+            Family::Inkling(f) => f.write(req, spans)?,
             Family::Inst(v) => v.write(req, time, spans)?,
             Family::Invoke(f) => f.write(req)?,
             Family::Lfm(v) => v.write(req)?,
@@ -663,6 +666,10 @@ mod tests {
         let mut stated = BTreeSet::new();
         for (program, driver) in routes() {
             let meta = meta(&program);
+            // (a one-step restorer reads no prompt)
+            if driver == "latent" && meta.pointer("/latent/restore").is_some() {
+                continue;
+            }
             if driver == "latent" {
                 let read = latent::stated(&meta, &json!({}));
                 assert!(read.is_ok(), "{program}: {}", read.unwrap_err());
@@ -671,7 +678,7 @@ mod tests {
             if !drivers.contains(driver.as_str()) {
                 // A driver of one format reads none, and its program
                 // states that driver's own.
-                if ["qwen4", "muse", "harmony"].contains(&driver.as_str()) {
+                if ["qwen4", "harmony"].contains(&driver.as_str()) {
                     assert_eq!(meta["format"], driver.as_str(), "{program}");
                 }
                 continue;

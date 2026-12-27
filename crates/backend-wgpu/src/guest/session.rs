@@ -486,11 +486,10 @@ impl Library {
         pipelines.iter().filter(|built| built.is_ok()).count()
     }
 
-    /// The bytes one frame's passes read back at most: each readback
-    /// buffer's.
+    /// The readback buffers a frame's passes read back through.
     #[must_use]
-    pub fn outbox_bytes(&self) -> u64 {
-        self.outboxes.bytes()
+    pub fn outboxes(&self) -> &Pool {
+        &self.outboxes
     }
 
     /// Why call `call` has no pipeline built, or `None` where it has one.
@@ -1350,7 +1349,8 @@ impl Session {
             })?;
             need += len.next_multiple_of(4);
         }
-        Ok(frame.guest_outbox(&self.library.outboxes)?.left() >= need)
+        let outbox = frame.guest_outbox(&self.library.outboxes, need)?;
+        Ok(outbox.left() >= need)
     }
 
     /// Copies the stage's status and `values` into the frame's readback
@@ -1371,7 +1371,7 @@ impl Session {
         }
         let (heap, base, _) = self.heap_at(stage)?;
         let heap = heap.clone();
-        let outbox = frame.guest_outbox(&self.library.outboxes)?;
+        let outbox = frame.guest_outbox(&self.library.outboxes, cursor)?;
         let into = outbox.reserve(cursor)?;
         let (status, status_at) = match (&self.library.mirrors, &self.mirror) {
             (Some(mirrors), Some(mirror)) => (&mirrors.status, mirror.status),

@@ -754,12 +754,7 @@ mod tests {
                 }));
                 values
             };
-            let apart = |a: &[f32], b: &[f32]| {
-                a.iter()
-                    .zip(b)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0f32, f32::max)
-            };
+            let apart = poem_compiler::testing::worst;
             let got = answer(WINDOW, 0);
             let worst = apart(&got, &answer(0, picked.ptr()));
             assert!(

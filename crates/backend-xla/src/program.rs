@@ -917,6 +917,43 @@ impl Plane {
         Ok(())
     }
 
+    /// Before a step reads its attached instances' rings outside a guest
+    /// pass (the cells its lanes' inputs and ports name): each cell another
+    /// program keeps on the device is put back in its ring, as before a pass
+    /// that reads it ([`Self::flush_sharers`]). An instance's own are there:
+    /// a channel its program binds to a port or an input is none it carries
+    /// (`guest::carried_channels`).
+    pub fn bring_home(
+        &mut self,
+        attached: &[InstanceId],
+        pool: Option<&crate::pjrt::Buffer>,
+    ) -> Result<(), Refusal> {
+        let mut read = std::collections::HashSet::new();
+        for seat in attached.iter().filter_map(|id| self.instances.get(id)) {
+            let package = &seat.plan.package;
+            let ports = (package.ports.iter()).filter(|port| !port.is_const);
+            for channel in (ports.map(|port| port.channel)).chain(package.inputs.iter().copied()) {
+                read.extend((seat.inst.channels.get(channel as usize)).map(Arc::as_ptr));
+            }
+        }
+        let holds = |held: &Instance| {
+            held.on_device
+                && (held.cells.iter())
+                    .any(|&(c, _)| read.contains(&Arc::as_ptr(&held.inst.channels[c as usize])))
+        };
+        if read.is_empty() || !self.instances.values().any(holds) {
+            return Ok(());
+        }
+        self.flights.wait_all();
+        for (id, held) in self.instances.iter_mut().filter(|(_, held)| holds(held)) {
+            cells_to_host(held, pool).map_err(|why| {
+                held.inst.poisoned = true;
+                Refusal::Program(format!("instance {id}'s cells back to its rings: {why}"))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Before instance `id` closes: its cells on the device of a registered
     /// channel (one that outlives it) back in the channel's ring.
     pub fn flush_for_close(
@@ -2024,5 +2061,109 @@ impl Pending {
             return Ok(Vec::new());
         }
         crate::guest::run::compile_wanted(device, &self.plan.package, &self.wanted, self.pool_rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use engine::channel::ChannelSeed;
+    use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
+    use eta_ir::op::Op;
+    use eta_ir::types::{Dtype, Shape};
+
+    use super::*;
+
+    const CELL: ChannelId = ChannelId(900);
+    const OTHER: ChannelId = ChannelId(901);
+
+    /// One channel of a cell of two words, its program `inputs` naming it an
+    /// input, else a stage taking it and putting it back.
+    fn registered(plane: &mut Plane, input: bool) -> ProgramId {
+        let turned = StageProgram {
+            stage: Stage::Epilogue,
+            ops: vec![Op::ChanTake(0), Op::ChanPut { chan: 0, value: 0 }],
+        };
+        let container = TraceContainer {
+            names: Vec::new(),
+            channels: vec![ChannelDecl {
+                shape: Shape::vector(2),
+                dtype: ChanDType::Concrete(Dtype::U32),
+                capacity: 1,
+                host_role: HostRole::None,
+                seeded: true,
+            }],
+            ports: Vec::new(),
+            stages: if input { Vec::new() } else { vec![turned] },
+            externs: Vec::new(),
+            inputs: if input { vec![0] } else { Vec::new() },
+        };
+        let bound = eta_ir::validate::bind(container, vec![Vec::new()], Default::default())
+            .expect("the program binds");
+        let plan = eta_compiler::plan::compile_bound(&bound);
+        let registration = ProgramRegistration {
+            launch: eta_compiler::codegen::launch::build(&bound, &plan),
+            ..Default::default()
+        };
+        plane.register(&registration, None).expect("it registers")
+    }
+
+    /// An instance of `program` over `channel`, whose slots start at row 8.
+    fn bound(plane: &mut Plane, program: ProgramId, channel: ChannelId) -> InstanceId {
+        let binding = InstanceBinding {
+            program,
+            channels: vec![channel],
+            seeds: vec![ChannelSeed {
+                channel: 0,
+                bytes: [7u32, 100].map(u32::to_le_bytes).concat(),
+            }],
+            ..Default::default()
+        };
+        plane
+            .bind(&binding, &|_| Some(8), None)
+            .expect("it binds")
+            .id
+    }
+
+    /// A sampler's latent fed to a lane's input: the program that carries the
+    /// cell keeps it on the device, and the input read the ring's, a step
+    /// old. Brought back first, it needs the pool (none here, as no device):
+    /// what is shown is whose cells are asked for, and when none are.
+    #[test]
+    fn an_input_s_cell_another_program_holds_on_the_device_is_brought_home() {
+        let mut plane = Plane::default();
+        for id in [CELL, OTHER] {
+            let registration = ChannelRegistration {
+                id,
+                shape: vec![2],
+                dtype: ChanDType::Concrete(Dtype::U32),
+                capacity: 1,
+                slots: vec![0],
+                ..Default::default()
+            };
+            plane.register_channel(&registration).expect("a channel");
+        }
+        let (carries, reads) = (registered(&mut plane, false), registered(&mut plane, true));
+        let [holder, apart] = [CELL, OTHER].map(|channel| bound(&mut plane, carries, channel));
+        let reader = bound(&mut plane, reads, CELL);
+        assert!(
+            !plane.instances[&holder].cells.is_empty(),
+            "it carries its cell"
+        );
+
+        // Held by its ring, the cell is read there.
+        plane.bring_home(&[reader], None).expect("the ring's own");
+        let cell = plane.feed_cell(reader, CELL).expect("a cell");
+        assert!(
+            matches!(&cell, Value::U32(v) if v[..] == [7, 100]),
+            "{cell:?}"
+        );
+        // One of another channel is none it reads.
+        plane.instances.get_mut(&apart).unwrap().on_device = true;
+        plane.bring_home(&[reader], None).expect("no cell it reads");
+        // Its channel's, held by another program, is asked back.
+        plane.instances.get_mut(&holder).unwrap().on_device = true;
+        let why = plane.bring_home(&[reader], None).unwrap_err().to_string();
+        assert!(why.contains(&format!("instance {holder}'s cells")), "{why}");
+        plane.bring_home(&[], None).expect("a step of no instance");
     }
 }

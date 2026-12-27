@@ -1,6 +1,6 @@
 //! The unit-carrying values a config writes with their unit: [`Duration`]
 //! (`"50ms"`, `"8s"`) and [`ByteSize`] (`"4GiB"`). A bare number is refused
-//! rather than assumed.
+//! rather than assumed, but for a size of 0, which needs no unit.
 
 use serde::{Deserialize, Serialize};
 
@@ -99,6 +99,9 @@ impl ByteSize {
 
 fn parse_byte_size(text: &str) -> std::result::Result<ByteSize, String> {
     let t = text.trim();
+    if t == "0" {
+        return Ok(ByteSize(0));
+    }
     let split = t
         .find(|c: char| !c.is_ascii_digit() && c != '.')
         .ok_or_else(|| format!("size {t:?} has no unit; write one of 512B, 256MiB, 4GiB"))?;
@@ -135,7 +138,17 @@ impl std::str::FromStr for ByteSize {
 
 impl<'de> Deserialize<'de> for ByteSize {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let raw = String::deserialize(d)?;
+        /// `0`, or a size with its unit.
+        #[derive(Deserialize)]
+        #[serde(untagged, expecting = "a size with its unit, as \"4GiB\", or 0")]
+        enum Written {
+            Text(String),
+            Bare(u64),
+        }
+        let raw = match Written::deserialize(d)? {
+            Written::Text(text) => text,
+            Written::Bare(bytes) => bytes.to_string(),
+        };
         parse_byte_size(&raw).map_err(serde::de::Error::custom)
     }
 }
@@ -174,6 +187,7 @@ mod tests {
         assert!(err.contains("has no unit"), "got: {err}");
         let err = parse_byte_size("256").unwrap_err();
         assert!(err.contains("has no unit"), "got: {err}");
+        assert_eq!(parse_byte_size("0"), Ok(ByteSize(0)));
     }
 
     fn decimal_units_are_refused_for_sizes() {

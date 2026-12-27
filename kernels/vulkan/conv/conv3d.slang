@@ -1,6 +1,7 @@
 #include "prim/bf16.slang"
 #include "prim/clip.slang"
 #include "prim/params.slang"
+#include "prim/pool.slang"
 
 // A 3-D convolution over clip tables, a 32-lane strip an output channel and
 // four strips (four channels, two bf16 words) a workgroup, a workgroup row an
@@ -18,6 +19,9 @@
 // there a workgroup's strips are four consecutive outputs of the flattened
 // `[rows_out, c_out]`, so an odd `c_out`'s words, which straddle rows, land
 // whole from one workgroup.
+//
+// `PIE_CACHED`: the frames before a clip's first are the ones the last fire
+// left (`conv/cache.slang`), read where they lie in the clip's record.
 
 #define STRIPS 4
 #define LANES 32
@@ -29,6 +33,13 @@
 [[vk::binding(3)]] StructuredBuffer<float> bias;
 [[vk::binding(4)]] RWStructuredBuffer<uint> o;
 [[vk::binding(5)]] StructuredBuffer<int> o_grid;
+#if defined(PIE_CACHED)
+[[vk::binding(6)]] StructuredBuffer<int> slots;
+PIE_POOL_SEGMENTS(StructuredBuffer, uint, 7)
+#define PARAMS_AT 11
+#else
+#define PARAMS_AT 6
+#endif
 
 struct Params {
     int c_in;
@@ -57,8 +68,23 @@ struct Params {
     int dh;
     int dw;
     int depthwise;
+#if defined(PIE_CACHED)
+    uint seg_words;
+    uint state_origin;
+    uint slot_stride;
+    uint pieces;
+    uint piece_first;
+    uint piece_atoms;
+    // The voxels a record holds.
+    int held;
+#endif
 };
-PIE_PARAMS_FIRED(6, Params, params);
+PIE_PARAMS_FIRED(PARAMS_AT, Params, params);
+#if defined(PIE_CACHED)
+PIE_POOL_READ(uint, params.seg_words)
+PIE_STATE_PIECES
+#include "prim/frames.slang"
+#endif
 
 groupshared float conv_fold[STRIPS][LANES];
 #if defined(PIE_FLAT)
@@ -77,8 +103,8 @@ int past_edge(int at, int n, int reflect) {
     return clamp(at, 0, n - 1);
 }
 
-// The input row tap `(it, ih, iw)` of output voxel `v` reads, or -1 for a
-// padded one.
+// The input row tap `(it, ih, iw)` of output voxel `v` reads, -1 for a
+// padded one, or `-2 - at` for voxel `at` of the clip's kept frames.
 int tap_row(Clip in_, Voxel v, int it, int ih, int iw) {
     int hi = v.h * params.sh - params.ph + ih * params.dh;
     int wi = v.w * params.sw - params.pw + iw * params.dw;
@@ -98,10 +124,14 @@ int tap_row(Clip in_, Voxel v, int it, int ih, int iw) {
     }
     int ti = v.t * params.st - params.pt + it * params.dt;
     if (ti < 0) {
+#if defined(PIE_CACHED)
+        return -2 - (((ti + params.pt) * in_.h + hi) * in_.w + wi);
+#else
         if (((params.replicate | params.reflect) & 1) == 0) {
             return -1;
         }
         ti = past_edge(ti, in_.t, params.reflect & 1);
+#endif
     }
     if (ti >= in_.t) {
         if (params.causal != 0 || ((params.replicate | params.reflect) & 1) == 0) {
@@ -110,6 +140,16 @@ int tap_row(Clip in_, Voxel v, int it, int ih, int iw) {
         ti = past_edge(ti, in_.t, params.reflect & 1);
     }
     return ravel(in_, ti, hi, wi);
+}
+
+// Channel `c` of the row `src` names (`tap_row`) for clip `l`.
+float input_at(int l, int src, uint width, uint c) {
+#if defined(PIE_CACHED)
+    if (src < -1) {
+        return kept_at(uint(l), uint(-2 - src), width, c);
+    }
+#endif
+    return bf16_at(x, uint(src) * width + c);
 }
 
 [shader("compute")]
@@ -154,10 +194,10 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
                 int rest = tap - it * plane;
                 int ih = rest / params.kw;
                 int src = tap_row(in_, v, it, ih, rest - ih * params.kw);
-                if (src < 0) {
+                if (src == -1) {
                     continue;
                 }
-                acc = fma(bf16_at(x, uint(src) * uint(params.c_out) + uint(n)), bf16_at(w, uint(n) * uint(taps) + uint(tap)), acc);
+                acc = fma(input_at(l, src, uint(params.c_out), uint(n)), bf16_at(w, uint(n) * uint(taps) + uint(tap)), acc);
             }
         } else {
             uint wrow = uint(n) * uint(taps) * uint(params.c_in);
@@ -167,13 +207,12 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
                 int ih = rest / params.kw;
                 int iw = rest - ih * params.kw;
                 int src = tap_row(in_, v, it, ih, iw);
-                if (src < 0) {
+                if (src == -1) {
                     continue;
                 }
-                uint xr = uint(src) * uint(params.c_in);
                 uint wt = wrow + uint(tap) * uint(params.c_in);
                 for (int c = lane; c < params.c_in; c += LANES) {
-                    acc = fma(bf16_at(x, xr + uint(c)), bf16_at(w, wt + uint(c)), acc);
+                    acc = fma(input_at(l, src, uint(params.c_in), uint(c)), bf16_at(w, wt + uint(c)), acc);
                 }
             }
         }
@@ -221,3 +260,5 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
 // pie:instantiate conv_conv3d_bf16
 // pie:instantiate conv_conv3d_flat_bf16 PIE_FLAT=1
+// pie:instantiate conv_conv3d_cached_bf16 PIE_CACHED=1
+// pie:instantiate conv_conv3d_cached_flat_bf16 PIE_CACHED=1 PIE_FLAT=1

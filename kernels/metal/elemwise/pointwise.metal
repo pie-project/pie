@@ -2,6 +2,15 @@
 #include <metal_simdgroup>
 using namespace metal;
 
+// `a / b`, exact where `b` divides `a` in whole numbers: fast math's quotient
+// may stand a few ulps off, and one just under a whole number floors to the
+// one before it (Python's `//`).
+inline float quotient(float a, float b) {
+  const float q = a / b;
+  const float whole = precise::round(q);
+  return whole * b == a ? whole : q;
+}
+
 // Floored: x - y·floor(x / y), as Python's `%`, and exact: fast math's
 // quotient of whole numbers past 2^23 can round up to the next one, and the
 // remainder then lands below 0.
@@ -34,7 +43,7 @@ template <typename T>
     const device T* y  [[buffer(1)]],
     device T* o        [[buffer(2)]],
     uint gid           [[thread_position_in_grid]]) {
-  o[gid] = static_cast<T>(float(x[gid]) / float(y[gid]));
+  o[gid] = static_cast<T>(quotient(float(x[gid]), float(y[gid])));
 }
 
 template <typename T>
@@ -690,7 +699,7 @@ template <typename X, typename Y, typename O>
     case 0u:  r = a + b; break;
     case 1u:  r = a - b; break;
     case 2u:  r = a * b; break;
-    case 3u:  r = a / b; break;
+    case 3u:  r = quotient(a, b); break;
     case 4u:  r = floored_mod(a, b); break;
     case 5u:  r = fmax(a, b); break;
     case 6u:  r = fmin(a, b); break;
@@ -704,6 +713,38 @@ template <typename X, typename Y, typename O>
     default:  break;
   }
   o[gid] = static_cast<O>(r);
+}
+
+// Whole numbers, as an f32 holds no sum past 2^24: add, sub, mul, max and min
+// of the op codes above.
+[[kernel]] void binary_broadcast_i32(
+    const device int* x            [[buffer(0)]],
+    const device int* y            [[buffer(1)]],
+    device int* o                  [[buffer(2)]],
+    const constant uint& x_rows    [[buffer(3)]],
+    const constant uint& x_w       [[buffer(4)]],
+    const constant uint& x_is_w    [[buffer(5)]],
+    const constant uint& y_rows    [[buffer(6)]],
+    const constant uint& y_w       [[buffer(7)]],
+    const constant uint& y_is_w    [[buffer(8)]],
+    const constant uint& out_w     [[buffer(9)]],
+    const constant uint& total     [[buffer(10)]],
+    const constant uint& op_code   [[buffer(11)]],
+    uint gid                       [[thread_position_in_grid]]) {
+  if (gid >= total) return;
+  const uint row = gid / out_w;
+  const uint col = gid % out_w;
+  const uint xr = (x_rows == 1u) ? 0u : row;
+  const uint yr = (y_rows == 1u) ? 0u : row;
+  const int a = x[size_t(xr) * size_t(x_w) + size_t(bcast_col(col, out_w, x_w, x_is_w))];
+  const int b = y[size_t(yr) * size_t(y_w) + size_t(bcast_col(col, out_w, y_w, y_is_w))];
+  switch (op_code) {
+    case 0u: o[gid] = a + b; break;
+    case 1u: o[gid] = a - b; break;
+    case 2u: o[gid] = a * b; break;
+    case 5u: o[gid] = max(a, b); break;
+    default: o[gid] = min(a, b); break;
+  }
 }
 
 #define instantiate_binary_broadcast(name, xtype, ytype, otype)        \

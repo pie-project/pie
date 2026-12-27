@@ -309,6 +309,7 @@ struct RunResult {
     prologue_us: Vec<u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_one(
     template: &Format,
     input: &Input,

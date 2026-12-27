@@ -924,6 +924,12 @@ pub struct EngineConfig {
     /// not fit.
     #[serde(default)]
     pub max_context: Option<u32>,
+    /// The most patches of pictures one fire reads, so of one picture: a
+    /// larger picture is scaled down to it. Omit for 4096 at most (about
+    /// one megapixel at 16-pixel patches), or more where the model's
+    /// program states more; a higher one takes more of the device's memory.
+    #[serde(default)]
+    pub max_patches: Option<u32>,
     /// Whether a load times the device measurements no stored or committed
     /// profile states under a matching key (its rates, each dense kernel's
     /// curve at the model's planes, the dense settle), and keeps them for
@@ -973,6 +979,12 @@ pub struct MemoryConfig {
     /// workers sharing a host each find room). pie cannot compute kv again,
     /// so this is where memory contention goes: it cannot be turned off.
     pub budget_host: Option<ByteSize>,
+    /// The most host memory pinned for routed experts the device does not
+    /// hold (`"16GiB"`), so that it reads one in place where a fire asks
+    /// for it. `0` pins none: each is then copied from the model's file as a
+    /// fire asks, which is several times slower. Omit to pin them where that
+    /// leaves at least half of the host's free memory. vulkan only.
+    pub pinned_experts: Option<ByteSize>,
     /// The disk tier: the most disk suspended kv may spill into once the
     /// host tier is full (`"200GiB"`), shared by the ranks, in slot files
     /// under `disk_path`. Omitted: the engine derives it from what can be
@@ -1051,6 +1063,7 @@ impl MemoryConfig {
             kv_export: false,
             host_programs: None,
             weights_held: true,
+            pinned_experts: self.pinned_experts.map(|b| b.as_bytes()),
         }
     }
 
@@ -1132,6 +1145,10 @@ impl EngineConfig {
         ensure!(
             self.max_context != Some(0),
             "engine.max_context = 0 holds no sequence; omit it for the model's own context"
+        );
+        ensure!(
+            self.max_patches != Some(0),
+            "engine.max_patches = 0 reads no picture; omit it for the engine's own ceiling"
         );
         ensure!(
             self.pipeline_parallel_size >= 1,
@@ -1273,6 +1290,16 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn max_patches_is_the_engine_s_where_stated() {
+        let with = |line: &str| Config::parse(&MINIMAL_METAL.replace("[engine]", line));
+        assert_eq!(with("[engine]").unwrap().engine.max_patches, None);
+        let stated = with("[engine]\nmax_patches = 8100").unwrap();
+        assert_eq!(stated.engine.max_patches, Some(8100));
+        let refused = with("[engine]\nmax_patches = 0").unwrap_err();
+        assert!(refused.to_string().contains("engine.max_patches"));
+    }
+
     #[test]
     fn a_route_names_a_driver_with_its_args() {
         let with = |routes: &str| Config::parse(&format!("{MINIMAL_METAL}\n[routes]\n{routes}\n"));

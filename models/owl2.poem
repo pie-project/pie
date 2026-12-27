@@ -253,6 +253,7 @@ def owl2(c):
                 "class_embeds": "class_embeds",
                 "scale_shift": "class_scale_shift",
                 "boxes": "boxes",
+                "objectness": "objectness",
             },
         },
     }

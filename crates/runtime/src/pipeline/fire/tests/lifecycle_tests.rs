@@ -62,12 +62,55 @@ pub(crate) fn pending_fire_fixture(
             model,
             engine: 0,
             fwd_rep: u32::MAX,
+            reads: first_values(&cells),
             cells,
             failure: failure.clone(),
             retired: None,
             lane: None,
         }));
     (fires, completion, ws, stores, failure)
+}
+
+fn first_values(cells: &BoundCells) -> Vec<crate::inferlet::host::working_set::HostRead> {
+    (cells.iter())
+        .map(|cell| crate::inferlet::host::working_set::HostRead {
+            cell: Arc::downgrade(cell),
+            index: 0,
+        })
+        .collect()
+}
+
+/// Queues three fires ahead of the one on `fires` and one behind it, each
+/// binding `cells` and writing the host none of them. Their completions.
+pub(crate) fn queue_around(
+    fires: &PendingFires,
+    cells: &BoundCells,
+    failure: &PipelineFailure,
+) -> Vec<crate::engine::WorkItemCompletion> {
+    let mut queue = fires.lock().expect("test FIFO");
+    let PendingOp::Fire(PendingFire { model, .. }) = *queue.front().expect("the writer");
+    (0..4)
+        .map(|at| {
+            let completion = crate::engine::WorkItemCompletion::deferred_with_guard(None);
+            let fire = PendingOp::Fire(PendingFire {
+                completion: completion.clone(),
+                checkpoints: Vec::new(),
+                kv: Vec::new(),
+                device_geometry: false,
+                rstxn: RsTxnsGuard::new(model, 0, None),
+                model,
+                engine: 0,
+                fwd_rep: u32::MAX,
+                cells: cells.clone(),
+                reads: Vec::new(),
+                failure: failure.clone(),
+                retired: None,
+                lane: None,
+            });
+            queue.insert(if at < 3 { at } else { 4 }, fire);
+            completion
+        })
+        .collect()
 }
 
 pub(crate) fn resolve_test_completion(
@@ -263,6 +306,7 @@ fn run_ahead_stating(fires: u32, state: Option<u32>, finals: &[u32]) -> anyhow::
                 engine: 0,
                 fwd_rep: u32::MAX,
                 cells: Vec::new(),
+                reads: Vec::new(),
                 failure: failure.clone(),
                 retired: None,
                 lane: None,

@@ -982,6 +982,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             } else {
                 None
             };
+            if let Some(why) = pictures_unserved(&d.facts, d.picture_ceilings) {
+                tracing::warn!("{why}");
+            }
             let engine = engine::register_engine_backend(
                 engine::EngineSpec {
                     device_domain: ::engine::MemoryDomain::HostPinned,
@@ -1387,6 +1390,19 @@ pub fn committed_cover(text: &str, key: &str) -> Option<HeldCover> {
         })
 }
 
+/// The line a load says where the model's pictures read their own rows ahead
+/// ([`poem_ir::Facts::picture_ceilings`]) and the engine's attention does not
+/// (`reads_ahead`, [`::engine::Capabilities::picture_ceilings`]): its text is
+/// served, its pictures are refused.
+fn pictures_unserved(facts: &poem_ir::Facts, reads_ahead: bool) -> Option<String> {
+    (facts.picture_ceilings && !reads_ahead).then(|| {
+        format!(
+            "pictures are not served: {}",
+            crate::pipeline::fire::PICTURES_READ_AHEAD
+        )
+    })
+}
+
 /// Whether the warm run's lanes decode: its prompt's and its decode's, each
 /// at the model's defaults (the `warm` inferlet switches nothing), read out
 /// `logits` and keep what a decode extends, a kv cache or a recurrent state.
@@ -1435,9 +1451,74 @@ async fn check_routes() -> Result<()> {
         program::expect_world(&driver, program::World::Driver)
             .await
             .map_err(|why| anyhow::anyhow!("the route `{}`: {why:#}", mount.prefix))?;
+        if let Some(why) = unserved(&mount, driver).await? {
+            tracing::error!(
+                route = mount.prefix,
+                driver = mount.program,
+                "this route's driver does not serve the loaded model, and answers every \
+                 request 501: {why}"
+            );
+        }
     }
     Ok(())
 }
+
+/// Why the driver `mount` runs serves no request to the loaded model: what
+/// it answers an `OPTIONS` with a 501. A driver that answers another status,
+/// or none in [`ROUTE_WORD`], says nothing of it. The start goes on: a
+/// program launched by itself needs no route.
+async fn unserved(
+    mount: &crate::inferlet::routes::Mount,
+    driver: program::Program,
+) -> Result<Option<String>> {
+    use crate::inferlet::host::serve::{Arriving, SERVE_EVENTS_HELD, ServeEvent};
+    let (sink, mut events) = tokio::sync::mpsc::channel(SERVE_EVENTS_HELD);
+    let served = process::Served {
+        request: process::ServedRequest {
+            method: crate::inferlet::host::pie::inferlet::serve::Method::Options,
+            path: mount.prefix.clone(),
+            query: String::new(),
+            headers: Vec::new(),
+            websocket: false,
+            body: Arriving::Whole(bytes::Bytes::new()),
+        },
+        args: mount.args.to_string(),
+        sink,
+        route: mount.prefix.clone(),
+        request_id: "start".to_string(),
+    };
+    let (id, _ending) = process::spawn_served(
+        "pie".to_string(),
+        driver,
+        served,
+        crate::policy::Arrival::default(),
+        Vec::new(),
+    )?;
+    let read = async {
+        let mut body = Vec::new();
+        while let Some(event) = events.recv().await {
+            match event {
+                ServeEvent::Head { status: 501, .. } => {}
+                ServeEvent::Head { .. } | ServeEvent::Abort => return None,
+                ServeEvent::Chunk { data, .. } => body.extend_from_slice(&data),
+                ServeEvent::End => break,
+            }
+        }
+        let said: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+        said.as_ref()
+            .and_then(|said| said.pointer("/error/message")?.as_str())
+            .map(str::to_string)
+    };
+    if let Ok(why) = crate::rt::time::timeout(ROUTE_WORD, read).await {
+        return Ok(why);
+    }
+    process::terminate(id, Err("its word at the start came too late".to_string()));
+    Ok(None)
+}
+
+/// How long the start waits for a route's driver to say whether it serves
+/// the loaded model.
+const ROUTE_WORD: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One warm run: `sampler` decoding as `input` asks, launched as a program
 /// is (`pie run`'s path), to its end.
@@ -1936,6 +2017,27 @@ fn below_device(host: bool, disk: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
 
+    /// A model whose pictures read their own rows ahead, on an engine whose
+    /// attention does not: the load says its pictures are not served, and
+    /// why. On an engine that reads them, or for a model whose pictures do
+    /// not read so, it says nothing.
+    #[test]
+    fn a_load_says_its_pictures_are_not_served_where_the_engine_reads_none_ahead() {
+        let ahead = poem_ir::Facts {
+            picture_ceilings: true,
+            ..poem_ir::Facts::default()
+        };
+        let said = super::pictures_unserved(&ahead, false)
+            .unwrap_or_else(|| panic!("a load whose engine reads no picture ahead says so"));
+        assert!(said.starts_with("pictures are not served: "), "{said}");
+        assert!(said.contains("`attn.paged`'s `ceiling`"), "{said}");
+        assert_eq!(super::pictures_unserved(&ahead, true), None);
+        assert_eq!(
+            super::pictures_unserved(&poem_ir::Facts::default(), false),
+            None
+        );
+    }
+
     /// A speech model's first reading hears audio: its default lanes read
     /// out no `logits`, though its decode reading does; an encoder's
     /// masked-LM head reads them out over no kv cache. No warm decode times
@@ -1952,6 +2054,7 @@ mod tests {
             wide: false,
             voxel_rows: None,
             positions: None,
+            positions_less: None,
             whole: None,
             outputs: outputs
                 .iter()

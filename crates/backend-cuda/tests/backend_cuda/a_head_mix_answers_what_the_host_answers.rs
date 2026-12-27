@@ -65,6 +65,36 @@ def model():
         .unwrap_or_else(|e| panic!("{e:#}"))
 }
 
+/// Each row's heads projected through one of two banks by its lane's side,
+/// a side's rows holding no other product.
+fn sided() -> Trace {
+    let entry = format!(
+        r#"
+def forward(s, inputs):
+    switch("side", ["near", "far"])
+    near = fact.switch("side", "near")
+    x = ops.gather.reshape(s.embed(inputs.tokens()), [8, 16])
+    by = lambda x, w: ops.linear.einsum("mbk,bnk->mbn", ops.linear.einsum("mhd,nh->mnd", x, s.mix), w)
+    x = merge([by(x.on(near), s.near), by(x.on(~near), s.far)])
+    x = ops.gather.rows(ops.gather.reshape(x, [128]), inputs.readout_rows())
+    output("logits", ops.linear.lm_head(x, s.head))
+
+def model():
+    return program(struct(
+    embed = embed({VOCAB}, 128),
+    mix = weight([8, 8]),
+    near = weight([8, 16, 16]),
+    far = weight([8, 16, 16]),
+    head = linear(128, {VOCAB}),
+), forward)
+"#
+    );
+    Program::open(&Source::files([("mix.poem", entry)]).unwrap(), "mix.poem")
+        .unwrap_or_else(|e| panic!("{e:#}"))
+        .trace("sided-heads", Platform::Cuda, &poem::star::Knobs::default())
+        .unwrap_or_else(|e| panic!("{e:#}"))
+}
+
 /// `trace`'s planes, each within ±0.5 and held at bf16.
 fn planes(trace: &Trace) -> BTreeMap<String, Vec<f32>> {
     (trace.params.iter())
@@ -84,22 +114,21 @@ fn planes(trace: &Trace) -> BTreeMap<String, Vec<f32>> {
         .collect()
 }
 
-/// The last row's logits: the device's, then the host's.
-fn answers(mixed: bool) -> (Vec<f32>, Vec<f32>) {
-    let trace = trace(mixed);
-    let mixes = (trace.nodes.iter())
-        .filter(|n| matches!(n.op, Operation::Linear(Linear::MixHeads { .. })))
-        .count();
-    assert_eq!(mixes, if mixed { 2 } else { 0 });
-    let planes = planes(&trace);
-    let dir = std::env::temp_dir().join(format!("pie-head-mix-{mixed}-{}", std::process::id()));
+/// `trace` over `planes`, loaded for `slots` lanes, each open.
+fn loaded(
+    trace: &Trace,
+    planes: &BTreeMap<String, Vec<f32>>,
+    slots: u32,
+    name: &str,
+) -> (Shell, Scratch) {
+    let dir = std::env::temp_dir().join(format!("pie-head-mix-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
-    let _scratch = Scratch(dir.clone());
+    let scratch = Scratch(dir.clone());
     let ckpt = dir.join("mix.zt");
     let mut writer = ztensor::Writer::create(&ckpt).expect("a checkpoint writer");
     // The canonical form takes its tensors by name, in order.
-    for (name, plane) in &planes {
+    for (name, plane) in planes {
         let param = (trace.params.iter())
             .find(|p| p.name.as_str() == name)
             .expect("a plane's param");
@@ -132,13 +161,40 @@ fn answers(mixed: bool) -> (Vec<f32>, Vec<f32>) {
             trace.clone(),
             &contract,
             &ckpt,
-            Budget::new(1, CEILING),
+            Budget::new(slots, CEILING),
             128,
-            1,
+            slots,
         )
     })
     .unwrap_or_else(|e| panic!("the row loads: {e}"));
-    shell.open(0).expect("slot 0 opens");
+    for slot in 0..slots {
+        shell.open(slot).expect("the slot opens");
+    }
+    (shell, scratch)
+}
+
+/// The host's logits of the prompt's last row.
+fn host(trace: &Trace, planes: &BTreeMap<String, Vec<f32>>, word: u64) -> Vec<f32> {
+    let mut host = backend_cpu::Forward::new(trace.clone(), None, &|name, _| planes[name].clone())
+        .expect("the host forward builds")
+        .at_context(128, 16);
+    let outs = host.step(&PROMPT, 0, word).expect("the host steps");
+    let logits = outs.into_iter().find(|o| o.name == "logits");
+    let backend_cpu::forward::Values::F32(v) = logits.expect("logits").values else {
+        panic!("float logits")
+    };
+    v[v.len() - VOCAB..].to_vec()
+}
+
+/// The last row's logits: the device's, then the host's.
+fn answers(mixed: bool) -> (Vec<f32>, Vec<f32>) {
+    let trace = trace(mixed);
+    let mixes = (trace.nodes.iter())
+        .filter(|n| matches!(n.op, Operation::Linear(Linear::MixHeads { .. })))
+        .count();
+    assert_eq!(mixes, if mixed { 2 } else { 0 });
+    let planes = planes(&trace);
+    let (mut shell, _scratch) = loaded(&trace, &planes, 1, &mixed.to_string());
     let word = trace.facts.word(&Request::new(PROMPT.len() as u32, false));
     let device = shell
         .fire(&[Lane {
@@ -149,15 +205,7 @@ fn answers(mixed: bool) -> (Vec<f32>, Vec<f32>) {
         .expect("the prefill fires")
         .remove(0);
 
-    let mut host = backend_cpu::Forward::new(trace, None, &|name, _| planes[name].clone())
-        .expect("the host forward builds")
-        .at_context(128, 16);
-    let outs = host.step(&PROMPT, 0, word).expect("the host steps");
-    let logits = outs.into_iter().find(|o| o.name == "logits");
-    let backend_cpu::forward::Values::F32(v) = logits.expect("logits").values else {
-        panic!("float logits")
-    };
-    (device, v[v.len() - VOCAB..].to_vec())
+    (device, host(&trace, &planes, word))
 }
 
 #[test]
@@ -180,4 +228,57 @@ fn a_head_mix_answers_what_the_host_answers() {
             .any(|(p, h)| (p - h).abs() > 0.2 * spread),
         "the mixes move the logits"
     );
+}
+
+/// Two lanes fired together, each side's rows a class of its own whose
+/// region is the head products alone: the side behind answers from its own
+/// rows, not the fire's first.
+#[test]
+fn a_side_s_head_products_keep_to_its_own_rows() {
+    if !crate::common::require_device() {
+        return;
+    }
+    let trace = sided();
+    let planes = planes(&trace);
+    let (mut shell, _scratch) = loaded(&trace, &planes, 2, "sided");
+    let words = ["near", "far"].map(|side| {
+        (trace.facts).word(&Request::new(PROMPT.len() as u32, false).switched("side", side))
+    });
+    let behind: Vec<u32> = PROMPT.iter().rev().copied().collect();
+    let lanes = [
+        Lane {
+            slot: 0,
+            word: words[0],
+            tokens: &behind,
+        },
+        Lane {
+            slot: 1,
+            word: words[1],
+            tokens: &PROMPT,
+        },
+    ];
+    let flipped = [
+        Lane {
+            slot: 0,
+            word: words[0],
+            tokens: &PROMPT,
+        },
+        Lane {
+            slot: 1,
+            word: words[1],
+            tokens: &behind,
+        },
+    ];
+    let far = shell.fire(&lanes).expect("the two lanes fire").remove(1);
+    let near = shell.fire(&flipped).expect("the two lanes fire").remove(0);
+    for (side, device, word) in [("near", near, words[0]), ("far", far, words[1])] {
+        let host = host(&trace, &planes, word);
+        let spread = host.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (i, (d, h)) in device.iter().zip(&host).enumerate() {
+            assert!(
+                (d - h).abs() <= 0.016 * spread,
+                "{side}, logit {i}: {d} vs {h}"
+            );
+        }
+    }
 }
