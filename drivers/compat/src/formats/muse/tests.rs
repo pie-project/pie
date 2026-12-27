@@ -35,6 +35,28 @@ fn a_conversation_is_written_as_the_release_writes_it() {
     // 2034-11-25.
     let text = write(&req, 2_048_025_600, &[]).unwrap().text();
     assert_eq!(text, WANT);
+
+    let tools = vec![
+        r#"{"name":"f","parameters":{"properties":{"digits":{"type":"string"},"yes":{"type":"string"},"quoted":{"type":"string"},"number":{"type":"number"},"boolean":{"type":"boolean"}}}}"#.into(),
+        r#"{"name":"g"}"#.into(),
+    ];
+    let body = r#"<atem:invoke name="f">
+<atem:parameter name="digits">123</atem:parameter>
+<atem:parameter name="yes">true</atem:parameter>
+<atem:parameter name="quoted">"text"</atem:parameter>
+<atem:parameter name="number">1.5</atem:parameter>
+<atem:parameter name="boolean">false</atem:parameter>
+</atem:invoke>
+<atem:invoke name="g"><atem:parameter name="value">123</atem:parameter></atem:invoke>"#;
+    let read = calls(body).unwrap();
+    let typed = |(name, args): &(String, String)| crate::tools::xml::typed(name, args, &tools);
+    assert_eq!(
+        [typed(&read[0]), typed(&read[1])],
+        [
+            r#"{"digits":"123","yes":"true","quoted":"\"text\"","number":1.5,"boolean":false}"#,
+            r#"{"value":123}"#,
+        ]
+    );
 }
 
 const WANT: &str = r#"<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs

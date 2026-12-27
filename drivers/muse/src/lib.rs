@@ -9,7 +9,7 @@ pub use compat::formats::muse as template;
 pub use compat::formats::muse::demux;
 
 use compat::guide::Format;
-use compat::turn::{Named, Opened};
+use compat::turn::{Held, Named, Opened};
 use compat::vision::Vision;
 use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::guide::Guide;
@@ -103,7 +103,7 @@ impl Model {
         protocol: &ChatProtocol,
         req: &ChatRequest,
         host: &Host,
-    ) -> Result<Opened<Named<Demux>>, ApiError> {
+    ) -> Result<Opened<Named<Demux, Held>>, ApiError> {
         // A grammar that cannot be built and a conversation the template
         // refuses are the request's mistakes, a 400 in its protocol's shape.
         let invalid = |e: String| protocol.invalid(e);
@@ -119,10 +119,14 @@ impl Model {
         let callable = !req.callable_tools().is_empty();
         let bytes = |token| inferlet::model::token_bytes(&[token]).concat();
         let demux = Demux::new(bytes, self.marks, callable, raw);
+        let tools = req.tools.clone();
+        let calls: Held = Box::new(move |name, arguments| {
+            compat::tagged::one(compat::tools::xml::typed, name, &arguments, &tools)
+        });
         Ok(Opened {
             prompt,
             guide,
-            read: Named::new(demux, host, req),
+            read: Named::calls(demux, host, req, calls),
         })
     }
 }
