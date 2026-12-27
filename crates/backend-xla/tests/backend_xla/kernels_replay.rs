@@ -51,6 +51,7 @@ fn a_replay_floor_marks_its_lanes_or_reads_their_state() {
             conv_state: state,
             new_conv_state: state,
             map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+            per: 1,
         };
         if !b
             .run(|ctx| attn::replay_floor(ctx, RaggedTensor { data, indptr }, pool, mark, floor))

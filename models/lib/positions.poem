@@ -34,3 +34,15 @@ def resized_table_rows(table, side, at, row, col, grid_h, grid_w):
             term = ops.gather.embed(idx, table, at + side * side).cast(dtype.f32) * (wy[i] * wx[j])
             out = term if out == None else out + term
     return out
+
+def still_sides(grid, grids, segments):
+    """Each patch's still's height and width in patches, off where a table
+    finer than any still is tapped at it."""
+    _, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+    fine = 1024.0
+    ids, weights = ops.gather.grid_taps(grid, grids, segments, "centered", int(fine))
+    first, _ = ops.gather.split_cols(ids.cast(dtype.f32), [1, 3])
+    _, w01, w10, w11 = ops.gather.split_cols(weights, [1, 1, 1, 1])
+    tapped_row = (first * (1.0 / fine)).floor()
+    side = lambda at, tapped: ((at + 0.5) * fine / (tapped + 0.5) + 0.5).floor()
+    return side(row, tapped_row + w10 + w11), side(col, first - tapped_row * fine + w01 + w11)

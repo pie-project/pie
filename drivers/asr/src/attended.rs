@@ -11,7 +11,9 @@
 use crate::align::{Aligner, Word};
 use crate::ear::{Ear, rows_for};
 use crate::format::unsent;
+use crate::request::Task;
 use crate::transcriber::{Heard, Sampling, Wanted};
+use crate::windows::{Stamping, Stamps};
 use compat::seq2seq::{Attending, Pick, Readout};
 use inferlet::eta::prelude::*;
 use inferlet::lane::Lane;
@@ -38,7 +40,8 @@ pub struct Prompting {
     #[serde(default)]
     pub tokenizer: Option<String>,
     /// The prompt's tokens, each one marker or, where no text encodes to
-    /// it, its id; `{language}` the language's, `{mode}` the mode's.
+    /// it, its id; `{language}` the language's, `{mode}` the mode's,
+    /// `{task}` the task's.
     pub prompt: Vec<Marker>,
     /// The tokens that end the transcript.
     pub stops: Vec<String>,
@@ -65,6 +68,24 @@ pub struct Prompting {
     pub modes: BTreeMap<String, String>,
     #[serde(default)]
     pub default_mode: Option<String>,
+    /// The marker at `{task}` of a transcript, and of a translation where
+    /// it writes one.
+    #[serde(default)]
+    pub tasks: Option<Tasks>,
+    /// The marker the text before a window follows, ahead of the prompt.
+    #[serde(default)]
+    pub previous: Option<String>,
+    /// How it times its segments, where it does.
+    #[serde(default)]
+    pub timestamps: Option<Stamping>,
+}
+
+/// The markers of what a clip is written as.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Tasks {
+    pub transcribe: String,
+    #[serde(default)]
+    pub translate: Option<String>,
 }
 
 /// A token of the prompt as the model states it.
@@ -103,30 +124,43 @@ fn one(tokens: &Tokenizer, text: &str) -> Result<u32> {
     }
 }
 
-/// A prompt's token: a marker, the language's or the mode's.
+/// A prompt's token: a marker, the language's, the mode's or the task's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Piece {
+pub(crate) enum Piece {
     Token(u32),
     Language,
     Mode,
+    Task,
+}
+
+/// What a request puts in the prompt's places.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Said {
+    pub language: Option<u32>,
+    mode: Option<u32>,
+    task: Option<u32>,
 }
 
 /// The bound model's transcriber: its readings, its meta and its markers.
 pub struct Attended {
     pub meta: Meta,
-    tokens: Tokenizer,
+    pub(crate) tokens: Tokenizer,
     conv: Lane,
     encode: Lane,
     /// The decoder over the encoder's rows.
-    decoder: Attending,
-    prompt: Vec<Piece>,
-    stops: Vec<u32>,
+    pub(crate) decoder: Attending,
+    pub(crate) prompt: Vec<Piece>,
+    pub(crate) stops: Vec<u32>,
     /// Each language's marker, by its code, and any's.
-    languages: BTreeMap<String, Option<u32>>,
+    pub(crate) languages: BTreeMap<String, Option<u32>>,
     any_language: Option<u32>,
     /// Each mode's marker, by its name.
     modes: BTreeMap<String, u32>,
     aligner: Option<Aligner>,
+    /// The task's marker, a transcript's and a translation's.
+    tasks: (Option<u32>, Option<u32>),
+    previous: Option<u32>,
+    stamps: Option<Stamps>,
 }
 
 impl Attended {
@@ -159,6 +193,7 @@ impl Attended {
                 Marker::Text(text) => match text.as_str() {
                     "{language}" => Ok(Piece::Language),
                     "{mode}" => Ok(Piece::Mode),
+                    "{task}" => Ok(Piece::Task),
                     marker => one(marker).map(Piece::Token),
                 },
             })
@@ -194,6 +229,24 @@ impl Attended {
                     .to_string(),
             );
         }
+        let tasks = match &spelling.tasks {
+            Some(tasks) => (
+                Some(one(&tasks.transcribe)?),
+                tasks.translate.as_deref().map(one).transpose()?,
+            ),
+            None if prompt.contains(&Piece::Task) => {
+                return Err(
+                    "the model's prompt takes a `{task}`, and its meta states none \
+                            (`transcribe.tasks`)"
+                        .to_string(),
+                );
+            }
+            None => (None, None),
+        };
+        let previous = spelling.previous.as_deref().map(one).transpose()?;
+        let stamps = (spelling.timestamps.as_ref())
+            .map(|stamping| Stamps::bind(stamping, &meta.audio, one))
+            .transpose()?;
         let aligner = meta.align.clone().map(Aligner::bind).transpose()?;
         let stops: Vec<u32> = spelling
             .stops
@@ -216,6 +269,9 @@ impl Attended {
             any_language,
             modes,
             aligner,
+            tasks,
+            previous,
+            stamps,
             tokens,
             meta,
         })
@@ -226,10 +282,23 @@ impl Attended {
         self.aligner.is_some()
     }
 
+    /// Whether the model translates speech into English.
+    pub fn translates(&self) -> bool {
+        self.tasks.1.is_some()
+    }
+
+    /// Whether a clip is heard a window at a time, each from where the
+    /// segments of the one before it end: where its segments are asked. A
+    /// transcript of none is written without timestamps, a tenth fewer
+    /// tokens for the same words.
+    pub fn follows(&self, wanted: Wanted<'_>) -> bool {
+        self.stamps.is_some() && wanted.segments
+    }
+
     /// The encoder's rows for `len` frames of `clip` from `start`, and
     /// where `scored` what the model times words by: each row's scores of
     /// the labels, and each frame's row for its word edges.
-    async fn hear(
+    pub(crate) async fn hear(
         &self,
         clip: &Audio,
         start: u32,
@@ -288,10 +357,12 @@ impl Attended {
     /// language `language` names (its code or name) where the request says
     /// it, written and timed as `wanted`. Each piece of the transcript
     /// goes to `on_text` as it is written.
+    #[allow(clippy::too_many_arguments)]
     pub async fn transcribe(
         &self,
         clip: &Audio,
         language: Option<&str>,
+        context: &str,
         wanted: Wanted<'_>,
         sampling: Sampling,
         on_text: &mut dyn FnMut(&str),
@@ -312,6 +383,28 @@ impl Attended {
             ),
             None => spelling.default_language.as_deref(),
         };
+        let said = Said {
+            language: None,
+            mode,
+            task: match wanted.task {
+                Task::Transcribe => self.tasks.0,
+                Task::Translate => self.tasks.1,
+            },
+        };
+        // What the request says came before, as a transcript spells it.
+        let context = match context.trim() {
+            "" => Vec::new(),
+            context => self.tokens.encode(&format!(" {context}")),
+        };
+        if let Some(stamps) = &self.stamps
+            && self.follows(wanted)
+        {
+            let mut heard = self
+                .windows(stamps, clip, language, context, said, sampling, on_text)
+                .await?;
+            heard.language = self.named(heard.language);
+            return Ok(heard);
+        }
         let frames = clip.frames();
         let chunk = self
             .meta
@@ -322,10 +415,7 @@ impl Attended {
         let pipe = Pipeline::new();
         let mut heard = Heard {
             language: language.map(str::to_string),
-            text: String::new(),
-            tokens: Vec::new(),
-            words: Vec::new(),
-            capped: false,
+            ..Heard::default()
         };
         let mut sent = String::new();
         let mut start = 0;
@@ -340,7 +430,8 @@ impl Attended {
                 .decode(
                     &rows[0],
                     heard.language.as_deref(),
-                    mode,
+                    &context,
+                    said,
                     seconds,
                     sampling,
                     &pipe,
@@ -372,11 +463,55 @@ impl Attended {
         }
         pipe.close();
         heard.text = heard.text.trim().to_string();
-        // The language by its English name, as the transcript reports it.
-        heard.language = heard
-            .language
-            .and_then(|code| spelling.languages.get(&code).map(|l| l.name.clone()));
+        heard.language = self.named(heard.language);
         Ok(heard)
+    }
+
+    /// The English name of the language of `code`, as a transcript reports
+    /// it.
+    fn named(&self, code: Option<String>) -> Option<String> {
+        code.and_then(|code| self.meta.transcribe.languages.get(&code))
+            .map(|l| l.name.clone())
+    }
+
+    /// The likeliest language of `logits`, a row read at the prompt's first
+    /// `{language}`: its code and marker, as the releases' own language
+    /// detection reads it.
+    pub(crate) fn likeliest(&self, logits: &[f32]) -> Result<(String, u32)> {
+        self.languages
+            .iter()
+            .filter_map(|(c, m)| m.map(|t| (c, t)))
+            .filter(|&(_, t)| (t as usize) < logits.len())
+            .max_by(|a, b| logits[a.1 as usize].total_cmp(&logits[b.1 as usize]))
+            .map(|(code, marker)| (code.clone(), marker))
+            .ok_or_else(|| "the model names no language by a marker it could write".to_string())
+    }
+
+    /// The tokens ahead of the prompt that say `text` came before a window
+    /// of `rows` rows of memory: its last ones, at most what the release
+    /// reads (half the position table, the marker among them), and fewer
+    /// where this deployment has not the room. None for a model with no
+    /// such place.
+    pub(crate) fn before(&self, text: &[u32], rows: usize, seconds: f64) -> Vec<u32> {
+        let Some(previous) = self.previous else {
+            return Vec::new();
+        };
+        let spelling = &self.meta.transcribe;
+        let most = (spelling.positions).map_or(text.len(), |p| p / 2 - 1);
+        let cap = spelling.cap.tokens(seconds, self.prompt.len());
+        let context = Some(model::max_sequence_tokens() as usize).filter(|&c| c > 0);
+        let seats = |kept: usize| {
+            let opening = 1 + kept + self.prompt.len();
+            let writes = most_tokens(cap, opening, None, spelling.positions);
+            self.decoder.room(rows, opening).is_ok()
+                && context.is_none_or(|c| rows + opening + writes < c)
+        };
+        let kept = (1..=text.len().min(most)).rev().find(|&kept| seats(kept));
+        kept.map_or(Vec::new(), |kept| {
+            std::iter::once(previous)
+                .chain(text[text.len() - kept..].iter().copied())
+                .collect()
+        })
     }
 
     /// The transcript's tokens of one window, the encoder's rows `memory`,
@@ -388,7 +523,8 @@ impl Attended {
         &self,
         memory: &[f32],
         language: Option<&str>,
-        mode: Option<u32>,
+        context: &[u32],
+        mut said: Said,
         seconds: f64,
         sampling: Sampling,
         pipe: &Pipeline,
@@ -404,43 +540,32 @@ impl Attended {
             ),
             None => self.any_language.map(Some),
         };
-        let asked = sampling
-            .max_tokens
-            .unwrap_or_else(|| self.meta.transcribe.cap.tokens(seconds, self.prompt.len()));
-        let context = Some(model::max_sequence_tokens() as usize).filter(|&c| c > 0);
-        let most = most_tokens(
-            asked,
-            self.prompt.len(),
-            context,
-            self.meta.transcribe.positions,
-        );
-        let slots = self.prompt.len() as u32 + most as u32 + 1;
+        let rows = self.rows(memory);
+        let before = self.before(context, rows, seconds);
+        let opening = before.len() + self.prompt.len();
+        let most = self.most(opening, rows, seconds, sampling.max_tokens);
+        let slots = opening as u32 + most as u32 + 1;
         let seated = self.decoder.seat(memory, slots, self.stops[0])?;
 
         // Where no language is said, the model names it at the first
         // `{language}`: the prompt up to it is fired first.
         let first = self.prompt.iter().position(|p| *p == Piece::Language);
-        let (mut named, mut code, mut fired) = (marker.flatten(), None, 0);
+        said.language = marker.flatten();
+        let (mut code, mut prompt) = (None, before);
         if let (None, Some(first)) = (marker, first) {
-            let head = self.spoken(&self.prompt[..first], None, mode);
-            // The likeliest of the languages' markers, as the releases'
-            // own language detection reads it.
+            prompt.extend(self.spoken(&self.prompt[..first], said));
+            let head = std::mem::take(&mut prompt);
             let logits: Vec<f32> = seated
                 .fire(&head, Readout::Logits, pipe)?
                 .take_host()
                 .await?;
-            let (said, next) = self
-                .languages
-                .iter()
-                .filter_map(|(c, m)| m.map(|t| (c, t)))
-                .filter(|&(_, t)| (t as usize) < logits.len())
-                .max_by(|a, b| logits[a.1 as usize].total_cmp(&logits[b.1 as usize]))
-                .ok_or("the model names no language by a marker it could write")?;
-            code = Some(said.clone());
-            named = Some(next);
-            fired = first;
+            let (name, marker) = self.likeliest(&logits)?;
+            code = Some(name);
+            said.language = Some(marker);
+            prompt.extend(self.spoken(&self.prompt[first..], said));
+        } else {
+            prompt.extend(self.spoken(&self.prompt, said));
         }
-        let prompt = self.spoken(&self.prompt[fired..], named, mode);
         let pick = if sampling.temperature > 0.0 {
             Pick::Draw {
                 temperature: sampling.temperature,
@@ -460,15 +585,40 @@ impl Attended {
         Ok((code, out, capped))
     }
 
-    /// The tokens of the prompt's `pieces`, `language` at each `{language}`
-    /// and `mode` at each `{mode}` (nothing where none).
-    fn spoken(&self, pieces: &[Piece], language: Option<u32>, mode: Option<u32>) -> Vec<u32> {
+    /// The most tokens a pass over `seconds` of audio writes past the
+    /// `opening` tokens it opens on and its memory's `rows`, `asked` the
+    /// route's.
+    pub(crate) fn most(
+        &self,
+        opening: usize,
+        rows: usize,
+        seconds: f64,
+        asked: Option<usize>,
+    ) -> usize {
+        let spelling = &self.meta.transcribe;
+        let asked = asked.unwrap_or_else(|| spelling.cap.tokens(seconds, self.prompt.len()));
+        // A lane holds the memory's rows before its tokens.
+        let context = Some(model::max_sequence_tokens() as usize)
+            .filter(|&c| c > 0)
+            .map(|c| c.saturating_sub(rows));
+        most_tokens(asked, opening, context, spelling.positions)
+    }
+
+    /// The rows of the window `memory`.
+    pub(crate) fn rows(&self, memory: &[f32]) -> usize {
+        memory.len() / self.decoder.width().max(1) as usize
+    }
+
+    /// The tokens of the prompt's `pieces`, what is `said` at each of its
+    /// places (nothing where none is).
+    pub(crate) fn spoken(&self, pieces: &[Piece], said: Said) -> Vec<u32> {
         pieces
             .iter()
             .filter_map(|p| match p {
                 Piece::Token(t) => Some(*t),
-                Piece::Language => language,
-                Piece::Mode => mode,
+                Piece::Language => said.language,
+                Piece::Mode => said.mode,
+                Piece::Task => said.task,
             })
             .collect()
     }
@@ -493,13 +643,13 @@ fn most_tokens(
 mod tests {
     use super::*;
 
-    /// Whisper on its context (1500) and table (448), its prompt 4 tokens:
+    /// Whisper on its context (1949 less its memory's 1500) and table (448), its prompt 4 tokens:
     /// its release's 224, and a route's 1000 stopped where the table ends;
     /// Moonshine's (no table) where the context leaves.
     #[test]
     fn a_transcript_writes_within_its_context_and_its_position_table() {
-        assert_eq!(most_tokens(224, 4, Some(1500), Some(448)), 224);
-        assert_eq!(most_tokens(1000, 4, Some(1500), Some(448)), 444);
+        assert_eq!(most_tokens(224, 4, Some(449), Some(448)), 224);
+        assert_eq!(most_tokens(1000, 4, Some(449), Some(448)), 444);
         assert_eq!(most_tokens(5000, 1, Some(2665), None), 2663);
         assert_eq!(most_tokens(50, 1, None, None), 50);
     }
@@ -510,7 +660,8 @@ mod tests {
             "audio": {"rate": 16000, "mels": 80, "n_fft": 400, "hop": 160, "pad_to": 480000,
                       "chunk": 3000, "grid": "channels", "convs": [[3, 1, 1], [3, 2, 1]]},
             "transcribe": {
-                "prompt": ["<|startoftranscript|>", "{language}", "<|transcribe|>", "<|notimestamps|>"],
+                "prompt": ["<|startoftranscript|>", "{language}", "{task}", "<|notimestamps|>"],
+                "tasks": {"transcribe": "<|transcribe|>", "translate": "<|translate|>"},
                 "stops": ["<|endoftext|>"],
                 "cap": {"most": 224},
                 "languages": {"en": {"token": "<|en|>", "name": "English"},

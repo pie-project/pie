@@ -66,11 +66,11 @@ async fn draw(
     let fwd = ForwardPass::new();
     fwd.embed(&toks, &indptr)?;
     fwd.state(&[ws], StateGeometry::folding())?;
-    let (sampled, top) = (out.clone(), gap.clone());
+    let (sampled, top) = (out, gap);
     fwd.epilogue(move || {
         let r = rng.take();
         let logits = intrinsics::output(0, "logits");
-        sampled.put(&pick(logits.clone(), &r, greedy));
+        sampled.put(pick(logits.clone(), &r, greedy));
         let (values, _) = top_k(logits, 2);
         top.put(&values);
     });
@@ -112,7 +112,7 @@ async fn draw_ahead(
     fwd.retractable()?;
     fwd.embed(&tok, &indptr)?;
     fwd.state(&[ws], StateGeometry::folding())?;
-    let (tok_in, sampled) = (tok.clone(), out.clone());
+    let (tok_in, sampled) = (tok, out);
     let greedy = input.greedy;
     fwd.epilogue(move || {
         let r = rng.take();

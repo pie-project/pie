@@ -11,6 +11,27 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
         cover: &poem_ir::Cover,
         rows: u32,
     ) -> Result<bool, KernelError> {
+        // A cover is row-wise where no operand has a clip's or a lane's rows.
+        let (mut ins, mut outs) = (Vec::new(), Vec::new());
+        for call in cover
+            .candidates
+            .iter()
+            .filter_map(|cand| cand.call.as_ref())
+        {
+            ins.extend(call.ins.iter().copied());
+            outs.extend(call.outs.iter().copied());
+        }
+        self.in_runs(
+            &ins,
+            &outs,
+            |run| run.covered(cover, rows),
+            || KernelError::Unsupported { op: "a cover" },
+        )
+    }
+}
+
+impl<B: GpuApi> Run<'_, B> {
+    fn covered(&mut self, cover: &poem_ir::Cover, rows: u32) -> Result<bool, KernelError> {
         let is_vulkan = matches!(
             self.ctx.target(),
             crate::kernels_slang::encode::Target::Spirv
@@ -309,18 +330,35 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.moe_bias_sum" => {
                     let bias = call.req_in(1);
                     let routes_t = self.tensor(call.req_in(2));
+                    // The sum is over a token's routes whole: one pass seats
+                    // the bias rows of every expert, or the load is refused.
+                    let pairs = routes_t.rows.saturating_mul(routes_t.width);
+                    if self.expert_passes(None, Some(bias), pairs) > 1 {
+                        return Err(crate::error::kernel(crate::kernels_slang::Error::Backend {
+                            op: "linear.moe_bias_sum",
+                            detail: "a layer's expert biases past one binding".into(),
+                        }));
+                    }
                     let r = match self
-                        .expert_table("linear.moe_bias_sum", None, Some(bias), routes_t)
+                        .expert_table(
+                            "linear.moe_bias_sum",
+                            None,
+                            Some(bias),
+                            routes_t,
+                            (pairs, 0),
+                        )
                         .map_err(crate::error::kernel)?
                     {
-                        Some(table) => crate::kernels_slang::linear::moe::combine::bias_sum_tabled(
-                            self.ctx,
-                            self.tensor(call.req_in(0)),
-                            &table,
-                            routes_t,
-                            self.tensor(call.req_in(3)),
-                            self.tensor(call.req_out(0)),
-                        ),
+                        Some((table, _)) => {
+                            crate::kernels_slang::linear::moe::combine::bias_sum_tabled(
+                                self.ctx,
+                                self.tensor(call.req_in(0)),
+                                &table,
+                                routes_t,
+                                self.tensor(call.req_in(3)),
+                                self.tensor(call.req_out(0)),
+                            )
+                        }
                         None => crate::kernels_slang::linear::moe::combine::bias_sum(
                             self.ctx,
                             self.tensor(call.req_in(0)),
@@ -361,14 +399,27 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.add_bias" => {
-                    let src = self.tensor(call.req_in(0));
-                    let dst = self.tensor(call.req_out(0));
-                    self.copy_into(src, dst)
+                    let (x, y) = (call.req_in(0), call.req_out(0));
+                    let (src, dst) = (self.tensor(x), self.tensor(y));
+                    // Rows of odd width from an odd one start mid-word.
+                    let odd = dst.dtype == poem_ir::Dtype::Bf16 && !dst.width.is_multiple_of(2);
+                    let (out, lead) = if odd { self.halves(y, dst) } else { (dst, 0) };
+                    let copied = if odd
+                        && src.dtype == dst.dtype
+                        && !self.handles().same_place(src.buf, dst.buf)
+                    {
+                        let src = self.halves(x, src);
+                        crate::kernels_slang::gather::rows::copy_halves(self.ctx, src, (out, lead))
+                    } else {
+                        self.copy_into(src, dst)
+                    };
+                    copied
                         .and_then(|()| {
                             crate::kernels_slang::elemwise::pointwise::add_bias(
                                 self.ctx,
                                 self.tensor(call.req_in(1)),
-                                dst,
+                                out,
+                                lead,
                             )
                         })
                         .map_err(crate::error::kernel)?;
@@ -384,14 +435,14 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
-                // Combined form (comb=true, i.e. !independent) only; independent runs on loop floor.
-                "fused.hc_gates" if !call.attr(0).as_bool() => {
+                "fused.hc_gates" => {
                     crate::kernels_slang::elemwise::hc::gates(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         self.tensor(call.req_in(1)),
                         self.tensor(call.req_in(2)),
                         self.tensor(call.req_in(3)),
+                        call.attr(0).as_bool(),
                         call.attr(1).as_u32(),
                         call.attr(2).as_f32(),
                         call.attr(3).as_f32(),
@@ -440,7 +491,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     self.layernorm_op(&m).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
-                "fused.rmsnorm_gated" if call.opt_in(2).is_some() => {
+                "fused.rmsnorm_gated" => {
                     let act = match call.attr(2).as_str() {
                         "silu" => poem_ir::GateActivation::Silu,
                         "sigmoid" => poem_ir::GateActivation::Sigmoid,
@@ -539,8 +590,12 @@ impl<B: GpuApi> Run<'_, B> {
     }
 
     fn conv(&mut self, op: &poem_ir::Conv) -> Result<(), crate::kernels_slang::Error> {
-        use crate::kernels_slang::conv::{conv3d, group_norm, resample, rule};
+        use crate::kernels_slang::conv::{cache, conv3d, group_norm, resample, rule, windows};
         use poem_ir::Conv;
+        let no_records = || crate::kernels_slang::Error::Backend {
+            op: op.name(),
+            detail: "no lane of this fire carries a clip whose frames it keeps".into(),
+        };
         let ctx = self.ctx;
         match op {
             Conv::Grid { grid, rule, y } => {
@@ -638,39 +693,40 @@ impl<B: GpuApi> Run<'_, B> {
                 pad_mode,
                 dilation,
                 depthwise,
-                cache,
+                cache: state,
                 y_grid,
                 y,
             } => {
-                if cache.is_some() {
-                    return Err(crate::kernels_slang::Error::Unsupported {
-                        op: "conv.conv3d (with a frame cache)",
-                    });
-                }
-                if self.try_conv_primitive(
-                    "conv.conv3d",
-                    vec![Some(*x), Some(*grid), Some(*w), *bias, Some(*y_grid)],
-                    vec![Some(*y)],
-                    vec![
-                        poem_ir::BoundAttr::U32(k[0]),
-                        poem_ir::BoundAttr::U32(k[1]),
-                        poem_ir::BoundAttr::U32(k[2]),
-                        poem_ir::BoundAttr::U32(stride[0]),
-                        poem_ir::BoundAttr::U32(stride[1]),
-                        poem_ir::BoundAttr::U32(stride[2]),
-                        poem_ir::BoundAttr::U32(pad[0]),
-                        poem_ir::BoundAttr::U32(pad[1]),
-                        poem_ir::BoundAttr::U32(pad[2]),
-                        poem_ir::BoundAttr::Bool(*causal_t),
-                        poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
-                        poem_ir::BoundAttr::U32(poem_ir::PadMode::reflecting(*pad_mode)),
-                        poem_ir::BoundAttr::U32(dilation[0]),
-                        poem_ir::BoundAttr::U32(dilation[1]),
-                        poem_ir::BoundAttr::U32(dilation[2]),
-                        poem_ir::BoundAttr::Bool(*depthwise),
-                        poem_ir::BoundAttr::Bool(true),
-                    ],
-                )? {
+                let kept = state
+                    .map(|state| self.kept_frames(state).ok_or_else(no_records))
+                    .transpose()?;
+                // (the pack's convolutions keep no frames)
+                if kept.is_none()
+                    && self.try_conv_primitive(
+                        "conv.conv3d",
+                        vec![Some(*x), Some(*grid), Some(*w), *bias, Some(*y_grid)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(k[0]),
+                            poem_ir::BoundAttr::U32(k[1]),
+                            poem_ir::BoundAttr::U32(k[2]),
+                            poem_ir::BoundAttr::U32(stride[0]),
+                            poem_ir::BoundAttr::U32(stride[1]),
+                            poem_ir::BoundAttr::U32(stride[2]),
+                            poem_ir::BoundAttr::U32(pad[0]),
+                            poem_ir::BoundAttr::U32(pad[1]),
+                            poem_ir::BoundAttr::U32(pad[2]),
+                            poem_ir::BoundAttr::Bool(*causal_t),
+                            poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
+                            poem_ir::BoundAttr::U32(poem_ir::PadMode::reflecting(*pad_mode)),
+                            poem_ir::BoundAttr::U32(dilation[0]),
+                            poem_ir::BoundAttr::U32(dilation[1]),
+                            poem_ir::BoundAttr::U32(dilation[2]),
+                            poem_ir::BoundAttr::Bool(*depthwise),
+                            poem_ir::BoundAttr::Bool(true),
+                        ],
+                    )?
+                {
                     return Ok(());
                 }
                 conv3d::conv3d(
@@ -692,7 +748,18 @@ impl<B: GpuApi> Run<'_, B> {
                     self.tensor(*y_grid),
                     self.tensor(*y),
                     [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
-                )
+                    kept.as_ref(),
+                )?;
+                kept.map_or(Ok(()), |state| {
+                    cache::cache_store(
+                        ctx,
+                        self.tensor(*x),
+                        self.tensor(*grid),
+                        pad[0],
+                        &state,
+                        self.grid_base(*grid, *x),
+                    )
+                })
             }
             Conv::GroupNorm {
                 x,
@@ -949,13 +1016,95 @@ impl<B: GpuApi> Run<'_, B> {
                     self.grid_base(*tgrid, *y),
                 )
             }
-            Conv::CacheStore { .. }
-            | Conv::MaxDown { .. }
-            | Conv::ResizeBilinear { .. }
-            | Conv::Windows { .. }
-            | Conv::Unwindows { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            Conv::MaxDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                y,
+            } => resample::max_down(
+                ctx,
+                self.tensor(*x),
+                self.tensor(*grid),
+                *factor,
+                self.tensor(*y_grid),
+                self.tensor(*y),
+                [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+            ),
+            Conv::ResizeBilinear {
+                x,
+                grid,
+                align_corners,
+                y_grid,
+                y,
+            } => resample::resize_bilinear(
+                ctx,
+                self.tensor(*x),
+                self.tensor(*grid),
+                *align_corners,
+                self.tensor(*y_grid),
+                self.tensor(*y),
+                [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+            ),
+            Conv::CacheStore {
+                x,
+                grid,
+                frames,
+                cache: state,
+                ..
+            } => cache::cache_store(
+                ctx,
+                self.tensor(*x),
+                self.tensor(*grid),
+                *frames,
+                &self.kept_frames(*state).ok_or_else(no_records)?,
+                self.grid_base(*grid, *x),
+            ),
+            Conv::Windows {
+                x,
+                grid,
+                tiling,
+                y,
+                indptr,
+            } => {
+                self.whole_windows(op.name(), *grid, *y)?;
+                windows::windows(
+                    ctx,
+                    self.tensor(*x),
+                    self.tensor(*grid),
+                    tiling.size,
+                    self.tensor(*y),
+                    self.tensor(*indptr),
+                    self.grid_base(*grid, *x),
+                )
             }
+            Conv::Unwindows { x, grid, tiling, y } => {
+                self.whole_windows(op.name(), *grid, *x)?;
+                windows::unwindows(
+                    ctx,
+                    self.tensor(*x),
+                    self.tensor(*grid),
+                    tiling.size,
+                    self.tensor(*y),
+                    self.grid_base(*grid, *y),
+                )
+            }
+        }
+    }
+}
+
+impl<B: GpuApi> Run<'_, B> {
+    /// Window-major `rows` start at the first clip's: a cut of them is no
+    /// window of a fire-wide grid's.
+    fn whole_windows(
+        &self,
+        op: &'static str,
+        grid: poem_ir::ValueId,
+        rows: poem_ir::ValueId,
+    ) -> Result<(), crate::kernels_slang::Error> {
+        match self.grid_base(grid, rows) {
+            0 => Ok(()),
+            _ => Err(crate::kernels_slang::Error::Unsupported { op }),
         }
     }
 }

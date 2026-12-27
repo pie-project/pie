@@ -77,6 +77,7 @@ pub(crate) fn facts() -> ChunkFacts {
             name: "layers.moe.experts".into(),
             seated: None,
             lendable: 0,
+            reclaimable: false,
         }],
         ..ChunkFacts::default()
     };

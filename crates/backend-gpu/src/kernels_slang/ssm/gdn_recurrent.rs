@@ -5,7 +5,7 @@ use dtype::Dtype;
 
 use super::{Carry, CarryPlane, Committed, Csr, RowSpan, StatePool, head_width};
 use crate::kernels_slang::encode::{
-    Arg, Ctx, Fire, Grid, Tier, dtype_dispatch, every, nonzero, refuse, stated,
+    Arg, Ctx, Fire, Grid, Tier, dtype_dispatch, every, instantiated, nonzero, refuse, stated,
 };
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
@@ -30,12 +30,14 @@ pub struct Tactic {
     pub register_min_rows: u32,
 }
 
-/// The four stated head numbers, checked against the planes.
+/// The stated head numbers and the updates a row brings a head, checked
+/// against the planes.
 struct Heads {
     k_heads: u32,
     v_heads: u32,
     k_dim: u32,
     v_dim: u32,
+    updates: u32,
 }
 
 impl Heads {
@@ -49,11 +51,13 @@ impl Heads {
         v_heads: u32,
         k_dim: u32,
         v_dim: u32,
+        updates: u32,
     ) -> Result<Self, Error> {
         nonzero(op, "the key heads this statement states", k_heads)?;
         nonzero(op, "the value heads this statement states", v_heads)?;
         nonzero(op, "the key head width this statement states", k_dim)?;
         nonzero(op, "the value head width this statement states", v_dim)?;
+        nonzero(op, "the updates a row this statement states", updates)?;
         if !v_heads.is_multiple_of(k_heads) {
             return Err(refuse(
                 op,
@@ -67,12 +71,13 @@ impl Heads {
         debug_assert_eq!(y.dtype, Dtype::F32, "`{op}` lands an f32 accumulator");
         debug_assert_eq!(
             u64::from(qkv.width),
-            2 * u64::from(k_heads) * u64::from(k_dim) + u64::from(v_heads) * u64::from(v_dim),
-            "the post-convolution qkv's row is the four stated head numbers"
+            u64::from(1 + updates) * u64::from(k_heads) * u64::from(k_dim)
+                + u64::from(updates) * u64::from(v_heads) * u64::from(v_dim),
+            "the post-convolution qkv's row is the stated head numbers"
         );
         debug_assert!(
-            gates.rows == qkv.rows && gates.width == 2 * v_heads,
-            "the fused `[g | beta]` row is two entries per value head"
+            gates.rows == qkv.rows && gates.width == (1 + updates) * v_heads,
+            "the fused `[g | beta]` row is a decay and its updates' betas per value head"
         );
         debug_assert!(
             y.rows == qkv.rows && u64::from(y.width) == u64::from(v_heads) * u64::from(v_dim),
@@ -83,7 +88,16 @@ impl Heads {
             v_heads,
             k_dim,
             v_dim,
+            updates,
         })
+    }
+
+    /// `entry`, or its twin that is told the updates a row brings.
+    fn entry(&self, op: &'static str, entry: &'static str) -> Result<&'static str, Error> {
+        if self.updates == 1 {
+            return Ok(entry);
+        }
+        instantiated(op, entry.replacen("_recurrent", "_recurrent_product", 1))
     }
 
     /// Whether the state fits a lane's registers.
@@ -95,13 +109,17 @@ impl Heads {
         Grid::of([GROUP, self.v_heads, rows], [GROUP, 1, 1])
     }
 
-    fn args(&self, op: &'static str) -> Result<[crate::kernels_slang::ArgValue; 4], Error> {
-        Ok([
+    fn args(&self, op: &'static str) -> Result<Vec<crate::kernels_slang::ArgValue>, Error> {
+        let mut args = vec![
             stated(op, self.k_heads)?.arg(),
             stated(op, self.v_heads)?.arg(),
             stated(op, self.k_dim)?.arg(),
             stated(op, self.v_dim)?.arg(),
-        ])
+        ];
+        if self.updates > 1 {
+            args.push(stated(op, self.updates)?.arg());
+        }
+        Ok(args)
     }
 }
 
@@ -137,12 +155,13 @@ pub fn gated_delta(
     v_heads: u32,
     k_dim: u32,
     v_dim: u32,
+    updates: u32,
     y: Tensor,
     span: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
     dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
-    let heads = Heads::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
+    let heads = Heads::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim, updates)?;
     let launched = span.rows(OP, &[qkv, gates, y, state.slots])?;
     let entry = if heads.registers() {
         vectors(OP, state)?;
@@ -150,15 +169,15 @@ pub fn gated_delta(
     } else {
         "ssm_gdn_recurrent_bf16"
     };
-    let [kh, vh, kd, vd] = heads.args(OP)?;
     ctx.fire(
-        Fire::at(GDN_RECURRENT, entry)
+        Fire::at(GDN_RECURRENT, heads.entry(OP, entry)?)
             .tier(tactic.tier)
             .apply(heads.grid(launched)),
         &[
             &[qkv.arg(), gates.arg(), state.slots.arg(), y.arg_mut()][..],
             &state.piece_args(true),
-            &[kh, vh, kd, vd, span.row0.arg()],
+            &heads.args(OP)?,
+            &[span.row0.arg()],
         ]
         .concat(),
     )
@@ -200,26 +219,26 @@ pub fn gated_delta_chunked(
     v_heads: u32,
     k_dim: u32,
     v_dim: u32,
+    updates: u32,
     y: Tensor,
     span: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta_chunked";
     dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
-    let heads = Heads::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
+    let heads = Heads::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim, updates)?;
     let kernel = |rows: u32| {
         scan_kernel(
             OP,
             tactic,
             state,
             heads.registers() && rows >= tactic.register_min_rows,
-            "ssm_gdn_recurrent_chunked_r128_bf16",
-            "ssm_gdn_recurrent_chunked_bf16",
+            heads.entry(OP, "ssm_gdn_recurrent_chunked_r128_bf16")?,
+            heads.entry(OP, "ssm_gdn_recurrent_chunked_bf16")?,
         )
     };
     if let Some(names) = ctx.naming() {
         return names.either(&every(&scan_breaks(tactic), kernel)?);
     }
-    let [kh, vh, kd, vd] = heads.args(OP)?;
     ctx.fire(
         kernel(span.rows(OP, &[qkv, gates, y])?)?.apply(heads.grid(csr.lanes(OP)?)),
         &[
@@ -232,8 +251,8 @@ pub fn gated_delta_chunked(
             ][..],
             &state.snap_table(),
             &state.piece_args(true),
-            &[kh, vh, kd, vd, span.row0.arg()],
-            &[csr.at.arg()],
+            &heads.args(OP)?,
+            &[span.row0.arg(), csr.at.arg()],
             &state.snap_lane0(OP)?,
         ]
         .concat(),
@@ -256,6 +275,7 @@ pub fn gated_delta_committed(
     v_heads: u32,
     k_dim: u32,
     v_dim: u32,
+    updates: u32,
     y: Tensor,
     row0: u32,
     carry: &Carry,
@@ -263,7 +283,7 @@ pub fn gated_delta_committed(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta_committed";
     dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
-    let heads = Heads::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
+    let heads = Heads::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim, updates)?;
     super::work_holds(OP, work, csr)?;
     let kernel = |rows: u32| {
         scan_kernel(
@@ -271,14 +291,13 @@ pub fn gated_delta_committed(
             tactic,
             state,
             heads.registers() && rows >= tactic.register_min_rows,
-            "ssm_gdn_recurrent_committed_r128_bf16",
-            "ssm_gdn_recurrent_committed_bf16",
+            heads.entry(OP, "ssm_gdn_recurrent_committed_r128_bf16")?,
+            heads.entry(OP, "ssm_gdn_recurrent_committed_bf16")?,
         )
     };
     if let Some(names) = ctx.naming() {
         return names.either(&every(&scan_breaks(tactic), kernel)?);
     }
-    let [kh, vh, kd, vd] = heads.args(OP)?;
     ctx.fire(
         kernel(qkv.rows)?.apply(heads.grid(csr.lanes(OP)?)),
         &[
@@ -295,15 +314,9 @@ pub fn gated_delta_committed(
             ][..],
             &state.snap_table(),
             &state.piece_args(true),
-            &[
-                stated(OP, committed.lane0)?.arg(),
-                kh,
-                vh,
-                kd,
-                vd,
-                row0.arg(),
-            ],
-            &[csr.at.arg()],
+            &[stated(OP, committed.lane0)?.arg()],
+            &heads.args(OP)?,
+            &[row0.arg(), csr.at.arg()],
             &state.snap_lane0(OP)?,
             &carry.page_args(OP)?,
             &k_plane.args(),
@@ -448,9 +461,9 @@ fn gated_delta_carried_as(
         v_heads,
         k_dim,
         v_dim,
+        updates: 1,
     };
     let launched = span.rows(OP, &[qkv, y])?;
-    let [kh, vh, kd, vd] = heads.args(OP)?;
     let [ba_plane, k_plane, u_plane] = planes;
     ctx.fire(
         Fire::at(GDN_CARRIED, entry)
@@ -467,14 +480,9 @@ fn gated_delta_carried_as(
                 y.arg_mut(),
             ][..],
             &state.piece_args(true),
-            &[
-                stated(OP, carry.lane0)?.arg(),
-                kh,
-                vh,
-                kd,
-                vd,
-                span.row0.arg(),
-            ],
+            &[stated(OP, carry.lane0)?.arg()],
+            &heads.args(OP)?,
+            &[span.row0.arg()],
             &carry.page_args(OP)?,
             &ba_plane.args(),
             &k_plane.args(),

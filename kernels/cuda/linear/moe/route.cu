@@ -20,12 +20,16 @@ namespace pie::linear {
 // layout, `m_max` apart for the masked one) and each route's row.
 // Under a live window (`win`: `win[0]` tokens from token `win[1]`, `top`
 // routes a token) only its routes are laid out; the rest are neither read
-// into the GEMM nor written back.
+// into the GEMM nor written back. A layout counts its routes from the
+// window's first; `plane_route` is where route `r` of it lies in the planes.
 __device__ __forceinline__ bool route_live(int r, int top, const u32* __restrict__ win)
 {
-    if (win == nullptr) return true;
-    const int t = r / top - static_cast<int>(win[1]);
-    return t >= 0 && t < static_cast<int>(win[0]);
+    return win == nullptr || r / top < static_cast<int>(win[0]);
+}
+
+__device__ __forceinline__ long long plane_route(int r, int top, const u32* __restrict__ win)
+{
+    return win == nullptr ? r : r + static_cast<long long>(win[1]) * top;
 }
 
 // Routes counted and placed a block at a time: the block
@@ -50,8 +54,9 @@ __global__ void route_count_tally(
     const int r0 = blockIdx.x * kTallyRoutes;
     const int r1 = min(r0 + kTallyRoutes, count);
     for (int r = r0 + threadIdx.x; r < r1; r += blockDim.x) {
-        const int e = routes[r];
-        if (e >= 0 && e < experts && route_live(r, top, win)) atomicAdd(&tally[e], 1);
+        if (!route_live(r, top, win)) continue;
+        const int e = routes[plane_route(r, top, win)];
+        if (e >= 0 && e < experts) atomicAdd(&tally[e], 1);
     }
     __syncthreads();
     for (int e = threadIdx.x; e < experts; e += blockDim.x)
@@ -80,8 +85,8 @@ __global__ void route_place_tally(
         const int r = r0 + threadIdx.x + i * 256;
         rank[i] = -1;
         if (r < r1) {
-            const int e = routes[r];
-            if (e >= 0 && e < experts && route_live(r, top, win)) rank[i] = atomicAdd(&tally[e], 1);
+            const int e = route_live(r, top, win) ? routes[plane_route(r, top, win)] : -1;
+            if (e >= 0 && e < experts) rank[i] = atomicAdd(&tally[e], 1);
         }
     }
     __syncthreads();
@@ -91,7 +96,7 @@ __global__ void route_place_tally(
 #pragma unroll
     for (int i = 0; i < kPer; ++i) {
         const int r = r0 + threadIdx.x + i * 256;
-        if (r < r1) pos[r] = rank[i] >= 0 ? base[routes[r]] + rank[i] : -1;
+        if (r < r1) pos[r] = rank[i] >= 0 ? base[routes[plane_route(r, top, win)]] + rank[i] : -1;
     }
 }
 
@@ -139,8 +144,8 @@ __global__ void __launch_bounds__(kOffsetThreads) route_lay_out_small(
         const int r = tid + i * kOffsetThreads;
         rank[i] = -1;
         if (r < count) {
-            const int e = routes[r];
-            if (e >= 0 && e < experts && route_live(r, top, win)) rank[i] = atomicAdd(&tally[e], 1);
+            const int e = route_live(r, top, win) ? routes[plane_route(r, top, win)] : -1;
+            if (e >= 0 && e < experts) rank[i] = atomicAdd(&tally[e], 1);
         }
     }
     __syncthreads();
@@ -191,7 +196,7 @@ __global__ void __launch_bounds__(kOffsetThreads) route_lay_out_small(
 #pragma unroll
     for (int i = 0; i < kSmallPer; ++i) {
         const int r = tid + i * kOffsetThreads;
-        if (r < count) pos[r] = rank[i] >= 0 ? start[routes[r]] + rank[i] : -1;
+        if (r < count) pos[r] = rank[i] >= 0 ? start[routes[plane_route(r, top, win)]] + rank[i] : -1;
     }
 }
 
@@ -246,8 +251,8 @@ __global__ void __launch_bounds__(256) route_lay_out_quant_nvfp4(
         const int r = c * 32 + lane;
         int e = -1;
         if (r < count) {
-            e = routes[r];
-            if (e < 0 || e >= experts || !route_live(r, top, win)) e = -1;
+            e = route_live(r, top, win) ? routes[plane_route(r, top, win)] : -1;
+            if (e >= experts) e = -1;
         }
         const unsigned m = __match_any_sync(0xffffffffu, e);
         rank[i] = __popc(m & ((1u << lane) - 1u));
@@ -325,9 +330,9 @@ __global__ void __launch_bounds__(256) route_lay_out_quant_nvfp4(
         const int o = row[r];
         if (o < 0) continue;
         float v[16];
-        const float amax = load_block16(x + static_cast<long long>(r / top) * k + b * 16, v);
+        const float amax = load_block16(x + plane_route(r, top, win) / top * k + b * 16, v);
         uint2 w;
-        atoms[atom_offset(o, b, blocks)] = nvfp4_block16(v, amax, __fdiv_rn(1.f, input_scales[routes[r]]), w);
+        atoms[atom_offset(o, b, blocks)] = nvfp4_block16(v, amax, __fdiv_rn(1.f, input_scales[routes[plane_route(r, top, win)]]), w);
         *reinterpret_cast<uint2*>(codes + static_cast<long long>(o) * (k / 2) + b * 8) = w;
     }
 }
@@ -367,8 +372,8 @@ __global__ void __launch_bounds__(kOffsetThreads) route_offsets_scan(
     if (tid == kOffsetThreads - 1) offsets[experts] = run_sum[tid];
 }
 
-// `y[r] = grouped[pos[r]]`, a dropped route zeros, a route past the live
-// window untouched; a thread a pair.
+// `y[plane_route(r)] = grouped[pos[r]]`, a dropped route zeros, a route past
+// the live window untouched; a thread a pair.
 __global__ void route_gather(
     const bf16* __restrict__ grouped,
     const i32* __restrict__ pos,
@@ -384,7 +389,7 @@ __global__ void route_gather(
     if (!route_live(r, top, win)) return;
     const int c = static_cast<int>(at % (n / 2)) * 2;
     const int o = pos[r];
-    bf16x2* dst = reinterpret_cast<bf16x2*>(y + static_cast<long long>(r) * n + c);
+    bf16x2* dst = reinterpret_cast<bf16x2*>(y + plane_route(r, top, win) * n + c);
     if (o < 0) {
         *dst = f32_to_bf16x2(0.f, 0.f);
         return;
@@ -409,7 +414,7 @@ __global__ void route_gather_vec8(
     if (!route_live(r, top, win)) return;
     const int c = static_cast<int>(at % runs) * 8;
     const int o = pos[r];
-    uint4* dst = reinterpret_cast<uint4*>(y + static_cast<long long>(r) * n + c);
+    uint4* dst = reinterpret_cast<uint4*>(y + plane_route(r, top, win) * n + c);
     if (o < 0) {
         *dst = make_uint4(0u, 0u, 0u, 0u);
         return;

@@ -8,6 +8,7 @@
 load("../models/mistral3.poem", "config")
 load("./lib/chat.poem", "templated")
 load("./lib/codec.poem", "flattened", "plain_decoder", "read_expr", "read_weight", "told")
+load("./lib/pixtral.poem", "merger_rows")
 load("./lib/rope.poem", "computes")
 
 def at(x, path):
@@ -23,10 +24,10 @@ def tower_prefix():
     `vision_tower.vision_model.`."""
     return "vision_tower.vision_model." if has("vision_tower.vision_model.patch_conv.weight") else "vision_tower."
 
-def read_tower(b, t, depth):
+def read_tower(b, t, v):
     """The tower under `vision_tower.` (or mlx_lm's `vision_tower.vision_model.`)
     and `multi_modal_projector.`, read as the part `vision`; `t` None where
-    the part is cut."""
+    the part is cut, `v` its dimensions."""
     tensor = lambda path, name: read_weight(b, at(t, path), name, part = "vision")
     tower = tower_prefix()
     patch = tower + "patch_conv.weight"
@@ -44,10 +45,11 @@ def read_tower(b, t, depth):
     read_expr(b, w, patch, patch_rows, part = "vision")
     tensor("ln_pre.w", tower + "ln_pre.weight")
     tensor("proj_norm.w", "multi_modal_projector.norm.weight")
-    tensor("patch_merger", "multi_modal_projector.patch_merger.merging_layer.weight")
+    merger = "multi_modal_projector.patch_merger.merging_layer.weight"
+    read_expr(b, at(t, "merger"), merger, lambda: merger_rows(merger, v.merge), part = "vision")
     tensor("linear_1", "multi_modal_projector.linear_1.weight")
     tensor("linear_2", "multi_modal_projector.linear_2.weight")
-    for l in range(depth):
+    for l in range(v.depth):
         n = lambda leaf: "{}transformer.layers.{}.{}".format(tower, l, leaf)
         p = lambda leaf: "blocks.{}.{}".format(l, leaf)
         for path, name in [
@@ -79,7 +81,7 @@ def read_safetensors(b, s, trunk, head_name, tower = None):
         read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
         read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
     if tower != None:
-        read_tower(b, getattr(s, "tower", None), tower.depth)
+        read_tower(b, getattr(s, "tower", None), tower)
 
 def checkpoints(b, s, m):
     """The formats a Mistral 3 release is read in, onto the model `m`."""

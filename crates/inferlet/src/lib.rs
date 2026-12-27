@@ -112,8 +112,8 @@ pub mod model {
     pub use crate::pie::inferlet::model::{
         InputAxis, InputDecl, LaneDecl, MultipleUpTo, OutputDecl, RowCount, SwitchDecl,
         channel_capacity, frame_size, frames_in_flight, kv_page_size, lane, max_pass_clips,
-        max_pass_rows, max_picture_blocks, max_sequence_tokens, meta, name, output_vocab_size,
-        rs_state_size, run_ahead_window, switches,
+        max_pass_rows, max_pass_voxels, max_picture_blocks, max_sequence_tokens, meta, name,
+        output_vocab_size, rs_state_size, run_ahead_window, switches,
     };
 
     impl RowCount {

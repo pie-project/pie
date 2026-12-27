@@ -15,7 +15,7 @@ use poem_ir::VoxelSegment;
 const SCORE_BUDGET: i64 = 64 << 20;
 
 /// Single-head attention of each row over the keys of its clip, its block
-/// of frames, or its clip's frames through its own, `softmax(q·kᵀ · sm_scale) · v` in f32 with one bf16 rounding;
+/// of frames, or its clip's frames through its own, `softmax(q·kᵀ · sm_scale) · v` in f32, rounded once;
 /// a row no lane holds lands zero. kernels-cuda `attn::voxel::attention`.
 /// Computed as a dense masked product over all rows of the fire, in query
 /// chunks of at most 64 MiB of scores.
@@ -32,7 +32,7 @@ pub fn attention(
 ) -> Result<Val, Error> {
     let grid = crate::lower::stablehlo::conv::rebased(f, grid, base)?;
     const OP: &str = "attn.voxel";
-    if q.dtype != Dtype::Bf16 {
+    if !matches!(q.dtype, Dtype::Bf16 | Dtype::F16) {
         return Err(Error::DtypeUnsupported {
             op: OP,
             dtype: q.dtype,

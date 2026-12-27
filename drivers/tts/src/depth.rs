@@ -117,6 +117,15 @@ impl Meta {
     }
 }
 
+/// A turn spoken before: its speaker, what it says, and its audio at the
+/// model's rate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spoken {
+    pub speaker: u32,
+    pub text: String,
+    pub samples: Vec<f32>,
+}
+
 /// The readings, and the geometry they read.
 pub struct Backbone {
     backbone: Lane,
@@ -190,12 +199,55 @@ impl Backbone {
         Ok(turn.try_encode(encode_marked)?.tokens)
     }
 
-    /// The rows a turn of `tokens` and `frames` frames takes.
-    pub const fn rows(tokens: usize, frames: usize) -> usize {
-        tokens + frames
+    /// The turns `before` and then `speaker`'s of `text`, as the backbone
+    /// reads them: each one before its text, its audio's frames, and the
+    /// frame that ends it (every book the end code), as the release's
+    /// `generator.py` lays a segment.
+    ///
+    /// # Errors
+    ///
+    /// As [`turn`](Self::turn); a clip its codec's encoder does not hear.
+    pub async fn prompt(&self, before: &[Spoken], speaker: u32, text: &str) -> Result<Rows> {
+        let mut rows = Rows::new(self.books);
+        if !before.is_empty() {
+            let encoder = Encoder::bind()?;
+            let pipe = Pipeline::new();
+            for turn in before {
+                rows.words(&self.turn(turn.speaker, &turn.text)?);
+                let codes = encoder
+                    .codes(&turn.samples, self.meta.frame_samples, &pipe)
+                    .await?;
+                if codes.len() % self.books != 0 {
+                    return Err(format!(
+                        "the codec codes a frame other than by {} books",
+                        self.books
+                    ));
+                }
+                rows.frames(&codes, self.vocab, self.meta.frame_token);
+                let end = vec![self.meta.end.code; self.books];
+                rows.frames(&end, self.vocab, self.meta.frame_token);
+            }
+            pipe.close();
+        }
+        rows.words(&self.turn(speaker, text)?);
+        Ok(rows)
     }
 
-    /// The frames `tokens` speak, at most `max_frames`, each code drawn by
+    /// The samples of the longest clip its codec's encoder hears, where
+    /// this deployment bounds one.
+    ///
+    /// # Errors
+    ///
+    /// The model has no encoder.
+    pub fn longest(&self) -> Result<Option<usize>> {
+        let encode = Lane::of("codec.encode")?;
+        let rows = encode.input("audio")?.rows;
+        Ok(rows.and_then(inferlet::model::RowCount::most).map(|most| {
+            most as usize / self.meta.frame_samples as usize * self.meta.frame_samples as usize
+        }))
+    }
+
+    /// The frames `said` ([`prompt`](Self::prompt)) speaks, at most `max_frames`, each code drawn by
     /// `sampling` (the backbone's) and `book_sampling` (the depth
     /// decoder's) from the stream `seed` starts; then their audio, mono
     /// samples at [`Backbone::rate`] in [-1, 1], and the frames spoken (all
@@ -207,7 +259,7 @@ impl Backbone {
     /// A fire the runtime refuses.
     pub async fn speak(
         &self,
-        tokens: &[u32],
+        said: &Rows,
         max_frames: usize,
         seed: u64,
         sampling: Sampling,
@@ -219,13 +271,11 @@ impl Backbone {
         let books = self.books as u32;
         let hidden = self.depth.input("seed")?.width;
         let mut rng = Rng::new(seed);
-        let n = tokens.len() as u32;
+        let n = said.len() as u32;
         let mut talk = Kv::new(self.backbone.clone(), n)?;
-        let mut said = Rows::new(self.books);
-        said.words(tokens);
         // The turn prefilled a pass at a time: the last's last row draws
         // the first frame.
-        let mut step = talk.prefill(&said, 0, &pipe)?;
+        let mut step = talk.prefill(said, 0, &pipe)?;
         let mut frames: Vec<Vec<u32>> = Vec::new();
         for at in (n..).take(max_frames) {
             // The backbone's draw of the frame's first book, and the depth
@@ -376,6 +426,82 @@ impl Backbone {
         let wave: Vec<f32> = out.take_host::<Vec<f32>>().await?;
         Ok(wave.iter().map(|x| x.clamp(-1.0, 1.0)).collect())
     }
+}
+
+/// The codec's encoder: a clip's samples to its frames' codes.
+struct Encoder {
+    encode: Lane,
+    transformer: Lane,
+    down: Lane,
+    quantize: Lane,
+}
+
+impl Encoder {
+    fn bind() -> Result<Encoder> {
+        Ok(Encoder {
+            encode: Lane::of("codec.encode")?,
+            transformer: Lane::of("codec.enc_tf")?,
+            down: Lane::of("codec.downsample")?,
+            quantize: Lane::of("codec.quantize_enc")?,
+        })
+    }
+
+    /// The codes of `samples`, a frame's books after another's, a frame
+    /// `hop` samples and the last filled out with silence.
+    async fn codes(&self, samples: &[f32], hop: u32, pipe: &Pipeline) -> Result<Vec<u32>> {
+        let t = (samples.len() as u32).div_ceil(hop);
+        if t == 0 {
+            return Err("a clip of no samples".into());
+        }
+        let mut heard = samples.to_vec();
+        heard.resize((t * hop) as usize, 0.0);
+        let input = self.encode.input("audio")?;
+        // The audio is the encoder's first channel, as the decoder's.
+        let wide = input.width as usize;
+        let mut x = vec![0f32; heard.len() * wide];
+        for (at, sample) in heard.iter().enumerate() {
+            x[at * wide] = *sample;
+        }
+        // Two of its transformer's frames a code frame, as `hear` reads them.
+        let fine = 2 * t;
+        let width = self.down.input("frames")?.width;
+        let pass = self.encode.pass()?;
+        pass.input(0, "audio", &voxels(&x, input.width))?;
+        let h = lands(pass, "features", fine, width, pipe).await?;
+        let kv = Kv::new(self.transformer.clone(), fine)?;
+        let pass = kv.pass(
+            &Channel::from(vec![0i32; fine as usize]),
+            fine,
+            0,
+            &[("frames", &Channel::from_shaped([fine, width], h.as_slice()))],
+        )?;
+        let h = lands(pass, "hidden", fine, width, pipe).await?;
+        let h = run(&self.down, "features", &voxels(&h, width), t, pipe).await?;
+        let books = self.quantize.width("codes")?;
+        let pass = self.quantize.pass()?;
+        pass.input(0, "frames", &Channel::from_shaped([t, width], h.as_slice()))?;
+        pass.readout(&Channel::from_iter(0..t))?;
+        let out = Channel::new([t, books], dtype::i32);
+        pass.epilogue(move || out.put(intrinsics::output_rows(0, "codes", t)));
+        pass.submit(pipe).context("the codec's quantizer")?;
+        let codes = out.take_host::<Vec<i32>>().await?;
+        Ok(codes.into_iter().map(|c| c as u32).collect())
+    }
+}
+
+/// `pass`'s `output` for `rows` rows, once it lands.
+async fn lands(
+    pass: ForwardPass,
+    output: &'static str,
+    rows: u32,
+    width: u32,
+    pipe: &Pipeline,
+) -> Result<Vec<f32>> {
+    let out = Channel::new([rows, width], dtype::f32);
+    pass.epilogue(move || out.put(intrinsics::output_rows(0, output, rows)));
+    pass.submit(pipe)
+        .with_context(|| format!("the codec's `{output}`"))?;
+    out.take_host::<Vec<f32>>().await
 }
 
 /// The code `drawn` holds, once its fire lands.

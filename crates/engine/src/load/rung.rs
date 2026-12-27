@@ -723,9 +723,10 @@ fn share(span: u64, live: u64) -> f64 {
 /// The fire top a load holds: `top` rows, or where the model states a fire
 /// its guests cannot cut (`Facts::fire_rows`) past it, the narrowest feasible
 /// rung that holds it, the widest where none does (a guest refuses what is
-/// past it). Where the model reads a still of more token rows in one fire
-/// (`Facts::picture_rows`), the narrowest feasible rung that holds the still:
-/// refused, naming the still's rows, where no rung does.
+/// past it; a warning where that leaves its default sizes' fire unheld,
+/// `Facts::default_pass`). Where the model reads a still of more token rows
+/// in one fire (`Facts::picture_rows`), the narrowest feasible rung that
+/// holds the still: refused, naming the still's rows, where no rung does.
 pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, String> {
     let feasible = || rungs.iter().filter(|r| r.infeasible.is_none());
     let top = match facts.fire_rows.filter(|&rows| rows > top) {
@@ -735,11 +736,21 @@ pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, Stri
             .min()
             .or_else(|| {
                 let widest = feasible().map(|r| r.tokens).max();
-                tracing::warn!(
-                    "no feasible rung holds the model's widest fire of {rows} rows its guests \
-                     cannot cut: the load serves at its widest, {}, and refuses that fire by name",
-                    widest.unwrap_or(top)
-                );
+                let served = widest.unwrap_or(top);
+                // The fire at the model's default sizes is what the load must
+                // serve; one past it, where a rung holds it.
+                match facts.default_pass().filter(|&default| default > served) {
+                    Some(default) => tracing::warn!(
+                        "no feasible rung holds the model's fire of {default} rows at its \
+                         default sizes, which its guests cannot cut: the load serves at its \
+                         widest, {served}, and refuses that fire by name"
+                    ),
+                    None => tracing::info!(
+                        "no feasible rung holds the model's widest fire of {rows} rows its \
+                         guests cannot cut: the load serves at its widest, {served}, which holds \
+                         its default sizes, and refuses a fire past it by name"
+                    ),
+                }
                 widest
             })
             .map_or(top, |held| held.max(top)),

@@ -924,7 +924,6 @@ pub(crate) fn attend(
     let Some(s) = shape(r, h, scale, vmem_cap, narrow_rows, src, ps) else {
         return bad(format!("{r} rows of {h:?} do not fit"));
     };
-    let (start, p0) = segments(f, lane, qpos)?;
     let live = cmp_i(f, Cmp::Ge, qpos, 0)?;
     // each live row's flag (none on a padded row)
     let flags = match mask {
@@ -934,13 +933,7 @@ pub(crate) fn attend(
         }
         None => None,
     };
-    let paged = through_pages(f, geom, slots, ap, lane, qpos, cap, live, flags, maps[0])?;
-    // A paged lane's rows read `[lo, hi)` all as older keys.
-    let reach = f.select(paged, hi, p0)?;
-    let old = older(f, geom, slots, lane, lo, reach, live, maps)?;
-    let fresh = f.not(paged);
-    let fresh = f.and(fresh, live)?;
-    let (klo, khi) = fresh_rows(f, lo, hi, p0, start, fresh)?;
+    let (old, klo, khi) = read_by(f, ap, geom, slots, lane, qpos, lo, hi, cap, flags, maps)?;
     let cols = match (mask, flags) {
         (Some((_, plane, bound)), Some(en)) => {
             // position `k` at column `k + BK`: a block's columns from a
@@ -956,6 +949,37 @@ pub(crate) fn attend(
     };
     let (o, m, l) = run(f, &s, ap, q4, klo, khi, vmem_cap, &old, planes, cols)?;
     Ok(Flashed { o, m, l })
+}
+
+/// The keys each row reads of its positions `[lo, hi)`: its older ones in
+/// the pages, and the rows `[klo, khi)` of the fire's own.
+#[allow(clippy::too_many_arguments)]
+fn read_by(
+    f: &mut Func,
+    ap: &Appended,
+    geom: &Geom,
+    slots: i64,
+    lane: Val,
+    qpos: Val,
+    lo: Val,
+    hi: Val,
+    cap: Val,
+    flags: Option<Val>,
+    maps: [PageMap; 2],
+) -> Built<(Older, Val, Val)> {
+    let (start, p0) = segments(f, lane, qpos)?;
+    let live = cmp_i(f, Cmp::Ge, qpos, 0)?;
+    let paged = through_pages(f, geom, slots, ap, lane, qpos, cap, live, flags, maps[0])?;
+    // A paged lane's rows read `[lo, hi)` all as older keys, any other's
+    // those before its segment: no further than its own last key, which may
+    // lie behind them all (a token's of its lane's memory).
+    let old = f.min(hi, p0)?;
+    let reach = f.select(paged, hi, old)?;
+    let old = older(f, geom, slots, lane, lo, reach, live, maps)?;
+    let fresh = f.not(paged);
+    let fresh = f.and(fresh, live)?;
+    let (klo, khi) = fresh_rows(f, lo, hi, p0, start, fresh)?;
+    Ok((old, klo, khi))
 }
 
 /// Each row's key rows `[klo, khi)` of the fire's own rectangle: its
@@ -1206,7 +1230,7 @@ struct Older {
 }
 
 /// Each row's older keys: positions `[lo, p0)` of its lane (`p0` its
-/// segment's first position), read through the lane's page table.
+/// segment's first position at most), read through the lane's page table.
 fn older(
     f: &mut Func,
     geom: &Geom,
@@ -1440,4 +1464,139 @@ fn run(
     let m = heads(f, out[1])?;
     let l = heads(f, out[2])?;
     Ok((o, m, l))
+}
+
+#[cfg(test)]
+mod tests {
+    use dtype::Dtype;
+
+    use super::*;
+    use crate::bench::Bench;
+
+    const PS: i32 = 16;
+
+    /// A row's lane and position, and the keys it reads, `first..end`.
+    type Row = (i32, i32, i32, i32);
+
+    /// A prompt after its lane's memory, a step far past one, and padding:
+    /// each row's floor and last key, the memory behind them all or the row's
+    /// own tokens. The slots read are those between, and none beside: the
+    /// tokens between a memory and its reader, or the memory itself, once
+    /// read as older keys.
+    #[test]
+    fn a_row_reads_the_slots_between_its_first_and_last_key() {
+        // Lane 0: a memory of 40, tokens 40..60 before, 60..75 now; lane 1: a
+        // memory of 21 and its first tokens; lane 2: a step at 200.
+        let lanes: [Vec<i32>; 3] = [
+            (0..13).map(|at| (at * 5 + 2) % 13).collect(),
+            vec![20, 17, 19],
+            (21..34).collect(),
+        ];
+        let runs = [
+            (0i32, 60i32, 15i32, 40i32),
+            (1, 21, 12, 21),
+            (2, 200, 1, 30),
+        ];
+        let mut rows: Vec<Row> = Vec::new();
+        for (lane, first, n, memory) in runs {
+            for p in first..first + n {
+                // by turns a row of the memory, and one of the tokens
+                rows.push(match p % 2 {
+                    0 => (lane, p, 0, memory),
+                    _ => (lane, p, memory, p + 1),
+                });
+            }
+        }
+        rows.extend([(0, -1, 0, 0); 4]);
+        let slot = |lane: i32, p: i32| lanes[lane as usize][(p / PS) as usize] * PS + p % PS;
+        let r = rows.len();
+        let mut b = Bench::new();
+        let col = |b: &mut Bench, at: &dyn Fn(&Row) -> i32| {
+            let v: Vec<i32> = rows.iter().map(at).collect();
+            b.i32(r as u32, 1, &v)
+        };
+        let lane_t = col(&mut b, &|row| row.0);
+        let pos = col(&mut b, &|row| row.1);
+        let (lo, hi) = (col(&mut b, &|row| row.2), col(&mut b, &|row| row.3));
+        let page = col(&mut b, &|&(l, p, ..)| {
+            if p < 0 { 99 } else { slot(l, p) / PS }
+        });
+        let off = col(&mut b, &|&(_, p, ..)| p.max(0) % PS);
+        let pages = lanes.iter().map(Vec::len).max().unwrap();
+        let indices: Vec<i32> = lanes.concat();
+        let mut indptr = vec![0i32];
+        indptr.extend(lanes.iter().scan(0, |at, l| {
+            *at += l.len() as i32;
+            Some(*at)
+        }));
+        let indices = b.i32(indices.len() as u32, 1, &indices);
+        let indptr = b.i32(4, 1, &indptr);
+        let caps = col(&mut b, &|row| lanes[row.0 as usize].len() as i32 * PS);
+        let [okl, okh, nkl, nkh] = [(); 4].map(|()| b.zeros(Dtype::I32, r as u32, 1));
+        // (as many as the rectangle's virtual pages come to: `older`)
+        let np = round_up(3 * (round_up(pages as i64, 8) + 16), BK / i64::from(PS));
+        let old_pages = b.zeros(Dtype::I32, np as u32, 1);
+        let ran = b
+            .run(|ctx| {
+                crate::lower::lower(ctx, |l| {
+                    let read = [lane_t, pos, lo, hi, page, off, caps, indptr, indices]
+                        .map(|t| l.read(t).map(|v| v.val));
+                    let [lane, pos, lo, hi, page, off, cap, indptr, indices] = read;
+                    let flat = |f: &mut Func, v: Result<Val, Error>| -> Result<Val, Error> {
+                        Ok(super::super::paged::flat_i32(f, v?)?)
+                    };
+                    let f = l.f();
+                    let (lane, pos) = (flat(f, lane)?, flat(f, pos)?);
+                    let (lo, hi, cap) = (flat(f, lo)?, flat(f, hi)?, flat(f, cap)?);
+                    let (page, off) = (flat(f, page)?, flat(f, off)?);
+                    let (indptr, indices) = (flat(f, indptr)?, flat(f, indices)?);
+                    let held = Appended {
+                        k: page,
+                        v: page,
+                        page,
+                        off,
+                    };
+                    let (ps, pages) = (i64::from(PS), pages as i64);
+                    let g = super::super::paged::geometry(f, indptr, indices, ps, pages)?;
+                    let maps = [PageMap::IDENTITY; 2];
+                    let slots = 36 * i64::from(PS);
+                    let (old, klo, khi) =
+                        read_by(f, &held, &g, slots, lane, pos, lo, hi, cap, None, maps)?;
+                    assert_eq!(old.np, np);
+                    for (to, v) in [
+                        (okl, old.klo),
+                        (okh, old.khi),
+                        (nkl, klo),
+                        (nkh, khi),
+                        (old_pages, old.pages),
+                    ] {
+                        let n = i64::from(to.rows);
+                        let v = l.f().reshape(v, &[n, 1])?;
+                        l.land(to, v)?;
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap();
+        if !ran {
+            return;
+        }
+        let [okl, okh, nkl, nkh] = [okl, okh, nkl, nkh].map(|t| b.read_i32(t));
+        let virt = b.read_i32(old_pages);
+        for (at, &(lane, p, lo, hi)) in rows.iter().enumerate() {
+            let older = (okl[at]..okh[at]).map(|v| virt[(v / PS) as usize] * PS + v % PS);
+            let fresh = (nkl[at]..nkh[at]).map(|j| {
+                let (lane, p, ..) = rows[j as usize];
+                slot(lane, p)
+            });
+            let mut got: Vec<i32> = older.chain(fresh).collect();
+            let mut want: Vec<i32> = match p {
+                -1 => Vec::new(),
+                _ => (lo..hi).map(|key| slot(lane, key)).collect(),
+            };
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want, "row {at}: lane {lane} at {p} reads {lo}..{hi}");
+        }
+    }
 }

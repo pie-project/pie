@@ -2,6 +2,7 @@
 # encoder too.
 SIZES["mini"] = struct(
     sampling = {},
+    made_for = None,
     layers = 2,
     vocab = 0,
     dim = 128,

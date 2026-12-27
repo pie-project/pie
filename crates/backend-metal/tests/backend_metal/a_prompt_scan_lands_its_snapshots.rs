@@ -358,9 +358,11 @@ fn a_prompt_scan_lands_its_snapshots() {
                 ext_replay: gpu.ints(&[0], Dtype::I32),
             },
             weight,
+            None,
             &conv_pool(5, T),
             WIDTH,
             1,
+            poem_ir::ConvOut::Silu,
             Tensor::new(gpu.bind(&cy_b), T, CHANNELS, Dtype::Bf16),
             Some(gpu.snapshots(&SNAPS[..1], &[6])),
         )

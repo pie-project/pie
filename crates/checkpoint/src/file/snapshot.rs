@@ -105,10 +105,12 @@ pub fn open(path: &Path) -> Result<ztensor::Source, Error> {
 /// The checkpoint in the directory `dir` as one source of the files `files`
 /// alone (each relative to `dir`), its configuration attached: what an import
 /// naming the files it reads opens (a release shipping several checkpoints
-/// beside each other, their tensors named alike).
+/// beside each other, their tensors named alike). A file naming a tensor
+/// another of them names too is read under its own stem: a head saved alone
+/// as `sparse_linear.pt` beside another holds `sparse_linear.weight`.
 pub fn open_files(dir: &Path, files: &[String]) -> Result<ztensor::Source, Error> {
     let containers = named_files(dir, files)?;
-    let source = opened_all(&containers).map_err(|why| {
+    let source = opened_apart(&containers).map_err(|why| {
         Error::Checkpoint(format!(
             "cannot open {} under {} as one tensor name space: {why}",
             files.join(", "),
@@ -116,6 +118,32 @@ pub fn open_files(dir: &Path, files: &[String]) -> Result<ztensor::Source, Error
         ))
     })?;
     stating(source, dir)
+}
+
+/// The containers `paths` as one name space ([`opened_all`]), each whose names
+/// meet another's under its stem.
+fn opened_apart(paths: &[PathBuf]) -> Result<ztensor::Source, Error> {
+    let sources = (paths.iter())
+        .map(|path| opened(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut holders: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for name in sources.iter().flat_map(ztensor::Source::names) {
+        *holders.entry(name.to_string()).or_default() += 1;
+    }
+    let meets = |source: &ztensor::Source| source.names().any(|name| holders[name] > 1);
+    if !sources.iter().any(meets) {
+        return opened_all(paths);
+    }
+    let apart = (sources.into_iter().zip(paths))
+        .map(|(source, path)| {
+            let stem = path.file_stem().and_then(|stem| stem.to_str());
+            match stem.filter(|_| meets(&source)) {
+                Some(stem) => source.under(&format!("{stem}.")),
+                None => Ok(source),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    ztensor::Source::merge(apart).map_err(Error::from)
 }
 
 /// `source` with what the snapshot `dir` states of itself beside its weights.

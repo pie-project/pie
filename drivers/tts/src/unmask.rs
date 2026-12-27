@@ -133,6 +133,96 @@ pub struct Turn {
     pub unsaid: String,
 }
 
+/// What a voice may be described by: the attributes of each category, of
+/// which a voice takes one at most, and what joins them, by the language
+/// they are spelled in.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Attributes {
+    pub categories: Vec<Vec<Attribute>>,
+    /// Between two of them, in English and in Chinese.
+    pub join: [String; 2],
+}
+
+/// An attribute's English and Chinese spelling; an accent has only the
+/// one, a dialect only the other.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Attribute {
+    #[serde(default)]
+    pub en: Option<String>,
+    #[serde(default)]
+    pub zh: Option<String>,
+}
+
+impl Attributes {
+    /// The attribute `name` spells and its category.
+    fn find(&self, name: &str) -> Option<(usize, &Attribute)> {
+        let name = name.to_lowercase();
+        let spells = |s: &Option<String>| s.as_deref() == Some(name.as_str());
+        (self.categories.iter().enumerate()).find_map(|(i, of)| {
+            (of.iter().find(|a| spells(&a.en) || spells(&a.zh))).map(|a| (i, a))
+        })
+    }
+
+    /// The description the model is told of the attributes `instructions`
+    /// names, comma between two, and of `voice`'s in the categories they
+    /// leave, as OmniVoice's `_resolve_instruct` writes it: all in
+    /// Chinese where one is a dialect or `text` holds Chinese characters,
+    /// all in English beside an accent.
+    ///
+    /// # Errors
+    ///
+    /// An attribute the model has none of, two of one category, or a
+    /// dialect beside an accent.
+    pub fn resolve(
+        &self,
+        voice: Option<&str>,
+        instructions: Option<&str>,
+        text: &str,
+    ) -> Result<Option<String>> {
+        let mut held: Vec<(usize, &Attribute)> = Vec::new();
+        let names = |said: Option<&'_ str>| -> Vec<String> {
+            (said.unwrap_or_default().split([',', '，']))
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect()
+        };
+        for name in names(instructions) {
+            let (category, attribute) = self.find(&name).ok_or_else(|| {
+                let all: Vec<&str> = (self.categories.iter().flatten())
+                    .filter_map(|a| a.en.as_deref().or(a.zh.as_deref()))
+                    .collect();
+                format!(
+                    "`{name}` describes no voice of this model: it takes any of {}, comma \
+                     between two",
+                    all.join(", ")
+                )
+            })?;
+            if held.iter().any(|(c, _)| *c == category) {
+                return Err(format!(
+                    "`{name}` is a second of its kind: a voice takes one"
+                ));
+            }
+            held.push((category, attribute));
+        }
+        let voiced: Vec<_> = (names(voice).iter())
+            .filter_map(|name| self.find(name))
+            .filter(|(c, _)| held.iter().all(|(h, _)| h != c))
+            .collect();
+        held.splice(0..0, voiced);
+        let dialect = held.iter().any(|(_, a)| a.en.is_none());
+        let accent = held.iter().any(|(_, a)| a.zh.is_none());
+        if dialect && accent {
+            return Err("a voice takes a Chinese dialect or an English accent, not both".into());
+        }
+        let han = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
+        let zh = dialect || !accent && text.chars().any(han);
+        let spelled: Vec<&str> = (held.iter())
+            .filter_map(|(_, a)| if zh { &a.zh } else { &a.en }.as_deref())
+            .collect();
+        Ok((!spelled.is_empty()).then(|| spelled.join(&self.join[usize::from(zh)])))
+    }
+}
+
 /// A voice: the description the model is told (none: its own pick).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Speaker {
@@ -164,6 +254,8 @@ pub struct Meta {
     pub turn: Turn,
     pub speakers: BTreeMap<String, Speaker>,
     pub default_speaker: String,
+    /// What a request's instructions may describe its voice by.
+    pub attributes: Attributes,
     pub languages: BTreeMap<String, Language>,
     pub peak: Option<f32>,
 }
@@ -190,8 +282,9 @@ impl Meta {
             turn: stated(meta, "turn")?,
             speakers: stated(meta, "speakers")?,
             default_speaker: stated(meta, "default_speaker")?,
+            attributes: stated(meta, "attributes")?,
             languages: stated(meta, "languages")?,
-            peak: meta.get("peak").map(|_| stated(meta, "peak")).transpose()?,
+            peak: compat::peak::stated(Some(meta), "meta")?,
         })
     }
 }
@@ -549,11 +642,7 @@ impl Unmasker {
             wave.extend_from_slice(&heard[from..from + (piece.own.end - piece.own.start) * fs]);
         }
         if let Some(peak) = self.meta.peak {
-            let top = wave.iter().fold(0f32, |m, x| m.max(x.abs()));
-            if top > 1e-6 {
-                let scale = peak / top;
-                wave.iter_mut().for_each(|x| *x *= scale);
-            }
+            compat::peak::to_peak(&mut wave, peak);
         }
         Ok(wave.into_iter().map(|x| x.clamp(-1.0, 1.0)).collect())
     }
@@ -669,6 +758,15 @@ pub(crate) mod tests {
             "text": ["<|text_start|>", "<|text_end|>"], "unsaid": "None"},
         "speakers": {"auto": {}, "female": {"voice": "female"}},
         "default_speaker": "auto",
+        "attributes": {
+            "categories": [
+                [{"en": "male", "zh": "男"}, {"en": "female", "zh": "女"}],
+                [{"en": "low pitch", "zh": "低音调"}],
+                [{"en": "british accent"}],
+                [{"zh": "四川话"}]
+            ],
+            "join": [", ", "，"]
+        },
         "languages": {"en": {"name": "english"}, "zh": {"name": "chinese"}},
         "peak": 0.5
     }"#;
@@ -771,5 +869,27 @@ pub(crate) mod tests {
         let mut plain = meta;
         plain.as_object_mut().unwrap().remove("peak");
         assert_eq!(Meta::of(&plain).unwrap().peak, None);
+    }
+
+    #[test]
+    fn a_voice_is_described_by_one_attribute_of_a_kind() {
+        let attributes = omnivoice().attributes;
+        let told = |voice, said, text| attributes.resolve(voice, Some(said), text);
+        let is = |s: &str| Ok(Some(s.to_string()));
+        // The instructions' over the voice's of the same kind.
+        assert_eq!(
+            told(Some("female"), "Male， low pitch", "Hi"),
+            is("male, low pitch")
+        );
+        assert_eq!(
+            told(Some("female"), "british accent", "你好"),
+            is("female, british accent")
+        );
+        assert_eq!(told(Some("female"), "low pitch", "你好"), is("女，低音调"));
+        assert_eq!(told(None, "male, 四川话", "Hi"), is("男，四川话"));
+        assert_eq!(attributes.resolve(None, None, "Hi"), Ok(None));
+        for refused in ["cheerful", "male, female", "british accent, 四川话"] {
+            assert!(told(None, refused, "Hi").is_err(), "{refused}");
+        }
     }
 }

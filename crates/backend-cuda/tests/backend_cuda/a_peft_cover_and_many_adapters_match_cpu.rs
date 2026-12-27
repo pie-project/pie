@@ -19,6 +19,7 @@ use backend_cuda::{AdapterPlane, AdapterSource, Boot, Graphs, Lane, Seated, Shel
 use engine::fire::Readout;
 use poem::star::{Knobs, Program, Source};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::{Platform, Request, Trace};
 
 const MODEL: &str = "peft-gpu-micro";
@@ -209,13 +210,6 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
-}
-
 #[test]
 fn peft_cover_uncovered_fallback_cpu_parity_and_sixteen_concurrent_adapters() {
     if !crate::common::require_device() {
@@ -321,7 +315,7 @@ fn peft_cover_uncovered_fallback_cpu_parity_and_sixteen_concurrent_adapters() {
         "covered vs uncovered GPU cosine too low: {cos_cov_uncov}"
     );
     assert!(
-        max_abs_diff(&cov_plain, &cov_adp) > 1e-2,
+        testing::worst(&cov_plain, &cov_adp) > 1e-2,
         "adapted output must visibly differ from plain output"
     );
 
@@ -372,12 +366,12 @@ fn peft_cover_uncovered_fallback_cpu_parity_and_sixteen_concurrent_adapters() {
             ids[i]
         );
         assert!(
-            max_abs_diff(&batched[1 + i], &batched[0]) > 1e-2,
+            testing::worst(&batched[1 + i], &batched[0]) > 1e-2,
             "adapter {i} must differ from plain lane"
         );
         if i > 0 {
             assert!(
-                max_abs_diff(&batched[1 + i], &batched[i]) > 1e-3,
+                testing::worst(&batched[1 + i], &batched[i]) > 1e-3,
                 "adapter {i} must differ from adapter {}",
                 i - 1
             );

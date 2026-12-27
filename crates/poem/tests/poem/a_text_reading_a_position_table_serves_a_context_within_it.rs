@@ -1,7 +1,10 @@
 //! A program whose text lanes read a learned position table states a context
-//! no longer than the table: a token past it reads another row, a wrong
-//! answer with no error, and the config's length may be missing (a load then
-//! serves its default) or count rows no token reads.
+//! no longer than the table, or `positions` within it: a token
+//! past it reads another row, a wrong answer with no error, and the config's
+//! length may be missing (a load then serves its default) or count rows no
+//! token reads. An encoder-decoder's context holds its memory beside its
+//! tokens, and its guest keeps a text, and an answer, to the `positions` its
+//! meta states.
 //!
 //! Two kinds hold more than one text's rows, and their guests keep each text
 //! to its table: a denoiser (`latent`), whose prompt encoders each read the
@@ -74,15 +77,20 @@ fn a_text_reading_a_position_table_serves_a_context_within_it() {
                 let args = poem::Args::parse(pairs.iter().copied().chain([size.as_str()]))?;
                 let program = Program::open_with_args(&source, entry, &args)?;
                 let trace = program.trace("m", Platform::Cuda, &Knobs::default())?;
-                anyhow::Ok((poem::meta::context(&program.meta()), trace))
+                let meta: serde_json::Value =
+                    serde_json::from_str(&program.meta()).unwrap_or_default();
+                let positions = meta.get("positions").and_then(serde_json::Value::as_i64);
+                anyhow::Ok((poem::meta::context(&program.meta()), positions, trace))
             };
             // One layer where the program takes a depth.
-            let (context, trace) = traced(&["layers=1"])
+            let (context, positions, trace) = traced(&["layers=1"])
                 .or_else(|_| traced(&[]))
                 .unwrap_or_else(|e| panic!("`{entry}` at `{size}`: {e:#}"));
             for rows in text_position_tables(&trace) {
                 held.push(entry.to_string());
-                if context.is_none_or(|context| context > i64::from(rows)) {
+                if positions.is_none_or(|positions| positions > i64::from(rows))
+                    && context.is_none_or(|context| context > i64::from(rows))
+                {
                     past.push(format!("`{entry}` at `{size}`: {context:?} of {rows} rows"));
                 }
             }

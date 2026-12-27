@@ -386,7 +386,7 @@ pub fn experts(
             gemm_sm100::Elem::Bf16
         };
         let xs = ctx.scratch_stream(OP, GROUPED_X, rows * k as usize * 2)? as u64;
-        act_quant::scatter_rows_as(ctx, OP, x, routes.width, layout.pos, count, xs, f16)?;
+        act_quant::scatter_rows_as(ctx, OP, x, (routes.width, 1), layout.pos, count, xs, f16)?;
         gemm_sm100::grouped_gemm_epi(
             ctx,
             gemm_sm100::Operand::plain(xs, act),

@@ -113,6 +113,17 @@ impl Host for Api {
     ) -> EngineResult<(FireTicket, PendingStep)> {
         let defers = defers(gpu, step);
         let (ticket, mut step_pending) = gpu.fire_step(step, at, defers, None)?;
+        if !defers {
+            // A pass that does not defer runs when its frame lands, and the
+            // next frame, staged before then, would read the cells it puts
+            // (its takes, its forward's ports) as they stood before it: its
+            // frame lands first, as on an engine that runs such a pass
+            // inside the submit.
+            #[cfg(feature = "wgpu")]
+            for attachment in program_attachments(step) {
+                gpu.programs.settle(attachment.instance).map_err(refusal)?;
+            }
+        }
         if defers {
             // The passes land on their own and report the step; the next
             // frame's forward reads their tokens on the device, so nothing
@@ -286,9 +297,7 @@ fn defer_attachments(
                                 },
                             )
                             .collect();
-                        if let Some((seat, at, width, dtype, output)) =
-                            shell.pixels_row(landed, lane)
-                        {
+                        for (seat, at, width, dtype, output) in shell.pixels_rows(landed, lane) {
                             seats.push(crate::guest::run::Readout {
                                 output,
                                 seat,

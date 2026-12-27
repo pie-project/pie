@@ -27,6 +27,10 @@ pub struct Window {
     /// This region's span of the voxel axis (clips as lanes, voxels as
     /// rows): the one window a spatial launch covers.
     pub voxel: MaskSpan,
+
+    /// The token rows this region reads: its span, or on another axis its
+    /// classes' (`fallback::token_reach`).
+    pub tokens: MaskSpan,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,7 +44,11 @@ pub struct Windows {
 
 fn seat(windows: &mut Vec<Window>, window: Window) -> u32 {
     let same = |held: &Window| {
-        held.span == window.span && held.pass == window.pass && held.passes == window.passes
+        held.span == window.span
+            && held.tokens == window.tokens
+            && held.indptr_host == window.indptr_host
+            && held.pass == window.pass
+            && held.passes == window.passes
     };
     let index = match windows.iter().position(same) {
         Some(index) => index,
@@ -121,6 +129,10 @@ impl Windows {
                 }
                 (capped, 1)
             };
+            let reach = match axis {
+                poem_ir::RowAxis::Tokens => None,
+                _ => Some(fallback::token_reach(classes, &region.mask)),
+            };
             of_region.push((runs.len() as u32, spans.len() as u32));
             for (i, &span) in spans.iter().enumerate() {
                 let window = Window {
@@ -133,6 +145,7 @@ impl Windows {
                     indptr: Tensor::new(NIL, 0, 1, Dtype::I32),
                     patch,
                     voxel,
+                    tokens: reach.unwrap_or(span),
                     pass: (i as u32) % passes,
                     passes,
                 };
@@ -158,6 +171,7 @@ impl Windows {
                 indptr: Tensor::new(NIL, 0, 1, Dtype::I32),
                 patch: MaskSpan::default(),
                 voxel: MaskSpan::default(),
+                tokens: span,
                 pass: 0,
                 passes: 1,
             }],
@@ -185,7 +199,7 @@ impl Windows {
         let spans: Vec<_> = self
             .windows
             .iter()
-            .map(|w| (w.span, w.pass, w.passes, w.patch, w.voxel))
+            .map(|w| (w.span, w.pass, w.passes, w.patch, w.voxel, w.tokens))
             .collect();
         format!("{spans:?}|{:?}|{:?}", self.runs, self.of_region)
     }

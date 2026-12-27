@@ -6,6 +6,7 @@
 //! weights: two clips of unequal length a fire, over the whole clip and by chunks, at the
 //! FastConformer encoders' widths (8 heads of 128 and of 160) and a small one.
 
+use poem_compiler::testing;
 use std::path::Path;
 
 use backend_cpu::Forward;
@@ -237,10 +238,7 @@ fn device_against_host(case: &Case, seed: u64, knobs: Knobs) -> f32 {
         );
         assert_eq!(got.len(), n * c, "lane {l}: a row a voxel, {c} wide");
         let want = &want[at * c..(at + n) * c];
-        for (i, (g, w)) in got.iter().zip(want).enumerate() {
-            assert!(g.is_finite(), "lane {l} row {} col {}: {g}", i / c, i % c);
-            worst = worst.max((g - w).abs());
-        }
+        worst = worst.max(testing::worst(got, want));
         let live = got.iter().filter(|v| v.abs() > 1e-3).count();
         assert!(
             live * 2 > got.len(),
