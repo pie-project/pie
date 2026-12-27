@@ -2185,7 +2185,9 @@ mod tests {
         assert_eq!(weights.bytes(), 2 * page);
         assert_eq!(weights.private_bytes(), 0);
 
-        weights.hosted.insert(1, Buffer::zeroed(&device, page).unwrap());
+        weights
+            .hosted
+            .insert(1, Buffer::zeroed(&device, page).unwrap());
         assert_eq!(weights.private_bytes(), page);
     }
 
