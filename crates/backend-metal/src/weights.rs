@@ -2135,9 +2135,6 @@ impl TensorSink for Landing<'_> {
     }
 }
 
-#[cfg(all(test, target_vendor = "apple"))]
-mod private_memory_tests;
-
 #[cfg(test)]
 mod tests {
     use checkpoint::contract::Expr;
@@ -2150,6 +2147,46 @@ mod tests {
     fn weights_every_case() {
         the_residue_is_a_leaf_and_a_chain_is_not();
         the_store_is_laid_out_aligned_disjoint_and_in_plan_order();
+        #[cfg(target_vendor = "apple")]
+        mapped_weights_only_count_real_copies_as_private();
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn mapped_weights_only_count_real_copies_as_private() {
+        let device = Context::bind().expect("a Metal device");
+        let map = Mapping::of(std::env::current_exe().unwrap()).unwrap();
+        let page = mapping::page() as u64;
+        let view = mapping::Cut::around(&map, 0, page);
+        let mut weights = Weights {
+            partition: (0, 1),
+            store: Store::zeroed(&device, &[], page).unwrap(),
+            mapped: vec![Buffer::window(&device, map.clone(), view).unwrap()],
+            table: WeightTable::default(),
+            banks: BTreeMap::new(),
+            bank_region: None,
+            zero_plane: 0,
+            decoded: Vec::new(),
+            hosted: BTreeMap::new(),
+            filed: BTreeMap::from([(0, (map, page, page))]),
+            unchecked: None,
+            shares: BTreeMap::new(),
+            pieces: BTreeMap::new(),
+            window_ceiling: None,
+            places: Vec::new(),
+        };
+        let handles = Handles::new();
+        let handle = handles.bind(&weights.mapped[0], 0, page).unwrap();
+        weights
+            .open_filed(&device, &handles, 0, handle, None, true)
+            .unwrap()
+            .unwrap();
+        weights.filed.remove(&0);
+
+        assert_eq!(weights.bytes(), 2 * page);
+        assert_eq!(weights.private_bytes(), 0);
+
+        weights.hosted.insert(1, Buffer::zeroed(&device, page).unwrap());
+        assert_eq!(weights.private_bytes(), page);
     }
 
     fn the_residue_is_a_leaf_and_a_chain_is_not() {

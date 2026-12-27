@@ -88,19 +88,14 @@ mod tests {
             published: None,
         };
 
+        let reading = |bytes| format!("{pid} load 1 2 3 {bytes}\n");
         report.publish(4096);
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            format!("{pid} load 1 2 3 4096\n")
-        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), reading(4096));
         let first_inode = path.metadata().unwrap().ino();
         report.publish(4096);
         assert_eq!(path.metadata().unwrap().ino(), first_inode);
         report.publish(2048);
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            format!("{pid} load 1 2 3 2048\n")
-        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), reading(2048));
         assert_ne!(path.metadata().unwrap().ino(), first_inode);
 
         drop(report);

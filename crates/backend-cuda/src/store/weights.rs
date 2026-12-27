@@ -877,7 +877,6 @@ impl Pools {
             staging: Vec::new(),
             resident,
             held: true,
-            ..engine::chunk::WeightResidency::default()
         })
     }
 

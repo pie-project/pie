@@ -717,7 +717,6 @@ pub struct Pools {
     disk: Option<Spill>,
     /// The weight cache's row-streamed tables, a shape each (`super::rows`).
     weight_caches: Vec<super::streamed::Cache>,
-    weight_ring_bytes: u64,
     /// An evacuation moved the pool's table and restaging the weight
     /// caches' tables after it failed: the evacuation stands (the runtime
     /// counts it done), and every later fire is refused by this fault
@@ -909,7 +908,6 @@ impl Pools {
             layout,
             disk: None,
             weight_caches: Vec::new(),
-            weight_ring_bytes: 0,
             weights_stale: None,
             weights_held: false,
             last_residency: None,
@@ -2579,7 +2577,6 @@ impl Pools {
         mut caches: Vec<super::streamed::Cache>,
         ring: &[bool],
     ) -> Result<()> {
-        let mut ring_bytes = 0;
         for (at, cache) in caches.iter_mut().enumerate() {
             cache.lay(handles, |bytes| self.run_table(device, bytes))?;
             if ring.get(at).copied().unwrap_or(false) {
@@ -2588,11 +2585,9 @@ impl Pools {
                 let bytes = super::streamed::Cache::ring_bytes_for(&cache.shape);
                 let region = self.run_table(device, bytes)?;
                 cache.ring_lay(&region, from)?;
-                ring_bytes += bytes;
             }
         }
         self.weight_caches = caches;
-        self.weight_ring_bytes = ring_bytes;
         Ok(())
     }
 
@@ -2797,12 +2792,30 @@ impl Pools {
         &self.weight_caches
     }
 
-    pub(crate) fn private_weight_bytes(&self) -> Option<u64> {
-        let chunks = match &self.last_residency {
-            Some(residency) => residency.backed_chunks?,
-            None => 0,
-        };
-        Some(self.weight_ring_bytes + chunks * self.chunk_bytes())
+    pub(crate) fn private_weight_bytes(&self) -> u64 {
+        let mut chunks = std::collections::BTreeSet::new();
+        let mut ring_bytes = 0;
+        for cache in &self.weight_caches {
+            let shape = &cache.shape;
+            if cache.ringed() {
+                ring_bytes += super::streamed::Cache::ring_bytes_for(shape);
+            }
+            if let Some(residency) = &self.last_residency {
+                let staging = residency
+                    .staging
+                    .iter()
+                    .filter(|(id, _)| *id == shape.id)
+                    .flat_map(|(_, slots)| slots.iter().copied());
+                let resident = residency
+                    .resident
+                    .iter()
+                    .filter(|r| r.atom.shape == shape.id)
+                    .map(|r| r.slot);
+                let per_chunk = shape.per_chunk.max(1);
+                chunks.extend(staging.chain(resident).map(|slot| slot / per_chunk));
+            }
+        }
+        ring_bytes + chunks.len() as u64 * self.chunk_bytes()
     }
 
     /// The byte offset in the pool of weight slot ref `slot` of a shape of
@@ -3360,7 +3373,6 @@ impl Pools {
         }
         (!resident.is_empty() && self.layout.fits_held_weights(start, first)).then_some(
             engine::chunk::WeightResidency {
-                backed_chunks: Some(u64::from(first - start)),
                 staging: Vec::new(),
                 resident,
                 held: false,

@@ -183,11 +183,7 @@ impl Metal {
 
     fn publish_weight_memory(&mut self) {
         if let (Some(report), Some(shell)) = (&mut self.weight_memory, &self.shell) {
-            if let Some(bytes) = shell.private_weight_bytes() {
-                report.publish(bytes);
-            } else {
-                self.weight_memory = None;
-            }
+            report.publish(shell.private_weight_bytes());
         }
     }
 
