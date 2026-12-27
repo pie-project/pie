@@ -1,7 +1,7 @@
 //! Llama's template as the releases write it: turns
 //! `<|start_header_id|>{role}<|end_header_id|>\n\n{body}<|eot_id|>` after
 //! one `<|begin_of_text|>`, a system turn with the model's dates, tools
-//! described by default in the first user turn and called with a JSON object, results
+//! described in the first user turn and called with a JSON object, results
 //! in `ipython` turns. Llama 4 renames the markers, writes no dates,
 //! describes tools in the system turn and calls them as Python
 //! ([`Variant`], the route's `args`, never the model).
@@ -83,6 +83,8 @@ const HEADER_START: Markers = Markers {
     trims: false,
 };
 
+/// Where the releases differ, as `args` state it:
+/// `{ headers, date, pythonic_tools, tools_in_user_message }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// `"start_header_id"` (Llama 3) or `"header_start"` (Llama 4): the
@@ -193,21 +195,20 @@ impl Variant {
         let skipped = req.messages.len() - rest.len();
         for (at, m) in rest.iter().enumerate() {
             let pics = spans.get(skipped + at).map_or(&[][..], Vec::as_slice);
-            let text = &m.content;
             match m.role {
-                Role::Tool => self.results(&mut p, &[("", text)]),
+                Role::Tool => self.results(&mut p, &[("", &m.content)]),
                 Role::Assistant if pics.is_empty() || !m.tool_calls.is_empty() => {
-                    self.assistant_parts(&mut p, &m.reasoning, text, &m.tool_calls, false)?
+                    self.assistant_parts(&mut p, &m.reasoning, &m.content, &m.tool_calls, false)?
                 }
-                Role::User => self.user(&mut p, text, tools.take().unwrap_or_default(), pics),
-                Role::System if pics.is_empty() => self.system(&mut p, text),
+                Role::User => self.user(&mut p, &m.content, tools.take().unwrap_or_default(), pics),
+                Role::System if pics.is_empty() => self.system(&mut p, &m.content),
                 role => {
                     let name = match role {
                         Role::Assistant => "assistant",
                         _ => "system",
                     };
                     self.header(&mut p, name);
-                    self.body(&mut p, text, pics);
+                    self.body(&mut p, &m.content, pics);
                 }
             }
         }
@@ -271,6 +272,7 @@ impl Variant {
         self.body(p, text, &[]);
     }
 
+    /// The first user turn takes the tools `open` had, unless `open` wrote them.
     pub fn user(&self, p: &mut Pieces, text: &str, tools: &[String], pictures: &[Span]) {
         self.header(p, "user");
         if !self.pythonic_tools && self.tools_in_user_message && !tools.is_empty() {
