@@ -792,11 +792,11 @@ def _flat(names):
     return out
 
 def notes_leaf(reads, w, names, whole = False):
-    """Notes, while the reads are probed, that `w` reads the tensors `names`
-    (a name, or lists of them), stating the dtype they hold as the release
-    stores them where they are quantized (`told`): what `w` is held at
-    where it is served as stored. Legs stored at two quantizations are
-    refused."""
+    """Notes, while the reads are probed, what `w` is held at when served
+    as stored, from the tensors `names` (a name or lists of them).
+    A whole read of eight-bit groups of 128 under bf16 factors fits groups
+    of 64 by repeating each factor, preserving the values.
+    Legs stored at two quantizations are refused."""
     if w == None or reads.reads_weights:
         return
     held = None
