@@ -38,6 +38,9 @@ pub struct DeviceBoot {
     /// `[metal] measure`: whether a load times what no stored or committed
     /// profile states under a matching key.
     pub measure: engine::rates::Measuring,
+    /// `[metal] weight_status`: where a one-process load writes its private
+    /// weight memory; `None` writes nothing.
+    pub weight_status: Option<std::path::PathBuf>,
     /// Tests only (`test-limits`): the top rung a load serves, `None` the
     /// ruling's (`Top::Ruled`, as every served load). A test that hand-builds
     /// frames wider than a miniature's ruled top (which the runtime's step
@@ -915,6 +918,16 @@ impl Engine for Metal {
                 "this metal engine already has a model loaded; one shell per engine".into(),
             ));
         }
+        let timing_status = (self.tp.1 == 1 && self.host_comm.is_none() && self.reads_out)
+            .then_some(self.boot.weight_status.as_ref())
+            .flatten()
+            .map(|path| path.with_added_extension("timing"));
+        if let Some(path) = &timing_status
+            && let Err(error) = std::fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(?path, %error, "could not clear timing status");
+        }
         let LoadRequest {
             trace,
             checkpoint,
@@ -1508,6 +1521,16 @@ impl Engine for Metal {
         tracing::info!(
             "metal: Metal's driver holds memory outside budget_device that the device's allocated size does not show; it is not carved from the budget"
         );
+        if let Some(path) = &timing_status {
+            let mut untimed = shell.tuning().profile().tuned().skipped.clone();
+            untimed.sort_unstable();
+            untimed.dedup();
+            let device = crate::stored::measured_on(shell.device_name(), shell.cores());
+            let record = serde_json::json!({"device": device, "untimed": untimed});
+            if let Err(error) = write_atomic(path, "timing-partial", record.to_string()) {
+                tracing::warn!(?path, %error, "could not write timing status");
+            }
+        }
         // Counted from ready on: what the load's own fires read is not.
         shell.take_weights_read();
         self.vocab = engine::ports::token_rows(shell.trace());
@@ -2550,13 +2573,16 @@ fn write_pipeline_keys(path: &std::path::Path, key: &str, keys: &[PipelineKeyTex
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let partial = path.with_extension(format!("keys.{}", std::process::id()));
-    if std::fs::write(&partial, text)
-        .and_then(|()| std::fs::rename(&partial, path))
-        .is_err()
-    {
+    let _ = write_atomic(path, &format!("keys.{}", std::process::id()), text);
+}
+
+fn write_atomic(path: &std::path::Path, extension: &str, text: String) -> std::io::Result<()> {
+    let partial = path.with_extension(extension);
+    let result = std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, path));
+    if result.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
+    result
 }
 
 /// The model's graph, by a pipeline cache key (`metal-pipelines-N|device|OS

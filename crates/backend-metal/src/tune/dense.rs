@@ -966,16 +966,21 @@ pub(crate) fn at_load(
         }
         still
     };
-    if !lacking.is_empty() && measuring == engine::rates::Measuring::Skip {
+    let note_untimed = |chip: Profile, curves: &[profile::curves::KernelCurve]| {
         let mut tuned = chip.tuned().clone();
+        for &(n, k) in lacking.iter().filter(|&&(n, k)| lacks(curves, n, k)) {
+            tuned.skipped.push(format!("dense curves at {n}x{k}"));
+        }
+        chip.with_tuned(tuned)
+    };
+    if !lacking.is_empty() && measuring == engine::rates::Measuring::Skip {
         for &(n, k) in &lacking {
             tracing::info!(
                 "kernel.dense: skipped: {n}x{k}: nothing timed (`[engine] measure = false`) and no \
                  layer states its curves under a matching key; the profile's route serves it"
             );
-            tuned.skipped.push(format!("dense curves at {n}x{k}"));
         }
-        chip = chip.with_tuned(tuned);
+        chip = note_untimed(chip, &curves);
     } else if !lacking.is_empty() {
         let began = std::time::Instant::now();
         tracing::info!(
@@ -996,7 +1001,7 @@ pub(crate) fn at_load(
                 tracing::warn!(
                     "{name}: kernel.dense not measured: {why}; the profile's route serves"
                 );
-                return Ok(chip);
+                return Ok(note_untimed(chip, &curves));
             }
         };
         if let Some((body, n, first)) = measured.wrong.first() {
@@ -1032,6 +1037,7 @@ pub(crate) fn at_load(
         chip = chip.with_tuned(tuned);
         curves.retain(|c| !fresh.iter().any(|f| f.id() == c.id()));
         curves.extend(fresh);
+        chip = note_untimed(chip, &curves);
     } else {
         tracing::info!(
             "kernel.dense: every curve of the model's {} bf16 shapes stored or committed (a stale \

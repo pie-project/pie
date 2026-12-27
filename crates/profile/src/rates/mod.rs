@@ -575,8 +575,8 @@ pub struct Tuned {
     /// own does, never copied into the user's file.
     pub committed_settle: Vec<DenseSettled>,
     /// The `[rates]` keys, curves and settle this load took no measurement
-    /// of under `[engine] measure = false`, each served by the engine's
-    /// estimate and named where it is (`engine::rates::Measuring::Skip`).
+    /// of because measuring was skipped or failed, each served by the
+    /// engine's estimate and named where it is.
     pub skipped: Vec<String>,
     /// What this load timed, each by name (`rates (launch_ns, ...)`,
     /// `curves (n)`, `resident_workgroups`, `bound probe`, `settle`): what

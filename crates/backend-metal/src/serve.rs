@@ -786,7 +786,7 @@ impl Shell {
         // The device measures `kernel.dense` here over the model's shapes,
         // once: kept under the profiles and read back by later loads of the
         // same shapes on the same kernels, over the profile's own ladder.
-        let chip = crate::tune::dense::at_load(
+        let mut chip = crate::tune::dense::at_load(
             &device,
             chip,
             boot.profiles.as_deref(),
@@ -814,7 +814,7 @@ impl Shell {
         // laid), and kept under the profiles.
         let gdn_costs = crate::tune::gdn::at_load(
             &device,
-            &chip,
+            &mut chip,
             boot.profiles.as_deref(),
             &gdn_shapes(&boot.trace),
             boot.measure,

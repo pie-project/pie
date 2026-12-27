@@ -125,7 +125,14 @@ fn a_held_fill_reads_its_own_routes() {
     .expect("the artifact writes");
 
     let trace = poem::trace_hybrid("held-fills-mini", &Routed, Platform::Metal);
-    let mut engine = backend_metal::Metal::new(backend_metal::DeviceBoot::default(), contract_for);
+    let report = dir.join("weight-memory.timing");
+    std::fs::write(&report, "old reading").unwrap();
+    let boot = backend_metal::DeviceBoot {
+        measure: engine::rates::Measuring::Skip,
+        weight_status: Some(dir.join("weight-memory")),
+        ..Default::default()
+    };
+    let mut engine = backend_metal::Metal::new(boot, contract_for);
     engine
         .load(LoadRequest {
             trace: trace.clone(),
@@ -157,6 +164,14 @@ fn a_held_fill_reads_its_own_routes() {
             contract: None,
         })
         .expect("the miniature loads");
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    let shell = engine.shell_mut().unwrap();
+    let device = backend_metal::stored::measured_on(shell.device_name(), shell.cores());
+    assert_eq!(value["device"], device);
+    let untimed = value["untimed"].as_array().unwrap();
+    assert!(untimed.contains(&"dense curves at 256x256".into()));
+    let keys = shell.tuning().profile().rates().missing(&backend_metal::rates::KEYS);
+    assert!(keys.into_iter().all(|key| untimed.contains(&key.into())));
     let mut fire = || {
         let step = Step {
             lanes: vec![Lane {

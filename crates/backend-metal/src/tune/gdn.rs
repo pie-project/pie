@@ -64,7 +64,7 @@ fn costs(sequential: &KernelCurve, chunked: &KernelCurve) -> Option<GdnCosts> {
 /// curves could not be had serves the sequential scan, said.
 pub(crate) fn at_load(
     device: &Context,
-    chip: &Profile,
+    chip: &mut Profile,
     profiles: Option<&std::path::Path>,
     shapes: &[GdnShape],
     measuring: engine::rates::Measuring,
@@ -79,6 +79,7 @@ pub(crate) fn at_load(
     let top = rows()[1];
     let mut out = Vec::new();
     let mut fresh = Vec::new();
+    let mut tuned = chip.tuned().clone();
     for &shape in shapes {
         if !crate::kernels_metal::ssm::gdn_chunk_runs(shape) {
             continue;
@@ -137,18 +138,18 @@ pub(crate) fn at_load(
             fresh.push(c.clone());
             Some(c)
         };
-        let (Some(sequential), Some(chunked)) =
-            (found(GdnPrompt::Sequential), found(GdnPrompt::Chunked))
-        else {
-            continue;
-        };
-        if let Some(costs) = costs(&sequential, &chunked) {
+        if let Some(costs) = found(GdnPrompt::Sequential)
+            .zip(found(GdnPrompt::Chunked))
+            .and_then(|(sequential, chunked)| costs(&sequential, &chunked))
+        {
             tracing::info!(
                 ?shape,
                 ?costs,
                 "kernel.gdn.prompt: each prompt takes the scan these costs predict faster"
             );
             out.push((shape, costs));
+        } else {
+            tuned.skipped.push(format!("gdn prompt {shape:?}"));
         }
     }
     tracing::info!(
@@ -172,6 +173,7 @@ pub(crate) fn at_load(
             tracing::warn!("{name}: kernel.gdn.prompt curves not stored: {why}");
         }
     }
+    *chip = chip.with_tuned(tuned);
     out
 }
 
