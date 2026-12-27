@@ -14,7 +14,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/pixtral.poem", "image", "vision_tower")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "sized", "published", "amended")
 
 # Mistral's Tekken: byte-level BPE over 131072 ids, its control tokens
 # first, the image's among them. Its split is the one the release's file
@@ -201,14 +201,16 @@ FORMATS = {"devstral_small_24b": "devstral", "ministral_8b": "v3_tight", "small_
 # whose release says (its card).
 SAMPLING = {"small_3p1_24b": {"temperature": 0.15}}
 
-def config(size = "small_3p1_24b", layers = None, kv_dtype = None, **overrides):
+def config(size = "small_3p1_24b", layers = None, vision = True, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
+    c = sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
+    return c if vision else amended(c, vision = None)
 
-def model(size = "small_3p1_24b", layers = None, kv_dtype = None, **overrides):
+def model(size = "small_3p1_24b", layers = None, vision = True, kv_dtype = None, **overrides):
     """Mistral 3 of the size `size` names (`SIZES`), `layers` deep where
-    given (reading its checkpoint's first layers), its kv rows at
-    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return mistral3(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))
+    given (reading its checkpoint's first layers), its vision tower unless
+    `vision` is false; its kv rows at the dtype `kv_dtype` names (`"e4m3"`),
+    the deployment's where none."""
+    return mistral3(config(size = size, layers = layers, vision = vision, kv_dtype = kv_dtype, **overrides))
