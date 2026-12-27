@@ -88,9 +88,9 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
             }
             Role::Tool => {
                 let run = rest[at..].iter().take_while(|m| m.role == Role::Tool);
-                let run: Vec<&Message> = run.collect();
+                let run = &rest[at..at + run.count()];
                 let follows = at > 0 && !rest[at - 1].tool_calls.is_empty();
-                results(&mut p, &named_results(called, &run, follows)?);
+                results(&mut p, &named_results(called, run, follows)?);
                 at += run.len() - 1;
             }
         }
@@ -188,13 +188,13 @@ fn ids(calls: &[crate::ToolCall], next: Option<&Message>) -> Result<(), String> 
 /// `follows` is whether the message ahead of them made the calls.
 fn named_results<'a>(
     called: &'a [crate::ToolCall],
-    run: &[&'a Message],
+    run: &'a [Message],
     follows: bool,
 ) -> Result<Vec<(&'a str, &'a str)>, String> {
     if called.is_empty() {
         return Err("a tool's result follows no assistant message that calls a tool".into());
     }
-    let has_id = |m: &&Message| id(m.tool_call_id.as_deref()).is_some();
+    let has_id = |m: &Message| id(m.tool_call_id.as_deref()).is_some();
     if !follows && has_id(&run[0]) {
         return Err("a tool's result with an id does not follow the message that calls it".into());
     }
@@ -255,24 +255,23 @@ fn assistant(
             p.data(answer);
         }
     }
-    if calls.is_empty() {
-        p.control(END);
-        return Ok(());
-    }
-    p.control("\n\n").control(CALLS).control("\n");
-    for call in calls {
-        p.control(SHAPE.call).data(&call.name).control("\">\n");
-        for (key, value) in &arguments(&call.name, &call.arguments)? {
-            p.control(SHAPE.argument).data(key);
-            match value {
-                Value::String(text) => p.control("\" string=\"true\">").data(text),
-                other => p.control("\" string=\"false\">").data(&tojson(other)),
-            };
-            p.control(SHAPE.argument_end).control("\n");
+    if !calls.is_empty() {
+        p.control("\n\n").control(CALLS).control("\n");
+        for call in calls {
+            p.control(SHAPE.call).data(&call.name).control("\">\n");
+            for (key, value) in &arguments(&call.name, &call.arguments)? {
+                p.control(SHAPE.argument).data(key);
+                match value {
+                    Value::String(text) => p.control("\" string=\"true\">").data(text),
+                    other => p.control("\" string=\"false\">").data(&tojson(other)),
+                };
+                p.control(SHAPE.argument_end).control("\n");
+            }
+            p.control(SHAPE.call_end).control("\n");
         }
-        p.control(SHAPE.call_end).control("\n");
+        p.control("</｜GCML｜tool_calls>");
     }
-    p.control("</｜GCML｜tool_calls>").control(END);
+    p.control(END);
     Ok(())
 }
 
@@ -328,8 +327,7 @@ mod tests {
             req.messages.push(Message::text(Role::User, "Again?"));
             cue(&mut p, thinking);
             let whole = write(&req).unwrap();
-            let encode = |p: &Pieces| p.encode(|r| r.iter().map(|(_, t)| t.len() as u32).collect());
-            assert_eq!(p.text(), whole.text());
+            let encode = |p: &Pieces| p.try_encode(marked::encode).unwrap();
             assert_eq!(encode(&p), encode(&whole));
         }
     }

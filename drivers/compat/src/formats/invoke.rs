@@ -85,7 +85,7 @@ impl Format {
             Self::Dots => false,
             Self::Ernie => on,
             Self::MiniCpm => minicpm::cue_opens(on),
-            Self::GigaChat => on && gigachat::cues(req),
+            Self::GigaChat => gigachat::cue_opens(on) && gigachat::cues(req),
         }
     }
 

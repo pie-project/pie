@@ -188,7 +188,6 @@ fn assistant(
 mod tests {
     use super::*;
     use crate::Message;
-    use inferlet::pieces::Mark;
 
     #[test]
     fn joined_turns_are_the_whole_request() {
@@ -219,8 +218,8 @@ mod tests {
             }
             results(&mut p, &[]);
             cue(&mut p, req.thinking != Thinking::Disabled);
-            let encode = |run: &[(Mark, &str)]| format!("{run:?}").bytes().map(u32::from).collect();
-            assert_eq!(p.encode(encode), write(&req).unwrap().encode(encode));
+            let encode = |p: &Pieces| p.try_encode(marked::encode).unwrap();
+            assert_eq!(encode(&p), encode(&write(&req).unwrap()));
         }
     }
 }
