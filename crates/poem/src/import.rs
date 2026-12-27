@@ -5268,12 +5268,12 @@ mod tests {
         let mut add = |name, columns, dtype, data: &[u8]| {
             writer.add(name, [1, columns], dtype, data).unwrap();
         };
-        add("split.weight", 64, Leaf::U32, &pair);
-        add("split.scales", 2, Leaf::BF16, &at[..4]);
-        add("split.biases", 2, Leaf::BF16, &at[4..]);
-        add("wide.weight", 64, Leaf::U32, &pair);
-        add("wide.scales", 2, Leaf::F32, &[0; 8]);
-        add("wide.biases", 2, Leaf::F32, &[0; 8]);
+        add("zz.split.biases", 2, Leaf::BF16, &at[4..]);
+        add("zz.split.scales", 2, Leaf::BF16, &at[..4]);
+        add("zz.split.weight", 64, Leaf::U32, &pair);
+        add("zz.wide.biases", 2, Leaf::F32, &[0; 8]);
+        add("zz.wide.scales", 2, Leaf::F32, &[0; 8]);
+        add("zz.wide.weight", 64, Leaf::U32, &pair);
         writer.finish().expect("the container closes");
         let src = ztensor::Source::open(&path).expect("it reads back");
         let param = |name: &str, dtype| crate::Param {
@@ -5300,9 +5300,9 @@ mod tests {
         let read = |name| {
             layout::as_released(&[name], Scheme::Affine, false, || planes(&src, &w, name)).unwrap()
         };
-        contract.tensors.extend(read("split.weight"));
+        contract.tensors.extend(read("zz.split.weight"));
         assert!(matches!(
-            &read("wide.weight").last().unwrap().expr,
+            &read("zz.wide.weight").last().unwrap().expr,
             Expr::Cast { .. }
         ));
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
