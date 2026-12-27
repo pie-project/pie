@@ -5263,11 +5263,17 @@ mod tests {
             })
             .expect("the bank lands");
         use ztensor::Leaf;
-        let pair = [&bytes[..], &bytes[..]].concat();
-        writer.add("zz0", [1, 64], Leaf::U32, &pair).unwrap();
-        writer.add("zz2", [1, 2], Leaf::BF16, &at[..4]).unwrap();
-        writer.add("zz3", [1, 2], Leaf::BF16, &at[4..]).unwrap();
-        writer.add("zz4", [1, 2], Leaf::F32, &[0; 8]).unwrap();
+        let inverted: Vec<_> = bytes.iter().map(|b| !b).collect();
+        let pair = [&bytes[..], &inverted].concat();
+        let mut add = |name, columns, dtype, data: &[u8]| {
+            writer.add(name, [1, columns], dtype, data).unwrap();
+        };
+        add("split.weight", 64, Leaf::U32, &pair);
+        add("split.scales", 2, Leaf::BF16, &at[..4]);
+        add("split.biases", 2, Leaf::BF16, &at[4..]);
+        add("wide.weight", 64, Leaf::U32, &pair);
+        add("wide.scales", 2, Leaf::F32, &[0; 8]);
+        add("wide.biases", 2, Leaf::F32, &[0; 8]);
         writer.finish().expect("the container closes");
         let src = ztensor::Source::open(&path).expect("it reads back");
         let param = |name: &str, dtype| crate::Param {
@@ -5290,21 +5296,15 @@ mod tests {
             param("zeroed", Dtype::Bf16),
         ];
         let mut contract = own_contract(&src, &params, 1, Platform::Metal).expect("a contract");
-        let w = Weight::sym("zz0", [1, 256], Dtype::U8g64);
-        for (s, b) in [("zz2", "zz3"), ("zz4", "zz4")] {
-            let layout = layout::Layout {
-                scheme: Scheme::Affine,
-                dtype: Dtype::Bf16,
-                planes: [(Plane::Scales, s.into()), (Plane::Biases, b.into())].into(),
-            };
-            let layouts = [("zz0".into(), layout)].into();
-            let read = layout::stating(layouts, || planes(&src, &w, "zz0")).unwrap();
-            if s == "zz4" {
-                assert!(read.iter().any(|t| t.name.ends_with(".mlx.stored")));
-            } else {
-                contract.tensors.extend(read);
-            }
-        }
+        let w = Weight::sym("split", [1, 256], Dtype::U8g64);
+        let read = |name| {
+            layout::as_released(&[name], Scheme::Affine, false, || planes(&src, &w, name)).unwrap()
+        };
+        contract.tensors.extend(read("split.weight"));
+        assert!(matches!(
+            &read("wide.weight").last().unwrap().expr,
+            Expr::Cast { .. }
+        ));
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
         let target = StorageTarget::for_backend(checkpoint::types::BackendKind::Metal, 0, 1);
         let plan = compile(&metadata, &contract, target).expect("a Metal load compiles it");
@@ -5356,13 +5356,10 @@ mod tests {
                 "{at}: {got}, {want}"
             );
         }
-        let s = floats("zz0.scales");
-        let b = floats("zz0.biases");
-        for (i, &code) in pair.iter().enumerate() {
-            let want = f32::from(code) * factor(i / 128) + factor(2 + i / 128);
-            let got = f32::from(sink.tensors["zz0"][i]) * s[i / 64] + b[i / 64];
-            assert_eq!(got.to_bits(), want.to_bits(), "{i}");
-        }
+        assert_eq!(sink.tensors["split"], pair);
+        let [s0, s1, b0, b1] = factors.map(u16::to_le_bytes);
+        assert_eq!(sink.tensors["split.scales"], [s0, s0, s1, s1].concat());
+        assert_eq!(sink.tensors["split.biases"], [b0, b0, b1, b1].concat());
     }
 
     /// Q4_K or Q8_0 columns read 128 at a time in another order (a GGUF's tiled
