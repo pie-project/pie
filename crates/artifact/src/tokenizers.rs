@@ -228,7 +228,12 @@ impl Place<'_> {
         match self {
             Place::File(path) => Tokenizer::from_spec_file(spec, path),
             Place::Shifted(path) => Tokenizer::from_spec_file(&spec.at_the_models_ids()?, path),
-            Place::Resplit(path, split) => Tokenizer::from_spec_file_resplit(spec, path, split),
+            Place::Resplit(path, older) => {
+                let json =
+                    std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                Tokenizer::from_spec(spec, Source::HfJsonResplit { json: &json, older })
+                    .with_context(|| format!("reading {}", path.display()))
+            }
             Place::VocabMerges { vocab, merges } => Tokenizer::from_spec_pair(spec, vocab, merges),
             Place::CharMap { file, key } => Tokenizer::from_spec_char_map(spec, file, key),
             Place::GgufJson { gguf, key, json } => {

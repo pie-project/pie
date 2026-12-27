@@ -274,6 +274,13 @@ fn a_candidate_is_a_relative_path_or_the_gguf_metadata() {
         Candidate::parse("shifted:tokenizer.json").unwrap(),
         Candidate::Shifted("tokenizer.json")
     );
+    assert_eq!(
+        Candidate::parse(r"resplit:tokenizer.json:(?i:\p{N})+").unwrap(),
+        Candidate::Resplit {
+            file: "tokenizer.json",
+            split: r"(?i:\p{N})+"
+        }
+    );
     for (text, why) in [
         ("gguf:tokenizer", "other than"),
         ("gguf:", "other than"),
@@ -286,33 +293,26 @@ fn a_candidate_is_a_relative_path_or_the_gguf_metadata() {
     }
 }
 
-/// A release may split as `resplit:`'s named split, which may hold `:` and
-/// `+`: read so, it holds the spec's; a third split, or the named one through
-/// a plain candidate, is refused.
 #[test]
 fn a_release_splitting_as_named_holds_the_spec_s_split() {
     let older = r"(?i:\p{N})+| ?\p{L}+|\s+";
-    let text = format!("resplit:tokenizer.json:{older}");
-    let resplit = Candidate::Resplit {
-        file: "tokenizer.json",
-        split: older,
-    };
-    assert_eq!(Candidate::parse(&text).unwrap(), resplit);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tokenizer.json");
-    let write = |split: &str| {
+    let read = |split, vocab| {
         let json = byte_level_json(Value::Null, &[split], false, MergeFormat::Tuple, false);
-        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let source = Source::HfJsonResplit {
+            json: &bytes,
+            older,
+        };
+        Tokenizer::from_spec(&spec(byte_bpe(Some(SPLIT)), vocab, &[]), source)
     };
-    let ours = spec(byte_bpe(Some(SPLIT)), 261, &[("<|special|>", 260)]);
-    write(older);
-    // Split as `older` would, `1234` is one piece, read 258.
-    let read = Tokenizer::from_spec_file_resplit(&ours, &path, older).unwrap();
-    assert_eq!(read.encode("1234"), vec![257, u32::from(b'4')]);
-    assert!(refusal(Tokenizer::from_spec_file(&ours, &path)).contains("split step"));
-    write(GPT2_SPLIT);
-    let third = refusal(Tokenizer::from_spec_file_resplit(&ours, &path, older));
-    assert!(third.contains("split step"), "{third}");
+    for split in [SPLIT, older] {
+        assert_eq!(
+            read(split, 261).unwrap().encode("1234"),
+            vec![257, u32::from(b'4')]
+        );
+    }
+    assert!(refusal(read(GPT2_SPLIT, 261)).contains("split step"));
+    assert!(refusal(read(older, 300)).contains("300-token vocabulary"));
 }
 
 /// GPT-2's own split, which leaves no gap between its matches.

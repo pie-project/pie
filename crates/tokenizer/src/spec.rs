@@ -204,6 +204,8 @@ fn continuing_prefix() -> String {
 pub enum Source<'a> {
     /// A Hugging Face `tokenizer.json`.
     HfJson(&'a [u8]),
+    /// A Hugging Face tokenizer whose one older split may be replaced by the spec's.
+    HfJsonResplit { json: &'a [u8], older: &'a str },
     /// A tiktoken rank file (`*.tiktoken`, `tiktoken.model`), and the
     /// `tokenizer_config.json` beside it when there is one: its
     /// `added_tokens_decoder` names the reserved ids and marks which are
@@ -818,8 +820,21 @@ impl Tokenizer {
     /// against the ids it states.
     fn from_source(spec: &TokenizerSpec, source: Source<'_>) -> Result<Self> {
         Ok(match source {
-            Source::HfJson(json) => {
-                let tokenizer = huggingface::from_slice(json)?;
+            Source::HfJson(json) | Source::HfJsonResplit { json, .. } => {
+                let mut tokenizer = huggingface::from_slice(json)?;
+                if let Source::HfJsonResplit { older, .. } = source
+                    && let Kind::ByteBpe {
+                        split: Some(want), ..
+                    } = &spec.kind
+                    && let Some(want) = want.one()
+                    && let Pipeline::ByteLevelRegex { splitters, .. } = &mut tokenizer.pipeline
+                    && let [splitter] = splitters.as_mut_slice()
+                    && (splitter.regex.as_str() == older
+                        || crate::loader::oniguruma::as_fancy(older) == splitter.regex.as_str())
+                {
+                    splitter.regex =
+                        fancy_regex::Regex::new(&crate::loader::oniguruma::as_fancy(want))?;
+                }
                 spec.kind.check(&tokenizer.pipeline)?;
                 tokenizer
             }
@@ -886,27 +901,6 @@ impl Tokenizer {
             Self::from_spec(spec, Source::HfJson(&bytes))
         };
         tokenizer.with_context(|| format!("reading {}", path.display()))
-    }
-
-    /// [`Tokenizer::from_spec_file`] over a `tokenizer.json` splitting as the spec states
-    /// or, in its one step, as `older` does ([`Candidate::Resplit`]): that one holds the
-    /// spec's split.
-    pub fn from_spec_file_resplit(spec: &TokenizerSpec, path: &Path, older: &str) -> Result<Self> {
-        Self::from_spec_file(spec, path).or_else(|own| {
-            let mut was = spec.clone();
-            let Kind::ByteBpe { split: Some(s), .. } = &mut was.kind else {
-                return Err(own);
-            };
-            let want = std::mem::replace(s, older.into());
-            let mut read = Self::from_spec_file(&was, path).map_err(|_| own)?;
-            let one = want.one().context("the spec's split is no one regex")?;
-            let Pipeline::ByteLevelRegex { splitters, .. } = &mut read.pipeline else {
-                bail!("{path:?} holds no byte-level split");
-            };
-            ensure!(splitters.len() == 1, "{path:?} splits in many steps");
-            splitters[0].regex = fancy_regex::Regex::new(&crate::loader::oniguruma::as_fancy(one))?;
-            Ok(read)
-        })
     }
 
     /// [`Tokenizer::from_spec`] over the character map under `key` of the
