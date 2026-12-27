@@ -71,6 +71,15 @@ fn value<'a>(text: &'a str, shape: &Shape) -> Option<(&'a str, &'a str)> {
 /// schema says it is: a string where the schema says string, else JSON where
 /// it reads as JSON.
 pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
+    typed_as(name, arguments, tools, false)
+}
+
+/// As [`typed`], also reading the Python literals the schema allows.
+pub fn typed_python(name: &str, arguments: &str, tools: &[String]) -> String {
+    typed_as(name, arguments, tools, true)
+}
+
+fn typed_as(name: &str, arguments: &str, tools: &[String], python: bool) -> String {
     let Ok(Value::Object(mut arguments)) = serde_json::from_str(arguments) else {
         return arguments.to_string();
     };
@@ -83,39 +92,55 @@ pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
         })
         .unwrap_or_default();
     for (key, value) in &mut arguments {
-        if let Value::String(text) = value
-            && !is_string(text, &schema["properties"][key])
+        let schema = &schema["properties"][key];
+        let Some(text) = value.as_str() else {
+            continue;
+        };
+        if schema["const"] == text
+            || schema["enum"]
+                .as_array()
+                .is_some_and(|of| of.iter().any(|one| one == text))
+        {
+            continue;
+        }
+        if (!admits(schema, "string", false) || text == "null" && admits(schema, "null", false))
             && let Ok(json) = serde_json::from_str(text)
         {
             *value = json;
+        }
+        if python {
+            let (kind, read) = match value.as_str() {
+                Some("True") => ("boolean", Value::Bool(true)),
+                Some("False") => ("boolean", Value::Bool(false)),
+                Some("None") => ("null", Value::Null),
+                _ => continue,
+            };
+            if admits(schema, kind, true) && (kind == "null" || !admits(schema, "string", true)) {
+                *value = read;
+            }
         }
     }
     Value::Object(arguments).to_string()
 }
 
-/// Whether a schema allows a value of `kind`, by its type, its types, or any
-/// of its alternatives.
-fn admits(schema: &Value, kind: &str) -> bool {
-    match &schema["type"] {
+/// For Python literals, alternatives and OpenAPI nullable also count when
+/// a type is stated; the plain JSON interpretation uses the stated type first.
+fn admits(schema: &Value, kind: &str, python: bool) -> bool {
+    let declared = match &schema["type"] {
         Value::String(one) => one == kind,
         Value::Array(several) => several.iter().any(|one| one == kind),
-        _ => ["anyOf", "oneOf"]
+        _ => false,
+    };
+    if !python && (schema["type"].is_string() || schema["type"].is_array()) {
+        return declared;
+    }
+    declared
+        || (python && kind == "null" && schema["nullable"] == true)
+        || ["anyOf", "oneOf"]
             .iter()
             .filter_map(|of| schema[of].as_array())
             .flatten()
-            .any(|one| admits(one, kind)),
-    }
-}
-
-/// Whether `text` is a string to its schema: one of the strings it lists, or
-/// any where it allows strings and `text` is not the `null` of one that
-/// allows that too.
-fn is_string(text: &str, schema: &Value) -> bool {
-    schema["const"] == text
-        || schema["enum"]
-            .as_array()
-            .is_some_and(|of| of.iter().any(|one| one == text))
-        || (admits(schema, "string") && !(text == "null" && admits(schema, "null")))
+            .any(|one| admits(one, kind, python))
 }
 
 /// A past call's arguments, in order.

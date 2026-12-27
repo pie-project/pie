@@ -6,7 +6,6 @@ use crate::{ToolCall, call_id};
 pub use inferlet::demux::Text;
 use inferlet::demux::{self, Protocol};
 
-use crate::formats::chatml::python_literals;
 use crate::formats::qwen4::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, parse_call};
 
 pub use crate::turn::Event;
@@ -81,11 +80,13 @@ impl Demux {
                 demux::Event::ReasoningEnd => Event::ReasoningEnd,
                 demux::Event::Text(s) => Event::Text(s),
                 demux::Event::ToolCall { name, arguments } => {
-                    let arguments = crate::tools::xml::typed(&name, &arguments, &self.schemas);
                     let call = ToolCall {
                         id: call_id(&self.short_id, self.choice, self.tool_calls.len()),
-                        arguments: python_literals(&self.schemas, &name, &arguments)
-                            .unwrap_or(arguments),
+                        arguments: crate::tools::xml::typed_python(
+                            &name,
+                            &arguments,
+                            &self.schemas,
+                        ),
                         name,
                     };
                     self.tool_calls.push(call.clone());

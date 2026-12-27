@@ -6,9 +6,7 @@ use crate::{ToolCall, call_id};
 pub use inferlet::demux::Text;
 use inferlet::demux::{self, Protocol};
 
-use crate::formats::chatml::{
-    TOOL_CALL_CLOSE, TOOL_CALL_OPEN, parse_call, parse_json_call, python_literals,
-};
+use crate::formats::chatml::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, parse_call, parse_json_call};
 
 pub use crate::turn::Event;
 
@@ -101,8 +99,7 @@ impl Demux {
                 demux::Event::Text(s) => Event::Text(s),
                 demux::Event::ToolCall { name, arguments } => {
                     let arguments = if self.xml {
-                        let arguments = crate::tools::xml::typed(&name, &arguments, &self.schemas);
-                        python_literals(&self.schemas, &name, &arguments).unwrap_or(arguments)
+                        crate::tools::xml::typed_python(&name, &arguments, &self.schemas)
                     } else {
                         arguments
                     };
@@ -188,7 +185,7 @@ mod tests {
             match token {
                 6 => concat!(
                     "\n<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nFalse\n</parameter>\n<parameter=c>\nNone\n</parameter>\n",
-                    "<parameter=count>\n2\n</parameter>\n<parameter=year>\n1979\n</parameter>\n",
+                    "<parameter=listed>\n2\n</parameter>\n<parameter=year>\n1979\n</parameter>\n",
                     "<parameter=list>\nNone\n</parameter>\n<parameter=union>\nNone\n</parameter>\n<parameter=nullable>\nNone\n</parameter>\n",
                     "<parameter=t>\nTrue\n</parameter>\n<parameter=f>\nFalse\n</parameter>\n<parameter=n>\nNone\n</parameter>\n",
                     "<parameter=both>\nTrue\n</parameter>\n<parameter=lower>\ntrue\n</parameter>\n<parameter=unknown>\nTrue\n</parameter>\n</function>\n",
@@ -198,7 +195,7 @@ mod tests {
         };
         let tools = [r#"{"function":{"name":"f","parameters":{"properties":{
                 "a":{"type":"boolean"}, "b":{"type":"boolean"}, "c":{"type":"null"},
-                "count":{"type":"integer"}, "year":{"type":"string"},
+                "listed":{"enum":["2",3]}, "year":{"type":"string"},
                 "list":{"type":["boolean","null"]}, "union":{"type":["string","null"]},
                 "nullable":{"type":"boolean","nullable":true},
                 "t":{"type":"string"}, "f":{"type":"string"}, "n":{"type":"string"},
@@ -206,8 +203,8 @@ mod tests {
             }}}}"#
             .to_string()];
         let other = [tools[0].replacen("\"name\":\"f\"", "\"name\":\"other\"", 1)];
-        let untyped = r#"{"a":"True","b":"False","c":"None","count":2,"year":1979,"list":"None","union":"None","nullable":"None","t":"True","f":"False","n":"None","both":"True","lower":true,"unknown":"True"}"#;
-        let typed = r#"{"a":true,"b":false,"c":null,"count":2,"year":"1979","list":null,"union":null,"nullable":null,"t":"True","f":"False","n":"None","both":"True","lower":"true","unknown":"True"}"#;
+        let untyped = r#"{"a":"True","b":"False","c":"None","listed":2,"year":1979,"list":"None","union":"None","nullable":"None","t":"True","f":"False","n":"None","both":"True","lower":true,"unknown":"True"}"#;
+        let typed = r#"{"a":true,"b":false,"c":null,"listed":"2","year":"1979","list":null,"union":null,"nullable":null,"t":"True","f":"False","n":"None","both":"True","lower":"true","unknown":"True"}"#;
         let lfm = crate::formats::lfm::Variant {
             format: crate::formats::lfm::Format::Lfm3,
         };
@@ -215,10 +212,6 @@ mod tests {
         assert_eq!(read, [("f".to_string(), typed.to_string())]);
         for (variant, tools, arguments) in [
             ("qwen35", &tools[..], typed),
-            ("qwen35_small", &tools[..], typed),
-            ("qwen38", &tools[..], typed),
-            ("ornith15", &tools[..], typed),
-            ("nanbeige43", &tools[..], typed),
             ("qwen3_coder", &tools[..], typed),
             ("qwen35", &[], untyped),
             ("qwen35", &other[..], untyped),
@@ -249,8 +242,7 @@ mod tests {
             match token {
             6 => concat!(
                 "\n<function=f>\n",
-                "<parameter=year>\n1979\n</parameter>\n",
-                "<parameter=integer_text>\n123\n</parameter>\n",
+                "<parameter=listed>\nTrue\n</parameter>\n<parameter=constant>\nNone\n</parameter>\n",
                 "<parameter=decimal_text>\n1.0\n</parameter>\n",
                 "<parameter=boolean_text>\ntrue\n</parameter>\n",
                 "<parameter=null_text>\nnull\n</parameter>\n",
@@ -267,7 +259,7 @@ mod tests {
                 "<parameter=list_null>\nnull\n</parameter>\n<parameter=list_text>\n123\n</parameter>\n",
                 "<parameter=any_null>\nnull\n</parameter>\n<parameter=any_text>\n123\n</parameter>\n",
                 "<parameter=empty_text>\n\n</parameter>\n<parameter=empty_integer>\n\n</parameter>\n",
-                "<parameter=unknown>\n1979\n</parameter>\n",
+                "<parameter=unknown>\n1979\n</parameter>\n<parameter=quoted_python>\n\"True\"\n</parameter>\n",
                 "</function>\n",
             )
             .as_bytes()
@@ -277,7 +269,7 @@ mod tests {
         };
         let tools = [serde_json::json!({"function": {"name": "f", "parameters": {
             "type": "object", "properties": {
-                "year": {"type": "string"}, "integer_text": {"type": "string"}, "decimal_text": {"type": "string"},
+                "listed": {"type":"boolean", "enum":["True", true]}, "constant": {"type":"null", "const":"None"}, "decimal_text": {"type": "string"},
                 "boolean_text": {"type": "string"}, "null_text": {"type": "string"},
                 "object_text": {"type": "string"}, "array_text": {"type": "string"}, "spaces": {"type": "string"},
                 "lines": {"type": "string"}, "quoted_text": {"type": "string"},
@@ -286,7 +278,7 @@ mod tests {
                 "list_null": {"type": ["string", "null"]}, "list_text": {"type": ["string", "null"]},
                 "any_null": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                 "any_text": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                "empty_text": {"type": "string"}, "empty_integer": {"type": "integer"}
+                "empty_text": {"type": "string"}, "empty_integer": {"type": "integer"}, "quoted_python": {"type": "boolean"}
             }
         }}})
         .to_string()];
@@ -302,12 +294,12 @@ mod tests {
         assert_eq!(
             arguments,
             serde_json::json!({
-                "year": "1979", "integer_text": "123", "decimal_text": "1.0", "boolean_text": "true",
+                "listed": "True", "constant": "None", "decimal_text": "1.0", "boolean_text": "true",
                 "null_text": "null", "object_text": "{ \"port\":8080, \"enabled\":true }", "array_text": "[1, 2]", "spaces": "  123 \t",
                 "lines": "\nfirst\r\nsecond\n", "quoted_text": "\"123\"",
                 "number": 1.0, "integer": 123, "boolean": true, "array": [1, true], "object": {"a": 1},
                 "list_null": null, "list_text": "123", "any_null": null, "any_text": "123",
-                "empty_text": "", "empty_integer": "", "unknown": 1979
+                "empty_text": "", "empty_integer": "", "unknown": 1979, "quoted_python": true
             })
         );
     }

@@ -904,49 +904,6 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
     Some((name, Value::Object(arguments).to_string()))
 }
 
-/// Read Python literals allowed by the schema, preserving strings except nullable `None`.
-pub fn python_literals(tools: &[String], name: &str, arguments: &str) -> Option<String> {
-    let tool = tools.iter().find_map(|tool| {
-        let tool: Value = serde_json::from_str(tool).ok()?;
-        let tool = tool.get("function").cloned().unwrap_or(tool);
-        (tool["name"] == name).then_some(tool)
-    })?;
-    let properties = tool["parameters"]["properties"].as_object()?;
-    let mut arguments: Value = serde_json::from_str(arguments).ok()?;
-    for (key, value) in arguments.as_object_mut()? {
-        let (kind, read) = match value.as_str() {
-            Some("True") => ("boolean", Value::Bool(true)),
-            Some("False") => ("boolean", Value::Bool(false)),
-            Some("None") => ("null", Value::Null),
-            _ => continue,
-        };
-        if properties
-            .get(key)
-            .is_some_and(|of| allows(of, kind) && (kind == "null" || !allows(of, "string")))
-        {
-            *value = read;
-        }
-    }
-    Some(arguments.to_string())
-}
-
-/// Whether `schema` names `kind` among its types: its `type`, one or a list,
-/// or a branch of its `anyOf` or `oneOf`; OpenAPI's `nullable` names null.
-fn allows(schema: &Value, kind: &str) -> bool {
-    let branches = |key: &str| {
-        schema[key]
-            .as_array()
-            .is_some_and(|of| of.iter().any(|branch| allows(branch, kind)))
-    };
-    schema["type"] == kind
-        || schema["type"]
-            .as_array()
-            .is_some_and(|kinds| kinds.iter().any(|named| named == kind))
-        || branches("anyOf")
-        || branches("oneOf")
-        || (kind == "null" && schema["nullable"] == true)
-}
-
 /// JSON as the reference template writes it: Jinja's `tojson`, which is
 /// Python's `json.dumps` with `", "` and `": "` between items, keys in the
 /// order they came, and non-ASCII text as it is.

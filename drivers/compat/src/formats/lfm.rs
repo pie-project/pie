@@ -4,6 +4,7 @@
 //! ([`Format`], a route's `args`).
 
 pub use crate::tools::pythonic;
+pub use crate::tools::xml::typed;
 
 use crate::args::Args;
 use crate::{ChatRequest, Message, Role, Thinking};
@@ -273,9 +274,7 @@ impl Variant {
         }
         let call = parse_call(span);
         call.map(|(name, arguments)| {
-            let arguments = typed(&name, &arguments, tools);
-            let arguments = crate::formats::chatml::python_literals(tools, &name, &arguments)
-                .unwrap_or(arguments);
+            let arguments = crate::tools::xml::typed_python(&name, &arguments, tools);
             (name, arguments)
         })
         .into_iter()
@@ -383,50 +382,6 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
     }
     let name = name.trim();
     (!name.is_empty()).then(|| (name.to_string(), Value::Object(arguments).to_string()))
-}
-
-/// The arguments of a call to `name`, each text read as what its tool's
-/// schema says it is: a string where the schema says string, else JSON where
-/// it reads as JSON.
-pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
-    let Ok(Value::Object(mut arguments)) = serde_json::from_str(arguments) else {
-        return arguments.to_string();
-    };
-    let schema = tools.iter().find_map(|tool| {
-        let tool: Value = serde_json::from_str(tool).ok()?;
-        let function = tool.get("function").unwrap_or(&tool);
-        (function["name"] == name).then(|| function["parameters"]["properties"].clone())
-    });
-    for (key, value) in &mut arguments {
-        let schema = schema.as_ref().map_or(&Value::Null, |of| &of[key]);
-        if let Some(text) = value.as_str()
-            && !is_string(text, schema)
-            && let Ok(read) = serde_json::from_str(text)
-        {
-            *value = read;
-        }
-    }
-    Value::Object(arguments).to_string()
-}
-
-/// Whether a schema allows a value of `kind`, by its type, its types, or any
-/// of its alternatives.
-fn admits(schema: &Value, kind: &str) -> bool {
-    match &schema["type"] {
-        Value::String(one) => one == kind,
-        Value::Array(several) => several.iter().any(|one| one == kind),
-        _ => ["anyOf", "oneOf"]
-            .iter()
-            .filter_map(|of| schema[of].as_array())
-            .flatten()
-            .any(|one| admits(one, kind)),
-    }
-}
-
-/// Whether `text` is a string to its schema: one that allows strings, and
-/// not the `null` of one that allows that too.
-fn is_string(text: &str, schema: &Value) -> bool {
-    admits(schema, "string") && !(text == "null" && admits(schema, "null"))
 }
 
 /// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
