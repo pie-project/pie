@@ -1,8 +1,7 @@
 //! GigaChat 4's template: turns `{role}<|role_sep|>\n…<|message_sep|>\n\n`
-//! after a `<s>`, separators the release's tokenizer spells as text; a
-//! system text of the release's own where a request has none; the tools as
-//! TypeScript in a turn of their own; each past assistant turn with a
-//! thinking block; and a turn's results in the order of its calls.
+//! after a `<s>`; a system text of the release's own where a request has
+//! none; the tools as TypeScript in a turn of their own; each past assistant
+//! turn with a thinking block; and a turn's results in the order of its calls.
 
 use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::pieces::Pieces;
@@ -22,7 +21,8 @@ pub const SHAPE: Shape = Shape {
 
 pub const BOS: &str = "<s>";
 const ROLE_END: &str = "<|role_sep|>\n";
-const END: &str = "<|message_sep|>\n\n";
+/// The separator after a generated turn, in place of the stop token.
+pub const END: &str = "<|message_sep|>\n\n";
 const DEFAULT_SYSTEM: &str = "Ты — GigaChat 4. Соответствуешь законодательству Российской Федерации. Ограничение знаний: ноябрь, 2026 год.";
 
 /// Whether the template writes a cue: it writes none past an assistant's
@@ -32,76 +32,104 @@ pub fn cues(req: &ChatRequest) -> bool {
     rest.last().is_some_and(|m| m.role != Role::Assistant)
 }
 
-pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
-    let off = req.thinking == Thinking::Disabled;
-    let mut p = Pieces::new();
-    let (system, rest) = super::split_system(req);
+pub fn open(p: &mut Pieces, system: Option<&str>, tools: &[String]) -> Result<(), String> {
     p.control(BOS).control("system").control(ROLE_END);
     match system {
         Some(system) => p.data(system),
         None => p.control(DEFAULT_SYSTEM),
     };
     p.control(END);
-    if !req.tools.is_empty() {
+    if !tools.is_empty() {
         p.control("function descriptions")
             .control(ROLE_END)
-            .data(&declared(&req.tools)?)
+            .data(&declared(tools)?)
             .control("\n\n")
             .control(END);
     }
+    Ok(())
+}
+
+pub fn system(p: &mut Pieces, text: &str) {
+    p.control("system")
+        .control(ROLE_END)
+        .data(text)
+        .control(END);
+}
+
+pub fn user(p: &mut Pieces, text: &str) {
+    p.control("user").control(ROLE_END).data(text).control(END);
+}
+
+pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
+    let thinking = req.thinking != Thinking::Disabled;
+    let mut p = Pieces::new();
+    let (leading, rest) = super::split_system(req);
+    open(&mut p, leading, &req.tools)?;
     // The calls of the assistant turn last written with any.
     let mut called: &[crate::ToolCall] = &[];
     let mut at = 0;
     while let Some(m) = rest.get(at) {
         match m.role {
-            Role::System | Role::User => {
-                p.control(if m.role == Role::User {
-                    "user"
-                } else {
-                    "system"
-                })
-                .control(ROLE_END)
-                .data(&m.content);
-            }
+            Role::System => system(&mut p, &m.content),
+            Role::User => user(&mut p, &m.content),
             Role::Assistant => {
                 if !m.tool_calls.is_empty() {
                     ids(&m.tool_calls, rest.get(at + 1))?;
                     called = &m.tool_calls;
                 }
-                assistant(&mut p, m, off)?;
+                assistant(
+                    &mut p,
+                    &m.reasoning,
+                    &m.content,
+                    &m.tool_calls,
+                    thinking,
+                    true,
+                )?;
             }
             Role::Tool => {
                 let run = rest[at..].iter().take_while(|m| m.role == Role::Tool);
                 let run: Vec<&Message> = run.collect();
                 let follows = at > 0 && !rest[at - 1].tool_calls.is_empty();
-                p.control("function result").control(ROLE_END);
-                for (nth, (call, m)) in results(called, &run, follows)?.into_iter().enumerate() {
-                    p.control(if nth > 0 { "\n" } else { "" })
-                        .control("<function_response name=\"")
-                        .data(call)
-                        .control("\">")
-                        .data(&m.content)
-                        .control("</function_response>");
-                }
+                results(&mut p, &named_results(called, &run, follows)?);
                 at += run.len() - 1;
             }
         }
-        p.control(END);
         at += 1;
     }
     if cues(req) {
-        speak(&mut p);
-        if off {
-            p.control("</think>\n\n");
-        }
+        cue(&mut p, thinking);
     } else {
         p.close();
     }
     Ok(p)
 }
 
-/// Opens an assistant turn's thinking block. That is the one special token a
-/// turn has, so what stands ahead of it encodes apart from what follows.
+pub fn cue_opens(thinking: bool) -> bool {
+    thinking
+}
+
+pub fn cue(p: &mut Pieces, thinking: bool) {
+    speak(p);
+    if !cue_opens(thinking) {
+        p.control("</think>\n\n");
+    }
+}
+
+pub fn results(p: &mut Pieces, results: &[(&str, &str)]) {
+    p.control("function result").control(ROLE_END);
+    for (nth, (call, text)) in results.iter().enumerate() {
+        p.control(if nth > 0 { "\n" } else { "" })
+            .control("<function_response name=\"")
+            .data(call)
+            .control("\">")
+            .data(text)
+            .control("</function_response>");
+    }
+    p.control(END);
+}
+
+/// Opens an assistant turn's thinking block after the role separator,
+/// where the prompt can have a checkpoint.
 fn speak(p: &mut Pieces) {
     p.control("assistant").control(ROLE_END).close();
     p.control("<think>");
@@ -155,11 +183,11 @@ fn ids(calls: &[crate::ToolCall], next: Option<&Message>) -> Result<(), String> 
 /// calls' order: by id where the results have ids, and else as they stand (a
 /// call the client gave no id has one the request made up).
 /// `follows` is whether the message ahead of them made the calls.
-fn results<'a>(
+fn named_results<'a>(
     called: &'a [crate::ToolCall],
     run: &[&'a Message],
     follows: bool,
-) -> Result<Vec<(&'a str, &'a Message)>, String> {
+) -> Result<Vec<(&'a str, &'a str)>, String> {
     if called.is_empty() {
         return Err("a tool's result follows no assistant message that calls a tool".into());
     }
@@ -186,27 +214,50 @@ fn results<'a>(
             } else {
                 at
             };
-            Ok((call.name.as_str(), *result))
+            Ok((call.name.as_str(), result.content.as_str()))
         })
         .collect()
 }
 
-/// An assistant turn up to its separator: its thinking, text and calls, a
-/// blank line between.
-fn assistant(p: &mut Pieces, m: &Message, off: bool) -> Result<(), String> {
+/// The release keeps past thoughts, so `current` has no effect.
+pub fn assistant_parts(
+    p: &mut Pieces,
+    thought: &str,
+    answer: &str,
+    calls: &[crate::ToolCall],
+    _current: bool,
+    thinking: bool,
+) -> Result<(), String> {
+    assistant(p, thought, answer, calls, thinking, false)
+}
+
+fn assistant(
+    p: &mut Pieces,
+    thought: &str,
+    answer: &str,
+    calls: &[crate::ToolCall],
+    thinking: bool,
+    inline: bool,
+) -> Result<(), String> {
     speak(p);
-    if !off {
-        p.data(&m.reasoning);
+    if thinking {
+        p.data(thought);
     }
     p.control("</think>");
-    if !m.content.is_empty() {
-        p.control("\n\n").answer(&m.content, "<think>", "</think>");
+    if !answer.is_empty() {
+        p.control("\n\n");
+        if inline {
+            p.answer(answer, "<think>", "</think>");
+        } else {
+            p.data(answer);
+        }
     }
-    if m.tool_calls.is_empty() {
+    if calls.is_empty() {
+        p.control(END);
         return Ok(());
     }
     p.control("\n\n").control(CALLS).control("\n");
-    for call in &m.tool_calls {
+    for call in calls {
         p.control(SHAPE.call).data(&call.name).control("\">\n");
         for (key, value) in &arguments(&call.name, &call.arguments)? {
             p.control(SHAPE.argument).data(key);
@@ -218,7 +269,7 @@ fn assistant(p: &mut Pieces, m: &Message, off: bool) -> Result<(), String> {
         }
         p.control(SHAPE.call_end).control("\n");
     }
-    p.control("</｜GCML｜tool_calls>");
+    p.control("</｜GCML｜tool_calls>").control(END);
     Ok(())
 }
 
@@ -231,4 +282,51 @@ call ::= "<｜GCML｜invoke name=\"" tool "\">\n" argument* "</｜GCML｜invoke>
 argument ::= "<｜GCML｜parameter name=\"" key "\" string=\"" ("true\">" text | "false\">" json) "</｜GCML｜parameter>\n"
 tool ::= {names}"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ToolCall;
+
+    #[test]
+    fn turns_match_a_request() {
+        let call = ToolCall {
+            id: String::new(),
+            name: "one".into(),
+            arguments: "{}".into(),
+        };
+        for (thinking, with_tools) in [(true, false), (true, true), (false, true)] {
+            let mut a = Message::text(Role::Assistant, "A reply.");
+            a.reasoning = "Think first.".into();
+            let mut req = ChatRequest::new(vec![Message::text(Role::User, "Hello, world!")]);
+            if with_tools {
+                req.tools.push(r#"{"name":"one"}"#.into());
+                a.tool_calls = vec![call.clone(), call.clone()];
+            }
+            if !thinking {
+                req.thinking = Thinking::Disabled;
+            }
+            let mut p = Pieces::new();
+            open(&mut p, None, &req.tools).unwrap();
+            user(&mut p, "Hello, world!");
+            let calls = &a.tool_calls;
+            assistant_parts(&mut p, "Think first.", "A reply.", calls, false, thinking).unwrap();
+            req.messages.push(a);
+            if with_tools {
+                results(&mut p, &[("one", "first"), ("one", "second")]);
+                req.messages.extend([
+                    Message::text(Role::Tool, "first"),
+                    Message::text(Role::Tool, "second"),
+                ]);
+            }
+            user(&mut p, "Again?");
+            req.messages.push(Message::text(Role::User, "Again?"));
+            cue(&mut p, thinking);
+            let whole = write(&req).unwrap();
+            let encode = |p: &Pieces| p.encode(|r| r.iter().map(|(_, t)| t.len() as u32).collect());
+            assert_eq!(p.text(), whole.text());
+            assert_eq!(encode(&p), encode(&whole));
+        }
+    }
 }
