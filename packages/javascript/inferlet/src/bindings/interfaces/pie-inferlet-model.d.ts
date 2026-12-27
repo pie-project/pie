@@ -136,10 +136,9 @@ export function framesInFlight(): number;
  */
 export function rsStateSize(): bigint;
 /**
- * Whether a pass of tokens can be taken back: the rows it wrote and did
- * not fold, written over, leave no trace. False where a recurrent state
- * (a short convolution's) takes in every row written: verify no guesses
- * there. Says nothing of lanes that carry audio or image frames.
+ * A pass's unfolded token rows leave no trace once written over.
+ * False where a recurrent state takes in every row written or the engine
+ * does not report that state. Says nothing of audio or image lanes.
  */
 export function takesRowsBack(): boolean;
 export type Dtype = import('./pie-inferlet-types.js').Dtype;

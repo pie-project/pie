@@ -238,12 +238,18 @@ impl pie::inferlet::model::Host for ProcessCtx {
     }
 
     async fn takes_rows_back(&mut self) -> Result<bool> {
-        let buffers = |stores: &crate::store::registry::Stores| {
-            let pool = stores.shared.as_ref();
-            pool.is_some_and(|pool| pool.lock().unwrap().takes_rows_back())
-        };
-        Ok(!model::model().rs_caps().has_state()
-            || crate::store::registry::all_for_model(0).iter().all(buffers))
+        let model = model::model();
+        Ok(if model.rs_caps().has_state() {
+            crate::store::registry::all_for_model(0)
+                .iter()
+                .all(|stores| !stores.rs.lock().unwrap().folds_as_run())
+        } else {
+            !model
+                .classes()
+                .classes
+                .iter()
+                .any(|class| class.reads_state)
+        })
     }
 }
 
