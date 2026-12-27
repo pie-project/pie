@@ -270,7 +270,8 @@ impl Variant {
                         (name, result.content.as_str())
                     })
                     .collect();
-                self.results(&mut p, &results);
+                // Ordered content, including pictures, is written below.
+                self.results(&mut p, &results, "");
             }
             let empty = before || message_content(&mut p, m, spans, skipped + at);
 
@@ -300,6 +301,7 @@ impl Variant {
         turn_end(p, false, false);
     }
 
+    /// Writes the pictures before the text.
     pub fn user(&self, p: &mut Pieces, pictures: &[Span], text: &str) {
         turn_open(p, "user");
         for picture in pictures {
@@ -313,8 +315,9 @@ impl Variant {
         self.before_calls
     }
 
-    /// A calling reply ends at the first result opener. Gemma 4's words
-    /// follow the results in a separate reply with `after_results` set.
+    /// A calling reply ends at the first result opener. When results are
+    /// known, give Gemma 4's words to [`Self::results`] instead.
+    /// Join consecutive plain replies in the caller or use [`Self::write`].
     #[allow(clippy::too_many_arguments)]
     pub fn assistant_parts(
         &self,
@@ -326,26 +329,25 @@ impl Variant {
         after_results: bool,
         preserve: Option<bool>,
     ) -> Result<(), String> {
-        if !self.before_calls && !calls.is_empty() && !answer.trim().is_empty() {
-            return Err("this template writes a calling reply's words after its results".into());
-        }
         if !after_results {
             turn_open(p, "model");
         }
         thought(p, reasoning, calls, current, preserve);
-        if !calls.is_empty() {
-            p.data(answer.trim());
+        if !self.before_calls {
+            write_calls(p, calls)?;
         }
-        write_calls(p, calls)?;
-        if calls.is_empty() {
-            p.data(answer.trim());
+        p.data(answer.trim());
+        if self.before_calls {
+            write_calls(p, calls)?;
         }
         turn_end(p, !calls.is_empty(), false);
         Ok(())
     }
 
-    /// The first result's opener was written by the calling reply.
-    pub fn results(&self, p: &mut Pieces, results: &[(&str, &str)]) {
+    /// Pass all results of one reply in one call, with its first opener
+    /// already written. Gemma 4's deferred words follow; Bolt passes empty words.
+    /// The model's turn stays open for its next reply.
+    pub fn results(&self, p: &mut Pieces, results: &[(&str, &str)], words: &str) {
         for (i, &(name, value)) in results.iter().enumerate() {
             if i != 0 {
                 p.control(RESPONSE_OPEN);
@@ -357,6 +359,9 @@ impl Variant {
                 .data(value)
                 .control(QUOTE)
                 .control("}<tool_response|>");
+        }
+        if !self.before_calls {
+            p.data(words.trim());
         }
     }
 
@@ -638,38 +643,39 @@ mod tests {
                 });
                 assert_eq!(pieces.text().matches(CALL_OPEN).count(), 4);
                 assert_eq!(marks.tokens, [1]);
-                let mut req = req.clone();
-                req.messages.push(req.messages.last().unwrap().clone());
-                req.thinking = Thinking::Enabled;
-                let [system, user, reply, result, _] = req.messages.as_slice() else {
+                let [system, user, reply, result] = req.messages.as_slice() else {
                     panic!("expected the quoted-mark fixture's tool turn");
                 };
                 let results = [("lookup", result.content.as_str()); 2];
                 let (thought, calls) = (reply.reasoning.as_str(), reply.tool_calls.as_slice());
+                let mut history = req.clone();
+                history.messages.extend([result.clone(), reply.clone()]);
+                history
+                    .messages
+                    .extend([result.clone(), result.clone(), reply.clone()]);
+                history.thinking = Thinking::Enabled;
                 for format in ["gemma4", "gemma4_e", "nemotron35_bolt"] {
                     let v = variant(format);
                     let mut p = Pieces::new();
                     v.open(&mut p, Some(&system.content), &req.tools, true)
                         .unwrap();
                     v.user(&mut p, &[], &user.content);
-                    let call = |p: &mut Pieces, answer| {
-                        v.assistant_parts(p, thought, answer, calls, true, false, None)
+                    let call = |p: &mut Pieces, answer, after_results| {
+                        v.assistant_parts(p, thought, answer, calls, true, after_results, None)
                     };
-                    if v.words_before_calls() {
-                        call(&mut p, &reply.content).unwrap();
+                    let (answer, words) = if v.words_before_calls() {
+                        (reply.content.as_str(), "")
                     } else {
-                        assert!(call(&mut p, &reply.content).is_err());
-                        call(&mut p, "").unwrap();
+                        ("", reply.content.as_str())
+                    };
+                    for after_results in [false, true] {
+                        call(&mut p, answer, after_results).unwrap();
+                        v.results(&mut p, &results, words);
                     }
-                    v.results(&mut p, &results);
-                    if !v.words_before_calls() {
-                        v.assistant_parts(&mut p, "", &reply.content, &[], true, true, None)
-                            .unwrap();
-                    }
-                    v.cue(&mut p, true, true);
-                    let (whole, inside) = v.write(&req, &[]).unwrap();
+                    call(&mut p, &reply.content, true).unwrap();
+                    let (whole, inside) = v.write(&history, &[]).unwrap();
                     assert_eq!(format!("{p:?}"), format!("{whole:?}"), "{format}");
-                    assert_eq!(v.cue_opens(true, true), inside);
+                    assert!(!inside);
                     let mut literal = Pieces::new();
                     v.assistant_parts(&mut literal, "", CHANNEL_OPEN, &[], true, false, None)
                         .unwrap();
