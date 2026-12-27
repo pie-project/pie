@@ -24,6 +24,7 @@ use backend_cuda::{Boot, Lane, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::Trace;
 
 const PAGE: u32 = 16;
@@ -248,10 +249,7 @@ fn deviations(got: &[Vec<f32>], want: &[Vec<f32>]) -> Vec<(f32, f32)> {
                 .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
                     (lo.min(v), hi.max(v))
                 });
-            let deviation = got
-                .iter()
-                .zip(want)
-                .fold(0f32, |most, (g, w)| most.max((g - w).abs()));
+            let deviation = testing::worst(got, want);
             (deviation, hi - lo)
         })
         .collect()

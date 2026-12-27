@@ -618,7 +618,7 @@ def _make_frames() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.frames")
     m.ImageFormat = Enum("ImageFormat", "PNG JPEG WEBP RAW_RGB8 Y4M MP4_H264")
     m.AudioFormat = Enum("AudioFormat", "WAV RAW_F32")
-    m.Filter = Enum("Filter", "BOX BILINEAR HAMMING BICUBIC LANCZOS BILINEAR_NO_ANTIALIAS")
+    m.Filter = Enum("Filter", "BOX BILINEAR HAMMING BICUBIC LANCZOS BILINEAR_NO_ANTIALIAS BICUBIC_NO_ANTIALIAS")
     for name in ("FrameBounds", "Encodes", "Encodes_Any", "Encodes_Within", "Encodes_Nothing"):
         setattr(m, name, type(name, (), {}))
     m.Frames = type("Frames", (), {})

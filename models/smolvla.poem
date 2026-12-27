@@ -311,10 +311,14 @@ def smolvla(c, layers = None):
         # and its config names its backbone (`vlm_model_name`) and states no
         # length.
         #
+        # The prefix reads itself both ways, so one fire holds it: the
+        # `cameras` pictures the base release reads, the task and the state.
+        #
         # `policy` is what a guest runs it by (`examples/robot-actions`): an
         # action reads those before it.
         meta = {
             "context": 4096,
+            "fire_rows": c.cameras * (c.vision.image_size // (c.vision.patch * c.vision.merge)) * (c.vision.image_size // (c.vision.patch * c.vision.merge)) + c.task_tokens + 1,
             "policy": {
                 "chunk": c.chunk_size,
                 "steps": c.steps,
@@ -344,6 +348,7 @@ SIZES = {
         state_dim = 32,
         chunk_size = 50,
         task_tokens = 48,
+        cameras = 3,
         steps = 10,
         min_period = 0.004,
         max_period = 4.0,

@@ -204,17 +204,23 @@ fn the_dense_matmuls_answer_the_reference() {
             },
         );
     }
-    // The f32 lane form.
+    // The lane form, of an f32 activation or landing.
     let (m, n, k) = (3usize, 20usize, 33usize);
     let xv = noise(3, m * k);
-    let x = gpu.up_f32(&xv);
-    let xt = t(x, m, k, Dtype::F32);
-    for (wd, yd) in [
-        (Dtype::Bf16, Dtype::F32),
-        (Dtype::F32, Dtype::F32),
-        (Dtype::Bf16, Dtype::Bf16),
-        (Dtype::F32, Dtype::Bf16),
+    let (wide, (narrow, narrowed)) = (gpu.up_f32(&xv), gpu.up(&xv));
+    for (xd, wd, yd) in [
+        (Dtype::F32, Dtype::Bf16, Dtype::F32),
+        (Dtype::F32, Dtype::F32, Dtype::F32),
+        (Dtype::Bf16, Dtype::Bf16, Dtype::F32),
+        (Dtype::Bf16, Dtype::F32, Dtype::F32),
+        (Dtype::F32, Dtype::Bf16, Dtype::Bf16),
+        (Dtype::F32, Dtype::F32, Dtype::Bf16),
     ] {
+        let (x, xv) = match xd {
+            Dtype::F32 => (wide, &xv),
+            _ => (narrow, &narrowed),
+        };
+        let xt = t(x, m, k, xd);
         // The bf16 lane outputs are SPIR-V's.
         if yd == Dtype::Bf16 && !crate::backend::SPIRV {
             continue;
@@ -226,11 +232,11 @@ fn the_dense_matmuls_answer_the_reference() {
             (gpu.up_f32(&wv), wv.clone())
         };
         let wt = t(w, n, k, wd);
-        let want = reference(&xv, &held, (m, n, k), |v| v);
+        let want = reference(xv, &held, (m, n, k), |v| v);
         let f32_out = yd == Dtype::F32;
         landed(
             &mut gpu,
-            &format!("gemm lane {wd:?} weight into {yd:?}"),
+            &format!("gemm lane {xd:?} by a {wd:?} weight into {yd:?}"),
             &|g| vec![(g.zeros(2 * m * n), m * n, f32_out)],
             std::slice::from_ref(&want),
             &|g, o| {

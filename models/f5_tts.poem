@@ -4,12 +4,12 @@
 # flow-matching transformer (`transformer_blocks.*`) with 1D RoPE and
 # bidirectional self-attention predicting mel velocity, and its Vocos mel
 # vocoder (`models/lib/vocos.poem`), each its own reading.
-# The text embedder and the DiT compute in f16 (`COMPUTE`, the program's
-# `compute`), as the release's `load_checkpoint` casts the whole CFM to fp16
-# on CUDA (`f5_tts/infer/utils_infer.py`). Its weights and biases state no
-# dtype of their own: an import stores them at the f16 the program computes
-# in, and a deployment serves them as stored. An f16 product reads f16
-# weights only, so an artifact storing them otherwise is refused at load.
+# The text embedder and the DiT compute in f16, as the release's
+# `load_checkpoint` casts the whole CFM to fp16 on CUDA
+# (`f5_tts/infer/utils_infer.py`), or, for an engine with no f16 kernels, in
+# bf16 (`compute_dtype`). Its weights and biases state no dtype of their own:
+# an import stores them at the one the program computes in, and a deployment
+# serves them as stored.
 # The vocoder is its own reading.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add")
@@ -24,9 +24,6 @@ load("./lib/vocos.poem", "vocos")
 # each character of the text the line it is on, a space the first line, a
 # character the list does not hold the space's id. The text embedder adds 1
 # to every id, 0 its filler, so the model's ids are the list's shifted by 1.
-# The CFM computes in f16, as the release deploys it on CUDA.
-COMPUTE = dtype.f16
-
 TOKENIZER = tokenizer.char_bpe(
     vocab = 2546,
     unk_id = 0,
@@ -64,11 +61,11 @@ def time_embedding(t, dim):
     angle = t * freq * 1000.0
     return cols.ge(half).select(angle.cos(), angle.sin())
 
-def clip_mean(x, grid, part):
+def clip_mean(x, grid, part, compute):
     """Each channel's mean over its clip, on each of the clip's voxels: a
     head of uniform attention (no query nor key) a `part` of the channels."""
     parts = []
-    rem = x.cast(COMPUTE)
+    rem = x.cast(compute)
     for i in range(x.width // part):
         v, rem = ops.gather.split_cols(rem, part) if i + 1 < x.width // part else (rem, None)
         zero = v * 0.0
@@ -93,7 +90,7 @@ def convnext_v2_block(dim, ffn, kernel, eps):
         # across the channels (the norm taken as a mean over frames: the
         # ratio is the release's).
         hf = h.cast(dtype.f32)
-        gx = clip_mean(hf * hf, grid, 512).cast(dtype.f32).sqrt()
+        gx = clip_mean(hf * hf, grid, 512, h.dtype).cast(dtype.f32).sqrt()
         nx = gx / (gx.sum_row() * (1.0 / ffn) + 1e-6)
         h = (hf + (hf * nx) * s.grn_gamma + s.grn_beta).cast(h.dtype)
         return residual_add(s.pwconv2(h), x)
@@ -117,9 +114,9 @@ def text_embedder(c):
         keep, frame = ops.gather.split_cols(arm.input("spans", dtype.f32, "voxel", 2, rows = most(MAX_FRAMES)), 1)
         rows = s.embed(arm.tokens()).cast(dtype.f32)
         x = ops.conv.unpatchify(rows, tgrid, [1, 1, 1], grid) + text_positions(frame, c.text_dim)
-        x = (x * keep).cast(COMPUTE)
+        x = (x * keep).cast(c.compute)
         for blk in s.blocks:
-            x = (blk(x, grid).cast(dtype.f32) * keep).cast(COMPUTE)
+            x = (blk(x, grid).cast(dtype.f32) * keep).cast(c.compute)
         output("text_feat", x.cast(dtype.f32), grid = grid)
         return x
 
@@ -154,7 +151,7 @@ def input_embedder(c):
     def forward(s, x, grid):
         """The frames' rows: each frame's state, the reference's mel and the
         text's row side by side (`x`), projected and convolved along time."""
-        x = s.proj(x.cast(COMPUTE))
+        x = s.proj(x.cast(c.compute))
         p = mish(s.pos_conv0(x, grid))
         p = mish(s.pos_conv1(p, grid))
         return residual_add(p, x)
@@ -218,7 +215,7 @@ def dit_backbone(c):
         lanes = arm.request_of_token()
         positions = arm.positions()
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-        temb = s.time_fc2(ops.elemwise.silu(s.time_fc1(time_embedding(t, c.time_in).cast(COMPUTE))))
+        temb = s.time_fc2(ops.elemwise.silu(s.time_fc1(time_embedding(t, c.time_in).cast(c.compute))))
         for blk in s.blocks:
             x = blk(x, temb, lanes, positions, g)
         out_mod = s.norm_out(ops.elemwise.silu(temb))
@@ -234,6 +231,10 @@ def dit_backbone(c):
 # The text's `spans` and the velocity's `features` are a row a frame of it;
 # the frames sampled past the reference are those its vocoder reads.
 MAX_FRAMES = 65536
+
+# The seconds a chunk speaks at most, its reference's among them: the
+# release's `infer_process` splits a longer text.
+CHUNK_SECONDS = 30
 
 def f5_tts(c):
     """The F5-TTS model of dimensions `c`."""
@@ -257,7 +258,7 @@ def f5_tts(c):
         # frames' bf16 widened and narrowed back exactly).
         rows = ops.conv.patchify(ops.gather.concat_cols([s.in_emb(x, grid).cast(dtype.f32), t]), grid, [1, 1, 1], tgrid)
         x, t = ops.gather.split_cols(rows, c.dim)
-        x = x.cast(COMPUTE)
+        x = x.cast(c.compute)
         t = ops.gather.segment_pool(ops.gather.pack_rows(t, arm.row_permutation()), arm.lane_indptr(), "mean")
         output("velocity", s.dit(x, t, arm).cast(dtype.f32))
 
@@ -319,7 +320,7 @@ def f5_tts(c):
                 "tail_ms": 50,
             },
             "chunks": {
-                "seconds": 30.0,
+                "seconds": float(CHUNK_SECONDS),
                 "ends": ";:,.!?",
                 "wide_ends": "；：，。！？",
                 "short_bytes": 10,
@@ -331,8 +332,11 @@ def f5_tts(c):
         "sampling": {"steps": 32, "guidance": 2.0, "form": "push", "dtype": "f16", "schedule": {"sway": -1.0}},
         "vocoder": {"reading": "vocoder", "istft": {"n_fft": c.vocoder.n_fft, "hop": c.vocoder.hop}},
         "max_frames": MAX_FRAMES,
+        # A step fires a chunk's frames in two lanes, the text's and the
+        # guidance's, and no guest cuts it: its frames read one another.
+        "fire_rows": 2 * (CHUNK_SECONDS * c.rate // c.vocoder.hop + 1),
     }
-    return program(s, forward, compute = COMPUTE, meta = meta)
+    return program(s, forward, compute = c.compute, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -361,12 +365,15 @@ SIZES = {
     ),
 }
 
-def config(size = "base", **overrides):
+def config(size = "base", compute_dtype = "f16", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("F5-TTS", SIZES, size, overrides = overrides)
+    if compute_dtype not in ["f16", "bf16"]:
+        fail("F5-TTS computes in f16 or bf16, not {}".format(compute_dtype))
+    return sized("F5-TTS", SIZES, size, overrides = overrides, compute = getattr(dtype, compute_dtype))
 
-def model(size = "base", **overrides):
-    """F5-TTS of the size `size` names (`SIZES`)."""
-    return f5_tts(config(size = size, **overrides))
+def model(size = "base", compute_dtype = "f16", **overrides):
+    """F5-TTS of the size `size` names (`SIZES`), computing at the dtype
+    `compute_dtype` names: `"f16"`, as released, or `"bf16"`."""
+    return f5_tts(config(size = size, compute_dtype = compute_dtype, **overrides))

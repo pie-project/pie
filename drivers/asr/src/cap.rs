@@ -10,6 +10,10 @@ use serde::Deserialize;
 pub enum Cap {
     /// At most this many tokens past the prompt.
     Most(usize),
+    /// At most `a_second` tokens past the prompt a second of the audio a
+    /// pass hears, `least` of any: more than speech is written in, so a long
+    /// piece is heard once.
+    Grows { least: usize, a_second: usize },
     /// At most this many tokens a second of the audio a pass hears, its
     /// prompt counted among them: a sequence of the whole part of
     /// `seconds` × the rate.
@@ -23,6 +27,9 @@ impl Cap {
     pub fn tokens(self, seconds: f64, prompt: usize) -> usize {
         match self {
             Cap::Most(n) => n,
+            Cap::Grows { least, a_second } => {
+                least.max((seconds * a_second as f64).ceil() as usize)
+            }
             Cap::ASecond(rate) => ((seconds * rate).floor() as usize).saturating_sub(prompt),
         }
     }
@@ -36,6 +43,8 @@ impl Cap {
         let per_second = per_second.max(1);
         match self {
             Cap::Most(n) => room.saturating_sub(fixed + n) / per_second,
+            Cap::Grows { least, a_second } => (room.saturating_sub(fixed + least) / per_second)
+                .min(room.saturating_sub(fixed) / (per_second + a_second)),
             // The cap counts the whole sequence: it is past the prompt
             // only where `seconds` × the rate is.
             Cap::ASecond(rate) => {
@@ -125,6 +134,13 @@ mod tests {
         // A cap a second counts the prompt: 4096 / 6.5 bounds it first.
         assert_eq!(Cap::ASecond(6.5).seconds_within(4096, 1, 1), 630);
         assert_eq!(Cap::Most(512).seconds_within(500, 40, 13), 0);
+        // One that grows with the audio takes 13 + 8 rows a second, past the
+        // 512 a short piece may write: (4096 - 40) / 21.
+        let grows: Cap =
+            serde_json::from_str(r#"{"grows": {"least": 512, "a_second": 8}}"#).unwrap();
+        assert_eq!(grows.seconds_within(4096, 40, 13), 193);
+        assert_eq!(grows.tokens(193.0, 40), 1544);
+        assert_eq!(grows.tokens(30.0, 40), 512);
     }
 
     #[test]

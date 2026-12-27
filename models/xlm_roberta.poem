@@ -27,8 +27,9 @@ TOKENIZER = tokenizer.unigram(
     prepend_always = True,
     unk_id = 3,
     specials = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": 250001},
-    # The tokens its release's post-processor wraps a text in.
-    roles = {"bos": "<s>", "eos": "</s>"},
+    # The tokens its release's post-processor wraps a text in, and those that
+    # with them weigh nothing in BGE-M3's sparse reading.
+    roles = {"bos": "<s>", "eos": "</s>", "pad": "<pad>", "unk": "<unk>"},
 )
 
 # A reranker's: its release's post-processor wraps a pair as

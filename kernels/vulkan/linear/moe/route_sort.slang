@@ -140,7 +140,8 @@ void main(uint3 thread : SV_DispatchThreadID) {
 struct Scatter {
     uint n;
     uint width;
-    uint zero;
+    // Set where a route with no place keeps its row, another pass's.
+    uint keeps;
 };
 
 #if defined(PIE_WGSL)
@@ -164,6 +165,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     if (r >= PIE_FIRE(n)) return;
     uint c2 = word - r * half_width;
     int at = inv[r];
+    if (at < 0 && params.keeps != 0u) return;
     y[word] = at < 0 ? 0u : sorted[uint(at) * half_width + c2];
 }
 #else
@@ -173,6 +175,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     uint r = thread.y;
     if (c >= params.width || r >= PIE_FIRE(n)) return;
     int at = inv[r];
+    if (at < 0 && params.keeps != 0u) return;
     y[r * params.width + c] = at < 0 ? uint16_t(0u) : sorted[uint(at) * params.width + c];
 }
 #endif

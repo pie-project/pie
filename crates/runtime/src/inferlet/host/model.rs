@@ -142,6 +142,16 @@ impl pie::inferlet::model::Host for ProcessCtx {
         Ok(u32::try_from(limits.max_clips).unwrap_or(u32::MAX))
     }
 
+    async fn max_pass_voxels(
+        &mut self,
+        switches: Vec<(String, String)>,
+    ) -> Result<std::result::Result<u32, String>> {
+        // (the bound a pass's voxels are refused past: `admit_pass_voxels`)
+        Ok(model::model().lane(&switches).map(|lane| {
+            (lane.voxel_rows).map_or(0, |rows| u32::try_from(rows).unwrap_or(u32::MAX))
+        }))
+    }
+
     async fn max_picture_blocks(&mut self) -> Result<u32> {
         // Where no picture fits, one block: the cut refuses it by name.
         Ok(super::media::picture_blocks().unwrap_or(1))

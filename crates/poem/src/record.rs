@@ -744,6 +744,8 @@ impl Recorder {
         if let Some(why) = unguarded_read(&plan) {
             panic!("`{}` did not trace to a valid plan: {why}", plan.name);
         }
+        // An arm read again keeps a column of its own.
+        let plan = poem_ir::arms::kept(plan);
         // The readings a program states in any order: each row axis's ops
         // run as one stretch where their dependencies allow.
         let mut plan = poem_ir::units::gather(plan);

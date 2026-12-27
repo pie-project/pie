@@ -73,6 +73,13 @@ impl Accounting {
         self
     }
 
+    /// The bytes the weights and the fire take past the capacity, which
+    /// `pool` (0 there) does not say.
+    #[must_use]
+    pub fn past(&self) -> u64 {
+        (self.weights.saturating_add(self.fire)).saturating_sub(self.capacity)
+    }
+
     /// Refuses a load whose dense weights and fire leave the kv pool less
     /// than it needs. Dense weights always live in device memory, so the
     /// refusal names their bytes and the remedies.
@@ -93,7 +100,8 @@ impl Accounting {
             format!(", and `[engine.memory] budget_device` caps it at {budget}")
         });
         Err(Fault::DoesNotFit {
-            needed: self.minimum,
+            // (what the weights and the fire take past the capacity is lacked too)
+            needed: self.minimum.saturating_add(self.past()),
             room: self.pool,
             why: format!(
                 "the device does not hold this deployment: recommendedMaxWorkingSetSize is \
@@ -101,8 +109,8 @@ impl Accounting {
              the load{budget}, leaving {capacity}; the weights that stay in device memory take \
              {weights} (every dense plane{streamable}) and one fire's activations, staged \
              inputs, readout and kernel scratch take {fire} (sized by the widest fire), leaving \
-             {pool} bytes for the kv pool, which needs {minimum}, one sequence at the declared \
-             context. On Apple Silicon a GPU-touched Shared page is WIRED and the pager never \
+             {pool} bytes for the kv pool, which needs {minimum} for one sequence: its kv at the \
+             declared context and its recurrent state. On Apple Silicon a GPU-touched Shared page is WIRED and the pager never \
              evicts it, so this is a hard bound: serve a quantized deployment of the model (its \
              dense weights in fewer bytes), lower `[engine] max_context`, or raise \
              `[engine.memory] budget_device` where it is stated.",
@@ -180,6 +188,7 @@ impl Need {
 #[cfg(test)]
 mod tests {
     use super::{Accounting, DRIVER_FLOOR, Need};
+    use crate::error::Fault;
 
     const GIB: u64 = 1 << 30;
 
@@ -220,6 +229,12 @@ mod tests {
         assert!(ok.admit().is_ok(), "11 + 4 GiB fits under ~21.3");
         let over = Accounting::of(ws, 0, None, 18 * GIB, 0, 4 * GIB);
         let why = over.admit().expect_err("18 + 4 GiB over the capacity");
+        let past = Accounting::of(ws, 0, None, 30 * GIB, 0, 4 * GIB);
+        assert!(
+            matches!(past.admit(), Err(Fault::DoesNotFit { needed, room: 0, .. })
+                if needed == 4 * GIB + past.past()),
+            "weights past the capacity are lacked beside the pool's least"
+        );
         let said = format!("{why}");
         for needle in [
             "recommendedMaxWorkingSetSize",

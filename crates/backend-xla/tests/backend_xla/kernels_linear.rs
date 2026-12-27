@@ -233,3 +233,71 @@ fn a_head_mix_answers_the_host_s_sum() {
         backend_xla::bench::assert_close(&b.read_f32(o), &want, 1e-5, 1e-5);
     }
 }
+
+/// `linear.batched_matmul` against the host's sum: each head's `k` by its
+/// own `n` rows of weight, by either weight order.
+#[test]
+fn a_product_within_each_head_answers_the_host_s_sum() {
+    use backend_xla::lower::stablehlo::linear::mix::batched_matmul;
+    let (rows, heads, k, n) = (3usize, 4usize, 8usize, 5usize);
+    let act = data(rows * heads * k, 31);
+    let w = data(heads * n * k, 32);
+    let mut b = Bench::new();
+    let a = b.bf16(rows as u32, (heads * k) as u32, &act);
+    let wt = b.bf16(heads as u32, (n * k) as u32, &w);
+    let outs = [false, true].map(|_| b.zeros(Dtype::F32, rows as u32, (heads * n) as u32));
+    if !b
+        .run(|ctx| {
+            for (transposed, o) in [false, true].into_iter().zip(outs) {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (a_v, w_v) = (l.read(a)?, l.read(wt)?);
+                    let (h, k, n) = (heads as u32, k as u32, n as u32);
+                    let v = batched_matmul(l.f(), a_v, w_v, h, k, n, transposed, o.landing())?;
+                    l.land(o, v)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    for (transposed, o) in [false, true].into_iter().zip(outs) {
+        let want: Vec<f32> = (0..rows * heads * n)
+            .map(|at| {
+                let (head, out) = (at / n, at % n);
+                (0..k)
+                    .map(|i| {
+                        let by = if transposed { out * k + i } else { i * n + out };
+                        act[head * k + i] * w[head % heads * n * k + by]
+                    })
+                    .sum()
+            })
+            .collect();
+        assert_close(&b.read_f32(o), &want, 1e-5, 1e-5);
+    }
+}
+
+/// A product within each head over a weight held as codes, no plain floats,
+/// is refused by name.
+#[test]
+fn a_product_within_each_head_over_codes_is_refused() {
+    use backend_xla::lower::stablehlo::linear::mix::batched_matmul;
+    let mut b = Bench::new();
+    let act = b.bf16(1, 4, &[1.0; 4]);
+    let codes = b.u8(2, 2, &[1, 2, 3, 4]);
+    let y = b.zeros(Dtype::Bf16, 1, 4);
+    let refused = b.run(|ctx| {
+        backend_xla::lower::lower(ctx, |l| {
+            let (a, w) = (l.read(act)?, l.read(codes)?);
+            let v = batched_matmul(l.f(), a, w, 2, 2, 1, false, y.landing())?;
+            l.land(y, v)
+        })
+    });
+    match refused {
+        // (no device)
+        Ok(false) => {}
+        Ok(true) => panic!("codes were multiplied as weights"),
+        Err(why) => assert!(why.contains("linear.batched_matmul"), "{why}"),
+    }
+}

@@ -192,6 +192,20 @@ fn fold_held(
     }
 }
 
+/// The pages of a lane's rs buffer its fire names, of `tokens` rows each:
+/// from the one its first replayed or own row lies in through its last. Its
+/// kernels read their addresses with no bound of their own.
+fn buffer_pages(
+    reads: &[std::ops::Range<u32>],
+    own: std::ops::Range<u32>,
+    tokens: u32,
+) -> std::ops::Range<usize> {
+    let spans = || reads.iter().chain(std::iter::once(&own));
+    let first = spans().map(|span| span.start).min().unwrap_or(0) / tokens;
+    let end = spans().map(|span| span.end).max().unwrap_or(0);
+    first as usize..end.div_ceil(tokens).max(first + 1) as usize
+}
+
 fn narrow(n: u64) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
 }
@@ -961,20 +975,29 @@ impl Shell {
                     .find(|row| row.source as usize == source)
                     .map_or(0, |row| row.rows);
                 let stated = lanes.get(source).and_then(|seated| seated.readout);
+                if let Some(&row) = stated.and_then(|rows| rows.iter().find(|&&row| row >= owned)) {
+                    return Err(Fault::Ceiling {
+                        what: "rows in the lane a readout names",
+                        need: u64::from(row) + 1,
+                        have: u64::from(owned),
+                    });
+                }
+                // A lane read at its own rows (`Enqueue::readback`) takes
+                // its last row alone here, however many it names: nothing
+                // gathers them, and beside another request's lane of a
+                // readout plane they would pass its ceiling.
+                let class = (composition.lanes().iter())
+                    .find(|row| row.source as usize == source)
+                    .map_or(0, |row| row.class as usize);
                 let wanted: Vec<u32> = match stated {
-                    Some(rows) if !rows.is_empty() => rows.to_vec(),
+                    Some(rows) if !rows.is_empty() && !self.exports.rows_in_place(class) => {
+                        rows.to_vec()
+                    }
                     _ => vec![owned.saturating_sub(1)],
                 };
                 readout_first[source] = readout_rows.len() as u32;
                 readout_count[source] = wanted.len() as u32;
                 for row in wanted {
-                    if row >= owned {
-                        return Err(Fault::Ceiling {
-                            what: "rows in the lane a readout names",
-                            need: u64::from(row) + 1,
-                            have: u64::from(owned),
-                        });
-                    }
                     readout_rows.push(i32::try_from(row_offset + row).unwrap_or(0));
                 }
                 readout_indptr.push(readout_rows.len() as u32);
@@ -2304,25 +2327,16 @@ impl Shell {
                 } else {
                     let tokens = buffers.page_tokens().max(1);
                     let reads = &rs_reads[fire_lane];
-                    let first = reads
-                        .iter()
-                        .map(|span| span.start)
-                        .chain([*at])
-                        .min()
-                        .unwrap_or(0);
-                    let reach = reads
-                        .iter()
-                        .map(|span| span.end)
-                        .chain([*at + row.rows])
-                        .max()
-                        .unwrap_or(0)
-                        .div_ceil(tokens)
-                        .max(1) as usize;
-                    let from = (first / tokens) as usize;
+                    let named = buffer_pages(reads, *at..*at + row.rows, tokens);
+                    let from = named.start;
                     let slots = pages
+                        .get(named.clone())
+                        .ok_or(Fault::Ceiling {
+                            what: "rs buffer pages a lane's rows lie in",
+                            need: named.end as u64,
+                            have: pages.len() as u64,
+                        })?
                         .iter()
-                        .take(reach)
-                        .skip(from)
                         .map(|&page| buffers.slot(&self.pools, page))
                         .collect::<Result<Vec<u64>>>()?;
                     let page_off = lane_pages.len() as u32;
@@ -2686,9 +2700,10 @@ impl Shell {
         // A class reading out readout rows reads its lanes' last rows; a
         // drafter's verify (a class no plain request lands) reads one out a
         // row it checks, up to the readouts a lane takes; one reading a row
-        // output reads every row of its rung, as the eager ceiling above
-        // lets it. Every readout names one of the fire's rows,
-        // so the rows read out never pass its bucket: the rungs summed over
+        // output beside one over the readout rows reads every row of its
+        // rung, as the eager ceiling above lets it. Every readout names one
+        // of the fire's rows, so the rows read out never pass its bucket:
+        // the rungs summed over
         // the classes do (a mixed bucket-256 fire's two classes rung 256
         // each), and the carve a fire of the bucket takes (the forked arena,
         // an activation rung) holds no more readout rows than its tokens.
@@ -2710,7 +2725,13 @@ impl Shell {
             .iter()
             .map(|&(class, rung)| {
                 let reads = match self.exports.readback(class as usize) {
-                    Some(out) if !out.decl.readout => BodyReads::Rows,
+                    Some(out) if !out.decl.readout => {
+                        if self.exports.rows_in_place(class as usize) {
+                            BodyReads::Last
+                        } else {
+                            BodyReads::Rows
+                        }
+                    }
                     None if !self.exports.reads_readout_rows() => BodyReads::Rows,
                     _ if !self.landing[class as usize]
                         .iter()
@@ -3224,10 +3245,23 @@ fn pad_adapter_routes(adapter_routes: &mut Vec<i32>, carve_rows: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        MediaFireShape, fold_cell, fold_held, is_stated_eager_group, is_stated_eager_media,
-        readout_extent,
+        MediaFireShape, buffer_pages, fold_cell, fold_held, is_stated_eager_group,
+        is_stated_eager_media, readout_extent,
     };
     use crate::record::RsBody;
+
+    /// A lane names every page its replayed and own rows lie in, so a buffer
+    /// stated a page short is refused where its pages are taken.
+    #[test]
+    fn a_buffer_a_page_short_of_its_lane_s_rows_is_refused() {
+        // Sixteen rows replayed and sixteen of its own, across pages of 16.
+        let replayed = 20..36;
+        let named = buffer_pages(std::slice::from_ref(&replayed), 36..52, 16);
+        assert_eq!(named, 1..4);
+        assert!([7u32, 8, 9, 10].get(named.clone()).is_some());
+        assert!([7u32, 8, 9].get(named).is_none());
+        assert_eq!(buffer_pages(&[], 0..1, 16), 0..1);
+    }
 
     /// A diffusion transformer's denoise fire (its caption lane beside its
     /// latents lane, one attention group) is stated eager at load, since no

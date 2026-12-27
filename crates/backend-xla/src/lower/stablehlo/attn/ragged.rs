@@ -72,7 +72,13 @@ pub fn forward(
 ) -> Result<Val, Error> {
     const OP: &str = "attn.ragged";
     for t in [q.shape(), k.shape(), v.shape(), o] {
-        expect(OP, t, &[Dtype::Bf16])?;
+        expect(OP, t, &[Dtype::Bf16, Dtype::F16])?;
+        if t.dtype != q.dtype {
+            return Err(refuse(
+                OP,
+                format!("{:?} rows beside {:?} queries", t.dtype, q.dtype),
+            ));
+        }
     }
     let qh = row_heads(OP, q.width, head_dim)?;
     let kvh = nonzero(OP, "kv heads", kv_heads)?;

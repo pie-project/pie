@@ -15,6 +15,7 @@ use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::{Mask, Masking, Readout};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -167,11 +168,7 @@ fn a_masked_prompt_cut_to_its_staging_answers_as_whole() {
     }
 
     assert_eq!(cut.len(), whole.len());
-    let worst = whole
-        .iter()
-        .zip(&cut)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let worst = testing::worst(&whole, &cut);
     let bitwise = whole
         .iter()
         .zip(&cut)

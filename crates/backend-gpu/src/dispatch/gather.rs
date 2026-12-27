@@ -7,7 +7,16 @@ use crate::run::Run;
 
 impl<B: GpuApi> DispatchGather for Run<'_, B> {
     fn dispatch(&mut self, op: &Gather) -> Result<(), KernelError> {
-        self.gather(op).map_err(crate::error::kernel)
+        if !matches!(
+            op,
+            Gather::Slice { .. }
+                | Gather::SplitCols { .. }
+                | Gather::SplitHeads { .. }
+                | Gather::ConcatCols { .. }
+        ) {
+            return self.gather(op).map_err(crate::error::kernel);
+        }
+        self.op_in_runs(op, |run| run.gather(op))
     }
 }
 
@@ -62,9 +71,6 @@ impl<B: GpuApi> Run<'_, B> {
                 // lane's buffered ones, its own rows hash, and the window is
                 // kept as of the fold, as a committed conv's history is.
                 const OP: &str = "gather.ngram_ids_committed";
-                if map.is_some() {
-                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
-                }
                 let Some(hash) = self.ple_hash(mults, primes, offsets) else {
                     return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                 };
@@ -93,6 +99,7 @@ impl<B: GpuApi> Run<'_, B> {
                     primes,
                     offsets,
                     *heads_per_ngram,
+                    map.map(|map| self.tensor(map)),
                     self.tensor(*ngram_ids),
                 )
             }
@@ -107,10 +114,6 @@ impl<B: GpuApi> Run<'_, B> {
                 map,
                 ngram_ids,
             } => {
-                if map.is_some() {
-                    // Engram's id map is not carried by this backend's hasher yet.
-                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
-                }
                 let Some(hash) = self.ple_hash(mults, primes, offsets) else {
                     return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                 };
@@ -137,6 +140,7 @@ impl<B: GpuApi> Run<'_, B> {
                         primes,
                         offsets,
                         *heads_per_ngram,
+                        map.map(|map| self.tensor(map)),
                         self.tensor(*ngram_ids),
                         self.row0(),
                     )
@@ -153,6 +157,7 @@ impl<B: GpuApi> Run<'_, B> {
                         primes,
                         offsets,
                         *heads_per_ngram,
+                        map.map(|map| self.tensor(map)),
                         self.tensor(*ngram_ids),
                         self.row0(),
                     )
@@ -367,10 +372,10 @@ impl<B: GpuApi> Run<'_, B> {
                         }
                         crate::kernels_slang::gather::rows::split_rows(
                             self.ctx,
-                            src,
+                            self.led(*x),
                             *w0,
-                            self.tensor(*left),
-                            self.tensor(*right),
+                            self.led(*left),
+                            self.led(*right),
                         )
                     }
                     ([q_width, kv_width, kv_width2], [q, k, v])
@@ -399,10 +404,10 @@ impl<B: GpuApi> Run<'_, B> {
                         for (&w, &out) in widths.iter().zip(outs.iter()) {
                             crate::kernels_slang::gather::rows::slice(
                                 self.ctx,
-                                src,
+                                self.led(*x),
                                 offset,
                                 w,
-                                self.tensor(out),
+                                self.led(out),
                             )?;
                             offset += w;
                         }
@@ -535,7 +540,7 @@ impl<B: GpuApi> Run<'_, B> {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
                     let x0 = self.tensor(xs[0]);
                     // (a whole-word fan: an odd width lands as any concat)
-                    if x0.dtype == poem_ir::Dtype::Bf16 && x0.width % 2 == 0 {
+                    if x0.dtype == poem_ir::Dtype::Bf16 && x0.width.is_multiple_of(2) {
                         return crate::kernels_slang::elemwise::hc::expand(
                             self.ctx,
                             x0,
@@ -544,12 +549,25 @@ impl<B: GpuApi> Run<'_, B> {
                         );
                     }
                 }
-                let xs: Vec<_> = xs.iter().map(|x| self.tensor(*x)).collect();
-                crate::kernels_slang::gather::rows::concat_cols(self.ctx, &xs, self.tensor(*y))
+                let xs: Vec<_> = xs.iter().map(|x| self.led(*x)).collect();
+                crate::kernels_slang::gather::rows::concat_cols(self.ctx, &xs, self.led(*y))
             }
-            Gather::SplitQkvPadded { .. } => Err(crate::kernels_slang::Error::Unsupported {
-                op: "gather.split_qkv_padded",
-            }),
+            Gather::SplitQkvPadded {
+                packed,
+                heads,
+                widths,
+                head_dim,
+                q,
+                k,
+                v,
+            } => crate::kernels_slang::gather::qkv_padded::split_qkv_padded(
+                self.ctx,
+                self.tensor(*packed),
+                *heads,
+                *widths,
+                *head_dim,
+                [self.tensor(*q), self.tensor(*k), self.tensor(*v)],
+            ),
             Gather::GridTaps {
                 positions,
                 grids,
@@ -734,7 +752,7 @@ impl<B: GpuApi> Run<'_, B> {
                     self.ctx,
                     self.uncut(*x),
                     self.tensor(*rows),
-                    self.tensor(*y),
+                    self.led(*y),
                 )
             }
             Gather::Slice {
@@ -756,19 +774,19 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 crate::kernels_slang::gather::rows::slice(
                     self.ctx,
-                    self.tensor(*x),
+                    self.led(*x),
                     *offset,
                     *width,
-                    self.tensor(*y),
+                    self.led(*y),
                 )
             }
             Gather::Transpose { x, dims, perm, y } => {
                 crate::kernels_slang::gather::rows::transpose(
                     self.ctx,
-                    self.tensor(*x),
+                    self.led(*x),
                     dims,
                     perm,
-                    self.tensor(*y),
+                    self.led(*y),
                 )
             }
             Gather::CodebookLut { .. } => {

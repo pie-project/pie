@@ -1,8 +1,9 @@
 //! OpenAI's speech request, `/v1/audio/speech`'s JSON body: `model`,
 //! `input`, `voice`, `response_format`, `speed`, `instructions` and
-//! `stream_format`, and `language` (not OpenAI's: the language spoken,
-//! where the model is told one) and `seed` (not OpenAI's: the seed of its
-//! draws, as a response's `x-seed` answered it, to speak it again). A field
+//! `stream_format`, and, not OpenAI's, `language` (the language spoken,
+//! where the model is told one), `seed` (the seed of its draws, as a
+//! response's `x-seed` answered it, to speak it again) and `context` (the
+//! turns spoken before, for a model that goes on from them). A field
 //! OpenAI documents and this driver cannot honour is refused by name; a key
 //! it does not know is passed over, as on every route.
 
@@ -32,6 +33,19 @@ pub struct SpeechRequest {
     pub seed: Option<u64>,
     /// How it is to be said: a model that reads none refuses them.
     pub instructions: Option<String>,
+    /// The turns spoken before, the first first: a model that hears none
+    /// refuses them.
+    pub context: Vec<Spoken>,
+}
+
+/// A turn spoken before the request's: whose voice, what it says and its
+/// audio (a base64 WAV).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spoken {
+    pub voice: String,
+    pub text: String,
+    pub audio: String,
 }
 
 /// The most characters `input` holds, as OpenAI's.
@@ -48,6 +62,8 @@ struct Wire {
     stream_format: Option<String>,
     language: Option<String>,
     seed: Option<u64>,
+    #[serde(default)]
+    context: Vec<Spoken>,
 }
 
 /// The request in `body`.
@@ -130,6 +146,7 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
         speed,
         seed: wire.seed,
         instructions: wire.instructions.filter(|i| !i.trim().is_empty()),
+        context: wire.context,
     })
 }
 
@@ -173,6 +190,15 @@ mod tests {
         );
         assert_eq!(param(&long), "input");
         assert_eq!(parsed("not json").unwrap_err().status, 400);
+        // An earlier turn says whose it is, what it says and its audio.
+        let turn = |context: &str| {
+            parsed(&format!(
+                r#"{{"input": "Hi", "voice": "0", "context": [{context}]}}"#
+            ))
+        };
+        let heard = turn(r#"{"voice": "1", "text": "Hello.", "audio": "UklG"}"#).unwrap();
+        assert_eq!(heard.context[0].voice, "1");
+        assert!(turn(r#"{"voice": "1", "text": "Hello."}"#).is_err());
     }
 
     #[test]

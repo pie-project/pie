@@ -94,6 +94,12 @@ impl Incoming {
         self.method.eq_ignore_ascii_case("POST")
     }
 
+    /// Whether it asks only what is served here: an `OPTIONS`.
+    #[must_use]
+    pub fn asks_options(&self) -> bool {
+        self.method.eq_ignore_ascii_case("OPTIONS")
+    }
+
     /// A route's request: its body read as JSON (an empty body as `{}`),
     /// arriving now.
     ///

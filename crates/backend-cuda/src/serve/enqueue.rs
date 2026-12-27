@@ -1391,24 +1391,31 @@ impl FireCtx<'_> {
         let lane_count = p.lanes.len();
         let mut lane_class = vec![0usize; lane_count];
         let mut lane_row = vec![0u32; lane_count];
+        let mut first_row = vec![0u32; lane_count];
         let mut voxel_first = vec![0u32; lane_count];
         let mut lane_clips = vec![(0u32, 0u32); lane_count];
         for (at, row) in p.composition.lanes().iter().enumerate() {
             let source = row.source as usize;
             lane_class[source] = row.class as usize;
             lane_row[source] = u32::try_from(at).unwrap_or(u32::MAX);
+            first_row[source] = row.row_offset;
             voxel_first[source] = row.voxel_offset;
             lane_clips[source] = (row.clip_offset, row.clips);
         }
         // Each lane's rows of a plane: its readout indices where its output
-        // is gathered at the readout rows, its own token rows (the rows the
-        // readout names, `p.readout_rows`) where the output spans the fire's
+        // is gathered at the readout rows, its own token rows (those its
+        // readout names, else its last) where the output spans the fire's
         // rows.
         let rows_of = |lane: usize, gathered: bool| -> Vec<u32> {
             let first = p.readout_first.get(lane).copied().unwrap_or(0);
             let count = p.readout_count.get(lane).copied().unwrap_or(0);
             if gathered {
                 (first..first + count).collect()
+            } else if let Some(named) = (p.lanes.get(lane))
+                .and_then(|seated| seated.readout)
+                .filter(|named| !named.is_empty())
+            {
+                named.iter().map(|row| first_row[lane] + row).collect()
             } else {
                 p.readout_rows
                     .get(first as usize..(first + count) as usize)

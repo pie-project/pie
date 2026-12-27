@@ -178,6 +178,8 @@ def dino2(c, layers = None):
             "patch": c.patch,
             "plus": 1 + c.num_register_tokens,
         },
+        # The rows of that square, in one fire.
+        "fire_rows": (224 // c.patch) * (224 // c.patch) + 1 + c.num_register_tokens,
     }
 
     return program(

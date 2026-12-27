@@ -9,6 +9,7 @@ use std::sync::Arc;
 use backend_cpu::forward::{Output, Values};
 use backend_cpu::{Exchange, Forward, Group};
 use poem::star::{Deploy, Knobs, Program, Source};
+use poem_compiler::testing;
 use poem_ir::{Collective, Dtype, Operation, Platform, Request, Trace};
 
 const MODEL: &str = "peft-tp-micro";
@@ -201,14 +202,6 @@ fn run_tp(
     })
 }
 
-fn max_diff(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
-}
-
 #[test]
 fn multi_site_lora_dora_and_ia3_match_across_tp_with_zero_extra_allreduce() {
     let plain_pkg = package(false);
@@ -243,7 +236,7 @@ fn multi_site_lora_dora_and_ia3_match_across_tp_with_zero_extra_allreduce() {
     );
     let peft_plain_tp2 = run_tp(&peft_tp2, 2, &tokens, None, &adapters);
     for (rank, out) in peft_plain_tp2.iter().enumerate() {
-        let diff = max_diff(&peft_plain_tp1, out);
+        let diff = testing::worst(&peft_plain_tp1, out);
         assert!(diff < 1e-5, "plain rank {rank} diff {diff}");
     }
 
@@ -251,18 +244,18 @@ fn multi_site_lora_dora_and_ia3_match_across_tp_with_zero_extra_allreduce() {
     let adp0_tp1 = run_one(&peft_tp1, None, &tokens, Some(0), &adapters);
     let adp1_tp1 = run_one(&peft_tp1, None, &tokens, Some(1), &adapters);
     assert!(
-        max_diff(&peft_plain_tp1, &adp0_tp1) > 1e-3,
+        testing::worst(&peft_plain_tp1, &adp0_tp1) > 1e-3,
         "adapter 0 must visibly perturb logits"
     );
     assert!(
-        max_diff(&adp0_tp1, &adp1_tp1) > 1e-3,
+        testing::worst(&adp0_tp1, &adp1_tp1) > 1e-3,
         "adapter 0 and adapter 1 must produce distinct logits"
     );
 
     for (slot, ref_out) in [(0usize, &adp0_tp1), (1usize, &adp1_tp1)] {
         let ranks = run_tp(&peft_tp2, 2, &tokens, Some(slot), &adapters);
         for (rank, out) in ranks.iter().enumerate() {
-            let diff = max_diff(ref_out, out);
+            let diff = testing::worst(ref_out, out);
             assert!(
                 diff < 1e-5,
                 "adapter {slot} TP=2 rank {rank} diverges from TP=1 by {diff}"

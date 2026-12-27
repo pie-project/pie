@@ -529,11 +529,13 @@ pub fn matmul_select_batched(
         scratch,
         y,
         batch,
+        false,
     )
 }
 
 /// [`matmul_select_batched`] over a bank read through `table` (`biased`:
-/// its expert bias too); `bank` states its scheme.
+/// its expert bias too); `bank` states its scheme. `keeps`: a route that
+/// names no expert keeps the row `y` holds, another pass's.
 pub fn matmul_select_batched_tabled(
     ctx: &Ctx<'_>,
     op: &'static str,
@@ -546,6 +548,7 @@ pub fn matmul_select_batched_tabled(
     scratch: RoutedScratch,
     y: Tensor,
     batch: Batch,
+    keeps: bool,
 ) -> Result<bool, Error> {
     batched(
         ctx,
@@ -560,6 +563,7 @@ pub fn matmul_select_batched_tabled(
         scratch,
         y,
         batch,
+        keeps,
     )
 }
 
@@ -576,6 +580,7 @@ fn batched(
     scratch: RoutedScratch,
     y: Tensor,
     batch: Batch,
+    keeps: bool,
 ) -> Result<bool, Error> {
     dtype_dispatch!(op, x.dtype, { Bf16 => () });
     let fan = fan(op, x, routes, y)?;
@@ -714,7 +719,7 @@ fn batched(
             scratch.inv.arg(),
             pairs.arg(),
             y.width.arg(),
-            0u32.arg(),
+            u32::from(keeps).arg(),
         ],
     )?;
     Ok(true)

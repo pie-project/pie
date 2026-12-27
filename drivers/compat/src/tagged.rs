@@ -68,7 +68,7 @@ pub trait Family: Clone + 'static {
     /// # Errors
     ///
     /// What the template cannot hold.
-    fn write(&self, req: &ChatRequest, images: &mut Vec<media::Image>) -> Result<Pieces, String>;
+    fn write(&self, req: &ChatRequest, images: &mut Vec<media::Picture>) -> Result<Pieces, String>;
 
     /// The grammar a forced call is held to: calls to the tools named.
     fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String>;
