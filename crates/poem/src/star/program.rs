@@ -2986,7 +2986,7 @@ fn layouts_of<'v>(
         let (w, legs): (&crate::Weight, Vec<&String>) = match read {
             Read::One(w, leg)
             | Read::Over(w, leg, _)
-            | Read::Columns(w, leg, ..)
+            | Read::Columns(w, leg, _, _)
             | Read::Rows(w, leg, _, _)
             | Read::Gathered(w, leg, _)
             | Read::Scaled(w, leg, _) => (w, vec![leg]),
@@ -3012,8 +3012,7 @@ fn layouts_of<'v>(
                     w.name
                 );
             }
-            let whole = read.told().map_or_else(|| w.clone(), |(w, _)| w);
-            let value = heap.alloc(crate::star::values::WeightValue::new(whole));
+            let value = heap.alloc(crate::star::values::WeightValue::new(w.clone()));
             let stated = eval
                 .eval_function(told, &[value, heap.alloc(leg.as_str())], &[])
                 .map_err(|e| {
@@ -3136,8 +3135,8 @@ fn probe(
             // dtypes they are stored at are surveyed.
             formats::READS.with(|r| {
                 for read in r.borrow().iter() {
-                    if let Some((w, names)) = read.told() {
-                        formats::note_leaf(&w, names);
+                    if let Some((w, names)) = read.sources() {
+                        formats::note_leaf(w, names);
                     }
                 }
             });

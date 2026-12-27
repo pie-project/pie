@@ -215,11 +215,9 @@ def read_safetensors(b, s, c, layout, cut, shallow):
         else:
             read(ple.model_proj, name)
         read(ple.model_norm.w, at("per_layer_projection_norm.weight"))
-        # Each layer's table is a slice of one row, as wide as the stored projection's rows.
-        row = shape(name)[0] if has(name) else None
         for l, p in enumerate(ple.per_layer):
             n = lambda leaf: "{}layers.{}.{}".format(layout.trunk, l, leaf)
-            b.read_columns(p.table, at("embed_tokens_per_layer.weight"), l * c.ple_dim, c.ple_dim, row = row)
+            b.read_columns(p.table, at("embed_tokens_per_layer.weight"), l * c.ple_dim, c.ple_dim)
             read(p.gate, n("per_layer_input_gate.weight"))
             read(p.proj, n("per_layer_projection.weight"))
             read(p.norm.w, n("post_per_layer_input_norm.weight"))
@@ -284,6 +282,15 @@ def read_gguf(b, s, c):
             read(p.norm.w, "blk.{}.post_norm.weight".format(l))
             read(p.scalar, "blk.{}.layer_output_scale.weight".format(l))
 
+# The stored table spans every layer; each reader takes one slice of the row.
+def tell_leg(w, name):
+    table = "embed_tokens_per_layer.weight"
+    if name.endswith(table):
+        projection = name[:-len(table)] + "per_layer_model_projection.weight"
+        if has(projection):
+            w = struct(shape = w.shape[:-1] + [shape(projection)[0]])
+    return told(w, name)
+
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
@@ -297,14 +304,14 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
-            told = told,
+            told = tell_leg,
             states = states,
             recognizes = lambda ckpt: has(HF.trunk + "layers.0.layer_scalar"),
             extra = lambda b, s: read_safetensors(b, s, c, HF, cuts_experts(m), "layers" in m.args),
         ),
         checkpoint(
             "mlx",
-            told = told,
+            told = tell_leg,
             states = states,
             recognizes = lambda ckpt: has(MLX.trunk + "layers.0.layer_scalar"),
             extra = lambda b, s: read_safetensors(b, s, c, MLX, cuts_experts(m), "layers" in m.args),

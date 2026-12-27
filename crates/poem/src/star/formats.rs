@@ -37,7 +37,7 @@ pub(crate) enum Read {
     Stack(Weight, Vec<Vec<String>>),
     Over(Weight, String, Expr),
     Expr(Weight, Expr),
-    Columns(Weight, String, i64, i64, Option<u64>),
+    Columns(Weight, String, i64, i64),
     Rows(Weight, String, i64, i64),
     Gathered(Weight, String, Vec<i64>),
     Scaled(Weight, String, f32),
@@ -59,7 +59,7 @@ impl Read {
             Read::Stack(w, rows) => b.read_stack(&w, rows),
             Read::Over(w, from, over) => b.read_over(&w, from, |_| over),
             Read::Expr(w, expr) => b.read_expr(&w, expr),
-            Read::Columns(w, from, start, len, _) => b.read_columns(&w, from, start, len),
+            Read::Columns(w, from, start, len) => b.read_columns(&w, from, start, len),
             Read::Rows(w, from, start, len) => b.read_rows(&w, from, start, len),
             Read::Gathered(w, from, rows) => b.read_gathered(&w, from, rows),
             Read::Scaled(w, from, factor) => b.read_scaled(&w, from, factor),
@@ -838,8 +838,8 @@ pub(crate) fn note_leaf_yielding(
 pub(crate) fn note_reads() {
     let reads = READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
     for read in &reads {
-        if let Some((w, names)) = read.told() {
-            note_leaf(&w, names);
+        if let Some((w, names)) = read.sources() {
+            note_leaf(w, names);
         }
     }
 }
@@ -983,17 +983,6 @@ impl Read {
             Read::Expr(w, e) => (w, of(e)),
             Read::Own(..) | Read::Push(_) | Read::Extend(_) => return None,
         })
-    }
-
-    /// [`Self::sources`], with the weight at the width its codes are told
-    /// at: a slice of a row's columns at the row's, as a format packs a row.
-    pub(crate) fn told(&self) -> Option<(Weight, Vec<String>)> {
-        let (w, names) = self.sources()?;
-        let mut w = w.clone();
-        if let (Read::Columns(.., Some(row)), Some(last)) = (self, w.shape.last_mut()) {
-            *last = *row;
-        }
-        Some((w, names))
     }
 }
 
@@ -1379,18 +1368,16 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     }
 
     /// `w` lands columns `start .. start + len` (the last axis) of the
-    /// checkpoint's tensor `name`, packed codes included; `row`, where
-    /// given, the width of the tensor's row, which its codes are told at.
+    /// checkpoint's tensor `name`, packed codes included.
     fn read_columns<'v>(
         #[starlark(this)] _this: &ReadsHandle,
         #[starlark(require = pos)] w: Value<'v>,
         #[starlark(require = pos)] name: String,
         #[starlark(require = pos)] start: i64,
         #[starlark(require = pos)] len: i64,
-        #[starlark(require = named, default = NoneOr::None)] row: NoneOr<i64>,
     ) -> anyhow::Result<NoneType> {
-        let row = row.into_option().map(u64::try_from).transpose()?;
-        state(Read::Columns(weight(w)?, name, start, len, row))
+        let w = weight(w)?;
+        state(Read::Columns(w, name, start, len))
     }
 
     /// `w` lands rows `start .. start + len` (the first axis) of the

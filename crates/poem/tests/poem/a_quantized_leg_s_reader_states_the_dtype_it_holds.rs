@@ -233,66 +233,41 @@ fn quantized_bytes_are_told_however_they_are_spelled() {
     );
 }
 
-/// What `read` finds of the program `entry` of `files` and a release of MLX
-/// codes beside a bf16 embedding `cols` wide: each (stem, codes' shape, scale
-/// groups a row) its words, scales and biases.
-fn reading<T, E: std::fmt::Display>(
-    files: Source,
-    entry: &str,
-    cols: u64,
-    mlx: &[(&str, &[u64], u64)],
-    read: impl FnOnce(&Program, &ztensor::Source) -> Result<T, E>,
-) -> T {
-    let mut planes = Vec::new();
-    for &(stem, codes, groups) in mlx {
-        let factors = [&codes[..codes.len() - 1], &[groups]].concat();
-        planes.push((format!("{stem}.weight"), codes.to_vec(), U32));
-        planes.push((format!("{stem}.scales"), factors.clone(), BF16));
-        planes.push((format!("{stem}.biases"), factors, BF16));
-    }
-    let planes: Vec<_> = planes
-        .iter()
-        .map(|(n, s, d)| (n.as_str(), &s[..], *d))
-        .collect();
-    let program = Program::open(&files, entry).unwrap_or_else(|e| panic!("{e:#}"));
-    let dir = tempfile::tempdir().unwrap();
-    read(&program, &release(dir.path(), cols, &planes)).unwrap_or_else(|e| panic!("{e:#}"))
-}
-
-/// MLX packs codes over a whole row: a weight reading some of its columns is
-/// told at the row's width its reader states, reading all four 128-column slices
-/// of a row of 4-bit codes or the first two (measured there: 8 bits by 32).
 #[test]
 fn columns_of_mlx_codes_are_told_by_their_whole_row() {
-    const MLX: &[(&str, &[u64], u64)] = &[("table", &[128, 64], 8)];
-    for slices in [4, 2] {
-        let entry = r#"
-load("./lib/codec.poem", "told")
-def forward(s, inputs):
-    x = s.embed(inputs.tokens())
-    for t in s.tables:
-        x = t(x)
-    output("logits", x)
-def read(b, s):
-    b.read(s.embed, "embed.weight")
-    for l, t in enumerate(s.tables):
-        b.read_columns(t, "table.weight", l * 128, 128, row = 512)
-def checkpoints(b, s):
-    return [checkpoint("mlx", told = told, recognizes = lambda ckpt: has("table.weight"), extra = read)]
-def model():
-    return program(struct(embed = embed(8, 128, dtype.bf16), tables = [linear(128, 128) for _ in range(SLICES)]), forward, checkpoints = checkpoints)
-"#
-        .replace("SLICES", &slices.to_string());
-        let files = Source::files([("m.poem", entry.as_str()), ("lib/codec.poem", CODEC)]).unwrap();
-        // Served as stored, as a catalog import is.
-        let plan = |p: &Program, s: &ztensor::Source| -> anyhow::Result<_> {
-            let knobs = poem::star::Knobs {
-                precisions: p.stored_precisions(s)?,
-                ..Default::default()
-            };
-            Ok(p.import(s, poem::Platform::Metal, &knobs)?)
-        };
-        let read = format!("{:?}", reading(files, "m.poem", 128, MLX, plan));
-        assert!(read.contains("table.scales"), "{slices} slices: {read}");
-    }
+    let models = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let args = poem::Args::parse(["size=e2b", "layers=1", "vision=false", "vocab=128"]).unwrap();
+    let program = Program::open_with_args(&Source::dir(models), "gemma4.poem", &args).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = release(
+        dir.path(),
+        1536,
+        &[
+            ("language_model.model.layers.0.layer_scalar", &[1], BF16),
+            (
+                "language_model.model.per_layer_model_projection.weight",
+                &[512, 1536],
+                BF16,
+            ),
+            (
+                "language_model.model.embed_tokens_per_layer.weight",
+                &[128, 64],
+                U32,
+            ),
+            (
+                "language_model.model.embed_tokens_per_layer.scales",
+                &[128, 8],
+                BF16,
+            ),
+            (
+                "language_model.model.embed_tokens_per_layer.biases",
+                &[128, 8],
+                BF16,
+            ),
+        ],
+    );
+    assert_eq!(
+        program.stored_precisions(&src).unwrap()["ple.per_layer.0.table"].dtype,
+        Dtype::U4g64
+    );
 }
