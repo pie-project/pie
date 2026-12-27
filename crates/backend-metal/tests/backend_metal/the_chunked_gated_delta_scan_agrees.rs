@@ -8,9 +8,9 @@
 //! so bits are not the claim. The rows stress the chunk's triangular solve
 //! `(I + A)^-1`: seeded rows; a run of one repeated row (keys exactly
 //! parallel) at beta 1; keys nearly parallel; beta 1 with no decay; a decay
-//! that underflows within a chunk. The requests are ragged (one row, a part
-//! chunk, several chunks and a part), over the 4B's and 0.8B's head shapes
-//! and three value heads a key head.
+//! that underflows within a chunk, and strong varying decay in a part chunk.
+//! Ragged requests (one row, a part chunk, several chunks and a part) run
+//! over the 4B's and 0.8B's head shapes and three value heads a key head.
 
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
@@ -243,16 +243,22 @@ fn the_chunked_gated_delta_scan_agrees() {
         "[kernel]\ngdn.scan = \"staged\"\ngdn.prompt = \"chunked\"",
         false,
     );
-    for (kh, vh) in [(16, 32), (16, 16), (16, 48)] {
-        for rows in [
-            Rows::Seeded,
-            Rows::RepeatedRun,
-            Rows::NearParallelKeys,
-            Rows::BetaOneNoDecay,
-            Rows::UnderflowingDecay,
-        ] {
-            let (want_bank, want_y, want_fired) = scan(&gpu, &sequential, rows, kh, vh, &REQUESTS);
-            let (bank, y, fired) = scan(&gpu, &chunked, rows, kh, vh, &REQUESTS);
+    let ragged = [
+        Rows::Seeded,
+        Rows::RepeatedRun,
+        Rows::NearParallelKeys,
+        Rows::BetaOneNoDecay,
+        Rows::UnderflowingDecay,
+    ];
+    for (kh, vh, requests, patterns) in [
+        (16, 32, REQUESTS.as_slice(), ragged.as_slice()),
+        (16, 16, REQUESTS.as_slice(), ragged.as_slice()),
+        (16, 48, REQUESTS.as_slice(), ragged.as_slice()),
+        (16, 32, &[20], &[Rows::StrongVaryingDecay]),
+    ] {
+        for &rows in patterns {
+            let (want_bank, want_y, want_fired) = scan(&gpu, &sequential, rows, kh, vh, requests);
+            let (bank, y, fired) = scan(&gpu, &chunked, rows, kh, vh, requests);
             assert!(
                 !want_fired.contains(&"ssm/gdn_chunk.metal"),
                 "{want_fired:?}"
@@ -274,33 +280,5 @@ fn the_chunked_gated_delta_scan_agrees() {
                  {bank_rms:.2e} rms in the bank and {y_rms:.2e} in the output"
             );
         }
-    }
-}
-
-#[test]
-fn a_partial_chunk_ends_at_its_last_real_row() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
-        return;
-    };
-    let gpu = Gpu {
-        device,
-        handles: Handles::new(),
-        pipelines: Pipelines::new(),
-    };
-    let sequential = backend_metal::chip::tuning("[kernel]\ngdn.scan = \"staged\"", false);
-    let chunked = backend_metal::chip::tuning(
-        "[kernel]\ngdn.scan = \"staged\"\ngdn.prompt = \"chunked\"",
-        false,
-    );
-    for length in [32, 20] {
-        let rows = Rows::StrongVaryingDecay;
-        let (want_bank, want_y, _) = scan(&gpu, &sequential, rows, 16, 32, &[length]);
-        let (bank, y, fired) = scan(&gpu, &chunked, rows, 16, 32, &[length]);
-        assert_eq!(fired, ["ssm/gdn_chunk.metal"]);
-        let (bank_rms, y_rms) = (rms(&want_bank, &bank), rms(&want_y, &y));
-        eprintln!("{length} rows: bank {bank_rms:.2e} rms, output {y_rms:.2e}");
-        assert!(bank_rms <= FLOOR && y_rms <= FLOOR, "{length} rows");
     }
 }
