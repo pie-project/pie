@@ -74,8 +74,6 @@ fn every_plan_the_engine_receives_is_well_formed() {
                 plan.ops.len(),
                 plan.source_ops.len()
             );
-            let lowered = plan.singleton.iter().filter(|r| **r != Default::default());
-            assert_eq!(lowered.count(), 0, "{id}: a singleton region was lowered");
             for region in &plan.fused {
                 for node in &region.nodes {
                     assert!(

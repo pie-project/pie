@@ -429,7 +429,6 @@ pub struct LaunchStagePlan {
     pub value_map: Vec<u32>,
     pub channel_bindings: Vec<u32>,
     pub names: Vec<String>,
-    pub singleton: Vec<LaunchRegion>,
     pub fused: Vec<LaunchRegion>,
     pub used_extents: Vec<SymbolicExtent>,
     pub channel_rules: Vec<LaunchChannelRule>,
