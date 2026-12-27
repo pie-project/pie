@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use poem::Platform;
 use poem::star::{Program, Source};
 use poem_compiler::catalog::Deployment;
+use poem_compiler::identify::identify_entry;
 use ztensor::Leaf;
 use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
@@ -83,9 +84,18 @@ fn requantized((entry, args): (&str, &[&str]), src: &ztensor::Source) -> Option<
 
 #[test]
 fn each_mlx_release_is_read_at_the_width_it_stores_its_gates() {
-    for gate_bits in [4, 8] {
+    for (gate_bits, size) in [(4, "a3b"), (8, "3p6_35b_a3b")] {
         let dir = scratch(gate_bits);
-        let src = synthetic(&dir, &mlx_checkpoint(gate_bits));
+        let mut template = "loop.index0 > ns.last_query_index".to_string();
+        if gate_bits == 8 {
+            template.push_str(" args_value | string if args_value is string");
+        }
+        let src = synthetic(&dir, &mlx_checkpoint(gate_bits))
+            .with_attribute("chat_template", template.into());
+        let metadata = checkpoint::file::zt::describe(&src).unwrap();
+        let family = crate::programs::program("qwen35");
+        let found = identify_entry([("qwen35", family)], &src, &metadata, |_| false).unwrap();
+        assert_eq!(found.served.name, format!("qwen35(size={size})"));
         for (entry, args) in [
             ("qwen35.poem", &["size=a3b"][..]),
             ("qwen35.poem", &["size=3p6_35b_a3b"][..]),

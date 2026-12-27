@@ -897,6 +897,9 @@ SIZES = {
     ),
 }
 
+# Qwen 3.5 27B: the 3.6 release's dimensions.
+SIZES["d27b"] = amended(SIZES["3p6_27b"], family = "Qwen 3.5")
+
 # Qwen3 Next 80B Thinking: the Instruct's dimensions, its own release.
 SIZES["next_80b_a3b_thinking"] = SIZES["next_80b_a3b"]
 # Ornith-1.5 397B: Qwen 3.5 397B-A17B's configuration, its own release.
@@ -904,7 +907,7 @@ SIZES["ornith1p5_397b"] = amended(SIZES["397b_a17b"], family = "Ornith 1.5")
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"3p8_27b": "qwen38", "3p8_max": "qwen38_max", "next_80b_a3b": "qwen3_instruct", "next_80b_a3b_thinking": "qwen3_thinking", "ornith1p5_397b": "ornith15", "d0p8b": "qwen35_small", "d2b": "qwen35_small", "d4b": "qwen35_python", "d9b": "qwen35_python", "a3b": "qwen35_python"}
+FORMATS = {"3p8_27b": "qwen38", "3p8_max": "qwen38_max", "next_80b_a3b": "qwen3_instruct", "next_80b_a3b_thinking": "qwen3_thinking", "ornith1p5_397b": "ornith15", "d0p8b": "qwen35_small", "d2b": "qwen35_small", "3p6_27b": "qwen35", "3p6_35b_a3b": "qwen35"}
 
 # What each release samples by where a request says nothing
 # (`generation_config.json`), of the sizes whose release says.
@@ -915,6 +918,7 @@ SAMPLING = {
     "d2b": {"top_k": 20},
     "d4b": {"top_p": 0.95, "top_k": 20},
     "d9b": {"top_p": 0.95, "top_k": 20},
+    "d27b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
     "a3b": {"top_p": 0.95, "top_k": 20},
     "122b_a10b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
     "397b_a17b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
@@ -940,7 +944,7 @@ def config(size = "d0p8b", drafter = None, layers = None, experts = None, vision
         fields["trunk_dtype"] = getattr(dtype, trunk_dtype)
     if rotate_kv:
         fields["rotate_kv"] = True
-    c = sized(family, SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size, "qwen35"), **fields)
+    c = sized(family, SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size, "qwen35_python"), **fields)
     if experts != None and not routed(c):
         fail("{} `{}` routes no experts: `experts` is a routed size's".format(family, size))
     return amended(c, drafters = [d for d in [drafter] if d in ["mtp", "eagle"]])

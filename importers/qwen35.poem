@@ -452,9 +452,9 @@ def checkpoints(b, s, m):
     variants = dflash_variants(c)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     eagle = "eagle" in getattr(c, "drafters", [])
-    qwen35_words = wording(has = ["loop.index0 > ns.last_query_index"], lacks = ["reasoning_effort"])
     states = dict(computes(c.theta, c.norm_eps), **templated(c, dict(QWEN3, **{
-        "qwen35": qwen35_words, "qwen35_python": qwen35_words,
+        "qwen35": wording(has = ["loop.index0 > ns.last_query_index", "args_value | string if args_value is string"], lacks = ["reasoning_effort"]),
+        "qwen35_python": wording(has = ["loop.index0 > ns.last_query_index"], lacks = ["reasoning_effort", "args_value | string if args_value is string"]),
         "qwen38": wording(has = ["reasoning_effort"]),
         # Ornith's shows every past turn's reasoning.
         "ornith15": wording(lacks = ["loop.index0 > ns.last_query_index"]),
