@@ -2,7 +2,8 @@
 //! (another lane's, whose memory the output may be) and lands zero for a
 //! row whose segment has no keys: the ragged form tiled (bf16 at 64), the
 //! scalar one (bf16 at 32, f32 at 64), under a relative bias of T5's buckets
-//! and under one its rows gate, and the bidirectional one.
+//! and under one its rows gate, and the bidirectional one, tiled and (at 40)
+//! scalar.
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::attn::dense;
@@ -83,7 +84,12 @@ fn a_row_of_no_segment_is_left_as_it_was() {
         ("biased", Dtype::Bf16, 64),
         ("gated", Dtype::Bf16, 64),
         ("gated", Dtype::F32, 32),
+        ("ragged", Dtype::Bf16, 72),
         ("dense", Dtype::Bf16, 64),
+        ("dense", Dtype::Bf16, 72),
+        ("dense", Dtype::Bf16, 80),
+        ("dense", Dtype::Bf16, 96),
+        ("dense", Dtype::Bf16, 40),
     ] {
         let what = format!("{form} {dtype:?} at {d}");
         let ragged = form != "dense";
@@ -190,5 +196,38 @@ fn a_row_of_no_segment_is_left_as_it_was() {
                 }
             }
         }
+    }
+}
+
+/// More rows than one axis launches groups: each still attends its own
+/// segment, the last ones' beside the first ones' of the same planes.
+#[test]
+fn rows_past_one_axis_of_workgroups_attend_their_segments() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    const HD: usize = 32;
+    const SEGMENT: usize = 7;
+    let rows = 10_001 * SEGMENT;
+    // Every segment holds one plane, so every segment's answer is one.
+    let plane = noise(9, SEGMENT * HD);
+    let (x, _) = gpu.up(&plane.repeat(rows / SEGMENT));
+    let bounds: Vec<i32> = (0..=rows).step_by(SEGMENT).map(|row| row as i32).collect();
+    let ends = gpu.up_i32(&bounds);
+    let o = gpu.zeros(rows * HD);
+    let t = |b: u32| Tensor::new(b, rows as u32, HD as u32, Dtype::Bf16);
+    gpu.run(|c| {
+        let ends = Tensor::new(ends, bounds.len() as u32, 1, Dtype::I32);
+        dense::bidirectional(c, t(x), t(x), t(x), ends, 0, HD as u32, 1.0, t(o))
+    });
+    let got = gpu.down(o, rows * HD);
+    let first = &got[..SEGMENT * HD];
+    assert!(
+        first.iter().any(|v| *v != 0.0),
+        "the first segment is written"
+    );
+    for (at, segment) in got.chunks(SEGMENT * HD).enumerate() {
+        assert_eq!(segment, first, "segment {at}");
     }
 }

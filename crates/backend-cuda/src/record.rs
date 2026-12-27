@@ -312,9 +312,12 @@ fn fork_groups(compiled: &CompiledModel) -> Vec<bool> {
                 }
             }
         }
+        // A side region that waits on nothing follows the one before it by
+        // its stream's order alone, and joins a capture by that order: in a
+        // capture begun between the two it would launch outside the graph.
         if region.stream != 0
-            && region.close.is_none()
             && let Some(next) = (src + 1..n).find(|&dst| template[dst].stream == region.stream)
+            && (region.close.is_none() || template[next].wait.is_empty())
         {
             for slot in &mut open[src + 1..=next] {
                 *slot = true;
@@ -2072,6 +2075,22 @@ mod tests {
             forks(&widest, &text),
             "a fire of 8 tokens and no voxel forks"
         );
+        let template = widest.template();
+        for (from, region) in template.iter().enumerate().filter(|(_, r)| r.stream != 0) {
+            let next = (from + 1..template.len()).find(|&at| template[at].stream == region.stream);
+            let Some(next) = next.filter(|&at| template[at].wait.is_empty()) else {
+                continue;
+            };
+            for island in from + 1..next {
+                let mut admits = vec![Admit::Captured; template.len()];
+                admits[island] = Admit::Island;
+                assert!(
+                    !forks(&widest, &text.clone().with_islands(&admits)),
+                    "an island at region {island} parts side regions {from} and {next}, which \
+                     only their stream orders: the fire runs in order"
+                );
+            }
+        }
         let clip = text.clone().with_media(true);
         assert!(
             !forks(&widest, &clip),

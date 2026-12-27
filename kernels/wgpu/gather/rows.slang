@@ -15,6 +15,8 @@
 //   readout moves by values the host writes, under commands that stay.
 // - `PIE_GATHER`: `out[i] = in[rows[i]]`; `PIE_SCATTER`: `out[rows[i]] =
 //   in[i]`; `PIE_SCATTER_LIVE`: the same, skipping a negative row.
+//   `PIE_GATHER_HALVES`: the gather over rows of an odd count of 16-bit
+//   values, landed flat a word an invocation; a value past them is kept.
 // - `PIE_POOL`: bf16 rows averaged in blocks of `block` (a word a lane, two
 //   values).
 // - `PIE_SEGMENT_POOL`: one f32 row a lane of its seat's `bounds` (fire
@@ -28,6 +30,9 @@
 //   (two values, of one row or of two) an invocation, so no two write one
 //   word; a value of another part, or past the output, is kept as it was.
 //   For widths or offsets a bf16 row cannot move as whole words.
+// - `PIE_TAKE_HALVES`: its inverse, the 16-bit values at columns `[offset,
+//   offset + width)` of each `stride`-wide row, landed flat a word an
+//   invocation; a value past the output is kept as it was.
 // - `PIE_SPLIT`: each row cut into a left and a right part; `PIE_SPLIT_QKV`:
 //   into q, k and v; `PIE_SPLIT_Q_GATE`: each `2 * head`-word head into its
 //   query half and its gate half.
@@ -188,6 +193,44 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #endif
 }
 
+#elif defined(PIE_GATHER_HALVES)
+
+[[vk::binding(0)]] StructuredBuffer<uint> in_;
+[[vk::binding(1)]] RWStructuredBuffer<uint> out_;
+[[vk::binding(2)]] StructuredBuffer<int> rows;
+
+struct Params {
+    uint pitch;
+    uint count;
+    // The halves of another window before `out_`'s first in its first word.
+    uint lead;
+};
+PIE_PARAMS_FIRED(3, Params, params);
+
+uint gathered(uint at) {
+    uint i = at / params.pitch;
+    uint from = uint(rows[i]) * params.pitch + (at - i * params.pitch);
+    return (in_[from >> 1u] >> ((from & 1u) * 16u)) & 0xffffu;
+}
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint lead = PIE_FIRE(lead);
+    uint end = lead + PIE_FIRE(count) * params.pitch;
+    uint lane = PIE_FLAT_LANE(gid);
+    uint lo = 2u * lane;
+    if (lo >= end) {
+        return;
+    }
+    bool ours_lo = lo >= lead;
+    bool ours_hi = lo + 1u < end;
+    uint was = (ours_lo && ours_hi) ? 0u : out_[lane];
+    uint low = ours_lo ? gathered(lo - lead) : (was & 0xffffu);
+    uint high = ours_hi ? gathered(lo + 1u - lead) : (was >> 16u);
+    out_[lane] = low | (high << 16u);
+}
+
 #elif defined(PIE_POOL)
 
 [[vk::binding(0)]] StructuredBuffer<uint> x;
@@ -205,7 +248,7 @@ PIE_PARAMS_FIRED(2, Params, params);
 void main(uint3 gid : SV_DispatchThreadID) {
     uint c = gid.x;
     uint o = gid.y;
-    if (c >= params.words || o >= params.rows) {
+    if (c >= params.words || o >= PIE_FIRE(rows)) {
         return;
     }
     float2 acc = float2(0.0, 0.0);
@@ -244,11 +287,11 @@ float x_at(uint i) {
 void main(uint3 gid : SV_DispatchThreadID) {
     uint c = gid.x;
     uint lane = gid.y;
-    if (c >= params.width || lane >= params.lanes) {
+    if (c >= params.width || lane >= PIE_FIRE(lanes)) {
         return;
     }
-    int lo = clamp(bounds[2u * lane], 0, params.x_rows);
-    int hi = clamp(bounds[2u * lane + 1u], 0, params.x_rows);
+    int lo = clamp(bounds[2u * lane], 0, PIE_FIRE(x_rows));
+    int hi = clamp(bounds[2u * lane + 1u], 0, PIE_FIRE(x_rows));
     float v = 0.0;
     if (hi > lo) {
         int first = params.pooling == 1u ? hi - 1 : lo;
@@ -303,6 +346,45 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
 }
 
+#elif defined(PIE_TAKE_HALVES)
+
+[[vk::binding(0)]] StructuredBuffer<uint> x;
+[[vk::binding(1)]] RWStructuredBuffer<uint> y;
+
+struct Params {
+    uint rows;
+    uint width;
+    uint offset;
+    uint stride;
+    // The halves of another window before `y`'s first in its first word.
+    uint lead;
+};
+PIE_PARAMS_FIRED(2, Params, params);
+
+uint taken(uint at) {
+    uint row = at / params.width;
+    uint from = row * params.stride + PIE_FIRE(offset) + (at - row * params.width);
+    return (x[from >> 1u] >> ((from & 1u) * 16u)) & 0xffffu;
+}
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint lead = PIE_FIRE(lead);
+    uint end = lead + PIE_FIRE(rows) * params.width;
+    uint lane = PIE_FLAT_LANE(gid);
+    uint lo = 2u * lane;
+    if (lo >= end) {
+        return;
+    }
+    bool ours_lo = lo >= lead;
+    bool ours_hi = lo + 1u < end;
+    uint was = (ours_lo && ours_hi) ? 0u : y[lane];
+    uint low = ours_lo ? taken(lo - lead) : (was & 0xffffu);
+    uint high = ours_hi ? taken(lo + 1u - lead) : (was >> 16u);
+    y[lane] = low | (high << 16u);
+}
+
 #elif defined(PIE_PLACE_HALVES)
 
 [[vk::binding(0)]] StructuredBuffer<uint> x;
@@ -313,6 +395,10 @@ struct Params {
     uint width;
     uint offset;
     uint part;
+    // The halves of another window before the part's first value in its
+    // first word, and before `y`'s in its.
+    uint from;
+    uint lead;
 };
 PIE_PARAMS_FIRED(2, Params, params);
 
@@ -332,7 +418,7 @@ bool placed(uint at, uint total, out uint from) {
     if (col < params.offset || col - params.offset >= params.part) {
         return false;
     }
-    from = row * params.part + (col - params.offset);
+    from = PIE_FIRE(from) + row * params.part + (col - params.offset);
     return true;
 }
 
@@ -342,15 +428,17 @@ void main(uint3 gid : SV_DispatchThreadID) {
     // The rows are a fire's: read from the fire block, so a recording
     // serves every row count.
     uint total = PIE_FIRE(rows) * params.width;
+    uint lead = PIE_FIRE(lead);
     uint lane = PIE_FLAT_LANE(gid);
     uint lo = 2u * lane;
-    if (lo >= total) {
+    if (lo >= lead + total) {
         return;
     }
+    // (before the first value `lo - lead` wraps past every total)
     uint from_lo;
     uint from_hi;
-    bool ours_lo = placed(lo, total, from_lo);
-    bool ours_hi = placed(lo + 1u, total, from_hi);
+    bool ours_lo = placed(lo - lead, total, from_lo);
+    bool ours_hi = placed(lo + 1u - lead, total, from_hi);
     if (!ours_lo && !ours_hi) {
         return;
     }
@@ -463,6 +551,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate gather_rows_copy_runs_128_words PIE_COPY_RUNS=1 PIE_RUNS=128 PIE_GROUP_X=256
 // pie:instantiate gather_rows_copy_runs_1024_words PIE_COPY_RUNS=1 PIE_RUNS=1024 PIE_GROUP_X=256
 // pie:instantiate gather_rows_words PIE_GATHER=1 PIE_GROUP_X=256
+// pie:instantiate gather_rows_halves PIE_GATHER_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_scatter_words PIE_SCATTER=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_scatter_live_words PIE_SCATTER_LIVE=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_pool_bf16 PIE_POOL=1 PIE_GROUP_X=256
@@ -471,6 +560,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate gather_rows_select_words PIE_SELECT=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_place_words PIE_PLACE=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_place_halves PIE_PLACE_HALVES=1 PIE_GROUP_X=256
+// pie:instantiate gather_rows_take_halves PIE_TAKE_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_split_words PIE_SPLIT=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_split_qkv_words PIE_SPLIT_QKV=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_split_q_gate_words PIE_SPLIT_Q_GATE=1 PIE_GROUP_X=256

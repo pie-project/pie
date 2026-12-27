@@ -9,10 +9,12 @@ use crate::kernels_slang::encode::{Grid, refuse};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
 
+pub mod cache;
 pub mod conv3d;
 pub mod group_norm;
 pub mod resample;
 pub mod rule;
+pub mod windows;
 
 /// Rows past 65535 workgroups ride the z axis: row = `group.y + group.z *
 /// span`.

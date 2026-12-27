@@ -19,6 +19,10 @@ pub struct Binding<B: GpuApi> {
     /// of one buffer overlapping binds the value to here, not to its slab's
     /// end ([`Binding::end`]).
     end: u64,
+
+    /// Whether a fire of other lanes binds it from past its value's first
+    /// row ([`Handles::late`]).
+    late: bool,
 }
 
 impl<B: GpuApi> Clone for Binding<B> {
@@ -29,6 +33,7 @@ impl<B: GpuApi> Clone for Binding<B> {
             extent: self.extent,
             origin: self.origin,
             end: self.end,
+            late: self.late,
         }
     }
 }
@@ -60,6 +65,14 @@ impl<B: GpuApi> Binding<B> {
     #[must_use]
     pub fn origin(&self) -> u64 {
         self.origin
+    }
+
+    /// Whether it is a window another fire starts past its value's first
+    /// row, whatever row this one starts it at: a load's bind walk builds
+    /// what that fire binds it through ([`Handles::late`]).
+    #[must_use]
+    pub fn late(&self) -> bool {
+        self.late
     }
 
     /// The bytes of the reservation from this binding's offset on.
@@ -145,6 +158,7 @@ impl<B: GpuApi> Handles<B> {
             extent: len,
             origin: offset,
             end: offset + len,
+            late: false,
         });
         Ok(at as u32)
     }
@@ -168,13 +182,34 @@ impl<B: GpuApi> Handles<B> {
         self.cut_of(handle, skip, len, true)
     }
 
+    /// `handle` as a window that a fire of other lanes starts past its
+    /// value's first row ([`Binding::late`]).
+    #[must_use]
+    pub fn late(&self, handle: u32) -> u32 {
+        let mut rows = self.rows.borrow_mut();
+        let at = rows.len();
+        match rows.get(handle as usize).cloned() {
+            Some(row) if at < NIL as usize => {
+                rows.push(Binding { late: true, ..row });
+                at as u32
+            }
+            _ => handle,
+        }
+    }
+
     fn cut_of(&self, handle: u32, skip: u64, len: u64, window: bool) -> Result<u32> {
-        let (buffer, offset, origin, end) = {
+        let (buffer, offset, origin, end, late) = {
             let rows = self.rows.borrow();
             let row = rows.get(handle as usize).ok_or_else(|| Fault::Unbound {
                 what: format!("handle {handle}, which this load minted no row for"),
             })?;
-            (row.buffer.clone(), row.offset, row.origin, row.end)
+            (
+                row.buffer.clone(),
+                row.offset,
+                row.origin,
+                row.end,
+                row.late,
+            )
         };
         let at_offset = offset.checked_add(skip).ok_or(Fault::Ceiling {
             what: "bytes of a device reservation",
@@ -207,6 +242,7 @@ impl<B: GpuApi> Handles<B> {
             extent: len,
             origin: if window { origin } else { at_offset },
             end: if window { end } else { at_offset + len },
+            late: window && late,
         });
         Ok(at as u32)
     }

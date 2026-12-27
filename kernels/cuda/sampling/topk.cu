@@ -33,8 +33,8 @@ __global__ void argmax(
     int column,
     const u32* __restrict__ win)
 {
-    const unsigned row = blockIdx.x;
-    if (win != nullptr && row >= win[0]) return;
+    if (win != nullptr && blockIdx.x >= win[0]) return;
+    const unsigned row = win != nullptr ? blockIdx.x + win[1] : blockIdx.x;
     const T* src = x + static_cast<size_t>(row) * static_cast<size_t>(width);
 
     float best = neg_inf();
@@ -101,8 +101,8 @@ __global__ void __launch_bounds__(TOPK_THREADS) topk(
     int width,
     const u32* __restrict__ win)
 {
-    const unsigned row = blockIdx.x;
-    if (win != nullptr && row >= win[0]) return;
+    if (win != nullptr && blockIdx.x >= win[0]) return;
+    const unsigned row = win != nullptr ? blockIdx.x + win[1] : blockIdx.x;
     const unsigned lid = threadIdx.x;
     const T* src = x + static_cast<size_t>(row) * static_cast<size_t>(width);
 

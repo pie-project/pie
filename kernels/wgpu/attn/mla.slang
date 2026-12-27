@@ -216,7 +216,13 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #else
 
 #define MLA_LANES 32
+// The latent pairs a lane holds at most: `16 * LANES` columns a head, or, a
+// wide entry's, `32 * LANES`.
+#if defined(PIE_WIDE)
+#define MAX_CKV_PAIRS 16
+#else
 #define MAX_CKV_PAIRS 8
+#endif
 #define MAX_KPE_PAIRS 2
 
 [[vk::binding(0)]] StructuredBuffer<uint> q_nope;
@@ -457,3 +463,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_mla_paged_selected_lse_bf16 PIE_SELECTED=1 PIE_LSE=1 PIE_GROUP_X=32
 // pie:instantiate attn_mla_paged_ring_bf16 PIE_RING=1 PIE_GROUP_X=32
 // pie:instantiate attn_mla_paged_lse_ring_bf16 PIE_RING=1 PIE_LSE=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_wide_bf16 PIE_WIDE=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_selected_wide_bf16 PIE_WIDE=1 PIE_SELECTED=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_lse_wide_bf16 PIE_WIDE=1 PIE_LSE=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_selected_lse_wide_bf16 PIE_WIDE=1 PIE_SELECTED=1 PIE_LSE=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_ring_wide_bf16 PIE_WIDE=1 PIE_RING=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_lse_ring_wide_bf16 PIE_WIDE=1 PIE_RING=1 PIE_LSE=1 PIE_GROUP_X=32

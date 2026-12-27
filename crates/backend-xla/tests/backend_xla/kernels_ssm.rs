@@ -199,6 +199,7 @@ mod ssm {
                 hv,
                 dk,
                 dv,
+                1,
                 y.landing(),
                 tuning,
             )?;
@@ -275,6 +276,7 @@ fn pool(state: Tensor, slots: Tensor) -> RecurrentPool {
         conv_state: state,
         new_conv_state: state,
         map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+        per: 1,
     }
 }
 
@@ -796,6 +798,167 @@ fn the_gated_delta_step_folds_one_token_per_lane() {
     let mut bs = Bf16Check::new("the bank", g.dk);
     bs.add(&b.read_f32(bank), &want, &mag);
     bs.finish();
+}
+
+/// A gated delta product (three updates a row) over an f32 state: a decode
+/// step, a prompt's lanes in one chunk and past one, and lanes replaying
+/// buffered rows and landing the state of a prefix, each the host's answer.
+#[test]
+fn a_gated_delta_product_folds_each_of_a_row_s_updates() {
+    use backend_xla::lower::stablehlo::{lanes::Committed, ssm, tensor};
+    const N: usize = 3;
+    let (hk, hv, dk, dv) = (2usize, 4usize, 16usize, 12usize);
+    let width = hk * dk * (1 + N) + hv * N * dv;
+    let (stride, out, gated) = (hv * dk * dv, hv * dv, hv * (1 + N));
+    let token = |state: &mut [f32], x: &[f32], g: &[f32]| -> Vec<f32> {
+        let mut y = Vec::with_capacity(out);
+        for h in 0..hv {
+            let at = h / (hv / hk);
+            let q = l2(&x[at * dk..(at + 1) * dk], 1e-6, 1.0 / (dk as f32).sqrt());
+            let s = &mut state[h * dk * dv..(h + 1) * dk * dv];
+            let mut read = Vec::new();
+            for i in 0..N {
+                let k = hk * dk + (at * N + i) * dk;
+                let v = hk * dk * (1 + N) + (h * N + i) * dv;
+                let decay = if i == 0 { g[h].exp() } else { 1.0 };
+                let (k, v) = (l2(&x[k..k + dk], 1e-6, 1.0), &x[v..v + dv]);
+                read = delta_token(s, &q, &k, v, &vec![decay; dk], g[hv + h * N + i]);
+            }
+            y.extend(read);
+        }
+        y
+    };
+    // Each lane's rows, how many of them replay, and how many its state takes
+    // (`None`: a decode step's lane, or a prompt's).
+    type Lanes = Vec<(usize, Option<(usize, usize)>)>;
+    let cases: [(bool, Lanes); 4] = [
+        (true, vec![(1, None); 3]),
+        (false, vec![(5, None), (3, None)]),
+        (false, vec![(50, None), (20, None)]),
+        (
+            false,
+            vec![(9, Some((2, 4))), (6, Some((0, 6))), (40, Some((5, 0)))],
+        ),
+    ];
+    let mut rng = Rng(77);
+    // A slot as wide as the state, and one a pool lays wider.
+    let padded = |pad| cases.clone().map(|(step, lanes)| (pad, step, lanes));
+    for (pad, step, lanes) in padded(0).into_iter().chain(padded(64)) {
+        let slot = stride + pad;
+        let rows: usize = lanes.iter().map(|l| l.0).sum();
+        let committed = lanes[0].1.is_some();
+        let qkv = rng.bf16s(rows * width, 1.0);
+        let gates: Vec<f32> = (0..rows)
+            .flat_map(|_| [rng.f32s(hv, -0.5, -0.01), rng.f32s(hv * N, 0.05, 0.95)].concat())
+            .collect();
+        let slots = 4usize;
+        let slot_of = [2usize, 0, 3];
+        let bank0 = rng.f32s(slots * slot, -0.5, 0.5);
+        let mut b = Bench::new();
+        let x = b.bf16(rows as u32, width as u32, &qkv);
+        let g = b.f32(rows as u32, gated as u32, &gates);
+        let bank = b.f32(slots as u32, slot as u32, &bank0);
+        let y = b.zeros(Dtype::F32, rows as u32, out as u32);
+        // A row's slot, or, over a rollback seat, a lane's; the lanes' own rows.
+        let per_row = |v: &dyn Fn(usize) -> i32| -> Vec<i32> {
+            (0..lanes.len())
+                .flat_map(|l| vec![v(l); if committed { 1 } else { lanes[l].0 }])
+                .collect()
+        };
+        let named = per_row(&|l| slot_of[l] as i32);
+        let sl = b.i32(named.len() as u32, 1, &named);
+        let mut indptr = vec![0i32];
+        for (n, seat) in &lanes {
+            indptr.push(indptr[indptr.len() - 1] + (n - seat.map_or(0, |s| s.0)) as i32);
+        }
+        let ip = b.i32(indptr.len() as u32, 1, &indptr);
+        let of = |f: fn((usize, usize)) -> usize| -> Vec<i32> {
+            lanes.iter().map(|l| l.1.map_or(0, f) as i32).collect()
+        };
+        let replay = b.i32(lanes.len() as u32, 1, &of(|s| s.0));
+        let commit = b.i32(lanes.len() as u32, 1, &of(|s| s.1));
+        let (d, n) = ([hk as u32, hv as u32, dk as u32, dv as u32], N as u32);
+        if !b
+            .run(|ctx| {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (x, g, slab, slots) = (l.read(x)?, l.read(g)?, l.read(bank)?, l.read(sl)?);
+                    let indptr = l.read(ip)?;
+                    let (replay, commit) = (l.read(replay)?, l.read(commit)?);
+                    let (tuning, to) = (l.tuning(), y.landing());
+                    let [hk, hv, dk, dv] = d;
+                    let (yv, next) = if step {
+                        ssm::gated_delta(l.f(), x, g, slab, slots, hk, hv, dk, dv, n, to, tuning)?
+                    } else if committed {
+                        let seat = Committed {
+                            replay,
+                            commit,
+                            slots,
+                            lane0: 0,
+                        };
+                        ssm::gated_delta_committed(
+                            l.f(),
+                            x,
+                            indptr,
+                            seat,
+                            g,
+                            slab,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            n,
+                            to,
+                            tuning,
+                        )?
+                    } else {
+                        let x = tensor::RaggedTensor { data: x, indptr };
+                        ssm::gated_delta_chunked(
+                            l.f(),
+                            x,
+                            g,
+                            slab,
+                            slots,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            n,
+                            to,
+                            tuning,
+                        )?
+                    };
+                    l.land(y, yv)?;
+                    l.land(bank, next)
+                })
+            })
+            .unwrap()
+        {
+            return;
+        }
+        let (mut want, mut bank_want) = (Vec::new(), bank0.clone());
+        let mut row = 0;
+        for (lane, (n, seat)) in lanes.iter().enumerate() {
+            let at = slot_of[lane] * slot..slot_of[lane] * slot + stride;
+            let mut state = bank0[at.clone()].to_vec();
+            let taken = seat.map_or(*n, |s| s.1);
+            for i in 0..*n {
+                want.extend(token(
+                    &mut state,
+                    &qkv[row * width..(row + 1) * width],
+                    &gates[row * gated..(row + 1) * gated],
+                ));
+                if i + 1 == taken {
+                    bank_want[at.clone()].copy_from_slice(&state);
+                }
+                row += 1;
+            }
+        }
+        assert_close(&b.read_f32(y), &want, 1e-2, 1e-2);
+        let bank = b.read_f32(bank);
+        for (got, want) in bank.chunks(slot).zip(bank_want.chunks(slot)) {
+            assert_close(&got[..stride], &want[..stride], 1e-2, 1e-2);
+        }
+    }
 }
 
 // ------------------------------------------------------------------ Mamba-2

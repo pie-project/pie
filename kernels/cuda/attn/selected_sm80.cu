@@ -33,6 +33,14 @@ __global__ void sdpa_paged_selected_kernel(
     const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
 
     if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    // The tables are the fire's: the window's lanes start at `win[3]`, and its
+    // rows at that lane's first.
+    if (win != nullptr) {
+        qo_indptr += win[3];
+        kv_page_indptr += win[3];
+        kv_last_page_lens += win[3];
+    }
+    const int qo_base = static_cast<int>(qo_indptr[0]);
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -46,11 +54,11 @@ __global__ void sdpa_paged_selected_kernel(
     int lo = 0, hi = R - 1;
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
-        if (t < static_cast<int>(qo_indptr[mid + 1])) hi = mid; else lo = mid + 1;
+        if (t < static_cast<int>(qo_indptr[mid + 1]) - qo_base) hi = mid; else lo = mid + 1;
     }
     const int r = lo;
-    const int qo_lo = static_cast<int>(qo_indptr[r]);
-    const int new_tokens = static_cast<int>(qo_indptr[r + 1]) - qo_lo;
+    const int qo_lo = static_cast<int>(qo_indptr[r]) - qo_base;
+    const int new_tokens = static_cast<int>(qo_indptr[r + 1]) - qo_base - qo_lo;
     const int pages_first = static_cast<int>(kv_page_indptr[r]);
     const int num_pages = static_cast<int>(kv_page_indptr[r + 1]) - pages_first;
     const int kv_len =

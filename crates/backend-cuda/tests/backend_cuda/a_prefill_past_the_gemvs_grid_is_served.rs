@@ -8,6 +8,7 @@ use backend_cuda::{Boot, Lane, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::Trace;
 
 const TOP_K: u32 = 4;
@@ -288,11 +289,7 @@ fn agree(leg: Leg, grouped: &[Vec<f32>], grouped_ms: f64, gemv: &[Vec<f32>], gem
     );
     let spread = gemv[0].iter().copied().fold(f32::NEG_INFINITY, f32::max)
         - gemv[0].iter().copied().fold(f32::INFINITY, f32::min);
-    let worst = grouped[0]
-        .iter()
-        .zip(&gemv[0])
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let worst = testing::worst(&grouped[0], &gemv[0]);
 
     let mut gaps: Vec<f32> = grouped[0]
         .iter()

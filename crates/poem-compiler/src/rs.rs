@@ -63,7 +63,10 @@ pub struct BufferedConv {
 /// The causal convs of `trace` the rs buffer covers, in node order: every
 /// one whose state is a cache row, except one that feeds a recurrence
 /// committing as it runs (a Mamba-2 scan where the backend does not replay
-/// Mamba-2, `rs_mamba2` false), whose conv then commits with it. A gated
+/// Mamba-2, `rs_mamba2` false), whose conv then commits with it. A short conv
+/// (`ConvOut::Residual`, `ConvOut::Plain`) is covered where the trace keeps
+/// an rs buffer without it, a SiLU conv's or an n-gram window's: a trace of
+/// short convs alone (LFM, Inkling) keeps none, and folds as it runs. A gated
 /// delta rule of several updates a row (Gated DeltaProduct) buffers as one
 /// of one does; an engine that replays none refuses it by name.
 pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = BufferedConv> + '_ {
@@ -100,15 +103,16 @@ pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = Bu
             Some(Def::Cache(_))
         )
     };
-    trace.nodes.iter().enumerate().filter_map(move |(node, n)| {
-        let (x, state, y) = match &n.op {
+    let covered = move |node: usize, n: &poem_ir::Node| {
+        let (x, state, epilogue, y) = match &n.op {
             Operation::Ssm(Ssm::CausalConv1d {
                 x,
                 state,
-                epilogue: poem_ir::ConvOut::Silu,
+                coeff: None,
+                epilogue,
                 y,
                 ..
-            }) => (*x, *state, *y),
+            }) => (*x, *state, *epilogue, *y),
             _ => return None,
         };
         let chunked = !crate::regime::is_step_arm(trace, n);
@@ -119,13 +123,25 @@ pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = Bu
         if feeds == Feeds::Mamba2 && !rs_mamba2 {
             return None;
         }
-        Some(BufferedConv {
+        let conv = BufferedConv {
             node,
             x,
             state,
             y,
             chunked,
             feeds,
-        })
-    })
+        };
+        Some((conv, epilogue != poem_ir::ConvOut::Silu))
+    };
+    let buffers = trace.nodes.iter().enumerate().any(|(node, n)| {
+        matches!(n.op, Operation::Gather(poem_ir::Gather::NgramIds { .. }))
+            || covered(node, n).is_some_and(|(_, short)| !short)
+    });
+    trace
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(move |(node, n)| covered(node, n))
+        .filter(move |(_, short)| buffers || !short)
+        .map(|(conv, _)| conv)
 }

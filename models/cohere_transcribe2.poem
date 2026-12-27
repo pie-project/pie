@@ -20,7 +20,7 @@
 # import to a quantized target keeps at the compute dtype.
 
 load("./cohere_transcribe.poem", "LANGUAGES", "NAMES", _FIRST_SPECIALS = "SPECIALS")
-load("./lib/attn.poem", "attend")
+load("./lib/attn.poem", "attend_memory", "memory_rows")
 load("./lib/conformer.poem", "FRAMES_A_SECOND", "conformer_conv", "nemo_hearing", "subsampled", "subsampler")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
@@ -165,6 +165,9 @@ def decoder_layer(c):
         self_q_norm = rmsnorm_head(hd, eps = c.eps),
         self_k_norm = rmsnorm_head(hd, eps = c.eps),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
+        # The memory's cross keys and values: all the query heads', wider
+        # than the tokens' own, so a kv of their own at the same slots.
+        xkv = state([tokens, 2, c.dec_heads, hd], getattr(c, "kv", None)),
         cross_norm = rmsnorm(dim, eps = c.eps),
         cross_q = linear(dim, wide, group = "proj"),
         cross_k = linear(dim, wide, group = "proj"),
@@ -176,25 +179,21 @@ def decoder_layer(c):
         ffn = swiglu(dim, c.dec_ffn, group = "proj"),
     )
 
-    def forward(s, y, dec_arm, positions, mem, dec_g, mem_g):
+    def forward(s, y, dec_arm, mem_arm, positions, mem, first, last):
+        # The memory's cross keys and values, once, at the lane's first slots.
+        ops.attn.kv_append(s.cross_k_norm(s.cross_k(mem)), s.cross_v(mem), mem_arm.kv(s.xkv), mem_arm.write_page(s.xkv), mem_arm.write_offset(s.xkv))
+
         n = s.self_norm(y)
         q, k = ops.elemwise.rope(s.self_q_norm(s.self_q(n)), positions, hd, c.theta, rotary.full(), k = s.self_k_norm(s.self_k(n)))
-        ops.attn.kv_append(k, s.self_v(n), s.kv)
-        o = attend(q, dec_arm, s.kv, c.dec_heads, c.kv_heads, hd, sm_scale, mask = True)
+        pages = dec_arm.kv(s.kv)
+        ops.attn.kv_append(k, s.self_v(n), pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
+        p = ops.attn.plan(dec_arm, c.dec_heads, c.kv_heads, hd, None)
+        o = ops.attn.paged(q, p, pages, None, hd, c.kv_heads, sm_scale, mask = dec_arm.whole_mask(), floor = first)
         y = residual_add(s.self_o(o), y)
 
-        n = s.cross_norm(y)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(s.cross_q_norm(s.cross_q(n)), dec_g.perm),
-            ops.gather.pack_rows(s.cross_k_norm(s.cross_k(mem)), mem_g.perm),
-            ops.gather.pack_rows(s.cross_v(mem), mem_g.perm),
-            dec_g.csr,
-            mem_g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        y = residual_add(s.cross_o(ops.gather.unpack_rows(o, dec_g.perm)), y)
+        xp = ops.attn.plan(dec_arm, c.dec_heads, c.dec_heads, hd, None)
+        o = attend_memory(s.cross_q_norm(s.cross_q(s.cross_norm(y))), xp, dec_arm.kv(s.xkv), c.dec_heads, hd, sm_scale, first, last)
+        y = residual_add(s.cross_o(o), y)
         return residual_add(s.ffn(s.ffn_norm(y)), y)
 
     return module(s, forward)
@@ -210,12 +209,11 @@ def decoder(c):
         is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
         mem = mem_arm.input("memory", dtype.bf16, "row", c.dec_dim, rows = most(subsampled(c.largest * FRAMES_A_SECOND)))
-        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
-        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
+        first, last = memory_rows(dec_arm)
         positions = dec_arm.positions()
         y = s.tok_embed(dec_arm.tokens())
         for layer in s.layers:
-            y = layer(y, dec_arm, positions, mem, dec_g, mem_g)
+            y = layer(y, dec_arm, mem_arm, positions, mem, first, last)
         x = ops.gather.rows(s.norm(y), dec_arm.readout_rows())
         output("logits", ops.linear.lm_head(x, s.tok_embed))
 
@@ -253,10 +251,10 @@ def cohere_transcribe2(c):
     # tokens among them.
     cap = 512 - len(prompt)
 
-    # The encoder's rows (the memory) and the decoder's tokens each fill a
-    # set of their own, and the context holds the larger.
+    # A lane holds the encoder's rows (the memory) and then the decoder's
+    # tokens.
     meta = {
-        "context": max(subsampled(c.largest * FRAMES_A_SECOND), len(prompt) + cap + 1),
+        "context": subsampled(c.largest * FRAMES_A_SECOND) + len(prompt) + cap + 1,
         "audio": nemo_hearing(c.mels, normalized = True, seconds = c.largest),
         "transcribe": {
             "tokenizer": "tokenizer",

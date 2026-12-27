@@ -91,7 +91,10 @@ def sd15(c, kv = None):
                 "guidance": "cfg",
             },
             # (what its release's pipeline samples a plain request at: `sampling` above)
-            "sampling": sampling,
+            # (`from_picture`: an edit starts from its picture noised to 0.8 of
+            # the steps where it names no `strength`, as diffusers'
+            # StableDiffusionImg2ImgPipeline draws)
+            "sampling": dict(sampling, from_picture = {"strength": 0.8, "steps": "down"}),
             "conditions": [
                 {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos)]]},
             ],

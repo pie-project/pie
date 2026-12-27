@@ -27,7 +27,7 @@ async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
-    let (call, model) = compat::turn::open(&req, &args, false, Model::load).await?;
+    let (call, model) = compat::turn::open(&req, &args, true, Model::load).await?;
     let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
@@ -207,8 +207,12 @@ impl Model {
         // refuses are the request's mistakes, a 400 in its protocol's shape.
         let invalid = |e: String| protocol.invalid(e);
         let guide = guide(req, self).map_err(invalid)?;
-        let prompt = compat::prompt::build(req, compat::prompt::as_is, |_| self.format.write(req))
-            .map_err(invalid)?;
+        let vision = self.format.vision.as_ref();
+        let prompt = compat::prompt::build(req, compat::prompt::as_is, |images| {
+            let spans = compat::prompt::pictures(vision, req, images)?;
+            self.format.write(req, &spans)
+        })
+        .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let callable = !req.callable_tools().is_empty();
         let bytes = |token| inferlet::model::token_bytes(&[token]).concat();

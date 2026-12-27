@@ -384,8 +384,13 @@ pub(crate) async fn fire_counted<C: FireContext>(
     // and its engine numbers its rows from 0, its `held`)
     let served = crate::model::model();
     let classes = served.classes();
-    if let Err(reason) = super::admit_pass_positions(&req, classes, |at| req.lanes[at].kv.held)
-        .and_then(|()| super::admit_pass_voxels(&req, classes))
+    if let Err(reason) = super::admit_pass_positions(
+        &req,
+        classes,
+        |at| req.lanes[at].kv.held,
+        |at, input| super::staged_row_value(&cells, &req.lanes[at].inputs, input),
+    )
+    .and_then(|()| super::admit_pass_voxels(&req, classes))
     {
         record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
         return Ok(Err(reason));
@@ -422,6 +427,7 @@ pub(crate) async fn fire_counted<C: FireContext>(
     }
     let unqueued = unfired.submitted();
     epoch.retire_on(&completion);
+    let reads = super::host_reads(&cells, &accesses);
     ticket_reservation.commit();
     advance_shadow(ctx, &fwd)?;
     // Each working set ends at the slot it folded.
@@ -468,6 +474,7 @@ pub(crate) async fn fire_counted<C: FireContext>(
             engine,
             fwd_rep,
             cells,
+            reads,
             failure: pipeline_failure,
             retired: None,
             lane: Some(quorum_pipeline_id),

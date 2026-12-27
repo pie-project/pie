@@ -216,7 +216,10 @@ impl Format {
             Family::Chatml(v) => v.vision.clone(),
             Family::Gemma(v) => v.vision.clone(),
             Family::Glm(v) => v.vision.clone(),
+            Family::Inkling(f) => f.vision.clone(),
             Family::Turns(t) => t.vision.clone(),
+            Family::Inst(v) => v.vision.clone(),
+            Family::Llama(v) => v.vision.clone(),
             _ => None,
         }
     }
@@ -458,7 +461,7 @@ impl Format {
                         .ok_or_else(|| "a picture past those seen".to_string())
                 })?
             }
-            Family::Inkling(f) => f.write(req)?,
+            Family::Inkling(f) => f.write(req, spans)?,
             Family::Inst(v) => v.write(req, time, spans)?,
             Family::Invoke(f) => f.write(req)?,
             Family::Lfm(v) => v.write(req)?,
@@ -649,6 +652,10 @@ mod tests {
         let mut stated = BTreeSet::new();
         for (program, driver) in routes() {
             let meta = meta(&program);
+            // (a one-step restorer reads no prompt)
+            if driver == "latent" && meta.pointer("/latent/restore").is_some() {
+                continue;
+            }
             if driver == "latent" {
                 let read = latent::stated(&meta, &json!({}));
                 assert!(read.is_ok(), "{program}: {}", read.unwrap_err());

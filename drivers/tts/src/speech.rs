@@ -88,6 +88,10 @@ pub struct Prompt {
     pub pad: String,
     pub text_bos: String,
     pub text_eos: String,
+    /// The turn a request's instructions are read in, before and after
+    /// them, for a model that follows any.
+    #[serde(default)]
+    pub instruct: Option<[String; 2]>,
 }
 
 /// How a code is drawn off its logits.
@@ -566,18 +570,20 @@ pub struct Speech<'a> {
     pub book_sampling: Sampling,
 }
 
-/// A turn's tokens: the role's that open it, and the text's.
+/// A turn's tokens: the instructions' turn ahead of it (none where none are
+/// said), the role's that open it, and the text's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Turn {
+    pub instruct: Vec<u32>,
     pub role: Vec<u32>,
     pub text: Vec<u32>,
 }
 
 impl Turn {
-    /// The rows it prefills, at most: the role's and the text's, beside the
+    /// The rows it prefills, at most: its tokens', beside the
     /// codec's prefix of up to six rows and the text's two markers.
     pub const fn rows(&self) -> usize {
-        self.role.len() + self.text.len() + 8
+        self.instruct.len() + self.role.len() + self.text.len() + 8
     }
 }
 
@@ -674,12 +680,13 @@ impl Talker {
     }
 
     /// `text` as the turn the talker reads, every character of it text: a
-    /// request spelling a marker says it, and never steers the model by it.
+    /// request spelling a marker says it, and never steers the model by it;
+    /// `instructions`, how it is to be said, in a turn of their own before it.
     ///
     /// # Errors
     ///
     /// A model of no one tokenizer, or nothing to say.
-    pub fn turn(&self, text: &str) -> Result<Turn> {
+    pub fn turn(&self, text: &str, instructions: Option<&str>) -> Result<Turn> {
         let control = |s: &str| encode_marked(&[(Mark::Control, s)]);
         let (role, tail) = (
             control(&self.prompt.open)?.len(),
@@ -693,7 +700,16 @@ impl Talker {
         if ids.len() <= role + tail {
             return Err("nothing to say".into());
         }
+        let instruct = match (&self.prompt.instruct, instructions) {
+            (Some([before, after]), Some(said)) => {
+                let mut turn = Pieces::new();
+                turn.control(before).data(said).control(after);
+                turn.try_encode(encode_marked)?.tokens
+            }
+            _ => Vec::new(),
+        };
         Ok(Turn {
+            instruct,
             role: ids[..role].to_vec(),
             text: ids[role..ids.len() - tail].to_vec(),
         })
@@ -717,7 +733,7 @@ impl Talker {
         let g = self.books;
         let n_books = g.books;
 
-        // The prefill: the role's text alone, then the codec prefix under
+        // The prefill: the instructions' and the role's text alone, then the codec prefix under
         // pads, tts_bos, the text, tts_eos, each beside codec_pad, and
         // tts_pad beside codec_bos.
         let mut prefix = match lang {
@@ -725,8 +741,8 @@ impl Talker {
             None => vec![c.no_think, c.think_bos, c.think_eos],
         };
         prefix.extend([spk, c.pad]);
-        let mut tokens: Vec<u32> = role.clone();
-        let mut codec: Vec<Option<u32>> = vec![None; role.len()];
+        let mut tokens = [speech.turn.instruct.as_slice(), role].concat();
+        let mut codec: Vec<Option<u32>> = vec![None; tokens.len()];
         tokens.extend(std::iter::repeat_n(tts_pad, prefix.len() - 1));
         tokens.push(tts_bos);
         codec.extend(prefix.iter().map(|&c| Some(c)));

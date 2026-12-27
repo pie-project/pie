@@ -95,12 +95,13 @@ __global__ void __launch_bounds__(kNorm ? 512 : 1024, kNorm ? (kAheadNorm > 2 ? 
     uint4 sv = {};
     if constexpr (kNorm) sv = *reinterpret_cast<const uint4*>(scale + h0);
     const long long base = static_cast<long long>(plane) * top;
+    const long long laid = static_cast<long long>(t) * top;
     for (int j0 = 0; j0 < top; j0 += kAhead) {
         int at[kAhead];
         uint4 rows[kAhead];
         float wts[kAhead];
 #pragma unroll
-        for (int a = 0; a < kAhead; ++a) at[a] = j0 + a < top ? pos[base + j0 + a] : -1;
+        for (int a = 0; a < kAhead; ++a) at[a] = j0 + a < top ? pos[laid + j0 + a] : -1;
 #pragma unroll
         for (int a = 0; a < kAhead; ++a) {
             rows[a] = at[a] >= 0 ? *reinterpret_cast<const uint4*>(grouped + static_cast<long long>(at[a]) * n + h0)
@@ -182,15 +183,17 @@ __global__ void route_scatter_f32(
     if (o >= 0) out[o] = v[r];
 }
 
-// `grouped[pos[r]] = x[r / div]`, 16 bytes a thread; a dropped route lands
-// nowhere.
+// `grouped[pos[r]] = x[r / div]`, 16 bytes a thread, `x` read from the live
+// window's first token, `per` rows a token; a dropped route lands nowhere.
 __global__ void route_scatter_rows(
     const bf16* __restrict__ x,
     const i32* __restrict__ pos,
     bf16* __restrict__ grouped,
     int count,
     int k,
-    int div)
+    int div,
+    int per,
+    const u32* __restrict__ win)
 {
     const long long at = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int runs = k / 8;
@@ -199,8 +202,9 @@ __global__ void route_scatter_rows(
     const int c = static_cast<int>(at % runs) * 8;
     const int o = pos[r];
     if (o < 0) return;
+    const long long first = win == nullptr ? 0 : static_cast<long long>(win[1]) * per;
     *reinterpret_cast<uint4*>(grouped + static_cast<long long>(o) * k + c) =
-        *reinterpret_cast<const uint4*>(x + static_cast<long long>(r / div) * k + c);
+        *reinterpret_cast<const uint4*>(x + (first + r / div) * k + c);
 }
 
 // As `route_scatter_rows`, each row landing as fp16 (a W4A16 MXFP4 select's
@@ -211,7 +215,9 @@ __global__ void route_scatter_rows_f16(
     __half* __restrict__ grouped,
     int count,
     int k,
-    int div)
+    int div,
+    int per,
+    const u32* __restrict__ win)
 {
     const long long at = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int runs = k / 8;
@@ -220,7 +226,8 @@ __global__ void route_scatter_rows_f16(
     const int c = static_cast<int>(at % runs) * 8;
     const int o = pos[r];
     if (o < 0) return;
-    const uint4 v = *reinterpret_cast<const uint4*>(x + static_cast<long long>(r / div) * k + c);
+    const long long first = win == nullptr ? 0 : static_cast<long long>(win[1]) * per;
+    const uint4 v = *reinterpret_cast<const uint4*>(x + (first + r / div) * k + c);
     const u32 w[4] = {v.x, v.y, v.z, v.w};
     u32 h[4];
 #pragma unroll

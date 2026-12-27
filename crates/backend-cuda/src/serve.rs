@@ -2388,6 +2388,26 @@ struct AdapterLanding {
     last_used: u64,
 }
 
+/// Each plane of a landed adapter: its bank, its id there and where `pools`
+/// has it.
+fn landed_planes(
+    landings: &std::collections::BTreeMap<u64, AdapterLanding>,
+    pools: &crate::store::Pools,
+) -> Result<Vec<(String, u32, u64)>> {
+    landings
+        .values()
+        .flat_map(|landing| {
+            let slots = landing.planes.iter().zip(&landing.refs);
+            slots.map(move |((bank, plane), slot)| {
+                let slot = std::slice::from_ref(slot);
+                pools
+                    .guest_span(engine::chunk::SlotRole::Adapter, slot, plane.len() as u64)
+                    .map(|at| (bank.clone(), landing.id, at))
+            })
+        })
+        .collect()
+}
+
 fn landing_matches(
     landing: &AdapterLanding,
     slots: &[u32],

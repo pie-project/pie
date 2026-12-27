@@ -22,7 +22,8 @@
 //     tile's keys' rows, every kv head's, read coalesced into workgroup
 //     memory with the row's query heads, a thread a (key, head) dot, and a
 //     key's heads summed in head order (no per-head row is ever laid), added
-//     into the lane's key row or into zero.
+//     into the lane's key row or into zero. Heads past what the workgroup
+//     memory stages at once take a dispatch more, each its own run of them.
 // `PIE_PAGES` sums the final key row a page, a thread a page.
 
 #define PIE_THREADS 256
@@ -108,6 +109,10 @@ struct Params {
     int q_heads_total;
     // The mass kernel's keys a tile, as the host sized it to its rows.
     int tile;
+    // The query heads a mass dispatch sums: `head_count` of the row's, from
+    // `head_first` on.
+    int head_first;
+    int head_count;
 };
 PIE_PARAMS(PIE_PARAMS_AT, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -246,6 +251,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_score_norm_bf16_d_64 PIE_NORM=1 PIE_HEAD_DIM_MAX=64
 // pie:instantiate attn_score_norm_bf16_d_128 PIE_NORM=1 PIE_HEAD_DIM_MAX=128
 // pie:instantiate attn_score_norm_bf16_d_256 PIE_NORM=1 PIE_HEAD_DIM_MAX=256
+// pie:instantiate attn_score_norm_bf16_d_512 PIE_NORM=1 PIE_HEAD_DIM_MAX=512
 
 #else
 
@@ -275,9 +281,11 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int keys_at = workgroupUniformLoad(score_keys_at);
     uint head_dim = uint(params.head_dim);
     uint pairs = head_dim >> 1;
-    uint heads = uint(params.q_heads);
+    uint row_heads = uint(params.q_heads);
+    uint head_first = uint(params.head_first);
+    uint heads = uint(params.head_count);
     uint kv_heads = uint(params.kv_heads);
-    uint groups = heads / kv_heads;
+    uint groups = row_heads / kv_heads;
     uint run = pairs + 1u;
     uint key_words = kv_heads * run;
     uint tile = uint(params.tile);
@@ -307,12 +315,12 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             }
             for (int w = 0; w < rows; w++) {
                 int qi = qo_hi - rows + w;
-                uint q_at = uint(qi) * heads * pairs;
+                uint q_at = (uint(qi) * row_heads + head_first) * pairs;
                 for (uint i = tid; i < heads * pairs; i += uint(PIE_THREADS)) {
                     mass_q[(i / pairs) * run + i % pairs] = q[q_at + i];
                 }
                 for (uint h = tid; h < heads; h += uint(PIE_THREADS)) {
-                    uint at = ((c * heads + h) * uint(params.observe) + uint(w)) * 2u;
+                    uint at = ((c * row_heads + head_first + h) * uint(params.observe) + uint(w)) * 2u;
                     mass_top[h] = stats[at];
                     mass_inv[h] = stats[at + 1u];
                 }
@@ -325,7 +333,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
                     int j = first + int(my_key);
                     float term = 0.0;
                     if (int(my_key) < live && j < limit) {
-                        uint row_at = my_key * key_words + (my_head / groups) * run;
+                        uint row_at = my_key * key_words + ((head_first + my_head) / groups) * run;
                         uint q_row = my_head * run;
                         float dot = 0.0;
                         for (uint p = 0u; p < pairs; p++) {

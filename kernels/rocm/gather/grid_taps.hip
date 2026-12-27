@@ -48,11 +48,12 @@ __global__ void grid_taps(const i32* __restrict__ positions, const i32* __restri
         weights[n * 2 + 1] = 1.f;
         return;
     }
-    // The patch's image: the last one starting at or before it.
+    // The patch's image: the last one starting at or before it. The segments
+    // count the fire's patches, the first the row 0 bound.
     int lo = 0, hi = images;
     while (hi - lo > 1) {
         const int mid = (lo + hi) / 2;
-        if (segments[mid] <= n) {
+        if (segments[mid] - segments[0] <= n) {
             lo = mid;
         } else {
             hi = mid;
