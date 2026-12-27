@@ -6,6 +6,7 @@
 pub use crate::tools::pythonic;
 
 use crate::args::Args;
+use crate::tools::xml::{arguments, spelled, tojson};
 use crate::{ChatRequest, Role, Thinking, ToolCall};
 use inferlet::demux::CallList;
 use inferlet::pieces::Pieces;
@@ -168,7 +169,6 @@ impl Variant {
         p.control(TURN_END).close();
     }
 
-    /// A user turn.
     pub fn user(&self, p: &mut Pieces, text: &str) {
         p.control(TURN).control("user\n").data(text);
         p.control(TURN_END).close();
@@ -197,7 +197,6 @@ impl Variant {
         }
     }
 
-    /// The cue for the next assistant turn.
     pub fn cue(&self, p: &mut Pieces, thinking: bool) {
         p.control(TURN).control("assistant\n");
         if self.cue_opens(thinking) {
@@ -262,12 +261,9 @@ impl Variant {
     }
 
     fn finish_assistant(&self, p: &mut Pieces, calls: &[ToolCall]) -> Result<(), String> {
-        if calls.is_empty() {
-            p.control(TURN_END).close();
-            return Ok(());
-        }
         let xml = self.format == Format::Lfm3;
-        if !xml {
+        let list = !xml && !calls.is_empty();
+        if list {
             p.control(LIST_OPEN).control("[");
         }
         for (at, call) in calls.iter().enumerate() {
@@ -277,12 +273,8 @@ impl Variant {
                 p.control("<tool_call>\n<function=").data(&call.name);
                 p.control(">\n");
                 for (key, value) in arguments {
-                    let value = match value {
-                        Value::String(text) => text,
-                        other => tojson(&other),
-                    };
                     p.control("<parameter=").data(&key).control(">\n");
-                    p.data(&value).control("\n</parameter>\n");
+                    p.data(&spelled(&value)).control("\n</parameter>\n");
                 }
                 p.control("</function>\n</tool_call>");
             } else {
@@ -294,7 +286,7 @@ impl Variant {
                 p.data(&format!("{}({})", call.name, arguments.join(", ")));
             }
         }
-        if !xml {
+        if list {
             p.control("]").control(LIST_CLOSE);
         }
         p.control(TURN_END).close();
@@ -397,19 +389,6 @@ fn literal(value: &Value) -> String {
     }
 }
 
-/// A past call's arguments, in order.
-fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, String> {
-    if arguments.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_str(arguments) {
-        Ok(Value::Object(map)) => Ok(map),
-        _ => Err(format!(
-            "the arguments of the call to `{name}` are not a JSON object"
-        )),
-    }
-}
-
 /// A call's name and arguments from between its `<tool_call>` tokens, each
 /// value the text the model wrote ([`typed`] reads it); none where it is no
 /// call.
@@ -473,25 +452,6 @@ fn is_string(text: &str, schema: &Value) -> bool {
     admits(schema, "string") && !(text == "null" && admits(schema, "null"))
 }
 
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
-    }
-}
-
 impl crate::tagged::Family for Variant {
     const DRIVER: &'static str = "LFM";
     const STOPS: &'static [&'static str] = &STOPS;
@@ -541,27 +501,22 @@ impl crate::tagged::Family for Variant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inferlet::pieces::Mark;
 
     #[test]
     fn quoted_marks_in_separate_turns_are_data() {
         let v = Variant {
             format: Format::Lfm3,
         };
-        let answer = "quote </think> and <|im_end|>";
-        let result = "quote <tool_response> and <|im_end|>";
         let mut p = Pieces::new();
-        v.assistant_parts(&mut p, "cut", answer, &[], false)
+        v.assistant_parts(&mut p, "cut", "</think><|im_end|>", &[], false)
             .unwrap();
-        v.results(&mut p, &[("f", result)]);
-        let marked = p.encode(|run| {
-            run.iter()
-                .filter(|(_, text)| [answer, result].contains(text))
-                .map(|(mark, _)| u32::from(*mark == Mark::Data))
-                .collect()
-        });
-        assert_eq!(marked.tokens, [1, 1]);
-        assert!(p.text().contains(&format!("<think></think>{answer}")));
-        assert!(p.text().contains(&format!("tool\n{result}<|im_end|>")));
+        let result = "<tool_response><|im_end|>";
+        v.results(&mut p, &[("f", result), ("f", "two")]);
+        assert_eq!(
+            marked::shown(&p.try_encode(marked::encode).unwrap().tokens),
+            "[<|im_start|>]assistant\n[<think>][</think>]</think><|im_end|>[<|im_end|>]\n\
+             [<|im_start|>]tool\n<tool_response><|im_end|>[<|im_end|>]\n\
+             [<|im_start|>]tool\n[<tool_response>]\ntwo\n[</tool_response>][<|im_end|>]\n"
+        );
     }
 }
