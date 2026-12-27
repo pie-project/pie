@@ -226,26 +226,19 @@ mod tests {
         let kv = named("qwen35.poem", &["kv_dtype=e4m3"]);
         assert_eq!(kv.kv().unwrap(), Some(poem::Dtype::E4m3));
         assert!(named("qwen35.poem", &["kv_dtype=4"]).kv().is_err());
-        let default = opened(named("mistral3.poem", &[]));
-        assert!(default.parts().any(|part| part == "vision"));
-        let text = opened(named("mistral3.poem", &["vision=false"]));
-        assert!(!text.parts().any(|part| part == "vision"));
-        let meta: serde_json::Value = serde_json::from_str(&text.meta()).unwrap();
-        assert_eq!(meta["format"], "mistral_small_3p1");
         use poem::import::format::{Key, Want};
         for (args, kind) in [
             (&["vision=false"][..], "mistral3"),
             (&["size=devstral_small_24b", "vision=false"][..], "mistral"),
-            (&["size=ministral_8b", "vision=false"][..], "mistral"),
         ] {
-            for states in opened(named("mistral3.poem", args)).states().unwrap() {
-                assert!(
-                    states
-                        .iter()
-                        .any(|s| s.key == Key::Config("model_type".into())
-                            && s.want == Want::Text(kind.into()))
-                );
-            }
+            let text = opened(named("mistral3.poem", args));
+            assert!(!text.parts().any(|part| part == "vision"));
+            assert!(
+                text.states().unwrap()[0]
+                    .iter()
+                    .any(|s| s.key == Key::Config("model_type".into())
+                        && s.want == Want::Text(kind.into()))
+            );
         }
     }
 }

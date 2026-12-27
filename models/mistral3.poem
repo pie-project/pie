@@ -210,7 +210,6 @@ def config(size = "small_3p1_24b", layers = None, vision = True, kv_dtype = None
 
 def model(size = "small_3p1_24b", layers = None, vision = True, kv_dtype = None, **overrides):
     """Mistral 3 of the size `size` names (`SIZES`), `layers` deep where
-    given (reading its checkpoint's first layers), its vision tower unless
-    `vision` is false; its kv rows at the dtype `kv_dtype` names (`"e4m3"`),
-    the deployment's where none."""
+    given (a cut of its release); its tower unless `vision` is false; kv rows
+    at `kv_dtype` (`"e4m3"`), the deployment's where none."""
     return mistral3(config(size = size, layers = layers, vision = vision, kv_dtype = kv_dtype, **overrides))

@@ -80,18 +80,19 @@ def read_safetensors(b, s, trunk, head_name, tower = None):
         read_weight(b, w.mlp.gate, n("mlp.gate_proj.weight"))
         read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
         read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
-    if tower != None:
+    if tower != None and hasattr(s, "tower"):
         read_tower(b, getattr(s, "tower", None), tower)
 
 def checkpoints(b, s, m):
     """The formats a Mistral 3 release is read in, onto the model `m`."""
     # Devstral Small's release holds a `tekken.json` alone.
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "tekken.json"])
-    c = config(**m.args)
+    # Use the release's own dimensions, including its tower when `m` omits it.
+    c = config(**dict(m.args, vision = True))
     t = getattr(c, "vision", None)
     # Devstral Small is Mistral Small 3.1's text alone, trained on: it states
     # that model's type, and a copy of it with a template names itself there.
-    states = dict(computes(c.theta, c.norm_eps), **dict({"model_type": telltale("mistral3" if getattr(config(**dict(m.args, vision = True)), "vision", None) != None else "mistral")}, **templated(c, {
+    states = dict(computes(c.theta, c.norm_eps), **dict({"model_type": telltale("mistral3" if t != None else "mistral")}, **templated(c, {
         "devstral": wording(has = ["Devstral"]),
         "mistral_small_3p1": wording(lacks = ["Devstral"]),
     })))
