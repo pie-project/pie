@@ -401,7 +401,7 @@ impl Template {
 }
 
 impl Chat {
-    /// The conversation's opening and its first system turn, if given.
+    /// The conversation's opening with all its system text, if given.
     pub fn open(
         &self,
         p: &mut Pieces,
@@ -421,7 +421,7 @@ impl Chat {
         Ok(())
     }
 
-    pub fn system(&self, p: &mut Pieces, text: &str) {
+    fn system(&self, p: &mut Pieces, text: &str) {
         if let Some(pattern) = &self.system {
             p.control(&pattern.before);
             self.body(p, pattern, text, Role::System);
