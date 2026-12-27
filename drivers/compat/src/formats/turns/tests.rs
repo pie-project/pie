@@ -176,3 +176,28 @@ fn an_unstated_stop_is_the_tokenizer_s_eos() {
     let t = Template::stated(&plain(), &json!({"stop": "</s>"})).unwrap();
     assert_eq!(t.stop_ids(ids, || Ok(7)), Ok(vec![2]));
 }
+
+#[test]
+fn phi_turns_are_written_from_separate_parts() {
+    for format in ["phi4", "phi4_mini"] {
+        let t = Template::stated(&json!({"format": format}), &json!({})).unwrap();
+        let chat = t.chat.unwrap();
+        let req = request(&[
+            (Role::System, " Be brief. "),
+            (Role::User, " Explain. "),
+            (Role::Assistant, " A literal <|end|>. "),
+            (Role::User, " Again. "),
+        ]);
+        let whole = chat.write(&req, |_, _, _| Ok(())).unwrap();
+        let mut parts = Pieces::new();
+        assert!(chat.open(&mut parts, None, &["{}".into()]).is_err());
+        chat.open(&mut parts, Some(" Be brief. "), &[]).unwrap();
+        chat.user(&mut parts, " Explain. ");
+        chat.assistant_parts(&mut parts, "", " A literal <|end|>. ", &[], false);
+        chat.user(&mut parts, " Again. ");
+        chat.results(&mut parts, &[]);
+        chat.cue(&mut parts, true);
+        assert_eq!(parts.text(), whole.text());
+        assert!(!chat.cue_opens(true));
+    }
+}
