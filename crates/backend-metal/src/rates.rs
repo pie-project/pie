@@ -657,16 +657,16 @@ pub fn provenance(device: &str) -> (&'static str, String) {
     )
 }
 
-/// `chip` with every roofline constant stated
-/// (`engine::rates::rates_at_load`, every engine's rule): as its layers
-/// state them where they state them all; else `device`'s own, measured
-/// before the load is ready, saved to the user's profile under `profiles`.
+/// `chip` with its stated roofline rates. Time measures missing rates on
+/// `device` before ready and saves them under `profiles`.
+/// Skip borrows missing rates from a nearby measured device for this load.
+/// Both serve rates already stated by the chip's layers first.
 /// Metal states no bound on one submission yet, so its frames are capped by
 /// `engine::rates::MAX_FIRES` alone (`engine::rates::timed_frames`).
 pub fn at_load(
     device: &Context,
     chip: profile::Profile,
-    _facts: &profile::Facts,
+    facts: &profile::Facts,
     profiles: Option<&std::path::Path>,
     max_submit: Option<std::time::Duration>,
     measuring: engine::rates::Measuring,
@@ -683,7 +683,7 @@ pub fn at_load(
     // behind serving: a timing lays buffers of its own, and nothing is laid
     // after ready); only what no layer states is measured here, those keys
     // alone.
-    engine::rates::resolve_at_load(
+    let chip = engine::rates::resolve_at_load(
         chip,
         &KEYS,
         save,
@@ -707,7 +707,12 @@ pub fn at_load(
                 contended: None,
             })
         },
-    )
+    )?;
+    Ok(if measuring == engine::rates::Measuring::Skip {
+        crate::chip::borrow_rates(chip, facts)
+    } else {
+        chip
+    })
 }
 
 /// `device`'s rates under the kernel tuning of `profile` (the profile a
