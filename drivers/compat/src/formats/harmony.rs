@@ -7,6 +7,7 @@
 pub mod demux;
 pub mod forced;
 
+use crate::tools::xml::{arguments, spelled, tojson};
 use crate::{ChatRequest, Effort, Message, Role, ToolCall};
 use inferlet::date::ymd;
 use inferlet::pieces::Pieces;
@@ -128,9 +129,9 @@ pub fn assistant_parts(
         p.control(START).control("assistant to=").control(NAMESPACE);
         p.data(&call.name)
             .control("<|channel|>commentary json")
-            .control(MESSAGE)
-            .data(&tojson(&arguments(&call.name, &call.arguments)?))
-            .control("<|call|>");
+            .control(MESSAGE);
+        let args = Value::Object(arguments(&call.name, &call.arguments)?);
+        p.data(&tojson(&args)).control("<|call|>");
     }
     p.close();
     Ok(())
@@ -229,19 +230,6 @@ fn plain(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A past call's arguments.
-fn arguments(name: &str, arguments: &str) -> Result<Value, String> {
-    if arguments.trim().is_empty() {
-        return Ok(Value::Object(serde_json::Map::new()));
-    }
-    match serde_json::from_str(arguments) {
-        Ok(Value::Object(map)) => Ok(Value::Object(map)),
-        _ => Err(format!(
-            "the arguments of the call to `{name}` are not a JSON object"
-        )),
-    }
-}
-
 /// Each tool's name and the schema of its arguments.
 pub fn signatures(tools: &[String]) -> Vec<(String, Value)> {
     tools
@@ -269,7 +257,7 @@ fn namespace(tools: &[String]) -> Result<String, String> {
         if let Some(text) = function["description"].as_str() {
             out += &format!("// {text}\n");
         }
-        out += &format!("type {} = ", plain_text(&function["name"]));
+        out += &format!("type {} = ", spelled(&function["name"]));
         let parameters = &function["parameters"];
         let Some(properties) = filled(&parameters["properties"]) else {
             out += "() => any;\n\n";
@@ -278,14 +266,14 @@ fn namespace(tools: &[String]) -> Result<String, String> {
         out += "(_: {\n";
         for (name, spec) in properties {
             if truthy(&spec["description"]) {
-                out += &format!("// {}\n", plain_text(&spec["description"]));
+                out += &format!("// {}\n", spelled(&spec["description"]));
             }
             out += &format!("{name}{}: {}", optional(parameters, name), typescript(spec));
             if let Some(default) = spec.get("default") {
                 out += &if truthy(&spec["enum"]) {
-                    format!(", // default: {}", plain_text(default))
+                    format!(", // default: {}", spelled(default))
                 } else if truthy(&spec["oneOf"]) {
-                    format!("// default: {}", plain_text(default))
+                    format!("// default: {}", spelled(default))
                 } else {
                     format!(", // default: {}", tojson(default))
                 };
@@ -333,7 +321,7 @@ fn typescript(spec: &Value) -> String {
             return format!("{inner}[]{nullable}");
         }
         Value::Array(kinds) if !kinds.is_empty() => {
-            let kinds: Vec<_> = kinds.iter().map(plain_text).collect();
+            let kinds: Vec<_> = kinds.iter().map(spelled).collect();
             return kinds.join(" | ");
         }
         _ => {}
@@ -346,7 +334,7 @@ fn typescript(spec: &Value) -> String {
             .map(|v| {
                 let mut out = typescript(v);
                 if truthy(&v["description"]) {
-                    out += &format!("// {}", plain_text(&v["description"]));
+                    out += &format!("// {}", spelled(&v["description"]));
                 }
                 if let Some(default) = v.get("default") {
                     out += &format!("{:20}// default: {}", "", tojson(default));
@@ -359,7 +347,7 @@ fn typescript(spec: &Value) -> String {
     match spec["type"].as_str() {
         Some("string") => match spec["enum"].as_array().filter(|e| !e.is_empty()) {
             Some(values) => {
-                let values: Vec<_> = values.iter().map(plain_text).collect();
+                let values: Vec<_> = values.iter().map(spelled).collect();
                 format!("\"{}\"", values.join("\" | \""))
             }
             None => format!("string{nullable}"),
@@ -396,30 +384,6 @@ fn truthy(value: &Value) -> bool {
         Value::String(s) => !s.is_empty(),
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
-    }
-}
-
-/// A string as it is, and any other value as JSON.
-fn plain_text(value: &Value) -> String {
-    value.as_str().map_or_else(|| tojson(value), str::to_string)
-}
-
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
     }
 }
 
