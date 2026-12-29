@@ -2792,6 +2792,32 @@ impl Pools {
         &self.weight_caches
     }
 
+    pub(crate) fn private_weight_bytes(&self) -> u64 {
+        let mut chunks = std::collections::BTreeSet::new();
+        let mut ring_bytes = 0;
+        for cache in &self.weight_caches {
+            let shape = &cache.shape;
+            if cache.ringed() {
+                ring_bytes += super::streamed::Cache::ring_bytes_for(shape);
+            }
+            if let Some(residency) = &self.last_residency {
+                let staging = residency
+                    .staging
+                    .iter()
+                    .filter(|(id, _)| *id == shape.id)
+                    .flat_map(|(_, slots)| slots.iter().copied());
+                let resident = residency
+                    .resident
+                    .iter()
+                    .filter(|r| r.atom.shape == shape.id)
+                    .map(|r| r.slot);
+                let per_chunk = shape.per_chunk.max(1);
+                chunks.extend(staging.chain(resident).map(|slot| slot / per_chunk));
+            }
+        }
+        ring_bytes + chunks.len() as u64 * self.chunk_bytes()
+    }
+
     /// The byte offset in the pool of weight slot ref `slot` of a shape of
     /// `per_chunk` slots of `slot_bytes`: refused on the null chunk, past
     /// the pool, or on a chunk with no memory behind it.
