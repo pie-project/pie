@@ -31,12 +31,9 @@ impl WeightMemory {
         let pid = std::process::id();
         let (device, inode, modified) = self.model;
         let record = format!("{pid} {} {device} {inode} {modified} {bytes}\n", self.load);
-        let partial = self.path.with_extension("partial");
-        let written =
-            std::fs::write(&partial, record).and_then(|()| std::fs::rename(&partial, &self.path));
+        let written = super::write_atomic(&self.path, "partial", record);
         self.published = written.ok().map(|()| bytes);
         if self.published.is_none() {
-            let _ = std::fs::remove_file(&partial);
             let _ = std::fs::remove_file(&self.path);
         }
     }

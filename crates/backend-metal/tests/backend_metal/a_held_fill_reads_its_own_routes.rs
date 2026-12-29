@@ -127,7 +127,6 @@ fn a_held_fill_reads_its_own_routes() {
 
     let trace = poem::trace_hybrid("held-fills-mini", &Routed, Platform::Metal);
     let report = dir.join("weight-memory.timing");
-    std::fs::write(&report, "old reading").unwrap();
     let boot = backend_metal::DeviceBoot {
         measure: engine::rates::Measuring::Skip,
         weight_status: Some(dir.join("weight-memory")),

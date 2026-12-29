@@ -139,8 +139,7 @@ pub(crate) fn at_load(
             Some(c)
         };
         if let Some(costs) = found(GdnPrompt::Sequential)
-            .zip(found(GdnPrompt::Chunked))
-            .and_then(|(sequential, chunked)| costs(&sequential, &chunked))
+            .and_then(|sequential| costs(&sequential, &found(GdnPrompt::Chunked)?))
         {
             tracing::info!(
                 ?shape,
