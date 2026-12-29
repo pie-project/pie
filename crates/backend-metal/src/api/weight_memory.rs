@@ -31,7 +31,7 @@ impl WeightMemory {
         let pid = std::process::id();
         let (device, inode, modified) = self.model;
         let record = format!("{pid} {} {device} {inode} {modified} {bytes}\n", self.load);
-        let partial = self.path.with_extension("partial");
+        let partial = self.path.with_added_extension("partial");
         let written =
             std::fs::write(&partial, record).and_then(|()| std::fs::rename(&partial, &self.path));
         self.published = written.ok().map(|()| bytes);
@@ -80,7 +80,9 @@ mod tests {
         let pid = std::process::id();
         let run = std::env::temp_dir().join(format!("pie-weight-memory-{pid}"));
         fs::create_dir(&run).unwrap();
-        let path = run.join("weight-memory");
+        let path = run.join("weight-memory.one");
+        let beside = run.join("weight-memory.partial");
+        fs::write(&beside, "another engine's").unwrap();
         let mut report = WeightMemory {
             path: path.clone(),
             load: "load".to_string(),
@@ -100,6 +102,8 @@ mod tests {
 
         drop(report);
         assert!(!path.exists());
+        assert_eq!(fs::read_to_string(&beside).unwrap(), "another engine's");
+        fs::remove_file(beside).unwrap();
         fs::remove_dir(run).unwrap();
     }
 }
