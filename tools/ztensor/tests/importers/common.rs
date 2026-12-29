@@ -19,8 +19,8 @@ pub enum Dtype {
     F8E4M3,
     I64,
     I32,
-    U8,
     U32,
+    U8,
 }
 
 impl Dtype {
@@ -32,8 +32,8 @@ impl Dtype {
             Dtype::F8E4M3 => "F8_E4M3",
             Dtype::I64 => "I64",
             Dtype::I32 => "I32",
-            Dtype::U8 => "U8",
             Dtype::U32 => "U32",
+            Dtype::U8 => "U8",
         }
     }
 
