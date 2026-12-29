@@ -2595,7 +2595,7 @@ fn write_pipeline_keys(path: &std::path::Path, key: &str, keys: &[PipelineKeyTex
 }
 
 fn write_atomic(path: &std::path::Path, extension: &str, text: String) -> std::io::Result<()> {
-    let partial = path.with_extension(extension);
+    let partial = path.with_added_extension(extension);
     let result = std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&partial);
