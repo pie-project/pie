@@ -9,7 +9,7 @@ use crate::error::{Error, OrOverflow, Result};
 use crate::extent::{Extent, Rect};
 use crate::file::{Metadata, RawTensor, Sources};
 use crate::plan::geometry::{
-    full_dest_extent, repack_stage_bytes, storage_extent_for_shape, strided_physical_source_bytes,
+    full_dest_extent, storage_extent_for_shape, strided_physical_source_bytes,
 };
 use crate::plan::{
     BufferDecl, CheckpointFileDecl, CodedSpec, DestExtent, GatherSpec, LoadPlan, QuantAttachment,
@@ -1219,7 +1219,6 @@ impl Builder<'_> {
                 (None, bytes)
             }
         };
-        let stage_bytes = repack_stage_bytes(repack)?;
         self.tile_map(
             TileMapKind::Repack,
             source,
@@ -1228,9 +1227,7 @@ impl Builder<'_> {
             vec![out],
             TransformSpec {
                 repack: Some(repack),
-                scratch_bytes: input_bytes
-                    .checked_add(stage_bytes)
-                    .or_overflow("Repack scratch bytes")?,
+                scratch_bytes: input_bytes,
                 ..TransformSpec::default()
             },
         );

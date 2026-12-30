@@ -94,7 +94,6 @@ pub struct StorageTarget {
     pub max_tile_bytes: u64,
     pub preferred_alignment: u32,
     pub tile_map_mask: u32,
-    pub native_mxfp4_moe: bool,
 }
 
 impl StorageTarget {
@@ -108,7 +107,6 @@ impl StorageTarget {
             preferred_alignment: 256,
             max_tile_bytes: 64 * 1024 * 1024,
             tile_map_mask: passes::tile::compilable_tile_maps(backend),
-            native_mxfp4_moe: false,
         }
     }
 }
@@ -123,7 +121,6 @@ impl Default for StorageTarget {
             max_tile_bytes: 0,
             preferred_alignment: 1,
             tile_map_mask: HOST_TILE_MAP_MASK,
-            native_mxfp4_moe: false,
         }
     }
 }

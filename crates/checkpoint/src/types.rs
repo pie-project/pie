@@ -273,8 +273,6 @@ pub use dtype::{TILED_BAND, TILED_STEP};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RepackLayout {
-    MarlinMxfp4Weight,
-    MarlinMxfp4Scale,
     TiledAffineU4Weight,
     TiledAffineFactor,
     /// AWQ's `qweight`: `[rows, cols / 8]` 32-bit words, each eight
@@ -315,11 +313,7 @@ impl RepackLayout {
             Self::AwqU4Codes | Self::AwqU4Zeros | Self::GptqU4Zeros => Some((a, b * 8)),
             Self::GptqU4Codes => Some((a * 8, b)),
             Self::Transposed => Some((a, b)),
-            Self::MarlinMxfp4Weight
-            | Self::MarlinMxfp4Scale
-            | Self::TiledAffineU4Weight
-            | Self::TiledAffineFactor
-            | Self::Bicubic { .. } => None,
+            Self::TiledAffineU4Weight | Self::TiledAffineFactor | Self::Bicubic { .. } => None,
         }
     }
 }

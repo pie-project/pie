@@ -2,29 +2,8 @@ use crate::error::{Error, OrOverflow, Result};
 use crate::extent::Extent;
 use crate::plan::DestExtent;
 use crate::types::{
-    BufferId, Encoding, RepackLayout, RepackSpec, TensorDecl, encoding_dense_element_bytes,
-    encoding_nbytes, tensor_nbytes,
+    BufferId, Encoding, TensorDecl, encoding_dense_element_bytes, encoding_nbytes, tensor_nbytes,
 };
-
-pub(super) fn repack_stage_bytes(spec: RepackSpec) -> Result<u64> {
-    match spec.layout {
-        RepackLayout::MarlinMxfp4Weight => {
-            let elems = u64::from(spec.target_rows)
-                .checked_mul(u64::from(spec.target_cols))
-                .or_overflow("MXFP4 repack stage size overflow")?;
-            Ok(elems.div_ceil(2))
-        }
-        RepackLayout::MarlinMxfp4Scale => Ok(0),
-        RepackLayout::TiledAffineU4Weight
-        | RepackLayout::TiledAffineFactor
-        | RepackLayout::AwqU4Codes
-        | RepackLayout::AwqU4Zeros
-        | RepackLayout::GptqU4Codes
-        | RepackLayout::GptqU4Zeros
-        | RepackLayout::Transposed
-        | RepackLayout::Bicubic { .. } => Ok(0),
-    }
-}
 
 pub(super) fn extent_storage_bytes(extent: &Extent) -> Result<u64> {
     tensor_nbytes(

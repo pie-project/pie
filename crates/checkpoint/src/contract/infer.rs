@@ -809,119 +809,47 @@ pub(crate) fn repack_spec(
     if let RepackLayout::Bicubic { from, antialias } = layout {
         return bicubic_spec(ty, from, antialias, to);
     }
-    let to_rank: usize = match layout {
-        RepackLayout::MarlinMxfp4Weight | RepackLayout::MarlinMxfp4Scale => 3,
-        RepackLayout::TiledAffineU4Weight | RepackLayout::TiledAffineFactor => 2,
-        RepackLayout::AwqU4Codes
-        | RepackLayout::AwqU4Zeros
-        | RepackLayout::GptqU4Codes
-        | RepackLayout::GptqU4Zeros
-        | RepackLayout::Transposed
-        | RepackLayout::Bicubic { .. } => {
+    let (rows, cols) = match (layout, ty.shape.as_slice()) {
+        (RepackLayout::TiledAffineU4Weight, &[_, k]) if k % i64::from(TILED_STEP) != 0 => {
+            return Err(Error::Contract(format!(
+                "TiledAffineU4Weight Repack reads a {k}-wide row, which is not a whole number of \
+                 {TILED_STEP}-wide contraction steps"
+            )));
+        }
+        (RepackLayout::TiledAffineU4Weight | RepackLayout::TiledAffineFactor, &[rows, cols]) => {
+            (rows, cols)
+        }
+        _ => {
             return Err(Error::Contract(format!(
                 "{layout:?} Repack operand must be [rows, cols], got {:?}",
                 ty.shape
             )));
         }
     };
-    let (want_rank, cols) = match layout {
-        RepackLayout::MarlinMxfp4Weight => {
-            if ty.rank() != 4 || ty.shape[3] != 16 {
-                return Err(Error::Contract(format!(
-                    "MarlinMxfp4Weight Repack operand must be [B, R, K/32, 16], got {:?}",
-                    ty.shape
-                )));
-            }
-            (4, ty.shape[2].checked_mul(32).unwrap_or(i64::MAX))
-        }
-        RepackLayout::MarlinMxfp4Scale => {
-            if ty.rank() != 3 {
-                return Err(Error::Contract(format!(
-                    "MarlinMxfp4Scale Repack operand must be [B, R, groups], got {:?}",
-                    ty.shape
-                )));
-            }
-            (3, ty.shape[2])
-        }
-        RepackLayout::TiledAffineU4Weight => {
-            if ty.rank() != 2 {
-                return Err(Error::Contract(format!(
-                    "TiledAffineU4Weight Repack operand must be [rows, k], got {:?}",
-                    ty.shape
-                )));
-            }
-            if ty.shape[1] % i64::from(TILED_STEP) != 0 {
-                return Err(Error::Contract(format!(
-                    "TiledAffineU4Weight Repack reads a {}-wide row, which is not a whole \
-                     number of {TILED_STEP}-wide contraction steps",
-                    ty.shape[1]
-                )));
-            }
-            (2, ty.shape[1])
-        }
-        RepackLayout::TiledAffineFactor => {
-            if ty.rank() != 2 {
-                return Err(Error::Contract(format!(
-                    "TiledAffineFactor Repack operand must be [rows, groups], got {:?}",
-                    ty.shape
-                )));
-            }
-            (2, ty.shape[1])
-        }
-        RepackLayout::AwqU4Codes
-        | RepackLayout::AwqU4Zeros
-        | RepackLayout::GptqU4Codes
-        | RepackLayout::GptqU4Zeros
-        | RepackLayout::Transposed
-        | RepackLayout::Bicubic { .. } => {
-            unreachable!("a transposing or resizing layout returned above")
-        }
-    };
-    debug_assert_eq!(ty.rank(), want_rank);
-    if to.rank() != to_rank {
+    let &[to_rows, to_cols] = to.shape.as_slice() else {
         return Err(Error::Contract(format!(
-            "Repack declares {:?}; a {layout:?} repack produces {}",
-            to.shape,
-            if to_rank == 3 {
-                "[batch, rows, cols]"
-            } else {
-                "[rows, cols]"
-            }
+            "Repack declares {:?}; a {layout:?} repack produces [rows, cols]",
+            to.shape
+        )));
+    };
+    let band = i64::from(TILED_BAND);
+    let banded = rows
+        .checked_add(band - 1)
+        .map_or(rows, |up| up / band * band);
+    if to_rows != banded {
+        return Err(Error::Contract(format!(
+            "{layout:?} Repack of {rows} rows lands {banded} -- the next whole \
+             {TILED_BAND}-column band -- and declares {to_rows}"
         )));
     }
-    let (batch, rows) = if to_rank == 3 {
-        (ty.shape[0], ty.shape[1])
-    } else {
-        (1, ty.shape[0])
-    };
-    if to_rank == 3 && to.shape[0] != batch {
+    if to_cols < cols {
         return Err(Error::Contract(format!(
-            "Repack operand has batch {batch} but declares {:?}",
+            "Repack declares {:?}, smaller than the [{rows}, {cols}] it reads; narrow the \
+             operand instead",
             to.shape
         )));
     }
-    let (to_rows, to_cols) = (to.shape[to_rank - 2], to.shape[to_rank - 1]);
-    if to_rank == 2 {
-        let banded = rows
-            .checked_add(i64::from(TILED_BAND) - 1)
-            .map_or(rows, |up| {
-                up / i64::from(TILED_BAND) * i64::from(TILED_BAND)
-            });
-        if to_rows != banded {
-            return Err(Error::Contract(format!(
-                "{layout:?} Repack of {rows} rows lands {banded} -- the next whole \
-                 {TILED_BAND}-column band -- and declares {to_rows}"
-            )));
-        }
-    }
-    if to_rows < rows || to_cols < cols {
-        return Err(Error::Contract(format!(
-            "Repack declares {:?}, smaller than the [{batch}, {rows}, {cols}] it \
-             reads; narrow the operand instead",
-            to.shape
-        )));
-    }
-    let source_bits = row_bits(&ty.shape[to_rank - 1..], &ty.encoding, "Repack operand")?;
+    let source_bits = row_bits(&ty.shape[1..], &ty.encoding, "Repack operand")?;
     let target_bits = element_bits(&to.encoding).ok_or_else(|| {
         Error::Contract(format!(
             "Repack declares {:?}, which has no fixed element width",
@@ -939,7 +867,7 @@ pub(crate) fn repack_spec(
     }
     Ok(RepackSpec {
         layout,
-        batch: dim_u32(batch, "Repack batch")?,
+        batch: 1,
         source_rows: dim_u32(rows, "Repack source rows")?,
         target_rows: dim_u32(to_rows, "Repack target rows")?,
         source_cols: dim_u32(cols, "Repack source columns")?,
