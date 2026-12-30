@@ -982,9 +982,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 crate::store::vm::register_tracker(engine, std::sync::Arc::clone(tracker));
             }
             vm_trackers.push(vm_tracker);
-            // What the driver holds outside the engine's span is a load
-            // fact: the policy's ledger takes it once.
-            crate::policy::pressure::set_outside(engine, d.chunks.outside_bytes);
             engine
         })
         .collect();

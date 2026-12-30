@@ -4,8 +4,8 @@
 //! Three roles share memory. The governor decides how much a tier holds;
 //! PLEX decides what stays in it; the pool decides how it moves. A waiter
 //! short of room calls [`raise`] with what its tier is short of. The worker
-//! policy reads that as attrs on the worker (`pie/{device,host}-band`),
-//! beside the device's two ledger terms ([`Ledger`]). Attrs are not verbs.
+//! policy reads that as attrs on the worker (`pie/{device,host}-band`).
+//! Attrs are not verbs.
 //!
 //! No runtime responder answers pressure: the stores answer it by enacting
 //! the retention columns. Each tier holds the highest `retention/priority`
@@ -119,45 +119,6 @@ pub struct Bytes {
     pub act: u64,
 }
 
-/// One engine's device bytes outside its state pools, as the ledger
-/// (REDESIGN 2.1, 2.8) puts them to the policy.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Ledger {
-    /// The model cache: weight atoms resident above the floor, what live
-    /// demand may take before any state gives way.
-    pub model: u64,
-    /// What the driver holds beside the engine's span (graph bodies,
-    /// modules, library workspaces), as the engine stated it at load
-    /// ([`::engine::chunk::ChunkFacts::outside_bytes`]).
-    pub outside: u64,
-}
-
-/// Per engine, its [`Ledger`]: `outside` as its load stated it, `model` as
-/// its governor last read it.
-static LEDGERS: RwLock<BTreeMap<usize, Ledger>> = RwLock::new(BTreeMap::new());
-
-/// What `engine`'s driver holds outside its span: a load fact, set once
-/// when the engine is registered.
-pub fn set_outside(engine: usize, outside: u64) {
-    LEDGERS.write().unwrap().entry(engine).or_default().outside = outside;
-}
-
-/// Every engine's ledger terms on `tier`, summed; none off the device.
-#[must_use]
-pub fn ledger(tier: Tier) -> Ledger {
-    if tier != Tier::Device {
-        return Ledger::default();
-    }
-    LEDGERS
-        .read()
-        .unwrap()
-        .values()
-        .fold(Ledger::default(), |sum, one| Ledger {
-            model: sum.model.saturating_add(one.model),
-            outside: sum.outside.saturating_add(one.outside),
-        })
-}
-
 /// What reads a tier's bytes. The stores' own reading ([`stores`]) stands
 /// until a pool installs a better one ([`install_meter`]).
 pub trait Meter: Send + Sync {
@@ -205,7 +166,6 @@ pub(crate) fn reset() {
     *GAUGES.lock().unwrap() = [Gauge::new(), Gauge::new()];
     *METER.write().unwrap() = None;
     SCALES.write().unwrap().clear();
-    LEDGERS.write().unwrap().clear();
 }
 
 /// Says that waiters on `tier` from `from` (an engine's planner) are short
