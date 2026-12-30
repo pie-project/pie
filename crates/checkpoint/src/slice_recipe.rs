@@ -1,16 +1,6 @@
-//! Zero-duplication `.zt` tensor slicing recipes (`SliceRecipe`) and unified
-//! LRU-bounded fallback blob cache (`<cache_dir>/blobs/<xxh3>`, Rev 7 §2.3).
-//!
-//! - Local homogeneous TP/EP/PP loads read directly from the single canonical
-//!   `.zt` artifact with **0 extra disk cache bytes**:
-//!   - `Replicated` / `axis = 0` column-parallel cuts / EP whole-expert planes →
-//!     contiguous zero-copy `mmap` slices ([`SlicePlan::Contiguous`]).
-//!   - `axis = 1` row-parallel cuts (`o_proj`, `down_proj`) → validated
-//!     2D-strided slices ([`SlicePlan::Strided2D`]) enforcing scale-group and
-//!     tile-stride divisibility (`block_group`).
-//!   - Fused multi-segment weights (`qkv`, `gate_up`) → [`SlicePlan::Segmented`].
-//! - Only remote cold starts or cross-platform repacks materialize into
-//!   [`BlobCache`] (`<cache_dir>/blobs/<xxh3>`).
+//! A rank's cut of a `.zt` tensor as byte ranges of the whole
+//! ([`SliceRecipe`]), which a head streams to a shard without the file, and
+//! the folder that shard keeps what it was sent in ([`BlobCache`]).
 
 use std::collections::VecDeque;
 use std::fs;
@@ -68,12 +58,6 @@ impl SlicePlan {
             }
             SlicePlan::Segmented(parts) => parts.iter().map(SlicePlan::total_bytes).sum(),
         }
-    }
-
-    /// True if this slice is a single contiguous zero-copy `mmap` range.
-    #[must_use]
-    pub fn is_zero_copy(&self) -> bool {
-        matches!(self, SlicePlan::Contiguous { .. })
     }
 
     /// Copies the bytes described by `self` from `source_bytes` (starting at byte 0
@@ -201,8 +185,6 @@ impl SlicePlan {
 pub struct SliceRecipe {
     pub name: String,
     pub slice: SlicePlan,
-    /// True if `slice` is satisfied directly from local `mmap` with zero disk cache writes.
-    pub zero_disk_cache: bool,
 }
 
 impl SliceRecipe {
@@ -241,7 +223,6 @@ impl SliceRecipe {
                     file_offset,
                     byte_len: total_bytes,
                 },
-                zero_disk_cache: true,
             });
         };
 
@@ -252,7 +233,6 @@ impl SliceRecipe {
                     file_offset,
                     byte_len: total_bytes,
                 },
-                zero_disk_cache: true,
             });
         }
 
@@ -351,52 +331,7 @@ impl SliceRecipe {
         Ok(Self {
             name,
             slice,
-            zero_disk_cache: true,
         })
-    }
-
-    /// Builds a zero-disk-cache [`SliceRecipe`] selecting `held_experts` planes
-    /// from an EP expert bank at `file_offset` (each expert occupies `expert_bytes`).
-    #[must_use]
-    pub fn for_expert_slots(
-        name: impl Into<String>,
-        file_offset: u64,
-        expert_bytes: u64,
-        held_experts: &[u32],
-    ) -> Self {
-        // Coalesce contiguous expert index runs into single zero-copy Contiguous slices.
-        let mut runs: Vec<SlicePlan> = Vec::new();
-        for &e in held_experts {
-            let off = file_offset.saturating_add(u64::from(e).saturating_mul(expert_bytes));
-            match runs.last_mut() {
-                Some(SlicePlan::Contiguous {
-                    file_offset: prev_off,
-                    byte_len,
-                }) if prev_off.saturating_add(*byte_len) == off => {
-                    *byte_len = byte_len.saturating_add(expert_bytes);
-                }
-                _ => runs.push(SlicePlan::Contiguous {
-                    file_offset: off,
-                    byte_len: expert_bytes,
-                }),
-            }
-        }
-        let slice = if runs.len() == 1 {
-            runs.pop().unwrap()
-        } else {
-            SlicePlan::Segmented(runs)
-        };
-        Self {
-            name: name.into(),
-            slice,
-            zero_disk_cache: true,
-        }
-    }
-
-    /// True when the recipe resolves to a single zero-copy contiguous `mmap` slice.
-    #[must_use]
-    pub fn is_zero_copy(&self) -> bool {
-        self.slice.is_zero_copy()
     }
 
     /// Reads the sliced tensor bytes directly from `source_bytes` into `dst`.
@@ -450,35 +385,6 @@ impl BlobCache {
         })
     }
 
-    #[must_use]
-    pub fn total_bytes(&self) -> u64 {
-        self.total_bytes
-    }
-
-    /// Computes canonical 16-hex-char xxh3 key for content bytes + layout tag.
-    #[must_use]
-    pub fn key_for(tag: &str, bytes: &[u8]) -> String {
-        let mut h = xxhash_rust::xxh3::Xxh3::new();
-        h.update(tag.as_bytes());
-        h.update(&[0u8]);
-        h.update(bytes);
-        format!("{:016x}", h.digest())
-    }
-
-    pub fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
-        let path = self.dir.join(key);
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let bytes = fs::read(&path).map_err(|e| Error::Checkpoint(e.to_string()))?;
-        if let Some(pos) = self.lru.iter().position(|(k, _)| k == key)
-            && let Some(item) = self.lru.remove(pos)
-        {
-            self.lru.push_back(item);
-        }
-        Ok(Some(bytes))
-    }
-
     pub fn put(&mut self, key: &str, bytes: &[u8]) -> Result<PathBuf, Error> {
         let len = bytes.len() as u64;
         if len > self.max_bytes {
@@ -525,19 +431,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pie_blob_cache_lru_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut cache = BlobCache::open(&dir, 10).unwrap();
-        let k1 = BlobCache::key_for("a", &[1, 2, 3, 4, 5]);
-        let k2 = BlobCache::key_for("b", &[6, 7, 8, 9, 10]);
-        let k3 = BlobCache::key_for("c", &[11, 12, 13, 14, 15]);
-        cache.put(&k1, &[1, 2, 3, 4, 5]).unwrap();
-        cache.put(&k2, &[6, 7, 8, 9, 10]).unwrap();
-        assert_eq!(cache.total_bytes(), 10);
-        // Touch k1 so k2 becomes LRU.
-        assert_eq!(cache.get(&k1).unwrap().unwrap(), vec![1, 2, 3, 4, 5]);
-        cache.put(&k3, &[11, 12, 13, 14, 15]).unwrap();
-        assert_eq!(cache.total_bytes(), 10);
-        assert!(cache.get(&k2).unwrap().is_none(), "LRU k2 must be evicted");
-        assert!(cache.get(&k1).unwrap().is_some());
-        assert!(cache.get(&k3).unwrap().is_some());
+        for key in ["a", "b", "c"] {
+            cache.put(key, &[0; 5]).unwrap();
+        }
+        let held = ["a", "b", "c"].map(|key| dir.join(key).is_file());
+        assert_eq!(held, [false, true, true], "the oldest goes");
         let _ = fs::remove_dir_all(&dir);
     }
 

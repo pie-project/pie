@@ -121,7 +121,6 @@ fn zt_recipe_weights(zt_path: &Path, whole_trace: &Trace, tp_rank: u32, tp_world
             tp_world,
         )
         .unwrap_or_else(|e| panic!("SliceRecipe failed for `{}`: {e}", param.name));
-        assert!(recipe.zero_disk_cache);
         let mut sliced = vec![0u8; recipe.slice.total_bytes() as usize];
         recipe
             .read_into(&raw, &mut sliced)
