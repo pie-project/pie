@@ -130,18 +130,15 @@ impl SwitchDecl {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
     pub table: Vec<Fact>,
-    #[serde(default)]
     pub switches: Vec<SwitchDecl>,
     /// The side of a square patch block merged into one picture token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_block: Option<u32>,
     /// The model's trunk may take one picture across several fires.
-    #[serde(default)]
     pub split_picture_rows: bool,
     /// The model's pictures read their own rows ahead
     /// (`inputs.picture_ends()`): an engine whose attention cannot is
     /// refused them.
-    #[serde(default)]
     pub picture_ceilings: bool,
     /// Its load takes rows back from every state, short convolutions' alone
     /// too: their rows wait in a buffer until they are folded, where a load
@@ -196,7 +193,6 @@ pub struct Facts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seconds: Vec<(u32, u32)>,
     /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
-    #[serde(default)]
     pub scalar_axes: Vec<ScalarAxis>,
 }
 

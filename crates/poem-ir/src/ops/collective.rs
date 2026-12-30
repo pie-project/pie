@@ -29,7 +29,6 @@ pub enum Collective {
         buf: ValueId,
         #[output(alias = buf)]
         buf_out: ValueId,
-        #[serde(default)]
         comm: CommId,
     },
     AllGather {
@@ -37,7 +36,6 @@ pub enum Collective {
         x: ValueId,
         #[output]
         y: ValueId,
-        #[serde(default)]
         comm: CommId,
     },
     ReduceScatter {
@@ -45,7 +43,6 @@ pub enum Collective {
         x: ValueId,
         #[output]
         y: ValueId,
-        #[serde(default)]
         comm: CommId,
     },
     /// Point-to-point activation / side-output send across pipeline stages or
@@ -53,19 +50,15 @@ pub enum Collective {
     Send {
         #[input]
         x: ValueId,
-        #[serde(default)]
         comm: CommId,
         dst_stage: u32,
-        #[serde(default)]
         tag: u32,
     },
     /// Point-to-point activation / side-output receive from an upstream pipeline
     /// stage or peer on `comm` (inherits the matching `Send`'s `Guard`).
     Recv {
-        #[serde(default)]
         comm: CommId,
         src_stage: u32,
-        #[serde(default)]
         tag: u32,
         #[output]
         y: ValueId,
@@ -97,7 +90,6 @@ pub enum Collective {
         slots: u32,
         top_k: u32,
         layer: u32,
-        #[serde(default)]
         comm: CommId,
         #[output]
         rows: ValueId,
@@ -124,7 +116,6 @@ pub enum Collective {
         local: ValueId,
         ep: u32,
         top_k: u32,
-        #[serde(default)]
         comm: CommId,
         #[output]
         routed: ValueId,

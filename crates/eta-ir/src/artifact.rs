@@ -119,7 +119,6 @@ pub struct EmittedKernel {
     /// registration's, an engine's compile).
     pub source: Arc<str>,
     pub error: String,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub steps: Vec<u32>,
 }
 
@@ -164,7 +163,6 @@ pub struct LaunchValue {
     pub dtype: Dtype,
     /// The output it reads, by name.
     pub output: Option<String>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub lane: u32,
     pub channel: ChannelIndex,
     pub literal_bits: u32,
@@ -352,17 +350,11 @@ pub struct LaunchRegion {
     pub inputs: Vec<u32>,
     pub outputs: Vec<u32>,
     pub sinks: Vec<LaunchPut>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub row_value: Option<u32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub spent: Vec<u32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub row_alias: Option<u64>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub order: Vec<u32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub splits_rows: bool,
-    #[cfg_attr(feature = "serde", serde(default = "one"))]
     pub phases: u32,
     /// Values its kernels read in scratch past its inputs: the per-row and
     /// single values the chains it reads where they lie are computed from,
@@ -371,11 +363,6 @@ pub struct LaunchRegion {
     /// The reductions its streams fold as they read their rows, keeping
     /// only their second level's words ([`reduction_floats`]).
     pub folds: Vec<u32>,
-}
-
-#[cfg(feature = "serde")]
-fn one() -> u32 {
-    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

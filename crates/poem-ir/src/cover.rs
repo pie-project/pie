@@ -56,7 +56,6 @@ pub struct SynthSite {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads: Vec<RegionRead>,
     /// Row width for `Binding::SynthRegion`.
-    #[serde(default)]
     pub width: u32,
     /// Optional paged cache written by `Binding::SynthAnchored` / `Binding::SynthEpilogue`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -440,7 +439,6 @@ pub struct Realization {
     pub mode: ExecCapability,
     pub binding: Binding,
     /// Whether this realization may decline at runtime and fall back to children.
-    #[serde(default)]
     pub may_decline: bool,
     /// Static scratch / step-plan buffer requirements carved into the Arena at `load()`.
     #[serde(default, skip_serializing_if = "crate::kernel::ScratchSpec::is_empty")]

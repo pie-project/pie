@@ -237,9 +237,7 @@ pub struct Param {
     pub shape: Vec<u64>,
     pub shard: Split,
     pub dtype: Dtype,
-    #[serde(default)]
     pub layout: ParamLayout,
-    #[serde(default)]
     pub placement: ParamPlacement,
     /// A routed bank an expert-parallel group spreads (axis 0, its
     /// experts): each rank holds `slots` planes, which experts by its
@@ -369,7 +367,6 @@ pub enum CacheRow {
         dtype: Dtype,
         /// The rows the reading attention keeps: `None` every row of the
         /// sequence; `Some(w)` its last `w`, the row's own window list.
-        #[serde(default)]
         window: Option<u32>,
         /// The attention head_dim this cache stores. It is the packing block of
         /// the `KvU4` codec (a head packs to `head_dim/2 + 2` bytes), so the
@@ -379,11 +376,9 @@ pub enum CacheRow {
         head_dim: u32,
         /// Where heads are zero-padded to `head_dim`: the widths a key head
         /// and a value head carry, the rest zeros an engine may skip.
-        #[serde(default)]
         live: Option<[u32; 2]>,
         /// `Cut { axis: 0, .. }` when every plane holds heads the ranks
         /// split between them.
-        #[serde(default)]
         shard: Split,
         /// The block-scaled rows a u8 plane holds, a position's row each:
         /// the element format the deployment declares, fixed at compile
@@ -396,7 +391,6 @@ pub enum CacheRow {
         slab: Vec<u64>,
         dtype: Dtype,
         /// The slab axis the ranks split between them, if any.
-        #[serde(default)]
         shard: Split,
     },
 }
@@ -407,7 +401,6 @@ pub enum CacheRow {
 pub struct Output {
     pub name: String,
     pub value: ValueId,
-    #[serde(default)]
     pub grid: Option<ValueId>,
     /// How one entry's `width` values factor, outermost first (each run
     /// contiguous): `[q_heads, kv_max]` for `attn.scores`. Empty: one flat
@@ -470,23 +463,18 @@ pub struct Trace {
     pub values: Vec<ValueDecl>,
     pub nodes: Vec<Node>,
     pub outputs: Vec<Output>,
-    #[serde(default)]
     pub drafter: Option<BlockDrafter>,
     /// The facts the trace's guards branch on, and the bits each takes.
-    #[serde(default)]
     pub facts: crate::Facts,
     /// Indexed by [`crate::RuntimeInput::Guest`] id.
-    #[serde(default)]
     pub inputs: Vec<GuestInput>,
     /// Contiguous laminar tree of backend kernel claims over `nodes`
     /// (Poem 3.0 Axiom 1; empty when unannotated).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covers: Vec<crate::cover::Cover>,
     /// Multi-slot indexed banks referenced by [`Def::Bank`] (Poem v3.5 §3).
-    #[serde(default)]
     pub banks: Vec<BankDecl>,
     /// Model-declared named ragged row axes (`AxisId(u8)`, Poem v3.5 §6.2).
-    #[serde(default)]
     pub ragged_axes: Vec<RaggedAxisDecl>,
     /// The params, caches and banks, by name, the program's drafting heads
     /// hold alone (`program(..., drafting = [...])`): what no trunk layer
@@ -901,7 +889,6 @@ impl Trace {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestInput {
     pub name: String,
-    #[serde(default)]
     pub rows: Option<RowCount>,
     /// The voxels or rows a lane of it reads at the program's default size
     /// (a picture's, the size its meta publishes, which a request naming none is drawn at):
@@ -1178,7 +1165,6 @@ pub struct InputDecl {
     pub dtype: Dtype,
     pub rows: Option<RowCount>,
     /// [`GuestInput::grid`].
-    #[serde(default)]
     pub grid: Option<[u32; 2]>,
     pub mask: u64,
     pub readers: Vec<u64>,
@@ -1207,7 +1193,6 @@ pub struct OutputDecl {
     pub dtype: Dtype,
     pub layers: u32,
     pub readout: bool,
-    #[serde(default)]
     pub tail: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub planes: Vec<u32>,
@@ -1218,17 +1203,14 @@ pub struct LaneClass {
     pub words: Vec<u64>,
     pub reads_kv: bool,
     /// A lane of it carries a recurrent state.
-    #[serde(default)]
     pub reads_state: bool,
     /// It reads no recurrent state and no windowed kv row: a lane of it
     /// keeps nothing in a record, and names none.
-    #[serde(default)]
     pub recordless: bool,
     /// It reads no row of the load's kv list, though it may keep windows or a
     /// state: a lane of it counts its rows and takes no page of the list for
     /// them. An engine says so of the classes it lays the null page for
     /// (`poem_exec::feeds::pageless`).
-    #[serde(default)]
     pub pageless: bool,
     /// Which group of a clip's frames it keeps, where the program's readings
     /// keep several in one place of a record (`poem_compiler::frames`): a
@@ -1239,23 +1221,19 @@ pub struct LaneClass {
     pub wide: bool,
     pub outputs: Vec<OutputDecl>,
     /// A voxel lane of it attends as one token row per patch of its voxels.
-    #[serde(default)]
     pub patch: Option<[u32; 3]>,
     /// The voxel rows one fire of it carries at most, where it reads voxels:
     /// the load's voxel rung over the class's growth (its widest voxel value
     /// over the voxels it reads), each class its own. A fire of several
     /// voxel classes carries no more than the least of theirs.
-    #[serde(default)]
     pub voxel_rows: Option<u64>,
     /// The positions a lane of it holds, where it reads learned position
     /// tables ([`Trace::position_tables`]): the least of theirs.
-    #[serde(default)]
     pub positions: Option<u32>,
     /// The guest row input a lane's positions are read less of by the least
     /// of those tables, where they are ([`Trace::position_read_less`]): its
     /// rows hold that many positions past the input's value (an
     /// encoder-decoder's tokens, past its memory's rows).
-    #[serde(default)]
     pub positions_less: Option<u32>,
     /// The rows of the table its program gathers by a lane's tokens: an id at
     /// or past it is none of its tokens. `None` where they gather none.
@@ -1267,11 +1245,9 @@ pub struct LaneClass {
     pub most: Option<u32>,
     /// One fire holds a lane's tokens: its rows read one another
     /// ([`Trace::readings`]), or its program states their most.
-    #[serde(default)]
     pub whole: bool,
     /// Its rows are read beside the rows it reads out, as the same ones
     /// ([`crate::pairs_readouts`]): a lane of it reads out every row.
-    #[serde(default)]
     pub reads_out_whole: bool,
     /// How far each voxel output of it reads along each voxel input's clip.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1345,12 +1321,7 @@ impl LaneClasses {
 pub struct BlockDrafter {
     pub rows: u32,
     pub mask_token: u32,
-    #[serde(default = "one")]
     pub proposals_from: u32,
-}
-
-fn one() -> u32 {
-    1
 }
 
 #[cfg(test)]
