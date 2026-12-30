@@ -3,7 +3,9 @@
 //! buffers a stage binds, the workgroup memory and the workgroups an axis
 //! launches, and one past any is declined for the op's own route.
 
-use poem_ir::{KernelImpl, KernelSpec, LaunchArg, LaunchPass};
+#[cfg(not(target_arch = "wasm32"))]
+use poem_ir::{KernelImpl, KernelSpec};
+use poem_ir::{LaunchArg, LaunchPass};
 
 /// Conservative WebGPU v1 baseline (`maxStorageBuffersPerShaderStage = 8`).
 pub const WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS: u32 = 8;

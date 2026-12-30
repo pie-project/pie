@@ -92,6 +92,7 @@ impl<B: GpuApi> Run<'_, B> {
     }
 
     fn collective(&mut self, op: &Collective) -> Result<(), crate::kernels_slang::Error> {
+        #[cfg(not(target_arch = "wasm32"))]
         let t = |id| self.tensor(id);
         match op {
             Collective::AllReduce { buf, comm, .. } => {
