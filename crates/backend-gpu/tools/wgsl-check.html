@@ -3,46 +3,117 @@
 <title>Tint check of every pie kernel</title>
 <pre id="out"></pre>
 <script type="module">
+  // How long the adapter's compiler has for one pipeline (`?limit=`, in
+  // seconds). Over a shader or two SwiftShader's takes minutes and more memory
+  // than a CI machine has; a card's driver takes under a second.
+  const LIMIT = 1000 * (new URLSearchParams(location.search).get("limit") ?? 60);
   const out = document.getElementById("out");
   const log = (s) => { out.textContent += s + "\n"; console.log(s); };
-  const adapter = await navigator.gpu?.requestAdapter();
-  if (!adapter) { log("no WebGPU adapter"); window.__pie_done?.(2); }
-  log(`adapter: ${adapter.info?.vendor ?? "?"} ${adapter.info?.architecture ?? ""}, ${adapter.limits.maxStorageBuffersPerShaderStage} storage buffers per stage`);
-  const device = await adapter.requestDevice({ requiredLimits: {
-    maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
-    maxComputeWorkgroupStorageSize: adapter.limits.maxComputeWorkgroupStorageSize,
-    maxComputeInvocationsPerWorkgroup: adapter.limits.maxComputeInvocationsPerWorkgroup,
-  }, requiredFeatures: [...adapter.features].filter((f) => ["subgroups", "shader-f16"].includes(f)) });
-  device.addEventListener("uncapturederror", () => {});
-  const index = await (await fetch("wgsl/index.json")).json();
-  const failures = [];
-  const beyond = [];
-  for (const entry of index) {
-    const code = await (await fetch(`wgsl/${entry.name}.wgsl`)).text();
-    device.pushErrorScope("validation");
-    const module = device.createShaderModule({ code, label: entry.name });
-    const info = await module.getCompilationInfo();
-    const errors = info.messages.filter((m) => m.type === "error");
-    const scopeError = await device.popErrorScope();
-    let pipelineError = null;
-    if (errors.length === 0) {
-      device.pushErrorScope("validation");
-      device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } });
-      pipelineError = await device.popErrorScope();
+  const after = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  class Lost extends Error {}
+
+  // A device, and what ends a wait for it once it is gone; none where no
+  // adapter answers. A GPU process that has just died takes a while to return.
+  async function open() {
+    for (let i = 0; i < 20; i++) {
+      const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
+      const device = await adapter?.requestDevice({ requiredLimits: {
+        maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
+        maxComputeWorkgroupStorageSize: adapter.limits.maxComputeWorkgroupStorageSize,
+        maxComputeInvocationsPerWorkgroup: adapter.limits.maxComputeInvocationsPerWorkgroup,
+      }, requiredFeatures: [...adapter.features].filter((f) => ["subgroups", "shader-f16"].includes(f)) }).catch(() => null);
+      if (device) {
+        device.addEventListener("uncapturederror", () => {});
+        const gone = device.lost.then((why) => { throw new Lost(why.message); });
+        gone.catch(() => {});
+        return { adapter, device, gone };
+      }
+      await after(500);
     }
-    if (errors.length === 0 && pipelineError && /exceeds the maximum/.test(pipelineError.message)) {
-      beyond.push(entry.name);
-      log(`SKIP ${entry.name} (${entry.file}, ${entry.tier}): beyond this adapter's limits`);
-      continue;
-    }
-    if (errors.length || pipelineError) {
-      const lines = errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`);
-      if (pipelineError) lines.push(`pipeline: ${pipelineError.message.split("\n")[0]}`);
-      failures.push({ name: entry.name, file: entry.file, lines });
-      log(`FAIL ${entry.name} (${entry.file}, ${entry.tier})\n    ${lines.join("\n    ")}`);
-    }
+    return null;
   }
-  log(`\n${index.length - failures.length - beyond.length} ok, ${failures.length} refused by Tint, ${beyond.length} beyond this adapter's limits`);
-  window.__pie_result = failures;
-  window.__pie_done?.(failures.length ? 1 : 0);
+
+  // What `make` makes and the validation error it raises. A lost device
+  // answers that there is none, so its loss is heard first.
+  async function validated({ device, gone }, make) {
+    device.pushErrorScope("validation");
+    const made = make();
+    const error = await Promise.race([device.popErrorScope().catch(() => gone), gone]);
+    await Promise.race([after(0), gone]);
+    return [made, error];
+  }
+
+  async function run() {
+    let gpu = await open();
+    if (!gpu) { log("no WebGPU adapter"); return 2; }
+    const { info, limits } = gpu.adapter;
+    log(`adapter: ${info?.vendor ?? "?"} ${info?.architecture ?? ""}, ${limits.maxStorageBuffersPerShaderStage} storage buffers per stage`);
+    const index = await (await fetch("wgsl/index.json")).json();
+    const failures = [];
+    const beyond = [];
+    const uncompiled = [];
+    const renew = async (name) => {
+      gpu = await open();
+      if (!gpu) log(`no WebGPU adapter came back after ${name}`);
+      return gpu;
+    };
+    for (const entry of index) {
+      const at = `${entry.name} (${entry.file}, ${entry.tier})`;
+      const code = await (await fetch(`wgsl/${entry.name}.wgsl`)).text();
+      const refused = (lines) => {
+        failures.push({ name: entry.name, file: entry.file, lines });
+        log(`FAIL ${at}\n    ${lines.join("\n    ")}`);
+      };
+      // A device may be lost to what came before: a shader is asked again, on
+      // a new one, before the loss is its own.
+      for (let again = false; ; again = true) {
+        let module = null;
+        let slow = false;
+        try {
+          const [made] = await validated(gpu, () => gpu.device.createShaderModule({ code, label: entry.name }));
+          const said = await Promise.race([made.getCompilationInfo(), gpu.gone]);
+          await Promise.race([after(0), gpu.gone]);
+          const errors = said.messages.filter((m) => m.type === "error");
+          if (errors.length) { refused(errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`)); break; }
+          module = made;
+          const pipeline = validated(gpu, () => {
+            gpu.device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } });
+          });
+          pipeline.catch(() => {});
+          const done = await Promise.race([pipeline, after(LIMIT)]);
+          if (!done) {
+            // (nothing in a page stops a compile: its host ends the GPU process)
+            slow = true;
+            await window.__pie_end_gpu?.();
+            await Promise.race([gpu.gone, after(LIMIT)]);
+            log(`the GPU process did not end with ${at}`);
+            return 2;
+          }
+          const error = done[1];
+          if (error && /exceeds the maximum/.test(error.message)) {
+            beyond.push(entry.name);
+            log(`SKIP ${at}: beyond this adapter's limits`);
+          } else if (error) {
+            refused([`pipeline: ${error.message.split("\n")[0]}`]);
+          }
+          break;
+        } catch (e) {
+          if (!(e instanceof Lost)) throw e;
+          log(`device lost at ${at}: ${e.message}`);
+          if (!(await renew(at))) return 2;
+          if (!again && !slow) continue;
+          if (!module) { refused(["the device is lost before Tint answers"]); break; }
+          uncompiled.push(entry.name);
+          log(`SKIP ${at}: Tint takes it; this adapter's compiler ${slow ? `is not done in ${LIMIT / 1000} s` : "loses the device"}`);
+          break;
+        }
+      }
+    }
+    log(`\n${index.length - failures.length - beyond.length - uncompiled.length} ok, ${failures.length} refused by Tint, ${beyond.length} beyond this adapter's limits, ${uncompiled.length} its compiler does not finish`);
+    window.__pie_result = failures;
+    return failures.length ? 1 : 0;
+  }
+
+  run().catch((e) => { log(`${e?.stack ?? e}`); return 2; }).then((status) => window.__pie_done?.(status));
 </script>

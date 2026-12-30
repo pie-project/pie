@@ -37,6 +37,9 @@ export const chromeArgs = [
   "--enable-dawn-features=allow_unsafe_apis",
   "--ignore-gpu-blocklist",
   "--js-flags=--experimental-wasm-jspi",
+  // A page whose GPU process died asks for a new one, however often.
+  "--disable-gpu-process-crash-limit",
+  "--disable-domain-blocking-for-3d-apis",
 ];
 
 const extraArgs = (process.env.PIE_CHROME_ARGS ?? "").split(/\s+/).filter(Boolean);
