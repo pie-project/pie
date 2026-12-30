@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # slangc: a workspace build compiles kernels-slang's modules.
+      # slangc: a workspace build compiles backend-gpu's modules.
       - uses: ./.github/actions/toolchain
         with:
           features: vulkan,wgpu
@@ -108,7 +108,7 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - run: bash scripts/ci/disable-microsoft-apt-source.sh
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build python3-yaml
-      # slangc: a workspace build compiles kernels-slang's modules.
+      # slangc: a workspace build compiles backend-gpu's modules.
       - uses: ./.github/actions/toolchain
         with:
           features: vulkan,wgpu
@@ -159,7 +159,6 @@ jobs:
         run: |
           cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --exclude backend-cerebras --no-fail-fast \
             -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
-          cargo test --doc -p inferlet
       # The C library from C: its header compiles warning-free, its version
       # matches the library's, and a refused boot reports why.
       - name: libpie from C
@@ -185,8 +184,6 @@ jobs:
           python3 scripts/mod-reachability-audit.py
           python3 scripts/feature-forward-audit.py
           python3 scripts/workflow-ref-audit.py
-          python3 scripts/cfg-feature-audit.py
-          python3 scripts/metal-kernel-audit.py --one-way
           python3 scripts/kernel-lint.py
 
   pie-no-engine:
@@ -276,6 +273,9 @@ jobs:
       - name: cargo clippy (drivers, wasm32-unknown-unknown)
         run: cargo clippy --no-deps --workspace --target wasm32-unknown-unknown -- -D warnings
         working-directory: drivers
+      - name: cargo clippy (policies)
+        run: cargo clippy --no-deps --workspace --target wasm32-unknown-unknown -- -D warnings
+        working-directory: policies
       - name: cargo test (drivers, on the host)
         run: cargo test --workspace --target x86_64-unknown-linux-gnu
         working-directory: drivers
@@ -407,13 +407,8 @@ jobs:
       - run: |
           npm install --prefix tests/browser/tools playwright@1.63.0
           npx --prefix tests/browser/tools playwright install --with-deps chromium
-      - uses: taiki-e/install-action@nextest
-      - name: wasm32, native and JavaScript lint
-        run: ./scripts/browser-check.sh lint
-      - name: test native WebGPU
-        run: ./scripts/browser-check.sh test
-      - name: build and run native WebGPU doctests
-        run: ./scripts/browser-check.sh doctest
+      - name: wasm32 and JavaScript lint
+        run: ./scripts/browser-check.sh
       # The tab boots a random-weight miniature on SwiftShader: Qwen 3.5 at
       # the widths its arguments state over its 0.8B, the artifact what
       # `ztensor import --arch qwen35.poem` packs under them, served by the

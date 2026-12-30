@@ -27,6 +27,8 @@ The checks, the ones the rest of the convention leans on:
   * the CUDA, ROCm and Metal manifests: an output a kernel reads before it
     writes it is written by another launch of its plan, or declared `inplace`
     (Metal's launcher copies the input there where the two lie apart);
+  * the Metal headers: each includes the tree's own files alone, and a shader
+    includes it (`pie_layout.h`, the host's copy, aside);
   * the ROCm manifests: a launch that takes `LIVE_ROWS` takes `WINDOW` too. A
     captured graph is replayed there with the arguments it was captured with,
     so the rows of the fire at hand reach a kernel by its device window alone.
@@ -392,6 +394,25 @@ def metal_misdirected_launches(crate):
     return found
 
 
+def metal_headers():
+    """Headers that reach out of the tree, and headers no shader reaches."""
+    tree = REPO / "kernels/metal"
+    include = re.compile(r'(?m)^\s*#include\s*"([^"]+)"')
+    headers = sorted(tree.rglob("*.h"))
+    own = {p.name for p in tree.rglob("*") if p.is_file()}
+    included, found = set(), []
+    for path in [*tree.rglob("*.metal"), *headers]:
+        names = {name.split("/")[-1] for name in include.findall(path.read_text())}
+        included |= names
+        if path.suffix == ".h":
+            rel = path.relative_to(REPO)
+            found += [f"{rel}: includes `{n}`, no file of the tree" for n in sorted(names - own)]
+    for path in headers:
+        if path.name != "pie_layout.h" and path.name not in included:
+            found.append(f"{path.relative_to(REPO)}: no shader includes it")
+    return found
+
+
 # kernels-slang: one Slang tree both engines fire from. An entry is a
 # `// pie:instantiate NAME ...` line; the host names it in a literal
 # (`"gather_rows_copy_words"`) or splices it with `format!`
@@ -747,6 +768,7 @@ def main():
     for crate in METAL:
         findings += metal_unnamed_entries(crate)
         findings += metal_misdirected_launches(crate)
+    findings += metal_headers()
     findings += slang_checks()
     findings += host_mirror()
     for tree in ("cuda", "rocm"):

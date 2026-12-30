@@ -37,7 +37,7 @@ runs:
       shell: bash
       run: brew install cmake ninja libomp
 
-    # kernels-slang compiles its modules at build time: SPIR-V (vulkan) and
+    # backend-gpu compiles its modules at build time: SPIR-V (vulkan) and
     # WGSL (wgpu).
     - if: contains(inputs.features, 'vulkan') || contains(inputs.features, 'wgpu')
       shell: bash
@@ -103,7 +103,7 @@ runs:
           ~/.cargo/git
           target
           C:/t/pie
-          C:/t/pie-inferlets
+          C:/t/pie-wasm
         key: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-
 
@@ -115,7 +115,7 @@ runs:
           ~/.cargo/git
           target
           C:/t/pie
-          C:/t/pie-inferlets
+          C:/t/pie-wasm
         key: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-
 

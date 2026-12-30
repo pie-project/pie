@@ -6,23 +6,20 @@ Checks:
 2. Strict architectural tier ordering (`leaf/comm` -> `engine` -> `backend-*/poem-compiler`
    -> `shard` -> `runtime` -> `worker`/`pie`): zero reverse dependencies.
 3. Explicit clean-seam isolation:
-   - `runtime` has zero direct or transitive dependency on `engine-*`, `backend-*`, `kernels-*`, `wgpu`, or `media/nvenc`.
-   - `shard` has zero direct or transitive dependency on `engine-*`, `backend-*`, or `runtime`.
-   - `comm` has zero direct or transitive dependency on `engine`, `shard`, `runtime`, `engine-*`, `backend-*`, or `kernels-*`.
+   - `runtime` has zero direct or transitive dependency on `backend-*`, `wgpu`, or `media/nvenc`.
+   - `shard` has zero direct or transitive dependency on `backend-*` or `runtime`.
+   - `comm` has zero direct or transitive dependency on `engine`, `shard`, `runtime` or `backend-*`.
    - `state` has zero direct or transitive dependency on `pie-poem-ir`, `comm`, `engine`, `shard`, or `runtime`.
-   - `engine` has zero direct or transitive dependency on `shard`, `runtime`, `poem-compiler`, `engine-*`, `backend-*`, or `kernels-*`.
+   - `engine` has zero direct or transitive dependency on `shard`, `runtime`, `pie-poem-compiler` or `backend-*`.
 4. Wire purity on `crates/engine/src/wire.rs`: zero `dyn Any`, `dyn Fn`/`FnOnce`/`FnMut`,
    `&'static` borrows, or raw pointers (`*const`/`*mut`) inside any serialized `pub struct`/`pub enum`.
 5. Zero vendor names (`openai`, `anthropic`, `gemini`, any case) in any file under
    `crates/`, always enforced.
-6. The model-file invariants, enforced (`--report` prints them without failing):
+6. The model-file invariants:
    - zero `driver`, `driver_args` or `ROUTES` in any `.poem`;
    - zero checkpoint mapping (`checkpoints`) in `models/**/*.poem`;
    - no `.poem` under `models/` but parameterized families (`models/<family>.poem` defining
      `def model(`) and `models/lib/`.
-
-`--invariants-only` runs the vendor-name gate and the model-file invariants alone
-(no `cargo`), and prints their tally.
 """
 
 import json
@@ -53,7 +50,6 @@ TIERS = {
     # Tier 2: compiler & execution backends
     "eta-compiler": 2,
     "pie-poem-compiler": 2,
-    "poem-compiler": 2,
     "backend-cpu": 2,
     "backend-cuda": 2,
     "backend-gpu": 2,
@@ -160,15 +156,10 @@ def check_tiers_and_seams(graph, pkgs):
                 )
 
     # 2. Explicit clean-seam isolation (transitive normal deps).
-    backend_crates = {
-        n for n in graph if n.startswith("engine-") or n.startswith("backend-")
-    }
-    kernel_crates = {
-        n for n in graph if n.startswith("kernels-") and n != "kernels-ir"
-    }
+    backend_crates = {n for n in graph if n.startswith("backend-")}
 
     rt_deps = reachable(graph, "runtime")
-    for bad in sorted((rt_deps & backend_crates) | (rt_deps & kernel_crates)):
+    for bad in sorted(rt_deps & backend_crates):
         problems.append(f"clean-seam violation: `runtime` transitively depends on `{bad}`")
     # Ensure `runtime` has no direct external `wgpu` dependency and does not enable `media/nvenc`.
     for dep in pkgs["runtime"]["dependencies"]:
@@ -188,7 +179,7 @@ def check_tiers_and_seams(graph, pkgs):
         problems.append(f"clean-seam violation: `shard` transitively depends on `{bad}`")
 
     comm_deps = reachable(graph, "comm")
-    comm_forbidden = backend_crates | kernel_crates | {"engine", "shard", "runtime", "server"}
+    comm_forbidden = backend_crates | {"engine", "shard", "runtime", "server"}
     for bad in sorted(comm_deps & comm_forbidden):
         problems.append(f"clean-seam violation: `comm` transitively depends on `{bad}`")
 
@@ -200,8 +191,7 @@ def check_tiers_and_seams(graph, pkgs):
     engine_deps = reachable(graph, "engine")
     engine_forbidden = (
         backend_crates
-        | kernel_crates
-        | {"shard", "runtime", "server", "poem-compiler", "pie-poem-compiler", "eta-compiler"}
+        | {"shard", "runtime", "server", "pie-poem-compiler", "eta-compiler"}
     )
     for bad in sorted(engine_deps & engine_forbidden):
         problems.append(f"clean-seam violation: `engine` transitively depends on `{bad}`")
@@ -210,7 +200,6 @@ def check_tiers_and_seams(graph, pkgs):
         fabric_deps = reachable(graph, "fabric")
         fabric_forbidden = (
             backend_crates
-            | kernel_crates
             | {"engine", "shard", "runtime", "controller", "gateway", "server"}
         )
         for bad in sorted(fabric_deps & fabric_forbidden):
@@ -218,12 +207,10 @@ def check_tiers_and_seams(graph, pkgs):
 
     daemon_forbidden = (
         backend_crates
-        | kernel_crates
         | {
             "shard",
             "runtime",
             "server",
-            "poem-compiler",
             "pie-poem-compiler",
             "eta-compiler",
             "tune",
@@ -248,7 +235,6 @@ def check_tiers_and_seams(graph, pkgs):
         zt_deps = reachable(graph, "ztensor-cli")
         zt_forbidden = (
             backend_crates
-            | kernel_crates
             | {"server", "tune", "controller", "gateway", "pool"}
         )
         for bad in sorted(zt_deps & zt_forbidden):
@@ -525,21 +511,11 @@ def run_invariants():
 
 
 def main() -> int:
-    args = set(sys.argv[1:])
-    unknown = args - {"--report", "--invariants-only"}
-    if unknown:
-        print(f"dag-audit: unknown argument(s) {sorted(unknown)}", file=sys.stderr)
-        return 2
-    strict = "--report" not in args
     vendors = check_vendor_names()
     for p in vendors:
         print(f"dag-audit: {p}", file=sys.stderr)
     print(f"dag-audit: {len(vendors)} vendor-name files in crates/")
     invariants = run_invariants()
-    if invariants and not strict:
-        print("dag-audit: report-only (`--report`); without it these fail")
-    if "--invariants-only" in args:
-        return 1 if vendors or (strict and invariants) else 0
     graph, pkgs = load_workspace_graph()
     problems = list(vendors)
     problems.extend(check_cycles(graph))
@@ -555,7 +531,7 @@ def main() -> int:
             f"dag-audit: {len(graph)} workspace crates strictly acyclic, "
             "0 reverse tier edges, clean-seam isolation, wire purity & wasm32 feature-leak gates verified"
         )
-    return 1 if problems or (strict and invariants) else 0
+    return 1 if problems or invariants else 0
 
 
 if __name__ == "__main__":
