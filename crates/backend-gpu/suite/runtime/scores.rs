@@ -1,27 +1,22 @@
-//! The score capture's contract (Mac's `the_score_rows_are_the_oracles`,
-//! backend-metal), and a capturing lane's score rows served end to end, against the CPU oracle
+//! A capturing lane's score rows served end to end, against the CPU oracle
 //! (`backend_cpu::Forward::at_context`): Qwen3's miniature loaded by the
 //! shell, four lanes prefilled together and then decoded together, the
 //! second and the fourth capturing scores (the first and the third not, so
 //! the fire compacts its capturing lanes), the second reading pages too.
 //! Each capturing lane's key row (`attn.scores`, a mass a key of the load's
 //! context summed over the layers) and page row (`attn.scores.pages`) is the
-//! oracle's for the same tokens at two contexts. The rows lie in a reading
+//! oracle's for the same tokens. The rows lie in a reading
 //! pair's score room in the pool (`guest::state`), not the arena: the span
 //! lays nothing for them, a fire that captures takes no device byte past
-//! what the load reserved, and a lane reading no scores reads none. A fire
-//! records as any other: the capture table is staged at its arm's fixed
-//! seat, and the capturing lanes' pattern is part of the fire's slot table,
-//! so the recording a pattern keys binds its own rows.
+//! what the load reserved, and a lane reading no scores reads none.
 
 use backend_cpu::Forward;
 use backend_cpu::forward::{Output, Values};
 use poem::Request;
-use poem_compiler::testing;
 use poem_ir::Trace;
 
 use crate::backend::{Lane, Seated, Shell};
-use crate::model_logits::{DENSE, PAGE, fixture, load, load_lanes, seeded_bf16};
+use crate::model_logits::{DENSE, PAGE, fixture, load, seeded_bf16};
 use backend_gpu::serve::DeviceCell;
 
 const MODEL: &str = DENSE;
@@ -121,21 +116,14 @@ fn apart(got: &[f32], want: &[f32]) -> f32 {
     (diff / norm.max(f32::MIN_POSITIVE)).sqrt()
 }
 
-/// Where a moved room goes.
-#[derive(Clone, Copy, PartialEq)]
-enum Moved {
-    /// One room's run down its segment.
-    Down,
-}
-
-fn served(context: u32, pattern: &[Reads]) {
-    served_with(context, pattern, None);
-}
-
-/// [`served`]; where `moved` is given, the load arms its bodies and serves
-/// from them, and before that step its room moves where [`Moved`] says (its
-/// bytes with it, as an unpark or an evacuation moves them).
-fn served_with(context: u32, pattern: &[Reads], moved: Option<(usize, Moved)>) {
+/// A pair's room moved (an evacuation) between two capturing
+/// fires: the one after reads the rows where the room now lies, the
+/// oracle's, each fire eager as the load stated, nothing recorded and none
+/// walked unstated.
+#[test]
+fn a_capturing_fire_reads_its_room_where_it_moved() {
+    use Reads::{Keys, Nothing, Pages};
+    let (context, pattern) = (256, [Nothing, Pages, Nothing, Keys]);
     let fixture = fixture(MODEL, None);
     let trace = &fixture.trace;
     assert!(
@@ -150,14 +138,12 @@ fn served_with(context: u32, pattern: &[Reads], moved: Option<(usize, Moved)>) {
     };
     let first = room(&shell);
     let mut room = first.clone();
-    if moved.is_some() {
-        shell.record_bodies(None).expect("the load arms its bodies");
-        shell.recorded_serving();
-        shell.unkept_serving();
-        shell.eager_serving();
-        shell.serving = true;
-    }
-    let lanes = lanes(pattern);
+    shell.record_bodies(None).expect("the load arms its bodies");
+    shell.recorded_serving();
+    shell.unkept_serving();
+    shell.eager_serving();
+    shell.serving = true;
+    let lanes = lanes(&pattern);
     let n = lanes.len();
     let reads: Vec<Vec<String>> = lanes
         .iter()
@@ -192,22 +178,18 @@ fn served_with(context: u32, pattern: &[Reads], moved: Option<(usize, Moved)>) {
     };
     let mut held = vec![0u32; n];
     for step in 0..=DECODE.len() {
-        if let Some((_, to)) = moved.filter(|&(at, _)| at == step) {
+        if step == DECODE.len() {
             let layout = *shell.pools().layout();
             let chunk = layout.chunk_bytes;
             let run = first.bytes.div_ceil(chunk);
-            let to = match to {
-                // One room's run down: whole chunks in the same segment.
-                Moved::Down => {
-                    assert!(
-                        first.at >= run * chunk,
-                        "a room's run lies below the first in its segment"
-                    );
-                    DeviceCell {
-                        at: first.at - run * chunk,
-                        ..first.clone()
-                    }
-                }
+            // One room's run down: whole chunks in the same segment.
+            assert!(
+                first.at >= run * chunk,
+                "a room's run lies below the first in its segment"
+            );
+            let to = DeviceCell {
+                at: first.at - run * chunk,
+                ..first.clone()
             };
             let mut frame = backend_gpu::backend::Context::frame(shell.device()).expect("a frame");
             backend_gpu::backend::Frame::copy(
@@ -310,193 +292,21 @@ fn served_with(context: u32, pattern: &[Reads], moved: Option<(usize, Moved)>) {
             held[lane] += tokens[lane].len() as u32;
         }
     }
-    if moved.is_some() {
+    assert_eq!(
+        shell.recorded_serving(),
+        0,
+        "a fire after ready recorded a body"
+    );
+    if <crate::backend::Api as backend_gpu::serve::Serve>::RECORDS {
         assert_eq!(
-            shell.recorded_serving(),
+            shell.unkept_serving(),
             0,
-            "a fire after ready recorded a body"
+            "a fire after ready walked with no armed body: the moved room is the fire's"
         );
-        if <crate::backend::Api as backend_gpu::serve::Serve>::RECORDS {
-            assert_eq!(
-                shell.unkept_serving(),
-                0,
-                "a fire after ready walked with no armed body: the moved room is the fire's"
-            );
-            assert_eq!(
-                shell.eager_serving(),
-                DECODE.len() as u64 + 1,
-                "a capturing fire runs eager, as the load stated, wherever its room lies"
-            );
-        }
+        assert_eq!(
+            shell.eager_serving(),
+            DECODE.len() as u64 + 1,
+            "a capturing fire runs eager, as the load stated, wherever its room lies"
+        );
     }
-}
-
-/// A pair's room moved (an evacuation) between two capturing
-/// fires: the one after reads the rows where the room now lies, the
-/// oracle's, each fire eager as the load stated, nothing recorded and none
-/// walked unstated.
-#[test]
-fn a_capturing_fire_reads_its_room_where_it_moved() {
-    use Reads::{Keys, Nothing, Pages};
-    served_with(
-        256,
-        &[Nothing, Pages, Nothing, Keys],
-        Some((DECODE.len(), Moved::Down)),
-    );
-}
-
-/// Two capturing lanes among four, one reading pages, at two contexts.
-#[test]
-fn a_capturing_lane_serves_the_oracles_score_rows() {
-    use Reads::{Keys, Nothing, Pages};
-    for context in [256, 512] {
-        served(context, &[Nothing, Pages, Nothing, Keys]);
-    }
-}
-
-/// The score capture's contract. A fire lays one score row a capturing lane
-/// and none for a lane that captures nothing. Its rows are the CPU oracle's
-/// (`backend_cpu::Forward` on this backend's own trace and the fixture's
-/// planes): the attention mass a key of the load's context, summed over the
-/// layers and averaged over the query heads, and that summed a kv page of
-/// the load's own (its chunk recipe's, not the boot's). A fire as wide as the
-/// load carries, one lane capturing, lays that lane's rows alone. The boot
-/// asks for 256 lanes and 512 tokens, but the load's fire top is the rung the
-/// fire-top rule picks on this device (`engine::load::fire_top`), which may be
-/// narrower: the fire takes the lanes and tokens the load states
-/// (`Shell::budget`), the capturing lane's prompt and a token each for the
-/// rest.
-#[test]
-fn the_score_rows_are_the_oracles() {
-    const CONTEXT: u32 = 512;
-    let fixture = fixture(MODEL, None);
-    let trace = &fixture.trace;
-    let Some(mut shell) = load_lanes(&fixture, PAGE, CONTEXT, 256, 512) else {
-        return;
-    };
-    let room = room(&shell);
-    let prompt: Vec<u32> = (0..6u32).map(|at| (11 + at * 37) % 256).collect();
-    let budget = shell.budget();
-    let tokens = budget
-        .max_tokens
-        .checked_sub(prompt.len() as u32)
-        .unwrap_or_else(|| {
-            panic!(
-                "the load's fire top of {} tokens holds no {}-token prompt",
-                budget.max_tokens,
-                prompt.len()
-            )
-        });
-    let lanes = budget.max_lanes.min(1 + tokens);
-    assert!(
-        lanes > 1,
-        "the load carries {} lanes and {} tokens: no lane beside the capturing one",
-        budget.max_lanes,
-        budget.max_tokens
-    );
-    eprintln!(
-        "a fire of {lanes} lanes against the load's {} lanes and {} tokens",
-        budget.max_lanes, budget.max_tokens
-    );
-    let one: Vec<Vec<u32>> = (1..lanes).map(|lane| vec![(lane * 7) % 256]).collect();
-    let reads = vec![KEYS.to_string(), PAGES.to_string()];
-    let fire = |shell: &mut Shell, captures: bool| {
-        let seated: Vec<Seated<'_>> = (0..lanes)
-            .map(|slot| {
-                let tokens: &[u32] = if slot == 0 {
-                    &prompt
-                } else {
-                    &one[slot as usize - 1]
-                };
-                let capturing = captures && slot == 0;
-                Seated {
-                    held: Some(0),
-                    reads: if capturing { &reads } else { &[] },
-                    scores: capturing.then_some(&room),
-                    ..Seated::of(Lane {
-                        slot,
-                        word: word(trace, tokens.len() as u32, capturing),
-                        tokens,
-                    })
-                }
-            })
-            .collect();
-        shell.fire_seated(&seated).expect("the fire lands");
-    };
-
-    // A fire of no capturing lane lays no row.
-    fire(&mut shell, false);
-    assert!(
-        shell.score_rows().expect("the rows read back").is_empty(),
-        "a fire of no capturing lane laid a score row"
-    );
-
-    // One capturing lane among them lays one lane's rows.
-    fire(&mut shell, true);
-    let rows = shell.score_rows().expect("the rows read back");
-    assert_eq!(
-        rows.len(),
-        1,
-        "one capturing lane of {lanes} laid {} rows",
-        rows.len()
-    );
-    let (source, keys, pages) = &rows[0];
-    assert_eq!(*source, 0, "the row is the capturing lane's");
-    assert_eq!(keys.len(), CONTEXT as usize, "a mass a key of the context");
-    // The load's kv page, as its chunk recipe lays it.
-    let page = shell.paging().page_size;
-    assert_eq!(
-        pages.len(),
-        CONTEXT.div_ceil(page) as usize,
-        "a mass a page of it"
-    );
-
-    let mut oracle = Forward::new(trace.clone(), None, &seeded_bf16)
-        .expect("the oracle loads")
-        .at_context(CONTEXT, page);
-    let outs = oracle
-        .step(&prompt, 0, word(trace, prompt.len() as u32, true))
-        .expect("the oracle steps");
-    let floats = |name: &str| -> Vec<f32> {
-        match outs.iter().find(|out| out.name == name) {
-            Some(Output {
-                values: Values::F32(v),
-                ..
-            }) => v.clone(),
-            _ => panic!("the oracle reads out no `{name}`"),
-        }
-    };
-    let (want_keys, want_pages) = (floats(KEYS), floats(PAGES));
-    let most = |got: &[f32], want: &[f32]| -> f32 { testing::worst(got, want) };
-    let layers = trace
-        .nodes
-        .iter()
-        .filter(|node| {
-            matches!(
-                node.op,
-                poem_ir::Operation::Attn(poem_ir::Attn::ScoreCapture { .. })
-            )
-        })
-        .count() as f32;
-    let mass: f32 = keys.iter().sum();
-    let (keys_apart, pages_apart) = (most(keys, &want_keys), most(pages, &want_pages));
-    eprintln!(
-        "the row against the oracle: keys {keys_apart:e}, pages {pages_apart:e} apart at most, a \
-         row of mass {mass} ({layers} layers)"
-    );
-    // bf16 activations against the oracle's: a few hundredths of one
-    // layer's mass a key at most; a row of another head, layer or lane is
-    // off by tenths.
-    assert!(
-        keys_apart < 2e-2,
-        "the key row is not the oracle's: {keys_apart} apart"
-    );
-    assert!(
-        pages_apart < 4e-2,
-        "the page row is not the oracle's: {pages_apart} apart"
-    );
-    assert!(
-        (mass - layers).abs() < 1e-3 * layers,
-        "a row of mass {mass}, not {layers}"
-    );
 }

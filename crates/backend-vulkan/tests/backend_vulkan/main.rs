@@ -9,6 +9,7 @@ mod backend {
     pub use backend_vulkan::api::DeviceBoot;
     pub use backend_vulkan::device::{Api, Buffer, Context, Pipelines};
     pub use backend_vulkan::encode::Sink;
+    pub use backend_vulkan::open;
 
     pub type Handles = backend_gpu::Handles<Api>;
     pub type Shell = backend_gpu::serve::Shell<Api>;
@@ -38,9 +39,7 @@ mod backend {
 
     /// Where the logits gates write their rows, keep their fixtures, and
     /// read the pool's chunk size.
-    pub const LOGITS: &str = "PIE_VK_LOGITS";
     pub const FIXTURES: &str = "PIE_VK_FIXTURES";
-    pub const CHUNK: &str = "PIE_VK_CHUNK";
 
     /// What a test's load takes: the whole device.
     pub const ALLOWANCE: engine::Allowance = engine::Allowance::WHOLE;
@@ -117,7 +116,6 @@ mod attn;
 mod coded;
 #[path = "../../../backend-gpu/suite/conv/mod.rs"]
 mod conv;
-mod deferred_passes;
 mod dense_tier;
 mod descriptor_stock;
 #[path = "../../../backend-gpu/suite/elemwise/mod.rs"]

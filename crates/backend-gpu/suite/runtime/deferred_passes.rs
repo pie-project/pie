@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use backend_gpu::guest::defer::{DeferredPass, LandedPass, Owed, Recorded, Recording};
 use backend_gpu::guest::ring::{Berth, Ring};
-use backend_wgpu::api::DeviceBoot;
-use backend_wgpu::device::{Api, Context};
 use engine::program::{InstanceId, ProgramId};
+
+use crate::backend::{Api, Context, DeviceBoot};
 
 struct Held {
     _berth: Berth<()>,
@@ -57,7 +57,8 @@ fn a_pass_with_no_room_beside_its_own_frame_goes_into_a_frame_of_its_own() {
             })
             .collect();
         let mut frames = 0usize;
-        let record = |pass: &DeferredPass<()>, frame: Option<backend_wgpu::device::ctx::Frame>| {
+        let record = |pass: &DeferredPass<()>,
+                      frame: Option<<Api as backend_gpu::GpuApi>::Frame>| {
             let berth = if frame.is_none() {
                 Some(ring.take(100).expect("a berth"))
             } else {

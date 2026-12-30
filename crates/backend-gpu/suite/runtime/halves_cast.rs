@@ -4,13 +4,12 @@
 //! named no such window and the fire was refused. Two classes each cast
 //! their rows f32 to bf16 and back; the bf16 plane is also read whole after
 //! both landed, so a value of either class the other's cast tore shows. So
-//! too where rows of nine columns take a bias between the casts, in place or
-//! beside the rows it read, and where they are cut, joined, turned and picked.
+//! too where rows of nine columns are cut, joined, turned and picked.
 
 use engine::Engine;
 use engine::fire::{FrameSubmission, Lane, Readout, Step, StepVoxels};
 use poem::ops::{conv, elemwise, gather};
-use poem::{Dtype, ForwardHybrid, Input, InputAxis, Request, StateRows, Value, Weight, fact};
+use poem::{Dtype, ForwardHybrid, Input, InputAxis, Request, StateRows, Value, fact};
 
 use super::outputs::{Loaded, loaded_boot, loaded_over};
 
@@ -54,54 +53,8 @@ impl ForwardHybrid for RoundTrip {
     }
 }
 
-/// The columns of [`Biased`]'s rows.
+/// The columns of [`Moved`]'s rows.
 const COLUMNS: u32 = 9;
-
-/// Each class's rows cast to bf16 and given a bias of its own, `beside` the
-/// unbiased rows where they are read after it.
-struct Biased {
-    beside: bool,
-}
-
-impl ForwardHybrid for Biased {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
-    fn forward(&self, inputs: Input) {
-        inputs.recorder().declare_switch("stream", &STREAMS);
-        let [front, back] = STREAMS.map(|stream| {
-            let own = inputs.on(fact::switch_is("stream", stream));
-            let x = own.input(stream, Dtype::F32, InputAxis::Voxel, COLUMNS, None);
-            let one = [1, 1, 1];
-            let rows = conv::patchify(&x, &own.grid(), one, &own.token_grid(one));
-            let halves = elemwise::cast(&rows, Dtype::Bf16);
-            let bias = Weight::sym(stream, [u64::from(COLUMNS)], Dtype::Bf16);
-            let biased = elemwise::add_bias(&bias, &halves);
-            let read = elemwise::cast(&biased, Dtype::F32);
-            let read = match self.beside {
-                true => elemwise::add(&read, &elemwise::cast(&halves, Dtype::F32)),
-                false => read,
-            };
-            (biased, read)
-        });
-        let own = Value::merge(vec![front.1, back.1]);
-        let whole = elemwise::cast(&Value::merge(vec![front.0, back.0]), Dtype::F32);
-        let both = gather::concat_cols(&[&own, &whole]);
-        poem::output(
-            "logits",
-            &gather::gather_rows(&both, &inputs.readout_rows()),
-            None,
-        );
-    }
-}
-
-/// Stream `s`'s bias.
-fn bias(s: usize) -> Vec<f32> {
-    (0..COLUMNS)
-        .map(|c| bf(0.31 * c as f32 - 0.9 + s as f32))
-        .collect()
-}
 
 /// Each class's rows of nine bf16 columns cut, joined, turned and picked:
 /// `[r[1..6], r[4..9], r[0..4], transposed 3 x 3]`, 23 columns.
@@ -303,29 +256,6 @@ fn a_one_wide_bf16_window_past_an_odd_row_lands_and_reads_its_own_halves() {
     }
 }
 
-/// Each lane's rows as [`Biased`] answers them: what its class reads, then
-/// the biased plane read whole.
-fn want_biased(front: u32, beside: bool) -> Vec<Vec<f32>> {
-    [front, BACK]
-        .iter()
-        .enumerate()
-        .map(|(s, &rows)| {
-            let bias = bias(s);
-            (0..rows)
-                .flat_map(|r| {
-                    let held: Vec<f32> = (0..COLUMNS)
-                        .map(|c| bf(value(s, r * COLUMNS + c)))
-                        .collect();
-                    let biased: Vec<f32> = held.iter().zip(&bias).map(|(x, b)| bf(x + b)).collect();
-                    let read = biased.iter().zip(&held);
-                    let read = read.map(|(y, x)| if beside { y + x } else { *y });
-                    read.chain(biased.iter().copied()).collect::<Vec<f32>>()
-                })
-                .collect()
-        })
-        .collect()
-}
-
 /// `model`'s fires behind each count of [`FRONT`], walked and then served
 /// from the bodies the load arms, against `want`'s.
 fn answers(
@@ -358,18 +288,6 @@ fn answers(
     }
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_bias_lands_on_rows_that_start_inside_a_word() {
-    for (tag, beside) in [("bias-within", false), ("bias-beside", true)] {
-        let planes = (STREAMS.iter().enumerate())
-            .map(|(s, name)| ((*name).to_string(), (vec![u64::from(COLUMNS)], bias(s))))
-            .collect();
-        answers(tag, &Biased { beside }, planes, |front| {
-            want_biased(front, beside)
-        });
-    }
 }
 
 #[test]

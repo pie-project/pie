@@ -1,12 +1,11 @@
-//! Hardware Gate (B): wgpu backend wired through the canonical `Shard` +
-//! shard-autonomous `VmPool` (`StepControl` + 4-verb VM `Pin`/`Unpin`) path.
-
-#![cfg(feature = "wgpu")]
+//! The engine served through a shard, in this process and over its loopback:
+//! a page the shard maps answers bit for bit as the engine's own, a fire on
+//! unpinned pages is refused, and pages pinned again, or kept while the budget
+//! shrinks, decode on as if they had never gone.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use checkpoint::contract::ModelContract;
 use checkpoint::file::write::Writer;
 use checkpoint::types::{DType, Encoding, TensorDecl, TensorId, Visibility};
 use engine::Engine;
@@ -14,7 +13,7 @@ use engine::chunk::{SlotKind, SlotRole};
 use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::{PageKind, ShardEvent, UnpinMode};
-use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Trace, Weight, ops};
+use poem::{Dtype, ForwardHybrid, Input, StateRows, Trace, Weight, ops};
 use shard::{Shard, ShardCore};
 
 const VOCAB: u32 = 64;
@@ -64,7 +63,7 @@ impl ForwardHybrid for MicroCausal {
 
 fn write_bf16_checkpoint(trace: &Trace, path: &Path) {
     let mut writer = Writer::create(path, &Default::default()).expect("create zt");
-    let mut rng = 0x51a7_2027_u64;
+    let mut rng = 0x51a7_2026_u64;
     let mut params: Vec<_> = trace.params.iter().collect();
     params.sort_by(|a, b| a.name.cmp(&b.name));
     params.dedup_by(|a, b| a.name == b.name);
@@ -98,16 +97,9 @@ fn write_bf16_checkpoint(trace: &Trace, path: &Path) {
     writer.finish().expect("finish zt");
 }
 
-fn contract_for(trace: &Trace, path: &Path) -> Result<ModelContract, String> {
-    let source = ztensor_compat::index(path).map_err(|why| why.to_string())?;
-    poem::import::own_contract(&source, &trace.params, 1, Platform::Wgpu)
-        .map_err(|why| why.to_string())
-}
-
-fn open_wgpu() -> backend_gpu::api::Gpu<backend_wgpu::device::Api> {
-    let boot =
-        b"[wgpu]\nadapter_index = 0\npower_preference = \"high-performance\"\nmeasure = false\n";
-    backend_wgpu::open(boot, contract_for).expect("open wgpu engine")
+fn opened() -> crate::backend::Engine {
+    let boot = format!("[{}]\nmeasure = false\n", crate::backend::NAME);
+    crate::backend::open(boot.as_bytes(), super::outputs::contract_for).expect("the engine opens")
 }
 
 fn load_request(trace: Trace, checkpoint: std::path::PathBuf) -> LoadRequest {
@@ -151,7 +143,7 @@ trait StepRunner {
     fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket;
 }
 
-impl StepRunner for backend_gpu::api::Gpu<backend_wgpu::device::Api> {
+impl StepRunner for crate::backend::Engine {
     fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket {
         let mut ticket = self.submit(sub).expect("submit");
         self.settle_frame(&mut ticket).expect("settle");
@@ -209,8 +201,8 @@ fn run_vm_shard_check(
     direct_tokens: &[u32],
     use_loopback: bool,
 ) {
-    let wg = open_wgpu();
-    let adapter = Box::new(ShardCore::new(wg));
+    let engine = opened();
+    let adapter = Box::new(ShardCore::new(engine));
     let mut shard = if use_loopback {
         Shard::loopback(adapter)
     } else {
@@ -236,11 +228,8 @@ fn run_vm_shard_check(
 
     let loaded = shard
         .load(load_request(trace.clone(), checkpoint.to_path_buf()))
-        .expect("wgpu shard vm load");
-    assert!(
-        shard.supports_vm_memory(),
-        "wgpu VM shard exposes VM memory"
-    );
+        .expect("the shard loads");
+    assert!(shard.supports_vm_memory(), "a shard exposes VM memory");
 
     let kv_shape = loaded
         .caps
@@ -314,10 +303,7 @@ fn run_vm_shard_check(
                 ..Step::default()
             },
         ));
-        assert!(
-            refused.is_err(),
-            "Fire on unpinned wgpu pages must be refused"
-        );
+        assert!(refused.is_err(), "Fire on unpinned pages must be refused");
     }
     shard.pin_pages(PageKind::Kv, &pages).expect("warm re-pin");
     let l5 = step_logits(
@@ -374,6 +360,7 @@ fn run_vm_shard_check(
         held += 1;
     }
 
+    // Active-pin debt reporting under constrained budget.
     let cap_before = cap_log.lock().unwrap().len();
     shard
         .update_budget(Some(1), 1.0)
@@ -382,21 +369,27 @@ fn run_vm_shard_check(
 }
 
 #[test]
-fn wgpu_vm_pin_unpin_shard_local_and_loopback_bitwise_gate() {
-    if !backend_wgpu::device::present() {
-        eprintln!("not asked: no wgpu adapter");
+fn pages_pinned_through_a_shard_answer_as_the_engine_s_own() {
+    if crate::gpu::bound(&crate::gpu::device_boot()).is_none() {
+        eprintln!("not asked: no device");
         return;
     }
-    let tmp = std::env::temp_dir().join(format!("pie-wgpu-vm-gate-{}", std::process::id()));
+    let _held = crate::gpu::share();
+    let tmp = std::env::temp_dir().join(format!(
+        "pie-{}-shard-pins-{}",
+        crate::backend::NAME,
+        std::process::id()
+    ));
     let _ = std::fs::create_dir_all(&tmp);
     let ckpt = tmp.join("micro.zt");
-    let trace = poem::trace_hybrid("wgpu-vm-micro", &MicroCausal, Platform::Wgpu);
+    let trace = poem::trace_hybrid("shard-pins", &MicroCausal, crate::backend::PLATFORM);
     write_bf16_checkpoint(&trace, &ckpt);
 
-    let mut direct = open_wgpu();
+    // Direct reference run.
+    let mut direct = opened();
     let loaded = direct
         .load(load_request(trace.clone(), ckpt.clone()))
-        .expect("direct wgpu load");
+        .expect("the engine loads");
     let kv_shape = loaded
         .caps
         .chunks
