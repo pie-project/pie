@@ -878,8 +878,7 @@ fn close_past_routing_within(
 /// products in another algorithm's (one cuBLASLt heuristic, a smaller
 /// workspace).
 #[cfg(feature = "cuda")]
-const REORDERED: &str =
-    "[kernel]\nelemwise.rows_vec = true\ngemm.heuristics = 1\ngemm.workspace_mb = 4\n";
+const REORDERED: &str = "[kernel]\nelemwise.rows_vec = true\ngemm.workspace_mb = 4\n";
 
 /// Two models loaded and served at once in one process, a thread each, as a
 /// server holding two models serves them: each answers, bit for bit, what

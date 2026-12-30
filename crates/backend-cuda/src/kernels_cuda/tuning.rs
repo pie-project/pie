@@ -64,14 +64,6 @@ pub struct MoeNvfp4MmaFrom(pub u32);
 #[decision(id = "kernel.gemm.tc5_split_tickets", constant(range(0..=65536)), default = 0, tune = search)]
 pub struct GemmTc5SplitTickets(pub u32);
 
-/// The most rows (2..=16) a dense bf16 product may time the few-rows kernel
-/// for, one launch streaming the weight's rows, beside cuBLAS's algorithms
-/// (a decode's narrow projections run split along K in two launches there).
-/// 0 never tries it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.gemm.rows_m", constant(range(0..=16)), default = 0, tune = search)]
-pub struct GemmRowsM(pub u32);
-
 /// The most rows an anchored region (a projection with its epilogue fused)
 /// streams on the CUDA-core skeletons (the gemv's, one to eight rows, and the
 /// rows skeleton's, to 16); more run the tensor-core skinny skeleton or
@@ -106,22 +98,6 @@ pub struct KernelPdl;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(id = "kernel.gemm.tc5_raster", constant(range(1..=64)), default = 8, tune = search)]
 pub struct GemmTc5Raster(pub u32);
-
-/// What a K-splitting cuBLASLt algorithm's own reduce launch costs a
-/// captured step past its lone timing, in ns, charged to it (and to
-/// `cublasGemmEx`, which may split) when a dense bf16 product's tactic is
-/// timed; split algorithms reduced in place (one launch) join the timing.
-/// 0 (charge nothing) but where a chip's profile says (B200's).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.gemm.split_launch_ns", constant(range(0..=100_000)), default = 0, tune = search)]
-pub struct GemmSplitLaunchNs(pub u32);
-
-/// The fewest rows a dense bf16 product charges a K-splitting algorithm
-/// its reduce launch at (`kernel.gemm.split_launch_ns`); fewer are timed as
-/// they run alone. 0 charges every product.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.gemm.split_launch_from", constant(range(0..=65536)), default = 0, tune = search)]
-pub struct GemmSplitLaunchFrom(pub u32);
 
 /// The fewest tokens a W4A4 routed MLP keeps its rows by expert from the
 /// gate-up select to the weighted sum with (its GLU landing the down leg's
@@ -526,15 +502,6 @@ pub struct SdpaCompressedPrefillFrom(pub u32);
 #[decision(id = "kernel.sdpa.compressed_replay", flag, default = false, tune = never)]
 pub struct SdpaCompressedReplay;
 
-/// The fewest rows DeepSeek-V4.1's attention over its FP4 cache (an MXFP8
-/// window over NVFP4 entries) takes the tcgen05 pass a block a row, which
-/// widens each row's keys once for all 64 heads as its tiles land, rather
-/// than the decode launch, whose four blocks a row widen them each. 0 never
-/// does below `kernel.sdpa.compressed_prefill_from`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.sdpa.compressed_fp4_pass_from", constant(range(0..=1_048_576)), default = 0, tune = search)]
-pub struct SdpaCompressedFp4PassFrom(pub u32);
-
 /// The most rows a grouped projection on an fp8 plane (`kernel.gemm.fp8_o_down`)
 /// runs group by group on the tcgen05 GEMM against the plane as it is, past
 /// the mma.sync kernel's eight; more widen the plane to bf16 for cuBLAS's
@@ -598,13 +565,6 @@ pub struct SdpaIndexTc5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(id = "kernel.sdpa.index_fp4_tc5", flag, default = false, tune = search)]
 pub struct SdpaIndexFp4Tc5;
-
-/// Whether a prefill's hyper-connection pre-mix norm lands its row's e4m3
-/// 1x128 operand beside it, for the fp8 GEMMs that read it next, in place of
-/// their quantize launch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.elemwise.norm_emit", flag, default = false, tune = search)]
-pub struct ElemwiseNormEmit;
 
 /// The most rows a scored index's radix ranking spreads each row's keys
 /// over a group of CTAs for (`attn/index/select.cu`, arch-generic), its
@@ -687,11 +647,6 @@ pub struct PrefillCtasPerSm(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(id = "kernel.gemm.workspace_mb", constant(set(4, 8, 16, 32, 64)), default = 8, tune = search)]
 pub struct GemmWorkspaceMb(pub u32);
-
-/// How many cuBLASLt heuristic candidates a dense GEMM shape is timed over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.gemm.heuristics", constant(range(1..=32)), default = 8, tune = search)]
-pub struct GemmHeuristics(pub u32);
 
 /// The most rows the skinny bf16 skeleton serves: the most an anchored
 /// region fires it at, and the most a dense bf16 product may time it for
@@ -959,7 +914,6 @@ pub fn register(registry: &mut Registry) {
         .add::<QmmSplitWideMax>()
         .add::<PrefillCtasPerSm>()
         .add::<GemmWorkspaceMb>()
-        .add::<GemmHeuristics>()
         .add::<GemmSkinnyRows>()
         .add::<MoeMxfp4GroupedReuse>()
         .add::<MoeAffineGrouped>()
@@ -1032,11 +986,8 @@ pub fn register(registry: &mut Registry) {
         .add::<MoeGatherAheadUntil>()
         .add::<AttnQkvRowsFrom>()
         .add::<SsmKdaStepFused>()
-        .add::<GemmSplitLaunchNs>()
-        .add::<GemmSplitLaunchFrom>()
         .add::<GemmTc5Raster>()
         .add::<KernelPdl>()
-        .add::<GemmRowsM>()
         .add::<GemmStreamedUntil>()
         .add::<GemmBf16SplitFrom>()
         .add::<GemmTc5SplitTickets>()
@@ -1063,12 +1014,10 @@ pub fn register(registry: &mut Registry) {
         .add::<SdpaIndexMma>()
         .add::<SdpaIndexTc5>()
         .add::<SdpaIndexFp4Tc5>()
-        .add::<ElemwiseNormEmit>()
         .add::<SdpaIndexSplitUntil>()
         .add::<SdpaPoolMma>()
         .add::<SdpaCompressedPrefillFrom>()
         .add::<SdpaCompressedReplay>()
-        .add::<SdpaCompressedFp4PassFrom>()
         .add::<GemmFp8GroupedTc5Until>()
         .add::<SdpaMlaSparse>()
         .add::<SdpaMlaWgmma>()
@@ -1267,7 +1216,6 @@ tuning! {
     qmm_split_wide_max: u32 = 16, get QmmSplitWideMax;
     prefill_ctas_per_sm: u32 = 2, get PrefillCtasPerSm;
     gemm_workspace_mb: u32 = 8, get GemmWorkspaceMb;
-    gemm_heuristics: u32 = 8, get GemmHeuristics;
     gemm_skinny_rows: u32 = 64, get GemmSkinnyRows;
     mxfp4_grouped_reuse: u32 = 2, get MoeMxfp4GroupedReuse;
     affine_grouped: bool = true, on MoeAffineGrouped;
@@ -1340,11 +1288,8 @@ tuning! {
     moe_gather_ahead_until: u32 = 0, get MoeGatherAheadUntil;
     qkv_rows_from: u32 = 64, get AttnQkvRowsFrom;
     ssm_kda_step_fused: bool = false, on SsmKdaStepFused;
-    gemm_split_launch_ns: u32 = 0, get GemmSplitLaunchNs;
-    gemm_split_launch_from: u32 = 0, get GemmSplitLaunchFrom;
     gemm_tc5_raster: u32 = 8, get GemmTc5Raster;
     pdl: bool = false, on KernelPdl;
-    gemm_rows_m: u32 = 0, get GemmRowsM;
     gemm_streamed_until: u32 = 16, get GemmStreamedUntil;
     gemm_bf16_split_from: u32 = 0, get GemmBf16SplitFrom;
     gemm_tc5_split_tickets: u32 = 0, get GemmTc5SplitTickets;
@@ -1371,12 +1316,10 @@ tuning! {
     index_mma: bool = false, on SdpaIndexMma;
     index_tc5: bool = false, on SdpaIndexTc5;
     index_fp4_tc5: bool = false, on SdpaIndexFp4Tc5;
-    norm_emit: bool = false, on ElemwiseNormEmit;
     index_split_until: u32 = 256, get SdpaIndexSplitUntil;
     pool_mma: bool = false, on SdpaPoolMma;
     compressed_prefill_from: u32 = 0, get SdpaCompressedPrefillFrom;
     compressed_replay: bool = false, on SdpaCompressedReplay;
-    compressed_fp4_pass_from: u32 = 0, get SdpaCompressedFp4PassFrom;
     gemm_fp8_grouped_tc5_until: u32 = 0, get GemmFp8GroupedTc5Until;
     mla_sparse: bool = false, on SdpaMlaSparse;
     mla_wgmma: bool = false, on SdpaMlaWgmma;

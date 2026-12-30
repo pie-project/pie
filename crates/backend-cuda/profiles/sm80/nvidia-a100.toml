@@ -36,9 +36,7 @@ sdpa.pool_mma = true
 sdpa.selected_mma = true
 elemwise.hc_tile = true
 elemwise.hc_mma = true
-elemwise.norm_emit = true
 sdpa.compressed_decode_until = 64
-gemm.rows_m = 8
 mla.expanded_from = 256
 moe.mxfp4_mma_from = 17
 moe.mxfp4_mma_until = 16777216
@@ -97,6 +95,5 @@ measured = [
   "engine.lattice_steps",
   "compiler.dag_streams",
   "kernel.sdpa.compressed_decode_until",
-  "kernel.gemm.rows_m",
   "compiler.branches",
 ]

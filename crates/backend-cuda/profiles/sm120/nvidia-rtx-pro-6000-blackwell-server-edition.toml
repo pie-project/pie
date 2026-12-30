@@ -22,7 +22,6 @@ gemm.fp8_gemv_until = 1
 elemwise.rows_vec = true
 elemwise.hc_tile = true
 elemwise.hc_mma = true
-elemwise.norm_emit = true
 sdpa.merge_warp = true
 sdpa.selected_mma = true
 sdpa.pool_mma = true
@@ -79,7 +78,6 @@ measured = [
   "kernel.gemm.fp8_o_down",
   "kernel.gemm.fp8_shadow",
   "kernel.gemm.grouped_gemv",
-  "kernel.gemm.heuristics",
   "kernel.gemm.skinny_rows",
   "kernel.gemm.split_rows_from",
   "kernel.gemm.workspace_mb",

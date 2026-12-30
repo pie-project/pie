@@ -5177,7 +5177,6 @@ fn populate_tuning_snapshot(
             ("mla_sparse", t.mla_sparse),
             ("mla_wgmma", t.mla_wgmma),
             ("mla_dense_short", t.mla_dense_short),
-            ("norm_emit", t.norm_emit),
             ("fa2_live", t.fa2_live),
             ("selected_mma", t.selected_mma),
             ("index_mma", t.index_mma),
@@ -5198,7 +5197,6 @@ fn populate_tuning_snapshot(
             ("ssm_gdn_scan_until", t.ssm_gdn_scan_until),
             ("ssm_gdn_step_blocks", t.ssm_gdn_step_blocks),
             ("gemv_splitk_max_n", t.gemv_splitk_max_n),
-            ("gemm_rows_m", t.gemm_rows_m),
             ("gemm_skinny_rows", t.gemm_skinny_rows),
             ("gemm_narrow_n", t.gemm_narrow_n),
             ("gemm_bf16_split_from", t.gemm_bf16_split_from),
@@ -5246,7 +5244,6 @@ fn populate_tuning_snapshot(
             ("index_split_until", t.index_split_until),
             ("compressed_decode_until", t.compressed_decode_until),
             ("compressed_prefill_from", t.compressed_prefill_from),
-            ("compressed_fp4_pass_from", t.compressed_fp4_pass_from),
             ("affine_grouped_reuse", t.affine_grouped_reuse),
         ] {
             out.insert(k.to_owned(), BoundAttr::U32(v));

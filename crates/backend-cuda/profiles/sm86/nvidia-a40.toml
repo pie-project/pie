@@ -31,9 +31,7 @@ sdpa.pool_mma = true
 sdpa.selected_mma = true
 elemwise.hc_tile = true
 elemwise.hc_mma = true
-elemwise.norm_emit = true
 sdpa.compressed_decode_until = 64
-gemm.rows_m = 8
 mla.expanded_from = 256
 moe.mxfp4_mma_from = 17
 moe.mxfp4_mma_until = 16777216
@@ -77,7 +75,6 @@ measured = [
   "kernel.gemm.fp8_o_down",
   "kernel.gemm.fp8_shadow",
   "kernel.gemm.grouped_gemv",
-  "kernel.gemm.heuristics",
   "kernel.gemm.skinny_rows",
   "kernel.gemm.split_rows_from",
   "kernel.gemm.workspace_mb",
