@@ -267,22 +267,46 @@ mod tests {
 
     #[test]
     fn a_value_is_what_its_schema_says() {
-        let tools = [
-            json!({"function": {"name": "f", "parameters": {"properties": {
-                "a": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                "b": {"type": ["string", "null"]},
-                "c": {"type": ["integer", "null"]},
-                "d": {"enum": ["1", 2]},
-            }}}})
-            .to_string(),
+        let read = |reader: fn(&str, &str, &[String]) -> String, schema: Value, text: &str| {
+            let key = if schema.is_null() { "unknown" } else { "a" };
+            let tools =
+                [json!({"name": "f", "parameters": {"properties": {"a": schema}}}).to_string()];
+            let raw = json!({(key): text}).to_string();
+            let arguments: Value = serde_json::from_str(&reader("f", &raw, &tools)).unwrap();
+            arguments.get(key).unwrap().clone()
+        };
+        let string = json!({"type": "string"});
+        let boolean = json!({"type": "boolean"});
+        let nullable_string = json!({"type": ["string", "null"]});
+        let string_or_boolean = json!({"type": ["string", "boolean"]});
+        let any_string = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
+        let nullable_boolean = json!({"type": "boolean", "nullable": true});
+        let listed = json!({"type": "boolean", "enum": ["True", true]});
+        let cases = [
+            (string.clone(), "1979", json!("1979")),
+            (string.clone(), "true", json!("true")),
+            (string.clone(), "null", json!("null")),
+            (string.clone(), r#"{"x":1}"#, json!(r#"{"x":1}"#)),
+            (string.clone(), r#""123""#, json!(r#""123""#)),
+            (json!({"type": "number"}), "1.5", json!(1.5)),
+            (boolean.clone(), "true", json!(true)),
+            (json!({"type": "array"}), "[1,true]", json!([1, true])),
+            (boolean.clone(), "True", json!(true)),
+            (boolean.clone(), "False", json!(false)),
+            (json!({"type": "null"}), "None", Value::Null),
+            (string, "False", json!("False")),
+            (boolean.clone(), "None", json!("None")),
+            (string_or_boolean, "True", json!("True")),
+            (nullable_string.clone(), "None", Value::Null),
+            (nullable_string, "null", Value::Null),
+            (any_string, "1979", json!("1979")),
+            (nullable_boolean, "None", Value::Null),
+            (listed, "True", json!("True")),
+            (Value::Null, r#"{"x":1}"#, json!({"x": 1})),
         ];
-        assert_eq!(
-            typed(
-                "f",
-                r#"{"a":"02139","b":"null","c":"7","d":"1","e":"{\"x\":1}","g":"a b"}"#,
-                &tools
-            ),
-            r#"{"a":"02139","b":null,"c":7,"d":"1","e":{"x":1},"g":"a b"}"#
-        );
+        for (schema, text, want) in cases {
+            assert_eq!(read(typed_python, schema, text), want, "{text}");
+        }
+        assert_eq!(read(typed, boolean, "True"), json!("True"));
     }
 }

@@ -138,14 +138,8 @@ mod tests {
 
     #[test]
     fn a_call_is_named_by_the_short_id() {
-        let mut d = Demux::new(
-            || Text::new(bytes),
-            (1, 2),
-            true,
-            "abc".into(),
-            0,
-            &["{}".into()],
-        );
+        let tools = [r#"{"name":"f","parameters":{"properties":{"a":{"type":"string"},"b":{"type":"boolean"}}}}"#.to_string()];
+        let mut d = Demux::new(|| Text::new(bytes), (1, 2), true, "abc".into(), 0, &tools);
         let mut events: Vec<Event> = [3, 2, 4, 5, 6, 7].iter().flat_map(|&t| d.feed(t)).collect();
         events.extend(d.finish());
         events.retain(|e| *e != Event::Text(String::new()));
@@ -154,21 +148,10 @@ mod tests {
             Some(&Event::ToolCall(ToolCall {
                 id: "call_abc_0".into(),
                 name: "f".into(),
-                arguments: r#"{"a":123,"b":"True"}"#.into(),
+                arguments: r#"{"a":"123","b":true}"#.into(),
             }))
         );
         assert_eq!(d.reasoning_text, "hello");
         assert_eq!(d.tool_calls.len(), 1);
-    }
-
-    #[test]
-    fn xml_string_is_read_by_its_schema() {
-        let tools = [r#"{"name":"f","parameters":{"properties":{"a":{"type":"string"},"b":{"type":"boolean"}}}}"#.to_string()];
-        let mut d = Demux::new(|| Text::new(bytes), (1, 2), false, "x".into(), 0, &tools);
-        for token in [5, 6, 7] {
-            d.feed(token);
-        }
-        d.finish();
-        assert_eq!(d.tool_calls[0].arguments, r#"{"a":"123","b":true}"#);
     }
 }
