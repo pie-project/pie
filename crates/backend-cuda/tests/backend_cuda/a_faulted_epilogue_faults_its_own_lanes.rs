@@ -219,6 +219,7 @@ fn fire(
         shell,
         StepView {
             lanes: &seated,
+            cleared: engine::fire::TOP_RUNG,
             attachments,
             media: &[],
             voxels: &[],

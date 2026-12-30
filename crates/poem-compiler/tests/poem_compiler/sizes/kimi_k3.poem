@@ -1,0 +1,22 @@
+# Kimi-K3's miniature, the tests' own: narrow, two dense layers deep, its
+# tower two blocks.
+SIZES["mini"] = amended(
+    SIZES["2p8t"],
+    layers = 2,
+    vocab = 96,
+    hidden = 64,
+    dense_layers = 2,
+    last_full_layer = 1,
+    res_block = 2,
+    mla_heads = 2,
+    q_lora_rank = 32,
+    kv_lora_rank = 16,
+    qk_nope_head_dim = 16,
+    qk_rope_head_dim = 16,
+    v_head_dim = 16,
+    kda_heads = 2,
+    kda_head_dim = 32,
+    kda_f_rank = 16,
+    dense_inter = 64,
+    vision = amended(MOONVIT, depth = 2, hidden = 32, heads = 2, head_dim = 16, inter = 32, grid_side = 6),
+)

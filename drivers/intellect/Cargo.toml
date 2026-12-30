@@ -1,6 +1,6 @@
 [package]
 name = "intellect"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The INTELLECT driver: INTELLECT-4 chat, every part of a turn between tags that are tokens, over OpenAI, Anthropic and Gemini."
 

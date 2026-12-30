@@ -9,6 +9,7 @@
 
 #include "prim/device.hip"
 #include "prim/mfma.hip"
+#include "include/window.h"
 
 namespace pie::elemwise {
 
@@ -82,16 +83,15 @@ __device__ __forceinline__ void combine_streams(const float (&g)[M], const T* __
 // mixes[row][o] = Σ_d normed[row][d]·hc_fn[o][d]: one block per (row, o),
 // the fallback for a contraction the tiled form does not take.
 template <int BLOCK = 256>
-__global__ __launch_bounds__(BLOCK) void hc_project(const float* __restrict__ normed,
-                                                    const float* __restrict__ hc_fn,
-                                                    float* __restrict__ mixes, int fan_in,
-                                                    int mix_hc, const u32* __restrict__ win) {
+__device__ __forceinline__ void hc_project_rows(Live live, const float* __restrict__ normed,
+                                                const float* __restrict__ hc_fn,
+                                                float* __restrict__ mixes, int fan_in, int mix_hc)
+{
     __shared__ float smem[BLOCK / kWave];
     const int o = static_cast<int>(blockIdx.x) % mix_hc;
     const int n = static_cast<int>(blockIdx.x) / mix_hc;
-    const Window window{win};
-    if (!window.live(n)) return;
-    const long long row = window.plane(n);
+    if (live.past<long long>(n)) return;
+    const long long row = n;
     const float* src = normed + row * fan_in;
     const float* w = hc_fn + static_cast<long long>(o) * fan_in;
 
@@ -109,32 +109,42 @@ __global__ __launch_bounds__(BLOCK) void hc_project(const float* __restrict__ no
     if (threadIdx.x == 0) mixes[row * mix_hc + o] = total;
 }
 
+template <int BLOCK = 256>
+__global__ __launch_bounds__(BLOCK) void hc_project(const float* __restrict__ normed,
+                                                    const float* __restrict__ hc_fn,
+                                                    float* __restrict__ mixes, int fan_in,
+                                                    int mix_hc, FireWindow win)
+{
+    windowed<&hc_project_rows<BLOCK>>(win, by_rows(normed, fan_in), hc_fn, by_rows(mixes, mix_hc),
+                                      fan_in, mix_hc);
+}
+
 // The mix projection as a K-sliced f32 MFMA product: block (s, t) takes
 // rows [16·NT·t, +16·NT) of K slice s, its wavefronts interleaved 64 k a
 // step, A and B read alike so the product matches. The tiles add in wave
 // order; a slice's sums land in part[s] for `hc_project_sum` (one slice:
 // the mixes). K a multiple of 64, operands 16-byte aligned.
 template <int O, int NT, int WAVES>
-__global__ __launch_bounds__(WAVES * 64) void hc_project_tiled(const float* __restrict__ normed,
-                                                        const float* __restrict__ hc_fn,
-                                                        float* __restrict__ part,
-                                                        float* __restrict__ mixes, int N, int K,
-                                                        int per, const u32* __restrict__ win) {
+__device__ __forceinline__ void hc_project_tiled_rows(Live live, const float* __restrict__ normed,
+                                                      const float* __restrict__ hc_fn,
+                                                      float* __restrict__ part,
+                                                      float* __restrict__ mixes, int N, int K,
+                                                      int per)
+{
     constexpr int OT = (O + 15) / 16;
     __shared__ mfma_cd tiles[WAVES - 1][NT][OT][kWave];
     const int n0 = static_cast<int>(blockIdx.y) * 16 * NT;
-    const Window window{win};
-    if (!window.live(n0)) return;
+    if (live.past<long long>(n0)) return;
     const int l = lane(), w = static_cast<int>(threadIdx.x) / kWave, r = l % 16, g = l / 16;
-    // A row past the launch or the window reads the tile's first row; its
+    // A row past the launch or its live rows reads the tile's first row; its
     // sums are never landed.
     bool lands[NT];
     const float* x[NT];
 #pragma unroll
     for (int b = 0; b < NT; ++b) {
         const int n = n0 + 16 * b + r;
-        lands[b] = n < N && window.live(n);
-        x[b] = normed + window.plane(lands[b] ? n : n0) * K + 4 * g;
+        lands[b] = n < N && !live.past<long long>(n);
+        x[b] = normed + static_cast<long long>(lands[b] ? n : n0) * K + 4 * g;
     }
     const float* a[OT];
 #pragma unroll
@@ -196,7 +206,7 @@ __global__ __launch_bounds__(WAVES * 64) void hc_project_tiled(const float* __re
         // The lane's cells: outputs 16t + 4g + e of row n.
         float* dst = part != nullptr
                          ? part + (static_cast<long long>(blockIdx.x) * N + n) * O
-                         : mixes + window.plane(n) * O;
+                         : mixes + static_cast<long long>(n) * O;
 #pragma unroll
         for (int t = 0; t < OT; ++t) {
 #pragma unroll
@@ -208,16 +218,25 @@ __global__ __launch_bounds__(WAVES * 64) void hc_project_tiled(const float* __re
     }
 }
 
+template <int O, int NT, int WAVES>
+__global__ __launch_bounds__(WAVES * 64) void hc_project_tiled(
+    const float* __restrict__ normed, const float* __restrict__ hc_fn, float* __restrict__ part,
+    float* __restrict__ mixes, int N, int K, int per, FireWindow win)
+{
+    windowed<&hc_project_tiled_rows<O, NT, WAVES>>(win, by_rows(normed, K), hc_fn, part,
+                                                   by_rows(mixes, O), N, K, per);
+}
+
 // The K slices' sums in slice order: mixes[row][o] = Σ_s part[s][n][o],
 // every slice's load in flight at once.
 template <int O, int S>
-__global__ void hc_project_sum(const float* __restrict__ part, float* __restrict__ mixes, int N,
-                               const u32* __restrict__ win) {
+__device__ __forceinline__ void hc_project_sum_rows(Live live, const float* __restrict__ part,
+                                                    float* __restrict__ mixes, int N)
+{
     const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (idx >= N * O) return;
     const int n = idx / O;
-    const Window window{win};
-    if (!window.live(n)) return;
+    if (live.past<long long>(n)) return;
     const long long stride = static_cast<long long>(N) * O;
     const float* p = part + idx;
     float v[S];
@@ -226,7 +245,14 @@ __global__ void hc_project_sum(const float* __restrict__ part, float* __restrict
     float acc = 0.f;
 #pragma unroll
     for (int s = 0; s < S; ++s) acc += v[s];
-    mixes[window.plane(n) * O + (idx - n * O)] = acc;
+    mixes[static_cast<long long>(n) * O + (idx - n * O)] = acc;
+}
+
+template <int O, int S>
+__global__ void hc_project_sum(const float* __restrict__ part, float* __restrict__ mixes, int N,
+                               FireWindow win)
+{
+    windowed<&hc_project_sum_rows<O, S>>(win, part, by_rows(mixes, O), N);
 }
 
 // The mix projection of the normed stream row, from the streams: the norm
@@ -238,23 +264,24 @@ __global__ void hc_project_sum(const float* __restrict__ part, float* __restrict
 // O + 1, for `hc_norm_project_sum`. K is a multiple of 64 and every operand 16-byte
 // aligned (the launcher's check).
 template <class T, int O, int NT, int WAVES>
-__global__ __launch_bounds__(WAVES * 64) void hc_norm_project_tiled(
-    const T* __restrict__ streams, const float* __restrict__ hc_fn, float* __restrict__ part,
-    int N, int K, int per, const u32* __restrict__ win) {
+__device__ __forceinline__ void hc_norm_project_tiled_rows(Live live, const T* __restrict__ streams,
+                                                           const float* __restrict__ hc_fn,
+                                                           float* __restrict__ part, int N, int K,
+                                                           int per)
+{
     constexpr int OT = (O + 15) / 16;
     __shared__ mfma_cd tiles[WAVES - 1][NT][OT][kWave];
     __shared__ float squares[WAVES - 1][NT][16];
     const int n0 = static_cast<int>(blockIdx.y) * 16 * NT;
-    const Window window{win};
-    if (!window.live(n0)) return;
+    if (live.past<long long>(n0)) return;
     const int l = lane(), w = static_cast<int>(threadIdx.x) / kWave, r = l % 16, g = l / 16;
     bool lands[NT];
     const T* x[NT];
 #pragma unroll
     for (int b = 0; b < NT; ++b) {
         const int n = n0 + 16 * b + r;
-        lands[b] = n < N && window.live(n);
-        x[b] = streams + window.plane(lands[b] ? n : n0) * K + 8 * g;
+        lands[b] = n < N && !live.past<long long>(n);
+        x[b] = streams + static_cast<long long>(lands[b] ? n : n0) * K + 8 * g;
     }
     const float* a[OT];
 #pragma unroll
@@ -346,17 +373,26 @@ __global__ __launch_bounds__(WAVES * 64) void hc_norm_project_tiled(
     }
 }
 
+template <class T, int O, int NT, int WAVES>
+__global__ __launch_bounds__(WAVES * 64) void hc_norm_project_tiled(
+    const T* __restrict__ streams, const float* __restrict__ hc_fn, float* __restrict__ part, int N,
+    int K, int per, FireWindow win)
+{
+    windowed<&hc_norm_project_tiled_rows<T, O, NT, WAVES>>(win, by_rows(streams, K), hc_fn, part, N,
+                                                           K, per);
+}
+
 // The K slices' sums in slice order, scaled by the row's norm:
 // mixes[row][o] = Σ_s part[s][n][o] · rsqrt(Σ_s part[s][n][O] / K + eps),
 // a block a row and a thread a column.
 template <int O, int S>
-__global__ __launch_bounds__((O + kWave) / kWave * kWave) void hc_norm_project_sum(
-    const float* __restrict__ part, float* __restrict__ mixes, int N, int K, float eps,
-    const u32* __restrict__ win) {
+__device__ __forceinline__ void hc_norm_project_row(Live live, const float* __restrict__ part,
+                                                    float* __restrict__ mixes, int N, int K,
+                                                    float eps)
+{
     __shared__ float squares;
     const int n = static_cast<int>(blockIdx.x), o = static_cast<int>(threadIdx.x);
-    const Window window{win};
-    if (!window.live(n)) return;
+    if (live.past<long long>(n)) return;
     const long long stride = static_cast<long long>(N) * (O + 1);
     const float* p = part + static_cast<long long>(n) * (O + 1) + min(o, O);
     float v[S];
@@ -367,7 +403,15 @@ __global__ __launch_bounds__((O + kWave) / kWave * kWave) void hc_norm_project_s
     for (int s = 0; s < S; ++s) acc += v[s];
     if (o == O) squares = acc;
     lds_barrier();
-    if (o < O) mixes[window.plane(n) * O + o] = acc * rsqrtf(squares / static_cast<float>(K) + eps);
+    if (o < O) mixes[static_cast<long long>(n) * O + o] = acc * rsqrtf(squares / static_cast<float>(K) + eps);
+}
+
+template <int O, int S>
+__global__ __launch_bounds__((O + kWave) / kWave * kWave) void hc_norm_project_sum(
+    const float* __restrict__ part, float* __restrict__ mixes, int N, int K, float eps,
+    FireWindow win)
+{
+    windowed<&hc_norm_project_row<O, S>>(win, part, by_rows(mixes, O), N, K, eps);
 }
 
 // Sinkhorn on one wavefront: lane t < M² holds combination entry
@@ -411,15 +455,18 @@ __device__ __forceinline__ float sinkhorn(float c, float eps, int iters) {
 // form) the mix row is the pre and post logits alone, the post gate carries
 // the eps the pre gate does, and the combine landed is the identity.
 template <class T, int M, int BLOCK, bool VEC, bool COMB>
-__global__ __launch_bounds__(BLOCK) void hc_gates(
-    const float* __restrict__ mixes, const float* __restrict__ scale, const float* __restrict__ base,
-    const T* __restrict__ residual, float* __restrict__ post_mix, float* __restrict__ comb_mix,
-    T* __restrict__ layer_input, int H, float hc_eps, float hc_post_alpha, int sinkhorn_iters,
-    const u32* __restrict__ win) {
+__device__ __forceinline__ void hc_gates_rows(Live live, const float* __restrict__ mixes,
+                                              const float* __restrict__ scale,
+                                              const float* __restrict__ base,
+                                              const T* __restrict__ residual,
+                                              float* __restrict__ post_mix,
+                                              float* __restrict__ comb_mix,
+                                              T* __restrict__ layer_input, int H, float hc_eps,
+                                              float hc_post_alpha, int sinkhorn_iters)
+{
     static_assert(M >= 1 && M <= MAX_HC_MULT && M * M <= kWave, "a lane per combination entry");
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     constexpr int kMixRow = COMB ? 2 * M + M * M : 2 * M;
     const float* mix = mixes + row * kMixRow;
 
@@ -447,17 +494,34 @@ __global__ __launch_bounds__(BLOCK) void hc_gates(
                                       static_cast<int>(blockIdx.y) - 1);
 }
 
+template <class T, int M, int BLOCK, bool VEC, bool COMB>
+__global__ __launch_bounds__(BLOCK) void hc_gates(const float* __restrict__ mixes,
+                                                  const float* __restrict__ scale,
+                                                  const float* __restrict__ base,
+                                                  const T* __restrict__ residual,
+                                                  float* __restrict__ post_mix,
+                                                  float* __restrict__ comb_mix,
+                                                  T* __restrict__ layer_input, int H, float hc_eps,
+                                                  float hc_post_alpha, int sinkhorn_iters,
+                                                  FireWindow win)
+{
+    windowed<&hc_gates_rows<T, M, BLOCK, VEC, COMB>>(win, by_rows(mixes, COMB ? M * (M + 2) : 2 * M), scale, base,
+                                                     by_rows(residual, M * H),
+                                                     by_rows(post_mix, M), by_rows(comb_mix, M * M),
+                                                     by_rows(layer_input, H), H, hc_eps,
+                                                     hc_post_alpha, sinkhorn_iters);
+}
+
 // The streams after the layer: out_j = post[j]·x + Σ_i comb[i][j]·stream_i,
 // block (n, c) over chunk c of row n. `residual` and `out` may be one plane:
 // a thread reads its columns of every stream before it writes any.
 template <class T, int M, int BLOCK, bool VEC>
-__global__ __launch_bounds__(BLOCK) void hc_fold(const T* __restrict__ x, const T* residual,
-                                                 const float* __restrict__ post_mix,
-                                                 const float* __restrict__ comb_mix, T* out, int H,
-                                                 const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+__device__ __forceinline__ void hc_fold_rows(Live live, const T* __restrict__ x, const T* residual,
+                                             const float* __restrict__ post_mix,
+                                             const float* __restrict__ comb_mix, T* out, int H)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const int chunk = static_cast<int>(blockIdx.y);
     float comb[M * M], post[M];
 #pragma unroll
@@ -506,16 +570,30 @@ __global__ __launch_bounds__(BLOCK) void hc_fold(const T* __restrict__ x, const 
     }
 }
 
+template <class T, int M, int BLOCK, bool VEC>
+__global__ __launch_bounds__(BLOCK) void hc_fold(const T* __restrict__ x, const T* residual,
+                                                 const float* __restrict__ post_mix,
+                                                 const float* __restrict__ comb_mix, T* out, int H,
+                                                 FireWindow win)
+{
+    windowed<&hc_fold_rows<T, M, BLOCK, VEC>>(win, by_rows(x, H),
+                                              by_rows(residual, M * H),
+                                              by_rows(post_mix, M), by_rows(comb_mix, M * M),
+                                              by_rows(out, M * H),
+                                              H);
+}
+
 // The trunk's collapse before the head: y = Σ_i (sigmoid(logit_i) + eps)·stream_i,
 // block (n, c) over chunk c of row n.
 template <class T, int M, int BLOCK, bool VEC>
-__global__ __launch_bounds__(BLOCK) void hc_head_postprocess(
-    const float* __restrict__ mixes, const float* __restrict__ scale, const float* __restrict__ base,
-    const T* __restrict__ residual, T* __restrict__ out, int H, float hc_eps,
-    const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+__device__ __forceinline__ void hc_head_postprocess_rows(Live live, const float* __restrict__ mixes,
+                                                         const float* __restrict__ scale,
+                                                         const float* __restrict__ base,
+                                                         const T* __restrict__ residual,
+                                                         T* __restrict__ out, int H, float hc_eps)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     float gates[M];
 #pragma unroll
     for (int i = 0; i < M; ++i) gates[i] = sigmoid(mixes[row * M + i] * scale[0] + base[i]) + hc_eps;
@@ -523,15 +601,25 @@ __global__ __launch_bounds__(BLOCK) void hc_head_postprocess(
                                       static_cast<int>(blockIdx.y));
 }
 
+template <class T, int M, int BLOCK, bool VEC>
+__global__ __launch_bounds__(BLOCK) void hc_head_postprocess(
+    const float* __restrict__ mixes, const float* __restrict__ scale,
+    const float* __restrict__ base, const T* __restrict__ residual, T* __restrict__ out, int H,
+    float hc_eps, FireWindow win)
+{
+    windowed<&hc_head_postprocess_rows<T, M, BLOCK, VEC>>(win, by_rows(mixes, M), scale, base,
+                                                          by_rows(residual, M * H),
+                                                          by_rows(out, H), H, hc_eps);
+}
+
 // Every stream of a row starts as the row: output[row][m][h] = input[row][h],
 // block (n, c) over chunk c of row n.
 template <class T, int M, int BLOCK, bool VEC>
-__global__ __launch_bounds__(BLOCK) void hc_expand(const T* __restrict__ input,
-                                                   T* __restrict__ output, int H,
-                                                   const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+__device__ __forceinline__ void hc_expand_rows(Live live, const T* __restrict__ input,
+                                               T* __restrict__ output, int H)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const int chunk = static_cast<int>(blockIdx.y);
     const T* src = input + row * H;
     T* dst = output + row * M * H;
@@ -553,18 +641,26 @@ __global__ __launch_bounds__(BLOCK) void hc_expand(const T* __restrict__ input,
     }
 }
 
+template <class T, int M, int BLOCK, bool VEC>
+__global__ __launch_bounds__(BLOCK) void hc_expand(const T* __restrict__ input,
+                                                   T* __restrict__ output, int H, FireWindow win)
+{
+    windowed<&hc_expand_rows<T, M, BLOCK, VEC>>(win, by_rows(input, H),
+                                                by_rows(output, M * H),
+                                                H);
+}
+
 // The stream row widened to f32 and scaled by rsqrt(mean(x²) + eps), no
 // weight: the mix projection's input. One block a row; with VEC the row
 // stays in registers between its sum and its store (at most CAP packs a
 // thread, the launcher's check).
 template <int BLOCK, int CAP, bool VEC>
-__global__ __launch_bounds__(BLOCK) void hc_rmsnorm_f32(const bf16* __restrict__ input,
-                                                        float* __restrict__ output, int dim,
-                                                        float eps, const u32* __restrict__ win) {
+__device__ __forceinline__ void hc_rmsnorm_f32_rows(Live live, const bf16* __restrict__ input,
+                                                    float* __restrict__ output, int dim, float eps)
+{
     __shared__ float smem[BLOCK / kWave];
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const bf16* src = input + row * dim;
     float* dst = output + row * dim;
     if constexpr (VEC) {
@@ -601,15 +697,23 @@ __global__ __launch_bounds__(BLOCK) void hc_rmsnorm_f32(const bf16* __restrict__
     }
 }
 
+template <int BLOCK, int CAP, bool VEC>
+__global__ __launch_bounds__(BLOCK) void hc_rmsnorm_f32(const bf16* __restrict__ input,
+                                                        float* __restrict__ output, int dim,
+                                                        float eps, FireWindow win)
+{
+    windowed<&hc_rmsnorm_f32_rows<BLOCK, CAP, VEC>>(win, by_rows(input, dim), by_rows(output, dim),
+                                                    dim, eps);
+}
+
 // The layer input from the streams: y[h] = mean_s(normed_s[h]·sigmoid(gate_s[h])),
 // block (n, c) over chunk c of row n.
 template <class T, int M, int BLOCK, bool VEC>
-__global__ __launch_bounds__(BLOCK) void hc_mix(const T* __restrict__ gates,
-                                                const T* __restrict__ normed, T* __restrict__ y,
-                                                int H, const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+__device__ __forceinline__ void hc_mix_rows(Live live, const T* __restrict__ gates,
+                                            const T* __restrict__ normed, T* __restrict__ y, int H)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const int chunk = static_cast<int>(blockIdx.y);
     const T* g = gates + row * M * H;
     const T* v = normed + row * M * H;
@@ -648,16 +752,26 @@ __global__ __launch_bounds__(BLOCK) void hc_mix(const T* __restrict__ gates,
     }
 }
 
+template <class T, int M, int BLOCK, bool VEC>
+__global__ __launch_bounds__(BLOCK) void hc_mix(const T* __restrict__ gates,
+                                                const T* __restrict__ normed, T* __restrict__ y,
+                                                int H, FireWindow win)
+{
+    windowed<&hc_mix_rows<T, M, BLOCK, VEC>>(win,
+                                             by_rows(gates, M * H),
+                                             by_rows(normed, M * H),
+                                             by_rows(y, H), H);
+}
+
 // The layer's output back into every stream: hyper_s += 2·sigmoid(gate_s/M)·o,
 // block (n, c) over chunk c of row n.
 template <class T, int M, int BLOCK, bool VEC>
-__global__ __launch_bounds__(BLOCK) void hc_inject(const T* __restrict__ o,
-                                                   const T* __restrict__ gates,
-                                                   T* __restrict__ hyper, int H,
-                                                   const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+__device__ __forceinline__ void hc_inject_rows(Live live, const T* __restrict__ o,
+                                               const T* __restrict__ gates, T* __restrict__ hyper,
+                                               int H)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const int chunk = static_cast<int>(blockIdx.y);
     const T* orow = o + row * H;
     T* hr = hyper + row * M * H;
@@ -692,20 +806,30 @@ __global__ __launch_bounds__(BLOCK) void hc_inject(const T* __restrict__ o,
     }
 }
 
+template <class T, int M, int BLOCK, bool VEC>
+__global__ __launch_bounds__(BLOCK) void hc_inject(const T* __restrict__ o,
+                                                   const T* __restrict__ gates,
+                                                   T* __restrict__ hyper, int H, FireWindow win)
+{
+    windowed<&hc_inject_rows<T, M, BLOCK, VEC>>(win, by_rows(o, H), by_rows(gates, M),
+                                                by_rows(hyper, M * H),
+                                                H);
+}
+
 // The per-layer-embedding gate per stream: one block per (row, s) scores
 // d = (key_s · query_s)/√H, damps it to sign(d)·√max(|d|, 1e-6), and lands
 // y_s = sigmoid(damped)·value.
 template <class T, int BLOCK = 256>
-__global__ __launch_bounds__(BLOCK) void ple_gate(const T* __restrict__ key,
-                                                  const T* __restrict__ query,
-                                                  const T* __restrict__ value, T* __restrict__ y,
-                                                  int M, int H, const u32* __restrict__ win) {
+__device__ __forceinline__ void ple_gate_rows(Live live, const T* __restrict__ key,
+                                              const T* __restrict__ query,
+                                              const T* __restrict__ value, T* __restrict__ y, int M,
+                                              int H)
+{
     __shared__ float smem[BLOCK / kWave];
     const int n = static_cast<int>(blockIdx.x) / M;
     const int s = static_cast<int>(blockIdx.x) - n * M;
-    const Window window{win};
-    if (!window.live(n)) return;
-    const long long row = window.plane(n);
+    if (live.past<long long>(n)) return;
+    const long long row = n;
     const long long at = (row * M + s) * H;
     const T* kr = key + at;
     const T* qr = query + at;
@@ -719,6 +843,18 @@ __global__ __launch_bounds__(BLOCK) void ple_gate(const T* __restrict__ key,
     const float damped = dot > 0.f ? mag : (dot < 0.f ? -mag : 0.f);
     const float gate = fast_sigmoid(damped);
     for (int i = threadIdx.x; i < H; i += BLOCK) yr[i] = from_f32<T>(gate * to_f32(vr[i]));
+}
+
+template <class T, int BLOCK = 256>
+__global__ __launch_bounds__(BLOCK) void ple_gate(const T* __restrict__ key,
+                                                  const T* __restrict__ query,
+                                                  const T* __restrict__ value, T* __restrict__ y,
+                                                  int M, int H, FireWindow win)
+{
+    windowed<&ple_gate_rows<T, BLOCK>>(win, by_rows(key, M * H),
+                                       by_rows(query, M * H),
+                                       by_rows(value, H),
+                                       by_rows(y, M * H), M, H);
 }
 
 }  // namespace pie::elemwise

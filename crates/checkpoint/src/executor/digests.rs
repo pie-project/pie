@@ -8,12 +8,12 @@ use std::fs::File;
 use std::io::{Error as IoError, Result as IoResult};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use ztensor::{DigestAlgorithm, Hasher};
 
 use crate::error::Error;
-use crate::file::serve::{Reads, refusal};
+use crate::file::serve::{Artifact, Reads, refusal};
 
 /// What one thread reads before it hashes: within a core's cache, so the
 /// hash finds the bytes there.
@@ -24,30 +24,36 @@ const SHARED_PIECE: usize = 2 << 20;
 
 pub(super) struct Digests {
     path: PathBuf,
+    artifact: Artifact,
     /// None for a file mounted in memory.
     file: Option<File>,
     /// The objects stating the blocks' digests.
     objects: Vec<Stating>,
-    /// The ones the walk reads whole, by where each starts in the file.
+    /// The runs of blocks the walk reads whole, by where each starts in the
+    /// file.
     blocks: Vec<Block>,
 }
 
 struct Stating {
     name: String,
     algorithm: DigestAlgorithm,
-    blocks: ztensor::Blocks,
+    /// The bytes of each of its blocks but the last.
+    block: u64,
+    /// Its blocks' digests, one after another, read when one is first asked
+    /// for; or why they do not read.
+    stated: OnceLock<Result<Vec<u8>, String>>,
 }
 
-/// Block `which` of object `of`, at `at` in the file.
+/// A run of object `of`'s blocks from `first` on, at `at` in the file.
 struct Block {
     of: usize,
-    which: u64,
+    first: u64,
     at: Range<u64>,
     hashed: Mutex<Hashed>,
 }
 
-/// The block's bytes up to `upto` (in the file) are hashed, by `hasher`
-/// from the first of them until the last is.
+/// The run's bytes up to `upto` (in the file) are hashed and those of each
+/// block that ends there checked; `hasher` holds those of the one begun.
 struct Hashed {
     upto: u64,
     hasher: Option<Hasher>,
@@ -66,61 +72,57 @@ impl Digests {
     /// The blocks a walk that reads `reads` of the artifact at `path` can
     /// check; none where it is no artifact, or states no digests.
     pub(super) fn of(path: &Path, reads: Reads) -> Option<Digests> {
-        let manifest = ztensor::read::manifest_of(path).ok()??;
+        let artifact = Artifact::open(path).ok()?;
         let (mut objects, mut blocks) = (Vec::new(), Vec::new());
-        let mut parts = BTreeSet::new();
-        for (name, object) in manifest.objects {
-            let blob = object.blob;
+        // Two objects of the same bytes lie in one span: one is checked.
+        let mut seen = BTreeSet::new();
+        let (mut checked, mut parts) = (0, 0);
+        for (name, object) in &artifact.manifest().objects {
+            let blob = &object.blob;
             // A compressed blob's digests are of what it decodes to, which
             // no walk reads by its extent; a shard's blob lies in its file.
             if blob.encoding.is_some() || blob.shard.is_some() {
                 continue;
             }
-            let size = blob.decoded_size();
-            let (Some(Ok(algorithm)), Some(table)) =
-                (blob.digest.map(|digest| digest.algorithm()), blob.blocks)
-            else {
+            let Ok(table) = artifact.blocks(name) else {
                 continue;
             };
-            let of = objects.len();
-            for which in 0..table.len() {
-                let Some(span) = table.span(which, size) else {
-                    break;
-                };
-                let at = blob.offset + span.start..blob.offset + span.end;
-                match reads.whole(&at) {
-                    None => continue,
-                    Some(false) => {
-                        parts.insert(at.start);
-                        continue;
-                    }
-                    Some(true) => {}
+            if !seen.insert((blob.offset, blob.length)) {
+                continue;
+            }
+            let (runs, cut) = table.read_whole(blob.offset, &reads);
+            parts += cut;
+            for run in runs {
+                checked += run.end - run.start;
+                for first in run.clone().step_by(table.a_run() as usize) {
+                    let start = blob.offset + first * table.block_bytes();
+                    let last = (first + table.a_run()).min(run.end) - 1;
+                    let end = blob.offset + table.span(last)?.end;
+                    blocks.push(Block {
+                        of: objects.len(),
+                        first,
+                        at: start..end,
+                        hashed: Mutex::new(Hashed {
+                            upto: start,
+                            hasher: None,
+                        }),
+                    });
                 }
-                blocks.push(Block {
-                    of,
-                    which,
-                    hashed: Mutex::new(Hashed {
-                        upto: at.start,
-                        hasher: None,
-                    }),
-                    at,
-                });
             }
             objects.push(Stating {
-                name,
-                algorithm,
-                blocks: table,
+                name: name.clone(),
+                algorithm: table.algorithm(),
+                block: table.block_bytes(),
+                stated: OnceLock::new(),
             });
         }
-        // Two objects of the same bytes lie in one span: one is checked.
         blocks.sort_by_key(|block| block.at.start);
-        blocks.dedup_by_key(|block| block.at.start);
-        if !parts.is_empty() {
+        if parts > 0 {
             tracing::info!(
                 "{} of the {} blocks this load reads of {} are read in part, by a cut, and \
                  could not be checked against their digests",
-                parts.len(),
-                parts.len() + blocks.len(),
+                parts,
+                parts as u64 + checked,
                 path.display(),
             );
         }
@@ -130,6 +132,7 @@ impl Digests {
         };
         (!blocks.is_empty()).then(|| Digests {
             path: path.to_path_buf(),
+            artifact,
             file,
             objects,
             blocks,
@@ -177,7 +180,6 @@ impl Digests {
             let mut hashed = block.lock();
             if (block.at.start + 1..block.at.end).contains(&hashed.upto) {
                 self.hash_to(block, &mut hashed, block.at.end)?;
-                self.check(block, &mut hashed)?;
             }
         }
         Ok(())
@@ -222,7 +224,6 @@ impl Digests {
                 .read_split(at, out, workers)
                 .map_err(|why| self.unread(&why));
         };
-        let end = at + out.len() as u64;
         let mut hashed = block.lock();
         if hashed.upto < at {
             self.hash_to(block, &mut hashed, at)?;
@@ -236,16 +237,10 @@ impl Digests {
         if new.is_empty() {
             return Ok(());
         }
-        let from = hashed.upto;
-        let hasher = self.hasher(block, &mut hashed);
         if held {
-            hasher.update(new);
-        } else {
-            self.read_hashed(from, new, hasher, workers)
-                .map_err(|why| self.unread(&why))?;
+            return self.hash(block, &mut hashed, new);
         }
-        hashed.upto = end;
-        self.check(block, &mut hashed)
+        self.read_hashed(block, &mut hashed, new, workers)
     }
 
     /// Reads `out` by `workers` threads, hashing none of it.
@@ -272,24 +267,27 @@ impl Digests {
         })
     }
 
-    /// Reads `out`, hashing it in order beside the reads.
+    /// Reads `out`, the bytes behind those hashed, hashing it in order
+    /// beside the reads.
     #[allow(
         clippy::disallowed_methods,
         reason = "more than one worker only off wasm32, whose threads are the host's"
     )]
     fn read_hashed(
         &self,
-        at: u64,
+        block: &Block,
+        hashed: &mut Hashed,
         out: &mut [u8],
-        hasher: &mut Hasher,
         workers: usize,
-    ) -> IoResult<()> {
+    ) -> Result<(), Error> {
+        let at = hashed.upto;
         let shared = out.len().div_ceil(SHARED_PIECE);
         let workers = workers.min(shared);
         if workers <= 1 {
             for (nth, piece) in out.chunks_mut(PIECE).enumerate() {
-                self.read_at(at + (nth * PIECE) as u64, piece)?;
-                hasher.update(piece);
+                self.read_at(at + (nth * PIECE) as u64, piece)
+                    .map_err(|why| self.unread(&why))?;
+                self.hash(block, hashed, piece)?;
             }
             return Ok(());
         }
@@ -315,7 +313,8 @@ impl Digests {
                 .collect();
             for nth in 0..shared {
                 let piece = read[nth % workers].recv();
-                hasher.update(piece.expect("a read worker does not panic")?);
+                let piece = piece.expect("a read worker does not panic");
+                self.hash(block, hashed, piece.map_err(|why| self.unread(&why))?)?;
             }
             Ok(())
         })
@@ -332,42 +331,57 @@ impl Digests {
             let bytes = &mut piece[..len];
             self.read_at(hashed.upto, bytes)
                 .map_err(|why| self.unread(&why))?;
-            self.hasher(block, hashed).update(bytes);
-            hashed.upto += len as u64;
+            self.hash(block, hashed, bytes)?;
         }
         Ok(())
     }
 
-    /// What hashes `block`, begun with its first byte.
-    fn hasher<'h>(&self, block: &Block, hashed: &'h mut Hashed) -> &'h mut Hasher {
-        let algorithm = self.objects[block.of].algorithm;
-        hashed.hasher.get_or_insert_with(|| Hasher::new(algorithm))
-    }
-
-    /// Checks `block` against its digest, once it is hashed to its end.
-    fn check(&self, block: &Block, hashed: &mut Hashed) -> Result<(), Error> {
-        if hashed.upto < block.at.end {
-            return Ok(());
+    /// Hashes `bytes`, those behind the ones hashed, and checks each block
+    /// that ends in them against its digest.
+    fn hash(&self, run: &Block, hashed: &mut Hashed, mut bytes: &[u8]) -> Result<(), Error> {
+        let object = &self.objects[run.of];
+        while !bytes.is_empty() {
+            let nth = (hashed.upto - run.at.start) / object.block;
+            let at = run.at.start + nth * object.block;
+            let end = run.at.end.min(at + object.block);
+            let len =
+                usize::try_from(end - hashed.upto).map_or(bytes.len(), |n| n.min(bytes.len()));
+            let (these, rest) = bytes.split_at(len);
+            (hashed.hasher)
+                .get_or_insert_with(|| Hasher::new(object.algorithm))
+                .update(these);
+            bytes = rest;
+            hashed.upto += len as u64;
+            if hashed.upto < end {
+                continue;
+            }
+            let found = hashed.hasher.take().map(|hasher| hasher.finish().value);
+            let (found, which) = (found.unwrap_or_default(), run.first + nth);
+            let read = || {
+                let table = self.artifact.blocks(&object.name);
+                table
+                    .and_then(|table| table.digests())
+                    .map_err(|why| why.to_string())
+            };
+            let digests = (object.stated.get_or_init(read).as_ref())
+                .map_err(|why| Error::Checkpoint(why.clone()))?;
+            let from = which as usize * found.len();
+            let stated = &digests[from..from + found.len()];
+            if found == stated {
+                continue;
+            }
+            let start = which * object.block;
+            return Err(Error::Checkpoint(refusal(
+                &self.path,
+                &object.name,
+                which,
+                &(start..start + (end - at)),
+                object.algorithm,
+                stated,
+                &found,
+            )));
         }
-        let Some(hasher) = hashed.hasher.take() else {
-            return Ok(());
-        };
-        let found = hasher.finish().value;
-        let object = &self.objects[block.of];
-        let stated = object.blocks.digest(block.which).unwrap_or_default();
-        if found == stated {
-            return Ok(());
-        }
-        let start = block.which * object.blocks.size;
-        Err(Error::Checkpoint(refusal(
-            &self.path,
-            &object.name,
-            block.which,
-            &(start..start + (block.at.end - block.at.start)),
-            object.algorithm,
-            stated,
-            &found,
-        )))
+        Ok(())
     }
 
     fn read_at(&self, at: u64, out: &mut [u8]) -> IoResult<()> {

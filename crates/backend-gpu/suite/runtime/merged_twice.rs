@@ -94,7 +94,7 @@ fn an_arm_of_two_merges_is_its_own_in_the_second() {
             shape: None,
         };
         let mut ticket = engine
-            .submit(&FrameSubmission::of(step))
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
             .expect("the fire runs");
         engine.settle_frame(&mut ticket).expect("the frame settles");
         let read = &ticket.steps[0].readouts;

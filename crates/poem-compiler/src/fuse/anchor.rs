@@ -897,6 +897,7 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
         value: v,
         dtype: chain::dtype_of(trace, v),
         shared: false,
+        every: 0,
         one: false,
         each: false,
         by: None,

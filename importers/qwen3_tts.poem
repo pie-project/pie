@@ -1,33 +1,21 @@
 # How a release of the Qwen3-TTS family is read onto the program
 # `models/qwen3_tts.poem` makes: Transformers' safetensors of the talker and
-# code predictor, beside the speech tokenizer's codec (`decoder.`).
+# code predictor, beside the speech tokenizer's codec (`decoder.`), and a Base
+# model's speaker encoder and the codec's encoder (`encoder.`).
 
-load("../models/qwen3_tts.poem", "config")
-load("./lib/codec.poem", "at_path", "read_expr", "read_tensor", "read_wb", "read_weight", "notes_leaf", "told")
+load("../models/qwen3_tts.poem", "listener_dims")
+load("./lib/codec.poem", "at_path", "read_expr", "read_from", "read_tensor", "read_wb", "read_weight")
+load("./lib/ecapa.poem", "read_ecapa")
+load("./lib/mimi.poem", "read_listener")
+load("./lib/qwen3.poem", "read_qwen3_stack")
 load("./lib/snake_codec.poem", "cast_to", "factor", "read_upsampler", "scaled")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["vocab.json+merges.txt"])
+    b.leaves_out("what a voice is cloned from a clip with", ["encoder."])
     dec = "decoder."
-
-    # A dense Qwen3 stack's layers and final norm, under its prefix.
-    stack_rows = [
-        ("norm.weight", "norm.w"),
-        ("layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
-        ("layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
-        ("layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
-        ("layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
-        ("layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
-        ("layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm.w"),
-        ("layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm.w"),
-        ("layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
-        ("layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
-        ("layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
-        ("layers.{l}.mlp.down_proj.weight", "layers.{l}.mlp.down"),
-    ]
 
     # The codec's prenet transformer, but for the two projections its layer
     # scales fold into.
@@ -79,22 +67,22 @@ def checkpoints(b, s, m):
 
         books = [dec + "quantizer.rvq_first.vq.layers.0._codebook"]
         books += [dec + "quantizer.rvq_rest.vq.layers.{}._codebook".format(k) for k in range(c.pred_books)]
-        parts = []
-        if not reads.reads_weights:
-            notes_leaf(reads, q.codes, [stem + leg for stem in books for leg in [".cluster_usage", ".embedding_sum"]])
-            books = []
-        for k, stem in enumerate(books):
-            # A book's codes are its embedding sums over its usage counts.
-            usage = stem + ".cluster_usage"
-            reads.push(tensor("codec.usage.{}".format(k), src(usage).transmute([c.codec_book, 1], stored(usage)).unary("rsqrt"), stored(usage), shape = [c.codec_book, 1], internal = True))
-            inv = out("codec.usage.{}".format(k))
-            name = "codec.codes.{}".format(k)
-            reads.push(tensor(name + ".half", src(stem + ".embedding_sum").scale_by(inv), stored(usage), shape = [c.codec_book, c.codec_dim], internal = True))
-            reads.push(tensor(name, out(name + ".half").scale_by(inv), stored(usage), shape = [c.codec_book, c.codec_dim], internal = True))
-            parts.append(out(name))
-        if parts:
+
+        def codes():
+            parts = []
+            for k, stem in enumerate(books):
+                # A book's codes are its embedding sums over its usage counts.
+                usage = stem + ".cluster_usage"
+                reads.push(tensor("codec.usage.{}".format(k), src(usage).transmute([c.codec_book, 1], stored(usage)).unary("rsqrt"), stored(usage), shape = [c.codec_book, 1], internal = True))
+                inv = out("codec.usage.{}".format(k))
+                name = "codec.codes.{}".format(k)
+                reads.push(tensor(name + ".half", src(stem + ".embedding_sum").scale_by(inv), stored(usage), shape = [c.codec_book, c.codec_dim], internal = True))
+                reads.push(tensor(name, out(name + ".half").scale_by(inv), stored(usage), shape = [c.codec_book, c.codec_dim], internal = True))
+                parts.append(out(name))
             want = encoding(q.codes.dtype)
             reads.push(tensor(q.codes.name, cast_to(concat(0, parts), stored(books[0] + ".cluster_usage"), want), want, shape = q.codes.shape))
+
+        read_from(reads, [(q.codes, [stem + leg for stem in books for leg in [".cluster_usage", ".embedding_sum"]])], codes)
         first = dec + "quantizer.rvq_first.output_proj.weight"
         rest = dec + "quantizer.rvq_rest.output_proj.weight"
         read_expr(reads, q.project, [first, rest], lambda: concat(0, [as_plane(first, [c.codec_latent, c.codec_dim]), as_plane(rest, [c.codec_latent, c.codec_dim])]))
@@ -136,9 +124,7 @@ def checkpoints(b, s, m):
                 read_tensor(reads, unit.conv2.bias, at("conv2.conv.bias"))
             c_in = c_out
         read_snake(reads, d.snake, dec + "decoder.5")
-        last = dec + "decoder.6.conv"
-        read_expr(reads, d.last.w, last + ".weight", lambda: concat(0, [as_plane(last + ".weight", [1, c_in * 7]), fill(0.0, [1, c_in * 7], stored(last + ".weight"))]))
-        read_expr(reads, d.last.bias, last + ".bias", lambda: concat(0, [src(last + ".bias"), fill(0.0, [1], stored(last + ".bias"))]))
+        read_causal_conv(reads, d.last, dec + "decoder.6.conv", [1, c_in * 7])
 
     def read(reads, m):
         read_tensor(reads, m.text_embed, "talker.model.text_embedding.weight")
@@ -152,11 +138,17 @@ def checkpoints(b, s, m):
         read_expr(reads, m.books_head, heads, lambda: concat(0, [as_plane(name, [1, c.book_size, c.pred_hidden]) for name in heads] + [fill(0.0, [1, c.book_size, c.pred_hidden], stored(heads[0]))]))
         if m.pred_proj != None:
             read_wb(reads, m.pred_proj, "talker.code_predictor.small_to_mtp_projection")
-        read_rows(reads, m.talker, under("talker.model.", stack_rows))
-        read_rows(reads, m.predictor, under("talker.code_predictor.model.", stack_rows))
+        read_qwen3_stack(reads, m.talker, "talker.model.")
+        read_qwen3_stack(reads, m.predictor, "talker.code_predictor.model.")
         read_codec(reads, m.codec)
+        if c.kind == "base" and m.speaker != None:
+            read_ecapa(reads, m.speaker, "speaker_encoder.", part = "clip")
+        if c.kind == "base" and m.listener != None:
+            read_listener(reads, m.listener, listener_dims(c), "encoder.", part = "clip")
 
     states = {
+        # (the family's releases are of one shape, each trained to another use)
+        "tts_model_type": c.kind,
         "talker_config.rope_theta": c.theta,
         "talker_config.rms_norm_eps": c.eps,
         "talker_config.code_predictor_config.rope_theta": c.pred_theta,
@@ -165,9 +157,22 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
-            recognizes = lambda ckpt: has("talker.code_predictor.lm_head.0.weight") and has("talker.code_predictor.small_to_mtp_projection.weight") == (s.pred_proj != None),
+            recognizes = lambda ckpt: has("talker.code_predictor.lm_head.0.weight") and has("talker.code_predictor.small_to_mtp_projection.weight") == (s.pred_proj != None) and has("speaker_encoder.fc.weight") == (c.kind == "base"),
             extra = lambda b, s: read(b, s),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    talker = dtype.u8g64 if target == dtype.u4g64 else target
+    return {
+        "codec.**": compute(target),
+        "talker.**": talker,
+        "text_*.**": talker,
+        "text_embed": talker,
+        "pred_proj.w": target,
+    }
+
+# The file that answers for it.
+serves = "tts.wasm"

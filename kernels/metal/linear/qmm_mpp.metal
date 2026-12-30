@@ -411,8 +411,9 @@ block_qmm_mpp_routed(const device uchar *codes [[buffer(0)]],
   // piece holding this tile's N columns; `column` counts from the expert's.
   const ulong column = column_tile * N;
   const ulong w_row = BYTES ? ulong(width) : ulong(width / 2), s_row = ulong(width / BLOCK);
-  // A tile's factors: one f32 a 128 codes, a row of them a 128 columns.
-  const ulong t_row = ulong(width / 128) * sizeof(float);
+  // A tile's factors: one f32 a 128 codes and one what is left of a row, a row of them a 128
+  // columns.
+  const ulong t_row = ulong((width + 127) / 128) * sizeof(float);
   codes = (const device uchar *)expert_plane((const device char *)codes, codes_at, pieces,
                                              piece_rows, ulong(columns) * w_row, w_row,
                                              uint(expert), uint(column));

@@ -9,7 +9,7 @@ use crate::format::cbor::Value;
 pub use crate::format::term::{Group, Leaf, Offset, Plane, Term, PLANE_ALIGN};
 
 pub const MAGIC: [u8; 8] = [0x89, b'Z', b'T', b'2', 0x0d, 0x0a, 0x1a, 0x0a];
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const FOOTER_LEN: u64 = 40;
 pub const ALIGN_FLOOR: u64 = 4096;
 pub const ALIGN_CANONICAL: u64 = 65536;
@@ -166,30 +166,24 @@ impl std::fmt::Debug for Digest {
     }
 }
 
+/// How many bytes of block digests the manifest states one digest of.
+pub const DIGEST_PAGE: u64 = 16384;
+
+/// The digests of a blob's bytes, a block at a time. They lie in the blob's
+/// file one after another; the manifest states where, and a digest of each
+/// [`DIGEST_PAGE`] of them, so a reader reads and checks those of the blocks
+/// it reads alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Blocks {
     pub size: u64,
-    /// Each block's digest, one after another, `width` bytes each.
-    pub(crate) digests: Vec<u8>,
+    /// Where the first block's digest lies in the file.
+    pub at: u64,
+    /// Each page's digest, one after another, `width` bytes each.
+    pub(crate) pages: Vec<u8>,
     pub(crate) width: usize,
 }
 
 impl Blocks {
-    /// How many digests it states.
-    pub fn len(&self) -> u64 {
-        self.digests.len().checked_div(self.width).unwrap_or(0) as u64
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.digests.is_empty()
-    }
-
-    /// Block `which`'s digest.
-    pub fn digest(&self, which: u64) -> Option<&[u8]> {
-        let from = usize::try_from(which).ok()?.checked_mul(self.width)?;
-        (self.width > 0).then(|| self.digests.get(from..from + self.width))?
-    }
-
     pub fn count(size: u64, decoded: u64) -> u64 {
         decoded.div_ceil(size)
     }
@@ -199,6 +193,33 @@ impl Blocks {
         (start < decoded).then(|| start..start.saturating_add(self.size).min(decoded))
     }
 
+    /// Where the digests of a blob that decodes to `decoded` bytes lie.
+    pub fn digests(&self, decoded: u64) -> std::ops::Range<u64> {
+        let bytes = Self::count(self.size, decoded).saturating_mul(self.width as u64);
+        self.at..self.at.saturating_add(bytes)
+    }
+
+    /// How many pages of digests there are.
+    pub fn pages(&self) -> u64 {
+        self.pages.len().checked_div(self.width).unwrap_or(0) as u64
+    }
+
+    /// Where page `nth` of the digests lies, and the page's own digest.
+    pub fn page(&self, nth: u64, decoded: u64) -> Option<(std::ops::Range<u64>, &[u8])> {
+        let from = usize::try_from(nth).ok()?.checked_mul(self.width)?;
+        let stated = (self.width > 0).then(|| self.pages.get(from..from + self.width))??;
+        let all = self.digests(decoded);
+        let at = all.start + nth * DIGEST_PAGE;
+        Some((at..(at + DIGEST_PAGE).min(all.end), stated))
+    }
+
+    /// The page block `which`'s digest lies in, and where in it.
+    pub fn place(&self, which: u64) -> (u64, std::ops::Range<usize>) {
+        let page = (DIGEST_PAGE as usize / self.width.max(1)) as u64;
+        let from = (which % page) as usize * self.width;
+        (which / page, from..from + self.width)
+    }
+
     fn check(&self, digest: &Digest, decoded: u64) -> Result<()> {
         if self.size == 0 {
             return Err(Error::reject(
@@ -206,22 +227,27 @@ impl Blocks {
                 "blocks.size must be at least 1",
             ));
         }
-        let expected = Self::count(self.size, decoded);
-        if self.len() != expected {
+        let count = Self::count(self.size, decoded);
+        let expected = count
+            .checked_mul(self.width as u64)
+            .map(|bytes| bytes.div_ceil(DIGEST_PAGE))
+            .filter(|_| count == 0 || self.width > 0);
+        if expected != Some(self.pages()) {
             return Err(Error::reject(
                 Rule::Schema,
                 format!(
-                    "blocks holds {} digests, {expected} blocks of {} cover {decoded} bytes",
-                    self.len(),
+                    "blocks holds {} page digests, which are not those of {count} blocks of {} \
+                     over {decoded} bytes",
+                    self.pages(),
                     self.size
                 ),
             ));
         }
         if let Ok(algo) = digest.algorithm() {
-            if !self.is_empty() && self.width != algo.width() {
+            if count > 0 && self.width != algo.width() {
                 return Err(Error::reject(
                     Rule::Schema,
-                    format!("every block digest must be {} bytes", algo.width()),
+                    format!("every page digest must be {} bytes", algo.width()),
                 ));
             }
         }
@@ -231,11 +257,12 @@ impl Blocks {
     fn to_value(&self) -> Value {
         Value::Map(vec![
             (text("size"), Value::Uint(self.size)),
+            (text("at"), Value::Uint(self.at)),
             (
-                text("digests"),
+                text("pages"),
                 Value::Strings {
                     width: self.width,
-                    bytes: self.digests.clone(),
+                    bytes: self.pages.clone(),
                 },
             ),
         ])
@@ -243,19 +270,19 @@ impl Blocks {
 
     fn from_value(v: &Value) -> Result<Self> {
         let m = v.map_or("blocks")?;
-        let mut size = None;
-        let mut digests = None;
+        let (mut size, mut at, mut pages) = (None, None, None);
         for (k, val) in m {
             match k.as_text() {
                 Some("size") => size = Some(val.u64_or("blocks.size")?),
-                Some("digests") => {
-                    digests = Some(match val {
+                Some("at") => at = Some(val.u64_or("blocks.at")?),
+                Some("pages") => {
+                    pages = Some(match val {
                         Value::Strings { width, bytes } => (*width, bytes.clone()),
                         Value::Array(none) if none.is_empty() => (0, Vec::new()),
                         _ => {
                             return Err(Error::reject(
                                 Rule::Schema,
-                                "block digests must be byte strings of one length",
+                                "page digests must be byte strings of one length",
                             ))
                         }
                     })
@@ -263,12 +290,13 @@ impl Blocks {
                 _ => {}
             }
         }
-        let (Some(size), Some((width, digests))) = (size, digests) else {
-            return missing("blocks", "size/digests");
+        let (Some(size), Some(at), Some((width, pages))) = (size, at, pages) else {
+            return missing("blocks", "size/at/pages");
         };
         Ok(Blocks {
             size,
-            digests,
+            at,
+            pages,
             width,
         })
     }

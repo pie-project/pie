@@ -1,0 +1,27 @@
+# What a chat model that hears clips shares: its two readings, and the stream
+# a clip's rows come back in.
+
+def hears(inputs, ear, hidden, conv = None):
+    """The readings of a program that hears: `audio.encode`, a whole clip
+    through the module `ear`, and `text`, whose stream `audio` takes the rows
+    `ear` left, `hidden` wide, in place of its tokens' embeddings. What the
+    text is computed of: `rows`, every row of it; `spoken`, those that are
+    tokens; `heard`, the clips' rows; and `seat(x, rows)`, the tokens' `x`
+    with a picture's `rows` where the request placed the picture. With
+    `conv`, a clip goes through it first, a reading of its own
+    (`audio.conv`)."""
+    switch("reading", ["text", "audio.encode"] + (["audio.conv"] if conv != None else []))
+    switch("stream", ["text", "audio"])
+    reading, audio = fact.switch("reading", "text"), fact.switch("stream", "audio")
+    if conv != None:
+        conv(inputs.on(fact.switch("reading", "audio.conv")))
+    ear(inputs.on(fact.switch("reading", "audio.encode")))
+    rows = inputs.on(reading)
+    arm = reading & ~audio
+    stills = arm & fact.media
+    return struct(
+        rows = rows,
+        spoken = rows.on(~audio),
+        heard = rows.on(audio).input("audio", "row", hidden),
+        seat = lambda x, tower: x.on(stills).place(tower.on(stills)).everywhere().on(arm),
+    )

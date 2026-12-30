@@ -25,6 +25,12 @@ mod backend {
         None
     }
 
+    /// `boot` as it is: this backend binds a window from where the adapter
+    /// lets it, and its kernel steps from there.
+    pub fn asked_of(boot: DeviceBoot) -> DeviceBoot {
+        boot
+    }
+
     pub const NAME: &str = "wgpu";
     pub const PLATFORM: poem::Platform = poem::Platform::Wgpu;
     /// Kernels compile to WGSL: no register-tiled or cooperative-matrix
@@ -52,6 +58,10 @@ mod backend {
         false
     }
 
+    pub fn coopmat_bf16(_: &Context) -> bool {
+        false
+    }
+
     /// The adapter profile's moe tile rows and sorted rows for `pairs`
     /// routes over `experts`, and its sort's lanes.
     pub fn moe_rows(device: &Context, pairs: u32, experts: u32) -> (u32, u32, u32) {
@@ -63,6 +73,28 @@ mod backend {
             tuning.moe_sorted_rows(pairs, experts),
             256,
         )
+    }
+
+    /// The tuning of a device whose rates are committed, none open.
+    pub fn tuning() -> backend_wgpu::tuning::Tuning {
+        tuning_of("NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)")
+    }
+
+    /// The tuning a load resolves on the device so named.
+    pub fn tuning_of(device: &str) -> backend_wgpu::tuning::Tuning {
+        let facts = profile::Facts::of(backend_wgpu::chip::registry());
+        let (profile, _) = backend_wgpu::chip::resolve_facts(device, &facts, None);
+        backend_wgpu::tuning::Tuning::new(profile)
+    }
+
+    /// The tactic a load on `device` attends heads `head_dim` wide by.
+    pub fn sdpa(device: &Context, head_dim: u32) -> backend_gpu::kernels_slang::attn::sdpa::Tactic {
+        use backend_gpu::backend::Tactics as _;
+        use backend_gpu::serve::Serve as _;
+        let (profile, _) = backend_wgpu::chip::resolve(&device.chip(), None);
+        backend_wgpu::tuning::Tuning::new(profile)
+            .with_workgroup_bytes(device.workgroup_bytes())
+            .sdpa(Api::tier(device), head_dim)
     }
 }
 
@@ -77,6 +109,8 @@ macro_rules! spirv_only {
 #[path = "../../../backend-gpu/suite/attn/mod.rs"]
 mod attn;
 mod built_at_load;
+#[path = "../../../backend-gpu/suite/coded.rs"]
+mod coded;
 #[path = "../../../backend-gpu/suite/collective/mod.rs"]
 mod collective;
 #[path = "../../../backend-gpu/suite/conv/mod.rs"]
@@ -84,6 +118,10 @@ mod conv;
 mod deferred_passes;
 #[path = "../../../backend-gpu/suite/elemwise/mod.rs"]
 mod elemwise;
+#[path = "../../../backend-gpu/suite/folds.rs"]
+mod folds;
+#[path = "../../../backend-gpu/suite/forks.rs"]
+mod forks;
 #[path = "../../../backend-gpu/suite/gather/mod.rs"]
 mod gather;
 #[path = "../../../backend-gpu/suite/gpu.rs"]
@@ -92,12 +130,20 @@ mod gpu;
 mod linear;
 #[path = "../../../backend-gpu/suite/model_logits.rs"]
 mod model_logits;
+#[path = "../../../backend-gpu/suite/named.rs"]
+mod named;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 mod outbox;
+#[path = "../../../backend-gpu/suite/pageless.rs"]
+mod pageless;
+#[path = "../../../backend-gpu/suite/paired.rs"]
+mod paired;
 #[path = "../../../backend-gpu/suite/runtime/mod.rs"]
 mod runtime;
 #[path = "../../../backend-gpu/suite/sampling/mod.rs"]
 mod sampling;
+#[path = "../../../backend-gpu/suite/served.rs"]
+mod served;
 #[path = "../../../backend-gpu/suite/ssm/mod.rs"]
 mod ssm;

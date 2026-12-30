@@ -11,6 +11,9 @@ pub struct ChunkProfile {
     /// The chunk size the plan aims near; it picks among multiples of the
     /// list slot from half to twice this.
     pub target_chunk_bytes: u64,
+    /// What no chunk is smaller than, for slots the backend lays that the
+    /// plan does not see; 0 where it lays none.
+    pub least_chunk_bytes: u64,
     /// The bytes the backend grows or shrinks the pool by at a time (a VMM
     /// or sparse-heap segment); a chunk never straddles one, so a segment
     /// holds the whole chunks that fit, rounded up to `segment_grain`.
@@ -51,11 +54,6 @@ pub struct ChunkProfile {
     /// Whether the backend keeps every state row in f32 whatever the trace
     /// declares (integer rows apart): Metal's recurrent kernels do.
     pub state_f32: bool,
-    /// Whether the backend replays a Mamba-2 layer's buffered rows (its
-    /// conv's input and its step sizes) as it does a gated-delta or KDA
-    /// layer's: the rs list then holds them too. Else a Mamba-2 layer
-    /// buffers nothing.
-    pub rs_mamba2: bool,
     /// Whether the backend's recurrent decode steps read a layer's
     /// buffered rows as a linear attention over them (CUDA): the rs list
     /// then keeps each row's keys and corrected values (a gated-delta or
@@ -93,6 +91,7 @@ impl ChunkProfile {
     /// hundred-odd working sets at 32k tokens.
     pub const SERVER_CUDA: ChunkProfile = ChunkProfile {
         target_chunk_bytes: 16 * MIB,
+        least_chunk_bytes: 0,
         segment_bytes: GIB,
         segment_grain: 2 * MIB,
         max_binding_bytes: 4 * GIB,
@@ -104,7 +103,6 @@ impl ChunkProfile {
         layer_floor: false,
         tma_rows: false,
         state_f32: false,
-        rs_mamba2: true,
         rs_corrected: true,
         rs_scalars: false,
         token_slot: None,
@@ -115,6 +113,7 @@ impl ChunkProfile {
     /// sparse-heap segments, a handful of working sets at 8k tokens.
     pub const ON_DEVICE_METAL: ChunkProfile = ChunkProfile {
         target_chunk_bytes: 2 * MIB,
+        least_chunk_bytes: 0,
         segment_bytes: 64 * MIB,
         segment_grain: 16 * KIB,
         max_binding_bytes: 256 * MIB,
@@ -126,7 +125,6 @@ impl ChunkProfile {
         layer_floor: true,
         tma_rows: false,
         state_f32: true,
-        rs_mamba2: true,
         rs_corrected: true,
         rs_scalars: true,
         token_slot: None,
@@ -136,6 +134,7 @@ impl ChunkProfile {
     /// A TPU pool fixed at load, realized as `[chunks, rows, 128]` u32 tiles.
     pub const TPU: ChunkProfile = ChunkProfile {
         target_chunk_bytes: 16 * MIB,
+        least_chunk_bytes: 0,
         segment_bytes: 16 * GIB,
         segment_grain: 4 * KIB,
         max_binding_bytes: 16 * GIB,
@@ -147,7 +146,6 @@ impl ChunkProfile {
         layer_floor: false,
         tma_rows: false,
         state_f32: false,
-        rs_mamba2: false,
         rs_corrected: false,
         rs_scalars: false,
         token_slot: None,

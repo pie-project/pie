@@ -161,22 +161,21 @@ fn counted(card: u64, frozen: u64, others: u64) -> u64 {
     card.saturating_sub(others.saturating_sub(frozen))
 }
 
-/// The bytes of the bound device in use, less what its other processes
-/// hold as the driver attributes it: a difference of two readings is what
-/// the card's bytes in use grew by, less what another process sharing the
-/// card (a peer rank capturing its own bodies at the same moment) put down
-/// between them. A process alone on its card reads the card's figure.
+/// What this process holds of the bound device as the driver attributes it,
+/// for a difference of two readings: what a capture took. Where the driver
+/// does not say, the card's bytes in use, which another process sharing the
+/// card moves too. Never the card's less the others': read one after the
+/// other, what a neighbour puts down between the two is this process's, and
+/// on a card five processes shared a speech model's bodies of 4 MiB weighed 23.
 #[must_use]
 pub fn used_now() -> Option<u64> {
     #[cfg(feature = "device")]
     {
+        if let Some(own) = bound().ok().and_then(|device| held(device).ok()) {
+            return Some(own);
+        }
         let (free, total) = crate::device::card::memory().ok()?;
-        let card = total.saturating_sub(free);
-        let others = bound()
-            .ok()
-            .and_then(|device| usage(device).ok())
-            .map_or(0, |(_, others)| others);
-        Some(card.saturating_sub(others))
+        Some(total.saturating_sub(free))
     }
     #[cfg(not(feature = "device"))]
     {

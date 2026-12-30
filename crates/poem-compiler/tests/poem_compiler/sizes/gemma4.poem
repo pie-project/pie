@@ -1,0 +1,19 @@
+# Gemma 4's miniature, the tests' own: E2B's shapes, narrow, its towers two
+# layers deep.
+SIZES["mini"] = amended(
+    SIZES["e2b"],
+    layers = 2,
+    vocab = 96,
+    hidden = 64,
+    q_heads = 2,
+    inter = 64,
+    window = 8,
+    full_every = 2,
+    shared_tail = None,
+    ple_dim = 16,
+    head_dim = 32,
+    global_head_dim = 32,
+    global_rotary_dim = 32,
+    vision = amended(SIZES["e2b"].vision, depth = 2, hidden = 32, heads = 2, inter = 32, patch = 4, positions = 16),
+    audio = amended(AUDIO, depth = 2, hidden = 32, heads = 2, channels = [8, 4], mels = 16, proj = 24, seconds = 2),
+)

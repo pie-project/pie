@@ -265,6 +265,7 @@ fn rope(theta: f32, head_dim: u32, turn: &Turn, freqs: Option<&RopeFreqs>) -> R<
                 beta_fast: yarn.beta_fast,
                 beta_slow: yarn.beta_slow,
                 original: yarn.original_max_position,
+                truncate: yarn.truncate,
             }),
         ),
         _ => (head_dim, None, None),
@@ -472,13 +473,11 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                 table,
                 bias,
                 scale,
-                hint,
                 score,
                 ..
             }) if ids.is_none()
                 && table.is_none()
                 && scale.is_none()
-                && hint.is_none()
                 && matches!(score, RouteScore::Sigmoid { .. })
                 && bias.is_none_or(|b| {
                     matches!(
@@ -507,20 +506,18 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                 table,
                 bias,
                 scale,
-                hint,
                 score,
                 ..
             }) if !matches!(score, RouteScore::Softmax)
                 || ids.is_some()
                 || table.is_some()
                 || bias.is_some()
-                || scale.is_some()
-                || hint.is_some() =>
+                || scale.is_some() =>
             {
                 return Err(refuse(format!(
-                    "linear.moe_route scored {score:?} (a pick bias, gain, hint or table: {}): \
+                    "linear.moe_route scored {score:?} (a pick bias, gain or table: {}): \
                      the router kernel runs a softmax over the top k only",
-                    bias.is_some() || scale.is_some() || hint.is_some() || table.is_some()
+                    bias.is_some() || scale.is_some() || table.is_some()
                 )));
             }
             Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => {

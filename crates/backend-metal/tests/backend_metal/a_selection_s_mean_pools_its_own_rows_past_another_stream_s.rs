@@ -89,7 +89,6 @@ fn a_selection_s_mean_pools_its_own_rows_past_another_stream_s() {
                 max_lanes: 2,
                 max_tokens: tokens,
                 buckets: vec![tokens],
-                max_adapters: 0,
                 page_size: 16,
                 max_context: 64,
                 context_from: Default::default(),
@@ -136,7 +135,7 @@ fn a_selection_s_mean_pools_its_own_rows_past_another_stream_s() {
         shape: None,
     };
     let mut ticket = engine
-        .submit(&FrameSubmission::of(step))
+        .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
         .expect("the fire runs");
     engine.settle_frame(&mut ticket).expect("the frame settles");
     let row = |token: u32| &table[token as usize * width..][..width];

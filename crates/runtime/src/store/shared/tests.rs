@@ -78,6 +78,7 @@ pub(crate) fn facts() -> ChunkFacts {
             seated: None,
             lendable: 0,
             reclaimable: false,
+            staged: 0,
         }],
         ..ChunkFacts::default()
     };
@@ -628,6 +629,7 @@ fn the_stale_ref_check_reads_kv_page_ids_through_their_credits() {
 /// A fire of one lane naming `refs` in its table of `shape`.
 fn one_lane_fire(shape: EngineShape, refs: Vec<u32>) -> crate::engine::FrameFire {
     crate::engine::FrameFire {
+        cleared: 1,
         steps: vec![crate::engine::StepFire {
             submission: ::engine::Step {
                 lanes: vec![Lane {

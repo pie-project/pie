@@ -403,10 +403,16 @@ impl Body<'_, '_> {
         }
     }
 
-    /// The activations among `ins` (no weights, caches or host inputs), resolved.
+    /// The activations among `ins`, resolved: no weights, caches or host
+    /// inputs, but the rows a stream unit is handed as they are, which lie
+    /// at its row roots ([`Reader::streamed`]).
     fn acts(&self, ins: &[ValueId]) -> Vec<ValueId> {
         ins.iter()
-            .filter(|&&v| matches!(self.r.def(v), Some(Def::Op(_) | Def::Merge(_))))
+            .filter(|&&v| match self.r.def(v) {
+                Some(Def::Op(_) | Def::Merge(_)) => true,
+                Some(Def::Input(_)) => self.r.stream && self.r.streamed(v) != At::Any,
+                _ => false,
+            })
             .map(|&v| self.r.resolve(v))
             .collect()
     }

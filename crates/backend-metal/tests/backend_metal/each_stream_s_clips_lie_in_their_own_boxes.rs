@@ -93,7 +93,6 @@ fn each_stream_s_clips_lie_in_their_own_boxes() {
                     max_lanes: 4,
                     max_tokens: 32,
                     buckets: vec![32],
-                    max_adapters: 0,
                     page_size: 16,
                     max_context: 64,
                     context_from: Default::default(),
@@ -157,7 +156,7 @@ fn each_stream_s_clips_lie_in_their_own_boxes() {
         let lie = (0..order.len()).filter(|&i| from(i) < from(at)).count();
         assert_eq!(lie, before, "the streams its rows lie behind");
         let mut ticket = engine
-            .submit(&FrameSubmission::of(step))
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
             .expect("the fire runs");
         engine.settle_frame(&mut ticket).expect("the frame settles");
         // Each lane's last token: its clip's last square of voxels, or its

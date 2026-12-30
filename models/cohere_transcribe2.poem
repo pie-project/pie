@@ -14,10 +14,6 @@
 # scores of the alignment vocabulary (`words`, a CTC head over one of its
 # layers), and each log-mel frame's row of another (`near`), which `align`
 # reads beside the log-mel to score a word's start and end at every frame.
-#
-# The projections are the group `proj`; the subsampler's and the encoder's
-# own projections, the token table and the alignment heads `dense`, which an
-# import to a quantized target keeps at the compute dtype.
 
 load("./cohere_transcribe.poem", "LANGUAGES", "NAMES", _FIRST_SPECIALS = "SPECIALS")
 load("./lib/attn.poem", "attend_memory", "memory_rows")
@@ -44,34 +40,25 @@ def encoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm_ff1 = rmsnorm(dim, eps = c.eps),
-        ff1 = swiglu(dim, c.enc_ffn, bias = True, group = "proj"),
+        ff1 = swiglu(dim, c.enc_ffn, bias = True),
         norm_attn = rmsnorm(dim, eps = c.eps),
-        q = linear(dim, dim, group = "proj"),
-        k = linear(dim, dim, group = "proj"),
-        v = linear(dim, dim, group = "proj"),
+        q = linear(dim, dim),
+        k = linear(dim, dim),
+        v = linear(dim, dim),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
-        out = linear(dim, dim, bias = True, group = "proj"),
+        out = linear(dim, dim, bias = True),
         conv = conformer_conv(dim, c.conv_kernel, c.eps, True, "batch", False, before = rmsnorm),
         norm_ff2 = rmsnorm(dim, eps = c.eps),
-        ff2 = swiglu(dim, c.enc_ffn, bias = True, group = "proj"),
+        ff2 = swiglu(dim, c.enc_ffn, bias = True),
     )
 
     def forward(s, y, clip):
         y = residual_add(ops.elemwise.scale(0.5, s.ff1(s.norm_ff1(y))), y)
         n = s.norm_attn(y)
         q, k = ops.elemwise.rope(s.q_norm(s.q(n)), clip.positions, hd, c.theta, rotary.full(), k = s.k_norm(s.k(n)))
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(q, clip.perm),
-            ops.gather.pack_rows(k, clip.perm),
-            ops.gather.pack_rows(s.v(n), clip.perm),
-            clip.csr,
-            clip.csr,
-            hd,
-            sm_scale,
-            unmasked(),
-        )
-        y = residual_add(s.out(ops.gather.unpack_rows(o, clip.perm)), y)
+        o = ops.attention(q, k, s.v(n), hd, sm_scale, within = "stream")
+        y = residual_add(s.out(o), y)
         # The convolution slides over the clip's grid, the attention over its rows.
         h = s.conv(ops.conv.unpatchify(y, clip.tgrid, [1, 1, 1], clip.grid), clip.grid)
         y = residual_add(ops.conv.patchify(h, clip.grid, [1, 1, 1], clip.tgrid), y)
@@ -83,23 +70,21 @@ def encoder(c):
     s = struct(
         layers = [encoder_layer(c) for _ in range(c.enc_layers)],
         norm = rmsnorm(c.enc_dim, eps = c.eps),
-        proj = linear(c.enc_dim, c.dec_dim, group = "dense"),
-        words = linear(c.enc_dim, c.align_classes, bias = True, group = "dense"),
+        proj = linear(c.enc_dim, c.dec_dim),
+        words = linear(c.enc_dim, c.align_classes, bias = True),
         # A row's frames' rows side by side: one projection's, each frame's
         # offset its bias.
-        near = linear(c.enc_dim, c.align_dim, bias = True, group = "dense"),
+        near = linear(c.enc_dim, c.align_dim, bias = True),
         near_at = weight([SPAN * c.align_dim]),
     )
 
     def forward(s, arm):
-        x = arm.input("rows", dtype.bf16, "voxel", c.enc_dim, rows = most(subsampled(c.largest * FRAMES_A_SECOND)))
+        x = arm.input("features", "voxel", c.enc_dim)
         grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
         clip = struct(
             grid = grid,
             tgrid = tgrid,
             positions = arm.positions(),
-            perm = arm.row_permutation(),
-            csr = arm.lane_indptr(),
         )
         y = ops.conv.patchify(x, grid, [1, 1, 1], tgrid)
         for l, layer in enumerate(s.layers):
@@ -109,7 +94,7 @@ def encoder(c):
             if l == c.near_layer:
                 near = s.near(y)
                 output("near", ops.gather.concat_cols([near] * SPAN).cast(dtype.f32) + s.near_at)
-        output("hidden", s.proj(s.norm(y)))
+        output("memory", s.proj(s.norm(y)))
 
     return module(s, forward)
 
@@ -119,7 +104,7 @@ def edge_block(c, dilation):
     s = struct(
         norm = group_norm(dim, 1, 1e-5),
         conv = conv3d(dim, dim, taps, bias = dtype.f32),
-        out = linear(dim, dim, bias = True, group = "dense"),
+        out = linear(dim, dim, bias = True),
     )
 
     def forward(s, x, grid):
@@ -136,16 +121,15 @@ def edges(c):
     s = struct(
         mel = conv3d(c.mels, dim, taps, bias = dtype.f32),
         blocks = [edge_block(c, d) for d in c.align_dilations],
-        out = linear(dim, 2, bias = True, group = "dense"),
+        out = linear(dim, 2, bias = True),
     )
 
     def forward(s, mel, arm):
-        frames = most(c.largest * FRAMES_A_SECOND)
-        heard = mel.input("mel", dtype.bf16, "voxel", c.mels, rows = frames)
+        heard = mel.input("mel", "voxel", c.mels, rows = most([c.largest * FRAMES_A_SECOND, 1, 1]))
         heard, _ = s.mel(heard, mel.grid(), conv([taps, 1, 1], [1, 1, 1], [taps // 2, 0, 0]))
         output("heard", heard, grid = mel.grid())
         grid = arm.grid()
-        x = arm.input("sum", dtype.bf16, "voxel", dim, rows = frames)
+        x = arm.input("heard", "voxel", dim)
         for block in s.blocks:
             x = block(x, grid)
         output("edges", s.out(x), grid = grid)
@@ -158,10 +142,10 @@ def decoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         self_norm = rmsnorm(dim, eps = c.eps),
-        self_q = linear(dim, wide, group = "proj"),
-        self_k = linear(dim, c.kv_heads * hd, group = "proj"),
-        self_v = linear(dim, c.kv_heads * hd, group = "proj"),
-        self_o = linear(wide, dim, group = "proj"),
+        self_q = linear(dim, wide),
+        self_k = linear(dim, c.kv_heads * hd),
+        self_v = linear(dim, c.kv_heads * hd),
+        self_o = linear(wide, dim),
         self_q_norm = rmsnorm_head(hd, eps = c.eps),
         self_k_norm = rmsnorm_head(hd, eps = c.eps),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
@@ -169,30 +153,27 @@ def decoder_layer(c):
         # than the tokens' own, so a kv of their own at the same slots.
         xkv = state([tokens, 2, c.dec_heads, hd], getattr(c, "kv", None)),
         cross_norm = rmsnorm(dim, eps = c.eps),
-        cross_q = linear(dim, wide, group = "proj"),
-        cross_k = linear(dim, wide, group = "proj"),
-        cross_v = linear(dim, wide, group = "proj"),
-        cross_o = linear(wide, dim, group = "proj"),
+        cross_q = linear(dim, wide),
+        cross_k = linear(dim, wide),
+        cross_v = linear(dim, wide),
+        cross_o = linear(wide, dim),
         cross_q_norm = rmsnorm_head(hd, eps = c.eps),
         cross_k_norm = rmsnorm_head(hd, eps = c.eps),
         ffn_norm = rmsnorm(dim, eps = c.eps),
-        ffn = swiglu(dim, c.dec_ffn, group = "proj"),
+        ffn = swiglu(dim, c.dec_ffn),
     )
 
-    def forward(s, y, dec_arm, mem_arm, positions, mem, first, last):
+    def forward(s, y, positions, mem, first, last):
         # The memory's cross keys and values, once, at the lane's first slots.
-        ops.attn.kv_append(s.cross_k_norm(s.cross_k(mem)), s.cross_v(mem), mem_arm.kv(s.xkv), mem_arm.write_page(s.xkv), mem_arm.write_offset(s.xkv))
+        xk, xv = s.xkv.append(s.cross_k_norm(s.cross_k(mem)), s.cross_v(mem))
 
         n = s.self_norm(y)
         q, k = ops.elemwise.rope(s.self_q_norm(s.self_q(n)), positions, hd, c.theta, rotary.full(), k = s.self_k_norm(s.self_k(n)))
-        pages = dec_arm.kv(s.kv)
-        ops.attn.kv_append(k, s.self_v(n), pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
-        p = ops.attn.plan(dec_arm, c.dec_heads, c.kv_heads, hd, None)
-        o = ops.attn.paged(q, p, pages, None, hd, c.kv_heads, sm_scale, mask = dec_arm.whole_mask(), floor = first)
+        k, v = s.kv.append(k, s.self_v(n))
+        o = ops.attention(q, k, v, hd, sm_scale, mask = True, floor = first)
         y = residual_add(s.self_o(o), y)
 
-        xp = ops.attn.plan(dec_arm, c.dec_heads, c.dec_heads, hd, None)
-        o = attend_memory(s.cross_q_norm(s.cross_q(s.cross_norm(y))), xp, dec_arm.kv(s.xkv), c.dec_heads, hd, sm_scale, first, last)
+        o = attend_memory(s.cross_q_norm(s.cross_q(s.cross_norm(y))), xk, xv, hd, sm_scale, first, last)
         y = residual_add(s.cross_o(o), y)
         return residual_add(s.ffn(s.ffn_norm(y)), y)
 
@@ -200,7 +181,7 @@ def decoder_layer(c):
 
 def decoder(c):
     s = struct(
-        tok_embed = embed(c.vocab, c.dec_dim, group = "dense"),
+        tok_embed = embed(c.vocab, c.dec_dim),
         layers = [decoder_layer(c) for _ in range(c.dec_layers)],
         norm = rmsnorm(c.dec_dim, eps = c.eps),
     )
@@ -208,13 +189,13 @@ def decoder(c):
     def forward(s, arm):
         is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
-        mem = mem_arm.input("memory", dtype.bf16, "row", c.dec_dim, rows = most(subsampled(c.largest * FRAMES_A_SECOND)))
+        mem = mem_arm.input("memory", "row", c.dec_dim)
         first, last = memory_rows(dec_arm)
         positions = dec_arm.positions()
         y = s.tok_embed(dec_arm.tokens())
         for layer in s.layers:
-            y = layer(y, dec_arm, mem_arm, positions, mem, first, last)
-        x = ops.gather.rows(s.norm(y), dec_arm.readout_rows())
+            y = layer(y, positions, mem, first, last)
+        x = s.norm(y).read()
         output("logits", ops.linear.lm_head(x, s.tok_embed))
 
     return module(s, forward)
@@ -239,9 +220,6 @@ def cohere_transcribe2(c):
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
         s.edges(reading("align.mel"), reading("align"))
-
-    def precisions(target):
-        return {"dense": compute(target)}
 
     # The release's `chat_template.jinja`, past the decoder's start: the
     # piece of a lone space, which no text encodes to, so its id.
@@ -283,7 +261,7 @@ def cohere_transcribe2(c):
             "shortest": 6,
         },
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -351,7 +329,7 @@ SIZES = {
 
 def config(size = "2b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("Cohere Transcribe 2", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
 

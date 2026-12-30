@@ -2,7 +2,7 @@
 //! buffers, before any model is compiled, at the shapes `engine::rates`
 //! states for every backend. One function every slang backend calls: a
 //! browser's load (its adapter is masked, so no profile states its rates)
-//! and `pie tune --rates` natively.
+//! and `pie-tune --rates` natively.
 //!
 //! Each kind of work is timed inside a frame: `n` of it back to back
 //! against one (`n` doubled until a fire's time settles,
@@ -56,6 +56,9 @@
 //! the device, and every estimate is read at its time over the probe's
 //! first (measurements are kept at that first clock).
 
+use std::collections::BTreeMap;
+
+use crate::kernels_slang::attn::sdpa::ROW_WORDS;
 use crate::kernels_slang::{KvPool, Tensor};
 use engine::rates::{SCAN_SHAPE, Touched, attn_flops, gemm_flops, scan_elements, weights_at};
 use poem_ir::Dtype;
@@ -71,6 +74,12 @@ use crate::serve::Serve;
 /// memory, and it takes long enough to dwarf a dispatch. Bounded by the
 /// largest buffer the device allocates.
 pub const COPY_BYTES: u64 = 256 << 20;
+
+/// The least copy a device's bound cuts the step's to.
+const COPY_LEAST: u64 = 1 << 20;
+
+/// The shortest chain a device's bound cuts the launch's to.
+const LEAST_CHAIN: u32 = 8;
 
 /// The bound the platform states on one GPU submission, which the rates
 /// step holds each of its frames (and its warm-up's cube) within, each at
@@ -223,19 +232,23 @@ pub fn keys_at(max_submit: Option<std::time::Duration>) -> Vec<&'static str> {
 /// device holds at once: as the profile states them, or, where the load
 /// skips measuring and none does, timed by `time_resident` (milliseconds,
 /// stored nowhere, marked timed in the profile's `tuned`). A stale key's
-/// figure serves until the export round or `pie tune` measures it: its step
-/// needs device buffers of its own, which nothing lays after ready.
+/// figure serves until the export round or `pie-tune` measures it: its step
+/// needs device buffers of its own, which nothing lays after ready. One
+/// timed on a busy device (`profile::rates::Rates::busy`) is measured again
+/// where `quiet` reads the device free of other work.
 ///
 /// # Errors
 ///
 /// The rates do not resolve, or the profile states no resident workgroups
 /// after the rates step.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_at_load(
     chip: profile::Profile,
     save: Option<engine::rates::SaveTo<'_>>,
     room: u64,
     max_submit: Option<std::time::Duration>,
     measuring: engine::rates::Measuring,
+    quiet: impl FnOnce() -> bool,
     measure: impl FnOnce(Option<std::time::Duration>, &Rates) -> Result<engine::rates::Measured>,
     time_resident: impl FnOnce() -> Result<(f64, u128)>,
 ) -> Result<(profile::Profile, u32)> {
@@ -257,20 +270,54 @@ pub fn resolve_at_load(
             lacked.join(", ")
         );
     }
-    let chip = engine::rates::resolve_at_load(
-        chip,
+    let refused = |why| Fault::Device {
+        call: "rates at load",
+        why,
+    };
+    let busy = (chip.rates().stale.as_deref()).is_some_and(Rates::busy);
+    let stale = if busy && measuring == engine::rates::Measuring::Time && quiet() {
+        engine::rates::StaleRates::Measured
+    } else {
+        engine::rates::StaleRates::Served
+    };
+    let resolved = engine::rates::resolve_at_load(
+        chip.clone(),
         &keys,
         save,
         Some(room),
         max_submit,
         measuring,
-        engine::rates::StaleRates::Served,
+        stale,
         |max_submit, stated| measure(max_submit, stated).map_err(|e| e.to_string()),
-    )
-    .map_err(|why| Fault::Device {
-        call: "rates at load",
-        why,
-    })?;
+    );
+    // A device that could not be measured (a host kept from it, no room for
+    // the step) serves by the estimates, as one told not to measure does.
+    let (chip, measuring) = match resolved {
+        Ok(chip) => (chip, measuring),
+        Err(why)
+            if measuring == engine::rates::Measuring::Time && chip.tuned().refused.is_none() =>
+        {
+            tracing::warn!(
+                why,
+                "rates: the device was not measured; this load serves by the estimates, and the \
+                 next measures again"
+            );
+            let skip = engine::rates::Measuring::Skip;
+            let chip = engine::rates::resolve_at_load(
+                chip,
+                &keys,
+                None,
+                Some(room),
+                max_submit,
+                skip,
+                engine::rates::StaleRates::Served,
+                |_, _| Err("nothing is measured".to_string()),
+            )
+            .map_err(refused)?;
+            (chip, skip)
+        }
+        Err(why) => return Err(refused(why)),
+    };
     let stated = chip
         .rates()
         .resident_workgroups
@@ -284,8 +331,15 @@ pub fn resolve_at_load(
             return Ok((chip, resident));
         }
         (None, engine::rates::Measuring::Skip) => {
-            // A device fact no driver states as such: timed, never defaulted.
-            let (resident, ms) = time_resident()?;
+            // A device fact no driver states as such: timed, one where that
+            // fails.
+            let (resident, ms) = time_resident().unwrap_or_else(|why| {
+                tracing::warn!(
+                    why = %why,
+                    "rates: the workgroups the device holds at once were not timed; one is assumed"
+                );
+                (1.0, 0)
+            });
             let resident = resident.round().clamp(1.0, f64::from(u32::MAX)) as u32;
             tracing::info!(
                 resident,
@@ -393,6 +447,28 @@ pub fn curve_key(
     }
 }
 
+/// The curve of `curves` that prices `tactic` at an `n x k` plane: the one of
+/// its kind and row tile there ([`curve_key`]) measured on the kernel it fires.
+/// Two kernels of one row tile share the kind and key, and a curve of the one
+/// says nothing of the other. (A curve that names no kernel is taken.)
+#[must_use]
+pub fn curve_at(
+    target: crate::kernels_slang::Target,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
+    n: u32,
+    k: u32,
+    curves: &[profile::curves::KernelCurve],
+) -> Option<&profile::curves::KernelCurve> {
+    let (kind, key) = curve_key(target, tactic, n, k);
+    let found = curves.iter().find(|c| c.id() == (kind, key, n, k))?;
+    let fired = crate::kernels_slang::linear::gemm::entry(target, tactic, n, k)
+        .and_then(crate::naming::Kernel::of)
+        .ok()?;
+    (found.by.kernels.iter())
+        .all(|(kernel, _)| kernel == fired.key)
+        .then_some(found)
+}
+
 /// Of `kernels` at each of `shapes` (`(n, k)`), those whose curve `stated`
 /// does not serve to `top` rows (`profile::curves::KernelCurve::serves`): what
 /// a load measures once its model's shapes are known ([`measure_shapes`]).
@@ -415,11 +491,8 @@ pub fn lacking(
                 continue;
             }
             seen.push(id);
-            let served = stated
-                .kernel_curves
-                .iter()
-                .flatten()
-                .any(|c| c.id() == id && c.serves(top));
+            let curves = stated.kernel_curves.as_deref().unwrap_or_default();
+            let served = curve_at(target, tactic, n, k, curves).is_some_and(|c| c.serves(top));
             if !served {
                 out.push((tactic, n, k));
             }
@@ -466,15 +539,9 @@ fn operands_fit(m: u32, n: u32, k: u32, model: Option<u64>, largest: u64) -> boo
 /// what a choice between two kernels may call a difference.
 pub(crate) const REPEATS: usize = 3;
 
-/// A curve point from its `samples`: the fastest (timing noise only ever
-/// slows a fire) and their spread, `(max - min) / fastest`.
-pub(crate) fn best_spread(samples: &[f64]) -> (f64, f64) {
-    let best = samples.iter().copied().fold(f64::INFINITY, f64::min);
-    let most = samples.iter().copied().fold(0.0, f64::max);
-    (best, (most - best) / best.max(f64::MIN_POSITIVE))
-}
-
-/// The median of `samples` and their spread, `(max - min) / median`.
+/// The median of `samples` and their spread, `(max - min) / median`. A sample
+/// is one frame's time less another's, so a hiccup in either lands it slow or
+/// fast: the fastest is no truer than the slowest.
 pub(crate) fn median_spread(samples: &[f64]) -> (f64, f64) {
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -507,6 +574,24 @@ pub const ROUNDS: usize = engine::rates::ROUNDS;
 /// 2.4 ms and read as the device's in a tiny fire's ratio), while a frame of
 /// hundreds of tiny fires holds no more command buffers than that at once.
 const QUEUED: usize = 64;
+
+/// How far past what the device takes (its own span, else the estimate) a
+/// frame's time by the host's clock is read as the host's wait.
+const HOST_PAST: f64 = 1.5;
+
+/// A frame as [`Rig::fired`] read it.
+struct Read {
+    /// As the step reads its rate off it ([`Timer`]).
+    timed: (Option<u64>, u64),
+    /// What `ran` is held to, ns.
+    against: Option<f64>,
+    /// The time of `fires` fires, ns: by the device's clock where `device`.
+    ran: f64,
+    fires: u32,
+    device: bool,
+    /// The clock's ratio it ran at.
+    ratio: f64,
+}
 
 /// The kv page the attention's pool is laid in.
 const PAGE: u32 = 16;
@@ -578,6 +663,8 @@ impl Work {
 pub struct Fired {
     pub work: Work,
     pub ns: f64,
+    /// The matmul kernel it fired, where the step times kernels apart.
+    pub by: Option<crate::kernels_slang::linear::gemm::Tactic>,
 }
 
 /// A new shape's first fire, estimated before it is submitted from fires
@@ -588,8 +675,33 @@ pub struct Fired {
 /// (a smaller shape runs no longer); else, the first of its kind, from the
 /// probe (`probe`: the smallest shape on the matmul curve, measured first)
 /// at its rate, and never under its time. `None` where nothing is measured.
+///
+/// Of a kernel timed apart (`by`) the fires are its own: one kernel runs a
+/// shape in a fraction of another's time. Of one with none yet, the longest
+/// any other's fires make of it.
 #[must_use]
-pub fn grown(measured: &[Fired], probe: Option<Fired>, work: Work) -> Option<f64> {
+pub fn grown(
+    measured: &[Fired],
+    probe: Option<Fired>,
+    work: Work,
+    by: Option<crate::kernels_slang::linear::gemm::Tactic>,
+) -> Option<f64> {
+    let fires_of = |by| -> Vec<Fired> {
+        (measured.iter().copied())
+            .filter(|f| f.by == by && f.work.kind == work.kind)
+            .collect()
+    };
+    if by.is_some() {
+        let own = fires_of(by);
+        if !own.is_empty() {
+            return grown(&own, probe, work, None);
+        }
+        return (measured.iter().map(|f| fires_of(f.by)))
+            .filter(|fires| !fires.is_empty())
+            .filter_map(|fires| grown(&fires, probe, work, None))
+            .max_by(f64::total_cmp)
+            .or_else(|| grown(&[], probe, work, None));
+    }
     let order = |a: &&Fired, b: &&Fired| {
         a.work
             .flops
@@ -638,6 +750,8 @@ struct Rig<'a, B: Serve> {
     basis: std::cell::Cell<u32>,
     /// The current step's fire, as its measurements are kept.
     work: std::cell::Cell<Option<Work>>,
+    /// The matmul kernel it runs, where the step times kernels apart.
+    by: std::cell::Cell<Option<crate::kernels_slang::linear::gemm::Tactic>>,
     /// Every fire measured so far ([`grown`]'s).
     measured: std::cell::RefCell<Vec<Fired>>,
     /// Under the device's bound on one submission, the probe the device's
@@ -669,6 +783,10 @@ struct Rig<'a, B: Serve> {
     /// fire, which a settled frame's admission carries as its least worst
     /// ratio (the Adreno 840 swung ~10% inside one settled step).
     swing: std::cell::Cell<f64>,
+    /// The worst ratio of a warm-up fire's time to the fastest before it.
+    /// A clock that rises as an idle device takes work only quickens them;
+    /// other work on the device slows one after a faster.
+    slowed: std::cell::Cell<f64>,
     /// The current step's fire's bytes of a frame's parameter region and
     /// the region's bytes, as its first frame took them, where the backend
     /// bounds that region ([`crate::backend::Frame::uniform_room`]): a frame
@@ -793,6 +911,7 @@ impl<'a, B: Serve> Rig<'a, B> {
             per_fire: std::cell::Cell::new(None),
             basis: std::cell::Cell::new(0),
             work: std::cell::Cell::new(None),
+            by: std::cell::Cell::new(None),
             measured: std::cell::RefCell::new(Vec::new()),
             probe: None,
             retimed: std::cell::Cell::new(false),
@@ -800,6 +919,7 @@ impl<'a, B: Serve> Rig<'a, B> {
             worst_held: std::cell::Cell::new(false),
             past_bound: std::cell::RefCell::new(None),
             swing: std::cell::Cell::new(1.0),
+            slowed: std::cell::Cell::new(1.0),
             uniforms: std::cell::Cell::new(None),
             bounds_uniforms: std::cell::Cell::new(true),
             queue: std::cell::Cell::new(max_submit.is_some()),
@@ -817,10 +937,21 @@ impl<'a, B: Serve> Rig<'a, B> {
     /// estimated from the fires measured before ([`grown`]), the next from
     /// their own times as they land.
     fn step(&self, step: impl Into<String>, work: Work) {
+        self.step_by(step, work, None);
+    }
+
+    /// [`Self::step`] of the matmul kernel `by`.
+    fn step_by(
+        &self,
+        step: impl Into<String>,
+        work: Work,
+        by: Option<crate::kernels_slang::linear::gemm::Tactic>,
+    ) {
         *self.step.borrow_mut() = step.into();
         let probe = self.probe.as_ref().map(|(_, _, first)| *first);
         self.per_fire
-            .set(grown(&self.measured.borrow(), probe, work));
+            .set(grown(&self.measured.borrow(), probe, work, by));
+        self.by.set(by);
         self.basis.set(u32::MAX);
         self.work.set(Some(work));
         self.uniforms.set(None);
@@ -847,6 +978,7 @@ impl<'a, B: Serve> Rig<'a, B> {
         let fired = Fired {
             work: Work::matmul(m, n, k),
             ns: first,
+            by: None,
         };
         tracing::debug!(probe_us = first / 1e3, "rates: the probe's first time");
         self.measured.borrow_mut().push(fired);
@@ -1102,7 +1234,10 @@ impl<'a, B: Serve> Rig<'a, B> {
         Ok(Tensor::new(handle, rows, width, dtype))
     }
 
-    /// A frame of `count` of `fire`, then `then` on the frame, timed.
+    /// A frame of `count` of `fire`, then `then` on the frame, timed. By the
+    /// host's clock alone (a device that writes no timestamps) a frame far
+    /// past its estimate may be the host's wait: fired again, up to
+    /// [`REPEATS`] times, the least kept.
     fn frame(
         &self,
         timer: Timer<'_, B>,
@@ -1110,6 +1245,71 @@ impl<'a, B: Serve> Rig<'a, B> {
         fire: &dyn Fn(&crate::kernels_slang::Ctx<'_>) -> Result<()>,
         then: &dyn Fn(&mut B::Frame) -> Result<()>,
     ) -> Result<(Option<u64>, u64)> {
+        let mut read = self.fired(timer, count, fire, then)?;
+        let mut longest = read.ran;
+        for _ in 1..REPEATS {
+            if self.past_deadline() {
+                break;
+            }
+            let past = (read.against).is_some_and(|estimate| read.ran > HOST_PAST * estimate);
+            if read.device || !past {
+                break;
+            }
+            let again = self.fired(timer, count, fire, then)?;
+            longest = longest.max(again.ran);
+            if again.ran < read.ran {
+                read = again;
+            }
+        }
+        if longest > HOST_PAST * read.ran {
+            self.apart(longest / read.ran);
+        }
+        if !self.worst_held.get() {
+            let mut admission = self.admission.get();
+            admission.landed(read.against, read.ran, count >= self.basis.get());
+            self.admission.set(admission);
+        }
+        // Kept at the clock the first probe read.
+        let per_fire = read.ran / f64::from(read.fires) / read.ratio;
+        self.per_fire.set(Some(per_fire));
+        self.basis.set(count);
+        if let Some(work) = self.work.get() {
+            self.measured.borrow_mut().push(Fired {
+                work,
+                ns: per_fire,
+                by: self.by.get(),
+            });
+        }
+        tracing::debug!(
+            step = %self.step.borrow(),
+            fires = count,
+            took_ms = read.ran / 1e6,
+            estimate_ms = ?read.against.map(|ns| ns / 1e6),
+            worst = self.admission.get().worst,
+            settled = self.admission.get().settled,
+            "landed"
+        );
+        Ok(read.timed)
+    }
+
+    /// The step stated reads `times` apart by the host's clock.
+    fn apart(&self, times: f64) {
+        self.contended.borrow_mut().get_or_insert_with(|| {
+            format!(
+                "{}: {times:.1}x apart by the host's clock",
+                self.step.borrow()
+            )
+        });
+    }
+
+    /// [`Self::frame`]'s one try.
+    fn fired(
+        &self,
+        timer: Timer<'_, B>,
+        count: u32,
+        fire: &dyn Fn(&crate::kernels_slang::Ctx<'_>) -> Result<()>,
+        then: &dyn Fn(&mut B::Frame) -> Result<()>,
+    ) -> Result<Read> {
         // A frame follows an idle device: re-timed first, under a bound.
         self.retime()?;
         let step = self.step.borrow().clone();
@@ -1144,6 +1344,8 @@ impl<'a, B: Serve> Rig<'a, B> {
         // waits aside: the host and the device run at once, so a queue's
         // time is the longer of the two.
         let mut host_ns = 0u64;
+        // The device's time of a queue's last fire, where it writes one.
+        let mut last = None;
         let timed = if queued {
             // Each fire its own frame, all but the last committed behind
             // one another unawaited; the last, `then` on it, timed; the
@@ -1182,7 +1384,7 @@ impl<'a, B: Serve> Rig<'a, B> {
             }
             then(&mut f)?;
             host_ns += laying.elapsed().as_nanos() as u64;
-            timer(f)?;
+            last = timer(f)?.0;
             for p in &pending {
                 crate::backend::Pending::wait(p)?;
             }
@@ -1224,35 +1426,31 @@ impl<'a, B: Serve> Rig<'a, B> {
             then(&mut f)?;
             timer(f)?
         };
-        let took = timed.0.unwrap_or(timed.1) as f64;
-        if !self.worst_held.get() {
-            let mut admission = self.admission.get();
-            admission.landed(
-                estimate.map(|e| engine::rates::queued_estimate(e, host_ns as f64)),
-                took,
-                count >= self.basis.get(),
-            );
-            self.admission.set(admission);
-        }
-        // Kept at the clock the first probe read.
-        let per_fire = took / f64::from(count.max(1)) / ratio;
-        self.per_fire.set(Some(per_fire));
-        self.basis.set(count);
-        if let Some(work) = self.work.get() {
-            self.measured
-                .borrow_mut()
-                .push(Fired { work, ns: per_fire });
-        }
-        tracing::debug!(
-            step = %step,
-            fires = count,
-            took_ms = ms(took),
-            estimate_ms = ?estimate.map(ms),
-            worst = self.admission.get().worst,
-            settled = self.admission.get().settled,
-            "landed"
-        );
-        Ok(timed)
+        // What one submission takes the device: of a queue, whose time is
+        // the host's with whatever kept the host from it, the last fire's
+        // own span where there is one.
+        Ok(match last {
+            Some(ns) => {
+                let own = ns.saturating_mul(u64::from(count));
+                let kept = timed.1 as f64 > HOST_PAST * own as f64;
+                Read {
+                    timed: (None, if kept { own } else { timed.1 }),
+                    against: per_fire,
+                    ran: ns as f64,
+                    fires: 1,
+                    device: true,
+                    ratio,
+                }
+            }
+            None => Read {
+                timed,
+                against: estimate.map(|e| engine::rates::queued_estimate(e, host_ns as f64)),
+                ran: timed.0.unwrap_or(timed.1) as f64,
+                fires: count.max(1),
+                device: timed.0.is_some(),
+                ratio,
+            },
+        })
     }
 
     /// One `fire`'s time inside a frame: a frame of `n` of it against one,
@@ -1326,11 +1524,19 @@ impl<'a, B: Serve> Rig<'a, B> {
         fire: &dyn Fn(&crate::kernels_slang::Ctx<'_>) -> Result<()>,
     ) -> Result<u64> {
         let nothing = |_: &mut B::Frame| Ok(());
+        // Every frame's reads by its fires: the settling's stand beside the
+        // timed ones of their length ([`undisturbed`]).
+        let reads = std::cell::RefCell::new(BTreeMap::<u32, Vec<(Option<u64>, u64)>>::new());
+        let framed = |count: u32| -> Result<u64> {
+            let read = self.frame(timer, count, fire, &nothing)?;
+            reads.borrow_mut().entry(count).or_default().push(read);
+            Ok(read.1)
+        };
         let wall = |count: u32| -> Result<u64> {
-            let walls = (0..ROUNDS)
-                .map(|_| self.frame(timer, count, fire, &nothing).map(|(_, w)| w))
-                .collect::<Result<Vec<u64>>>()?;
-            Ok(median(walls))
+            for _ in 0..ROUNDS {
+                framed(count)?;
+            }
+            Ok(undisturbed(&reads.borrow()[&count]))
         };
         // A frame asked of `n` fires holds as many as fit the bound
         // (halved until they do, `Rig::fitting`), its time carried to `n`
@@ -1342,12 +1548,22 @@ impl<'a, B: Serve> Rig<'a, B> {
                 return Ok(per * f64::from(n));
             }
             let m = self.fitting(n)?;
-            let wall = self
-                .frame(timer, m, fire, &nothing)
-                .map(|(_, w)| w as f64 * f64::from(n) / f64::from(m))?;
+            let wall = framed(m)? as f64 * f64::from(n) / f64::from(m);
             last.set(Some(wall / f64::from(n.max(1))));
             Ok(wall)
         };
+        // A fire too long for frames of many within a point's time is timed
+        // alone, by the device's span where the backend times one.
+        if !self.quick && !self.past_deadline() {
+            let alone = engine::rates::long_fires(|| {
+                self.fitting(1)?;
+                self.frame(timer, 1, fire, &nothing)
+                    .map(|(span, wall)| span.unwrap_or(wall) as f64)
+            })?;
+            if let Some(ns) = alone {
+                return Ok((ns as u64).max(1));
+            }
+        }
         // Its sets touched once, by the first point over them.
         engine::rates::touch_once(
             touched,
@@ -1388,7 +1604,7 @@ impl<'a, B: Serve> Rig<'a, B> {
         if count < 2 {
             return Ok(one);
         }
-        self.frame(timer, count, fire, &nothing)?;
+        framed(count)?;
         let count = self.fitting(count)?;
         if count < 2 {
             return Ok(one);
@@ -1442,6 +1658,25 @@ fn dropped<B: Serve, T>(
             }
             None => Err(e),
         },
+    }
+}
+
+/// The host's time of a frame timed in each of `reads` (`(device, host)`, the
+/// last [`ROUNDS`] of them the timed ones), clear of what held the host up:
+/// the timed frames' median on the device and the least any read's host clock
+/// ran past its device's. A host held up for tens of milliseconds holds up
+/// every timed frame in a row, and a rate read off its clock alone read half
+/// of the kernel's; the device ran each the same. Where a read has no
+/// device time, the timed frames' median on the host's clock.
+fn undisturbed(reads: &[(Option<u64>, u64)]) -> u64 {
+    let timed = &reads[reads.len().saturating_sub(ROUNDS)..];
+    let spans: Option<Vec<u64>> = timed.iter().map(|&(span, _)| span).collect();
+    let past = (reads.iter())
+        .filter_map(|&(span, host)| Some(host.saturating_sub(span?)))
+        .min();
+    match (spans, past) {
+        (Some(spans), Some(past)) => median(spans) + past,
+        _ => median(timed.iter().map(|&(_, host)| host).collect()),
     }
 }
 
@@ -1507,9 +1742,10 @@ pub fn time_kernels<B: Serve, T: Tactics + ?Sized>(
             };
             let out = rig.views(&ys, 1, rows, cols, Dtype::Bf16)?[0];
             let a = Tensor { rows, ..act };
-            rig.step(
+            rig.step_by(
                 format!("matmul {rows}x{cols}x{k}"),
                 Work::matmul(rows, cols, k),
+                Some(tactic),
             );
             let fire = |sink: &crate::kernels_slang::Ctx<'_>| {
                 crate::kernels_slang::linear::gemm::matmul(
@@ -1551,9 +1787,10 @@ pub fn time_kernels<B: Serve, T: Tactics + ?Sized>(
                 };
                 let out = rig.views(&ys, 1, rows, cols, Dtype::Bf16)?[0];
                 let a = Tensor { rows, ..act };
-                rig.step(
+                rig.step_by(
                     format!("matmul {rows}x{cols}x{k}"),
                     Work::matmul(rows, cols, k),
+                    Some(tactic),
                 );
                 // One fire, one submission.
                 let fire = |sink: &crate::kernels_slang::Ctx<'_>| {
@@ -1587,7 +1824,7 @@ pub fn time_kernels<B: Serve, T: Tactics + ?Sized>(
                     }
                     Err(_) if past_bound && cols > 64 => split[i] *= 2,
                     Err(e) if !past_bound => {
-                        if !matches!(&e, Fault::Ceiling { .. }) {
+                        if !matches!(&e, Fault::Ceiling { .. } | Fault::HostMemory { .. }) {
                             return Err(e);
                         }
                         break;
@@ -1625,6 +1862,11 @@ pub const CURVE_METHOD: u32 = 1;
 /// estimate where given (a test pins it so a point's admission does not
 /// follow the box's clock); a load passes `None`, the ratio its fires
 /// measure as they land.
+///
+/// Each point is timed on the device's own clock ([`Peak`]). Beside the
+/// curves, why they are to serve this load alone and never be stored, where
+/// they are: a point no try found the clock up at, or a device other work ran
+/// on beside them ([`TORN`]).
 #[allow(clippy::too_many_arguments)]
 pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
@@ -1638,9 +1880,9 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
     model: Option<u64>,
     top: u32,
     say: &mut dyn FnMut(&str),
-) -> Result<Vec<profile::curves::KernelCurve>> {
+) -> Result<(Vec<profile::curves::KernelCurve>, Option<String>)> {
     if wanted.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let Some(launch_ns) = stated.launch_ns else {
         return Err(Fault::Device {
@@ -1653,7 +1895,9 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
     let launch = launch_ns as f64;
     let mut rig = Rig::<B>::new(device, max_submit);
     // Under a stated bound, the probe first: every estimate grows from it.
-    rig.lay_probe(tactics.gemm(tier, crate::submit::PROBE.0))?;
+    let reference = tactics.gemm(tier, crate::submit::PROBE.0);
+    rig.lay_probe(reference)?;
+    let mut peak = Peak::<B>::new(device, reference)?;
     // The clock warmed by the warm-up's cube where one fits the bound at the
     // worst ratio measured; where none does, the curves are timed unwarmed,
     // each point admitted by its own estimate (one past the bound stops its
@@ -1708,6 +1952,7 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
         rig.admission.set(admission);
         rig.worst_held.set(true);
     }
+    peak.read()?;
     let rows = timed_rows(top);
     let largest = rig.device.max_buffer();
     // `(n, k, [(rows, ns a fire)])` of every tiled kernel's curve the
@@ -1735,6 +1980,7 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
         }
     }
     let mut curves = Vec::with_capacity(wanted.len());
+    let mut torn_points = 0usize;
     for (n, k) in shapes {
         // One kernel a shape's curve, all timed over one set of operands
         // (they read a plane's shape, not its kernel): laid once at the most
@@ -1771,11 +2017,8 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
                     }
                     _ => format!("{key}-row tile matmul"),
                 };
-                let stored = stated
-                    .kernel_curves
-                    .iter()
-                    .flatten()
-                    .find(|c| c.id() == (kind, key, n, k) && c.stop.is_none());
+                let curves = stated.kernel_curves.as_deref().unwrap_or_default();
+                let stored = curve_at(B::TARGET, tactic, n, k, curves).filter(|c| c.stop.is_none());
                 let kept = stored.map(|c| c.curve.clone()).unwrap_or_default();
                 Timed {
                     tactic,
@@ -1945,7 +2188,7 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
                 }
                 Ok(())
             };
-            // A point is the fastest of at least [`REPEATS`] samples, so one
+            // A point is the median of at least [`REPEATS`] samples, so one
             // noisy sample is never the point: a kernel some of whose
             // samples were dropped is timed in further rounds, as many again
             // at most.
@@ -1955,11 +2198,24 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
                     c.stop.is_none() && samples[t].len() < REPEATS
                 })
             };
-            let mut rounds = 0;
-            while rounds < REPEATS || (rounds < 2 * REPEATS && short(&timed, &samples)) {
-                round(&mut rig, &mut timed, &mut samples, m, &live, &mut *say)?;
-                rounds += 1;
+            // Laying a shape's planes and building its kernels leaves the
+            // device idle, and its clock falls: raised before the point, and
+            // the point timed again where it fell under it, or where another
+            // program's work tore its samples apart.
+            for left in (0..CLOCK_TRIES).rev() {
+                peak.raise()?;
+                samples.iter_mut().for_each(Vec::clear);
+                let mut rounds = 0;
+                while rounds < REPEATS || (rounds < 2 * REPEATS && short(&timed, &samples)) {
+                    round(&mut rig, &mut timed, &mut samples, m, &live, &mut *say)?;
+                    rounds += 1;
+                }
+                let apart = live.iter().any(|&t| torn(&samples[t]));
+                if peak.held(left == 0)? && (!apart || torn_points >= TORN) {
+                    break;
+                }
             }
+            torn_points += (live.iter()).filter(|&&t| torn(&samples[t])).count();
             for &t in &live {
                 if timed[t].stop.is_some() {
                     continue;
@@ -1979,7 +2235,7 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
                     timed[t].stop = Some((m, profile::curves::KernelCurve::UNTIMED));
                     continue;
                 }
-                let (ns, spread) = best_spread(&samples[t]);
+                let (ns, spread) = median_spread(&samples[t]);
                 tracing::info!(
                     kernel = timed[t].name.as_str(),
                     rows = m,
@@ -1998,9 +2254,9 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
                 timed[t].points.push((m, ns, spread));
             }
             // A point slower a flop than both its neighbours is timed again
-            // ([`REPEATS`] rounds more, its fastest kept): timing noise only
-            // ever slows a fire, so a dip is re-timed, never overridden; one
-            // still slow after it is the kernel's own, and stands.
+            // ([`REPEATS`] rounds more, their median kept where it is the
+            // faster): a dip is re-timed, never overridden; one still slow
+            // after it is the kernel's own, and stands.
             for &t in &live {
                 let Some(&[(m0, ns0, _), (m1, ns1, _), (m2, ns2, _)]) = timed[t]
                     .points
@@ -2016,12 +2272,16 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
                     continue;
                 }
                 let stop = timed[t].stop;
+                peak.raise()?;
                 let mut again: Vec<Vec<f64>> = vec![Vec::new(); timed.len()];
                 for _ in 0..REPEATS {
                     round(&mut rig, &mut timed, &mut again, m1, &[t], &mut *say)?;
                 }
                 timed[t].stop = stop;
-                let best = again[t].iter().copied().fold(ns1, f64::min);
+                let best = match again[t].is_empty() {
+                    true => ns1,
+                    false => median_spread(&again[t]).0.min(ns1),
+                };
                 tracing::info!(
                     kernel = timed[t].name.as_str(),
                     rows = m1,
@@ -2090,7 +2350,7 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
                 .map_err(fault("rates: a curve's kernel"))?;
             let by = crate::stored::by(B::TARGET, profile::rates::KERNEL_CURVES, [&kernel])?;
             tracing::info!(
-                "rates: curve {}/{} at {n}x{k} measured, stored under its key: {}",
+                "rates: curve {}/{} at {n}x{k} measured; its key: {}",
                 c.kind,
                 c.key,
                 by.said()
@@ -2121,7 +2381,141 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
             });
         }
     }
-    Ok(curves)
+    let slowed = (peak.clock.below)
+        .map(|ratio| format!("the device ran {ratio:.2}x slower than at its fastest"));
+    let shared = (torn_points >= TORN).then(|| {
+        format!("{torn_points} points' times lie far apart, as beside another program's work")
+    });
+    Ok((curves, slowed.or(shared)))
+}
+
+/// Whether a point's `samples` lie too far apart to tell its time.
+fn torn(samples: &[f64]) -> bool {
+    !samples.is_empty() && median_spread(samples).1 > FALLEN - 1.0
+}
+
+/// How many points still torn once timed again tell of another program's work
+/// on the device. Its reference kernel tells nothing of it: a few microseconds
+/// long, it runs between the other's fires.
+const TORN: usize = 3;
+
+/// How much slower than its fastest a device's reference kernel runs where its
+/// clock is taken as fallen: a card at work wanders by a fifth as it warms, and
+/// one gone idle runs several times slower.
+const FALLEN: f64 = 1.25;
+
+/// How long a fallen clock is given to rise, the device kept at work: a card's
+/// governor raises it under load alone.
+const RISE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `device` kept at its reference kernel for [`RISE`].
+fn wake<B: Serve>(
+    device: &B::Context,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
+) -> Result<()> {
+    let probe = crate::submit::Probe::<B>::new(device, tactic)?;
+    let started = crate::Instant::now();
+    while started.elapsed() < RISE {
+        probe.fire(device)?;
+    }
+    Ok(())
+}
+
+/// How often a point is timed for one the clock did not fall under, its samples
+/// together.
+const CLOCK_TRIES: usize = 3;
+
+/// The device's clock over a step, by its reference kernel's times: each held
+/// against the fastest yet. Two reads that agree say nothing of it, an idle
+/// device's clock agreeing with itself.
+#[derive(Clone, Copy, Debug)]
+struct Clock {
+    fastest_ns: f64,
+    /// The most the device ran slower than its fastest where something was
+    /// timed so and stands.
+    below: Option<f64>,
+}
+
+impl Clock {
+    const UNREAD: Clock = Clock {
+        fastest_ns: f64::INFINITY,
+        below: None,
+    };
+
+    /// How much slower than its fastest the device runs, its reference read at
+    /// `ns`. A read well under all before it says those were of a clock not up
+    /// yet, and what was timed on it with them.
+    fn read(&mut self, ns: f64) -> f64 {
+        let risen = self.fastest_ns / ns.max(f64::MIN_POSITIVE);
+        if risen.is_finite() && risen > FALLEN {
+            self.stands(risen);
+        }
+        self.fastest_ns = self.fastest_ns.min(ns);
+        ns / self.fastest_ns.max(f64::MIN_POSITIVE)
+    }
+
+    /// Something timed `ratio` slower than at the fastest is kept.
+    fn stands(&mut self, ratio: f64) {
+        self.below = Some(self.below.map_or(ratio, |below| below.max(ratio)));
+    }
+}
+
+/// The clock a step's points are timed at ([`Clock`]), read by its probe.
+struct Peak<'a, B: Serve> {
+    device: &'a B::Context,
+    probe: crate::submit::Probe<B>,
+    clock: Clock,
+    /// The clock did not rise in [`RISE`]: another program at work on the
+    /// device, or its heat. It is not waited for again.
+    stuck: bool,
+}
+
+impl<'a, B: Serve> Peak<'a, B> {
+    fn new(
+        device: &'a B::Context,
+        tactic: crate::kernels_slang::linear::gemm::Tactic,
+    ) -> Result<Self> {
+        Ok(Peak {
+            device,
+            probe: crate::submit::Probe::new(device, tactic)?,
+            clock: Clock::UNREAD,
+            stuck: false,
+        })
+    }
+
+    fn read(&mut self) -> Result<f64> {
+        let now = read_clock(self.device, &self.probe)?.fastest_ns;
+        Ok(self.clock.read(now))
+    }
+
+    /// The device kept at work until its clock is up, for [`RISE`] at most.
+    fn raise(&mut self) -> Result<()> {
+        let started = crate::Instant::now();
+        while !self.stuck {
+            let ratio = self.read()?;
+            if ratio <= FALLEN {
+                break;
+            }
+            if started.elapsed() >= RISE {
+                tracing::info!(ratio, "rates: the device's clock does not rise");
+                self.stuck = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether what was just timed was at the device's clock; kept as it is
+    /// where it was the `last` try, or no other would find the clock up.
+    fn held(&mut self, last: bool) -> Result<bool> {
+        let ratio = self.read()?;
+        if ratio > FALLEN && !last && !self.stuck {
+            return Ok(false);
+        }
+        if ratio > FALLEN {
+            self.clock.stands(ratio);
+        }
+        Ok(true)
+    }
 }
 
 /// `chip` with each dense kernel's curve at each of `shapes` to `top` rows
@@ -2154,7 +2548,7 @@ pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
     };
     // A curve stored under a stale key (a kernel's code or the method
     // changed) serves by its old figure, a fair estimate, until the export
-    // round or `pie tune` measures it: nothing is timed before ready that a
+    // round or `pie-tune` measures it: nothing is timed before ready that a
     // figure exists for. Only a curve no layer states at all is timed here.
     let stale_curves = stated
         .stale
@@ -2227,9 +2621,7 @@ pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
          key or short of {top} rows: {}",
         wanted.iter().map(name).collect::<Vec<_>>().join(", ")
     );
-    let reference = tactics.gemm(tier, crate::submit::PROBE.0);
-    let clock_before = clock_warmed::<B>(device, reference)?;
-    let curves = measure_shapes::<B, T>(
+    let (curves, unfit) = measure_shapes::<B, T>(
         device,
         tactics,
         tier,
@@ -2255,11 +2647,9 @@ pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
     }
     .over(stated.clone());
     let joined = fresh;
-    // Curves timed on a device whose clock sagged during them serve this load
-    // alone, never stored (a hot or unramped device's curves would steer
-    // every later load's picks).
-    let throttle = throttled(clock_before, clock_read::<B>(device, reference)?);
-    let saved_to = match throttle {
+    // Curves timed below the device's clock, or beside another program's
+    // work, would steer every later load's picks.
+    let saved_to = match &unfit {
         None => save
             .map(|save| engine::rates::save_rates(&save, &joined))
             .transpose()
@@ -2267,24 +2657,17 @@ pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
                 call: "rates at load",
                 why,
             })?,
-        Some(ratio) => {
-            tracing::warn!(
-                ratio,
-                "rates: the dense curves were timed with the device {ratio:.2}x slower at their end than \
-                 at their warmed start: served this load, not stored"
-            );
+        Some(why) => {
+            tracing::warn!("rates: the dense curves serve this load and are not stored: {why}");
             None
         }
     };
     let mut tuned = chip.tuned().clone();
     tuned.rates = measured;
     tuned.measured_this_load = true;
-    tuned.timed.push(match throttle {
+    tuned.timed.push(match unfit {
         None => format!("dense curves ({})", wanted.len()),
-        Some(ratio) => format!(
-            "dense curves ({}; device {ratio:.2}x slower at their end than at their start: not stored)",
-            wanted.len()
-        ),
+        Some(why) => format!("dense curves ({}; not stored: {why})", wanted.len()),
     });
     if saved_to.is_some() {
         tuned.saved_to = saved_to;
@@ -2292,7 +2675,7 @@ pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
     Ok(chip.with_tuned(tuned))
 }
 
-/// What `pie tune <backend> --rates` writes for `device`
+/// What `pie-tune <backend> --rates` writes for `device`
 /// (`engine::rates::Rated`): its user file `existing` (none where there is
 /// none yet) with its `[rates]` replaced by `measured` and `provenance` set,
 /// as a load saves what it measured (`engine::rates::saved_text`), and the
@@ -2390,16 +2773,17 @@ impl Wanted {
     }
 }
 
-/// The longest a step lengthens and warms its frames: past it, every point
-/// is timed by [`ROUNDS`] single frames, and a warm-up ends at its last
-/// rotation (a busy card's frames that never agree ran a first start's
-/// rates from 143 to 478 s).
+/// The longest a step lengthens and warms its frames: past it, each rate
+/// with no point yet takes one, timed by [`ROUNDS`] single frames, a curve
+/// with a point ends there, and a warm-up ends at its last rotation (a busy
+/// card's frames that never agree ran a first start's rates from 143 to
+/// 478 s).
 pub const STEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// The swing of like frames past which a step's device is taken as shared
-/// with other work: an unsettled phone clock swings to 1.75x (the Adreno
-/// 840's fire ran 182 to 318 ms), a card busy with another process's work
-/// to 68x. A step cut short on a device that swings less is a slow device's
+/// How much slower than a like frame before it one runs where a step's
+/// device is taken as shared with other work: an unsettled phone clock
+/// swings to 1.75x (the Adreno 840's fire ran 182 to 318 ms), a card busy
+/// with another process's work to 68x. A step cut short on a device that swings less is a slow device's
 /// own, and its rates are stored, its quick points with them.
 const CONTENDED_SWING: f64 = 2.0;
 
@@ -2420,8 +2804,10 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
     let want = Wanted::of(stated, &keys_at(max_submit));
     // The device's clock before the step: read again after it, the step's
     // rates are this load's alone where the after read is slower than the
-    // warmed before read.
+    // warmed before read, or shows that read's clock was not up. The device
+    // is woken before the budget starts.
     let reference = tactics.gemm(tier, crate::submit::PROBE.0);
+    wake::<B>(device, reference)?;
     let deadline = crate::Instant::now() + STEP_BUDGET;
     let clock_before = clock_warmed::<B>(device, reference)?;
     let mut rig = Rig::<B>::new(device, max_submit);
@@ -2459,6 +2845,10 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
     for w in engine::rates::GEMM_WIDTHS.into_iter().filter(|_| want.gemm) {
         let mut curve = Vec::new();
         for m in engine::rates::GEMM_ROWS {
+            // Past the budget a rate with a point has all it gets.
+            if rig.past_deadline() && !(gemm.is_empty() && curve.is_empty()) {
+                break;
+            }
             let rate = repeated(|| {
                 let rate = matmul(&mut rig, tactics.gemm(tier, m), timer, (m, w, w), launch);
                 rig.release();
@@ -2484,24 +2874,17 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
     // the matmul curve's peak (its kernel compute-bound there) and one
     // workgroup of the same kernel over the same depth.
     let resident = if want.resident {
-        let w = engine::rates::GEMM_WIDTH;
-        let curve = gemm
-            .iter()
-            .find(|(width, _)| *width == w)
-            .map(|(_, curve)| curve.clone())
-            .or_else(|| {
-                stated
-                    .gemm_tflops_by_rows
-                    .iter()
-                    .flatten()
-                    .find(|(width, _)| *width == w)
-                    .map(|(_, curve)| curve.iter().map(|&(m, t)| (m, t * 1e3)).collect())
-            })
+        // The widest curve measured or stated: under a bound a slow device's
+        // fires at `engine::rates::GEMM_WIDTH` may all lie past it.
+        let stated: Vec<(u32, Vec<(u32, f64)>)> = (stated.gemm_tflops_by_rows.iter().flatten())
+            .map(|(w, curve)| (*w, curve.iter().map(|&(m, t)| (m, t * 1e3)).collect()))
+            .collect();
+        let (w, curve) = (gemm.iter().chain(&stated))
+            .max_by_key(|(width, _)| *width)
+            .cloned()
             .ok_or_else(|| Fault::Device {
                 call: "rates",
-                why: format!(
-                    "no matmul curve at width {w} to measure the resident workgroups against"
-                ),
+                why: "no matmul curve to measure the resident workgroups against".to_owned(),
             })?;
         let measured = resident_workgroups(&mut rig, tactics, tier, timer, &curve, w, launch)?;
         rig.release();
@@ -2534,6 +2917,9 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
         Vec::new()
     };
     for keys in attn_keys {
+        if rig.past_deadline() && !attn.is_empty() {
+            break;
+        }
         let shape = engine::rates::ATTN_SHAPE.at(keys);
         let rate = repeated(|| {
             let rate = attention(
@@ -2601,9 +2987,11 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
     let longest = attn
         .last()
         .map_or(engine::rates::ATTN_KEYS[0], |&(keys, _)| keys);
+    // The other head widths' are said, never stored; under a bound their
+    // fires feed the margin a serving step is held at.
     for d in engine::rates::ATTN_DIMS
         .into_iter()
-        .filter(|&d| want.attn && d != 128)
+        .filter(|&d| want.attn && d != 128 && max_submit.is_some())
     {
         let shape = engine::rates::ATTN_SHAPE.at(longest).with_dim(d);
         let rate = repeated(|| {
@@ -2652,6 +3040,9 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
         for rows in PREFIX_ROWS {
             let mut curve: Vec<(u32, f64)> = Vec::new();
             for keys in engine::rates::ATTN_KEYS.into_iter().filter(|&k| k > rows) {
+                if rig.past_deadline() && !(prefixed.is_empty() && curve.is_empty()) {
+                    break;
+                }
                 let shape = engine::rates::AttnShape {
                     rows,
                     keys,
@@ -2873,10 +3264,7 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
     ] {
         if rates.states(key) {
             let by = crate::stored::by(B::TARGET, key, fired)?;
-            tracing::info!(
-                "rates: measured `{key}`, stored under its key: {}",
-                by.said()
-            );
+            tracing::info!("rates: measured `{key}`; its key: {}", by.said());
             keyed.push((key.to_string(), by));
         }
     }
@@ -2890,7 +3278,7 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
         });
     }
     let overdue = rig.overdue.take();
-    let swing = rig.swing.get().max(rig.drift.get());
+    let swing = rig.slowed.get();
     let mut contended = rig.contended.take().filter(|_| swing >= CONTENDED_SWING);
     if !overdue.is_empty() {
         let points = overdue.join("; ");
@@ -2918,7 +3306,11 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
         unsettled: rig.unsettled.get(),
         throttled: {
             drop(rig);
-            throttled(clock_before, clock_read::<B>(device, reference)?)
+            let after = clock_read::<B>(device, reference)?;
+            let mut clock = Clock::UNREAD;
+            clock.read(clock_before.fastest_ns);
+            clock.read(after.fastest_ns);
+            throttled(clock_before, after).or(clock.below)
         },
     })
 }
@@ -2965,7 +3357,7 @@ fn elementwise<B: Serve>(rig: &mut Rig<'_, B>, timer: Timer<'_, B>, launch: f64)
             crate::kernels_slang::ssm::RowSpan::whole(x),
         )
         .map_err(fault("rates: rmsnorm"))?;
-        crate::kernels_slang::linear::glu::swiglu(sink, packed, width, y)
+        crate::kernels_slang::linear::glu::swiglu(sink, packed.into(), width, y.into())
             .map_err(fault("rates: swiglu"))
     })?;
     engine::rates::rate_from(
@@ -3200,6 +3592,9 @@ fn warm_at<B: Serve>(
             slowest.set(per_fire());
             let this = took as f64 / f64::from(count.max(1));
             slowest_raw.set(Some(slowest_raw.get().map_or(this, |s: f64| s.max(this))));
+            if let Some(fast) = fastest_raw.get() {
+                rig.slowed.set(rig.slowed.get().max(this / fast.max(1.0)));
+            }
             fastest_raw.set(Some(fastest_raw.get().map_or(this, |f: f64| f.min(this))));
             if let (Some(fast), Some(slow)) = (fastest_raw.get(), slowest_raw.get()) {
                 rig.swing.set(rig.swing.get().max(slow / fast.max(1.0)));
@@ -3284,7 +3679,11 @@ fn matmul_on<B: Serve>(
 ) -> Result<std::result::Result<f64, String>> {
     let (m, n, k) = (act.rows, ys[0].width, act.width);
     let next = std::cell::Cell::new(0usize);
-    rig.step(format!("matmul {m}x{n}x{k}"), Work::matmul(m, n, k));
+    rig.step_by(
+        format!("matmul {m}x{n}x{k}"),
+        Work::matmul(m, n, k),
+        Some(tactic),
+    );
     let fire = |sink: &crate::kernels_slang::Ctx<'_>| {
         let at = next.get();
         next.set(at + 1);
@@ -3355,6 +3754,14 @@ fn resident_workgroups<B: Serve, T: Tactics + ?Sized>(
                 groups(m, n)?
             )));
         }
+    }
+    // Filled: the halving can end at rows that fill part of one workgroup,
+    // which takes a whole one's time.
+    while m < peak_rows && groups(m + 1, n)? == 1 {
+        m += 1;
+    }
+    while n < w && groups(m, n + 1)? == 1 {
+        n += 1;
     }
     // The one workgroup's fire over the peak's depth, or over half of it
     // again where a busy device's ratio of frames to their estimates puts
@@ -3441,12 +3848,14 @@ fn attention<B: Serve, T: Tactics + ?Sized>(
     // The rows' own positions, all of request 0, no row masked: the last
     // `rows` of the `keys`, each attending every key held before it and
     // its own rows up to itself (a square shape attends itself).
-    let positions: Vec<u32> = (s.keys.saturating_sub(s.rows)..s.keys).collect();
+    let positions: Vec<i32> = (s.keys.saturating_sub(s.rows)..s.keys)
+        .map(|key| key as i32)
+        .collect();
+    let words = crate::mask::row_table(&positions, &vec![0; positions.len()], None);
+    let words: Vec<u32> = words.into_iter().map(|word| word as u32).collect();
     let tables = crate::kernels_slang::attn::sdpa::Tables {
-        positions: rig.words(&positions, s.rows, 1, Dtype::I32)?,
-        request_of_token: rig.zeros(s.rows, 1, Dtype::I32)?,
+        row_table: rig.words(&words, s.rows, ROW_WORDS, Dtype::U32)?,
         mask: rig.zeros(1, 4, Dtype::U8)?,
-        mask_words: rig.words(&crate::mask::none(s.rows as usize), s.rows, 2, Dtype::U32)?,
         row0: 0,
         table0: 0,
         rows: s.rows,
@@ -3565,6 +3974,7 @@ fn scan<B: Serve>(
             csr,
             weight,
             None,
+            None,
             conv_state,
             s.conv_width,
             1,
@@ -3676,23 +4086,23 @@ fn copy_and_launch<B: Serve>(
     let queued = rig.queue.replace(false);
     let tiny_work = Work::matmul(LAUNCH, LAUNCH, LAUNCH);
     rig.step(format!("launch: one {LAUNCH}^3 matmul"), tiny_work);
-    rig.frame(timer, 1, &tiny, &nothing)?;
-    let single = median(
-        (0..ROUNDS)
-            .map(|_| rig.frame(timer, 1, &tiny, &nothing).map(|(_, w)| w))
-            .collect::<Result<Vec<u64>>>()?,
+    let single = undisturbed(
+        &(0..=ROUNDS)
+            .map(|_| rig.frame(timer, 1, &tiny, &nothing))
+            .collect::<Result<Vec<_>>>()?,
     );
     // The launch: a chain of `n` dependent tiny matmuls in one frame (each
     // reads the one before's output) against one matmul of `n` times the
     // rows, at each chain length of the lattice.
     // Each chain the device's bound admits (a chain is one submission): a
-    // chain past it is skipped by name, the shorter ones read; none at all
-    // refuses by name.
+    // chain past it is skipped by name, the shorter ones read; the shortest
+    // is cut until it fits.
     let mut gaps = Vec::with_capacity(engine::rates::LAUNCH_CHAINS.len());
-    for n in engine::rates::LAUNCH_CHAINS {
+    gaps.push(shortest_launch(rig, tactic, timer, (act, w, y))?);
+    for n in engine::rates::LAUNCH_CHAINS.into_iter().skip(1) {
         match launch_gap(rig, tactic, timer, (act, w, y), n) {
             Ok(gap) => gaps.push((n, gap)),
-            Err(why) if rig.past_bound.borrow_mut().take().is_some() && !gaps.is_empty() => {
+            Err(why) if rig.past_bound.borrow_mut().take().is_some() => {
                 say(&format!(
                     "[rates]: launch chain of {n} past the bound, skipped ({why})"
                 ));
@@ -3711,6 +4121,25 @@ fn copy_and_launch<B: Serve>(
     let launch = gaps.last().map_or(0.0, |&(_, ns)| ns).round() as u64;
     rig.queue.set(queued);
     copy_after(rig, timer, &tiny, single, launch).map(|bytes| (bytes, launch))
+}
+
+/// [`launch_gap`] of the shortest chain and its length, halved to
+/// [`LEAST_CHAIN`] while a chain is past the device's bound on one submission.
+fn shortest_launch<B: Serve>(
+    rig: &mut Rig<'_, B>,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
+    timer: Timer<'_, B>,
+    tensors: (Tensor, Tensor, Tensor),
+) -> Result<(u32, f64)> {
+    let mut chain = engine::rates::LAUNCH_CHAINS[0];
+    loop {
+        match launch_gap(rig, tactic, timer, tensors, chain) {
+            Err(_) if chain / 2 >= LEAST_CHAIN && rig.past_bound.borrow_mut().take().is_some() => {
+                chain /= 2;
+            }
+            gap => return Ok((chain, gap?)),
+        }
+    }
 }
 
 /// A dispatch's launch, ns: a chain of `n` dependent [`LAUNCH`]-cubed
@@ -3758,11 +4187,10 @@ fn launch_gap<B: Serve>(
         .map_err(fault("rates: matmul"))
     };
     let wall = |count: u32, fire: &dyn Fn(&crate::kernels_slang::Ctx<'_>) -> Result<()>| {
-        rig.frame(timer, count, fire, &nothing)?;
-        Ok::<u64, Fault>(median(
-            (0..ROUNDS)
-                .map(|_| rig.frame(timer, count, fire, &nothing).map(|(_, w)| w))
-                .collect::<Result<Vec<u64>>>()?,
+        Ok::<u64, Fault>(undisturbed(
+            &(0..=ROUNDS)
+                .map(|_| rig.frame(timer, count, fire, &nothing))
+                .collect::<Result<Vec<_>>>()?,
         ))
     };
     rig.step(
@@ -3790,9 +4218,9 @@ fn copy_after<B: Serve>(
     let nothing = |_: &mut B::Frame| Ok(());
     let tiny_work = Work::matmul(LAUNCH, LAUNCH, LAUNCH);
     let device = rig.device;
-    let copy = COPY_BYTES.min(device.max_buffer()) & !3;
-    let from = B::Buffer::zeroed(device, copy, crate::books::owners::TUNING)?;
-    let into = B::Buffer::zeroed(device, copy, crate::books::owners::TUNING)?;
+    let whole = COPY_BYTES.min(device.max_buffer()) & !3;
+    let from = B::Buffer::zeroed(device, whole, crate::books::owners::TUNING)?;
+    let into = B::Buffer::zeroed(device, whole, crate::books::owners::TUNING)?;
     // The copy rides after the narrowest matmul, whose time is taken off;
     // by the adapter where it timed every round, else the host.
     let timed = |then: &dyn Fn(&mut B::Frame) -> Result<()>| -> Result<(u64, bool)> {
@@ -3810,14 +4238,40 @@ fn copy_after<B: Serve>(
     };
     // A memory-bound op: its own frames warm the device until their rate
     // stops moving (`engine::rates::warm_up`'s rule) before it is timed.
-    rig.step(
-        format!("copy: {} MiB after one {LAUNCH}^3 matmul", copy >> 20),
-        Work {
-            kind: Kind::Memory,
-            flops: tiny_work.flops,
-            bytes: tiny_work.bytes + 2.0 * copy as f64,
-        },
-    );
+    let step = |copy: u64| {
+        rig.step(
+            format!("copy: {} KiB after one {LAUNCH}^3 matmul", copy >> 10),
+            Work {
+                kind: Kind::Memory,
+                flops: tiny_work.flops,
+                bytes: tiny_work.bytes + 2.0 * copy as f64,
+            },
+        );
+    };
+    // The first copy is estimated from the probe, on a clock that may have
+    // idled since: one past the bound is halved until it fits, then doubled
+    // as far as what it took says fits.
+    let mut copy = whole;
+    step(copy);
+    while let Err(why) = rig.fitting(1) {
+        if copy <= COPY_LEAST {
+            return Err(why);
+        }
+        rig.past_bound.borrow_mut().take();
+        copy = (copy / 2) & !3;
+        step(copy);
+    }
+    while copy < whole {
+        rig.frame(timer, 1, tiny, &|f| f.copy(&from, 0, &into, 0, copy))?;
+        let twice = (copy * 2).min(whole);
+        step(twice);
+        if rig.fitting(1).is_err() {
+            rig.past_bound.borrow_mut().take();
+            step(copy);
+            break;
+        }
+        copy = twice;
+    }
     warm_up_by(rig, || {
         let (span, wall) = rig.frame(timer, 1, tiny, &|f| f.copy(&from, 0, &into, 0, copy))?;
         Ok::<f64, Fault>(1.0 / (span.unwrap_or(wall) as f64).max(1.0))
@@ -3969,6 +4423,25 @@ impl BoundTimes {
     }
 }
 
+/// The estimate, ns, of the fire that `why` refused as past the device's
+/// bound on one submission: grown from the fires that ran, the probe's at
+/// least, so a rate read off it holds a serving step to the bound as that
+/// refusal did. Any other failure stays one.
+fn refused_ns<B: Serve>(rig: &Rig<'_, B>, why: Fault) -> Result<f64> {
+    match (rig.past_bound.borrow_mut().take(), rig.per_fire_now()) {
+        (Some(step), Some(ns)) if ns > 0.0 => {
+            tracing::warn!(
+                %step,
+                %why,
+                "submit bound: a fire past it is not timed; the bound reads the estimate that \
+                 refused it"
+            );
+            Ok(ns)
+        }
+        _ => Err(why),
+    }
+}
+
 /// Times what a stated submit bound's estimate reads where a load skips
 /// measuring and no layer states the roofline ([`ForBound`]): a short
 /// launch chain, a one-row matmul over the model's widest layer plane (the
@@ -3979,6 +4452,8 @@ impl BoundTimes {
 /// fire admitted under `max_submit` by its estimate, grown from the probe
 /// as a rates step's are. Each time holds its launch, and the bound's
 /// estimate counts a launch beside it again: the estimate only lengthens.
+/// What no fire within the bound times is read at the estimate that refused
+/// it ([`refused_ns`]): no load is refused for a timing.
 pub fn for_bound<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
     tactics: &T,
@@ -3995,23 +4470,20 @@ pub fn for_bound<B: Serve, T: Tactics + ?Sized>(
         let w = rig.zeros(LAUNCH, LAUNCH, Dtype::Bf16)?;
         let y = rig.zeros(LAUNCH, LAUNCH, Dtype::Bf16)?;
         let queued = rig.queue.replace(false);
-        let launch = launch_gap(
-            &mut rig,
-            tactics.gemm(tier, LAUNCH),
-            timer,
-            (act, w, y),
-            engine::rates::LAUNCH_CHAINS[0],
-        );
+        let launch = shortest_launch(&mut rig, tactics.gemm(tier, LAUNCH), timer, (act, w, y));
         rig.queue.set(queued);
         rig.release();
-        launch?.max(0.0)
+        launch
+            .map(|(_, gap)| gap.max(0.0))
+            .or_else(|why| refused_ns(&rig, why))?
     };
     let (n, k) = at.plane;
     // A one-row matmul reads its plane once: two bytes an element, two
     // flops an element, so its bytes a ns are its flops a ns.
     let narrow = matmul(&mut rig, at.narrow, timer, (1, n, k), 0.0);
     rig.release();
-    let read_bytes_per_ns = narrow?;
+    let read_bytes_per_ns =
+        narrow.or_else(|why| refused_ns(&rig, why).map(|ns| gemm_flops(1, n, k) / ns))?;
     // The bound's estimate takes each dispatch's longer of its reads at the
     // bandwidth (the one-row read above, cold) and its flops at the rates
     // below: those need no cold read, so each rotates through two sets, not
@@ -4021,7 +4493,7 @@ pub fn for_bound<B: Serve, T: Tactics + ?Sized>(
     let matmul_flops_per_ns = if at.rows > 1 {
         let wide = matmul(&mut rig, at.wide, timer, (at.rows, n, k), 0.0);
         rig.release();
-        wide?
+        wide.or_else(|why| refused_ns(&rig, why).map(|ns| gemm_flops(at.rows, n, k) / ns))?
     } else {
         read_bytes_per_ns
     };
@@ -4035,14 +4507,18 @@ pub fn for_bound<B: Serve, T: Tactics + ?Sized>(
             };
             let rate = attention(&mut rig, tactics, tier, timer, shape, 0.0, Kind::Prefixed);
             rig.release();
-            Some(rate?)
+            Some(rate.or_else(|why| refused_ns(&rig, why).map(|ns| attn_flops(shape) / ns))?)
         }
         None => None,
     };
     let scan_elements_per_ns = if at.recurrent {
         let rate = scan_within(&mut rig, tactics, timer, 0.0, &mut |_| {});
         rig.release();
-        Some(rate?)
+        let one = engine::rates::ScanShape {
+            tokens: 1,
+            ..SCAN_SHAPE
+        };
+        Some(rate.or_else(|why| refused_ns(&rig, why).map(|ns| scan_elements(one) / ns))?)
     } else {
         None
     };
@@ -4080,14 +4556,14 @@ const RESIDENT_DEPTH_LEAST: u32 = 256;
 /// depth ([`resident_workgroups`], the rates step's own reading), each by
 /// single fires ([`ROUNDS`] of them, the median), every fire admitted under
 /// `max_submit` where the platform states one. Milliseconds; stored
-/// nowhere. The workgroups, and the ms it took.
+/// nowhere. The workgroups, that matmul's flops a ns, and the ms it took.
 pub fn resident_for_skip<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
     tactics: &T,
     tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     max_submit: Option<std::time::Duration>,
-) -> Result<(f64, u128)> {
+) -> Result<(f64, f64, u128)> {
     let started = crate::Instant::now();
     let mut rig = Rig::<B>::new(device, max_submit);
     rig.quick = true;
@@ -4100,16 +4576,10 @@ pub fn resident_for_skip<B: Serve, T: Tactics + ?Sized>(
         let w = rig.zeros(LAUNCH, LAUNCH, Dtype::Bf16)?;
         let y = rig.zeros(LAUNCH, LAUNCH, Dtype::Bf16)?;
         let queued = rig.queue.replace(false);
-        let launch = launch_gap(
-            &mut rig,
-            tactics.gemm(tier, LAUNCH),
-            timer,
-            (act, w, y),
-            engine::rates::LAUNCH_CHAINS[0],
-        );
+        let launch = shortest_launch(&mut rig, tactics.gemm(tier, LAUNCH), timer, (act, w, y));
         rig.queue.set(queued);
         rig.release();
-        launch?.max(0.0)
+        launch?.1.max(0.0)
     };
     let w = RESIDENT_SHAPE;
     let peak = matmul(
@@ -4120,10 +4590,11 @@ pub fn resident_for_skip<B: Serve, T: Tactics + ?Sized>(
         launch,
     );
     rig.release();
-    let curve = [(RESIDENT_ROWS, peak?)];
+    let peak = peak?;
+    let curve = [(RESIDENT_ROWS, peak)];
     let resident = resident_workgroups(&mut rig, tactics, tier, timer, &curve, w, launch);
     rig.release();
-    Ok((resident?, started.elapsed().as_millis()))
+    Ok((resident?, peak, started.elapsed().as_millis()))
 }
 
 /// The device's clock read off its reference kernel ([`crate::submit::Probe`],
@@ -4150,6 +4621,20 @@ fn read_clock<B: Serve>(device: &B::Context, probe: &crate::submit::Probe<B>) ->
         fastest_ns: fastest,
         spread: (slowest - fastest) / fastest.max(f64::MIN_POSITIVE),
     })
+}
+
+/// Whether `device` runs free of other work: two reads of its reference
+/// kernel under `tactic`, each fire of both within half of the fastest.
+pub fn quiet<B: Serve>(
+    device: &B::Context,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
+) -> bool {
+    let read = || clock_read::<B>(device, tactic).ok();
+    let (Some(a), Some(b)) = (read(), read()) else {
+        return false;
+    };
+    let slowest = |r: ClockRead| r.fastest_ns * (1.0 + r.spread);
+    slowest(a).max(slowest(b)) <= 1.5 * a.fastest_ns.min(b.fastest_ns)
 }
 
 /// `device`'s clock as a phase starts ([`warmed`]): its reference kernel
@@ -4255,17 +4740,110 @@ mod admission_tests {
         // Nothing estimates a fire under a bound: none.
         assert_eq!(rotation_fires(Some(BOUND), None, 1.4, 8), 0);
     }
+
+    /// A slow kernel's wide fire is estimated from its own narrow one, not
+    /// from a fast kernel's nearer it; one not fired yet from the slowest.
+    #[test]
+    fn a_kernel_is_estimated_from_its_own_fires() {
+        let kernel = |vector| {
+            Some(crate::kernels_slang::linear::gemm::Tactic {
+                tier: crate::kernels_slang::Tier::Subgroup,
+                vector,
+                wide: false,
+            })
+        };
+        let fired = |cols, ns, by| Fired {
+            work: Work::matmul(4096, cols, 1024),
+            ns,
+            by,
+        };
+        let measured = [fired(9536, 8.0, kernel(1)), fired(19008, 7.0, kernel(4))];
+        let of = |by| grown(&measured, None, Work::matmul(4096, 38016, 1024), by).expect("grown");
+        assert!(of(kernel(1)) > 30.0);
+        assert!(of(kernel(4)) < 15.0);
+        assert_eq!(of(kernel(8)), of(kernel(1)));
+    }
+}
+
+#[cfg(test)]
+mod curve_tests {
+    use super::*;
+    use crate::kernels_slang::{Target, Tier, linear::gemm::Tactic};
+
+    /// A curve stored of one tile prices that tile alone: another of as many
+    /// rows, which a build or a device takes in its place, is timed itself.
+    #[test]
+    fn a_curve_prices_the_kernel_it_was_measured_on() {
+        let tile = |tier| Tactic {
+            tier,
+            vector: 0,
+            wide: false,
+        };
+        let (halves, bf16) = (tile(Tier::Coopmat), tile(Tier::Bf16Matrix));
+        let (n, k) = (3072, 3072);
+        let of = |tactic| curve_key(Target::Spirv, tactic, n, k);
+        assert_eq!(of(halves), of(bf16), "one row tile");
+        let fired = crate::kernels_slang::linear::gemm::entry(Target::Spirv, halves, n, k)
+            .and_then(crate::naming::Kernel::of)
+            .expect("the tile of halves");
+        let (kind, key) = of(halves);
+        let stored = Rates {
+            kernel_curves: Some(vec![profile::curves::KernelCurve {
+                kind,
+                key,
+                n,
+                k,
+                curve: vec![(1, 1.0), (4096, 30.0)],
+                stop: None,
+                spread: Vec::new(),
+                by: profile::rates::MeasuredBy {
+                    method: CURVE_METHOD,
+                    kernels: vec![(fired.key.to_owned(), 0)],
+                },
+            }]),
+            ..Rates::default()
+        };
+        let lacks = |tactic| lacking(Target::Spirv, &[tactic], &stored, &[(n, k)], 4096);
+        assert_eq!(lacks(halves), []);
+        assert_eq!(lacks(bf16), [(bf16, n, k)]);
+    }
 }
 
 #[cfg(test)]
 mod clock_tests {
     use super::*;
 
+    /// A host held up through every timed frame leaves the read alone.
+    #[test]
+    fn a_host_held_up_slows_no_rate() {
+        let calm = [(Some(100), 110), (Some(101), 112), (Some(100), 111)];
+        let held = [190, 300, 320, 410, 260].map(|host| (Some(100), host));
+        let reads: Vec<_> = calm.into_iter().chain(held).collect();
+        assert_eq!(undisturbed(&reads), 110);
+        let by_host: Vec<_> = reads.iter().map(|&(_, host)| (None, host)).collect();
+        assert_eq!(undisturbed(&by_host), 300, "no device time: the median");
+    }
+
     fn read(fastest_ns: f64, spread: f64) -> ClockRead {
         ClockRead { fastest_ns, spread }
     }
 
     /// A clock that sags during the phase, after the warmed read: refused.
+    #[test]
+    fn a_point_timed_before_the_clock_was_up_is_told() {
+        let read = |times: &[f64]| {
+            let mut clock = Clock::UNREAD;
+            let ratios: Vec<f64> = times.iter().map(|&ns| clock.read(ns)).collect();
+            (ratios, clock.below)
+        };
+        // (a card at work: its clock wanders, and nothing is held against it)
+        assert_eq!(read(&[21e3, 20e3, 24e3, 20e3]).1, None);
+        // An idle clock agrees with itself, and is known for one as it rises.
+        let (ratios, below) = read(&[240e3, 240e3, 20e3, 60e3]);
+        assert_eq!((ratios[1], ratios[3]), (1.0, 3.0));
+        assert_eq!(below, Some(12.0));
+    }
+
     #[test]
     fn a_clock_sagging_during_the_phase_is_refused() {
         let mut reads = [100.0, 100.5].into_iter();

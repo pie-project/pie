@@ -20,7 +20,11 @@ impl Shell {
 
     #[must_use]
     pub fn classes(&self) -> poem_ir::LaneClasses {
-        poem_exec::feeds::lane_classes(&self.trace, &self.compiled, &self.exports.outputs)
+        let (trace, compiled) = (&self.trace, &self.compiled);
+        let mut classes = poem_exec::feeds::lane_classes(trace, compiled, &self.exports.outputs);
+        let listed = self.paging().window.is_none();
+        poem_exec::feeds::pageless(&mut classes, trace, compiled, listed);
+        classes
     }
 
     /// The regions whose attention stages at a prefill's width, and the
@@ -36,6 +40,7 @@ impl Shell {
                 0
             },
             always: &self.host_comm_regions,
+            voxels: &self.voxel_regions,
         }
     }
 
@@ -83,7 +88,7 @@ impl Shell {
 
     /// Deterministic 32-byte BLAKE3 consensus digest of this shard's active
     /// kernel catalog (`symbol`, `form`, `priority`, `impl_hash` including
-    /// embedded and `$PIE_HOME/kernels/` overlay sources).
+    /// embedded and `<kernels_dir>/` overlay sources).
     #[must_use]
     pub fn catalog_digest(&self) -> [u8; 32] {
         poem_compiler::kernels::catalog_consensus_digest(crate::KERNEL_TARGET, &self.specs)
@@ -98,7 +103,7 @@ impl Shell {
     /// What the runtime's host cover depends on in this load
     /// (`engine::Engine::cover_fingerprint`): the device and its kernel
     /// libraries' code ([`crate::stored::Keys`]; the device a part of its
-    /// own, as `pie tune export` finds a device's covers by), the guest emitter's
+    /// own, as `pie-tune export` finds a device's covers by), the guest emitter's
     /// version, the decode products' kernels as picked (their routes' table),
     /// and the active post-`CoverSelect` kernel plan digest (`plan`). Not the
     /// lanes and tokens a fire spans: the cover is timed over a lone lane's
@@ -130,6 +135,16 @@ impl Shell {
     #[must_use]
     pub fn paging(&self) -> Paging {
         self.pools.paging()
+    }
+
+    /// [`engine::Completion::ask_device`]: a landing with nothing before it,
+    /// on the stream the steps are told from.
+    pub fn ask_device(&self, told: engine::DeviceAnswer) -> crate::error::Result<()> {
+        let ordinal = self.device.ordinal();
+        self.device.host_fn(Box::new(move || {
+            let lost = crate::device::health::lost(ordinal, "the empty step's landing");
+            told(lost.map(|why| why.to_string()));
+        }))
     }
 
     #[must_use]
@@ -404,26 +419,34 @@ impl Shell {
             let reads = tier.and_then(crate::experts::Tier::first_reads);
             self.pools.file_weights(reads);
         }
-        match self.pools.preseat_plan() {
+        let lies = match self.pools.preseat_plan() {
             Some(plan) => {
                 let chunks = self.pools.weight_chunks(&plan);
                 self.pools.keep_clear(chunks);
                 self.pools.preseat_weights(self.device.stream(), &plan)?;
+                "held in pool slots, copied there before the first fire"
             }
             None if filed || copied => {
-                // A load told its weights are held (`copied`: its held copy)
-                // whose pool cannot seat them serves them streamed: said.
-                if copied {
-                    let (have, need) = self.pools.preseat_chunks();
-                    tracing::info!(
-                        "{}: told held, but the pool's fitted chunks hold {have} of {need} \
-                         weight chunks: serving from a pinned host copy over the host link",
-                        self.device.name()
-                    );
+                // A load told its weights are held whose pool cannot seat
+                // them serves them streamed: said.
+                let (have, need, fire) = self.pools.preseat_chunks();
+                tracing::info!(
+                    "{}: told held, but the weights take {need} chunks and the widest fire's \
+                     rows {fire}, and the fit left the pool {have} for both: serving from a \
+                     host copy over the host link",
+                    self.device.name()
+                );
+                let pinned = self.pools.pin_weight_hosts()?;
+                self.pools.refuse_unreached()?;
+                match pinned {
+                    true => "too many for the pool, read from a pinned copy where they miss it",
+                    false => "too many for the pool, read here where they miss it",
                 }
-                self.pools.pin_weight_hosts()?;
             }
-            None => {}
+            None => "",
+        };
+        if filed && let Some(tier) = self.weights.experts() {
+            tier.say_mapped(lies);
         }
         self.device.synchronize()?;
         self.pools.release_file_pages();

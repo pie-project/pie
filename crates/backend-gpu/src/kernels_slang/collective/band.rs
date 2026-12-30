@@ -130,12 +130,18 @@ impl Plan {
             "publish",
             self.n,
             x.arg(),
-            ArgValue::BufferMut(self.comm.band),
+            ArgValue::BufferMut(self.comm.band, None),
         )
     }
 
     fn fold(&self, ctx: &Ctx<'_>, arm: &'static str, n: u32, out: Tensor) -> Result<(), Error> {
-        self.launch(ctx, arm, n, ArgValue::Buffer(self.comm.band), out.arg_mut())
+        self.launch(
+            ctx,
+            arm,
+            n,
+            ArgValue::Buffer(self.comm.band, None),
+            out.arg_mut(),
+        )
     }
 
     fn launch(

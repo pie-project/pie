@@ -11,7 +11,7 @@ fn traced(rows: &str) -> anyhow::Result<poem::Trace> {
         r#"
 def forward(s, inputs):
     tgrid = inputs.token_grid([1, 4, 4])
-    x = inputs.input("pixels", dtype.f32, "voxel", 3, rows = {rows})
+    x = inputs.input("pixels", "voxel", 3, dtype.f32, rows = {rows})
     output("y", s.proj(x))
 
 def model():
@@ -33,7 +33,8 @@ fn a_voxel_input_s_most_is_one_bound() {
             .and_then(|i| i.rows)
     };
     assert_eq!(rows("most(64)"), Some(RowCount::Most(64)));
-    assert_eq!(rows("unbounded()"), Some(RowCount::Unbounded));
+    // (one stating none has none)
+    assert_eq!(rows("None"), Some(RowCount::Unbounded));
     let refused = format!(
         "{:#}",
         traced("most(64, optional = True)").expect_err("`most` takes no `optional`")

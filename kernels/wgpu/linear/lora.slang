@@ -15,15 +15,19 @@
 // slot; the baseline folds through workgroup memory and lands column pairs
 // as words, so its host refuses an odd output width.
 
-#define PIE_MAX_RANK 128
+#define PIE_MAX_RANK 256
 
 struct Params {
     int in_width;
     int out_width;
     int rank;
     float scaling;
+    // The first element of the window's rows in each plane, bound whole.
+    uint x0;
+    uint routes0;
+    uint y0;
 };
-PIE_PARAMS(5, Params, params);
+PIE_PARAMS_FIRED(5, Params, params);
 
 groupshared float waist[PIE_MAX_RANK];
 
@@ -38,7 +42,7 @@ PIE_SLOTS_RW(4, y);
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint row = group.y;
-    int adapter = routes[row];
+    int adapter = routes[PIE_FIRE(routes0) + row];
     if (adapter < 0) {
         return;
     }
@@ -47,8 +51,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint r = min(uint(params.rank), uint(PIE_MAX_RANK));
     uint down = uint(adapter) * r * in_width;
     uint up = uint(adapter) * out_width * r;
-    uint a = row * in_width;
-    uint out = row * out_width;
+    uint a = PIE_FIRE(x0) + row * in_width;
+    uint out = PIE_FIRE(y0) + row * out_width;
 
     uint lane = WaveGetLaneIndex();
     uint width = WaveGetLaneCount();
@@ -91,7 +95,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint row = group.y;
     uint lid = local.x;
     if (lid == 0u) {
-        route = routes[row];
+        route = routes[PIE_FIRE(routes0) + row];
     }
     GroupMemoryBarrierWithGroupSync();
     int adapter = workgroupUniformLoad(route);
@@ -103,8 +107,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint r = min(uint(max(params.rank, 0)), uint(PIE_MAX_RANK));
     uint down = uint(adapter) * r * in_width;
     uint up = uint(adapter) * out_width * r;
-    uint a = row * in_width;
-    uint out = row * out_width;
+    uint a = PIE_FIRE(x0) + row * in_width;
+    uint out = PIE_FIRE(y0) + row * out_width;
 
     for (uint i = 0u; i < r; i++) {
         uint wrow = down + i * in_width;

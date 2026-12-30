@@ -12,7 +12,8 @@ pub fn gdn_gates(
     gates: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gdn_gates";
-    dtype_dispatch!(OP, ba.dtype, { Bf16 => () });
+    let elem = conv1d::element(OP, ba.dtype)?;
+    debug_assert_eq!(dt_bias.dtype, ba.dtype, "`{OP}` reads one element");
     debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` lands an f32 decay row");
     if ba.width == 0 || !ba.width.is_multiple_of(2) {
@@ -34,7 +35,7 @@ pub fn gdn_gates(
         OP,
         Fire::at(kernel(
             GDN_PREP,
-            "::pie::ssm::gdn_prep_ba_gates<::pie::bf16>",
+            &format!("::pie::ssm::gdn_prep_ba_gates<{elem}>"),
         ))
         .apply(Launch::grid(
             [rows, v_heads.div_ceil(BLOCK), 1],
@@ -123,6 +124,7 @@ impl Delta {
         gates: Tensor,
         planes: StagePlanes,
     ) -> Result<DeltaStaged, Error> {
+        let elem = conv1d::element(op, qkv.dtype)?;
         let key = self.elems(self.k_heads, self.k_dim);
         let val = self.elems(self.v_heads, self.v_dim);
         let decay = self.elems(self.v_heads, 1);
@@ -145,7 +147,7 @@ impl Delta {
             op,
             Fire::at(kernel(
                 GDN_PREP,
-                "::pie::ssm::gdn_prep_qk_norm<::pie::bf16, 128>",
+                &format!("::pie::ssm::gdn_prep_qk_norm<{elem}, 128>"),
             ))
             .apply(Launch::grid([self.n, self.k_heads, 1], [PREP_BLOCK, 1, 1])),
             &[
@@ -163,7 +165,7 @@ impl Delta {
             op,
             Fire::at(kernel(
                 GDN_PREP,
-                "::pie::ssm::gdn_prep_v_gates<::pie::bf16, 128>",
+                &format!("::pie::ssm::gdn_prep_v_gates<{elem}, 128>"),
             ))
             .apply(Launch::grid([self.n, self.v_heads, 1], [PREP_BLOCK, 1, 1])),
             &[

@@ -119,7 +119,7 @@ impl Model {
         .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let callable = !req.callable_tools().is_empty();
-        let bytes = |token| inferlet::model::token_bytes(&[token]).concat();
+        let bytes = inferlet::tokenizer::said;
         let demux = Demux::new(bytes, self.tokens.marks, callable, raw);
         Ok(Opened {
             prompt,

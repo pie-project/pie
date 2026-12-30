@@ -2,7 +2,7 @@
 //! matmul and the copy timed by the adapter's timestamps (the frame's span)
 //! where it grants them, else by the host's clock around submit and wait.
 //! A browser's load calls it (its adapter is masked, so no profile states
-//! its rates); so does `pie tune wgpu --rates`.
+//! its rates); so does `pie-tune wgpu --rates`.
 
 use backend_gpu::error::Result;
 
@@ -55,11 +55,24 @@ pub fn at_load(
         device.left(),
         max_submit,
         measuring,
+        || {
+            use backend_gpu::backend::Tactics as _;
+            let tier = <Api as backend_gpu::serve::Serve>::tier(device);
+            let reference = tuning.gemm(tier, backend_gpu::submit::PROBE.0);
+            backend_gpu::rates::quiet::<Api>(device, reference)
+        },
         |max_submit, stated| measure(device, &tuning, max_submit, stated),
         || resident_for_skip(device, &tuning, max_submit),
     )?;
     device.hold_resident(resident);
-    Ok(crate::tuning::Tuning::new(chip).with_workgroup_bytes(device.workgroup_bytes()))
+    if let Some((_, curve)) = chip.rates().gemm_tflops_by_rows.iter().flatten().last()
+        && let Some(peak) = curve.iter().map(|&(_, t)| t * 1e3).reduce(f64::max)
+    {
+        device.hold_matmul_peak(peak);
+    }
+    Ok(crate::tuning::Tuning::new(chip)
+        .with_resident(resident)
+        .with_workgroup_bytes(device.workgroup_bytes()))
 }
 
 /// `[rates] resident_workgroups` timed where a load skips measuring and no
@@ -72,7 +85,10 @@ fn resident_for_skip(
 ) -> Result<(f64, u128)> {
     let tier = <Api as backend_gpu::serve::Serve>::tier(device);
     let timer = timer();
-    backend_gpu::rates::resident_for_skip::<Api, _>(device, tuning, tier, &timer, max_submit)
+    let (resident, peak, ms) =
+        backend_gpu::rates::resident_for_skip::<Api, _>(device, tuning, tier, &timer, max_submit)?;
+    device.hold_matmul_peak(peak);
+    Ok((resident, ms))
 }
 
 /// The rates of `device` that `stated` lacks (every one where it states
@@ -190,13 +206,11 @@ pub fn shapes_at_load(
 /// one, and the host's clock around submit and wait.
 fn timer() -> impl Fn(Frame) -> Result<(Option<u64>, u64)> {
     |frame: Frame| {
-        crate::encode::reset_kernel_profile();
-        let host = frame.commit_timed()?;
-        let span = crate::encode::kernel_profile()
-            .into_iter()
-            .find(|(name, ..)| name == "frame.span")
-            .map(|(_, ns, _)| ns)
-            .filter(|&ns| ns > 0);
-        Ok((span, (host * 1e9) as u64))
+        let started = crate::device::host::Instant::now();
+        let span = frame.commit_spanned()?;
+        Ok((
+            span.filter(|&ns| ns > 0),
+            started.elapsed().as_nanos() as u64,
+        ))
     }
 }

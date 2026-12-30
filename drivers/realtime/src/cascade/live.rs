@@ -238,6 +238,7 @@ impl Live<'_> {
             Ask::Commit => {
                 Some("the user's turns are told by a model: nothing is committed".into())
             }
+            Ask::ClearVideo => Some("this model watches nothing".into()),
             Ask::Refused(why) => Some(why),
         };
         if let Some(why) = refused {

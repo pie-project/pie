@@ -17,8 +17,6 @@ pub enum Error {
     AliasOutside { holds: ValueId, shares: ValueId },
     #[error("the budgets {what}")]
     Budget { what: &'static str },
-    #[error("{}", adapter_capacity(*.asked, *.seated))]
-    AdapterCapacity { asked: u32, seated: u64 },
     #[error("the device profile {what}")]
     Profile { what: &'static str },
     #[error("{}", class_faults(.0))]
@@ -51,8 +49,8 @@ pub enum Error {
     },
     #[error(
         "merge v{} lands arm v{} in place, and node {} writes v{} into that \
-         arm's column over rows past the arm's once another arm has written \
-         its own: it would overwrite them, the arm not copied over its own \
+         arm's column over another arm's rows once that arm has written \
+         them: it would overwrite them, the arm not copied over its own \
          rows before it joins",
         .merge.0,
         .arm.0,
@@ -125,13 +123,8 @@ pub enum Error {
         estimated_bytes: u64,
     },
     #[error(
-        "uncovered Tier-2 extern op `{symbol}` at node {node}: every `extern.call` node MUST be \
-         claimed by a `may_decline = False` Cover from a loaded kernel pack"
-    )]
-    UncoveredExtern { node: u32, symbol: String },
-    #[error(
         "cover {cover} spanning critical op `{op}` at node {node} may decline at runtime: \
-         covers over `extern.call`, `collective.*`, and dequant primitives MUST be total with \
+         covers over `collective.*` and dequant primitives MUST be total with \
          `may_decline = False`"
     )]
     DeclinableCriticalCover {
@@ -165,23 +158,6 @@ impl Error {
                 .join("\n"),
             other => other.to_string(),
         }
-    }
-}
-
-fn adapter_capacity(asked: u32, seated: u64) -> String {
-    if seated == 0 {
-        format!(
-            "the budgets ask to register {asked} adapters and this plan \
-             declares no bank at all: a bank is a weight the model text \
-             marked `registered`, and capacity is its leading axis"
-        )
-    } else {
-        format!(
-            "the budgets ask to register {asked} adapters and the narrowest \
-             bank of this plan seats {seated}; capacity is a shape the \
-             model text declares, so one of the two numbers has to move \
-             before the load and not at a registration"
-        )
     }
 }
 

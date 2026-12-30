@@ -131,11 +131,7 @@ impl Timing {
         let slice = self.readback.slice(0..bytes);
         let mapped = Signal::new();
         let deliver = mapped.clone();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _poke = crate::device::host::Poke;
-            deliver.notify(r);
-        });
-        core.kick();
+        core.poller.map(slice, move |mapped| deliver.notify(mapped));
         if !matches!(mapped.park("timestamps"), Ok(Ok(()))) {
             return;
         }
@@ -204,9 +200,14 @@ pub(crate) struct Core {
 
     pub(crate) spent: Mutex<Vec<wgpu::Buffer>>,
 
-    poller: host::Poller,
+    pub(crate) poller: host::Poller,
+    /// The fires on the queue, and what more it takes.
+    pace: super::pace::Pace,
     /// The submissions on the queue not yet seen done ([`Core::submit`]).
     in_flight: Arc<std::sync::atomic::AtomicU64>,
+    /// What a test has the next frame fail by ([`Context::fail_next`]).
+    #[cfg(feature = "test-limits")]
+    failing: Mutex<Option<backend_gpu::backend::Failing>>,
 
     /// The uniform buffer frames write their dispatches' scalars to, made
     /// at load, a region of it each frame in flight; and the regions free.
@@ -226,7 +227,8 @@ pub(crate) struct Core {
     pub(crate) lost: Lost,
     pub(crate) books: Arc<backend_gpu::Books>,
     pub(crate) name: String,
-    /// `None` without the subgroup feature.
+    /// `None` without the subgroup feature, or where its lanes fold otherwise
+    /// than the subgroup kernels take them to ([`super::shuffles`]).
     pub(crate) subgroup_min: Option<u32>,
     /// What the load takes, all of it together: the device memory read at
     /// load ([`super::memory::at_load`]), or `[engine.memory]
@@ -248,11 +250,30 @@ pub(crate) struct Core {
 /// A wgpu device's loss, once seen, and where: its lost callback (a driver
 /// fault, or `Device::destroy`), or a mapping it refused (wgpu refuses a map
 /// of a buffer the load made only once the device is lost: a submission the
-/// driver faulted). Nothing recovers it: once set it stands, and every call
-/// on the device after fails as [`Fault::DeviceLost`], never as the
-/// validation errors a lost device's objects raise.
+/// driver faulted), or a poll that panicked. Nothing recovers it: once set
+/// it stands, and every call on the device after fails as
+/// [`Fault::DeviceLost`], never as the validation errors a lost device's
+/// objects raise.
 #[derive(Clone, Default)]
-pub(crate) struct Lost(Arc<Mutex<Option<(&'static str, String)>>>);
+pub(crate) struct Lost(
+    Arc<Mutex<Option<Loss>>>,
+    Arc<OnceLock<Wake>>,
+    /// The device is being let go: what it says now is no one's concern.
+    Arc<AtomicBool>,
+);
+
+/// Wakes the poll thread, which ends what a lost device owes.
+type Wake = Box<dyn Fn() + Send + Sync>;
+
+/// What a lost device said, or why it is waited for no longer.
+enum Loss {
+    Said(&'static str, String),
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "the browser says itself when a device is lost")
+    )]
+    GivenUp(engine::silence::GivenUp),
+}
 
 impl Lost {
     /// The device was lost at `what` for `why`: the first loss seen stands.
@@ -260,9 +281,54 @@ impl Lost {
         let mut lost = self.0.lock().expect("lost lock poisoned");
         if lost.is_none() {
             let why = why.to_string();
-            tracing::error!(what, %why, "wgpu: the device was lost; every call on it fails from here");
-            *lost = Some((what, why));
+            if self.2.load(Ordering::Acquire) {
+                tracing::debug!(what, %why, "wgpu: the device was lost as it was let go");
+            } else {
+                tracing::error!(what, %why, "wgpu: the device was lost; every call on it fails from here");
+            }
+            *lost = Some(Loss::Said(what, why));
+            engine::note_device_ended();
         }
+        drop(lost);
+        if let Some(wake) = self.1.get() {
+            wake();
+        }
+    }
+
+    /// Has a loss wake the poll thread by `wake`.
+    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+    pub(crate) fn wakes(&self, wake: Wake) {
+        let _ = self.1.set(wake);
+    }
+
+    /// The loss in the words of its end ([`backend_gpu::ended::words`]).
+    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+    pub(crate) fn words(&self) -> Option<String> {
+        let fault = self.fault()?;
+        let said = match &fault {
+            Fault::DeviceLost { why, .. } => why.clone(),
+            _ => String::new(),
+        };
+        Some(backend_gpu::ended::words(&fault, &said))
+    }
+
+    /// The device is waited for no longer, for `why`.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "the browser says itself when a device is lost")
+    )]
+    pub(crate) fn given_up(&self, why: engine::silence::GivenUp) {
+        let mut lost = self.0.lock().expect("lost lock poisoned");
+        lost.get_or_insert(Loss::GivenUp(why));
+        engine::note_device_ended();
+    }
+
+    /// Whether the device was given up: its poll may never return.
+    pub(crate) fn is_given_up(&self) -> bool {
+        matches!(
+            *self.0.lock().expect("lost lock poisoned"),
+            Some(Loss::GivenUp(_))
+        )
     }
 
     /// The loss, by name, where the device was lost.
@@ -271,15 +337,31 @@ impl Lost {
             .lock()
             .expect("lost lock poisoned")
             .as_ref()
-            .map(|(what, why)| Fault::DeviceLost {
-                what,
-                why: why.clone(),
+            .map(|loss| match loss {
+                Loss::Said(what, why) => Fault::DeviceLost {
+                    what,
+                    why: why.clone(),
+                },
+                Loss::GivenUp(why) => Fault::GivenUp(*why),
             })
     }
 
     /// `Ok` while the device stands; its loss by name once lost.
     pub(crate) fn alive(&self) -> Result<()> {
         self.fault().map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        // (a driver short of memory may give the device up only now, seconds
+        // after what it refused was told)
+        self.lost.2.store(true, Ordering::Release);
+        // Dropping wgpu's queue waits for its work, which a device given up
+        // may never end: that queue is left standing.
+        if self.lost.is_given_up() {
+            std::mem::forget(self.queue.clone());
+        }
     }
 }
 
@@ -328,22 +410,17 @@ impl Core {
         }
     }
 
-    pub(crate) fn kick(&self) {
-        self.poller.kick();
-    }
-
     /// `buffer` submitted, counted on the queue until its work is done (the
     /// poller polls the device from the kick until its queue is empty).
     pub(crate) fn submit(&self, buffer: wgpu::CommandBuffer) -> wgpu::SubmissionIndex {
         self.in_flight
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let index = self.queue.submit(std::iter::once(buffer));
+        self.poller.submitted(index.clone());
         let in_flight = Arc::clone(&self.in_flight);
-        self.queue.on_submitted_work_done(move || {
-            let _poke = crate::device::host::Poke;
+        self.poller.work_done(&self.queue, move || {
             in_flight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         });
-        self.kick();
         index
     }
 
@@ -356,11 +433,7 @@ impl Core {
     pub(crate) fn wait_for(&self, _index: &wgpu::SubmissionIndex) -> Result<()> {
         let done = Signal::new();
         let landed = done.clone();
-        self.queue.on_submitted_work_done(move || {
-            let _poke = crate::device::host::Poke;
-            landed.notify(());
-        });
-        self.kick();
+        (self.poller).work_done(&self.queue, move || landed.notify(()));
         done.park("Device::poll")?;
         self.take_error("submission")
     }
@@ -368,7 +441,7 @@ impl Core {
     pub(crate) fn destroy_spent(&self) {
         let spent = std::mem::take(&mut *self.spent.lock().expect("spent lock poisoned"));
         for buffer in spent {
-            buffer.destroy();
+            self.poller.destroy(&buffer);
         }
     }
 
@@ -441,8 +514,7 @@ impl Core {
 
     /// A place among the guest frames open at once, waited for where each is
     /// taken: a guest frame gives its own back as it is submitted, and waits
-    /// for none while it holds one. In the tab, whose one thread runs a guest
-    /// pass to its submit before the next, none is ever wanting.
+    /// for none while it holds one.
     fn take_guest_place(&self) -> Result<()> {
         let (places, freed) = &self.guest_places;
         let mut free = places.lock().expect("guest places lock poisoned");
@@ -452,6 +524,12 @@ impl Core {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = freed;
+        #[cfg(target_arch = "wasm32")]
+        while *free == 0 && host::can_block() {
+            drop(free);
+            web_std::thread::yield_now();
+            free = places.lock().expect("guest places lock poisoned");
+        }
         *free = free.checked_sub(1).ok_or(Fault::Device {
             call: "guest frame",
             why: format!("each of {GUEST_FRAMES} is open"),
@@ -520,7 +598,7 @@ impl Core {
 
     /// The size of a scratch chunk the ring keeps between frames: no larger
     /// than one reservation takes.
-    fn pooled_scratch(&self) -> u64 {
+    pub(crate) fn pooled_scratch(&self) -> u64 {
         SCRATCH_CHUNK.min(self.bound)
     }
 }
@@ -559,6 +637,8 @@ pub struct Context {
     /// The workgroups the device holds at once, as the load's rates step
     /// measured them ([`Context::resident`]).
     resident: std::sync::OnceLock<u32>,
+    matmul_peak: std::sync::OnceLock<f64>,
+    work: std::sync::OnceLock<super::pace::Work>,
 }
 
 impl std::fmt::Debug for Context {
@@ -705,6 +785,24 @@ fn native() -> Result<()> {
 }
 
 impl Context {
+    /// Where the device's end is told.
+    #[must_use]
+    pub fn ended(&self) -> backend_gpu::ended::Ended {
+        self.core.poller.ended()
+    }
+
+    /// The device is lost from here: a test's alone.
+    #[cfg(any(feature = "test-limits", feature = "fault-injection"))]
+    pub fn lose(&self) {
+        self.core.lost.mark("submit", "a test loses it");
+    }
+
+    /// The next frame submitted fails so: a test's alone.
+    #[cfg(feature = "test-limits")]
+    pub fn fail_next(&self, how: backend_gpu::backend::Failing) {
+        *self.core.failing.lock().expect("failing lock poisoned") = Some(how);
+    }
+
     /// The device `boot` names, of which a load takes what it states it
     /// has, or `allowance.budget` where stated.
     pub fn bind(boot: &DeviceBoot, allowance: engine::Allowance) -> Result<Context> {
@@ -731,7 +829,7 @@ impl Context {
         let reading = super::memory::at_load(&adapter, allowance)?;
         let whose_memory = super::memory::whose(&adapter)?;
         tracing::info!(device = %info.name, "{reading}");
-        let budget = reading.bytes;
+        let budget = reading.booked();
         let features = device.features();
         let limits = device.limits();
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -770,8 +868,20 @@ impl Context {
         // can make.
         #[cfg(feature = "test-limits")]
         let max_buffer = max_buffer.min(boot.max_buffer.unwrap_or(u64::MAX));
-        let subgroup_min = enabled.subgroups.then_some(info.subgroup_min_size);
-        let poller = host::Poller::start(device.clone());
+        #[cfg(feature = "test-limits")]
+        let limits = wgpu::Limits {
+            max_compute_workgroups_per_dimension: (limits.max_compute_workgroups_per_dimension)
+                .min(boot.max_groups.unwrap_or(u32::MAX)),
+            max_compute_workgroup_storage_size: (limits.max_compute_workgroup_storage_size)
+                .min(boot.max_workgroup_bytes.unwrap_or(u32::MAX)),
+            ..limits
+        };
+        let polled = device.clone();
+        // (a wait with no limit ends with its submission, or panics)
+        let poll = move |ask| polled.poll(ask);
+        let poller = host::Poller::start(poll, lost.clone(), engine::silence::RULE)?;
+        let stated = enabled.subgroups.then_some(info.subgroup_min_size);
+        let subgroup_min = super::shuffles::narrowest(&device, &queue, &poller, stated);
         let core = Arc::new(Core {
             device,
             queue,
@@ -781,7 +891,10 @@ impl Context {
             enabled,
             spent: Mutex::new(Vec::new()),
             poller,
+            pace: Default::default(),
             in_flight: Arc::default(),
+            #[cfg(feature = "test-limits")]
+            failing: Mutex::new(None),
             uniform_buffer: std::sync::OnceLock::new(),
             uniforms: Mutex::new(Vec::new()),
             scratch: Mutex::new(Vec::new()),
@@ -819,6 +932,8 @@ impl Context {
             dummy,
             device_index: boot.adapter_index,
             resident: std::sync::OnceLock::new(),
+            matmul_peak: std::sync::OnceLock::new(),
+            work: std::sync::OnceLock::new(),
         };
 
         Ok(context)
@@ -871,6 +986,12 @@ impl Context {
         false
     }
 
+    /// The most workgroups one dispatch launches on each axis.
+    #[must_use]
+    pub fn max_groups(&self) -> [u32; 3] {
+        [self.core.limits.max_compute_workgroups_per_dimension; 3]
+    }
+
     #[must_use]
     pub fn max_buffer(&self) -> u64 {
         self.max_buffer
@@ -890,6 +1011,20 @@ impl Context {
     /// ([`Context::resident`]); the first holds.
     pub(crate) fn hold_resident(&self, workgroups: u32) {
         let _ = self.resident.set(workgroups);
+    }
+
+    /// The flops a ns the load's rates step measured of a wide matmul; the
+    /// first holds.
+    pub(crate) fn hold_matmul_peak(&self, flops_per_ns: f64) {
+        let _ = self.matmul_peak.set(flops_per_ns);
+    }
+
+    /// Lays what a row of the load's prompts asks, and gives the rows of one
+    /// a fire takes with `keys` behind it, of `top` at most, so that it is
+    /// due well before the queue's bound ([`super::pace`]).
+    pub(crate) fn prompt_rows(&self, flops: [u64; 2], keys: u32, top: u32) -> Option<u32> {
+        let work = *(self.work).get_or_init(|| super::pace::Work::of(flops[0], flops[1]));
+        work.prompt_rows(*self.matmul_peak.get()?, keys, top)
     }
 
     /// The workgroup memory the adapter states a kernel may take.
@@ -989,17 +1124,22 @@ impl Context {
     }
 
     pub fn frame(&self) -> Result<Frame> {
+        self.frame_of(false)
+    }
+
+    fn frame_of(&self, bind_only: bool) -> Result<Frame> {
         let core = &self.core;
         core.alive()?;
-        let encoder = core
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pie frame"),
-            });
+        let encoder = (!bind_only).then(|| {
+            core.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pie frame"),
+                })
+        });
         Ok(Frame {
             inner: Arc::new(Inner {
                 core: Arc::clone(core),
-                encoder: Mutex::new(Some(encoder)),
+                encoder: Mutex::new(encoder),
                 uniforms: Mutex::new(UniformRegion::default()),
                 scratch: Mutex::new(UniformRing::default()),
                 guest_place: AtomicBool::new(false),
@@ -1012,11 +1152,29 @@ impl Context {
                 wall: AtomicBool::new(false),
                 held: Mutex::new(Vec::new()),
                 guest: Mutex::new(FrameGuest::default()),
+                #[cfg(feature = "test-limits")]
+                unlanded: AtomicBool::new(false),
             }),
             open: true,
             dispatches: std::cell::Cell::new(0),
-            bind_only: false,
+            bind_only,
         })
+    }
+
+    /// Waits until the queue takes `step`'s fire ([`super::pace`]).
+    pub(crate) fn pace(&self, step: &engine::fire::Step) -> Result<super::pace::Kind> {
+        self.core.alive()?;
+        let rows = super::pace::Work { row: 1.0, key: 0.0 };
+        let kind = super::pace::Kind::of(step, self.work.get().copied().unwrap_or(rows));
+        self.core.pace.wait(kind)?;
+        Ok(kind)
+    }
+
+    /// `kind`'s fire is on the queue, its last submission made.
+    pub(crate) fn paced(&self, kind: super::pace::Kind) {
+        self.core.pace.submitted(kind);
+        let pace = self.core.pace.clone();
+        (self.core.poller).work_done(&self.core.queue, move || pace.landed());
     }
 
     /// A frame a guest pass records of its own, beside the fires': as many
@@ -1129,9 +1287,7 @@ impl Context {
 
     /// A frame a load's bind walk walks into ([`Frame::bind_only`]).
     pub fn bind_frame(&self) -> Result<Frame> {
-        let mut frame = self.frame()?;
-        frame.bind_only = true;
-        Ok(frame)
+        self.frame_of(true)
     }
 }
 
@@ -1155,6 +1311,9 @@ pub(crate) struct UniformRing {
 
 pub(crate) struct Inner {
     pub(crate) core: Arc<Core>,
+    /// Submitted as [`backend_gpu::backend::Failing::Unlanded`].
+    #[cfg(feature = "test-limits")]
+    unlanded: AtomicBool,
     encoder: Mutex<Option<wgpu::CommandEncoder>>,
     uniforms: Mutex<UniformRegion>,
     scratch: Mutex<UniformRing>,
@@ -1213,6 +1372,20 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// What the frame's submission was refused with, once its work is done.
+    fn refused(&self) -> Result<()> {
+        #[cfg(feature = "test-limits")]
+        if self.unlanded.load(Ordering::Acquire) {
+            return Err(Fault::Wgpu {
+                what: "submission",
+                why: "a test has it land undone".to_string(),
+            });
+        }
+        self.core.take_error("submission")
+    }
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
         self.release();
@@ -1230,7 +1403,9 @@ pub struct Frame {
     pub(crate) dispatches: std::cell::Cell<u64>,
     /// A load's bind walk's ([`backend_gpu::serve::Shell::walk_binds`]): its
     /// sink builds and keeps each dispatch's bind group, encodes nothing, and
-    /// the frame is never submitted.
+    /// the frame is never submitted. It opens no encoder: WebKit loses the
+    /// device once some thousand are open that no submit has taken, and a
+    /// load walks more fires than that.
     pub(crate) bind_only: bool,
 }
 
@@ -1316,14 +1491,19 @@ impl Frame {
         Ok(())
     }
 
-    pub(crate) fn encode<T>(&self, f: impl FnOnce(&mut wgpu::CommandEncoder) -> T) -> Result<T> {
+    /// Records what `f` encodes; nothing where the frame binds only.
+    pub(crate) fn encode(&self, f: impl FnOnce(&mut wgpu::CommandEncoder)) -> Result<()> {
+        if self.bind_only {
+            return Ok(());
+        }
         self.close_pass();
         let mut guard = self.inner.encoder.lock().expect("encoder lock poisoned");
         let encoder = guard.as_mut().ok_or(Fault::Device {
             call: "frame",
             why: "this frame was already submitted".to_string(),
         })?;
-        Ok(f(encoder))
+        f(encoder);
+        Ok(())
     }
 
     /// The bytes this frame's dispatches have taken of its uniform region,
@@ -1564,6 +1744,9 @@ impl Frame {
     /// (written only past what it holds) and scratch chunk stay the frame's
     /// (given back at its commit).
     pub fn submit_segment(&self) -> Result<()> {
+        if self.bind_only {
+            return Ok(());
+        }
         self.close_pass();
         self.land_uniforms();
         let core = &self.inner.core;
@@ -1598,6 +1781,9 @@ impl Frame {
     }
 
     pub fn flush(&self) -> Result<()> {
+        if self.bind_only {
+            return Ok(());
+        }
         self.close_pass();
         self.land_uniforms();
         let core = &self.inner.core;
@@ -1654,6 +1840,22 @@ impl Frame {
         let Some(mut encoder) = taken else {
             return Ok(());
         };
+        #[cfg(feature = "test-limits")]
+        match core.failing.lock().expect("failing lock poisoned").take() {
+            None => {}
+            Some(backend_gpu::backend::Failing::Refused) => {
+                self.inner.release();
+                return Err(Fault::Wgpu {
+                    what: "submit",
+                    why: "a test has the queue refuse it".to_string(),
+                });
+            }
+            Some(backend_gpu::backend::Failing::Unlanded) => {
+                self.inner.unlanded.store(true, Ordering::Release);
+                encoder = (core.device)
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            }
+        }
         for (at, timing) in self
             .inner
             .timing
@@ -1710,11 +1912,9 @@ impl Frame {
         // its walk, each submitted before the next is opened.
         self.inner.release();
         let inner = Arc::clone(&self.inner);
-        core.queue.on_submitted_work_done(move || {
-            let _poke = crate::device::host::Poke;
+        core.poller.work_done(&core.queue, move || {
             inner.done.store(true, Ordering::Release);
         });
-        core.kick();
         *self.inner.index.lock().expect("index lock poisoned") = Some(index);
         core.take_error("submit")
     }
@@ -1762,15 +1962,8 @@ impl Frame {
         let slice = span.readback.slice(0..16);
         let mapped = Signal::new();
         let deliver = mapped.clone();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _poke = crate::device::host::Poke;
-            deliver.notify(r);
-        });
-        core.kick();
-        mapped.park("span readback")?.map_err(|e| Fault::Device {
-            call: "span readback",
-            why: e.to_string(),
-        })?;
+        core.poller.map(slice, move |mapped| deliver.notify(mapped));
+        (mapped.park("span readback")?).map_err(|why| core.fault("span readback", why))?;
         let ticks = {
             let view = slice.get_mapped_range().map_err(|e| Fault::Device {
                 call: "span readback",
@@ -1808,18 +2001,14 @@ impl Frame {
         self.submit()?;
         if let Some(span) = span {
             let (core, time) = (Arc::clone(&self.inner.core), self.inner.time.clone());
-            self.inner.core.queue.on_submitted_work_done(move || {
-                let _poke = crate::device::host::Poke;
-                read_span(core, span, time);
-            });
-            self.inner.core.kick();
+            let own = &self.inner.core;
+            (own.poller).work_done(&own.queue, move || read_span(&core, span, time));
         } else if wall {
             let time = self.inner.time.clone();
-            self.inner.core.queue.on_submitted_work_done(move || {
-                let _poke = crate::device::host::Poke;
+            let own = &self.inner.core;
+            own.poller.work_done(&own.queue, move || {
                 time.set(submitted.elapsed().as_nanos() as u64);
             });
-            self.inner.core.kick();
         }
         let pending = Pending {
             inner: Arc::clone(&self.inner),
@@ -1832,12 +2021,11 @@ impl Frame {
 
     fn watch(&self, on_done: OnDone) {
         let inner = Arc::clone(&self.inner);
-        self.inner.core.queue.on_submitted_work_done(move || {
-            let _poke = crate::device::host::Poke;
-            let refused = inner.core.take_error("submission").err();
+        let own = &self.inner.core;
+        own.poller.work_done(&own.queue, move || {
+            let refused = inner.refused().err();
             on_done(refused.map(|fault| fault.to_string()));
         });
-        self.inner.core.kick();
     }
 }
 
@@ -1846,38 +2034,34 @@ pub use backend_gpu::backend::OnDone;
 /// A timed frame's span read once its work is done: its readback mapped
 /// and its two timestamps' distance filled into `time`, or `time` told
 /// unread where the map failed.
-fn read_span(core: Arc<Core>, span: Arc<Span>, time: backend_gpu::submit::DeviceTime) {
+fn read_span(core: &Core, span: Arc<Span>, time: backend_gpu::submit::DeviceTime) {
     let period = f64::from(core.queue.get_timestamp_period());
     let readback = span.readback.clone();
-    readback
-        .slice(0..16)
-        .map_async(wgpu::MapMode::Read, move |mapped| {
-            let _poke = crate::device::host::Poke;
-            if mapped.is_err() {
-                span.busy.store(false, Ordering::Release);
-                time.unread();
-                return;
-            }
-            let slice = span.readback.slice(0..16);
-            let ticks = match slice.get_mapped_range() {
-                Ok(view) => {
-                    let word = |i: usize| {
-                        let mut b = [0u8; 8];
-                        b.copy_from_slice(&view[i * 8..i * 8 + 8]);
-                        u64::from_le_bytes(b)
-                    };
-                    Some(word(1).saturating_sub(word(0)))
-                }
-                Err(_) => None,
-            };
-            span.readback.unmap();
+    core.poller.map(readback.slice(0..16), move |mapped| {
+        if mapped.is_err() {
             span.busy.store(false, Ordering::Release);
-            match ticks {
-                Some(ticks) => time.set((ticks as f64 * period) as u64),
-                None => time.unread(),
+            time.unread();
+            return;
+        }
+        let slice = span.readback.slice(0..16);
+        let ticks = match slice.get_mapped_range() {
+            Ok(view) => {
+                let word = |i: usize| {
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&view[i * 8..i * 8 + 8]);
+                    u64::from_le_bytes(b)
+                };
+                Some(word(1).saturating_sub(word(0)))
             }
-        });
-    core.kick();
+            Err(_) => None,
+        };
+        span.readback.unmap();
+        span.busy.store(false, Ordering::Release);
+        match ticks {
+            Some(ticks) => time.set((ticks as f64 * period) as u64),
+            None => time.unread(),
+        }
+    });
 }
 
 impl Drop for Frame {
@@ -1919,16 +2103,13 @@ impl Pending {
         if !self.inner.done.load(Ordering::Acquire) {
             let done = Signal::new();
             let landed = done.clone();
-            self.inner.core.queue.on_submitted_work_done(move || {
-                let _poke = crate::device::host::Poke;
-                landed.notify(());
-            });
-            self.inner.core.kick();
+            let core = &self.inner.core;
+            (core.poller).work_done(&core.queue, move || landed.notify(()));
             done.park("Pending::wait")?;
         }
         crate::encode::record_wait_call();
         self.inner.harvest();
-        self.inner.core.take_error("submission")
+        self.inner.refused()
     }
 }
 
@@ -1990,6 +2171,69 @@ mod tests {
         lost_by_name(buffer.write(0, &[1, 2, 3, 4]).expect_err("refused"));
         let mut got = [0u8; 4];
         lost_by_name(buffer.read(0, &mut got).expect_err("refused"));
+    }
+
+    /// A device lost under a pass still running: its caller and the next
+    /// one are told the loss, within a second.
+    #[test]
+    fn a_device_lost_under_a_running_pass_ends_its_wait_by_name() {
+        if !present() {
+            return;
+        }
+        const BYTES: u64 = 64 << 20;
+        let allowance = engine::Allowance {
+            budget: Some(1 << 30),
+        };
+        let device = Context::bind(&DeviceBoot::default(), allowance).unwrap();
+        device.core().stock_rings(1);
+        let owner = backend_gpu::books::owners::TEST;
+        let from = Buffer::zeroed(&device, BYTES, owner).unwrap();
+        let into = Buffer::zeroed(&device, BYTES, owner).unwrap();
+        let mut frame = device.frame().unwrap();
+        for _ in 0..8 {
+            frame.copy(&from, 0, &into, 0, BYTES).unwrap();
+        }
+        let running = frame.commit_async(None).unwrap();
+        let began = std::time::Instant::now();
+        device.core.device.destroy();
+        lost_by_name(running.wait().expect_err("lost under it"));
+        lost_by_name(device.frame().err().expect("the next one's"));
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+    }
+
+    /// A large buffer dropped during a long wait, and one its size reserved
+    /// at once: the drop does not wait, the reservation does, until the first
+    /// is destroyed, as a device may hold only one.
+    #[test]
+    fn a_reservation_waits_for_a_buffer_dropped_during_a_wait() {
+        if !present() {
+            return;
+        }
+        const BYTES: u64 = 64 << 20;
+        let allowance = engine::Allowance {
+            budget: Some(BYTES + (96 << 20)),
+        };
+        let device = Context::bind(&DeviceBoot::default(), allowance).unwrap();
+        device.core().stock_rings(1);
+        let owner = backend_gpu::books::owners::TEST;
+        let small = Buffer::zeroed(&device, 32 << 20, owner).unwrap();
+        let large = Buffer::zeroed(&device, BYTES, owner).unwrap();
+        let mut frame = device.frame().unwrap();
+        for _ in 0..200 {
+            frame.copy(&small, 0, &large, 0, 32 << 20).unwrap();
+        }
+        let running = frame.commit_async(None).unwrap();
+        while !device.core.poller.is_waiting() {
+            assert!(!running.landed(), "it landed before it was waited for");
+            std::thread::yield_now();
+        }
+        drop(large);
+        assert_eq!(device.core.poller.doomed(), 1, "handed to the poll thread");
+        let next = Buffer::zeroed(&device, BYTES, owner).expect("room, once the first is gone");
+        assert_eq!(device.core.poller.doomed(), 0);
+        running.wait().unwrap();
+        drop(next);
     }
 
     /// A step of more guest passes than the load stocks scratch or uniforms

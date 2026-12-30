@@ -842,6 +842,7 @@ impl Shape {
             seated: None,
             lendable: 0,
             reclaimable: false,
+            staged: 0,
         }
     }
 }

@@ -89,7 +89,17 @@ fn a_torch_voice_beside_a_release_reads_as_its_own() {
     voice(&dir.path().join("conds.pt"), &[6561, 4, 6562], &[0.5, -1.5]);
     let folder = checkpoint::file::snapshot::open(dir.path()).unwrap();
     assert_eq!(folder.names().collect::<Vec<_>>(), vec!["flow.w", "tfmr.w"]);
-    let files = ["t3_cfg.safetensors", "s3gen.safetensors", "conds.pt"].map(String::from);
+    // (an index stands for the shards it names)
+    let index = r#"{"weight_map": {"tfmr.w": "t3_cfg.safetensors"}}"#;
+    std::fs::write(dir.path().join("t.index.json"), index).unwrap();
+    let files = ["t.index.json", "conds.pt"].map(|f| vec![f.to_string()]);
+    let indexed = checkpoint::file::snapshot::open_files(dir.path(), &files).unwrap();
+    assert_eq!(
+        indexed.names().collect::<Vec<_>>(),
+        vec!["gen.feat", "t3.ids", "tfmr.w"]
+    );
+    let files =
+        ["t3_cfg.safetensors", "s3gen.safetensors", "conds.pt"].map(|f| vec![f.to_string()]);
     let source = checkpoint::file::snapshot::open_files(dir.path(), &files).unwrap();
     assert_eq!(
         source.names().collect::<Vec<_>>(),
@@ -145,6 +155,26 @@ fn a_torch_voice_beside_a_release_reads_as_its_own() {
     assert!(cast_elements(&256i64.to_le_bytes(), DType::I64, DType::Bf16).is_ok());
 }
 
+/// A release of torch files alone is read from the one it holds, and refused
+/// where it holds several and names none `pytorch_model.bin`.
+#[test]
+fn a_release_of_torch_files_alone_is_read_from_them() {
+    let dir = tempfile::tempdir().unwrap();
+    voice(&dir.path().join("voice.pth"), &[7], &[0.5]);
+    let names = || {
+        let source = checkpoint::file::snapshot::open(dir.path()).map_err(|e| e.to_string())?;
+        let read = checkpoint::file::read::parse_metadata(dir.path()).map_err(|e| e.to_string())?;
+        assert_eq!(read.tensors.len(), 2);
+        Ok::<_, String>(source.names().map(String::from).collect::<Vec<_>>())
+    };
+    assert_eq!(names().unwrap(), ["gen.feat", "t3.ids"]);
+    voice(&dir.path().join("other.pt"), &[8], &[1.5]);
+    let why = names().unwrap_err();
+    assert!(why.contains("`other.pt`, `voice.pth`"), "{why}");
+    voice(&dir.path().join("pytorch_model.bin"), &[9], &[2.5]);
+    assert_eq!(names().unwrap(), ["gen.feat", "t3.ids"]);
+}
+
 /// An import naming the files it reads opens those alone: a T3 of another
 /// language beside the one named, its tensors named alike, is not read; a
 /// named file the directory lacks is refused by name.
@@ -162,7 +192,7 @@ fn a_release_read_by_its_named_files_reads_those_alone() {
         &[9.0, 9.0],
     );
     voice(&dir.path().join("conds.pt"), &[6561, 4, 6562], &[0.5, -1.5]);
-    let files = ["t3_cfg.safetensors".to_string(), "conds.pt".to_string()];
+    let files = ["t3_cfg.safetensors", "conds.pt"].map(|f| vec![f.to_string()]);
 
     let source = checkpoint::file::snapshot::open_files(dir.path(), &files).unwrap();
     assert_eq!(
@@ -185,11 +215,36 @@ fn a_release_read_by_its_named_files_reads_those_alone() {
     let metadata = checkpoint::file::read::parse_metadata_files(dir.path(), &files).unwrap();
     assert_eq!(metadata.files.len(), 2);
 
-    let missing = ["t3_mtl.safetensors".to_string()];
+    let missing = [vec!["t3_mtl.safetensors".to_string()]];
     let why = checkpoint::file::read::parse_metadata_files(dir.path(), &missing)
         .unwrap_err()
         .to_string();
     assert!(why.contains("`t3_mtl.safetensors`"), "{why}");
+}
+
+/// A file releases hold under several names (Vocos's state, a pickle or
+/// safetensors) is read by the first of them the directory holds, and refused
+/// by all where it holds none.
+#[test]
+fn a_file_of_several_names_is_read_by_the_first_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = ["model.safetensors", "pytorch_model.bin"].map(String::from);
+    let files = [names.to_vec()];
+    let why = checkpoint::file::snapshot::open_files(dir.path(), &files)
+        .expect_err("neither is there")
+        .to_string();
+    assert!(
+        why.contains("`model.safetensors` or `pytorch_model.bin`"),
+        "{why}"
+    );
+    let read = || {
+        let source = checkpoint::file::snapshot::open_files(dir.path(), &files).unwrap();
+        source.names().map(str::to_string).collect::<Vec<_>>()
+    };
+    voice(&dir.path().join("pytorch_model.bin"), &[1, 2, 3], &[0.5]);
+    assert_eq!(read(), ["gen.feat", "t3.ids"]);
+    safetensors(&dir.path().join("model.safetensors"), "enc.w", &[1.0]);
+    assert_eq!(read(), ["enc.w"]);
 }
 
 /// Two heads a release saves apart, each a bare `weight` (BGE-M3's), are read
@@ -204,7 +259,8 @@ fn heads_named_alike_are_read_under_their_stems() {
     ] {
         safetensors(&dir.path().join(file), name, &[value]);
     }
-    let files = ["model.safetensors", "one.safetensors", "two.safetensors"].map(String::from);
+    let files =
+        ["model.safetensors", "one.safetensors", "two.safetensors"].map(|f| vec![f.to_string()]);
     let source = checkpoint::file::snapshot::open_files(dir.path(), &files).unwrap();
     let names: Vec<_> = source.names().collect();
     assert_eq!(names, ["enc.w", "one.weight", "two.weight"]);
@@ -215,4 +271,35 @@ fn heads_named_alike_are_read_under_their_stems() {
         .unwrap()
         .into_owned();
     assert_eq!(two, 3f32.to_le_bytes());
+}
+
+/// Tensors saved alone (Kokoro's `voices/*.pt`) are each named by their file,
+/// beside a state dict of parts each a dict of its own.
+#[test]
+fn a_tensor_saved_alone_is_named_by_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("voices")).unwrap();
+    voice(&dir.path().join("parts.pth"), &[1], &[2.0]);
+    for (name, value) in [("a", 3.0f32), ("b", 4.0)] {
+        let mut p = vec![0x80, 0x02];
+        tensor(&mut p, "FloatStorage", "0", 1);
+        p.push(b'.');
+        let at = dir.path().join(format!("voices/{name}.pt"));
+        let mut z = zip::ZipWriter::new(std::fs::File::create(at).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        z.start_file("v/data.pkl", opts).unwrap();
+        z.write_all(&p).unwrap();
+        z.start_file("v/data/0", opts).unwrap();
+        z.write_all(&value.to_le_bytes()).unwrap();
+        z.finish().unwrap();
+    }
+    let files = ["parts.pth", "voices/a.pt", "voices/b.pt"].map(|f| vec![f.to_string()]);
+    let source = checkpoint::file::snapshot::open_files(dir.path(), &files).unwrap();
+    assert_eq!(
+        source.names().collect::<Vec<_>>(),
+        vec!["a", "b", "gen.feat", "t3.ids"]
+    );
+    let b = source.tensor("b").unwrap().bytes().unwrap().into_owned();
+    assert_eq!(b, 4.0f32.to_le_bytes());
 }

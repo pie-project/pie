@@ -15,6 +15,7 @@
 //! methods; no traits.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use crate::holdback::HoldBack;
 use crate::tokenizer::TextDecoder;
@@ -59,14 +60,17 @@ pub struct Protocol {
 /// Calls read together: each one's name and its arguments as a JSON document.
 pub type CallList = Vec<(String, String)>;
 
+/// How the text of a turn's calls is read.
+pub type ReadCalls = Rc<dyn Fn(&str) -> Option<CallList>>;
+
 /// Calls that run to the end of the turn, where no text closes one: one
 /// call or several, read together once the turn ends ([`Demux::turn_calls`]).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TurnCalls {
     pub opens: Opens,
     /// The calls' names and arguments, from the text after a marker or the
     /// turn's whole text. `None` is no call: the text goes out as content.
-    pub parse: fn(&str) -> Option<CallList>,
+    pub parse: ReadCalls,
 }
 
 /// Where the calls of a [`TurnCalls`] begin.
@@ -167,7 +171,7 @@ impl Text {
     /// Over the model's tokenizer.
     #[must_use]
     pub fn model() -> Self {
-        Self::new(|token| crate::model::token_bytes(&[token]).concat())
+        Self::new(crate::tokenizer::said)
     }
 
     fn feed(&mut self, tokens: &[u32]) -> String {
@@ -324,6 +328,8 @@ pub struct Demux {
     strip_leading: bool,
     /// The turn's calls where they run to its end, in place of `calls`.
     turn: Option<(TurnCalls, TurnState)>,
+    /// The token that opens a call and ends the thinking it stands in.
+    calls_open: Option<u32>,
     /// All the reasoning so far.
     pub reasoning_text: String,
 }
@@ -367,6 +373,7 @@ impl Demux {
             content_filter: HoldBack::new(hold),
             strip_leading: true,
             turn: None,
+            calls_open: None,
             reasoning_text: String::new(),
         }
     }
@@ -377,6 +384,11 @@ impl Demux {
         if self.tools_on {
             self.turn = Some((calls, TurnState::Held(String::new())));
         }
+    }
+
+    /// `token`, which opens a call, ends the thinking block it stands in.
+    pub fn calls_end_thinking(&mut self, token: u32) {
+        self.calls_open = Some(token);
     }
 
     /// A raw prompt's continuation: every token is text.
@@ -394,6 +406,9 @@ impl Demux {
                 events.push(Event::Text(delta));
             }
             return events;
+        }
+        if self.in_reasoning && self.calls_open == Some(token) {
+            events = self.feed(self.thinking.close);
         }
 
         match self.thinking.feed(token) {
@@ -627,7 +642,7 @@ mod tests {
         );
         d.turn_calls(TurnCalls {
             opens,
-            parse: parse_all,
+            parse: Rc::new(parse_all),
         });
         d
     }

@@ -7,9 +7,9 @@
 //!
 //! What joins: products with no input-scale operand and no logits head,
 //! each by a checkpoint weight its dataflow cuts along its rows (one rank's
-//! inference, [`shape`]) that nothing else reads, under one guard and one
-//! layer, at one precision, the weights' planes alike, held alike by the
-//! ranks: cut, or whole where their count cannot split what one rank's
+//! inference, [`shape`]) that nothing else reads, under one guard and in one
+//! block ([`in_one_block`]), at one precision, the weights' planes alike, held
+//! alike by the ranks: cut, or whole where their count cannot split what one rank's
 //! dataflow cuts, the joined weight then held whole. What reads their
 //! results says how: two a gated unit reads as its gate and its up become
 //! one packed unit; legs a concat reads side by side (GDN's beta and alpha)
@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::spatial::partition::{is_mixer, partition};
 use poem::Join;
 use poem_ir::{
     Def, Dim, Elemwise, Gather, Linear, Node, Operands, Operation, Param, ParamLayout,
@@ -338,6 +339,44 @@ fn splits(widths: &[u64]) -> bool {
     }
 }
 
+/// Each candidate join of `keyed` (its products in the order they run) cut
+/// into the runs one block holds: a joined result lives until its last leg is
+/// read, so it may not outlive the block that first reads it. Every block's
+/// keys and values of one context, joined, would be held for all of them at
+/// once. Blocks are the ones the dataflow tells ([`partition`]); of products
+/// in none, only those no sequence mixer runs between stand in one.
+fn in_one_block(
+    trace: &Trace,
+    keyed: impl Iterator<Item = Vec<usize>>,
+) -> impl Iterator<Item = Vec<usize>> {
+    let mixers: Vec<usize> = (0..trace.nodes.len())
+        .filter(|&at| is_mixer(&trace.nodes[at].op))
+        .collect();
+    let mixed = move |a: usize, b: usize| {
+        mixers.partition_point(|&at| at < a) != mixers.partition_point(|&at| at < b)
+    };
+    let mut blocks = None;
+    keyed.flat_map(move |nodes| {
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        for at in nodes {
+            match runs.last_mut() {
+                Some(run)
+                    if !mixed(run[run.len() - 1], at) || {
+                        let blocks = blocks.get_or_insert_with(|| {
+                            partition(trace, &vec![true; trace.nodes.len()])
+                        });
+                        blocks[at].is_some() && blocks[at] == blocks[run[run.len() - 1]]
+                    } =>
+                {
+                    run.push(at);
+                }
+                _ => runs.push(vec![at]),
+            }
+        }
+        runs
+    })
+}
+
 fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
     let read = reads(trace);
     // A param as its dataflow cuts it, whatever the ranks hold.
@@ -464,7 +503,7 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
     }
 
     let mut out = Vec::new();
-    for nodes in keyed.into_values() {
+    for nodes in in_one_block(trace, keyed.into_values()) {
         if nodes.len() < 2 {
             continue;
         }

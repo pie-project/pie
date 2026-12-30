@@ -2,8 +2,7 @@
 # makes: each weight under its canonical name, the path of its field in
 # the model's state.
 
-load("../models/infix.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_weight", "told")
+load("./lib/codec.poem", "read_expr", "read_weight")
 load("./lib/rope.poem", "computes")
 
 # How an InfiX-V1 checkpoint is laid out: Transformers' safetensors under
@@ -25,7 +24,6 @@ def read_hf(b, s):
     read_weight(b, s.embed, "model.embed_tokens.weight")
     read_weight(b, s.final_norm.w, "model.norm.weight")
     read_weight(b, s.head, "lm_head.weight")
-    probing = not b.reads_weights
     for l, w in enumerate(s.layers):
         n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
         read_weight(b, w.attn_norm.w, n("input_layernorm.weight"))
@@ -46,13 +44,11 @@ def read_hf(b, s):
             continue
         read_weight(b, f.router, n("moe.gate.weight"))
         read_weight(b, f.bias, n("moe.router_bias"))
-        # While probed, both: the checkpoint holds one.
-        stacked = has(n("moe.gate_proj.weight"))
-        if probing or stacked:
+        if has(n("moe.gate_proj.weight")):
             read_weight(b, f.gate, n("moe.gate_proj.weight"))
             read_weight(b, f.up, n("moe.up_proj.weight"))
             read_weight(b, f.down, n("moe.down_proj.weight"))
-        if probing or not stacked:
+        else:
             count = f.gate.shape[0]
             e = lambda leaf: [n("mlp.experts.{}.{}.weight".format(i, leaf)) for i in range(count)]
             read_stacked_experts(b, f.gate, e("gate_proj"))
@@ -62,17 +58,26 @@ def read_hf(b, s):
         read_weight(b, f.shared.up, n("share_expert.up_proj.weight"))
         read_weight(b, f.shared.down, n("share_expert.down_proj.weight"))
 
-def checkpoints(b, s, m):
-    c = config(**m.args)
+def checkpoints(b, s, c):
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     states = dict(computes(c.theta, c.eps), swa_rope_theta = c.swa_theta)
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.softmax_offset"),
             extra = read_hf,
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "head": target,
+        "layers.*.mlp.router": compute(target) if target == dtype.u4g64 else target,
+    }
+
+# The file that answers for it.
+serves = "turns.wasm"

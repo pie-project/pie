@@ -99,6 +99,7 @@ impl UnitKernel for ShortConv {
                 value: x,
                 dtype: dtype(x),
                 shared: false,
+                every: 0,
                 one: false,
                 each: false,
                 by: None,

@@ -116,7 +116,8 @@ def encode(text: str) -> List[int]:
     raise NotImplementedError
 def decode(tokens: List[int]) -> str:
     """
-    Converts token IDs back into a decoded string
+    Converts token IDs back into a decoded string, the special tokens
+    written out but the roles `pad` and `unk`, which say nothing
     
     Raises: `componentize_py_types.Err(wit_world.imports.str)`
     """
@@ -162,6 +163,7 @@ def role(name: str) -> Optional[int]:
     """
     The id of the token the model gives `name` (HF's pad, bos, eos...): an
     open set of roles the model states and the host gives no meaning to.
-    None when the model gives that role no token.
+    None when the model gives that role no token; `unk` it need not state,
+    the tokenizer holding it.
     """
     raise NotImplementedError

@@ -1,0 +1,258 @@
+# MOSS-Image as a program: `def model(size)` is the program its argument names
+# (`-a size=5b`), `moss_image(c)` the model of dimensions `c`. OpenMOSS's
+# single-stream DiT, one modulation shared by its blocks and two refiner blocks
+# over its text, with a Qwen3.5 9B text encoder read at its last hidden state
+# and FLUX.2's VAE behind a narrower decoder. Its readings: `text`, `denoise`,
+# `vae.decode`, `vae.encode` and `schedule`, the flow schedule it samples under
+# (its trained sigmas at a shift of 5). Its unconditional lanes skip a block.
+# `importers/moss_image.poem` reads a release onto it: Base's and SFT's, which
+# differ in their weights alone.
+
+load("./flux2.poem", "PACK", flux2_vae = "vae")
+load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
+load("./lib/schedules.poem", "TRAIN_STEPS", "snapped_flow_sigmas")
+load("./lib/sizes.poem", "default_size", "published", "sized")
+load("./lib/skips.poem", "skipped", "skipping", "unless")
+load("./lib/text_tokenizers.poem", "MOSS_IMAGE_TOKENIZER")
+load("./qwen35.poem", "decoder_layer", qwen35 = "config")
+
+# The channels a token reads: the VAE's 32, a 2x2 square of them.
+PACKED = 32 * PACK * PACK
+
+# A schedule of up to 127 steps: its makers advise 50 or more.
+WIDTH = 128
+
+def attention_of(c, positions, within):
+    """The attention of rows at `positions` among the rows `within` names,
+    their queries and keys turned."""
+    hd = c.head_dim
+    axes = [hd // 4] * 4
+    thetas = [c.rope_theta] * 4
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+
+    def attention(q, k, v):
+        q = ops.elemwise.rope_axes(q, positions, axes, thetas, "neox", hd, hd)
+        k = ops.elemwise.rope_axes(k, positions, axes, thetas, "neox", hd, hd)
+        return ops.attention(q, k, v, hd, sm_scale, within = within)
+
+    return attention
+
+def situ(c, gate, up):
+    return glu(gate, gating.situ(c.situ_beta, up_cap = c.situ_cap), up = up)
+
+def refiner_block(c):
+    """A block over the text's rows alone, unmodulated, its projections biased."""
+    s = struct(
+        norm1 = rmsnorm(c.dim),
+        qkv = linear(c.dim, 3 * c.dim, bias = True),
+        q_norm = rmsnorm_head(c.head_dim),
+        k_norm = rmsnorm_head(c.head_dim),
+        o = linear(c.dim, c.dim, bias = True),
+        norm2 = rmsnorm(c.dim),
+        gate = linear(c.dim, c.inter, bias = True),
+        up = linear(c.dim, c.inter, bias = True),
+        down = linear(c.inter, c.dim, bias = True),
+    )
+
+    def forward(s, x, attention):
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(x)), c.dim, c.dim)
+        x = residual_add(s.o(attention(s.q_norm(q), s.k_norm(k), v)), x)
+        h = s.norm2(x)
+        return residual_add(s.down(situ(c, s.gate(h), s.up(h))), x)
+
+    return module(s, forward)
+
+def block(c):
+    """A block over the picture's rows and the text's."""
+    s = struct(
+        norm1 = rmsnorm(c.dim),
+        q = linear(c.dim, c.dim),
+        k = linear(c.dim, c.dim),
+        v = linear(c.dim, c.dim),
+        q_norm = rmsnorm_head(c.head_dim),
+        k_norm = rmsnorm_head(c.head_dim),
+        o = linear(c.dim, c.dim),
+        norm2 = rmsnorm(c.dim),
+        # (stored as one: what is gated, then its gate)
+        up_gate = linear(c.dim, 2 * c.inter),
+        down = linear(c.inter, c.dim),
+    )
+
+    def forward(s, x, mods, attention):
+        h = modulate(s.norm1(x), mods.attn, "shift_scale")
+        o = s.o(attention(s.q_norm(s.q(h)), s.k_norm(s.k(h)), s.v(h)))
+        x = gated_residual_add(x, mods.attn_gate, o)
+        h = modulate(s.norm2(x), mods.mlp, "shift_scale")
+        up, gate = ops.gather.split_cols(s.up_gate(h), c.inter)
+        return gated_residual_add(x, mods.mlp_gate, s.down(situ(c, gate, up)))
+
+    return module(s, forward)
+
+def denoiser(c):
+    dim = c.dim
+    patch = [1, PACK, PACK]
+    s = struct(
+        x_embed = linear(PACKED, dim, bias = True),
+        context_embed = linear(c.context_in, dim, bias = True),
+        refiner = [refiner_block(c) for _ in range(c.refiner_blocks)],
+        t_embed = struct(
+            linear_1 = linear(256, dim, bias = True),
+            linear_2 = linear(dim, dim, bias = True),
+        ),
+        mod = linear(dim, 6 * dim, bias = True),
+        blocks = [block(c) for _ in range(c.blocks)],
+        norm_out = rmsnorm(dim),
+        mod_out = linear(dim, 2 * dim, bias = True),
+        proj_out = linear(dim, PACKED),
+    )
+
+    def placed(arm, text):
+        """Each row's place: a reference's index (there is none: 0), its place
+        in the sequence (a picture's, past its text), and its row and column
+        in the picture, counted from the picture's middle."""
+        cells, size = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), 3)
+        at, row, col = ops.gather.split_cols(cells, [1, 1, 1])
+        _, rows, cols = ops.gather.split_cols(size, [1, 1, 1])
+        middle = lambda x, n: x - (n - 1.0) * 0.5
+        zero = at * 0.0
+        said = ops.gather.concat_cols([zero, at, zero, zero])
+        drawn = ops.gather.concat_cols([zero, arm.on(text).count(to = arm), middle(row, rows), middle(col, cols)])
+        return merge([said.on(text), drawn.on(~text)])
+
+    def forward(s, arm):
+        text = fact.switch("stream", "context")
+        txt_in, img_in = arm.on(text), arm.on(~text)
+        positions = placed(arm, text)
+
+        t = arm.input("timestep", "lane", 1, dtype.f32)
+        temb = s.t_embed.linear_2(ops.elemwise.silu(s.t_embed.linear_1(sinusoid(t, 256, 10000.0, True, 1.0))))
+        attn, attn_gate, mlp, mlp_gate = ops.gather.split_cols(s.mod(temb), [2 * dim, dim, 2 * dim, dim])
+        mods = struct(attn = attn, attn_gate = attn_gate, mlp = mlp, mlp_gate = mlp_gate)
+
+        txt = s.context_embed(txt_in.input("context", "row", c.context_in, rows = most(c.text["max_tokens"])))
+        attention = attention_of(c, positions.on(text), "stream")
+        for b in s.refiner:
+            txt = b(txt, attention)
+
+        grid, tgrid = img_in.grid(), img_in.token_grid(patch)
+        latents = img_in.input("latents", "voxel", 32, default = default_size(c, 8))
+        x = merge([txt, s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))])
+        attention = attention_of(c, positions, "request")
+        for skip, b in zip(skipped(arm, c.blocks), s.blocks):
+            x = unless(skip, x, b(x, mods, attention))
+
+        h = modulate(s.norm_out(x.on(~text)), s.mod_out(temb).on(~text), "shift_scale")
+        output("velocity", ops.conv.unpatchify(s.proj_out(h), tgrid, patch, grid))
+
+    return module(s, forward)
+
+def text_encoder(t):
+    """Qwen3.5's language model, read out at its last hidden state."""
+    s = struct(
+        embed = embed(t.vocab, t.hidden),
+        layers = [decoder_layer(l, t) for l in range(t.layers)],
+        final_norm = rmsnorm(t.hidden, eps = t.norm_eps, plus_one = True),
+        # (its rows are read, no token of them)
+        head = None,
+    )
+
+    def forward(s, arm):
+        y = s.embed(arm.tokens())
+        for layer in s.layers:
+            y = layer(y, arm)
+        output("hidden", s.final_norm(y).read())
+
+    return module(s, forward)
+
+def moss_image(c):
+    """The MOSS-Image model of dimensions `c`."""
+    if c.heads * c.head_dim != c.dim:
+        fail("plain MHA: heads * head_dim must equal dim")
+    s = struct(
+        tokenizer = MOSS_IMAGE_TOKENIZER,
+        dit = denoiser(c),
+        te = text_encoder(encoder_of(c)),
+        vae = flux2_vae(c),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("stream", ["context", "latents"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.te(reading("text"))
+        snapped_flow_sigmas(reading("schedule"), WIDTH, c.shift, TRAIN_STEPS)
+        s.dit(reading("denoise"))
+        s.vae(reading("vae.decode"), reading("vae.encode"))
+
+    return program(
+        s,
+        forward,
+        meta = published(c, {
+            "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
+            "text": c.text,
+            "latent": {
+                "channels": 32,
+                "spatial_compression": 8,
+                "size_multiple": 8 * PACK,
+                "temporal_compression": 1,
+                "first_frames": 1,
+                "guidance": "cfg",
+            },
+            # (its release's `uncond_skip_layers`)
+            "skips": skipping(c.blocks, [b for b in c.unconditional_skips if b < c.blocks]),
+        }),
+    )
+
+def encoder_of(c):
+    """The dimensions of the Qwen3.5 that reads the prompt."""
+    return qwen35(size = c.encoder, layers = c.encoder_layers)
+
+# Each size by the name `-a size=...` gives it, of its dimensions. Read of
+# OpenMOSS-Team/MOSS-Image-SFT@f972bd4b and -Base@85975793, whose configs and
+# code are the same (`pipeline_moss_image.py`, called the pipeline below).
+SIZES = {
+    "5b": struct(
+        # What a request naming none of it is sampled at: the pipeline's
+        # `__call__`.
+        sampling = {"steps": 50, "guidance": 3.0, "size": {"width": 1024, "height": 1024}},
+        largest = 2048 * 2048,
+        largest_source = "OpenMOSS/MOSS-Image USERGUIDE.md: from 0.25M (512x512) to 4M pixels, 1M to 2M advised; its code bounds none",
+        # The chat template strips a prompt; the tokenizer cuts the whole chat
+        # at its end (`encode_prompt`).
+        text = {"reading": "text", "clean": ["strip"], "max_tokens": 4096, "cut": "end", "pad": "none"},
+        unconditional_skips = [22],
+        dim = 3072,
+        heads = 24,
+        head_dim = 128,
+        inter = 8192,
+        blocks = 42,
+        refiner_blocks = 2,
+        context_in = 4096,
+        rope_theta = 10000.0,
+        situ_beta = 4.0,
+        situ_cap = 25.0,
+        shift = 5.0,
+        encoder = "d9b",
+        encoder_layers = 32,
+        vae_blocks = [128, 256, 512, 512],
+        vae_decoder_blocks = [96, 192, 384, 384],
+        vae_layers_per_block = 2,
+        vae_groups = 32,
+    ),
+}
+
+# The chat format its release writes a prompt in, by its name among the chat
+# formats; the model publishes it in its meta.
+FORMATS = {"5b": "moss_image"}
+
+def config(size = "5b", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name (`blocks = 2`)."""
+    return sized("MOSS-Image", SIZES, size, overrides = overrides, format = FORMATS.get(size), context = 4096)
+
+def model(size = "5b", **overrides):
+    """MOSS-Image of the size `size` names (`SIZES`)."""
+    return moss_image(config(size = size, **overrides))

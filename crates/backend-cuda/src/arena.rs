@@ -80,6 +80,14 @@ impl Arena {
         self.lane_reach = lanes;
     }
 
+    /// Whether a fire of `rows` rows may pad to `bucket`: its carve there
+    /// lies in what the rung of its own rows, all the runtime counts of
+    /// it, states as taken ([`Arena::rungs`]). Past that lies state.
+    #[must_use]
+    pub fn pads_within(&self, rows: u32, bucket: u32) -> bool {
+        self.widest_carve(bucket) <= self.widest_carve(rows)
+    }
+
     /// With `rungs`, each a carve no larger than the reservation, smallest
     /// first: a fire carves the smallest that holds it, at the
     /// reservation's end ([`Arena::fire_slots`]).
@@ -114,35 +122,46 @@ impl Arena {
         std::mem::replace(&mut self.rungs, rungs)
     }
 
+    /// The bytes of the widest carve a fire of at most `tokens` rows lays,
+    /// every kind of fire counted: carved for the lanes every fire carves
+    /// for ([`Arena::reach_lanes`]) at the first
+    /// rung that keeps every class (a rung of some classes alone is passed
+    /// over by a fire of another), or a narrower rung's where the packer
+    /// laid that one wider; the whole arena past every rung.
+    fn widest_carve(&self, tokens: u32) -> u64 {
+        let rows = tokens.max(self.lane_reach);
+        let holds = self
+            .rungs
+            .iter()
+            .position(|(rung, map)| *rung >= rows && map.classes.is_none());
+        match holds {
+            Some(at) => (self.rungs[..=at].iter())
+                .map(|(_, map)| map.bytes)
+                .max()
+                .unwrap_or(0),
+            None => self.reserved - self.top,
+        }
+    }
+
     /// Each rung's tokens and the bytes of the span under what a fire of
-    /// it takes at the top (its carve, or `forked`'s where a fire that forks
-    /// is wider) that state may take at that rung: no more than the prefix
-    /// backed from the span's start ([`Arena::ensure`]), so state never
-    /// lands where nothing is backed.
+    /// at most those rows takes at the top ([`Arena::widest_carve`], or
+    /// `forked`'s where a fire that forks is wider) that state may take at
+    /// that rung: no more than the prefix backed from the span's start
+    /// ([`Arena::ensure`]), so state never lands where nothing is backed.
     ///
-    /// A wider rung never states more under it than a narrower one: the
-    /// arena's packer can lay a wider fire in less (a readout slot that
-    /// fits a gap only the wider fire's token rows leave), so each rung
-    /// states the widest carve of its own and every narrower rung's.
+    /// The runtime keeps state out of the rung of a fire's own rows, and
+    /// knows nothing of what the fire pads to: a fire that would pad past
+    /// it does not ([`Arena::pads_within`]). A wider rung never states more under it than
+    /// a narrower one.
     #[must_use]
     pub fn rungs(&self, forked: Option<&ArenaMap>) -> Vec<(u32, u64)> {
-        let mut widest = 0u64;
+        let forked = forked.map_or(0, |forked| forked.bytes);
         self.rungs
             .iter()
-            .map(|(tokens, _)| {
-                // The carve a fire cut to this rung lays: the smallest
-                // rung's that holds its tokens and the lanes it carves
-                // for, the whole arena past every rung
-                // ([`Arena::fire_slots`]).
-                let carve = self
-                    .rungs
-                    .iter()
-                    .find(|(rung, _)| rung >= tokens && *rung >= self.lane_reach)
-                    .map_or(self.reserved - self.top, |(_, map)| map.bytes);
-                widest = widest.max(carve);
-                let bytes = widest.max(forked.map_or(0, |forked| forked.bytes)) + self.top;
+            .map(|&(tokens, _)| {
+                let bytes = self.widest_carve(tokens).max(forked) + self.top;
                 (
-                    *tokens,
+                    tokens,
                     self.reserved.saturating_sub(bytes).min(self.committed),
                 )
             })
@@ -279,13 +298,58 @@ impl Arena {
         if self.rungs.is_empty() {
             return self.slots(pools, map, rows);
         }
-        let chosen = if forked {
+        let chosen = self.chosen(map, forked, rows, present);
+        let base = pools.activation_base() + self.reserved.saturating_sub(self.top + chosen.bytes);
+        self.carved(base, chosen, rows)
+    }
+
+    /// The carve a fire lays ([`Arena::fire_slots`]).
+    fn chosen<'a>(
+        &'a self,
+        map: &'a ArenaMap,
+        forked: bool,
+        rows: poem_compiler::FireRows,
+        present: &[u32],
+    ) -> &'a ArenaMap {
+        if forked {
             map
         } else {
             self.rung_for(rows, present).unwrap_or(map)
-        };
-        let base = pools.activation_base() + self.reserved.saturating_sub(self.top + chosen.bytes);
-        self.carved(base, chosen, rows)
+        }
+    }
+
+    /// Refuses a fire whose carve takes more of the span than is stated for
+    /// the `cleared` rows the runtime holds free of state for it
+    /// ([`engine::FrameSubmission::cleared`]): under it lies what other
+    /// lanes keep. `lent` is what the runtime was told of the bytes under a
+    /// rung's carve, in whole chunks ([`Pools::lent_bytes`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cleared(
+        &self,
+        map: &ArenaMap,
+        forked: (bool, Option<&ArenaMap>),
+        rows: poem_compiler::FireRows,
+        present: &[u32],
+        cleared: u32,
+        lent: impl Fn(u64) -> u64,
+    ) -> Result<()> {
+        if self.rungs.is_empty() {
+            return Ok(());
+        }
+        let (forked, side) = forked;
+        let need = self.chosen(map, forked, rows, present).bytes + self.top;
+        let under = (self.rungs(side).into_iter())
+            .find(|&(rung, _)| rung >= cleared)
+            .map_or(0, |(_, under)| under);
+        let have = self.reserved.saturating_sub(lent(under));
+        if need > have {
+            return Err(Fault::Ceiling {
+                what: "bytes of the pool for its carve, past the rows its frame is cleared for",
+                need,
+                have,
+            });
+        }
+        Ok(())
     }
 
     /// The narrowest rung that holds a fire of `rows` whose classes are
@@ -446,6 +510,92 @@ mod tests {
         arena.reach_lanes(2048);
         assert_eq!(arena.rungs(None), vec![(256, 0), (1024, 0)]);
         assert_eq!(arena.carve_of(None, 1, 1), 3000);
+    }
+
+    /// State is lent under no carve a fire lays: whatever a fire's rows pad
+    /// to and whichever classes it runs, its carve lies in what the rung of
+    /// its own rows, all the runtime counts, states as taken. 300 scored
+    /// rows, told as 512, do not pad to 1024; a prefill of one row passes
+    /// over the decode rung; and the packer laid rung 256 wider than 512.
+    #[test]
+    fn no_fire_carves_past_what_the_rung_of_its_own_rows_states() {
+        use crate::serve::scored_prefill_buckets;
+        let map = |bytes, classes: Option<poem_ir::ClassSet>| ArenaMap {
+            placements: Vec::new(),
+            spans: Vec::new(),
+            live_in: Vec::new(),
+            cover_scratch: Vec::new(),
+            bytes,
+            classes,
+        };
+        let decode = poem_ir::ClassSet::of(16..32usize);
+        let buckets = [1, 64, 256, 512, 1024, 2048, 4096];
+        let scored = scored_prefill_buckets(&buckets);
+        assert_eq!(scored, vec![64, 256, 1024, 4096]);
+        let mut arena = Arena::reserve(5000).with_rungs(vec![
+            (1, map(100, Some(decode))),
+            (64, map(200, None)),
+            (256, map(700, None)),
+            (512, map(600, None)),
+            (1024, map(1000, None)),
+            (2048, map(2000, None)),
+        ]);
+        arena.committed = 5000;
+        assert!(!arena.pads_within(300, 1024));
+        assert!(arena.pads_within(600, 1024));
+        for reach in [0, 128, 512] {
+            arena.reach_lanes(reach);
+            let told = arena.rungs(None);
+            for rows in 1..=2048u32 {
+                let under = (told.iter().find(|&&(rung, _)| rung >= rows)).map_or(0, |at| at.1);
+                let plain = *buckets.iter().find(|&&bucket| bucket >= rows).unwrap();
+                let padded = (scored.iter().copied())
+                    .find(|&bucket| bucket >= rows)
+                    .filter(|&bucket| arena.pads_within(rows, bucket))
+                    .unwrap_or(plain);
+                for (bucket, class) in [(padded, 0), (plain, 0), (plain, 16)] {
+                    let fire = poem_compiler::FireRows::text_only(u64::from(bucket), 1);
+                    let carve = arena.rung_for(fire, &[class]).map_or(5000, |map| map.bytes);
+                    assert!(
+                        carve + under <= 5000,
+                        "{rows} rows at bucket {bucket} carve {carve} bytes, and their rung \
+                         lends {under} of 5000 (lane reach {reach})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A fire is refused where its carve takes a chunk past those stated for
+    /// the rows its frame is cleared for, and none where it takes as many,
+    /// though it brings more rows (a padded one's); a load that states no
+    /// rung lends nothing.
+    #[test]
+    fn a_fire_past_the_chunks_its_frame_is_cleared_for_is_refused() {
+        let map = |bytes| ArenaMap {
+            placements: Vec::new(),
+            spans: Vec::new(),
+            live_in: Vec::new(),
+            cover_scratch: Vec::new(),
+            bytes,
+            classes: None,
+        };
+        let whole = map(3000);
+        let mut arena =
+            Arena::reserve(3000).with_rungs(vec![(8, map(950)), (16, map(990)), (32, map(1010))]);
+        arena.committed = 3000;
+        let chunks = |under: u64| under / 100 * 100;
+        let held = |arena: &Arena, rows: u64, cleared: u32| {
+            let rows = poem_compiler::FireRows::text_only(rows, 1);
+            (arena.cleared(&whole, (false, None), rows, &[0], cleared, chunks)).is_ok()
+        };
+        assert!(held(&arena, 16, 8), "ten chunks, as the rung of 8 states");
+        assert!(!held(&arena, 32, 8), "an eleventh");
+        assert!(!held(&arena, 32, 16), "an eleventh");
+        assert!(held(&arena, 32, 17), "the rung that holds 17");
+        assert!(!held(&arena, 33, 32), "the whole arena");
+        assert!(held(&arena, 33, engine::fire::TOP_RUNG));
+        assert!(held(&Arena::reserve(3000), 33, 1));
     }
 
     /// The one-token rung keeps the decode classes alone

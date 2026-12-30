@@ -6,6 +6,7 @@
 
 #include "prim/device.hip"
 #include "linear/act_quant.hip"
+#include "include/window.h"
 
 namespace pie::layout {
 
@@ -15,25 +16,27 @@ struct ConcatAt {
     int head, w;
 };
 
-// Where this thread lands, or false past the launch or the live window.
-__device__ __forceinline__ bool concat_at(int rows, int heads, int width, const u32* win, ConcatAt& at) {
+// Where this thread lands, or false past the launch or its live rows.
+__device__ __forceinline__ bool concat_at(Live live, int rows, int heads, int width, ConcatAt& at) {
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<long long>(rows) * heads * width) return false;
-    const Window window{win};
     at.w = static_cast<int>(i % width);
     const long long rh = i / width;
     at.head = static_cast<int>(rh % heads);
     const long long r = rh / heads;
-    if (!window.live(r)) return false;
-    at.row = window.plane(r);
+    if (live.past(r)) return false;
+    at.row = r;
     return true;
 }
 
 template <class T>
-__global__ void embed_concat(const i32* __restrict__ ids, const T* __restrict__ table, T* __restrict__ y,
-                             int rows, int heads, int width, int vocab, int held, int base, const u32* __restrict__ win) {
+__device__ __forceinline__ void embed_concat_rows(Live live, const i32* __restrict__ ids,
+                                                  const T* __restrict__ table, T* __restrict__ y,
+                                                  int rows, int heads, int width, int vocab,
+                                                  int held, int base)
+{
     ConcatAt at;
-    if (!concat_at(rows, heads, width, win, at)) return;
+    if (!concat_at(live, rows, heads, width, at)) return;
     const long long slot = at.row * heads + at.head;
     const int id = ids[slot];
     // a tensor-parallel rank holds rows [base, base + held) of the table, zeros elsewhere
@@ -42,16 +45,26 @@ __global__ void embed_concat(const i32* __restrict__ ids, const T* __restrict__ 
         id < 0 || id >= vocab || local < 0 || local >= held ? from_f32<T>(0.f) : table[static_cast<long long>(local) * width + at.w];
 }
 
+template <class T>
+__global__ void embed_concat(const i32* __restrict__ ids, const T* __restrict__ table,
+                             T* __restrict__ y, int rows, int heads, int width, int vocab, int held,
+                             int base, FireWindow win)
+{
+    windowed<&embed_concat_rows<T>>(win, by_rows(ids, heads), table,
+                                    by_rows(y, heads * width),
+                                    rows, heads, width, vocab, held, base);
+}
+
 // An MLX affine table, BITS (4 or 8) per code and one bf16 scale and bias
 // per `group` columns: v = code·scale + bias. `offset` moves the ids into a
 // vocab band's own rows (`vocab` of them).
 template <class T, int BITS>
-__device__ __forceinline__ void embed_affine(const i32* __restrict__ ids, const u8* codes, const u8* scales,
-                                             const u8* biases, T* __restrict__ y, int rows, int heads,
-                                             int width, int group, int vocab, int offset,
-                                             const u32* __restrict__ win) {
+__device__ __forceinline__ void embed_affine(Live live, const i32* __restrict__ ids, const u8* codes,
+                                             const u8* scales, const u8* biases, T* __restrict__ y,
+                                             int rows, int heads, int width, int group, int vocab,
+                                             int offset) {
     ConcatAt at;
-    if (!concat_at(rows, heads, width, win, at)) return;
+    if (!concat_at(live, rows, heads, width, at)) return;
     const long long slot = at.row * heads + at.head;
     const int id = ids[slot] - offset;
     T* dst = y + slot * width + at.w;
@@ -76,16 +89,20 @@ template <class T>
 __global__ void embed_concat_mlxu4(const i32* __restrict__ ids, const u8* __restrict__ codes,
                                    const u8* __restrict__ scales, const u8* __restrict__ biases,
                                    T* __restrict__ y, int rows, int heads, int width, int group, int vocab,
-                                   int offset, const u32* __restrict__ win) {
-    embed_affine<T, 4>(ids, codes, scales, biases, y, rows, heads, width, group, vocab, offset, win);
+                                   int offset, FireWindow win) {
+    windowed<&embed_affine<T, 4>>(win, by_rows(ids, heads), codes, scales, biases,
+                                  by_rows(y, heads * width), rows,
+                                  heads, width, group, vocab, offset);
 }
 
 template <class T>
 __global__ void embed_concat_mlxu8(const i32* __restrict__ ids, const u8* __restrict__ codes,
                                    const u8* __restrict__ scales, const u8* __restrict__ biases,
                                    T* __restrict__ y, int rows, int heads, int width, int group, int vocab,
-                                   int offset, const u32* __restrict__ win) {
-    embed_affine<T, 8>(ids, codes, scales, biases, y, rows, heads, width, group, vocab, offset, win);
+                                   int offset, FireWindow win) {
+    windowed<&embed_affine<T, 8>>(win, by_rows(ids, heads), codes, scales, biases,
+                                  by_rows(y, heads * width), rows,
+                                  heads, width, group, vocab, offset);
 }
 
 // An MXFP8 table: e4m3 codes under one ue8m0 exponent a 1x32 block, v =
@@ -94,13 +111,17 @@ __global__ void embed_concat_mlxu8(const i32* __restrict__ ids, const u8* __rest
 // `scale_table[id / block_rows]` (the weight cache's row tables), and
 // `hits[id / block_rows]` counts each row read once (at `at.w == 0`).
 template <class T>
-__global__ void embed_concat_mxfp8(const i32* __restrict__ ids, const u8* __restrict__ codes,
-                                   const u8* __restrict__ scales, T* __restrict__ y, int rows, int heads, int width,
-                                   int vocab, const u32* __restrict__ win,
-                                   const u64* __restrict__ codes_table, const u64* __restrict__ scale_table,
-                                   int block_rows, u32* __restrict__ hits) {
+__device__ __forceinline__ void embed_concat_mxfp8_rows(Live live, const i32* __restrict__ ids,
+                                                        const u8* __restrict__ codes,
+                                                        const u8* __restrict__ scales,
+                                                        T* __restrict__ y, int rows, int heads,
+                                                        int width, int vocab,
+                                                        const u64* __restrict__ codes_table,
+                                                        const u64* __restrict__ scale_table,
+                                                        int block_rows, u32* __restrict__ hits)
+{
     ConcatAt at;
-    if (!concat_at(rows, heads, width, win, at)) return;
+    if (!concat_at(live, rows, heads, width, at)) return;
     const long long slot = at.row * heads + at.head;
     const int id = ids[slot];
     T* dst = y + slot * width + at.w;
@@ -124,6 +145,20 @@ __global__ void embed_concat_mxfp8(const i32* __restrict__ ids, const u8* __rest
     const float v = pie::linear::e4m3fn_value(row_codes[at.w]) *
                     pie::linear::e8m0_value(row_scales[at.w / 32]);
     *dst = from_f32<T>(v);
+}
+
+template <class T>
+__global__ void embed_concat_mxfp8(const i32* __restrict__ ids, const u8* __restrict__ codes,
+                                   const u8* __restrict__ scales, T* __restrict__ y, int rows,
+                                   int heads, int width, int vocab, FireWindow win,
+                                   const u64* __restrict__ codes_table,
+                                   const u64* __restrict__ scale_table, int block_rows,
+                                   u32* __restrict__ hits)
+{
+    windowed<&embed_concat_mxfp8_rows<T>>(win, by_rows(ids, heads), codes, scales,
+                                          by_rows(y, heads * width),
+                                          rows, heads, width, vocab, codes_table, scale_table,
+                                          block_rows, hits);
 }
 
 }  // namespace pie::layout

@@ -498,7 +498,6 @@ impl Rig {
                     max_lanes: 8,
                     max_tokens,
                     buckets,
-                    max_adapters: 0,
                     page_size: 16,
                     max_context: 64,
                     context_from: Default::default(),
@@ -688,13 +687,16 @@ impl Rig {
     ) -> Vec<engine::fire::LaneReadout> {
         let mut ticket = self
             .engine
-            .submit(&FrameSubmission::of(Step {
-                lanes,
-                attachments,
-                media: Vec::new(),
-                voxels,
-                shape: None,
-            }))
+            .submit(&FrameSubmission::of(
+                engine::fire::TOP_RUNG,
+                Step {
+                    lanes,
+                    attachments,
+                    media: Vec::new(),
+                    voxels,
+                    shape: None,
+                },
+            ))
             .expect("the frame fires");
         self.engine
             .settle_frame(&mut ticket)

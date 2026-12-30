@@ -7,6 +7,7 @@
 //! result; its route's `args` may turn them off (`vision = false`).
 
 use crate::args::Args;
+use crate::request::Still;
 use crate::vision::Vision;
 use crate::{ChatRequest, Message, Part, Role, Thinking, ToolCall};
 use inferlet::demux::{CallList, Opens, TurnCalls};
@@ -49,7 +50,7 @@ pub fn cue_opens(req: &ChatRequest) -> bool {
 }
 
 /// The tokens a picture's encoded bytes stand as, asked for as it is written.
-pub type See<'a> = dyn FnMut(&[u8]) -> Result<Span, String> + 'a;
+pub type See<'a> = dyn FnMut(&Still) -> Result<Span, String> + 'a;
 
 /// The conversation and the cue, each picture as `see` gives it, asked for
 /// in the order they stand in the prompt.
@@ -140,7 +141,8 @@ fn content(p: &mut Pieces, m: &Message, see: &mut See<'_>) -> Result<(), String>
         match part {
             Part::Text(text) => p.data(text),
             Part::Image(i) => p.span(see(&m.images[*i])?),
-            Part::Audio(_) => p,
+            Part::Said(mark, text) => p.push(*mark, text),
+            Part::Audio(_) | Part::Video(_) => p,
         };
     }
     Ok(())
@@ -233,7 +235,7 @@ fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, String> 
 pub fn turn_calls() -> TurnCalls {
     TurnCalls {
         opens: Opens::Marker(CALLS.into()),
-        parse,
+        parse: std::rc::Rc::new(parse),
     }
 }
 
@@ -380,16 +382,9 @@ impl crate::tagged::Family for Template {
 
     fn stated(model: &Value, args: &Value) -> Result<Self, String> {
         let mut args = Args::of("Hunyuan", model, args)?;
-        let sees = args.model_flag("vision")?.unwrap_or(false);
-        let mut vision = sees;
-        args.flag("vision", &mut vision)?;
+        let vision = args.vision()?;
         args.finish()?;
-        if vision && !sees {
-            return Err("`args.vision` may only turn off pictures the model takes, and this model takes none".into());
-        }
-        Ok(Self {
-            vision: vision.then(Vision::hunyuan4),
-        })
+        Ok(Self { vision })
     }
 
     fn think(&self) -> Option<(&'static str, &'static str)> {

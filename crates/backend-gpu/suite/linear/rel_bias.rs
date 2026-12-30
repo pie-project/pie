@@ -2,6 +2,7 @@
 //! reference: an extent past one workgroup, and rows of several heads.
 
 use backend_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::tensor::Placed;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -30,17 +31,23 @@ fn a_relative_bias_answers_the_reference() {
         &|g| vec![(g.up_f32(&vec![0.0; want.len()]), want.len(), true)],
         std::slice::from_ref(&want),
         &|g, o| {
-            g.run(|c| {
-                backend_gpu::kernels_slang::linear::rel_bias::rel_bias(
-                    c,
-                    t(xb, rows, heads * d_rel, Dtype::Bf16),
-                    t(wb, d_rel, extent, Dtype::Bf16),
-                    heads as u32,
-                    d_rel as u32,
-                    extent as u32,
-                    t(o[0].0, rows, heads * extent, Dtype::F32),
-                )
-            });
+            // The first row alone, then the rest behind it.
+            for (first, rows) in [(0, 1), (1, rows - 1)] {
+                let from = |buf: u32, wide: usize, d: Dtype| -> Placed {
+                    (t(buf, rows, wide, d), (first * wide) as u32).into()
+                };
+                g.run(|c| {
+                    backend_gpu::kernels_slang::linear::rel_bias::rel_bias(
+                        c,
+                        from(xb, heads * d_rel, Dtype::Bf16),
+                        t(wb, d_rel, extent, Dtype::Bf16),
+                        heads as u32,
+                        d_rel as u32,
+                        extent as u32,
+                        from(o[0].0, heads * extent, Dtype::F32),
+                    )
+                });
+            }
         },
     );
 }

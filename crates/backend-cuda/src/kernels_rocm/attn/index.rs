@@ -138,7 +138,6 @@ pub fn kv_append(
 ) -> Result<(), Error> {
     const OP: &str = "attn.index_kv_append";
     let _ = (write_page, write_offset);
-    dtype_dispatch!(OP, k.data.dtype, { Bf16 => () });
     pool_pitch(OP, keys, stated(OP, k.data.width)?)?;
     kv::write_mla_to_pages(
         ctx,
@@ -166,7 +165,10 @@ pub fn topk(
     selection: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.index_topk";
-    dtype_dispatch!(OP, q.data.dtype, { Bf16 => () });
+    let (row, key) = (
+        kv::element(OP, q.data.dtype)?,
+        kv::element(OP, keys.keys.dtype)?,
+    );
     debug_assert_eq!(selection.dtype, Dtype::I32, "`{OP}` writes i32 page ids");
     let heads = count(OP, "the head count this ranking states", heads)?;
     let head_dim = count(OP, "the key width this ranking states", head_dim)?;
@@ -233,7 +235,10 @@ pub fn topk(
     // The matrix-core scoring holds a row's heads as up to four 16-head
     // tiles of 64- or 128-wide keys; any other shape takes a thread a key.
     let tiles = heads.unsigned_abs().div_ceil(16);
-    let mfma = matches!(head_dim, 64 | 128) && tiles <= 4;
+    let mfma = q.data.dtype == Dtype::Bf16
+        && keys.keys.dtype == Dtype::Bf16
+        && matches!(head_dim, 64 | 128)
+        && tiles <= 4;
     let score_blocks = max_keys.div_ceil(SCORE_KEYS);
     // A decode's few rows go through the summaries and candidate lists; a
     // prefill's many rows fill the device a row a block.
@@ -321,7 +326,11 @@ pub fn topk(
     } else {
         ctx.fire(
             OP,
-            Fire::at(kernel(FILE, "::pie::attn::index_score_any")).apply(launch),
+            Fire::at(kernel(
+                FILE,
+                &format!("::pie::attn::index_score_any<{row}, {key}>"),
+            ))
+            .apply(launch),
             &[
                 q.data.arg(),
                 weights,
@@ -477,7 +486,10 @@ pub fn topk_block_max(
     selection: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.index_topk";
-    dtype_dispatch!(OP, q.data.dtype, { Bf16 => () });
+    let (row, key) = (
+        kv::element(OP, q.data.dtype)?,
+        kv::element(OP, keys.keys.dtype)?,
+    );
     debug_assert_eq!(selection.dtype, Dtype::I32, "`{OP}` writes i32 block ids");
     let heads = count(OP, "the head count this ranking states", heads)?;
     let head_dim = count(OP, "the key width this ranking states", head_dim)?;
@@ -543,8 +555,11 @@ pub fn topk_block_max(
     )?;
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::attn::index_topk_block_max"))
-            .apply(Launch::per_row(selection.rows, 256)),
+        Fire::at(kernel(
+            FILE,
+            &format!("::pie::attn::index_topk_block_max<{row}, {key}>"),
+        ))
+        .apply(Launch::per_row(selection.rows, 256)),
         &[
             q.data.arg(),
             keys.keys.arg(),

@@ -6,9 +6,11 @@ assumes = { vendor = "nvidia" }
 [kernel]
 gemm.path = [{ when = "coopmat", use = "coopmat" }, { use = "tiled" }]
 moe.path = [{ when = "coopmat", use = "coopmat" }, { use = "tiled" }]
+attn.dense.path = [{ when = "coopmat_bf16", use = "coopmat" }, { use = "tiled" }]
 qmm = [
   { when = "coopmat and rows >= 12", use = "coopmat" },
   { when = "rows >= 12", use = "tiled", crossover_tg = 160 },
+  { when = "subgroup >= 32", use = "one_row", lanes = 32, rows = 1 },
   { use = "qmv", vecs = 4 },
 ]
 sdpa.decode.split = [

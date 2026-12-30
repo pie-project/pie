@@ -1,19 +1,20 @@
 # How a release of F5-TTS is read onto the program `models/f5_tts.poem`
 # makes: the release's EMA state_dict, all under `ema_model.transformer.`,
-# beside its vocoder's (Vocos, `charactr/vocos-mel-24khz`, its
-# `pytorch_model.bin`: `backbone.*`, `head.out.*`). The release's
-# directory of a size (`F5TTS_v1_Base`) is read with Vocos's
-# `pytorch_model.bin` beside it, those two files alone.
+# beside its vocoder's (Vocos, `charactr/vocos-mel-24khz`: `backbone.*`,
+# `head.out.*`). Of the release the directory of a size (`F5TTS_v1_Base`) is
+# read, and Vocos's state beside it, as `model.safetensors` or the
+# `pytorch_model.bin` its makers publish.
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("../models/f5_tts.poem", "config")
-load("./lib/codec.poem", "read_wb", "told")
-load("./lib/vocos.poem", "has_vocos", "read_vocos")
+load("./lib/codec.poem", "read_wb")
+load("./lib/stored.poem", "at_least_8_bits")
+load("./lib/vocos.poem", "FILES", "has_vocos", "read_vocos")
 
 PREFIX = "ema_model.transformer."
 
-# The release's state of each size (`SIZES`), its EMA checkpoint.
+# Where the release keeps each size (`SIZES`), and its EMA checkpoint there.
+FOLDERS = {"base": "F5TTS_v1_Base/"}
 STATES = {"base": "model_1250000.safetensors"}
 
 def read_conv(b, cv, stem):
@@ -60,17 +61,26 @@ def read_release(b, s, c):
     read_wb(b, s.dit.proj_out, pfx + "proj_out")
     read_vocos(b, s.vocoder)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
-    b.read_tokenizer(s.tokenizer, ["vocab.txt"])
-    b.read_files([STATES[m.args.get("size", "base")], "pytorch_model.bin"])
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    size = c.args.get("size", "base")
+    b.read_tokenizer(s.tokenizer, [FOLDERS[size] + "vocab.txt"])
+    b.read_files(
+        [FOLDERS[size] + STATES[size], FILES],
+        elsewhere = {FILES[1]: "charactr/vocos-mel-24khz@0feb3fdd929bcd6649e0e7c5a688cf7dd012ef21"},
+    )
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has(PREFIX + "proj_out.weight") and has(PREFIX + "text_embed.text_embed.weight") and has_vocos(),
             extra = lambda b, s: read_release(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"dit.blocks.*.ada.w": at_least_8_bits(target)}
+
+# The file that answers for it.
+serves = "tts.wasm"

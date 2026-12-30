@@ -20,9 +20,9 @@ extern "C" {
 #endif
 
 #define PIE_VERSION_MAJOR 0
-#define PIE_VERSION_MINOR 6
+#define PIE_VERSION_MINOR 7
 #define PIE_VERSION_PATCH 0
-#define PIE_VERSION_STRING "0.6.0"
+#define PIE_VERSION_STRING "0.7.0"
 
 typedef enum pie_status {
     PIE_OK = 0,
@@ -68,7 +68,7 @@ const char *pie_version(void);
    library without that directory, states it.
 
    `routes` mounts the drivers that serve the HTTP API, each at a path
-   prefix, as `pie serve`'s `[routes]`:
+   prefix, as `pie-server`'s `[routes]`:
    {"/": {"driver": "chatml.wasm", "args": {"thinks": false}}}. A driver
    is a file of `<share_dir>/drivers` or a path; `args`, an object, is
    handed to it with each request. With no route, only the `/_pie/` routes answer.

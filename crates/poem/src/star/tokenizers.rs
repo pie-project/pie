@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use allocative::Allocative;
+use either::Either;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{GlobalsBuilder, Methods, MethodsBuilder, MethodsStatic};
 use starlark::starlark_simple_value;
@@ -64,10 +65,27 @@ impl<'v> StarlarkValue<'v> for Namespace {
     }
 }
 
+/// The tokens a tokenizer gives roles: each a token, or the tokens in order a
+/// role is spelled by.
+type Roles = UnpackDictEntries<String, Either<String, UnpackListOrTuple<String>>>;
+
+/// `roles` by name, the tokens of one spelled by several under `start`,
+/// `start.1` and so on.
+fn named(roles: Roles) -> BTreeMap<String, String> {
+    let spelled = |(role, tokens): (String, Either<String, UnpackListOrTuple<String>>)| {
+        let tokens = tokens.either(|one| vec![one], |several| several.items);
+        (tokens.into_iter().enumerate()).map(move |(at, token)| match at {
+            0 => (role.clone(), token),
+            at => (format!("{role}.{at}"), token),
+        })
+    };
+    roles.entries.into_iter().flat_map(spelled).collect()
+}
+
 fn spec(
     vocab: u32,
     specials: UnpackDictEntries<String, u32>,
-    roles: UnpackDictEntries<String, String>,
+    roles: Roles,
     text: UnpackListOrTuple<String>,
     kind: Kind,
 ) -> SpecValue {
@@ -75,7 +93,7 @@ fn spec(
         kind,
         vocab,
         specials: specials.entries.into_iter().collect(),
-        roles: roles.entries.into_iter().collect(),
+        roles: named(roles),
         text: text.items.into_iter().collect(),
         shown: Default::default(),
         offset: 0,
@@ -131,8 +149,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] split: NoneOr<Value<'v>>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] roles: Roles,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
@@ -173,8 +190,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] split: NoneOr<Value<'v>>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] roles: Roles,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = NoneOr::None)] unk_id: NoneOr<u32>,
@@ -205,8 +221,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named)] unk_id: u32,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] roles: Roles,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,
@@ -233,8 +248,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named)] unk_id: u32,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] roles: Roles,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = "##".to_owned())] prefix: String,
@@ -265,8 +279,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named)] unk_id: u32,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        roles: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] roles: Roles,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         text: UnpackListOrTuple<String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,
@@ -306,13 +319,14 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
 }
 
 /// The read of the tokenizer `field` from `paths`, `field` one of `fields`,
-/// recorded in `read`.
+/// recorded in `importing`, with where it lies if a release holds none.
 pub(crate) fn record(
-    fields: &[(String, FrozenValue)],
-    read: &mut BTreeMap<String, Vec<String>>,
+    importing: &mut Importing,
     field: Value<'_>,
     paths: Vec<String>,
+    elsewhere: Option<String>,
 ) -> anyhow::Result<()> {
+    let Importing { fields, read, .. } = importing;
     if field.downcast_ref::<SpecValue>().is_none() {
         anyhow::bail!(
             "`b.read_tokenizer(field, paths)`: `field` is a tokenizer of the state, not {}",
@@ -339,8 +353,54 @@ pub(crate) fn record(
     if read.contains_key(&name) {
         anyhow::bail!("`b.read_tokenizer`: `s.{name}` is read twice");
     }
-    read.insert(name, paths);
+    read.insert(name.clone(), paths);
+    if let Some(elsewhere) = elsewhere {
+        let first = importing.read[&name][0].clone();
+        lies(&elsewhere, &first).map_err(|why| anyhow::anyhow!("`b.read_tokenizer`: {why}"))?;
+        importing.elsewhere.insert(name, elsewhere);
+    }
     Ok(())
+}
+
+/// A file another release holds, as an importer names it for what its own
+/// does not (`elsewhere = "org/repo@commit"`, or `"org/repo@commit:file"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Elsewhere<'a> {
+    pub repo: &'a str,
+    /// The commit it is read at, whatever the release holds since.
+    pub commit: &'a str,
+    /// Its path there.
+    pub file: &'a str,
+}
+
+/// The file `elsewhere` names, which an import reads at `path`; none where it
+/// names no release at a commit, or `path` ends otherwise than the file.
+pub(crate) fn held_at<'a>(elsewhere: &'a str, path: &'a str) -> Option<Elsewhere<'a>> {
+    let (release, file) = elsewhere.split_once(':').unwrap_or((elsewhere, path));
+    let (repo, commit) = release.split_once('@')?;
+    // (each is an argument of a command: none may read as a flag)
+    let named = |part: &str| {
+        !part.is_empty() && !part.starts_with('-') && !part.contains(char::is_whitespace)
+    };
+    let (org, name) = repo.split_once('/')?;
+    let ends = |at: &str| at.is_empty() || at.ends_with('/');
+    let whole = named(org) && named(name) && !name.contains('/') && named(file);
+    let pinned = commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    (whole && pinned && path.strip_suffix(file).is_some_and(ends)).then_some(Elsewhere {
+        repo,
+        commit,
+        file,
+    })
+}
+
+/// Refuses an `elsewhere` that names no release holding what lies at `path`.
+pub(crate) fn lies(elsewhere: &str, path: &str) -> Result<(), String> {
+    held_at(elsewhere, path).map(|_| ()).ok_or_else(|| {
+        format!(
+            "`elsewhere` is `org/repo@commit`, the commit its 40 digits, or \
+             `org/repo@commit:file` read at `{path}`, not `{elsewhere}`"
+        )
+    })
 }
 
 /// The tokenizers of the program being imported, and where each is read
@@ -349,11 +409,40 @@ pub(crate) struct Importing {
     pub(crate) fields: Vec<(String, FrozenValue)>,
     pub(crate) read: BTreeMap<String, Vec<String>>,
     /// The checkpoint's files the import reads (`b.read_files([...])`),
-    /// where it names them.
-    pub(crate) files: Option<Vec<String>>,
+    /// where it names them, each by the names it may lie under.
+    pub(crate) files: Option<Vec<Vec<String>>>,
+    /// Whether a checkpoint holding none of them is read whole.
+    pub(crate) or_whole: bool,
+    /// The files a release holds beside them that no import reads, and why.
+    pub(crate) refused: BTreeMap<String, String>,
+    /// Where each lies that a release does not hold.
+    pub(crate) elsewhere: BTreeMap<String, String>,
+    /// What of a release the program is served without, in words, and where
+    /// it lies there (`b.leaves_out(what, [...])`).
+    pub(crate) left_out: Vec<(String, Vec<String>)>,
 }
 
 thread_local! {
     pub(crate) static IMPORTING: std::cell::RefCell<Option<Importing>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_release_elsewhere_is_named_at_a_commit() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let held = |elsewhere: &str, path| {
+            held_at(elsewhere, path).map(|of| format!("{} {} {}", of.repo, of.commit, of.file))
+        };
+        assert_eq!(
+            held(&format!("org/repo@{commit}:a.json"), "beside/a.json"),
+            Some(format!("org/repo {commit} a.json"))
+        );
+        for refused in ["org/repo", "org/repo:a.json", "org/repo@main:a.json"] {
+            assert_eq!(held(refused, "a.json"), None, "{refused}");
+        }
+    }
 }

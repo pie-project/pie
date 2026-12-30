@@ -170,8 +170,24 @@ fn the_dense_matmuls_answer_the_reference() {
             false,
         ));
     }
+    if gpu.coopmat_bf16() {
+        // Whole tiles, and rows, columns and a last block of the contraction
+        // that end inside one, an odd column count among them.
+        for (m, n, k) in [(128, 64, 96), (70, 77, 104), (3, 130, 8), (65, 1, 40)] {
+            let tier = backend_gpu::kernels_slang::Tier::Bf16Matrix;
+            cases.push((m, n, k, tier, 0, false));
+        }
+    }
     for (m, n, k, tier, vector, wide) in cases {
-        let (x, xr) = gpu.up(&noise(1 + m as u64, m * k));
+        let bf16 = tier == backend_gpu::kernels_slang::Tier::Bf16Matrix;
+        let mut x = noise(1 + m as u64, m * k);
+        if bf16 {
+            // (every third row past what a half holds)
+            for row in x.chunks_mut(k).step_by(3) {
+                row.iter_mut().for_each(|v| *v *= 524_288.0);
+            }
+        }
+        let (x, xr) = gpu.up(&x);
         let (w, wr) = gpu.up(&noise(2 + n as u64, n * k));
         let (xt, wt) = (t(x, m, k, Dtype::Bf16), t(w, n, k, Dtype::Bf16));
         let op: fn(f64) -> f64 = if tier == backend_gpu::kernels_slang::Tier::Coopmat {
@@ -241,7 +257,14 @@ fn the_dense_matmuls_answer_the_reference() {
             std::slice::from_ref(&want),
             &|g, o| {
                 let y = t(o[0].0, m, n, yd);
-                g.run(|c| gemm::lane(c, "linear.matmul", xt, wt, y));
+                // The first row in a window of its own, the others behind it.
+                for (first, rows) in [(0, 1), (1, m - 1)] {
+                    let from = |of: Tensor| -> backend_gpu::kernels_slang::tensor::Placed {
+                        let own = t(of.buf, rows, of.width as usize, of.dtype);
+                        (own, first * of.width).into()
+                    };
+                    g.run(|c| gemm::lane(c, "linear.matmul", from(xt), wt, from(y)));
+                }
             },
         );
     }
@@ -256,16 +279,21 @@ fn an_odd_matmul_over_a_window_keeps_the_rows_beside_it() {
         eprintln!("not asked: no device");
         return;
     };
+    use backend_gpu::kernels_slang::Tier;
     const KEPT: f32 = 1234.0;
     let (m, k) = (6usize, 64usize);
-    for n in [1usize, 5] {
+    let mut cases = vec![(1usize, Tier::Baseline, 4u32), (5, Tier::Baseline, 4)];
+    if gpu.coopmat_bf16() {
+        cases.extend([(5, Tier::Bf16Matrix, 0), (67, Tier::Bf16Matrix, 0)]);
+    }
+    for (n, tier, vector) in cases {
         let (x, xr) = gpu.up(&noise(1, m * k));
         let (w, wr) = gpu.up(&noise(2, n * k));
         let want = reference(&xr, &wr, (m, n, k), |v| v);
         let (y, kept) = gpu.up(&vec![KEPT; m * n]);
         let tactic = Tactic {
-            tier: backend_gpu::kernels_slang::Tier::Baseline,
-            vector: 4,
+            tier,
+            vector,
             wide: false,
         };
         let window = backend_gpu::kernels_slang::ssm::RowSpan { row0: 1, rows: 3 };
@@ -280,7 +308,107 @@ fn an_odd_matmul_over_a_window_keeps_the_rows_beside_it() {
             )
         });
         let got = gpu.down(y, m * n);
-        crate::gpu::close(&got[n..4 * n], &want[n..4 * n], &format!("{n} columns"));
+        crate::gpu::close(
+            &got[n..4 * n],
+            &want[n..4 * n],
+            &format!("{n} columns at {}", tier.name()),
+        );
         assert_eq!((&got[..n], &got[4 * n..]), (&kept[..n], &kept[4 * n..]));
+    }
+}
+
+/// Long products at every tile the device has: a contraction of 12,288 with a
+/// few columns of the activation hundreds of times the rest; one whose second
+/// half answers the first but for a hundredth; and one of 20,480 whose terms
+/// are all above zero. Their error is held to one rounding of the exact sum:
+/// an f32 sum that cuts off as it adds falls short by its length, and one that
+/// cancels keeps what its parts lost. The tile of bf16 matrices adds its sums
+/// up in pieces and is held to no more than the rounding.
+#[test]
+fn a_long_product_s_error_is_one_rounding_s() {
+    use backend_gpu::kernels_slang::Tier;
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let mut tiers = vec![Tier::Baseline];
+    if gpu.coopmat() {
+        tiers.push(Tier::Coopmat);
+    }
+    if gpu.coopmat_bf16() {
+        tiers.push(Tier::Bf16Matrix);
+    }
+    let large = |x: &mut [f32], _: &mut [f32], k: usize| {
+        for row in x.chunks_mut(k) {
+            for (at, times) in [(11, 50.0), (3_000, -150.0), (7_777, 280.0), (12_000, 500.0)] {
+                row[at] = times * (1.0 + 0.05 * row[at]);
+            }
+        }
+    };
+    let cancel = |x: &mut [f32], w: &mut [f32], k: usize| {
+        for row in x.chunks_mut(k) {
+            let (first, second) = row.split_at_mut(k / 2);
+            for (a, b) in first.iter().zip(second) {
+                *b = 0.01 * *b - a;
+            }
+        }
+        for row in w.chunks_mut(k) {
+            let (first, second) = row.split_at_mut(k / 2);
+            second.copy_from_slice(first);
+        }
+    };
+    let one_sign = |x: &mut [f32], w: &mut [f32], _: usize| {
+        x.iter_mut().chain(w).for_each(|v| *v = 1.0 + 0.25 * *v);
+    };
+    // (rows, columns, contraction, bounds; fewer rows than columns, and more:
+    // each order of the tiles. The bounds are wide where the matrix unit's own
+    // sums are off, an L40S's by a quarter and an eighth: each device says its
+    // figures)
+    type Shaped<'a> = &'a dyn Fn(&mut [f32], &mut [f32], usize);
+    let cases: [(&str, [usize; 3], Shaped<'_>, [f64; 2]); 3] = [
+        (
+            "a few large columns",
+            [64, 96, 12_288],
+            &large,
+            [1.05, 0.05],
+        ),
+        ("sums that cancel", [96, 64, 12_288], &cancel, [2.0, 0.2]),
+        ("terms of one sign", [64, 65, 20_480], &one_sign, [1.2, 0.5]),
+    ];
+    for (what, [m, n, k], shape, bounds) in cases {
+        let (mut x, mut w) = (noise(71, m * k), noise(72, n * k));
+        shape(&mut x, &mut w, k);
+        let ((x, xr), (w, wr)) = (gpu.up(&x), gpu.up(&w));
+        let (xt, wt) = (t(x, m, k, Dtype::Bf16), t(w, n, k, Dtype::Bf16));
+        let want = reference(&xr, &wr, (m, n, k), |v| v);
+        for &tier in &tiers {
+            let y = gpu.zeros(m * n);
+            let yt = t(y, m, n, Dtype::Bf16);
+            let tactic = Tactic {
+                tier,
+                vector: 0,
+                wide: false,
+            };
+            gpu.run(|c| {
+                gemm::matmul(
+                    c,
+                    tactic,
+                    xt,
+                    wt,
+                    yt,
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(xt),
+                )
+            });
+            crate::gpu::held_to_one_rounding(
+                &format!("{what} at {}", tier.name()),
+                &gpu.down(y, m * n),
+                &want,
+                n,
+                match tier {
+                    Tier::Bf16Matrix => [1.05, 0.05],
+                    _ => bounds,
+                },
+            );
+        }
     }
 }

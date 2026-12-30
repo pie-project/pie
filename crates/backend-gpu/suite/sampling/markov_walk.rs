@@ -135,15 +135,15 @@ fn a_markov_walk_answers_the_reference() {
                 gpu.run_windowed(|c| {
                     markov_walk(
                         c,
-                        x,
-                        tokens_t,
-                        positions_t,
-                        ends_t,
+                        x.into(),
+                        tokens_t.into(),
+                        positions_t.into(),
+                        ends_t.into(),
                         table(embed),
                         table(head),
                         block as u32,
-                        y,
-                        Tensor::new(picks, rows as u32, 1, Dtype::I32),
+                        y.into(),
+                        Tensor::new(picks, rows as u32, 1, Dtype::I32).into(),
                     )
                 });
                 let held: Vec<Vec<f32>> = held.chunks(vocab).map(<[f32]>::to_vec).collect();

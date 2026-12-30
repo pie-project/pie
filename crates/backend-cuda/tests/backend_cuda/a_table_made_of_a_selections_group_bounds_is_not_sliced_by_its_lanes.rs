@@ -53,7 +53,9 @@ impl ForwardHybrid for Micro {
         let k = ops::gather::pack_rows(&ops::linear::matmul(&c, &w("k", HEAD_DIM, WIDTH)), &perm);
         let v = ops::gather::pack_rows(&ops::linear::matmul(&c, &w("v", HEAD_DIM, WIDTH)), &perm);
         let kv_bounds = context.group_indptr();
-        let bounds = latents.group_indptr();
+        let grid = latents.grid();
+        // (voxel rows lie by their clips, no token's row among them)
+        let bounds = latents.group_indptr_at(&grid);
         let bounds = if self.made {
             let mut f = ops::elemwise::cast(&bounds, Dtype::F32);
             for at in 0..12 {
@@ -68,7 +70,6 @@ impl ForwardHybrid for Micro {
             bounds
         };
 
-        let grid = latents.grid();
         let cells = latents.token_grid([1, 1, 1]);
         let rows = ops::gather::embed(&latents.tokens(), &table, VOCAB);
         let x = ops::elemwise::add(

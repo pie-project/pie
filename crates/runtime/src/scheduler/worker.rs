@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use ::engine::{ChannelRegistration, ProgramRegistration, StateCopy};
+use ::engine::{ChannelRegistration, ProgramRegistration};
 
 use crate::engine::{
     BoundInstance, ChannelJoin, EngineBox, EngineId, InstanceBindingPlan, RegisteredChannel,
@@ -27,6 +27,7 @@ mod dispatch;
 mod dump;
 mod enqueue;
 mod handle;
+mod quiet;
 mod retire;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,9 +94,9 @@ pub(crate) fn notify_owner_unblocked(pid: ProcessId) {
 pub(crate) static OWNERS_BLOCKED: std::sync::Mutex<Vec<ProcessId>> =
     std::sync::Mutex::new(Vec::new());
 
-/// `pid`'s guest waits on input from outside the runtime (a session
-/// receive, a timer, an HTTP response): no frame on any engine waits on its
-/// lanes until each submits again.
+/// Every task of `pid`'s guest waits, one on input from outside the runtime
+/// (its client's stream, a timer, an HTTP response): no frame on any engine
+/// waits on its lanes until it runs again ([`notify_guest_runs`]).
 pub(crate) fn notify_owner_away(pid: ProcessId) {
     broadcast(|| SchedulerItem::OwnerAway(pid));
 }
@@ -222,8 +223,6 @@ pub(crate) struct PendingRequest {
     pub(crate) completion: WorkItemCompletion,
     pub(crate) process_id: Option<ProcessId>,
     pub(crate) pipeline_id: Option<ProcessId>,
-    pub(crate) prelaunch_copy: Option<::engine::KvCopy>,
-    pub(crate) prelaunch_state_copy: Option<StateCopy>,
     pub(crate) frame: Option<FrameStamp>,
     pub(crate) lora_program: bool,
     /// Held short of device room once ([`crate::planner::RoomHeldFire`]):
@@ -256,8 +255,6 @@ impl PendingRequest {
         completion: WorkItemCompletion,
         process_id: Option<ProcessId>,
         pipeline_id: Option<ProcessId>,
-        prelaunch_copy: Option<::engine::KvCopy>,
-        prelaunch_state_copy: Option<StateCopy>,
         frame: Option<FrameStamp>,
         lora_program: bool,
     ) -> Self {
@@ -270,8 +267,6 @@ impl PendingRequest {
             completion,
             process_id,
             pipeline_id,
-            prelaunch_copy,
-            prelaunch_state_copy,
             frame,
             lora_program,
             room_held: None,
@@ -319,7 +314,7 @@ enum SchedulerItem {
         >,
     },
     CopyTracked {
-        plan: PreLaunchCopy,
+        plan: PoolCopy,
         completion: ControlCompletion,
     },
     CloseInstance {
@@ -535,14 +530,14 @@ pub(crate) enum HostKvOp {
         space: String,
         snapshot: String,
     },
-    /// Direct `Shard -> Pool` KV (+ hybrid) export (returns JSON `(u64, Vec<ShardLayout>)`,
+    /// Direct `Shard -> Pool` KV export (returns JSON `(u64, Vec<ShardLayout>)`,
     /// zero raw KV bytes returned to Runtime).
     ExportKvToPool {
         pool_addr: String,
         logical_keys: Vec<[u8; 32]>,
         pages: Vec<u32>,
     },
-    /// Direct `Pool -> Shard` asymmetric KV (+ hybrid) import (returns JSON `u64` bytes
+    /// Direct `Pool -> Shard` asymmetric KV import (returns JSON `u64` bytes
     /// transferred, zero raw KV bytes routed through Runtime).
     ImportKvFromPool {
         pool_addr: String,
@@ -659,9 +654,8 @@ impl std::future::Future for ReplyWait {
 
 #[derive(Clone)]
 #[allow(dead_code)]
-pub(crate) enum PreLaunchCopy {
+pub(crate) enum PoolCopy {
     Kv(::engine::KvCopy),
-    State(StateCopy),
     /// Slots of one shape between the device and a tier below it
     /// (CONTRACT-BC 22).
     Slots(::engine::chunk::SlotCopy),
@@ -672,7 +666,7 @@ pub(crate) enum PreLaunchCopy {
     },
 }
 
-impl PreLaunchCopy {
+impl PoolCopy {
     /// What the copy moves, between which tiers: what a stall dump names
     /// an unsettled copy by.
     pub(super) fn describe(&self) -> String {
@@ -683,7 +677,6 @@ impl PreLaunchCopy {
                 copy.dst,
                 copy.src_page_ids.len().max(copy.moves.len())
             ),
-            Self::State(_) => "recurrent state".to_string(),
             Self::Slots(copy) => format!(
                 "shape {} {:?}->{:?} {} slots {} runs",
                 copy.shape.0,
@@ -698,10 +691,20 @@ impl PreLaunchCopy {
         }
     }
 
+    /// The records the copy reads or writes.
+    pub(super) fn records(&self) -> std::collections::HashSet<u32> {
+        match self {
+            Self::ClonePages {
+                kind: ::engine::wire::PageKind::Record,
+                pairs,
+            } => pairs.iter().flat_map(|&(src, dst)| [src, dst]).collect(),
+            _ => std::collections::HashSet::new(),
+        }
+    }
+
     pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Kv(_) => "KV copy",
-            Self::State(_) => "recurrent-state copy",
             Self::Slots(_) => "slot copy",
             Self::ClonePages { .. } => "logical page clone",
         }
@@ -718,12 +721,6 @@ pub(super) struct BindRespond {
 
 pub(super) enum QueuedItem {
     Launch(QueuedLaunch),
-    PreLaunchCopy {
-        plan: PreLaunchCopy,
-        logical_completion: WorkItemCompletion,
-        process_id: Option<ProcessId>,
-        pipeline_id: Option<ProcessId>,
-    },
     /// A program's registration, first step: the engine checks it and
     /// hands back its compile (`Programs::prepare`), which runs off
     /// the lane while the lane fires on.
@@ -753,7 +750,7 @@ pub(super) enum QueuedItem {
         >,
     },
     CopyTracked {
-        plan: PreLaunchCopy,
+        plan: PoolCopy,
         completion: ControlCompletion,
     },
     HostKv {
@@ -979,12 +976,11 @@ impl HeldForPlacement {
             .any(|request| request.pipeline_id == Some(pipeline))
     }
 
-    /// Whether it holds, among what waits behind its fires, a launch or a
-    /// copy of `pipeline`.
+    /// Whether it holds, among what waits behind its fires, a launch of
+    /// `pipeline`.
     fn holds_later(&self, pipeline: ProcessId) -> bool {
         self.later.iter().any(|item| match item {
             QueuedItem::Launch(launch) => launch.pipeline_id == Some(pipeline),
-            QueuedItem::PreLaunchCopy { pipeline_id, .. } => *pipeline_id == Some(pipeline),
             _ => false,
         })
     }
@@ -1055,13 +1051,7 @@ enum ControlSlotState {
 
 struct PendingControl {
     state: ControlSlotState,
-    logical_completion: Option<WorkItemCompletion>,
-    process_id: Option<ProcessId>,
-    pipeline_id: Option<ProcessId>,
-    tracked_completion: Option<ControlCompletion>,
-    operation: &'static str,
-    holds_launches: bool,
-    prelaunch: bool,
+    completion: ControlCompletion,
     /// What it moves, said by a stall dump (a copy's tiers and slots).
     what: String,
     /// When it was posted to the lane: how long a dump finds it unsettled.
@@ -1086,36 +1076,6 @@ impl InFlightControls {
         self.settling.iter()
     }
 
-    fn admits_copy(&self) -> bool {
-        self.settling.iter().all(|control| !control.holds_launches)
-    }
-
-    fn admits(&self, item: &QueuedItem) -> bool {
-        if BatchScheduler::standalone_copy(item) || BatchScheduler::lifecycle_control(item) {
-            !self.holds_launches()
-        } else if let QueuedItem::PreLaunchCopy {
-            pipeline_id: Some(pipeline),
-            ..
-        } = item
-        {
-            // Other pipelines' pre-launch copies touch other state: they post
-            // together, so the launches behind them ride one wave.
-            self.settling
-                .iter()
-                .all(|control| control.prelaunch && control.pipeline_id != Some(*pipeline))
-        } else {
-            self.is_empty()
-        }
-    }
-
-    fn copies_only(&self) -> bool {
-        self.settling.iter().all(|control| control.prelaunch)
-    }
-
-    fn holds_launches(&self) -> bool {
-        self.settling.iter().any(|control| control.holds_launches)
-    }
-
     fn push(&mut self, control: PendingControl) {
         self.settling.push(control);
     }
@@ -1130,9 +1090,7 @@ impl InFlightControls {
 #[derive(Default)]
 struct QueueScan {
     queued_ids: frame::QueuedFireIds,
-    blocked_lanes: HashSet<ProcessId>,
-    /// The unframed fires that ride together: each pipeline's first, none
-    /// behind its copy.
+    /// The unframed fires that ride together: each pipeline's first.
     untracked: Vec<u64>,
     riding: HashSet<Option<ProcessId>>,
     /// The pipelines with a framed launch queued, or an unframed one passed
@@ -1174,7 +1132,6 @@ impl QueueScan {
 
     fn clear(&mut self) {
         self.queued_ids.clear();
-        self.blocked_lanes.clear();
         self.untracked.clear();
         self.riding.clear();
         self.framed_ahead.clear();
@@ -1330,6 +1287,8 @@ struct SchedulerControl {
     program_finished: parking_lot::Mutex<Option<crate::rt::Instant>>,
     accepting: AtomicBool,
     stats: Arc<SchedulerStats>,
+    /// The device a test's lane stands in for ([`test_lane::TestLane`]).
+    #[cfg(test)]
     device_domain: ::engine::MemoryDomain,
     /// The backend a registration's host codegen emits for, off the
     /// engine's thread (`EngineSpec::codegen_backend`).
@@ -1438,6 +1397,7 @@ impl BatchScheduler {
                 program_finished: Default::default(),
                 accepting: AtomicBool::new(true),
                 stats: Arc::clone(&stats),
+                #[cfg(test)]
                 device_domain: crate::scheduler::device_domain(engine_idx),
                 codegen_backend: crate::engine::get_spec(engine_idx)
                     .ok()
@@ -1523,7 +1483,7 @@ impl BatchScheduler {
         frame_policy
             .preload_free_slots(crate::inferlet::process::execution_slot_capacity().unwrap_or(0));
         let mut stall_since: Option<crate::rt::Instant> = None;
-        let mut stall_dumps: u32 = 0;
+        let mut quiet = quiet::Quiet::default();
         // The cap the scheduler last told the walk it holds nothing wider
         // than ([`crate::store::shared::grant_rung`]), and what was said of
         // frames held under the cap.
@@ -1552,7 +1512,6 @@ impl BatchScheduler {
                     &mut pending,
                     &mut held_for_placement,
                     &mut terminated_processes,
-                    &mut in_flight_control,
                     &instances,
                     limits,
                     page_size,
@@ -1578,7 +1537,7 @@ impl BatchScheduler {
                 engine_id,
                 in_flight_launches.front().map(|batch| batch.started),
             );
-            progress |= Self::retire_ready_control(&mut in_flight_control, &mut pending);
+            progress |= Self::retire_ready_control(&mut in_flight_control);
             // A step's tokens stay within the pool's activation rung (SPEC
             // decision 6): smaller while the system is critical.
             // What is queued and in flight asks the rung of the rows one
@@ -1720,7 +1679,7 @@ impl BatchScheduler {
 
             if progress {
                 stall_since = None;
-                stall_dumps = 0;
+                quiet = quiet::Quiet::default();
                 continue;
             }
 
@@ -1735,6 +1694,7 @@ impl BatchScheduler {
                 // the scheduler sleeps.
                 batch_want.release();
                 lane.parks().parking();
+                (stall_since, quiet) = (None, quiet::Quiet::default());
                 match rx.recv().await {
                     Some(item) => Some(item),
                     None => {
@@ -1771,7 +1731,6 @@ impl BatchScheduler {
                 let backstop = Duration::from_millis(250);
                 let recv_wait = wait_hint.map(|hold| hold.min(backstop)).unwrap_or(backstop);
                 let idle_park = in_flight_launches.is_empty();
-                let control_park = idle_park && in_flight_control.holds_launches();
                 let park_began = Instant::now();
                 let have_replies = !replies.is_empty();
                 let have_settle = front_launch.is_some();
@@ -1850,19 +1809,11 @@ impl BatchScheduler {
                 if idle_park {
                     let slept = park_began.elapsed().as_micros() as u64;
                     use std::sync::atomic::Ordering::Relaxed;
-                    if control_park {
-                        stats
-                            .fire
-                            .quorum
-                            .idle_park_control_us
-                            .fetch_add(slept, Relaxed);
-                    } else {
-                        stats
-                            .fire
-                            .quorum
-                            .idle_park_other_us
-                            .fetch_add(slept, Relaxed);
-                    }
+                    stats
+                        .fire
+                        .quorum
+                        .idle_park_other_us
+                        .fetch_add(slept, Relaxed);
                 }
                 match parked {
                     Ok(Some(item)) => Some(item),
@@ -1884,38 +1835,37 @@ impl BatchScheduler {
                                 "completion retired by the backstop poll, not the nudge"
                             );
                         }
-                        let stalled_for = stall_since
+                        let since = stall_since
                             .get_or_insert_with(crate::rt::Instant::now)
                             .elapsed();
-                        if stalled_for
-                            >= Duration::from_secs(10)
-                                .saturating_add(Duration::from_secs(60) * stall_dumps)
-                        {
-                            stall_dumps += 1;
-                            let firing = in_flight_launches.front().is_some_and(|front| {
-                                matches!(&front.state, LaunchState::Accepted(c) if !c.is_settled())
-                            });
-                            if firing {
-                                // Long rows on a slow device, not a stall.
-                                tracing::warn!(
+                        let on_device = in_flight_launches.front().is_some_and(|front| {
+                            matches!(&front.state, LaunchState::Accepted(c) if !c.is_settled())
+                        });
+                        let at = match super::lane::lane_call(engine_id) {
+                            Some((_, held)) => quiet::At::Lane(held),
+                            None if on_device => quiet::At::Device,
+                            None => quiet::At::Nothing,
+                        };
+                        match quiet.says(since, at) {
+                            Some(quiet::Says::Working(since)) => tracing::info!(
+                                engine_id,
+                                "at work, nothing landed for {since:?}; {}",
+                                Self::at_work(engine_id, &in_flight_launches),
+                            ),
+                            Some(quiet::Says::Stuck(since)) => tracing::error!(
+                                engine_id,
+                                "stalled for {since:?} (no progress, work queued or in \
+                                 flight); state:\n{}",
+                                Self::render_debug_dump(
                                     engine_id,
-                                    "the device has been on one fire for {stalled_for:?}"
-                                );
-                            } else {
-                                tracing::error!(
-                                    engine_id,
-                                    "stalled for {stalled_for:?} (no progress, work queued or \
-                                     in flight); state:\n{}",
-                                    Self::render_debug_dump(
-                                        engine_id,
-                                        &pending,
-                                        &in_flight_launches,
-                                        &in_flight_control,
-                                        &instances,
-                                        &frame_policy,
-                                    ),
-                                );
-                            }
+                                    &pending,
+                                    &in_flight_launches,
+                                    &in_flight_control,
+                                    &instances,
+                                    &frame_policy,
+                                ),
+                            ),
+                            None => {}
                         }
                         None
                     }
@@ -1927,7 +1877,6 @@ impl BatchScheduler {
                     &mut pending,
                     &mut held_for_placement,
                     &mut terminated_processes,
-                    &mut in_flight_control,
                     &instances,
                     limits,
                     page_size,
@@ -1969,9 +1918,7 @@ impl BatchScheduler {
         Self::standalone_copy(item)
             || matches!(
                 item,
-                QueuedItem::PreLaunchCopy { .. }
-                    | QueuedItem::RegisterChannelsBind { .. }
-                    | QueuedItem::CloseChannels { .. }
+                QueuedItem::RegisterChannelsBind { .. } | QueuedItem::CloseChannels { .. }
             )
     }
 

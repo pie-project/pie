@@ -5,7 +5,8 @@
 //!
 //! The ladder, over the canonical shapes `fire_inner` pads fires to:
 //! - a decode at every lane rung, at every page bound from the page floor to
-//!   the context's, as many lanes as the pool seats at half that bound;
+//!   the context's, as many lanes as the pool seats at half that bound, and
+//!   the same decodes masked;
 //! - a prefill at every row rung from the prefill floor (16), over 1 lane
 //!   (one that fills its rung, and one that leaves a padding lane) and, from
 //!   64 rows, 4 and 8;
@@ -20,7 +21,7 @@
 //! slots they touch are opened again afterwards.
 #![allow(unsafe_code)]
 
-use poem_ir::Request;
+use poem_ir::{Builtin, Request};
 
 use super::{Lane, Seated, Shell};
 use crate::device::{CompileGate, HostRoom};
@@ -125,7 +126,7 @@ impl Shell {
     /// layout holds refuses the load by name.
     #[allow(clippy::too_many_lines)]
     fn ladder(&mut self) -> Result<Option<Ladder>> {
-        let facts = &self.trace().facts;
+        let facts = &self.trace.facts;
         let decode = facts.word(&Request::new(1, false));
         let prefill = facts.word(&Request::new(2, false));
         let classes = &self.compiled.classes;
@@ -160,7 +161,7 @@ impl Shell {
             .max_lanes
             .saturating_sub(pad.mixed_host_rung)
             .min(self.held.len() as u32);
-        let cap = pad.rung(self.paging().pages_per_slot.max(1));
+        let cap = pad.rung(self.paging().table_pages(self.asked.max_tokens).max(1));
         let pool = self.paging().pages();
         let fresh = |word, rows| Want {
             word,
@@ -184,8 +185,14 @@ impl Shell {
         };
         let hybrid = self.has_state();
         let mut shapes: Vec<Vec<Want>> = Vec::new();
-        // A decode's class reads a lane's mask (the mask fold: data, not a class).
-        let masks = self.applies_mask(decode);
+        let class_of = |word: u64| classes.class_of(word & classes.mask);
+        self.laid_beside = class_of(decode)
+            .zip(class_of(prefill))
+            .map(|(decode, prefill)| [decode, prefill]);
+        let stating = facts.with(decode, Builtin::Masked, true);
+        self.laid_decodes = (class_of(decode).into_iter())
+            .chain(class_of(stating).filter(|_| self.applies_mask(stating)))
+            .collect();
         // Where each part of the ladder starts in `shapes`: the load line
         // states the programs each part adds.
         let mut parts: Vec<(&str, usize)> = vec![("decode", 0)];
@@ -210,14 +217,11 @@ impl Shell {
                     masked: false,
                     buffers: false,
                 };
-                shapes.push(vec![lane; n as usize]);
-                // the same decodes beside a lane stating a mask (a beam): the
-                // mask is data, its plane the load's shape
-                if masks {
-                    let mut lanes = vec![lane; n as usize];
-                    lanes[0].masked = true;
-                    shapes.push(lanes);
-                }
+                let lanes = vec![lane; n as usize];
+                // the same decodes, masked (a beam's)
+                let masked = self.masking(&lanes);
+                shapes.push(lanes);
+                shapes.extend(masked);
             }
             pages = pad.next(pages);
         }
@@ -582,18 +586,33 @@ impl Shell {
         let twins: Vec<Vec<Want>> = shapes
             .iter()
             .filter(|shape| shape.iter().all(|w| w.rows > 1 && !w.masked))
-            .filter(|shape| shape.first().is_some_and(|w| self.applies_mask(w.word)))
-            .map(|shape| {
-                let mut lanes = shape.clone();
-                lanes[0].masked = true;
-                lanes
-            })
+            .filter_map(|shape| self.masking(shape))
             .collect();
         if !twins.is_empty() {
             parts.push(("masked prompts", shapes.len()));
             shapes.extend(twins);
         }
         Ok(Some((parts, shapes)))
+    }
+
+    /// `lanes`, one of them stating a mask: data, its plane the load's shape.
+    /// Where the program's own rows differ for a masked lane (it reads the
+    /// mask fact), such a lane is of another class, and every one of `lanes`
+    /// is. `None` where their class applies no mask.
+    fn masking(&self, lanes: &[Want]) -> Option<Vec<Want>> {
+        let facts = &self.trace().facts;
+        let word = lanes.first()?.word;
+        let apart = facts.with(word, Builtin::Masked, true);
+        if !self.applies_mask(apart) {
+            return None;
+        }
+        let mut lanes = lanes.to_vec();
+        let stating = if apart == word { 1 } else { lanes.len() };
+        for lane in &mut lanes[..stating] {
+            lane.word = facts.with(lane.word, Builtin::Masked, true);
+            lane.masked = true;
+        }
+        Some(lanes)
     }
 
     /// The ladder with no lane past the context, as no fire serves one: a

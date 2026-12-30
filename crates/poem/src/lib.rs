@@ -2,10 +2,12 @@ pub mod args;
 pub mod declare;
 pub mod fact;
 pub mod forward;
+mod handed;
 pub mod import;
 pub mod meta;
 pub mod numpy;
 pub mod ops;
+mod order;
 pub mod pattern;
 mod record;
 pub mod rope;
@@ -27,7 +29,7 @@ pub use poem_ir::{
     Gather, GeomKind, Guard, IndexScore, InputAxis, KernelSpec, KernelStage, Linear, MropeForm,
     Operands, Operation, Param, PatternAlt, PatternSpec, PixelOrder, PlanDigest, Platform, Pooling,
     RaggedMask, RopeForm, RuntimeInput, Sampling, Selection, Split, TapKind, TensorReq, Trace, Ty,
-    ValueId, VoxelSegment, resolve_classes,
+    Unread, ValueId, VoxelSegment, resolve_classes,
 };
 pub use record::{Arm, Primitive, Recorder, Refine, Switch, Value, restate, switch};
 

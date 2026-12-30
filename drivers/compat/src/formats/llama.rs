@@ -134,7 +134,7 @@ const FORMATS: &[Named] = &[
         markers: HEADER_START,
         date: String::new(),
         pythonic_tools: true,
-        vision: Some(Vision::llama4()),
+        vision: None,
     }),
 ];
 
@@ -159,6 +159,7 @@ impl Variant {
             variant.date = date;
         }
         args.flag("pythonic_tools", &mut variant.pythonic_tools)?;
+        variant.vision = args.vision()?;
         args.finish()?;
         Ok(variant)
     }
@@ -327,16 +328,16 @@ impl Variant {
         if self.pythonic_tools {
             TurnCalls {
                 opens: Opens::Start(|text| opens(text, PYTHON_START, '[')),
-                parse: |text| {
+                parse: std::rc::Rc::new(|text| {
                     let text = past_header(text).unwrap_or(text);
                     let text = text.trim().trim_start_matches(PYTHON_START);
                     pythonic::parse(text.trim_end_matches(PYTHON_END))
-                },
+                }),
             }
         } else {
             TurnCalls {
                 opens: Opens::Start(|text| opens(text, PYTHON_TAG, '{')),
-                parse: parse_json_calls,
+                parse: std::rc::Rc::new(parse_json_calls),
             }
         }
     }

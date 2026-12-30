@@ -37,6 +37,15 @@ pub fn media_only(request: &Request) -> bool {
     request.has_media() && request.departures() == usize::from(request.query_len() != 1) + 1
 }
 
+/// Whether only its query length, carrying media and the switches it states
+/// set `request` apart.
+#[must_use]
+pub fn media_switched(request: &Request) -> bool {
+    request.has_media()
+        && request.departures() - request.switches().len()
+            == usize::from(request.query_len() != 1) + 1
+}
+
 /// Whether only its query length and carrying an adapter set `request` apart.
 #[must_use]
 pub fn adapter_only(request: &Request) -> bool {
@@ -46,10 +55,17 @@ pub fn adapter_only(request: &Request) -> bool {
 /// The classes a lattice names and arms, of `landing` (each class's
 /// requests): a plain request's, a scored one's ([`scores_only`]), a plain
 /// media request's ([`media_only`]), a pure adapted request's
-/// ([`adapter_only`]), and a drafter's verify's ([`drafts_only`], where
-/// `drafter` says the class writes an output only drafting classes write).
+/// ([`adapter_only`]), a drafter's verify's ([`drafts_only`], where
+/// `drafter` says the class writes an output only drafting classes write),
+/// and a media request's behind any switch ([`media_switched`], where
+/// `pictured` says the class runs a picture: another's requests carry one
+/// it does not read).
 #[must_use]
-pub fn lattice_classes(landing: &[Vec<Request>], drafter: impl Fn(usize) -> bool) -> ClassSet {
+pub fn lattice_classes(
+    landing: &[Vec<Request>],
+    drafter: impl Fn(usize) -> bool,
+    pictured: impl Fn(usize) -> bool,
+) -> ClassSet {
     ClassSet::of((0..landing.len()).filter(|&class| {
         let requests = &landing[class];
         requests.iter().any(Request::plain)
@@ -57,6 +73,7 @@ pub fn lattice_classes(landing: &[Vec<Request>], drafter: impl Fn(usize) -> bool
             || requests.iter().any(media_only)
             || requests.iter().any(adapter_only)
             || (requests.iter().any(drafts_only) && drafter(class))
+            || (requests.iter().any(media_switched) && pictured(class))
     }))
 }
 
@@ -143,7 +160,7 @@ mod tests {
         let scored = Request::new(1, false).capturing_scores(true);
         let both = Request::new(1, false).capturing_scores(true).adapted(true);
         let landing = vec![vec![plain], vec![scored], vec![both]];
-        let armed = lattice_classes(&landing, |_| false);
+        let armed = lattice_classes(&landing, |_| false, |_| false);
         assert!(armed.contains(0) && armed.contains(1));
         assert!(
             !armed.contains(2),
@@ -158,11 +175,25 @@ mod tests {
         let media = Request::new(24, false).with_media(true);
         let adapted_media = Request::new(24, false).with_media(true).adapted(true);
         let landing = vec![vec![plain], vec![media], vec![adapted_media]];
-        let armed = lattice_classes(&landing, |_| false);
+        let armed = lattice_classes(&landing, |_| false, |class| class > 0);
         assert!(armed.contains(0) && armed.contains(1));
         assert!(
             !armed.contains(2),
             "a media lane with an adapter is not plain media"
         );
+    }
+
+    #[test]
+    fn a_class_that_runs_a_picture_behind_a_switch_is_armed() {
+        let text = Request::new(24, false);
+        let on = |stream| text.clone().with_media(true).switched("stream", stream);
+        let landing = vec![
+            vec![text.clone()],
+            vec![on("picture")],
+            vec![text.clone().switched("stream", "audio"), on("audio")],
+            vec![on("picture").adapted(true)],
+        ];
+        let armed = lattice_classes(&landing, |_| false, |class| class % 2 == 1);
+        assert_eq!(armed, ClassSet::of([0usize, 1]));
     }
 }

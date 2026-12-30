@@ -5,7 +5,7 @@
 // Three passes over a scratch of two `[2·reach − 1, C]` f32 tables, `reach` the
 // farthest a key lies from its query (a clip's rows, or a chunked window's):
 //   1. `sinusoids`: P(r), r = rows − 1 − t, interleaved [sin(r·f_m), cos(r·f_m)];
-//   2. `project`:   R(r) = rel_k · P(r) (rel_k bf16 `[C, C]`, out by in);
+//   2. `project`:   R(r) = rel_k · P(r) (rel_k `[C, C]`, out by in);
 //   3. `attention`: one wavefront a (row, head), scoring key j as
 //      ((q_i + u)·k_j + (q_i + v)·R(i − j)) · sm_scale, online softmax.
 
@@ -38,7 +38,8 @@ __global__ void sinusoids(float* __restrict__ pe, int span, int c, float base) {
 constexpr int kTile = 64;
 constexpr int kStep = 16;
 
-__global__ __launch_bounds__(256) void project(const float* __restrict__ pe, const bf16* __restrict__ w,
+template <class W>
+__global__ __launch_bounds__(256) void project(const float* __restrict__ pe, const W* __restrict__ w,
                                                float* __restrict__ out, int span, int c) {
     __shared__ float a_s[kStep][kTile];
     __shared__ float b_s[kStep][kTile];
@@ -76,10 +77,10 @@ __global__ __launch_bounds__(256) void project(const float* __restrict__ pe, con
 
 // One wavefront a (row, head): lane l holds the head's columns l, l + kWave, ….
 // `rel` is `project`'s table, its zero distance at row `reach − 1`.
-template <int D>
-__global__ void attention(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v,
+template <int D, class T>
+__global__ void attention(const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
                           const int* __restrict__ grid, const float* __restrict__ bias_u,
-                          const float* __restrict__ bias_v, const float* __restrict__ rel, bf16* __restrict__ y,
+                          const float* __restrict__ bias_v, const float* __restrict__ rel, T* __restrict__ y,
                           int lanes, int rows, int reach, int heads, int chunk, int left, int base,
                           float scale_log2) {
     constexpr int PER = (D + kWave - 1) / kWave;
@@ -89,11 +90,11 @@ __global__ void attention(const bf16* __restrict__ q, const bf16* __restrict__ k
     const int h = static_cast<int>(blockIdx.y);
     if (r >= rows || h >= heads) return;
     const int col = h * D + l;
-    bf16* yo = y + static_cast<usize>(r) * c + col;
+    T* yo = y + static_cast<usize>(r) * c + col;
 
     Lane box;
     if (lane_of(grid, lanes, r + base, box) < 0) {
-        for (int e = 0; l + kWave * e < D; ++e) yo[kWave * e] = from_f32<bf16>(0.f);
+        for (int e = 0; l + kWave * e < D; ++e) yo[kWave * e] = from_f32<T>(0.f);
         return;
     }
     box.off -= base;
@@ -109,7 +110,7 @@ __global__ void attention(const bf16* __restrict__ q, const bf16* __restrict__ k
     end += box.off;
 
     float qu[PER], qv[PER], acc[PER];
-    const bf16* qr = q + static_cast<usize>(r) * c + col;
+    const T* qr = q + static_cast<usize>(r) * c + col;
 #pragma unroll
     for (int e = 0; e < PER; ++e) {
         const bool held = l + kWave * e < D;
@@ -120,7 +121,7 @@ __global__ void attention(const bf16* __restrict__ q, const bf16* __restrict__ k
     }
     float m = neg_inf(), sum = 0.f;
     for (int j = begin; j < end; ++j) {
-        const bf16* kr = k + static_cast<usize>(j) * c + col;
+        const T* kr = k + static_cast<usize>(j) * c + col;
         const float* pr = rel + static_cast<usize>(reach - 1 - (r - j)) * c + col;
         float s = 0.f;
 #pragma unroll
@@ -135,7 +136,7 @@ __global__ void attention(const bf16* __restrict__ q, const bf16* __restrict__ k
         const float p = exp2f(s - m_new);
         sum = sum * rescale + p;
         m = m_new;
-        const bf16* vr = v + static_cast<usize>(j) * c + col;
+        const T* vr = v + static_cast<usize>(j) * c + col;
 #pragma unroll
         for (int e = 0; e < PER; ++e) {
             if (l + kWave * e >= D) break;
@@ -143,7 +144,7 @@ __global__ void attention(const bf16* __restrict__ q, const bf16* __restrict__ k
         }
     }
     const float inv = sum > 0.f ? 1.f / sum : 0.f;
-    for (int e = 0; l + kWave * e < D; ++e) yo[kWave * e] = from_f32<bf16>(acc[e] * inv);
+    for (int e = 0; l + kWave * e < D; ++e) yo[kWave * e] = from_f32<T>(acc[e] * inv);
 }
 
 }  // namespace pie::attn::rel_pos

@@ -24,8 +24,11 @@ console.log(await proc.result());
 await server.shutdown();
 ```
 
-`config` takes the same keys as `pie serve`'s config file; `routes` mounts the
+`config` takes the same keys as `pie-server`'s config file; `routes` mounts the
 HTTP APIs ([drivers](https://github.com/pie-project/pie/blob/main/drivers/README.md)).
+In a browser a load measures nothing of the GPU unless `config` states
+`measure: true`, which takes minutes on a first visit and is kept for the next.
+
 In a browser the page must be cross-origin isolated with WebGPU and JSPI, and
 the app serves `@pie-project/server-web`'s `dist` directory (its `drivers/`) with
 its bundle.

@@ -267,6 +267,14 @@ impl Shell {
             }
         }
         banks.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some(bank) = banks.first()
+            && self.pools.layout().adapter.is_none()
+        {
+            return Err(Fault::Adapter {
+                bank: bank.name.clone(),
+                why: "this load keeps no places for adapters programs bring".to_string(),
+            });
+        }
         Ok(Some(banks))
     }
 
@@ -304,7 +312,7 @@ impl Shell {
             self.held_landing.insert(instance, key);
             return Ok(landing.id);
         }
-        let id = (0..crate::weights::ADAPTER_IDS)
+        let id = (self.weights.served_ids()..crate::weights::ADAPTER_IDS)
             .find(|id| !self.landings.values().any(|landing| landing.id == *id))
             .ok_or(Fault::Ceiling {
                 what: "adapter ids a bank's table holds",

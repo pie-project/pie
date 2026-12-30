@@ -10,49 +10,25 @@ use crate::types::{BackendKind, BufferId, DType, Encoding, QuantScheme};
 pub const CUDA_CAST_FP32_TO_BF16: &str = "cast::cast_fp32_to";
 pub const CUDA_SCALE_ROWS_BF16: &str = "cast::scale_rows";
 
-/// CUDA lands a canonical artifact in its kernels' tiled order: the repack
-/// runs on the host at load, its result kept in the blob cache.
-pub const CUDA_TILE_MAP_MASK: u32 = TILE_MAP_CAST
-    | TILE_MAP_REBLOCK
-    | TILE_MAP_REPACK
-    | TILE_MAP_SCALE
-    | TILE_MAP_DECODE
-    | TILE_MAP_BIAS
-    | TILE_MAP_UNARY
-    | TILE_MAP_SUM;
-
-pub const METAL_TILE_MAP_MASK: u32 = TILE_MAP_CAST
-    | TILE_MAP_REBLOCK
-    | TILE_MAP_SCALE
-    | TILE_MAP_DECODE
-    | TILE_MAP_BIAS
-    | TILE_MAP_UNARY
-    | TILE_MAP_SUM;
-
-pub const VULKAN_TILE_MAP_MASK: u32 =
-    TILE_MAP_CAST | TILE_MAP_REBLOCK | TILE_MAP_SCALE | TILE_MAP_DECODE;
-
-pub const WGPU_TILE_MAP_MASK: u32 =
-    TILE_MAP_CAST | TILE_MAP_REBLOCK | TILE_MAP_SCALE | TILE_MAP_DECODE;
-
-pub const XLA_TILE_MAP_MASK: u32 = WGPU_TILE_MAP_MASK;
-
-/// The cerebras engine cuts its tiles from planes landed on the host, so it takes what the host
-/// executor runs (a VAE's batch norm statistics too).
-pub const CEREBRAS_TILE_MAP_MASK: u32 =
-    WGPU_TILE_MAP_MASK | TILE_MAP_BIAS | TILE_MAP_UNARY | TILE_MAP_SUM;
-
+/// What a load may ask of its weights on any engine: every engine lands them
+/// through the host's walk (`executor::walk`), which runs all of these. An
+/// encode is not among them, nor what an import alone reads: the stored codes
+/// are the served ones.
 pub const HOST_TILE_MAP_MASK: u32 = TILE_MAP_CAST
     | TILE_MAP_REBLOCK
     | TILE_MAP_SCALE
+    | TILE_MAP_DECODE
     | TILE_MAP_BIAS
     | TILE_MAP_UNARY
     | TILE_MAP_GATHER
     | TILE_MAP_SUM;
 
+/// CUDA lands a canonical artifact in its kernels' tiled order: the repack
+/// runs on the host at load, its result kept in the blob cache.
+pub const CUDA_TILE_MAP_MASK: u32 = HOST_TILE_MAP_MASK | TILE_MAP_REPACK;
+
 pub const CONVERT_TILE_MAP_MASK: u32 = HOST_TILE_MAP_MASK
     | TILE_MAP_ENCODE
-    | TILE_MAP_DECODE
     | TILE_MAP_TRANSCODE
     | TILE_MAP_REPACK
     | TILE_MAP_SPLIT
@@ -61,12 +37,12 @@ pub const CONVERT_TILE_MAP_MASK: u32 = HOST_TILE_MAP_MASK
 pub fn compilable_tile_maps(backend: BackendKind) -> u32 {
     match backend {
         BackendKind::Cuda => CUDA_TILE_MAP_MASK,
-        BackendKind::Metal => METAL_TILE_MAP_MASK,
-        BackendKind::Vulkan => VULKAN_TILE_MAP_MASK,
-        BackendKind::Wgpu => WGPU_TILE_MAP_MASK,
-        BackendKind::Xla => XLA_TILE_MAP_MASK,
-        BackendKind::Cerebras => CEREBRAS_TILE_MAP_MASK,
-        BackendKind::Unknown => HOST_TILE_MAP_MASK,
+        BackendKind::Metal
+        | BackendKind::Vulkan
+        | BackendKind::Wgpu
+        | BackendKind::Xla
+        | BackendKind::Cerebras
+        | BackendKind::Unknown => HOST_TILE_MAP_MASK,
     }
 }
 

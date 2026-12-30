@@ -34,7 +34,8 @@ const SIDE: u32 = 4;
 const PATCH: u32 = 14;
 const AT: u32 = 3;
 
-/// A still's patches in block order (each its pixels row-major, RGB), its
+/// A still's patches in block order (each its pixels row-major, RGB, twice:
+/// the tower's patches are two frames deep), its
 /// patches' `(t, row, col)` and its blocks' routes onto `AT`.
 struct Still {
     patches: Vec<u8>,
@@ -51,11 +52,12 @@ fn still(seed: u32) -> Still {
             for i in 0..2 {
                 for j in 0..2 {
                     let (pr, pc) = (bi * 2 + i, bj * 2 + j);
-                    for at in 0..p * p * 3 {
+                    let pixels = (0..p * p * 3).map(|at| {
                         let v =
                             (pr * 131 + pc * 71 + at * 7) as u32 ^ seed.wrapping_mul(2_654_435_761);
-                        patches.push((v % 251) as u8);
-                    }
+                        (v % 251) as u8
+                    });
+                    patches.extend(pixels.clone().chain(pixels));
                     positions.extend_from_slice(&[0, pr as i32, pc as i32]);
                 }
             }
@@ -118,7 +120,7 @@ fn a_muse_glimmer_miniature_decodes_as_it_prefills() {
         parts: vec!["vision".to_string()],
         ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
     };
-    let trace = miniature::traced("muse_glimmer.poem", ENTRY, &TOWER, deploy);
+    let trace = miniature::traced("lib/muse_vision.poem", ENTRY, &TOWER, deploy);
     let (mut shell, _scratch) = miniature::load(&trace, "muse-glimmer", 4);
 
     let a: Vec<u32> = (0..23).map(|t| (t * 7 + 3) % 1000).collect();

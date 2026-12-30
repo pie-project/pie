@@ -66,7 +66,6 @@ fn a_clip_too_small_to_mirror_is_refused() {
                 max_lanes: 1,
                 max_tokens: 16,
                 buckets: vec![16],
-                max_adapters: 0,
                 page_size: 16,
                 max_context: 64,
                 context_from: Default::default(),
@@ -107,7 +106,7 @@ fn a_clip_too_small_to_mirror_is_refused() {
             }],
             shape: None,
         };
-        let mut ticket = engine.submit(&FrameSubmission::of(step))?;
+        let mut ticket = engine.submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))?;
         engine.settle_frame(&mut ticket)
     };
     fire([1, 4, 3]).expect("a clip it mirrors fires");

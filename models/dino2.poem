@@ -5,13 +5,9 @@
 # MLP, read from Hugging Face `Dinov2Model` / `Dinov2WithRegistersModel`
 # safetensors.
 #
-# Its weights state no dtype but the stem's and the LayerScales': the
-# deployment's precisions hold them, the encoder's projections the group
-# `proj`.
-#
 # A lane carries a picture as its clip, handed in [-1, 1] and normalized as
 # the release's processor normalizes it: its rows are the picture's
-# patches, then the register rows and the CLS row it makes (`patches_plus`).
+# patches, then the register rows and the CLS row.
 # The position table, learned over `grid_side` square, is resized to the
 # picture's grid of patches as the release resizes it (bicubic, its corners
 # unaligned); each lane's `embeddings` is its CLS row after the final
@@ -22,7 +18,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/norm.poem", "pixels_normalized")
-load("./lib/positions.poem", "resized_table_rows")
+load("./lib/positions.poem", "resized_table_rows", "table_start")
 load("./lib/sizes.poem", "sized")
 
 # The release's normalization of a picture's channels, each in [0, 1].
@@ -32,19 +28,19 @@ STD = [0.229, 0.224, 0.225]
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
     s = struct(
-        proj = conv3d(3, c.hidden, c.patch * c.patch, dtype.bf16, bias = dtype.f32),
+        proj = conv3d(3, c.hidden, c.patch * c.patch, bias = dtype.f32),
     )
 
     def forward(s, x, grid):
-        return s.proj(pixels_normalized(x, MEAN, STD).cast(dtype.bf16), grid, shape_p)
+        return s.proj(pixels_normalized(x, MEAN, STD).cast(), grid, shape_p)
 
     return module(s, forward)
 
 def dinov2_mlp(c):
     if c.use_swiglu:
         s = struct(
-            weights_in = linear(c.hidden, 2 * c.inter, bias = True, group = "proj"),
-            weights_out = linear(c.inter, c.hidden, bias = True, group = "proj"),
+            weights_in = linear(c.hidden, 2 * c.inter, bias = True),
+            weights_out = linear(c.inter, c.hidden, bias = True),
         )
 
         def forward(s, x):
@@ -54,8 +50,8 @@ def dinov2_mlp(c):
         return module(s, forward)
 
     s = struct(
-        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
-        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
+        fc1 = linear(c.hidden, c.inter, bias = True),
+        fc2 = linear(c.inter, c.hidden, bias = True),
     )
 
     def forward(s, x):
@@ -63,35 +59,29 @@ def dinov2_mlp(c):
 
     return module(s, forward)
 
+# The side of the square the release cuts from a picture.
+CROP = 224
+
 def dinov2_layer(c):
     dim = c.hidden
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        o = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         ls1 = weight([dim], dtype.f32),
         norm2 = layernorm(dim, eps = c.eps),
         mlp = dinov2_mlp(c),
         ls2 = weight([dim], dtype.f32),
     )
 
-    def forward(s, y, g):
+    def forward(s, y):
         n = s.norm1(y)
-        a = ops.attn.ragged(
-            ops.gather.pack_rows(s.q(n), g.perm),
-            ops.gather.pack_rows(s.k(n), g.perm),
-            ops.gather.pack_rows(s.v(n), g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            unmasked(),
-        )
-        ao = s.o(ops.gather.unpack_rows(a, g.perm))
+        a = ops.attention(s.q(n), s.k(n), s.v(n), hd, sm_scale, within = "stream")
+        ao = s.o(a)
         y = residual_add((ao.cast(dtype.f32) * s.ls1).cast(ao.dtype), y)
         ff = s.mlp(s.norm2(y))
         return residual_add((ff.cast(dtype.f32) * s.ls2).cast(ff.dtype), y)
@@ -111,48 +101,29 @@ def dinov2_encoder(c, n_layers):
     )
 
     def forward(s, arm):
-        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-
         # A lane's clip is its picture; its rows the picture's patches, in
         # order, then the register rows and last the CLS row.
         tgrid = arm.token_grid([1, c.patch, c.patch])
-        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = patches_plus(1 + r))
+        x = arm.input("pixels", "voxel", 3, dtype.f32, default = [1, CROP, CROP])
         v, vgrid = s.stem(x, arm.grid())
         y = ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid)
 
-        # Each row's patch `(row, col)` and its picture's patch rows and
-        # columns; past the patches zeros, but the row's index at `at`, the
-        # lane's patches (`lane_hw`) ahead of it.
+        # Each patch's `(row, col)` and its picture's patch rows and columns.
         cells = ops.conv.cells(tgrid, arm.positions(), 0)
-        at, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
-        is_patch = gh.ge(1.0)
-        lane_hw = ops.gather.rows(
-            ops.gather.segment_pool(ops.gather.pack_rows(gh * gw, g.perm), g.csr, "first"),
-            arm.request_of_token(),
-        )
-        prefix = is_patch.select(fill_like(at, -1.0), at - lane_hw)
-        is_cls = prefix.eq(float(r))
+        _, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
 
         # The CLS row at the table's first position, a patch at the table
         # resized to its picture's grid; the registers, at none, after.
         patch_pos = resized_table_rows(s.pos_embed, c.grid_side, 1, row, col, gh, gw)
-        cls_pos = ops.gather.embed(fill_like(at, 0.0).cast(dtype.i32), s.pos_embed, max_pos)
-        patch_pos = is_patch.select(patch_pos, fill_like(patch_pos, 0.0))
-        pos_row = is_cls.select(cls_pos.cast(dtype.f32), patch_pos).cast(y.dtype)
-        cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
-        y = residual_add(pos_row, is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype))
-        if s.register_tokens != None:
-            is_reg = prefix.ge(0.0) * prefix.le(float(r - 1))
-            reg_idx = prefix.max(0.0).min(float(r - 1)).cast(dtype.i32)
-            reg_row = ops.gather.embed(reg_idx, s.register_tokens, r)
-            y = is_reg.select(reg_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
+        cls_row = residual_add(table_start(s.pos_embed, max_pos, row), (fill_like(y, 0.0) + s.cls_token).cast(y.dtype))
+        registers = [s.register_tokens] if s.register_tokens != None else []
+        y = residual_add(patch_pos.cast(y.dtype), y).append(registers + [cls_row])
         for layer in s.layers:
-            y = layer(y, g)
+            y = layer(y)
         h = s.layernorm(y)
 
         # A lane's vector is its CLS row: its last.
-        rows = ops.gather.pack_rows(h, g.perm)
-        out = ops.gather.segment_pool(rows, g.csr, "last").cast(h.dtype)
+        out = h.pool("last").cast(h.dtype)
         output("embeddings", out)
         return out
 
@@ -173,13 +144,11 @@ def dino2(c, layers = None):
     meta = {
         "image": {
             "resize": {"shortest_edge": 256},
-            "crop": {"height": 224, "width": 224},
+            "crop": {"height": CROP, "width": CROP},
             "filter": "bicubic",
             "patch": c.patch,
             "plus": 1 + c.num_register_tokens,
         },
-        # The rows of that square, in one fire.
-        "fire_rows": (224 // c.patch) * (224 // c.patch) + 1 + c.num_register_tokens,
     }
 
     return program(
@@ -278,7 +247,7 @@ SIZES = {
 
 def config(size = "base", layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("dino2", SIZES, size, layers = layers, overrides = overrides)
 

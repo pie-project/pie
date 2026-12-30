@@ -95,7 +95,8 @@ pub(super) struct Floor {
     pub(super) seated: u64,
 }
 
-/// Each input stating its default ([`Floor`]), at what a fit's classes
+/// Each input stating its default ([`Floor`]), or, of a program that `draws`
+/// nothing, the most of a clip it takes, at what a fit's classes
 /// carry (`carries`, [`lane_carries`] of the same `classes`, in order). The
 /// readings' floors are each their own: two readings' fires never run
 /// together, so one input's floor is not added to another's.
@@ -103,10 +104,12 @@ pub(super) fn floors(
     classes: &[super::VoxelClass],
     carries: &[(usize, String, u64)],
     inputs: &[GuestInput],
+    draws: bool,
 ) -> Vec<Floor> {
     (inputs.iter().enumerate())
         .filter_map(|(id, input)| {
-            let default = u64::from(input.default?);
+            let heard = || poem_exec::feeds::clip_most(input).filter(|_| !draws);
+            let default = u64::from(input.default.or_else(heard)?);
             let default = match input.rows {
                 Some(RowCount::Tiled { tile, .. }) => default.min(u64::from(tile)),
                 _ => default,
@@ -178,7 +181,7 @@ pub(super) fn floor_short(floors: &[Floor]) -> Option<String> {
         .filter(|f| f.seated < f.default)
         .map(|f| {
             format!(
-                "`{}` seats {} voxels a lane, under the {} its default size reads ({} short)",
+                "`{}` seats {} voxels a lane, under the {} its program states ({} short)",
                 f.input,
                 f.seated,
                 f.default,
@@ -215,21 +218,12 @@ pub(super) fn floor_short(floors: &[Floor]) -> Option<String> {
 /// the lane's tokens unbounded: a video's latents). Where no class of the
 /// lane attends patches (`lane` 0: every class a lane's), the lane
 /// joins by its stated mosts alone, held by no top.
-///
-/// And each pass no fire cuts that a token input states (`arm.tokens(lanes
-/// = k)`: a text an encoder reads whole) is a reading: the longest a fire
-/// of `top` tokens holds, `top / k` tokens a lane, or its stated most
-/// where that is less, or the rows a lane's seat holds (`seat`: the uniform fit's
-/// lanes hold no more than the context, kv or not) (a text an encoder
-/// reads whole, refused under a narrower top). A voxel input's lanes count in its
-/// classes' tokens and a cut prefill states none.
 pub(super) fn readings(
     classes: &[super::VoxelClass],
     carries: &[(usize, String, u64)],
     inputs: &[GuestInput],
     top: u32,
     lane: u64,
-    seat: Option<u32>,
 ) -> Vec<(String, u64)> {
     // (the lane's tokens unbounded: a class attending patches reads an input
     // stating no most, as [`super::lane_tokens`] reads it)
@@ -264,20 +258,6 @@ pub(super) fn readings(
             .min()
             .unwrap_or(0)
     };
-    let uncut: Vec<(String, u64)> = (inputs.iter().enumerate())
-        .filter(|(id, _)| !ids.contains(id))
-        .filter_map(|(id, input)| {
-            let lanes = u64::from(input.lanes?.max(1));
-            let held = u64::from(top) / lanes;
-            let stated = match input.rows {
-                Some(RowCount::Exact(n)) => Some(n),
-                rows => rows.and_then(RowCount::most),
-            };
-            let held = stated.map_or(held, |most| held.min(u64::from(most)));
-            let held = seat.map_or(held, |seat| held.min(u64::from(seat)));
-            Some((format!("{}'s uncut pass", name(id)), held))
-        })
-        .collect();
     // what a lane's input or class of `most` carries of it: no more than
     // the whole, the whole once a tile fits a fire
     let whole = |carried: u64, most: u64, tile: Option<u64>| match tile {
@@ -335,7 +315,7 @@ pub(super) fn readings(
         };
         (name, u64::try_from(share).unwrap_or(u64::MAX))
     });
-    apart.into_iter().chain(joined).chain(uncut).collect()
+    apart.into_iter().chain(joined).collect()
 }
 
 /// The pass each row input a class fires whole states its most of
@@ -469,14 +449,6 @@ pub(super) fn uniform_seated(
                 })
                 .min()?;
             let sized = stated.refused_past().is_none();
-            let carried = match input.lanes {
-                Some(lanes) if sized => {
-                    let beside = uncut_beside(inputs, id);
-                    (carried / u64::from(lanes.max(1)))
-                        .min(u64::from(top).saturating_sub(beside) / u64::from(lanes.max(1)))
-                }
-                _ => carried,
-            };
             let carried = u32::try_from(carried.min(u64::from(u32::MAX)))
                 .ok()
                 .filter(|&carried| sized || u64::from(carried) < most)?;
@@ -503,52 +475,21 @@ pub(super) fn uniform_seated(
         .collect()
 }
 
-/// The rows the pass that is never cut carries beside input `id`'s own: each
-/// other input stating the lanes it carries, its rows a lane (`most`, an
-/// exact count) that many times over.
-fn uncut_beside(inputs: &[GuestInput], id: usize) -> u64 {
-    (inputs.iter().enumerate())
-        .filter(|&(at, _)| at != id)
-        .filter_map(|(_, input)| {
-            let lanes = u64::from(input.lanes?);
-            let rows = match input.rows? {
-                RowCount::Exact(n) => n,
-                rows => rows.most()?,
-            };
-            Some(u64::from(rows).saturating_mul(lanes))
-        })
-        .fold(0, u64::saturating_add)
-}
-
-/// The voxel inputs `trace` reads that state no rows a lane, neither a
-/// bound nor that its release states none (`rows = unbounded()`), by
-/// name: what a request can be refused on there the uniform fit cannot compare,
-/// so a load reading any is served the uniform fit (an oversight costs a gain,
-/// never a request).
-pub(super) fn silent(trace: &poem_ir::Trace) -> Vec<String> {
-    let mut silent: Vec<String> = (trace.values.iter())
-        .filter_map(|decl| match decl.def {
-            poem_ir::Def::Input(poem_ir::RuntimeInput::Guest {
-                id,
-                axis: poem_ir::InputAxis::Voxel,
-                ..
-            }) => trace.inputs.get(id as usize),
-            _ => None,
-        })
-        .filter(|input| input.rows.is_none())
-        .map(|input| format!("`{}`", input.name))
-        .collect();
-    silent.sort();
-    silent.dedup();
-    silent
-}
-
 /// The cache room the uniform plan leaves (`claimed`: its fit's, beside the
 /// scratch it counts, `counted`), once its fire lays its whole scratch: the
 /// load's ledger at the uniform top and rows (`laid`, every slab its kernels
 /// ask), so both sides' room is measured beside the same scratch.
 pub(super) fn left_by_uniform(claimed: u64, laid: u64, counted: u64) -> u64 {
     claimed.saturating_sub(laid.saturating_sub(counted))
+}
+
+/// The room the uniform fit's sequence is seated in: what it leaves with its
+/// whole scratch laid (`left`, [`left_by_uniform`]) where the stated fit
+/// starts the server (`own_held`, the context it holds, past 0), so a load
+/// that can start is not lost to one the pool may be short of; else its
+/// claim, the load fitted again where the walk's scratch leaves it short.
+pub(super) fn uniform_seated_in(own_held: u32, claimed: u64, left: u64) -> u64 {
+    if own_held > 0 { left } else { claimed }
 }
 
 /// The context in tokens a plan leaving the pool `room` holds one
@@ -587,9 +528,8 @@ pub(super) fn held_context(
 
 /// Which fit may serve, by the context each holds one sequence at
 /// ([`held_context`]: 0 where the server does not start on it): the stated
-/// fit's, or `None` where it refuses the card, and the uniform fit's (of
-/// its claim, as its own pool step sees it, before the scratch
-/// [`left_by_uniform`] takes out). A fit the server starts on is a
+/// fit's, or `None` where it refuses the card, and the uniform fit's (in
+/// [`uniform_seated_in`]). A fit the server starts on is a
 /// candidate, and neither is refused only where neither starts. Of two
 /// that start, one holding `prompt` (the longest text a lane of the
 /// program reads, or the context where it states none) goes before one
@@ -623,6 +563,63 @@ pub(super) fn seats(stated: Option<u32>, uniform: u32, prompt: u32) -> Seats {
             (false, false) if uniform > stated => Seats::Uniform,
             (false, false) => Seats::Both,
         },
+    }
+}
+
+/// The least more of the card, in whole `unit`s and at most `most`, on which
+/// a load `starts`: doubled from one unit until it does, then halved back to
+/// the unit. `None` where it starts on none tried.
+pub(super) fn least_more(
+    unit: u64,
+    most: u64,
+    mut starts: impl FnMut(u64) -> Result<bool>,
+) -> Result<Option<u64>> {
+    let unit = unit.max(1);
+    let most = most / unit;
+    let (mut short, mut enough) = (0, 1);
+    loop {
+        if enough > most {
+            return Ok(None);
+        }
+        if starts(enough * unit)? {
+            break;
+        }
+        short = enough;
+        enough = if enough == most {
+            most + 1
+        } else {
+            (enough * 2).min(most)
+        };
+    }
+    while enough - short > 1 {
+        let mid = short + (enough - short) / 2;
+        if starts(mid * unit)? {
+            enough = mid;
+        } else {
+            short = mid;
+        }
+    }
+    Ok(Some(enough * unit))
+}
+
+/// What holds a load refused under `budget`, `more` of the card past it: the
+/// one figure its refusal ends on. A shorter context may hold it too, where
+/// the operator stated the context (`declared`: the model did, and the fits
+/// cut it already).
+pub(super) fn holding(budget: Option<u64>, more: Option<u64>, declared: bool) -> String {
+    let mib = |bytes: u64| bytes.div_ceil(1 << 20);
+    let figure = match (budget, more) {
+        (Some(budget), Some(more)) => format!(
+            "A budget of {} MiB holds it (`[engine.memory] budget_device`)",
+            mib(budget.saturating_add(more))
+        ),
+        (None, Some(more)) => format!("{} MiB more of the card holds it", mib(more)),
+        (_, None) => "No budget on this card holds it".to_owned(),
+    };
+    if declared {
+        figure
+    } else {
+        format!("{figure}; a shorter context may too")
     }
 }
 
@@ -740,12 +737,42 @@ mod tests {
         assert_eq!(seats(None, 0, 512), Seats::Neither);
         // (the scratch the uniform plan leaves uncounted takes its whole room)
         assert_eq!(left_by_uniform(4096 << 20, 6000 << 20, 1000 << 20), 0);
+        // A picture's edit at u4g64 under 36 GiB took the uniform fit by its
+        // claim over a stated fit that started, and its walk's 270 MiB of
+        // scratch left the pool short: the claim stands only alone.
+        assert_eq!(super::uniform_seated_in(12_800, 8303, 6906), 6906);
+        assert_eq!(super::uniform_seated_in(0, 8303, 6906), 8303);
     }
 
     /// A cache room within 2% of the uniform plan's holds as much: a
     /// transcriber on a 48 GB card, the stated fit's 21868 MiB against
     /// 21908, keeps its plan (a 500 s clip, not the uniform plan's 47.5 s);
     /// a speech model's 20900 against 22024 does not.
+    #[test]
+    fn a_refused_load_is_told_a_budget_that_holds_it() {
+        // VoxCPM2 at 5800 MiB: 886 past the weights, 364 of them one
+        // sequence's; the stated fit's narrowest takes 690, and the uniform
+        // fit's rows take the room whole, leaving its pool 46 of the 90 it
+        // starts on, whatever the card.
+        let mib = |n: u64| n << 20;
+        let stated = |more: u64| mib(886) + more - mib(364) >= mib(690);
+        let widening = |_: u64| mib(46) >= mib(90);
+        let more = |starts: &dyn Fn(u64) -> bool| {
+            super::least_more(mib(32), mib(40000), |more| Ok(starts(more))).expect("asked")
+        };
+        let least = more(&|more| stated(more) || widening(more));
+        assert!(!stated(mib(44)), "44 MiB more is refused again");
+        assert_eq!(least, Some(mib(192)));
+        assert_eq!(
+            super::holding(Some(mib(5800)), least, true),
+            "A budget of 5992 MiB holds it (`[engine.memory] budget_device`)"
+        );
+        // where the uniform fit's rows are at their most, its pool takes the rest
+        let bounded = |more: u64| mib(46) + more >= mib(90);
+        assert_eq!(more(&|more| stated(more) || bounded(more)), Some(mib(64)));
+        assert_eq!(more(&|_| false), None);
+    }
+
     #[test]
     fn a_cache_room_within_two_percent_holds_as_much() {
         let mib = |n: u64| n << 20;
@@ -795,6 +822,7 @@ mod tests {
             need,
             input: format!("in{class}"),
             read,
+            readings: vec![0],
         }
     }
 
@@ -811,9 +839,9 @@ mod tests {
         let input = |default, rows| GuestInput {
             name: "latents".into(),
             rows,
-            lanes: None,
             default,
             grid: None,
+            behind: false,
         };
         // denoise (classes 0, 1) and decode (class 2), and an edit's encode
         // stating no default
@@ -831,7 +859,7 @@ mod tests {
         let at = |carries: [u64; 4]| {
             let lanes: Vec<(usize, String, u64)> =
                 (0..4).map(|c| (c, format!("in{c}"), carries[c])).collect();
-            floors(&classes, &lanes, &inputs)
+            floors(&classes, &lanes, &inputs, true)
         };
         let uniform = at([512, 512, 8, 512]);
         assert_eq!(
@@ -877,7 +905,7 @@ mod tests {
             }),
         )];
         let one = [class(0, Some(VoxelNeed::PerLane(4096, None)), vec![0])];
-        let seated = floors(&one, &[(0, "in0".into(), 4096)], &tiled);
+        let seated = floors(&one, &[(0, "in0".into(), 4096)], &tiled, true);
         assert_eq!(seated[0].default, 4096);
         assert_eq!(floor_short(&seated), None);
     }
@@ -894,9 +922,9 @@ mod tests {
         let input = |rows| GuestInput {
             name: String::new(),
             rows: Some(rows),
-            lanes: None,
             default: None,
             grid: None,
+            behind: false,
         };
         let inputs = [
             input(RowCount::Most(65536)),

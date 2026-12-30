@@ -35,6 +35,12 @@ pub struct Plan {
     /// This rank of the load's tensor-parallel group, and the group's
     /// ranks: the share of each cut weight it lands. `(0, 1)`: whole.
     partition: Option<(u32, u32)>,
+    /// The adapters the load serves for its life, this rank's share of each,
+    /// by their ids (`0..`).
+    adapters: std::sync::Arc<[engine::AdapterRegistration]>,
+    /// Whether programs bring adapters of their own, whose planes lie in
+    /// the pool's `Adapter` slots (`engine::Adapters::brought`).
+    brought: bool,
     /// Tests only (`test-limits`): the bytes a window a weight is read in
     /// place through spans at most, below what the device binds in one
     /// buffer, so a miniature's weight is cut into several.
@@ -54,6 +60,30 @@ impl Plan {
     #[must_use]
     pub fn partition(&self) -> (u32, u32) {
         self.partition.unwrap_or((0, 1))
+    }
+
+    /// This plan serving `adapters`, by their ids (`0..`).
+    #[must_use]
+    pub fn with_adapters(mut self, adapters: &[engine::AdapterRegistration]) -> Plan {
+        self.adapters = adapters.into();
+        self
+    }
+
+    #[must_use]
+    pub fn adapters(&self) -> &[engine::AdapterRegistration] {
+        &self.adapters
+    }
+
+    /// This plan keeping places for adapters programs bring (see `brought`).
+    #[must_use]
+    pub fn with_brought_adapters(mut self, brought: bool) -> Plan {
+        self.brought = brought;
+        self
+    }
+
+    #[must_use]
+    pub fn brings_adapters(&self) -> bool {
+        self.brought
     }
 
     /// This plan stating no weight shape to the runtime (see

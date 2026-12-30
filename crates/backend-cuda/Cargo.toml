@@ -98,7 +98,6 @@ poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", feat
 backend-cuda = { path = ".", features = ["test-pins", "fault-injection"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 eta-dsl = { package = "pie-eta-dsl", path = "../eta-dsl" }
-inferlet = { path = "../inferlet" }
 poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 ztensor = { workspace = true }
 ztensor-compat = { workspace = true }
@@ -106,6 +105,10 @@ tempfile = "3"
 half = "2"
 serde_json = "1"
 backend-cpu = { path = "../backend-cpu" }
+pool = { path = "../pool" }
+shard = { path = "../shard" }
+tokio = { version = "1", features = ["net", "rt-multi-thread"] }
+transport = { path = "../transport", features = ["tcp"] }
 
 [lints]
 workspace = true

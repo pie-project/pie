@@ -1,4 +1,4 @@
-//! The features of a medium: frames (y4m, GIF, or a picture) or a sound
+//! The features of a medium: frames (a clip, or a picture) or a sound
 //! (WAV) in, the model's output for each of its tokens or frames out, as raw
 //! f32 rows; and, of a model that predicts, those of the frames to come.
 //!
@@ -7,7 +7,7 @@
 //! states), and the readings run in turn, each one's rows the next's input.
 
 use inferlet::eta::prelude::*;
-use inferlet::frames::{Blob, Frames, ImageFormat};
+use inferlet::frames::{Blob, Clip as Sent, ImageFormat};
 use inferlet::lane::Lane;
 use inferlet::media::{Audio, Filter};
 use serde::{Deserialize, Serialize};
@@ -105,7 +105,7 @@ fn filter(name: &str) -> Result<Filter> {
 
 /// The clip's pixels, and the grid of its tokens.
 fn frames(spec: &Clip, blob: &Blob) -> Result<(Channel, Vec<u32>)> {
-    let clip = Frames::decode(blob).map_err(|e| format!("input: {e}"))?;
+    let clip = Sent::open(blob).map_err(|e| format!("input: {e}"))?;
     // The frames read: evenly spaced over a longer clip; a shorter one's
     // all, its last again to a whole tubelet.
     let have = clip.count();
@@ -118,15 +118,17 @@ fn frames(spec: &Clip, blob: &Blob) -> Result<(Channel, Vec<u32>)> {
     let window = |side: u32| ((side - crop) / 2) as i32;
     let filter = filter(&spec.filter)?;
     let mut pixels = Vec::with_capacity((count * crop * crop * 3) as usize);
+    let at = |i: u32| match have > count {
+        true => (u64::from(i) * u64::from(have) / u64::from(count)) as u32,
+        false => i.min(have - 1),
+    };
+    let at: Vec<u32> = (0..count).map(at).collect();
+    let read = clip
+        .frames(&at, w, h, filter)
+        .map_err(|e| format!("input: {e}"))?;
     for i in 0..count {
-        let at = if have > count {
-            (u64::from(i) * u64::from(have) / u64::from(count)) as u32
-        } else {
-            i.min(have - 1)
-        };
-        let rgb = clip
-            .frame(at)
-            .and_then(|f| f.resize(w, h, filter))
+        let rgb = read
+            .frame(i)
             .and_then(|f| f.crop(window(w), window(h), crop, crop, (0, 0, 0)))
             .and_then(|f| f.encode(ImageFormat::RawRgb8, None))
             .map_err(|e| format!("input: {e}"))?

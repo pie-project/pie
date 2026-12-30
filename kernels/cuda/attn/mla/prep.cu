@@ -5,21 +5,15 @@
 #include <cuda_pipeline.h>
 #include <math_constants.h>
 #include "prim/device.cuh"
+#include "window.cuh"
 #include "prim/rope.cuh"
 
 namespace pie::attn::mla {
 
 template <class T>
-__global__ void mla_split_q_b(
-    const T* __restrict__ q_b,
-    T* __restrict__ q_nope,
-    T* __restrict__ q_pe,
-    i64 total,
-    int heads,
-    int nope,
-    int rope,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void mla_split_q_b_rows(
+    Live live, const T* __restrict__ q_b, T* __restrict__ q_nope, T* __restrict__ q_pe, i64 total,
+    int heads, int nope, int rope) {
     const i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int per = nope + rope;
@@ -27,30 +21,31 @@ __global__ void mla_split_q_b(
     const int h = static_cast<int>((i / per) % heads);
     const int n = static_cast<int>(i / (static_cast<i64>(heads) * per));
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past(n)) return;
 
-    const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
-    const T v = q_b[(static_cast<long long>(n_row) * heads + h) * per + d];
+    const T v = q_b[(static_cast<long long>(n) * heads + h) * per + d];
     if (d < nope) {
-        q_nope[(static_cast<long long>(n_row) * heads + h) * nope + d] = v;
+        q_nope[(static_cast<long long>(n) * heads + h) * nope + d] = v;
     } else {
-        q_pe[(static_cast<long long>(n_row) * heads + h) * rope + (d - nope)] = v;
+        q_pe[(static_cast<long long>(n) * heads + h) * rope + (d - nope)] = v;
     }
+}
+
+template <class T>
+__global__ void mla_split_q_b(
+        const T* __restrict__ q_b, T* __restrict__ q_nope, T* __restrict__ q_pe, i64 total,
+        int heads, int nope, int rope, FireWindow win) {
+    windowed<&mla_split_q_b_rows<T>>(
+        win, by_rows(q_b, 1ull * heads * (nope + rope)), by_rows(q_nope, 1ull * heads * nope),
+        by_rows(q_pe, 1ull * heads * rope), total, heads, nope, rope);
 }
 
 // `mla_split_q_b` eight elements a thread (16-byte runs), for a cut whose
 // halves are whole runs: `runs` the 8-element runs of every row's heads.
 template <class T>
-__global__ void mla_split_q_b_vec8(
-    const T* __restrict__ q_b,
-    T* __restrict__ q_nope,
-    T* __restrict__ q_pe,
-    long long runs,
-    int heads,
-    int nope,
-    int rope,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void mla_split_q_b_vec8_rows(
+    Live live, const T* __restrict__ q_b, T* __restrict__ q_nope, T* __restrict__ q_pe,
+    long long runs, int heads, int nope, int rope) {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
     pdl_wait();
@@ -62,9 +57,8 @@ __global__ void mla_split_q_b_vec8(
     const long long hn = i / per;
     const int h = static_cast<int>(hn % heads);
     const long long n = hn / heads;
-    if (win != nullptr && n >= static_cast<long long>(win[0])) return;
-    const long long n_row = win != nullptr ? n + static_cast<long long>(win[1]) : n;
-    const long long head = n_row * heads + h;
+    if (live.past(n)) return;
+    const long long head = n * heads + h;
     const uint4 v = *reinterpret_cast<const uint4*>(q_b + head * (nope + rope) + d);
     if (d < nope) {
         *reinterpret_cast<uint4*>(q_nope + head * nope + d) = v;
@@ -73,32 +67,32 @@ __global__ void mla_split_q_b_vec8(
     }
 }
 
-template <class T, int BLOCK_DIM = 256>
-__global__ void mla_latents(
-    const T* __restrict__ kv_a,
-    const T* __restrict__ norm_weight,
-    T* __restrict__ kv_c,
-    T* __restrict__ k_pe,
-    int kv_lora,
-    int rope,
-    int src_row_stride,
-    float eps,
-    const u32* __restrict__ win)
-{
+template <class T>
+__global__ void mla_split_q_b_vec8(
+        const T* __restrict__ q_b, T* __restrict__ q_nope, T* __restrict__ q_pe, long long runs,
+        int heads, int nope, int rope, FireWindow win) {
+    windowed<&mla_split_q_b_vec8_rows<T>>(
+        win, by_rows(q_b, 1ull * heads * (nope + rope)), by_rows(q_nope, 1ull * heads * nope),
+        by_rows(q_pe, 1ull * heads * rope), runs, heads, nope, rope);
+}
+
+template <class T, int BLOCK_DIM>
+__device__ __forceinline__ void mla_latents_rows(
+    Live live, const T* __restrict__ kv_a, const T* __restrict__ norm_weight, T* __restrict__ kv_c,
+    T* __restrict__ k_pe, int kv_lora, int rope, int src_row_stride, float eps) {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
     pdl_wait();
     pdl_launch();
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past(n)) return;
 
-    const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
     const int tid = threadIdx.x;
-    const T* row = kv_a + static_cast<long long>(n_row) * src_row_stride;
+    const T* row = kv_a + static_cast<long long>(n) * src_row_stride;
 
     for (int d = tid; d < rope; d += BLOCK_DIM) {
-        k_pe[static_cast<long long>(n_row) * rope + d] = row[kv_lora + d];
+        k_pe[static_cast<long long>(n) * rope + d] = row[kv_lora + d];
     }
 
     float local = 0.f;
@@ -117,8 +111,17 @@ __global__ void mla_latents(
     for (int d = tid; d < kv_lora; d += BLOCK_DIM) {
         const float v = Elem<T>::to_f32(row[d]);
         const float w = Elem<T>::to_f32(norm_weight[d]);
-        kv_c[static_cast<long long>(n_row) * kv_lora + d] = Elem<T>::from_f32(v * inv_rms * w);
+        kv_c[static_cast<long long>(n) * kv_lora + d] = Elem<T>::from_f32(v * inv_rms * w);
     }
+}
+
+template <class T, int BLOCK_DIM = 256>
+__global__ void mla_latents(
+        const T* __restrict__ kv_a, const T* __restrict__ norm_weight, T* __restrict__ kv_c,
+        T* __restrict__ k_pe, int kv_lora, int rope, int src_row_stride, float eps, FireWindow win) {
+    windowed<&mla_latents_rows<T, BLOCK_DIM>>(
+        win, by_rows(kv_a, src_row_stride), norm_weight, by_rows(kv_c, kv_lora),
+        by_rows(k_pe, rope), kv_lora, rope, src_row_stride, eps);
 }
 
 __device__ __forceinline__ int mla_find_request(const u32* qo_indptr,
@@ -167,54 +170,103 @@ __device__ __forceinline__ void mla_resolve_dst(
     actual_page = static_cast<int>(kv_page_indices[pages_first + page_in_req]);
 }
 
-// Under a staged window `win` a block walks only the window's live rows: its
-// source and validity rows sit `win[1]` into the plane, and its requests are
-// the window's first `win[2]` lanes.
-__global__ void mla_kv_append(
-    const bf16* __restrict__ ckv_curr,
-    const bf16* __restrict__ kpe_curr,
-    bf16* __restrict__ ckv_pages,
-    bf16* __restrict__ kpe_pages,
-    const u32* __restrict__ qo_indptr,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    const u8* __restrict__ row_valid,
-    int R,
-    int page_size,
-    int kv_lora_rank,
-    int qk_rope_head_dim,
-    long long ckv_stride,
-    long long kpe_stride,
-    const u32* __restrict__ win)
-{
+// Under a staged window a block walks only its live rows, and its requests
+// are the window's live lanes.
+template <class T, class KV>
+__device__ __forceinline__ void mla_kv_append_rows(
+    Live live, const T* __restrict__ ckv_curr, const T* __restrict__ kpe_curr,
+    KV* __restrict__ ckv_pages, KV* __restrict__ kpe_pages, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+    const u32* __restrict__ kv_last_page_lens, const u8* __restrict__ row_valid, int R,
+    int page_size, int kv_lora_rank, int qk_rope_head_dim, long long ckv_stride,
+    long long kpe_stride) {
     const int t = blockIdx.x;
 
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
+    if (live.past(t)) return;
 
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-
-    if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
-    if (row_valid != nullptr && row_valid[t_row] == 0) return;
+    R = static_cast<int>(live.lanes(R));
+    if (row_valid != nullptr && row_valid[t] == 0) return;
     int actual_page = 0;
     int offset_in_page = 0;
     mla_resolve_dst(qo_indptr, kv_page_indices, kv_page_indptr,
                     kv_last_page_lens, R, page_size, t, actual_page,
                     offset_in_page);
 
-    const long long ckv_src = static_cast<long long>(t_row) * kv_lora_rank;
+    const long long ckv_src = static_cast<long long>(t) * kv_lora_rank;
     const long long ckv_dst = static_cast<long long>(actual_page) * ckv_stride +
                               static_cast<long long>(offset_in_page) * kv_lora_rank;
     for (int i = threadIdx.x; i < kv_lora_rank; i += blockDim.x) {
-        ckv_pages[ckv_dst + i] = ckv_curr[ckv_src + i];
+        ckv_pages[ckv_dst + i] = Elem<KV>::from_f32(Elem<T>::to_f32(ckv_curr[ckv_src + i]));
     }
 
-    const long long kpe_src = static_cast<long long>(t_row) * qk_rope_head_dim;
+    const long long kpe_src = static_cast<long long>(t) * qk_rope_head_dim;
     const long long kpe_dst = static_cast<long long>(actual_page) * kpe_stride +
                               static_cast<long long>(offset_in_page) * qk_rope_head_dim;
     for (int i = threadIdx.x; i < qk_rope_head_dim; i += blockDim.x) {
-        kpe_pages[kpe_dst + i] = kpe_curr[kpe_src + i];
+        kpe_pages[kpe_dst + i] = Elem<KV>::from_f32(Elem<T>::to_f32(kpe_curr[kpe_src + i]));
     }
+}
+
+template <class T, class KV>
+__global__ void mla_kv_append(
+        const T* __restrict__ ckv_curr, const T* __restrict__ kpe_curr,
+        KV* __restrict__ ckv_pages, KV* __restrict__ kpe_pages,
+        const u32* __restrict__ qo_indptr, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, const u32* __restrict__ kv_last_page_lens,
+        const u8* __restrict__ row_valid, int R, int page_size, int kv_lora_rank,
+        int qk_rope_head_dim, long long ckv_stride, long long kpe_stride, FireWindow win) {
+    windowed<&mla_kv_append_rows<T, KV>>(
+        win, by_rows(ckv_curr, kv_lora_rank), by_rows(kpe_curr, qk_rope_head_dim), ckv_pages,
+        kpe_pages, qo_indptr, kv_page_indices, kv_page_indptr, kv_last_page_lens,
+        by_rows(row_valid, 1), R, page_size, kv_lora_rank, qk_rope_head_dim, ckv_stride, kpe_stride);
+}
+
+// `y[t, h, o] = sum_i x[t, h, i] . W_h[i * in_step + o * out_step]`: a
+// head's query taken to the latent (`W_k`, its rows the inputs) or its value
+// out of it (`W_v`, its rows the outputs), over rows and weights of any
+// element, which no batched GEMM here multiplies. Grid (rows, heads,
+// outputs / 256), a thread an output.
+template <class T, class W>
+__global__ void mla_absorb_plain(
+    const T* __restrict__ x,
+    const W* __restrict__ w,
+    T* __restrict__ y,
+    int heads, int in, int out, int in_step, int out_step, long long w_stride)
+{
+    extern __shared__ float x_s[];
+    const int h = blockIdx.y;
+    const long long row = blockIdx.x;
+    const T* from = x + (row * heads + h) * in;
+    const W* wh = w + h * w_stride;
+    for (int i = threadIdx.x; i < in; i += blockDim.x) x_s[i] = Elem<T>::to_f32(from[i]);
+    __syncthreads();
+    const int o = blockIdx.z * blockDim.x + threadIdx.x;
+    if (o >= out) return;
+    float acc = 0.f;
+    for (int i = 0; i < in; ++i) acc += x_s[i] * Elem<W>::to_f32(wh[static_cast<long long>(i) * in_step + static_cast<long long>(o) * out_step]);
+    y[(row * heads + h) * out + o] = Elem<T>::from_f32(acc);
+}
+
+// `y[t, o, e] = sum_h w[o, h] . x[t, h, e]` over `heads` heads of `d`, `w`
+// `[n, heads]`, or `[heads, n]` where not `kTransposed`: `mla_absorb_plain`'s
+// elements. Grid (rows, n * d / 256), a thread an output.
+template <class T, class W, bool kTransposed>
+__global__ void mix_heads_plain(
+    const T* __restrict__ x,
+    const W* __restrict__ w,
+    T* __restrict__ y,
+    int heads, int n, int d)
+{
+    const int at = blockIdx.y * blockDim.x + threadIdx.x;
+    if (at >= n * d) return;
+    const int o = at / d;
+    const T* from = x + static_cast<long long>(blockIdx.x) * heads * d + at % d;
+    float acc = 0.f;
+    for (int h = 0; h < heads; ++h) {
+        const long long of = kTransposed ? static_cast<long long>(o) * heads + h : static_cast<long long>(h) * n + o;
+        acc += Elem<T>::to_f32(from[static_cast<long long>(h) * d]) * Elem<W>::to_f32(w[of]);
+    }
+    y[static_cast<long long>(blockIdx.x) * n * d + at] = Elem<T>::from_f32(acc);
 }
 
 // The latent rows and their rotated dims as vLLM's standard fp8 rows: 512
@@ -222,29 +274,18 @@ __global__ void mla_kv_append(
 // (saturating). A block a token, a thread four values (five whole warps, as
 // the request search takes them).
 
-__global__ __launch_bounds__(160) void mla_kv_append_fp8(
-    const bf16* __restrict__ ckv_curr,
-    const bf16* __restrict__ kpe_curr,
-    u8* __restrict__ rows,
-    const u32* __restrict__ qo_indptr,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    const u8* __restrict__ row_valid,
-    int R,
-    int page_size,
-    int rope,
-    long long stride,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void mla_kv_append_fp8_rows(
+    Live live, const bf16* __restrict__ ckv_curr, const bf16* __restrict__ kpe_curr,
+    u8* __restrict__ rows, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+    const u32* __restrict__ kv_last_page_lens, const u8* __restrict__ row_valid, int R,
+    int page_size, int rope, long long stride) {
     const int t = blockIdx.x;
 
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
+    if (live.past(t)) return;
 
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-
-    if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
-    if (row_valid != nullptr && row_valid[t_row] == 0) return;
+    R = static_cast<int>(live.lanes(R));
+    if (row_valid != nullptr && row_valid[t] == 0) return;
     int actual_page = 0;
     int offset_in_page = 0;
     mla_resolve_dst(qo_indptr, kv_page_indices, kv_page_indptr,
@@ -255,8 +296,8 @@ __global__ __launch_bounds__(160) void mla_kv_append_fp8(
               static_cast<long long>(offset_in_page) * width;
     const int i = static_cast<int>(threadIdx.x);
     if (i >= width / 4) return;
-    const bf16* src = i < 128 ? ckv_curr + static_cast<long long>(t_row) * 512 + 4 * i
-                              : kpe_curr + static_cast<long long>(t_row) * rope + 4 * (i - 128);
+    const bf16* src = i < 128 ? ckv_curr + static_cast<long long>(t) * 512 + 4 * i
+                              : kpe_curr + static_cast<long long>(t) * rope + 4 * (i - 128);
     std::uint32_t packed = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -264,6 +305,17 @@ __global__ __launch_bounds__(160) void mla_kv_append_fp8(
         packed |= (b & 0xffu) << (8 * k);
     }
     *reinterpret_cast<std::uint32_t*>(row + 4 * i) = packed;
+}
+
+__global__ __launch_bounds__(160) void mla_kv_append_fp8(
+        const bf16* __restrict__ ckv_curr, const bf16* __restrict__ kpe_curr, u8* __restrict__ rows,
+        const u32* __restrict__ qo_indptr, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, const u32* __restrict__ kv_last_page_lens,
+        const u8* __restrict__ row_valid, int R, int page_size, int rope, long long stride,
+        FireWindow win) {
+    windowed<&mla_kv_append_fp8_rows>(
+        win, by_rows(ckv_curr, 512), by_rows(kpe_curr, rope), rows, qo_indptr, kv_page_indices,
+        kv_page_indptr, kv_last_page_lens, by_rows(row_valid, 1), R, page_size, rope, stride);
 }
 
 }

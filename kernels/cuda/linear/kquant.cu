@@ -1,4 +1,5 @@
 #include "prim/device.cuh"
+#include "window.cuh"
 
 namespace pie::linear {
 
@@ -24,16 +25,12 @@ __device__ __forceinline__ int q3k_scale(int sub, const u8* __restrict__ s) {
 }
 
 template <class T, int kRowsT>
-__global__ void matmul_q2k(
-    const T* __restrict__ act,
-    const u8* __restrict__ w,
-    T* __restrict__ out,
-    int n,
-    int k,
-    const u32* __restrict__ win) {
+__device__ __forceinline__ void matmul_q2k_rows(
+    Live live, const T* __restrict__ act, const u8* __restrict__ w, T* __restrict__ out, int n,
+    int k) {
     constexpr int kRows = kRowsT;
     const int token = blockIdx.x;
-    if (win != nullptr && token >= static_cast<int>(win[0])) return;
+    if (live.past(token)) return;
     const int warp_in_block = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
     const int row0 = (blockIdx.y * (blockDim.x >> 5) + warp_in_block) * kRows;
@@ -113,16 +110,19 @@ __global__ void matmul_q2k(
 }
 
 template <class T, int kRowsT>
-__global__ void matmul_q3k(
-    const T* __restrict__ act,
-    const u8* __restrict__ w,
-    T* __restrict__ out,
-    int n,
-    int k,
-    const u32* __restrict__ win) {
+__global__ void matmul_q2k(
+        const T* __restrict__ act, const u8* __restrict__ w, T* __restrict__ out, int n, int k,
+        FireWindow win) {
+    windowed<&matmul_q2k_rows<T, kRowsT>>(win, by_rows(act, k), w, by_rows(out, n), n, k);
+}
+
+template <class T, int kRowsT>
+__device__ __forceinline__ void matmul_q3k_rows(
+    Live live, const T* __restrict__ act, const u8* __restrict__ w, T* __restrict__ out, int n,
+    int k) {
     constexpr int kRows = kRowsT;
     const int token = blockIdx.x;
-    if (win != nullptr && token >= static_cast<int>(win[0])) return;
+    if (live.past(token)) return;
     const int warp_in_block = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
     const int row0 = (blockIdx.y * (blockDim.x >> 5) + warp_in_block) * kRows;
@@ -201,6 +201,13 @@ __global__ void matmul_q3k(
     }
 }
 
+template <class T, int kRowsT>
+__global__ void matmul_q3k(
+        const T* __restrict__ act, const u8* __restrict__ w, T* __restrict__ out, int n, int k,
+        FireWindow win) {
+    windowed<&matmul_q3k_rows<T, kRowsT>>(win, by_rows(act, k), w, by_rows(out, n), n, k);
+}
+
 constexpr int kPtq1Block = 128;
 
 constexpr int kPtq1Bytes = 28;
@@ -247,16 +254,12 @@ __device__ __forceinline__ void ptq1_chunk(
 // elements 0..79, then an 8-byte one for 80..119), `qh[2]` (four trits a
 // byte for 120..127) and its fp16 scale `d`; a weight is `(trit - 1) * d`.
 template <class T, int kRowsT>
-__global__ void matmul_ptq1_0(
-    const T* __restrict__ act,
-    const u8* __restrict__ w,
-    T* __restrict__ out,
-    int n,
-    int k,
-    const u32* __restrict__ win) {
+__device__ __forceinline__ void matmul_ptq1_0_rows(
+    Live live, const T* __restrict__ act, const u8* __restrict__ w, T* __restrict__ out, int n,
+    int k) {
     constexpr int kRows = kRowsT;
     const int token = blockIdx.x;
-    if (win != nullptr && token >= static_cast<int>(win[0])) return;
+    if (live.past(token)) return;
     const int warp_in_block = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
     const int row0 = (blockIdx.y * (blockDim.x >> 5) + warp_in_block) * kRows;
@@ -312,6 +315,13 @@ __global__ void matmul_ptq1_0(
     }
 }
 
+template <class T, int kRowsT>
+__global__ void matmul_ptq1_0(
+        const T* __restrict__ act, const u8* __restrict__ w, T* __restrict__ out, int n, int k,
+        FireWindow win) {
+    windowed<&matmul_ptq1_0_rows<T, kRowsT>>(win, by_rows(act, k), w, by_rows(out, n), n, k);
+}
+
 // A PTQ1_0 bank decoded whole to two bf16 tiles stacked by row, a
 // 128-thread block a ternary block: rows `[0, n)` each weight's leading bf16
 // (`hi`), rows `[n, 2n)` the rest of its fp16 scale (`lo`, exact: an fp16
@@ -345,13 +355,18 @@ __global__ void decode_ptq1_0(const u8* __restrict__ w, bf16* __restrict__ out) 
 
 // A prompt row's product off the stacked tiles' f32 one (`o`, `2n` wide):
 // its `hi` and `lo` halves summed, landing bf16.
-__global__ void fold_ptq1_0(const float* __restrict__ o, bf16* __restrict__ y, int n,
-                            const u32* __restrict__ win) {
+__device__ __forceinline__ void fold_ptq1_0_rows(
+    Live live, const float* __restrict__ o, bf16* __restrict__ y, int n) {
     const int row = blockIdx.x;
-    if (win != nullptr && row >= static_cast<int>(win[0])) return;
+    if (live.past(row)) return;
     const float* at = o + static_cast<long long>(row) * 2 * n;
     bf16* out = y + static_cast<long long>(row) * n;
     for (int c = threadIdx.x; c < n; c += blockDim.x) out[c] = Elem<bf16>::from_f32(at[c] + at[n + c]);
+}
+
+__global__ void fold_ptq1_0(
+        const float* __restrict__ o, bf16* __restrict__ y, int n, FireWindow win) {
+    windowed<&fold_ptq1_0_rows>(win, by_rows(o, 2ull * n), by_rows(y, n), n);
 }
 
 }

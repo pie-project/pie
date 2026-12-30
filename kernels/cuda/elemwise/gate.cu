@@ -2,51 +2,45 @@
 // a 16-byte-a-lane form), and per head with a scale.
 
 #include "prim/device.cuh"
+#include "window.cuh"
 
 namespace pie::elemwise {
 
 template <class T>
-__global__ void gate_sigmoid_mul(
-    T* __restrict__ x,
-    const T* __restrict__ gate,
-    i64 n,
-    i32 width,
-    i32 fan,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void gate_sigmoid_mul_rows(Live live, T* __restrict__ x,
+                                                      const T* __restrict__ gate, i64 n, i32 width,
+                                                      i32 fan)
 {
     const i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
 
-    if (win != nullptr &&
-        static_cast<long long>(i) >=
-            static_cast<long long>(win[0]) * fan * width) return;
-    const long long at = win != nullptr
-        ? i + static_cast<long long>(win[1]) * fan * width
-        : i;
+    if (live.past<i64>(i, static_cast<i64>(fan) * width)) return;
 
-    const float xv = Elem<T>::to_f32(x[at]);
-    const float gv = Elem<T>::to_f32(gate[at]);
+    const float xv = Elem<T>::to_f32(x[i]);
+    const float gv = Elem<T>::to_f32(gate[i]);
     const float s = 1.f / (1.f + __expf(-gv));
-    x[at] = Elem<T>::from_f32(xv * s);
+    x[i] = Elem<T>::from_f32(xv * s);
+}
+
+template <class T>
+__global__ void gate_sigmoid_mul(T* __restrict__ x, const T* __restrict__ gate, i64 n, i32 width,
+                                 i32 fan, FireWindow win)
+{
+    windowed<&gate_sigmoid_mul_rows<T>>(win,
+                                        by_rows(x, fan * width),
+                                        by_rows(gate, fan * width),
+                                        n, width, fan);
 }
 
 // `gate_sigmoid_mul` 16 bytes a lane: `n8` counts eight-element runs.
-__global__ void gate_sigmoid_mul_vec8(
-    bf16* __restrict__ x,
-    const bf16* __restrict__ gate,
-    i64 n8,
-    i32 width,
-    i32 fan,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void gate_sigmoid_mul_vec8_rows(Live live, bf16* __restrict__ x,
+                                                           const bf16* __restrict__ gate, i64 n8,
+                                                           i32 width, i32 fan)
 {
     const i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n8) return;
-    if (win != nullptr &&
-        static_cast<long long>(i) * 8 >=
-            static_cast<long long>(win[0]) * fan * width) return;
-    const long long at = win != nullptr
-        ? static_cast<long long>(i) * 8 + static_cast<long long>(win[1]) * fan * width
-        : static_cast<long long>(i) * 8;
+    const i64 at = i * 8;
+    if (live.past<i64>(at, static_cast<i64>(fan) * width)) return;
 
     uint4 xv = *reinterpret_cast<const uint4*>(x + at);
     const uint4 gv = *reinterpret_cast<const uint4*>(gate + at);
@@ -61,27 +55,38 @@ __global__ void gate_sigmoid_mul_vec8(
     *reinterpret_cast<uint4*>(x + at) = xv;
 }
 
+__global__ void gate_sigmoid_mul_vec8(bf16* __restrict__ x, const bf16* __restrict__ gate, i64 n8,
+                                      i32 width, i32 fan, FireWindow win)
+{
+    windowed<&gate_sigmoid_mul_vec8_rows>(win,
+                                          by_rows(x, fan * width),
+                                          by_rows(gate, fan * width),
+                                          n8, width, fan);
+}
+
 template <class T>
-__global__ void gate_sigmoid_mul_heads(
-    T* __restrict__ x,
-    const T* __restrict__ gate,
-    i32 heads,
-    i32 head_dim,
-    float scale,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void gate_sigmoid_mul_heads_rows(
+    Live live, T* __restrict__ x, const T* __restrict__ gate, i32 heads, i32 head_dim, float scale)
 {
     const i32 n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<i32>(win[0])) return;
-    const i32 row = win != nullptr ? n + static_cast<i32>(win[1]) : n;
+    if (live.past<i32>(n)) return;
 
     const i32 width = heads * head_dim;
-    T* xr = x + static_cast<long long>(row) * width;
-    const T* gr = gate + static_cast<long long>(row) * heads;
+    T* xr = x + static_cast<long long>(n) * width;
+    const T* gr = gate + static_cast<long long>(n) * heads;
     for (i32 idx = threadIdx.x; idx < width; idx += blockDim.x) {
         const float g = Elem<T>::to_f32(gr[idx / head_dim]);
         const float s = scale / (1.f + __expf(-g));
         xr[idx] = Elem<T>::from_f32(Elem<T>::to_f32(xr[idx]) * s);
     }
+}
+
+template <class T>
+__global__ void gate_sigmoid_mul_heads(T* __restrict__ x, const T* __restrict__ gate, i32 heads,
+                                       i32 head_dim, float scale, FireWindow win)
+{
+    windowed<&gate_sigmoid_mul_heads_rows<T>>(win, by_rows(x, heads * head_dim),
+                                              by_rows(gate, heads), heads, head_dim, scale);
 }
 
 }  // namespace pie::elemwise

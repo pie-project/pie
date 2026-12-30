@@ -177,13 +177,24 @@ pub(crate) struct Core {
     shared: Mutex<SharedSets>,
     /// Woken as pools come back.
     given: std::sync::Condvar,
+    /// The one-time frames handed to the queue holding pools, the oldest
+    /// first: each lands by itself, so a frame finding no pool free takes
+    /// theirs as they land ([`Core::reclaim`]).
+    flying: Mutex<Vec<std::sync::Weak<Inner>>>,
+    /// The sets a frame's pool holds ([`SETS_PER_POOL`]).
+    sets_per_pool: u32,
 
     /// The one thread that waits on every watched submission's fence, in
     /// the queue's order, started with the device ([`Watch`]).
-    watcher: Mutex<Option<std::sync::mpsc::Sender<Watch>>>,
+    watcher: Mutex<Option<std::sync::mpsc::Sender<Watched>>>,
     /// The submission that went to the queue last: the queue has emptied
     /// once it landed ([`Context::idle`]).
     last: Mutex<Last>,
+
+    /// The waits on its fences, and the thread that watches them for a
+    /// device that says nothing ([`engine::silence`]).
+    waits: Arc<super::silence::Waits>,
+    _silence: engine::silence::Watch,
 
     /// Command buffers whose frame was dropped off the thread that owns
     /// their pool, which a pool's own thread frees: a pool is not shared.
@@ -224,6 +235,12 @@ pub(crate) struct Core {
     /// [`crate::api::DeviceBoot::verify_fills`].
     #[cfg(feature = "test-limits")]
     verify_fills: bool,
+    /// [`Context::lose`].
+    #[cfg(any(feature = "test-limits", feature = "fault-injection"))]
+    lost: std::sync::atomic::AtomicBool,
+    /// What a test has the next frame fail by ([`Context::fail_next`]).
+    #[cfg(feature = "test-limits")]
+    failing: Mutex<Option<backend_gpu::backend::Failing>>,
     /// The pool's segment buffers and their stand-ins, by raw handle, each
     /// to its segment ([`Context::rebind_segments`]): a kept frame notes each
     /// descriptor that binds one, to write it when the segment changes.
@@ -243,6 +260,37 @@ pub(crate) struct Core {
     pub(crate) features: Enabled,
 }
 
+/// `VK_KHR_shader_bfloat16`, newer than the headers the bindings are made of.
+const SHADER_BFLOAT16: &CStr = c"VK_KHR_shader_bfloat16";
+const COMPONENT_BFLOAT16: vk::ComponentTypeKHR = vk::ComponentTypeKHR::from_raw(1_000_141_000);
+
+/// `VkPhysicalDeviceShaderBfloat16FeaturesKHR`.
+#[repr(C)]
+struct Bfloat16Features {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    shader_bfloat16_type: vk::Bool32,
+    shader_bfloat16_dot_product: vk::Bool32,
+    shader_bfloat16_cooperative_matrix: vk::Bool32,
+}
+
+impl Bfloat16Features {
+    /// Those a coopmat kernel over bf16 needs, or none.
+    fn matrices(on: bool) -> Bfloat16Features {
+        Bfloat16Features {
+            s_type: vk::StructureType::from_raw(1_000_141_000),
+            p_next: std::ptr::null_mut(),
+            shader_bfloat16_type: vk::Bool32::from(on),
+            shader_bfloat16_dot_product: vk::FALSE,
+            shader_bfloat16_cooperative_matrix: vk::Bool32::from(on),
+        }
+    }
+}
+
+// SAFETY: the layout, `sType` and place in the features' chain are those the
+// registry states for the struct.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Bfloat16Features {}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Enabled {
     pub shader_int16: bool,
@@ -254,7 +302,11 @@ pub struct Enabled {
     pub subgroup_size_control: bool,
     pub memory_budget: bool,
 
+    /// Cooperative matrices of halves, as the driver lists them: what a load
+    /// may take is [`Context::chip`]'s.
     pub coopmat: bool,
+    /// Those of bf16, read as they are stored.
+    pub coopmat_bf16: bool,
     pub external_memory_fd: bool,
     pub external_semaphore_fd: bool,
 }
@@ -304,7 +356,44 @@ impl Core {
         )
     }
 
+    /// Records into `cmd` a dispatch of `kernel` over `groups`, or over the
+    /// same counts laid in a buffer (`laid`, and where in it). Every dispatch
+    /// this backend records goes through here, its counts held to what the
+    /// device takes an axis: past it a dispatch is undefined, not an error
+    /// the device returns.
+    ///
+    /// # Safety
+    ///
+    /// `cmd` is an open frame's, recorded only on this thread, with the
+    /// kernel's pipeline and all it binds bound. `laid` lies in a buffer of
+    /// indirect usage, at a multiple of four, alive until the frame settles.
+    #[allow(clippy::disallowed_methods, reason = "the one place that calls them")]
+    pub(crate) unsafe fn dispatch(
+        &self,
+        cmd: vk::CommandBuffer,
+        kernel: &str,
+        groups: [u32; 3],
+        laid: Option<(vk::Buffer, u64)>,
+    ) -> Result<()> {
+        let [x, y, z] =
+            backend_gpu::workgroups(kernel, groups, self.limits.max_compute_work_group_count)?;
+        // SAFETY: as the caller keeps it, and the counts are the device's.
+        unsafe {
+            match laid {
+                Some((buffer, at)) => self.device.cmd_dispatch_indirect(cmd, buffer, at),
+                None => self.device.cmd_dispatch(cmd, x, y, z),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn fault(&self, call: &'static str, code: vk::Result) -> Fault {
+        // (a fence wait runs out only where the device was given up)
+        if code == vk::Result::TIMEOUT
+            && let Some(why) = self.waits.given_up()
+        {
+            return Fault::GivenUp(why);
+        }
         if matches!(
             code,
             vk::Result::ERROR_OUT_OF_HOST_MEMORY
@@ -315,10 +404,37 @@ impl Core {
         ) {
             SPENT.store(true, Ordering::Release);
         }
+        if code == vk::Result::ERROR_DEVICE_LOST {
+            let lost = Fault::DeviceLost {
+                what: call,
+                why: "VK_ERROR_DEVICE_LOST".to_string(),
+            };
+            engine::note_device_ended();
+            let (ended, why) = (self.waits.ended.clone(), lost.to_string());
+            let watcher = self.watcher.lock().expect("watcher lock poisoned");
+            let untold = match watcher.as_ref() {
+                Some(watcher) => watcher.send(Watched::Ended(ended, why)).err(),
+                None => Some(std::sync::mpsc::SendError(Watched::Ended(ended, why))),
+            };
+            drop(watcher);
+            if let Some(std::sync::mpsc::SendError(Watched::Ended(ended, why))) = untold {
+                ended.tell(&why);
+            }
+            return lost;
+        }
         Fault::Vulkan {
             what: call,
             code: code.as_raw(),
         }
+    }
+
+    /// Refused where a test lost the device ([`Context::lose`]).
+    fn stands(&self) -> Result<()> {
+        #[cfg(any(feature = "test-limits", feature = "fault-injection"))]
+        if self.lost.load(Ordering::Acquire) {
+            return Err(self.fault("vkQueueSubmit", vk::Result::ERROR_DEVICE_LOST));
+        }
+        Ok(())
     }
 
     pub(crate) fn submit_once(
@@ -351,7 +467,7 @@ impl Core {
                 d.queue_submit(*queue, &submits, transfer.fence)
                     .map_err(|e| self.fault("vkQueueSubmit", e))?;
             }
-            d.wait_for_fences(&[transfer.fence], true, FENCE_TIMEOUT_NS)
+            self.await_fence(transfer.fence)
                 .map_err(|e| self.fault("vkWaitForFences", e))?;
         }
         Ok(())
@@ -370,7 +486,55 @@ impl Core {
     }
 }
 
-const FENCE_TIMEOUT_NS: u64 = 120_000_000_000;
+impl Core {
+    /// Blocks until `fence`, given to the queue, signals: as long as that
+    /// takes, but where the device is lost or given up
+    /// ([`engine::silence`]), from when on a wait only looks, and fails with
+    /// `TIMEOUT`.
+    fn await_fence(&self, fence: vk::Fence) -> std::result::Result<(), vk::Result> {
+        let _waiting = self.waits.begin();
+        loop {
+            let given_up = self.waits.given_up().is_some();
+            let within = if given_up {
+                0
+            } else {
+                super::silence::LOOK.as_nanos() as u64
+            };
+            // SAFETY: the caller's fence lives through the wait; waiting
+            // needs no external sync.
+            match unsafe { self.device.wait_for_fences(&[fence], true, within) } {
+                Err(vk::Result::TIMEOUT) if !given_up => {}
+                Ok(()) => {
+                    self.waits.landed();
+                    return Ok(());
+                }
+                failed => return failed,
+            }
+        }
+    }
+
+    /// Blocks until everything given to the queue so far is done, as
+    /// [`Core::await_fence`]: `vkQueueWaitIdle` has no end on a silent
+    /// device.
+    fn await_queue(&self) -> Result<()> {
+        let fence = self.lend_fence()?;
+        let submitted = {
+            let queue = self.queue.lock().expect("queue lock poisoned");
+            // SAFETY: `fence` was just lent unsignaled; with no batch it
+            // signals once every submission before it is done; the queue is
+            // held under its lock.
+            unsafe { self.device.queue_submit(*queue, &[], fence) }
+        };
+        if let Err(e) = submitted {
+            self.return_fence(fence);
+            return Err(self.fault("vkQueueSubmit", e));
+        }
+        // (a fence whose wait failed may still be signaled: not lent again)
+        (self.await_fence(fence)).map_err(|e| self.fault("vkWaitForFences", e))?;
+        self.return_fence(fence);
+        Ok(())
+    }
+}
 
 impl Core {
     /// The bits of a timestamp the queue's family writes: 0 where it writes
@@ -563,7 +727,7 @@ impl Core {
         let set = match got {
             Some(sets) => sets[0],
             None => {
-                let pool = self.new_descriptor_pool_of(SETS_PER_POOL)?;
+                let pool = self.new_descriptor_pool_of(self.sets_per_pool)?;
                 shared.pools.push(pool);
                 let info = vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(pool)
@@ -586,17 +750,77 @@ pub(crate) struct Spares {
     kept: usize,
     sealed: bool,
     stock: usize,
+    /// The most pools one one-time frame held.
+    most: usize,
 }
 
+/// What a look at the frames on the queue found of their pools
+/// ([`Core::reclaim`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reclaimed {
+    /// A landed frame's came back.
+    Some,
+    /// None landed yet, and one that holds pools will.
+    Flying,
+    /// No frame on the queue holds one.
+    Nothing,
+}
+
+/// How long a frame finding no pool free sleeps between looks at the
+/// queue's frames: nobody wakes it as a fence passes that nobody waits on.
+const POOL_LOOK: std::time::Duration = std::time::Duration::from_micros(200);
+
 impl Core {
+    /// Takes back the pools of the one-time frames that landed. A frame's
+    /// holder gives them back as it waits on it, and may be the very thread
+    /// that asks for a pool (a fire's feed is waited on once the fire is
+    /// submitted), so whoever finds none free takes them itself.
+    fn reclaim(&self) -> Result<Reclaimed> {
+        // Held past the lock: a frame's last handle may be this one.
+        let flying: Vec<Arc<Inner>> = {
+            let mut flying = self.flying.lock().expect("flying lock poisoned");
+            flying.retain(|frame| frame.strong_count() > 0);
+            flying.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        let mut found = Reclaimed::Nothing;
+        for frame in &flying {
+            if frame.pools.lock().expect("pools lock poisoned").is_empty() {
+                continue;
+            }
+            // SAFETY: the fence lives as long as the frame, which `flying`
+            // holds; querying a fence needs no external sync.
+            let landed = unsafe { self.device.get_fence_status(frame.fence) }
+                .map_err(|e| self.fault("vkGetFenceStatus", e))?;
+            if landed {
+                frame.give_pools();
+                found = Reclaimed::Some;
+            } else if found == Reclaimed::Nothing {
+                found = Reclaimed::Flying;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Notes a one-time frame that holds pools as it goes to the queue.
+    fn flies(&self, frame: &Arc<Inner>) {
+        if !frame.one_time || frame.pools.lock().expect("pools lock poisoned").is_empty() {
+            return;
+        }
+        let mut flying = self.flying.lock().expect("flying lock poisoned");
+        flying.retain(|frame| frame.strong_count() > 0);
+        flying.push(Arc::downgrade(frame));
+    }
+
     /// A reset descriptor pool for a frame that holds `mine` already (a
     /// `one_time` frame gives them back once its fence passed; a kept one
     /// when it drops). Before serving, a new one where none is free. While
-    /// serving, a kept frame's own, and a one-time frame's a free one,
-    /// waited for while a one-time frame other than this one holds pools
-    /// (each lands, so gives them back), and refused by name where none can
-    /// come back.
+    /// serving, a kept frame's own, and a one-time frame's a free one, or
+    /// one of a frame on the queue once it landed ([`Core::reclaim`]). A
+    /// frame not submitted yet is not waited for: the thread that will
+    /// submit it may be the one that asks, so where only such frames hold
+    /// the pools the ask is refused by name.
     fn descriptor_pool(&self, one_time: bool, mine: usize) -> Result<vk::DescriptorPool> {
+        let _waiting = self.waits.begin();
         let mut spares = self.spares.lock().expect("spares lock poisoned");
         loop {
             // A kept frame (a recording) holds its pools for its life: pools
@@ -613,21 +837,42 @@ impl Core {
             };
             if let Some(pool) = pool {
                 spares.lent += 1;
-                if !one_time {
+                if one_time {
+                    spares.most = spares.most.max(mine + 1);
+                } else {
                     spares.kept += 1;
                 }
                 return Ok(pool);
             }
-            let others = spares.lent - spares.kept - if one_time { mine } else { 0 };
-            if others == 0 {
-                return Err(Fault::Ceiling {
-                    what: "descriptor pools while serving: no spare descriptor pool, and no frame \
-                           in flight holds one to give back (the load stocked them)",
-                    need: spares.lent as u64 + 1,
-                    have: spares.stock as u64,
-                });
+            // (giving a pool back takes the spares' lock)
+            drop(spares);
+            let found = self.reclaim()?;
+            spares = self.spares.lock().expect("spares lock poisoned");
+            match found {
+                Reclaimed::Some => {}
+                // (one may have come back between the two looks)
+                _ if !spares.free.is_empty() => {}
+                Reclaimed::Flying => {
+                    if let Some(why) = self.waits.given_up() {
+                        return Err(Fault::GivenUp(why));
+                    }
+                    spares = self
+                        .given
+                        .wait_timeout(spares, POOL_LOOK)
+                        .expect("spares lock poisoned")
+                        .0;
+                }
+                Reclaimed::Nothing => {
+                    let sets = u64::from(self.sets_per_pool);
+                    return Err(Fault::Ceiling {
+                        what: "descriptor sets while serving: no spare descriptor pool, and no \
+                               frame on the queue gives one back (the load stocked them by the \
+                               sets its widest fire takes)",
+                        need: (spares.lent - spares.kept) as u64 * sets + 1,
+                        have: spares.stock as u64 * sets,
+                    });
+                }
             }
-            spares = self.given.wait(spares).expect("spares lock poisoned");
         }
     }
 
@@ -669,7 +914,7 @@ impl Core {
     }
 
     fn new_descriptor_pool(&self) -> Result<vk::DescriptorPool> {
-        self.new_descriptor_pool_of(SETS_PER_POOL)
+        self.new_descriptor_pool_of(self.sets_per_pool)
     }
 
     /// A descriptor pool of `sets` sets, each binding up to 8 storage
@@ -711,6 +956,10 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        if self.waits.given_up().is_some() {
+            // What a device given up may still run is left standing.
+            return;
+        }
         // SAFETY: this is the last `Arc<Core>`, so every slab, frame, cache and
         // pipeline that held one is gone; `device_wait_idle` retires any work
         // still queued. Children are destroyed before the device.
@@ -794,6 +1043,19 @@ pub struct Context {
     /// The workgroups the device holds at once, as the load's rates step
     /// measured them ([`Context::resident`]).
     resident: std::sync::OnceLock<u32>,
+    /// The matrices the device lists that multiply as exactly as the kernels
+    /// need ([`Context::matrices`]).
+    matrices: std::sync::OnceLock<Matrices>,
+    /// [`crate::api::DeviceBoot::cut_matrices`].
+    #[cfg(feature = "test-limits")]
+    cut_matrices: Vec<backend_gpu::kernels_slang::Tier>,
+}
+
+/// The cooperative matrices a load may take.
+#[derive(Clone, Copy, Debug)]
+struct Matrices {
+    halves: bool,
+    bf16: bool,
 }
 
 /// The kernel [`Frame::copy_rows`] dispatches.
@@ -811,6 +1073,8 @@ pub struct PipelineCache {
     path: Option<std::path::PathBuf>,
     signal: Arc<CacheSignal>,
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Has a stop write what changed before anything is torn down.
+    _late: Option<engine::writes::Late>,
 }
 
 /// What a build tells the cache's writer: when the cache last changed, and
@@ -819,11 +1083,34 @@ pub struct PipelineCache {
 struct CacheSignal {
     state: Mutex<CacheState>,
     wake: std::sync::Condvar,
+    /// Notified as a write ends.
+    wrote: std::sync::Condvar,
+}
+
+impl CacheSignal {
+    /// Has the writer write what changed now, and returns once that is over:
+    /// whether the last write was made.
+    fn write_now(&self) -> bool {
+        let mut state = self.state.lock().expect("cache signal poisoned");
+        while state.changed_at.is_some() || state.writing {
+            state.now = true;
+            self.wake.notify_one();
+            state = self.wrote.wait(state).expect("cache signal poisoned");
+        }
+        state.now = false;
+        !state.failed
+    }
 }
 
 #[derive(Default)]
 struct CacheState {
     changed_at: Option<std::time::Instant>,
+    /// A write is under way.
+    writing: bool,
+    /// The last write was not made.
+    failed: bool,
+    /// What changed is written without waiting for more.
+    now: bool,
     stop: bool,
 }
 
@@ -855,12 +1142,17 @@ impl PipelineCache {
                 .spawn(move || write_settled(&core, cache, &path, &signal))
                 .expect("a pipeline cache writer thread")
         });
+        let late = path.as_ref().map(|_| {
+            let signal = Arc::clone(&signal);
+            engine::writes::late(move || signal.write_now())
+        });
         Ok(PipelineCache {
             core: Arc::clone(core),
             cache,
             path,
             signal,
             writer: Mutex::new(writer),
+            _late: late,
         })
     }
 
@@ -899,7 +1191,7 @@ fn write_settled(
             None => {
                 state = signal.wake.wait(state).expect("cache signal poisoned");
             }
-            Some(at) if !state.stop && at.elapsed() < PIPELINE_CACHE_SETTLE => {
+            Some(at) if !state.stop && !state.now && at.elapsed() < PIPELINE_CACHE_SETTLE => {
                 let left = PIPELINE_CACHE_SETTLE - at.elapsed();
                 state = signal
                     .wake
@@ -909,11 +1201,15 @@ fn write_settled(
             }
             Some(_) => {
                 state.changed_at = None;
+                state.writing = true;
                 drop(state);
-                if let Err(fault) = write_cache(core, cache, path) {
+                let written = write_cache(core, cache, path);
+                if let Err(fault) = &written {
                     tracing::warn!(%fault, "writing the pipeline cache");
                 }
                 state = signal.state.lock().expect("cache signal poisoned");
+                (state.writing, state.failed) = (false, written.is_err());
+                signal.wrote.notify_all();
             }
         }
     }
@@ -927,19 +1223,10 @@ fn write_cache(core: &Core, cache: vk::PipelineCache, path: &std::path::Path) ->
     // does not need it externally synchronized.
     let bytes = unsafe { core.device.get_pipeline_cache_data(cache) }
         .map_err(|e| core.fault("vkGetPipelineCacheData", e))?;
-    let io = |call: &'static str| {
-        move |e: std::io::Error| Fault::Device {
-            call,
-            why: e.to_string(),
-        }
-    };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io("pipeline cache dir"))?;
-    }
-    // Whole or not at all: a reader never meets a half-written file.
-    let partial = path.with_extension("partial");
-    std::fs::write(&partial, bytes).map_err(io("pipeline cache write"))?;
-    std::fs::rename(&partial, path).map_err(io("pipeline cache rename"))
+    profile::files::write_whole(path, &bytes).map_err(|e| Fault::Device {
+        call: "pipeline cache write",
+        why: e.to_string(),
+    })
 }
 
 impl Drop for PipelineCache {
@@ -969,11 +1256,11 @@ impl Drop for PipelineCache {
 /// (whose watchers outlive the shell) may use them.
 impl Drop for Context {
     fn drop(&mut self) {
-        {
-            let queue = self.core.queue.lock().expect("queue lock poisoned");
-            // SAFETY: the queue is this device's, and its lock is the external
-            // sync `vkQueueWaitIdle` needs.
-            let _ = unsafe { self.core.device.queue_wait_idle(*queue) };
+        let _ = self.core.await_queue();
+        if self.core.waits.given_up().is_some() {
+            // Its transfer may still read the staging buffer: left standing,
+            // and with it the device.
+            return;
         }
         self.core
             .transfer
@@ -1082,6 +1369,24 @@ fn host_ceiling(_name: &str, _shares_host: bool, _memory_budget: bool) -> Result
 }
 
 impl Context {
+    /// Where the device's end is told.
+    #[must_use]
+    pub fn ended(&self) -> backend_gpu::ended::Ended {
+        self.core.waits.ended.clone()
+    }
+
+    /// Every submission from here finds the device lost: a test's alone.
+    #[cfg(any(feature = "test-limits", feature = "fault-injection"))]
+    pub fn lose(&self) {
+        self.core.lost.store(true, Ordering::Release);
+    }
+
+    /// The next frame submitted fails so: a test's alone.
+    #[cfg(feature = "test-limits")]
+    pub fn fail_next(&self, how: backend_gpu::backend::Failing) {
+        *self.core.failing.lock().expect("failing lock poisoned") = Some(how);
+    }
+
     /// Binds the device `boot` names for a load that takes what it has,
     /// no more than `allowance.budget` where the operator states one.
     pub fn bind(boot: &DeviceBoot, allowance: engine::Allowance) -> Result<Context> {
@@ -1190,6 +1495,17 @@ impl Context {
         );
         #[cfg(feature = "test-limits")]
         let max_buffer = max_buffer.min(boot.max_buffer.unwrap_or(u64::MAX));
+        let limits = props.limits;
+        #[cfg(feature = "test-limits")]
+        let limits = vk::PhysicalDeviceLimits {
+            max_compute_work_group_count: (limits.max_compute_work_group_count)
+                .map(|own| own.min(boot.max_groups.unwrap_or(u32::MAX))),
+            max_compute_shared_memory_size: (limits.max_compute_shared_memory_size)
+                .min(boot.max_workgroup_bytes.unwrap_or(u32::MAX)),
+            min_storage_buffer_offset_alignment: (limits.min_storage_buffer_offset_alignment)
+                .max(boot.view_align.unwrap_or(0)),
+            ..limits
+        };
         // The narrowest subgroup a pipeline may be compiled at: a driver
         // that varies the width (Intel: 8 to 32) reports its default as
         // `subgroupSize`, which a kernel folding 32 lanes cannot rely on.
@@ -1228,24 +1544,29 @@ impl Context {
         };
         let coopmat_ext = has_extension(&device_exts, ash::khr::cooperative_matrix::NAME);
 
-        let coopmat_shape = coopmat_ext && {
-            let cm = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
+        let bf16_ext = coopmat_ext && has_extension(&device_exts, SHADER_BFLOAT16);
+        // The matrices every coopmat kernel multiplies: 16 a side a
+        // subgroup, summed in f32.
+        let cm =
+            coopmat_ext.then(|| ash::khr::cooperative_matrix::Instance::new(&entry, &instance));
+        let shapes = match &cm {
             // SAFETY: the device advertises `VK_KHR_cooperative_matrix`, so the
             // loaded query exists for `physical`, which `instance` owns.
-            unsafe { cm.get_physical_device_cooperative_matrix_properties(physical) }
-                .map(|props| {
-                    props.iter().any(|p| {
-                        p.m_size == 16
-                            && p.n_size == 16
-                            && p.k_size == 16
-                            && p.a_type == vk::ComponentTypeKHR::FLOAT16
-                            && p.b_type == vk::ComponentTypeKHR::FLOAT16
-                            && p.c_type == vk::ComponentTypeKHR::FLOAT32
-                            && p.result_type == vk::ComponentTypeKHR::FLOAT32
-                            && p.scope == vk::ScopeKHR::SUBGROUP
-                    })
-                })
-                .unwrap_or(false)
+            Some(cm) => unsafe { cm.get_physical_device_cooperative_matrix_properties(physical) }
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let multiplies = |of: vk::ComponentTypeKHR| {
+            shapes.iter().any(|p| {
+                p.m_size == 16
+                    && p.n_size == 16
+                    && p.k_size == 16
+                    && p.a_type == of
+                    && p.b_type == of
+                    && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                    && p.result_type == vk::ComponentTypeKHR::FLOAT32
+                    && p.scope == vk::ScopeKHR::SUBGROUP
+            })
         };
 
         let cores = backend_gpu::kernels_slang::cores::shader_cores(&device_exts, &mut |p2| {
@@ -1257,6 +1578,7 @@ impl Context {
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut fcm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+        let mut fbf = Bfloat16Features::matrices(false);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
         let api_13 = props.api_version >= vk::API_VERSION_1_3;
         {
@@ -1269,8 +1591,11 @@ impl Context {
             if coopmat_ext {
                 query = query.push_next(&mut fcm);
             }
-            // SAFETY: the 1.3 and coopmat structs are chained only when the
-            // device reports 1.3 or the extension; all outlive the call.
+            if bf16_ext {
+                query = query.push_next(&mut fbf);
+            }
+            // SAFETY: the 1.3, coopmat and bfloat16 structs are chained only when
+            // the device reports 1.3 or the extension; all outlive the call.
             unsafe { instance.get_physical_device_features2(physical, &mut query) };
         }
         // SAFETY: `physical` was enumerated from the live `instance`.
@@ -1290,6 +1615,13 @@ impl Context {
             && has_extension(&device_exts, ash::khr::external_memory_fd::NAME);
         let external_semaphore_fd = has_extension(&device_exts, ash::khr::external_semaphore::NAME)
             && has_extension(&device_exts, ash::khr::external_semaphore_fd::NAME);
+        // PowerVR's shader compiler faults on the coopmat kernels
+        // (SIGSEGV in `emitCooperativeMatrixOp`, a C-Series), and its
+        // profile tunes the register-tiled ones.
+        let coopmat = profile::vendor::of_pci(props.vendor_id) != "imagination"
+            && fcm.cooperative_matrix == vk::TRUE
+            && f12.vulkan_memory_model == vk::TRUE
+            && (pinned == Some(32) || subgroup.subgroup_size == 32);
         let enabled = Enabled {
             shader_int16: core.shader_int16 == vk::TRUE,
             shader_int64: core.shader_int64 == vk::TRUE,
@@ -1300,15 +1632,13 @@ impl Context {
                 && f12.vulkan_memory_model_device_scope == vk::TRUE,
             subgroup_size_control: size_control,
             memory_budget,
-            // PowerVR's shader compiler faults on the coopmat kernels
-            // (SIGSEGV in `emitCooperativeMatrixOp`, a C-Series), and its
-            // profile tunes the register-tiled ones.
-            coopmat: coopmat_shape
-                && profile::vendor::of_pci(props.vendor_id) != "imagination"
-                && fcm.cooperative_matrix == vk::TRUE
-                && f12.shader_float16 == vk::TRUE
-                && f12.vulkan_memory_model == vk::TRUE
-                && (pinned == Some(32) || subgroup.subgroup_size == 32),
+            coopmat: coopmat
+                && multiplies(vk::ComponentTypeKHR::FLOAT16)
+                && f12.shader_float16 == vk::TRUE,
+            coopmat_bf16: coopmat
+                && multiplies(COMPONENT_BFLOAT16)
+                && fbf.shader_bfloat16_type == vk::TRUE
+                && fbf.shader_bfloat16_cooperative_matrix == vk::TRUE,
             external_memory_fd,
             external_semaphore_fd,
         };
@@ -1347,7 +1677,8 @@ impl Context {
             .subgroup_size_control(enabled.subgroup_size_control)
             .synchronization2(f13.synchronization2 == vk::TRUE);
         let mut ecm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default()
-            .cooperative_matrix(enabled.coopmat);
+            .cooperative_matrix(enabled.coopmat || enabled.coopmat_bf16);
+        let mut ebf = Bfloat16Features::matrices(enabled.coopmat_bf16);
         let mut enable = vk::PhysicalDeviceFeatures2::default()
             .features(
                 vk::PhysicalDeviceFeatures::default()
@@ -1360,15 +1691,21 @@ impl Context {
         if api_13 {
             enable = enable.push_next(&mut e13);
         }
-        if enabled.coopmat {
+        if enabled.coopmat || enabled.coopmat_bf16 {
             enable = enable.push_next(&mut ecm);
+        }
+        if enabled.coopmat_bf16 {
+            enable = enable.push_next(&mut ebf);
         }
         let mut exts: Vec<*const c_char> = Vec::new();
         if memory_budget {
             exts.push(ash::ext::memory_budget::NAME.as_ptr());
         }
-        if enabled.coopmat {
+        if enabled.coopmat || enabled.coopmat_bf16 {
             exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+        }
+        if enabled.coopmat_bf16 {
+            exts.push(SHADER_BFLOAT16.as_ptr());
         }
         if enabled.external_memory_fd {
             exts.push(ash::khr::external_memory::NAME.as_ptr());
@@ -1459,6 +1796,12 @@ impl Context {
             .map(|(at, h)| (at, h.size))
             .max_by_key(|&(_, size)| size)
             .unwrap_or((0, 0));
+        let waits = Arc::new(super::silence::Waits::default());
+        let _silence =
+            engine::silence::Watch::start("vulkan", Arc::clone(&waits), engine::silence::RULE)
+                .map_err(|e| Fault::NoDevice {
+                    detail: format!("the thread that watches the device did not start: {e}"),
+                })?;
         let core = Arc::new(Core {
             _entry: entry,
             instance,
@@ -1473,12 +1816,19 @@ impl Context {
             spares: Mutex::new(Spares::default()),
             shared: Mutex::new(SharedSets::default()),
             given: std::sync::Condvar::new(),
+            flying: Mutex::new(Vec::new()),
+            #[cfg(feature = "test-limits")]
+            sets_per_pool: boot.sets_per_pool.unwrap_or(SETS_PER_POOL),
+            #[cfg(not(feature = "test-limits"))]
+            sets_per_pool: SETS_PER_POOL,
             watcher: Mutex::new(None),
             last: Mutex::new(Last::None),
+            waits,
+            _silence,
             orphans: Mutex::new(Vec::new()),
             family,
             memory,
-            limits: props.limits,
+            limits,
             transfer: Mutex::new(transfer),
             books: backend_gpu::Books::new(),
             name: name.clone(),
@@ -1495,6 +1845,10 @@ impl Context {
             update_after_bind,
             #[cfg(feature = "test-limits")]
             verify_fills: boot.verify_fills,
+            #[cfg(any(feature = "test-limits", feature = "fault-injection"))]
+            lost: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-limits")]
+            failing: Mutex::new(None),
             segments: Mutex::new(std::collections::HashMap::new()),
             segments_bound: Mutex::new(Vec::new()),
             rebound: Mutex::new(Vec::new()),
@@ -1533,12 +1887,15 @@ impl Context {
         pipeline_cache.built();
         // The watcher starts with the device: no thread is spawned per
         // submission, nor after the load.
-        let (watches, watched) = std::sync::mpsc::channel::<Watch>();
+        let (watches, watched) = std::sync::mpsc::channel::<Watched>();
         std::thread::Builder::new()
             .name("vk-fence-watch".to_string())
             .spawn(move || {
-                for watch in watched {
-                    watch.run();
+                for watched in watched {
+                    match watched {
+                        Watched::Submission(watch) => watch.run(),
+                        Watched::Ended(ended, why) => ended.tell(&why),
+                    }
                 }
             })
             .map_err(|e| Fault::NoDevice {
@@ -1559,6 +1916,9 @@ impl Context {
             fixed_next: Mutex::new(None),
             landed_frame: Mutex::new(None),
             resident: std::sync::OnceLock::new(),
+            matrices: std::sync::OnceLock::new(),
+            #[cfg(feature = "test-limits")]
+            cut_matrices: boot.cut_matrices.clone(),
         })
     }
 
@@ -1599,6 +1959,12 @@ impl Context {
     pub fn host_room(&self) -> Option<engine::HostRoom> {
         self.core.ceiling?;
         Some(backend_gpu::host_memory::room_reader())
+    }
+
+    /// The most workgroups one dispatch launches on each axis.
+    #[must_use]
+    pub fn max_groups(&self) -> [u32; 3] {
+        self.core.limits.max_compute_work_group_count
     }
 
     #[must_use]
@@ -1662,7 +2028,67 @@ impl Context {
             lanes: self.lanes(),
             shared_bytes: self.core.limits.max_compute_shared_memory_size,
             invocations: self.core.limits.max_compute_work_group_invocations,
+            coopmat_bf16: self.matrices().bf16,
         }
+    }
+
+    /// The matrices a load may take: those the device lists whose unit
+    /// answered a hard product within the bound (`backend_gpu::matrices`).
+    /// Asked of the device the first time either is read, so no load, stated
+    /// profile or tuner takes them unasked; a unit whose fire fails is not
+    /// taken, and the load goes on without it.
+    fn matrices(&self) -> Matrices {
+        use backend_gpu::kernels_slang::Tier;
+        *self.matrices.get_or_init(|| {
+            let listed = self.core.features;
+            let shared = self.core.limits.max_compute_shared_memory_size;
+            let started = std::time::Instant::now();
+            let halves = listed.coopmat.then(|| self.multiplies(Tier::Coopmat));
+            let bf16 = listed.coopmat_bf16.then(|| {
+                if shared < crate::tuning::BF16_TILE_BYTES {
+                    return Err(format!("a workgroup's {shared} bytes hold no tile to ask"));
+                }
+                self.multiplies(Tier::Bf16Matrix)
+            });
+            let taken = |asked: &Option<_>| matches!(asked, Some(Ok(_)));
+            let matrices = Matrices {
+                halves: taken(&halves),
+                bf16: taken(&bf16),
+            };
+            if halves.is_some() || bf16.is_some() {
+                let say = |asked: Option<std::result::Result<_, String>>| match asked {
+                    None => "not listed".to_owned(),
+                    Some(Ok(figures)) => format!("taken, {figures}"),
+                    Some(Err(why)) => format!("refused, {why}"),
+                };
+                tracing::info!(
+                    device = %self.core.name,
+                    halves = say(halves),
+                    bf16 = say(bf16),
+                    took_ms = started.elapsed().as_secs_f64() * 1e3,
+                    "the device's matrices, asked a product"
+                );
+            }
+            matrices
+        })
+    }
+
+    /// `tier`'s matrices asked their product: their figures, or why they are
+    /// refused.
+    fn multiplies(
+        &self,
+        tier: backend_gpu::kernels_slang::Tier,
+    ) -> std::result::Result<backend_gpu::matrices::Figures, String> {
+        let exact = &backend_gpu::matrices::product(tier).exact;
+        let answers = backend_gpu::matrices::asked::<super::Api>(self, tier)
+            .map_err(|why| format!("its fire failed: {why}"))?;
+        #[cfg(feature = "test-limits")]
+        let answers = if self.cut_matrices.contains(&tier) {
+            backend_gpu::matrices::cut_off(exact)
+        } else {
+            answers
+        };
+        backend_gpu::matrices::judged(&answers, exact)
     }
 
     #[must_use]
@@ -1708,7 +2134,8 @@ impl Context {
             vendor: profile::vendor::of_pci(self.core.vendor_id),
             subgroup: self.core.subgroup_min,
             cores: self.core.cores,
-            coopmat: self.core.features.coopmat,
+            coopmat: self.matrices().halves,
+            coopmat_bf16: self.matrices().bf16,
             discrete: self.core.discrete,
         }
     }
@@ -1921,10 +2348,29 @@ impl Context {
         self.core.update_after_bind
     }
 
-    /// Serving starts: the spares are stocked to `frames` free pools (the
-    /// frames serving holds at once, each one pool: the load's kept frames
-    /// hold their own beside them), and from here no frame makes one
-    /// ([`Core::descriptor_pool`]).
+    /// The pools a frame of `sets` descriptor sets over `layouts` layouts
+    /// holds at most. A frame takes a layout's sets a batch at a time, each
+    /// twice the last ([`Frame::descriptor_set`]): at most as many again as
+    /// it binds, and less than a batch of each layout; and it leaves a pool
+    /// that does not hold its next batch.
+    #[must_use]
+    pub fn pools_of(&self, sets: usize, layouts: usize) -> usize {
+        let pool = self.core.sets_per_pool as usize;
+        let batch = sets_a_batch(self.core.sets_per_pool);
+        let taken = sets + sets.min(layouts * (batch - 1));
+        taken.div_ceil(pool - (batch - 1)).max(1)
+    }
+
+    /// The most pools one frame submitted once held.
+    #[must_use]
+    pub fn most_descriptor_pools(&self) -> usize {
+        self.core.spares.lock().expect("spares lock poisoned").most
+    }
+
+    /// Serving starts: the spares are stocked to `frames` free pools (those
+    /// of the frames serving holds at once, each as many as its sets take,
+    /// [`Context::pools_of`]: the load's kept frames hold their own beside
+    /// them), and from here no frame makes one ([`Core::descriptor_pool`]).
     pub fn seal_descriptor_pools(&self, frames: usize) -> Result<()> {
         let mut spares = self.core.spares.lock().expect("spares lock poisoned");
         while spares.free.len() < frames {
@@ -2184,6 +2630,7 @@ impl Context {
         // SAFETY: `pool` is this thread's own pool, which no other thread
         // allocates from or frees into, so its external sync holds.
         let cmd = core.alloc_cmd(pool)?;
+        core.stands()?;
         let fence = core.lend_fence()?;
         LIVE_FRAMES.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `cmd` was just allocated on this thread and is in the
@@ -2253,6 +2700,7 @@ impl Context {
                 cmd_pool: pool,
                 fence,
                 pools: Mutex::new(Vec::new()),
+                in_pool: std::sync::atomic::AtomicUsize::new(0),
                 keep: Mutex::new(Vec::new()),
                 submitted: std::sync::atomic::AtomicBool::new(false),
                 timing: Mutex::new(timing),
@@ -2268,6 +2716,8 @@ impl Context {
                 room_bound: Mutex::new(None),
                 room_fixed: std::sync::atomic::AtomicBool::new(false),
                 recording: std::sync::atomic::AtomicBool::new(true),
+                #[cfg(feature = "test-limits")]
+                unlanded: std::sync::atomic::AtomicBool::new(false),
             }),
             open: true,
             room: self.room_next.lock().expect("room lock poisoned").take(),
@@ -2328,6 +2778,9 @@ pub(crate) type Rebind = (vk::DescriptorSet, u32, u32, u64, u64);
 
 pub(crate) struct Inner {
     pub(crate) core: Arc<Core>,
+    /// Submitted as [`backend_gpu::backend::Failing::Unlanded`].
+    #[cfg(feature = "test-limits")]
+    unlanded: std::sync::atomic::AtomicBool,
     /// Submitted once (not kept): its descriptor pools go back once its
     /// fence passed.
     one_time: bool,
@@ -2356,6 +2809,9 @@ pub(crate) struct Inner {
     pub(crate) fence: vk::Fence,
 
     pub(crate) pools: Mutex<Vec<vk::DescriptorPool>>,
+    /// The sets taken of the last of `pools`, under its lock: a pool gives
+    /// what it was made for and no more, on a driver that would go on too.
+    in_pool: std::sync::atomic::AtomicUsize,
 
     pub(crate) keep: Mutex<Vec<Slab>>,
     submitted: std::sync::atomic::AtomicBool,
@@ -2471,15 +2927,13 @@ impl Drop for Inner {
             // its segments before it.
             let landed = if self.submitted.load(Ordering::Acquire) {
                 d.get_fence_status(self.fence) == Ok(true)
-                    || d.wait_for_fences(&[self.fence], true, FENCE_TIMEOUT_NS)
-                        .is_ok()
+                    || self.core.await_fence(self.fence).is_ok()
             } else if self.segmented.load(Ordering::Acquire) {
-                let queue = self.core.queue.lock().expect("queue lock poisoned");
-                d.queue_wait_idle(*queue).is_ok()
+                self.core.await_queue().is_ok()
             } else {
                 true
             };
-            // A wait that failed (two minutes passed, or the device is lost)
+            // A wait that failed (the device is lost, or was given up)
             // leaves the work running, or of unknown state: everything it
             // reads and writes is leaked, never freed under it (a slow
             // device still running it faults on the freed memory).
@@ -2491,6 +2945,7 @@ impl Drop for Inner {
                 std::mem::forget(std::mem::take(
                     self.keep.get_mut().expect("keep lock poisoned"),
                 ));
+                self.lose_pools();
                 std::mem::forget(self.span.get_mut().expect("span lock poisoned").take());
                 return;
             }
@@ -2612,6 +3067,7 @@ fn count_sets(core: &Core, sets: u64, kept: bool) {
             pools_free = spares.free.len(),
             pools_lent = spares.lent,
             pools_kept = spares.kept,
+            pools_a_frame = spares.most,
             distinct_kept_tuples = TUPLES
                 .lock()
                 .expect("tuples lock poisoned")
@@ -2626,6 +3082,11 @@ fn count_sets(core: &Core, sets: u64, kept: bool) {
 const KEPT_SETS_PER_POOL: u32 = 64;
 
 const SETS_PER_BATCH: usize = 64;
+
+/// The most sets a frame takes of a layout at once, from pools of `pool`.
+fn sets_a_batch(pool: u32) -> usize {
+    SETS_PER_BATCH.min(pool as usize)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Span {
@@ -3206,13 +3667,21 @@ impl Frame {
                 return Ok(set);
             }
             let batch = if self.kept { 1 } else { *next };
-            *next = (batch * 2).min(SETS_PER_BATCH);
+            *next = (batch * 2).min(sets_a_batch(core.sets_per_pool));
             batch
         };
         let layouts = vec![layout; batch];
         let mut pools = self.inner.pools.lock().expect("pools lock poisoned");
         let mut got: Option<Vec<vk::DescriptorSet>> = None;
-        if let Some(&pool) = pools.last() {
+        let holds = if self.inner.one_time {
+            core.sets_per_pool
+        } else {
+            KEPT_SETS_PER_POOL
+        } as usize;
+        let taken = self.inner.in_pool.load(Ordering::Relaxed);
+        if let Some(&pool) = pools.last()
+            && taken + batch <= holds
+        {
             let info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(pool)
                 .set_layouts(&layouts);
@@ -3225,6 +3694,7 @@ impl Frame {
             None => {
                 let pool = core.descriptor_pool(self.inner.one_time, pools.len())?;
                 pools.push(pool);
+                self.inner.in_pool.store(0, Ordering::Relaxed);
                 let info = vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(pool)
                     .set_layouts(&layouts);
@@ -3233,6 +3703,7 @@ impl Frame {
                     .map_err(|e| core.fault("vkAllocateDescriptorSets", e))?
             }
         };
+        self.inner.in_pool.fetch_add(batch, Ordering::Relaxed);
         drop(pools);
         count_sets(core, batch as u64, self.kept);
         let one = sets.pop().expect("a batch of one or more");
@@ -3583,7 +4054,7 @@ impl Frame {
                     &pushed,
                 );
             }
-            d.cmd_dispatch_indirect(cmd, groups_buffer, groups_place.1);
+            core.dispatch(cmd, COPIER.1, groups, Some((groups_buffer, groups_place.1)))?;
             let (host_stage, host_read) = if host {
                 (vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ)
             } else {
@@ -3670,6 +4141,12 @@ impl Frame {
         self.dispatches.get()
     }
 
+    /// The bytes the frame's dispatches have laid in chunks of its own, and
+    /// the most a frame lays there; `None` in an arm's block.
+    pub(crate) fn uniform_room(&self) -> Option<(u64, u64)> {
+        self.block.borrow().own_room()
+    }
+
     /// The segments a kept frame's flushes have cut so far.
     #[must_use]
     pub fn cuts(&self) -> usize {
@@ -3682,10 +4159,7 @@ impl Frame {
     pub fn flush_settled(&self) -> Result<()> {
         self.flush()?;
         let core = &self.inner.core;
-        let queue = core.queue.lock().expect("queue lock poisoned");
-        // SAFETY: the queue is this device's, and its lock is the external
-        // sync `vkQueueWaitIdle` needs.
-        unsafe { core.device.queue_wait_idle(*queue) }.map_err(|e| core.fault("vkQueueWaitIdle", e))
+        core.await_queue()
     }
 
     /// [`backend_gpu::backend::Frame::submit_segment`]: what the frame holds
@@ -3808,8 +4282,7 @@ impl Frame {
                 .map_err(|e| core.fault("vkQueueSubmit", e))?;
             self.inner.submitted_now();
         }
-        // SAFETY: the fence is this frame's own, just submitted.
-        unsafe { d.wait_for_fences(&[self.inner.fence], true, FENCE_TIMEOUT_NS) }
+        core.await_fence(self.inner.fence)
             .map_err(|e| core.fault("vkWaitForFences", e))?;
         self.inner.landed_now();
         // SAFETY: the wait returned success, so no submission names the fence.
@@ -3878,6 +4351,22 @@ impl Frame {
         let core = &self.inner.core;
         let bufs: Vec<vk::CommandBuffer> = head.into_iter().chain([self.inner.cmd()]).collect();
         let submits = [vk::SubmitInfo::default().command_buffers(&bufs)];
+        core.stands()?;
+        #[cfg(feature = "test-limits")]
+        let submits = match core.failing.lock().expect("failing lock poisoned").take() {
+            None => submits,
+            Some(backend_gpu::backend::Failing::Refused) => {
+                return Err(Fault::Vulkan {
+                    what: "vkQueueSubmit",
+                    code: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw(),
+                });
+            }
+            Some(backend_gpu::backend::Failing::Unlanded) => {
+                self.inner.unlanded.store(true, Ordering::Release);
+                [vk::SubmitInfo::default()]
+            }
+        };
+        core.flies(&self.inner);
         let queue = core.queue.lock().expect("queue lock poisoned");
         // A split step's segments first, each its own submission, back to
         // back under the one hold of the queue.
@@ -4253,6 +4742,7 @@ impl Kept {
     /// reads. Segments replay in order, then [`Kept::replay`] the last.
     pub fn replay_cut(&self, at: usize) -> Result<()> {
         let core = &self.inner.core;
+        core.stands()?;
         let d = &core.device;
         let cmd = *self
             .inner
@@ -4264,8 +4754,7 @@ impl Kept {
                 what: format!("segment {at} of a kept frame"),
             })?;
         if self.inner.submitted.load(Ordering::Acquire) {
-            // SAFETY: the fence is this kept frame's own.
-            unsafe { d.wait_for_fences(&[self.inner.fence], true, FENCE_TIMEOUT_NS) }
+            core.await_fence(self.inner.fence)
                 .map_err(|e| core.fault("vkWaitForFences", e))?;
             self.inner.landed_now();
         }
@@ -4286,8 +4775,7 @@ impl Kept {
                 .map_err(|e| core.fault("vkQueueSubmit", e))?;
             self.inner.submitted_now();
         }
-        // SAFETY: the fence is this frame's own, just submitted.
-        unsafe { d.wait_for_fences(&[self.inner.fence], true, FENCE_TIMEOUT_NS) }
+        core.await_fence(self.inner.fence)
             .map_err(|e| core.fault("vkWaitForFences", e))?;
         self.inner.landed_now();
         // SAFETY: the wait returned, so no submission names the fence.
@@ -4313,6 +4801,7 @@ impl Kept {
         // this). Each replay takes a fence of its own, so it waits on no
         // earlier one: the queue orders it behind its arm's last fire, which
         // had landed before the arm was taken again.
+        core.stands()?;
         let fence = core.lend_fence()?;
         let at = crate::encode::profiling().then(std::time::Instant::now);
         {
@@ -4425,6 +4914,13 @@ impl Drop for Submission {
     }
 }
 
+/// What the watcher takes, in order.
+enum Watched {
+    Submission(Watch),
+    /// The device's end, told behind every submission's own landing.
+    Ended(backend_gpu::ended::Ended, String),
+}
+
 /// A watched submission: the watcher waits on its fence, runs `on_done`,
 /// then releases every [`Pending::wait`] through `landing`.
 struct Watch {
@@ -4517,8 +5013,8 @@ impl Pending {
             .lock()
             .expect("watcher lock poisoned")
             .as_ref()
-            .map(|watcher| watcher.send(watch));
-        if let Some(Err(std::sync::mpsc::SendError(watch))) = sent {
+            .map(|watcher| watcher.send(Watched::Submission(watch)));
+        if let Some(Err(std::sync::mpsc::SendError(Watched::Submission(watch)))) = sent {
             // The watcher is gone only with the device: wait here instead.
             watch.run();
         }
@@ -4576,18 +5072,30 @@ impl Inner {
         self.core.give_pools(pools, self.one_time);
     }
 
+    /// Counts the frame's descriptor pools out: its submission did not land,
+    /// so they are leaked with it, and no frame may wait for them.
+    fn lose_pools(&self) {
+        let lost = std::mem::take(&mut *self.pools.lock().expect("pools lock poisoned")).len();
+        let mut spares = self.core.spares.lock().expect("spares lock poisoned");
+        spares.lent -= lost;
+        if self.one_time {
+            spares.stock = spares.stock.saturating_sub(lost);
+        } else {
+            spares.kept -= lost;
+        }
+    }
+
     /// Blocks on `fence`, one of this frame's submissions'. Only its one
     /// waiter calls this: the watcher where it has one, else
     /// [`Pending::wait`].
     fn block_on_fence(&self, fence: vk::Fence) -> std::result::Result<(), vk::Result> {
         let waiting = self.waiters.fetch_add(1, Ordering::AcqRel) + 1;
         self.most_waiters.fetch_max(waiting, Ordering::AcqRel);
-        // SAFETY: the fence lives as long as `self`; waiting needs no
-        // external sync.
-        let result = unsafe {
-            self.core
-                .device
-                .wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS)
+        let result = self.core.await_fence(fence);
+        #[cfg(feature = "test-limits")]
+        let result = match self.unlanded.load(Ordering::Acquire) {
+            true => Err(vk::Result::ERROR_DEVICE_LOST),
+            false => result,
         };
         self.waiters.fetch_sub(1, Ordering::AcqRel);
         if result.is_ok() {
@@ -4732,8 +5240,8 @@ mod tests {
     }
 
     /// Serving makes no descriptor pool: with every stocked pool held by a
-    /// frame in flight, one more frame waits for one to come back rather
-    /// than making its own, and every pool is free again once they land.
+    /// frame on the queue, one more frame waits for one to land rather than
+    /// making its own, and every pool is free again once they land.
     #[test]
     fn serving_with_every_pool_lent_waits_and_makes_none() {
         let bound = Context::bind(&crate::api::DeviceBoot::default(), engine::Allowance::WHOLE);
@@ -4745,11 +5253,13 @@ mod tests {
         context.seal_descriptor_pools(2).unwrap();
         let (stock, lent, _) = context.descriptor_pools();
         assert_eq!(lent, 0);
-        // Every stocked pool lent, each to a frame on the queue.
+        // Every stocked pool lent, each to a frame the queue is told of: its
+        // fence passes only once it is submitted below.
         let busy: Vec<super::Frame> = (0..stock)
             .map(|_| {
                 let frame = context.frame().unwrap();
                 frame.descriptor_set(layout).unwrap();
+                context.core.flies(&frame.inner);
                 frame
             })
             .collect();
@@ -4781,6 +5291,171 @@ mod tests {
                 .device
                 .destroy_descriptor_set_layout(layout, None)
         };
+    }
+
+    /// `ask` on a thread of its own, its answer within ten seconds: an ask
+    /// that waits for what never comes fails its test and not the run.
+    fn answered<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> T {
+        let (told, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || told.send(ask()));
+        answer
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a frame waits for a pool nobody gives back")
+    }
+
+    /// The pools a fire's feed held are given back by the thread that waits
+    /// on it, which submits the fire first: a fire that takes every other
+    /// pool takes them itself once the feed landed.
+    #[test]
+    fn a_frame_takes_the_pools_of_a_landed_one_its_own_thread_still_holds() {
+        let bound = Context::bind(&crate::api::DeviceBoot::default(), engine::Allowance::WHOLE);
+        let Ok(context) = bound else {
+            eprintln!("not asked: {:?}", bound.err());
+            return;
+        };
+        let layout = layout(&context);
+        context.seal_descriptor_pools(2).unwrap();
+        let (stock, ..) = context.descriptor_pools();
+        // Past the pools but one, so the stock's last.
+        let sets = (stock - 1) * context.core.sets_per_pool as usize + 1;
+        let context = Arc::new(context);
+        let fired = Arc::clone(&context);
+        let held = answered(move || {
+            let feed = fired.frame().unwrap();
+            feed.descriptor_set(layout).unwrap();
+            let feed = feed.commit_async(None).unwrap();
+            let fire = fired.frame().unwrap();
+            for _ in 0..sets {
+                fire.descriptor_set(layout).unwrap();
+            }
+            let held = fired.descriptor_pools();
+            fire.commit().unwrap();
+            feed.wait().unwrap();
+            held
+        });
+        assert_eq!(held, (0, stock, 0), "the fire holds the stock, none made");
+        assert_eq!(context.descriptor_pools(), (stock, 0, 0));
+        // SAFETY: no set of the layout is in use: every frame landed.
+        unsafe {
+            context
+                .core
+                .device
+                .destroy_descriptor_set_layout(layout, None)
+        };
+    }
+
+    /// A frame past its pools while a frame nobody submitted holds the rest
+    /// is refused by name, with the sets asked and stocked: the thread that
+    /// asks may be the one to submit the other.
+    #[test]
+    fn a_frame_waits_for_no_frame_that_was_not_submitted() {
+        let bound = Context::bind(&crate::api::DeviceBoot::default(), engine::Allowance::WHOLE);
+        let Ok(context) = bound else {
+            eprintln!("not asked: {:?}", bound.err());
+            return;
+        };
+        let layout = layout(&context);
+        context.seal_descriptor_pools(2).unwrap();
+        let (stock, ..) = context.descriptor_pools();
+        let pool = context.core.sets_per_pool as usize;
+        let context = Arc::new(context);
+        let fired = Arc::clone(&context);
+        let refused = answered(move || {
+            let open = fired.frame().unwrap();
+            open.descriptor_set(layout).unwrap();
+            let fire = fired.frame().unwrap();
+            let refused = (0..=stock * pool)
+                .find_map(|_| fire.descriptor_set(layout).err())
+                .expect("the stock runs out")
+                .to_string();
+            drop(fire);
+            open.commit().unwrap();
+            refused
+        });
+        assert!(refused.contains("no spare descriptor pool"), "{refused}");
+        assert!(
+            refused.contains(&(stock * pool).to_string()),
+            "the stock is said: {refused}"
+        );
+        assert_eq!(context.descriptor_pools(), (stock, 0, 0));
+        // SAFETY: no set of the layout is in use: every frame is gone.
+        unsafe {
+            context
+                .core
+                .device
+                .destroy_descriptor_set_layout(layout, None)
+        };
+    }
+
+    /// The pools of a frame whose submission never landed are leaked with it
+    /// and counted out: a frame past what is left is refused, and waits for
+    /// none of them.
+    #[test]
+    fn a_leaked_frames_pools_are_waited_for_by_none() {
+        let bound = Context::bind(&crate::api::DeviceBoot::default(), engine::Allowance::WHOLE);
+        let Ok(context) = bound else {
+            eprintln!("not asked: {:?}", bound.err());
+            return;
+        };
+        let layout = layout(&context);
+        context.seal_descriptor_pools(2).unwrap();
+        let (stock, ..) = context.descriptor_pools();
+        let pool = context.core.sets_per_pool as usize;
+        let context = Arc::new(context);
+        let fired = Arc::clone(&context);
+        let refused = answered(move || {
+            let leaked = fired.frame().unwrap();
+            leaked.descriptor_set(layout).unwrap();
+            fired.core.flies(&leaked.inner);
+            leaked.inner.lose_pools();
+            let fire = fired.frame().unwrap();
+            (0..=stock * pool)
+                .find_map(|_| fire.descriptor_set(layout).err())
+                .expect("the stock runs out")
+                .to_string()
+        });
+        assert!(refused.contains("no spare descriptor pool"), "{refused}");
+        assert_eq!(context.descriptor_pools(), (stock - 1, 0, 0));
+        // SAFETY: no set of the layout is in use: every frame is gone.
+        unsafe {
+            context
+                .core
+                .device
+                .destroy_descriptor_set_layout(layout, None)
+        };
+    }
+
+    /// A stock counted for a frame's sets holds them, whatever layouts they
+    /// are of.
+    #[test]
+    fn a_frame_of_more_sets_than_a_pool_holds_what_it_was_stocked() {
+        let bound = Context::bind(&crate::api::DeviceBoot::default(), engine::Allowance::WHOLE);
+        let Ok(context) = bound else {
+            eprintln!("not asked: {:?}", bound.err());
+            return;
+        };
+        let layouts: Vec<_> = (0..80).map(|_| layout(&context)).collect();
+        let sets = 3 * context.core.sets_per_pool as usize;
+        let stock = context.pools_of(sets, layouts.len());
+        context.seal_descriptor_pools(stock).unwrap();
+        assert_eq!(context.descriptor_pools(), (stock, 0, 0));
+        for spread in [1, 3, layouts.len()] {
+            let frame = context.frame().unwrap();
+            for at in 0..sets {
+                frame.descriptor_set(layouts[at % spread]).unwrap();
+            }
+            assert!(context.descriptor_pools().1 > 1, "more than one pool");
+        }
+        assert!(context.most_descriptor_pools() <= stock);
+        for layout in layouts {
+            // SAFETY: no set of the layout is in use: its frames are gone.
+            unsafe {
+                context
+                    .core
+                    .device
+                    .destroy_descriptor_set_layout(layout, None)
+            };
+        }
     }
 
     /// Where no frame holds a pool to give back, a frame asking for one
@@ -4905,6 +5580,33 @@ mod tests {
         let kept = context.frame_kept().unwrap();
         kept.lay(&[1; 200], 4).unwrap();
         assert!(kept.lay(&[2; 200], 4).is_err(), "a kept walk is refused");
+    }
+
+    /// A stop has the pipeline cache written at once, though builds have not
+    /// paused yet.
+    #[test]
+    fn a_stop_writes_the_pipeline_cache_at_once() {
+        if !super::present() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pie-vk-cache-{}", std::process::id()));
+        let path = dir.join("pipelines.bin");
+        let boot = crate::api::DeviceBoot {
+            pipeline_cache: Some(path.clone()),
+            ..Default::default()
+        };
+        let allowance = engine::Allowance {
+            budget: Some(1 << 30),
+        };
+        let device = Context::bind(&boot, allowance).unwrap();
+        device.pipeline_cache.built();
+        let began = Instant::now();
+        let all = engine::writes::finish(|_| {});
+        let (took, written) = (began.elapsed(), all && path.exists());
+        drop(device);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(written, "written before the stop goes on");
+        assert!(took < super::PIPELINE_CACHE_SETTLE, "at once: {took:?}");
     }
 
     /// A replayed frame's fence has one waiter, the watcher that runs its

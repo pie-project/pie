@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "inferlet"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "inferlet-macros",
  "pie-eta-dsl",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "inferlet-macros"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "quote",
  "syn",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "inferlet-prefill"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "inferlet",
  "serde",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "inferlet-warm"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "inferlet",
  "serde",
@@ -194,18 +194,18 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "pie-dtype"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "pie-eta-dsl"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "pie-eta-ir",
 ]
 
 [[package]]
 name = "pie-eta-ir"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "pie-dtype",
 ]

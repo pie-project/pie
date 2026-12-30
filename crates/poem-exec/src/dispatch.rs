@@ -86,13 +86,6 @@ pub trait Dispatch:
             Operation::Sampling(op) => DispatchSampling::dispatch(self, op),
             Operation::Ssm(op) => DispatchSsm::dispatch(self, op),
             Operation::Conv(op) => DispatchConv::dispatch(self, op),
-            Operation::Extern(op) => Err(KernelError::Backend {
-                op: "extern.call",
-                detail: format!(
-                    "uncovered Tier-2 extern op `{}` reached primitive dispatch",
-                    op.symbol()
-                ),
-            }),
         };
         if outcome.is_ok() {
             self.probe(node);

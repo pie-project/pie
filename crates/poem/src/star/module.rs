@@ -150,9 +150,6 @@ pub(crate) struct DeferredLeaf {
     pub(crate) as_linear: bool,
     #[allocative(skip)]
     pub(crate) turn: Option<Box<crate::Turn>>,
-    /// The group a deployment's activation knob (`Knobs::act`) names this
-    /// weight by, if any.
-    pub(crate) group: Option<String>,
 }
 
 starlark_simple_value!(DeferredLeaf);
@@ -217,67 +214,43 @@ fn deferred_leaf_methods(builder: &mut MethodsBuilder) {
 }
 
 impl DeferredLeaf {
-    /// Materialize this descriptor into a [`Weight`] at its resolved canonical `name`.
+    /// Materialize this descriptor into a [`Weight`] at its resolved canonical
+    /// `name`: stored as its deployment holds it, computed at the dtype it
+    /// states. A weight stored plain is computed plain, whatever quantization
+    /// it states.
     pub(crate) fn materialize(&self, name: String) -> anyhow::Result<Weight> {
-        let stated = match self.dtype {
-            Some(p) => p,
-            None => {
-                let grouped = || {
-                    self.group.as_ref().and_then(|g| {
-                        crate::star::layout::POLICY.with(|p| p.borrow().get(g).copied())
-                    })
-                };
-                let target = || {
-                    crate::star::layout::TARGET
-                        .with(Cell::get)
-                        .map(Precision::of)
-                };
-                match crate::star::layout::PRECISIONS
-                    .with(|p| p.borrow().get(&name).copied())
-                    .or_else(grouped)
-                    .or_else(target)
-                {
-                    Some(p) => p,
-                    None => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "`{name}` states no dtype and its deployment computes in none"
-                        )
-                    })?),
-                }
-            }
+        let compute = |dtype| crate::compute_dtype(dtype) == Some(dtype);
+        let stored = crate::star::layout::PRECISIONS
+            .with(|p| p.borrow().get(&name).map(|p| p.dtype))
+            .filter(|&dtype| !compute(dtype) || self.dtype.is_none_or(|at| at.act.is_some()));
+        // A deployment may store some of the products a `dtype` is stated for
+        // in its codes and others in others: those compute plain.
+        let multiplied = |at: crate::Dtype| {
+            crate::star::layout::PRECISIONS.with(|p| p.borrow().values().any(|p| p.dtype == at))
         };
-        let mut stated = stated;
-        // A group's activations' quantization pairs with the members whose
-        // dtype it forms an acted pair with (`Precision::ACTED`): a member
-        // held at its compute dtype (a release's bf16 projection beside FP8
-        // ones), or quantized with no product against it (NVFP4 under e4m3
-        // activations), reads its activations as they are.
-        let dtype = stated.dtype;
-        let pairs = |act: &poem_ir::ActQuant| crate::Precision::pairs(dtype, *act);
-        if let Some(act) = self
-            .group
-            .as_ref()
-            .and_then(|g| crate::star::layout::ACT.with(|a| a.borrow().get(g).copied()))
-            .filter(pairs)
-        {
-            if stated.act.is_some() {
-                anyhow::bail!(
-                    "`{name}` states its activations' quantization, and the knob `act` states it \
-                     for its group `{}` too",
-                    self.group.as_deref().unwrap_or_default()
-                );
+        let stated = match (stored, self.dtype) {
+            (Some(dtype), Some(at))
+                if at.act.is_some() && at.dtype != dtype && multiplied(at.dtype) =>
+            {
+                Precision::of(dtype)
             }
-            stated.act = Some(act);
-        } else if stated.act.is_none()
-            && let Some(act) = self
-                .group
-                .as_ref()
-                .and_then(|g| crate::star::layout::FACT_ACT.with(|a| a.borrow().get(g).copied()))
-                .filter(pairs)
-        {
-            stated.act = Some(act);
-            crate::star::layout::FACT_ACTED.with(|a| a.borrow_mut().insert(name.clone()));
-        }
+            (Some(dtype), Some(at)) if at.act.is_some() && !compute(dtype) => {
+                if at.dtype != dtype {
+                    anyhow::bail!(
+                        "`{name}` is stored {}, and its `dtype` is {}, which multiplies {} codes",
+                        crate::star::values::word(dtype),
+                        crate::star::values::precision_word(at),
+                        crate::star::values::word(at.dtype),
+                    );
+                }
+                at
+            }
+            (Some(dtype), _) => Precision::of(dtype),
+            (None, Some(at)) if at.act.is_none() => at,
+            (None, _) => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {
+                anyhow::anyhow!("`{name}` states no dtype and its deployment computes in none")
+            })?),
+        };
         let shape = self.kind.shape();
         if let Some(values) = &self.values {
             let held: u64 = shape.iter().product();
@@ -341,6 +314,39 @@ pub(crate) enum BuiltinForward {
 }
 
 starlark_simple_value!(BuiltinForward);
+
+/// The `linear` `base` at `path`, `biased` or not, corrected by its lane's
+/// adapter where it carries one: the banks of `rank` that `method` keeps
+/// beside it, its own weights named as they were.
+pub(crate) fn adapted<'v>(
+    heap: Heap<'v>,
+    base: Value<'v>,
+    kind: &LeafKind,
+    biased: bool,
+    path: &str,
+    (method, rank): (crate::star::Method, u32),
+) -> anyhow::Result<Value<'v>> {
+    let &LeafKind::Linear { in_dim, out_dim } = kind else {
+        // An expert bank is corrected where it is selected of.
+        anyhow::ensure!(
+            matches!(kind, LeafKind::ExpertBank { .. }),
+            "`{path}` is no `linear` and no `expert_bank`: an adapter corrects none other"
+        );
+        return Ok(base);
+    };
+    anyhow::ensure!(
+        !(biased && method.unbiased()),
+        "`{}` corrects a `linear` without a bias, and `{path}` has one",
+        method.name()
+    );
+    let banks = method.laid(path, [out_dim, in_dim], None, rank)?;
+    Ok(heap.alloc(Module {
+        state: heap.alloc(starlark::values::structs::AllocStruct([("base", base)])),
+        forward: heap.alloc(crate::star::method::Corrected { method, banks }),
+        spec: Value::new_none(),
+        primary: heap.alloc("base"),
+    }))
+}
 
 impl fmt::Display for BuiltinForward {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -470,7 +476,9 @@ pub(crate) struct ModuleGen<V> {
 
 impl<V: fmt::Display> fmt::Display for ModuleGen<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "module({})", self.state)
+        // Its fields alone would be every weight under it, in each line of a
+        // traceback that calls it.
+        write!(f, "module")
     }
 }
 
@@ -668,6 +676,25 @@ fn parse_turn<'v>(turn: NoneOr<Value<'v>>) -> anyhow::Result<Option<Box<crate::T
     })))
 }
 
+/// The precision a leaf states its op computes in: a float, or a
+/// quantization of its activations (`dtype.e4m3tile128a8`). What it is stored
+/// at is its deployment's to say.
+fn computed(dtype: NoneOr<Value<'_>>) -> anyhow::Result<Option<Precision>> {
+    let Some(dtype) = dtype.into_option().filter(|d| !d.is_none()) else {
+        return Ok(None);
+    };
+    let at = precision(dtype)?;
+    if at.act.is_none() && crate::compute_dtype(at.dtype) != Some(at.dtype) {
+        anyhow::bail!(
+            "`dtype` is the precision an op computes in (`dtype.bf16`, `dtype.f32`, or one \
+             quantizing its activations, `dtype.e4m3tile128a8`); `dtype.{}` is one a weight is \
+             stored at, which its checkpoint says",
+            crate::star::values::word(at.dtype)
+        );
+    }
+    Ok(Some(at))
+}
+
 fn parse_bias<'v>(bias: NoneOr<Value<'v>>) -> anyhow::Result<Option<Option<Precision>>> {
     let Some(v) = bias.into_option().filter(|v| !v.is_none()) else {
         return Ok(None);
@@ -726,19 +753,15 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     fn linear<'v>(
         #[starlark(require = pos)] in_dim: u64,
         #[starlark(require = pos)] out_dim: u64,
-        #[starlark(require = pos, default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] bias: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] turn: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] values: NoneOr<
             UnpackList<UnpackFloat>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] group: NoneOr<String>,
     ) -> anyhow::Result<DeferredLeaf> {
         require_declare("linear")?;
-        let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
-            Some(d) => Some(precision(d)?),
-            None => None,
-        };
+        let dtype = computed(dtype)?;
         let bias = parse_bias(bias)?;
         let turn = parse_turn(turn)?;
         let values = values
@@ -752,7 +775,6 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             values,
             as_linear: false,
             turn,
-            group: group.into_option(),
         })
     }
 
@@ -762,18 +784,14 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     fn embed<'v>(
         #[starlark(require = pos)] vocab: u64,
         #[starlark(require = pos)] hidden: u64,
-        #[starlark(require = pos, default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] turn: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] values: NoneOr<
             UnpackList<UnpackFloat>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] group: NoneOr<String>,
     ) -> anyhow::Result<DeferredLeaf> {
         require_declare("embed")?;
-        let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
-            Some(d) => Some(precision(d)?),
-            None => None,
-        };
+        let dtype = computed(dtype)?;
         let turn = parse_turn(turn)?;
         let values = values
             .into_option()
@@ -786,7 +804,6 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             values,
             as_linear: false,
             turn,
-            group: group.into_option(),
         })
     }
 
@@ -796,15 +813,11 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] experts: u64,
         #[starlark(require = pos)] out_dim: u64,
         #[starlark(require = pos)] in_dim: u64,
-        #[starlark(require = pos, default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] turn: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] group: NoneOr<String>,
     ) -> anyhow::Result<DeferredLeaf> {
         require_declare("expert_bank")?;
-        let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
-            Some(d) => Some(precision(d)?),
-            None => None,
-        };
+        let dtype = computed(dtype)?;
         let turn = parse_turn(turn)?;
         Ok(DeferredLeaf {
             leaf_id: next_leaf_id(),
@@ -818,7 +831,6 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             values: None,
             as_linear: false,
             turn,
-            group: group.into_option(),
         })
     }
 }
@@ -863,107 +875,68 @@ def model():
     }
 
     #[test]
-    fn lora_dora_and_ia3_preserve_base_paths_and_declare_adapter_banks() {
+    fn a_linear_an_adapter_corrects_keeps_its_name_and_no_other_changes() {
         let src = r#"
-load("./lib/peft.poem", "lora", "dora", "ia3")
-
-s = struct(
-    embed = embed(32, 16, dtype.bf16),
-    layers = [
-        struct(
-            q = dora(linear(16, 16, dtype.bf16), rank = 4, alpha = 8),
-            o = lora(linear(16, 16, dtype.bf16), rank = 4),
-            up = ia3(linear(16, 32, dtype.bf16)),
-            down = linear(32, 16, dtype.bf16),
-        )
-    ],
-    head = linear(16, 32, dtype.bf16),
-)
-
-def forward(s, inputs):
-    x = s.embed(inputs.tokens())
-    for l in s.layers:
-        x = l.o(l.q(x))
-        x = l.down(l.up(x))
-    output("logits", s.head(x))
-
 def model():
+    s = struct(
+        embed = embed(32, 16),
+        layers = [struct(q = linear(16, 16, bias = True), o = linear(16, 8)) for _ in range(2)],
+        up = linear(8, 16),
+        head = linear(16, 32),
+    )
+
+    def forward(s, inputs):
+        x = s.embed(inputs.tokens())
+        for l in s.layers:
+            x = s.up(l.o(l.q(x)))
+        output("logits", ops.linear.lm_head(x, s.head))
+
     return program(s, forward)
 "#;
-        let trace = traced(&[
-            (
-                "lib/elemwise.poem",
-                include_str!("../../../../models/lib/elemwise.poem"),
-            ),
-            (
-                "lib/peft.poem",
-                include_str!("../../../../models/lib/peft.poem"),
-            ),
-            ("m.poem", src),
-        ])
-        .unwrap_or_else(|e| panic!("{e:#}"));
-
-        // Primary path transparency: base weights keep their exact unwrapped names.
-        for expected in ["layers.0.q", "layers.0.o", "layers.0.up", "layers.0.down"] {
-            assert!(
-                trace.params.iter().any(|p| p.name == expected),
-                "missing transparent base param `{expected}` in {:?}",
-                trace.params.iter().map(|p| &p.name).collect::<Vec<_>>()
-            );
+        let traced = |adapters: &[(&str, u32)]| {
+            let source = Source::files([("m.poem", src)]).unwrap();
+            let knobs = Knobs {
+                adapters: (adapters.iter())
+                    .map(|(path, rank)| ((*path).to_string(), *rank))
+                    .collect(),
+                ..Knobs::default()
+            };
+            Program::open(&source, "m.poem")
+                .unwrap()
+                .trace("m", Platform::Cuda, &knobs)
+        };
+        let source = Source::files([("m.poem", src)]).unwrap();
+        let linears = Program::open(&source, "m.poem")
+            .unwrap()
+            .linears(Platform::Cuda, &Knobs::default())
+            .unwrap();
+        assert!(linears.contains("layers.0.q") && linears.contains("layers.1.o"));
+        assert!(!linears.contains("embed"));
+        let plain = traced(&[]).unwrap();
+        assert!(plain.banks.is_empty());
+        let both = traced(&[("layers.0.q", 4), ("layers.1.o", 2)]).unwrap();
+        let names =
+            |t: &crate::Trace| -> Vec<String> { t.params.iter().map(|p| p.name.clone()).collect() };
+        assert_eq!(names(&plain), names(&both));
+        let banks: Vec<(&str, &[u64])> = (both.banks.iter())
+            .map(|b| (b.name.as_str(), b.shape.as_slice()))
+            .collect();
+        assert_eq!(
+            banks,
+            [
+                ("layers.0.q.lora_a", &[4, 16][..]),
+                ("layers.0.q.lora_b", &[16, 4]),
+                ("layers.1.o.lora_a", &[2, 16]),
+                ("layers.1.o.lora_b", &[8, 2]),
+            ]
+        );
+        let head = traced(&[("head", 4)]).unwrap();
+        let banks: Vec<&str> = head.banks.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(banks, ["head.lora_a", "head.lora_b"]);
+        // An embedding, and a path of none, hold no site.
+        for path in ["layers.2.q", "embed"] {
+            let why = format!("{:#}", traced(&[(path, 4)]).unwrap_err());
+            assert!(why.contains(&format!("`{path}`")), "{why}");
         }
-        assert!(
-            !trace.params.iter().any(|p| p.name.contains("lora")),
-            "adapter weights must live in `trace.banks`, not `trace.params`"
-        );
-
-        // Single-request reloadable Adapter banks (no leading slot axis).
-        let expected_banks: &[(&str, &[u64])] = &[
-            ("layers.0.q.lora_a", &[4, 16]),
-            ("layers.0.q.lora_b", &[16, 4]),
-            ("layers.0.q.scale", &[16]),
-            ("layers.0.o.lora_a", &[4, 16]),
-            ("layers.0.o.lora_b", &[16, 4]),
-            ("layers.0.up.scale", &[32]),
-        ];
-        assert_eq!(trace.banks.len(), expected_banks.len());
-        for (name, shape) in expected_banks {
-            let bank = trace
-                .banks
-                .iter()
-                .find(|b| b.name == *name)
-                .unwrap_or_else(|| panic!("missing bank `{name}`"));
-            assert_eq!(bank.shape.as_slice(), *shape, "shape for `{name}`");
-            assert_eq!(bank.kind, poem_ir::BankKind::Adapter);
-        }
-
-        // Implicit `RuntimeInput::AdapterRoutes` is emitted without explicit model plumbing.
-        assert!(
-            trace
-                .values
-                .iter()
-                .any(|v| v.def == poem_ir::Def::Input(poem_ir::RuntimeInput::AdapterRoutes)),
-            "implicit RuntimeInput::AdapterRoutes must be synthesized"
-        );
-        // `alpha = 8, rank = 4` emits `Fill(2.0)` + `Binary(Mul)`.
-        assert!(
-            trace.nodes.iter().any(|n| matches!(
-                n.op,
-                poem_ir::Operation::Elemwise(poem_ir::Elemwise::Fill { value, width: 1, .. })
-                    if (value - 2.0).abs() < 1e-6
-            )),
-            "expected alpha/rank = 2.0 scalar Fill"
-        );
-        // Both `dora` and `ia3` lower through `Gather::Rows` on 1D banks.
-        let scale_gathers = trace
-            .nodes
-            .iter()
-            .filter(|n| match &n.op {
-                poem_ir::Operation::Gather(poem_ir::Gather::Rows { x, .. }) => {
-                    matches!(trace.values[x.0 as usize].def, poem_ir::Def::Bank(_))
-                }
-                _ => false,
-            })
-            .count();
-        assert_eq!(scale_gathers, 2, "q.scale + up.scale");
     }
 }

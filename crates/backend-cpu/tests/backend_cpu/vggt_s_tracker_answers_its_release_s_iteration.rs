@@ -301,7 +301,7 @@ fn vggt_s_tracker_answers_its_release_s_iteration() {
     let trace = trace();
     let scenes = [Scene::drawn(0), Scene::drawn(1)];
     // A clip a scene: a row a frame, its points then the virtual tracks.
-    let (mut lanes, mut given) = (Vec::new(), Vec::new());
+    let (mut lanes, mut given) = (Vec::new(), [const { Vec::new() }; 6]);
     for (scene, [frames, points]) in scenes.iter().zip(SCENES) {
         let tracks = points + VIRTUAL;
         let request = Request::new((frames * tracks) as u32, false);
@@ -311,19 +311,30 @@ fn vggt_s_tracker_answers_its_release_s_iteration() {
             clip: Some([1, frames as u32, tracks as u32]),
         });
         for (f, t) in (0..frames).flat_map(|f| (0..tracks).map(move |t| (f, t))) {
-            for rows in [&scene.flow, &scene.corr, &scene.features, &scene.place] {
+            let drawn = [&scene.flow, &scene.corr, &scene.features, &scene.place];
+            for (given, rows) in given.iter_mut().zip(drawn) {
                 match t < points {
                     true => given.extend_from_slice(&rows[f * points + t]),
                     false => given.extend(vec![0.0; rows[0].len()]),
                 }
             }
-            given.push(f32::from(u8::from(f > 0)));
-            given.push((t + 1).saturating_sub(points) as f32);
+            given[4].push(f32::from(u8::from(f > 0)));
+            given[5].push((t + 1).saturating_sub(points) as f32);
         }
     }
     let step = StreamStep {
         lanes,
-        inputs: vec![("tracks", given)],
+        inputs: [
+            "flow",
+            "correlation",
+            "features",
+            "place",
+            "later",
+            "virtual",
+        ]
+        .into_iter()
+        .zip(given)
+        .collect(),
         tokens: Vec::new(),
     };
     let mut forward = Forward::new(trace.clone(), None, &plane).expect("the miniature loads");

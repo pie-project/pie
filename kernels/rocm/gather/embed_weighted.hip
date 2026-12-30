@@ -5,16 +5,19 @@
 // grid). An id outside the table reads row 0. One block per row.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::layout {
 
 template <class T>
-__global__ void embed_weighted(const i32* __restrict__ ids, const float* __restrict__ weights,
-                               const T* __restrict__ table, T* __restrict__ y, int hidden, int vocab, int taps,
-                               const u32* __restrict__ win, const u64* __restrict__ expert_table) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+__device__ __forceinline__ void embed_weighted_rows(Live live, const i32* __restrict__ ids,
+                                                    const float* __restrict__ weights,
+                                                    const T* __restrict__ table, T* __restrict__ y,
+                                                    int hidden, int vocab, int taps,
+                                                    const u64* __restrict__ expert_table)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const i32* row_ids = ids + row * taps;
     const float* row_w = weights + row * taps;
     T* out = y + row * hidden;
@@ -30,6 +33,16 @@ __global__ void embed_weighted(const i32* __restrict__ ids, const float* __restr
         }
         out[i] = from_f32<T>(acc);
     }
+}
+
+template <class T>
+__global__ void embed_weighted(const i32* __restrict__ ids, const float* __restrict__ weights,
+                               const T* __restrict__ table, T* __restrict__ y, int hidden,
+                               int vocab, int taps, FireWindow win,
+                               const u64* __restrict__ expert_table)
+{
+    windowed<&embed_weighted_rows<T>>(win, by_rows(ids, taps), by_rows(weights, taps), table,
+                                      by_rows(y, hidden), hidden, vocab, taps, expert_table);
 }
 
 }  // namespace pie::layout

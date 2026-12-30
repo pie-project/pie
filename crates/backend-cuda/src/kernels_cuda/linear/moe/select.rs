@@ -123,7 +123,7 @@ pub fn matmul_select(
     select_gemv(ctx, OP, x, bank, routes, y, experts)
 }
 
-/// A bf16 or f16 routed select's legs below the grouped tcgen05 GEMM. Each
+/// A plain routed select's legs below the grouped tcgen05 GEMM. Each
 /// streams an expert's weight rows once a slice of the routes it holds: the
 /// GEMV's slice is one route, the tiled GEMMs' their tile's rows.
 #[cfg(feature = "cuda")]
@@ -159,9 +159,10 @@ pub fn legs(x: Tensor, bank: Tensor, y: &Tensor, experts: ExpertTable) -> Vec<Le
     if bf16 && x.width.is_multiple_of(64) && y.width.is_multiple_of(8) && bank.rows >= 1 && plane {
         legs.push(Leg::Mma);
     }
-    if matches!(x.dtype, Dtype::Bf16 | Dtype::F16)
+    // Whole 16-byte loads of a row.
+    if matches!(x.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
         && bank.dtype == x.dtype
-        && x.width.is_multiple_of(8)
+        && (u64::from(x.width) * x.dtype.bits()).is_multiple_of(128)
     {
         legs.push(Leg::Gemv);
     }
@@ -506,9 +507,11 @@ pub(crate) fn select_gemv(
     y: &mut Tensor,
     experts: ExpertTable,
 ) -> Result<(), Error> {
-    const VEC_WIDTH: u32 = 8;
-
-    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let (t, vec_width) = dtype_dispatch!(op, x.dtype, {
+        Bf16 => ("::pie::bf16", 8),
+        F16 => ("::pie::f16", 8),
+        F32 => ("float", 4),
+    });
     debug_assert_eq!(bank.dtype, x.dtype, "the bank rides the activation's dtype");
     let fan = selected(op, x, routes, y)?;
     if fan.route_count == 0 {
@@ -521,11 +524,11 @@ pub(crate) fn select_gemv(
     } else {
         (fan.route_count, 1)
     };
-    if x.width == 0 || !x.width.is_multiple_of(VEC_WIDTH) {
+    if x.width == 0 || !x.width.is_multiple_of(vec_width) {
         return Err(refuse(
             op,
             format!(
-                "K is {}, not a whole number of {VEC_WIDTH}-element float4 loads",
+                "K is {}, not a whole number of {vec_width}-element float4 loads",
                 x.width
             ),
         ));

@@ -19,7 +19,7 @@ def forward(s, inputs):
     x = rmsnorm_per_head(ops.linear.matmul(rmsnorm(x, s.r, 1e-5), s.a), s.h, 64, 1e-5)
     y = ops.elemwise.add(x, ops.linear.matmul(x, s.a))
     x = ops.linear.matmul(rmsnorm_grouped_plus_one(y, s.g, 128, 1e-5), s.a)
-    output("logits", ops.linear.lm_head(ops.gather.rows(ops.elemwise.add(x, y), inputs.readout_rows()), s.head))
+    output("logits", ops.linear.lm_head(ops.elemwise.add(x, y).read(), s.head))
 
 def model():
     row = lambda: weight([512], dtype.f32)

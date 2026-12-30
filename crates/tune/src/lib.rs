@@ -1,5 +1,5 @@
 //! The device-profile registries this build carries, one per backend it
-//! hosts: what `pie profile` and doctor read.
+//! hosts: what `pie-tune profile` and doctor read.
 
 pub mod session;
 
@@ -18,19 +18,19 @@ pub struct Backend {
     /// Resolve the profile a load on that device runs under, as the engine
     /// does: with the user's profiles directory.
     pub resolve: fn(&str, &Facts, Option<&Path>) -> (Profile, Report),
-    /// Measure this machine's device and write its profile: `pie tune`.
+    /// Measure this machine's device and write its profile: `pie-tune`.
     /// `None` where the backend cannot tune yet.
     pub tune: Option<Tune>,
-    /// Measure the device's `[rates]` alone: `pie tune --rates`. `None`
+    /// Measure the device's `[rates]` alone: `pie-tune --rates`. `None`
     /// where the engine has no rates step.
     pub rates: Option<Rates>,
     /// The engine's loads of one model for the check of the estimate
-    /// (`engine::load::check`): `pie tune --check-estimate`. `None` where
+    /// (`engine::load::check`): `pie-tune --check-estimate`. `None` where
     /// the engine offers none.
     pub bench: Option<BenchOf>,
 }
 
-/// `pie tune --rates` for one backend.
+/// `pie-tune --rates` for one backend.
 pub type Rates =
     fn(&TuneRequest<'_>, say: &mut dyn FnMut(&str)) -> Result<engine::rates::Rated, String>;
 
@@ -42,12 +42,12 @@ pub type BenchOf = for<'a> fn(
     deployment: &'a runtime::catalog::Deployment,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String>;
 
-/// `pie tune` for one backend.
+/// `pie-tune` for one backend.
 pub type Tune = fn(&TuneRequest<'_>, say: &mut dyn FnMut(&str)) -> Result<Tuned, String>;
 
 pub use profile::search::Mix;
 
-/// What `pie tune` asks of a backend.
+/// What `pie-tune` asks of a backend.
 pub struct TuneRequest<'a> {
     /// Measure the whole grid rather than the quick one.
     pub full: bool,
@@ -342,7 +342,7 @@ macro_rules! tuned {
     };
 }
 
-/// `pie tune` on a backend that measures a kernel grid at a depth.
+/// `pie-tune` on a backend that measures a kernel grid at a depth.
 #[cfg(any(feature = "vulkan", all(feature = "metal", target_vendor = "apple")))]
 macro_rules! tune_grid {
     ($name:ident, $engine:ident, $backend:literal) => {
@@ -382,7 +382,7 @@ fn bench_wgpu<'a>(
     Ok(Box::new(bench))
 }
 
-/// `pie tune metal --rates`: the device's `[rates]` by Metal's rates step.
+/// `pie-tune metal --rates`: the device's `[rates]` by Metal's rates step.
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 fn rates_metal(
     req: &TuneRequest<'_>,
@@ -391,7 +391,7 @@ fn rates_metal(
     backend_metal::tune::rates(Some(req.profiles), say)
 }
 
-/// `pie tune metal --check-estimate`: Metal's loads of a model for the
+/// `pie-tune metal --check-estimate`: Metal's loads of a model for the
 /// check of the estimate.
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 fn bench_metal<'a>(
@@ -427,7 +427,7 @@ fn bench_cuda<'a>(
     )))
 }
 
-/// What `pie tune export` wrote of a device ([`export`]): each part the
+/// What `pie-tune export` wrote of a device ([`export`]): each part the
 /// home holds, `None` for each it holds none of.
 pub struct Exported {
     /// The device, by name.

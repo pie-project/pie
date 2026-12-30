@@ -39,7 +39,11 @@
 #define CM_BK 32u
 
 #if defined(PIE_TABLED)
+#if defined(PIE_COOPMAT) || defined(PIE_BF16_MATRIX)
+[[vk::binding(0)]] StructuredBuffer<uint4> x8;
+#else
 PIE_SLOTS_RO(0, x);
+#endif
 PIE_SLOTS_RW(1, y);
 [[vk::binding(2)]] StructuredBuffer<int> tile_expert;
 PIE_EXPERT_TABLE(3)
@@ -66,7 +70,11 @@ PIE_PARAMS(11, Params, params);
 PIE_SLOTS_RO(1, scales);
 PIE_SLOTS_RO(2, biases);
 #endif
+#if defined(PIE_COOPMAT) || defined(PIE_BF16_MATRIX)
+[[vk::binding(3)]] StructuredBuffer<uint4> x8;
+#else
 PIE_SLOTS_RO(3, x);
+#endif
 PIE_SLOTS_RW(4, y);
 #if defined(PIE_BIASED)
 PIE_SLOTS_RO(5, bias);
@@ -80,10 +88,20 @@ struct Params {
 PIE_PARAMS(7, Params, params);
 #endif
 
-#if defined(PIE_COOPMAT)
+#if defined(PIE_COOPMAT) || defined(PIE_BF16_MATRIX)
+// Both sides are copied through workgroup memory a block of 32 codes at a
+// time, a packed word of eight values an entry. `PIE_BF16_MATRIX`: MXFP4
+// multiplied as bf16, which holds a code times its block's scale, and a row,
+// as they are. Else as halves: a tile notes its rows' largest value as it
+// fills, and one past a half's range is done again with those rows scaled.
 using namespace linalg;
-typealias MatA = CoopMat<half, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixA>;
-typealias MatB = CoopMat<half, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixB>;
+#if defined(PIE_BF16_MATRIX)
+typealias CmValue = BFloat16;
+#else
+typealias CmValue = half;
+#endif
+typealias MatA = CoopMat<CmValue, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixA>;
+typealias MatB = CoopMat<CmValue, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixB>;
 typealias MatAcc = CoopMat<float, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixAccumulator>;
 
 #define PIE_BN 64u
@@ -92,13 +110,87 @@ typealias MatAcc = CoopMat<float, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse
 #define CM_SG_COLS (4u / CM_SG_ROWS)
 #define CM_STRIP (PIE_BN / CM_SG_COLS)
 #define CM_NACC (CM_STRIP / 16u)
+// The entries of a line's block, eight values each, and an invocation's.
+#define CM_WORDS 4u
+#define CM_X_EACH ((uint(PIE_BM) * CM_WORDS + CM_THREADS - 1u) / CM_THREADS)
+#define CM_W_EACH (PIE_BN * CM_WORDS / CM_THREADS)
 
-groupshared half sa[uint(PIE_BM) * CM_BK];
-groupshared half sb[PIE_BN * CM_BK];
-groupshared float sc[4u * 256u];
+// (a matrix is loaded from and stored to 16 byte boundaries, which an array
+// keeps by its elements alone)
+groupshared uint4 sa[uint(PIE_BM) * CM_WORDS];
+groupshared uint4 sb[PIE_BN * CM_WORDS];
+groupshared float4 sc[4u * 64u];
+#if !defined(PIE_BF16_MATRIX)
+// The bits of 32768 as a float: past it a value may round out of a half.
+#define CM_FAR 0x47000000u
+groupshared uint row_max[uint(PIE_BM) * CM_WORDS];
 groupshared float row_scale[uint(PIE_BM)];
-groupshared float row_max[uint(PIE_BM) * 2u];
+groupshared uint again;
 
+uint largest(uint4 pairs) {
+    uint4 t = max((pairs << 16u) & 0x7fff0000u, pairs & 0x7fff0000u);
+    return max(max(t.x, t.y), max(t.z, t.w));
+}
+
+uint4 as_halves(float4 low, float4 high) {
+    return uint4(packHalf2x16(float2(low.x, high.x)), packHalf2x16(float2(low.y, high.y)),
+                 packHalf2x16(float2(low.z, high.z)), packHalf2x16(float2(low.w, high.w)));
+}
+#endif
+
+#if defined(PIE_MXFP4)
+// E2M1 codes times their block's scale `2^(scale - 127)`, as bf16 bits: the
+// code's exponent added to the block's.
+uint4 mxfp4_scaled(uint4 code, uint scale) {
+    uint4 e = (code >> 1u) & 3u;
+    int4 field = int4(e) + int(scale) - 1;
+    uint4 bits = (uint4(field) << 7u) | (select(e != 0u, code & 1u, uint4(0u)) << 6u);
+    bits = select(field >= 255, uint4(0x7f80u), bits);
+    bits = select((code & 7u) == 0u || field <= 0, uint4(0u), bits);
+    return scale == 0xffu ? uint4(0x7fc0u) : (bits | ((code & 8u) << 12u));
+}
+#endif
+
+// Eight values of the expert's row `row`, from code `at` of it.
+uint4 weight_words(uint row, uint at, uint k) {
+#if defined(PIE_MXFP4)
+    uint i = row * (k / 8u) + at / 8u, b = row * (k / 32u) + at / 32u;
+#if defined(PIE_TABLED)
+    uint word = TW(i), scale = TS_BYTE(b);
+#else
+    uint word = w[i], scale = uint(scales[b]);
+#endif
+    uint4 low = mxfp4_scaled((word >> uint4(0u, 8u, 16u, 24u)) & 15u, scale);
+    uint4 high = mxfp4_scaled((word >> uint4(4u, 12u, 20u, 28u)) & 15u, scale);
+#if defined(PIE_BF16_MATRIX)
+    return low | (high << 16u);
+#else
+    return as_halves(asfloat(low << 16u), asfloat(high << 16u));
+#endif
+#else
+    uint cpw = uint(PIE_CODES_PER_WORD);
+    uint i = row * (k / cpw) + at / cpw, g = row * (k / uint(PIE_GROUP)) + at / uint(PIE_GROUP);
+#if defined(PIE_TABLED)
+    float s = TS_BF16(g), b = TB_BF16(g);
+#define CM_CODES(i) TW(i)
+#else
+    float s = slot_at(scales, g), b = slot_at(biases, g);
+#define CM_CODES(i) w[i]
+#endif
+    uint2 words = CM_CODES(i);
+    if (cpw < 8u) words.y = CM_CODES(i + 1u);
+    uint from = at % cpw;
+    float v[8];
+    [ForceUnroll] for (uint q = 0u; q < 8u; q++) {
+        v[q] = affine_code(q < cpw ? words.x : words.y, from + (q < cpw ? q : q - cpw)) * s + b;
+    }
+    return as_halves(float4(v[0], v[2], v[4], v[6]), float4(v[1], v[3], v[5], v[7]));
+#endif
+}
+
+#if defined(PIE_BF16_MATRIX)
+[Lanes(32)]
+#endif
 [numthreads(32, 4, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint lane = local.x;
@@ -108,114 +200,89 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int expert = tile_expert[tile];
     if (expert < 0) return;
     uint e = uint(expert);
+    uint k = uint(params.k);
+    uint n = uint(params.n);
 #if defined(PIE_TABLED)
     pie_xt_at(e, params.atom_first, params.seg_words, params.unit_words, params.atom_words);
     if (params.count != 0u && group.x == 0u && local.x == 0u && local.y == 0u) {
         pie_xt_count(e, params.atom_first);
     }
+    uint plane = 0u;
+#else
+    uint plane = e * n;
 #endif
     uint row0 = tile * uint(PIE_BM);
     uint col0 = group.x * PIE_BN;
-    uint k = uint(params.k);
-    uint n = uint(params.n);
     uint sg_r = sg / CM_SG_COLS;
     uint sg_c = sg - sg_r * CM_SG_COLS;
-
-    if (flat < uint(PIE_BM) * 2u) {
-        uint r = flat >> 1u;
-        uint half_ = flat & 1u;
-        float amax = 0.0;
-        for (uint kk = half_; kk < k; kk += 2u) {
-            amax = max(amax, abs(slot_at(x, (row0 + r) * k + kk)));
-        }
-        row_max[flat] = amax;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (flat < uint(PIE_BM)) {
-        float amax = max(row_max[flat * 2u], row_max[flat * 2u + 1u]);
-        float scale = 1.0;
-        if (amax > 32768.0 && ieee_finite(amax)) {
-            scale = exp2(-ceil(log2(amax / 32768.0)));
-        }
-        row_scale[flat] = scale;
-    }
-    GroupMemoryBarrierWithGroupSync();
+    uint word = flat % CM_WORDS;
 
     MatAcc acc[CM_NACC];
-    [ForceUnroll] for (uint ni = 0u; ni < CM_NACC; ni++) acc[ni] = MatAcc(0.0);
-
-    for (uint k0 = 0u; k0 < k; k0 += CM_BK) {
-        GroupMemoryBarrierWithGroupSync();
-        for (uint i = flat; i < uint(PIE_BM) * CM_BK; i += CM_THREADS) {
-            uint r = i / CM_BK;
-            uint kk = i - r * CM_BK;
-            sa[i] = half(slot_at(x, (row0 + r) * k + k0 + kk) * row_scale[r]);
-        }
-#if defined(PIE_MXFP4)
-
-        for (uint i = flat; i < PIE_BN * 4u; i += CM_THREADS) {
-            uint c = i >> 2u;
-            uint wi = i & 3u;
-            uint col = col0 + c;
-            if (col < n) {
-#if defined(PIE_TABLED)
-                uint word = TW(col * (k / 8u) + k0 / 8u + wi);
-                float scale = mxfp4_block_scale(TS_BYTE(col * (k / 32u) + k0 / 32u));
-#else
-                uint row = e * n + col;
-                uint word = w[row * (k / 8u) + k0 / 8u + wi];
-                float scale = mxfp4_block_scale(uint(scales[row * (k / 32u) + k0 / 32u]));
+#if !defined(PIE_BF16_MATRIX)
+    float scale[CM_X_EACH];
+    [ForceUnroll] for (uint i = 0u; i < CM_X_EACH; i++) scale[i] = 1.0;
+    [loop] for (uint pass = 0u; pass < 2u; pass++) {
+        uint most[CM_X_EACH];
+        [ForceUnroll] for (uint i = 0u; i < CM_X_EACH; i++) most[i] = 0u;
 #endif
-                [ForceUnroll] for (uint j = 0u; j < 8u; j++) {
-                    sb[c * CM_BK + wi * 8u + j] = half(mxfp4_code((word >> (4u * j)) & 0xfu) * scale);
+        [ForceUnroll] for (uint ni = 0u; ni < CM_NACC; ni++) acc[ni] = MatAcc(0.0);
+        for (uint k0 = 0u; k0 < k; k0 += CM_BK) {
+            GroupMemoryBarrierWithGroupSync();
+            [ForceUnroll] for (uint i = 0u; i < CM_X_EACH; i++) {
+                uint at = flat + i * CM_THREADS;
+                if (at < uint(PIE_BM) * CM_WORDS) {
+                    uint4 v = x8[(row0 + at / CM_WORDS) * (k / 8u) + k0 / 8u + word];
+#if defined(PIE_BF16_MATRIX)
+                    sa[at] = v;
+#else
+                    most[i] = max(most[i], largest(v));
+                    sa[at] = as_halves(asfloat(v << 16u) * scale[i],
+                                       asfloat(v & 0xffff0000u) * scale[i]);
+#endif
                 }
-            } else {
-                [ForceUnroll] for (uint j = 0u; j < 8u; j++) sb[c * CM_BK + wi * 8u + j] = half(0.0);
             }
-        }
-#else
-        uint cpw = uint(PIE_CODES_PER_WORD);
-        uint words_per_block = CM_BK / cpw;
-        uint wpr = k * uint(PIE_BITS) / 32u;
-        uint gpr = k / uint(PIE_GROUP);
-        uint g = k0 / uint(PIE_GROUP);
-        for (uint i = flat; i < PIE_BN * words_per_block; i += CM_THREADS) {
-            uint c = i / words_per_block;
-            uint wi = i - c * words_per_block;
-            uint col = col0 + c;
-            if (col < n) {
-#if defined(PIE_TABLED)
-                uint word = TW(col * wpr + k0 / cpw + wi);
-                float s = TS_BF16(col * gpr + g);
-                float b = TB_BF16(col * gpr + g);
-#else
-                uint row = e * n + col;
-                uint word = w[row * wpr + k0 / cpw + wi];
-                float s = slot_at(scales, row * gpr + g);
-                float b = slot_at(biases, row * gpr + g);
-#endif
-                [ForceUnroll] for (uint q = 0u; q < cpw; q++) {
-                    sb[c * CM_BK + wi * cpw + q] = half(affine_code(word, q) * s + b);
+            [ForceUnroll] for (uint i = 0u; i < CM_W_EACH; i++) {
+                uint at = flat + i * CM_THREADS;
+                uint col = col0 + at / CM_WORDS;
+                sb[at] = col < n ? weight_words(plane + col, k0 + 8u * word, k) : uint4(0u);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            [ForceUnroll] for (uint kk = 0u; kk < CM_WORDS; kk += 2u) {
+                MatA a = MatA.Load<CoopMatMatrixLayout.RowMajor>(sa, sg_r * 16u * CM_WORDS + kk, CM_WORDS);
+                [ForceUnroll] for (uint ni = 0u; ni < CM_NACC; ni++) {
+                    uint cb = sg_c * CM_STRIP + ni * 16u;
+                    MatB bm = MatB.Load<CoopMatMatrixLayout.ColumnMajor>(sb, cb * CM_WORDS + kk, CM_WORDS);
+                    acc[ni] = coopMatMulAdd<float, false>(a, bm, acc[ni]);
                 }
-            } else {
-                [ForceUnroll] for (uint q = 0u; q < cpw; q++) sb[c * CM_BK + wi * cpw + q] = half(0.0);
             }
         }
-#endif
+#if !defined(PIE_BF16_MATRIX)
+        if (pass == 1u) break;
         GroupMemoryBarrierWithGroupSync();
-        [ForceUnroll] for (uint kk = 0u; kk < CM_BK; kk += 16u) {
-            MatA a = MatA.Load<CoopMatMatrixLayout.RowMajor>(sa, sg_r * 16u * CM_BK + kk, CM_BK);
-            [ForceUnroll] for (uint ni = 0u; ni < CM_NACC; ni++) {
-                uint cb = sg_c * CM_STRIP + ni * 16u;
-                MatB bm = MatB.Load<CoopMatMatrixLayout.ColumnMajor>(sb, cb * CM_BK + kk, CM_BK);
-                acc[ni] = coopMatMulAdd<float, false>(a, bm, acc[ni]);
-            }
+        [ForceUnroll] for (uint i = 0u; i < CM_X_EACH; i++) {
+            uint at = flat + i * CM_THREADS;
+            if (at < uint(PIE_BM) * CM_WORDS) row_max[at] = most[i];
+        }
+        if (flat == 0u) again = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        if (flat < uint(PIE_BM)) {
+            uint r = flat * CM_WORDS;
+            uint top = max(max(row_max[r], row_max[r + 1u]), max(row_max[r + 2u], row_max[r + 3u]));
+            bool far = top > CM_FAR && top < 0x7f800000u;
+            row_scale[flat] = far ? exp2(-ceil(log2(asfloat(top) / 32768.0))) : 1.0;
+            if (far) InterlockedOr(again, 1u);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (again == 0u) break;
+        [ForceUnroll] for (uint i = 0u; i < CM_X_EACH; i++) {
+            scale[i] = row_scale[min((flat + i * CM_THREADS) / CM_WORDS, uint(PIE_BM) - 1u)];
         }
     }
+#endif
 
     [ForceUnroll] for (uint ni = 0u; ni < CM_NACC; ni++) {
         GroupMemoryBarrierWithGroupSync();
-        acc[ni].Store<CoopMatMatrixLayout.RowMajor>(sc, sg * 256u, 16u);
+        acc[ni].Store<CoopMatMatrixLayout.RowMajor>(sc, sg * 64u, 4u);
         GroupMemoryBarrierWithGroupSync();
         [ForceUnroll] for (uint i = 0u; i < 8u; i++) {
             uint el = lane + i * 32u;
@@ -224,7 +291,10 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             uint row = row0 + sg_r * 16u + r;
             uint col = col0 + sg_c * CM_STRIP + ni * 16u + c;
             if (col < n) {
-                float v = sc[sg * 256u + el] / row_scale[sg_r * 16u + r];
+                float v = sc[sg * 64u + el / 4u][el % 4u];
+#if !defined(PIE_BF16_MATRIX)
+                v /= row_scale[sg_r * 16u + r];
+#endif
 #if defined(PIE_BIASED)
 #if defined(PIE_TABLED)
                 v += TBIAS(col);
@@ -553,16 +623,22 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
 // pie:instantiate linear_moe_select_tiled_mxfp4_bf16_gs_32_b_4_bm_16_bn_32 PIE_BM=16 PIE_MXFP4=1
 // pie:instantiate linear_moe_select_tiled_mxfp4_bf16_gs_32_b_4_bm_16_bn_64 PIE_BM=16 PIE_MXFP4=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_mxfp4_bf16_gs_32_b_4_bm_16_bn_64 PIE_BM=16 PIE_MXFP4=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_mxfp4_bf16_gs_32_b_4_bm_32_bn_32 PIE_BM=32 PIE_MXFP4=1
 // pie:instantiate linear_moe_select_tiled_mxfp4_bf16_gs_32_b_4_bm_32_bn_64 PIE_BM=32 PIE_MXFP4=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_mxfp4_bf16_gs_32_b_4_bm_32_bn_64 PIE_BM=32 PIE_MXFP4=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_mxfp4_bf16_gs_32_b_4_bm_64_bn_32 PIE_BM=64 PIE_MXFP4=1
 // pie:instantiate linear_moe_select_tiled_mxfp4_bf16_gs_32_b_4_bm_64_bn_64 PIE_BM=64 PIE_MXFP4=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_mxfp4_bf16_gs_32_b_4_bm_64_bn_64 PIE_BM=64 PIE_MXFP4=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_mxfp4_bias_bf16_gs_32_b_4_bm_16_bn_32 PIE_BM=16 PIE_MXFP4=1 PIE_BIASED=1
 // pie:instantiate linear_moe_select_tiled_mxfp4_bias_bf16_gs_32_b_4_bm_16_bn_64 PIE_BM=16 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_mxfp4_bias_bf16_gs_32_b_4_bm_16_bn_64 PIE_BM=16 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_mxfp4_bias_bf16_gs_32_b_4_bm_32_bn_32 PIE_BM=32 PIE_MXFP4=1 PIE_BIASED=1
 // pie:instantiate linear_moe_select_tiled_mxfp4_bias_bf16_gs_32_b_4_bm_32_bn_64 PIE_BM=32 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_mxfp4_bias_bf16_gs_32_b_4_bm_32_bn_64 PIE_BM=32 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_mxfp4_bias_bf16_gs_32_b_4_bm_64_bn_32 PIE_BM=64 PIE_MXFP4=1 PIE_BIASED=1
 // pie:instantiate linear_moe_select_tiled_mxfp4_bias_bf16_gs_32_b_4_bm_64_bn_64 PIE_BM=64 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_mxfp4_bias_bf16_gs_32_b_4_bm_64_bn_64 PIE_BM=64 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_affine_bf16_gs_64_b_4_bm_16_bn_32 PIE_BM=16 PIE_GROUP=64 PIE_BITS=4
 // pie:instantiate linear_moe_select_tiled_affine_bf16_gs_32_b_4_bm_16_bn_32 PIE_BM=16 PIE_GROUP=32 PIE_BITS=4
 // pie:instantiate linear_moe_select_tiled_affine_bf16_gs_32_b_8_bm_16_bn_32 PIE_BM=16 PIE_GROUP=32 PIE_BITS=8
@@ -649,16 +725,22 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate linear_moe_select_tiled_affine_bias_bf16_gs_128_b_2_bm_64_bn_64 PIE_BM=64 PIE_GROUP=128 PIE_BITS=2 PIE_BIASED=1 PIE_TIER=coopmat PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bf16_gs_32_b_4_bm_16_bn_32 PIE_BM=16 PIE_TABLED=1 PIE_MXFP4=1
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bf16_gs_32_b_4_bm_16_bn_64 PIE_BM=16 PIE_TABLED=1 PIE_MXFP4=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bf16_gs_32_b_4_bm_16_bn_64 PIE_BM=16 PIE_TABLED=1 PIE_MXFP4=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bf16_gs_32_b_4_bm_32_bn_32 PIE_BM=32 PIE_TABLED=1 PIE_MXFP4=1
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bf16_gs_32_b_4_bm_32_bn_64 PIE_BM=32 PIE_TABLED=1 PIE_MXFP4=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bf16_gs_32_b_4_bm_32_bn_64 PIE_BM=32 PIE_TABLED=1 PIE_MXFP4=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bf16_gs_32_b_4_bm_64_bn_32 PIE_BM=64 PIE_TABLED=1 PIE_MXFP4=1
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bf16_gs_32_b_4_bm_64_bn_64 PIE_BM=64 PIE_TABLED=1 PIE_MXFP4=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bf16_gs_32_b_4_bm_64_bn_64 PIE_BM=64 PIE_TABLED=1 PIE_MXFP4=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bias_bf16_gs_32_b_4_bm_16_bn_32 PIE_BM=16 PIE_TABLED=1 PIE_MXFP4=1 PIE_BIASED=1
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bias_bf16_gs_32_b_4_bm_16_bn_64 PIE_BM=16 PIE_TABLED=1 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bias_bf16_gs_32_b_4_bm_16_bn_64 PIE_BM=16 PIE_TABLED=1 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bias_bf16_gs_32_b_4_bm_32_bn_32 PIE_BM=32 PIE_TABLED=1 PIE_MXFP4=1 PIE_BIASED=1
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bias_bf16_gs_32_b_4_bm_32_bn_64 PIE_BM=32 PIE_TABLED=1 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bias_bf16_gs_32_b_4_bm_32_bn_64 PIE_BM=32 PIE_TABLED=1 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bias_bf16_gs_32_b_4_bm_64_bn_32 PIE_BM=64 PIE_TABLED=1 PIE_MXFP4=1 PIE_BIASED=1
 // pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bias_bf16_gs_32_b_4_bm_64_bn_64 PIE_BM=64 PIE_TABLED=1 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_moe_select_tiled_tabled_mxfp4_bias_bf16_gs_32_b_4_bm_64_bn_64 PIE_BM=64 PIE_TABLED=1 PIE_MXFP4=1 PIE_BIASED=1 PIE_TIER=bf16matrix PIE_TARGET=spirv
 // pie:instantiate linear_moe_select_tiled_tabled_affine_bf16_gs_64_b_4_bm_16_bn_32 PIE_BM=16 PIE_TABLED=1 PIE_GROUP=64 PIE_BITS=4
 // pie:instantiate linear_moe_select_tiled_tabled_affine_bf16_gs_32_b_4_bm_16_bn_32 PIE_BM=16 PIE_TABLED=1 PIE_GROUP=32 PIE_BITS=4
 // pie:instantiate linear_moe_select_tiled_tabled_affine_bf16_gs_32_b_8_bm_16_bn_32 PIE_BM=16 PIE_TABLED=1 PIE_GROUP=32 PIE_BITS=8

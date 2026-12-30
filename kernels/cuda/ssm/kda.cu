@@ -1,11 +1,13 @@
 #include "ssm/copy.cuh"
 #include "prim/state_rows.cuh"
 #include "ssm/carry.cuh"
+#include "window.cuh"
 
 namespace pie::ssm {
 
 template <class ElemT>
 __device__ __forceinline__ void kda_gate_beta_impl(
+    Live live,
     const ElemT* __restrict__ raw_g,
     const ElemT* __restrict__ raw_beta,
     const float* __restrict__ A_log,
@@ -13,20 +15,18 @@ __device__ __forceinline__ void kda_gate_beta_impl(
     float* __restrict__ gate_out,
     float* __restrict__ beta_out,
     int T, int H, int D,
-    float lower_bound,
-    const u32* __restrict__ win)
+    float lower_bound)
 {
     const int t = blockIdx.x;
 
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
+    if (live.past(t)) return;
 
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
     const int h = blockIdx.y;
     if (t >= T || h >= H) return;
 
     const float a = __expf(A_log[h]);
     const long long base = ((long long)t * H + h) * D;
-    const long long src = ((long long)t_row * H + h) * D;
+    const long long src = ((long long)t * H + h) * D;
 
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         const float g = Elem<ElemT>::to_f32(raw_g[src + d]) + dt_bias[(long long)h * D + d];
@@ -34,7 +34,6 @@ __device__ __forceinline__ void kda_gate_beta_impl(
         if (lower_bound < 0.f) {
             gate = lower_bound * sigmoidf(a * g);
         } else {
-
             const float sp = (g > 20.f) ? g : __logf(1.f + __expf(g));
             gate = -a * sp;
         }
@@ -43,7 +42,7 @@ __device__ __forceinline__ void kda_gate_beta_impl(
 
     if (threadIdx.x == 0) {
         beta_out[(long long)t * H + h] =
-            sigmoidf(Elem<ElemT>::to_f32(raw_beta[(long long)t_row * H + h]));
+            sigmoidf(Elem<ElemT>::to_f32(raw_beta[(long long)t * H + h]));
     }
 }
 
@@ -57,10 +56,11 @@ __global__ void kda_gate_beta(
     float* __restrict__ beta_out,
     int T, int H, int D,
     float lower_bound,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    kda_gate_beta_impl<ElemT>(
-        raw_g, raw_beta, A_log, dt_bias, gate_out, beta_out, T, H, D, lower_bound, win);
+    windowed<&kda_gate_beta_impl<ElemT>>(
+        win, by_rows(raw_g, H * D), by_rows(raw_beta, H), A_log, dt_bias, gate_out, beta_out, T, H,
+        D, lower_bound);
 }
 
 // `kda_gate_beta` a row a block: each thread four channels of the
@@ -68,6 +68,7 @@ __global__ void kda_gate_beta(
 // forms it, each head's beta).
 template <class ElemT>
 __device__ __forceinline__ void kda_gate_beta_rows_impl(
+    Live live,
     const ElemT* __restrict__ raw_g,
     const ElemT* __restrict__ raw_beta,
     const float* __restrict__ A_log,
@@ -75,20 +76,18 @@ __device__ __forceinline__ void kda_gate_beta_rows_impl(
     float* __restrict__ gate_out,
     float* __restrict__ beta_out,
     int T, int H, int D,
-    float lower_bound,
-    const u32* __restrict__ win)
+    float lower_bound)
 {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
     pdl_wait();
     pdl_launch();
     const int t = blockIdx.x;
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
+    if (live.past(t)) return;
     if (t >= T) return;
     const int width = H * D;
     const long long base = static_cast<long long>(t) * width;
-    const long long src = static_cast<long long>(t_row) * width;
+    const long long src = static_cast<long long>(t) * width;
     // `gridDim.y` blocks share the row's channels (a decode's few rows).
     for (int e = (blockIdx.y * blockDim.x + threadIdx.x) * 4; e < width;
          e += gridDim.y * blockDim.x * 4) {
@@ -110,7 +109,7 @@ __device__ __forceinline__ void kda_gate_beta_rows_impl(
     }
     for (int h = threadIdx.x; h < H && blockIdx.y == 0; h += blockDim.x) {
         beta_out[static_cast<long long>(t) * H + h] =
-            sigmoidf(Elem<ElemT>::to_f32(raw_beta[static_cast<long long>(t_row) * H + h]));
+            sigmoidf(Elem<ElemT>::to_f32(raw_beta[static_cast<long long>(t) * H + h]));
     }
 }
 
@@ -124,10 +123,11 @@ __global__ void kda_gate_beta_rows(
     float* __restrict__ beta_out,
     int T, int H, int D,
     float lower_bound,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    kda_gate_beta_rows_impl<ElemT>(
-        raw_g, raw_beta, A_log, dt_bias, gate_out, beta_out, T, H, D, lower_bound, win);
+    windowed<&kda_gate_beta_rows_impl<ElemT>>(
+        win, by_rows(raw_g, H * D), by_rows(raw_beta, H), A_log, dt_bias, gate_out, beta_out, T, H,
+        D, lower_bound);
 }
 
 // `kda_qkv_prep` a warp a head: block (row, plane, z) takes heads
@@ -137,25 +137,24 @@ __global__ void kda_gate_beta_rows(
 // `width` whole `head_dim`s.
 template <class ElemT, int BLOCK>
 __device__ __forceinline__ void kda_qkv_prep_heads_impl(
+    Live live,
     const ElemT* __restrict__ mixed,
     float* __restrict__ q_out,
     float* __restrict__ k_out,
     float* __restrict__ v_out,
-    int width, int head_dim, float eps,
-    const u32* __restrict__ win)
+    int width, int head_dim, float eps)
 {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
     pdl_wait();
     pdl_launch();
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past(n)) return;
     const int plane = blockIdx.y;
     const int lane = threadIdx.x % 32;
     const int h = blockIdx.z * (BLOCK / 32) + static_cast<int>(threadIdx.x) / 32;
     if (h * head_dim >= width) return;
-    const ElemT* src = mixed + (long long)n_row * 3 * width + (long long)plane * width + h * head_dim;
+    const ElemT* src = mixed + (long long)n * 3 * width + (long long)plane * width + h * head_dim;
     float* dst = (plane == 0 ? q_out : (plane == 1 ? k_out : v_out)) + (long long)n * width + h * head_dim;
     if (plane == 2) {
         for (int d = lane; d < head_dim; d += 32) dst[d] = Elem<ElemT>::to_f32(src[d]);
@@ -179,28 +178,27 @@ __global__ void kda_qkv_prep_heads(
     float* __restrict__ k_out,
     float* __restrict__ v_out,
     int width, int head_dim, float eps,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    kda_qkv_prep_heads_impl<ElemT, BLOCK>(mixed, q_out, k_out, v_out, width, head_dim, eps, win);
+    windowed<&kda_qkv_prep_heads_impl<ElemT, BLOCK>>(
+        win, by_rows(mixed, 3 * width), q_out, k_out, v_out, width, head_dim, eps);
 }
 
 template <class ElemT, int BLOCK>
 __device__ __forceinline__ void kda_qkv_prep_impl(
+    Live live,
     const ElemT* __restrict__ mixed,
     float* __restrict__ q_out,
     float* __restrict__ k_out,
     float* __restrict__ v_out,
-    int width, int head_dim, float eps,
-    const u32* __restrict__ win)
+    int width, int head_dim, float eps)
 {
-
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past(n)) return;
     const int plane = blockIdx.y;
     const int tid = threadIdx.x;
     const ElemT* src =
-        mixed + (long long)n_row * 3 * width + (long long)plane * width;
+        mixed + (long long)n * 3 * width + (long long)plane * width;
     float* dst =
         (plane == 0 ? q_out : (plane == 1 ? k_out : v_out)) +
         (long long)n * width;
@@ -243,9 +241,10 @@ __global__ void kda_qkv_prep(
     float* __restrict__ k_out,
     float* __restrict__ v_out,
     int width, int head_dim, float eps,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    kda_qkv_prep_impl<ElemT, BLOCK>(mixed, q_out, k_out, v_out, width, head_dim, eps, win);
+    windowed<&kda_qkv_prep_impl<ElemT, BLOCK>>(
+        win, by_rows(mixed, 3 * width), q_out, k_out, v_out, width, head_dim, eps);
 }
 
 // The KDA scan walks its `D x D` head state in place, so a row that does not
@@ -271,43 +270,30 @@ __device__ __forceinline__ float* kda_state_or_copy(
 // `kPer` consecutive dims of a state row in registers (`D = 32 kPer`), and a
 // warp walks four rows at once: one load and one store a row.
 template <class ElemT, int kPer>
-__global__ void kda_step_fused(
-    const ElemT* __restrict__ mixed,
-    const ElemT* __restrict__ raw_g,
-    const ElemT* __restrict__ raw_beta,
-    const float* __restrict__ A_log,
-    const float* __restrict__ dt_bias,
-    float lower_bound,
-    float eps,
-    StateRows rows,
-    float* __restrict__ out,
-    int H, int D,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    float* __restrict__ work,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void kda_step_fused_rows(
+    Live live, const ElemT* __restrict__ mixed, const ElemT* __restrict__ raw_g,
+    const ElemT* __restrict__ raw_beta, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias, float lower_bound, float eps, StateRows rows,
+    float* __restrict__ out, int H, int D, bool write_state,
+    const u8* __restrict__ write_state_mask) {
     const int r = blockIdx.x;
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-    const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
+    if (live.past(r)) return;
     // A staged launch's state rows and fold mask are the whole fire's: a
-    // row's lane stands `win[3]` lanes in, as its row stands `win[1]` in.
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
     const int h = blockIdx.y;
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     const long long rh = (long long)r * H + h;
     const long long width = (long long)H * D;
-    const ElemT* row = mixed + (long long)r_row * 3 * width + (long long)h * D;
+    const ElemT* row = mixed + (long long)r * 3 * width + (long long)h * D;
     // This block's value rows of the state: a `gridDim.z`-th of them, so a
     // decode's few heads spread over the SMs. A row that does not fold its
-    // boundary lands its walked rows in `work`, and the slot stays as it was.
+    // boundary lands none of them, and the slot stays as it was.
     const int per = (D + gridDim.z - 1) / gridDim.z;
     const int v0 = blockIdx.z * per;
     const int v1 = min(D, v0 + per);
     const float* st = rows.atom<float>(rid, h, (long long)D * D);
-    float* dst = folds(write_state, write_state_mask, rl) ? const_cast<float*>(st) : work + rh * D * D;
-    float* out_h = out + ((long long)r_row * H + h) * D;
+    float* dst = folds(write_state, write_state_mask, r) ? const_cast<float*>(st) : nullptr;
+    float* out_h = out + ((long long)r * H + h) * D;
 
     extern __shared__ float smem[];
     float* sq = smem;
@@ -331,10 +317,10 @@ __global__ void kda_step_fused(
         if (lane == 0) norms[warp] = acc;
     }
     if (threadIdx.x == 0) {
-        beta_s = sigmoidf(Elem<ElemT>::to_f32(raw_beta[(long long)r_row * H + h]));
+        beta_s = sigmoidf(Elem<ElemT>::to_f32(raw_beta[(long long)r * H + h]));
     }
     const float a = __expf(A_log[h]);
-    const long long gsrc = ((long long)r_row * H + h) * D;
+    const long long gsrc = ((long long)r * H + h) * D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         const float g = Elem<ElemT>::to_f32(raw_g[gsrc + d]) + dt_bias[(long long)h * D + d];
         float gate;
@@ -401,7 +387,7 @@ __global__ void kda_step_fused(
                 s[j][i] += k[i] * delta;
                 acc[j] += s[j][i] * q[i];
             }
-            if (base + j < v1) Vec::store(dst + (long long)(base + j) * D + k0, s[j]);
+            if (dst != nullptr && base + j < v1) Vec::store(dst + (long long)(base + j) * D + k0, s[j]);
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -410,6 +396,26 @@ __global__ void kda_step_fused(
         }
         if (lane < kRows && base + lane < v1) out_h[base + lane] = acc[lane];
     }
+}
+
+template <class ElemT, int kPer>
+__global__ void kda_step_fused(
+    const ElemT* __restrict__ mixed,
+    const ElemT* __restrict__ raw_g,
+    const ElemT* __restrict__ raw_beta,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float lower_bound,
+    float eps,
+    StateRows rows,
+    float* __restrict__ out,
+    int H, int D,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    FireWindow win) {
+    windowed<&kda_step_fused_rows<ElemT, kPer>>(
+        win, by_rows(mixed, 3 * H * D), by_rows(raw_g, H * D), by_rows(raw_beta, H), A_log, dt_bias,
+        lower_bound, eps, rows, by_rows(out, H * D), H, D, write_state, by_lanes(write_state_mask));
 }
 
 // A KDA channel's log-gate from its raw forget value plus bias, as
@@ -444,22 +450,12 @@ __device__ __forceinline__ float kda_log_gate(float g, float a, float lower_boun
 // stored once, folded through `commit` rows of the run, where it folds. The
 // own row's forget, beta and `u` land in its buffer.
 template <class ElemT, int kPer>
-__global__ void kda_step_carried(
-    const ElemT* __restrict__ mixed,
-    const ElemT* __restrict__ raw_g,
-    const ElemT* __restrict__ raw_beta,
-    const float* __restrict__ A_log,
-    const float* __restrict__ dt_bias,
-    float lower_bound,
-    float eps,
-    StateRows rows,
-    float* __restrict__ out,
-    int H, int D,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    Carry carry,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void kda_step_carried_rows(
+    Live live, const ElemT* __restrict__ mixed, const ElemT* __restrict__ raw_g,
+    const ElemT* __restrict__ raw_beta, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias, float lower_bound, float eps, StateRows rows,
+    float* __restrict__ out, int H, int D, bool write_state,
+    const u8* __restrict__ write_state_mask, Carry carry) {
     constexpr int CH = 16;
     constexpr int DM = 128;
     constexpr int kRows = 4;
@@ -468,28 +464,26 @@ __global__ void kda_step_carried(
     __shared__ __align__(16) float sgl[CH][DM];
     __shared__ float2 sdots[CH];
     const int r = blockIdx.x;
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-    const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
+    if (live.past(r)) return;
     const int h = blockIdx.y;
     const long long width = (long long)H * D;
-    const long long gsrc = ((long long)r_row * H + h) * D;
-    const CarryLane cl = carry.lane(rl);
+    const long long gsrc = ((long long)r * H + h) * D;
+    const CarryLane cl = carry.lane(r);
     if (blockIdx.z == 0) {
         if (ElemT* dst = carry.own_row<ElemT>(cl, 0, 0)) {
             for (int d = threadIdx.x; d < D; d += blockDim.x) dst[(long long)h * D + d] = raw_g[gsrc + d];
         }
         if (threadIdx.x == 0) {
-            if (ElemT* dst = carry.own_row<ElemT>(cl, 0, 1)) dst[h] = raw_beta[(long long)r_row * H + h];
+            if (ElemT* dst = carry.own_row<ElemT>(cl, 0, 1)) dst[h] = raw_beta[(long long)r * H + h];
         }
     }
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     const int per = (D + gridDim.z - 1) / gridDim.z;
     const int v0 = blockIdx.z * per;
     const int v1 = min(D, v0 + per);
     float* st = rows.atom<float>(rid, h, (long long)D * D);
-    float* out_h = out + ((long long)r_row * H + h) * D;
+    float* out_h = out + ((long long)r * H + h) * D;
 
     extern __shared__ float smem[];
     float* sq = smem;
@@ -504,7 +498,7 @@ __global__ void kda_step_carried(
     const int warps = blockDim.x >> 5;
     const int k0 = lane * kPer;
     const int base = v0 + warp * kRows;
-    const bool live = base < v1;
+    const bool inside = base < v1;
     float s[kRows][kPer];
     #pragma unroll
     for (int j = 0; j < kRows; ++j) {
@@ -512,7 +506,7 @@ __global__ void kda_step_carried(
     }
     const float a = __expf(A_log[h]);
     // The own row: its normalized q and k, its log-gates, v and beta.
-    const ElemT* row = mixed + (long long)r_row * 3 * width + (long long)h * D;
+    const ElemT* row = mixed + (long long)r * 3 * width + (long long)h * D;
     if (warp < 2) {
         const ElemT* src = row + (long long)warp * width;
         float acc = 0.f;
@@ -523,7 +517,7 @@ __global__ void kda_step_carried(
         acc = ::pie::warp_sum(acc);
         if (lane == 0) norms[warp] = acc;
     }
-    if (threadIdx.x == 0) beta_s = sigmoidf(Elem<ElemT>::to_f32(raw_beta[(long long)r_row * H + h]));
+    if (threadIdx.x == 0) beta_s = sigmoidf(Elem<ElemT>::to_f32(raw_beta[(long long)r * H + h]));
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         sg[d] = kda_log_gate(Elem<ElemT>::to_f32(raw_g[gsrc + d]) + dt_bias[(long long)h * D + d], a, lower_bound);
         sv[d] = Elem<ElemT>::to_f32(row[2 * width + d]);
@@ -611,7 +605,7 @@ __global__ void kda_step_carried(
         }
         __syncthreads();
         // A lane a row: its `u` on the warp's value rows, weighted.
-        if (live && lane < rows_c) {
+        if (inside && lane < rows_c) {
             u64 slot;
             u32 tok;
             carry.carried_at(cl, cb + lane, slot, tok);
@@ -670,8 +664,8 @@ __global__ void kda_step_carried(
         out_h[base + lane] = acc[lane];
         if (float* dst = carry.own_row<float>(cl, 0, 3)) dst[(long long)h * D + base + lane] = un[lane];
     }
-    const int commit = carry.commit(rl, n + 1);
-    if (!folds(write_state, write_state_mask, rl) || commit <= 0 || !live) return;
+    const int commit = carry.commit(r, n + 1);
+    if (!folds(write_state, write_state_mask, r) || commit <= 0 || !inside) return;
     // The rows the lane commits fold into the state: its buffered ones, then
     // its own where it commits that too.
     const int folded = min(commit, n);
@@ -712,6 +706,28 @@ __global__ void kda_step_carried(
     }
 }
 
+template <class ElemT, int kPer>
+__global__ void kda_step_carried(
+    const ElemT* __restrict__ mixed,
+    const ElemT* __restrict__ raw_g,
+    const ElemT* __restrict__ raw_beta,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float lower_bound,
+    float eps,
+    StateRows rows,
+    float* __restrict__ out,
+    int H, int D,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    Carry carry,
+    FireWindow win) {
+    windowed<&kda_step_carried_rows<ElemT, kPer>>(
+        win, by_rows(mixed, 3 * H * D), by_rows(raw_g, H * D), by_rows(raw_beta, H), A_log, dt_bias,
+        lower_bound, eps, rows, by_rows(out, H * D), H, D, write_state, by_lanes(write_state_mask),
+        carry);
+}
+
 // The buffered rows a chunked KDA fire's lanes land past their commit,
 // made ready for a later decode's linear attention: each row's convolved
 // keys (plane 2) and corrected value `u` (plane 3), from the state as the
@@ -721,43 +737,29 @@ __global__ void kda_step_carried(
 // state stays as it was. A block a (lane, head, slice of value rows), a
 // warp four rows of them in registers; the own rows' `[q | k | v]`, forget
 // and beta rows read where the fire lays them: the lane's extended rows
-// (`ext`: row `RsLane::ext + j`) or its own (`qo_indptr`, the window's row
-// offset `win[1]`).
+// (`ext`: row `RsLane::ext + j`) or its own
+// (`qo_indptr`).
 template <class ElemT, int kPer>
-__global__ void kda_tail_corrected(
-    const ElemT* __restrict__ mixed,
-    const ElemT* __restrict__ raw_g,
-    const ElemT* __restrict__ raw_beta,
-    const float* __restrict__ A_log,
-    const float* __restrict__ dt_bias,
-    float lower_bound,
-    float eps,
-    StateRows rows,
-    const u32* __restrict__ qo_indptr,
-    bool ext,
-    int H, int D,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    int lanes_stated,
-    Carry carry,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void kda_tail_corrected_rows(
+    Live live, const ElemT* __restrict__ mixed, const ElemT* __restrict__ raw_g,
+    const ElemT* __restrict__ raw_beta, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias, float lower_bound, float eps, StateRows rows,
+    const u32* __restrict__ qo_indptr, bool ext, int H, int D, bool write_state,
+    const u8* __restrict__ write_state_mask, int lanes_stated, Carry carry) {
     constexpr int kRows = 4;
     using Vec = Packed<kPer>;
-    const int lanes = win != nullptr ? static_cast<int>(win[2]) : lanes_stated;
+    const int lanes = static_cast<int>(live.lanes(lanes_stated));
     const int r = blockIdx.x;
     if (r >= lanes) return;
     const int h = blockIdx.y;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
-    const CarryLane cl = carry.lane(rl);
+    const CarryLane cl = carry.lane(r);
     if (cl.at == CARRY_NONE) return;
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     const int n = carry.carried(cl);
     const int own = static_cast<int>(qo_indptr[r + 1] - qo_indptr[r]);
     const int run = n + own;
-    const int start = folds(write_state, write_state_mask, rl) ? carry.commit(rl, run) : 0;
+    const int start = folds(write_state, write_state_mask, r) ? carry.commit(r, run) : 0;
     if (start >= run) return;
     const long long width = (long long)H * D;
     const int per = (D + gridDim.z - 1) / gridDim.z;
@@ -788,7 +790,7 @@ __global__ void kda_tail_corrected(
         const bool carried = j < n;
         const int e = j - n;
         const long long at = ext ? static_cast<long long>(cl.ext) + j
-                                 : static_cast<long long>(row0) + qo_indptr[r] + e;
+                                 : qo_indptr[r] + e;
         const ElemT* krow;
         const ElemT* frow;
         const float* urow = nullptr;
@@ -870,12 +872,36 @@ __global__ void kda_tail_corrected(
     }
 }
 
+template <class ElemT, int kPer>
+__global__ void kda_tail_corrected(
+    const ElemT* __restrict__ mixed,
+    const ElemT* __restrict__ raw_g,
+    const ElemT* __restrict__ raw_beta,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float lower_bound,
+    float eps,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    bool ext,
+    int H, int D,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    int lanes_stated,
+    Carry carry,
+    FireWindow win) {
+    windowed<&kda_tail_corrected_rows<ElemT, kPer>>(
+        win, by_rows(mixed, ext ? 0 : 3 * H * D), by_rows(raw_g, ext ? 0 : H * D),
+        by_rows(raw_beta, ext ? 0 : H), A_log, dt_bias, lower_bound, eps, rows, qo_indptr, ext, H,
+        D, write_state, by_lanes(write_state_mask), lanes_stated, carry);
+}
+
 // `kda_step`'s value rows `v_lo..v_hi` of a head's `D = 128
 // kRuns` state in registers: a lane's float4 of each 128-column run, a
 // warp's `kPair` rows loaded together so their reads are in flight at
-// once, each row read once and written once.
+// once, each row read once and written once, to `dst` where it lands.
 template <int kRuns, int kPair>
-__device__ __forceinline__ void kda_step_rows(float* st, const float* sq, const float* sk,
+__device__ __forceinline__ void kda_step_rows(const float* st, float* dst, const float* sq, const float* sk,
                                               const float* sg, const float* v_h, float beta_h,
                                               float* out_h, int v_lo, int v_hi, int lane,
                                               int warp, int warps) {
@@ -914,7 +940,9 @@ __device__ __forceinline__ void kda_step_rows(float* st, const float* sq, const 
             acc[p] = 0.f;
             if (v0 + p >= v_hi) continue;
             const float delta = (v_h[v0 + p] - mem[p]) * beta_h;
-            float4* row = reinterpret_cast<float4*>(st + (long long)(v0 + p) * D);
+            float4* row = dst != nullptr
+                ? reinterpret_cast<float4*>(dst + (long long)(v0 + p) * D)
+                : nullptr;
 #pragma unroll
             for (int c = 0; c < kRuns; ++c) {
                 const int at = c * 32 + lane;
@@ -925,7 +953,7 @@ __device__ __forceinline__ void kda_step_rows(float* st, const float* sq, const 
                 x.y += kk.y * delta;
                 x.z += kk.z * delta;
                 x.w += kk.w * delta;
-                row[at] = x;
+                if (row != nullptr) row[at] = x;
                 acc[p] += x.x * qq.x + x.y * qq.y + x.z * qq.z + x.w * qq.w;
             }
         }
@@ -942,6 +970,7 @@ __device__ __forceinline__ void kda_step_rows(float* st, const float* sq, const 
 }
 
 __device__ __forceinline__ void kda_step_impl(
+    Live live,
     const float* __restrict__ q_norm,
     const float* __restrict__ k_norm,
     const float* __restrict__ v,
@@ -951,9 +980,7 @@ __device__ __forceinline__ void kda_step_impl(
     float* __restrict__ out,
     int H, int D,
     bool write_state,
-    const u8* __restrict__ write_state_mask,
-    float* __restrict__ work,
-    const u32* __restrict__ win)
+    const u8* __restrict__ write_state_mask)
 {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
@@ -961,12 +988,9 @@ __device__ __forceinline__ void kda_step_impl(
     pdl_launch();
     const int r = blockIdx.y;
 
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
+    if (live.past(r)) return;
 
-    const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
     // A staged launch's state rows and fold mask are the whole fire's: a
-    // row's lane stands `win[3]` lanes in, as its row stands `win[1]` in.
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
     const int splits = static_cast<int>(gridDim.x) / H;
     const int h = static_cast<int>(blockIdx.x) / splits;
 
@@ -977,21 +1001,17 @@ __device__ __forceinline__ void kda_step_impl(
     const float* g_h = gate   + rh * D;
     const float beta_h = beta[rh];
 
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     // `splits` adjacent blocks share the head's value rows:
-    // this block's run of them, and only those copied where the row does not
-    // fold.
+    // this block's run of them, landed only where the row folds.
     const int per = (D + splits - 1) / splits;
     const int v_lo = static_cast<int>(blockIdx.x) % splits * per;
     const int v_hi = min(D, v_lo + per);
-    float* st = rows.atom<float>(rid, h, (long long)D * D);
-    if (!folds(write_state, write_state_mask, rl)) {
-        float* copy = work + rh * D * D;
-        for (int i = v_lo * D + threadIdx.x; i < v_hi * D; i += blockDim.x) copy[i] = st[i];
-        st = copy;
-    }
-    float* out_h = out + ((long long)r_row * H + h) * D;
+    float* slot = rows.atom<float>(rid, h, (long long)D * D);
+    const float* st = slot;
+    float* dst = folds(write_state, write_state_mask, r) ? slot : nullptr;
+    float* out_h = out + ((long long)r * H + h) * D;
     for (int i = v_lo * D + static_cast<int>(threadIdx.x) * 32; i < v_hi * D; i += static_cast<int>(blockDim.x) * 32)
         asm volatile("prefetch.global.L2 [%0];" ::"l"(st + i));
 
@@ -1012,21 +1032,20 @@ __device__ __forceinline__ void kda_step_impl(
 
     if (D == 128 || D == 256 || D == 512) {
         if (D == 128) {
-            kda_step_rows<1, 8>(st, sq, sk, sg, v_h, beta_h, out_h, v_lo, v_hi, lane, warp, warps);
+            kda_step_rows<1, 8>(st, dst, sq, sk, sg, v_h, beta_h, out_h, v_lo, v_hi, lane, warp, warps);
         } else if (D == 256) {
-            kda_step_rows<2, 4>(st, sq, sk, sg, v_h, beta_h, out_h, v_lo, v_hi, lane, warp, warps);
+            kda_step_rows<2, 4>(st, dst, sq, sk, sg, v_h, beta_h, out_h, v_lo, v_hi, lane, warp, warps);
         } else {
-            kda_step_rows<4, 2>(st, sq, sk, sg, v_h, beta_h, out_h, v_lo, v_hi, lane, warp, warps);
+            kda_step_rows<4, 2>(st, dst, sq, sk, sg, v_h, beta_h, out_h, v_lo, v_hi, lane, warp, warps);
         }
         return;
     }
     for (int vi = v_lo + warp; vi < v_hi; vi += warps) {
-        float* row = st + (long long)vi * D;
+        const float* row = st + (long long)vi * D;
+        float* land = dst != nullptr ? dst + (long long)vi * D : nullptr;
         float mem = 0.f;
         for (int ki = lane; ki < D; ki += 32) {
-            const float sv = row[ki] * sg[ki];
-            row[ki] = sv;
-            mem += sv * sk[ki];
+            mem += row[ki] * sg[ki] * sk[ki];
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -1036,9 +1055,9 @@ __device__ __forceinline__ void kda_step_impl(
 
         float acc = 0.f;
         for (int ki = lane; ki < D; ki += 32) {
-            const float sv = row[ki] + sk[ki] * delta;
-            row[ki] = sv;
+            const float sv = row[ki] * sg[ki] + sk[ki] * delta;
             acc += sv * sq[ki];
+            if (land != nullptr) land[ki] = sv;
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -1059,13 +1078,15 @@ __global__ void kda_step(
     int H, int D,
     bool write_state,
     const u8* __restrict__ write_state_mask,
-    float* __restrict__ work,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    kda_step_impl(q_norm, k_norm, v, gate, beta, rows, out, H, D, write_state, write_state_mask, work, win);
+    windowed<&kda_step_impl>(
+        win, q_norm, k_norm, v, gate, beta, rows, by_rows(out, H * D), H, D, write_state,
+        by_lanes(write_state_mask));
 }
 
 __device__ __forceinline__ void kda_chunked_impl(
+    Live live,
     const float* __restrict__ q_norm,
     const float* __restrict__ k_norm,
     const float* __restrict__ v,
@@ -1079,33 +1100,30 @@ __device__ __forceinline__ void kda_chunked_impl(
     const int* __restrict__ commit_len,
     const u8* __restrict__ write_state_mask,
     const int* __restrict__ begin_at,
-    float* __restrict__ work,
-    const u32* __restrict__ win)
+    float* __restrict__ work)
 {
     const int r = blockIdx.x;
     const int h = blockIdx.y;
 
-    if (win != nullptr && r >= static_cast<int>(win[2])) return;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const long long row0 = win != nullptr ? static_cast<long long>(win[1]) : 0;
+    if (live.past_lane(r)) return;
 
     long long begin = qo_indptr[r];
     long long end = qo_indptr[r + 1];
     if (begin_at != nullptr) {
-        const long long b = begin + begin_at[rl];
+        const long long b = begin + begin_at[r];
         if (b > begin) begin = b < end ? b : end;
     }
     if (commit_len != nullptr) {
-        const long long c = begin + commit_len[rl];
+        const long long c = begin + commit_len[r];
         if (c < end) end = c;
     }
     if (end <= begin) return;
 
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     float* st = kda_state_or_copy(
         rows.atom<float>(rid, h, (long long)D * D),
-        work, (long long)r * H + h, D, folds(write_state, write_state_mask, rl));
+        work, (long long)r * H + h, D, folds(write_state, write_state_mask, r));
 
     extern __shared__ float smem[];
     float* sq = smem;
@@ -1152,7 +1170,7 @@ __device__ __forceinline__ void kda_chunked_impl(
                 acc += __shfl_down_sync(0xffffffffu, acc, off);
             }
 
-            if (lane == 0) out[((t + row0) * H + h) * D + vi] = acc;
+            if (lane == 0) out[(t * H + h) * D + vi] = acc;
         }
 
         __syncthreads();
@@ -1174,11 +1192,11 @@ __global__ void kda_chunked(
     const u8* __restrict__ write_state_mask,
     const int* __restrict__ begin_at,
     float* __restrict__ work,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    kda_chunked_impl(
-        q_norm, k_norm, v, gate, beta, rows, qo_indptr, out,
-        H, D, write_state, commit_len, write_state_mask, begin_at, work, win);
+    windowed<&kda_chunked_impl>(
+        win, q_norm, k_norm, v, gate, beta, rows, qo_indptr, by_rows(out, H * D), H, D, write_state,
+        by_lanes(commit_len), by_lanes(write_state_mask), by_lanes(begin_at), work);
 }
 
 // A beam group's fold of its KDA state: its fold rows
@@ -1264,13 +1282,13 @@ extern "C" __global__ void pie_kda_qkv_prep_heads(
     unsigned char* __restrict__ scratch,
     int off_q, int off_k, int off_v,
     int width, int head_dim, float eps,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     float* q_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_q));
     float* k_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_k));
     float* v_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_v));
-    ::pie::ssm::kda_qkv_prep_heads_impl<::pie::bf16, 128>(
-        mixed, q_out, k_out, v_out, width, head_dim, eps, win);
+    ::pie::windowed<&::pie::ssm::kda_qkv_prep_heads_impl<::pie::bf16, 128>>(
+        win, ::pie::by_rows(mixed, 3 * width), q_out, k_out, v_out, width, head_dim, eps);
 }
 
 extern "C" __global__ void pie_kda_qkv_prep(
@@ -1278,13 +1296,13 @@ extern "C" __global__ void pie_kda_qkv_prep(
     unsigned char* __restrict__ scratch,
     int off_q, int off_k, int off_v,
     int width, int head_dim, float eps,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     float* q_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_q));
     float* k_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_k));
     float* v_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_v));
-    ::pie::ssm::kda_qkv_prep_impl<::pie::bf16, 128>(
-        mixed, q_out, k_out, v_out, width, head_dim, eps, win);
+    ::pie::windowed<&::pie::ssm::kda_qkv_prep_impl<::pie::bf16, 128>>(
+        win, ::pie::by_rows(mixed, 3 * width), q_out, k_out, v_out, width, head_dim, eps);
 }
 
 extern "C" __global__ void pie_kda_gate_beta_rows(
@@ -1296,12 +1314,13 @@ extern "C" __global__ void pie_kda_gate_beta_rows(
     int off_gate, int off_beta,
     int T, int H, int D,
     float lower_bound,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     float* gate_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_gate));
     float* beta_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_beta));
-    ::pie::ssm::kda_gate_beta_rows_impl<::pie::bf16>(
-        raw_g, raw_beta, A_log, dt_bias, gate_out, beta_out, T, H, D, lower_bound, win);
+    ::pie::windowed<&::pie::ssm::kda_gate_beta_rows_impl<::pie::bf16>>(
+        win, ::pie::by_rows(raw_g, H * D), ::pie::by_rows(raw_beta, H), A_log, dt_bias, gate_out,
+        beta_out, T, H, D, lower_bound);
 }
 
 extern "C" __global__ void pie_kda_gate_beta(
@@ -1313,33 +1332,32 @@ extern "C" __global__ void pie_kda_gate_beta(
     int off_gate, int off_beta,
     int T, int H, int D,
     float lower_bound,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     float* gate_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_gate));
     float* beta_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_beta));
-    ::pie::ssm::kda_gate_beta_impl<::pie::bf16>(
-        raw_g, raw_beta, A_log, dt_bias, gate_out, beta_out, T, H, D, lower_bound, win);
+    ::pie::windowed<&::pie::ssm::kda_gate_beta_impl<::pie::bf16>>(
+        win, ::pie::by_rows(raw_g, H * D), ::pie::by_rows(raw_beta, H), A_log, dt_bias, gate_out,
+        beta_out, T, H, D, lower_bound);
 }
 
 extern "C" __global__ void pie_kda_step(
     unsigned char* __restrict__ scratch,
-    int off_q, int off_k, int off_v, int off_gate, int off_beta, int off_work,
+    int off_q, int off_k, int off_v, int off_gate, int off_beta,
     ::pie::StateRows rows,
     float* __restrict__ out,
     int H, int D,
     int write_state,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const float* q_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_q));
     const float* k_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_k));
     const float* v = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_v));
     const float* gate = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_gate));
     const float* beta = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_beta));
-    float* work = off_work >= 0
-        ? reinterpret_cast<float*>(scratch + static_cast<long long>(off_work))
-        : nullptr;
-    ::pie::ssm::kda_step_impl(
-        q_norm, k_norm, v, gate, beta, rows, out, H, D, write_state != 0, nullptr, work, win);
+    ::pie::windowed<&::pie::ssm::kda_step_impl>(
+        win, q_norm, k_norm, v, gate, beta, rows, ::pie::by_rows(out, H * D), H, D,
+        write_state != 0, nullptr);
 }
 
 extern "C" __global__ void pie_kda_chunked(
@@ -1350,7 +1368,7 @@ extern "C" __global__ void pie_kda_chunked(
     float* __restrict__ out,
     int H, int D,
     int write_state,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const float* q_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_q));
     const float* k_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_k));
@@ -1360,7 +1378,7 @@ extern "C" __global__ void pie_kda_chunked(
     float* work = off_work >= 0
         ? reinterpret_cast<float*>(scratch + static_cast<long long>(off_work))
         : nullptr;
-    ::pie::ssm::kda_chunked_impl(
-        q_norm, k_norm, v, gate, beta, rows, qo_indptr, out,
-        H, D, write_state != 0, nullptr, nullptr, nullptr, work, win);
+    ::pie::windowed<&::pie::ssm::kda_chunked_impl>(
+        win, q_norm, k_norm, v, gate, beta, rows, qo_indptr, ::pie::by_rows(out, H * D), H, D,
+        write_state != 0, nullptr, nullptr, nullptr, work);
 }

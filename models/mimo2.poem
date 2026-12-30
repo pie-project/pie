@@ -1,36 +1,37 @@
-# The MiMo-V2.6 family as a program: `def model(size, ...)` is the program
-# its arguments name (`-a size=pro`), `mimo2(c)` the model of dimensions `c`,
-# each size's in `SIZES`. GQA over heads laid 256
-# wide (the release's 192-wide query/key heads and 128-wide value heads
-# zero-padded by the attention prologue), full on `c.full` layers and over a
-# 128-token window with sinks on the rest; a dense SwiGLU on `c.dense`
-# layers, sigmoid-routed SwiGLU experts elsewhere. Its weights state no
-# dtype: the fused qkv and the dense MLPs (the group `proj`), the output
-# projections (`o_proj`), the routed experts (`experts`), the router
-# (`router`), the table (`table`) and the head (`head`) take the
-# deployment's precisions. Its kv rows are kept at the deployment's kv
-# dtype. A release is read onto it by importers/mimo2.poem.
+# The MiMo-V2.6 family and MiMo-V2-Flash as a program: `def model(size, ...)` is the program its
+# arguments name (`-a size=pro`), `mimo2(c)` the model of dimensions `c`, each
+# size's in `SIZES`. GQA over heads laid 256 wide (the release's 192-wide
+# query/key heads and 128-wide value heads zero-padded by the attention
+# prologue), full on `c.full` layers and over a 128-token window with sinks on
+# the rest; a dense SwiGLU on `c.dense` layers, sigmoid-routed SwiGLU experts
+# elsewhere. V2-Flash drafts by its three MTP layers, the part `mtp`, where
+# `drafter` names them. Its kv rows are kept at the deployment's kv dtype. A release is
+# read onto it by importers/mimo2.poem.
 
 load("./lib/attn.poem", "attend")
+load("./lib/drafters.poem", "mtp", "mtps")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "moe", "rmsnorm", "swiglu")
-load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "published", "sized")
+load("./lib/sizes.poem", "amended", "published", "sized")
 
-# MiMo's byte-level BPE over NFC text (Qwen 2's vocabulary): 151643
-# merges' tokens and 32 added tokens after them, V2.6's audio and video
-# markers last.
-TOKENIZER = tokenizer.byte_bpe(
-    vocab = 151675,
-    nfc = True,
-    specials = {
-        "<|endoftext|>": 151643,
-        "<|im_start|>": 151644,
-        "<|im_end|>": 151645,
-        "<think>": 151667,
-        "</think>": 151668,
-    },
-)
+THINKS = {"<think>": 151667, "</think>": 151668}
+
+def byte_bpe(vocab, marks = THINKS):
+    """MiMo's byte-level BPE over NFC text (Qwen 2's vocabulary): 151643
+    merges' tokens and the added tokens after them, `vocab` in all, `marks`
+    among them."""
+    return tokenizer.byte_bpe(
+        vocab = vocab,
+        nfc = True,
+        specials = dict({
+            "<|endoftext|>": 151643,
+            "<|im_start|>": 151644,
+            "<|im_end|>": 151645,
+        }, **marks),
+    )
+
+# V2.6's, its audio and video markers last.
+TOKENIZER = byte_bpe(151675)
 
 def attention(c, is_full):
     """GQA over heads laid 256 wide, the first 64 rotated, full on `is_full`
@@ -44,8 +45,8 @@ def attention(c, is_full):
     q_qk = c.q_heads * c.qk_head_dim
     kv_kv = kv_heads * (c.qk_head_dim + c.v_head_dim)
     s = struct(
-        qkv = linear(c.hidden, q_qk + kv_kv, group = "proj"),
-        o_proj = lora(linear(c.q_heads * c.v_head_dim, c.hidden, group = "o_proj")),
+        qkv = linear(c.hidden, q_qk + kv_kv, dtype = c.dtype),
+        o_proj = linear(c.q_heads * c.v_head_dim, c.hidden, dtype = c.dtype),
         sinks = None if is_full else weight([c.q_heads]),
         # Keys and values, each head laid 256 wide; the split cutting them
         # out says the widths before the zeros.
@@ -56,12 +57,19 @@ def attention(c, is_full):
         q, k, v = ops.gather.split_qkv_padded(s.qkv(x), c.q_heads, kv_heads, c.qk_head_dim, c.v_head_dim, padded)
         v = v * f32(c.value_scale)
         q, k = ops.elemwise.rope(q, positions, padded, theta, rotary.partial(c.rotary_dim), k = k)
-        ops.attn.kv_append(k, v, s.kv)
+        k, v = s.kv.append(k, v)
         # Each lane by its kind; a layer with sinks folds them in, one
         # without reads its scores out.
         a = attend(
-            q, inputs, s.kv, c.q_heads, kv_heads, padded, sm_scale,
-            window = win, sinks = s.sinks, mask = True, scores = s.sinks == None,
+            q,
+            k,
+            v,
+            padded,
+            sm_scale,
+            window = win,
+            sinks = s.sinks,
+            mask = True,
+            scores = s.sinks == None,
         )
         # Each head's values are its first half; the padding after them is
         # cut off before the output projection reads them.
@@ -71,16 +79,15 @@ def attention(c, is_full):
     return module(s, forward)
 
 def decoder_layer(l, c, is_full, experts, top_k):
-    """Pre-norm decoder layer: padded GQA (LoRA-adapted) + dense or routed SwiGLU MLP."""
+    """Pre-norm decoder layer: padded GQA + dense or routed SwiGLU MLP."""
     mlp = (
-        swiglu(c.hidden, c.dense_inter, group = "proj")
+        swiglu(c.hidden, c.dense_inter, dtype = c.dtype)
         if l in c.dense
         else moe(
-            c.hidden, c.inter, experts, top_k, None,
-            score = routing.sigmoid(renormalize = True, scaling = 1.0),
+            c.hidden, c.inter, experts, top_k, score = routing.sigmoid(renormalize = True, scaling = 1.0),
             bias = True,
-            group = "experts",
-            router_group = "router",
+            dtype = c.experts_dtype,
+            router_dtype = c.dtype,
         )
     )
     s = struct(
@@ -98,17 +105,33 @@ def decoder_layer(l, c, is_full, experts, top_k):
 
     return module(s, forward)
 
-def mimo2(c):
-    """The MiMo-V2.6 model of dimensions `c`."""
+def draft_layer(c):
+    """One of V2-Flash's MTP layers: a windowed layer with a dense MLP."""
+    return mtp(
+        c,
+        attention(c, False),
+        swiglu(c.hidden, c.dense_inter, dtype = c.dtype),
+        lambda: rmsnorm(c.hidden, eps = c.norm_eps),
+        attend = lambda attn, x, rows, positions: attn(x, rows, rows.positions()),
+    )
+
+def mimo2(c, drafter = None):
+    """The MiMo-V2.6 model of dimensions `c`, drafting by its MTP layers
+    where `drafter` names them (`mtp`)."""
+    depth = getattr(c, "mtp_layers", 0)
+    if drafter != None and (drafter != "mtp" or depth == 0):
+        fail("this size drafts by {}, not `{}`".format("`mtp`" if depth else "nothing", drafter))
+    fields = {"mtp": mtps([draft_layer(c) for _ in range(depth)])} if drafter else {}
     if c.padded_head_dim != 2 * c.v_head_dim:
         fail("the output projection reads a padded head's first half, its values")
     top_k = min(c.top_k, c.experts)
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c, l in c.full, c.experts, top_k) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+        **fields
     )
 
     def forward(s, inputs):
@@ -116,16 +139,19 @@ def mimo2(c):
         y = s.embed(inputs.tokens())
         for layer in s.layers:
             y = layer(y, inputs, positions)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
-        output("logits", ops.linear.lm_head(x, s.head))
+        x = s.final_norm(y).read()
+        logits = ops.linear.lm_head(x, s.head)
+        if getattr(s, "mtp", None) != None:
+            s.mtp(inputs, x, logits, s.embed, s.head)
+        output("logits", logits)
 
     return program(
         s,
         forward,
-        # Over the release's FP8 and its MXFP4 experts, e4m3 activations, as its
-        # config states (`activation_scheme: dynamic`).
-        acts = [dtype.e4m3g128a8, dtype.mxfp4a8],
-        meta = published(c),
+        drafting = ["mtp"],
+        parts = {"mtp": "mtp"} if drafter else {},
+        exclusive = [["mtp"]] if drafter else [],
+        meta = published(c, {"draft": {"depth": depth}} if drafter else {}),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -154,6 +180,7 @@ SIZES = {
         dense_inter = 16384,
         norm_eps = 1e-6,
         shards = 4,
+        fused = True,
     ),
     # MiMo-V2.6 Pro (1.02T).
     "pro": struct(
@@ -179,22 +206,40 @@ SIZES = {
         dense_inter = 16384,
         norm_eps = 1e-5,
         shards = 8,
+        fused = True,
     ),
 }
 
+# MiMo-V2-Flash (`XiaomiMiMo/MiMo-V2-Flash`), V2.6 Flash's shape turning at
+# theta 5e6; its release holds q, k and v apart.
+SIZES["v2_flash"] = amended(SIZES["flash"], full_theta = 5000000.0, norm_eps = 1e-5, fused = False, mtp_layers = 3)
+
+# Its base (`XiaomiMiMo/MiMo-V2-Flash-Base`), of fewer added tokens.
+SIZES["v2_flash_base"] = SIZES["v2_flash"]
+
+# The chat format a size's release writes its prompts in, where not V2.6's.
+FORMATS = {"v2_flash": "mimo_v2"}
+
+# The tokenizer a size's release ships, where not V2.6's: V2-Flash's ends at
+# `</think>`, its base's before the tool responses' marks.
+TOKENIZERS = {"v2_flash": byte_bpe(151669), "v2_flash_base": byte_bpe(151665, marks = {})}
+
+# The positions a release states, where not V2.6's.
+CONTEXT = {"v2_flash": 262144, "v2_flash_base": 262144}
+
 # What the release samples by where a request says nothing
 # (`generation_config.json`).
-SAMPLING = {"top_p": 0.95}
+SAMPLING = {"flash": {"top_p": 0.95}, "pro": {"top_p": 0.95}}
 
-def config(size = "flash", layers = None, experts = None, **overrides):
+def config(size = "flash", drafter = None, layers = None, experts = None, dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("MiMo-V2.6", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING, **fields)
+    return sized("MiMo-V2.6", SIZES, size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size), tokenizer = TOKENIZERS.get(size), context = CONTEXT.get(size, 1048576), **fields)
 
-def model(size = "flash", layers = None, experts = None, **overrides):
+def model(size = "flash", drafter = None, layers = None, experts = None, dtype = None, experts_dtype = None, **overrides):
     """MiMo-V2.6 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
-    its checkpoint's first layers and experts)."""
-    return mimo2(config(size = size, layers = layers, experts = experts, **overrides))
+    its checkpoint's first layers and experts), drafting by `drafter` (`mtp`)."""
+    return mimo2(config(size = size, layers = layers, experts = experts, dtype = dtype, experts_dtype = experts_dtype, **overrides), drafter)

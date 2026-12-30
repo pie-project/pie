@@ -294,6 +294,8 @@ impl Selection {
 pub enum RuntimeInput {
     Tokens,
     Positions,
+    /// `[Tokens, 3]` i32: each token row's `(time, row, column)`, its
+    /// position three times where the lane states none.
     MropePositions,
     /// Each lane's attention mask, as per-lane data: every lane of a fire
     /// has an entry, its mask's bits over its keys past its committed
@@ -307,8 +309,14 @@ pub enum RuntimeInput {
     },
     ReadoutRows,
     AdapterRoutes,
+    /// `[Patches, _]` u8: each patch's pixels, `(row, column, channel)`. A
+    /// lane's pictures lie in turn, a picture's patches block by block: the
+    /// blocks row by row, and row by row within each.
     Patches,
+    /// `[ImagesPlus(1)]` i32: the patch rows' pictures as an indptr.
     PatchSegments,
+    /// `[Patches]` i32: the token row each row a tower makes lands on, a
+    /// lane's from its first; below zero for one that lands nowhere.
     PatchRoutes,
     /// `[Tokens]` i32: each token row's image mark, 1 where a row of a
     /// still's blocks ends, 2 where the still ends, 0 elsewhere (a block's
@@ -319,7 +327,11 @@ pub enum RuntimeInput {
     /// on), the row's own elsewhere: what a picture's rows read to where they
     /// attend one another both ways.
     PictureEnds,
+    /// `[Patches, 3]` i32: each patch's `(frame, row, column)` in its
+    /// picture.
     PatchPositions,
+    /// `[Images, 3]` i32: each picture's `(frames, rows, columns)` of
+    /// patches.
     ImageGrids,
     /// `[Patches, 4]` i32: each patch row's still's place in its run's
     /// mosaic, `(row, col, rows, cols)`; `-1` four times for a still laid

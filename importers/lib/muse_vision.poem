@@ -1,0 +1,69 @@
+# How a release's Muse vision tower is read onto
+# `models/lib/muse_vision.poem`'s.
+
+load("./codec.poem", "read_expr", "read_from", "read_fused", "read_tensor", "read_weight")
+
+def unpaired(rows, head_dim, at = 0):
+    """Where mlx keeps a query's or a key's `rows` rows, the first at `at`: it
+    lays the two a rotation turns together side by side, the release half a
+    head apart."""
+    half = head_dim // 2
+    return [at + row - row % head_dim + 2 * (row % half) + row % head_dim // half for row in range(rows)]
+
+def widened(b, w, name, part = None):
+    """`w` at the compute dtype, a quantized leg widened as it is read."""
+    read_from(b, [(w, name)], lambda: read_weight(b, w, name, quantized = "widen"), held = dtype.bf16, part = part)
+
+def read_tower(b, t, head_dim = None):
+    """The tower `t` (its heads `head_dim` wide, which mlx's joined projections
+    ask; None where the part is cut or the model has none), at
+    the compute dtype: a release's quantized projections (modelopt's MXFP8
+    and NVFP4) widened as they are read."""
+    weight = lambda w, name: widened(b, w, name, part = "vision")
+    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
+    pick = lambda m, f: getattr(m, f) if m != None else None
+
+    def biased(p, stem):
+        weight(pick(p, "w"), stem + ".weight")
+        tensor(pick(p, "bias"), stem + ".bias")
+
+    def norm(n, stem):
+        tensor(pick(n, "w"), stem + ".weight")
+        tensor(pick(n, "bias"), stem + ".bias")
+
+    v = lambda leaf: "model.vision_tower." + leaf
+    weight(pick(t, "patch_embed"), v("patch_embedder.patch_embedding.weight"))
+    tensor(pick(t, "pos_embed"), v("patch_embedder.position_embedding_table.weight"))
+    norm(pick(t, "ln_pre"), v("ln_pre"))
+    for i, blk in enumerate(t.blocks if t != None else []):
+        n = lambda leaf: v("layers.{}.{}".format(i, leaf))
+        norm(blk.norm1, n("norm1"))
+        if has(n("attn.qkv_proj.weight")):
+            legs = [blk.q, blk.k, blk.v]
+            wide = shape(n("attn.qkv_proj.weight"))[0] // 3
+            rows = unpaired(wide, head_dim) + unpaired(wide, head_dim, wide) + list(range(2 * wide, 3 * wide))
+            for leaf, field in [("weight", "w"), ("bias", "bias")]:
+                read_fused(b, [pick(leg, field) for leg in legs], n("attn.qkv_proj." + leaf), rows = rows, part = "vision")
+        else:
+            biased(blk.q, n("attn.q_proj"))
+            biased(blk.k, n("attn.k_proj"))
+            biased(blk.v, n("attn.v_proj"))
+        biased(blk.proj, n("attn.proj"))
+        norm(blk.norm2, n("norm2"))
+        biased(blk.fc1, n("mlp.fc1"))
+        biased(blk.fc2, n("mlp.fc2"))
+    norm(pick(t, "ln_post"), v("ln_post"))
+
+    # The release's adapter reads a merged block channel by channel, its
+    # four patches' values side by side (`[.., channel, patch]`); the
+    # tower's lays the patches' rows end to end (`[.., patch, channel]`).
+    fc1 = "model.vision_adapter.fc1.weight"
+    w1 = pick(t, "fc1")
+
+    def by_patch():
+        out, merged = shape(fc1)
+        return src(fc1).permute([out, merged // 4, 4], [0, 2, 1], stored(fc1)).transmute([out, merged], stored(fc1))
+
+    read_expr(b, w1, fc1, by_patch, part = "vision")
+    weight(pick(t, "fc2"), "model.vision_adapter.fc2.weight")
+    weight(pick(t, "projection"), "model.vision_projection.weight")

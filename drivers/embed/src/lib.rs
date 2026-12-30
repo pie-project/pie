@@ -26,15 +26,18 @@
 //! `/v1/rerank` is a reranker's ([`compat::rerank`]): each document paired
 //! with the query as the model's meta states (`rerank`), each pair a pass of
 //! one lane read out of its `logits` or `scores`, scored as the meta says.
-//! An embedder asked to rank, or a reranker asked for vectors, is told which
-//! route serves it.
+//! A model of two towers whose meta states its `similarity` ranks too
+//! ([`matched`]): a picture against labels, a text against pictures, each
+//! embedded and read through the scale it learned. An embedder of neither
+//! asked to rank, or a reranker asked for vectors, is told which route
+//! serves it.
 
 mod reading;
 
 use compat::embeddings::{self, Beside, EmbeddingRequest, Input, Lexical, Output, Widths};
 use compat::image::Picture;
 use compat::look::Look;
-use compat::rerank::{self, RerankRequest, Roles, Rule};
+use compat::rerank::{self, RerankRequest, Roles, Rule, Similarity};
 use compat::{ApiError, Incoming};
 use inferlet::eta::prelude::*;
 use inferlet::media;
@@ -57,8 +60,17 @@ async fn serve(
         }
         return Ok(compat::served());
     }
+    let asked = incoming.body.get("model").and_then(Value::as_str);
+    compat::models::serve(asked, &args).map_err(ApiError::openai_no_model)?;
     if incoming.path.trim_end_matches('/') == RERANK {
         incoming.asks_for(RERANK)?;
+        let similarity = Similarity::of_meta(&meta).map_err(ApiError::openai_unservable)?;
+        if let Some(similarity) = similarity {
+            let req = rerank::parse(&incoming.body)?;
+            let cut = Cut::stated(&meta, &args).map_err(ApiError::openai_unservable)?;
+            let scores = matched(&req, similarity, &cut).await?;
+            return Ok(compat::reply(&rerank::body(&req, &scores)));
+        }
         let Some(rule) = rule else {
             return Err(ApiError::openai(
                 format!("this model embeds: `/v1/embeddings` serves it, not `{RERANK}`"),
@@ -82,6 +94,70 @@ async fn serve(
         .into());
     }
     let req = embeddings::parse(&incoming.body)?;
+    // A text is cut as the format its model states; pictures are served
+    // whole, so a request of pictures alone reads no format.
+    let texts = (req.inputs.iter()).any(|input| !matches!(input, Input::Image(_)));
+    let cut = if texts {
+        Cut::stated(&meta, &args).map_err(ApiError::openai_unservable)?
+    } else {
+        Cut::default()
+    };
+    let (all, tokens) = vectors(&req, &cut).await?;
+    let body = embeddings::body(&model::name(), &all, req.encoding, tokens);
+    Ok(compat::reply(&body))
+}
+
+/// Each of `req`'s documents' probability against its query, by a model of
+/// two towers: the cosine of their vectors, scaled and shifted by what its
+/// text reading writes as `match` and read through `similarity`.
+async fn matched(
+    req: &RerankRequest,
+    similarity: Similarity,
+    cut: &Cut,
+) -> std::result::Result<Vec<f32>, ApiError> {
+    let inputs = std::iter::once(&req.query)
+        .chain(&req.documents)
+        .cloned()
+        .collect();
+    let req = EmbeddingRequest::of(inputs);
+    let (all, _) = vectors(&req, cut).await?;
+    let [(query, _), documents @ ..] = &all[..] else {
+        return Err(ApiError::openai_server("no vector of the query"));
+    };
+    let cosines: Vec<f32> = (documents.iter())
+        .map(|(document, _)| query.iter().zip(document).map(|(a, b)| a * b).sum())
+        .collect();
+    // The two are the model's own, the same beside any text: read of none.
+    let readings = Reading::all();
+    let reading = readings
+        .iter()
+        .find(|r| r.embeds() && r.output("match") == Some(2))
+        .ok_or_else(|| {
+            ApiError::openai_unservable(
+                "this model states a `similarity`, and no reading of tokens writes its `match`",
+            )
+        })?;
+    let read = Read {
+        output: "match",
+        width: 2,
+        each: false,
+    };
+    let none = EmbeddingRequest::of(vec![Input::Text(String::new())]);
+    let rows = lanes(reading, &[read], &tokens(&none, cut)?)
+        .await
+        .map_err(ApiError::openai_server)?;
+    let [scale, shift] = rows[0][0][..] else {
+        return Err(ApiError::openai_server("`match` is a scale and a shift"));
+    };
+    Ok(similarity.scores(&cosines, scale, shift))
+}
+
+/// The vector of each input of `req`, in order, a text's cut as `cut` says,
+/// what it has beside it, and how many tokens they read.
+async fn vectors(
+    req: &EmbeddingRequest,
+    cut: &Cut,
+) -> std::result::Result<(Vec<(Vec<f32>, Beside)>, u64), ApiError> {
     let readings = Reading::all();
     let pictures = req
         .inputs
@@ -91,13 +167,6 @@ async fn serve(
         .inputs
         .iter()
         .any(|input| !matches!(input, Input::Image(_)));
-    // A text is cut as the format its model states; pictures are served
-    // whole, so a request of pictures alone reads no format.
-    let cut = if texts {
-        Cut::stated(&meta, &args).map_err(ApiError::openai_unservable)?
-    } else {
-        Cut::default()
-    };
     let text = readings.iter().find(|r| r.embeds() && r.width().is_some());
     let seeing = readings.iter().find(|r| r.sees());
     let text = match text {
@@ -106,8 +175,7 @@ async fn serve(
             return Err(ApiError::openai_unservable(
                 "this model reads out no `embeddings` of tokens; the embed driver serves \
                  embedders",
-            )
-            .into());
+            ));
         }
         None => None,
     };
@@ -117,8 +185,7 @@ async fn serve(
             return Err(ApiError::openai(
                 "this model embeds no pictures: none of its readings reads pixels",
                 Some("input"),
-            )
-            .into());
+            ));
         }
         _ => None,
     };
@@ -131,7 +198,7 @@ async fn serve(
         } else {
             continue;
         };
-        return Err(ApiError::openai(why, Some("outputs")).into());
+        return Err(ApiError::openai(why, Some("outputs")));
     }
     for reading in text.into_iter().chain(seeing) {
         let width = reading.width().unwrap_or(0);
@@ -139,25 +206,8 @@ async fn serve(
     }
     // A model's tokenizer is read only for its texts: a picture-only
     // embedder may state none.
-    let pad = match cut.pad_to {
-        Some(rows) if texts => Some((
-            rows as usize,
-            model::role("pad").ok_or_else(|| {
-                ApiError::openai_unservable(
-                    "this format pads its texts and the model states no `pad`",
-                )
-            })?,
-        )),
-        _ => None,
-    };
     let ids = match texts {
-        true => tokens(
-            &req,
-            model::encode,
-            model::role("bos"),
-            model::role("eos"),
-            pad,
-        ),
+        true => tokens(req, cut)?,
         false => Vec::new(),
     };
     if let Some(text) = text {
@@ -172,7 +222,7 @@ async fn serve(
     }
     let tokens: u64 = ids.iter().map(|ids| ids.len() as u64).sum();
     let mut vectors = match text {
-        Some(text) => embed(&req, &cut, text, &ids)
+        Some(text) => embed(req, cut, text, &ids)
             .await
             .map_err(ApiError::openai_server)?,
         None => Vec::new(),
@@ -225,8 +275,7 @@ async fn serve(
         };
         all.push(v);
     }
-    let body = embeddings::body(&model::name(), &all, req.encoding, tokens);
-    Ok(compat::reply(&body))
+    Ok((all, tokens))
 }
 
 /// How a release's vectors are cut, as its model card says.
@@ -316,11 +365,29 @@ impl Cut {
     }
 }
 
+/// Each text input's ids by the model's tokenizer, wrapped and padded as its
+/// roles and `cut` say ([`wrapped`]).
+fn tokens(req: &EmbeddingRequest, cut: &Cut) -> std::result::Result<Vec<Vec<u32>>, ApiError> {
+    let pad = match cut.pad_to {
+        Some(rows) => Some((
+            rows as usize,
+            model::role("pad").ok_or_else(|| {
+                ApiError::openai_unservable(
+                    "this format pads its texts and the model states no `pad`",
+                )
+            })?,
+        )),
+        None => None,
+    };
+    let (bos, eos) = (model::role("bos"), model::role("eos"));
+    Ok(wrapped(req, model::encode, bos, eos, pad))
+}
+
 /// Each text input's ids, in order: a text (after the request's prefix)
 /// encoded whole by `encode`, wrapped in the model's `bos` and `eos` (where
 /// it states them) and padded to `pad`'s rows with its id; a request's ids
 /// as sent. A picture has none.
-fn tokens(
+fn wrapped(
     req: &EmbeddingRequest,
     encode: impl Fn(&str) -> Vec<u32>,
     bos: Option<u32>,
@@ -500,6 +567,7 @@ async fn ranked(req: &RerankRequest, rule: &Rule) -> std::result::Result<Vec<f32
                 "this model's `rerank` reads `{output}`, and no reading of tokens writes it"
             ))
         })?;
+    let (query, documents) = req.texts()?;
     let encode = inferlet::pieces::encode_marked;
     let words = match &rule.score {
         rerank::Score::YesNo { yes, no } => Some((word(yes, &encode)?, word(no, &encode)?)),
@@ -521,20 +589,9 @@ async fn ranked(req: &RerankRequest, rule: &Rule) -> std::result::Result<Vec<f32
         .unwrap_or_default();
     // Every pair before anything runs: a query that leaves no room is
     // refused whole.
-    let pairs = req
-        .documents
-        .iter()
-        .map(|document| {
-            rerank::pair(
-                rule,
-                instruction,
-                &req.query,
-                document,
-                most,
-                roles,
-                &encode,
-            )
-        })
+    let pairs = documents
+        .into_iter()
+        .map(|document| rerank::pair(rule, instruction, query, document, most, roles, &encode))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|why| ApiError::openai(why, Some("query")))?;
     let read = Read {
@@ -784,11 +841,11 @@ mod tests {
     fn a_text_is_padded_to_its_format_s_rows_and_ids_are_not() {
         let req = embeddings::parse(&json!({"input": ["ab"]})).unwrap();
         let encode = |t: &str| t.bytes().map(u32::from).collect::<Vec<u32>>();
-        let ids = tokens(&req, encode, None, Some(1), Some((5, 0)));
+        let ids = wrapped(&req, encode, None, Some(1), Some((5, 0)));
         assert_eq!(ids, vec![vec![97, 98, 1, 0, 0]]);
         let req = embeddings::parse(&json!({"input": [[7, 8]]})).unwrap();
         assert_eq!(
-            tokens(&req, encode, None, Some(1), Some((5, 0))),
+            wrapped(&req, encode, None, Some(1), Some((5, 0))),
             vec![vec![7, 8]]
         );
     }

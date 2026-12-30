@@ -13,7 +13,7 @@ use engine::load::check::{Bench, Dissection, Fired, Loaded, Run, Shell, Weighed}
 
 use crate::tune::{Shape, load, patches, voxels};
 
-/// The lanes a served CUDA load is asked (`pie serve`'s); its tokens are
+/// The lanes a served CUDA load is asked (`pie-server`'s); its tokens are
 /// left to the engine (its fire top on the card).
 const SERVED_LANES: u32 = engine::load::CUDA_FIRE_LANES;
 

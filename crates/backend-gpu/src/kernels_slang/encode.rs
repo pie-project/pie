@@ -3,6 +3,8 @@
 //! binding order, buffers first, then the scalars its `PIE_PARAMS` block
 //! declares. An engine implements `Encode` over its own device.
 
+use dtype::Dtype;
+
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Comm;
 
@@ -20,10 +22,24 @@ pub enum Tier {
     Fp16,
     /// Cooperative matrices.
     Coopmat,
+    /// Cooperative matrices of bf16 values.
+    Bf16Matrix,
 }
 
 impl Tier {
-    pub const ALL: [Self; 4] = [Self::Baseline, Self::Subgroup, Self::Fp16, Self::Coopmat];
+    pub const ALL: [Self; 5] = [
+        Self::Baseline,
+        Self::Subgroup,
+        Self::Fp16,
+        Self::Coopmat,
+        Self::Bf16Matrix,
+    ];
+
+    /// Whether it multiplies by cooperative matrices, of bf16 or of halves.
+    #[must_use]
+    pub const fn multiplies(self) -> bool {
+        matches!(self, Self::Coopmat | Self::Bf16Matrix)
+    }
 
     /// The tier as `PIE_TIER` spells it.
     #[must_use]
@@ -33,14 +49,17 @@ impl Tier {
             Self::Subgroup => "subgroup",
             Self::Fp16 => "fp16",
             Self::Coopmat => "coopmat",
+            Self::Bf16Matrix => "bf16matrix",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ArgValue {
-    Buffer(u32),
-    BufferMut(u32),
+    /// A plane's handle, and its element where it is a tensor of one: none
+    /// of a pool's segment, whose rows are of any, or of no plane.
+    Buffer(u32, Option<Dtype>),
+    BufferMut(u32, Option<Dtype>),
     I32(i32),
     U32(u32),
     F32(f32),
@@ -53,14 +72,75 @@ impl ArgValue {
     #[must_use]
     pub const fn kind(self) -> &'static str {
         match self {
-            Self::Buffer(_) => "a buffer",
-            Self::BufferMut(_) => "a writable buffer",
+            Self::Buffer(..) => "a buffer",
+            Self::BufferMut(..) => "a writable buffer",
             Self::I32(_) => "an i32",
             Self::U32(_) => "a u32",
             Self::F32(_) => "an f32",
             Self::Zeros(_) => "zero scalars",
         }
     }
+}
+
+/// The element a kernel's module reads a storage binding as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Element {
+    /// It reads none there, or moves words of any (`[Words]`).
+    Any,
+    /// Words, a bf16 pair, codes or bytes among them.
+    Uint,
+    /// Whole numbers.
+    Int,
+    /// f32 values.
+    Float,
+}
+
+impl Element {
+    /// Whether a plane of `dtype` is one the binding reads. Words say
+    /// nothing of what lies in them, so of these only f32 is told apart.
+    fn holds(self, dtype: Dtype) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Uint => dtype != Dtype::F32,
+            Self::Int => !matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16),
+            Self::Float => dtype == Dtype::F32,
+        }
+    }
+
+    const fn plain(self) -> &'static str {
+        match self {
+            Self::Any => "anything",
+            Self::Uint => "packed words",
+            Self::Int => "i32",
+            Self::Float => "f32",
+        }
+    }
+}
+
+/// Refuses `fire` where one of `args` is a plane of an element its kernel
+/// reads as another (`elements`, its bindings'): it would land what no value
+/// of the plane is, and say nothing.
+pub fn reads(
+    fire: Fire,
+    elements: &[(&'static str, Element)],
+    args: &[ArgValue],
+) -> Result<(), Error> {
+    let planes = args.iter().filter_map(|arg| match *arg {
+        ArgValue::Buffer(_, dtype) | ArgValue::BufferMut(_, dtype) => Some(dtype),
+        _ => None,
+    });
+    for (dtype, &(name, element)) in planes.zip(elements) {
+        if let Some(dtype) = dtype.filter(|&dtype| !element.holds(dtype)) {
+            return Err(refuse(
+                fire.entrypoint,
+                format!(
+                    "`{name}` is bound {dtype:?} values, and the kernel reads {} there",
+                    element.plain()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub trait Arg: Copy {
@@ -154,8 +234,9 @@ pub trait Encode {
 /// its rows.
 pub trait Naming {
     /// One dispatch a host makes with whichever of `alternatives` its rows
-    /// pick.
-    fn either(&self, alternatives: &[Fire]) -> Result<(), Error>;
+    /// pick, `planes` the arguments they all take first: each is held to the
+    /// elements it reads there, as a fire's are ([`reads`]).
+    fn either(&self, alternatives: &[Fire], planes: &[ArgValue]) -> Result<(), Error>;
 
     /// Opens the ways a host goes by a fire's rows, each a run of
     /// dispatches: what is named until [`Naming::or`] or [`Naming::join`]
@@ -196,6 +277,22 @@ pub(crate) fn distinct(all: &mut Vec<Fire>, fire: Fire) {
     {
         all.push(fire);
     }
+}
+
+/// The row counts a product's kernel is asked at to name every one a load of
+/// at most `capacity` rows runs: 1, and both sides of each of `turns`, the
+/// counts the chooser says its answer may change at.
+pub(crate) fn asked(turns: &[u32], capacity: u32) -> Vec<u32> {
+    let sides = turns
+        .iter()
+        .flat_map(|&turn| [turn.saturating_sub(1), turn]);
+    let mut rows: Vec<u32> = sides
+        .filter(|&rows| rows > 1 && rows <= capacity)
+        .chain([1])
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows
 }
 
 pub type Ctx<'a> = dyn Encode + 'a;

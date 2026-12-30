@@ -9,9 +9,9 @@
 //! nothing here reads a token it decodes.
 //!
 //! Input: `{"tokens": [u32, ...], "max_tokens": n, "temperature": t,
-//! "top_p": p}`. It decodes `max_tokens` tokens whatever they are (an end of
-//! sequence among them stops nothing). Output: `{"tokens": [u32, ...]}`,
-//! the ids it decoded.
+//! "top_p": p, "ends": [n, ...]}`. It decodes `max_tokens` tokens whatever
+//! they are (an end of sequence among them stops nothing). Output:
+//! `{"tokens": [u32, ...]}`, the ids it decoded.
 
 use inferlet::eta::prelude::*;
 use inferlet::model::{InputAxis, MultipleUpTo, RowCount};
@@ -27,6 +27,10 @@ struct Input {
     temperature: f32,
     #[serde(default = "one")]
     top_p: f32,
+    /// Where in the prompt a recurrent state is kept, as a chat's is where
+    /// its messages end.
+    #[serde(default)]
+    ends: Vec<u32>,
 }
 
 fn one() -> f32 {
@@ -89,7 +93,7 @@ async fn main(input: String) -> std::result::Result<String, String> {
         tokens: &input.tokens,
         images: &[],
         at: &[],
-        ends: &[],
+        ends: &input.ends,
         heard: &[],
         kept: None,
         inputs: Some(std::rc::Rc::new(zeros)),

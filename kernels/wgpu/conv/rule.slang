@@ -2,7 +2,8 @@
 
 // The clip table a conv-group op lands, derived on the device from the one
 // it reads, one lane for the whole table: each clip's (t, h, w) by the rule
-// and its first row the running sum of the clips before it. Rules (`kind`):
+// and its first row the running sum of the clips before it, from `first`, the
+// row of the plane the window's first clip starts at. Rules (`kind`):
 // conv (0; `a` the kernel, `b` the stride, `c` the front pad, `d` the back
 // pad, none in time when `flag` says causal), upsample (1; `a` the factor,
 // the first frame kept alone when `flag`), shuffle (2; `a` the factor,
@@ -29,6 +30,10 @@ struct Params {
     int d2;
     int flag;
     int clips;
+    int first;
+    // The first element of the window's in each plane, bound whole.
+    uint grid0;
+    uint out0;
 };
 PIE_PARAMS_FIRED(2, Params, params);
 
@@ -47,11 +52,12 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (gid.x != 0u) {
         return;
     }
-    int off = 0;
+    int off = PIE_FIRE(first);
     for (int l = 0; l < PIE_FIRE(clips); ++l) {
-        int t = grid[4 * l];
-        int h = grid[4 * l + 1];
-        int w = grid[4 * l + 2];
+        uint from = PIE_FIRE(grid0) + 4u * uint(l);
+        int t = grid[from];
+        int h = grid[from + 1u];
+        int w = grid[from + 2u];
         int ot = 0;
         int oh = 0;
         int ow = 0;
@@ -91,10 +97,11 @@ void main(uint3 gid : SV_DispatchThreadID) {
             oh = 0;
             ow = 0;
         }
-        out_[4 * l] = ot;
-        out_[4 * l + 1] = oh;
-        out_[4 * l + 2] = ow;
-        out_[4 * l + 3] = off;
+        uint to = PIE_FIRE(out0) + 4u * uint(l);
+        out_[to] = ot;
+        out_[to + 1u] = oh;
+        out_[to + 2u] = ow;
+        out_[to + 3u] = off;
         off += ot * oh * ow;
     }
 }

@@ -17,7 +17,7 @@ fn read(path: &str, role: Role, body: Value) {
     let envelope = envelope(path, &body);
     let (_, req) = parse_chat_pictured(&envelope).unwrap();
     let m = req.messages.iter().find(|m| m.role == role).unwrap();
-    assert_eq!(m.images, [b"hi"], "{path}");
+    assert_eq!(m.images, [compat::Still::Encoded(b"hi".to_vec())], "{path}");
     assert!(
         matches!(&m.parts[..], [Part::Text(a), Part::Image(0), Part::Text(b)] if a == "a" && b == "b"),
         "{path}: {:?}",

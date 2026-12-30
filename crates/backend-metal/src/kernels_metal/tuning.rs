@@ -144,7 +144,7 @@ impl Qmm {
 /// the vector kernels. Where the tensor-op tile wins over the simdgroup
 /// kernels depends on the chip, the rows and the weight's shape (on an M5
 /// Pro, Qwen3-0.6B's 8-row decode matmuls take 6.9 ms on the tile where the
-/// 8-row simdgroup kernels take 5.6), so `pie tune metal` measures it; the
+/// 8-row simdgroup kernels take 5.6), so `pie-tune metal` measures it; the
 /// default is the route before it was measured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(
@@ -448,7 +448,7 @@ impl GdnCosts {
 /// reading them dense, or `inline`, every simdgroup of the scan making its
 /// own. The prepared form's two more launches a layer are a fixed cost a
 /// fire of few lanes does not win back, so where it pays is the chip's and
-/// the lanes': `pie tune metal` measures it, and a chip's file states what
+/// the lanes': `pie-tune metal` measures it, and a chip's file states what
 /// was measured on it (the M1 Max's). The default is the form before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(

@@ -7,7 +7,7 @@ use crate::kernels_slang::encode::{Arg, Ctx, Fire, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::sampling::fold;
 use crate::kernels_slang::ssm::Csr;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const WALK: &str = "sampling/selector_walk.slang";
 
@@ -18,20 +18,19 @@ const GROUP: u32 = 16;
 /// `unary + sum(pred[prev] * hp[row] * succ[candidate])` (`hp` 1 where there
 /// is none), the first largest is the row's pick and the next row's `prev`,
 /// the lane's token its first row's. With `first` 1 a lane's anchor row takes
-/// its first candidate unscored. `hp`'s first value is the half of its
-/// binding it states.
+/// its first candidate unscored.
 #[allow(clippy::too_many_arguments)]
 pub fn selector_walk(
     ctx: &Ctx<'_>,
-    cand: Tensor,
+    cand: Placed,
     csr: Csr,
-    unary: Tensor,
-    hp: Option<(Tensor, u32)>,
-    tokens: Tensor,
+    unary: Placed,
+    hp: Option<Placed>,
+    tokens: Placed,
     pred: Tensor,
     succ: Tensor,
     first: u32,
-    picks: Tensor,
+    picks: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "sampling.selector_walk";
     let rows = nonzero(OP, "rows", cand.rows)?;
@@ -52,16 +51,16 @@ pub fn selector_walk(
         ));
     }
     for (what, t, shape, dtype) in [
-        ("candidates", Some(cand), [rows, k], Dtype::I32),
-        ("unary logits", Some(unary), [rows, k], Dtype::F32),
+        ("candidates", Some(*cand), [rows, k], Dtype::I32),
+        ("unary logits", Some(*unary), [rows, k], Dtype::F32),
         (
             "projected hidden",
-            hp.map(|h| h.0),
+            hp.map(|hp| *hp),
             [rows, rank],
             Dtype::Bf16,
         ),
-        ("tokens", Some(tokens), [rows, 1], Dtype::I32),
-        ("picks", Some(picks), [rows, 1], Dtype::I32),
+        ("tokens", Some(*tokens), [rows, 1], Dtype::I32),
+        ("picks", Some(*picks), [rows, 1], Dtype::I32),
         ("predecessors", Some(pred), [vocab, rank], Dtype::Bf16),
         ("successors", Some(succ), [vocab, rank], Dtype::Bf16),
     ] {
@@ -77,8 +76,8 @@ pub fn selector_walk(
             ));
         }
     }
-    let (hidden, skip) = match hp {
-        Some((hp, skip)) => (hp.arg(), skip),
+    let (hidden, hp_from) = match hp {
+        Some(hp) => (hp.arg(), hp.at),
         None => (ctx.absent()?, 0),
     };
     ctx.fire(
@@ -100,7 +99,11 @@ pub fn selector_walk(
             csr.at.arg(),
             lanes.arg(),
             rows.arg(),
-            skip.arg(),
+            cand.at.arg(),
+            unary.at.arg(),
+            hp_from.arg(),
+            tokens.at.arg(),
+            picks.at.arg(),
         ],
     )
 }

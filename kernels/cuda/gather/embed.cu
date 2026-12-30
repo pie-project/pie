@@ -1,39 +1,34 @@
 #include "prim/device.cuh"
 #include "linear/moe/table.cuh"
+#include "window.cuh"
 
 namespace pie::gather {
 
 template <class T>
 using Elem = ::pie::Elem<T>;
 
-template <bool VEC>
-__global__ void embed(
-    const i32* __restrict__ token_ids,
-    const bf16* __restrict__ weight,
-    bf16* __restrict__ y,
-    int hidden, int vocab, int num_tokens, int per_row,
-    const u32* __restrict__ win,
-    const u64* __restrict__ rows_table, int block_rows, u32* __restrict__ hits,
-    int fan)
+template <bool VEC, class T>
+__device__ __forceinline__ void embed_rows(Live live, const i32* __restrict__ token_ids,
+                                           const T* __restrict__ weight, T* __restrict__ y,
+                                           int hidden, int vocab, int num_tokens, int per_row,
+                                           const u64* __restrict__ rows_table, int block_rows,
+                                           u32* __restrict__ hits, int fan)
 {
     // `rows_table` (a row table, `linear/moe/table.cuh`) names where each
     // block of `block_rows` rows lies, null for the contiguous table; `hits`
     // counts the rows read a block, null where nobody asks. A token's `fan`
-    // ids (`[tokens, fan]`) land `fan` rows, so the window's token rows
-    // stand `fan` rows each.
+    // ids (`[tokens, fan]`) land `fan` rows.
     const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= num_tokens * per_row) return;
     const int n = idx / per_row;
     const int h = idx % per_row;
 
-    if (win != nullptr && n >= static_cast<int>(win[0]) * fan) return;
+    if (live.past<int>(n, fan)) return;
 
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) * fan : n;
-
-    const i32 tid_raw = token_ids[plane_row];
+    const i32 tid_raw = token_ids[n];
     const int tid = (tid_raw >= 0 && tid_raw < vocab) ? tid_raw : 0;
-    const bf16* row = ::pie::linear::table_row(weight, hidden, rows_table, 1, 0, block_rows, tid);
-    bf16* out = y + static_cast<long long>(plane_row) * hidden;
+    const T* row = ::pie::linear::table_row(weight, hidden, rows_table, 1, 0, block_rows, tid);
+    T* out = y + static_cast<long long>(n) * hidden;
     if (hits != nullptr && h == 0) atomicAdd(&hits[tid / block_rows], 1u);
 
     if constexpr (VEC) {
@@ -44,23 +39,30 @@ __global__ void embed(
     }
 }
 
+template <bool VEC, class T>
+__global__ void embed(const i32* __restrict__ token_ids, const T* __restrict__ weight,
+                      T* __restrict__ y, int hidden, int vocab, int num_tokens, int per_row,
+                      FireWindow win, const u64* __restrict__ rows_table, int block_rows,
+                      u32* __restrict__ hits, int fan)
+{
+    windowed<&embed_rows<VEC, T>>(win, by_rows(token_ids, fan), weight, by_rows(y, hidden * fan),
+                               hidden, vocab, num_tokens, per_row, rows_table, block_rows, hits,
+                               fan);
+}
+
 // A PTQ1_0 table's rows (`g128_t3_f16_n`: 28-byte blocks of 128 ternary
 // weights, their fp16 scale inline), each weight decoded as it lands: a
 // block of the grid's `y` dimension a 128-wide block of the row.
-__global__ void embed_ptq1_0(
-    const i32* __restrict__ token_ids,
-    const u8* __restrict__ weight,
-    bf16* __restrict__ y,
-    int hidden, int vocab,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void embed_ptq1_0_rows(Live live, const i32* __restrict__ token_ids,
+                                                  const u8* __restrict__ weight,
+                                                  bf16* __restrict__ y, int hidden, int vocab)
 {
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
     const int e = threadIdx.x;
     const int g = blockIdx.y;
 
-    const i32 tid_raw = token_ids[plane_row];
+    const i32 tid_raw = token_ids[n];
     const int tid = (tid_raw >= 0 && tid_raw < vocab) ? tid_raw : 0;
     const u8* blk = weight + static_cast<long long>(tid) * (hidden / 128) * 28
                     + static_cast<long long>(g) * 28;
@@ -80,7 +82,14 @@ __global__ void embed_ptq1_0(
     const float trit = static_cast<float>(static_cast<int>((q * 3u) >> 8) - 1);
     const u32 bits = static_cast<u32>(blk[26]) | (static_cast<u32>(blk[27]) << 8);
     const float d = f16_to_f32(f16{static_cast<u16>(bits)});
-    y[static_cast<long long>(plane_row) * hidden + g * 128 + e] = Elem<bf16>::from_f32(trit * d);
+    y[static_cast<long long>(n) * hidden + g * 128 + e] = Elem<bf16>::from_f32(trit * d);
+}
+
+__global__ void embed_ptq1_0(const i32* __restrict__ token_ids, const u8* __restrict__ weight,
+                             bf16* __restrict__ y, int hidden, int vocab, FireWindow win)
+{
+    windowed<&embed_ptq1_0_rows>(win, by_rows(token_ids, 1), weight, by_rows(y, hidden), hidden,
+                                 vocab);
 }
 
 // A little-endian f16 of a block's bytes, widened.
@@ -94,27 +103,25 @@ __device__ __forceinline__ float kq_f16(const u8* at) {
 // f16 gain), each weight `gain · (code - midpoint)` as it lands, as
 // `dequantize_row_q4_0` and `_q8_0` decode it. A thread a weight.
 template <int kBits>
-__global__ void embed_offset_binary(
-    const i32* __restrict__ token_ids,
-    const u8* __restrict__ codes,
-    const u8* __restrict__ gains,
-    bf16* __restrict__ y,
-    int rows, int hidden, int vocab, int offset, int band,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void embed_offset_binary_rows(Live live,
+                                                         const i32* __restrict__ token_ids,
+                                                         const u8* __restrict__ codes,
+                                                         const u8* __restrict__ gains,
+                                                         bf16* __restrict__ y, int rows, int hidden,
+                                                         int vocab, int offset, int band)
 {
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<long long>(rows) * hidden) return;
     const int n = static_cast<int>(i / hidden);
     const int w = static_cast<int>(i % hidden);
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
 
     // A vocab band (`band` rows from id `offset`, a rank's share of a table
     // cut across cards) lands zeros for the ids of the others' bands; their
     // sum over the ranks is the row.
-    const i32 id = token_ids[plane_row] - offset;
+    const i32 id = token_ids[n] - offset;
     if (band > 0 && (id < 0 || id >= band)) {
-        y[static_cast<long long>(plane_row) * hidden + w] = Elem<bf16>::from_f32(0.f);
+        y[static_cast<long long>(n) * hidden + w] = Elem<bf16>::from_f32(0.f);
         return;
     }
     const long long tid = (id >= 0 && id < vocab) ? id : 0;
@@ -126,8 +133,18 @@ __global__ void embed_offset_binary(
         code = static_cast<int>(codes[tid * hidden + w]) - 128;
     }
     const float gain = kq_f16(gains + 2 * (tid * (hidden / 32) + w / 32));
-    y[static_cast<long long>(plane_row) * hidden + w] =
+    y[static_cast<long long>(n) * hidden + w] =
         Elem<bf16>::from_f32(__fmul_rn(static_cast<float>(code), gain));
+}
+
+template <int kBits>
+__global__ void embed_offset_binary(const i32* __restrict__ token_ids, const u8* __restrict__ codes,
+                                    const u8* __restrict__ gains, bf16* __restrict__ y, int rows,
+                                    int hidden, int vocab, int offset, int band, FireWindow win)
+{
+    windowed<&embed_offset_binary_rows<kBits>>(win, by_rows(token_ids, 1), codes, gains,
+                                               by_rows(y, hidden), rows, hidden, vocab, offset,
+                                               band);
 }
 
 // A GGUF Q2_K or Q3_K table's rows (`Dtype::U2g16k`, `I3g16k`, stored as
@@ -172,23 +189,20 @@ __device__ __forceinline__ float kq_weight(const u8* b, int e) {
 }
 
 template <int kBits, int kBlockBytes>
-__global__ void embed_kquant(
-    const i32* __restrict__ token_ids,
-    const u8* __restrict__ weight,
-    bf16* __restrict__ y,
-    int hidden, int vocab, int offset, int band,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void embed_kquant_rows(Live live, const i32* __restrict__ token_ids,
+                                                  const u8* __restrict__ weight,
+                                                  bf16* __restrict__ y, int hidden, int vocab,
+                                                  int offset, int band)
 {
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
     const int g = blockIdx.y;
     const int e = threadIdx.x;
 
     // A vocab band lands zeros for the other bands' ids, as
     // `embed_offset_binary`'s.
-    const i32 id = token_ids[plane_row] - offset;
-    bf16* out = y + static_cast<long long>(plane_row) * hidden + g * 256 + e;
+    const i32 id = token_ids[n] - offset;
+    bf16* out = y + static_cast<long long>(n) * hidden + g * 256 + e;
     if (band > 0 && (id < 0 || id >= band)) {
         *out = Elem<bf16>::from_f32(0.f);
         return;
@@ -199,24 +213,31 @@ __global__ void embed_kquant(
     *out = Elem<bf16>::from_f32(kq_weight<kBits>(blk, e));
 }
 
+template <int kBits, int kBlockBytes>
+__global__ void embed_kquant(const i32* __restrict__ token_ids, const u8* __restrict__ weight,
+                             bf16* __restrict__ y, int hidden, int vocab, int offset, int band,
+                             FireWindow win)
+{
+    windowed<&embed_kquant_rows<kBits, kBlockBytes>>(win, by_rows(token_ids, 1), weight,
+                                                     by_rows(y, hidden), hidden, vocab, offset,
+                                                     band);
+}
+
 template <class T>
-__global__ void embed_vocab_shard(
-    const i32* __restrict__ token_ids,
-    const T* __restrict__ weight,
-    T* __restrict__ y,
-    int hidden, int local_vocab, int vocab_offset,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void embed_vocab_shard_rows(Live live, const i32* __restrict__ token_ids,
+                                                       const T* __restrict__ weight,
+                                                       T* __restrict__ y, int hidden,
+                                                       int local_vocab, int vocab_offset)
 {
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
 
-    const i32 tid_raw = token_ids[plane_row];
+    const i32 tid_raw = token_ids[n];
     const int local_tid = tid_raw - vocab_offset;
     const bool in_shard = local_tid >= 0 && local_tid < local_vocab;
     const T* row =
         weight + static_cast<long long>(in_shard ? local_tid : 0) * hidden;
-    T* out = y + static_cast<long long>(plane_row) * hidden;
+    T* out = y + static_cast<long long>(n) * hidden;
 
     for (int h = threadIdx.x; h < hidden; h += blockDim.x) {
         out[h] = in_shard ? row[h] : Elem<T>::from_f32(0.0f);
@@ -224,17 +245,19 @@ __global__ void embed_vocab_shard(
 }
 
 template <class T>
-__global__ void embed_concat(
-    const int* __restrict__ ids,
-    const T* __restrict__ table,
-    T* __restrict__ y,
-    int rows,
-    int heads,
-    int width,
-    int vocab,
-    int held,
-    int base,
-    const u32* __restrict__ win)
+__global__ void embed_vocab_shard(const i32* __restrict__ token_ids, const T* __restrict__ weight,
+                                  T* __restrict__ y, int hidden, int local_vocab, int vocab_offset,
+                                  FireWindow win)
+{
+    windowed<&embed_vocab_shard_rows<T>>(win, by_rows(token_ids, 1), weight, by_rows(y, hidden),
+                                         hidden, local_vocab, vocab_offset);
+}
+
+template <class T>
+__device__ __forceinline__ void embed_concat_rows(Live live, const int* __restrict__ ids,
+                                                  const T* __restrict__ table, T* __restrict__ y,
+                                                  int rows, int heads, int width, int vocab,
+                                                  int held, int base)
 {
     const long long i =
         (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -246,17 +269,25 @@ __global__ void embed_concat(
     const int h = (int)(rh % heads);
     const long long r = rh / heads;
 
-    if (win != nullptr && r >= static_cast<long long>(win[0])) return;
+    if (live.past<long long>(r)) return;
 
-    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
-    const long long at = (row * heads + h) * (long long)width + w;
+    const long long at = (r * heads + h) * (long long)width + w;
 
     // a tensor-parallel rank holds rows [base, base + held) of the table, zeros elsewhere
-    const int id = ids[row * heads + h];
+    const int id = ids[r * heads + h];
     const int local = id - base;
     y[at] = (id < 0 || id >= vocab || local < 0 || local >= held)
         ? Elem<T>::from_f32(0.f)
         : table[(long long)local * width + w];
+}
+
+template <class T>
+__global__ void embed_concat(const int* __restrict__ ids, const T* __restrict__ table,
+                             T* __restrict__ y, int rows, int heads, int width, int vocab, int held,
+                             int base, FireWindow win)
+{
+    windowed<&embed_concat_rows<T>>(win, by_rows(ids, heads), table, by_rows(y, heads * width),
+                                    rows, heads, width, vocab, held, base);
 }
 
 struct alignas(16) EmbedTableBases {
@@ -267,21 +298,14 @@ struct alignas(16) EmbedTableBases {
 };
 
 template <class T>
-__global__ void embed_concat_mlxu4(
-    const int* __restrict__ ids,
-    const u8* __restrict__ codes,
-    const u8* __restrict__ scales,
-    const u8* __restrict__ biases,
-    T* __restrict__ y,
-    int rows,
-    int heads,
-    int width,
-    int group,
-    int vocab,
-    int offset,
-    const EmbedTableBases* __restrict__ bases,
-    unsigned int* __restrict__ hits,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void embed_concat_mlxu4_rows(Live live, const int* __restrict__ ids,
+                                                        const u8* __restrict__ codes,
+                                                        const u8* __restrict__ scales,
+                                                        const u8* __restrict__ biases,
+                                                        T* __restrict__ y, int rows, int heads,
+                                                        int width, int group, int vocab, int offset,
+                                                        const EmbedTableBases* __restrict__ bases,
+                                                        unsigned int* __restrict__ hits)
 {
     const long long i =
         (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -305,12 +329,11 @@ __global__ void embed_concat_mlxu4(
     const int h = (int)(rh % heads);
     const long long r = rh / heads;
 
-    if (win != nullptr && r >= static_cast<long long>(win[0])) return;
+    if (live.past<long long>(r)) return;
 
-    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
-    const long long at = (row * heads + h) * (long long)width + w;
+    const long long at = (r * heads + h) * (long long)width + w;
 
-    const int id = ids[row * heads + h] - offset;
+    const int id = ids[r * heads + h] - offset;
     if (id < 0 || id >= vocab) {
         y[at] = Elem<T>::from_f32(0.f);
         return;
@@ -326,21 +349,26 @@ __global__ void embed_concat_mlxu4(
 }
 
 template <class T>
-__global__ void embed_concat_mlxu8(
-    const int* __restrict__ ids,
-    const u8* __restrict__ codes,
-    const u8* __restrict__ scales,
-    const u8* __restrict__ biases,
-    T* __restrict__ y,
-    int rows,
-    int heads,
-    int width,
-    int group,
-    int vocab,
-    int offset,
-    const EmbedTableBases* __restrict__ bases,
-    unsigned int* __restrict__ hits,
-    const u32* __restrict__ win)
+__global__ void embed_concat_mlxu4(const int* __restrict__ ids, const u8* __restrict__ codes,
+                                   const u8* __restrict__ scales, const u8* __restrict__ biases,
+                                   T* __restrict__ y, int rows, int heads, int width, int group,
+                                   int vocab, int offset, const EmbedTableBases* __restrict__ bases,
+                                   unsigned int* __restrict__ hits, FireWindow win)
+{
+    windowed<&embed_concat_mlxu4_rows<T>>(win, by_rows(ids, heads), codes, scales, biases,
+                                          by_rows(y, heads * width), rows, heads, width, group,
+                                          vocab, offset, bases, hits);
+}
+
+template <class T>
+__device__ __forceinline__ void embed_concat_mlxu8_rows(Live live, const int* __restrict__ ids,
+                                                        const u8* __restrict__ codes,
+                                                        const u8* __restrict__ scales,
+                                                        const u8* __restrict__ biases,
+                                                        T* __restrict__ y, int rows, int heads,
+                                                        int width, int group, int vocab, int offset,
+                                                        const EmbedTableBases* __restrict__ bases,
+                                                        unsigned int* __restrict__ hits)
 {
     const long long i =
         (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -364,12 +392,11 @@ __global__ void embed_concat_mlxu8(
     const int h = (int)(rh % heads);
     const long long r = rh / heads;
 
-    if (win != nullptr && r >= static_cast<long long>(win[0])) return;
+    if (live.past<long long>(r)) return;
 
-    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
-    const long long at = (row * heads + h) * (long long)width + w;
+    const long long at = (r * heads + h) * (long long)width + w;
 
-    const int id = ids[row * heads + h] - offset;
+    const int id = ids[r * heads + h] - offset;
     if (id < 0 || id >= vocab) {
         y[at] = Elem<T>::from_f32(0.f);
         return;
@@ -381,6 +408,18 @@ __global__ void embed_concat_mlxu8(
     const bf16* b16 = reinterpret_cast<const bf16*>(biases_at);
     const float v = code * Elem<bf16>::to_f32(s16[fx]) + Elem<bf16>::to_f32(b16[fx]);
     y[at] = Elem<T>::from_f32(v);
+}
+
+template <class T>
+__global__ void embed_concat_mlxu8(const int* __restrict__ ids, const u8* __restrict__ codes,
+                                   const u8* __restrict__ scales, const u8* __restrict__ biases,
+                                   T* __restrict__ y, int rows, int heads, int width, int group,
+                                   int vocab, int offset, const EmbedTableBases* __restrict__ bases,
+                                   unsigned int* __restrict__ hits, FireWindow win)
+{
+    windowed<&embed_concat_mlxu8_rows<T>>(win, by_rows(ids, heads), codes, scales, biases,
+                                          by_rows(y, heads * width), rows, heads, width, group,
+                                          vocab, offset, bases, hits);
 }
 
 // A hashed table stored e4m3 under one f32 scale for the whole of it, read
@@ -397,16 +436,11 @@ __device__ __forceinline__ float e4m3_value(u8 b) {
 // `ids` `[rows, heads]` rows of a `[vocab, width]` table; `y` `[rows, heads *
 // width]`, each head's row side by side. An id outside the table lands zeros.
 template <class T>
-__global__ void embed_concat_e4m3(
-    const int* __restrict__ ids,
-    const u8* __restrict__ codes,
-    const float* __restrict__ scale,
-    T* __restrict__ y,
-    int rows,
-    int heads,
-    int width,
-    int vocab,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void embed_concat_e4m3_rows(Live live, const int* __restrict__ ids,
+                                                       const u8* __restrict__ codes,
+                                                       const float* __restrict__ scale,
+                                                       T* __restrict__ y, int rows, int heads,
+                                                       int width, int vocab)
 {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     const long long total = (long long)rows * heads * width;
@@ -417,15 +451,23 @@ __global__ void embed_concat_e4m3(
     const int h = (int)(rh % heads);
     const long long r = rh / heads;
 
-    if (win != nullptr && r >= static_cast<long long>(win[0])) return;
+    if (live.past<long long>(r)) return;
 
-    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
-    const long long at = (row * heads + h) * (long long)width + w;
+    const long long at = (r * heads + h) * (long long)width + w;
 
-    const int id = ids[row * heads + h];
+    const int id = ids[r * heads + h];
     y[at] = (id < 0 || id >= vocab)
         ? Elem<T>::from_f32(0.f)
         : Elem<T>::from_f32(e4m3_value(codes[(long long)id * width + w]) * scale[0]);
+}
+
+template <class T>
+__global__ void embed_concat_e4m3(const int* __restrict__ ids, const u8* __restrict__ codes,
+                                  const float* __restrict__ scale, T* __restrict__ y, int rows,
+                                  int heads, int width, int vocab, FireWindow win)
+{
+    windowed<&embed_concat_e4m3_rows<T>>(win, by_rows(ids, heads), codes, scale,
+                                         by_rows(y, heads * width), rows, heads, width, vocab);
 }
 
 // embed_concat_e4m3 sixteen codes a thread: `width` a multiple of 16 and the
@@ -438,19 +480,10 @@ __global__ void embed_concat_e4m3(
 // weight cache's row tables), and `hits[id / block_rows]` counts each row
 // read once (at `c == 0`).
 template <class T, bool kMx>
-__global__ void embed_concat_e4m3_vec16(
-    const int* __restrict__ ids,
-    const u8* __restrict__ codes,
-    const void* __restrict__ scale,
-    T* __restrict__ y,
-    int rows,
-    int heads,
-    int width,
-    int vocab,
-    const u32* __restrict__ win,
-    const u64* __restrict__ codes_table,
-    const u64* __restrict__ scale_table,
-    int block_rows,
+__device__ __forceinline__ void embed_concat_e4m3_vec16_rows(
+    Live live, const int* __restrict__ ids, const u8* __restrict__ codes,
+    const void* __restrict__ scale, T* __restrict__ y, int rows, int heads, int width, int vocab,
+    const u64* __restrict__ codes_table, const u64* __restrict__ scale_table, int block_rows,
     u32* __restrict__ hits)
 {
     const int runs = width / 16;
@@ -463,12 +496,11 @@ __global__ void embed_concat_e4m3_vec16(
     const int h = (int)(rh % heads);
     const long long r = rh / heads;
 
-    if (win != nullptr && r >= static_cast<long long>(win[0])) return;
+    if (live.past<long long>(r)) return;
 
-    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
-    T* out = y + (row * heads + h) * (long long)width + c * 16;
+    T* out = y + (r * heads + h) * (long long)width + c * 16;
 
-    const int id = ids[row * heads + h];
+    const int id = ids[r * heads + h];
     if (id < 0 || id >= vocab) {
 #pragma unroll
         for (int k = 0; k < 16; ++k) out[k] = Elem<T>::from_f32(0.f);
@@ -501,27 +533,34 @@ __global__ void embed_concat_e4m3_vec16(
     for (int k = 0; k < 16; ++k) out[k] = Elem<T>::from_f32(e4m3_value(b[k]) * s);
 }
 
+template <class T, bool kMx>
+__global__ void embed_concat_e4m3_vec16(const int* __restrict__ ids, const u8* __restrict__ codes,
+                                        const void* __restrict__ scale, T* __restrict__ y, int rows,
+                                        int heads, int width, int vocab, FireWindow win,
+                                        const u64* __restrict__ codes_table,
+                                        const u64* __restrict__ scale_table, int block_rows,
+                                        u32* __restrict__ hits)
+{
+    windowed<&embed_concat_e4m3_vec16_rows<T, kMx>>(win, by_rows(ids, heads), codes, scale,
+                                                    by_rows(y, heads * width), rows, heads, width,
+                                                    vocab, codes_table, scale_table, block_rows,
+                                                    hits);
+}
+
 template <class T>
-__global__ void embed_weighted(
-    const i32* __restrict__ ids,
-    const float* __restrict__ weights,
-    const T* __restrict__ table,
-    T* __restrict__ y,
-    int hidden,
-    int vocab,
-    int taps,
-    const u32* __restrict__ win,
-    const u64* __restrict__ expert_table)
+__device__ __forceinline__ void embed_weighted_rows(Live live, const i32* __restrict__ ids,
+                                                    const float* __restrict__ weights,
+                                                    const T* __restrict__ table, T* __restrict__ y,
+                                                    int hidden, int vocab, int taps,
+                                                    const u64* __restrict__ expert_table)
 {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past<int>(n)) return;
 
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
-
-    const i32* row_ids = ids + static_cast<long long>(row) * taps;
-    const float* row_w = weights + static_cast<long long>(row) * taps;
-    T* out = y + static_cast<long long>(row) * hidden;
+    const i32* row_ids = ids + static_cast<long long>(n) * taps;
+    const float* row_w = weights + static_cast<long long>(n) * taps;
+    T* out = y + static_cast<long long>(n) * hidden;
 
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         float acc = 0.f;
@@ -538,79 +577,18 @@ __global__ void embed_weighted(
 }
 
 template <class T>
-__device__ __forceinline__ void embed_concat_e4m3_impl(
-    const int* __restrict__ ids,
-    const u8* __restrict__ codes,
-    const float* __restrict__ scale,
-    T* __restrict__ y,
-    int rows,
-    int heads,
-    int width,
-    int vocab,
-    const u32* __restrict__ win)
+__global__ void embed_weighted(const i32* __restrict__ ids, const float* __restrict__ weights,
+                               const T* __restrict__ table, T* __restrict__ y, int hidden,
+                               int vocab, int taps, FireWindow win,
+                               const u64* __restrict__ expert_table)
 {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    const long long total = (long long)rows * heads * width;
-    if (i >= total) return;
-
-    const int w = (int)(i % width);
-    const long long rh = i / width;
-    const int h = (int)(rh % heads);
-    const long long r = rh / heads;
-
-    if (win != nullptr && r >= static_cast<long long>(win[0])) return;
-
-    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
-    const long long at = (row * heads + h) * (long long)width + w;
-
-    const int id = ids[row * heads + h];
-    y[at] = (id < 0 || id >= vocab)
-        ? Elem<T>::from_f32(0.f)
-        : Elem<T>::from_f32(e4m3_value(codes[(long long)id * width + w]) * scale[0]);
+    windowed<&embed_weighted_rows<T>>(win, by_rows(ids, taps), by_rows(weights, taps), table,
+                                      by_rows(y, hidden), hidden, vocab, taps, expert_table);
 }
 
 template <class T>
-__device__ __forceinline__ void embed_concat_e4m3_vec16_impl(
-    const int* __restrict__ ids,
-    const u8* __restrict__ codes,
-    const float* __restrict__ scale,
-    T* __restrict__ y,
-    int rows,
-    int heads,
-    int width,
-    int vocab,
-    const u32* __restrict__ win)
-{
-    const int runs = width / 16;
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    const long long total = (long long)rows * heads * runs;
-    if (i >= total) return;
-
-    const int c = (int)(i % runs);
-    const long long rh = i / runs;
-    const int h = (int)(rh % heads);
-    const long long r = rh / heads;
-
-    if (win != nullptr && r >= static_cast<long long>(win[0])) return;
-
-    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
-    T* out = y + (row * heads + h) * (long long)width + c * 16;
-
-    const int id = ids[row * heads + h];
-    if (id < 0 || id >= vocab) {
-#pragma unroll
-        for (int k = 0; k < 16; ++k) out[k] = Elem<T>::from_f32(0.f);
-        return;
-    }
-    const uint4 run = *reinterpret_cast<const uint4*>(codes + (long long)id * width + c * 16);
-    const u8* b = reinterpret_cast<const u8*>(&run);
-    const float s = scale[0];
-#pragma unroll
-    for (int k = 0; k < 16; ++k) out[k] = Elem<T>::from_f32(e4m3_value(b[k]) * s);
-}
-
-template <class T>
-__device__ __forceinline__ void embed_mlx_affine_impl(
+__device__ __forceinline__ void embed_mlx_affine_rows(
+    Live live,
     const int* __restrict__ ids,
     const u8* __restrict__ codes,
     const u8* __restrict__ scales,
@@ -622,8 +600,7 @@ __device__ __forceinline__ void embed_mlx_affine_impl(
     int group,
     int vocab,
     int offset,
-    int is_u8,
-    const u32* __restrict__ win)
+    int is_u8)
 {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     const long long total = (long long)rows * heads * width;
@@ -634,12 +611,11 @@ __device__ __forceinline__ void embed_mlx_affine_impl(
     const int h = (int)(rh % heads);
     const long long r = rh / heads;
 
-    if (win != nullptr && r >= static_cast<long long>(win[0])) return;
+    if (live.past<long long>(r)) return;
 
-    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
-    const long long at = (row * heads + h) * (long long)width + w;
+    const long long at = (r * heads + h) * (long long)width + w;
 
-    const int id = ids[row * heads + h] - offset;
+    const int id = ids[r * heads + h] - offset;
     if (id < 0 || id >= vocab) {
         y[at] = Elem<T>::from_f32(0.f);
         return;
@@ -671,11 +647,12 @@ extern "C" __global__ void pie_embed_concat_e4m3_bf16(
     int heads,
     int width,
     int vocab,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
         (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
-    ::pie::gather::embed_concat_e4m3_impl<::pie::bf16>(ids, codes, scale, y, rows, heads, width, vocab, win);
+    ::pie::windowed<&::pie::gather::embed_concat_e4m3_rows<::pie::bf16>>(
+        win, ::pie::by_rows(ids, heads), codes, scale, ::pie::by_rows(y, heads * width), rows, heads, width, vocab);
 }
 
 extern "C" __global__ void pie_embed_concat_e4m3_f16(
@@ -688,11 +665,12 @@ extern "C" __global__ void pie_embed_concat_e4m3_f16(
     int heads,
     int width,
     int vocab,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
         (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
-    ::pie::gather::embed_concat_e4m3_impl<::pie::f16>(ids, codes, scale, y, rows, heads, width, vocab, win);
+    ::pie::windowed<&::pie::gather::embed_concat_e4m3_rows<::pie::f16>>(
+        win, ::pie::by_rows(ids, heads), codes, scale, ::pie::by_rows(y, heads * width), rows, heads, width, vocab);
 }
 
 extern "C" __global__ void pie_embed_concat_e4m3_vec16_bf16(
@@ -705,11 +683,13 @@ extern "C" __global__ void pie_embed_concat_e4m3_vec16_bf16(
     int heads,
     int width,
     int vocab,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
         (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
-    ::pie::gather::embed_concat_e4m3_vec16_impl<::pie::bf16>(ids, codes, scale, y, rows, heads, width, vocab, win);
+    ::pie::windowed<&::pie::gather::embed_concat_e4m3_vec16_rows<::pie::bf16, false>>(
+        win, ::pie::by_rows(ids, heads), codes, scale, ::pie::by_rows(y, heads * width), rows, heads, width, vocab,
+        nullptr, nullptr, 0, nullptr);
 }
 
 extern "C" __global__ void pie_embed_concat_e4m3_vec16_f16(
@@ -722,11 +702,13 @@ extern "C" __global__ void pie_embed_concat_e4m3_vec16_f16(
     int heads,
     int width,
     int vocab,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
         (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
-    ::pie::gather::embed_concat_e4m3_vec16_impl<::pie::f16>(ids, codes, scale, y, rows, heads, width, vocab, win);
+    ::pie::windowed<&::pie::gather::embed_concat_e4m3_vec16_rows<::pie::f16, false>>(
+        win, ::pie::by_rows(ids, heads), codes, scale, ::pie::by_rows(y, heads * width), rows, heads, width, vocab,
+        nullptr, nullptr, 0, nullptr);
 }
 
 extern "C" __global__ void pie_embed_mlx_affine_bf16(
@@ -743,12 +725,13 @@ extern "C" __global__ void pie_embed_mlx_affine_bf16(
     int vocab,
     int offset,
     int is_u8,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
         (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
-    ::pie::gather::embed_mlx_affine_impl<::pie::bf16>(
-        ids, codes, scales, biases, y, rows, heads, width, group, vocab, offset, is_u8, win);
+    ::pie::windowed<&::pie::gather::embed_mlx_affine_rows<::pie::bf16>>(
+        win, ::pie::by_rows(ids, heads), codes, scales, biases, ::pie::by_rows(y, heads * width), rows, heads, width,
+        group, vocab, offset, is_u8);
 }
 
 extern "C" __global__ void pie_embed_mlx_affine_f16(
@@ -765,10 +748,11 @@ extern "C" __global__ void pie_embed_mlx_affine_f16(
     int vocab,
     int offset,
     int is_u8,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
         (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
-    ::pie::gather::embed_mlx_affine_impl<::pie::f16>(
-        ids, codes, scales, biases, y, rows, heads, width, group, vocab, offset, is_u8, win);
+    ::pie::windowed<&::pie::gather::embed_mlx_affine_rows<::pie::f16>>(
+        win, ::pie::by_rows(ids, heads), codes, scales, biases, ::pie::by_rows(y, heads * width), rows, heads, width,
+        group, vocab, offset, is_u8);
 }

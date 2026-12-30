@@ -29,7 +29,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 
-/** A client of a pie server: a remote `pie serve`, or a `PieServer` in this process. */
+/** A client of a pie server: a remote `pie-server`, or a `PieServer` in this process. */
 public class PieClient private constructor(private val transport: PieTransport) : AutoCloseable {
     private val lock = Any()
     private var nextCorrelationId = 0
@@ -47,7 +47,7 @@ public class PieClient private constructor(private val transport: PieTransport) 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, _ -> })
 
     public companion object {
-        /** Connects to a `pie serve` at `ws://host:port`. */
+        /** Connects to a `pie-server` at `ws://host:port`. */
         public suspend fun connect(url: String, identity: String? = "default/kotlin"): PieClient =
             connect(WebSocketTransport(url, identity))
 

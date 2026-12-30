@@ -19,6 +19,16 @@ pub enum Memory {
     Readback,
 }
 
+/// How a test has a device fail the next frame it is given: no serving
+/// build asks for either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failing {
+    /// The queue refuses it.
+    Refused,
+    /// The queue takes it, none of its work runs, and its landing says so.
+    Unlanded,
+}
+
 /// What runs when a submitted frame lands: `Some(why)` if it faulted.
 pub type OnDone = Box<dyn FnOnce(Option<String>) + Send + 'static>;
 
@@ -34,6 +44,11 @@ pub trait GpuApi:
     /// and the device. Else the host reaches device memory only through the
     /// queue, and host-side copies live in process memory.
     const MAPS_HOST: bool;
+
+    /// Whether a host buffer takes of the device's own room
+    /// ([`Context::left`]), as every buffer of an API that states no heap
+    /// does; else only where the device's memory is the host's.
+    const BOOKS_HOST: bool = false;
 
     /// The bytes a buffer-to-buffer copy's offsets and length are a
     /// multiple of.
@@ -118,12 +133,32 @@ pub trait Context<B: GpuApi> {
     /// device's queue writes timestamps; a plain frame where it writes none.
     fn spanned(&self) -> Result<B::Frame>;
 
+    /// Every submission from here finds the device lost: a test's alone.
+    #[cfg(feature = "fault-injection")]
+    fn lose(&self) {}
+
+    /// Where the device's end is told.
+    fn ended(&self) -> crate::ended::Ended {
+        crate::ended::Ended::default()
+    }
+
     /// Whether every submission made on the device so far has landed, read
     /// now without waiting: the device's queue is empty.
     fn idle(&self) -> bool;
 
     /// The bytes one buffer may span.
     fn max_buffer(&self) -> u64;
+
+    /// The owner whose buffers it gives no more than so many bytes, though it
+    /// states room for more: a stated device's alone
+    /// ([`crate::named::Facts::withholding`]).
+    fn withheld(&self) -> Option<(Owner, u64)> {
+        None
+    }
+
+    /// The most workgroups one dispatch launches on each axis
+    /// ([`crate::workgroups`]).
+    fn max_groups(&self) -> [u32; 3];
 
     /// The segments the state pool is laid in, as the kernels this device
     /// runs bind it: [`crate::kernels_slang::SEGMENTS`], or one where a stage
@@ -351,6 +386,12 @@ pub trait Tactics: std::fmt::Debug {
         tier: crate::kernels_slang::Tier,
         head_dim: u32,
     ) -> crate::kernels_slang::attn::sdpa::Tactic;
+
+    /// The highest tier an attention over stated segments runs at: cooperative
+    /// matrices where the device multiplies those of bf16.
+    fn dense_attention(&self) -> crate::kernels_slang::Tier {
+        crate::kernels_slang::Tier::Baseline
+    }
 
     /// Whether the device binds the split walk of a decode of
     /// `head_dim`-wide heads (`lse` where it lands its LSE), its planes

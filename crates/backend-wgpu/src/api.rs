@@ -22,11 +22,11 @@ pub struct DeviceBoot {
 
     pub power_preference: String,
 
-    /// `$PIE_HOME/profiles`, where a native user's adapter profiles live.
+    /// `<cache_dir>/profiles`, where a native user's adapter profiles live.
     pub profiles: Option<PathBuf>,
 
     /// Whether the load times what no stored or committed profile states
-    /// under a matching key (`[engine] measure`, `pie serve --no-measure`):
+    /// under a matching key (`[engine] measure`, `pie-server --no-measure`):
     /// skipped, each rate, curve and settle is served by the estimate, named.
     pub measure: engine::rates::Measuring,
 
@@ -39,6 +39,17 @@ pub struct DeviceBoot {
     /// only (`test-limits`): no config or profile reaches it.
     #[cfg(feature = "test-limits")]
     pub max_buffer: Option<u64>,
+
+    /// A test's device that launches fewer workgroups on an axis of one
+    /// dispatch, below the device's own. Test builds only (`test-limits`):
+    /// no config or profile reaches it.
+    #[cfg(feature = "test-limits")]
+    pub max_groups: Option<u32>,
+
+    /// A test's device that gives a workgroup less memory than its own. Test
+    /// builds only (`test-limits`): no config or profile reaches it.
+    #[cfg(feature = "test-limits")]
+    pub max_workgroup_bytes: Option<u32>,
 
     /// A test's device whose platform states a bound on one GPU submission
     /// (as Android's KGSL states 2 s): the bound every serving step is held
@@ -67,6 +78,10 @@ impl Default for DeviceBoot {
             chunk_bytes: None,
             #[cfg(feature = "test-limits")]
             max_buffer: None,
+            #[cfg(feature = "test-limits")]
+            max_groups: None,
+            #[cfg(feature = "test-limits")]
+            max_workgroup_bytes: None,
             #[cfg(feature = "test-limits")]
             submit_bound: None,
             #[cfg(feature = "test-limits")]
@@ -106,11 +121,28 @@ impl Host for Api {
         true
     }
 
+    /// In a tab, what the device reads well within what its browser allows
+    /// a submission ([`crate::device`]'s pace).
+    #[cfg(feature = "wgpu")]
+    fn prompt_rows(shell: &backend_gpu::serve::Shell<Api>, keys: u32) -> Option<u32> {
+        let counts = backend_gpu::top::counts(shell.trace()).ok()?;
+        let row = counts.gemm_shapes.iter().map(|s| s.flops_per_row).sum();
+        let top = shell.budget().max_tokens;
+        let rows = (shell.device())
+            .prompt_rows([row, counts.attn_flops_per_row_key], keys, top)
+            .filter(|_| cfg!(target_arch = "wasm32"));
+        tracing::info!(top, ?rows, "the rows a prompt's fire takes");
+        rows
+    }
+
     fn step(
         gpu: &mut Wgpu,
         step: &Step,
         at: engine::StepDone,
     ) -> EngineResult<(FireTicket, PendingStep)> {
+        // Nothing of a fire is staged before the queue takes it.
+        #[cfg(feature = "wgpu")]
+        let kind = (gpu.loaded()?.device().pace(step)).map_err(backend_gpu::api::fault)?;
         let defers = defers(gpu, step);
         let (ticket, mut step_pending) = gpu.fire_step(step, at, defers, None)?;
         if !defers {
@@ -135,6 +167,8 @@ impl Host for Api {
             defer_attachments(gpu, step, at, &landed, wrote, faulted, fed)?;
             step_pending.rows = Some(Vec::new());
         }
+        #[cfg(feature = "wgpu")]
+        gpu.loaded()?.device().paced(kind);
         Ok((ticket, step_pending))
     }
 

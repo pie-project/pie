@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
+use crate::ops::reads::{Reads, list};
 use crate::value::ValueId;
 
 /// A logical communicator: the channel a collective synchronises over,
@@ -185,5 +186,31 @@ impl Collective {
     #[must_use]
     pub const fn is_liveness_root(&self) -> bool {
         matches!(self, Collective::Send { .. })
+    }
+}
+
+impl Collective {
+    /// What a row of the output reads of each input, of every rank's: the
+    /// ranks share out columns and hold the same rows, so what cuts one
+    /// rank's rows cuts them all alike.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Own, Whole};
+        match self {
+            Collective::AllReduce { buf: x, .. }
+            | Collective::AllGather { x, .. }
+            | Collective::ReduceScatter { x, .. }
+            | Collective::Send { x, .. } => list(sink, Own, [*x]),
+            Collective::Recv { .. } => {}
+            // Rows go to the ranks their routes name.
+            Collective::Dispatch {
+                x, routes, weights, ..
+            } => {
+                list(sink, Whole, [*x, *routes]);
+                list(sink, Whole, *weights);
+            }
+            Collective::Combine {
+                y, origin, local, ..
+            } => list(sink, Whole, [*y, *origin, *local]),
+        }
     }
 }

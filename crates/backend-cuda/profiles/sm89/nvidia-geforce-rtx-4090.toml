@@ -27,7 +27,6 @@ sdpa.decode.grouped_prefill_lse = true
 sdpa.decode.grouped_prefill_window = true
 sdpa.fa2_live = true
 sdpa.index_mma = true
-sdpa.index_radix = true
 elemwise.hc_tile = true
 elemwise.hc_mma = true
 elemwise.norm_emit = true
@@ -116,7 +115,6 @@ measured = [
   "kernel.sdpa.prefill.ctas_per_sm",
   "kernel.sdpa.prefill.wide_sliding",
   "engine.copies",
-  "engine.host_planes",
   "engine.lattice_steps",
   "engine.prefill_lattice_from",
   "engine.prefill_lattice_steps",

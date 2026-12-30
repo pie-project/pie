@@ -66,6 +66,9 @@ ztensor = { workspace = true }
 default = []
 # A test's device that binds less (`DeviceBoot::max_buffer`): test builds only.
 test-limits = []
+# A served process loses its device at a stated frame, for the test of how it
+# ends: test builds only.
+fault-injection = ["backend-gpu/fault-injection"]
 vulkan = [
     "dep:ash",
     "dep:naga",

@@ -1,6 +1,6 @@
 [package]
 name = "embed"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The embed driver: OpenAI embeddings over a model that pools each lane to one vector."
 

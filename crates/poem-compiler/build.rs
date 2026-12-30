@@ -54,12 +54,29 @@ fn collect_libs(models_lib_dir: &Path) -> Vec<(String, String)> {
     libs
 }
 
+/// One hash over every kernel source of a target, its headers among them,
+/// whether a manifest names it or not.
+fn sources_digest(target_dir: &Path, files: &[PathBuf]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for path in files {
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !SOURCE_EXTS.contains(&ext) {
+            continue;
+        }
+        let rel = path.strip_prefix(target_dir).unwrap().to_string_lossy();
+        let bytes = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        hasher.update(rel.replace('\\', "/").as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("crates/poem-compiler lives two levels below workspace root");
+    // Spelled through the package's root, which is how cargo tells that a target
+    // directory was last baked from another checkout.
+    let workspace_root = manifest_dir.join("../..");
     let kernels_dir = workspace_root.join("kernels");
     let models_lib_dir = workspace_root.join("models/lib");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -81,12 +98,14 @@ fn main() {
     let mut backend_patterns: BTreeMap<&str, Vec<PatternSpec>> = BTreeMap::new();
     let mut backend_specs: BTreeMap<&str, Vec<KernelSpec>> = BTreeMap::new();
     let mut embedded_sources: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut sources_digests: Vec<(&str, [u8; 32])> = Vec::new();
 
     for &target in BACKENDS {
         let target_dir = kernels_dir.join(target);
         println!("cargo:rerun-if-changed={}", target_dir.display());
         let mut all_files = Vec::new();
         walk_files(&target_dir, &mut all_files);
+        sources_digests.push((target, sources_digest(&target_dir, &all_files)));
 
         let mut patterns_for_target: Vec<PatternSpec> = Vec::new();
         let mut seen_pats: BTreeSet<(String, String)> = BTreeSet::new();
@@ -214,6 +233,9 @@ fn main() {
         }
     }
     generated.push_str("];\n\n");
+    generated.push_str(&format!(
+        "pub(crate) const SOURCES_DIGESTS: &[(&str, [u8; 32])] = &{sources_digests:?};\n\n"
+    ));
 
     for (&target, pats) in &backend_patterns {
         let fname = format!("builtin_patterns_{target}.bin");
