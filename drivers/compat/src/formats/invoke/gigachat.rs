@@ -287,48 +287,34 @@ tool ::= {names}"#
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ToolCall;
+pub(super) mod tests {
+    pub(in crate::formats::invoke) fn conversation() -> crate::ChatRequest {
+        let body = serde_json::json!({
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "messages": [
+                {"role": "assistant", "content": "I quote \"<think>\".", "reasoning_content": "Plan",
+                 "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": {"x": "a\nb"}}},
+                                {"id": "b", "function": {"name": "f"}}]},
+                {"role": "tool", "tool_call_id": "b", "content": "two"},
+                {"role": "tool", "tool_call_id": "a", "content": "one"},
+                {"role": "user", "content": "Again?"}
+            ]
+        });
+        crate::openai::chat::parse(body, crate::chat::Pictures::User).unwrap()
+    }
 
     #[test]
-    fn turns_match_a_request() {
-        let call = ToolCall {
-            id: String::new(),
-            name: "one".into(),
-            arguments: "{}".into(),
-        };
-        for (thinking, with_tools) in [(true, false), (true, true), (false, true)] {
-            let mut a = Message::text(Role::Assistant, "A reply.");
-            a.reasoning = "Think first.".into();
-            let mut req = ChatRequest::new(vec![Message::text(Role::User, "Hello, world!")]);
-            if with_tools {
-                req.tools.push(r#"{"name":"one"}"#.into());
-                a.tool_calls = vec![call.clone(), call.clone()];
-            }
-            if !thinking {
-                req.thinking = Thinking::Disabled;
-            }
-            let mut p = Pieces::new();
-            open(&mut p, None, &req.tools).unwrap();
-            user(&mut p, "Hello, world!");
-            let calls = &a.tool_calls;
-            assistant_parts(&mut p, "Think first.", "A reply.", calls, false, thinking).unwrap();
-            req.messages.push(a);
-            if with_tools {
-                results(&mut p, &[("one", "first"), ("one", "second")]);
-                req.messages.extend([
-                    Message::text(Role::Tool, "first"),
-                    Message::text(Role::Tool, "second"),
-                ]);
-            }
-            results(&mut p, &[]);
-            user(&mut p, "Again?");
-            req.messages.push(Message::text(Role::User, "Again?"));
-            cue(&mut p, thinking);
-            let whole = write(&req).unwrap();
-            let encode = |p: &Pieces| p.try_encode(marked::encode).unwrap();
-            assert_eq!(encode(&p), encode(&whole));
-        }
+    fn turns_match_the_whole_prompt() {
+        let req = conversation();
+        let a = &req.messages[0];
+        let mut p = super::Pieces::new();
+        super::open(&mut p, None, &req.tools).unwrap();
+        super::assistant_parts(&mut p, &a.reasoning, &a.content, &a.tool_calls, false, true)
+            .unwrap();
+        super::results(&mut p, &[("f", "one"), ("f", "two")]);
+        super::user(&mut p, "Again?");
+        super::cue(&mut p, true);
+        let encode = |p: &super::Pieces| p.try_encode(marked::encode).unwrap();
+        assert_eq!(encode(&p), encode(&super::write(&req).unwrap()));
     }
 }

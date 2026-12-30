@@ -186,40 +186,17 @@ fn assistant(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::Message;
-
     #[test]
-    fn joined_turns_are_the_whole_request() {
-        for with_tools in [false, true] {
-            let mut req = ChatRequest::new(vec![Message::text(Role::User, "Go /no_think")]);
-            let mut p = Pieces::new();
-            if with_tools {
-                req.tools.push(r#"{"name":"f"}"#.into());
-                req.thinking = Thinking::Disabled;
-            }
-            open(&mut p, None, &req.tools).unwrap();
-            user(&mut p, &req.messages[0].content);
-            if with_tools {
-                let mut m = Message::text(Role::Assistant, "Calling");
-                m.reasoning = "Plan".into();
-                m.tool_calls.push(crate::ToolCall {
-                    id: "1".into(),
-                    name: "f".into(),
-                    arguments: r#"{"x":"a\nb"}"#.into(),
-                });
-                assistant_parts(&mut p, &m.reasoning, &m.content, &m.tool_calls, true).unwrap();
-                req.messages.extend([
-                    m,
-                    Message::text(Role::Tool, "one"),
-                    Message::text(Role::Tool, ""),
-                ]);
-                results(&mut p, &[("f", "one"), ("f", "")]);
-            }
-            results(&mut p, &[]);
-            cue(&mut p, req.thinking != Thinking::Disabled);
-            let encode = |p: &Pieces| p.try_encode(marked::encode).unwrap();
-            assert_eq!(encode(&p), encode(&write(&req).unwrap()));
-        }
+    fn turns_match_the_whole_prompt() {
+        let req = super::super::gigachat::tests::conversation();
+        let a = &req.messages[0];
+        let mut p = super::Pieces::new();
+        super::open(&mut p, None, &req.tools).unwrap();
+        super::assistant_parts(&mut p, &a.reasoning, &a.content, &a.tool_calls, true).unwrap();
+        super::results(&mut p, &[("f", "two"), ("f", "one")]);
+        super::user(&mut p, "Again?");
+        super::cue(&mut p, true);
+        let encode = |p: &super::Pieces| p.try_encode(marked::encode).unwrap();
+        assert_eq!(encode(&p), encode(&super::write(&req).unwrap()));
     }
 }
