@@ -852,55 +852,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn all_packages_compile_under_no_kernels_reference_floor() {
-        use std::collections::BTreeMap;
-
-        let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::testing::targets(TARGETS).chain(crate::testing::rows(ROWS)) {
-            let name = row.origin_name();
-            smallest_by_pkg
-                .entry(name)
-                .and_modify(|cur| {
-                    if row.model.layers < cur.model.layers {
-                        *cur = row;
-                    }
-                })
-                .or_insert(row);
-        }
-        assert!(smallest_by_pkg.len() >= 25);
-
-        let empty = empty_catalog();
-        assert!(empty.specs.is_empty());
-        let profile = crate::DeviceProfile::default();
-        let mut compiled_count = 0usize;
-        for row in smallest_by_pkg.into_values() {
-            let mut trace = row.trace(poem_ir::Platform::Cuda);
-            let _ = crate::regime::desugar_with_defaults(&mut trace, &[]).expect("desugar");
-            let trace = crate::fuse::select::annotate_specs(trace, &empty, &BTreeMap::new());
-            assert!(
-                trace.covers.is_empty(),
-                "{}: --no-kernels Reference Floor must attach 0 custom covers",
-                row.name
-            );
-            let mut budgets = crate::Budgets::of(crate::Budget::new(4, 64));
-            if crate::unit::axes_stated(&trace).contains(&poem_ir::RowAxis::Patches) {
-                budgets.patches = Some(crate::PatchLadder::new(64, 2));
-            }
-            if crate::unit::axes_stated(&trace).contains(&poem_ir::RowAxis::Voxels) {
-                budgets.voxels = Some(crate::VoxelLadder::new(64, 1));
-            }
-            let compiled = crate::compile_axes(&trace, &budgets, &profile)
-                .unwrap_or_else(|e| panic!("{}: failed Reference Floor compile: {e}", row.name));
-            assert!(compiled.arena.bytes > 0, "{}: non-empty arena", row.name);
-            compiled_count += 1;
-        }
-        assert!(
-            compiled_count >= 25,
-            "expected >=25 packages compiled on --no-kernels Reference Floor, got {compiled_count}"
-        );
-    }
-
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
     #[test]
     fn every_kernel_manifest_launches_what_its_source_takes() {

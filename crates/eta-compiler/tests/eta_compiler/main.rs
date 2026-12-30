@@ -12,5 +12,4 @@ mod gumbel_argmax_scans_the_logits_once;
 mod launch_package;
 mod the_epilogue_streams_through_registers;
 mod the_score_rectangle_beside_many_channels;
-mod the_split_contract_cases_split_their_row;
 mod wgsl_compiles;

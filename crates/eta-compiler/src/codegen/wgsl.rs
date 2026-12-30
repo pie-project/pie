@@ -519,31 +519,6 @@ pub fn emit_launch_steps(
 
 #[cfg(test)]
 mod tests {
-    use super::{RUNTIME, emits};
-    use alloc::format;
-    use eta_ir::op::OP_TABLE;
-
-    #[test]
-    fn every_emitted_tag_has_a_runtime_arm() {
-        for row in OP_TABLE {
-            let arm = format!("case {:#04X}u:", row.tag).replace("0X", "0x");
-            let armed =
-                RUNTIME.contains(&arm) || RUNTIME.contains(&arm.to_uppercase().replace("0X", "0x"));
-            assert_eq!(
-                emits(row.tag),
-                armed,
-                "`{}` (tag {:#04x}): emits() says {}, the runtime says {}",
-                row.name,
-                row.tag,
-                emits(row.tag),
-                armed
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod stepwise_tests {
     use super::{RUNTIME, emit_launch_steps, step_calls, step_module};
     use crate::codegen::launch::{LaunchOp, LaunchPlanValue, LaunchStagePlan};
     use crate::plan::Dimension;

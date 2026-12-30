@@ -75,11 +75,14 @@ mod tests {
         let budgets = poem_compiler::Budgets::of(budget.clone());
         let compiled =
             compile(&trace, &budget, &DeviceProfile::default()).expect("the deployment bakes");
-        let ladder =
-            poem_compiler::arena_ladder(&trace, &budgets, &compiled).expect("the rungs carve");
-        for (ceiling, map) in &ladder {
+        for tokens in [256, 1024, 4096] {
+            let map = poem_compiler::arena_rung(&trace, &budgets, &compiled, tokens)
+                .expect("the rung carves");
             assert!(map.clashes(&compiled.concurrency).is_empty());
-            for (at, rect) in rects(map, ceiling.tokens, ceiling.lanes).iter().enumerate() {
+            for (at, rect) in rects(&map, u64::from(tokens), u64::from(tokens))
+                .iter()
+                .enumerate()
+            {
                 let Some(rect) = rect else { continue };
                 let root = map.root(ValueId(at as u32));
                 let Some(Placement::Arena { offset, bytes, .. }) =

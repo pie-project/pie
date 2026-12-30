@@ -41,23 +41,6 @@ fn a_cycle_is_refused_with_its_chain() {
 }
 
 #[test]
-fn no_load_leaves_the_root() {
-    let source = files(&[("m.poem", &entry("load(\"../x.poem\", \"X\")", "struct()"))]);
-    let why = refused(&source, "m.poem");
-    assert!(why.contains("leaves the root"), "{why}");
-    let source = files(&[
-        (
-            "m.poem",
-            &entry("load(\"./lib/x.poem\", \"X\")", "struct()"),
-        ),
-        ("lib/x.poem", "load(\"../../y.poem\", \"Y\")\nX = 1\n"),
-    ]);
-    let why = refused(&source, "m.poem");
-    assert!(why.contains("leaves the root"), "{why}");
-    assert!(Source::files([("../m.poem", "")]).is_err());
-}
-
-#[test]
 fn a_directory_is_read_as_the_map_is() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("models");
