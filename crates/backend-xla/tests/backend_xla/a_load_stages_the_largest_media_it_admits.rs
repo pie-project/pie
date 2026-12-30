@@ -94,9 +94,14 @@ fn a_fire_of_the_most_clips_a_load_admits_is_staged() {
 /// ladder that seats them, whatever its tokens bound.
 #[test]
 fn a_load_seats_the_patches_a_program_states() {
-    let trace = poem_compiler::catalog::parse("moondream2-bf16-kv-bf16")
-        .expect("the deployment parses")
-        .trace(Platform::Xla);
+    let deploy = Deploy {
+        parts: vec!["vision".to_string()],
+        ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
+    };
+    let trace = poem_compiler::catalog::target("moondream2", deploy)
+        .unwrap()
+        .try_trace(Platform::Xla)
+        .unwrap();
     let stated = trace.stated_patches().expect("Moondream2 states its rows");
     let ladder = poem_compiler::PatchLadder::of(
         &trace,
