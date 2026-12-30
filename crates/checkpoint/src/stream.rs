@@ -693,8 +693,16 @@ pub fn fetch_rank_slices_to_cache(
         && let Ok(cached_key) = fs::read_to_string(&idx_path)
     {
         let trimmed = cached_key.trim().to_string();
-        if !trimmed.is_empty() && cache_dir.join(&trimmed).is_file() {
-            wire_req.have_key = Some(trimmed);
+        let kept = cache_dir.join(&trimmed);
+        if !trimmed.is_empty() && kept.is_file() {
+            // One a power cut left short, or zeroed in part, is fetched anew.
+            match crate::file::zt::verify(&kept) {
+                Ok(_) => wire_req.have_key = Some(trimmed),
+                Err(why) => {
+                    tracing::warn!(path = %kept.display(), %why, "a kept shard is not whole: fetching it again");
+                    fs::remove_file(&kept).map_err(|e| io_err("remove a broken shard", e))?;
+                }
+            }
         }
     }
 
@@ -1130,5 +1138,50 @@ mod tests {
                 .as_ref(),
             &bytes(8, 10.0)
         );
+    }
+
+    /// What a power cut leaves of a kept shard, cut short or its end zeroed,
+    /// is no shard to load: it is fetched again, and the whole one kept.
+    #[test]
+    fn a_kept_shard_that_is_not_whole_is_fetched_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zt_path = tmp.path().join("canonical.zt");
+        let mut writer = ztensor::Writer::create(&zt_path).unwrap();
+        writer
+            .add("w", vec![1 << 15], ztensor::Leaf::U8, &[7; 1 << 15])
+            .unwrap();
+        writer.finish().unwrap();
+        let srv =
+            SliceStreamServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), zt_path, None).unwrap();
+        let req = RankSliceRequest {
+            model_tag: "cut".into(),
+            tp_rank: 0,
+            tp_world: 1,
+            params: vec![ParamSliceRequest {
+                name: "w".into(),
+                block_group: 1,
+                cut: None,
+            }],
+            have_key: None,
+            auth_token: None,
+        };
+        let shards = tmp.path().join("shards");
+        let fetch =
+            || fetch_rank_slices_to_cache(&srv.addr().to_string(), &req, &shards, 1 << 20).unwrap();
+        let path = fetch().path;
+        let whole = fs::read(&path).unwrap();
+        let short = whole[..whole.len() / 2].to_vec();
+        let mut zeroed = whole.clone();
+        zeroed[whole.len() / 2..].fill(0);
+        for (what, left) in [("short", short), ("zeroed", zeroed)] {
+            fs::write(&path, left).unwrap();
+            let again = fetch();
+            assert!(
+                fs::read(&again.path).unwrap() == whole && !again.cache_hit,
+                "{what}: kept, and a load answers {:?}",
+                crate::file::zt::verify(&again.path)
+            );
+            assert!(fetch().cache_hit, "{what}: the whole one is kept");
+        }
     }
 }

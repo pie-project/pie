@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -392,8 +393,12 @@ impl BlobCache {
         }
         let path = self.dir.join(key);
         let tmp_path = self.dir.join(format!("{key}.{}.tmp", std::process::id()));
-        fs::write(&tmp_path, bytes).map_err(|e| Error::Checkpoint(e.to_string()))?;
-        if let Err(e) = fs::rename(&tmp_path, &path) {
+        // On the disk before it has its name, so a power cut leaves no short
+        // file under it.
+        let written = fs::File::create(&tmp_path)
+            .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+            .and_then(|()| fs::rename(&tmp_path, &path));
+        if let Err(e) = written {
             let _ = fs::remove_file(&tmp_path);
             return Err(Error::Checkpoint(e.to_string()));
         }
