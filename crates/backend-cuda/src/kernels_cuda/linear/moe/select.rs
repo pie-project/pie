@@ -643,11 +643,7 @@ pub(super) fn select_plan(
         experts,
         wide.filter(|_| nb == 8).unwrap_or(8 * nb),
         true,
-        if glu || KEEP_NEXT.with(core::cell::Cell::get) {
-            Share::Keep
-        } else {
-            Share::Take
-        },
+        if glu { Share::Keep } else { Share::Take },
     )?;
     // A decode's few CTAs: half the rows a warp (twice the CTAs), then K
     // split across groups of a CTA's warps, toward `fill` CTAs' warps an SM.

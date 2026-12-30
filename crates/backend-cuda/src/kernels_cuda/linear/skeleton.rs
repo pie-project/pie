@@ -384,15 +384,7 @@ impl Eq for Epilogue {}
 
 impl Epilogue {
     /// `anchored`'s epilogue printed for the skeletons' hook, or why no skeleton
-    /// takes it: a skeleton reads bf16 operands as they are stored (a prologue
-    /// runs as a region of its own before the product), rounds a product to
-    /// bf16 or not at all, and lands bf16 planes; its inputs bf16.
-    pub fn of(anchored: &Anchored) -> Result<Epilogue, Error> {
-        let inputs = anchored.epilogue.as_ref().map_or(0, |e| e.inputs.len());
-        Epilogue::of_stored(anchored, &vec![Dtype::Bf16; inputs])
-    }
-
-    /// [`Epilogue::of`] with its inputs stored as `stored` says: bf16, or
+    /// takes it, its inputs stored as `stored` says: bf16, or
     /// i32 where an input is one element a row or one value (a position).
     pub fn of_stored(anchored: &Anchored, stored: &[Dtype]) -> Result<Epilogue, Error> {
         anchored
@@ -545,8 +537,8 @@ impl Epilogue {
         })
     }
 
-    /// `anchored`'s epilogue ([`Epilogue::of`]), one for the life of the
-    /// process: the same reference for every call with the same region.
+    /// `anchored`'s epilogue ([`Epilogue::of_stored`], its inputs bf16), one for
+    /// the life of the process: the same reference for every call with the same region.
     pub fn interned(anchored: &Anchored) -> Result<&'static Epilogue, Error> {
         let inputs = anchored.epilogue.as_ref().map_or(0, |e| e.inputs.len());
         Epilogue::interned_stored(anchored, &vec![Dtype::Bf16; inputs])
@@ -655,12 +647,6 @@ impl Epilogue {
     #[must_use]
     pub fn fits(&self, n: u32) -> bool {
         self.fixed.is_none_or(|fixed| fixed == n)
-    }
-
-    /// The printed body's hash: its part of a kernel's key.
-    #[must_use]
-    pub const fn hash(&self) -> u64 {
-        self.body.hash
     }
 
     /// Result `k`'s cache, where it lands in one.
@@ -1570,11 +1556,15 @@ mod tests {
     fn a_prologue_or_another_dtype_is_refused_by_name() {
         let mut anchored = Anchored::plain(rule(Layout::Dense));
         anchored.contraction.acc = Some(Dtype::F16);
-        let why = Epilogue::of(&anchored).expect_err("refused").to_string();
+        let why = Epilogue::interned(&anchored)
+            .expect_err("refused")
+            .to_string();
         assert!(why.contains("round to F16"), "{why}");
         let mut anchored = Anchored::plain(rule(Layout::Dense));
         anchored.contraction.quant = Quant::Plain(Dtype::F32);
-        let why = Epilogue::of(&anchored).expect_err("refused").to_string();
+        let why = Epilogue::interned(&anchored)
+            .expect_err("refused")
+            .to_string();
         assert!(why.contains("stored Plain(F32)"), "{why}");
     }
 

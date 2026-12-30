@@ -7,14 +7,8 @@
 
 use super::BLOCK;
 use crate::kernels_cuda::error::Error;
-use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Kernel, Launch, aligned16, kernel, nonzero, refuse,
-};
+use crate::kernels_cuda::jit::{ArgValue, Ctx, Fire, Kernel, Launch, aligned16, nonzero, refuse};
 use crate::kernels_cuda::tensor::Tensor;
-use dtype::Dtype;
-
-const SKELETON: &str = "elemwise/skeleton.cu";
-
 /// The elements of one vector a thread loads: a row's width is whole
 /// vectors of it.
 pub const VEC_WIDTH: u32 = 8;
@@ -172,16 +166,6 @@ impl Plane {
         Self::rows(t)
     }
 
-    /// Row `r` reads the table's row `ids[r]` (an embedding's rows, a lane's
-    /// modulation), `ids` a plane of i32 a row.
-    #[must_use]
-    pub fn gathered(table: &Tensor, ids: &Tensor) -> Self {
-        Self {
-            ids: ids.ptr,
-            ..Self::rows(table)
-        }
-    }
-
     /// Columns `from..` of each of `t`'s rows: a row narrower than `t`'s
     /// read at an offset (half of a packed modulation, one layer's row of a
     /// stack).
@@ -295,8 +279,6 @@ pub enum Schedule {
 }
 
 impl Schedule {
-    pub const ALL: [Schedule; 2] = [Schedule::Packed, Schedule::Spread];
-
     /// The schedule for `rows` rows of `width` on a device of
     /// `multiprocessors`: rows narrower than a block are spread while
     /// packing them takes at most a block for each eight multiprocessors,
@@ -578,61 +560,5 @@ pub(crate) fn fire_universal(
         op,
         Fire::at(kernel).apply(Launch::per_row(blocks, BLOCK).programmatic(ctx.tuning().pdl())),
         &[ArgValue::of_slice(&planes), fields, ctx.stage()],
-    )
-}
-
-/// A residual norm as a row skeleton's body: `y += x` in place, then `out` the
-/// RMS norm of `y` by `weight` (by `1 + weight` with `plus_one`), its
-/// squares summed a pair at a time. Rows up to 8192 bf16 wide, every plane
-/// 16-byte aligned.
-pub fn residual_add_rmsnorm(
-    ctx: &Ctx,
-    x: Tensor,
-    y: &mut Tensor,
-    weight: Tensor,
-    plus_one: bool,
-    eps: f32,
-    out: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "fused.residual_add_rmsnorm";
-    if y.dtype != Dtype::Bf16 {
-        return Err(Error::DtypeUnsupported {
-            op: OP,
-            dtype: y.dtype,
-        });
-    }
-    debug_assert!(
-        x.rows == y.rows && x.width == y.width && out.rows == y.rows && out.width == y.width,
-        "the residual, the stream and the normed row share one shape"
-    );
-    let per = per(OP, y.width)?;
-    let body = format!("::pie::elemwise::ResidualAddRmsnorm<{plus_one}>");
-    fire(
-        ctx,
-        OP,
-        kernel(
-            SKELETON,
-            &entrypoint(
-                &body,
-                y.width,
-                per,
-                &[Stored::Bf16; 3],
-                &[Stored::Bf16; 2],
-                (0, 0, 0),
-                false,
-                Schedule::Packed,
-            ),
-        ),
-        eps.arg(),
-        (
-            &[Plane::rows(&x), Plane::rows(y), Plane::shared(&weight)],
-            &[Stored::Bf16; 3],
-        ),
-        (&[Plane::rows(out), Plane::rows(y)], &[Stored::Bf16; 2]),
-        (y.rows, 1),
-        y.width,
-        0,
-        Shared::default(),
-        Schedule::Packed,
     )
 }

@@ -13,15 +13,6 @@ const FILE: &str = "conv/cache.cu";
 
 const BLOCK: u32 = 256;
 
-#[must_use]
-pub fn cache_rows(grid: &[i32], frames: u32) -> u64 {
-    grid.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|clip| u64::from(frames) * clip[1].max(0) as u64 * clip[2].max(0) as u64)
-        .sum()
-}
-
 /// The lanes, frames, channels, a row's elements, the cache's elements and
 /// blocks, and where the rows live.
 type Checked = (i32, i32, i32, i64, i64, u32, StateRows);

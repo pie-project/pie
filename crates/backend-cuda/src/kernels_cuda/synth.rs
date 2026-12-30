@@ -15,8 +15,9 @@
 //!   vectors a thread holds (from the width) and the plane counts. The disk
 //!   cache keys the unit's text, the headers and the instantiation, as it
 //!   does a carried unit's, so a warm start compiles nothing.
-//! - **Loading.** [`synth`] names the kernel; [`Synthesized::load`] compiles
-//!   and loads it, and a fire of one not loaded on its device is refused: a
+//! - **Loading.** [`synth`] names the kernel; [`Synthesized::push_kernels`]
+//!   hands it to the load, which compiles and loads it, and a fire of one not
+//!   loaded on its device is refused: a
 //!   module load mid-fire waits on whatever the device runs, an
 //!   expert-parallel peer's barrier included, so every generated kernel is
 //!   loaded with the model, before a body is armed or captured.
@@ -26,7 +27,7 @@ use std::sync::{Mutex, OnceLock};
 
 use dtype::Dtype;
 
-pub use crate::kernels_cuda::elemwise::skeleton::{MAX_WIDTH, Plane, lanes};
+pub use crate::kernels_cuda::elemwise::skeleton::{MAX_WIDTH, Plane};
 pub use poem_loop::Region;
 use poem_loop::{Op, Shape};
 
@@ -354,7 +355,7 @@ const MAX_PARAMS: usize = 32;
 
 /// The kernel for `region` (one [`supports`] takes) over parameters stored
 /// as `ins` and `outs` bf16 results: its body printed ([`Body::of`]), then
-/// [`synth_body`]. Nothing compiles here; [`Synthesized::load`] does.
+/// [`synth_body_typed`]. Nothing compiles here; the load does.
 pub fn synth(region: &Region, ins: &[In], outs: usize) -> Result<Synthesized, Error> {
     let out_forms = vec![Out::Rows(Dtype::Bf16); outs];
     synth_typed(region, ins, &out_forms)
@@ -379,17 +380,8 @@ pub fn synth_typed_aliased(
     synth_body_typed(&body, ins, outs, region.width, allow_alias)
 }
 
-/// The kernel for `body` (a body in the row skeleton's hook form) over
-/// parameters stored as `ins` and `outs` bf16 results, rows `width` wide: the
-/// same one for every call with the same body and shape. Nothing compiles
-/// here; [`Synthesized::load`] does.
-pub fn synth_body(body: &Body, ins: &[In], outs: usize, width: u32) -> Result<Synthesized, Error> {
-    let out_forms = vec![Out::Rows(Dtype::Bf16); outs];
-    synth_body_typed(body, ins, &out_forms, width, false)
-}
-
-/// [`synth_body`] with typed output planes (`Bf16`/`F32`) and optional in-place
-/// aliasing.
+/// The kernel for a printed `body`, its output planes typed (`Bf16`/`F32`), in
+/// place where `allow_alias`.
 pub fn synth_body_typed(
     body: &Body,
     ins: &[In],
@@ -614,11 +606,6 @@ fn unit(body: &Body) -> Result<Root, Error> {
 }
 
 impl Synthesized {
-    #[must_use]
-    pub const fn kernel(self) -> &'static Kernel {
-        self.kernel
-    }
-
     /// Appends every kernel handle this synthesized region fires (its primary
     /// kernel plus its spread twin, if any) to `out` for batched compilation.
     pub fn push_kernels(self, out: &mut Vec<&'static Kernel>) {
@@ -628,26 +615,7 @@ impl Synthesized {
         out.push(self.kernel);
     }
 
-    /// Compiles the kernel (or reads it from the disk cache) and loads it on
-    /// the current device: what a fire of it needs done first.
-    pub fn load(self) -> Result<(), Error> {
-        let mut kernels = Vec::with_capacity(2);
-        self.push_kernels(&mut kernels);
-        crate::kernels_cuda::jit::load_batch(&kernels)
-    }
-
-    /// Fires the kernel over `rows` rows, the stage window's live ones
-    /// (`ctx.stage()`) where one is armed: `ins[k]` is the region's
-    /// parameter `k` and `outs[k]` its result `k`, each a 16-byte aligned
-    /// plane of the dtype the kernel was made for (a scalar parameter's,
-    /// [`In::One`] or [`In::Each`], its element, any alignment), no result
-    /// over a parameter. Refused unless [`Synthesized::load`] loaded it on
-    /// this device.
-    pub fn fire(self, ctx: &Ctx, ins: &[Plane], outs: &[Plane], rows: u32) -> Result<(), Error> {
-        self.fire_parts(ctx, ins, outs, rows, 1)
-    }
-
-    /// [`Synthesized::fire`] over `rows` rows of planes each `parts` of the
+    /// Fires the kernel over `rows` rows of planes each `parts` of the
     /// kernel's rows wide (a row of heads, the kernel's row one head): a
     /// row's planes cut into `parts` rows of the kernel's, a scalar
     /// parameter's element (a position) read by every part of its row.
@@ -958,7 +926,7 @@ mod tests {
         let s6 = synth_typed(&r_eps6, &INS, &OUTS).expect("synth eps=1e-6");
         let s5 = synth_typed(&r_eps5, &INS, &OUTS).expect("synth eps=1e-5");
         assert!(
-            std::ptr::eq(s6.kernel(), s5.kernel()),
+            std::ptr::eq(s6.kernel, s5.kernel),
             "different eps must share the same interned Kernel (0 extra compiles)"
         );
         assert_eq!(s6.spec_count, s5.spec_count);
@@ -991,7 +959,7 @@ mod tests {
         let k_a = synth_typed(&nt_a, &ins_nt, &OUTS[..1]).expect("synth nt_a");
         let k_b = synth_typed(&nt_b, &ins_nt, &OUTS[..1]).expect("synth nt_b");
         assert!(
-            std::ptr::eq(k_a.kernel(), k_b.kernel()),
+            std::ptr::eq(k_a.kernel, k_b.kernel),
             "norm_turn with different eps must share Kernel"
         );
         // Ensure nt_a wasn't mutated

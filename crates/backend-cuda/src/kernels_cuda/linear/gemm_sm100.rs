@@ -5,9 +5,8 @@
 //! TMA tensor maps encoded here. `y[m][n] = alpha * sum_k act[m][k] * w[n][k]`
 //! with both operands K-major and `y` bf16, `m x n` with row stride `n`.
 //!
-//! Block scales are 512-byte atoms of 128 rows x 4 scale columns (see
-//! [`atom_offset`]), atoms of one 128-row block consecutive along K, rows
-//! padded to whole blocks with finite (zero) bytes. A scale column covers
+//! Block scales are 512-byte atoms of 128 rows x 4 scale columns, atoms of one
+//! 128-row block consecutive along K, rows padded to whole blocks with finite (zero) bytes. A scale column covers
 //! `gran` K: 16 for NVFP4's ue4m3, 32 or 128 for ue8m0.
 #![allow(unsafe_code)]
 
@@ -35,10 +34,6 @@ const MAX_ROUTES: u32 = 1028;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Elem {
     Bf16,
-    /// fp16: a W4A16 MXFP4 select's activations, its e2m1 weights under their
-    /// power-of-two scales landing in fp16 exactly as in bf16 (one convert a
-    /// pair, where bf16 takes byte permutes).
-    F16,
     /// fp8 e4m3, one a byte.
     E4m3,
     /// fp4 e2m1, two a byte, the even element in the low nibble.
@@ -111,14 +106,6 @@ impl Operand {
     }
 }
 
-/// The byte of scale `(row, col)` in an atom-layout tensor whose rows carry
-/// `cols` scale columns.
-#[must_use]
-pub const fn atom_offset(row: usize, col: usize, cols: usize) -> usize {
-    let atoms_k = cols.div_ceil(4);
-    ((row / 128) * atoms_k + col / 4) * 512 + (row % 32) * 16 + ((row / 32) % 4) * 4 + col % 4
-}
-
 /// The bytes an atom-layout scale tensor for `rows x k` at `gran` takes.
 #[must_use]
 pub const fn atom_bytes(rows: usize, k: usize, gran: usize) -> usize {
@@ -140,8 +127,7 @@ enum Kind {
     Nvf4,
     /// W4A16: bf16 activations against 4-bit weights the kernel dequantizes
     /// to bf16 (1: e2m1 under ue8m0 a 32, mxfp4; 2: e2m1 under e4m3 a 16,
-    /// nvfp4; 3: affine u4, bf16 scale and zero a group; 4: as 1 against
-    /// fp16 activations, dequantized to fp16).
+    /// nvfp4; 3: affine u4, bf16 scale and zero a group).
     Mixed(u32),
 }
 
@@ -166,9 +152,9 @@ impl Kind {
     /// The 128-byte TMA boxes a tile row takes a stage: a swapped
     /// block-scaled launch of one P tile (a decode streaming its weight)
     /// two, 512 K NVFP4 or 256 K mx.
-    const fn boxes(self, swap: bool, pt: u32) -> u32 {
+    const fn boxes(self, swap: bool) -> u32 {
         match self {
-            Self::Nvf4 | Self::Mx if swap && pt == 1 => 2,
+            Self::Nvf4 | Self::Mx if swap => 2,
             _ => 1,
         }
     }
@@ -178,7 +164,6 @@ impl Kind {
         match (act.elem, w.elem, gran(act), gran(w)) {
             (Elem::Bf16, Elem::Bf16, None, None) => Ok(Self::Bf16),
             (Elem::Bf16, Elem::E2m1, None, Some(32)) => Ok(Self::Mixed(1)),
-            (Elem::F16, Elem::E2m1, None, Some(32)) => Ok(Self::Mixed(4)),
             (Elem::Bf16, Elem::E2m1, None, Some(16)) => Ok(Self::Mixed(2)),
             (Elem::Bf16, Elem::U4, None, Some(32 | 64 | 128)) => Ok(Self::Mixed(3)),
             (Elem::E4m3, Elem::E4m3, None, None) => Ok(Self::Fp8),
@@ -199,7 +184,6 @@ impl Kind {
     /// The instruction descriptor's format code for one side.
     const fn format(self, elem: Elem) -> u32 {
         match (self, elem) {
-            (Self::Mixed(4), _) => 0,
             (Self::Bf16 | Self::Mixed(_), _) | (Self::Nvf4, _) => 1,
             (_, Elem::E2m1) => 5,
             _ => 0,
@@ -225,10 +209,8 @@ const fn smem_bytes(
     gran_p: u32,
     gran_q: u32,
     plan: Plan,
-    pt: u32,
     p_blocks: u32,
     lives: bool,
-    quant: bool,
     routes: u32,
 ) -> u32 {
     let Plan {
@@ -242,28 +224,22 @@ const fn smem_bytes(
     let p_tile = if swap && matches!(kind, Kind::Mixed(_)) {
         0
     } else {
-        128 * 128 * pt * kind.boxes(swap, pt)
+        128 * 128 * kind.boxes(swap)
     };
-    let boxes = kind.boxes(swap, pt);
+    let boxes = kind.boxes(swap);
     let stage = p_tile
         + bn / if pair { 2 } else { 1 } * 128 * boxes
-        + atoms_k(kind, gran_p) * boxes * 512 * pt * p_blocks
+        + atoms_k(kind, gran_p) * boxes * 512 * p_blocks
         + atoms_k(kind, gran_q) * boxes * bn.div_ceil(128) * 512;
     // A W4A16 weight's raw codes: 32 bytes a row a stage.
     let raw = match kind {
-        Kind::Mixed(_) if swap => 128 * pt * 32,
+        Kind::Mixed(_) if swap => 128 * 32,
         Kind::Mixed(_) => bn * 32,
         _ => 0,
     };
     let out = (stages * stage).div_ceil(128) * 128;
     let out = (out + stages * raw).div_ceil(1024) * 1024;
-    // A swapped NVFP4 store turns its values through a 32 x 33 f32 tile a warp.
-    let bar = out
-        + match (swap, quant) {
-            (true, true) => 4 * 32 * 33 * 4,
-            (true, false) => 1024,
-            (false, _) => 4 * 2 * 2048,
-        };
+    let bar = out + if swap { 1024 } else { 4 * 2 * 2048 };
     // The routing a grouped launch holds, `routes` entries (its experts and
     // one, or the most a launch routes), is reserved for every launch; a
     // swapped contiguous one holds each expert's live rows too.
@@ -343,10 +319,8 @@ impl Plan {
         kind: Kind,
         gran_p: u32,
         gran_q: u32,
-        pt: u32,
         p_blocks: u32,
         lives: bool,
-        quant: bool,
         routes: u32,
     ) -> Self {
         let mut stages = 8;
@@ -356,10 +330,8 @@ impl Plan {
                 gran_p,
                 gran_q,
                 Self { stages, ..self },
-                pt,
                 p_blocks,
                 lives,
-                quant,
                 routes,
             ) > SMEM_CAP
         {
@@ -368,8 +340,7 @@ impl Plan {
         // A W4A16 weight on the A side keeps an A slot a stage in TMEM past
         // the accumulators, which may share all but one stage's columns.
         if matches!(kind, Kind::Mixed(_)) && self.swap {
-            let acc = self.bn * pt;
-            stages = stages.min((512 - acc) / (pt * 32)).max(2);
+            stages = stages.min((512 - self.bn) / 32).max(2);
         }
         // A swapped W4A16 weight's two transform groups take turns a stage:
         // an even ring gives each its own slots, so each waits on them in
@@ -409,7 +380,7 @@ pub fn gemm_with(
     gemm_epi_with(ctx, act, w, y, [m, n, k], alpha, Epilogue::STORE, plan)
 }
 
-/// A gate/up pair's activation, the epilogue reads off the product.
+/// A gate/up pair's activation, which a select reads off its product.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Glu {
     /// `silu(g) * u` (`mlp_swiglu`).
@@ -429,43 +400,19 @@ pub enum Glu {
     Relu2,
 }
 
-/// Where the epilogue lands its `rows x n` result.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Out {
-    /// bf16 at `y`, row stride `n`.
-    Bf16,
-    /// The next GEMM's fp8 operand: e4m3 `[rows][n]` at `data`, and a ue8m0
-    /// scale a 1x128 block (`2^ceil(log2(max(amax, 1e-4) / 448))`, values
-    /// clamped to ±448) in the atom layout at `scales`, `n / 128` columns.
-    /// Needs a GLU and `n % 128 == 0`.
-    Fp8Block { data: u64, scales: u64 },
-    /// The next GEMM's NVFP4 operand: e2m1 `[rows][n / 2]` at `data`, and a
-    /// ue4m3 scale a 16 (`e4m3(gscale * amax / 6)`, vLLM's and modelopt's)
-    /// in the atom layout at `scales`, `n / 16` columns. `gscale` is the
-    /// global scale, `1 / input_scale`; the next GEMM's alpha carries
-    /// `input_scale`. Needs a GLU and `n % 128 == 0`.
-    Nvfp4 { data: u64, scales: u64, gscale: f32 },
-}
-
 /// What the epilogue does past `alpha * act . w^T`.
 ///
-/// With a GLU the weight holds the gate's `n` rows, then the up's `n`
-/// (each expert's so, in a bank), and the output is `rows x n`. Output rows
-/// index scales as the activation would: a masked group's pad each expert to
-/// whole 128-row blocks ([`masked_atom_offset`]).
+/// Output rows index scales as the activation would: a masked group's pad
+/// each expert to whole 128-row blocks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Epilogue {
-    pub glu: Option<Glu>,
-    pub out: Out,
-    /// A device `f32` a output row multiplying it last before the store:
-    /// after the GLU and before a quantized store takes its amax and
-    /// scales (DeepSeek's route weight on the w2 input), or 0. Indexed by
+    /// A device `f32` a output row multiplying it last before the
+    /// store (DeepSeek's route weight on the w2 input), or 0. Indexed by
     /// the GEMM's output row: a grouped launch's layout row (`e * m_max +
     /// i` masked, the activation's row contiguous), not the route's.
     pub row_scale: u64,
-    /// A device bf16 bias a weight row (`[n]`, a bank's `[experts][n]`, a
-    /// GLU's gate rows then its up rows), added to the product before the
-    /// GLU, or 0.
+    /// A device bf16 bias a weight row (`[n]`, a bank's `[experts][n]`),
+    /// added to the product, or 0.
     pub bias: u64,
     /// A device f32 scale a weight row (as `bias` indexes them) multiplying
     /// the product before the bias (NVFP4's per-row tensor scale), or 0.
@@ -475,101 +422,24 @@ pub struct Epilogue {
     /// products land nowhere (an expert's 128-row block at decode widths
     /// holds a route or two).
     pub live_rows: u64,
-    /// An [`Out::Nvfp4`] store's input scale an expert (device `f32
-    /// [experts]`, its global `1 / input_scale[e]` in place of `gscale`),
-    /// or 0. With it a SwiGLU takes its gate and up rounded to bf16, and
-    /// each value is rounded to bf16 before it is quantized, as the
-    /// select's rows, the GLU's and the next select's quantizer would hold
-    /// them apart.
-    pub input_scales: u64,
-    /// Swapped: the weight, its scales, the group's offsets and live rows
-    /// were all landed before the launch this one depends on (a routed
-    /// down leg after its gate-up), so under PDL the first ring of weight
-    /// tiles loads before the wait and only the activations wait.
-    pub weights_ahead: bool,
 }
 
 impl Epilogue {
     pub const STORE: Self = Self {
-        glu: None,
-        out: Out::Bf16,
         row_scale: 0,
         bias: 0,
         weight_scale: 0,
         live_rows: 0,
-        input_scales: 0,
-        weights_ahead: false,
     };
 
-    const fn glu_code(&self) -> u32 {
-        match self.glu {
-            None => 0,
-            Some(Glu::Swiglu) => 1,
-            Some(Glu::SwigluClamp { .. }) => 2,
-            Some(Glu::SwigluClampAlpha { .. }) => 3,
-            Some(Glu::GegluTanh) => 4,
-            Some(Glu::Situ { .. }) => 5,
-            Some(Glu::Relu2) => 6,
-        }
-    }
-
-    /// Whether the epilogue's activation reads gate and up rows.
-    const fn gated(&self) -> bool {
-        matches!(self.glu, Some(g) if !matches!(g, Glu::Relu2))
-    }
-
-    const fn out_code(&self) -> u32 {
-        match self.out {
-            Out::Bf16 => 0,
-            Out::Fp8Block { .. } => 1,
-            Out::Nvfp4 { .. } => 2,
-        }
-    }
-
-    /// Fits a plan to the epilogue: an unswapped GLU tile is gate 128 | up
-    /// 128, a swapped one at most 128 wide (more Q tiles past it), and
-    /// nothing splits K past a GLU.
-    fn fit(&self, mut plan: Plan) -> Result<Plan, Error> {
-        if self.glu.is_none() {
-            if self.out != Out::Bf16 {
-                return Err(refuse(OP, "a quantized store follows a GLU"));
-            }
-            return Ok(plan);
-        }
-        if self.gated() && plan.swap {
-            // Two accumulators of 128 fill a stage's TMEM: wider rows take
-            // more Q tiles.
-            plan.bn = plan.bn.min(128);
-        } else if self.gated() {
-            plan.bn = 256;
-        }
-        plan.splits = 1;
-        Ok(plan)
-    }
-
     fn args(&self, n: u32, pad: u32, wsf: u64, wzero: u64) -> EpiArgs {
-        let (limit, galpha) = match self.glu {
-            Some(Glu::SwigluClamp { limit }) => (limit, 1.0),
-            Some(Glu::SwigluClampAlpha { limit, alpha }) => (limit, alpha),
-            Some(Glu::Situ { beta, cap }) => (beta, cap),
-            _ => (0.0, 1.0),
-        };
-        let (q, qs, gscale) = match self.out {
-            Out::Bf16 => (0, 0, 1.0),
-            Out::Fp8Block { data, scales } => (data, scales, 1.0),
-            Out::Nvfp4 {
-                data,
-                scales,
-                gscale,
-            } => (data, scales, gscale),
-        };
         EpiArgs {
             inter: i32::try_from(n).unwrap_or(i32::MAX),
-            limit,
-            galpha,
-            q,
-            qs,
-            gscale,
+            limit: 0.0,
+            galpha: 1.0,
+            q: 0,
+            qs: 0,
+            gscale: 1.0,
             row_scale: self.row_scale,
             pad: i32::try_from(pad).unwrap_or(i32::MAX),
             bias: self.bias,
@@ -577,8 +447,8 @@ impl Epilogue {
             wzero,
             wscale: self.weight_scale,
             live: self.live_rows,
-            in_scale: self.input_scales,
-            weights_ahead: i32::from(self.weights_ahead),
+            in_scale: 0,
+            weights_ahead: 0,
             raster: 8,
             slab: 0,
             tickets: 0,
@@ -639,21 +509,12 @@ pub fn gemm_epi_with(
     if m == 0 || n == 0 {
         return Ok(());
     }
-    let plan = unpaired_if_mixed(act, w, epi.fit(swapped_if_mixed(act, w, plan, m >= 256))?);
+    let plan = unpaired_if_mixed(act, w, swapped_if_mixed(act, w, plan, m >= 256));
     let kind = admit(act, w, n, k, plan)?;
-    let glu = epi.gated();
-    if glu && !n.is_multiple_of(128) && !glu_any_rows(act, w, epi) {
-        return Err(refuse(
-            OP,
-            "a block-scaled GLU's gate rows, or a quantized one's, are whole 128-row blocks",
-        ));
-    }
-    let w_rows = if glu { 2 * n } else { n };
     let (p, q) = if plan.swap { (w, act) } else { (act, w) };
     let (rows_p, rows_q) = if plan.swap { (n, m) } else { (m, n) };
-    let (map_p, map_q) = if plan.swap { (w_rows, m) } else { (m, w_rows) };
+    let (map_p, map_q) = if plan.swap { (n, m) } else { (m, n) };
     let ctas = if plan.pair { 2 } else { 1 };
-    let q_step = if glu && !plan.swap { 128 } else { plan.bn };
     launch(
         ctx,
         Job {
@@ -665,7 +526,7 @@ pub fn gemm_epi_with(
             map_rows: [map_p, map_q],
             scale_rows: [map_p, map_q],
             y_rows: m,
-            tiles: rows_p.div_ceil(128 * ctas) * rows_q.div_ceil(q_step),
+            tiles: rows_p.div_ceil(128 * ctas) * rows_q.div_ceil(plan.bn),
             group: Group::NONE,
             epi,
             pad: 0,
@@ -693,8 +554,8 @@ pub enum Groups {
     /// The decode layout: expert e's rows at `[e * m_max, e * m_max +
     /// counts[e])` of an `experts * m_max`-row activation and of `y`.
     /// `counts` is a device `i32[experts]`, each at most `m_max <= 256`.
-    /// The activation's scale atoms pad each expert to whole row blocks:
-    /// see [`masked_atom_offset`]. Rows past a count are not touched.
+    /// The activation's scale atoms pad each expert to whole row
+    /// blocks. Rows past a count are not touched.
     Masked { counts: u64, m_max: u32 },
 }
 
@@ -719,7 +580,7 @@ pub struct Grouped {
     /// entry a whole number of its plane's rows past the window's base:
     /// codes rows, 128-row scale blocks, scale or bias rows); without one,
     /// over the operand's own planes, as the contiguous bank. The per-expert
-    /// scalars (`alpha_e`, an NVFP4 store's input scales, live rows) stay
+    /// scalars (`alpha_e`, live rows) stay
     /// contiguous.
     pub table: ExpertTable,
     pub planes: Planes,
@@ -763,7 +624,7 @@ struct WTable {
 fn code_row_bytes(kind: Kind, o: Operand, k: u32) -> u64 {
     let k = u64::from(k);
     match (kind, o.elem) {
-        (_, Elem::Bf16 | Elem::F16) => 2 * k,
+        (_, Elem::Bf16) => 2 * k,
         (_, Elem::E4m3) => k,
         (_, Elem::E2m1 | Elem::U4) => k / 2,
     }
@@ -877,19 +738,6 @@ fn tabled_weight(
     Ok((w, epi, rows, wt))
 }
 
-/// The byte of scale `(row, col)` of expert `e`'s activation in the masked
-/// layout, rows carrying `cols` scale columns.
-#[must_use]
-pub const fn masked_atom_offset(
-    e: usize,
-    row: usize,
-    col: usize,
-    m_max: usize,
-    cols: usize,
-) -> usize {
-    atom_offset(e * m_max.div_ceil(128) * 128 + row, col, cols)
-}
-
 /// The bytes a masked activation's scale atoms take.
 #[must_use]
 pub const fn masked_atom_bytes(experts: usize, m_max: usize, k: usize, gran: usize) -> usize {
@@ -944,9 +792,8 @@ impl Plan {
 }
 
 /// `y = epilogue(alpha * alpha_e[e] * act . w[e]^T)`, each row against its
-/// expert `e`'s weight: `n` the output's columns, a GLU's bank
-/// `[experts][2n][k]` (each expert's gate rows, then its up rows); `routed`
-/// sizes the plan (see [`Plan::grouped`]).
+/// expert `e`'s weight: `n` the output's columns; `routed` sizes the plan
+/// (see [`Plan::grouped`]).
 #[allow(clippy::too_many_arguments)]
 pub fn grouped_gemm_epi(
     ctx: &Ctx,
@@ -960,23 +807,7 @@ pub fn grouped_gemm_epi(
     routed: u32,
 ) -> Result<(), Error> {
     let sms = ctx.multiprocessors().unwrap_or(148);
-    let mut plan = Plan::grouped(&g, n, k, routed, sms);
-    // An fp16 W4A16 GLU fire of 64 routes an expert or fewer runs in 64-row
-    // Q tiles: an expert's rows fill one, where a 128-row tile ran half
-    // empty (gpt-oss-20b c512 on a B200, measured).
-    if matches!(Kind::of(act, w), Ok(Kind::Mixed(4)))
-        && matches!(g.groups, Groups::Contiguous { .. })
-        && routed <= 64 * g.experts
-        && epi.glu.is_some()
-    {
-        plan = Plan {
-            swap: true,
-            pair: false,
-            bn: 64,
-            stages: 0,
-            splits: 1,
-        };
-    }
+    let plan = Plan::grouped(&g, n, k, routed, sms);
     grouped_gemm_epi_with(ctx, act, w, y, g, [n, k], alpha, epi, plan)
 }
 
@@ -1000,21 +831,11 @@ pub fn grouped_gemm_epi_with(
     let plan = unpaired_if_mixed(
         act,
         w,
-        epi.fit(match g.groups {
-            Groups::Contiguous { rows, .. } => {
-                swapped_if_mixed(act, w, plan, epi.glu.is_some() || rows >= 16_384)
-            }
+        match g.groups {
+            Groups::Contiguous { rows, .. } => swapped_if_mixed(act, w, plan, rows >= 16_384),
             Groups::Masked { .. } => plan,
-        })?,
+        },
     );
-    let glu = epi.gated();
-    if glu && !n.is_multiple_of(128) && !glu_any_rows(act, w, epi) {
-        return Err(refuse(
-            OP,
-            "a block-scaled GLU's gate rows, or a quantized one's, are whole 128-row blocks",
-        ));
-    }
-    let n_per = if glu { 2 * n } else { n };
     if g.experts >= MAX_ROUTES {
         return Err(refuse(
             OP,
@@ -1031,10 +852,9 @@ pub fn grouped_gemm_epi_with(
             "a scaled bank's experts are whole 128-row blocks",
         ));
     }
-    let bank = g.experts * n_per;
-    let q_step = if glu { 128 } else { plan.bn };
+    let bank = g.experts * n;
     // A tabled weight: rebased on its window, mapped over the window's rows.
-    let (w, epi, window_rows, table) = tabled_weight(&g, kind, w, epi, n_per, k)?;
+    let (w, epi, window_rows, table) = tabled_weight(&g, kind, w, epi, n, k)?;
     let weight_rows = |rows: u32| window_rows.map_or(rows, |(codes, _)| codes);
     let weight_scale_rows =
         |rows: u32| window_rows.map_or(rows, |(_, scales)| if scales == 0 { rows } else { scales });
@@ -1099,13 +919,13 @@ pub fn grouped_gemm_epi_with(
                 tiles: if swap {
                     (rows.div_ceil(plan.bn) + g.experts) * n.div_ceil(128)
                 } else {
-                    rows.div_ceil(if plan.pair { 256 } else { 128 }) * n.div_ceil(q_step)
+                    rows.div_ceil(if plan.pair { 256 } else { 128 }) * n.div_ceil(plan.bn)
                 },
                 group: Group {
                     mode: 1,
                     ptr: offsets,
                     experts: g.experts,
-                    n: n_per,
+                    n,
                     m_max: 0,
                     alpha_e: g.alpha_e,
                 },
@@ -1141,7 +961,7 @@ pub fn grouped_gemm_epi_with(
                     mode: 2,
                     ptr: counts,
                     experts: g.experts,
-                    n: n_per,
+                    n,
                     m_max,
                     alpha_e: g.alpha_e,
                 },
@@ -1181,13 +1001,6 @@ fn admit(act: Operand, w: Operand, n: u32, k: u32, plan: Plan) -> Result<Kind, E
         ));
     }
     Ok(kind)
-}
-
-/// Whether a GLU's gate rows may end mid-block: its weight carries no TMEM
-/// scales (bf16 or W4A16, whose rows past the gate's land nowhere) and it
-/// lands bf16.
-fn glu_any_rows(act: Operand, w: Operand, epi: Epilogue) -> bool {
-    matches!(Kind::of(act, w), Ok(Kind::Bf16 | Kind::Mixed(_))) && epi.out == Out::Bf16
 }
 
 /// A W4A16 weight runs on lone CTAs: its transform warps write each CTA's
@@ -1247,8 +1060,7 @@ struct Job {
     plan: Plan,
     p: Operand,
     q: Operand,
-    /// The kernel's extents: rows of P and Q it tiles (a GLU's output
-    /// columns on the weight side).
+    /// The kernel's extents: rows of P and Q it tiles.
     rows: [u32; 2],
     /// The P and Q tensors' rows, and their scale tensors'.
     map_rows: [u32; 2],
@@ -1272,12 +1084,7 @@ fn launch(ctx: &Ctx, job: Job, y: u64, [n, k]: [u32; 2], alpha: f32) -> Result<(
         epi,
         ..
     } = job;
-    let glu = epi.gated();
-    // A GLU swapped reads two weight tiles a stage; unswapped, its Q tile
-    // comes in two 128-row halves.
-    let pt = if glu && job.plan.swap { 2 } else { 1 };
-    let halves = glu && !job.plan.swap;
-    let boxes = kind.boxes(job.plan.swap, pt);
+    let boxes = kind.boxes(job.plan.swap);
     let gran = |o: Operand| o.scales.map_or(128, |s| s.gran);
     // A contiguous tile starting mid-block reads two row blocks of scales
     // (unswapped: its rows on P; swapped, P is the bank's whole blocks).
@@ -1287,7 +1094,6 @@ fn launch(ctx: &Ctx, job: Job, y: u64, [n, k]: [u32; 2], alpha: f32) -> Result<(
         1
     };
     let lives = group.mode == 1 && job.plan.swap;
-    let quant = job.plan.swap && matches!(epi.out, Out::Nvfp4 { .. });
     // A grouped launch's routing for its bank's experts alone where the
     // profile says (`kernel.moe.routes_sized`), the room going to the ring.
     let routes = if group.mode != 0 && ctx.tuning().moe_routes_sized() {
@@ -1297,18 +1103,8 @@ fn launch(ctx: &Ctx, job: Job, y: u64, [n, k]: [u32; 2], alpha: f32) -> Result<(
     };
     let plan = job
         .plan
-        .staged(kind, gran(p), gran(q), pt, p_blocks, lives, quant, routes);
-    let smem = smem_bytes(
-        kind,
-        gran(p),
-        gran(q),
-        plan,
-        pt,
-        p_blocks,
-        lives,
-        quant,
-        routes,
-    );
+        .staged(kind, gran(p), gran(q), p_blocks, lives, routes);
+    let smem = smem_bytes(kind, gran(p), gran(q), plan, p_blocks, lives, routes);
     let ctas = if plan.pair { 2 } else { 1 };
     let [rows_p, rows_q] = job.rows;
 
@@ -1319,9 +1115,9 @@ fn launch(ctx: &Ctx, job: Job, y: u64, [n, k]: [u32; 2], alpha: f32) -> Result<(
         ));
     }
     let map_p = tensor_map(kind, p, job.map_rows[0], k, 128)?;
-    let q_box = if halves { 128 } else { plan.bn / ctas };
+    let q_box = plan.bn / ctas;
     let map_q = tensor_map(kind, q, job.map_rows[1], k, q_box)?;
-    let map_y = if plan.swap || epi.out != Out::Bf16 {
+    let map_y = if plan.swap {
         [0; 16]
     } else {
         output_map(y, job.y_rows, n)?
@@ -1333,7 +1129,7 @@ fn launch(ctx: &Ctx, job: Job, y: u64, [n, k]: [u32; 2], alpha: f32) -> Result<(
         _ => Ok([0; 16]),
     };
     let map_sfp = atoms(p, job.scale_rows[0], p_blocks)?;
-    let q_blocks = if halves { 1 } else { plan.bn.div_ceil(128) };
+    let q_blocks = plan.bn.div_ceil(128);
     let map_sfq = atoms(q, job.scale_rows[1], q_blocks)?;
     // A W4A16 weight's row-major scales, read by the transform warps.
     let (wsf, wzero) = match kind {
@@ -1397,7 +1193,7 @@ fn launch(ctx: &Ctx, job: Job, y: u64, [n, k]: [u32; 2], alpha: f32) -> Result<(
     let units = job.tiles * splits;
     let grid = ctas * units.min(sms / ctas).max(1);
     let entry = format!(
-        "::pie::linear::tc5_gemm<{}, {}, {}, {}, {}, {}, {}, {}, {ctas}, {}, {}, {}, {}>",
+        "::pie::linear::tc5_gemm<{}, {}, {}, {}, {}, {}, {}, {}, {ctas}, {}, 0, 0, {}>",
         kind.code(),
         kind.format(p.elem),
         kind.format(q.elem),
@@ -1407,8 +1203,6 @@ fn launch(ctx: &Ctx, job: Job, y: u64, [n, k]: [u32; 2], alpha: f32) -> Result<(
         plan.stages,
         u32::from(plan.swap),
         group.mode,
-        epi.glu_code(),
-        epi.out_code(),
         match kind {
             Kind::Mixed(mix) => mix,
             _ => 0,
@@ -1581,7 +1375,6 @@ fn tensor_map(
     }
     let (ty, inner, stride, box_k) = match (kind, o.elem) {
         (_, Elem::Bf16) => (T::CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, k, u64::from(k) * 2, 64),
-        (_, Elem::F16) => (T::CU_TENSOR_MAP_DATA_TYPE_FLOAT16, k, u64::from(k) * 2, 64),
         (_, Elem::E4m3) => (T::CU_TENSOR_MAP_DATA_TYPE_UINT8, k, u64::from(k), 128),
         (Kind::Nvf4, Elem::E2m1) => (
             T::CU_TENSOR_MAP_DATA_TYPE_UINT8,
@@ -1704,22 +1497,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_atom_is_the_layout_tcgen05_cp_lands() {
-        assert_eq!(atom_offset(0, 0, 4), 0);
-        assert_eq!(atom_offset(0, 3, 4), 3);
-        assert_eq!(atom_offset(32, 0, 4), 4);
-        assert_eq!(atom_offset(1, 0, 4), 16);
-        assert_eq!(atom_offset(127, 3, 4), 511);
-        assert_eq!(
-            atom_offset(0, 4, 8),
-            512,
-            "atoms of a row block run along K"
-        );
-        assert_eq!(atom_offset(128, 0, 8), 1024);
-        assert_eq!(atom_bytes(129, 4096, 16), 2 * 64 * 512);
-    }
-
-    #[test]
     fn a_decode_splits_and_a_full_wave_does_not() {
         assert_eq!(
             Plan::splits_for(32, 32, 148),
@@ -1751,9 +1528,9 @@ mod tests {
                     stages: 0,
                     splits: 0,
                 }
-                .staged(kind, g, g, 1, 1, false, false, MAX_ROUTES);
+                .staged(kind, g, g, 1, false, MAX_ROUTES);
                 assert!(plan.stages >= 3, "{kind:?} bn={bn}: {plan:?}");
-                assert!(smem_bytes(kind, g, g, plan, 1, 1, false, false, MAX_ROUTES) <= SMEM_CAP);
+                assert!(smem_bytes(kind, g, g, plan, 1, false, MAX_ROUTES) <= SMEM_CAP);
             }
         }
     }

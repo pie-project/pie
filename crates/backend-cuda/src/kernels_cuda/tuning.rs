@@ -186,7 +186,7 @@ pub struct MoeW4a4FusedLayout;
 #[decision(id = "kernel.ssm.kda_step_fused", flag, default = false, tune = search)]
 pub struct SsmKdaStepFused;
 
-/// The most routes a routed MLP runs as the mega-MoE (`linear::moe::mega`:
+/// The most routes a routed MLP runs as the mega-MoE (`linear/moe/mega_sm100.cu`:
 /// the gate-up product, GLU, down product and fold in one persistent
 /// launch); none (0) but where a chip's profile says (B200's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]

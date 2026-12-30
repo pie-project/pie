@@ -35,7 +35,6 @@ pub(crate) fn extent(op: &'static str, n: u64) -> Result<u32, Error> {
 pub enum OffsetKind {
     Post,
     PreInt,
-    PreReal,
     PreConst,
 }
 
@@ -44,7 +43,6 @@ impl OffsetKind {
         match self {
             Self::Post => "::pie::linear::kOffPost",
             Self::PreInt => "::pie::linear::kOffPreInt",
-            Self::PreReal => "::pie::linear::kOffPreReal",
             Self::PreConst => "::pie::linear::kOffPreConst",
         }
     }
@@ -53,7 +51,6 @@ impl OffsetKind {
         match self {
             Self::Post => "a post-offset arm (`s·c + b`)",
             Self::PreInt => "an integer pre-offset arm (`s·(c − z)`)",
-            Self::PreReal => "a real pre-offset arm (`s·(c − z)`)",
             Self::PreConst => "a constant pre-offset arm (`s·(c − 2^(bits−1))`)",
         }
     }
@@ -161,7 +158,7 @@ pub(crate) fn affine(
                 ),
             ));
         }
-        (OffsetKind::Post | OffsetKind::PreInt | OffsetKind::PreReal, None) => {
+        (OffsetKind::Post | OffsetKind::PreInt, None) => {
             return Err(refuse(
                 op,
                 format!(

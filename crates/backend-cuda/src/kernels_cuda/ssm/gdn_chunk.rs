@@ -432,24 +432,6 @@ fn gated_delta_chunked_split(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn gated_delta_chunked_serial(
-    ctx: &Ctx,
-    qkv: RaggedTensor,
-    gates: Tensor,
-    state: &RecurrentPool,
-    k_heads: u32,
-    v_heads: u32,
-    k_dim: u32,
-    v_dim: u32,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    SERIAL_SCAN.with(|flag| flag.set(true));
-    let out = gated_delta_chunked(ctx, qkv, gates, state, k_heads, v_heads, k_dim, v_dim, y);
-    SERIAL_SCAN.with(|flag| flag.set(false));
-    out
-}
-
 thread_local! {
     static SERIAL_SCAN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }

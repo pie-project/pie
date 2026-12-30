@@ -41,14 +41,6 @@ const fn cols(parts: u32) -> u32 {
     WARPS * 16 / parts
 }
 
-/// Whether the skinny skeleton serves `m x n x k` over `parts` packed banks
-/// with at most `rows` rows (`kernel.gemm.skinny_rows`, never past its
-/// 64-row tile).
-#[must_use]
-pub fn covers(m: i32, n: i32, k: i32, parts: u32, rows: u32) -> bool {
-    covers_span(m, n, k, parts, rows, 1)
-}
-
 /// [`covers`] for a body that combines the columns of each `span` (1: none).
 #[must_use]
 pub fn covers_span(m: i32, n: i32, k: i32, parts: u32, rows: u32, span: u32) -> bool {

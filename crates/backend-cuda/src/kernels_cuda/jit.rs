@@ -31,9 +31,7 @@ mod root;
 pub(crate) use root::FLOAT_CONTRACT;
 
 pub use abi::{Arg, ArgValue};
-pub use ctx::{
-    Ctx, Fire, Launch, PLACED_ALIGN, Pad, SlabKey, Slabs, count_fires, fire_counts, fires,
-};
+pub use ctx::{Ctx, Fire, Launch, Pad, SlabKey, Slabs};
 pub(crate) use kernel::generated;
 pub use kernel::{Kernel, kernel, load_batch};
 pub use root::{Features, Root, Toolchain, specific_of};

@@ -261,46 +261,6 @@ pub fn quantize(
     launch(ctx, op, fmt, 0, src, codes, atoms, 0)
 }
 
-/// A gate-up's bf16 rows (`[rows][gate inter | up inter]`) through SwiGLU
-/// into e4m3 codes in 1x128 blocks and their atoms (`m_max` a masked
-/// layout's), the GLU's values rounded to bf16 first as apart: `act_quant`'s
-/// eight a lane over the GLU's output.
-#[allow(clippy::too_many_arguments)]
-pub fn swiglu_quant(
-    ctx: &Ctx,
-    op: &'static str,
-    h: u64,
-    rows: u32,
-    inter: u32,
-    m_max: u32,
-    codes: u64,
-    atoms: u64,
-) -> Result<(), Error> {
-    if !inter.is_multiple_of(128) || !h.is_multiple_of(16) || !codes.is_multiple_of(8) {
-        return Err(refuse(
-            op,
-            format!("a {inter}-wide GLU lands whole 128-wide e4m3 blocks"),
-        ));
-    }
-    let lanes = u64::from(rows) * u64::from(inter / 8);
-    let threads = u32::try_from(lanes.next_multiple_of(32))
-        .map_err(|_| refuse(op, format!("{lanes} lanes overflow a launch")))?;
-    let int = |v: u32| stated(op, v).map(|v| v.arg());
-    ctx.fire(
-        op,
-        Fire::at(kernel(ACT_QUANT, "::pie::linear::swiglu_quant_e4m3_v8"))
-            .apply(Launch::flat(threads, BLOCK).programmatic(ctx.tuning().pdl())),
-        &[
-            ArgValue::Ptr(h),
-            int(rows)?,
-            int(inter)?,
-            int(m_max)?,
-            ArgValue::Ptr(codes),
-            ArgValue::Ptr(atoms),
-        ],
-    )
-}
-
 /// A stream's slab named `name` (one name a format) of `bytes` activation
 /// atoms, zeroed when fresh, for [`quantize`]: no clear a launch.
 pub(crate) fn atoms_of(
@@ -425,8 +385,6 @@ const ACT_CODES: &str = "linear.act_quant.codes";
 const ACT_ATOMS_NVFP4: &str = "linear.act_quant.atoms_nvfp4";
 const ACT_ATOMS_E4M3: &str = "linear.act_quant.atoms_e4m3";
 const WEIGHT_ATOMS: &str = "linear.act_quant.weight_atoms";
-const HELD_CODES: &str = "linear.act_quant.held_codes";
-const HELD_ATOMS: &str = "linear.act_quant.held_atoms";
 
 /// A dense projection's weight as the tcgen05 GEMM reads it: `codes` its
 /// `n` rows of `k` codes (two e2m1 a byte, the even one low), `scales` its
@@ -474,24 +432,8 @@ pub fn matmul(
     product(ctx, op, fmt, [codes as u64, atoms], m, w, y, alpha)
 }
 
-/// Where a producer lands `rows x k` of DeepSeek's fp8 1x128 activations
-/// itself (`E4m3Block::store` in act_quant.cuh, row `o` at row `o`,
-/// `m_max` 0) for [`matmul_held`]: the codes and their atoms, apart from
-/// the quantizer's own planes so a quantize between the producer and its
-/// consumer leaves them be. The atoms are zeroed when fresh, and every
-/// store lands a finite scale, so the padding the GEMM reads past `rows`
-/// stays finite with no clear a launch.
-pub fn held_planes(ctx: &Ctx, op: &'static str, rows: u32, k: u32) -> Result<[u64; 2], Error> {
-    let fmt = Format::E4m3 { gran: 128 };
-    fmt.check(op, k)?;
-    let codes = ctx.scratch_stream(op, HELD_CODES, rows as usize * fmt.row_bytes(k) as usize)?;
-    let atom_bytes = gemm_sm100::atom_bytes(rows as usize, k as usize, 128);
-    let atoms = ctx.scratch_stream_zeroed(op, HELD_ATOMS, atom_bytes)?;
-    Ok([codes as u64, atoms as u64])
-}
-
-/// [`matmul`] of activations a producer already landed in `planes`
-/// ([`held_planes`]), `rows` of them: no quantize launch.
+/// [`matmul`] of activations a producer already landed in `planes`,
+/// `rows` of them: no quantize launch.
 pub fn matmul_held(
     ctx: &Ctx,
     op: &'static str,
@@ -770,101 +712,6 @@ pub(crate) fn lay_out(
     lay_out_with(ctx, op, routes, experts, align, Some(distinct), &[])
 }
 
-/// The most routes and experts [`lay_out_quant_nvfp4`] takes in one launch.
-pub(crate) const FUSED_ROUTES: u32 = 1024;
-pub(crate) const FUSED_EXPERTS: u32 = 512;
-
-/// [`lay_out_with`] contiguous (each expert's rows `align` apart) and the
-/// NVFP4 quantize of `x`'s tokens to their routes' rows (`codes`, atoms in
-/// `atoms`) under `input_scales` in one launch, for a fire of at most
-/// [`FUSED_ROUTES`] routes over [`FUSED_EXPERTS`] experts; each leg's alpha
-/// laid as [`lay_out_with`] lays it. The layout's rows are
-/// [`contiguous_rows`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn lay_out_quant_nvfp4(
-    ctx: &Ctx,
-    op: &'static str,
-    routes: Tensor,
-    experts: u32,
-    align: u32,
-    alphas: [(AlphaFrom, u64); 2],
-    x: Tensor,
-    input_scales: Tensor,
-    codes: u64,
-    atoms: u64,
-) -> Result<Layout, Error> {
-    let count = routes.rows * routes.width;
-    let k = x.width;
-    if count > FUSED_ROUTES
-        || experts > FUSED_EXPERTS
-        || !k.is_multiple_of(16)
-        || x.rows < routes.rows
-    {
-        return Err(refuse(
-            op,
-            "the fused layout takes 1024 routes over 512 experts, k a whole number of 16s",
-        ));
-    }
-    let e = experts as usize;
-    let i32s = |name, len: usize| -> Result<u64, Error> {
-        Ok(ctx.scratch_stream(op, name, len * 4)? as u64)
-    };
-    let counts = i32s(ROUTE_COUNTS, e)?;
-    let offsets = i32s(ROUTE_OFFSETS, e + 1)?;
-    let pos = i32s(ROUTE_POS, count as usize)?;
-    let int = |v: u32| stated(op, v).map(|v| v.arg());
-    let items = count * (k / 16);
-    let grid = items
-        .div_ceil(256)
-        .clamp(1, 4 * ctx.multiprocessors().unwrap_or(148));
-    let smem = (33 * experts + count) * 4;
-    let [(up, up_alpha), (down, down_alpha)] = alphas;
-    ctx.fire(
-        op,
-        Fire::at(kernel(ROUTE, "::pie::linear::route_lay_out_quant_nvfp4")).apply(
-            Launch::grid([grid, 1, 1], [256, 1, 1])
-                .smem(smem)
-                .programmatic(ctx.tuning().pdl()),
-        ),
-        &[
-            routes.arg(),
-            int(count)?,
-            int(routes.width)?,
-            ctx.stage(),
-            int(experts)?,
-            int(align)?,
-            ArgValue::Ptr(counts),
-            ArgValue::Ptr(offsets),
-            ArgValue::Ptr(pos),
-            ArgValue::Ptr(up.tensor_scales),
-            ArgValue::Ptr(up_alpha),
-            int(up.rows)?,
-            ArgValue::Ptr(down.tensor_scales),
-            ArgValue::Ptr(down.input_scales),
-            ArgValue::Ptr(down_alpha),
-            int(down.rows)?,
-            x.arg(),
-            input_scales.arg(),
-            ArgValue::Ptr(codes),
-            ArgValue::Ptr(atoms),
-            int(k)?,
-        ],
-    )?;
-    let rows = contiguous_rows(count, experts, align);
-    Ok(Layout {
-        pos,
-        rows,
-        // A router names an expert once a token.
-        groups: gemm_sm100::Groups::Contiguous {
-            offsets,
-            rows,
-            cap: routes.rows,
-        },
-        m_max: 0,
-        counts,
-    })
-}
-
 /// The rows a contiguous layout of `count` routes over `experts` holds,
 /// each expert's start `align` apart.
 pub(crate) fn contiguous_rows(count: u32, experts: u32, align: u32) -> u32 {
@@ -1055,157 +902,6 @@ pub(crate) fn gather_back(
     )
 }
 
-/// `y[t] = sum_j weights[t][j] * grouped[pos[t * top + j]]`, in f32 and in
-/// `j` order, a dropped route adding nothing: `moe_weighted_sum` of the
-/// grouped product gathered back, read where it lies. Under a gate, plus
-/// `shared[t] * sigmoid(gate[t])`, rounded once. Tokens past the live window
-/// are untouched.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn weighted_gather(
-    ctx: &Ctx,
-    op: &'static str,
-    grouped: u64,
-    pos: u64,
-    weights: Tensor,
-    gate: Option<(Tensor, Tensor)>,
-    norm: Option<(Tensor, f32)>,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    let (tokens, n, top) = (y.rows, y.width, weights.width);
-    // Under a gate, the shared expert's row and its gate column (a pitch a
-    // row); without, nothing.
-    let (shared, gate, pitch) = gate.map_or((0, 0, 0), |(s, g)| (s.ptr, g.ptr, g.width));
-    let (scale, eps) = norm.map_or((0, 0.0), |(s, eps)| (s.ptr, eps));
-    if !n.is_multiple_of(8)
-        || !grouped.is_multiple_of(16)
-        || !y.ptr.is_multiple_of(16)
-        || !scale.is_multiple_of(16)
-        || (scale != 0 && !(n / 8).is_multiple_of(32))
-        || (scale != 0 && n / 8 > 512)
-    {
-        return Err(refuse(
-            op,
-            format!("a weighted gather of {n}-wide rows in 16-byte runs (a block a normed row)"),
-        ));
-    }
-    let int = |v: u32| stated(op, v).map(|v| v.arg());
-    // A normed row is a block's.
-    let (blocks, block) = if scale != 0 {
-        (1, n / 8)
-    } else {
-        ((n / 8).div_ceil(BLOCK), BLOCK)
-    };
-    // A normed fire of `kernel.moe.gather_ahead_until` tokens or fewer has
-    // eight routes in flight a round (its blocks too few to fill the
-    // multiprocessors), else two.
-    let ahead = if tokens <= ctx.tuning().moe_gather_ahead_until() {
-        8
-    } else {
-        2
-    };
-    ctx.fire(
-        op,
-        Fire::at(kernel(
-            COMBINE,
-            &format!(
-                "::pie::linear::route_weighted_gather_vec8<{}, {ahead}>",
-                scale != 0
-            ),
-        ))
-        .apply(Launch::grid([tokens, blocks, 1], [block, 1, 1])),
-        &[
-            ArgValue::Ptr(grouped),
-            ArgValue::Ptr(pos),
-            weights.arg(),
-            ArgValue::Ptr(shared),
-            ArgValue::Ptr(gate),
-            int(pitch)?,
-            y.arg(),
-            int(n)?,
-            int(top)?,
-            ArgValue::Ptr(scale),
-            eps.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-/// `y[t] = shared[t] + sum_j grouped[pos[t * top + j]]`, in f32 and in `j`
-/// order, rounded once: `moe_sum_add` of the grouped product gathered back
-/// (its routes already weighted), read where it lies.
-pub(crate) fn sum_gather(
-    ctx: &Ctx,
-    op: &'static str,
-    grouped: u64,
-    pos: u64,
-    top: u32,
-    shared: Tensor,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    let (tokens, n) = (y.rows, y.width);
-    if !n.is_multiple_of(8)
-        || !grouped.is_multiple_of(16)
-        || !y.ptr.is_multiple_of(16)
-        || !shared.ptr.is_multiple_of(16)
-        || (shared.rows, shared.width) != (tokens, n)
-    {
-        return Err(refuse(
-            op,
-            format!("a summed gather of {n}-wide rows in 16-byte runs"),
-        ));
-    }
-    let int = |v: u32| stated(op, v).map(|v| v.arg());
-    ctx.fire(
-        op,
-        Fire::at(kernel(
-            COMBINE,
-            "::pie::linear::route_weighted_gather_vec8<false>",
-        ))
-        .apply(Launch::grid(
-            [tokens, (n / 8).div_ceil(BLOCK), 1],
-            [BLOCK, 1, 1],
-        )),
-        &[
-            ArgValue::Ptr(grouped),
-            ArgValue::Ptr(pos),
-            ArgValue::Ptr(0),
-            shared.arg(),
-            ArgValue::Ptr(0),
-            int(0)?,
-            y.arg(),
-            int(n)?,
-            int(top)?,
-            ArgValue::Ptr(0),
-            0f32.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-/// `out[pos[r]] = v[r]` for each of `count` routes: a route-order f32 a
-/// route (its weight, say) landed at its row of the layout.
-pub(crate) fn scatter_f32(
-    ctx: &Ctx,
-    op: &'static str,
-    v: u64,
-    pos: u64,
-    count: u32,
-    out: u64,
-) -> Result<(), Error> {
-    let int = |x: u32| stated(op, x).map(|x| x.arg());
-    ctx.fire(
-        op,
-        Fire::at(kernel(COMBINE, "::pie::linear::route_scatter_f32"))
-            .apply(Launch::flat(count, BLOCK)),
-        &[
-            ArgValue::Ptr(v),
-            ArgValue::Ptr(pos),
-            ArgValue::Ptr(out),
-            int(count)?,
-        ],
-    )
-}
-
 /// `grouped[pos[r]] = x[r / div]` for each of `count` routes (a dropped one
 /// lands nowhere): bf16 activations in the layout's rows, `x` holding `per`
 /// rows a token and read from the context's live window.
@@ -1296,50 +992,6 @@ pub fn expert_alpha(
             stated(op, rows)?.arg(),
         ],
     )
-}
-
-/// A prefill's RMS norm of a 4096-wide row landing, beside the bf16 row, its
-/// e4m3 1x128 operand in `planes` (`[codes, atoms]`, act_quant's layout) for
-/// the GEMM that reads it next (`rmsnorm_act_quant_e4m3`). `Ok(false)` where the
-/// row is not that shape: the caller norms as before.
-pub fn rmsnorm_act_quant_e4m3(
-    ctx: &Ctx,
-    x: Tensor,
-    weight: Tensor,
-    eps: f32,
-    y: &mut Tensor,
-    planes: [u64; 2],
-) -> Result<bool, Error> {
-    const OP: &str = "elemwise.rmsnorm_emit";
-    if x.dtype != Dtype::Bf16
-        || y.dtype != Dtype::Bf16
-        || weight.dtype != Dtype::Bf16
-        || x.width != 4096
-        || y.width != 4096
-        || weight.rows * weight.width != 4096
-        || ![x.ptr, y.ptr, weight.ptr].iter().all(|at| at % 16 == 0)
-    {
-        return Ok(false);
-    }
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            ACT_QUANT,
-            "::pie::linear::rmsnorm_act_quant_e4m3<::pie::bf16>",
-        ))
-        .apply(Launch::per_row(y.rows, 256)),
-        &[
-            x.arg(),
-            weight.arg(),
-            y.arg(),
-            stated(OP, y.width)?.arg(),
-            eps.arg(),
-            ArgValue::Ptr(planes[0]),
-            ArgValue::Ptr(planes[1]),
-            ctx.stage(),
-        ],
-    )?;
-    Ok(true)
 }
 
 #[cfg(all(test, feature = "cuda", feature = "device"))]

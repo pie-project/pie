@@ -34,8 +34,6 @@ pub const DS_ROW: u32 = 584;
 pub const DS_DATA: u32 = 576;
 /// The scale bytes of a position: seven ue8m0 exponents and a pad.
 pub const DS_SCALES: u32 = 8;
-/// The dims stored as e4m3 codes (the rest, the rotated ones, as bf16).
-pub const DS_NOPE: u32 = 448;
 
 const HEADS: u32 = 64;
 const GROUP: u32 = 16;
@@ -146,12 +144,6 @@ fn entry_row(pool: &KvPool) -> i64 {
 #[must_use]
 pub fn quantized_rows(pool: &KvPool) -> bool {
     rows_packed(pool).is_some()
-}
-
-/// Whether `pool` holds V4's fp8 rows: a u8 plane [`DS_ROW`] wide.
-#[must_use]
-pub fn fp8_ds(pool: &KvPool) -> bool {
-    rows_of(pool) == Some(Rows::Ds)
 }
 
 fn plain_bf16(pool: &KvPool) -> bool {

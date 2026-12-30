@@ -24,11 +24,6 @@ const K_BLOCK: u32 = 256;
 
 pub(crate) const POOL_BLOCK: u32 = 256;
 
-#[must_use]
-fn q_rope_block(n_heads: i32) -> u32 {
-    (n_heads.unsigned_abs().div_ceil(32) * 32).max(32)
-}
-
 pub(crate) fn pool_pitch(op: &'static str, pool: &KvPool, row: i32) -> Result<(), Error> {
     // (the element the pool keeps them in, or that it is none)
     kv::element(op, pool.keys.dtype)?;
@@ -52,98 +47,6 @@ pub(crate) fn pool_pitch(op: &'static str, pool: &KvPool, row: i32) -> Result<()
         ));
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn layernorm_rope(
-    ctx: &Ctx,
-    k: &mut Tensor,
-    positions: Tensor,
-    weight: Tensor,
-    bias: Tensor,
-    eps: f32,
-    rope_dim: u32,
-    theta: f32,
-) -> Result<(), Error> {
-    const OP: &str = "attn.index_layernorm_rope";
-    dtype_dispatch!(OP, k.dtype, { Bf16 => () });
-    debug_assert_eq!(positions.dtype, Dtype::I32, "`{OP}` reads i32 positions");
-    let head_dim = count(OP, "the index key row's width", k.width)?;
-    let rope_dim = stated(OP, rope_dim)?;
-    ctx.fire(
-        OP,
-        // A warp a row where the profile says (`kernel.elemwise.rows_vec`).
-        if ctx.tuning().rows_vec() {
-            Fire::at(kernel(
-                INDEX,
-                "::pie::attn::index::index_knorm_rope_warp<::pie::bf16>",
-            ))
-            .apply(Launch::per_row(k.rows, 32))
-        } else {
-            Fire::at(kernel(
-                INDEX,
-                "::pie::attn::index::index_knorm_rope<::pie::bf16>",
-            ))
-            .apply(Launch::per_row(k.rows, K_BLOCK))
-        },
-        &[
-            k.arg(),
-            k.arg(),
-            weight.arg(),
-            bias.arg(),
-            positions.arg(),
-            head_dim.arg(),
-            rope_dim.arg(),
-            theta.arg(),
-            eps.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn rope(
-    ctx: &Ctx,
-    q: &mut Tensor,
-    positions: Tensor,
-    heads: u32,
-    head_dim: u32,
-    rope_dim: u32,
-    theta: f32,
-) -> Result<(), Error> {
-    const OP: &str = "attn.index_rope";
-    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
-    debug_assert_eq!(positions.dtype, Dtype::I32, "`{OP}` reads i32 positions");
-    let n_heads = count(OP, "the head count this rotation states", heads)?;
-    let head_dim = stated(OP, head_dim)?;
-    let rope_dim = stated(OP, rope_dim)?;
-    ctx.fire(
-        OP,
-        // A thread a (head, pair) where the profile says
-        // (`kernel.elemwise.rows_vec`).
-        if ctx.tuning().rows_vec() {
-            Fire::at(kernel(
-                INDEX,
-                "::pie::attn::index::index_q_rope_pairs<::pie::bf16>",
-            ))
-            .apply(Launch::per_row(q.rows, K_BLOCK))
-        } else {
-            Fire::at(kernel(
-                INDEX,
-                "::pie::attn::index::index_q_rope<::pie::bf16>",
-            ))
-            .apply(Launch::per_row(q.rows, q_rope_block(n_heads)))
-        },
-        &[
-            q.arg(),
-            q.arg(),
-            positions.arg(),
-            n_heads.arg(),
-            head_dim.arg(),
-            rope_dim.arg(),
-            theta.arg(),
-            ctx.stage(),
-        ],
-    )
 }
 
 /// The bytes of one DeepSeek-V4.1 FP4 index key (`attn/index.cuh`'s
@@ -304,36 +207,6 @@ pub struct QueryTurn {
     pub dim: u32,
     pub theta: f32,
     pub yarn: Option<crate::kernels_cuda::elemwise::rope::Yarn>,
-}
-
-/// [`topk`] of queries whose tail `turn` rotates first, turned as the
-/// tensor-core scorer loads them: whether it fired (nothing is fired where
-/// the scorer is another).
-#[allow(clippy::too_many_arguments)]
-pub fn topk_turned(
-    ctx: &Ctx,
-    q: RaggedTensor,
-    weights: Option<Tensor>,
-    keys: &KvPool,
-    heads: u32,
-    head_dim: u32,
-    top_k: u32,
-    ratio: u32,
-    turn: QueryTurn,
-    selection: &mut Tensor,
-) -> Result<bool, Error> {
-    ranked(
-        ctx,
-        q,
-        weights,
-        keys,
-        heads,
-        head_dim,
-        top_k,
-        ratio,
-        Some(turn),
-        selection,
-    )
 }
 
 /// [`topk`]'s blocks read back as the tokens each stands for, then the
