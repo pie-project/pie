@@ -1925,17 +1925,15 @@ where
         Ok(bound)
     }
 
-    fn close(&mut self, id: InstanceId) -> EngineResult<u64> {
+    fn close(&mut self, id: InstanceId) -> EngineResult<()> {
         if let (Some(held), Some(shell)) = (self.adapters.remove(&id), self.shell.as_mut()) {
             shell.release_adapter(&held);
         }
-        // A guest's tables lie in its slots and its scratch in a buffer of
-        // its own: nothing standing in the span.
         self.programs.close_instance(id).map_err(refusal)?;
         if let Some(shell) = self.shell.as_ref() {
             shell.beam_forget(id);
         }
-        Ok(0)
+        Ok(())
     }
 
     fn adapter(&mut self, registration: &AdapterRegistration) -> EngineResult<()> {

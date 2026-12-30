@@ -331,7 +331,7 @@ fn served_with(context: u32, pattern: &[Reads], moved: Option<(usize, Moved)>) {
     }
 }
 
-/// A pair's room moved (an unpark, an evacuation) between two capturing
+/// A pair's room moved (an evacuation) between two capturing
 /// fires: the one after reads the rows where the room now lies, the
 /// oracle's, each fire eager as the load stated, nothing recorded and none
 /// walked unstated.

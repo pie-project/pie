@@ -16,13 +16,12 @@
 //! a ring of stages an arm each, so the fire binds only buffers that stand
 //! across fires and records like any other; or (a backend with no ring)
 //! the rows go into the stage in the frame's order and nothing waits; else
-//! the ids are read back after the frame so far lands. Each read counts a use of its block, which
-//! [`RowCaches::uses`] reports.
+//! the ids are read back after the frame so far lands. Each read counts a use of its block.
 
 use std::collections::BTreeMap;
 
 use crate::kernels_slang::Tensor;
-use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape};
+use engine::chunk::{ShapeId, WeightKind, WeightResidency, WeightShape};
 use poem_compiler::chunk::{ChunkRecipe, WeightKind as RecipeKind};
 use poem_ir::{Def, Dtype, Gather, Operands, Operation, Trace};
 
@@ -31,9 +30,6 @@ use crate::error::{Fault, Result};
 use crate::experts::{HostPlane, HostTier};
 use crate::handles::Handles;
 use crate::store::Pools;
-
-/// The uses a weight shape's atoms took, and where each shape's lie.
-pub type Uses = (Vec<(WeightAtom, u32)>, Vec<WeightHeld>);
 
 /// A block no slot holds.
 pub const NOT_HELD: u32 = u32::MAX;
@@ -293,12 +289,6 @@ struct Cache<B: GpuApi> {
     held: bool,
     /// The bytes a pool unit of this shape counts: `gcd(chunk, slot)`.
     unit: u64,
-}
-
-impl<B: GpuApi> Cache<B> {
-    fn resident(&self) -> u32 {
-        u32::try_from(self.slots.iter().filter(|&&s| s != NOT_HELD).count()).unwrap_or(u32::MAX)
-    }
 }
 
 /// The load's row tables.
@@ -829,38 +819,6 @@ impl<B: GpuApi> RowCaches<B> {
             cache.blocks.write(0, units)?;
         }
         Ok(())
-    }
-
-    /// The uses counted since the last call, and where each shape's blocks
-    /// lie; the counts start over. The caller has drained every fire.
-    pub fn uses(&mut self) -> Result<Uses> {
-        let mut uses = Vec::new();
-        let mut held = Vec::with_capacity(self.caches.len());
-        for cache in &mut self.caches {
-            let blocks = cache.shape.blocks as usize;
-            let mut raw = vec![0u8; blocks * 4];
-            cache.hits.read(0, &mut raw)?;
-            for (block, word) in raw.as_chunks::<4>().0.iter().enumerate() {
-                let n = u32::from_le_bytes(*word);
-                if n > 0 {
-                    uses.push((
-                        WeightAtom {
-                            shape: cache.shape.id,
-                            atom: u32::try_from(block).unwrap_or(u32::MAX),
-                        },
-                        n,
-                    ));
-                }
-            }
-            cache.hits.zero_span(0, raw.len() as u64)?;
-            let resident = cache.resident();
-            held.push(WeightHeld {
-                shape: cache.shape.id,
-                resident,
-                host: cache.shape.blocks - resident,
-            });
-        }
-        Ok((uses, held))
     }
 
     /// Table `param`'s row table for a fire gathering `ids`, the pool as
