@@ -694,6 +694,10 @@ mod served_tests {
         Tensor::new(AT, rows, width, Dtype::I32)
     }
 
+    fn bytes(rows: u32, width: u32) -> Tensor {
+        Tensor::new(AT, rows, width, Dtype::U8)
+    }
+
     fn arena(trace: &Trace) -> SlotTable {
         let folds = trace.patch_folds();
         let slots =
@@ -977,11 +981,11 @@ mod served_tests {
                 seq_lens: Some(ints(1, 1)),
                 last_page_len: Some(ints(1, 1)),
                 kv_len: Some(ints(1, 1)),
-                row_valid: Some(ints(1, 1)),
+                row_valid: Some(bytes(1, 1)),
                 request_of_token: Some(ints(1, 1)),
                 write_page: Some(ints(1, 1)),
                 write_offset: Some(ints(1, 1)),
-                mask: Some(ints(1, 1)),
+                mask: Some(bytes(1, 1)),
                 planning: Some(CachePlanning {
                     kv_indptr: vec![0, 1],
                     kv_len: vec![1],
