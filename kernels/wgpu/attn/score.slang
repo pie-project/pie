@@ -24,6 +24,8 @@
 //     key's heads summed in head order (no per-head row is ever laid), added
 //     into the lane's key row or into zero. Heads past what the workgroup
 //     memory stages at once take a dispatch more, each its own run of them.
+//     `PIE_MASS_PART`: of a key's rows those alone of the kv heads the
+//     dispatch's query heads read, where all of them do not fit at once.
 // `PIE_PAGES` sums the final key row a page, a thread a page.
 
 #define PIE_THREADS 256
@@ -113,6 +115,11 @@ struct Params {
     // `head_first` on.
     int head_first;
     int head_count;
+#if defined(PIE_MASS_PART)
+    // The kv heads those read: `key_heads` of a key's, from `key_first` on.
+    int key_first;
+    int key_heads;
+#endif
 };
 PIE_PARAMS(PIE_PARAMS_AT, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -287,7 +294,14 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint kv_heads = uint(params.kv_heads);
     uint groups = row_heads / kv_heads;
     uint run = pairs + 1u;
-    uint key_words = kv_heads * run;
+#if defined(PIE_MASS_PART)
+    uint key_first = uint(params.key_first);
+    uint key_heads = uint(params.key_heads);
+#else
+    uint key_first = 0u;
+    uint key_heads = kv_heads;
+#endif
+    uint key_words = key_heads * run;
     uint tile = uint(params.tile);
     float share = rows > 0 ? 1.0 / (float(rows) * float(params.q_heads_total)) : 0.0;
     uint tiles = (uint(params.context) + tile - 1u) / tile;
@@ -301,15 +315,15 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         float acc = 0.0;
         if (first < capacity) {
             int live = min(int(tile), capacity - first);
-            // Every kv head's row of the tile's keys, each key's rows one
-            // contiguous run of the page.
-            for (uint i = tid; i < uint(live) * kv_heads * pairs; i += uint(PIE_THREADS)) {
-                uint k = i / (kv_heads * pairs);
-                uint within = i % (kv_heads * pairs);
+            // The staged kv heads' rows of the tile's keys, each key's rows
+            // one contiguous run of the page.
+            for (uint i = tid; i < uint(live) * key_heads * pairs; i += uint(PIE_THREADS)) {
+                uint k = i / (key_heads * pairs);
+                uint within = i % (key_heads * pairs);
                 int j = first + int(k);
                 uint page = kv_page_indices[uint(page_first + j / params.page_size)];
                 uint half_at = page * (2u * params.page_stride)
-                    + uint(j % params.page_size) * kv_heads * head_dim;
+                    + (uint(j % params.page_size) * kv_heads + key_first) * head_dim;
                 mass_rows[k * key_words + (within / pairs) * run + within % pairs] =
                     pie_pool_get(params.k_origin + (half_at >> 1) + within);
             }
@@ -333,7 +347,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
                     int j = first + int(my_key);
                     float term = 0.0;
                     if (int(my_key) < live && j < limit) {
-                        uint row_at = my_key * key_words + ((head_first + my_head) / groups) * run;
+                        uint row_at = my_key * key_words + ((head_first + my_head) / groups - key_first) * run;
                         uint q_row = my_head * run;
                         float dot = 0.0;
                         for (uint p = 0u; p < pairs; p++) {
@@ -367,6 +381,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
 // The grid's workgroups a capturing lane: the tiles past them are walked.
 // pie:instantiate attn_score_mass_s16 PIE_HEAD_DIM_MAX=64 PIE_MASS_ROWS=2080 PIE_MASS_Q=1088 PIE_MASS_HEADS=64 PIE_MASS_GRID=1024
+// pie:instantiate attn_score_mass_s16_part PIE_MASS_PART=1 PIE_HEAD_DIM_MAX=64 PIE_MASS_ROWS=2080 PIE_MASS_Q=1088 PIE_MASS_HEADS=64 PIE_MASS_GRID=1024
 // pie:instantiate attn_score_mass_s32 PIE_HEAD_DIM_MAX=64 PIE_MASS_ROWS=5120 PIE_MASS_Q=2112 PIE_MASS_HEADS=64 PIE_MASS_GRID=1024
 
 #endif
