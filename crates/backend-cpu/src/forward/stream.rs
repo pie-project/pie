@@ -800,7 +800,6 @@ impl Forward {
             group: self.group.as_ref(),
             mesh: self.mesh.as_ref(),
             placed: &self.placed,
-            regions: &self.regions,
             context: self.context,
             pre_allreduce: &self.pre_allreduce,
             exact: self.exact,

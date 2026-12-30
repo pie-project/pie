@@ -32,8 +32,8 @@ use std::sync::Arc;
 use engine::placement::Placement;
 use poem_ir::check::classes::{ClassTable, fact_width, resolve_classes};
 use poem_ir::{
-    Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, GeomKind, Guard, Linear,
-    Operands, Operation, RegionRead, RuntimeInput, Split, TapKind, Trace, Turn, Ty, ValueId,
+    Attn, Collective, Def, Dim, Dtype, Elemwise, Gather, GeomKind, Guard, Linear, Operands,
+    Operation, RuntimeInput, Split, TapKind, Trace, Turn, Ty, ValueId,
 };
 use poem_loop::skeleton::round_f16;
 
@@ -682,8 +682,6 @@ pub struct Forward {
     /// first's, a stream step's lanes each their own ([`Fire::seats`]).
     seats: Vec<Vec<Lane>>,
     placed: std::collections::BTreeMap<u32, Placed>,
-    /// Synthesized `poem-loop` row regions referenced by `Fused::Region` ops.
-    regions: std::collections::BTreeMap<u64, poem_loop::Region>,
     /// The keys a lane of the load may hold and its kv page size
     /// ([`Forward::at_context`]): what a score capture's row is a mass a
     /// key, or a page, of.
@@ -808,7 +806,6 @@ impl Forward {
             context: self.context,
             pre_allreduce: self.pre_allreduce.clone(),
             exact: self.exact,
-            regions: self.regions.clone(),
             ends: Arc::clone(&self.ends),
             needs: Arc::clone(&self.needs),
             ratios: Arc::clone(&self.ratios),
@@ -1085,22 +1082,10 @@ impl Forward {
             weights,
             seats,
             placed,
-            regions: std::collections::BTreeMap::new(),
             context: None,
             pre_allreduce,
             exact: false,
         })
-    }
-
-    /// Attach synthesized `poem-loop` row regions so `Fused::Region` ops run
-    /// through [`poem_loop::interp::eval`].
-    #[must_use]
-    pub fn with_regions(
-        mut self,
-        regions: std::collections::BTreeMap<u64, poem_loop::Region>,
-    ) -> Forward {
-        self.regions = regions;
-        self
     }
 
     /// This forward as a load of `context` keys a lane, in pages of
@@ -1138,7 +1123,6 @@ impl Forward {
             weights,
             seats,
             placed: std::collections::BTreeMap::new(),
-            regions: std::collections::BTreeMap::new(),
             context: None,
             pre_allreduce,
             exact: false,
@@ -1401,7 +1385,6 @@ impl Forward {
             group: self.group.as_ref(),
             mesh: self.mesh.as_ref(),
             placed: &self.placed,
-            regions: &self.regions,
             context: self.context,
             pre_allreduce: &self.pre_allreduce,
             exact: self.exact,
@@ -1412,37 +1395,8 @@ impl Forward {
             spans: vec![None; self.trace.values.len()],
         };
         let mut aliases = Vec::new();
-        let mut at = 0usize;
-        let mut gone = 0usize;
-        while at < self.trace.nodes.len() {
-            run.let_go(&self.ends[gone..at]);
-            gone = at;
-            // Check for a top-level SynthRegion Cover starting at `at`.
-            if let Some(cover) = self.trace.covers.iter().find(|c| {
-                c.span.start as usize == at
-                    && !self.trace.covers.iter().any(|outer| {
-                        outer.span != c.span
-                            && outer.span.start <= c.span.start
-                            && c.span.end <= outer.span.end
-                    })
-            }) && let Some(cand) = cover
-                .candidates
-                .iter()
-                .find(|c| matches!(c.binding, Binding::SynthRegion(_)))
-                && let Binding::SynthRegion(key) = cand.binding
-                && runs(at)
-            {
-                let (reads, width) = cand
-                    .synth
-                    .as_ref()
-                    .map_or((&[][..], 0u32), |s| (s.reads.as_slice(), s.width));
-                run.fused_region(&cover.ins, reads, width, key, &cover.outs)
-                    .map_err(|why| {
-                        format!("cover {}..{}: {why}", cover.span.start, cover.span.end)
-                    })?;
-                at = cover.span.end as usize;
-                continue;
-            }
+        for at in 0..self.trace.nodes.len() {
+            run.let_go(&self.ends[at.saturating_sub(1)..at]);
             let node = &self.trace.nodes[at];
             if !runs(at) {
                 // An op the word skips leaves what it writes in place as
@@ -1458,12 +1412,10 @@ impl Forward {
                         run.f64_partials.insert(out, p);
                     }
                 }
-                at += 1;
                 continue;
             }
             run.op(&node.op)
                 .map_err(|why| format!("node {at}: {why}"))?;
-            at += 1;
         }
         let mut outs: Vec<Output> = Vec::new();
         for output in &self.trace.outputs {
@@ -1540,7 +1492,6 @@ struct Run<'a> {
     group: Option<&'a Group>,
     mesh: Option<&'a MeshComm>,
     placed: &'a std::collections::BTreeMap<u32, Placed>,
-    regions: &'a std::collections::BTreeMap<u64, poem_loop::Region>,
     context: Option<(u32, u32)>,
     pre_allreduce: &'a [bool],
     exact: bool,
@@ -1682,192 +1633,6 @@ impl Run<'_> {
             Operation::Ssm(op) => self.ssm(op),
             Operation::Sampling(op) => self.sampling(op),
         }
-    }
-
-    fn fused_region(
-        &mut self,
-        ins: &[ValueId],
-        reads: &[RegionRead],
-        region_width: u32,
-        key: u64,
-        outs: &[ValueId],
-    ) -> Result<(), String> {
-        let region = self.regions.get(&key).ok_or_else(|| {
-            format!("`fused.region` {key:016x} has no registered poem-loop Region")
-        })?;
-        let w = region_width as usize;
-        if w == 0 || region.width != region_width {
-            return Err(format!(
-                "`fused.region` {key:016x} width mismatch: op={region_width}, region={}",
-                region.width
-            ));
-        }
-        if ins.len() != region.params.len() {
-            return Err(format!(
-                "`fused.region` {key:016x}: {} inputs for {} region params",
-                ins.len(),
-                region.params.len()
-            ));
-        }
-        if outs.len() != region.results.len() {
-            return Err(format!(
-                "`fused.region` {key:016x}: {} outputs for {} region results",
-                outs.len(),
-                region.results.len()
-            ));
-        }
-        let row_width = outs
-            .first()
-            .map(|out| width(&self.trace.values[out.0 as usize].ty))
-            .unwrap_or(w);
-        if row_width == 0 || !row_width.is_multiple_of(w) {
-            return Err(format!(
-                "`fused.region` {key:016x}: output width {row_width} is not a multiple of {w}"
-            ));
-        }
-        let parts = row_width / w;
-        let rows = ins
-            .iter()
-            .enumerate()
-            .find_map(|(k, &v)| {
-                let read = reads.get(k).copied().unwrap_or_default();
-                if read.by.is_some() {
-                    return None;
-                }
-                let resolved = self.resolve(v).ok()?;
-                if matches!(
-                    self.trace.values[resolved.0 as usize].def,
-                    Def::Weight(_) | Def::Bank(_)
-                ) {
-                    return None;
-                }
-                match self.held(v).ok()? {
-                    Held::Floats { rows, .. } | Held::Ints { rows, .. } => Some(*rows),
-                    Held::Opaque => None,
-                }
-            })
-            .unwrap_or(self.positions.len());
-
-        let mut out_bufs: Vec<Vec<f32>> = (0..outs.len())
-            .map(|_| vec![0.0f32; rows * row_width])
-            .collect();
-        let mut args = Vec::with_capacity(ins.len());
-
-        for r in 0..rows {
-            for p in 0..parts {
-                args.clear();
-                for (k, (&v, &shape)) in ins.iter().zip(&region.params).enumerate() {
-                    let read = reads.get(k).copied().unwrap_or_default();
-                    let from = read.from as usize;
-                    match shape {
-                        poem_loop::Shape::Scalar => {
-                            let val = match self.held(v)? {
-                                Held::Floats {
-                                    rows: hr,
-                                    width: hw,
-                                    v: fv,
-                                } => {
-                                    if *hr == 1 && *hw == 1 {
-                                        fv[0]
-                                    } else if *hr >= rows && *hw == 1 {
-                                        fv[r]
-                                    } else {
-                                        return Err(format!(
-                                            "`fused.region` scalar input {} has shape {hr}x{hw}",
-                                            v.0
-                                        ));
-                                    }
-                                }
-                                Held::Ints {
-                                    rows: hr,
-                                    width: hw,
-                                    v: iv,
-                                } =>
-                                {
-                                    #[allow(clippy::cast_precision_loss)]
-                                    if *hr == 1 && *hw == 1 {
-                                        iv[0] as f32
-                                    } else if *hr >= rows && *hw == 1 {
-                                        iv[r] as f32
-                                    } else {
-                                        return Err(format!(
-                                            "`fused.region` scalar int input {} has shape {hr}x{hw}",
-                                            v.0
-                                        ));
-                                    }
-                                }
-                                Held::Opaque => {
-                                    return Err(format!("`fused.region` input {} is opaque", v.0));
-                                }
-                            };
-                            args.push(poem_loop::interp::Arg::Scalar(val));
-                        }
-                        poem_loop::Shape::Row => {
-                            let src_row = if let Some(by_idx) = read.by {
-                                let by_val = ins.get(by_idx as usize).copied().ok_or_else(|| {
-                                    format!(
-                                        "`fused.region` param {k} references invalid by index {by_idx}"
-                                    )
-                                })?;
-                                let idx = self.ints(by_val)?;
-                                let picked = idx.v.get(r).copied().ok_or_else(|| {
-                                    format!("`fused.region` gather index out of bounds at row {r}")
-                                })?;
-                                usize::try_from(picked).map_err(|_| {
-                                    format!(
-                                        "`fused.region` negative gather index {picked} at row {r}"
-                                    )
-                                })?
-                            } else {
-                                r
-                            };
-                            let t = self.floats(v)?;
-                            let row_idx = if read.by.is_none() && t.rows == 1 {
-                                0
-                            } else {
-                                src_row
-                            };
-                            if row_idx >= t.rows {
-                                return Err(format!(
-                                    "`fused.region` input {} row {row_idx} out of bounds ({})",
-                                    v.0, t.rows
-                                ));
-                            }
-                            let col = if from + (p + 1) * w <= t.width {
-                                from + p * w
-                            } else {
-                                from
-                            };
-                            if col + w > t.width {
-                                return Err(format!(
-                                    "`fused.region` input {} width {} too narrow for {col}..{}",
-                                    v.0,
-                                    t.width,
-                                    col + w
-                                ));
-                            }
-                            let base = row_idx * t.width + col;
-                            args.push(poem_loop::interp::Arg::Row(t.v[base..base + w].to_vec()));
-                        }
-                        other => {
-                            return Err(format!(
-                                "`fused.region` unsupported parameter shape {other:?}"
-                            ));
-                        }
-                    }
-                }
-                let results = poem_loop::interp::eval(region, &args)
-                    .map_err(|why| format!("`fused.region` {key:016x}: {why}"))?;
-                for (o, res) in results.into_iter().enumerate() {
-                    let dst = r * row_width + p * w;
-                    out_bufs[o][dst..dst + w].copy_from_slice(&res);
-                }
-            }
-        }
-        for (&out, buf) in outs.iter().zip(out_bufs) {
-            self.put(out, rows, buf)?;
-        }
-        Ok(())
     }
 
     fn attn(&mut self, op: &Attn) -> Result<(), String> {
@@ -3232,7 +2997,6 @@ fn taps_of(kind: TapKind, side: i32, place: [i32; 2], of: [i32; 2]) -> Vec<(i32,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use poem_ir::{Output as IrOutput, Param, ParamLayout, ParamPlacement, UnaryOp};
 
     /// A table of 0, 1, 2 a side read down four patches: torch's `interpolate` for the two it has.
     #[test]
@@ -3247,133 +3011,6 @@ mod tests {
                 let got: f32 = taps.iter().map(|&(id, w)| (id / 3) as f32 * w).sum();
                 assert!((got - want).abs() < 1e-6, "{kind:?} {i}: {got}, not {want}");
             }
-        }
-    }
-
-    #[test]
-    fn fused_region_runs_through_poem_loop_interpreter() {
-        // Build a minimal trace: Embed -> Act(Silu) -> Softcap so chain::fold produces a Fused::Region.
-        let mut trace = Trace {
-            name: "cpu_region_test".into(),
-            platform: poem_ir::Platform::Cuda,
-            params: Vec::new(),
-            caches: Vec::new(),
-            values: Vec::new(),
-            nodes: Vec::new(),
-            outputs: Vec::new(),
-            drafter: None,
-            facts: poem_ir::Facts::default(),
-            inputs: Vec::new(),
-            covers: Vec::new(),
-            banks: Vec::new(),
-            drafting: Default::default(),
-            token_rows: Vec::new(),
-            patches: None,
-            ragged_axes: Vec::new(),
-        };
-        let w = 8u64;
-        trace.params.push(Param {
-            name: "embed".into(),
-            shape: vec![4, w],
-            dtype: Dtype::Bf16,
-            shard: Split::Replicated,
-            layout: ParamLayout::Natural,
-            placement: ParamPlacement::Device,
-            experts: None,
-            format: None,
-        });
-        let push_val =
-            |trace: &mut Trace, def: Def, rows: Dim, cols: u64, dtype: Dtype| -> ValueId {
-                let id = ValueId(trace.values.len() as u32);
-                trace.values.push(poem_ir::ValueDecl {
-                    def,
-                    ty: Ty::Tensor {
-                        shape: vec![rows, Dim::Const(cols)],
-                        dtype,
-                    },
-                });
-                id
-            };
-        let ids = push_val(
-            &mut trace,
-            Def::Input(RuntimeInput::Tokens),
-            Dim::Tokens,
-            1,
-            Dtype::I32,
-        );
-        let table = push_val(&mut trace, Def::Weight(0), Dim::Const(4), w, Dtype::Bf16);
-        let e = push_val(&mut trace, Def::Op(0), Dim::Tokens, w, Dtype::Bf16);
-        trace.nodes.push(poem_ir::Node {
-            op: Operation::Gather(Gather::Embed {
-                ids,
-                weights: None,
-                table,
-                scales: None,
-                vocab: 4,
-                concat: false,
-                y: e,
-            }),
-            guard: Guard::Always,
-        });
-        let a = push_val(&mut trace, Def::Op(1), Dim::Tokens, w, Dtype::Bf16);
-        trace.nodes.push(poem_ir::Node {
-            op: Operation::Elemwise(Elemwise::Unary {
-                x: e,
-                op: UnaryOp::Silu,
-                y: a,
-            }),
-            guard: Guard::Always,
-        });
-        let y = push_val(&mut trace, Def::Op(2), Dim::Tokens, w, Dtype::Bf16);
-        trace.nodes.push(poem_ir::Node {
-            op: Operation::Elemwise(Elemwise::Binary {
-                x: a,
-                y: e,
-                op: poem_ir::BinaryOp::Add,
-                z: y,
-            }),
-            guard: Guard::Always,
-        });
-        trace.outputs.push(IrOutput {
-            name: "out".into(),
-            value: y,
-            grid: None,
-            planes: Vec::new(),
-        });
-
-        let weights = |_name: &str, n: usize| -> Vec<f32> {
-            (0..n).map(|i| ((i as f32) - 12.0) * 0.125).collect()
-        };
-
-        let mut unfused = Forward::new(trace.clone(), None, &weights).expect("unfused forward");
-        let want = unfused.step(&[0, 2, 3], 0, 0).expect("unfused step");
-
-        let (folded_trace, regions) =
-            poem_compiler::fuse::cover::annotate_chains(trace, &|_region, _ins, _outs| true);
-        assert!(
-            folded_trace.covers.iter().any(|c| c
-                .candidates
-                .iter()
-                .any(|cand| matches!(cand.binding, Binding::SynthRegion(_)))),
-            "expected annotate_chains to produce a Binding::SynthRegion cover"
-        );
-        let mut folded = Forward::new(folded_trace, None, &weights)
-            .expect("folded forward")
-            .with_regions(regions);
-        let got = folded.step(&[0, 2, 3], 0, 0).expect("folded step");
-
-        assert_eq!(got.len(), want.len());
-        match (&got[0].values, &want[0].values) {
-            (Values::F32(g), Values::F32(w)) => {
-                assert_eq!(g.len(), w.len());
-                for (i, (gv, wv)) in g.iter().zip(w).enumerate() {
-                    assert!(
-                        (gv - wv).abs() <= 1e-2,
-                        "mismatch at {i}: got {gv}, want {wv}"
-                    );
-                }
-            }
-            other => panic!("unexpected output values: {other:?}"),
         }
     }
 }

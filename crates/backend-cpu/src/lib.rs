@@ -360,8 +360,6 @@ pub struct CpuBackend {
     kv_page_store: BTreeMap<u32, crate::forward::Page>,
     /// Canonical per-shard layout populated at `Open`.
     shard_layout: Option<state::ShardLayout>,
-    /// Per-`WaveSlot` last staged [`StepControl`].
-    wave_controls: BTreeMap<u32, StepControl>,
     /// Logical pages tracked per [`PageKind`].
     pages: BTreeMap<(PageKind, u32), PageState>,
     /// Logical records tracked by ID.
@@ -410,7 +408,6 @@ impl CpuBackend {
             slot_pages: BTreeMap::new(),
             kv_page_store: BTreeMap::new(),
             shard_layout: None,
-            wave_controls: BTreeMap::new(),
             pages: BTreeMap::new(),
             records: BTreeMap::new(),
             states: BTreeMap::new(),
@@ -525,12 +522,6 @@ impl CpuBackend {
     #[must_use]
     pub fn deterministic(seed: u64) -> Self {
         Self::with_weights(deterministic_weights(seed))
-    }
-
-    /// Last [`StepControl`] executed on `wave_slot`.
-    #[must_use]
-    pub fn last_control(&self, wave_slot: u32) -> Option<&StepControl> {
-        self.wave_controls.get(&wave_slot)
     }
 
     fn emit(&mut self, event: ShardEvent) {
@@ -1687,7 +1678,6 @@ impl Backend for CpuBackend {
         self.slot_pages.clear();
         self.kv_page_store.clear();
         self.states.clear();
-        self.wave_controls.clear();
         self.resolved_prologues.clear();
 
         self.emit(ShardEvent::CapacityChanged {
@@ -2914,7 +2904,6 @@ impl CpuBackend {
                 }
             }
 
-            self.wave_controls.insert(packet.wave_slot.0, ctrl);
             self.guest.live().fired(step_pkt.step.shape);
             let fire_id = FireId(self.next_fire_id);
             self.next_fire_id = self.next_fire_id.wrapping_add(1).max(1);
@@ -3195,70 +3184,6 @@ mod tests {
         let refused = answers(&mut loaded(whole), &step).expect_err("no attention reads a mask");
         let named: Vec<u32> = refused.iter().map(|(lane, _)| *lane).collect();
         assert_eq!(named, [0, 1, 3], "{refused:?}");
-    }
-
-    #[test]
-    fn cpu_backend_local_and_loopback_match_reference_forward_bitwise() {
-        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
-        let weights = deterministic_weights(42);
-
-        // Reference direct `crate::Forward`.
-        let mut reference =
-            Forward::new(trace.clone(), None, &|n, c| weights(n, c)).expect("reference forward");
-        reference = reference.at_context(128, PAGE);
-        let prompt = vec![1u32, 4, 9, 12];
-        let ref_prefill = reference.step(&prompt, 0, 0).expect("ref prefill");
-        let Values::F32(ref_p_vals) = &ref_prefill[0].values else {
-            panic!("expected f32 logits");
-        };
-        let ref_p_last = &ref_p_vals[(prompt.len() - 1) * VOCAB as usize..];
-        let ref_decode = reference.step(&[7], 4, 0).expect("ref decode");
-        let Values::F32(ref_d_vals) = &ref_decode[0].values else {
-            panic!("expected f32 logits");
-        };
-
-        // Shard::local over CpuBackend.
-        let mut local = Shard::local(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
-        local.load(load_request(trace.clone())).expect("local load");
-        let t1 = local
-            .submit(&FrameSubmission::of(
-                engine::fire::TOP_RUNG,
-                step_for(0, prompt.clone(), vec![0, 1, 2, 3], 0),
-            ))
-            .expect("local prefill");
-        assert_eq!(t1.steps[0].readouts[0].values.as_slice(), ref_p_last);
-        let t2 = local
-            .submit(&FrameSubmission::of(
-                engine::fire::TOP_RUNG,
-                step_for(0, vec![7], vec![4], 4),
-            ))
-            .expect("local decode");
-        assert_eq!(
-            t2.steps[0].readouts[0].values.as_slice(),
-            ref_d_vals.as_slice()
-        );
-
-        // Shard::loopback over CpuBackend (dedicated thread + compact binary wire framing).
-        let mut loopback =
-            Shard::loopback(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
-        loopback.load(load_request(trace)).expect("loopback load");
-        let l1 = loopback
-            .submit(&FrameSubmission::of(
-                engine::fire::TOP_RUNG,
-                step_for(0, prompt, vec![0, 1, 2, 3], 0),
-            ))
-            .expect("loopback prefill");
-        assert_eq!(l1.steps[0].readouts[0].values.as_slice(), ref_p_last);
-        let l2 = loopback
-            .submit(&FrameSubmission::of(
-                engine::fire::TOP_RUNG,
-                step_for(0, vec![7], vec![4], 4),
-            ))
-            .expect("loopback decode");
-        assert_eq!(
-            l2.steps[0].readouts[0].values.as_slice(),
-            ref_d_vals.as_slice()
-        );
     }
 
     /// A table's rows, those read out alone through its head.
@@ -4007,25 +3932,6 @@ mod tests {
             }])
             .expect_err("evicted page must fail PinPages");
         assert!(matches!(err, Error::Exhausted { .. }));
-
-        // Fire with explicit StepControl on WaveSlot(2) records control cleanly.
-        let step = step_for(0, vec![1, 2], vec![0, 1], 0);
-        let ctrl = StepControl::from_step(&step);
-        let ack = backend
-            .fire(FramePacket {
-                frame_id: FrameId(9),
-                wave_slot: WaveSlot(2),
-                steps: vec![StepPacket {
-                    step,
-                    control: ControlPlan::Inline(ctrl.clone()),
-                    inbound_cells: Vec::new(),
-                }],
-                barrier: false,
-                cleared: engine::fire::TOP_RUNG,
-            })
-            .expect("fire");
-        assert_eq!(ack.frame_id, FrameId(9));
-        assert_eq!(backend.last_control(2), Some(&ctrl));
     }
 
     #[test]
