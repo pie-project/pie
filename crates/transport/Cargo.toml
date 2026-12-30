@@ -4,37 +4,25 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@yale.edu>"]
-description = "Worker↔worker P2P KV-tensor data plane (RDMA) for pie."
+description = "Worker↔worker P2P KV-tensor data plane over TCP for pie."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
 [dependencies]
-thiserror = "2.0"
-serde = { version = "1.0", features = ["derive"] }
-
-engine = { path = "../engine", default-features = false }
 state = { path = "../state" }
-dtype = { package = "pie-dtype", path = "../dtype" }
-ids = { path = "../ids" }
 blake3 = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 tokio = { version = "1.53", features = ["net", "io-util", "rt", "macros", "sync", "time"], optional = true }
 socket2 = { version = "0.6", optional = true }
 bytes = { version = "1", optional = true }
 tracing = { version = "0.1", optional = true }
-anyhow = { version = "1.0", optional = true }
-futures = { version = "0.3.33", optional = true }
 
 [features]
-nixl = ["dep:bindgen"]
 # Pages' bytes over a plain TCP stream.
-tcp = ["dep:tokio", "dep:socket2", "dep:tracing", "dep:bytes", "dep:blake3", "dep:serde_json", "dep:anyhow", "dep:futures"]
+tcp = ["dep:tokio", "dep:socket2", "dep:tracing", "dep:bytes", "dep:blake3", "dep:serde_json"]
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["net", "io-util", "rt", "macros", "rt-multi-thread"] }
-
-[build-dependencies]
-bindgen = { version = "0.73", optional = true }
 
 [lints]
 workspace = true

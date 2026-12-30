@@ -25,7 +25,6 @@ cerebras = ["server/cerebras"]
 profile-fire = ["server/profile-fire"]
 test-slot-fill = ["server/test-slot-fill"]
 fault-injection = ["server/fault-injection"]
-nixl = ["server/nixl"]
 
 [dependencies]
 anyhow = "1.0"

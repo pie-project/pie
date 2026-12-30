@@ -30,18 +30,11 @@ pub enum PoolStore {
     Memory,
     /// Files in a directory of its own.
     Dir(std::path::PathBuf),
-    /// Objects under `prefix` in a store a NIXL storage plugin fronts
-    /// (`OBJ` for S3), set up by the plugin's own params.
-    Objects {
-        plugin: String,
-        params: Vec<(String, String)>,
-        prefix: String,
-    },
 }
 
 impl PoolStore {
-    fn open(self, capacity: usize, agent: &str) -> Result<crate::Pool> {
-        let pool = match self {
+    fn open(self, capacity: usize) -> Result<crate::Pool> {
+        Ok(match self {
             PoolStore::Memory => crate::Pool::new(capacity),
             PoolStore::Dir(dir) => {
                 let store: Arc<dyn crate::Store> = Arc::new(
@@ -50,47 +43,8 @@ impl PoolStore {
                 );
                 crate::Pool::with_store(capacity, store)
             }
-            PoolStore::Objects {
-                plugin,
-                params,
-                prefix,
-            } => {
-                let store = objects(agent, &plugin, &params, prefix)?;
-                crate::Pool::with_store(capacity, store)
-            }
-        };
-        #[cfg(feature = "nixl")]
-        let pool = match pool.clone().with_nixl_rdma(&format!("{agent}-rdma")) {
-            Ok(rdma_pool) => {
-                tracing::info!(%agent, capacity, "pool registered pinned-DRAM slab with NIXL RDMA");
-                rdma_pool
-            }
-            Err(error) => {
-                tracing::warn!(%agent, %error, "NIXL RDMA slab unavailable; pool serving TCP only");
-                pool
-            }
-        };
-        Ok(pool)
+        })
     }
-}
-
-#[cfg(feature = "nixl")]
-fn objects(
-    agent: &str,
-    plugin: &str,
-    params: &[(String, String)],
-    prefix: String,
-) -> Result<Arc<dyn crate::Store>> {
-    let objects = transport::Objects::open(agent, plugin, params)
-        .with_context(|| format!("open the object store through NIXL's `{plugin}`"))?;
-    let store = crate::store::Objects::open(objects, prefix)
-        .map_err(|e| anyhow::anyhow!("open the pool's objects: {e}"))?;
-    Ok(Arc::new(store))
-}
-
-#[cfg(not(feature = "nixl"))]
-fn objects(_: &str, _: &str, _: &[(String, String)], _: String) -> Result<Arc<dyn crate::Store>> {
-    anyhow::bail!("this build keeps no object store: build with the `nixl` feature")
 }
 
 /// Running `pie-pool` bulk server and controller link tasks.
@@ -161,8 +115,7 @@ pub async fn run(
         .await
         .context("register pool with controller")?;
 
-    let agent = format!("pie-pool-{id}");
-    let pool = tokio::task::spawn_blocking(move || store.open(capacity, &agent)).await??;
+    let pool = tokio::task::spawn_blocking(move || store.open(capacity)).await??;
     let serve_task = tokio::spawn(transport::tcp::serve(listener, Arc::new(pool.clone())));
     tracing::info!(%id, %listen_addr, capacity, "pool registered with controller and serving");
 

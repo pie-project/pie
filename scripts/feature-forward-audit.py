@@ -17,7 +17,6 @@ FORWARDS = [
     ("server", "pie-worker"),
     ("tune", "pie-tune"),
     ("tune", "pie-doctor"),
-    ("pool", "pie-pool"),
 ]
 # `feature -> why it is not forwarded`; an entry that stops being true fails.
 EXCUSED = {

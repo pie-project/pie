@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@yale.edu>"]
-description = "First-class compute-less KV page Pool: pinned host-DRAM LRU cache backed by local directory or NIXL object store, registered directly with pie-controller and served over the bulk transport link."
+description = "First-class compute-less KV page Pool: pinned host-DRAM LRU cache backed by a local directory, registered directly with pie-controller and served over the bulk transport link."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
@@ -20,10 +20,6 @@ ids = { path = "../ids" }
 transport = { path = "../transport", features = ["tcp"] }
 tokio = { version = "1.53", features = ["net", "sync", "rt", "rt-multi-thread", "time"] }
 tracing = "0.1"
-
-[features]
-# Keeps pages in an object store a NIXL storage plugin fronts.
-nixl = ["transport/nixl"]
 
 [dev-dependencies]
 controller = { path = "../controller" }

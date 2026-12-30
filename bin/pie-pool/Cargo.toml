@@ -12,11 +12,6 @@ repository = "https://github.com/pie-project/pie"
 name = "pie-pool"
 path = "src/main.rs"
 
-[features]
-default = []
-# Keeps pages in an object store fronted by a NIXL storage plugin.
-nixl = ["pool/nixl"]
-
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
