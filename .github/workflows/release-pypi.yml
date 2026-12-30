@@ -175,7 +175,7 @@ jobs:
           case "${{ inputs.package }}" in
             pie-client) smoke/bin/pip install dist/*.whl && smoke/bin/python -c "import pie_client" && smoke/bin/pie-client --help >/dev/null ;;
             inferlet)   smoke/bin/pip install dist/*.whl && smoke/bin/pip show inferlet >/dev/null ;;  # `import inferlet` needs a componentize-py build
-            pie-server) smoke/bin/pip install dist/pie_server-*-manylinux*x86_64.whl && smoke/bin/python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert (server._SHARE_DIR / 'policies/default.wasm').is_file(), 'the wheel ships no policies'" ;;
+            pie-server) smoke/bin/pip install dist/pie_server-*-manylinux*x86_64.whl && smoke/bin/python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert all((server._SHARE_DIR / f).is_file() for f in ('policies/default.wasm', 'drivers/chatml.wasm', 'models/qwen35.poem', 'importers/lib/codec.poem')), 'the wheel ships no whole share/pie'" ;;
           esac
       - if: inputs.dry_run == false
         uses: pypa/gh-action-pypi-publish@release/v1
