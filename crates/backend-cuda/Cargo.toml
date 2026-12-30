@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "The menlo CUDA engine's dispatch layer: a Run that resolves plan ids to device handles and answers every Dispatch* trait by calling kernels-cuda entries on the stream Ctx. Merges into backend-cuda when the old stack is deleted."
+description = "The CUDA and ROCm engine: loads a program, arms its fires and dispatches every op to the device's kernels."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 

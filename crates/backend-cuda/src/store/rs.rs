@@ -1223,7 +1223,7 @@ mod tests {
     }
 
     /// Haru's extended run at a 60097-token top takes 5685 MiB once
-    /// arming has fired it; at main's 65536, 6199: a row of each of the five
+    /// arming has fired it; at a 65536 one, 6199: a row of each of the five
     /// planes its gated delta lays (`gated_delta_extended`), no more. A trace
     /// that buffers nothing takes none.
     #[test]

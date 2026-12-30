@@ -1,4 +1,4 @@
-//! Non-destructive Laminar `Cover` Dispatcher for CUDA and ROCm (v6).
+//! Dispatches a laminar `Cover` on CUDA and ROCm.
 //!
 //! Dispatches `Cover` realizations directly from their match-time [`Binding`]:
 //! - `Binding::SynthRegion(key)` -> synthesized row kernel (`Run::region`)
@@ -42,7 +42,7 @@ impl Run<'_> {
         let capturing = crate::device::alloc::is_capturing(self.ctx().stream());
 
         for cand in &cover.candidates {
-            // Axiom 4.1: never execute an EagerOnly (HostLiveRows) realization
+            // Never execute an EagerOnly (HostLiveRows) realization
             // inside a captured CUDA/HIP Graph; fall back to the next CaptureSafe
             // candidate or descend the laminar tree.
             if capturing && cand.mode == poem_ir::ExecCapability::EagerOnly {

@@ -138,7 +138,7 @@ pub struct Knobs {
     /// a load of a draft head no body holds
     /// (`exports::head_unrecorded`).
     pub walked: bool,
-    /// Disable all custom kernel covers (`--no-kernels` Reference Floor, N6.2):
+    /// Disable all custom kernel covers (`--no-kernels` Reference Floor):
     /// execute every primitive op directly on the Reference Floor + `poem-loop`.
     pub no_kernels: bool,
     /// A test's graph mode, and recording mode where given (none: the

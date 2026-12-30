@@ -1734,8 +1734,9 @@ impl Plane {
         // flight and fire of it, and rewritten from the host each flight:
         // they are safe only because each flight's restage, launches and
         // reads run in order on one stream that `Fan::join` orders before
-        // main's next wave. A flight captured into a graph would replay
-        // against whatever the tables hold at replay, a later flight's rows.
+        // the main stream's next wave. A flight captured into a graph would
+        // replay against whatever the tables hold at replay, a later
+        // flight's rows.
         // Refused by name rather than raced.
         if crate::device::alloc::is_capturing(stream) {
             return Err(Fault::program(

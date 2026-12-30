@@ -209,8 +209,8 @@ pub(crate) fn shape(
     // In normal mode (`!no_kernels`), first annotate vectorized `row_skeleton`
     // regions (`width <= MAX_WIDTH`, multiple of 8), drop any 1:1 standalone
     // `SynthRegion` that matches an unconditional `PostChain` hand leaf kernel
-    // verbatim (avoiding extra JIT compiles and matching `main`'s hand-tuned
-    // standalone `rmsnorm`/`residual_add`/`glu`), let `PostChain` hand leaf
+    // verbatim (a hand-tuned `rmsnorm`, `residual_add` or `glu` that needs no
+    // extra compile), let `PostChain` hand leaf
     // kernels claim those spans, and finally allow the Universal Loop Floor
     // (`serves_region`) to cover any remaining uncovered pure-math ops.
     let mut regions = if profile.synth_regions {
@@ -768,7 +768,7 @@ pub(super) fn bake(
         rates.cached_gbps,
         !no_kernels,
     )?;
-    // Zero-Cliff Weight Materialization Gate (Poem v3.5 §5.2).
+    // Zero-Cliff Weight Materialization Gate.
     poem_compiler::zero_cliff::enforce_zero_cliff(&boot.trace)?;
     // The tables the weight cache streams by their rows keep their copy on
     // the pinned host tier: a row not cached is read from it in place. Told
@@ -4008,7 +4008,7 @@ impl Shell {
                     region = region_idx,
                     nodes = ?region.nodes,
                     eager_bindings = ?symbols,
-                    "region marked eager-only by capability-typed ABI (Axiom 4.1); excluded from graph capture"
+                    "region marked eager-only by capability-typed ABI; excluded from graph capture"
                 );
             }
         }
