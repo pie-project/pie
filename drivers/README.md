@@ -24,6 +24,7 @@ routes each path prefix to one (longest prefix wins):
   it begins alone. It pays where the weights are large and all of them draft:
   Qwen 3.5 9B on an RTX A6000, eight chats, 192 to 304 tokens a second at bf16,
   but 575 to 502 at 4 bits, and 192 to 140 where half of them draft.
+  In a browser it works as well, and a small model is slower with it there.
 - A model's file may state `args` of its own for its driver (how its VAE is
   read, say). A route or `--driver` naming that driver keeps them, but for
   each it states itself. It is named by its file's name, in any folder: a
