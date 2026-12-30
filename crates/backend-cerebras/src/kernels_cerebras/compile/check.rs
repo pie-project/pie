@@ -1243,7 +1243,10 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&out);
         let out = scratch("mini-vae");
-        stream::compile_whole(&mini, &o("vae.decode"), &[], &out).expect("the VAE");
+        // (a grid reading: its cheapest point, as a load takes)
+        let vae = o("vae.decode");
+        let points = stream::points(&mini, &vae, &[]).expect("the VAE has a program");
+        stream::compile_point(&mini, &vae, &[], &points[0], &out).expect("the VAE");
         let rep = last().expect("the program's check");
         eprintln!("flux2-mini vae.decode: {}", rep.line());
         assert!(
