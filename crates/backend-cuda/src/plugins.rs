@@ -3985,7 +3985,6 @@ fn populate_tuning_snapshot(
             ("decode_gqa_from_64", t.decode_gqa_from_64),
             ("decode_gqa_whole_window", t.decode_gqa_whole_window),
             ("decode_gqa_cluster", t.decode_gqa_cluster),
-            ("mla_expanded_from", t.mla_expanded_from),
             ("mla_wgmma_rows", t.mla_wgmma_rows),
             ("prefill_sm90_rows", t.prefill_sm90_rows),
             ("selected_cluster", t.selected_cluster),

@@ -151,16 +151,6 @@ pub struct MoeMegaUntil(pub u32);
 #[decision(id = "kernel.moe.mega_bf16_from", constant(range(0..=2048)), default = 0, tune = search)]
 pub struct MoeMegaBf16From(pub u32);
 
-/// The prefill rows from which a latent attention's prefill runs expanded
-/// (its latent rows through `kv_b` into a key and value head a query head,
-/// then a dense prefill at those widths, as vLLM's MLA prefill runs) in
-/// place of its absorbed scoring; never (65 536 past any fire) but where a
-/// chip's profile says (B200's). Below it the expansion of every cached row
-/// costs more than the absorbed scoring saves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.mla.expanded_from", constant(range(1..=65_536)), default = 65_536, tune = search)]
-pub struct MlaExpandedFrom(pub u32);
-
 /// The rows up to which a 128x128-block FP8 projection runs as a GEMV over
 /// bf16 activations (`fp8_block_gemv`, the codes streamed once) rather than
 /// quantizing them for the tcgen05 GEMM; none (0) but where a chip's profile
@@ -921,7 +911,6 @@ pub fn register(registry: &mut Registry) {
         .add::<MoeMxfp4W4a8Ws>()
         .add::<MoeMegaUntil>()
         .add::<MoeMegaBf16From>()
-        .add::<MlaExpandedFrom>()
         .add::<GemmFp8GemvUntil>()
         .add::<GemmFp8Shadow>()
         .add::<GemmFp8WideFrom>()
@@ -1217,7 +1206,6 @@ tuning! {
     mxfp4_w4a8_ws: bool = false, on MoeMxfp4W4a8Ws;
     moe_mega_until: u32 = 0, get MoeMegaUntil;
     moe_mega_bf16_from: u32 = 0, get MoeMegaBf16From;
-    mla_expanded_from: u32 = 65_536, get MlaExpandedFrom;
     gemm_fp8_gemv_until: u32 = 0, get GemmFp8GemvUntil;
     gemm_fp8_shadow: bool = false, on GemmFp8Shadow;
     gemm_fp8_wide_from: u32 = 0, get GemmFp8WideFrom;

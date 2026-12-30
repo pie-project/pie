@@ -9,7 +9,6 @@ use crate::kernels_cuda::jit::{
 };
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 pub(crate) mod decode;
-pub mod expand;
 pub mod prep;
 #[cfg(feature = "cuda")]
 mod sparse;

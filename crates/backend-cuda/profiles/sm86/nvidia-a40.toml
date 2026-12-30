@@ -31,7 +31,6 @@ sdpa.selected_mma = true
 elemwise.hc_tile = true
 elemwise.hc_mma = true
 sdpa.compressed_decode_until = 64
-mla.expanded_from = 256
 moe.mxfp4_mma_from = 17
 moe.mxfp4_mma_until = 16777216
 moe.mxfp4_mma_per_from = 0

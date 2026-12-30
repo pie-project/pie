@@ -1286,8 +1286,6 @@ impl Run<'_> {
                 // Only the dense FA2 arms read the plan off the card; a trunk
                 // whose MLA reads are all selected (the sparse or naive
                 // kernels) leaves its upload (some 600 KB a fire) unstaged.
-                // A prefill fused for the expanded arm falls back to the FA2
-                // one below `kernel.mla.expanded_from` rows, so it reads too.
                 let read = self.nodes().iter().any(|node| {
                     let Operation::Attn(op) = &node.op else {
                         return false;

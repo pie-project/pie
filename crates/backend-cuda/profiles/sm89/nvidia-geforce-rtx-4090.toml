@@ -5,8 +5,6 @@ device = "NVIDIA GeForce RTX 4090"
 
 # pie tune (quick) on a RunPod NVIDIA GeForce RTX 4090, each line's win end to end on gpt-oss-20b.
 [kernel]
-# mla.expanded_from = 40960 reset to its default: the tune timed it 1.4% faster on gpt-oss-20b,
-# which never reads it here (MLA attention; it has none): the win was noise.
 qmm.split_thin_max = 16  # 1.0% faster end to end
 qmm.split_warps_per_sm = 36  # 1.0% faster end to end
 sdpa.merge_warp = true  # 1.4% faster end to end

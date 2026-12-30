@@ -11,8 +11,6 @@ device = "NVIDIA H100 80GB HBM3"
 # rows skeletons (whose FMAs outrun the weight's bytes there): Gemma 4 26B-A4B bf16 decode at 8 rows
 # 9.8 -> 7.5 ms a step, at 16 rows 13.9 -> 9.0 ms
 gemm.streamed_until = 1
-# mla.expanded_from = 49152 reset to its default: the tune timed it 1.5% faster on gpt-oss-20b,
-# which never reads it here (MLA attention; it has none): the win was noise.
 qmm.split_warps_per_sm = 29  # 3.4% faster end to end
 # sdpa.index_split_until = 512 reset to its default: the tune timed it 4.3% faster on gpt-oss-20b,
 # which never reads it here (indexed (DSA) attention; it has none): the win was noise.

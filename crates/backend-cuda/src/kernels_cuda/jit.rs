@@ -210,17 +210,17 @@ mod tests {
     #[test]
     fn unplaced_fault_preserves_is_unplaced_flag() {
         let err = Fault::Unplaced {
-            name: "attn.mla.expand",
+            name: "a scratch slab",
             have: 0,
             need: 1 << 30,
         }
-        .at("attn.mla_expand");
+        .at("attn.prefill");
         assert!(err.is_unplaced());
         let dev = Fault::Device {
             call: "cudaLaunchKernel",
             code: 2,
         }
-        .at("attn.mla_expand");
+        .at("attn.prefill");
         assert!(!dev.is_unplaced());
     }
 }
