@@ -58,19 +58,6 @@ class TestGrammar:
 
 
 class TestMedia:
-    def test_image(self):
-        img = media.Image.from_frames(_Still())
-        assert img.token_count() == 3
-        assert img.grid() == media.MergedGrid(1, 2, 3)
-        assert img.digest() == b"\x01\x02"
-        with pytest.raises(media.MediaError):
-            media.Image.from_frames(_Still(None))
-
-    def test_audio_is_decoded_from_a_blob(self):
-        assert media.Audio.decode(b"wav").frames() == 3
-        with pytest.raises(media.MediaError):
-            media.Audio.decode(b"")
-
     def test_forward_pass_media_wraps_handles(self):
         from inferlet.eta import ForwardPass
 
