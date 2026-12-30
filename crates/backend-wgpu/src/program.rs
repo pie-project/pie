@@ -29,7 +29,7 @@ struct Instance {
     channels: Vec<ChannelId>,
 
     poisoned: Arc<AtomicBool>,
-    /// Ring cells a pass on the queue has yet to land.
+    /// The ring cells every pass on the queue has yet to land (the plane's).
     landing: Arc<backend_gpu::guest::defer::Owed>,
     /// The channels whose device cells this instance holds itself (none
     /// registered covers them), in its `ring_slots`.
@@ -92,7 +92,7 @@ pub(crate) struct Half {
     /// instance's.
     kept: bool,
     poisoned: Arc<AtomicBool>,
-    /// Ring cells a pass on the queue has yet to land (its instance's).
+    /// The ring cells every pass on the queue has yet to land (the plane's).
     landing: Arc<backend_gpu::guest::defer::Owed>,
 }
 
@@ -387,6 +387,9 @@ pub struct Plane {
     next_program: u64,
     next_instance: u64,
 
+    /// Ring cells passes on the queue have yet to land, of every instance.
+    landing: Arc<backend_gpu::guest::defer::Owed>,
+
     #[cfg(feature = "wgpu")]
     widen: Option<Arc<crate::guest::widen::Widen>>,
 
@@ -678,8 +681,11 @@ impl Plane {
         }
         self.next_instance += 1;
         let id = InstanceId(self.next_instance);
+        #[cfg(feature = "wgpu")]
+        let poisoned = session.cells().faulted();
+        #[cfg(not(feature = "wgpu"))]
         let poisoned = Arc::new(AtomicBool::new(false));
-        let landing = Arc::new(backend_gpu::guest::defer::Owed::default());
+        let landing = Arc::clone(&self.landing);
         #[cfg(feature = "wgpu")]
         let scores = session.scores();
         self.instances.insert(
@@ -798,10 +804,65 @@ impl Plane {
                  the fire that reads it"
             )));
         }
+        seat.landing.wait(ring, &seat.poisoned);
+        backend_gpu::guest::defer::held_here(ring, instance, "input")?;
         let value = ring.front();
         let mut bytes = vec![0u8; eta_exec::wire_cell_bytes(value.dtype(), value.len())];
         eta_exec::encode_wire(&value, &mut bytes);
         Ok(InputCell::Host { bytes, dtype })
+    }
+
+    /// Settles the passes that put what `instance`, seated in `seat`, reads
+    /// next where its ring is empty yet, and waits for the cells passes on
+    /// the queue have yet to land there.
+    #[cfg(feature = "wgpu")]
+    fn settle_read(&self, instance: InstanceId, seat: &Instance) -> Result<(), Refusal> {
+        for ((decl, ring), &id) in
+            (seat.plan.package.channels.iter().zip(&seat.inst.channels)).zip(&seat.channels)
+        {
+            if decl.readiness == Some(eta_ir::validate::Direction::NeedsFull) && ring.is_empty() {
+                self.settle_writers(id)?;
+            }
+        }
+        // (no landing takes a session's lock)
+        let half = seat.half.lock().expect("half lock poisoned");
+        backend_gpu::guest::defer::landed_here(
+            instance,
+            &seat.plan,
+            &seat.inst.channels,
+            half.session.cells(),
+            &seat.landing,
+            &seat.poisoned,
+        )
+    }
+
+    /// The values the device alone holds of the channels the host reads at a
+    /// fire of `instance` ([`backend_gpu::program::Programs::unread`]), the
+    /// passes that put them settled.
+    pub fn unread(
+        &self,
+        instance: InstanceId,
+        tokens: bool,
+    ) -> Result<Vec<backend_gpu::guest::defer::Unread<crate::device::Api>>, Refusal> {
+        #[cfg(feature = "wgpu")]
+        if let Some(seat) = self.instances.get(&instance) {
+            let mut read = backend_gpu::program::read_at_fire(seat.geometry, seat.device)
+                .with(Port::EmbedIndptr);
+            if tokens {
+                read = read.with(Port::EmbedTokens);
+            }
+            self.settle_read(instance, seat)?;
+            let unread = (seat.half.lock().expect("half lock poisoned"))
+                .session
+                .cells()
+                .unread(&seat.plan, &seat.inst.channels, read);
+            for cell in &unread {
+                self.settle_writers(cell.channel())?;
+            }
+            return Ok(unread);
+        }
+        let _ = (instance, tokens);
+        Ok(Vec::new())
     }
 
     pub fn envelope_fold(&self, instance: InstanceId) -> Result<Option<u32>, Refusal> {
@@ -825,13 +886,7 @@ impl Plane {
         if ring.is_empty() {
             self.settle_writers(seat.channels[binding.channel as usize])?;
         }
-        backend_gpu::guest::defer::fold_count(
-            instance,
-            binding.channel,
-            ring,
-            &seat.landing,
-            &seat.poisoned,
-        )
+        backend_gpu::guest::defer::fold_count(instance, ring, &seat.landing, &seat.poisoned)
     }
 
     #[cfg(feature = "wgpu")]
@@ -869,7 +924,7 @@ impl Plane {
         // the ring until that pass lands.
         for &channel in &channels {
             let ring = &seat.inst.channels[channel as usize];
-            seat.landing.wait((channel, ring.head()), &seat.poisoned);
+            seat.landing.wait(ring, &seat.poisoned);
         }
         if seat.poisoned.load(Ordering::Acquire) {
             return Err(Refusal::Program(format!("instance {instance} is poisoned")));
@@ -925,6 +980,7 @@ impl Plane {
                 "instance {instance}: the `embed_tokens` ring is empty at the fire"
             )));
         }
+        backend_gpu::guest::defer::held_here(ring, instance, "embed_tokens")?;
         let ids: Vec<u32> = match ring.front() {
             Value::U32(ids) => ids,
             Value::I32(ids) => ids.into_iter().map(|id| id as u32).collect(),
@@ -1014,10 +1070,11 @@ impl Plane {
         if seat.poisoned.load(Ordering::Acquire) {
             return Err(Refusal::Program(format!("instance {instance} is poisoned")));
         }
-        let head = seat.inst.channels[channel as usize].head();
-        if seat.landing.owes((channel, head)) {
+        let ring = &seat.inst.channels[channel as usize];
+        if seat.landing.owes(ring) {
             return Ok(None);
         }
+        backend_gpu::guest::defer::held_here(ring, instance, "taken")?;
         let plan = Arc::clone(&seat.plan);
         match eta_exec::host_take(seat.host(), &plan, channel) {
             (HostOp::Ok, Some(value)) => {
@@ -1070,6 +1127,7 @@ impl Plane {
         for &channel in &seat.channels {
             self.settle_writers(channel)?;
         }
+        self.settle_read(instance, seat)?;
         let widen = self.widen.as_ref().ok_or_else(|| {
             Refusal::Program(format!(
                 "instance {instance} has a device half, but the plane built no readout widen"
@@ -1152,8 +1210,7 @@ impl Plane {
         }
         // A mask a deferred pass on the queue puts holds its placeholder in
         // the ring until that pass lands.
-        seat.landing
-            .wait((binding.channel, ring.head()), &seat.poisoned);
+        seat.landing.wait(ring, &seat.poisoned);
         if seat.poisoned.load(Ordering::Acquire) {
             return Err(Refusal::Program(format!("instance {instance} is poisoned")));
         }
@@ -1162,6 +1219,7 @@ impl Plane {
                 "instance {instance}: the `attn_mask` ring is empty at the fire"
             )));
         }
+        backend_gpu::guest::defer::held_here(ring, instance, "attn_mask")?;
         let keys = seat
             .plan
             .package
@@ -1239,13 +1297,8 @@ impl Plane {
         }
         // Parents a deferred pass on the queue puts hold its placeholder in
         // the ring until that pass lands.
-        let parents = backend_gpu::guest::defer::parents(
-            instance,
-            binding.channel,
-            ring,
-            &seat.landing,
-            &seat.poisoned,
-        )?;
+        let parents =
+            backend_gpu::guest::defer::parents(instance, ring, &seat.landing, &seat.poisoned)?;
         Ok(Some((
             state,
             beam.layout(),
@@ -2029,6 +2082,14 @@ impl backend_gpu::program::Programs<crate::device::Api> for Plane {
         id: ChannelId,
     ) -> Result<InputCell<crate::device::Api>, Refusal> {
         Plane::input_cell(self, instance, id)
+    }
+
+    fn unread(
+        &self,
+        instance: InstanceId,
+        tokens: bool,
+    ) -> Result<Vec<backend_gpu::guest::defer::Unread<crate::device::Api>>, Refusal> {
+        Plane::unread(self, instance, tokens)
     }
 
     fn envelope_fold(&self, instance: InstanceId) -> Result<Option<u32>, Refusal> {

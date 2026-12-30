@@ -1133,6 +1133,7 @@ where
             masks: vec![None; lanes],
             feeds: vec![None; lanes],
         };
+        self.land_unread(step, &mut envelope, &mut faulted)?;
         B::envelope(self, step, &mut envelope, &mut faulted)?;
         let _ = self.device_lanes(step, &mut envelope, &mut faulted);
 
@@ -2649,6 +2650,7 @@ impl<B: Host> Gpu<B> {
             masks: vec![None; lanes],
             feeds: vec![None; lanes],
         };
+        self.land_unread(submission, &mut envelope, &mut faulted)?;
         B::envelope(self, submission, &mut envelope, &mut faulted)?;
         let device = self.device_lanes(submission, &mut envelope, &mut faulted);
         if let Some(vocab) = self.vocab {
@@ -3174,6 +3176,34 @@ impl<B: Host> Gpu<B> {
 }
 
 impl<B: Host> Gpu<B> {
+    /// Lands what `step`'s programs are to read on the host and it doesn't
+    /// hold yet: a cell a pass on the queue owes it, and one the device alone
+    /// holds, another program's pass having kept it (a prompt's first window
+    /// of drafts). A lane of one row takes its token on the device.
+    fn land_unread(
+        &self,
+        step: &Step,
+        envelope: &mut Envelope<B>,
+        faulted: &mut engine::StepOutcome,
+    ) -> EngineResult<()> {
+        for attachment in program_attachments(step) {
+            let several = attachment_lanes(attachment)
+                .filter_map(|lane| step.lanes.get(lane as usize))
+                .any(|lane| lane.tokens.len() != 1);
+            let unread = match self.programs.unread(attachment.instance, several) {
+                Ok(unread) if unread.is_empty() => continue,
+                unread => unread,
+            };
+            let device = self.loaded()?.device();
+            let landed =
+                unread.and_then(|unread| unread.into_iter().try_for_each(|cell| cell.land(device)));
+            if let Err(why) = landed {
+                envelope.refused(step, attachment, &why.to_string(), faulted);
+            }
+        }
+        Ok(())
+    }
+
     /// Each lane's geometry as its instance's descriptor ports resolve it
     /// ([`crate::program::device_lanes`]): device geometry's tokens,
     /// positions, extent, slots and mask, and a decode envelope's positions

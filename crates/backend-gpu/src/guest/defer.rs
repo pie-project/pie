@@ -24,45 +24,56 @@ use crate::serve::DeviceCell;
 use crate::store::Pools;
 use crate::store::layout::CHANNEL;
 
-/// Ring cells a pass on the queue has yet to land, as (channel, sequence):
-/// the ring holds a cell for each from the pass's submit, and its value only
-/// once the pass's frame lands. Each landing wakes whoever waits on one.
+/// Ring cells passes on the queue have yet to land, of every instance of the
+/// engine, each by its ring and its sequence: the ring holds a cell for each
+/// from the pass's submit, and its value only once the pass's frame lands.
+/// Another instance bound to the channel waits on it as the pass's own does,
+/// and as well once that one closed. Each landing wakes whoever waits on one.
 #[derive(Debug, Default)]
 pub struct Owed {
-    cells: Mutex<Vec<(u32, u64)>>,
+    cells: Mutex<Vec<OwedCell>>,
     landed: Condvar,
 }
 
+/// A ring's cell, by its sequence.
+pub type OwedCell = (Arc<ChannelState>, u64);
+
 impl Owed {
-    pub fn owe(&self, cells: &[(u32, u64)]) {
+    pub fn owe(&self, cells: &[OwedCell]) {
         self.cells
             .lock()
             .expect("landing lock poisoned")
-            .extend(cells.iter().copied());
+            .extend(cells.iter().cloned());
     }
 
+    fn holds(cells: &[OwedCell], ring: &ChannelState, at: u64) -> bool {
+        (cells.iter())
+            .any(|(owed, sequence)| *sequence == at && std::ptr::eq(&raw const **owed, ring))
+    }
+
+    /// Whether a pass has yet to land `ring`'s oldest cell.
     #[must_use]
-    pub fn owes(&self, cell: (u32, u64)) -> bool {
-        self.cells
-            .lock()
-            .expect("landing lock poisoned")
-            .contains(&cell)
+    pub fn owes(&self, ring: &ChannelState) -> bool {
+        let cells = self.cells.lock().expect("landing lock poisoned");
+        Owed::holds(&cells, ring, ring.head())
     }
 
     /// The pass that owed `cells` landed them (or faulted).
-    pub fn land(&self, cells: &[(u32, u64)]) {
+    pub fn land(&self, cells: &[OwedCell]) {
         self.cells
             .lock()
             .expect("landing lock poisoned")
-            .retain(|cell| !cells.contains(cell));
+            .retain(|(ring, at)| !Owed::holds(cells, ring, *at));
         self.landed.notify_all();
     }
 
-    /// Waits, woken by each landing, until `cell` holds its value or the
-    /// instance faulted.
-    pub fn wait(&self, cell: (u32, u64), faulted: &AtomicBool) {
+    /// Waits, woken by each landing, until `ring`'s oldest cell holds its
+    /// value, the pass that owes it faulted (it holds none then,
+    /// [`held_here`]), or the instance that reads it did.
+    pub fn wait(&self, ring: &ChannelState, faulted: &AtomicBool) {
+        let head = ring.head();
         let mut cells = self.cells.lock().expect("landing lock poisoned");
-        while cells.contains(&cell) && !faulted.load(Ordering::Acquire) {
+        while Owed::holds(&cells, ring, head) && !faulted.load(Ordering::Acquire) {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 cells = self.landed.wait(cells).expect("landing lock poisoned");
@@ -77,20 +88,70 @@ impl Owed {
     }
 }
 
-/// The count `ring`, channel `channel` of `instance`'s `fold` port, holds at
-/// the fire. The next fire's count is what this one's pass puts, so a fire
-/// staged while that pass is on the queue finds its cell in the ring before
-/// the value is: it waits for the landing, which keeps the fold exact at the
-/// cost of running such fires one after another. A fire whose count is
-/// already in the ring reads it at once.
+/// The channels `plan`'s program reads before it puts them, by a port or in a
+/// stage, whose oldest cell the host holds or is to hold: every one with a
+/// cell in its ring the device keeps none of.
+pub fn read_here<'a, B: GpuApi>(
+    plan: &'a ExecPlan,
+    rings: &'a [Arc<ChannelState>],
+    cells: &'a Cells<B>,
+) -> impl Iterator<Item = (u32, &'a ChannelState)> + 'a {
+    (plan.package.channels.iter().zip(rings).zip(0u32..))
+        .filter(|((decl, _), _)| decl.readiness == Some(eta_ir::validate::Direction::NeedsFull))
+        .filter(|((_, ring), at)| !ring.is_empty() && !cells.keeps(*at))
+        .map(|((_, ring), at)| (at, &**ring))
+}
+
+/// Waits until each cell `instance`'s next pass and its forward read on the
+/// host ([`read_here`]) holds its value, whichever instance's pass puts it.
+///
+/// # Errors
+///
+/// The pass that owed one faulted, or `instance` did (`faulted`); or a stage
+/// reads a channel's oldest cell of several, and the device kept the newest,
+/// which the stage would take in its place.
+pub fn landed_here<B: GpuApi>(
+    instance: InstanceId,
+    plan: &ExecPlan,
+    rings: &[Arc<ChannelState>],
+    cells: &Cells<B>,
+    owed: &Owed,
+    faulted: &AtomicBool,
+) -> std::result::Result<(), Refusal> {
+    for (channel, ring) in read_here(plan, rings, cells) {
+        owed.wait(ring, faulted);
+        if faulted.load(Ordering::Acquire) {
+            return Err(Refusal::Program(format!("instance {instance} is poisoned")));
+        }
+        held_here(ring, instance, &format!("channel {channel}"))?;
+    }
+    for stage in &plan.package.stages {
+        for &channel in stage.takes.iter().chain(&stage.reads) {
+            let held = rings.get(channel as usize).map_or(0, |ring| ring.size());
+            if held > 1 && cells.keeps(channel) {
+                return Err(Refusal::Program(format!(
+                    "instance {instance}: a stage reads the oldest of the {held} cells channel \
+                     {channel} holds, and the device keeps the newest alone"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The count `ring`, of `instance`'s `fold` port, holds at the fire. The next
+/// fire's count is what this one's pass puts, so a fire staged while that pass
+/// is on the queue finds its cell in the ring before the value is: it waits
+/// for the landing, which keeps the fold exact at the cost of running such
+/// fires one after another. A fire whose count is already in the ring reads it
+/// at once.
 pub fn fold_count(
     instance: InstanceId,
-    channel: u32,
     ring: &ChannelState,
     owed: &Owed,
     faulted: &AtomicBool,
 ) -> std::result::Result<Option<u32>, Refusal> {
-    owed.wait((channel, ring.head()), faulted);
+    owed.wait(ring, faulted);
     if faulted.load(Ordering::Acquire) {
         return Err(Refusal::Program(format!("instance {instance} is poisoned")));
     }
@@ -99,6 +160,7 @@ pub fn fold_count(
             "instance {instance}: the `fold` ring is empty at the fire"
         )));
     }
+    held_here(ring, instance, "fold")?;
     let len = match ring.front() {
         Value::U32(cells) => cells.first().copied(),
         Value::I32(cells) => cells.first().map(|&n| n.max(0) as u32),
@@ -122,12 +184,11 @@ pub fn fold_count(
 /// in the ring reads them at once.
 pub fn parents(
     instance: InstanceId,
-    channel: u32,
     ring: &ChannelState,
     owed: &Owed,
     faulted: &AtomicBool,
 ) -> std::result::Result<Vec<u32>, Refusal> {
-    owed.wait((channel, ring.head()), faulted);
+    owed.wait(ring, faulted);
     if faulted.load(Ordering::Acquire) {
         return Err(Refusal::Program(format!("instance {instance} is poisoned")));
     }
@@ -136,6 +197,7 @@ pub fn parents(
             "instance {instance}: the `parents` ring is empty at the fire"
         )));
     }
+    held_here(ring, instance, "parents")?;
     match ring.front() {
         Value::U32(cells) => Ok(cells),
         Value::I32(cells) => Ok(cells.iter().map(|&p| p as u32).collect()),
@@ -160,6 +222,8 @@ pub struct Cell<B: GpuApi> {
     bytes: u64,
     /// A pass kept a cell here the host has not superseded.
     live: bool,
+    /// Whether the instance whose pass kept it faulted since.
+    faulted: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -220,6 +284,7 @@ impl<B: GpuApi> Cell<B> {
             place: CellPlace::Pooled(Held::in_run(pools, CHANNEL, first, count, 0, bytes)?),
             bytes,
             live: false,
+            faulted: Arc::default(),
         })
     }
 
@@ -234,6 +299,7 @@ impl<B: GpuApi> Cell<B> {
             )?),
             bytes,
             live: false,
+            faulted: Arc::default(),
         })
     }
 
@@ -306,12 +372,147 @@ impl<B: GpuApi> Cell<B> {
 pub struct Cells<B: GpuApi> {
     channels: Vec<ChannelId>,
     kept: Kept<B>,
+    faulted: Arc<AtomicBool>,
+}
+
+/// Refuses a read on the host of `ring`'s oldest cell, `what` of `instance`,
+/// where the cell holds no value: the device kept it, and has kept another of
+/// the channel since, or its pass landed none.
+///
+/// # Errors
+///
+/// It holds none.
+pub fn held_here(
+    ring: &ChannelState,
+    instance: InstanceId,
+    what: &str,
+) -> std::result::Result<(), Refusal> {
+    if ring.is_empty() || ring.holds(ring.head()) {
+        return Ok(());
+    }
+    Err(Refusal::Program(format!(
+        "instance {instance}: the `{what}` cell this fire reads holds no value: the pass that put \
+         it faulted, or kept it on the device, where a later one took its place"
+    )))
+}
+
+/// A value the device alone holds of a channel the host is to read: the pass
+/// that put it kept it there, its program binding the channel to no port the
+/// host reads, and the ring holds zeros in its place.
+#[derive(Debug)]
+pub struct Unread<B: GpuApi> {
+    id: ChannelId,
+    kept: Kept<B>,
+    cell: DeviceCell<B>,
+    faulted: Arc<AtomicBool>,
+    ring: Arc<ChannelState>,
+    dtype: eta_ir::Dtype,
+}
+
+impl<B: GpuApi> Unread<B> {
+    /// The channel.
+    #[must_use]
+    pub const fn channel(&self) -> ChannelId {
+        self.id
+    }
+
+    /// Reads the value into the ring, behind the pass that put it: a pass is
+    /// submitted by the step that keeps its cells, and a landing runs on the
+    /// device's own thread, in the queue's order, so what this waits for
+    /// never waits for the fire in hand. The ring is the channel's one
+    /// holder then.
+    ///
+    /// # Errors
+    ///
+    /// The pass that put it faulted, or the device refuses the read.
+    pub fn land(self, device: &B::Context) -> std::result::Result<(), Refusal> {
+        use crate::backend::{Buffer as _, Context as _, Pending as _};
+        let read = || -> Result<Vec<u8>> {
+            let bytes = self.cell.bytes.next_multiple_of(4);
+            let host = B::Buffer::host(device, bytes, crate::books::owners::GUEST)?;
+            let mut frame = device.frame()?;
+            frame.copy(&self.cell.buffer, self.cell.at, &host, 0, self.cell.bytes)?;
+            frame.commit_async(Some(Box::new(|_| {})))?.wait()?;
+            let mut raw = vec![0u8; usize::try_from(bytes).unwrap_or(usize::MAX)];
+            host.read(0, &mut raw)?;
+            Ok(raw)
+        };
+        let began = crate::Instant::now();
+        let raw = read().map_err(Refusal::fault)?;
+        tracing::debug!(
+            channel = self.id.0,
+            waited_us = began.elapsed().as_micros() as u64,
+            "a kept cell was read back for the host"
+        );
+        if self.faulted.load(Ordering::Acquire) {
+            return Err(Refusal::Program(format!(
+                "channel {}: the pass that put the cell this fire reads faulted",
+                self.id
+            )));
+        }
+        let value = crate::guest::run::from_heap(&raw, self.dtype, self.cell.bytes);
+        let newest = self.ring.tail().saturating_sub(1);
+        self.ring.encode_sequence(newest, &value);
+        if let Some(cell) = (self.kept.lock().expect("kept cells lock poisoned")).get_mut(&self.id)
+        {
+            cell.live = false;
+        }
+        Ok(())
+    }
 }
 
 impl<B: GpuApi> Cells<B> {
     #[must_use]
     pub fn new(channels: Vec<ChannelId>, kept: Kept<B>) -> Cells<B> {
-        Cells { channels, kept }
+        Cells {
+            channels,
+            kept,
+            faulted: Arc::default(),
+        }
+    }
+
+    /// Set once a pass of the instance faulted, its fire returned.
+    #[must_use]
+    pub fn faulted(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.faulted)
+    }
+
+    /// The values the device alone holds of the channels `plan` binds to the
+    /// ports of `read`, whose `rings` hold zeros in their place.
+    #[must_use]
+    pub fn unread(
+        &self,
+        plan: &ExecPlan,
+        rings: &[Arc<ChannelState>],
+        read: PortMask,
+    ) -> Vec<Unread<B>> {
+        let kept = self.kept.lock().expect("kept cells lock poisoned");
+        let mut found: Vec<Unread<B>> = Vec::new();
+        for binding in &plan.package.ports {
+            let at = binding.channel as usize;
+            let (Some(&id), Some(ring)) = (self.channels.get(at), rings.get(at)) else {
+                continue;
+            };
+            if binding.is_const
+                || !read.contains(binding.port)
+                || ring.is_empty()
+                || ring.holds(ring.tail() - 1)
+                || found.iter().any(|held| held.id == id)
+            {
+                continue;
+            }
+            if let Some(cell) = kept.get(&id).filter(|cell| cell.live) {
+                found.push(Unread {
+                    id,
+                    kept: Arc::clone(&self.kept),
+                    cell: cell.device_cell(),
+                    faulted: Arc::clone(&cell.faulted),
+                    ring: Arc::clone(ring),
+                    dtype: eta_exec::concrete_dtype(plan.package.channels[at].dtype),
+                });
+            }
+        }
+        found
     }
 
     /// The engine's id of the program's `channel`.
@@ -360,6 +561,7 @@ impl<B: GpuApi> Cells<B> {
         let (into, into_at) = cell.span();
         frame.copy(heap, at, into, into_at, len)?;
         cell.live = true;
+        cell.faulted = Arc::clone(&self.faulted);
         Ok(())
     }
 
@@ -536,6 +738,10 @@ pub fn token_feed<B: GpuApi>(
         .ports
         .iter()
         .find(|binding| binding.port == Port::EmbedTokens && !binding.is_const)?;
+    // (the kept cell is the channel's newest, and a fire reads its oldest)
+    if inst.channels.get(binding.channel as usize)?.size() > 1 {
+        return None;
+    }
     let mut cell = cells.kept_cell(binding.channel)?;
     if lane_at > 0 {
         let indptr = crate::program::embed_indptr(plan, inst);
@@ -595,7 +801,7 @@ pub struct Recorded<P> {
     lanes: std::ops::Range<u32>,
     pass: P,
     fixups: Vec<(Arc<ChannelState>, u64, Landing)>,
-    owed: Vec<(u32, u64)>,
+    owed: Vec<OwedCell>,
     owing: Arc<Owed>,
     faulted: Arc<AtomicBool>,
 }
@@ -610,8 +816,8 @@ impl<P> Recorded<P> {
 
 impl<P: LandedPass> Recorded<P> {
     /// An instance's pass, its cells owed from now until it lands: `rings`
-    /// are the instance's channels, `owing` and `faulted` where it waits on
-    /// its landings and learns of a fault.
+    /// are the instance's channels, `owing` where every instance waits on
+    /// landings, `faulted` where this one learns of a fault.
     #[allow(clippy::too_many_arguments)]
     pub fn of(
         instance: InstanceId,
@@ -631,9 +837,9 @@ impl<P: LandedPass> Recorded<P> {
                 (ring, sequence, landing)
             })
             .collect();
-        let owed: Vec<(u32, u64)> = fixups
+        let owed: Vec<OwedCell> = fixups
             .iter()
-            .map(|(_, sequence, landing)| (landing.channel, *sequence))
+            .map(|(ring, sequence, _)| (Arc::clone(ring), *sequence))
             .collect();
         owing.owe(&owed);
         Recorded {
@@ -976,7 +1182,6 @@ mod tests {
     /// and a fire whose count is in the ring reads it at once.
     #[test]
     fn a_fire_staged_behind_a_pass_in_flight_reads_the_count_it_lands() {
-        const FOLD: u32 = 3;
         let instance = InstanceId(1);
         let ring = Arc::new(ChannelState::host(eta_ir::Dtype::U32, 1, 4));
         let owed = Arc::new(Owed::default());
@@ -985,7 +1190,7 @@ mod tests {
         // The seeded count: the first fire reads it at once.
         assert!(ring.push(&Value::U32(vec![4])));
         assert_eq!(
-            fold_count(instance, FOLD, &ring, &owed, &faulted).unwrap(),
+            fold_count(instance, &ring, &owed, &faulted).unwrap(),
             Some(4)
         );
         assert!(ring.pop().is_some());
@@ -994,7 +1199,7 @@ mod tests {
         for _ in 0..2 {
             let sequence = ring.tail();
             assert!(ring.push(&Value::U32(vec![0])));
-            owed.owe(&[(FOLD, sequence)]);
+            owed.owe(&[(Arc::clone(&ring), sequence)]);
         }
         let lands = {
             let (ring, owed) = (Arc::clone(&ring), Arc::clone(&owed));
@@ -1002,19 +1207,19 @@ mod tests {
                 for (sequence, count) in [(1, 4), (2, 4)] {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     ring.encode_sequence(sequence, &Value::U32(vec![count]));
-                    owed.land(&[(FOLD, sequence)]);
+                    owed.land(&[(Arc::clone(&ring), sequence)]);
                 }
             })
         };
         // The second fire, staged while the first's pass is on the queue.
         assert_eq!(
-            fold_count(instance, FOLD, &ring, &owed, &faulted).unwrap(),
+            fold_count(instance, &ring, &owed, &faulted).unwrap(),
             Some(4)
         );
         assert!(ring.pop().is_some());
         // The third, staged while the second's is.
         assert_eq!(
-            fold_count(instance, FOLD, &ring, &owed, &faulted).unwrap(),
+            fold_count(instance, &ring, &owed, &faulted).unwrap(),
             Some(4)
         );
         lands.join().unwrap();
@@ -1024,24 +1229,66 @@ mod tests {
     /// refused, not left waiting.
     #[test]
     fn a_fire_behind_a_pass_that_faulted_is_refused() {
-        let ring = ChannelState::host(eta_ir::Dtype::U32, 1, 4);
+        let ring = Arc::new(ChannelState::host(eta_ir::Dtype::U32, 1, 4));
         let owed = Arc::new(Owed::default());
         let faulted = Arc::new(AtomicBool::new(false));
         assert!(ring.push(&Value::U32(vec![0])));
-        owed.owe(&[(3, 0)]);
+        owed.owe(&[(Arc::clone(&ring), 0)]);
         let faults = {
-            let (owed, faulted) = (Arc::clone(&owed), Arc::clone(&faulted));
+            let (ring, owed) = (Arc::clone(&ring), Arc::clone(&owed));
+            let faulted = Arc::clone(&faulted);
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 faulted.store(true, Ordering::Release);
-                owed.land(&[(3, 0)]);
+                owed.land(&[(Arc::clone(&ring), 0)]);
             })
         };
-        let refused = fold_count(InstanceId(1), 3, &ring, &owed, &faulted);
+        let refused = fold_count(InstanceId(1), &ring, &owed, &faulted);
         assert!(
             matches!(refused, Err(ref why) if why.to_string().contains("poisoned")),
             "{refused:?}"
         );
         faults.join().unwrap();
+    }
+
+    /// A pass of one instance owes a cell another instance's fire reads: the
+    /// fire waits for it by its ring, and where the pass faults, the fire is
+    /// refused though its own instance didn't. Another ring's debt holds it
+    /// up for nothing.
+    #[test]
+    fn a_fire_waits_for_the_cell_another_instance_s_pass_owes() {
+        let mine = Arc::new(AtomicBool::new(false));
+        for lands in [true, false] {
+            let ring = Arc::new(ChannelState::host(eta_ir::Dtype::U32, 1, 4));
+            let other = Arc::new(ChannelState::host(eta_ir::Dtype::U32, 1, 4));
+            let owed = Arc::new(Owed::default());
+            for ring in [&ring, &other] {
+                // (a pass puts a cell with no value, and lands it later)
+                ring.encode_sequence(0, &Value::U32(Vec::new()));
+                ring.store_tail(1);
+                owed.owe(&[(Arc::clone(ring), 0)]);
+            }
+            let writer = {
+                let (ring, owed) = (Arc::clone(&ring), Arc::clone(&owed));
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    if lands {
+                        ring.encode_sequence(0, &Value::U32(vec![7]));
+                    }
+                    owed.land(&[(ring, 0)]);
+                })
+            };
+            let read = fold_count(InstanceId(2), &ring, &owed, &mine);
+            if lands {
+                assert_eq!(read.unwrap(), Some(7));
+            } else {
+                assert!(
+                    matches!(read, Err(ref why) if why.to_string().contains("holds no value")),
+                    "{read:?}"
+                );
+            }
+            assert!(owed.owes(&other));
+            writer.join().unwrap();
+        }
     }
 }
