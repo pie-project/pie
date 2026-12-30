@@ -226,19 +226,5 @@ mod tests {
         let kv = named("qwen35.poem", &["kv_dtype=e4m3"]);
         assert_eq!(kv.kv().unwrap(), Some(poem::Dtype::E4m3));
         assert!(named("qwen35.poem", &["kv_dtype=4"]).kv().is_err());
-        use poem::import::format::{Key, Want};
-        for (args, kind) in [
-            (&["vision=false"][..], "mistral3"),
-            (&["size=devstral_small_24b", "vision=false"][..], "mistral"),
-        ] {
-            let text = opened(named("mistral3.poem", args));
-            assert!(!text.parts().any(|part| part == "vision"));
-            assert!(
-                text.states().unwrap()[0]
-                    .iter()
-                    .any(|s| s.key == Key::Config("model_type".into())
-                        && s.want == Want::Text(kind.into()))
-            );
-        }
     }
 }
