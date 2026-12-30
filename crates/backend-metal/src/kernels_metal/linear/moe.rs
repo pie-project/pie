@@ -903,7 +903,7 @@ fn hits_args(op: &'static str, hits: Option<Tensor>) -> Result<HitsArgs, Error> 
 }
 
 /// `qmv_fc_counts`'s index (`kernels/metal/linear/qmv.metal`), past the kv
-/// layout's (`pie_layout.h`).
+/// layout's (`kv_page.h`).
 const QMV_FC_COUNTS: u32 = 12;
 
 fn routed_bank(op: &'static str, x: Tensor, bank: Bank) -> Result<(), Error> {

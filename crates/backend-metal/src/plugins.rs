@@ -1,5 +1,4 @@
-//! Tier-1 `.poem` `configure(call, dev)` launcher and MSL dispatch bridge for
-//! `backend-metal` (v6).
+//! Launches a manifest's `configure(call, dev)` on Metal.
 //!
 //! Evaluates `KernelImpl::PoemConfigure` specs from `kernels/metal/**/*.poem`
 //! once per `(symbol, bucket_rows)` shape, caches materialized
@@ -189,7 +188,7 @@ impl LoadedMetalPacks {
     }
 
     /// Dispatches a direct primitive op (non-`fused.*`) through its registered
-    /// Tier-1 `.poem` `PoemConfigure` spec. Returns `Ok(false)` when no spec is
+    /// `.poem` `PoemConfigure` spec. Returns `Ok(false)` when no spec is
     /// registered or `configure(call, dev)` declines, so the caller falls back cleanly.
     pub(crate) fn try_dispatch_primitive(
         &self,
@@ -224,7 +223,7 @@ impl LoadedMetalPacks {
     /// Dispatches `cand` through `KernelImpl::PoemConfigure` if `cand.binding`
     /// points to a `PoemConfigure` spec whose `configure(call, dev)` matches.
     /// Returns `Ok(false)` when no matching plan exists so the caller falls back
-    /// to its symbol arms or Layer-0 Reference Floor leaves.
+    /// to its symbol arms.
     pub fn try_dispatch(
         &self,
         run: &mut Run<'_>,

@@ -3,8 +3,6 @@ pub(crate) mod copy;
 mod attn;
 mod collective;
 mod custom;
-#[cfg(test)]
-pub(crate) use custom::refuses_symbol;
 mod elemwise;
 mod gather;
 mod linear;
