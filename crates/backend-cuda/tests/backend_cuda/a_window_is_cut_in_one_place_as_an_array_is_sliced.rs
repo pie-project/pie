@@ -126,7 +126,7 @@ fn a_window_is_cut_in_one_place_as_an_array_is_sliced() {
 
 /// The kernels that read a window's first row or lane themselves, how many
 /// lines of each do, and why its pointers cannot come to it cut.
-const READ_THEIR_OWN: [(&str, usize, &str); 13] = [
+const READ_THEIR_OWN: [(&str, usize, &str); 12] = [
     (
         "cuda/attn/fa2.cu",
         6,
