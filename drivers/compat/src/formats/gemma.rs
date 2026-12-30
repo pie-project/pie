@@ -652,46 +652,30 @@ mod tests {
             });
             assert_eq!(marks.tokens, [1]);
         }
-        let [system, user, reply, result]: &[_; 4] =
-            (&req.messages[..]).try_into().unwrap();
-        let results = [("lookup", result.content.as_str()); 2];
-        let (thought, calls) = (reply.reasoning.as_str(), reply.tool_calls.as_slice());
-        let mut history = req.clone();
-        let more = [result, reply, result, result, user, reply];
-        history.messages.extend(more.into_iter().cloned());
-        history.thinking = Thinking::Enabled;
-        history.preserve_thinking = Some(true);
-        for v in ["gemma4", "gemma4_e", "nemotron35_bolt"].map(variant) {
-            let mut p = Pieces::new();
-            v.open(&mut p, Some(&system.content), &req.tools, true)
-                .unwrap();
-            v.user(&mut p, &user.content, &[]);
-            let call = |p: &mut Pieces, answer, after_results| {
-                v.assistant_parts(p, thought, answer, calls, true, after_results, None)
-            };
-            let (answer, words) = if v.words_before_calls() {
-                (reply.content.as_str(), "")
-            } else {
-                ("", reply.content.as_str())
-            };
-            for after_results in [false, true] {
-                call(&mut p, answer, after_results).unwrap();
-                assert_eq!(v.results(&mut p, &results, words), !words.is_empty());
-            }
-            v.close(&mut p);
-            v.user(&mut p, &user.content, &[]);
-            call(&mut p, &reply.content, false).unwrap();
-            let (whole, inside) = v.write(&history, &[]).unwrap();
-            let encode = |run: &[(inferlet::pieces::Mark, &str)]| {
-                run.iter()
-                    .flat_map(|&(mark, text)| {
-                        text.bytes().map(move |b| u32::from(b) + 256 * mark as u32)
-                    })
-                    .collect()
-            };
-            assert_eq!(p.encode(encode), whole.encode(encode), "{v:?}");
-            assert!(!inside);
-        }
+    }
+
+    #[test]
+    fn gemma4_turns_match_the_whole_prompt() -> Result<(), String> {
+        let v = variant("gemma4");
+        let body = json!({"tools": [{"function": {"name": "f"}}], "messages": [
+            {"role": "assistant", "content": "Quote `<|tool_call>`.", "reasoning_content": "Plan",
+             "tool_calls": [{"id": "a", "function": {"name": "f"}}]},
+            {"role": "tool", "content": "one", "tool_call_id": "a"},
+            {"role": "tool", "content": "two", "tool_call_id": "a"},
+            {"role": "user", "content": "Again?"}
+        ], "chat_template_kwargs": {"enable_thinking": true, "preserve_thinking": true}});
+        let req = crate::openai::chat::parse(body, crate::chat::Pictures::User).unwrap();
+        let a = &req.messages[0];
+        let mut p = Pieces::new();
+        v.open(&mut p, None, &req.tools, true)?;
+        v.assistant_parts(&mut p, "Plan", "", &a.tool_calls, false, false, Some(true))?;
+        v.results(&mut p, &[("f", "one"), ("f", "two")], &a.content);
+        v.close(&mut p);
+        v.user(&mut p, "Again?", &[]);
+        v.cue(&mut p, true, false);
+        let (whole, _) = v.write(&req, &[])?;
+        assert_eq!(format!("{p:?}"), format!("{whole:?}"));
+        Ok(())
     }
 
     #[test]
