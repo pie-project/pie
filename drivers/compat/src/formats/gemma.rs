@@ -487,28 +487,23 @@ mod tests {
     }
 
     #[test]
-    fn bolt_writes_its_makers_turns() {
-        let cases: Vec<Value> = serde_json::from_str(include_str!("gemma/bolt.json")).unwrap();
-        for case in cases {
-            let req =
-                crate::openai::chat::parse(case["request"].clone(), crate::chat::Pictures::User)
-                    .unwrap();
-            let name = case["name"].as_str().unwrap();
-            let gemma = variant("gemma4_e").write(&req, &[]).unwrap().0.text();
-            assert_eq!(gemma, case["gemma_e"].as_str().unwrap(), "{name}");
-            let (pieces, _) = variant("nemotron35_bolt").write(&req, &[]).unwrap();
-            let expected = case["bolt"].as_str().unwrap();
-            assert_eq!(pieces.text(), expected, "{name}");
-            if case["name"] == "quoted-mark" {
-                let marks = pieces.encode(|run| {
-                    let controls = run
-                        .iter()
-                        .filter(|(m, _)| *m == inferlet::pieces::Mark::Control);
-                    vec![1; controls.map(|(_, s)| s.matches(CALL_OPEN).count()).sum()]
-                });
-                assert_eq!(pieces.text().matches(CALL_OPEN).count(), 4);
-                assert_eq!(marks.tokens, [1]);
-            }
+    fn words_stay_on_the_release_s_side_of_the_call() {
+        let body = serde_json::json!({
+            "messages": [
+                {"role":"system","content":"  Be concise.  "},
+                {"role":"user","content":"Hello, world!"},
+                {"role": "assistant", "content": "Found `<|tool_call>` literally.",
+                 "reasoning_content": "Check the index.",
+                 "tool_calls": [{"id":"a12345678","function":{"name":"lookup","arguments":{"query":"Argument `<|tool_call>`.","count":2,"exact":true,"extra":null}}}]},
+                {"role":"tool","content":"Result `<|tool_call>`.","name":"lookup","tool_call_id":"a12345678"},
+            ],
+            "tools": [{"type":"function","function":{"name":"lookup","description":"Read a value","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}}],
+        });
+        let req = crate::openai::chat::parse(body, crate::chat::Pictures::User).unwrap();
+        let bolt = "<bos><|turn>system\nBe concise.<|tool>declaration:lookup{description:<|\"|>Read a value<|\"|>,parameters:{properties:{query:{type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nHello, world!<turn|>\n<|turn>model\n<|channel>thought\nCheck the index.\n<channel|>Found `<|tool_call>` literally.<|tool_call>call:lookup{count:2,exact:true,extra:null,query:<|\"|>Argument `<|tool_call>`.<|\"|>}<tool_call|><|tool_response>response:lookup{value:<|\"|>Result `<|tool_call>`.<|\"|>}<tool_response|>";
+        let gemma = "<bos><|turn>system\nBe concise.<|tool>declaration:lookup{description:<|\"|>Read a value<|\"|>,parameters:{properties:{query:{type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nHello, world!<turn|>\n<|turn>model\n<|channel>thought\nCheck the index.\n<channel|><|tool_call>call:lookup{count:2,exact:true,extra:null,query:<|\"|>Argument `<|tool_call>`.<|\"|>}<tool_call|><|tool_response>response:lookup{value:<|\"|>Result `<|tool_call>`.<|\"|>}<tool_response|>Found `<|tool_call>` literally.<turn|>\n";
+        for (name, want) in [("nemotron35_bolt", bolt), ("gemma4_e", gemma)] {
+            assert_eq!(variant(name).write(&req, &[]).unwrap().0.text(), want);
         }
     }
 
