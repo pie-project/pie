@@ -80,13 +80,14 @@ fn uncopied(mut trace: Trace) -> (Trace, usize) {
     (trace, undone)
 }
 
-const PLATFORMS: [Platform; 6] = [
+/// The platforms whose kernels write a residual add in place (Cerebras has no
+/// launch kernels, so nothing of its plan is).
+const PLATFORMS: [Platform; 5] = [
     Platform::Cuda,
     Platform::Metal,
     Platform::Wgpu,
     Platform::Vulkan,
     Platform::Xla,
-    Platform::Cerebras,
 ];
 
 #[test]
