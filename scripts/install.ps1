@@ -135,7 +135,7 @@ if ($env:OS -ne "Windows_NT") {
 
 $machineArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 if ($machineArch -notin @("AMD64", "x86_64")) {
-    Stop-WithError "unsupported architecture: $machineArch. Windows ARM64 builds are not published yet."
+    Stop-WithError "unsupported architecture: $machineArch. This script installs the x86_64 builds; the ARM64 one is pie-aarch64-windows-vulkan.zip among the release's assets."
 }
 
 $repo = Get-EnvOrDefault "PIE_REPO" "pie-project/pie"
