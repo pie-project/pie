@@ -58,10 +58,6 @@ impl std::error::Error for LoadError {}
 fn host() -> Host {
     Host::new(Config {
         supported: SUPPORTED.iter().map(|c| c.to_string()).collect(),
-        // The port's thread keeps the time and runs the rounds.
-        // plex-host documents `manual` for scenario tests; a port that
-        // keeps the time is the same mode.
-        manual: true,
         ..Config::default()
     })
 }
@@ -984,7 +980,6 @@ mod tests {
     fn manual() -> Host {
         Host::new(Config {
             supported: SUPPORTED.iter().map(|c| c.to_string()).collect(),
-            manual: true,
             ..Config::default()
         })
     }
@@ -1021,7 +1016,6 @@ mod tests {
         let _alone = schedule::TEST_LOCK.blocking_write();
         let host = Host::new(Config {
             supported: SUPPORTED.iter().map(|c| c.to_string()).collect(),
-            manual: true,
             deadline_ms: 60 * 60 * 1000,
             ..Config::default()
         });
@@ -1260,7 +1254,6 @@ mod tests {
                     columns.retain(|c| !SUPPORTED.contains(&c.as_str()));
                     let cluster = Host::new(Config {
                         supported: columns,
-                        manual: true,
                         ..Config::default()
                     });
                     cluster

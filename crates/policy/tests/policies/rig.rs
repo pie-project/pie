@@ -62,7 +62,6 @@ pub fn whole(set: &str) -> Prefix {
 impl Rig {
     pub fn new(policy: &str) -> Self {
         let host = Host::new(Config {
-            manual: true,
             deadline_ms: 60 * 60 * 1000,
             ..Config::default()
         });

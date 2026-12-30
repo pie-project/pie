@@ -211,10 +211,6 @@ impl Host {
         let config = Config {
             supported: SUPPORTED.iter().map(|c| c.to_string()).collect(),
             deadline_ms: u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
-            // The port's thread keeps the time and runs the rounds.
-            // plex-host documents `manual` for scenario tests; a port that
-            // keeps the time is the same mode.
-            manual: true,
             ..Config::default()
         };
         let host = PlexHost::new(config.clone());
@@ -1148,7 +1144,6 @@ mod tests {
     fn port(policy: &str) -> Port {
         let config = Config {
             supported: SUPPORTED.iter().map(|c| c.to_string()).collect(),
-            manual: true,
             deadline_ms: CALL.as_millis() as u64,
             ..Config::default()
         };

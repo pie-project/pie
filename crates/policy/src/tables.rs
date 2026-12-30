@@ -17,26 +17,6 @@ pub enum Refusal {
     Other,
 }
 
-impl Refusal {
-    pub fn name(self) -> &'static str {
-        match self {
-            Refusal::NotSupported => "not-supported",
-            Refusal::InvalidArgument => "invalid-argument",
-            Refusal::LimitExceeded => "limit-exceeded",
-            Refusal::Other => "other",
-        }
-    }
-
-    pub fn parse(name: &str) -> Refusal {
-        match name {
-            "not-supported" => Refusal::NotSupported,
-            "invalid-argument" => Refusal::InvalidArgument,
-            "limit-exceeded" => Refusal::LimitExceeded,
-            _ => Refusal::Other,
-        }
-    }
-}
-
 /// A column as committed: what the engine reads.
 pub struct Column<K, V> {
     pub rows: HashMap<K, V>,
@@ -233,17 +213,6 @@ impl Subject {
             | Subject::WorkingSet(id) => id,
         }
     }
-
-    pub fn parse(kind: &str, id: &str) -> Option<Subject> {
-        Some(match kind {
-            "global" => Subject::Global,
-            "process" => Subject::Process(id.to_string()),
-            "session" => Subject::Session(id.to_string()),
-            "worker" => Subject::Worker(id.to_string()),
-            "working-set" => Subject::WorkingSet(id.to_string()),
-            _ => return None,
-        })
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,7 +223,7 @@ pub enum Value {
     Text(String),
 }
 
-/// Scope of a `pie:plex-ext/memory-budgets` directive.
+/// Scope of a `pie:policy/memory-budgets` directive.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BudgetScope {
     All,
@@ -262,14 +231,14 @@ pub enum BudgetScope {
     Node(String),
 }
 
-/// Row key of `pie:plex-ext/memory-budgets`.
+/// Row key of `pie:policy/memory-budgets`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BudgetTarget {
     pub worker: String,
     pub scope: BudgetScope,
 }
 
-/// Row value of `pie:plex-ext/memory-budgets`.
+/// Row value of `pie:policy/memory-budgets`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BudgetDirective {
     pub device_bytes: Option<u64>,
@@ -286,9 +255,9 @@ pub const PLACEMENT_WORKERS: &str = "pie:policy/placement-workers";
 pub const PLACEMENT_HELPERS: &str = "pie:policy/placement-helpers";
 pub const REPLICATION_WORKERS: &str = "pie:policy/replication-workers";
 pub const TERMINATE: &str = "pie:policy/terminate";
-/// pie's extension (`wit-ext/`, `EXTENSION.md`): cross-tenant share grants.
+/// pie's extension: cross-tenant share grants.
 pub const SHARE_GROUPS: &str = "pie:policy/share-groups";
-/// pie's extension (`wit-ext/budget.wit`): Tier-1 cluster memory governance.
+/// pie's extension: Tier-1 cluster memory governance.
 pub const MEMORY_BUDGETS: &str = "pie:policy/memory-budgets";
 
 pub const COLUMNS: [&str; 9] = [
@@ -313,9 +282,9 @@ pub struct Tables {
     pub placement_workers: Column<String, Vec<String>>,
     pub placement_helpers: Column<String, Vec<String>>,
     pub replication_workers: Column<Prefix, Vec<String>>,
-    /// Group -> tenants, sorted (`pie:plex-ext/share-groups`).
+    /// Group -> tenants, sorted (`pie:policy/share-groups`).
     pub share_groups: Column<String, Vec<String>>,
-    /// `(worker, scope)` -> budget directive (`pie:plex-ext/memory-budgets`).
+    /// `(worker, scope)` -> budget directive (`pie:policy/memory-budgets`).
     pub memory_budgets: Column<BudgetTarget, BudgetDirective>,
     /// Notes, by subject, then by (writer, name).
     pub notes: HashMap<Subject, HashMap<(String, String), Value>>,

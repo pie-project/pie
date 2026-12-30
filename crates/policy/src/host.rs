@@ -1,26 +1,19 @@
-//! The host: what the engine has reported, the policies, and the thread
-//! that calls them.
+//! The host: what the engine has reported, the policies, and the rounds
+//! that call them.
 //!
-//! The engine's thread only ever appends an event, updates a counter, or
-//! reads a version number; it never waits for a policy. The policy thread
-//! takes the events, freezes a snapshot, calls each policy, and commits
-//! each call's writes whole. The port then enacts what changed, at its own
-//! pace.
+//! The engine's thread only ever appends an event or updates a counter; it
+//! never waits for a policy. The port that embeds the host keeps its time
+//! ([`Host::set_now`]) and runs its rounds ([`Host::run`]): a round takes the
+//! events, freezes a snapshot, calls each policy, and commits each call's
+//! writes whole. The port then enacts what changed, at its own pace.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
-
-use serde_json::{Value as Json, json};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::runtime::{Call, Fault, Proc, Program, Snapshot, snap, wit, wit_subject};
 use crate::tables::{self, COLUMNS, Column, Prefix, Refusal, Subject, Tables, TierSet, Value};
-
-/// How long the policy thread waits for the engine's counters before it
-/// calls on what it has: an idle engine reports nothing, and its counters
-/// are current.
-const GRACE: Duration = Duration::from_millis(5);
 
 /// How soon a policy whose call failed is called again, doubled for each
 /// failure in a row.
@@ -32,13 +25,8 @@ pub struct Config {
     pub supported: Vec<String>,
     /// CPU time one call may take.
     pub deadline_ms: u64,
-    /// The least time between two rounds of calls.
-    pub interval_ms: u64,
     /// Failed calls in a row before a policy's rows are withdrawn.
     pub lease_calls: u32,
-    /// Time is set by the caller, and rounds run when it says (`run`):
-    /// for scenario tests.
-    pub manual: bool,
 }
 
 impl Default for Config {
@@ -46,9 +34,7 @@ impl Default for Config {
         Config {
             supported: COLUMNS.iter().map(|c| c.to_string()).collect(),
             deadline_ms: 50,
-            interval_ms: 0,
             lease_calls: 3,
-            manual: false,
         }
     }
 }
@@ -58,9 +44,6 @@ impl Default for Config {
 /// the lock is released, so the engine's appends never wait on it.
 type Map<K, V> = imbl::HashMap<K, V>;
 
-/// Names this host's round implementation in its stats, so results from
-/// before and after a change to it are told apart.
-pub const HOST_BUILD: &str = "lazy-snapshot";
 /// A subject's hints or attributes: small, shared with a snapshot until the
 /// next change copies them.
 type Named = Arc<HashMap<String, Value>>;
@@ -90,9 +73,7 @@ struct State {
     /// Processes that exited since the last round: that round sees them
     /// and reaps them, so it needs no scan of every process.
     exited: Vec<String>,
-    kicked: bool,
-    stop: bool,
-    /// The sequence number of the last event reported (`Host::reported`).
+    /// The sequence number of the last event reported.
     seq: u64,
 }
 
@@ -150,10 +131,9 @@ pub struct Stats {
 
 struct Shared {
     config: Config,
-    start: Instant,
-    manual_now: AtomicU64,
+    /// The time as the port last set it.
+    now: AtomicU64,
     state: Mutex<State>,
-    wake: Condvar,
     tables: Arc<Mutex<Tables>>,
     programs: Mutex<Vec<Program>>,
     /// Events for the next round that one policy must not hear (its own
@@ -172,19 +152,7 @@ struct Shared {
 }
 
 pub struct Host {
-    shared: Arc<Shared>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-fn state_of(name: &str) -> Option<wit::ProcessState> {
-    Some(match name {
-        "pending" => wit::ProcessState::Pending,
-        "waiting" => wit::ProcessState::Waiting,
-        "running" => wit::ProcessState::Running,
-        "paused" => wit::ProcessState::Paused,
-        "exited" => wit::ProcessState::Exited,
-        _ => return None,
-    })
+    shared: Shared,
 }
 
 fn by_of(name: &str) -> wit::By {
@@ -195,41 +163,16 @@ fn by_of(name: &str) -> wit::By {
     }
 }
 
-pub fn tier_of(name: &str) -> Option<wit::Tier> {
-    Some(match name {
-        "device" => wit::Tier::Device,
-        "host" => wit::Tier::Host,
-        "disk" => wit::Tier::Disk,
-        _ => return None,
-    })
-}
-
-fn tier_name(t: wit::Tier) -> &'static str {
-    match t {
-        wit::Tier::Device => "device",
-        wit::Tier::Host => "host",
-        wit::Tier::Disk => "disk",
-    }
-}
-
 impl Shared {
     fn now(&self) -> u64 {
-        if self.config.manual {
-            self.manual_now.load(Ordering::Relaxed)
-        } else {
-            self.start.elapsed().as_nanos() as u64
-        }
+        self.now.load(Ordering::Relaxed)
     }
 
-    /// Queues an event. The first of a batch wakes the policy thread, which
-    /// then waits a moment for the engine's counters.
-    /// Returns the event's sequence number.
+    /// Queues an event for the next round: its sequence number.
     fn push(&self, state: &mut State, event: wit::Event) -> u64 {
         state.events.push(event);
         state.seq += 1;
-        if !self.pending.swap(true, Ordering::Release) {
-            self.wake.notify_one();
-        }
+        self.pending.store(true, Ordering::Release);
         state.seq
     }
 
@@ -274,7 +217,6 @@ impl Shared {
         let (events, parts, refused, exited, closed, upto) = {
             let mut state = self.state.lock().unwrap();
             let upto = state.seq;
-            state.kicked = false;
             self.pending.store(false, Ordering::Release);
             let events = std::mem::take(&mut state.events);
             let refused = std::mem::take(&mut state.refused);
@@ -428,63 +370,14 @@ impl Shared {
         self.heard.fetch_max(upto, Ordering::Release);
         changed
     }
-
-    fn serve(self: Arc<Self>) {
-        let interval = Duration::from_millis(self.config.interval_ms);
-        let mut last: Option<Instant> = None;
-        loop {
-            let mut state = self.state.lock().unwrap();
-            let mut waited_since: Option<Instant> = None;
-            loop {
-                if state.stop {
-                    return;
-                }
-                let now = self.now();
-                let alarm = self.alarm_at.load(Ordering::Acquire);
-                let alarm_due = alarm != u64::MAX && now >= alarm;
-                let pending = self.pending.load(Ordering::Acquire);
-                if state.kicked && (pending || alarm_due) {
-                    break;
-                }
-                if pending || alarm_due {
-                    // Something to hear: give the engine a moment to send
-                    // its counters, then go on without them.
-                    let since = *waited_since.get_or_insert_with(Instant::now);
-                    let left = GRACE.saturating_sub(since.elapsed());
-                    if left.is_zero() {
-                        break;
-                    }
-                    state = self.wake.wait_timeout(state, left).unwrap().0;
-                    continue;
-                }
-                state.kicked = false;
-                let sleep = if alarm == u64::MAX {
-                    Duration::from_secs(3600)
-                } else {
-                    Duration::from_nanos(alarm - now)
-                };
-                state = self.wake.wait_timeout(state, sleep).unwrap().0;
-            }
-            drop(state);
-            if let Some(last) = last
-                && last.elapsed() < interval
-            {
-                std::thread::sleep(interval - last.elapsed());
-            }
-            last = Some(Instant::now());
-            self.round(false);
-        }
-    }
 }
 
 impl Host {
     pub fn new(config: Config) -> Host {
-        let shared = Arc::new(Shared {
+        let shared = Shared {
             config,
-            start: Instant::now(),
-            manual_now: AtomicU64::new(0),
+            now: AtomicU64::new(0),
             state: Mutex::new(State::default()),
-            wake: Condvar::new(),
             tables: Arc::new(Mutex::new(Tables::default())),
             programs: Mutex::new(Vec::new()),
             carry: Mutex::new(Vec::new()),
@@ -493,11 +386,8 @@ impl Host {
             pending: AtomicBool::new(false),
             alarm_at: AtomicU64::new(u64::MAX),
             stats: Mutex::new(Stats::default()),
-        });
-        Host {
-            shared,
-            thread: None,
-        }
+        };
+        Host { shared }
     }
 
     /// Loads a policy. Its imports are what it may write: a column this
@@ -525,10 +415,7 @@ impl Host {
         programs.push(program);
         drop(programs);
         // Its first call: a policy plans from the snapshot when it starts.
-        let mut state = self.shared.state.lock().unwrap();
         self.shared.pending.store(true, Ordering::Release);
-        state.kicked = true;
-        self.shared.wake.notify_one();
         Ok(imports)
     }
 
@@ -550,48 +437,16 @@ impl Host {
         true
     }
 
-    pub fn start(&mut self) {
-        if self.thread.is_none() && !self.shared.config.manual {
-            let shared = self.shared.clone();
-            self.thread = Some(
-                std::thread::Builder::new()
-                    .name("plex-policy".into())
-                    .spawn(move || shared.serve())
-                    .expect("spawn the policy thread"),
-            );
-        }
-    }
-
-    pub fn stop(&mut self) {
-        self.shared.state.lock().unwrap().stop = true;
-        self.shared.wake.notify_one();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-
     // Time.
 
-    pub fn now(&self) -> u64 {
-        self.shared.now()
-    }
-
+    /// States the time, in nanoseconds: the port's clock.
     pub fn set_now(&self, now: u64) {
-        self.shared.manual_now.store(now, Ordering::Relaxed);
+        self.shared.now.store(now, Ordering::Relaxed);
     }
 
-    /// Runs a round now, if there is anything to hear: for a host without
-    /// a policy thread (`manual`).
+    /// Runs a round now, if there is anything to hear or it is forced.
     pub fn run(&self, force: bool) -> bool {
-        let alarm = self.shared.alarm_at.load(Ordering::Acquire);
-        if force
-            || self.shared.pending.load(Ordering::Acquire)
-            || (alarm != u64::MAX && self.shared.now() >= alarm)
-        {
-            self.shared.round(force)
-        } else {
-            false
-        }
+        (force || self.due()) && self.shared.round(force)
     }
 
     /// The earliest time a policy asked to be called again.
@@ -602,9 +457,7 @@ impl Host {
         }
     }
 
-    // What the engine's thread asks on every step: two atomic reads.
-
-    /// Whether a round is waiting on the engine's counters.
+    /// Whether there is something for a round to hear.
     pub fn due(&self) -> bool {
         if self.shared.pending.load(Ordering::Acquire) {
             return true;
@@ -615,12 +468,6 @@ impl Host {
 
     pub fn version(&self) -> u64 {
         self.shared.version.load(Ordering::Acquire)
-    }
-
-    /// The sequence number of the last event reported. `arrived` returns
-    /// its own.
-    pub fn reported(&self) -> u64 {
-        self.shared.state.lock().unwrap().seq
     }
 
     /// The last sequence number every policy has heard: the events up to
@@ -741,16 +588,6 @@ impl Host {
         );
     }
 
-    pub fn first_token(&self, id: &str) {
-        let now = self.shared.now();
-        let mut state = self.shared.state.lock().unwrap();
-        if let Some(proc) = state.procs.get_mut(id)
-            && proc.rec.first_token.is_none()
-        {
-            proc.rec.first_token = Some(now);
-        }
-    }
-
     pub fn exited(
         &self,
         id: &str,
@@ -793,7 +630,7 @@ impl Host {
     }
 
     /// The counters of live processes, as of now: (id, prompt tokens,
-    /// cached tokens, generated tokens). Wakes the policy thread.
+    /// cached tokens, generated tokens).
     pub fn tick(&self, counters: Vec<Counter>) {
         let now = self.shared.now();
         let mut state = self.shared.state.lock().unwrap();
@@ -809,14 +646,6 @@ impl Host {
                 }
             }
         }
-        state.kicked = true;
-        self.shared.wake.notify_one();
-    }
-
-    /// Wakes the policy thread without new counters.
-    pub fn kick(&self) {
-        self.shared.state.lock().unwrap().kicked = true;
-        self.shared.wake.notify_one();
     }
 
     pub fn closed(&self, session: &str) {
@@ -864,37 +693,6 @@ impl Host {
                     Arc::make_mut(attrs).remove(name);
                 }
             }
-        }
-    }
-
-    /// A note from the other scope's policies.
-    pub fn note(&self, writer: &str, subject: Subject, name: &str, value: Option<Value>) {
-        let mut tables = self.shared.tables.lock().unwrap();
-        let key = (writer.to_string(), name.to_string());
-        let changed = match value {
-            Some(v) => {
-                tables
-                    .notes
-                    .entry(subject.clone())
-                    .or_default()
-                    .insert(key, v.clone())
-                    != Some(v)
-            }
-            None => tables
-                .notes
-                .get_mut(&subject)
-                .is_some_and(|n| n.remove(&key).is_some()),
-        };
-        drop(tables);
-        if changed {
-            let mut state = self.shared.state.lock().unwrap();
-            self.shared.push(
-                &mut state,
-                wit::Event::NoteChanged(wit::Change {
-                    subject: wit_subject(&subject),
-                    name: name.to_string(),
-                }),
-            );
         }
     }
 
@@ -1076,144 +874,12 @@ impl Host {
         if news {
             let mut state = self.shared.state.lock().unwrap();
             state.refused.push(name);
-            if !self.shared.pending.swap(true, Ordering::Release) {
-                self.shared.wake.notify_one();
-            }
+            self.shared.pending.store(true, Ordering::Release);
         }
         news
     }
 
     // What the port enacts.
-
-    /// What changed in the tables since the last `poll`, as JSON: for each
-    /// column `{"rows": [[key, value-or-null], ...], "default": [value]}`
-    /// (`default` only if it changed; a prefix key is `[working-set,
-    /// tokens-or-null]`), `terminate` as `[[process, reason]]`, and `notes`
-    /// as `[[writer, subject-kind, subject-id, name, value-or-null]]`.
-    pub fn poll(&self) -> Json {
-        let d = self.poll_delta();
-        fn column<K, V>(
-            out: &mut serde_json::Map<String, Json>,
-            name: &str,
-            c: ColumnDelta<K, V>,
-            key: impl Fn(&K) -> Json,
-            value: impl Fn(&V) -> Json,
-        ) {
-            if c.rows.is_empty() && c.default.is_none() {
-                return;
-            }
-            let rows: Vec<Json> = c
-                .rows
-                .iter()
-                .map(|(k, v)| json!([key(k), v.as_ref().map(&value)]))
-                .collect();
-            let mut entry = json!({ "rows": rows });
-            if let Some(default) = c.default {
-                entry["default"] = json!([default.as_ref().map(&value)]);
-            }
-            out.insert(name.to_string(), entry);
-        }
-        let id = |k: &String| json!(k);
-        let prefix = |k: &Prefix| json!([k.0, k.1]);
-        let tiers = |v: &TierSet| {
-            json!(
-                [wit::Tier::Device, wit::Tier::Host, wit::Tier::Disk]
-                    .into_iter()
-                    .filter(|t| v & crate::runtime::tier_bit(*t) != 0)
-                    .map(tier_name)
-                    .collect::<Vec<_>>()
-            )
-        };
-        let mut out = serde_json::Map::new();
-        column(
-            &mut out,
-            tables::SCHEDULE_PRIORITY,
-            d.schedule_priority,
-            id,
-            |v| json!(v),
-        );
-        column(&mut out, tables::SCHEDULE_HOLD, d.schedule_hold, id, |v| {
-            json!(v)
-        });
-        column(
-            &mut out,
-            tables::RETENTION_PRIORITY,
-            d.retention_priority,
-            prefix,
-            |v| json!(v),
-        );
-        column(
-            &mut out,
-            tables::RETENTION_TIERS,
-            d.retention_tiers,
-            prefix,
-            tiers,
-        );
-        column(
-            &mut out,
-            tables::PLACEMENT_WORKERS,
-            d.placement_workers,
-            id,
-            |v| json!(v),
-        );
-        column(
-            &mut out,
-            tables::PLACEMENT_HELPERS,
-            d.placement_helpers,
-            id,
-            |v| json!(v),
-        );
-        column(
-            &mut out,
-            tables::REPLICATION_WORKERS,
-            d.replication_workers,
-            prefix,
-            |v| json!(v),
-        );
-        column(&mut out, tables::SHARE_GROUPS, d.share_groups, id, |v| {
-            json!(v)
-        });
-        column(
-            &mut out,
-            tables::MEMORY_BUDGETS,
-            d.memory_budgets,
-            |k| {
-                let scope = match &k.scope {
-                    tables::BudgetScope::All => json!("all"),
-                    tables::BudgetScope::Shard(s) => json!({"shard": s}),
-                    tables::BudgetScope::Node(n) => json!({"node": n}),
-                };
-                json!({"worker": k.worker, "scope": scope})
-            },
-            |v| {
-                json!({
-                    "device_bytes": v.device_bytes,
-                    "yield_ratio": v.yield_ratio,
-                    "lease_ms": v.lease_ms,
-                })
-            },
-        );
-        if !d.terminate.is_empty() {
-            out.insert("terminate".into(), json!(d.terminate));
-        }
-        if !d.notes.is_empty() {
-            let notes: Vec<Json> = d
-                .notes
-                .into_iter()
-                .map(|(writer, subject, name, value)| {
-                    json!([
-                        writer,
-                        subject.kind(),
-                        subject.id(),
-                        name,
-                        value.as_ref().map(value_json)
-                    ])
-                })
-                .collect();
-            out.insert("notes".into(), Json::Array(notes));
-        }
-        Json::Object(out)
-    }
 
     /// What changed in the tables since the last `poll` or `poll_delta`,
     /// typed: per column the rows that changed (`None`: no row now) and
@@ -1248,40 +914,4 @@ impl Host {
     pub fn stats(&self) -> Stats {
         self.shared.stats.lock().unwrap().clone()
     }
-
-    pub fn policies(&self) -> Vec<(String, Vec<String>)> {
-        self.shared
-            .programs
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|p| (p.name.clone(), p.imports.clone()))
-            .collect()
-    }
-
-    /// Drops every policy's instance, as a trap would: for fault tests.
-    pub fn reset(&self) {
-        for program in self.shared.programs.lock().unwrap().iter_mut() {
-            program.reset();
-        }
-    }
-}
-
-impl Drop for Host {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-pub fn value_json(v: &Value) -> Json {
-    match v {
-        Value::Boolean(b) => json!(b),
-        Value::Int(i) => json!(i),
-        Value::Float(f) => json!(f),
-        Value::Text(t) => json!(t),
-    }
-}
-
-pub fn parse_state(name: &str) -> Option<wit::ProcessState> {
-    state_of(name)
 }

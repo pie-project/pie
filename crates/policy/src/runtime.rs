@@ -64,19 +64,6 @@ pub struct Snapshot {
     set_list: OnceLock<Vec<snap::WorkingSet>>,
 }
 
-impl Default for Snapshot {
-    fn default() -> Self {
-        Snapshot::new(
-            0,
-            Map::new(),
-            Map::new(),
-            Map::new(),
-            Map::new(),
-            Map::new(),
-        )
-    }
-}
-
 impl Snapshot {
     pub fn new(
         now: u64,
@@ -876,11 +863,6 @@ impl Program {
                 Err(fault(e))
             }
         }
-    }
-
-    /// Drops the instance: the next call starts without its memory.
-    pub fn reset(&mut self) {
-        self.live = None;
     }
 }
 
