@@ -1219,7 +1219,7 @@ impl Plane {
                 "instance {instance}: the `attn_mask` ring is empty at the fire"
             )));
         }
-        backend_gpu::guest::defer::held_here(ring, instance, "attn_mask")?;
+        backend_gpu::guest::defer::held_here(ring, instance, Port::AttnMask.name())?;
         let keys = seat
             .plan
             .package
