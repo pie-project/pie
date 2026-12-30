@@ -349,7 +349,7 @@ fn one_first_row(op: &'static str, parts: &[Led]) -> Result<u32, Error> {
 /// The launch of a kernel that lands `values` 16-bit values a word an
 /// invocation: a word more where they start inside one, on every launch, as a
 /// recording serves rows that start either way.
-fn by_halves(op: &'static str, values: u64) -> Result<Grid, Error> {
+pub(super) fn by_halves(op: &'static str, values: u64) -> Result<Grid, Error> {
     let lanes = u32::try_from(values / 2 + 1).map_err(|_| {
         refuse(
             op,

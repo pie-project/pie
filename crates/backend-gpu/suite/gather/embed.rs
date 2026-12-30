@@ -353,3 +353,55 @@ fn a_gather_lands_its_window_s_rows_and_no_other() {
         }
     }
 }
+
+/// Rows of 33 values, which start or end mid-word, from the whole table and
+/// from its runs: each lands beside its neighbours, and the values of the
+/// rows around the window stay as they were.
+#[test]
+fn rows_of_an_odd_width_land_beside_their_neighbours() {
+    use backend_gpu::kernels_slang::gather::embed::{embed, embed_rows};
+    use backend_gpu::kernels_slang::ssm::RowSpan;
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    const WIDE: usize = 33;
+    let half = |rows: usize| Tensor::new(0, rows as u32, WIDE as u32, Dtype::Bf16);
+    let (whole, values) = gpu.up(&noise(23, VOCAB * WIDE));
+    // The table's runs: rows `0..6` and `6..`.
+    let runs = [0, 6].map(|first: usize| {
+        let rows = &values[first * WIDE..][..WIDE * if first == 0 { 6 } else { VOCAB - 6 }];
+        (first as u32, gpu.up(rows).0, rows.len() / WIDE)
+    });
+    let ids = [7i32, 0, 3, 9, -1, 12, 6];
+    let named = Tensor::new(gpu.up_i32(&ids), ids.len() as u32, 1, Dtype::I32);
+    let over = |buf: u32, t: Tensor| Tensor { buf, ..t };
+    for (row0, count) in [(0, ids.len()), (1, 1), (1, 4), (2, 5)] {
+        let window = RowSpan {
+            row0: row0 as u32,
+            rows: count as u32,
+        };
+        let want: Vec<f64> = (0..ids.len() * WIDE)
+            .map(|at| {
+                let id = usize::try_from(ids[at / WIDE]).unwrap_or(VOCAB);
+                let row = if id < VOCAB { id } else { 0 };
+                let inside = (row0..row0 + count).contains(&(at / WIDE));
+                f64::from(if inside { values[row * WIDE + at % WIDE] } else { 1.0 })
+            })
+            .collect();
+        for cut in [false, true] {
+            let y = gpu.up(&vec![1.0; want.len() + 1]).0;
+            let landed = over(y, half(ids.len()));
+            gpu.run(|c| {
+                if !cut {
+                    return embed(c, named, over(whole, half(VOCAB)), VOCAB as u32, landed, window);
+                }
+                for (first, buf, rows) in runs {
+                    embed_rows(c, named, over(buf, half(rows)), first, VOCAB as u32, landed, window)?;
+                }
+                Ok(())
+            });
+            close(&gpu.down(y, want.len()), &want, "rows of an odd width");
+        }
+    }
+}
