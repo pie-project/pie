@@ -371,7 +371,7 @@ fn adapter_of(
         return Ok(None);
     };
     let seats = shell.bank_seats();
-    let site = sink.site().map_err(fault)?;
+    let site = sink.site().map_err(|err| fault(err.into()))?;
     let mut built: Vec<(String, Vec<u8>)> = Vec::new();
     for (role, channel) in &sink.planes {
         let wire = seeds
