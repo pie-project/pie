@@ -274,13 +274,6 @@ fn a_candidate_is_a_relative_path_or_the_gguf_metadata() {
         Candidate::parse("shifted:tokenizer.json").unwrap(),
         Candidate::Shifted("tokenizer.json")
     );
-    assert_eq!(
-        Candidate::parse(r"resplit:tokenizer.json:(?i:\p{N})+").unwrap(),
-        Candidate::Resplit {
-            file: "tokenizer.json",
-            split: r"(?i:\p{N})+"
-        }
-    );
     for (text, why) in [
         ("gguf:tokenizer", "other than"),
         ("gguf:", "other than"),
@@ -291,28 +284,6 @@ fn a_candidate_is_a_relative_path_or_the_gguf_metadata() {
         let err = refusal(Candidate::parse(text));
         assert!(err.contains(why), "{text:?}: {err}");
     }
-}
-
-#[test]
-fn a_release_splitting_as_named_holds_the_spec_s_split() {
-    let older = r"(?i:\p{N})+| ?\p{L}+|\s+";
-    let read = |split, vocab| {
-        let json = byte_level_json(Value::Null, &[split], false, MergeFormat::Tuple, false);
-        let bytes = serde_json::to_vec(&json).unwrap();
-        let source = Source::HfJsonResplit {
-            json: &bytes,
-            older,
-        };
-        Tokenizer::from_spec(&spec(byte_bpe(Some(SPLIT)), vocab, &[]), source)
-    };
-    for split in [SPLIT, older] {
-        assert_eq!(
-            read(split, 261).unwrap().encode("1234"),
-            vec![257, u32::from(b'4')]
-        );
-    }
-    assert!(refusal(read(GPT2_SPLIT, 261)).contains("split step"));
-    assert!(refusal(read(older, 300)).contains("300-token vocabulary"));
 }
 
 /// GPT-2's own split, which leaves no gap between its matches.
