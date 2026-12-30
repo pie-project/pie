@@ -1,0 +1,11 @@
+[package]
+name = "english"
+version = "0.7.0"
+edition = "2024"
+description = "English text as it is said, in phonemes."
+
+[lib]
+doctest = false
+
+[dependencies]
+unicode-normalization = "0.1"

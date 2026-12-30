@@ -10,15 +10,16 @@ load("//lib/elemwise.poem", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
 load("//lib/vocoder.poem", "istft_head")
 
-def convnext_block(dim, ffn, eps):
+def convnext_block(dim, ffn, eps, dt = None):
     """A ConvNeXt block (`vocos.modules.ConvNeXtBlock`): a depthwise conv
-    along time, a LayerNorm, a GELU MLP, scaled by `gamma` onto the residual."""
+    along time, a LayerNorm, a GELU MLP, scaled by `gamma` onto the residual,
+    computed at `dt`."""
     shape = conv([7, 1, 1], [1, 1, 1], [3, 0, 0], depthwise = True)
     s = struct(
-        dwconv = conv3d(1, dim, 7, dtype.bf16, bias = dtype.f32),
-        norm = layernorm(dim, dtype.bf16, eps = eps),
-        pwconv1 = linear(dim, ffn, dtype.bf16, bias = dtype.bf16),
-        pwconv2 = linear(ffn, dim, dtype.bf16, bias = dtype.bf16),
+        dwconv = conv3d(1, dim, 7, dt, bias = dtype.f32),
+        norm = layernorm(dim, dt, eps = eps),
+        pwconv1 = linear(dim, ffn, dt, bias = dt or True),
+        pwconv2 = linear(ffn, dim, dt, bias = dt or True),
         gamma = weight([dim], dtype.f32),
     )
 
@@ -34,42 +35,41 @@ def convnext_rows(dim, ffn, eps, taps = 7):
     conv causal, the `taps - 1` frames before a fire's first held as a
     recurrent state, and its MLP added back unscaled."""
     s = struct(
-        dwconv = weight([dim, taps], dtype.bf16),
+        dwconv = weight([dim, taps]),
         # The conv op reads no bias: it is added to what it lands.
         dwbias = weight([dim], dtype.f32),
-        norm = layernorm(dim, dtype.bf16, eps = eps),
-        pwconv1 = linear(dim, ffn, dtype.bf16, bias = True),
-        pwconv2 = linear(ffn, dim, dtype.bf16, bias = True),
-        past = state([taps, dim], dtype.bf16),
+        norm = layernorm(dim, eps = eps),
+        pwconv1 = linear(dim, ffn, bias = True),
+        pwconv2 = linear(ffn, dim, bias = True),
+        past = state([taps, dim]),
     )
 
-    def forward(s, x, arm):
+    def forward(s, x):
         # The op lands `conv(x) + x`; the block's conv adds no residual, so
         # its input comes back off in f32.
-        both = ops.ssm.causal_conv1d(x, s.dwconv, arm.state(s.past), taps, residual = True)
+        both = ops.ssm.causal_conv1d(x, s.dwconv, s.past, taps, residual = True)
         h = (both.cast(dtype.f32) - x.cast(dtype.f32) + s.dwbias).cast(x.dtype)
         h = s.pwconv2(ops.elemwise.gelu(s.pwconv1(s.norm(h)), False))
         return residual_add(h, x)
 
     return module(s, forward)
 
-def vocos(c, rows = None):
+def vocos(c, dt = None):
     """Vocos of dimensions `c`: its reading takes a clip of mel frames
-    (`mel`, time along the clip, `[t, 1, 1, mels]`), as many as `rows`
-    states (the cap of the family it vocodes for; no most alone), and
+    (`mel`, time along the clip, `[t, 1, 1, mels]`) and
     writes each frame's `n_fft / 2 + 1` STFT bins, their `magnitude` and
-    `phase`."""
+    `phase`. It computes at `dt`, else at the program's own."""
     s = struct(
-        embed = conv3d(c.mels, c.dim, 7, dtype.bf16, bias = dtype.f32),
-        norm = layernorm(c.dim, dtype.bf16, eps = c.eps),
-        blocks = [convnext_block(c.dim, c.ffn, c.eps) for _ in range(c.layers)],
-        final_norm = layernorm(c.dim, dtype.bf16, eps = c.eps),
-        out = linear(c.dim, c.n_fft + 2, dtype.bf16, bias = dtype.bf16),
+        embed = conv3d(c.mels, c.dim, 7, dt, bias = dtype.f32),
+        norm = layernorm(c.dim, dt, eps = c.eps),
+        blocks = [convnext_block(c.dim, c.ffn, c.eps, dt) for _ in range(c.layers)],
+        final_norm = layernorm(c.dim, dt, eps = c.eps),
+        out = linear(c.dim, c.n_fft + 2, dt, bias = dt or True),
     )
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("mel", dtype.f32, "voxel", c.mels, rows = rows).cast(dtype.bf16)
+        x = arm.input("mel", "voxel", c.mels, dtype.f32).cast(s.embed.w.dtype)
         x = s.norm(s.embed(x, grid, conv([7, 1, 1], [1, 1, 1], [3, 0, 0]))[0])
         for blk in s.blocks:
             x = blk(x, grid)

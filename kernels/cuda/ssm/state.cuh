@@ -6,7 +6,6 @@
 namespace pie::ssm {
 
 using f32 = float;
-using state_bf16 = __nv_bfloat16;
 
 __device__ __forceinline__ float silu_f(float z) {
     return z / (1.f + __expf(-z));
@@ -35,47 +34,6 @@ struct Snaps {
 
 __device__ __forceinline__ Snaps snaps_of(const int* snap, int rl) {
     return snap == nullptr ? Snaps{0, 0} : Snaps{snap[rl], snap[rl + 1]};
-}
-
-template <typename StateT>
-__device__ __forceinline__ float state_load(const StateT* p) {
-    return static_cast<float>(*p);
-}
-
-template <>
-__device__ __forceinline__ float state_load<__nv_bfloat16>(
-    const __nv_bfloat16* p) {
-    return __bfloat162float(*p);
-}
-
-template <typename StateT>
-__device__ __forceinline__ void state_store(StateT* p, float v) {
-    *p = static_cast<StateT>(v);
-}
-
-template <>
-__device__ __forceinline__ void state_store<__nv_bfloat16>(
-    __nv_bfloat16* p, float v) {
-    *p = __float2bfloat16(v);
-}
-
-// What a value reads back as once it has been through the state's cell: the
-// unfolded step rounds where the folded one stores, so both answer alike.
-template <typename StateT>
-__device__ __forceinline__ float state_round(float v) {
-    StateT cell;
-    state_store(&cell, v);
-    return state_load(&cell);
-}
-
-template <bool KLast>
-__device__ __forceinline__ long long state_offset(
-    int k_idx, int v_idx, int K_d, int V_d) {
-    if constexpr (KLast) {
-        return (long long)v_idx * K_d + k_idx;
-    } else {
-        return (long long)k_idx * V_d + v_idx;
-    }
 }
 
 __device__ __forceinline__ float warp_sum(float x) {

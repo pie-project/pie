@@ -26,7 +26,10 @@ The checks, the ones the rest of the convention leans on:
     output alone then works on what an earlier fire left there;
   * the CUDA, ROCm and Metal manifests: an output a kernel reads before it
     writes it is written by another launch of its plan, or declared `inplace`
-    (Metal's launcher copies the input there where the two lie apart).
+    (Metal's launcher copies the input there where the two lie apart);
+  * the ROCm manifests: a launch that takes `LIVE_ROWS` takes `WINDOW` too. A
+    captured graph is replayed there with the arguments it was captured with,
+    so the rows of the fire at hand reach a kernel by its device window alone.
 
 A CUDA entry is a `__global__` function; the host names it in a symbol
 string (`"::pie::attn::kv_append<...>"`), sometimes with a placeholder
@@ -661,6 +664,20 @@ def unwritten_reads(tree):
     return sorted(set(found))
 
 
+def unwindowed_live_rows():
+    findings = []
+    for path in sorted((REPO / "kernels" / "rocm").rglob("*.poem")):
+        text = path.read_text()
+        for m in re.finditer(r"\blaunch\(", text):
+            launch = text[m.start() : balanced(text, m.end() - 1)]
+            if re.search(r"\bLIVE_ROWS\b", launch) and not re.search(r"\bWINDOW\b", launch):
+                line = text.count("\n", 0, m.start()) + 1
+                findings.append(
+                    f"{path.relative_to(REPO)}:{line}: a launch takes LIVE_ROWS and no WINDOW"
+                )
+    return findings
+
+
 def host_mirror():
     tree, src = (REPO / d for d in MIRROR)
     # Tier-1 `.poem` manifests launch `.cu` units directly via NVRTC with no
@@ -736,6 +753,7 @@ def main():
         findings += inplace_inputs(tree)
     for tree in ("cuda", "rocm", "metal"):
         findings += unwritten_reads(tree)
+    findings += unwindowed_live_rows()
     for f in findings:
         print(f)
     print(f"kernel-lint: {len(findings)} finding(s)", file=sys.stderr)

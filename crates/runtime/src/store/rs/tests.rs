@@ -111,6 +111,35 @@ fn a_checkpoint_is_cache_and_goes_when_idle() {
     assert_eq!(s.available().slots, before + 1);
 }
 
+/// The first group of a clip's frames a set runs stays with it, and with what
+/// is made of it: a fork, a checkpoint another set resumes, a saved set taken
+/// in again. The other group is refused there, and taken by a fresh set.
+#[test]
+fn a_set_keeps_the_group_of_frames_it_first_ran() {
+    let mut s = store();
+    let ws = s.create_working_set(geom());
+    // (a pass that never ran holds nothing yet)
+    assert_eq!(s.keep_frames(ws, 1), Ok(true));
+    assert_eq!(s.keep_frames(ws, 0), Ok(true));
+    write_state(&mut s, ws);
+    assert_eq!(s.keep_frames(ws, 0), Ok(true));
+    assert_eq!(s.keep_frames(ws, 1), Ok(false));
+
+    let fork = s.fork(ws).unwrap();
+    assert_eq!(s.keep_frames(fork, 1), Ok(false));
+    let key = [7; 32];
+    assert!(s.checkpoint(ws, key, None).unwrap());
+    let resumed = s.create_working_set(geom());
+    assert!(s.adopt_checkpoint(resumed, &key).unwrap());
+    assert_eq!(s.keep_frames(resumed, 1), Ok(false));
+    let saved = s.export(ws).unwrap();
+    let taken = s.import(geom(), saved);
+    assert_eq!(s.keep_frames(taken, 1), Ok(false));
+
+    s.forget_state(ws).unwrap();
+    assert_eq!(s.keep_frames(ws, 1), Ok(true));
+}
+
 fn store_with_state(s: &mut RsStore) -> RsWorkingSetId {
     let ws = s.create_working_set(geom());
     write_state(s, ws);

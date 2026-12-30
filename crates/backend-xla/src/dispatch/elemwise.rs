@@ -438,9 +438,6 @@ impl Run<'_> {
                 let v = l.f().convert(i, Elem::F32);
                 l.land(o_y, v)
             }),
-            Elemwise::BitUnpack { .. } => {
-                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
-            }
             Elemwise::Peer { x, at, y } => crate::lower::lower(self.ctx(), |l| {
                 use crate::lower::stablehlo::hlo::{Elem, GatherDims};
                 let x_v = l.read(self.tensor(*x))?.val;
@@ -690,12 +687,7 @@ impl Run<'_> {
                     *theta,
                     *interleaved,
                     *inverse,
-                    yarn.map(|y| elemwise::rope::Yarn {
-                        factor: y.factor,
-                        beta_fast: y.beta_fast,
-                        beta_slow: y.beta_slow,
-                        original_max_position: y.original_max_position,
-                    }),
+                    *yarn,
                 )? {
                     l.land(o_q, v)?;
                 }
@@ -711,14 +703,7 @@ impl Run<'_> {
                 k_out: _,
                 turn:
                     poem_ir::Turn::Yarn {
-                        yarn:
-                            poem_ir::Yarn {
-                                factor,
-                                beta_fast,
-                                beta_slow,
-                                original_max_position,
-                                ..
-                            },
+                        yarn,
                         attention_factor,
                         interleaved,
                         ..
@@ -737,11 +722,8 @@ impl Run<'_> {
                     positions_v,
                     *head_dim,
                     *theta,
-                    *factor,
-                    *beta_fast,
-                    *beta_slow,
+                    *yarn,
                     *attention_factor,
-                    *original_max_position,
                     *interleaved,
                 )?;
                 if let Some(v) = vs[0] {

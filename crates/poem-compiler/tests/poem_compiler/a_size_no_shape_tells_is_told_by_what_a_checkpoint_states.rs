@@ -1,14 +1,15 @@
 //! Two sizes of a family alike in every weight's shape are told apart by what
 //! a checkpoint states of itself, in its configuration or its GGUF's header;
 //! a checkpoint stating nothing that tells is refused, both named, and so is
-//! one of more layers than the size reads.
+//! one of more layers than the size reads. A size named is refused where the
+//! checkpoint's weights are another's.
 
 use std::path::Path;
 
 use poem::Arg;
 use poem::star::{Knobs, Program, Source};
 use poem_compiler::catalog::{Deployment, entries, models_dir};
-use poem_compiler::identify::identify_entry;
+use poem_compiler::identify::{args_told, identify_entry};
 use serde_json::{Map, Value, json};
 
 fn sized(program: &Program, size: &str) -> Program {
@@ -101,7 +102,7 @@ def model(size = "a", packed = False, layers = 2):
         y = s.embed(inputs.tokens())
         for layer in s.layers:
             y = layer(y)
-        output("logits", s.head(ops.gather.rows(y, inputs.readout_rows())))
+        output("logits", s.head(y.read()))
 
     def checkpoints(b, s):
         def read(b, s):
@@ -208,8 +209,228 @@ fn told_of(family: &str, path: &Path, args: poem::Args) -> Result<String, String
     let metadata = checkpoint::file::read::parse_metadata(path).unwrap();
     let files = Source::files([("tiny.poem", family)]).unwrap();
     let family = Program::open_with_args(&files, "tiny.poem", &args).unwrap();
-    let found = identify_entry([("tiny", family)], &source, &metadata, |_| false);
+    let held = |file: &str| path.join(file).is_file();
+    let found = identify_entry([("tiny", family)], &source, &metadata, held, |_| false);
     (found.map(|found| found.served.name)).map_err(|why| why.to_string())
+}
+
+/// A release that packs its weights is read packed, and as values by an
+/// import that quantizes them again.
+#[test]
+fn an_import_that_recodes_takes_the_plain_form() {
+    let packed = release(
+        tensors(2, "packed", false),
+        &[("config.json", json!({"rope_theta": 2e4}))],
+    );
+    let source = checkpoint::file::snapshot::open(packed.path()).unwrap();
+    let metadata = checkpoint::file::read::parse_metadata(packed.path()).unwrap();
+    let files = Source::files([("tiny.poem", FAMILY)]).unwrap();
+    let family = Program::open(&files, "tiny.poem").unwrap();
+    let of = |recodes| {
+        let told = args_told(
+            "tiny",
+            &family,
+            &source,
+            &metadata,
+            recodes,
+            |_| false,
+            |_| false,
+        );
+        told.unwrap_or_else(|why| panic!("{why}"))
+            .expect("it is no default size")
+    };
+    let b = poem::Args::new().with("size", Arg::Str("b".into()));
+    assert_eq!(of(true), b);
+    let kept = b.with("packed", Arg::Bool(true));
+    assert_eq!(of(false), kept);
+    let plain = family.with_args(&kept).unwrap().as_values().unwrap();
+    assert_eq!(plain.args().get("packed"), Some(&Arg::Bool(false)));
+}
+
+/// An importer that stops by a fault of its own says so, with its line: at a
+/// size named it is not told as another size's checkpoint, and with none named
+/// a size that leaves tensors unread is not taken in its place. One that finds
+/// the checkpoint another's, by a tensor it lacks or in its own words, is not
+/// at fault.
+#[test]
+fn an_importer_s_own_fault_is_no_other_checkpoint() {
+    let family = |stops: &str| {
+        format!(
+            r#"
+SIZES = {{"plain": 0, "guided": 1}}
+
+def model(size = "plain"):
+    def forward(s, inputs):
+        output("logits", s.head(s.embed(inputs.tokens()).read()))
+
+    def read(b, s):
+        if s.guide != None:
+            {stops}
+            b.read(s.guide, "guide.weight")
+        b.read(s.embed, "embed.weight")
+        b.read(s.head, "head.weight")
+
+    return program(
+        struct(embed = embed(64, 16), head = linear(16, 64), guide = linear(16, 16) if size == "guided" else None),
+        forward,
+        checkpoints = lambda b, s: [checkpoint("hf", recognizes = lambda ckpt: has("embed.weight"), extra = read)],
+        meta = {{"size": size}},
+    )
+"#
+        )
+    };
+    let told = |stops: &str, held: &[&str], size: Option<&str>| {
+        let mut all = tensors(0, "", false);
+        all.extend(held.iter().map(|name| ((*name).to_string(), [16, 16])));
+        let release = release(all, &[]);
+        let source = checkpoint::file::snapshot::open(release.path()).unwrap();
+        let metadata = checkpoint::file::read::parse_metadata(release.path()).unwrap();
+        let files = Source::files([("tiny.poem", family(stops))]).unwrap();
+        let sized = |args: poem::Args, size: &str| args.with("size", Arg::Str(size.into()));
+        let args = size.into_iter().fold(poem::Args::new(), sized);
+        let program = Program::open_with_args(&files, "tiny.poem", &args).unwrap();
+        let (none, never) = (|_: &str| false, |_: &Program| false);
+        let named = args_told("tiny", &program, &source, &metadata, false, none, never);
+        let found = identify_entry([("tiny", program)], &source, &metadata, none, never);
+        [
+            named.map(|args| format!("{args:?}")),
+            found.map(|found| found.served.name),
+        ]
+        .map(|told| told.map_err(|why| why.to_string()))
+    };
+    for size in [Some("guided"), None] {
+        let refused = told("b.lays_down", &["guide.weight"], size);
+        // (what is named is not asked for by name)
+        for (why, asked) in refused.into_iter().zip([size.is_none(), true]) {
+            let why = why.expect_err("its importer is broken");
+            for said in [
+                "`tiny(size=guided)`",
+                "a fault of its own",
+                "lays_down",
+                "tiny.poem:",
+            ] {
+                assert!(why.contains(said), "{size:?}: {said}: {why}");
+            }
+            assert!(!why.contains("name that size"), "{size:?}: {why}");
+            assert_eq!(why.contains("`--arch`"), asked, "{why}");
+        }
+    }
+    // (nothing left unread: the size that reads it all is the checkpoint's)
+    for stops in [
+        "b.lays_down",
+        "shape(\"guide.weight\")",
+        "fail(\"no guide\")",
+    ] {
+        let [_, found] = told(stops, &[], None);
+        assert_eq!(found, Ok("tiny".into()), "{stops}");
+    }
+    let [named, _] = told("fail(\"no guide\")", &[], Some("guided"));
+    assert!(named.unwrap_err().contains("it is `tiny(size=plain)`"));
+}
+
+/// Of two sizes that read a release's weights alike, the one whose import
+/// names files of its release is told by their lying beside them, though the
+/// weights alone were opened; where they do not, it is the other.
+#[test]
+fn a_size_is_told_by_the_files_its_release_keeps_beside_its_weights() {
+    let family = r#"
+def model(size = "plain"):
+    def forward(s, inputs):
+        output("logits", s.head(s.embed(inputs.tokens()).read()))
+
+    def read(b, s):
+        b.read(s.embed, "embed.weight")
+        b.read(s.head, "head.weight")
+
+    def checkpoints(b, s):
+        if size == "headed":
+            b.read_files(["model.safetensors", "sparse.pt"])
+        return [checkpoint("hf", recognizes = lambda ckpt: has("embed.weight"), extra = read)]
+
+    return program(
+        struct(embed = embed(64, 16), head = linear(16, 64)),
+        forward,
+        checkpoints = checkpoints,
+        meta = {"size": size},
+    )
+
+SIZES = {"plain": 0, "headed": 1}
+"#;
+    let release = release(tensors(0, "", false), &[]);
+    let told = || told_of(family, release.path(), poem::Args::new());
+    assert_eq!(told(), Ok("tiny".into()));
+    std::fs::write(release.path().join("sparse.pt"), "").unwrap();
+    assert_eq!(told(), Ok("tiny(size=headed)".into()));
+}
+
+/// A size named that reads the checkpoint but for weights another takes, or
+/// that lacks some it needs, is refused by both names; the size it is, and
+/// one no other reads more of, is not. Two of one shape are the user's to name.
+#[test]
+fn a_size_named_is_refused_where_the_weights_are_another_s() {
+    let family = r#"
+SIZES = {"plain": struct(guided = False), "guided": struct(guided = True), "twin": struct(guided = True)}
+
+def model(size = "plain"):
+    c = SIZES[size]
+
+    def forward(s, inputs):
+        output("logits", s.head(s.embed(inputs.tokens()).read()))
+
+    def read(b, s):
+        b.read(s.embed, "embed.weight")
+        b.read(s.head, "head.weight")
+        if s.guide != None:
+            b.read(s.guide, "guide.weight")
+
+    return program(
+        struct(embed = embed(64, 16), head = linear(16, 64), guide = linear(16, 16) if c.guided else None),
+        forward,
+        checkpoints = lambda b, s: [checkpoint("hf", recognizes = lambda ckpt: has("embed.weight"), extra = read)],
+        meta = {"size": size},
+    )
+"#;
+    let files = Source::files([("tiny.poem", family)]).unwrap();
+    let of = |more: &[&str], size: &str| {
+        let mut held = tensors(0, "", false);
+        held.extend(more.iter().map(|name| ((*name).to_string(), [16, 16])));
+        let release = release(held, &[]);
+        let source = checkpoint::file::snapshot::open(release.path()).unwrap();
+        let metadata = checkpoint::file::read::parse_metadata(release.path()).unwrap();
+        let args = poem::Args::new().with("size", Arg::Str(size.into()));
+        let named = Program::open_with_args(&files, "tiny.poem", &args).unwrap();
+        let told = args_told(
+            "tiny",
+            &named,
+            &source,
+            &metadata,
+            false,
+            |_| false,
+            |_| false,
+        );
+        told.map_err(|why| why.to_string())
+    };
+    let guide = ["guide.weight"];
+    let refused = |more: &[&str], size: &str, says: &[&str]| {
+        let why = of(more, size).expect_err("it is another size's");
+        for said in says {
+            assert!(why.contains(said), "{said}: {why}");
+        }
+    };
+    let others = "it is `tiny(size=guided)` or `tiny(size=twin)`";
+    let left = "holds 1 tensor(s) that size leaves out (`guide.weight`)";
+    refused(&guide, "plain", &["no `tiny(size=plain)`", left, others]);
+    let lacks = [
+        "no `tiny(size=guided)`",
+        "guide",
+        "it is `tiny(size=plain)`",
+    ];
+    refused(&[], "guided", &lacks);
+    for (more, size) in [(&guide[..], "guided"), (&guide, "twin"), (&[], "plain")] {
+        assert_eq!(of(more, size), Ok(None), "{size}");
+    }
+    // (what no size takes is warned of, as before)
+    assert_eq!(of(&["other.weight"], "plain"), Ok(None));
 }
 
 #[test]
@@ -238,6 +459,7 @@ fn a_checkpoint_is_the_size_and_form_it_states_and_refused_where_it_states_neith
     };
     let both = "`tiny(size=a)`, `tiny(size=b)`";
     refused(of(&[]), both);
+    refused(of(&[]), "`chat_template.jinja` is not in the folder");
     // Each size read from a file of its own is told by the one there is.
     for (a, b, is) in [
         ("model", "other", "tiny"),
@@ -285,6 +507,41 @@ fn a_checkpoint_is_the_size_and_form_it_states_and_refused_where_it_states_neith
         cut.is_ok(),
         "a miniature is cut to its first layers: {cut:?}"
     );
+}
+
+/// Releases of one configuration are told apart by the pixels their
+/// `preprocessor_config.json` has a message's pictures share.
+#[test]
+fn a_release_is_told_by_what_its_preprocessor_states() {
+    let family = FAMILY.replace(
+        "\"rope_theta\": c.theta,",
+        "\"preprocessor_config.multi_image_max_pixels\": 201326592 if size == \"a\" else 65536000,",
+    );
+    for (pixels, is) in [(201_326_592, "tiny"), (65_536_000, "tiny(size=b)")] {
+        let states =
+            json!({"multi_image_max_pixels": pixels, "size": {"longest_edge": 16_777_216}});
+        let beside = [
+            ("config.json", json!({"model_type": "tiny"})),
+            ("preprocessor_config.json", states),
+        ];
+        let dir = release(tensors(2, "weight", false), &beside);
+        let told = told_of(&family, dir.path(), poem::Args::new());
+        assert_eq!(told, Ok(is.to_string()));
+    }
+}
+
+/// A size names those its chat template alone tells it from: none its
+/// configuration does too.
+#[test]
+fn a_size_names_those_its_template_alone_tells_it_from() {
+    let others = |family: String| {
+        let files = Source::files([("tiny.poem", family)]).unwrap();
+        let program = Program::open(&files, "tiny.poem").unwrap();
+        poem_compiler::identify::told_from_by_template("tiny", &program)
+    };
+    let alike = FAMILY.replace("theta = 20000.0, eos = [1, 9]", "theta = 10000.0, eos = 1");
+    assert_eq!(others(alike), ["tiny(size=b)"]);
+    assert!(others(FAMILY.to_string()).is_empty());
 }
 
 /// A tune may state otherwise than the model it was made of. Named to be one
@@ -340,4 +597,62 @@ fn a_tune_named_to_be_a_size_is_read_as_it_unless_it_computes_otherwise() {
     let (refused, differs) = read(unnamed);
     assert!(refused.expect_err("no size is named").contains("`context`"));
     assert!(differs.is_empty(), "{differs:?}");
+}
+
+/// A draft head a release holds and an import leaves out is told by the word
+/// the family's `drafter` takes it by, at the size that has it.
+#[test]
+fn a_draft_head_left_out_is_told_by_its_argument() {
+    let family = r#"
+SIZES = {"plain": False, "drafts": True}
+
+def model(size = "plain", drafter = None):
+    if drafter != None and not (drafter == "mtp" and SIZES[size]):
+        fail("no such drafter")
+
+    def forward(s, inputs):
+        x = s.embed(inputs.tokens())
+        if s.mtp != None:
+            output("draft", s.mtp(x))
+        output("logits", s.head(x))
+
+    def checkpoints(b, s):
+        b.read(s.embed, "embed.weight")
+        b.read(s.head, "head.weight")
+        if drafter != None and not b.reads_weights:
+            b.reads_part("mtp", ["mtp.fc.weight"])
+        elif s.mtp != None:
+            b.read(s.mtp, "mtp.fc.weight")
+
+    return program(
+        struct(embed = embed(64, 16), head = linear(16, 64), mtp = linear(16, 16) if drafter else None),
+        forward,
+        checkpoints = checkpoints,
+        parts = {"mtp": "mtp"} if drafter else {},
+    )
+"#;
+    let left = |family: &str, names: &[&str], args: poem::Args| {
+        let mut held = tensors(0, "", false);
+        held.extend(names.iter().map(|name| ((*name).to_string(), [16, 16])));
+        let release = release(held, &[]);
+        let source = checkpoint::file::snapshot::open(release.path()).unwrap();
+        let files = Source::files([("tiny.poem", family)]).unwrap();
+        let program = Program::open_with_args(&files, "tiny.poem", &args).unwrap();
+        let named = args.get("size").is_some();
+        let served = Deployment::of_program(program, "tiny", &source, None, None, 1, 1);
+        let served = served.unwrap_or_else(|why| panic!("{}", why.0));
+        let contract = served.canonical_contract(&source).unwrap();
+        poem_compiler::identify::head_left(&served.program().program, &source, &contract, named)
+    };
+    let mtp = ["mtp.fc.weight"];
+    let none = poem::Args::new;
+    assert_eq!(left(family, &mtp, none()), Some(("mtp".into(), vec![])));
+    assert_eq!(left(family, &["other.weight"], none()), None);
+    let plain = none().with("size", Arg::Str("plain".into()));
+    assert_eq!(left(family, &mtp, plain), None);
+    let without = family.replace(
+        "def model(size = \"plain\", drafter = None):",
+        "def model(size = \"plain\"):\n    drafter = None",
+    );
+    assert_eq!(left(&without, &mtp, none()), None);
 }

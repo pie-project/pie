@@ -2,9 +2,9 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "told")
-load("../models/sd35.poem", "config")
+load("./lib/codec.poem", "shared_table")
 load("./lib/staged.poem", "via")
+load("./lib/stored.poem", "at_least_8_bits", "text_encoder")
 
 def checkpoints_of(c):
 
@@ -111,7 +111,7 @@ def checkpoints_of(c):
             reads.read(te.text_proj, p + "text_projection.weight")
 
     def read_t5(reads, te, p):
-        emb = p + ("shared.weight" if has(p + "shared.weight") else "encoder.embed_tokens.weight")
+        emb = shared_table(p)
         reads.read(te.embed, emb)
         reads.read(te.rel_bias, p + "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
         for l, w in enumerate(te.layers):
@@ -269,7 +269,6 @@ def checkpoints_of(c):
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: (
                 has("model.diffusion_model.joint_blocks.0.x_block.attn.qkv.weight")
                 or has("dit.model.diffusion_model.joint_blocks.0.x_block.attn.qkv.weight")
@@ -280,7 +279,6 @@ def checkpoints_of(c):
         ),
         checkpoint(
             "hf",
-            told = told,
             # Its table of positions: FLUX.1 and P-Image hold the same
             # block names.
             recognizes = lambda ckpt: any([has(p + "pos_embed.pos_embed") for p in ["dit.", "transformer.", ""]]),
@@ -297,10 +295,9 @@ def read_patch_out(reads, proj, stem, channels, patch):
     reads.read_expr(proj.w, src(stem + ".weight").gather(0, rows), names = stem + ".weight")
     reads.read_expr(proj.bias, src(stem + ".bias").gather(0, rows), names = stem + ".bias")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     # The two CLIPs', then T5's: the `text`, `text_2` and `text_3` readings'.
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"])
@@ -309,3 +306,15 @@ def checkpoints(b, s, m):
     if s.tokenizer_3 != None:
         b.read_tokenizer(s.tokenizer_3, ["tokenizer_3/tokenizer.json"])
     return checkpoints_of(c)
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "dit.blocks.*.*_mod.w": at_least_8_bits(target),
+        "te1.**": compute(target),
+        "te2.**": compute(target),
+        "te3.**": text_encoder(target),
+    }
+
+# The file that answers for it.
+serves = "latent.wasm"

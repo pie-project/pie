@@ -13,6 +13,7 @@
 // exp is m + log2 Σ 2^(s − m), the convention every lse plane here carries.
 
 #include "prim/device.hip"
+#include "include/window.h"
 #include "prim/mfma.hip"
 #include "attn/kv.hip"
 
@@ -23,12 +24,12 @@ namespace pie::attn {
 // q_b's per-head [nope | rope] rows split into the two planes, V elements a
 // thread (V divides both widths).
 template <class T, int V>
-__global__ void mla_split_q_b(const T* __restrict__ q_b, T* __restrict__ q_nope, T* __restrict__ q_pe,
-                              int total, int heads, int nope, int rope, const u32* __restrict__ win) {
+__device__ __forceinline__ void mla_split_q_b_rows(
+    Live live, const T* __restrict__ q_b, T* __restrict__ q_nope, T* __restrict__ q_pe, int total,
+    int heads, int nope, int rope) {
     struct alignas(sizeof(T) * V) P {
         T v[V];
     };
-    const Window window{win};
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int per = nope + rope;
@@ -36,11 +37,20 @@ __global__ void mla_split_q_b(const T* __restrict__ q_b, T* __restrict__ q_nope,
     const int d = static_cast<int>(e % per);
     const int h = static_cast<int>(e / per % heads);
     const long long n = e / (static_cast<long long>(heads) * per);
-    if (!window.live(n)) return;
-    const long long row = window.plane(n) * heads + h;
+    if (live.past<long long>(n)) return;
+    const long long row = static_cast<long long>(n) * heads + h;
     const P v = *reinterpret_cast<const P*>(q_b + row * per + d);
     if (d < nope) *reinterpret_cast<P*>(q_nope + row * nope + d) = v;
     else *reinterpret_cast<P*>(q_pe + row * rope + (d - nope)) = v;
+}
+
+template <class T, int V>
+__global__ void mla_split_q_b(
+        const T* __restrict__ q_b, T* __restrict__ q_nope, T* __restrict__ q_pe, int total,
+        int heads, int nope, int rope, FireWindow win) {
+    windowed<&mla_split_q_b_rows<T, V>>(
+        win, by_rows(q_b, 1ull * heads * (nope + rope)), by_rows(q_nope, 1ull * heads * nope),
+        by_rows(q_pe, 1ull * heads * rope), total, heads, nope, rope);
 }
 
 // The absorbs: y[t, h, :] = x[t, h, :] · W_h, every head's own K x N
@@ -55,18 +65,16 @@ __global__ void mla_split_q_b(const T* __restrict__ q_b, T* __restrict__ q_nope,
 typedef u32 WPiece __attribute__((ext_vector_type(4)));
 
 template <bool KN, int WT, int MS>
-__global__ __launch_bounds__(256) void mla_absorb(const bf16* __restrict__ x, const bf16* __restrict__ w,
-                                                  bf16* __restrict__ y, int tokens, int n, int k, int ldx, int ldy,
-                                                  long long wstride, const u32* __restrict__ win) {
+__device__ __forceinline__ void mla_absorb_rows(
+    Live live, const bf16* __restrict__ x, const bf16* __restrict__ w, bf16* __restrict__ y,
+    int tokens, int n, int k, int ldx, int ldy, long long wstride) {
     constexpr int NT = 64, KC = 64, PITCH = KC + 8, WL = NT * KC / 8 / 256, H2 = KC / 32;
     constexpr int WN = 4 / WT, NB = 4 / WN, TT = WT * 16 * MS;
     static_assert(WN * WT == 4, "four waves");
     __shared__ __align__(16) bf16 wl[2][NT * PITCH];
-    const Window window{win};
-    const int live = window.w == nullptr ? tokens : min(tokens, static_cast<int>(win[0]));
-    const long long first = window.plane(0);
+    const int lands = static_cast<int>(live.rows(tokens));
     const int h = blockIdx.y, n0 = blockIdx.x * NT, t0 = blockIdx.z * TT;
-    if (t0 >= live) return;
+    if (t0 >= lands) return;
     const int tid = threadIdx.x, l = lane(), r16 = l % 16, g = l / 16, wave = tid / kWave;
     const int wn = wave % WN, wt = wave / WN, tw = t0 + wt * 16 * MS;
     const bf16* wh = w + h * wstride;
@@ -103,7 +111,7 @@ __global__ __launch_bounds__(256) void mla_absorb(const bf16* __restrict__ x, co
     const bf16* xr[MS];
 #pragma unroll
     for (int ms = 0; ms < MS; ++ms)
-        xr[ms] = x + (first + min(tw + 16 * ms + r16, live - 1)) * ldx + static_cast<long long>(h) * k + 8 * g;
+        xr[ms] = x + static_cast<long long>(min(tw + 16 * ms + r16, lands - 1)) * ldx + static_cast<long long>(h) * k + 8 * g;
 
     mfma_cd acc[NB][MS];
 #pragma unroll
@@ -151,29 +159,35 @@ __global__ __launch_bounds__(256) void mla_absorb(const bf16* __restrict__ x, co
 #pragma unroll
     for (int ms = 0; ms < MS; ++ms) {
         const int t = tw + 16 * ms + r16;
-        if (t >= live) continue;
+        if (t >= lands) continue;
 #pragma unroll
         for (int nb = 0; nb < NB; ++nb) {
             const int c = n0 + 16 * (wn * NB + nb) + 4 * g;
             bf16 v[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) v[i] = from_f32<bf16>(acc[nb][ms][i]);
-            *reinterpret_cast<uint2*>(y + (first + t) * ldy + static_cast<long long>(h) * n + c) =
+            *reinterpret_cast<uint2*>(y + static_cast<long long>(t) * ldy + static_cast<long long>(h) * n + c) =
                 __builtin_bit_cast(uint2, v);
         }
     }
 }
 
+template <bool KN, int WT, int MS>
+__global__ __launch_bounds__(256) void mla_absorb(
+        const bf16* __restrict__ x, const bf16* __restrict__ w, bf16* __restrict__ y, int tokens,
+        int n, int k, int ldx, int ldy, long long wstride, FireWindow win) {
+    windowed<&mla_absorb_rows<KN, WT, MS>>(
+        win, by_rows(x, ldx), w, by_rows(y, ldy), tokens, n, k, ldx, ldy, wstride);
+}
+
 // kv_a's [latent | rope] row: the latent RMS-normed into kv_c, the rope
 // half copied into k_pe. One block per row.
 template <class T, int BLOCK>
-__global__ __launch_bounds__(BLOCK) void mla_latents(const T* __restrict__ kv_a, const T* __restrict__ weight,
-                                                     T* __restrict__ kv_c, T* __restrict__ k_pe, int kv_lora,
-                                                     int rope, int src_row_stride, float eps,
-                                                     const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long n = window.plane(blockIdx.x);
+__device__ __forceinline__ void mla_latents_rows(
+    Live live, const T* __restrict__ kv_a, const T* __restrict__ weight, T* __restrict__ kv_c,
+    T* __restrict__ k_pe, int kv_lora, int rope, int src_row_stride, float eps) {
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long n = blockIdx.x;
     const T* row = kv_a + n * src_row_stride;
     for (int d = threadIdx.x; d < rope; d += BLOCK) k_pe[n * rope + d] = row[kv_lora + d];
 
@@ -186,6 +200,15 @@ __global__ __launch_bounds__(BLOCK) void mla_latents(const T* __restrict__ kv_a,
     const float inv = rsqrtf(block_sum(local, smem) / static_cast<float>(kv_lora) + eps);
     for (int d = threadIdx.x; d < kv_lora; d += BLOCK)
         kv_c[n * kv_lora + d] = from_f32<T>(to_f32(row[d]) * inv * to_f32(weight[d]));
+}
+
+template <class T, int BLOCK>
+__global__ __launch_bounds__(BLOCK) void mla_latents(
+        const T* __restrict__ kv_a, const T* __restrict__ weight, T* __restrict__ kv_c,
+        T* __restrict__ k_pe, int kv_lora, int rope, int src_row_stride, float eps, FireWindow win) {
+    windowed<&mla_latents_rows<T, BLOCK>>(
+        win, by_rows(kv_a, src_row_stride), weight, by_rows(kv_c, kv_lora), by_rows(k_pe, rope),
+        kv_lora, rope, src_row_stride, eps);
 }
 
 // The request a ragged row `t` belongs to: the last r with indptr[r] <= t.
@@ -215,25 +238,60 @@ __device__ __forceinline__ void copy_row(const T* __restrict__ src, T* __restric
     }
 }
 
+// `y[t, h, o] = sum_i x[t, h, i] . W_h[i * in_step + o * out_step]`: a
+// head's query taken to the latent (`W_k`, its rows the inputs) or its value
+// out of it (`W_v`, its rows the outputs), over rows and weights of any
+// element, which no product here multiplies. Grid (rows, heads,
+// outputs / 256), a thread an output.
+template <class T, class W>
+__device__ __forceinline__ void mla_absorb_plain_rows(
+    Live live,
+    const T* __restrict__ x,
+    const W* __restrict__ w,
+    T* __restrict__ y,
+    int heads, int in, int out, int in_step, int out_step, long long w_stride)
+{
+    extern __shared__ float x_s[];
+    const int h = blockIdx.y;
+    if (live.past(blockIdx.x)) return;
+    const long long row = blockIdx.x;
+    const T* from = x + (row * heads + h) * in;
+    const W* wh = w + h * w_stride;
+    for (int i = threadIdx.x; i < in; i += blockDim.x) x_s[i] = to_f32(from[i]);
+    __syncthreads();
+    const int o = blockIdx.z * blockDim.x + threadIdx.x;
+    if (o >= out) return;
+    float acc = 0.f;
+    for (int i = 0; i < in; ++i) acc += x_s[i] * to_f32(wh[static_cast<long long>(i) * in_step + static_cast<long long>(o) * out_step]);
+    y[(row * heads + h) * out + o] = from_f32<T>(acc);
+}
+
+template <class T, class W>
+__global__ void mla_absorb_plain(
+    const T* __restrict__ x, const W* __restrict__ w, T* __restrict__ y, int heads, int in, int out,
+    int in_step, int out_step, long long w_stride, FireWindow win) {
+    windowed<&mla_absorb_plain_rows<T, W>>(
+        win, by_rows(x, 1ull * heads * in), w, by_rows(y, 1ull * heads * out), heads, in, out, in_step,
+        out_step, w_stride);
+}
+
 // The step's new latent (and rope) rows into their cache slots: row t of
 // request r lands at kv position (kv_len_r − new_r) + (t − qo_lo_r). One
 // block per row; `kpe` null appends the latent plane alone. FP8 lands both
 // as one fp8 row of `ckv_pages` (eight codes a thread). The planes' pages
 // lie `ckv_stride` and `kpe_stride` elements apart.
-template <bool FP8>
-__global__ void mla_kv_append(const bf16* __restrict__ ckv, const bf16* __restrict__ kpe,
-                              bf16* __restrict__ ckv_pages, bf16* __restrict__ kpe_pages,
-                              const i32* __restrict__ qo_indptr, const i32* __restrict__ page_indices,
-                              const i32* __restrict__ page_indptr, const i32* __restrict__ last_page_lens,
-                              const u8* __restrict__ row_valid, int requests, int page_size, int rank,
-                              int rope, long long ckv_stride, long long kpe_stride,
-                              const u32* __restrict__ win) {
-    const Window window{win};
+template <bool FP8, class T, class KV>
+__device__ __forceinline__ void mla_kv_append_rows(
+    Live live, const T* __restrict__ ckv, const T* __restrict__ kpe,
+    KV* __restrict__ ckv_pages, KV* __restrict__ kpe_pages, const i32* __restrict__ qo_indptr,
+    const i32* __restrict__ page_indices, const i32* __restrict__ page_indptr,
+    const i32* __restrict__ last_page_lens, const u8* __restrict__ row_valid, int requests,
+    int page_size, int rank, int rope, long long ckv_stride, long long kpe_stride) {
     const int t = blockIdx.x;
-    if (!window.live(t)) return;
-    requests = window.lanes(requests);
+    if (live.past<long long>(t)) return;
+    requests = live.lanes(requests);
     if (requests <= 0 || t >= qo_indptr[requests]) return;
-    const long long row = window.plane(t);
+    const long long row = t;
     if (row_valid != nullptr && row_valid[row] == 0) return;
     const int r = request_of(qo_indptr, requests, t);
     const int kv_len = paged_len(page_indptr, last_page_lens, r, page_size);
@@ -253,8 +311,30 @@ __global__ void mla_kv_append(const bf16* __restrict__ ckv, const bf16* __restri
         }
         return;
     }
-    copy_row(ckv + row * rank, ckv_pages + page * ckv_stride + off * rank, rank);
-    if (kpe != nullptr && rope > 0) copy_row(kpe + row * rope, kpe_pages + page * kpe_stride + off * rope, rope);
+    if constexpr (is_same<T, KV>::value && sizeof(T) == 2) {
+        copy_row(ckv + row * rank, ckv_pages + page * ckv_stride + off * rank, rank);
+        if (kpe != nullptr && rope > 0) copy_row(kpe + row * rope, kpe_pages + page * kpe_stride + off * rope, rope);
+    } else {
+        KV* ckv_at = ckv_pages + page * ckv_stride + off * rank;
+        for (int i = threadIdx.x; i < rank; i += blockDim.x) ckv_at[i] = from_f32<KV>(to_f32(ckv[row * rank + i]));
+        if (kpe == nullptr) return;
+        KV* kpe_at = kpe_pages + page * kpe_stride + off * rope;
+        for (int i = threadIdx.x; i < rope; i += blockDim.x) kpe_at[i] = from_f32<KV>(to_f32(kpe[row * rope + i]));
+    }
+}
+
+template <bool FP8, class T = bf16, class KV = bf16>
+__global__ void mla_kv_append(
+        const T* __restrict__ ckv, const T* __restrict__ kpe, KV* __restrict__ ckv_pages,
+        KV* __restrict__ kpe_pages, const i32* __restrict__ qo_indptr,
+        const i32* __restrict__ page_indices, const i32* __restrict__ page_indptr,
+        const i32* __restrict__ last_page_lens, const u8* __restrict__ row_valid, int requests,
+        int page_size, int rank, int rope, long long ckv_stride, long long kpe_stride,
+        FireWindow win) {
+    windowed<&mla_kv_append_rows<FP8, T, KV>>(
+        win, by_rows(ckv, rank), by_rows(kpe, rope), ckv_pages, kpe_pages, qo_indptr, page_indices,
+        page_indptr, last_page_lens, by_rows(row_valid, 1), requests, page_size, rank, rope,
+        ckv_stride, kpe_stride);
 }
 
 // ---------------------------------------------------------------- keys --
@@ -308,9 +388,9 @@ constexpr int kMaxPe = 4;    // rope ≤ 256
 // `out_lse(g, lse)` land row g's results. `smem` holds kWaves·ckv + 2·kWaves
 // floats. The key rows are `ckv` wide at `ckv_pages` (also the values) and
 // `kpe` wide at `kpe_pages`.
-template <class Out, class OutLse>
-__device__ void attend(const bf16* __restrict__ qn, const bf16* __restrict__ qp,
-                       const bf16* __restrict__ ckv_pages, const bf16* __restrict__ kpe_pages, int ckv,
+template <class T, class KV, class Out, class OutLse>
+__device__ void attend(const T* __restrict__ qn, const T* __restrict__ qp,
+                       const KV* __restrict__ ckv_pages, const KV* __restrict__ kpe_pages, int ckv,
                        int kpe, const LatentKeys& keys, float scale_log2, int G, float* smem, Out&& out,
                        OutLse&& out_lse) {
     const int wv = threadIdx.x / kWave, ln = lane();
@@ -332,8 +412,8 @@ __device__ void attend(const bf16* __restrict__ qn, const bf16* __restrict__ qp,
         const int p = keys.pos(n);
         if (!keys.visible(p)) continue;
         const int page = keys.page(p), row = keys.row(p);
-        const bf16* kr = ckv_pages + keys.ckv_at(page, row, ckv);
-        const bf16* pr = kpe_pages + keys.kpe_at(page, row, kpe);
+        const KV* kr = ckv_pages + keys.ckv_at(page, row, ckv);
+        const KV* pr = kpe_pages + keys.kpe_at(page, row, kpe);
         float kv[kMaxPer];
         float dot = 0.f;
 #pragma unroll
@@ -392,20 +472,20 @@ __device__ void attend(const bf16* __restrict__ qn, const bf16* __restrict__ qp,
 // skipped); without, every key up to its causal bound. A `band` past 0
 // keeps the last `band` positions through the row's own; `lse`, when not
 // null, takes each head's base-2 log-sum-exp.
-__global__ __launch_bounds__(kBlock) void mla_naive_paged_kernel(
-    const bf16* __restrict__ q_nope, const bf16* __restrict__ q_pe, const bf16* __restrict__ ckv_pages,
-    const bf16* __restrict__ kpe_pages, const i32* __restrict__ qo_indptr,
-    const i32* __restrict__ page_indices, const i32* __restrict__ page_indptr,
-    const i32* __restrict__ last_page_lens, bf16* __restrict__ o, float* __restrict__ lse,
-    const i32* __restrict__ selection, int top_k, int requests, int heads, int ckv, int kpe,
-    int page_size, long long ckv_stride, long long kpe_stride, float sm_scale, bool causal, int G, int band,
-    const u32* __restrict__ win) {
+template <class T, class KV>
+__device__ __forceinline__ void mla_naive_paged_kernel_rows(
+    Live live, const T* __restrict__ q_nope, const T* __restrict__ q_pe,
+    const KV* __restrict__ ckv_pages, const KV* __restrict__ kpe_pages,
+    const i32* __restrict__ qo_indptr, const i32* __restrict__ page_indices,
+    const i32* __restrict__ page_indptr, const i32* __restrict__ last_page_lens,
+    T* __restrict__ o, float* __restrict__ lse, const i32* __restrict__ selection, int top_k,
+    int requests, int heads, int ckv, int kpe, int page_size, long long ckv_stride,
+    long long kpe_stride, float sm_scale, bool causal, int G, int band) {
     extern __shared__ float naive_smem[];
-    const Window window{win};
     const int t = blockIdx.x;
-    if (!window.live(t)) return;
-    const long long t_row = window.plane(t);
-    requests = window.lanes(requests);
+    if (live.past<long long>(t)) return;
+    const long long t_row = t;
+    requests = live.lanes(requests);
     const int K = kWaves / G;
     const int h = blockIdx.y * G + (threadIdx.x / kWave) / K;
 
@@ -428,10 +508,26 @@ __global__ __launch_bounds__(kBlock) void mla_naive_paged_kernel(
     attend(
         q_nope + (t_row * heads + h) * ckv, q_pe + (t_row * heads + h) * kpe, ckv_pages, kpe_pages, ckv, kpe,
         keys, sm_scale * 1.4426950408889634f, G, naive_smem,
-        [&](int g, int d, float v) { o[(head0 + g) * ckv + d] = from_f32<bf16>(v); },
+        [&](int g, int d, float v) { o[(head0 + g) * ckv + d] = from_f32<T>(v); },
         [&](int g, float v) {
             if (lse != nullptr) lse[head0 + g] = v;
         });
+}
+
+template <class T, class KV>
+__global__ __launch_bounds__(kBlock) void mla_naive_paged_kernel(
+        const T* __restrict__ q_nope, const T* __restrict__ q_pe,
+        const KV* __restrict__ ckv_pages, const KV* __restrict__ kpe_pages,
+        const i32* __restrict__ qo_indptr, const i32* __restrict__ page_indices,
+        const i32* __restrict__ page_indptr, const i32* __restrict__ last_page_lens,
+        T* __restrict__ o, float* __restrict__ lse, const i32* __restrict__ selection, int top_k,
+        int requests, int heads, int ckv, int kpe, int page_size, long long ckv_stride,
+        long long kpe_stride, float sm_scale, bool causal, int G, int band, FireWindow win) {
+    windowed<&mla_naive_paged_kernel_rows<T, KV>>(
+        win, by_rows(q_nope, 1ull * heads * ckv), by_rows(q_pe, 1ull * heads * kpe), ckv_pages,
+        kpe_pages, qo_indptr, page_indices, page_indptr, last_page_lens,
+        by_rows(o, 1ull * heads * ckv), by_rows(lse, heads), by_rows(selection, top_k), top_k,
+        requests, heads, ckv, kpe, page_size, ckv_stride, kpe_stride, sm_scale, causal, G, band);
 }
 
 }  // namespace mla_naive
@@ -1093,14 +1189,12 @@ __global__ __launch_bounds__(kThreads) void latent_gather(const Gather p) {
 // The splits of row (t, h) folded into o (and lse). One wavefront a row,
 // eight columns a lane.
 template <int RK>
-__global__ __launch_bounds__(kWave) void latent_merge(const float* __restrict__ part_o,
-                                                      const float* __restrict__ part_lse, bf16* __restrict__ o,
-                                                      float* __restrict__ lse, int heads, int splits,
-                                                      const u32* __restrict__ win) {
-    const Window window{win};
+__device__ __forceinline__ void latent_merge_rows(
+    Live live, const float* __restrict__ part_o, const float* __restrict__ part_lse,
+    bf16* __restrict__ o, float* __restrict__ lse, int heads, int splits) {
     const int t = blockIdx.x;
-    if (!window.live(t)) return;
-    const long long row = window.plane(t) * heads + blockIdx.y;
+    if (live.past<long long>(t)) return;
+    const long long row = static_cast<long long>(t) * heads + blockIdx.y;
     const long long prow = (static_cast<long long>(t) * heads + blockIdx.y) * splits;
     for (int c0 = 0; c0 < RK; c0 += 8 * kWave) {
     const int col = c0 + 8 * lane();
@@ -1120,6 +1214,14 @@ __global__ __launch_bounds__(kWave) void latent_merge(const float* __restrict__ 
     *reinterpret_cast<Pack8<bf16>*>(o + row * RK + col) = out;
     if (lse != nullptr && col == 0) lse[row] = f.lse();
     }
+}
+
+template <int RK>
+__global__ __launch_bounds__(kWave) void latent_merge(
+        const float* __restrict__ part_o, const float* __restrict__ part_lse, bf16* __restrict__ o,
+        float* __restrict__ lse, int heads, int splits, FireWindow win) {
+    windowed<&latent_merge_rows<RK>>(
+        win, part_o, part_lse, by_rows(o, 1ull * heads * RK), by_rows(lse, heads), heads, splits);
 }
 
 }  // namespace mla

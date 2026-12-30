@@ -68,12 +68,8 @@ impl FramePolicy {
                 || self.is_joining()
                 || self.lanes.iter().any(|(lane_id, lane)| {
                     !prompting_in_flight.contains(lane_id)
-                        && lane.frames.front().is_some_and(|front| {
-                            front.is_complete()
-                                && front.fires.iter().any(|fire| {
-                                    fire.fire_id.is_some() && fire.tokens > fire.rows.max(1)
-                                })
-                        })
+                        && lane.frames.front().is_some_and(PendingFrame::is_complete)
+                        && lane.prompt_next()
                 }));
         loop {
             // Lanes that have not fired this boundary go ahead of those that
@@ -88,7 +84,9 @@ impl FramePolicy {
                     continue;
                 }
                 if mid_boundary && lane.fired_this_boundary {
-                    if !lane.prompting {
+                    // A pass of several rows takes its turn: ahead of the lanes
+                    // yet to fire, it would keep them out of a full frame.
+                    if !lane.prompting && !lane.rows_without_kv {
                         continuing.push(*lane_id);
                     }
                 } else {
@@ -125,15 +123,9 @@ impl FramePolicy {
             // beside a prompt: alone they would split the wave those lanes
             // rejoin.
             if self.prompts_only
-                && !order.iter().any(|lane| {
-                    self.lanes.get(lane).is_some_and(|state| {
-                        state.frames.front().is_some_and(|front| {
-                            front.fires.iter().any(|fire| {
-                                fire.fire_id.is_some() && fire.tokens > fire.rows.max(1)
-                            })
-                        })
-                    })
-                })
+                && !order
+                    .iter()
+                    .any(|lane| self.lanes.get(lane).is_some_and(LaneState::prompt_next))
             {
                 return None;
             }
@@ -203,9 +195,14 @@ impl FramePolicy {
                     dropped_empty = true;
                     continue;
                 }
+                let prompting = lane.prompt_next();
+                let rows_without_kv = front
+                    .fires
+                    .iter()
+                    .all(|fire| fire.kv_less && fire.tokens > fire.rows.max(1));
                 if spread
+                    && prompting
                     && let [fire] = live.as_mut_slice()
-                    && fire.tokens > fire.rows
                 {
                     fire.wave = (0..k).min_by_key(|&w| wave_tokens[w]).unwrap_or(0);
                 }
@@ -223,7 +220,6 @@ impl FramePolicy {
                     skipped.unfit += 1;
                     continue;
                 }
-                let prompting = live.iter().any(|fire| fire.tokens > fire.rows);
                 if prompting
                     && !mid_boundary
                     && !self.prompts_only
@@ -274,6 +270,7 @@ impl FramePolicy {
                 }
                 lane.served = true;
                 lane.prompting = prompting;
+                lane.rows_without_kv = rows_without_kv;
                 if prompting {
                     prompts.insert(*lane_id);
                 }
@@ -496,16 +493,17 @@ impl FramePolicy {
                 self.close_boundary();
             }
             if !self.lanes.values().any(|lane| !lane.frames.is_empty()) {
-                self.strict_watchdog_deadline = None;
                 return FramePlan::Park;
             }
             let mut missing_decoders = 0usize;
             let mut missing = 0;
+            // Lanes off a first pass of several rows without kv: prompts go
+            // past them as past any lane off a prompt.
+            let mut passed = 0usize;
             let mut blocking_lanes: Vec<(ProcessId, bool, bool)> = Vec::new();
             // The blocking lanes whose guests are computing: no fire of theirs
-            // in flight, no bind pending, no frame begun, and not parked in a
-            // named wait of their process. A frame holds for them only while
-            // the device has a frame in flight to cover their compute.
+            // in flight, no bind pending, and not parked. Their next frame is
+            // not begun, or not whole.
             let mut computing: Vec<ProcessId> = Vec::new();
             debug_assert!(
                 !self.boundary_open(),
@@ -531,7 +529,11 @@ impl FramePolicy {
                 if !blocking {
                     continue;
                 }
-                if !owes && lane.frames.is_empty() && !lane.parked {
+                if lane.rows_without_kv {
+                    passed += usize::from(lane.prompting);
+                    continue;
+                }
+                if !owes && !lane.parked {
                     computing.push(*lane_id);
                 }
                 missing += 1;
@@ -540,27 +542,37 @@ impl FramePolicy {
                     blocking_lanes.push((lane.owner.unwrap_or(*lane_id), lane.prompting, owes));
                 }
             }
-            // Holding for computing lanes would leave the device idle: nothing
-            // in flight, and every other member has submitted since the last
-            // retire. The frame seals past them; each rejoins with its next
-            // submit, as a parked lane does. An event, not a clock: a guest
-            // that computes past the frame in flight fires in the next one,
-            // and one that never submits holds no other lane.
-            // Per lane: a computing lane is held while a frame is in flight,
-            // or until every other member has submitted since the last
-            // retire. Only a lane computing alone, every other member in,
-            // is sealed past.
-            if !executing && missing == 1 && computing.len() == 1 && self.have_seal_candidate() {
+            // Nothing executes and only computing guests are missing. After a
+            // landing they submit one by one, each in its turnaround, and one
+            // frame takes them all, so the frame is held; but for each only
+            // `quiet_after` the later of that landing and its lane's
+            // `expected_since`, which no other lane's submit extends. A guest
+            // quiet for longer (it waits on something no one told, or
+            // computes for long) holds no other lane: the frame goes without
+            // it, with what it had begun, and it rejoins with its next submit.
+            // One late over its last submit too is not held for (`slow`).
+            if !executing && missing > 0 && missing == computing.len() && self.have_seal_candidate()
+            {
+                let (bound, landed) = (self.quiet_after(), self.last_retire_at);
+                computing.retain(|lane_id| {
+                    let lane = &self.lanes[lane_id];
+                    let since =
+                        landed.map_or(lane.expected_since, |at| at.max(lane.expected_since));
+                    lane.slow || now.saturating_duration_since(since) >= bound
+                });
                 for lane_id in &computing {
                     if let Some(lane) = self.lanes.get_mut(lane_id) {
-                        trace_unawait("computing", *lane_id, lane.owner);
+                        trace_unawait("quiet", *lane_id, lane.owner);
                         lane.awaited = false;
                         lane.parked = true;
                         lane.own_submit = false;
                         self.sealed_past.insert(*lane_id);
                     }
+                    self.truncate_incomplete(*lane_id);
                 }
-                continue;
+                if !computing.is_empty() {
+                    continue;
+                }
             }
             tracing::debug!(
                 "gate missing={missing} executing={executing} candidate={} in_flight={} awaited={} lanes={}",
@@ -569,7 +581,7 @@ impl FramePolicy {
                 self.lanes.values().filter(|lane| lane.awaited).count(),
                 self.lanes.len(),
             );
-            if missing > 0
+            if missing + passed > 0
                 && missing_decoders == 0
                 && !self.has_pending_binds()
                 && !self.is_joining()
@@ -617,18 +629,10 @@ impl FramePolicy {
                     self.quiesce_mark = None;
                     return FramePlan::Park;
                 }
-                let deadline = self
-                    .strict_watchdog_deadline
-                    .get_or_insert(now + Duration::from_micros(STRICT_WATCHDOG_US));
-                if now >= *deadline {
-                    *deadline = now + Duration::from_micros(STRICT_WATCHDOG_US);
-                }
-                let hold = deadline
-                    .saturating_duration_since(now)
-                    .min(Duration::from_micros(GATHER_POLL_US));
-                return FramePlan::Hold(hold);
+                // Planned again by the clock: with nothing executing, no
+                // landing wakes a frame whose guests went quiet.
+                return FramePlan::Hold(Duration::from_micros(GATHER_POLL_US));
             }
-            self.strict_watchdog_deadline = None;
             self.quiesce_mark = None;
             if !executing && self.is_joining() && self.have_seal_candidate() {
                 let until = *self

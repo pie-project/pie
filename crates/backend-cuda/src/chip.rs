@@ -84,11 +84,6 @@ pub struct PrefillLanes(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(id = "engine.fire_lanes", constant(range(0..=65536)), default = 256, tune = engine)]
 pub struct FireLanes(pub u32);
-/// Whether a plane declared `host` (read only by row gathers) lives in pinned,
-/// device-mapped host memory, leaving device bytes to KV pages and state slots.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "engine.host_planes", flag, default = false, tune = engine)]
-pub struct HostPlanes;
 
 /// Rows from which the default bucket lattice takes
 /// `engine.prefill_lattice_steps` buckets a doubling whatever
@@ -128,7 +123,6 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
         .add::<WalkFireRows>()
         .add::<FireRows>()
         .add::<PrefillLanes>()
-        .add::<HostPlanes>()
         .add::<PrefillLatticeFrom>()
         .add::<PrefillLatticeSteps>()
         .add::<FireLanes>();
@@ -201,19 +195,19 @@ shelved!(
         "sm120/nvidia-rtx-pro-6000-blackwell-server-edition.toml",
         "sm121.toml",
         "sm121/nvidia-rtx-spark-n1x-6144-core-blackwell-rtx-gpu.toml",
-        // Committed measured profiles (`pie tune export --engine cuda`).
+        // Committed measured profiles (`pie-tune export --engine cuda`).
         "nvidia-l40s.measured.toml",
     ],
     rocm: [
         "gfx94.toml",
         "gfx94/amd-instinct-mi300x.toml",
-        // Committed measured profiles (`pie tune export --engine cuda`).
+        // Committed measured profiles (`pie-tune export --engine cuda`).
         "amd-instinct-mi300x-vf.measured.toml",
     ],
 );
 
 /// The host covers committed for this backend's devices
-/// (`profiles/<device>.covers.json`, `pie tune export --engine cuda`), each
+/// (`profiles/<device>.covers.json`, `pie-tune export --engine cuda`), each
 /// listed here: the runtime takes a cover whose key matches where the
 /// home's own cache holds none (`engine::Engine::committed_covers`).
 pub const COVERS: &[&str] = &[];
@@ -242,7 +236,6 @@ pub struct Engine {
     pub walk_fire_rows: u32,
     pub fire_rows: u32,
     pub prefill_lanes: u32,
-    pub host_planes: bool,
     pub prefill_lattice_from: u32,
     pub prefill_lattice_steps: u32,
     pub fire_lanes: u32,
@@ -260,7 +253,6 @@ impl Engine {
             walk_fire_rows: profile.get::<WalkFireRows>().0,
             fire_rows: profile.get::<FireRows>().0,
             prefill_lanes: profile.get::<PrefillLanes>().0,
-            host_planes: profile.on::<HostPlanes>(&Anywhere),
             prefill_lattice_from: profile.get::<PrefillLatticeFrom>().0,
             prefill_lattice_steps: profile.get::<PrefillLatticeSteps>().0,
             fire_lanes: profile.get::<FireLanes>().0,
@@ -279,7 +271,7 @@ impl Engine {
 }
 
 /// The name and facts of GPU `ordinal`, read without opening a context:
-/// for `pie profile` and doctor. `None` without a CUDA runtime or device.
+/// for `pie-tune profile` and doctor. `None` without a CUDA runtime or device.
 #[must_use]
 pub fn probe(ordinal: i32) -> Option<(String, Facts)> {
     #[cfg(feature = "rocm")]
@@ -351,8 +343,8 @@ pub fn profile(overrides: &str) -> Profile {
 
 /// Resolve the profile one load runs under: its compute capability's
 /// family file, the file for this GPU, then the user's, each as it states
-/// itself (no stored measurement checked against a build): what `pie tune`
-/// and `pie profile` read.
+/// itself (no stored measurement checked against a build): what `pie-tune`
+/// and `pie-tune profile` read.
 #[must_use]
 pub fn resolve(device: &str, facts: &Facts, profiles: Option<&Path>) -> (Profile, Report) {
     SHELF.resolve(registry(), device, facts, profiles)

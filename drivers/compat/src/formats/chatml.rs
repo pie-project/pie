@@ -47,6 +47,9 @@ pub enum ToolSyntax {
     /// `"coder"`: Qwen3-Coder's own, each tool as nested XML behind the
     /// system message.
     Coder,
+    /// `"coder_json"`: Qwen3-Coder-Next's, the same but that every value of no
+    /// text is written as JSON and a result's turn ends with it, no line after.
+    CoderJson,
     /// `"hermes_xml"`: each tool as JSON where Hermes puts them, its calls in
     /// Qwen3-Coder's XML. The template that has it (Nanbeige 4.3's) also runs
     /// its own system text into the tools with no line between, trims an
@@ -64,11 +67,12 @@ impl ToolSyntax {
             Some("json") => Ok(Self::Json),
             Some("xml") => Ok(Self::Xml),
             Some("coder") => Ok(Self::Coder),
+            Some("coder_json") => Ok(Self::CoderJson),
             Some("hermes_xml") => Ok(Self::HermesXml),
             Some("none") => Ok(Self::None),
             _ => Err(format!(
-                "`args.tools` is \"json\", \"xml\", \"coder\", \"hermes_xml\" or \
-                 \"none\", not {value}"
+                "`args.tools` is \"json\", \"xml\", \"coder\", \"coder_json\", \
+                 \"hermes_xml\" or \"none\", not {value}"
             )),
         }
     }
@@ -141,7 +145,6 @@ const FORMATS: &[Named] = &[
     }),
     ("qwen25_vl", || Variant {
         tools: ToolSyntax::None,
-        vision: Some(Vision::qwen25()),
         default_system: Some("You are a helpful assistant.".into()),
         ..qwen3_instruct()
     }),
@@ -171,26 +174,25 @@ const FORMATS: &[Named] = &[
         default_tools_system: Some(QWEN_CODER.into()),
         ..qwen3_instruct()
     }),
+    ("qwen3_coder_next", || Variant {
+        tools: ToolSyntax::CoderJson,
+        default_tools_system: Some(QWEN_CODER.into()),
+        ..qwen3_instruct()
+    }),
     ("qwen3_vl", || Variant {
         later_systems: false,
-        vision: Some(Vision::qwen()),
         ..qwen3_instruct()
     }),
     ("qwen3_vl_thinking", || Variant {
         think_cue: true,
         always_thinks: true,
         trims: false,
-        vision: Some(Vision::qwen()),
         ..qwen3()
     }),
     // Qwen 3.6's too.
-    ("qwen35", || Variant {
-        vision: Some(Vision::qwen()),
-        ..qwen35()
-    }),
+    ("qwen35", qwen35),
     ("qwen35_small", || Variant {
         think_default: false,
-        vision: Some(Vision::qwen()),
         ..qwen35()
     }),
     // Qwen3.8's 27B and Flash, and the Bonsai over Qwen 3.6's 27B.
@@ -276,6 +278,7 @@ impl Variant {
         args.flag("reasoning_effort", &mut variant.reasoning_effort)?;
         args.flag("trims", &mut variant.trims)?;
         args.flag("later_systems", &mut variant.later_systems)?;
+        variant.vision = args.vision()?;
         if let Some(text) = args.text("default_system")? {
             variant.default_system = Some(text);
         }
@@ -588,7 +591,11 @@ impl Template {
             reasoning => (reasoning, msg.trim_start_matches('\n')),
         };
         // Qwen3-Coder's trims the text ahead of a call, whatever it keeps of others.
-        let answer = if self.variant.tools == ToolSyntax::Coder && !calls.is_empty() {
+        let coder = matches!(
+            self.variant.tools,
+            ToolSyntax::Coder | ToolSyntax::CoderJson
+        );
+        let answer = if coder && !calls.is_empty() {
             answer.trim()
         } else {
             answer
@@ -658,7 +665,9 @@ impl Template {
     fn describe(&self, p: &mut Pieces, tools: &[String]) {
         let syntax = self.variant.tools;
         let (head, tail) = match syntax {
-            ToolSyntax::Xml | ToolSyntax::Coder => (XML_TOOLS_HEAD, XML_TOOLS_TAIL),
+            ToolSyntax::Xml | ToolSyntax::Coder | ToolSyntax::CoderJson => {
+                (XML_TOOLS_HEAD, XML_TOOLS_TAIL)
+            }
             // With none, nothing to write gets here: the request is refused.
             ToolSyntax::Json | ToolSyntax::None => (HERMES_TOOLS_HEAD, HERMES_TOOLS_TAIL),
             ToolSyntax::HermesXml => (HERMES_TOOLS_HEAD, HERMES_XML_TOOLS_TAIL),
@@ -667,7 +676,10 @@ impl Template {
         for tool in tools {
             p.control("\n");
             match serde_json::from_str(tool) {
-                Ok(tool) if syntax == ToolSyntax::Coder => p.data(&coder_tool(&tool)),
+                Ok(tool) if syntax == ToolSyntax::Coder => p.data(&coder_tool(&tool, coder_value)),
+                Ok(tool) if syntax == ToolSyntax::CoderJson => {
+                    p.data(&coder_tool(&tool, coder_json))
+                }
                 _ => p.data(&retojson(tool)),
             };
         }
@@ -686,14 +698,16 @@ impl Template {
             }
             ToolSyntax::Xml | ToolSyntax::HermesXml => xml_call(p, name, arguments, tojson),
             ToolSyntax::Coder => xml_call(p, name, arguments, coder_value),
+            ToolSyntax::CoderJson => xml_call(p, name, arguments, coder_json),
         }
         p.control("\n</tool_call>");
     }
 }
 
 /// One tool as Qwen3-Coder's template describes it: each parameter's name,
-/// type and description, then its other keys and the tool's as they come.
-fn coder_tool(tool: &Value) -> String {
+/// type and description, then its other keys and the tool's as they come, each
+/// value as `written` writes it.
+pub(crate) fn coder_tool(tool: &Value, written: fn(&Value) -> String) -> String {
     let tool = tool.get("function").unwrap_or(tool);
     let shown = |value: Option<&Value>| value.map_or_else(String::new, python_str);
     let described = |text: &mut String, of: &Value| {
@@ -705,10 +719,10 @@ fn coder_tool(tool: &Value) -> String {
             ));
         }
     };
-    let others = |text: &mut String, of: &Value, written: &[&str]| {
+    let others = |text: &mut String, of: &Value, handled: &[&str]| {
         for (key, value) in of.as_object().into_iter().flatten() {
-            if !written.contains(&key.as_str()) {
-                text.push_str(&format!("\n<{key}>{}</{key}>", coder_value(value)));
+            if !handled.contains(&key.as_str()) {
+                text.push_str(&format!("\n<{key}>{}</{key}>", written(value)));
             }
         }
     };
@@ -739,10 +753,19 @@ fn coder_tool(tool: &Value) -> String {
 
 /// A value as Qwen3-Coder's template writes one: a table or a list by
 /// `tojson`, anything else by `string`.
-fn coder_value(value: &Value) -> String {
+pub(crate) fn coder_value(value: &Value) -> String {
     match value {
         Value::Array(_) | Value::Object(_) => tojson(value),
         other => python_str(other),
+    }
+}
+
+/// A value as Qwen3-Coder-Next's template writes one: text as it is, anything
+/// else by `tojson`.
+fn coder_json(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => tojson(other),
     }
 }
 
@@ -1009,12 +1032,8 @@ mod tests {
     #[test]
     fn a_variant_is_read_from_the_model_and_args_and_refused_by_name() {
         use serde_json::json;
-        let pictured = Variant {
-            vision: Some(Vision::qwen()),
-            ..qwen35()
-        };
         let model = |format: &str| json!({ "format": format });
-        assert_eq!(Variant::stated(&model("qwen35"), &json!({})), Ok(pictured));
+        assert_eq!(Variant::stated(&model("qwen35"), &json!({})), Ok(qwen35()));
         let over = json!({"reasoning_effort": false, "trims": true});
         assert_eq!(
             Variant::stated(&model("qwen38"), &over),
@@ -1126,21 +1145,47 @@ mod tests {
     /// What Qwen3-Coder's own template renders of the test's tool.
     const CODER_TOOL: &str = "<function>\n<name>f</name>\n<description>Does f.</description>\n<parameters>\n<parameter>\n<name>a</name>\n<type>['string', 'null']</type>\n<description>An a.</description>\n<enum>[\"x\", \"y\"]</enum>\n</parameter>\n<parameter>\n<name>b</name>\n<type>integer</type>\n<default>None</default>\n<minimum>1</minimum>\n</parameter>\n<additionalProperties>False</additionalProperties>\n<required>[\"a\"]</required>\n</parameters>\n<strict>True</strict>\n</function>";
 
-    /// Held to its own template's rendering, the call too.
-    #[test]
-    fn a_tool_is_described_as_qwen3_coders_template_describes_it() {
-        let tool = serde_json::json!({"type": "function", "function": {
+    fn coder_test_tool() -> Value {
+        serde_json::json!({"type": "function", "function": {
             "name": "f", "description": " Does f. ", "strict": true,
             "parameters": {"type": "object", "additionalProperties": false, "properties": {
                 "a": {"type": ["string", "null"], "description": "An a.\n", "enum": ["x", "y"]},
                 "b": {"type": "integer", "default": null, "minimum": 1}
             }, "required": ["a"]}
-        }});
-        assert_eq!(coder_tool(&tool), CODER_TOOL);
+        }})
+    }
+
+    /// Held to its own template's rendering, the call too.
+    #[test]
+    fn a_tool_is_described_as_qwen3_coders_template_describes_it() {
+        let tool = coder_test_tool();
+        assert_eq!(coder_tool(&tool, coder_value), CODER_TOOL);
         assert_eq!(
             text(|p| xml_call(p, "f", r#"{"a":true,"b":null,"c":{"d":true}}"#, coder_value)),
             "<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nNone\n</parameter>\n<parameter=c>\n{\"d\": true}\n</parameter>\n</function>"
         );
+    }
+
+    /// What Qwen3-Coder-Next's own template renders of a tool, two calls and
+    /// their results.
+    const CODER_NEXT: &str = "<|im_start|>system\nYou are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n<function>\n<name>f</name>\n<description>Does f.</description>\n<parameters>\n<parameter>\n<name>a</name>\n<type>['string', 'null']</type>\n<description>An a.</description>\n<enum>[\"x\", \"y\"]</enum>\n</parameter>\n<parameter>\n<name>b</name>\n<type>integer</type>\n<default>null</default>\n<minimum>1</minimum>\n</parameter>\n<additionalProperties>false</additionalProperties>\n<required>[\"a\"]</required>\n</parameters>\n<strict>true</strict>\n</function>\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>assistant\nSo.\n\n<tool_call>\n<function=f>\n<parameter=a>\ntrue\n</parameter>\n<parameter=b>\nnull\n</parameter>\n<parameter=c>\n{\"d\": true}\n</parameter>\n<parameter=e>\nx\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n one \n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n<|im_start|>assistant\n";
+
+    #[test]
+    fn a_tool_its_calls_and_results_are_written_as_qwen3_coder_nexts_template_writes_them() {
+        let model = serde_json::json!({"format": "qwen3_coder_next"});
+        let variant = Variant::stated(&model, &Value::Null).unwrap();
+        let t = Template::new(encode, find(&QWEN25).unwrap(), variant).unwrap();
+        let calls = [
+            ("f", r#"{"a":true,"b":null,"c":{"d":true},"e":"x"}"#),
+            ("f", "{}"),
+        ];
+        let written = text(|p| {
+            t.open(p, None, &[coder_test_tool().to_string()], None);
+            t.assistant(p, &assistant(" So. ", &calls), true, None);
+            t.answers(p, &[" one ", "two"]);
+            t.cue(p, false);
+        });
+        assert_eq!(written, CODER_NEXT);
     }
 
     #[test]

@@ -1397,7 +1397,7 @@ impl Plane {
             layout,
             ring,
         )
-        .map_err(|why| format!("its device half did not build: {why}"))
+        .map_err(|why| backend_gpu::guest::ring::unbuilt(&why))
     }
 
     #[must_use]

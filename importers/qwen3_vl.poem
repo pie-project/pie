@@ -5,9 +5,8 @@
 # convolution channels last). Each weight is read under its canonical name, the
 # path of its field in the model's state.
 
-load("../models/qwen3_vl.poem", "config")
 load("./lib/chat.poem", "UNTHINKING", "templated")
-load("./lib/codec.poem", "flattened", "kept", "land", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "told")
+load("./lib/codec.poem", "flattened", "kept", "land", "read_bank", "read_expr", "read_from", "read_fused", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
 def pick(m, f):
@@ -132,36 +131,32 @@ def read_moe(b, c, f, n):
     in, out]`."""
     read_weight(b, f.router, n("mlp.gate.weight"))
     count = f.gate.shape[0]
-    probing = not b.reads_weights
     gu = n("mlp.experts.gate_up_proj")
     dn = n("mlp.experts.down_proj")
-    split = probing or has(n("mlp.experts.0.gate_proj.weight")) or (kept(f.gate) and not has(gu))
-    if not probing and not split and stored(gu) == raw(dtype.e4m3):
-        transposed_fp8(b, c, f, gu, dn, count)
-        return
-    if split:
-        e = lambda i, s: n("mlp.experts.{}.{}.weight".format(i, s))
+    e = lambda i, s: n("mlp.experts.{}.{}.weight".format(i, s))
+    if has(e(0, "gate_proj")) or not has(gu):
         read_bank(b, f.gate, [[e(i, "gate_proj")] for i in range(count)])
         read_bank(b, f.up, [[e(i, "up_proj")] for i in range(count)])
         read_bank(b, f.down, [[e(i, "down_proj")] for i in range(count)])
-    if probing or not split:
-        if probing or shape(gu)[1] == 2 * c.inter:
-            read_fused(b, [f.gate, f.up], gu, axis = 1)
-            read_tensor(b, f.down, dn)
-        if probing or shape(gu)[1] != 2 * c.inter:
-            def permuted(name, at, width, rows, cols):
-                enc = stored(name)
-                parts = []
-                for e in range(count):
-                    p = src(name).slice(0, e, 1)
-                    if width != None:
-                        p = p.slice(2, at, width)
-                    parts.append(p.permute([1, rows, cols], [0, 2, 1], enc))
-                return concat(0, parts)
+    elif stored(gu) == raw(dtype.e4m3):
+        read_from(b, [(f.gate, gu), (f.up, gu), (f.down, dn)], lambda: transposed_fp8(b, c, f, gu, dn, count))
+    elif shape(gu)[1] == 2 * c.inter:
+        read_fused(b, [f.gate, f.up], gu, axis = 1)
+        read_tensor(b, f.down, dn)
+    else:
+        def permuted(name, at, width, rows, cols):
+            enc = stored(name)
+            parts = []
+            for e in range(count):
+                p = src(name).slice(0, e, 1)
+                if width != None:
+                    p = p.slice(2, at, width)
+                parts.append(p.permute([1, rows, cols], [0, 2, 1], enc))
+            return concat(0, parts)
 
-            read_expr(b, f.gate, gu, lambda: permuted(gu, 0, c.inter, c.hidden, c.inter))
-            read_expr(b, f.up, gu, lambda: permuted(gu, c.inter, c.inter, c.hidden, c.inter))
-            read_expr(b, f.down, dn, lambda: permuted(dn, 0, None, c.inter, c.hidden))
+        read_expr(b, f.gate, gu, lambda: permuted(gu, 0, c.inter, c.hidden, c.inter))
+        read_expr(b, f.up, gu, lambda: permuted(gu, c.inter, c.inter, c.hidden, c.inter))
+        read_expr(b, f.down, dn, lambda: permuted(dn, 0, None, c.inter, c.hidden))
 
 def read_safetensors(b, s, c, lm, head, visual, channels_last):
     read_weight(b, s.embed, lm + "embed_tokens.weight")
@@ -172,37 +167,30 @@ def read_safetensors(b, s, c, lm, head, visual, channels_last):
         n = lambda leaf: "{}layers.{}.{}".format(lm, l, leaf)
         b.read(w.attn_norm.w, n("input_layernorm.weight"))
         b.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
-        read_weight(b, w.attn.q_proj, n("self_attn.q_proj.weight"), quantized = "read")
-        read_weight(b, w.attn.k_proj, n("self_attn.k_proj.weight"), quantized = "read")
-        read_weight(b, w.attn.v_proj, n("self_attn.v_proj.weight"), quantized = "read")
-        read_weight(b, w.attn.o_proj, n("self_attn.o_proj.weight"), quantized = "read")
+        read_weight(b, w.attn.q_proj, n("self_attn.q_proj.weight"))
+        read_weight(b, w.attn.k_proj, n("self_attn.k_proj.weight"))
+        read_weight(b, w.attn.v_proj, n("self_attn.v_proj.weight"))
+        read_weight(b, w.attn.o_proj, n("self_attn.o_proj.weight"))
         b.read(w.attn.q_norm.w, n("self_attn.q_norm.weight"))
         b.read(w.attn.k_norm.w, n("self_attn.k_norm.weight"))
         if c.routed:
             read_moe(b, c, w.mlp, n)
         else:
-            read_weight(b, w.mlp.gate, n("mlp.gate_proj.weight"), quantized = "read")
-            read_weight(b, w.mlp.up, n("mlp.up_proj.weight"), quantized = "read")
-            read_weight(b, w.mlp.down, n("mlp.down_proj.weight"), quantized = "read")
+            read_weight(b, w.mlp.gate, n("mlp.gate_proj.weight"))
+            read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
+            read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
     read_tower(b, s.tower, visual, channels_last)
 
 def read_mlx(b, s, c):
-    # A quantized release lands as the deployment that keeps its codes, not
-    # widened into a bf16 one.
-    q = "language_model.model.layers.0.self_attn.q_proj"
-    if b.reads_weights and has(q + ".scales") and s.layers[0].attn.q_proj.dtype == dtype.bf16:
-        fail("`{}` is stored quantized; this deployment would widen it to bf16".format(q + ".weight"))
     read_safetensors(b, s, c, "language_model.model.", "language_model.lm_head.weight", "vision_tower.", True)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("model.language_model.layers.0.self_attn.q_norm.weight") and has("model.visual.patch_embed.proj.weight"),
             states = dict(computes(c.theta, c.eps), **templated(c, {"qwen3_vl": UNTHINKING, "qwen3_vl_thinking": wording(has = ["<think>"])})),
             extra = lambda b, s: read_safetensors(b, s, c, "model.language_model.", "lm_head.weight", "model.visual.", False),
@@ -211,9 +199,19 @@ def checkpoints(b, s, m):
         # names, the patch convolution channels last.
         checkpoint(
             "mlx",
-            told = told,
             recognizes = lambda ckpt: has("language_model.model.layers.0.self_attn.q_norm.weight") and has("vision_tower.patch_embed.proj.weight"),
             states = dict(computes(c.theta, c.eps), **templated(c, {"qwen3_vl": UNTHINKING, "qwen3_vl_thinking": wording(has = ["<think>"])})),
             extra = lambda b, s: read_mlx(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    ends = target if target == dtype.u4g64 else compute(target)
+    return {
+        "embed": ends,
+        "head": ends,
+    }
+
+# The file that answers for it.
+serves = "chatml.wasm"

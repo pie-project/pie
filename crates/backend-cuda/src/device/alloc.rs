@@ -669,6 +669,10 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         #[cfg(feature = "device")]
+        if crate::device::silence::standing() {
+            return;
+        }
+        #[cfg(feature = "device")]
         if self.ptr != 0 && !self.lent {
             if SERVING.get() {
                 // A free waits on the device: never while its load serves.
@@ -763,16 +767,36 @@ impl Pinned {
     /// there, a fraction of `cudaHostAlloc`'s time under its lock and of its
     /// unpinning at exit. [`Pinned::mapped`]'s where that is refused.
     pub fn mapped_faulted(bytes: usize, threads: usize) -> Result<Pinned> {
-        #[cfg(target_os = "linux")]
-        if bytes > 0
-            && let Some(faulted) = Pinning::faulted(bytes, threads)
-            && let Ok(pinned) = faulted.lock()
+        Pinned::faulted_or(bytes, threads, Pinned::mapped)
+    }
+
+    /// [`Pinned::mapped_faulted`]'s, `other`'s where that is refused; both
+    /// asked again together where the host has plenty.
+    pub fn faulted_or(
+        bytes: usize,
+        threads: usize,
+        other: impl Fn(usize) -> Result<Pinned>,
+    ) -> Result<Pinned> {
+        let make = || {
+            #[cfg(target_os = "linux")]
+            if bytes > 0
+                && let Some(faulted) = Pinning::faulted(bytes, threads)
+                && let Ok(pinned) = faulted.lock()
+            {
+                return Ok(pinned);
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = threads;
+            other(bytes)
+        };
+        #[cfg(feature = "device")]
         {
-            return Ok(pinned);
+            crate::device::ctx::pinned(bytes, make)
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = threads;
-        Pinned::mapped(bytes)
+        #[cfg(not(feature = "device"))]
+        {
+            make()
+        }
     }
 
     pub fn mapped_uninit(bytes: usize) -> Result<Pinned> {
@@ -822,14 +846,16 @@ impl Pinned {
             let mut host: *mut core::ffi::c_void = core::ptr::null_mut();
             // SAFETY: `host` is a live local; the allocation is this structure's, freed exactly once in `Drop`.
             unsafe {
-                crate::device::ctx::check(
-                    "cudaHostAlloc",
-                    rt::cudaHostAlloc(
-                        &raw mut host,
-                        bytes,
-                        rt::cudaHostAllocMapped | rt::cudaHostAllocPortable,
-                    ),
-                )?;
+                crate::device::ctx::pinned(bytes, || {
+                    crate::device::ctx::check(
+                        "cudaHostAlloc",
+                        rt::cudaHostAlloc(
+                            &raw mut host,
+                            bytes,
+                            rt::cudaHostAllocMapped | rt::cudaHostAllocPortable,
+                        ),
+                    )
+                })?;
                 if zeroed {
                     core::ptr::write_bytes(host.cast::<u8>(), 0, bytes);
                 }
@@ -908,6 +934,9 @@ impl Pinned {
 
 impl Drop for Pinned {
     fn drop(&mut self) {
+        if crate::device::silence::standing() {
+            return;
+        }
         if self.host.is_null() {
             return;
         }
@@ -1169,10 +1198,12 @@ fn register(host: *mut u8, bytes: usize) -> Result<u64> {
 
     // SAFETY: the caller's own live mapping, unregistered before it unmaps.
     unsafe {
-        crate::device::ctx::check(
-            "cudaHostRegister",
-            rt::cudaHostRegister(host.cast(), bytes, rt::cudaHostRegisterMapped),
-        )
+        crate::device::ctx::pinned(bytes, || {
+            crate::device::ctx::check(
+                "cudaHostRegister",
+                rt::cudaHostRegister(host.cast(), bytes, rt::cudaHostRegisterMapped),
+            )
+        })
     }?;
     let mut device: *mut core::ffi::c_void = core::ptr::null_mut();
     // SAFETY: `host` is the mapping just registered.
@@ -1824,6 +1855,10 @@ fn lock_copy_by(at: u64, lock: impl FnOnce(*mut u8, usize) -> Result<u64>) -> Op
 
 #[must_use]
 pub fn is_host_pointer(at: u64) -> bool {
+    // (a test's walk seats its weights where no memory is)
+    if cfg!(test) && crate::sizing::stands_in(usize::try_from(at).unwrap_or(usize::MAX)) {
+        return false;
+    }
     #[cfg(feature = "device")]
     {
         use crate::device::rt;
@@ -1843,6 +1878,29 @@ pub fn is_host_pointer(at: u64) -> bool {
                 rt::cudaMemoryType::cudaMemoryTypeHost
                     | rt::cudaMemoryType::cudaMemoryTypeUnregistered
             )
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = at;
+        false
+    }
+}
+
+/// Whether `at` is memory the device was given (its own, or host memory
+/// allocated or registered for it), where [`is_host_pointer`] counts pageable
+/// memory too.
+#[must_use]
+pub fn is_mapped(at: u64) -> bool {
+    #[cfg(feature = "device")]
+    {
+        use crate::device::rt;
+        // SAFETY: a zeroed attribute record the call fills; the query reads nothing else.
+        let mut attrs: rt::cudaPointerAttributes = unsafe { core::mem::zeroed() };
+        // SAFETY: as in [`is_host_pointer`]: `at` is only looked up.
+        let asked =
+            unsafe { rt::cudaPointerGetAttributes(&raw mut attrs, at as *const core::ffi::c_void) };
+        asked == rt::cudaError::cudaSuccess
+            && attrs.type_ != rt::cudaMemoryType::cudaMemoryTypeUnregistered
     }
     #[cfg(not(feature = "device"))]
     {

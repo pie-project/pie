@@ -18,6 +18,9 @@ struct Params {
     uint d_rel;
     uint extent;
     uint rows;
+    // The first element of the window's in each plane, bound whole.
+    uint r0;
+    uint bias0;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
@@ -34,12 +37,12 @@ void main(uint3 gid : SV_DispatchThreadID) {
         column[j] = bf16_at(proj, j * params.extent + d);
     }
     for (uint h = 0; h < params.heads; h++) {
-        uint from = (row * params.heads + h) * params.d_rel;
+        uint from = PIE_FIRE(r0) + (row * params.heads + h) * params.d_rel;
         float acc = 0.0;
         for (uint j = 0; j < params.d_rel; j++) {
             acc += bf16_at(r, from + j) * column[j];
         }
-        bias[(row * params.heads + h) * params.extent + d] = acc;
+        bias[PIE_FIRE(bias0) + (row * params.heads + h) * params.extent + d] = acc;
     }
 }
 

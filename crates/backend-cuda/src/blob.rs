@@ -296,6 +296,8 @@ pub struct Stamp {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Key {
     Shared(Stamp),
+    /// One the load serves, by its id: held for the load's life.
+    Served(u32),
     /// An instance's own planes, by their contents: every pass that carries
     /// the same adapter shares one slot, landed once.
     Planes(u64),
@@ -469,16 +471,29 @@ pub struct Adapters {
     vfs: Vfs,
     blobs: Blobs,
     slots: Slots,
+    served: u32,
 }
 
 impl Adapters {
     #[must_use]
-    pub fn new(seats: u32) -> Adapters {
+    pub fn new(seats: u32, served: u32) -> Adapters {
+        let mut slots = Slots::new(seats);
+        for id in 0..served.min(seats) {
+            let held = slots.acquire(Key::Served(id));
+            debug_assert!(held.is_ok_and(|grant| grant.slot == id));
+        }
         Adapters {
             vfs: Vfs::default(),
             blobs: Blobs::default(),
-            slots: Slots::new(seats),
+            slots,
+            served,
         }
+    }
+
+    /// How many the load serves for its life, whose ids are the first.
+    #[must_use]
+    pub fn served(&self) -> u32 {
+        self.served
     }
 
     pub fn mount(&mut self, root: Option<PathBuf>) {

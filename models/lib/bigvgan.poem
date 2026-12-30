@@ -42,7 +42,7 @@ def interleaved(phases, grid):
     x = ops.gather.concat_cols(phases)
     return ops.conv.pixel_shuffle(x.gather_cols(phase_order(x, n, ch)), grid, [n, 1, 1])
 
-def polyphase(ch, ratio, taps, reach, dtype = None):
+def polyphase(ch, ratio, taps, reach):
     """A torch `UpSample1d` by `ratio` (its input padded with its edge frames
     by `reach`, a transposed convolution of stride `ratio`, scaled by `ratio`
     and cropped to `ratio` frames an input frame): a depthwise convolution
@@ -50,7 +50,7 @@ def polyphase(ch, ratio, taps, reach, dtype = None):
     frames before and after its own, each frame past an end of the clip its
     edge frame, interleaved and scaled by `ratio`. A phase's taps are its
     filter's every `ratio`th, laid by its importer."""
-    s = struct(phases = [weight([ch, taps], dtype) for _ in range(ratio)])
+    s = struct(phases = [weight([ch, taps]) for _ in range(ratio)])
 
     def forward(s, x, grid):
         ys = []
@@ -73,8 +73,8 @@ def aa_filters(ch):
     activation anti-aliased."""
     half = AA_TAPS // AA_RATIO
     s = struct(
-        up = polyphase(ch, AA_RATIO, half, [(half // 2, half // 2 - 1), (half // 2 - 1, half // 2)], dtype.bf16),
-        down = weight([ch, AA_TAPS], dtype.bf16),
+        up = polyphase(ch, AA_RATIO, half, [(half // 2, half // 2 - 1), (half // 2 - 1, half // 2)]),
+        down = weight([ch, AA_TAPS]),
     )
     down = conv([AA_TAPS, 1, 1], [AA_RATIO, 1, 1], [AA_TAPS // 2 - 1, 0, 0], pad_back = [AA_TAPS // 2, 0, 0], time_pad = "replicate", depthwise = True)
 
@@ -90,9 +90,9 @@ def aa_resblock(ch, kernel, dilations):
     activations' filters its generator's, given."""
     s = struct(
         acts1 = [snake_log(ch) for _ in dilations],
-        convs1 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
+        convs1 = [conv3d(ch, ch, kernel, bias = dtype.f32) for _ in dilations],
         acts2 = [snake_log(ch) for _ in dilations],
-        convs2 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
+        convs2 = [conv3d(ch, ch, kernel, bias = dtype.f32) for _ in dilations],
     )
 
     def forward(s, x, grid, aa):
@@ -115,12 +115,12 @@ def aa_generator(c_in, hidden, c_out, factors, kernels, res_kernels, res_dilatio
     filters (`s.filters[i]`, the last also the out activation's)."""
     widths = [hidden >> (i + 1) for i in range(len(factors))]
     s = struct(
-        conv_in = conv3d(c_in, hidden, 7, dtype.bf16, bias = dtype.f32),
-        ups = [conv_transpose1d(hidden >> i, widths[i], k, r, (k - r) // 2, dtype.bf16, dtype.f32) for i, (r, k) in enumerate(zip(factors, kernels))],
+        conv_in = conv3d(c_in, hidden, 7, bias = dtype.f32),
+        ups = [conv_transpose1d(hidden >> i, widths[i], k, r, (k - r) // 2, bias = dtype.f32) for i, (r, k) in enumerate(zip(factors, kernels))],
         filters = [aa_filters(ch) for ch in widths],
         resnets = [[aa_resblock(ch, k, d) for k, d in zip(res_kernels, res_dilations)] for ch in widths],
         act_out = snake_log(widths[-1]),
-        conv_out = conv3d(widths[-1], c_out, 7, dtype.bf16),
+        conv_out = conv3d(widths[-1], c_out, 7),
     )
 
     def forward(s, x, grid):

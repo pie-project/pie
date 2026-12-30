@@ -70,7 +70,7 @@ fn answers_its_formula(op: &str, from: usize, to: usize, out: bool) {
         r#"
 def forward(s, inputs):
     x = ops.attn.{op}(s.embed(inputs.tokens()), s.kv_b, {HEADS}, {RANK}, {NOPE}, {VALUE})
-    output("logits", ops.linear.lm_head(ops.gather.rows(x, inputs.readout_rows()), s.head))
+    output("logits", ops.linear.lm_head(x.read(), s.head))
 
 def model():
     return program(struct(

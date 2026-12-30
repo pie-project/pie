@@ -143,7 +143,7 @@ impl Model {
             hold: Vec::new(),
         };
         let mut demux = Demux::new(Text::model, protocol, !req.callable_tools().is_empty());
-        demux.turn_calls(self.variant.turn_calls());
+        demux.turn_calls(self.variant.turn_calls(&req.callable_tools()));
         if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
             demux.verbatim();
         }

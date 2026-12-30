@@ -221,12 +221,6 @@ impl LoadedMetalPacks {
         self.dispatch_spec(run, spec_idx, spec, cfg, call, rows, meta)
     }
 
-    /// Deterministic 32-byte BLAKE3 consensus digest of this Metal kernel catalog.
-    #[must_use]
-    pub fn catalog_digest(&self) -> [u8; 32] {
-        poem_compiler::kernels::catalog_consensus_digest("metal", &self.specs)
-    }
-
     /// Dispatches `cand` through `KernelImpl::PoemConfigure` if `cand.binding`
     /// points to a `PoemConfigure` spec whose `configure(call, dev)` matches.
     /// Returns `Ok(false)` when no matching plan exists so the caller falls back
@@ -776,6 +770,7 @@ fn eval_metal_arg(
             };
             Ok(ArgValue::U32(w))
         }
+        LaunchArg::FirstElement { .. } => Ok(ArgValue::U32(0)),
         LaunchArg::ConstU32(v) => Ok(ArgValue::U32(*v)),
         LaunchArg::ConstI32(v) => Ok(ArgValue::I32(*v)),
         LaunchArg::ConstF32(v) => Ok(ArgValue::F32(*v)),
@@ -863,11 +858,7 @@ fn build_call_snapshot_from_run(
             .cloned()
             .unwrap_or_else(|| idx.to_string());
         if let Ok(t) = run.tensor(*vid) {
-            let is_weight = matches!(
-                run.values().get(vid.0 as usize).map(|d| &d.def),
-                Some(poem_ir::Def::Weight(_))
-            );
-            let (rows, cols) = if is_weight && t.width == 1 && t.rows > 1 {
+            let (rows, cols) = if is_weight(run, *vid) && t.width == 1 && t.rows > 1 {
                 (1, t.rows)
             } else {
                 (t.rows, t.width)
@@ -1011,6 +1002,12 @@ fn build_call_snapshot_from_run(
     Ok(snap)
 }
 
+/// Whether `vid` is a weight, whose one column is read as a row.
+fn is_weight(run: &Run<'_>, vid: ValueId) -> bool {
+    let decl = run.values().get(vid.0 as usize);
+    matches!(decl.map(|d| &d.def), Some(poem_ir::Def::Weight(_)))
+}
+
 /// How many rows of the call's first output one token takes: a value laid
 /// `k` rows a token (an expert select's routes) fans `k` (`call.fan`), as
 /// CUDA's `plane_fan` reads it.
@@ -1042,7 +1039,7 @@ fn plan_key(run: &Run<'_>, call: &BoundCall, spec_idx: usize, bucket_rows: u32) 
         vid.hash(&mut h);
         if let Some(vid) = *vid {
             if let Ok(t) = run.tensor(vid) {
-                (1u8, t.rows, t.width, t.dtype).hash(&mut h);
+                (1u8, t.rows, t.width, t.dtype, is_weight(run, vid)).hash(&mut h);
             } else if let Ok(Some(bank)) = run.banked(vid) {
                 (
                     2u8,
@@ -1279,7 +1276,6 @@ mod tests {
     #[test]
     fn metal_poem_configure_specs_lower_to_metal_fire_with_threadgroup_and_constants() {
         let packs = LoadedMetalPacks::builtin();
-        assert_ne!(packs.catalog_digest(), [0u8; 32]);
         let dev = metal_dev_snapshot();
 
         let mut call = CallSnapshot {

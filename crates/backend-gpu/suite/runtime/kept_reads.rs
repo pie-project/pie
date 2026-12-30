@@ -372,7 +372,10 @@ fn a_step_takes_the_narrow_cell_the_program_of_the_step_before_put() {
     {
         last = Some(
             (rig.loaded.engine)
-                .submit(&FrameSubmission::of(rig.step(&[instance])))
+                .submit(&FrameSubmission::of(
+                    engine::fire::TOP_RUNG,
+                    rig.step(&[instance]),
+                ))
                 .unwrap_or_else(|why| panic!("step {k} fires: {why}")),
         );
     }
@@ -412,7 +415,10 @@ fn a_prologue_reads_the_cell_its_epilogue_kept_on_the_device() {
     let instance = rig.bind(program, &channels, true);
     for k in 0..STEPS {
         let mut ticket = (rig.loaded.engine)
-            .submit(&FrameSubmission::of(rig.step(&[instance])))
+            .submit(&FrameSubmission::of(
+                engine::fire::TOP_RUNG,
+                rig.step(&[instance]),
+            ))
             .unwrap_or_else(|why| panic!("step {k} fires: {why}"));
         (rig.loaded.engine)
             .settle_frame(&mut ticket)
@@ -439,7 +445,10 @@ fn an_epilogue_reads_the_cell_its_prologue_kept_in_the_same_step() {
     let instance = rig.bind(program, &channels, true);
     for k in 0..STEPS {
         let mut ticket = (rig.loaded.engine)
-            .submit(&FrameSubmission::of(rig.step(&[instance])))
+            .submit(&FrameSubmission::of(
+                engine::fire::TOP_RUNG,
+                rig.step(&[instance]),
+            ))
             .unwrap_or_else(|why| panic!("step {k} fires: {why}"));
         (rig.loaded.engine)
             .settle_frame(&mut ticket)
@@ -470,6 +479,7 @@ fn a_second_program_reads_the_cell_the_first_kept_on_the_device() {
         // pass is staged before the keeper's put lands.
         let frame = FrameSubmission {
             steps: vec![rig.step(&[keeper]), rig.step(&[reader])],
+            cleared: engine::fire::TOP_RUNG,
         };
         let mut ticket = (rig.loaded.engine)
             .submit(&frame)

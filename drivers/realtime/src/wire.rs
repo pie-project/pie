@@ -16,6 +16,8 @@ pub enum Ask {
     Audio(Vec<u8>),
     /// `input_audio_buffer.clear`.
     Clear,
+    /// `input_video.clear`.
+    ClearVideo,
     /// `response.create`, its `response`.
     Respond(Value),
     /// `conversation.item.create`, its `item`.
@@ -62,6 +64,7 @@ impl Event {
                 None => Ask::Refused("the event states no `audio`".into()),
             },
             "input_audio_buffer.clear" => Ask::Clear,
+            "input_video.clear" => Ask::ClearVideo,
             "response.create" => Ask::Respond(event["response"].take()),
             "" => Ask::Refused("the event states no `type`".into()),
             "input_audio_buffer.commit" => Ask::Commit,

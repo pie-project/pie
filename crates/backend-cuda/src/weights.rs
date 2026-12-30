@@ -674,7 +674,7 @@ impl Weights {
                             let why = match rotten {
                                 Rotten::Bytes(why) => format!(
                                     "the checkpoint's own images do not read back ({why}). {}",
-                                    checkpoint::file::serve::rebuild(None),
+                                    checkpoint::file::serve::REIMPORT,
                                 ),
                                 Rotten::Machine(why) => format!(
                                     "this machine could not read the checkpoint's images ({why})"
@@ -933,7 +933,7 @@ impl Weights {
             )?;
         }
         #[cfg(feature = "cuda")]
-        lay_tile_banks(trace, &mut table, &mut decoded, stream)?;
+        lay_tile_banks(trace, experts.as_ref(), &mut table, &mut decoded, stream)?;
         let (adapter_banks, adapter_zero, adapter_tables) = build_adapter_banks(trace, stream)?;
         Ok(Weights {
             store,
@@ -1040,10 +1040,7 @@ impl Weights {
                         stream.cast(),
                     ),
                 )?;
-                crate::device::ctx::check(
-                    "cudaStreamSynchronize",
-                    crate::device::rt::cudaStreamSynchronize(stream.cast()),
-                )?;
+                crate::device::ctx::sync(stream)?;
             }
             drop(staged);
             self.table.1.insert(
@@ -1151,13 +1148,7 @@ impl Weights {
             self.decoded.push(buffer);
             done += 1;
         }
-        // SAFETY: the load's stream.
-        unsafe {
-            crate::device::ctx::check(
-                "cudaStreamSynchronize",
-                cudarc::runtime::sys::cudaStreamSynchronize(stream.cast()),
-            )?;
-        }
+        crate::device::ctx::sync(stream)?;
         Ok(done)
     }
 
@@ -1179,12 +1170,7 @@ impl Weights {
         let atom = |r: usize, c: usize, cols: usize| {
             (r / 128 * cols.div_ceil(4) + c / 4) * 512 + (r % 32) * 16 + (r / 32) % 4 * 4 + c % 4
         };
-        let sync = || {
-            // SAFETY: the load's stream.
-            crate::device::ctx::check("cudaStreamSynchronize", unsafe {
-                crate::device::rt::cudaStreamSynchronize(stream.cast())
-            })
-        };
+        let sync = || crate::device::ctx::sync(stream);
         let mut done = 0;
         for node in &trace.nodes {
             let Operation::Linear(Linear::Matmul {
@@ -2006,8 +1992,8 @@ impl TensorSink for Landing<'_> {
 
 /// The banks a low-precision product reads, and the K a scale of each covers:
 /// their scales are read only by that product, which takes them in atoms. An
-/// MXFP8 bank whose select quantizes no activation (W8A16) is one: its
-/// select reads its exponents in atoms too.
+/// FP8 bank whose select quantizes no activation (W8A16) is one: its select
+/// reads its exponents in atoms too.
 #[cfg(feature = "cuda")]
 fn act_quant_banks(trace: &Trace) -> BTreeMap<usize, u32> {
     use poem_ir::{Def, Linear, Operation};
@@ -2047,7 +2033,7 @@ fn act_quant_banks(trace: &Trace) -> BTreeMap<usize, u32> {
             };
             let at = *at as usize;
             let gran = match trace.params[at].dtype {
-                Dtype::E4m3 if !acted && fp8_bank_gran(trace, at) == 32 => 32,
+                Dtype::E4m3 if !acted => fp8_bank_gran(trace, at),
                 _ if !acted => continue,
                 Dtype::Nvfp4 => 16,
                 Dtype::Mxfp4 => 32,
@@ -2229,11 +2215,27 @@ pub(crate) struct Laid {
 }
 
 impl Laid {
+    /// The scales a row's K has.
+    #[must_use]
+    pub fn blocks_k(&self) -> u64 {
+        self.k.div_ceil(self.gran)
+    }
+
     /// The atoms of `rows` weight rows (`gemm_sm100::atom_bytes`: a 128-row
     /// block's four scale columns 512 bytes).
     #[must_use]
     pub fn atom_bytes(&self, rows: u64) -> u64 {
-        rows.div_ceil(128) * self.k.div_ceil(self.gran).div_ceil(4) * 512
+        rows.div_ceil(128) * self.blocks_k().div_ceil(4) * 512
+    }
+
+    /// The bytes the exponents `leads` leads' factors are rounded to take
+    /// before they are spread into atoms; none for one stored in exponents.
+    #[cfg(feature = "cuda")]
+    fn exponent_bytes(&self, leads: u64) -> u64 {
+        match self.per {
+            0 => 0,
+            per => leads * self.rows.div_ceil(per) * self.blocks_k(),
+        }
     }
 }
 
@@ -2243,23 +2245,30 @@ pub(crate) fn laid_planes(trace: &Trace) -> Vec<Laid> {
     let mut out = Vec::new();
     for (at, gran) in act_quant_banks(trace) {
         let param = &trace.params[at];
-        let per: u64 = match param.dtype {
-            Dtype::E4m3 | Dtype::E4m3tile128 if gran == 32 => 0,
-            Dtype::E4m3 | Dtype::E4m3tile128 => 128,
-            Dtype::E4m3g128 => 1,
-            _ => continue,
-        };
+        if !matches!(
+            param.dtype,
+            Dtype::E4m3 | Dtype::E4m3tile128 | Dtype::E4m3g128
+        ) {
+            continue;
+        }
         let (rows, k, leads) = match *param.shape.as_slice() {
             [n, k] => (n, k, 1),
             [e, n, k] => (n, k, e),
             _ => continue,
         };
-        if rows == 0 || k == 0 || !rows.is_multiple_of(128) || !k.is_multiple_of(128) {
+        // The selects step K a 64 at a time.
+        if rows == 0 || k == 0 || !k.is_multiple_of(64) {
             continue;
         }
         let name = poem::scales_name(&param.name);
         let Some(scales) = trace.params.iter().position(|p| p.name == name) else {
             continue;
+        };
+        // An f32 factor covers a block of rows, or a row of its own.
+        let per = match trace.params[scales].shape[..] {
+            _ if gran == 32 => 0,
+            [.., held, _] if held == rows => 1,
+            _ => 128,
         };
         out.push(Laid {
             codes: at,
@@ -2312,55 +2321,151 @@ pub(crate) fn laid_view(trace: &Trace) -> std::borrow::Cow<'_, Trace> {
     std::borrow::Cow::Owned(view)
 }
 
-/// Lays `rows` weight rows of `laid` in place on the device: `codes`
-/// requantized under `factors` (a block-FP8 plane) and the exponents spread
-/// into `atoms`, or (MXFP8) `factors`' exponents spread as they are.
+/// Lays `leads` leads of `laid` in place on the device: `codes` requantized
+/// under `factors` (a block-FP8 plane) and the exponents spread into
+/// `atoms`, or (MXFP8) `factors`' exponents spread as they are. A lead's
+/// blocks count from its own first row, the last holding what is left of
+/// them, and its atoms are whole blocks of its own. `exps` is scratch of
+/// [`Laid::exponent_bytes`], free once the launches this makes are done.
 #[cfg(feature = "cuda")]
 fn lay_rows(
     ctx: &crate::kernels_cuda::Ctx,
-    stream: *mut core::ffi::c_void,
     laid: &Laid,
     codes: u64,
     factors: u64,
     atoms: u64,
-    rows: u64,
+    leads: u64,
+    exps: u64,
 ) -> Result<()> {
     let to32 = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    // Leads of whole blocks lie one after another as one plane of them.
+    let (runs, rows) = if laid.rows.is_multiple_of(128) {
+        (1, leads * laid.rows)
+    } else {
+        (leads, laid.rows)
+    };
+    let blocks_k = laid.blocks_k();
+    let atom_bytes = laid.atom_bytes(rows);
     if laid.per == 0 {
+        for run in 0..runs {
+            crate::kernels_cuda::linear::act_quant::scales_to_atoms(
+                ctx,
+                "linear.act_quant",
+                factors + run * rows * blocks_k,
+                atoms + run * atom_bytes,
+                to32(rows),
+                to32(blocks_k),
+                1,
+            )?;
+        }
+        return Ok(());
+    }
+    let scales = rows.div_ceil(laid.per) * blocks_k;
+    for run in 0..runs {
+        let exps = exps + run * scales;
+        crate::kernels_cuda::linear::act_quant::fp8_tile_requant(
+            ctx,
+            "linear.act_quant",
+            codes + run * rows * laid.k,
+            // (f32 factors)
+            factors + run * scales * 4,
+            exps,
+            to32(rows),
+            to32(laid.k),
+            to32(laid.per),
+        )?;
         crate::kernels_cuda::linear::act_quant::scales_to_atoms(
             ctx,
             "linear.act_quant",
-            factors,
-            atoms,
+            exps,
+            atoms + run * atom_bytes,
             to32(rows),
-            to32(laid.k / 32),
-            1,
+            to32(blocks_k),
+            to32(laid.per),
         )?;
-        return Ok(());
     }
-    let blocks_k = laid.k / 128;
-    let exps = Buffer::zeroed(usize::try_from(rows / laid.per * blocks_k).unwrap_or(usize::MAX))?;
-    crate::kernels_cuda::linear::act_quant::fp8_tile_requant(
-        ctx,
-        "linear.act_quant",
-        codes,
-        factors,
-        exps.ptr(),
-        to32(rows),
-        to32(laid.k),
-        to32(laid.per),
-    )?;
-    crate::kernels_cuda::linear::act_quant::scales_to_atoms(
-        ctx,
-        "linear.act_quant",
-        exps.ptr(),
-        atoms,
-        to32(rows),
-        to32(blocks_k),
-        to32(laid.per),
-    )?;
-    // The exponents are freed past here.
+    Ok(())
+}
+
+/// Each expert of `experts` laid where it lies on the device
+/// ([`lay_rows`]): its bank, its codes, its factors as the file holds them,
+/// and where its atoms go.
+#[cfg(feature = "cuda")]
+pub(crate) fn lay_experts(
+    stream: *mut core::ffi::c_void,
+    experts: &[(Laid, u64, u64, u64)],
+) -> Result<()> {
+    let most = experts
+        .iter()
+        .map(|(laid, ..)| laid.exponent_bytes(1))
+        .max();
+    let Some(most) = most else {
+        return Ok(());
+    };
+    // One scratch serves them all: the stream runs them in turn.
+    let exps = Buffer::zeroed(usize::try_from(most.max(1)).unwrap_or(usize::MAX))?;
+    // SAFETY: `stream` is the caller's live stream.
+    let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
+    for (laid, codes, factors, atoms) in experts {
+        lay_rows(&ctx, laid, *codes, *factors, *atoms, 1, exps.ptr())?;
+    }
+    // The scratch is freed past here.
     crate::device::ctx::sync(stream)?;
+    Ok(())
+}
+
+/// The bank `laid` laid in a host copy, a few leads at a time staged on the
+/// device: its codes in place at `codes`, its atoms at `atoms`, its
+/// `factor_bytes` of factors read first from `factors`, which may lie where
+/// the atoms go.
+#[cfg(feature = "cuda")]
+pub(crate) fn lay_copy(
+    stream: *mut core::ffi::c_void,
+    laid: &Laid,
+    codes: u64,
+    factors: u64,
+    factor_bytes: u64,
+    atoms: u64,
+) -> Result<()> {
+    // The codes a staged pass lays at most.
+    const STAGED: u64 = 256 << 20;
+    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    // SAFETY: `stream` is the caller's live stream.
+    let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
+    let staged_factors = Buffer::zeroed(size(factor_bytes))?;
+    crate::device::copy_any(stream, staged_factors.ptr(), factors, size(factor_bytes))?;
+    let lead_codes = laid.rows * laid.k;
+    let lead_factors = factor_bytes / laid.leads;
+    let lead_atoms = laid.atom_bytes(laid.rows);
+    let step = (STAGED / lead_codes.max(1)).clamp(1, laid.leads);
+    let staged_codes = Buffer::zeroed(size(step * lead_codes))?;
+    let staged_atoms = Buffer::zeroed(size(step * lead_atoms))?;
+    let exps = Buffer::zeroed(size(laid.exponent_bytes(step).max(1)))?;
+    let mut first = 0;
+    while first < laid.leads {
+        let count = step.min(laid.leads - first);
+        let codes_at = codes + first * lead_codes;
+        let code_bytes = size(count * lead_codes);
+        crate::device::copy_any(stream, staged_codes.ptr(), codes_at, code_bytes)?;
+        lay_rows(
+            &ctx,
+            laid,
+            staged_codes.ptr(),
+            staged_factors.ptr() + first * lead_factors,
+            staged_atoms.ptr(),
+            count,
+            exps.ptr(),
+        )?;
+        crate::device::copy_any(stream, codes_at, staged_codes.ptr(), code_bytes)?;
+        crate::device::copy_any(
+            stream,
+            atoms + first * lead_atoms,
+            staged_atoms.ptr(),
+            size(count * lead_atoms),
+        )?;
+        crate::device::ctx::sync(stream)?;
+        first += count;
+    }
     Ok(())
 }
 
@@ -2369,16 +2474,17 @@ fn lay_rows(
 /// place as raw `u8` scales. A plane on the device lays into a buffer of
 /// its own; one a host copy holds (a bank the weight cache takes) lays in
 /// place, a few leads at a time staged on the device, its atoms where its
-/// scales lay (the copy is sized for them, [`laid_bytes`]).
+/// scales lay (the copy is sized for them, [`laid_bytes`]). One left in the
+/// serving file is laid in its slots once they are filled
+/// (`store::Pools::weight_residency`), and only bound here.
 #[cfg(feature = "cuda")]
 fn lay_tile_banks(
     trace: &Trace,
+    tier: Option<&crate::experts::Tier>,
     table: &mut [Option<WeightRow>],
     held: &mut Vec<Buffer>,
     stream: *mut core::ffi::c_void,
 ) -> Result<()> {
-    // The codes a staged pass lays at most.
-    const STAGED: u64 = 256 << 20;
     // SAFETY: `stream` is the load's stream, live for the load.
     let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
     let to32 = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
@@ -2396,67 +2502,39 @@ fn lay_tile_banks(
             continue;
         }
         let rows = laid.leads * laid.rows;
-        let width = to32(if laid.per == 0 {
-            laid.k / 32
-        } else {
-            laid.k / 128
-        });
+        let width = to32(laid.blocks_k());
         let host = crate::device::alloc::is_host_pointer(codes.ptr)
             || crate::device::alloc::is_host_pointer(scales.ptr);
-        if !host {
-            let buffer =
-                Buffer::zeroed(usize::try_from(laid.atom_bytes(rows)).unwrap_or(usize::MAX))?;
+        if tier.is_some_and(|tier| tier.filed(laid.codes)) {
+            *scales = Tensor::new(scales.ptr, to32(rows), width, Dtype::U8);
+        } else if !host {
+            let atom_bytes = laid.leads * laid.atom_bytes(laid.rows);
+            let buffer = Buffer::zeroed(usize::try_from(atom_bytes).unwrap_or(usize::MAX))?;
+            let exponents = laid.exponent_bytes(laid.leads).max(1);
+            let exps = Buffer::zeroed(usize::try_from(exponents).unwrap_or(usize::MAX))?;
             lay_rows(
                 &ctx,
-                stream,
                 &laid,
                 codes.ptr,
                 scales.ptr,
                 buffer.ptr(),
-                rows,
+                laid.leads,
+                exps.ptr(),
             )?;
             crate::device::ctx::sync(stream)?;
             *scales = Tensor::new(buffer.ptr(), to32(rows), width, Dtype::U8);
             held.push(buffer);
         } else {
-            // The whole bank's factors first: its atoms overwrite them.
+            // (its atoms overwrite the factors)
             let factor_bytes = plane_bytes(trace)?[laid.scales];
-            let factors = Buffer::zeroed(usize::try_from(factor_bytes).unwrap_or(usize::MAX))?;
-            crate::device::copy_any(stream, factors.ptr(), scales.ptr, factors.bytes())?;
-            let lead_codes = laid.rows * laid.k;
-            let lead_factors = factor_bytes / laid.leads;
-            let lead_atoms = laid.atom_bytes(laid.rows);
-            let step = (STAGED / lead_codes.max(1)).clamp(1, laid.leads);
-            let staged_codes =
-                Buffer::zeroed(usize::try_from(step * lead_codes).unwrap_or(usize::MAX))?;
-            let staged_atoms =
-                Buffer::zeroed(usize::try_from(step * lead_atoms).unwrap_or(usize::MAX))?;
-            let mut first = 0;
-            while first < laid.leads {
-                let count = step.min(laid.leads - first);
-                let code_bytes = usize::try_from(count * lead_codes).unwrap_or(usize::MAX);
-                let atom_bytes = usize::try_from(count * lead_atoms).unwrap_or(usize::MAX);
-                let codes_at = codes.ptr + first * lead_codes;
-                crate::device::copy_any(stream, staged_codes.ptr(), codes_at, code_bytes)?;
-                lay_rows(
-                    &ctx,
-                    stream,
-                    &laid,
-                    staged_codes.ptr(),
-                    factors.ptr() + first * lead_factors,
-                    staged_atoms.ptr(),
-                    count * laid.rows,
-                )?;
-                crate::device::copy_any(stream, codes_at, staged_codes.ptr(), code_bytes)?;
-                crate::device::copy_any(
-                    stream,
-                    scales.ptr + first * lead_atoms,
-                    staged_atoms.ptr(),
-                    atom_bytes,
-                )?;
-                crate::device::ctx::sync(stream)?;
-                first += count;
-            }
+            lay_copy(
+                stream,
+                &laid,
+                codes.ptr,
+                scales.ptr,
+                factor_bytes,
+                scales.ptr,
+            )?;
             *scales = Tensor::new(scales.ptr, to32(rows), width, Dtype::U8);
         }
         *codes = Tensor::new(codes.ptr, codes.rows, codes.width, Dtype::E4m3);
@@ -2610,7 +2688,7 @@ mod tests {
         emit::write(
             &path,
             &Records::canonical(),
-            &BTreeMap::new(),
+            &Default::default(),
             4096,
             &objects,
             |o, p, _| panic!("{o}/{p} is not streamed"),
@@ -2745,13 +2823,12 @@ mod tests {
     /// A trace whose sites carry adapter banks.
     #[cfg(feature = "cuda")]
     fn banked() -> Trace {
-        let trace = poem_compiler::catalog::trace_of(
-            "qwen3(layers=2,size=0p6b)",
-            Dtype::Bf16,
-            Dtype::Bf16,
-            Platform::Cuda,
-        );
-        assert!(!trace.banks.is_empty(), "the model declares adapter banks");
+        let trace = poem_compiler::catalog::deployment("qwen3(layers=2,size=0p6b)-bf16-kv-bf16")
+            .expect("the catalog's")
+            .with_places([("attn.o", 16)], Platform::Cuda)
+            .expect("a place a layer")
+            .trace(Platform::Cuda);
+        assert_eq!(trace.banks.len(), 4);
         trace
     }
 

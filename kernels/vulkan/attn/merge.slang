@@ -1,10 +1,12 @@
 #include "prim/bf16.slang"
+#include "prim/pair.slang"
 #include "prim/params.slang"
 
 // What follows an attention read, on bf16 outputs a word (two head
 // columns) a lane. `PIE_MERGE`: two readings of the same rows folded by
 // their base-2 log-sum-exps into one, with the merged LSE; a reading whose
-// LSE is not finite gives way to the other. `PIE_SINK`: each head rescaled
+// LSE is not finite gives way to the other. Every plane is bound whole, the
+// launch's rows from its element `<plane>_from`. `PIE_SINK`: each head rescaled
 // in place by `sigmoid(lse ln2 - sink)`, its learned sink's share.
 // `PIE_SOFTCAP`: logits capped in place, `cap * tanh(x / cap)`, over a flat
 // run folded onto two grid axes. `PIE_<KERNEL>` picks the kernel.
@@ -29,6 +31,12 @@ bool finite(float v) {
 struct Params {
     int head_dim;
     int heads;
+    uint o1_from;
+    uint lse1_from;
+    uint o2_from;
+    uint lse2_from;
+    uint o_from;
+    uint lse_from;
 };
 PIE_PARAMS_FIRED(6, Params, params);
 
@@ -41,24 +49,28 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
     uint col = gid.z * uint(params.heads) + gid.y;
-    uint i = (col * uint(params.head_dim) + d) >> 1;
-    float l1 = lse1[col];
-    float l2 = lse2[col];
+    uint at = col * uint(params.head_dim) + d;
+    uint a = o1[(PIE_FIRE(o1_from) + at) >> 1];
+    uint b = o2[(PIE_FIRE(o2_from) + at) >> 1];
+    uint i = (PIE_FIRE(o_from) + at) >> 1;
+    uint to = PIE_FIRE(lse_from) + col;
+    float l1 = lse1[PIE_FIRE(lse1_from) + col];
+    float l2 = lse2[PIE_FIRE(lse2_from) + col];
     if (!finite(l2) || !finite(l1)) {
         bool first = !finite(l2);
-        o[i] = first ? o1[i] : o2[i];
+        o[i] = first ? a : b;
         if (d == 0u) {
-            lse[col] = first ? l1 : l2;
+            lse[to] = first ? l1 : l2;
         }
         return;
     }
     float top = max(l1, l2);
     float w1 = exp2(l1 - top);
     float w2 = exp2(l2 - top);
-    float2 v = (word_pair(o1[i]) * w1 + word_pair(o2[i]) * w2) / (w1 + w2);
+    float2 v = (word_pair(a) * w1 + word_pair(b) * w2) / (w1 + w2);
     o[i] = pack_bf16(v.x, v.y);
     if (d == 0u) {
-        lse[col] = top + log2(w1 + w2);
+        lse[to] = top + log2(w1 + w2);
     }
 }
 
@@ -102,6 +114,8 @@ struct Params {
     float cap;
     int n;
     uint row_groups;
+    // The element of `logits`, bound whole, the launch's rows start at.
+    uint from;
 };
 PIE_PARAMS_FIRED(1, Params, params);
 
@@ -115,17 +129,12 @@ float softcap(float v) {
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint n = uint(max(PIE_FIRE(n), 0));
     uint w = (group.y * PIE_FIRE(row_groups) + group.x) * uint(PIE_GROUP_X) + local.x;
-    uint lo = 2u * w;
-    if (lo >= n) {
+    Duo d = duo_of(w, PIE_FIRE(from), n);
+    if (!d.lo && !d.hi) {
         return;
     }
-    uint word = logits[w];
-    float a = softcap(bf16_to_f32(word & 0xffffu));
-    if (lo + 1u < n) {
-        logits[w] = pack_bf16(a, softcap(bf16_to_f32(word >> 16)));
-    } else {
-        logits[w] = (word & 0xffff0000u) | f32_to_bf16(a);
-    }
+    float2 v = duo_in(logits, PIE_FIRE(from), d);
+    duo_put(logits, PIE_FIRE(from), d, float2(softcap(v.x), softcap(v.y)));
 }
 
 #else

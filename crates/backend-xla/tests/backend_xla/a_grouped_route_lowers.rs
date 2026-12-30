@@ -38,7 +38,6 @@ fn a_grouped_route_lowers() {
                 max_lanes: 8,
                 max_tokens: 256,
                 buckets: Vec::new(),
-                max_adapters: 0,
                 readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
                 lane_readouts: 0,
             },

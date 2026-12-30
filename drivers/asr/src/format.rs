@@ -23,6 +23,8 @@ pub struct Segment {
     pub seek: f64,
     pub temperature: f32,
     pub written: Option<Written>,
+    /// Who speaks it, where the model says.
+    pub speaker: Option<String>,
 }
 
 /// How likely and how repetitive a window's transcript is, and how likely
@@ -77,10 +79,12 @@ impl Transcript {
             if numbered {
                 out.push_str(&format!("{}\n", i + 1));
             }
+            let speaker = cue.speaker.as_ref().map(|s| format!("[{s}] "));
             out.push_str(&format!(
-                "{} --> {}\n{}\n\n",
+                "{} --> {}\n{}{}\n\n",
                 timestamp(cue.start, sep),
                 timestamp(cue.end, sep),
+                speaker.unwrap_or_default(),
                 // An arrow in the text would read as a cue's times.
                 cue.text.trim().replace("-->", "->"),
             ));
@@ -156,6 +160,9 @@ pub fn body(task: Task, format: Format, t: &Transcript) -> (&'static str, Vec<u8
                             "tokens": cue.tokens,
                             "temperature": cue.temperature,
                         });
+                        if let Some(speaker) = &cue.speaker {
+                            segment["speaker"] = speaker.as_str().into();
+                        }
                         if let Some(w) = &cue.written {
                             segment["avg_logprob"] = w.avg_logprob.into();
                             segment["compression_ratio"] = w.compression_ratio.into();

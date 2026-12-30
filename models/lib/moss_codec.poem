@@ -1,0 +1,211 @@
+# The MOSS audio tokenizers (`load("//lib/moss_codec.poem", ...)`): causal
+# transformers over patches of the waveform, each stage at a multiple of the
+# rate of the one beside it, about a residual quantizer. A program serving the
+# codec alone and one carrying it beside a speech model both build it here.
+# Two channels of a waveform are one row of samples by turns.
+
+load("//lib/mimi.poem", "codec_dims", "codec_stage", "rows_input")
+
+# The samples of the waveform a row of the outermost stages stands for.
+PATCH = 240
+
+def _codec(rate, channels, books, patches, outer, sizes, seconds, release, projected = True):
+    """The codec's dimensions. Its decoder's transformers are of `sizes`
+    (each one's layers and width), a row reading those of the last `seconds`
+    and standing for one of so many (`patches`) of the row of the stage
+    before; its encoder's are the same the other way round. `outer` are the widths between them, a decoder's stage reading
+    `outer[i]` and the encoder's leaving it. Where the release holds no
+    projection between two of one width, `projected` is false."""
+    decoder, frames, rows = [], rate * channels / (PATCH * rows_a_frame(patches)), 1
+    for (layers, hidden), reach, patch in zip(sizes, seconds, patches):
+        rows *= patch
+        decoder.append(codec_dims(layers, hidden, hidden // 64, 4 * hidden, int(frames * rows * reach)))
+    return struct(
+        rate = rate,
+        channels = channels,
+        # The books its frames are coded by, and those its release holds: a speech
+        # model may say only the first.
+        books = books,
+        held = books,
+        book_size = 1024,
+        book_dim = 8,
+        inner = 512,
+        latent = 768,
+        patches = patches,
+        rows_a_frame = rows_a_frame(patches),
+        outer = outer,
+        decoder = decoder,
+        encoder = list(reversed(decoder)),
+        projected = projected,
+        release = release,
+    )
+
+def rows_a_frame(patches):
+    """The rows of the codec's outermost stage a frame of codes is."""
+    rows = 1
+    for patch in patches:
+        rows *= patch
+    return rows
+
+# Each release's dimensions.
+MOSS_CODECS = {
+    # `OpenMOSS-Team/MOSS-Audio-Tokenizer`: 24 kHz, 32 books.
+    "v1": _codec(
+        24000,
+        1,
+        32,
+        patches = [1, 2, 2, 2],
+        outer = [768, 640, 384, 384],
+        sizes = [(32, 1280), (12, 768), (12, 768), (12, 768)],
+        seconds = [10, 10, 10, 10],
+        release = "OpenMOSS-Team/MOSS-Audio-Tokenizer",
+        projected = False,
+    ),
+    # `OpenMOSS-Team/MOSS-Audio-Tokenizer-v2`: 48 kHz in stereo, 32 books.
+    "v2": _codec(
+        48000,
+        2,
+        32,
+        patches = [1, 2, 2, 2, 2, 2],
+        outer = [768, 640, 384, 384, 384, 384],
+        sizes = [(32, 1280), (12, 768), (12, 768), (12, 768), (12, 768), (12, 768)],
+        seconds = [10, 10, 8, 4, 2, 1],
+        release = "OpenMOSS-Team/MOSS-Audio-Tokenizer-v2",
+    ),
+    # `OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano`: 48 kHz in stereo, 16 books.
+    "nano": _codec(
+        48000,
+        2,
+        16,
+        patches = [4, 2, 2, 2],
+        outer = [192, 384, 384, 384],
+        sizes = [(4, 256), (2, 256), (2, 256), (4, 256)],
+        seconds = [10, 8, 6, 4],
+        release = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano",
+    ),
+}
+
+def book_projections(k):
+    """The books: a frame's codes to its latent (each book's row projected,
+    their sum projected again), or one `book`'s row of a `code`, projected.
+    What a frame's books add up to is held at f32."""
+    n = range(k.books)
+    f32 = dtype.f32
+    s = struct(
+        books = [embed(k.book_size, k.book_dim) for _ in n],
+        outs = [weight([k.inner, k.book_dim]) for _ in n],
+        out_biases = [weight([k.inner], f32) for _ in n],
+        project = linear(k.inner, k.latent, bias = f32),
+    )
+
+    def forward(s, codes, book = None):
+        row = lambda book, code: ops.linear.matmul_f32(s.books[book](code), s.outs[book]) + s.out_biases[book]
+        if book != None:
+            return row(book, codes)
+        total = None
+        for book, code in enumerate(ops.gather.split_cols(codes, [1] * k.books)):
+            x = row(book, code)
+            total = x if total == None else total + x
+        return s.project(total.cast())
+
+    return module(s, forward)
+
+def hearing(k, encoder, joined):
+    """What codes a clip: the encoder's stages, each reading rows of the
+    widths `joined`, and the residual quantizer, a book's code the nearest by
+    cosine to what the books before it left."""
+    n = range(k.books)
+    f32 = dtype.f32
+    s = struct(
+        stages = encoder,
+        input = weight([k.inner, k.latent]),
+        input_bias = weight([k.inner], f32),
+        ins = [weight([k.book_dim, k.inner]) for _ in n],
+        in_biases = [weight([k.book_dim], f32) for _ in n],
+        # The books' rows at unit length.
+        units = [weight([k.book_size, k.book_dim]) for _ in n],
+    )
+
+    def forward(s, arms, quantizer):
+        for i, (stage, arm) in enumerate(zip(s.stages, arms)):
+            x = rows_input(arm, joined[i])
+            output("hidden", stage(_by_channel(x, k.patches[-i], True) if stage.input == None else x, arm))
+        latent = rows_input(arms[-1], k.latent)
+        left = ops.linear.matmul_f32(latent, s.input) + s.input_bias
+        found = []
+        for book in n:
+            x = ops.linear.matmul_f32(left.cast(), s.ins[book]) + s.in_biases[book]
+            code = ops.sampling.argmax([ops.linear.matmul_f32(x.cast(), s.units[book])])
+            found.append(code)
+            left = left - quantizer(code, book = book)
+        # (a code is exact in f32, as every stage's rows are read out)
+        output("hidden", ops.gather.concat_cols(found).cast(f32))
+
+    return module(s, forward)
+
+def _by_channel(x, rows, joined):
+    """The columns of `x`, `rows` rows joined channel by channel, as one row
+    after another; or, `joined`, those put channel by channel."""
+    wide = x.width // rows
+    cols = iota_like(x, x.width)
+    if joined:
+        return x.gather_cols(cols % rows * wide + cols // rows)
+    return x.gather_cols(cols % wide * rows + cols // wide)
+
+def decode_readings(k):
+    """The readings that make a frame's codes audio, in order: its latent,
+    then a stage each, the last one's rows samples."""
+    return ["codec.frames"] + ["codec.{}".format(i) for i in range(len(k.decoder))]
+
+def encode_readings(k):
+    """The readings that make audio codes, in order: a stage each, then the
+    quantizer."""
+    return ["clip.{}".format(i) for i in range(len(k.encoder))] + ["clip.codes"]
+
+def moss_codec(k):
+    """The codec of dimensions `k` (`MOSS_CODECS`) as a module, its forward
+    given each reading's arm (`decode_readings`, `encode_readings`). A
+    reading puts out its every row."""
+    left = [k.patches[i + 1] * k.outer[i + 1] for i in range(len(k.decoder) - 1)]
+    between = lambda d, width: None if width == d.hidden and not k.projected else width
+    # A decoder's stage leaves the rows of the next; an encoder's reads those
+    # of the one before, joined.
+    decoder = [codec_stage(d, k.outer[i], between(d, w)) for i, (d, w) in enumerate(zip(k.decoder, left + [PATCH]))]
+    joined = [PATCH] + list(reversed(left))
+    back = list(reversed(k.outer))
+    encoder = [codec_stage(d, between(d, joined[i]), back[i]) for i, d in enumerate(k.encoder)]
+    s = struct(
+        quantizer = book_projections(k),
+        decoder = decoder,
+        # The part a deployment that hears no clip does without.
+        hears = hearing(k, encoder, joined),
+    )
+
+    def forward(s, decode, encode):
+        codes = decode[0].input("codes", "row", k.books, dtype.i32)
+        output("hidden", s.quantizer(codes))
+        for i, (stage, arm) in enumerate(zip(s.decoder, decode[1:])):
+            x = stage(rows_input(arm, k.outer[i]), arm)
+            output("hidden", _by_channel(x, k.patches[i + 1], False) if stage.output == None else x)
+        if s.hears != None:
+            s.hears(encode, s.quantizer)
+
+    return module(s, forward)
+
+# The part of a program holding the codec as its field `codec` that hears a
+# clip.
+CLIP_PART = {"clip": "codec.hears"}
+
+def codec_meta(k):
+    """What a guest that codes through it reads: its rate and channels, a
+    frame's samples of each, its books, the readings of each way, and the
+    release that holds it."""
+    return {
+        "rate": k.rate,
+        "channels": k.channels,
+        "frame_samples": PATCH * k.rows_a_frame // k.channels,
+        "books": k.books,
+        "stages": decode_readings(k),
+        "hears": encode_readings(k),
+        "release": k.release,
+    }

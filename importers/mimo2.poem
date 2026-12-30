@@ -3,11 +3,12 @@
 # (`.weight` beside `.weight_scale`), the dense projections FP8 beside
 # `weight_scale_inv` (kept FP8, a factor a laid row, or read out through
 # their block factors), the fused qkv pre-sharded in `c.shards` chunks
-# ([Q_0|K_0|V_0|Q_1|...]). Each weight is read under its canonical name, the
+# ([Q_0|K_0|V_0|Q_1|...]); or MiMo-V2-Flash's, its q, k, v and experts apart
+# in FP8. Each weight is read under its canonical name, the
 # path of its field in the model's state.
 
-load("./lib/codec.poem", "notes_leaf", "told", "fp8_factors")
-load("../models/mimo2.poem", "config")
+load("./lib/codec.poem", "cuts_experts", "decoded", "fp8_factors", "read_cut", "read_experts", "read_expr", "read_from", "read_tensor")
+load("./lib/rope.poem", "computes")
 
 FP8 = raw(dtype.e4m3)
 
@@ -51,6 +52,9 @@ def readable(b, w, name, rows = None, chunks = 0):
 def read_qkv(b, c, at, name):
     """Each head's rows out of the chunk that holds it, unpadded: the
     attention prologue lays them out."""
+    # (what is laid anew is checked to be what it says it is)
+    if laid(name) != None:
+        b.reads_leaf(at.qkv, name, yields = laid(name))
     hidden = c.hidden
     kv = c.full_kv_heads if at.sinks == None else c.window_kv_heads
     if c.q_heads % c.shards != 0 or kv % c.shards != 0:
@@ -111,9 +115,23 @@ def laid(name):
     as it is stored."""
     return dtype.e4m3g128 if stored(name) == FP8 else None
 
+def read_dense(b, f, n, part = None):
+    """A dense layer's MLP `f`, its FP8 laid a factor a row."""
+    for leg, name in [(f.gate, n("mlp.gate_proj.weight")), (f.up, n("mlp.up_proj.weight")), (f.down, n("mlp.down_proj.weight"))]:
+        def dense():
+            if laid(name) != None:
+                b.reads_leaf(leg, name, yields = laid(name))
+            if kept(f.gate):
+                kept_legs(b, leg, [name])
+            elif leg == f.down:
+                b.read(leg, name)
+            else:
+                b.push(tensor(leg.name, readable(b, leg, name), encoding(leg.dtype)))
+
+        read_from(b, [(leg, name)], dense, held = laid(name), part = part)
+
 def read_release(b, s, c):
-    probing = not b.reads_weights
-    leaf = lambda w, names: notes_leaf(b, w, names) if probing else b.read(w, names)
+    leaf = lambda w, name: read_tensor(b, w, name)
     leaf(s.embed, "model.embed_tokens.weight")
     leaf(s.final_norm.w, "model.norm.weight")
     leaf(s.head, "lm_head.weight")
@@ -122,68 +140,123 @@ def read_release(b, s, c):
         at = w.attn
         leaf(w.attn_norm.w, n("input_layernorm.weight"))
         leaf(w.mlp_norm.w, n("post_attention_layernorm.weight"))
-        # A plane laid anew states the dtype its read yields: noted while
-        # probed, checked against what the read lands while read.
+        # A plane laid anew states the dtype its read makes it.
         qkv = n("self_attn.qkv_proj.weight")
-        if probing or laid(qkv) != None:
-            b.reads_leaf(at.qkv, qkv, yields = laid(qkv))
-        if not probing:
-            read_qkv(b, c, at, qkv)
+        read_from(b, [(at.qkv, qkv)], lambda: read_qkv(b, c, at, qkv), held = laid(qkv))
         leaf(at.o_proj, n("self_attn.o_proj.weight"))
         if at.sinks != None:
             leaf(at.sinks, n("self_attn.attention_sink_bias"))
         f = w.mlp
         if not hasattr(f, "router"):
-            legs = [(f.gate, n("mlp.gate_proj.weight")), (f.up, n("mlp.up_proj.weight")), (f.down, n("mlp.down_proj.weight"))]
-            for leg, name in legs:
-                if probing or laid(name) != None:
-                    b.reads_leaf(leg, name, yields = laid(name))
-            if probing:
-                continue
-            if kept(f.gate):
-                for leg, name in legs:
-                    kept_legs(b, leg, [name])
-            else:
-                for leg, name in legs[:2]:
-                    b.push(tensor(leg.name, readable(b, leg, name), encoding(leg.dtype)))
-                b.read(f.down, legs[2][1])
+            read_dense(b, f, n)
             continue
-        leaf(f.router, n("mlp.gate.weight"))
-        leaf(f.bias, n("mlp.gate.e_score_correction_bias"))
+        read_cut(b, f.router, n("mlp.gate.weight"), cuts_experts(c))
+        read_cut(b, f.bias, n("mlp.gate.e_score_correction_bias"), cuts_experts(c))
         expert = lambda e, leg: n("mlp.experts.{}.{}_proj".format(e, leg))
         for bank, leg in [(f.gate, "gate"), (f.up, "up"), (f.down, "down")]:
             stems = [expert(e, leg) for e in range(bank.shape[0])]
-            if probing:
-                notes_leaf(b, bank, [stem + ".weight" for stem in stems])
-            else:
-                packed_bank(b, bank, stems)
+            read_from(b, [(bank, [stem + ".weight" for stem in stems])], lambda: packed_bank(b, bank, stems))
 
-def v2_flash(b, s):
-    """MiMo-V2-Flash, the release before V2.6: recognized, to be refused by
-    name once read (probed, it holds the table, so it is told from releases
-    of other families)."""
-    if not b.reads_weights:
-        notes_leaf(b, s.embed, "model.embed_tokens.weight")
+def read_legs(b, c, w, names):
+    """The fused qkv `w` from q, k and v apart, each scaled as the fused one
+    is: afresh in each of `c.shards` chunks of its rows."""
+    if laid(names[0]) != None:
+        b.reads_leaf(w, names, yields = laid(names[0]))
+    if kept(w):
+        factors = []
+        for name in names:
+            rows = shape(name)[0]
+            factors.append(src(name + "_scale_inv").gather(0, factor_rows(0, rows, rows // c.shards)))
+        kept_read(b, w, concat(0, [src(name) for name in names]), concat(0, factors), w.shape[0])
         return
-    fail("MiMo-V2-Flash is not supported: its release stores q, k and v apart and its experts FP8 in 128-square blocks; the mimo2 entries read MiMo-V2.6's (its qkv fused, its experts MXFP4)")
+    decoded(w, names)
+    parts = [readable(b, w, name, chunks = c.shards) for name in names]
+    b.push(tensor(w.name, concat(0, parts), encoding(w.dtype), shape = w.shape))
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def read_mtp(b, m, c, n):
+    """One draft layer, its tensors named by `n`: its fused `eh_proj` cut in
+    two, its attention and dense MLP read as the trunk's."""
+    part = "mtp"
+    leaf = lambda w, name: read_tensor(b, w, n(name), part = part)
+    leaf(m.pre_fc.embedding.w, "enorm.weight")
+    leaf(m.pre_fc.hidden.w, "hnorm.weight")
+    eh = n("eh_proj.weight")
+    read_expr(b, m.fc_embed, eh, lambda: src(eh).slice(1, 0, c.hidden), part = part)
+    read_expr(b, m.fc_hidden, eh, lambda: src(eh).slice(1, c.hidden, c.hidden), part = part)
+    leaf(m.mixer_norm.w, "input_layernorm.weight")
+    qkv = [n("self_attn.{}_proj.weight".format(leg)) for leg in ["q", "k", "v"]]
+    read_from(b, [(m.attn.qkv, qkv)], lambda: read_legs(b, c, m.attn.qkv, qkv), held = laid(qkv[0]), part = part)
+    leaf(m.attn.o_proj, "self_attn.o_proj.weight")
+    leaf(m.attn.sinks, "self_attn.attention_sink_bias")
+    leaf(m.mlp_norm.w, "pre_mlp_layernorm.weight")
+    read_dense(b, m.mlp, n, part = part)
+    leaf(m.norm.w, "final_layernorm.weight")
+
+def read_v2(b, s, c):
+    """MiMo-V2-Flash's release: q, k and v apart and each expert's projections,
+    all FP8 in 128-square blocks. Its three draft layers (`model.mtp.`) are
+    the part `mtp`."""
+    if hasattr(s, "mtp"):
+        for l, m in enumerate(s.mtp.layers):
+            read_mtp(b, m, c, lambda leaf: "model.mtp.layers.{}.{}".format(l, leaf))
+    else:
+        b.passes_over("model.mtp.")
+    leaf = lambda w, name: read_tensor(b, w, name)
+    leaf(s.embed, "model.embed_tokens.weight")
+    leaf(s.final_norm.w, "model.norm.weight")
+    leaf(s.head, "lm_head.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+        at = w.attn
+        leaf(w.attn_norm.w, n("input_layernorm.weight"))
+        leaf(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+        qkv = [n("self_attn.{}_proj.weight".format(leg)) for leg in ["q", "k", "v"]]
+        read_from(b, [(at.qkv, qkv)], lambda: read_legs(b, c, at.qkv, qkv), held = laid(qkv[0]))
+        leaf(at.o_proj, n("self_attn.o_proj.weight"))
+        if at.sinks != None:
+            leaf(at.sinks, n("self_attn.attention_sink_bias"))
+        f = w.mlp
+        if not hasattr(f, "router"):
+            read_dense(b, f, n)
+            continue
+        read_cut(b, f.router, n("mlp.gate.weight"), cuts_experts(c))
+        read_cut(b, f.bias, n("mlp.gate.e_score_correction_bias"), cuts_experts(c))
+        for bank, name in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+            read_experts(b, bank, [n("mlp.experts.{}.{}.weight".format(e, name)) for e in range(bank.shape[0])])
+
+# What V2-Flash's chat template is told to think by.
+THINKING = "enable_thinking"
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
+    b.leaves_out("the head that drafts its next tokens", ["model.mtp."])
+    states = computes(c.full_theta, c.norm_eps)
+    if c.fused:
+        return [checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("model.layers.0.self_attn.qkv_proj.weight") and not has("model.layers.0.mlp.gate_up_proj.weight"),
+            states = states,
             extra = lambda b, s: read_release(b, s, c),
-        ),
-        checkpoint(
-            "hf",
-            told = told,
-            recognizes = lambda ckpt: has("model.layers.0.self_attn.q_proj.weight") and has("model.layers.1.self_attn.attention_sink_bias"),
-            extra = v2_flash,
-        ),
-    ]
+        )]
+    return [checkpoint(
+        "hf",
+        recognizes = lambda ckpt: has("model.layers.0.self_attn.q_proj.weight") and has("model.layers.1.self_attn.attention_sink_bias"),
+        # The template tells V2-Flash from its base, which has no format of
+        # its own.
+        states = dict(states, chat_template = wording(has = [THINKING]) if c.format else wording(lacks = [THINKING])),
+        extra = lambda b, s: read_v2(b, s, c),
+    )]
 
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "head": target,
+        "layers.*.mlp.router": target,
+        "mtp.layers.*.fc_*": target,
+    }
+
+# The file that answers for it.
+serves = "mimo.wasm"

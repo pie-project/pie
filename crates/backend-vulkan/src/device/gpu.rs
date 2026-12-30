@@ -70,12 +70,25 @@ impl backend_gpu::backend::Context<Api> for Context {
         Context::spanned(self)
     }
 
+    #[cfg(feature = "fault-injection")]
+    fn lose(&self) {
+        Context::lose(self);
+    }
+
+    fn ended(&self) -> backend_gpu::ended::Ended {
+        Context::ended(self)
+    }
+
     fn idle(&self) -> bool {
         Context::idle(self)
     }
 
     fn max_buffer(&self) -> u64 {
         Context::max_buffer(self)
+    }
+
+    fn max_groups(&self) -> [u32; 3] {
+        Context::max_groups(self)
     }
 
     fn name(&self) -> &str {
@@ -165,6 +178,10 @@ impl backend_gpu::backend::Frame<Api> for Frame {
 
     fn dispatches(&self) -> u64 {
         Frame::dispatches(self)
+    }
+
+    fn uniform_room(&self) -> Option<(u64, u64)> {
+        Frame::uniform_room(self)
     }
 
     fn flush(&self) -> Result<()> {

@@ -33,10 +33,7 @@ fn redirect(op: &mut Operation, from: ValueId, to: ValueId) -> bool {
     };
     match op {
         Operation::Ssm(Ssm::CausalConv1d { x, .. }) => swap(x),
-        Operation::Ssm(Ssm::GatedDelta { qkv, z, .. }) => {
-            swap(qkv);
-            swap(z);
-        }
+        Operation::Ssm(Ssm::GatedDelta { qkv, .. }) => swap(qkv),
         Operation::Elemwise(Elemwise::Cast { x, .. }) => swap(x),
         _ => return false,
     }

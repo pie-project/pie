@@ -2,9 +2,9 @@
 # `models/gemma4.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("../models/gemma4.poem", "config")
-load("./lib/codec.poem", "cuts_experts", "flattened", "read_expr", "read_tensor", "told")
+load("./lib/codec.poem", "cuts_experts", "read_expr", "read_tensor")
 load("./lib/experts.poem", "read_routed")
+load("./lib/gemma_towers.poem", "read_audio", "read_vision")
 
 # A Gemma 4 checkpoint: Hugging Face (`transformers`) and MLX
 # (`mlx_lm`) safetensors, and GGUF. A drafter shipped apart is merged in
@@ -15,6 +15,8 @@ HF = struct(
     vision = "model.vision_tower.",
     embedder = "model.vision_embedder.",
     embed_vision = "model.embed_vision.embedding_projection.weight",
+    audio = "model.audio_tower.",
+    embed_audio = "model.embed_audio.embedding_projection.weight",
 )
 
 MLX = struct(
@@ -22,6 +24,8 @@ MLX = struct(
     vision = "vision_tower.",
     embedder = "vision_embedder.",
     embed_vision = "embed_vision.embedding_projection.weight",
+    audio = "audio_tower.",
+    embed_audio = "embed_audio.embedding_projection.weight",
 )
 
 def read_embedder(b, e, layout):
@@ -40,48 +44,6 @@ def read_embedder(b, e, layout):
     pos = at(lambda e: e.pos_embed)
     read_expr(b, pos, table, lambda: src(table).permute([pos.shape[0] // 2, 2, pos.shape[1]], [1, 0, 2], stored(table)).transmute(pos.shape, stored(table)), part = "vision")
     tensor(at(lambda e: e.projection), layout.embed_vision)
-
-def read_tower(b, t, layout):
-    """The vision tower, as the part `vision`."""
-    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
-    flat = lambda w, name: read_expr(b, w, name, lambda: flattened(name, w.shape, broadcast = True), part = "vision")
-    v = lambda leaf: layout.vision + leaf
-    tensor(t.patch_embed if t != None else None, v("patch_embedder.input_proj.weight"))
-    flat(t.pos_embed if t != None else None, v("patch_embedder.position_embedding_table"))
-    tensor(t.projection if t != None else None, layout.embed_vision)
-    if t != None and t.std != None:
-        tensor(t.std.bias, v("std_bias"))
-        tensor(t.std.scale, v("std_scale"))
-    for l, blk in enumerate(t.blocks if t != None else []):
-        n = lambda leaf: v("encoder.layers.{}.{}".format(l, leaf))
-        for w, name in [
-            (blk.attn_norm.w, n("input_layernorm.weight")),
-            (blk.post_attn_norm.w, n("post_attention_layernorm.weight")),
-            (blk.pre_ffw_norm.w, n("pre_feedforward_layernorm.weight")),
-            (blk.post_ffw_norm.w, n("post_feedforward_layernorm.weight")),
-            (blk.q_norm.w, n("self_attn.q_norm.weight")),
-            (blk.k_norm.w, n("self_attn.k_norm.weight")),
-        ]:
-            tensor(w, name)
-        for cl, stem in [
-            (blk.q, n("self_attn.q_proj")),
-            (blk.k, n("self_attn.k_proj")),
-            (blk.v, n("self_attn.v_proj")),
-            (blk.o, n("self_attn.o_proj")),
-            (blk.gate, n("mlp.gate_proj")),
-            (blk.up, n("mlp.up_proj")),
-            (blk.down, n("mlp.down_proj")),
-        ]:
-            tensor(cl.bank, stem + ".linear.weight")
-            if cl.clip != None:
-                k = cl.clip
-                for w, suffix in [
-                    (k.in_lo, "input_min"),
-                    (k.in_hi, "input_max"),
-                    (k.out_lo, "output_min"),
-                    (k.out_hi, "output_max"),
-                ]:
-                    flat(w, stem + "." + suffix)
 
 def read_eagle(b, a):
     """E4B's EAGLE head under `aux.`, as the part `eagle`."""
@@ -115,11 +77,10 @@ def read_assistant(b, a, readings):
     tensor = lambda w, name: read_tensor(b, w, name, part = "mtp")
     at = lambda f: f(a) if a != None else None
     split = has("aux.pre_projection_embed.weight")
-    probing = not b.reads_weights
     names = ["aux.pre_projection_embed.weight", "aux.pre_projection_hidden.weight"]
-    if probing or split:
+    if split:
         read_expr(b, at(lambda a: a.pre), names, lambda: concat(1, [src(x) for x in names]), part = "mtp")
-    if probing or not split:
+    else:
         tensor(at(lambda a: a.pre), "aux.pre_projection.weight")
     tensor(at(lambda a: a.post), "aux.post_projection.weight")
     tensor(at(lambda a: a.embed), "aux.model.embed_tokens.weight")
@@ -190,11 +151,7 @@ def read_safetensors(b, s, c, layout, cut, shallow):
             v = n("self_attn.v_proj.weight")
             read(w.attn.k, k)
             # A layer whose values are its keys stores no `v_proj`.
-            probing = not b.reads_weights
-            if probing or has(v):
-                read(w.attn.v, v)
-            if probing or not has(v):
-                read(w.attn.v, k)
+            read(w.attn.v, v if has(v) else k)
         read(w.attn.o, n("self_attn.o_proj.weight"))
         read(w.mlp.gate, n("mlp.gate_proj.weight"))
         read(w.mlp.up, n("mlp.up_proj.weight"))
@@ -210,7 +167,7 @@ def read_safetensors(b, s, c, layout, cut, shallow):
         name = at("per_layer_model_projection.weight")
         # A miniature (`shallow`: `layers` named) reads the first of its
         # release's layers' rows.
-        if shallow and b.reads_weights and has(name) and shape(name)[0] > rows:
+        if shallow and has(name) and shape(name)[0] > rows:
             b.read_expr(ple.model_proj, src(name).slice(0, 0, rows))
         else:
             read(ple.model_proj, name)
@@ -227,7 +184,9 @@ def read_safetensors(b, s, c, layout, cut, shallow):
         if getattr(c.vision, "embedder", False):
             read_embedder(b, s.tower, layout)
         else:
-            read_tower(b, s.tower, layout)
+            read_vision(b, s.tower, layout.vision, layout.embed_vision)
+    if hasattr(s, "ear"):
+        read_audio(b, s.ear, layout.audio, layout.embed_audio)
     if hasattr(s, "draft"):
         read_eagle(b, s.draft)
     if hasattr(s, "assistant"):
@@ -240,11 +199,17 @@ def read_gguf(b, s, c):
     spelling of those is settled)."""
     read = lambda w, name: read_tensor(b, w, name)
     for w in s.layers:
+        if w.moe != None and not b.reads_weights:
+            return
         if w.moe != None:
             fail("this model routes its feedforward through experts and no GGUF spelling of gemma 4's `experts.switch_glu.*` or `router.*` is settled; import it from the safetensors checkpoint")
     table = "per_layer_token_embd.weight"
-    if s.ple != None and b.reads_weights and has(table) and stored(table).raw == None:
-        fail("`{}` is stored quantized, and each layer's columns are cut from it as plain values alone; import a bf16 GGUF or the safetensors release".format(table))
+
+    def columns(first, count):
+        if stored(table).raw == None:
+            fail("`{}` is stored quantized, and each layer's columns are cut from it as plain values alone; import a bf16 GGUF or the safetensors release".format(table))
+        return src(table).slice(1, first, count)
+
     read(s.embed, "token_embd.weight")
     read(s.final_norm.w, "output_norm.weight")
     for l, w in enumerate(s.layers):
@@ -260,11 +225,7 @@ def read_gguf(b, s, c):
             read(w.attn.k, blk("attn_k.weight"))
             # A layer whose values are its keys stores no `attn_v`.
             v = blk("attn_v.weight")
-            probing = not b.reads_weights
-            if probing or has(v):
-                read(w.attn.v, v)
-            if probing or not has(v):
-                read(w.attn.v, blk("attn_k.weight"))
+            read(w.attn.v, v if has(v) else blk("attn_k.weight"))
         read(w.attn.o, blk("attn_output.weight"))
         read(w.mlp.gate, blk("ffn_gate.weight"))
         read(w.mlp.up, blk("ffn_up.weight"))
@@ -276,17 +237,17 @@ def read_gguf(b, s, c):
         read(ple.model_proj, "per_layer_model_proj.weight")
         read(ple.model_norm.w, "per_layer_proj_norm.weight")
         for l, p in enumerate(ple.per_layer):
-            read_expr(b, p.table, table, lambda: src(table).slice(1, l * c.ple_dim, c.ple_dim))
+            read_expr(b, p.table, table, lambda: columns(l * c.ple_dim, c.ple_dim))
             read(p.gate, "blk.{}.inp_gate.weight".format(l))
             read(p.proj, "blk.{}.proj.weight".format(l))
             read(p.norm.w, "blk.{}.post_norm.weight".format(l))
             read(p.scalar, "blk.{}.layer_output_scale.weight".format(l))
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
+    b.leaves_out("what the model hears with", ["model.audio_tower.", "model.embed_audio."])
     states = {
         "text_config.rope_parameters.full_attention.rope_theta": c.theta_global,
         "text_config.rope_parameters.sliding_attention.rope_theta": c.theta_local,
@@ -295,22 +256,32 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has(HF.trunk + "layers.0.layer_scalar"),
-            extra = lambda b, s: read_safetensors(b, s, c, HF, cuts_experts(m), "layers" in m.args),
+            extra = lambda b, s: read_safetensors(b, s, c, HF, cuts_experts(c), "layers" in c.args),
         ),
         checkpoint(
             "mlx",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has(MLX.trunk + "layers.0.layer_scalar"),
-            extra = lambda b, s: read_safetensors(b, s, c, MLX, cuts_experts(m), "layers" in m.args),
+            extra = lambda b, s: read_safetensors(b, s, c, MLX, cuts_experts(c), "layers" in c.args),
         ),
         checkpoint(
             "gguf",
-            told = told,
             recognizes = lambda ckpt: text_attribute("general.architecture") == "gemma4",
             extra = lambda b, s: read_gguf(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "layers.*.moe.router": dtype.u8g64 if target == dtype.u4g64 else target,
+        "ple.**": target,
+        "tower.projection": target,
+        "ear.projection": target,
+    }
+
+# The file that answers for it.
+serves = "gemma.wasm"

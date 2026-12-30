@@ -6,7 +6,7 @@ use backend_cpu::forward::{StreamLane, StreamStep, Values};
 use poem::star::{Knobs, Source};
 use poem_ir::{Platform, Request, ValueId};
 
-/// The columns each row holds.
+/// The columns each row holds, at the least.
 pub const WIDTH: usize = 64;
 
 fn models() -> std::path::PathBuf {
@@ -92,8 +92,8 @@ impl Schedule {
             (self.host.stream_values(&step, &[], &[value])).expect("the schedule runs on the host");
         got.retain(|c| c.value == value);
         match got.pop().map(|c| (c.rows, c.width, c.values)) {
-            Some((1, WIDTH, Values::F32(v))) => v,
-            other => panic!("`{name}` is one f32 row of {WIDTH}, not {other:?}"),
+            Some((1, WIDTH.., Values::F32(v))) => v,
+            other => panic!("`{name}` is one f32 row of {WIDTH} or more, not {other:?}"),
         }
     }
 }

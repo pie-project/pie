@@ -1,22 +1,18 @@
-# The LiquidAI LFM3 family: `def model(size, layers, kv_dtype)` is the
-# program its arguments name (`-a size=1p7b`), `lfm3(c)` the model of
-# dimensions `c`. Gated
-# short-convolution layers (`B*x` through a depthwise causal conv, gated by
-# `C`) between GQA layers, which alternate full attention (zero-tail partial
-# RoPE over the first quarter of each head's pairs) and sliding attention
-# (full RoPE), each with per-head q/k RMSNorm and a per-head sigmoid output
-# gate; sandwich RMSNorms around every operator and SwiGLU MLP, a final
-# `embedding_norm`, and the head tied to the table. Its projections (the
-# group `proj`) and its table (`table`) state no dtype: the deployment's
-# precisions hold them, or its `weights` knob. Its norms and conv taps
+# The LiquidAI LFM3 family: `def model(size, layers, kv_dtype)` is the program
+# its arguments name (`-a size=1p7b`), `lfm3(c)` the model of dimensions `c`.
+# Gated short-convolution layers (`B*x` through a depthwise causal conv, gated
+# by `C`) between GQA layers, which alternate full attention (zero-tail
+# partial RoPE over the first quarter of each head's pairs) and sliding
+# attention (full RoPE), each with per-head q/k RMSNorm and a per-head sigmoid
+# output gate; sandwich RMSNorms around every operator and SwiGLU MLP, a final
+# `embedding_norm`, and the head tied to the table. Its norms and conv taps
 # compute in the deployment's compute dtype; its kv rows are kept at the
-# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by importers/lfm3.poem.
+# `kv_dtype` it is given, else at the deployment's kv dtype. A release is read
+# onto it by importers/lfm3.poem.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/peft.poem", "lora")
 load("./lib/sizes.poem", "sized", "published")
 
 # LFM's byte-level BPE, preferring whole tokens: 124893 merges' tokens and
@@ -48,16 +44,16 @@ def short_conv(c):
     """LFM's gated short conv: `in_proj` packs `[B | C | x]`; `C * conv(B * x)`."""
     h, kw = c.hidden, c.conv_width
     s = struct(
-        in_proj = linear(h, 3 * h, group = "proj"),
+        in_proj = linear(h, 3 * h),
         conv = weight([h, kw]),
-        out_proj = linear(h, h, group = "proj"),
-        state = state([kw, h], dtype.bf16),
+        out_proj = linear(h, h),
+        state = state([kw, h]),
     )
 
-    def forward(s, x, inputs):
+    def forward(s, x):
         b, gate, v = ops.gather.split_cols(s.in_proj(x), [h, h, h])
         bx = _mul(b, v)
-        conv = ops.ssm.causal_conv1d(bx, s.conv, inputs.state(s.state), kw, plain = True)
+        conv = ops.ssm.causal_conv1d(bx, s.conv, s.state, kw, plain = True)
         return s.out_proj(_mul(gate, conv))
 
     return module(s, forward)
@@ -74,11 +70,11 @@ def attention(c, kind):
     win = None if is_full else c.window
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q_proj = linear(c.hidden, c.q_heads * hd, group = "proj"),
-        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        gate_proj = linear(c.hidden, c.q_heads, group = "proj"),
-        o_proj = lora(linear(c.q_heads * hd, c.hidden, group = "proj")),
+        q_proj = linear(c.hidden, c.q_heads * hd),
+        k_proj = linear(c.hidden, c.kv_heads * hd),
+        v_proj = linear(c.hidden, c.kv_heads * hd),
+        gate_proj = linear(c.hidden, c.q_heads),
+        o_proj = linear(c.q_heads * hd, c.hidden),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
@@ -89,8 +85,8 @@ def attention(c, kind):
         k = s.k_norm(s.k_proj(x))
         v = s.v_proj(x)
         q, k = ops.elemwise.rope(q, positions, hd, theta, turn, k = k)
-        ops.attn.kv_append(k, v, s.kv)
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, window = win, mask = True, scores = is_full)
+        k, v = s.kv.append(k, v)
+        o = attend(q, k, v, hd, sm_scale, window = win, mask = True, scores = is_full)
         return s.o_proj(gate_sigmoid_mul_heads(o, s.gate_proj(x), hd, 1.0))
 
     return module(s, forward)
@@ -103,13 +99,13 @@ def decoder_layer(c, kind):
         attn = None if is_conv else attention(c, kind),
         post_operator_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         ffn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = swiglu(c.hidden, c.inter, group = "proj"),
+        mlp = swiglu(c.hidden, c.inter),
         post_ffn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
 
     def forward(s, y, inputs, positions):
         x = s.operator_norm(y)
-        o = s.conv(x, inputs) if s.conv != None else s.attn(x, inputs, positions)
+        o = s.conv(x) if s.conv != None else s.attn(x, inputs, positions)
         y = residual_add(s.post_operator_norm(o), y)
         f = s.mlp(s.ffn_norm(y))
         return residual_add(s.post_ffn_norm(f), y)
@@ -124,7 +120,7 @@ def lfm3(c, layers = None):
     if layers > len(kinds):
         fail("LFM3 states {} layer types and the model asks {} layers".format(len(kinds), layers))
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [decoder_layer(c, kind) for kind in kinds],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
@@ -135,7 +131,7 @@ def lfm3(c, layers = None):
         y = s.embed(inputs.tokens())
         for layer in s.layers:
             y = layer(y, inputs, positions)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        x = s.final_norm(y).read()
         output("logits", ops.linear.lm_head(x, s.embed))
 
     return program(s, forward, meta = published(c))
@@ -166,9 +162,9 @@ SAMPLING = {"temperature": 0.1, "top_k": 50}
 
 def config(size = "1p7b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("LFM3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "lfm3")
+    return sized("LFM3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "lfm3", context = 262144)
 
 def model(size = "1p7b", layers = None, kv_dtype = None, **overrides):
     """LFM3 of the size `size` names (`SIZES`), `layers` deep where given (a

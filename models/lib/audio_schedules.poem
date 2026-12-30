@@ -32,8 +32,8 @@ def epss_sway_times(arm, width):
     (F5's inference default -1; 0 for none). Column `i` holds the pruned
     time at an EPSS step count, else `i / n`, swayed; 0 from `i = n + 1` on.
     """
-    n = arm.input("steps", dtype.f32, "row", 1)
-    coef = arm.input("sway", dtype.f32, "row", 1)
+    n = arm.input("steps", "row", 1, dtype.f32)
+    coef = arm.input("sway", "row", 1, dtype.f32)
     i = iota_like(n, width)
     t = i / n
     for k, marks in EPSS:
@@ -43,21 +43,21 @@ def epss_sway_times(arm, width):
         t = n.eq(float(k)).select(pruned, t)
     times_out("t", i, n, sway(t, coef))
 
-def falling_sway_times(arm, width, held = dtype.f32):
+def falling_sway_times(arm, width):
     """VoxCPM's CFM times (`UnifiedCFM.forward`) as one row of `width`:
     `linspace(1, 0, n + 1)` swayed by `sway` (VoxCPM's default 1); 0 from
-    `i = n + 1` on. The release lays them out at its model's dtype, `held`:
+    `i = n + 1` on. The release lays them out at its model's dtype:
     the times and the sway land in it before the row widens to f32."""
-    n = arm.input("steps", dtype.f32, "row", 1)
-    coef = arm.input("sway", dtype.f32, "row", 1).cast(held)
+    n = arm.input("steps", "row", 1, dtype.f32)
+    coef = arm.input("sway", "row", 1, dtype.f32).cast()
     i = iota_like(n, width)
-    t = sway(((i / n) * -1.0 + 1.0).cast(held), coef)
+    t = sway(((i / n) * -1.0 + 1.0).cast(), coef)
     times_out("t", i, n, t.cast(dtype.f32))
 
 def cosine_times(arm, width):
     """A cosine CFM's times (CosyVoice / S3Gen `t_scheduler = "cosine"`) as
     one row of `width`: `1 - cos(pi/2 * i / n)`; 0 from `i = n + 1` on."""
-    n = arm.input("steps", dtype.f32, "row", 1)
+    n = arm.input("steps", "row", 1, dtype.f32)
     i = iota_like(n, width)
     times_out("t", i, n, ((i / n) * (PI / 2.0)).cos() * -1.0 + 1.0)
 
@@ -69,7 +69,7 @@ def exponential_sigmas(arm, width, sigma_min, sigma_max):
     log(sigma_min)))` and 0 from `i = n` on; `timesteps`, the noise the model
     is conditioned on, `atan(sigma) * 2 / pi`, 0 from `i = n` on.
     """
-    n = arm.input("steps", dtype.f32, "row", 1)
+    n = arm.input("steps", "row", 1, dtype.f32)
     i = iota_like(n, width)
     hi = (0.0 * n + sigma_max).log()
     span = hi - (0.0 * n + sigma_min).log()

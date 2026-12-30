@@ -4,10 +4,10 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("../models/lfm2_moe.poem", "config")
-load("./lib/codec.poem", "cuts_experts", "notes_leaf", "read_expr", "read_tensor", "squeezed", "told")
+load("./lib/codec.poem", "cuts_experts", "read_expr", "read_tensor", "squeezed")
 load("./lib/gguf.poem", "dense", "gguf", "projected", "read_decoder", "routed")
 load("./lib/rope.poem", "turns_at")
+load("./lib/stored.poem", "at_least_8_bits")
 
 def read_bank(b, w, names):
     """A routed bank from each expert's plane, stacked on its leading axis."""
@@ -40,10 +40,7 @@ def read_release(b, s, mlx):
             tensor(v.in_proj, n("conv.in_proj.weight"))
             # The taps 1024 times the checkpoint's (see `short_conv`).
             conv = n("conv.conv.weight")
-            if b.reads_weights:
-                b.read_over(v.w, conv, lambda _: squeezed(conv).scale(1024.0))
-            else:
-                notes_leaf(b, v.w, conv)
+            b.read_over(v.w, conv, lambda _: squeezed(conv).scale(1024.0))
             tensor(v.out_proj, n("conv.out_proj.weight"))
         f = w.mlp
         if not hasattr(f, "router"):
@@ -84,11 +81,10 @@ def read_gguf(b, s, cut):
         if w.conv != None:
             b.read_over(w.conv.w, "blk.{}.shortconv.conv.weight".format(l), lambda e: e.scale(1024.0))
 
-def checkpoints(b, s, m):
+def checkpoints(b, s, c):
     """Transformers' safetensors, each expert apart, or mlx_lm's, the
     experts stacked under `switch_mlp`, told apart by the first routed
     layer's banks; or llama.cpp's GGUF."""
-    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     first = "model.layers.{}.feed_forward.".format(c.dense_layers)
     trunk = lambda: has("model.embed_tokens.weight") and has("model.layers.0.conv.in_proj.weight")
@@ -96,18 +92,23 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: trunk() and has("model.layers.0.feed_forward.w1.weight") and not has(first + "switch_mlp.down_proj.weight"),
             extra = lambda b, s: read_release(b, s, False),
         ),
         checkpoint(
             "mlx",
-            told = told,
             states = states,
             recognizes = lambda ckpt: trunk() and has(first + "switch_mlp.down_proj.weight"),
             extra = lambda b, s: read_release(b, s, True),
         ),
         gguf("lfm2", lambda b, s: read_gguf(b, s, False), states = states),
-        gguf("lfm2moe", lambda b, s: read_gguf(b, s, cuts_experts(m)), states = states),
+        gguf("lfm2moe", lambda b, s: read_gguf(b, s, cuts_experts(c)), states = states),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"embed": at_least_8_bits(target)}
+
+# The file that answers for it.
+serves = "lfm.wasm"

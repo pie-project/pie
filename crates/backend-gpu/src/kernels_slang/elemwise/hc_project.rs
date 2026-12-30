@@ -4,7 +4,7 @@
 use super::hc::MAX_HC_MULT;
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const HC_PROJECT: &str = "elemwise/hc_project.slang";
 
@@ -13,10 +13,10 @@ const BLOCK: u32 = 256;
 
 pub fn project(
     ctx: &Ctx<'_>,
-    normed: Tensor,
+    normed: Placed,
     hc_fn: Tensor,
     stream_count: u32,
-    mixes: Tensor,
+    mixes: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.hc_project";
     debug_assert!(
@@ -62,24 +62,23 @@ pub fn project(
         ));
     }
     let rows = nonzero(OP, "rows", mixes.rows)?;
-    let lanes = rows
-        .checked_mul(mix_hc)
-        .and_then(|p| p.checked_mul(BLOCK))
-        .ok_or_else(|| {
-            refuse(
-                OP,
-                format!("the grid will not launch: {rows} rows x {mix_hc}"),
-            )
-        })?;
+    let mixes_across = mix_hc.checked_mul(BLOCK).ok_or_else(|| {
+        refuse(
+            OP,
+            format!("the grid will not launch: {mix_hc} mixes a row"),
+        )
+    })?;
     ctx.fire(
         Fire::at(HC_PROJECT, "elemwise_hc_project_f32")
-            .apply(Grid::of([lanes, 1, 1], [BLOCK, 1, 1])),
+            .apply(Grid::of([mixes_across, rows, 1], [BLOCK, 1, 1])),
         &[
             normed.arg(),
             hc_fn.arg(),
             mixes.arg_mut(),
             stated(OP, fan)?.arg(),
             stated(OP, mix_hc)?.arg(),
+            normed.at.arg(),
+            mixes.at.arg(),
         ],
     )
 }

@@ -25,11 +25,12 @@ inline int conv_axis(int n, int k, int s, int front, int back, thread bool& ok) 
     const constant int& d2            [[buffer(14)]],
     const constant int& flag          [[buffer(15)]],
     const constant int& clips         [[buffer(16)]],
+    const constant int& first         [[buffer(17)]],
     uint gid                          [[thread_position_in_grid]]) {
   if (gid != 0) return;
   struct { int kind, a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2, flag, clips; } g =
       {kind, a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2, flag, clips};
-  long off = 0;
+  long off = first;
   for (int l = 0; l < g.clips; ++l) {
     const int t = grid[4 * l], h = grid[4 * l + 1], w = grid[4 * l + 2];
     int ot = 0, oh = 0, ow = 0;

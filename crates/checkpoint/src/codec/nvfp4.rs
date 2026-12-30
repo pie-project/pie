@@ -10,7 +10,7 @@ use crate::error::Error;
 
 pub const GROUP: usize = 16;
 
-const E2M1: [f32; 16] = [
+pub(super) const E2M1: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 

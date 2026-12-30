@@ -4,76 +4,100 @@
 # tensors. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
-load("../models/deepseek3.poem", "config")
 load("./lib/chat.poem", "templated")
-load("./lib/codec.poem", "bank", "dequantized", "kept", "land", "passes_draft", "read_tensor", "read_weight", "notes_leaf", "told")
+load("./lib/codec.poem", "bank", "cuts_layers", "dequantized", "kept", "land", "layer_after", "passes_draft", "read_expr", "read_from", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
-def read_experts(b, w, names):
+def read_experts(b, w, names, part = None):
     """A routed bank: as the release stores it where `w` keeps its encoding,
     else each expert dequantized to bf16 and encoded to `w`'s dtype."""
-    if not b.reads_weights:
-        notes_leaf(b, w, names)
-        return
-    if kept(w):
-        bank(b, w, [[name] for name in names])
-    else:
-        land(b, w, concat(0, [dequantized(b, name).transmute([1] + w.shape[1:], raw(dtype.bf16)) for name in names]))
+    def lay():
+        if kept(w):
+            bank(b, w, [[name] for name in names])
+        else:
+            land(b, w, concat(0, [dequantized(b, name).transmute([1] + w.shape[1:], raw(dtype.bf16)) for name in names]))
 
-def read(b, s):
-    w = lambda leaf, name: read_weight(b, leaf, name, quantized = "widen")
+    read_from(b, [(w, names)], lay, part = part)
+
+def read_layer(b, layer, at, part = None):
+    """A layer's attention, its MLP and the norm before that, the tensors
+    named by `at`."""
+    w = lambda leaf, name: read_weight(b, leaf, at(name), quantized = "widen", part = part)
+    t = lambda leaf, name: read_tensor(b, leaf, at(name), part = part)
+    t(layer.mlp_norm.w, "post_attention_layernorm.weight")
+    a = layer.attn
+    pairs = [
+        (a.q_a_proj, "self_attn.q_a_proj.weight"),
+        (a.q_a_norm.w, "self_attn.q_a_layernorm.weight"),
+        (a.q_b_proj, "self_attn.q_b_proj.weight"),
+        (a.kv_a_proj, "self_attn.kv_a_proj_with_mqa.weight"),
+        (a.kv_a_norm.w, "self_attn.kv_a_layernorm.weight"),
+        (a.kv_b_proj, "self_attn.kv_b_proj.weight"),
+        (a.o_proj, "self_attn.o_proj.weight"),
+    ]
+    ix = a.indexer
+    if ix != None:
+        pairs += [
+            (ix.q_proj, "self_attn.indexer.wq_b.weight"),
+            (ix.k_proj, "self_attn.indexer.wk.weight"),
+            (ix.weights_proj, "self_attn.indexer.weights_proj.weight"),
+            (ix.k_norm.w, "self_attn.indexer.k_norm.weight"),
+            (ix.k_norm.bias, "self_attn.indexer.k_norm.bias"),
+        ]
+    for leaf, name in pairs:
+        w(leaf, name)
+    f = layer.mlp
+    if not hasattr(f, "router"):
+        w(f.gate, "mlp.gate_proj.weight")
+        w(f.up, "mlp.up_proj.weight")
+        w(f.down, "mlp.down_proj.weight")
+        return
+    t(f.router, "mlp.gate.weight")
+    t(f.bias, "mlp.gate.e_score_correction_bias")
+    for bk, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+        read_experts(b, bk, [at("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(bk.shape[0])], part = part)
+    w(f.shared.gate, "mlp.shared_experts.gate_proj.weight")
+    w(f.shared.up, "mlp.shared_experts.up_proj.weight")
+    w(f.shared.down, "mlp.shared_experts.down_proj.weight")
+
+def read_mtp(b, m, at, hidden):
+    """The draft head, the layer after the release's last, as the part `mtp`:
+    its fused `eh_proj` cut in two, its own copies of the table and the head
+    passed over for the trunk's."""
+    part = "mtp"
+    t = lambda leaf, name: read_tensor(b, leaf, at(name), part = part)
+    b.passes_over(at("embed_tokens."))
+    b.passes_over(at("shared_head.head."))
+    t(m.pre_fc.embedding.w, "enorm.weight")
+    t(m.pre_fc.hidden.w, "hnorm.weight")
+    eh = at("eh_proj.weight")
+    read_expr(b, m.fc_embed, eh, lambda: src(eh).slice(1, 0, hidden), part = part)
+    read_expr(b, m.fc_hidden, eh, lambda: src(eh).slice(1, hidden, hidden), part = part)
+    t(m.mixer_norm.w, "input_layernorm.weight")
+    read_layer(b, m, at, part)
+    t(m.norm.w, "shared_head.norm.weight")
+
+def read(b, s, cut):
     read_tensor(b, s.embed, "model.embed_tokens.weight")
     read_tensor(b, s.final_norm.w, "model.norm.weight")
     read_tensor(b, s.head, "lm_head.weight")
-    passes_draft(b, "model.layers.{}.".format(len(s.layers)))
+    if hasattr(s, "mtp"):
+        draft = layer_after("model.layers.{}.{}".format, "eh_proj.weight", len(s.layers), cut)
+        read_mtp(b, s.mtp, lambda tail: "model.layers.{}.{}".format(draft, tail), s.final_norm.w.shape[0])
+    else:
+        passes_draft(b, "model.layers.{}.".format(len(s.layers)))
     for l, layer in enumerate(s.layers):
         at = lambda tail: "model.layers.{}.{}".format(l, tail)
         read_tensor(b, layer.attn_norm.w, at("input_layernorm.weight"))
-        read_tensor(b, layer.mlp_norm.w, at("post_attention_layernorm.weight"))
-        a = layer.attn
-        pairs = [
-            (a.q_a_proj, "self_attn.q_a_proj.weight"),
-            (a.q_a_norm.w, "self_attn.q_a_layernorm.weight"),
-            (a.q_b_proj, "self_attn.q_b_proj.weight"),
-            (a.kv_a_proj, "self_attn.kv_a_proj_with_mqa.weight"),
-            (a.kv_a_norm.w, "self_attn.kv_a_layernorm.weight"),
-            (a.kv_b_proj, "self_attn.kv_b_proj.weight"),
-            (a.o_proj, "self_attn.o_proj.weight"),
-        ]
-        ix = a.indexer
-        if ix != None:
-            pairs += [
-                (ix.q_proj, "self_attn.indexer.wq_b.weight"),
-                (ix.k_proj, "self_attn.indexer.wk.weight"),
-                (ix.weights_proj, "self_attn.indexer.weights_proj.weight"),
-                (ix.k_norm.w, "self_attn.indexer.k_norm.weight"),
-                (ix.k_norm.bias, "self_attn.indexer.k_norm.bias"),
-            ]
-        for leaf, name in pairs:
-            w(leaf, at(name))
-        f = layer.mlp
-        if not hasattr(f, "router"):
-            w(f.gate, at("mlp.gate_proj.weight"))
-            w(f.up, at("mlp.up_proj.weight"))
-            w(f.down, at("mlp.down_proj.weight"))
-            continue
-        read_tensor(b, f.router, at("mlp.gate.weight"))
-        read_tensor(b, f.bias, at("mlp.gate.e_score_correction_bias"))
-        for bk, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
-            read_experts(b, bk, [at("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(bk.shape[0])])
-        w(f.shared.gate, at("mlp.shared_experts.gate_proj.weight"))
-        w(f.shared.up, at("mlp.shared_experts.up_proj.weight"))
-        w(f.shared.down, at("mlp.shared_experts.down_proj.weight"))
+        read_layer(b, layer, at)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [checkpoint(
         "hf",
-        told = told,
         recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
         # GLM-5 stores the same names: its configuration tells it. V3, R1 and
         # V3.1, which is neither, state one configuration.
@@ -81,5 +105,22 @@ def checkpoints(b, s, m):
             "v3": wording(lacks = ["</think>"]),
             "r1": wording(has = ["</think>"], lacks = ["thinking is defined"]),
         })),
-        extra = read,
+        extra = lambda b, s: read(b, s, cuts_layers(c)),
     )]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": dtype.bf16,
+        "head": dtype.bf16,
+        "layers.*.attn.indexer.weights_proj": dtype.bf16,
+        "layers.*.attn.kv_b_proj": dtype.bf16,
+        "layers.*.mlp.router": dtype.bf16,
+        "mtp.attn.indexer.weights_proj": dtype.bf16,
+        "mtp.attn.kv_b_proj": dtype.bf16,
+        "mtp.fc_*": dtype.bf16,
+        "mtp.mlp.router": dtype.bf16,
+    }
+
+# The file that answers for it.
+serves = "deepseek.wasm"

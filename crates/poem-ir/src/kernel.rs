@@ -304,6 +304,13 @@ pub enum LaunchArg {
     Cols {
         slot: String,
     },
+    /// The element (`u32`) of what `IN(slot)` or `OUT(slot)` binds that the
+    /// window's first row starts at (`FIRST(slot)`). An engine whose kernels
+    /// step to it binds the slot whole; one that binds the window alone
+    /// passes 0.
+    FirstElement {
+        slot: String,
+    },
     /// Row stride in elements (`u32`) of bound tensor slot (`STRIDE(slot)`).
     Stride {
         slot: String,
@@ -530,7 +537,7 @@ pub struct ConfigureVariant {
 pub struct PoemConfigureSpec {
     /// Logical manifest path (e.g. `"cuda/elemwise/elemwise.poem"`).
     pub manifest_path: String,
-    /// Full `.poem` manifest source text (embedded by `build.rs` or loaded from `$PIE_HOME/kernels/`).
+    /// Full `.poem` manifest source text (embedded by `build.rs` or loaded from `<kernels_dir>/`).
     pub manifest_source: String,
     /// The `//lib/*.poem` sources the manifest loads, each by the name it
     /// loads it by: those it was evaluated against, so `configure` runs
@@ -594,7 +601,7 @@ impl PoemConfigureSpec {
     /// `"../linear/glu_packed.metal"`) or already under `kernels/`
     /// (`"cuda/elemwise/elemwise_k2.cu"`); either way every backend keys the
     /// same file by the same path. An absolute `source` or `base_dir` (a
-    /// `$PIE_HOME/kernels/` overlay) is joined but kept absolute.
+    /// `<kernels_dir>/` overlay) is joined but kept absolute.
     #[must_use]
     pub fn source_key(&self, source: &str) -> String {
         let rooted = source
@@ -631,7 +638,7 @@ impl PoemConfigureSpec {
 pub struct GenericLaunchSpec {
     /// Path to compiled binary or source (relative to `.poem` manifest or absolute path).
     pub binary: String,
-    /// Embedded binary bytes populated by `$PIE_HOME/kernels/` overlay or `build.rs`.
+    /// Embedded binary bytes populated by `<kernels_dir>/` overlay or `build.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub binary_bytes: Vec<u8>,
     /// Optional per-step deduplicated device planner pass.
@@ -780,8 +787,7 @@ pub struct KernelSpec {
     pub unconditional: bool,
     /// Whether this kernel realization is allowed to return `Declined` at runtime.
     ///
-    /// Covers over `Operation::Extern`, `Operation::Collective`, and weight-dequant
-    /// ops (`BitUnpack`/`CodebookLut`/`MinifloatCast`) MUST have `may_decline == false`.
+    /// Covers over `Operation::Collective` MUST have `may_decline == false`.
     #[serde(default)]
     pub may_decline: bool,
     pub forbids_aliasing: bool,

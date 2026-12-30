@@ -5,7 +5,7 @@
 //! `lanes` subgroup lanes a column folding by shuffles, SPIR-V's subgroup
 //! tier).
 
-use crate::kernels_slang::encode::{Fire, Target, Tier, instantiated, refuse};
+use crate::kernels_slang::encode::{Fire, Tier, flat_grid, instantiated, refuse};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::linear::qmm::Bounds;
 
@@ -19,12 +19,7 @@ const COLUMNS: u32 = 8;
 /// The kernel of `y = dequant(w) x` over the bank `bounds` checked, `vecs`
 /// activation rows (1, 2, 4 or 8) a workgroup; it takes the tiled rung's
 /// arguments.
-pub(crate) fn kernel(
-    target: Target,
-    op: &'static str,
-    b: &Bounds,
-    vecs: u32,
-) -> Result<Fire, Error> {
+pub(crate) fn kernel(op: &'static str, b: &Bounds, vecs: u32) -> Result<Fire, Error> {
     if !matches!(vecs, 1 | 2 | 4 | 8) {
         return Err(refuse(
             op,
@@ -39,15 +34,6 @@ pub(crate) fn kernel(
                 "the vector point walks the contraction in {chunk}-code chunks; this batch is \
                  {} x {}",
                 b.m, b.k
-            ),
-        ));
-    }
-    if target == Target::Wgsl && !b.n.is_multiple_of(2) {
-        return Err(refuse(
-            op,
-            format!(
-                "the projection lands {} columns, odd: on WGSL every output pair is one bf16 word",
-                b.n
             ),
         ));
     }
@@ -67,6 +53,17 @@ pub(crate) fn kernel(
     Ok(Fire::at(QMV, entry)
         .groups([b.n.div_ceil(COLUMNS), b.m.div_ceil(vecs), 1])
         .group([32, 4, 1]))
+}
+
+/// WGSL's kernel of an odd column count, whose rows share words: a word of
+/// the landing an invocation, and one more where the window's first row
+/// starts inside one. It takes the tiled rung's arguments, then that row.
+pub(crate) fn halves(op: &'static str, b: &Bounds) -> Result<Fire, Error> {
+    let words = (u64::from(b.m) * u64::from(b.n) / 2 + 1)
+        .try_into()
+        .map_err(|_| refuse(op, format!("the grid will not launch: {} x {}", b.m, b.n)))?;
+    let name = format!("linear_qmv_halves_bf16_gs_{}_b_{}", b.group, b.bits);
+    Ok(Fire::at(QMV, instantiated(op, name)?).apply(flat_grid(words)))
 }
 
 /// The codes a lane walks the contraction by: a lane holds `vecs` rows of

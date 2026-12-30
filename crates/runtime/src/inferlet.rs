@@ -1,5 +1,7 @@
 pub(crate) mod host;
+pub mod passes;
 pub mod routes;
+pub mod shared;
 pub use host::blob::Blob;
 pub use host::frames::{FrameStore, Frames, H264Encoder, Pcm, register_h264_encoder};
 pub use host::media::{decode as media_decode, span_digest};

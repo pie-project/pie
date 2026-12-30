@@ -518,7 +518,7 @@ pub fn prefill_graph_float_bytes(
         window_left: window.map(|w| w - 1),
         ctas_per_sm: toggles.prefill_ctas_per_sm,
     };
-    Ok(prefill::plan(OP, &req, device, usize::MAX, usize::MAX)?.float_bytes)
+    prefill::float_bytes(OP, &req, device)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -778,10 +778,8 @@ mod pinned {
                 }
             };
             if queued && ring.slots.len() >= MOST {
-                // SAFETY: an event this ring created.
-                check(op, "cudaEventSynchronize", unsafe {
-                    rt::cudaEventSynchronize(ring.slots[at].read)
-                })?;
+                crate::device::silence::event(ring.slots[at].read.cast())
+                    .map_err(|why| refuse(op, format!("{why} staging the plan")))?;
             } else if queued || ring.slots.len() <= at {
                 let mut read: rt::cudaEvent_t = core::ptr::null_mut();
                 // SAFETY: an out-pointer for a new event.

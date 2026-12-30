@@ -8,7 +8,7 @@ flight", the field's stall on qwen3.8-27b).
 Start the server first, its budget forced low and its pressure read from a
 file this script moves:
 
-    PIE_PRESSURE_FILE=/tmp/pie-pressure pie serve --config budget_stall.toml
+    PIE_PRESSURE_FILE=/tmp/pie-pressure pie-server --config budget_stall.toml
 
 with, in the config, a hybrid model (qwen3.8-27b, or a smaller qwen3.5 /
 qwen3.6 hybrid) and `[engine.memory] budget_device` a little past the

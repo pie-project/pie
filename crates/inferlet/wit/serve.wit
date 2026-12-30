@@ -64,3 +64,34 @@ interface handler {
     /// `args` is the route's options as JSON, `{}` where it states none.
     serve: async func(req: request, args: string) -> response;
 }
+
+/// What a driver tells of itself before its model is loaded, which seats the
+/// model by it. It is asked alone: of `imports`, only WASI's random numbers,
+/// clocks and output answer yet.
+interface passes {
+    /// A voxel input of the model.
+    record input {
+        id: u32,
+        name: string,
+        /// The values of one voxel.
+        width: u32,
+        /// The most voxels a lane reads of it, where the program states it.
+        whole: option<u32>,
+        /// The switches of each lane that reads it.
+        readings: list<list<tuple<string, string>>>,
+    }
+
+    variant pass {
+        /// It reads what is past one pass's seat in tiles, a pass each: a
+        /// pass seats this many voxels at least.
+        tile(u32),
+        /// It reads it in runs of this many voxels at most, a pass each.
+        %run(u32),
+    }
+
+    /// The pass it asks of each input, by `id`, under the route's `args`
+    /// (JSON) and the model's `meta` (JSON); of one it leaves out, what the
+    /// program states stands. An argument it does not know is refused by
+    /// name.
+    passes: func(args: string, meta: string, inputs: list<input>) -> result<list<tuple<u32, pass>>, string>;
+}

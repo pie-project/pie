@@ -456,7 +456,7 @@ impl Layout {
     /// The state room, in bytes, a pool of this layout states for
     /// `seats` seat-addressed lanes of `pages` kv pages each and a fire's
     /// `rows_pages` pages landing past them, fired directly with no runtime
-    /// (`pie tune --check-estimate`'s shells): their pages in list chunks and
+    /// (`pie-tune --check-estimate`'s shells): their pages in list chunks and
     /// their records' pieces in fixed chunks, a recurrent model's state rows
     /// in its rs chunks, each window list's slots, at least one working set
     /// ([`Layout::least_chunks`]). The null chunk, the tables run and that
@@ -667,6 +667,7 @@ impl Layout {
             total_chunks: self.total_chunks,
             segment_chunks: self.segment_chunks,
             run_chunks: 0,
+            pass_room: None,
             segments: SegmentFacts {
                 committed: if growth == Growth::Fixed {
                     segments
@@ -699,7 +700,7 @@ impl Layout {
             // copies after the forward.
             snapshots_per_lane: true,
             // A lane's table reads its ring pages for its rows `[0, end)`
-            // alone (`store::windowed::WindowedLane::pages`), and its folds,
+            // alone (`poem_exec::fire::rings`), and its folds,
             // fills and snapshot copies stay within them: a record's ring
             // holds the pieces its rows reach, the rest padding no fire
             // touches.

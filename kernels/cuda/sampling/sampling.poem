@@ -101,7 +101,11 @@ def _markov_walk(call, dev):
         return None
     if call.dtype("picks") != dtype.i32 or call.rows("picks") != readouts:
         return None
-    if call.dtype("embed") != dtype.bf16 or call.dtype("head") != dtype.bf16:
+    # (f32 tables are read by the plain step, beside f32 logits)
+    plain = call.dtype("embed") == dtype.f32
+    if plain and logits_dt != dtype.f32:
+        return None
+    if (not plain and call.dtype("embed") != dtype.bf16) or call.dtype("head") != call.dtype("embed"):
         return None
     if call.cols("embed") != 256 or call.cols("head") != 256 or call.rows("head") != vocab:
         return None
@@ -139,6 +143,28 @@ def _markov_walk(call, dev):
         ),
     ]
     for s in range(steps):
+        if plain:
+            passes.append(
+                launch(
+                    source = "markov_walk.cu",
+                    entry = "pie_markov_step_plain",
+                    grid = [(vocab + 255) // 256, readouts, 1],
+                    block = [256, 1, 1],
+                    args = [
+                        IN("logits", offset = False),
+                        IN("tokens", offset = False),
+                        IN("embed", offset = False),
+                        IN("head", offset = False),
+                        OUT("biased", offset = False),
+                        SCRATCH,
+                        readouts,
+                        vocab,
+                        steps,
+                        s,
+                    ],
+                )
+            )
+            continue
         passes.append(
             launch(
                 source = "markov_walk.cu",
@@ -219,18 +245,19 @@ def _selector_walk(call, dev):
         return None
     if call.dtype("tokens") != dtype.i32 or call.dtype("picks") != dtype.i32:
         return None
-    if call.dtype("succ") != dtype.bf16 or call.cols("succ") != rank or call.rows("succ") != vocab:
+    t = "::pie::bf16" if call.dtype("pred") == dtype.bf16 else "float"
+    if call.dtype("succ") != call.dtype("pred") or call.cols("succ") != rank or call.rows("succ") != vocab:
         return None
     if call.rows("unary") != rows or call.cols("unary") != k:
         return None
     if call.rows("tokens") != rows or call.rows("picks") != rows:
         return None
     has_hp = 1 if call.has("hp") else 0
-    if has_hp and (call.dtype("hp") != dtype.bf16 or call.cols("hp") != rank or call.rows("hp") != rows):
+    if has_hp and (call.dtype("hp") != call.dtype("pred") or call.cols("hp") != rank or call.rows("hp") != rows):
         return None
     return launch(
         source = "selector_walk.cu",
-        entry = "::pie::sampling::selector_walk<::pie::bf16>",
+        entry = "::pie::sampling::selector_walk<{}>".format(t),
         grid = [lanes, 1, 1],
         block = [256, 1, 1],
         args = [
@@ -260,5 +287,6 @@ kernel(
     attrs = ["first", "lanes"],
     variants = [
         variant(when = {"pred.dtype": dtype.bf16}, configure = _selector_walk),
+        variant(when = {"pred.dtype": dtype.f32}, configure = _selector_walk),
     ],
 )

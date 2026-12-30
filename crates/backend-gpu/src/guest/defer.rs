@@ -482,6 +482,27 @@ pub fn keeps(package: &LaunchPackage, channel: u32, bytes: u64) -> bool {
     })
 }
 
+/// Whether only the device touches `channel`'s cells, of `bytes` each, as
+/// `package` declares it: every pass keeps what it puts there ([`keeps`],
+/// [`host_reads_not`]), and the host neither writes nor seeds the channel,
+/// nor reads it at a fire of this program. A channel's role, seeding,
+/// capacity and shape are its own, the same in every program bound to it
+/// (`eta_exec::registry`'s `check_slot`). Another program's port or a value
+/// it puts from the host's side is not seen here: either leaves no live
+/// cell, which a pass finds before it lays its room.
+#[must_use]
+pub fn device_alone(package: &LaunchPackage, channel: u32, bytes: u64) -> bool {
+    keeps(package, channel, bytes)
+        && package
+            .channels
+            .get(channel as usize)
+            .is_some_and(|decl| decl.host_role == HostRole::None && !decl.seeded)
+        && !package
+            .ports
+            .iter()
+            .any(|binding| binding.channel == channel && !binding.is_const)
+}
+
 /// Whether a deferred pass keeps `channel`'s puts on the device: every one
 /// the host does not read, at the fire (a port of `reads`: a `fold` count,
 /// an `attn_mask`, a device-geometry descriptor) or after.

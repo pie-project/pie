@@ -1,0 +1,19 @@
+# Dots3 NOTE's miniature, the tests' own: narrow, a full layer then a sliding
+# one, its picture tower a dense block then one of four experts, its sound
+# tower two layers.
+SIZES["mini"] = amended(
+    SIZES["prev"],
+    layers = 2,
+    full_layers = [0],
+    vocab = 96,
+    hidden = 64,
+    dense_layers = 2,
+    full = amended(SIZES["prev"].full, heads = 2, q_lora_rank = 32, kv_lora_rank = 16, qk_nope_head_dim = 16, qk_rope_head_dim = 16, v_head_dim = 16),
+    sliding = amended(SIZES["prev"].sliding, heads = 2, q_lora_rank = 32, kv_lora_rank = 16, qk_nope_head_dim = 16, qk_rope_head_dim = 16, v_head_dim = 16),
+    window = 8,
+    index_heads = 2,
+    index_head_dim = 16,
+    dense_inter = 64,
+    vision = amended(SIZES["prev"].vision, hidden = 32, heads = 2, inter = 32, moe_inter = 32, experts = [0, 4]),
+    audio = struct(depth = 2, hidden = 32, heads = 2, inter = 32, theta = 10000.0, audio_mels = 16, audio_bands = 2, audio_channels = 8, audio_width = 32, audio_chunk = 80),
+)

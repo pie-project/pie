@@ -58,7 +58,10 @@ export function socketClass(backend) {
         break;
       }
       for (const frame of frames) {
-        const data = this.binaryType === "blob" ? new Blob([frame]) : frame.buffer;
+        const data =
+          this.binaryType === "blob"
+            ? new Blob([frame])
+            : frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength);
         this.onmessage?.({ data });
       }
     }

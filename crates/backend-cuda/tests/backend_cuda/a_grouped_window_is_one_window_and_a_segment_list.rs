@@ -6,7 +6,7 @@ use poem_exec::fire::{Lane, compose};
 use poem_ir::Trace;
 
 fn test_slots() -> backend_cuda::window::Slots {
-    backend_cuda::window::Slots::new(8, 512, 8, 1, 4096, 2, 512, false)
+    backend_cuda::window::Slots::new(64, 512, 8, 1, 4096, 2, 512, false)
 }
 
 const DEPLOYMENT: &str = "qwen35(size=d0p8b)-bf16-kv-bf16";
@@ -20,7 +20,6 @@ fn budget() -> Budget {
         buckets: vec![
             1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
         ],
-        max_adapters: 8,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
         lane_readouts: 0,
     }
@@ -44,6 +43,8 @@ fn arms() -> (DeviceProfile, DeviceProfile) {
 fn deployment() -> (Trace, CompiledModel, CompiledModel) {
     let mut trace = poem_compiler::catalog::deployment(DEPLOYMENT)
         .unwrap_or_else(|| panic!("`{DEPLOYMENT}` is in the catalog"))
+        .with_places([("attn.o_proj", 16)], Platform::Cuda)
+        .expect("its attention's output")
         .trace(Platform::Cuda);
     poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
         .expect("regime desugar restores the decode/prefill axis");
@@ -90,6 +91,7 @@ fn the_segment_lists_are_staged_beside_the_boundaries_in_the_one_copy() {
         &indptr(&rows),
         Copies::off(),
         test_slots(),
+        None,
     )
     .expect("the windows");
 

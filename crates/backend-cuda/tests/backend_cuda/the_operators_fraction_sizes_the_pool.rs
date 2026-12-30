@@ -1,11 +1,10 @@
 use backend_cuda::device::elastic::map_unit_for;
 use backend_cuda::device::elastic::{
-    budget_bytes, ceiling_of, mapped_on_demand, room_under, safety_floor_bytes,
+    budget_bytes, budget_room, ceiling_of, mapped_on_demand, room_past, safety_floor_bytes,
 };
 use backend_cuda::store::kv::Paging;
 use backend_cuda::store::{
-    Accounting, MEASURING, decoded_weight_reserve, holds, one_slot_bytes, tokens_within,
-    window_fire_bytes, window_of,
+    Accounting, MEASURING, decoded_weight_reserve, holds, one_slot_bytes, tokens_within, window_of,
 };
 use engine::Allowance;
 
@@ -115,7 +114,7 @@ fn a_sliding_row_holds_its_window_and_not_the_context() {
         .expect("the catalog ships gemma-4-31b")
         .trace(poem::Platform::Cuda);
     let window = window_of(&trace).expect("every sliding read looks through the window");
-    assert_eq!(window, Some(1024));
+    assert_eq!(window.map(|window| window.tokens), Some(1024));
     let at = |context: u32| {
         Paging::of(16, context, 1, 1)
             .expect("a page size of 16 is a paging")
@@ -125,11 +124,6 @@ fn a_sliding_row_holds_its_window_and_not_the_context() {
     // The window straddles 65 pages and one fire's 2048 rows add 129 more.
     assert_eq!(one(34_816), GLOBAL * 34_816 + SLIDING * 16 * (65 + 129));
     assert_eq!(one(6144), GLOBAL * 6144 + SLIDING * 16 * (65 + 129));
-    assert_eq!(
-        window_fire_bytes(&trace, at(34_816)).expect("the rows size"),
-        SLIDING * 16 * 129,
-        "and what one fire's rows add is what `max_forward_tokens` is fitted against"
-    );
     assert_eq!(
         one(1024),
         (GLOBAL + SLIDING) * 1024,
@@ -403,14 +397,9 @@ fn a_stated_budget_caps_what_the_load_takes() {
 }
 
 fn a_stated_budget_counts_the_weights_the_load_took() {
-    let check_room = !cfg!(feature = "cuda") || crate::common::require_device();
-    macro_rules! assert_room {
-        ($($args:tt)*) => {
-            if check_room {
-                assert_eq!($($args)*);
-            }
-        };
-    }
+    // (of this made-up card alone: `room_under` reads the real one, and what
+    // the process's last load stated)
+    let room = |ceiling, free| room_past(ceiling, CARD - free, free, CARD);
     const BEFORE: u64 = 3 << 30;
     const BUDGET: u64 = 20 << 30;
     let floor = safety_floor_bytes();
@@ -420,25 +409,30 @@ fn a_stated_budget_counts_the_weights_the_load_took() {
     // The ceiling is resolved once, on the card as the load found it.
     let ceiling = ceiling_of(CARD, BEFORE, stated);
     assert_eq!(ceiling, BEFORE + BUDGET);
-    assert_room!(
-        room_under(ceiling, CARD - BEFORE, CARD),
+    assert_eq!(
+        room(ceiling, CARD - BEFORE),
         budget_bytes(CARD - BEFORE, CARD, stated),
         "before the load takes anything, the room is the budget's"
     );
     // The pool opens with the weights resident: they are inside the budget.
     let free = CARD - BEFORE - WEIGHTS;
-    assert_room!(
-        room_under(ceiling, free, CARD),
+    assert_eq!(
+        room(ceiling, free),
         BUDGET - WEIGHTS - floor,
         "the pool has what the budget leaves past the weights"
+    );
+    assert_eq!(
+        budget_room(BUDGET, WEIGHTS, free),
+        room(ceiling, free),
+        "as it is read off what the load itself holds"
     );
     assert_eq!(
         budget_bytes(free, CARD, stated),
         BUDGET - floor,
         "resolved with the weights resident, the budget would be counted past them"
     );
-    assert_room!(
-        room_under(ceiling, CARD - BEFORE - BUDGET, CARD),
+    assert_eq!(
+        room(ceiling, CARD - BEFORE - BUDGET),
         0,
         "a load holding its budget has no room"
     );
@@ -448,8 +442,8 @@ fn a_stated_budget_counts_the_weights_the_load_took() {
     const CONTEXT: u64 = 800 << 20;
     let held = BEFORE + CONTEXT;
     let ceiling = ceiling_of(CARD, held - CONTEXT, stated);
-    assert_room!(
-        room_under(ceiling, CARD - held - WEIGHTS, CARD),
+    assert_eq!(
+        room(ceiling, CARD - held - WEIGHTS),
         BUDGET - CONTEXT - WEIGHTS - floor,
         "the pool has what the budget leaves past the context and the weights"
     );
@@ -472,8 +466,8 @@ fn a_stated_budget_counts_the_weights_the_load_took() {
     }
     let whole = ceiling_of(CARD, BEFORE, Allowance::WHOLE);
     for free in [CARD, CARD - BEFORE, free, 1 << 30, 0] {
-        assert_room!(
-            room_under(whole, free, CARD),
+        assert_eq!(
+            room(whole, free),
             budget_bytes(free, CARD, Allowance::WHOLE)
         );
     }

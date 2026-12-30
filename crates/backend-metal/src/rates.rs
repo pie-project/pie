@@ -1,4 +1,4 @@
-//! `pie tune metal --rates`: the device's rates as pie's Metal kernels reach
+//! `pie-tune metal --rates`: the device's rates as pie's Metal kernels reach
 //! them, at the shapes every backend times ([`engine::rates`]), each through
 //! the kernel serving dispatches under the device's own tuning:
 //!
@@ -201,6 +201,8 @@ impl Bench<'_> {
     /// device idled into between frames, not the kernel (bimodal on an M5
     /// Pro at m = 64..2048 of the matmul ladder; 5 ms frames read the m = 16
     /// matmul 26% apart run to run on an M1 Max, 20 ms within 0.25%).
+    /// A fire too long for such frames is timed alone
+    /// (`engine::rates::long_fires`).
     /// `sets` the operand sets `encode` rotates through, touched once by
     /// the first point over them (`engine::rates::touch_once`; `touched`
     /// held beside them by whoever laid them).
@@ -211,6 +213,11 @@ impl Bench<'_> {
         encode: &dyn Fn(&Sink<'_>, u32) -> Result<(), crate::kernels_metal::Error>,
     ) -> Result<f64, String> {
         let turn = engine::rates::Rotation::default();
+        if let Some(ns) =
+            engine::rates::long_fires(|| self.frame_of(&turn, encode, 1).map(|s| s * 1e9))?
+        {
+            return Ok(ns / 1e9);
+        }
         engine::rates::touch_once(
             touched,
             None,
@@ -243,6 +250,11 @@ impl Bench<'_> {
         encode: &dyn Fn(&Sink<'_>, u32) -> Result<(), crate::kernels_metal::Error>,
     ) -> Result<f64, String> {
         let turn = engine::rates::Rotation::default();
+        if let Some(ns) =
+            engine::rates::long_fires(|| self.frame_of(&turn, encode, 1).map(|s| s * 1e9))?
+        {
+            return Ok(ns / 1e9);
+        }
         engine::rates::touch_once(&Touched::default(), None, 1, &mut |k| {
             self.frame_of(&turn, encode, k)
         })?;
@@ -481,7 +493,6 @@ impl Bench<'_> {
                 sink,
                 self.tuning,
                 qkv,
-                qkv.data,
                 gates,
                 &pool,
                 k_heads,
@@ -545,7 +556,6 @@ impl Bench<'_> {
                     data: convolved,
                     indptr,
                 },
-                convolved,
                 gates,
                 &pool,
                 K_HEADS,
@@ -679,7 +689,7 @@ pub fn at_load(
     });
     let measure_chip = chip.clone();
     // A key stored under a stale key serves by its old figure until the
-    // next export round or `pie tune` times it again (nothing is timed
+    // next export round or `pie-tune` times it again (nothing is timed
     // behind serving: a timing lays buffers of its own, and nothing is laid
     // after ready); only what no layer states is measured here, those keys
     // alone.
@@ -763,21 +773,6 @@ pub fn measure_keys(
         tuning: &tuning,
         pattern: engine::rates::operand_pattern(),
     };
-    // The launch first: every rate below takes its dispatches' launches off
-    // (engine::rates::rate_from).
-    // Each rate's key names the kernels its measurement fired
-    // (`crate::stored::by`), recorded phase by phase.
-    let _ = crate::encode::record_fired(true);
-    let (launch, gaps) = bench.launch_ns()?;
-    let fired_launch = crate::encode::record_fired(true);
-    say(&format!(
-        "  launch: {}",
-        gaps.iter()
-            .map(|(n, ns)| format!("{ns:.0} ns a dispatch over a chain of {n}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    ));
-    let gap = launch as f64;
     // Warm the device until its rate stops falling (engine::rates::warm_up):
     // rotations of the widest matmul over its planes.
     {
@@ -799,6 +794,22 @@ pub fn measure_keys(
             warmed.rate / 1e3
         ));
     }
+    // The launch first of the rates: each below takes its dispatches' launches
+    // off (engine::rates::rate_from). An idle GPU's clock launches a dispatch
+    // in several times what a running one does, so it too is timed warm.
+    // Each rate's key names the kernels its measurement fired
+    // (`crate::stored::by`), recorded phase by phase.
+    let _ = crate::encode::record_fired(true);
+    let (launch, gaps) = bench.launch_ns()?;
+    let fired_launch = crate::encode::record_fired(true);
+    say(&format!(
+        "  launch: {}",
+        gaps.iter()
+            .map(|(n, ns)| format!("{ns:.0} ns a dispatch over a chain of {n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    let gap = launch as f64;
     // The matmul curves: at each width w of engine::rates::GEMM_WIDTHS,
     // m x w x w at each of engine::rates::GEMM_ROWS, over its planes
     // (engine::rates::weights_at: 768 MiB, at least 12, so each repeat

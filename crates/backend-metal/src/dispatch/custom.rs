@@ -874,26 +874,12 @@ impl Run<'_> {
         )
     }
 
-    /// Window-major `rows` start at the first clip's: a cut of them is no
-    /// window of a fire-wide grid's.
-    fn whole_windows(
-        &self,
-        op: &poem_ir::Conv,
-        grid: poem_ir::ValueId,
-        rows: poem_ir::ValueId,
-    ) -> Result<(), crate::kernels_metal::Error> {
-        use poem_ir::Operands as _;
-        match self.grid_base(grid, rows)? {
-            0 => Ok(()),
-            _ => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
-        }
-    }
-
     fn spatial(&mut self, op: &poem_ir::Conv) -> Result<(), crate::kernels_metal::Error> {
         use crate::kernels_metal::conv;
         use poem_ir::Conv;
         match op {
             Conv::Grid { grid, rule, y } => {
+                let first = self.grid_base(*y, *y)?;
                 let (kind, a, b, c, d, flag) = match *rule {
                     poem_ir::GridRule::Conv {
                         k,
@@ -939,7 +925,7 @@ impl Run<'_> {
                         poem_ir::BoundAttr::U32(d[2]),
                         poem_ir::BoundAttr::U32(flag),
                     ],
-                    [0, 0],
+                    [0, first],
                 )? {
                     return Ok(());
                 }
@@ -976,6 +962,7 @@ impl Run<'_> {
                         }
                     },
                     self.tensor(*y)?,
+                    first,
                 )
             }
             Conv::Conv3d {
@@ -1402,29 +1389,23 @@ impl Run<'_> {
                 tiling,
                 y,
                 indptr,
-            } => {
-                self.whole_windows(op, *grid, *y)?;
-                conv::resample::windows(
-                    self.ctx(),
-                    self.tensor(*x)?,
-                    self.tensor(*grid)?,
-                    tiling.size,
-                    self.tensor(*y)?,
-                    self.tensor(*indptr)?,
-                    self.grid_base(*grid, *x)?,
-                )
-            }
-            Conv::Unwindows { x, grid, tiling, y } => {
-                self.whole_windows(op, *grid, *x)?;
-                conv::resample::unwindows(
-                    self.ctx(),
-                    self.tensor(*x)?,
-                    self.tensor(*grid)?,
-                    tiling.size,
-                    self.tensor(*y)?,
-                    self.grid_base(*grid, *y)?,
-                )
-            }
+            } => conv::resample::windows(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*grid)?,
+                tiling.size,
+                self.tensor(*y)?,
+                self.tensor(*indptr)?,
+                self.grid_base(*grid, *x)?,
+            ),
+            Conv::Unwindows { x, grid, tiling, y } => conv::resample::unwindows(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*grid)?,
+                tiling.size,
+                self.tensor(*y)?,
+                self.grid_base(*grid, *y)?,
+            ),
         }
     }
 }

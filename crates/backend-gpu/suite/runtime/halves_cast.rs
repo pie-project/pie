@@ -215,13 +215,16 @@ fn fire(
         .find(|row| row.source == 1)
         .map_or(u32::MAX, |row| row.row_offset);
     let mut ticket = engine
-        .submit(&FrameSubmission::of(Step {
-            lanes,
-            attachments: Vec::new(),
-            media: Vec::new(),
-            voxels,
-            shape: None,
-        }))
+        .submit(&FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            Step {
+                lanes,
+                attachments: Vec::new(),
+                media: Vec::new(),
+                voxels,
+                shape: None,
+            },
+        ))
         .expect("the fire runs");
     engine.settle_frame(&mut ticket).expect("the frame settles");
     let readouts = (ticket.steps[0].readouts.iter())

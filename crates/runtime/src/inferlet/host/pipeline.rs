@@ -29,7 +29,7 @@ impl pie::inferlet::pipeline::HostPipeline for ProcessCtx {
     }
 
     async fn close(&mut self, this: Resource<Pipeline>) -> anyhow::Result<()> {
-        crate::inferlet::process::gate::residency_gate(self).await?;
+        crate::inferlet::process::gate::giving_back(self).await?;
         crate::pipeline::fire::pipeline_close(self, this).await
     }
 
@@ -43,7 +43,7 @@ impl pie::inferlet::pipeline::HostPipeline for ProcessCtx {
     }
 
     async fn drop(&mut self, this: Resource<Pipeline>) -> anyhow::Result<()> {
-        crate::inferlet::process::gate::residency_gate(self).await?;
+        crate::inferlet::process::gate::giving_back(self).await?;
         crate::pipeline::fire::pipeline_drop(self, this).await
     }
 }

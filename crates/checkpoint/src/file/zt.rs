@@ -13,7 +13,9 @@ fn index(path: &Path) -> Result<Source, Error> {
         return Source::open(path).map_err(Error::from);
     }
     #[cfg(feature = "import")]
-    return ztensor_compat::index(path).map_err(Error::from);
+    return ztensor_compat::index(path)
+        .map_err(Error::from)
+        .and_then(crate::file::snapshot::legs_by_name);
     #[cfg(not(feature = "import"))]
     native(path)
 }
@@ -40,7 +42,9 @@ fn index_all(paths: &[PathBuf]) -> Result<Source, Error> {
     }
     #[cfg(feature = "import")]
     if !paths.iter().any(ztensor::memfs::is_mounted) {
-        return ztensor_compat::index_all(paths).map_err(Error::from);
+        return ztensor_compat::index_all(paths)
+            .map_err(Error::from)
+            .and_then(crate::file::snapshot::legs_by_name);
     }
     let sources = paths
         .iter()

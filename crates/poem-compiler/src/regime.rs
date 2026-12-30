@@ -752,23 +752,13 @@ pub fn desugar_regime_splits(
 
     trace.nodes = new_nodes;
 
-    // Remap existing covers/hints if any, and append the new arm covers.
+    // Remap existing covers if any, and append the new arm covers.
     for cover in &mut trace.covers {
         let s = old_to_new[cover.span.start as usize].start;
         let e = old_to_new[(cover.span.end - 1) as usize].end;
         cover.span = s..e;
     }
     trace.covers.extend(new_covers);
-    for hint in &mut trace.cover_hints {
-        if (hint.nodes.start as usize) < old_to_new.len()
-            && hint.nodes.end > 0
-            && ((hint.nodes.end - 1) as usize) < old_to_new.len()
-        {
-            let s = old_to_new[hint.nodes.start as usize].start;
-            let e = old_to_new[(hint.nodes.end - 1) as usize].end;
-            hint.nodes = s..e;
-        }
-    }
 
     report.prepares = prepare_map
         .into_iter()

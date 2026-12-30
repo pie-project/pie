@@ -778,6 +778,21 @@ impl ResidencyPlanner {
         let (model, engine) = self.port.locus();
         let held = held_page_count(head_pid, model, engine);
         let (_, total) = self.port.device_stats();
+        // The total is net of the channels the head's own passes hold, which
+        // come back as those run: what fits beside none of them waits.
+        let own = self.port.guest_fixed_pages_of(head_pid).unwrap_or(0);
+        let most = total.saturating_add(u32::try_from(own).unwrap_or(u32::MAX));
+        // Its state's slots and its buffered rows open chunks of one pool:
+        // each may fit beside what it holds, and all of them not.
+        let asks = self.with_inner(|inner| {
+            let head = inner.queue.get(&head_key)?;
+            let (kv_pages, rs) = (head.kv_need(), head.rs_need());
+            (rs != crate::store::rs::RsUnits::default()).then_some(super::Demand { kv_pages, rs })
+        });
+        let past = asks.map_or(0, |asks| {
+            let chunks = self.port.chunks_past_device(head_pid, asks);
+            self.port.chunks_as_pages(chunks)
+        });
         let notify = self.with_inner(|inner| {
             let waiter = inner.queue.get_mut(&head_key)?;
             let WaitKind::Allocation {
@@ -794,10 +809,20 @@ impl ResidencyPlanner {
             // A rise moves the requester's own pages, holding none past its
             // grant: what one process holds the load seats beside the
             // largest rung, so a rise is no hog.
-            if outcome.is_some() || *rise || need.saturating_add(held) <= total {
+            let hog = need.saturating_add(held) > most;
+            if outcome.is_some() || *rise || (!hog && past == 0) {
                 return None;
             }
-            *outcome = Some(Err(PlannerError::Hog { need, held, total }));
+            *outcome = Some(Err(if hog {
+                PlannerError::Hog { need, held, total }
+            } else {
+                PlannerError::PastDevice {
+                    need: total.saturating_add(past),
+                    total,
+                    runs: None,
+                    lacks: self.port.pages_bytes(past),
+                }
+            }));
             Some(notify.clone())
         });
         let Some(notify) = notify else {

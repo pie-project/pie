@@ -141,6 +141,7 @@ async fn run_chat_turn(
     let mut held: Vec<u8> = Vec::new();
     let mut reply = String::new();
     let mut printed_any = false;
+    let mut thinking = false;
     let mut say = |text: &str, reply: Option<&mut String>| {
         if let Some(reply) = reply {
             reply.push_str(text);
@@ -186,6 +187,7 @@ async fn run_chat_turn(
                                 .and_then(serde_json::Value::as_str)
                                 .filter(|text| !text.is_empty())
                             {
+                                thinking = true;
                                 say(text, None);
                             }
                             if let Some(text) = delta
@@ -193,6 +195,9 @@ async fn run_chat_turn(
                                 .and_then(serde_json::Value::as_str)
                                 .filter(|text| !text.is_empty())
                             {
+                                if std::mem::take(&mut thinking) {
+                                    say("\n\n", None);
+                                }
                                 say(text, Some(&mut reply));
                             }
                         }

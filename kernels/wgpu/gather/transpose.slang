@@ -10,11 +10,16 @@
 // ends mid-word.
 //
 // - `PIE_HALF`: 16-bit elements, a word of the output (two of them) an
-//   invocation; a half past the tensor, or before it, is kept.
+//   invocation; a half past the rows moved, or before them, is kept.
 // - else 32-bit elements, one an invocation.
 
-[[vk::binding(0)]] StructuredBuffer<uint> x;
-[[vk::binding(1)]] RWStructuredBuffer<uint> y;
+#if !defined(PIE_HALF)
+#define PIE_MOVED [Words]
+#else
+#define PIE_MOVED
+#endif
+PIE_MOVED [[vk::binding(0)]] StructuredBuffer<uint> x;
+PIE_MOVED [[vk::binding(1)]] RWStructuredBuffer<uint> y;
 
 struct Params {
     uint rows;
@@ -27,8 +32,8 @@ struct Params {
     uint s1;
     uint s2;
     uint s3;
-    // The halves of another window before `x`'s first value in its first
-    // word, and before `y`'s in its (`PIE_HALF`).
+    // The elements before `x`'s first value, and before `y`'s: each is
+    // bound whole.
     uint from;
     uint lead;
 };
@@ -61,8 +66,9 @@ void main(uint3 gid : SV_DispatchThreadID) {
     // serves every row count.
     uint total = PIE_FIRE(rows) * params.width;
     uint lane = PIE_FLAT_LANE(gid);
-#if defined(PIE_HALF)
     uint lead = PIE_FIRE(lead);
+#if defined(PIE_HALF)
+    lane += lead >> 1u;
     uint lo = 2u * lane;
     if (lo >= lead + total) {
         return;
@@ -77,7 +83,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (lane >= total) {
         return;
     }
-    y[lane] = x[source(lane)];
+    y[lead + lane] = x[PIE_FIRE(from) + source(lane)];
 #endif
 }
 

@@ -14,6 +14,7 @@ pub fn add(what: &str, a: u64, b: u64) -> Result<u64> {
         .ok_or_else(|| bad(what, format!("{a} + {b} overflows")))
 }
 
+#[cfg(any(feature = "gguf", feature = "hdf5"))]
 pub fn mul(what: &str, a: u64, b: u64) -> Result<u64> {
     a.checked_mul(b)
         .ok_or_else(|| bad(what, format!("{a} * {b} overflows")))
@@ -43,6 +44,7 @@ pub fn slice<'a>(what: &str, buf: &'a [u8], offset: u64, length: u64) -> Result<
     Ok(&buf[start..end])
 }
 
+#[cfg(any(feature = "gguf", feature = "hdf5"))]
 pub fn capacity(count: u64, min_bytes_per_item: usize, available: usize) -> usize {
     let ceiling = available / min_bytes_per_item.max(1);
     count.min(ceiling as u64) as usize

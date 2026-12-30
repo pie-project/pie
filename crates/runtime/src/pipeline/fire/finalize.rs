@@ -104,23 +104,47 @@ pub(crate) async fn finalize_op_detached(op: PendingOp) -> Anyhow<()> {
 /// Settles every fire `pid` has submitted, in each pipeline's order, from
 /// its own task where it is about to wait outside any gate that drains its
 /// pipelines (a bind waiting for room, or for its restore,
-/// [`crate::store::roles::bind_when_resident`]): each fire's leases on its
+/// [`crate::store::roles::bind_when_resident`]; a fire waiting for room,
+/// [`acquire_as_fires_settle`]): each fire's leases on its
 /// working sets go back as it lands. It holds each pipeline's finalizer
 /// gate, so it is that pipeline's one finalizer and the one waiter on its
 /// fires' completions. A fire's pass is not reached from here: what failed
 /// fails its pipeline and poisons its readers, as an eviction's drain does.
 pub(crate) async fn settle_process_fires(pid: uuid::Uuid) {
-    for fires in crate::inferlet::process::residency::pipelines_of(pid) {
-        let _gate = fires.finalize_guard().await;
+    let pipelines = crate::inferlet::process::residency::pipelines_of(pid);
+    settle_fires_until(pipelines, std::future::pending).await;
+}
+
+/// Settles the fires of each of `pipelines` as [`settle_process_fires`] does,
+/// each until its own are settled or `over` ends. Side by side: one whose
+/// first fire is held for room keeps no other's landed ones waiting, whose
+/// leases an eviction waits for.
+pub(crate) async fn settle_fires_until<F>(pipelines: Vec<PendingFires>, over: impl Fn() -> F)
+where
+    F: std::future::Future<Output = ()>,
+{
+    let over = &over;
+    let each = pipelines.into_iter().map(|fires| async move {
+        let _gate = tokio::select! {
+            biased;
+            gate = fires.finalize_guard() => gate,
+            () = over() => return,
+        };
         loop {
-            fires.await_front_completion().await;
+            tokio::select! {
+                biased;
+                () = fires.await_front_completion() => {}
+                () = over() => return,
+            }
             let op = fires.lock().unwrap().pop_front();
             let Some(op) = op else {
-                break;
+                return;
             };
+            // (off the queue, it is settled to its end)
             finalize_unattached(op).await;
         }
-    }
+    });
+    futures::future::join_all(each).await;
 }
 
 /// Finalizes `op` with no context: its failure latched on its pipeline and

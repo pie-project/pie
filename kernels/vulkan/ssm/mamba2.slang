@@ -10,9 +10,13 @@
 // silu(z)`.
 //
 // The default form is one decode step a row (`slots[row]`); `PIE_CHUNKED`
-// walks a request's rows of the query CSR `indptr`; `PIE_SNAPS` (with it)
-// also lands the state as of up to `PIE_RS_SNAPSHOTS` rows inside it in
-// records of their own (`prim/pool.slang`, CONTRACT-BC 16).
+// walks a request's rows of the query CSR `indptr`. `PIE_COMMITTED` (with
+// it) walks a speculative window: `xbc` and `dt` are the extended rows, each
+// lane's `replay[lane0 + r]` buffered ones ahead of its own; its own rows
+// land, and the slot takes the state as of row `commit[lane0 + r]`
+// (`ssm/conv1d.slang` says how). `PIE_SNAPS` (with `PIE_CHUNKED`) also lands
+// the state as of up to `PIE_RS_SNAPSHOTS` rows inside it in records of
+// their own (`prim/pool.slang`, CONTRACT-BC 16).
 //
 // `PIE_NORM` is the pass after either: each group of heads of a landed row
 // RMS-normed in place and scaled by the weight.
@@ -67,9 +71,23 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 [[vk::binding(3)]] StructuredBuffer<float> a_log;
 [[vk::binding(4)]] StructuredBuffer<float> dt_bias;
 [[vk::binding(5)]] StructuredBuffer<float> skip_d;
+#if defined(PIE_COMMITTED)
+[[vk::binding(6)]] StructuredBuffer<int> slots;
+#else
 [[vk::binding(6)]] StructuredBuffer<uint> slots;
+#endif
 [[vk::binding(7)]] RWStructuredBuffer<uint> y;
-#if defined(PIE_CHUNKED)
+#if defined(PIE_COMMITTED)
+[[vk::binding(8)]] StructuredBuffer<int> indptr;
+[[vk::binding(9)]] StructuredBuffer<int> replay;
+[[vk::binding(10)]] StructuredBuffer<int> commit;
+#if defined(PIE_SNAPS)
+[[vk::binding(11)]] StructuredBuffer<int> pie_snaps;
+#define SEGMENTS_AT 12
+#else
+#define SEGMENTS_AT 11
+#endif
+#elif defined(PIE_CHUNKED)
 [[vk::binding(8)]] StructuredBuffer<int> indptr;
 #if defined(PIE_SNAPS)
 [[vk::binding(9)]] StructuredBuffer<int> pie_snaps;
@@ -100,6 +118,9 @@ struct Params {
     // table, which is bound whole.
     int indptr_at;
 #endif
+#if defined(PIE_COMMITTED)
+    int lane0;
+#endif
 #if defined(PIE_SNAPS)
     int snap_lane0;
 #endif
@@ -122,6 +143,11 @@ groupshared float m2_c[M2_N];
 groupshared float m2_part[PIE_GROUP_X];
 groupshared int m2_lo;
 groupshared int m2_hi;
+#if defined(PIE_COMMITTED)
+groupshared int m2_replay;
+groupshared int m2_own;
+groupshared int m2_keep;
+#endif
 
 static float st[M2_PER];
 
@@ -146,11 +172,12 @@ void cells_store(uint cell) {
     PIE_POOL_BRANCH(seg, M2_STORE)
 }
 
-// Channel `e` of row `row`'s output, its state's reading `cs`.
-float landed(uint row, uint e, float cs, float skip) {
+// Channel `e` of the fire's row `own`, row `row` of `xbc`: its output, its
+// state's reading `cs`.
+float landed(uint row, uint own, uint e, float cs, float skip) {
     uint inner = uint(params.heads) * uint(PIE_P);
     float x = bf16_at(xbc, row * (inner + 2u * uint(params.groups) * M2_N) + e);
-    float gate = bf16_at(z, row * inner + e);
+    float gate = bf16_at(z, own * inner + e);
     return (cs + skip * x) * (gate / (1.0 + exp(-gate)));
 }
 
@@ -164,8 +191,21 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint h = group.y;
     uint r = group.z;
     uint row0 = PIE_FIRE(row0);
+#if defined(PIE_COMMITTED)
+    uint lane = uint(PIE_FIRE(lane0)) + r;
+#endif
     if (tid == 0u) {
-#if defined(PIE_CHUNKED)
+#if defined(PIE_COMMITTED)
+        m2_own = indptr[uint(PIE_FIRE(indptr_at)) + r];
+        int own = indptr[uint(PIE_FIRE(indptr_at)) + r + 1u] - m2_own;
+        m2_replay = replay[lane];
+        m2_lo = m2_own;
+        for (uint j = 0; j < r; j++) {
+            m2_lo += replay[uint(PIE_FIRE(lane0)) + j];
+        }
+        m2_hi = pie_state_none(lane) ? m2_lo : m2_lo + own + m2_replay;
+        m2_keep = commit[lane];
+#elif defined(PIE_CHUNKED)
         m2_lo = indptr[uint(PIE_FIRE(indptr_at)) + r];
         m2_hi = indptr[uint(PIE_FIRE(indptr_at)) + r + 1u];
 #else
@@ -186,7 +226,12 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint width = inner + 2u * uint(params.groups) * M2_N;
     uint g = h / (heads / uint(params.groups));
     uint cell = p * M2_N + q * M2_PER;
+#if defined(PIE_COMMITTED)
+    uint bank = pie_state_atom(lane, h, uint(PIE_P) * M2_N) + cell;
+    int keep = min(m2_keep, hi - lo);
+#else
     uint bank = pie_state_atom(row0 + uint(lo), h, uint(PIE_P) * M2_N) + cell;
+#endif
     cells_load(bank);
     float neg_a = -exp(a_log[h]);
     float bias = dt_bias[h];
@@ -197,7 +242,15 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int snap_at = snap_next(snap, 0u);
 #endif
     for (int t = lo; t < hi; t++) {
+#if defined(PIE_COMMITTED)
+        uint row = uint(t);
+        bool lands = t - lo >= m2_replay;
+        uint own = row0 + uint(max(m2_own + t - lo - m2_replay, 0));
+#else
         uint row = row0 + uint(t);
+        bool lands = true;
+        uint own = row;
+#endif
         for (uint i = tid; i < M2_N; i += uint(PIE_GROUP_X)) {
             m2_b[i] = bf16_at(xbc, row * width + inner + g * M2_N + i);
             m2_c[i] = bf16_at(xbc, row * width + inner + (uint(params.groups) + g) * M2_N + i);
@@ -216,11 +269,11 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         m2_part[tid] = acc;
         GroupMemoryBarrierWithGroupSync();
         // Two channels, one bf16 word, a lane in four.
-        if ((tid & 3u) == 0u) {
+        if (lands && (tid & 3u) == 0u) {
             uint e = h * uint(PIE_P) + p;
-            y[(row * inner + e) >> 1] = pack_bf16(
-                landed(row, e, m2_part[tid] + m2_part[tid + 1u], skip),
-                landed(row, e + 1u, m2_part[tid + 2u] + m2_part[tid + 3u], skip));
+            y[(own * inner + e) >> 1] = pack_bf16(
+                landed(row, own, e, m2_part[tid] + m2_part[tid + 1u], skip),
+                landed(row, own, e + 1u, m2_part[tid + 2u] + m2_part[tid + 3u], skip));
         }
 #if defined(PIE_SNAPS)
         if (t - lo + 1 == snap_at) {
@@ -229,9 +282,16 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             snap_at = snap_next(snap, snapped);
         }
 #endif
+#if defined(PIE_COMMITTED)
+        if (t - lo + 1 == keep) {
+            cells_store(bank);
+        }
+#endif
         GroupMemoryBarrierWithGroupSync();
     }
+#if !defined(PIE_COMMITTED)
     cells_store(bank);
+#endif
 }
 
 #endif
@@ -242,4 +302,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate ssm_mamba2_p80_chunked_bf16 PIE_P=80 PIE_GROUP_X=160 PIE_CHUNKED=1
 // pie:instantiate ssm_mamba2_p64_chunked_snap_bf16 PIE_P=64 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1
 // pie:instantiate ssm_mamba2_p80_chunked_snap_bf16 PIE_P=80 PIE_GROUP_X=160 PIE_CHUNKED=1 PIE_SNAPS=1
+// pie:instantiate ssm_mamba2_p64_committed_bf16 PIE_P=64 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_COMMITTED=1
+// pie:instantiate ssm_mamba2_p80_committed_bf16 PIE_P=80 PIE_GROUP_X=160 PIE_CHUNKED=1 PIE_COMMITTED=1
+// pie:instantiate ssm_mamba2_p64_committed_snap_bf16 PIE_P=64 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_COMMITTED=1 PIE_SNAPS=1
+// pie:instantiate ssm_mamba2_p80_committed_snap_bf16 PIE_P=80 PIE_GROUP_X=160 PIE_CHUNKED=1 PIE_COMMITTED=1 PIE_SNAPS=1
 // pie:instantiate ssm_mamba2_norm_bf16 PIE_NORM=1 PIE_GROUP_X=128

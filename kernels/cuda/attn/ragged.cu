@@ -1,4 +1,5 @@
 #include "prim/device.cuh"
+#include "prim/head_walk.cuh"
 
 namespace pie::attn {
 
@@ -291,6 +292,66 @@ __global__ void ragged_general(
         }
         out[d] = f32_to_bf16(sum * inv);
     }
+}
+
+// Over f32 rows, which no matrix core reads: a block a (row, head), every
+// key of the row's group that its mask keeps, on the plain head walk.
+template <class T>
+__global__ void ragged_plain(
+    const T* __restrict__ q,
+    const T* __restrict__ k,
+    const T* __restrict__ v,
+    T* __restrict__ o,
+    const i32* __restrict__ q_indptr,
+    const i32* __restrict__ kv_indptr,
+    int groups, int heads, int kv_heads, int head_dim,
+    float sm_scale,
+    const u8* __restrict__ bits,
+    const i64* __restrict__ bits_at,  // a group's first byte (negative: no mask of its own)
+    const float* __restrict__ bias,   // [head, 2 max_len - 1], by how far a key lies ahead
+    int max_len,
+    const float* __restrict__ gate)   // [row, head]
+{
+    extern __shared__ float shared[];
+    const int row = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    // A row of no group is another lane's, whose memory this may be.
+    if (groups <= 0 || row < q_indptr[0] || row >= q_indptr[groups]) return;
+    int group = 0, past = groups;
+    while (past - group > 1) {
+        const int mid = (group + past) >> 1;
+        if (q_indptr[mid] <= row) group = mid;
+        else past = mid;
+    }
+    const int of_group = row - q_indptr[group];
+    const int first = kv_indptr[group];
+    const int n = kv_indptr[group + 1] - first;
+    const int kv_head = head / (heads / kv_heads);
+    const i64 cells = static_cast<i64>(row) * heads + head;
+    const u8* mask = bits != nullptr && bits_at[group] >= 0 ? bits + bits_at[group] : nullptr;
+    const int span = 2 * max_len - 1;
+    const float scale = gate != nullptr ? gate[cells] : 1.f;
+    auto cell = [&](const T* plane, int j) {
+        return plane + (static_cast<i64>(first + j) * kv_heads + kv_head) * head_dim;
+    };
+
+    HeadWalk walk;
+    walk.begin(shared, head_dim, q + cells * head_dim);
+    walk.keys(
+        n,
+        [&](int j) -> float {
+            if (mask != nullptr) {
+                const u64 bit = static_cast<u64>(of_group) * static_cast<u64>(n) + static_cast<u64>(j);
+                if (((mask[bit >> 3] >> (bit & 7u)) & 1u) == 0u) return __int_as_float(0xff800000u);
+            }
+            float s = walk.dot(cell(k, j)) * sm_scale;
+            if (bias != nullptr) {
+                s += bias[static_cast<i64>(head) * span + min(max(j - of_group + max_len - 1, 0), span - 1)] * scale;
+            }
+            return s;
+        },
+        [&](int j) { return cell(v, j); });
+    walk.land(o + cells * head_dim);
 }
 
 }

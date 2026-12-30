@@ -6,6 +6,7 @@ fn cut_every_case() {
     a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope();
     a_pass_pooling_its_lanes_whole_is_not_cut();
     a_pass_no_fire_may_cut_goes_whole();
+    a_lane_reading_voxels_is_not_keyed_by_its_tokens();
     a_piece_holds_its_pictures_ends();
     a_page_is_cut_at_its_tile_rows_and_a_wide_row_finer();
 }
@@ -25,6 +26,7 @@ fn cut_page(
     let still = |side: u32| {
         let image = media::front::Image {
             patch: 1,
+            frames: 1,
             block: 4,
             mrope: false,
             row_end: 1,
@@ -42,6 +44,7 @@ fn cut_page(
     let laid = |span: &std::sync::Arc<media::front::EncodedSpan>, offset, stride| Laid {
         span: std::sync::Arc::clone(span),
         lay: Lay::At(Strided { offset, stride }),
+        time: 0,
     };
     let mut stills: Vec<Laid> = (0..rows_of_tiles * cols)
         .map(|t| laid(&tile, (t / cols) * side * wide + (t % cols) * side, wide))
@@ -51,7 +54,7 @@ fn cut_page(
         .map(|r| r * wide + cols * side)
         .chain((0..base).map(|r| local + r * (base + 1) + base))
         .collect();
-    let run = Run::stated(run_rows, stills, &row_ends, &[run_rows - 1]).expect("a run");
+    let run = Run::stated(run_rows, stills, &row_ends, &[run_rows - 1], &[]).expect("a run");
     let (anchor, rows) = (2u32, run_rows + 6);
     let matched = vec![crate::pipeline::media::BoundRun {
         lane: 0,
@@ -122,9 +125,7 @@ fn a_page_is_cut_at_its_tile_rows_and_a_wide_row_finer() {
 
 /// A pass whose rows only read each other whole is never cut, at any share:
 /// a cacheless encoder's lane (`kv_less`: no cache carries one piece's rows
-/// to the next), a lane reading voxels or carrying inputs. A program's
-/// `arm.tokens(lanes = k)` with no stated length bounds no such pass at
-/// load; one past the fire top goes whole to admission, which refuses it
+/// to the next), a lane reading voxels or carrying inputs. One past the fire top goes whole to admission, which refuses it
 /// by name (`scheduler::batch`'s
 /// `a_pass_past_the_top_that_no_fire_cuts_is_refused_by_name`).
 fn a_pass_no_fire_may_cut_goes_whole() {
@@ -145,6 +146,22 @@ fn a_pass_no_fire_may_cut_goes_whole() {
         input: 0,
     });
     assert_eq!(host_cuts(&voxels, true, 32, 16, &[], 0), [(0, 200)]);
+}
+
+/// A lane that reads a clip's voxels is named by no tokens: they stand in for
+/// its rows, the same whatever the clip, so another clip of as many rows would
+/// find its pages.
+fn a_lane_reading_voxels_is_not_keyed_by_its_tokens() {
+    let mut pass = prefill_lane(0, 200, 16);
+    pass.lanes[0].tokens.fill(0);
+    assert_eq!(keyed_rows(&pass, 0), 200);
+    pass.voxels.push(::engine::fire::StepVoxels {
+        lane: 0,
+        clips: vec![[1, 10, 20]],
+        payload: Vec::new(),
+        input: 0,
+    });
+    assert_eq!(keyed_rows(&pass, 0), 0);
 }
 
 /// An output pooled over each lane's every row (`tail` `u32::MAX`: a lane's
@@ -224,8 +241,7 @@ fn synthetic_media_span(
         payload: vec![42u8; (patch_rows as usize) * 12],
         rows: patch_rows,
         positions: vec![0u32; (patch_rows as usize) * 2],
-        row_end: 0,
-        end: 0,
+        ..Default::default()
     })
 }
 
@@ -419,4 +435,25 @@ fn a_piece_holds_its_pictures_ends() {
     for &[row, end] in &m.ends {
         assert_eq!(end, 35, "row {row} of the piece's picture ends at its last");
     }
+}
+
+/// A state is kept at the row a picture ends at, elsewhere at whole pages
+/// outside any, and the pass is cut there past its first picture too.
+#[test]
+fn a_state_is_kept_where_a_picture_ends() {
+    let whole = |row: u64| if (10..=90).contains(&row) { 0 } else { row };
+    let kept = checkpoint_rows(&[70, 90, 120], 0..130, 16, 8, whole, |row| row == 90);
+    assert_eq!(kept, [90, 112]);
+    let mut req = prefill_lane(0, 130, 16);
+    let matched = [crate::pipeline::media::BoundRun {
+        lane: 0,
+        anchor: 10,
+        rows: 80,
+        run: crate::pipeline::media::Run::one(synthetic_media_span(80, 320)),
+    }];
+    req.media = crate::pipeline::media::lane_media(&matched, &[130], &[0]);
+    let spans = media_spans_from_matched(&matched, 0, false);
+    let caps = MediaCutCaps::default();
+    let cuts = host_cuts_from_with_media(&req, true, 0, 16, &[50, 90, 112], 0, 0, &spans, caps);
+    assert_eq!(cuts, [(0, 90), (90, 112), (112, 130)]);
 }

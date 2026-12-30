@@ -26,8 +26,6 @@ pub struct FireDescriptor {
     pub lanes: Vec<LaneRow>,
     pub patch_rows: u32,
     pub images: u32,
-    pub run_caps: Vec<u32>,
-    pub run_passes: Vec<u32>,
     pub patch_bucket: u32,
     pub patch_classes: WindowTable,
     pub voxel_rows: u32,
@@ -52,8 +50,6 @@ impl FireDescriptor {
             clips: composition.clips(),
             voxel_bucket: composition.voxel_bucket(),
             voxel_classes: composition.voxel_classes().clone(),
-            run_caps: Vec::new(),
-            run_passes: Vec::new(),
         }
     }
 
@@ -335,8 +331,6 @@ impl FireDescriptor {
             clips,
             voxel_bucket,
             voxel_classes: WindowTable::new(voxel_table),
-            run_caps: Vec::new(),
-            run_passes: Vec::new(),
         })
     }
 }

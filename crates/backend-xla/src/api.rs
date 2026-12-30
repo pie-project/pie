@@ -51,12 +51,12 @@ pub struct DeviceBoot {
     /// Which addressable device of the plugin's client.
     pub ordinal: u32,
 
-    /// `$PIE_HOME/profiles`, where a user's TPU profiles live.
+    /// `<cache_dir>/profiles`, where a user's TPU profiles live.
     pub profiles: Option<PathBuf>,
 
-    /// `[xla] measure` (`[engine] measure`, `pie serve --no-measure`):
+    /// `[xla] measure` (`[engine] measure`, `pie-server --no-measure`):
     /// `false` states the load skips measuring. An XLA load times nothing
-    /// on the device (its profile is the chip's, tuned by `pie tune`); the
+    /// on the device (its profile is the chip's, tuned by `pie-tune`); the
     /// runtime then takes its estimates for what it would time at load
     /// (the host cover), by name.
     pub measure: bool,
@@ -115,6 +115,9 @@ pub struct Xla {
     boot: DeviceBoot,
     contract_for: ContractFor,
     shell: Option<Shell>,
+    /// The rows of the table the model gathers by its tokens
+    /// ([`engine::ports::token_rows`]): an id past them reads another row.
+    vocab: Option<u32>,
     caps: Option<Capabilities>,
     next_fire: u64,
     next_frame: u64,
@@ -170,6 +173,7 @@ impl Xla {
             boot,
             contract_for,
             shell: None,
+            vocab: None,
             caps: None,
             next_fire: 1,
             next_frame: 1,
@@ -292,7 +296,7 @@ pub(crate) fn fault(fault: Fault) -> Error {
         | Fault::AdapterWord { .. }
         | Fault::Fire(_) => Error::Invalid(fault.to_string()),
         Fault::Program { .. } => Error::Program(fault.to_string()),
-        Fault::Residency(_) => Error::Impossible(fault.to_string()),
+        Fault::Residency(_) | Fault::LaneRoom { .. } => Error::Impossible(fault.to_string()),
     }
 }
 
@@ -304,7 +308,6 @@ fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
         max_lanes: budgets.max_lanes,
         max_tokens: budgets.max_tokens,
         buckets: budgets.buckets.clone(),
-        max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
         lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
@@ -382,8 +385,13 @@ fn adapter_of(
                     role.bank()
                 ))
             })?;
-        built.extend(crate::adapter::planes_of(*role, site, wire, &seats).map_err(fault)?);
+        let planes = crate::adapter::planes_of(*role, sink.rank, site, wire, &seats);
+        built.extend(planes.map_err(fault)?);
     }
+    poem_exec::adapter::complete(seats.iter().map(|seat| seat.name.as_str()), |bank| {
+        built.iter().any(|(filled, _)| filled == bank)
+    })
+    .map_err(Error::Load)?;
     shell
         .land_adapter(instance, slots, &built)
         .map(Some)
@@ -455,11 +463,19 @@ impl Xla {
             // Nor any set's written end.
             let written = self.written.clone();
             self.prologues.begin();
-            let fired = if step.lanes.iter().any(|l| !l.rs_snapshots.is_empty()) {
-                self.fire_snapshotting(step, &latch)
-            } else {
-                self.fire_step(step, &latch)
+            // An id a lane states past the table is refused before any row
+            // of the step runs.
+            let checked = match self.vocab {
+                Some(vocab) => step.refuse_out_of_range_tokens(vocab),
+                None => Ok(()),
             };
+            let fired = checked.and_then(|()| {
+                if step.lanes.iter().any(|l| !l.rs_snapshots.is_empty()) {
+                    self.fire_snapshotting(step, &latch)
+                } else {
+                    self.fire_step(step, &latch)
+                }
+            });
             // Refused lanes are refused after the prologues ran: the passes
             // beside them, submitted again, run theirs once.
             if let Err(Error::Lanes(refused)) = &fired {
@@ -546,6 +562,11 @@ impl Engine for Xla {
         Some(print)
     }
 
+    fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
+        self.shell.as_ref()?;
+        Some(poem_compiler::kernels::loaded_consensus_digest("xla"))
+    }
+
     fn committed_covers(&self) -> &'static [&'static str] {
         crate::chip::COVERS
     }
@@ -593,6 +614,8 @@ impl Engine for Xla {
             ));
         }
         engine::load::refuse_f16_compute("xla", &request.trace)?;
+        engine::load::refuse_packed_kv("xla", &request.trace)?;
+        request.residency.adapters.refuse("xla")?;
         let LoadRequest {
             trace,
             checkpoint,
@@ -603,6 +626,7 @@ impl Engine for Xla {
             steps,
             contract,
         } = request;
+        let trace = crate::serve::plain_activations(trace);
         let mut boot = self.boot.clone();
         // A fire's inputs wait in the staging ring until it runs: one slot
         // for each frame in flight, and the one being written.
@@ -818,6 +842,7 @@ impl Engine for Xla {
         if let Some(coord) = self.shard_coord {
             shell.set_shard_config(coord.tp_rank, coord.tp_size.max(1), self.host_comm.clone());
         }
+        self.vocab = engine::ports::token_rows(shell.trace());
         self.shell = Some(shell);
         self.caps = Some(caps.clone());
         Ok(Loaded {
@@ -1817,7 +1842,7 @@ impl Xla {
                         }
                         Some(after - rows as u32)
                     }
-                    () => holds_kv(lane, kv_shape).then_some(lane.kv.held),
+                    () => states_held(lane, kv_shape).then_some(lane.kv.held),
                 };
                 if let Some(have) = have {
                     ports
@@ -2096,6 +2121,15 @@ impl Xla {
         self.next_fire = self.next_fire.wrapping_add(1);
 
         let device = self.device_lanes(submission)?;
+        if let Some(vocab) = self.vocab {
+            for attached in &submission.attachments {
+                for lane in attached.lane..attached.lane + attached.lanes.max(1) {
+                    if let Some(Some(placed)) = device.get(lane as usize) {
+                        latch.check_tokens(lane, attached.instance, &placed.tokens, vocab);
+                    }
+                }
+            }
+        }
         // A page holds what its last owner left until its set writes it: no
         // lane reads past what its set holds written (`engine::extent`).
         let kv_shape = self
@@ -2184,9 +2218,23 @@ impl Xla {
                     .map_err(refusal)?
                 {
                     None => None,
-                    Some(crate::program::Tokens::Host(ids)) => Some(ids),
-                    Some(crate::program::Tokens::Device { at }) => {
+                    Some(crate::program::Tokens::Host(ids)) => {
+                        if let Some(vocab) = self.vocab {
+                            latch.check_tokens(lane_index as u32, attachment.instance, &ids, vocab);
+                        }
+                        Some(ids)
+                    }
+                    Some(crate::program::Tokens::Device { at, cell }) => {
                         let stand_in = vec![0; at.len()];
+                        if let Some(vocab) = self.vocab {
+                            self.programs.check_fed(crate::program::FedLane {
+                                cell,
+                                vocab,
+                                lane: lane_index as u32,
+                                instance: attachment.instance,
+                                latch: std::sync::Arc::clone(latch),
+                            });
+                        }
                         token_feeds.push(crate::serve::TokenFeed {
                             lane: lane_index,
                             at,
@@ -2456,10 +2504,11 @@ impl Xla {
         // A load serving windowed layers as ring + buffer: every lane the
         // runtime seats states its fold, a kv-less one none.
         if shell.serves_windowed_state()
-            && let Some(lane) = submission
-                .lanes
-                .iter()
-                .find(|lane| !lane.kv_less && lane.window.is_none())
+            && let Some(lane) = submission.lanes.iter().find(|lane| {
+                !lane.kv_less
+                    && lane.window.is_none()
+                    && lane.record != engine::fire::LaneRecord::Null
+            })
         {
             return Err(Error::Invalid(format!(
                 "lane in slot {} states no window fold, and this load serves its windowed layers \
@@ -2503,9 +2552,10 @@ impl Xla {
                     Some(DeviceLane {
                         have: Some(have), ..
                     }) => Some(*have),
-                    _ => holds_kv(lane, kv_shape).then_some(lane.kv.held),
+                    _ => (lane.pageless || states_held(lane, kv_shape)).then_some(lane.kv.held),
                 },
                 folded: lane.kv.folded,
+                set: lane.kv.set,
                 mask: device[at]
                     .as_ref()
                     .and_then(|resolved| resolved.mask.as_ref())
@@ -2530,6 +2580,8 @@ impl Xla {
                 inputs: &input_cells[at],
                 group: lane.group,
                 kv_less: lane.kv_less,
+                recordless: lane.record == engine::fire::LaneRecord::Null,
+                pageless: lane.pageless,
                 writes: device[at]
                     .as_ref()
                     .and_then(|resolved| resolved.writes.as_ref())
@@ -2699,8 +2751,12 @@ fn readouts_of(settle: &StepSettle) -> EngineResult<Vec<LaneReadout>> {
         .iter()
         .enumerate()
         .map(|(lane, policy)| {
-            // A lane that decoded clips answers its pixels.
-            if let Some((values, boxes)) = pixels.get(lane).filter(|(_, boxes)| !boxes.is_empty()) {
+            // A lane that decoded clips answers its pixels, unless its class
+            // writes rows after them.
+            let rows = kept.as_ref().is_some_and(|kept| kept.reads_rows(lane));
+            if let Some((values, boxes)) =
+                (pixels.get(lane)).filter(|(_, boxes)| !rows && !boxes.is_empty())
+            {
                 let voxels: usize = boxes
                     .iter()
                     .map(|[t, h, w]| *t as usize * *h as usize * *w as usize)
@@ -2782,6 +2838,12 @@ fn record_key(lane: &engine::fire::Lane) -> Option<(u64, u64)> {
 fn holds_kv(lane: &engine::fire::Lane, kv: Option<engine::chunk::ShapeId>) -> bool {
     kv.and_then(|id| table_of(lane, id))
         .is_some_and(|table| !table.is_empty())
+}
+
+/// Whether the runtime states the rows the lane holds: with its page list, or,
+/// on a load that holds no pages, by its ledger alone.
+fn states_held(lane: &engine::fire::Lane, kv: Option<engine::chunk::ShapeId>) -> bool {
+    kv.is_none() || holds_kv(lane, kv)
 }
 
 engine::impl_device_driver_for_engine!([] Xla);

@@ -7,6 +7,7 @@ use super::widen::Widen;
 use crate::device::Context;
 use crate::device::ctx::Frame;
 use backend_gpu::error::{Fault, Result};
+use backend_gpu::guest::ring::Cell;
 
 pub use backend_gpu::guest::run::{from_heap, local_of, root_bytes, to_heap};
 
@@ -127,7 +128,17 @@ impl<'a> OnDevice<'a> {
             .deferral
             .as_ref()
             .is_none_or(|deferral| deferral.frame.is_none());
-        let Some(mut pass) = self.session.pass(package, at, roots, wanted, wait)? else {
+        // A cell the device holds is taken where it lies, and one it keeps is
+        // put there: neither passes through the host's room.
+        let on_device = |channel, bytes| match deferring {
+            Some(reads) => host_reads_not(package, channel, reads),
+            None => keeps(package, channel, bytes),
+        };
+        let stays = |cell, channel, bytes| match cell {
+            Cell::Taken => self.session.keeps(channel),
+            Cell::Put => on_device(channel, bytes),
+        };
+        let Some(mut pass) = self.session.pass(package, at, roots, wanted, wait, stays)? else {
             if let Some(deferral) = self.deferral.as_mut() {
                 deferral.full = true;
             }
@@ -212,11 +223,7 @@ impl<'a> OnDevice<'a> {
             };
             let channel = put.channel;
             let bytes = self.session.span(at, local).map_or(0, |(_, l)| l);
-            let on_device = match deferring {
-                Some(reads) => host_reads_not(package, channel, reads),
-                None => keeps(package, channel, bytes),
-            };
-            if on_device {
+            if on_device(channel, bytes) {
                 self.session.keep(&mut frame, at, local, channel)?;
             } else {
                 self.session.forget(channel);

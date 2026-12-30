@@ -1,0 +1,105 @@
+# What the MOSS speech models share (`load("//lib/moss_tts.poem", ...)`): the
+# prompt a request is laid in, the table of a frame's codes summed beside its
+# text's token, the audio tokenizer each carries, and what a guest that speaks
+# through one reads.
+
+load("//lib/moss_codec.poem", "MOSS_CODECS", "codec_meta", "decode_readings", "encode_readings", "moss_codec")
+load("//lib/sizes.poem", "amended")
+load("//lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
+
+# A turn's markers in Qwen's vocabulary.
+IM_START, IM_END = 151644, 151645
+
+def moss_tokenizer(vocab, **specials):
+    """Qwen's byte-level BPE, by the ids of its markers in this release
+    (`specials`, each named without its `<|` and `|>`)."""
+    return tokenizer.byte_bpe(
+        vocab = vocab,
+        split = QWEN2_SPLIT_REGEX,
+        nfc = True,
+        specials = {
+            "<|endoftext|>": 151643,
+            "<|im_start|>": IM_START,
+            "<|im_end|>": IM_END,
+        } | {"<|{}|>".format(name): id for name, id in specials.items()},
+    )
+
+# The tokens beside a frame in the first releases: a clip's, one being said,
+# the last being said.
+AUDIO_START, AUDIO_END, HEARD, SAID, LAST = 151652, 151653, 151654, 151656, 151662
+
+SLOT_TOKENIZER = moss_tokenizer(
+    151669,
+    audio_start = AUDIO_START,
+    audio_end = AUDIO_END,
+    audio_user_slot = HEARD,
+    audio_assistant_gen_slot = SAID,
+    audio_assistant_delay_slot = LAST,
+)
+
+# The fields of a request the user's turn tells after its voice, in order.
+FIELDS = ["Instruction", "Tokens", "Quality", "Sound Event", "Ambient Sound", "Language"]
+
+def fields_told(told, fields = FIELDS):
+    """The turn's text from its voice to what is said: each of `fields`, and
+    what `told` states of it, `None` where nothing."""
+    out = []
+    for name in fields + ["Text"]:
+        out += ["\n- {}:\n".format(name), told.get(name, "None")]
+    return out
+
+def user_turn(told, fields = FIELDS):
+    """The prompt of a release whose template spells it as one text."""
+    return [
+        ["<|im_start|>user\n<user_inst>\n- Reference(s):\n", "{voice}"] +
+        fields_told(told, fields) +
+        ["\n</user_inst><|im_end|>\n<|im_start|>assistant\n"],
+    ]
+
+# What a request tells in the turn of a model that reads it all.
+SPOKEN = {"Instruction": "{instructions}", "Tokens": "{frames}", "Language": "{language}", "Text": "{text}"}
+
+def codec_of(size, books):
+    """The audio tokenizer `size` names (`MOSS_CODECS`), of the first `books`
+    books."""
+    return amended(MOSS_CODECS[size], books = books)
+
+def frame_context(k, frames):
+    """The rows a request of `frames` frames holds: those of its codec's
+    outermost stage."""
+    return frames * k.rows_a_frame
+
+def framed_rows(arm, embed, codes, books):
+    """The rows a body reads: each its token's embedding and the sum of its
+    codes' rows of the table `codes`, one a book."""
+    at = arm.input("codes", "row", books, dtype.i32)
+    by = arm.input("code_weights", "row", books, dtype.f32)
+    summed = ops.gather.embed_weighted(at, by, codes, codes.shape[0])
+    return ops.elemwise.add(embed(arm.tokens()), summed)
+
+def readings(s, k, own):
+    """The program's readings: the model's `own`, then its codec's, as far as
+    `s` holds it."""
+    return own + decode_readings(k) + (encode_readings(k) if s.codec.hears != None else [])
+
+def run_codec(s, k, on):
+    """The codec over the arms of its readings, `on(name)` each."""
+    s.codec([on(name) for name in decode_readings(k)], [on(name) for name in encode_readings(k)] if s.codec.hears != None else [])
+
+def speech_meta(c, **framed):
+    """What a guest reads of a model of dimensions `c`: the rows a request
+    holds, its codec, and how it speaks (`framed`). A stream's first piece is
+    short, its later ones less work a frame."""
+    k = c.codec
+    return {
+        "context": frame_context(k, c.max_frames),
+        "codec": codec_meta(k),
+        "framed": {
+            "books": k.books,
+            "codes": k.book_size,
+            "pad": k.book_size,
+            "sampling": c.sampling,
+            "max_frames": c.max_frames,
+            "pacing": {"first": 6, "every": 12},
+        } | framed,
+    }

@@ -1,17 +1,14 @@
-# Qwen2.5-VL (`Qwen/Qwen2.5-VL-{3B,7B,32B,72B}-Instruct`) as a family:
-# `def model(size, ...)` is the program its arguments name (`-a size=3b`),
+# Qwen2.5-VL (`Qwen/Qwen2.5-VL-{3B,7B,32B,72B}-Instruct`) as a family: `def
+# model(size, ...)` is the program its arguments name (`-a size=3b`),
 # `qwen25_vl(c)` the model of dimensions `c`. A 32-layer RMSNorm + biased
 # SwiGLU ViT with 2D RoPE and a spatial 2x2 patch merger (the part `vision`)
-# feeds an M-RoPE Qwen2.5 trunk with biased Q/K/V projections. Its weights
-# state no dtype: the deployment's precisions hold them; imported to a
-# target, the table, the head and the tower stay at the compute dtype. Its
-# kv rows are kept at the `kv_dtype` it is given, else at the deployment's
-# kv dtype. A release is read onto it by `importers/qwen25_vl.poem`.
+# feeds an M-RoPE Qwen2.5 trunk with biased Q/K/V projections. Its kv rows are
+# kept at the `kv_dtype` it is given, else at the deployment's kv dtype. A
+# release is read onto it by `importers/qwen25_vl.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "swiglu", "window_geometry", "windowed_dense")
-load("./lib/peft.poem", "residual_lora")
 load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN25_SPECIALS", "QWEN2_SPLIT_REGEX")
 
@@ -41,18 +38,25 @@ IMAGE = media.image(
     std = STD,
 )
 
+# How a picture is read (its `Qwen2VLImageProcessor`): in whole blocks.
+PICTURE = {
+    "frame": {"smart": {"factor": 28, "min_pixels": 3136, "max_pixels": 12845056}},
+    "filter": "bicubic",
+    "span": ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"],
+}
+
 def vision_block(th, ti, heads, eps):
     head_dim = th // heads
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         norm1 = rmsnorm(th, eps = eps),
-        qkv = linear(th, 3 * th, bias = True, group = "tower"),
-        proj = linear(th, th, bias = True, group = "tower"),
+        qkv = linear(th, 3 * th, bias = True),
+        proj = linear(th, th, bias = True),
         norm2 = rmsnorm(th, eps = eps),
-        mlp = swiglu(th, ti, bias = True, group = "tower"),
+        mlp = swiglu(th, ti, bias = True),
     )
 
-    def forward(s, y, grid, segments, windows):
+    def forward(s, y, grid, windows):
         q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), th, th)
         q, k = ops.elemwise.rope(
             q,
@@ -62,7 +66,7 @@ def vision_block(th, ti, heads, eps):
             rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim),
             k = k,
         )
-        o = windowed_dense(q, k, v, segments, head_dim, sm_scale, windows)
+        o = windowed_dense(q, k, v, head_dim, sm_scale, windows)
         y = residual_add(s.proj(o), y)
         return residual_add(s.mlp(s.norm2(y)), y)
 
@@ -76,8 +80,8 @@ def vision_merger(th, out, eps):
     merged = MERGE * MERGE * th
     s = struct(
         ln_q = rmsnorm(th, eps = eps),
-        fc1 = linear(merged, merged, bias = True, group = "tower"),
-        fc2 = linear(merged, out, bias = True, group = "tower"),
+        fc1 = linear(merged, merged, bias = True),
+        fc2 = linear(merged, out, bias = True),
     )
 
     def forward(s, y):
@@ -90,19 +94,18 @@ def vision_tower(v, out):
     th = v.hidden
     patch_width = 3 * TEMPORAL * PATCH * PATCH
     s = struct(
-        patch_embed = linear(patch_width, th, group = "tower"),
+        patch_embed = linear(patch_width, th),
         blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
         merger = vision_merger(th, out, v.eps),
     )
 
     def forward(s, inputs):
         x = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH), MEAN, STD, "chw", TEMPORAL)
-        segments = inputs.patch_segments()
         grid = inputs.patch_positions()
         y = s.patch_embed(x)
         windows = window_geometry(grid, th, v.heads, WINDOW)
         for i, b in enumerate(s.blocks):
-            y = b(y, grid, segments, None if i in v.full else windows)
+            y = b(y, grid, None if i in v.full else windows)
         return s.merger(y)
 
     return module(s, forward)
@@ -120,10 +123,9 @@ def qwen25_attention(c):
 
     def forward(s, x, inputs, positions, vision):
         mode = rotary.mrope(c.mrope_sections, "sections", hd) if vision else rotary.full()
-        pages = inputs.kv(s.kv)
         q, k = ops.elemwise.rope(s.q_proj(x), positions, hd, c.theta, mode, k = s.k_proj(x))
-        ops.attn.kv_append(k, s.v_proj(x), pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        k, v = s.kv.append(k, s.v_proj(x))
+        o = attend(q, k, v, hd, sm_scale, mask = True)
         return s.o_proj(o)
 
     return module(s, forward)
@@ -134,12 +136,11 @@ def decoder_layer(c):
         attn = qwen25_attention(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         mlp = swiglu(c.hidden, c.inter),
-        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs, positions, vision):
         x = s.attn_norm(y)
-        o = s.lora(x, s.attn(x, inputs, positions, vision))
+        o = s.attn(x, inputs, positions, vision)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -149,8 +150,8 @@ def qwen25_vl(c):
     """The Qwen2.5-VL model of dimensions `c`, its vision tower the part
     `vision`."""
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = None if c.tied else linear(c.hidden, c.vocab),
         layers = [decoder_layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tower = vision_tower(c.vision, c.hidden),
@@ -163,28 +164,19 @@ def qwen25_vl(c):
         y = s.embed(inputs.tokens())
         if towered != None:
             imaged = y.on(fact.media)
-            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+            y = imaged.place(towered).everywhere()
         positions = inputs.mrope_positions() if vision else inputs.positions()
         for layer in s.layers:
             y = layer(y, inputs, positions, vision)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        x = s.final_norm(y).read()
         output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
-
-    # Imported to `target`: the projections at the target, the rest at the
-    # compute dtype.
-    def precisions(target):
-        held = {"table": compute(target), "tower": compute(target)}
-        if not c.tied:
-            held["head"] = compute(target)
-        return held
 
     return program(
         s,
         forward,
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
-        precisions = precisions,
-        meta = published(c),
+        meta = published(c, {"picture": PICTURE}),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -257,9 +249,9 @@ SAMPLING = {"temperature": 1e-6}
 
 def config(size = "3b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen2.5-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "qwen25_vl")
+    return sized("Qwen2.5-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "qwen25_vl", context = 128000)
 
 def model(size = "3b", layers = None, kv_dtype = None, **overrides):
     """Qwen2.5-VL of the size `size` names (`SIZES`), `layers` deep where

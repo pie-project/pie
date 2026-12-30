@@ -1,6 +1,6 @@
 [package]
 name = "marked"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "A byte tokenizer with ChatML's added tokens, for the drivers' tests that a marker typed in a request stays text. A dev-dependency only."
 

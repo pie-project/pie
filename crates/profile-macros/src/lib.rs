@@ -26,7 +26,7 @@
 //!   that says `optional` is an `Option<i64>` there, `None` where unknown.
 //! - `fits = path` names `fn(&Self, &<Type>At) -> bool` for partial
 //!   alternatives.
-//! - `tune = search | price | engine | never` says how `pie tune` treats
+//! - `tune = search | price | engine | never` says how `pie-tune` treats
 //!   the decision; without it, `never`.
 
 use proc_macro::TokenStream;

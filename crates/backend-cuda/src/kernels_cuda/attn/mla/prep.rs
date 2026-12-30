@@ -69,10 +69,15 @@ pub fn split_q_b(
     q_pe: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.split_heads";
-    let t = dtype_dispatch!(OP, q_b.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    // Rows move as they lie: an f32 value is two halves of each width.
+    let (t, halves) = dtype_dispatch!(OP, q_b.dtype, {
+        Bf16 => ("::pie::bf16", 1),
+        F16 => ("::pie::f16", 1),
+        F32 => ("::pie::bf16", 2),
+    });
     let heads = count(OP, "the head count this cut states", heads)?;
-    let nope = stated(OP, nope_dim)?;
-    let rope = stated(OP, rope_dim)?;
+    let nope = stated(OP, nope_dim.saturating_mul(halves))?;
+    let rope = stated(OP, rope_dim.saturating_mul(halves))?;
     let width = i64::from(heads) * (i64::from(nope) + i64::from(rope));
     // Whole 16-byte runs a half: eight elements a thread, and an i64 count
     // (a prefill's cut passes i32 elements).

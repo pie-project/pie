@@ -5,7 +5,7 @@ use dtype::Dtype;
 
 use super::{Carry, CarryPlane, Committed, Csr, RowSpan, StatePool, rows};
 use crate::kernels_slang::encode::{
-    Arg, ArgValue, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Grid, dtype_dispatch, instantiated, nonzero, refuse, stated,
 };
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
@@ -37,12 +37,6 @@ impl Shape {
         y: Tensor,
     ) -> Result<Self, Error> {
         let channels = nonzero(op, "the conv's channel count", x.width)?;
-        if !channels.is_multiple_of(2) {
-            return Err(refuse(
-                op,
-                format!("{channels} channels are odd, and this conv lands a bf16 pair a lane"),
-            ));
-        }
         if state.piece_atoms < channels && !state.piece_atoms.is_multiple_of(2) {
             return Err(refuse(
                 op,
@@ -84,10 +78,22 @@ impl Shape {
         );
         Ok(Self {
             channels: stated(op, channels)?,
-            pairs: channels / 2,
+            pairs: channels.div_ceil(2),
             taps: stated(op, conv_width)?,
             dilation: stated(op, dilation)?,
         })
+    }
+
+    /// `entry`'s twin for an odd channel count, whose rows share words.
+    fn entry(&self, op: &'static str, entry: &'static str) -> Result<&'static str, Error> {
+        if self.channels % 2 == 0 {
+            return Ok(entry);
+        }
+        let file = match entry.contains("_carried") {
+            true => "_conv1d_carried",
+            false => "_conv1d",
+        };
+        instantiated(op, entry.replacen(file, &format!("{file}_odd"), 1))
     }
 
     fn grid(&self, rows: u32) -> Grid {
@@ -108,6 +114,36 @@ fn landing(
         poem_ir::ConvOut::Residual => added,
         poem_ir::ConvOut::Plain => alone,
     }
+}
+
+/// A conv's bias a channel, added before its SiLU, as its kernels take it:
+/// its binding; none where the conv has none.
+fn biased(
+    op: &'static str,
+    bias: Option<Tensor>,
+    own: Option<Tensor>,
+    x: Tensor,
+    epilogue: poem_ir::ConvOut,
+) -> Result<Vec<ArgValue>, Error> {
+    let Some(bias) = bias else {
+        return Ok(Vec::new());
+    };
+    let held = u64::from(bias.rows) * u64::from(bias.width);
+    if bias.dtype != Dtype::Bf16
+        || held != u64::from(x.width)
+        || own.is_some()
+        || epilogue != poem_ir::ConvOut::Silu
+    {
+        return Err(refuse(
+            op,
+            format!(
+                "a bias is a SiLU conv's of the weight's taps alone, bf16, a value for each of \
+                 {} channels; this one is {held} {} of a {epilogue:?} conv",
+                x.width, bias.dtype
+            ),
+        ));
+    }
+    Ok(vec![bias.arg()])
 }
 
 /// Each row's own taps of a short conv (`[rows, groups * conv_width]`, bf16)
@@ -150,6 +186,7 @@ pub fn conv1d(
     ctx: &Ctx<'_>,
     x: Tensor,
     weight: Tensor,
+    bias: Option<Tensor>,
     own: Option<Tensor>,
     state: &StatePool,
     conv_width: u32,
@@ -161,18 +198,21 @@ pub fn conv1d(
     const OP: &str = "ssm.causal_conv1d";
     let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => match own {
+            None if bias.is_some() => "ssm_conv1d_biased_bf16",
             None => landing(epilogue, "ssm_conv1d_bf16", "ssm_conv1d_short_add_bf16", "ssm_conv1d_short_bf16"),
             Some(_) => landing(epilogue, "", "ssm_conv1d_short_add_own_bf16", "ssm_conv1d_short_own_bf16"),
         }
     });
+    let bias = biased(OP, bias, own, x, epilogue)?;
     let [own, groups] = own_taps(OP, own, x, conv_width, epilogue)?;
     let shape = Shape::of(OP, x, weight, state, conv_width, dilation, y)?;
     let launched = span.rows(OP, &[x, y, state.slots])?;
     ctx.fire(
-        Fire::at(CONV1D, entry).apply(shape.grid(launched)),
+        Fire::at(CONV1D, shape.entry(OP, entry)?).apply(shape.grid(launched)),
         &[
             &[x.arg(), weight.arg(), state.slots.arg(), y.arg_mut()][..],
             &own,
+            &bias,
             &state.piece_args(true),
             &[
                 shape.channels.arg(),
@@ -194,6 +234,7 @@ pub fn conv1d_chunked(
     x: Tensor,
     csr: Csr,
     weight: Tensor,
+    bias: Option<Tensor>,
     own: Option<Tensor>,
     state: &StatePool,
     conv_width: u32,
@@ -205,6 +246,7 @@ pub fn conv1d_chunked(
     const OP: &str = "ssm.causal_conv1d_chunked";
     let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => match own {
+            None if bias.is_some() => "ssm_conv1d_biased_chunked_bf16",
             None => landing(
                 epilogue,
                 "ssm_conv1d_chunked_bf16",
@@ -219,11 +261,13 @@ pub fn conv1d_chunked(
             ),
         }
     });
+    let bias = biased(OP, bias, own, x, epilogue)?;
     let [own, groups] = own_taps(OP, own, x, conv_width, epilogue)?;
     let shape = Shape::of(OP, x, weight, state, conv_width, dilation, y)?;
     rows(OP, x)?;
     ctx.fire(
-        Fire::at(CONV1D, state.entry(OP, entry)?).apply(shape.grid(csr.lanes(OP)?)),
+        Fire::at(CONV1D, state.entry(OP, shape.entry(OP, entry)?)?)
+            .apply(shape.grid(csr.lanes(OP)?)),
         &[
             &[
                 x.arg(),
@@ -234,6 +278,7 @@ pub fn conv1d_chunked(
             ][..],
             &own,
             &state.snap_table(),
+            &bias,
             &state.piece_args(true),
             &[
                 shape.channels.arg(),
@@ -258,6 +303,7 @@ pub fn conv1d_committed(
     csr: Csr,
     committed: &Committed,
     weight: Tensor,
+    bias: Option<Tensor>,
     state: &StatePool,
     conv_width: u32,
     dilation: u32,
@@ -265,11 +311,18 @@ pub fn conv1d_committed(
     y: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.causal_conv1d_committed";
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => landing(epilogue, "ssm_conv1d_committed_bf16", "ssm_conv1d_short_add_committed_bf16", "ssm_conv1d_short_committed_bf16") });
+    let entry = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => match bias {
+            Some(_) => "ssm_conv1d_biased_committed_bf16",
+            None => landing(epilogue, "ssm_conv1d_committed_bf16", "ssm_conv1d_short_add_committed_bf16", "ssm_conv1d_short_committed_bf16"),
+        }
+    });
+    let bias = biased(OP, bias, None, x, epilogue)?;
     let shape = Shape::of(OP, x, weight, state, conv_width, dilation, y)?;
     nonzero(OP, "extended rows", x.rows)?;
     ctx.fire(
-        Fire::at(CONV1D, state.entry(OP, entry)?).apply(shape.grid(csr.lanes(OP)?)),
+        Fire::at(CONV1D, state.entry(OP, shape.entry(OP, entry)?)?)
+            .apply(shape.grid(csr.lanes(OP)?)),
         &[
             &[
                 x.arg(),
@@ -281,6 +334,7 @@ pub fn conv1d_committed(
                 y.arg_mut(),
             ][..],
             &state.snap_table(),
+            &bias,
             &state.piece_args(true),
             &[
                 stated(OP, committed.lane0)?.arg(),
@@ -306,6 +360,7 @@ pub fn conv1d_carried(
     ctx: &Ctx<'_>,
     x: Tensor,
     weight: Tensor,
+    bias: Option<Tensor>,
     state: &StatePool,
     carry: &Carry,
     x_plane: CarryPlane,
@@ -316,9 +371,15 @@ pub fn conv1d_carried(
     span: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.causal_conv1d_carried";
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => landing(epilogue, "ssm_conv1d_carried_bf16", "ssm_conv1d_carried_short_add_bf16", "ssm_conv1d_carried_short_bf16") });
+    let entry = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => match bias {
+            Some(_) => "ssm_conv1d_carried_biased_bf16",
+            None => landing(epilogue, "ssm_conv1d_carried_bf16", "ssm_conv1d_carried_short_add_bf16", "ssm_conv1d_carried_short_bf16"),
+        }
+    });
+    biased(OP, bias, None, x, epilogue)?;
     conv1d_carried_as(
-        entry, ctx, x, weight, state, carry, x_plane, conv_width, dilation, y, span,
+        entry, ctx, x, weight, bias, state, carry, x_plane, conv_width, dilation, y, span,
     )
 }
 
@@ -347,6 +408,7 @@ pub fn conv1d_carried_fold(
         ctx,
         x,
         weight,
+        None,
         state,
         carry,
         x_plane,
@@ -366,6 +428,7 @@ fn conv1d_carried_as(
     ctx: &Ctx<'_>,
     x: Tensor,
     weight: Tensor,
+    bias: Option<Tensor>,
     state: &StatePool,
     carry: &Carry,
     x_plane: CarryPlane,
@@ -376,9 +439,14 @@ fn conv1d_carried_as(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.causal_conv1d_carried";
     let shape = Shape::of(OP, x, weight, state, conv_width, dilation, y)?;
+    let bias: Vec<ArgValue> = bias.iter().map(|bias| bias.arg()).collect();
     let launched = span.rows(OP, &[x, y])?;
+    let plane = match shape.channels % 2 {
+        0 => x_plane.args(OP)?,
+        _ => [x_plane.at.arg(), x_plane.halves.arg()],
+    };
     ctx.fire(
-        Fire::at(CONV1D_CARRIED, entry).apply(shape.grid(launched)),
+        Fire::at(CONV1D_CARRIED, shape.entry(OP, entry)?).apply(shape.grid(launched)),
         &[
             &[
                 x.arg(),
@@ -387,6 +455,7 @@ fn conv1d_carried_as(
                 carry.table.arg(),
                 y.arg_mut(),
             ][..],
+            &bias,
             &state.piece_args(true),
             &[
                 stated(OP, carry.lane0)?.arg(),
@@ -396,7 +465,7 @@ fn conv1d_carried_as(
                 span.row0.arg(),
             ],
             &carry.page_args(OP)?,
-            &x_plane.args(),
+            &plane,
         ]
         .concat(),
     )

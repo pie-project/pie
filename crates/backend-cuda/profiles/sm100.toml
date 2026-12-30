@@ -27,7 +27,6 @@ sdpa.mla_sparse = true
 sdpa.mla_dense_short = true
 # A prefill's pooled index scored on tcgen05 and ranked by radix select.
 sdpa.index_tc5 = true
-sdpa.index_radix = true
 # V4.1's FP4 index keys scored as they are on the block-scaled MMA, at any
 # row count.
 sdpa.index_fp4_tc5 = true
@@ -108,8 +107,7 @@ moe.mega_until = 4608
 moe.mega_bf16_from = 64
 # The fused qkv write a warp a head below 256 rows.
 attn.qkv_rows_from = 256
-# KDA: chunked prefill on the tensor cores, a fused decode step.
-ssm.kda_chunked = true
+# KDA: a fused decode step.
 ssm.kda_step_fused = true
 # W4A16 NVFP4 selects on the register-dequant MMA from 32 to 8192 routes.
 moe.nvfp4_mma_from = 32

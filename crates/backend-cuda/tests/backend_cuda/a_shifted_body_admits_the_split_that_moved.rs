@@ -5,7 +5,7 @@ use poem_exec::fire::{Composition, Lane, compose};
 use poem_ir::ops::Elemwise;
 
 fn test_slots() -> backend_cuda::window::Slots {
-    backend_cuda::window::Slots::new(8, 512, 8, 1, 4096, 4, 4096, false)
+    backend_cuda::window::Slots::new(64, 512, 8, 1, 4096, 4, 4096, false)
 }
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, Node, Platform, RuntimeInput, Trace, Ty, ValueDecl, ValueId,
@@ -54,10 +54,9 @@ impl Build {
                 drafter: None,
                 inputs: Vec::new(),
                 covers: Vec::new(),
-                cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
-                whole_tokens: Vec::new(),
+                token_rows: Vec::new(),
                 patches: None,
                 ragged_axes: Vec::new(),
             },
@@ -154,6 +153,7 @@ fn windows(trace: &Trace, compiled: &CompiledModel, fire: &Composition) -> Windo
         &boundaries(fire),
         Copies::off(),
         test_slots(),
+        None,
     )
     .expect("every region seats a window")
 }
@@ -182,6 +182,23 @@ fn a_shifted_body_admits_the_split_that_moved_every_case() {
     every_region_of_the_subject_addresses_off_the_seat();
     the_gate_the_narrow_reading_refuses_is_one_the_wide_reading_admits();
     two_splits_of_one_key_move_a_launch_the_total_does_not();
+    a_windows_words_lie_at_one_place_whichever_classes_a_fire_holds();
+}
+
+fn a_windows_words_lie_at_one_place_whichever_classes_a_fire_holds() {
+    let (trace, compiled) = baked();
+    let places = |lanes: &[Lane]| -> Vec<(u64, u64)> {
+        let fire = compose(&compiled, &budget(), lanes).expect("the fire composes");
+        let mut table = windows(&trace, &compiled, &fire);
+        table.bind(1 << 20);
+        table.bind_live(Some(1 << 30));
+        (0..compiled.template().len() as u32)
+            .map(|region| (table.at(region, 0).indptr.ptr, table.live_at(region, 0)))
+            .collect()
+    };
+    let both = places(&[Lane::new(1, 5), Lane::new(0, 3)]);
+    assert_eq!(both, places(&[Lane::new(1, 8)]));
+    assert_eq!(both, places(&[Lane::new(0, 8)]));
 }
 
 fn every_region_of_the_subject_addresses_off_the_seat() {
@@ -274,6 +291,8 @@ fn the_gate_the_narrow_reading_refuses_is_one_the_wide_reading_admits() {
 fn plain() -> Tiers {
     Tiers {
         plain: poem_ir::ClassSet::of(0..8usize),
+        alone: 0,
+        widest: u32::MAX,
     }
 }
 

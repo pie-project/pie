@@ -13,7 +13,7 @@ use common::{bind_tcp_coord, comm_channel, rel_rmse, start_tcp_pool};
 fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
     use backend_cpu::{CpuBackend, deterministic_weights};
     use comm::{CommConfig, CommGroupKind, CommTransportKind};
-    use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
+    use engine::fire::{FrameSubmission, KvDelta, Lane, LaneRecord, Readout, Step, TOP_RUNG};
     use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
     use engine::wire::{
         CommId, MeshDims, PageKind, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan,
@@ -94,7 +94,7 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
         steps: engine::StepRules::default(),
         contract: None,
     };
-    let make_step = |tokens: &[u32], start_pos: u32, pages: &[u32]| Step {
+    let make_step = |tokens: &[u32], start_pos: u32, pages: &[u32], record: u32| Step {
         lanes: vec![Lane {
             slot: 0,
             tokens: tokens.to_vec(),
@@ -108,6 +108,10 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
             },
             readout: Readout::Last,
             tables: vec![(engine::chunk::ShapeId(0), pages.to_vec())],
+            record: LaneRecord::Pieces(vec![(
+                engine::chunk::ShapeId(u32::MAX),
+                vec![[record, record]],
+            )]),
             ..Lane::default()
         }],
         ..Step::default()
@@ -128,18 +132,20 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
         }])
         .unwrap();
     let _ = oracle
-        .submit(&FrameSubmission::of(make_step(&prompt, 0, &[0, 1])))
+        .submit(&FrameSubmission::of(
+            TOP_RUNG,
+            make_step(&prompt, 0, &[0, 1], 1),
+        ))
         .unwrap();
     let oracle_logits: Vec<Vec<f32>> = suffix
         .iter()
         .enumerate()
         .map(|(i, &tok)| {
             oracle
-                .submit(&FrameSubmission::of(make_step(
-                    &[tok],
-                    32 + i as u32,
-                    &[0, 1, 2],
-                )))
+                .submit(&FrameSubmission::of(
+                    TOP_RUNG,
+                    make_step(&[tok], 32 + i as u32, &[0, 1, 2], 1),
+                ))
                 .unwrap()
                 .steps[0]
                 .readouts[0]
@@ -224,12 +230,19 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
     prefill_group.attach_comm_coordinators(vec![tp_coord]);
     prefill_group.alloc_pages(PageKind::Kv, &[10, 11]).unwrap();
     let _ = prefill_group
-        .submit(&FrameSubmission::of(make_step(&prompt, 0, &[10, 11])))
+        .submit(&FrameSubmission::of(
+            TOP_RUNG,
+            make_step(&prompt, 0, &[10, 11], 7),
+        ))
         .unwrap();
 
     let logical_keys = [[0xA1u8; 32], [0xB2u8; 32]];
+    let pool = pool_addr.to_string();
+    let unnamed = (prefill_group.export_kv_to_pool(&pool, &logical_keys, &[10, 11], None))
+        .expect_err("the pages alone are not the sequence");
+    assert!(unnamed.to_string().contains("record"), "{unnamed}");
     let (exported_bytes, src_layouts) = prefill_group
-        .export_kv_to_pool(&pool_addr.to_string(), &logical_keys, &[10, 11])
+        .export_kv_to_pool(&pool, &logical_keys, &[10, 11], Some(7))
         .unwrap();
     assert_eq!(src_layouts.len(), 2);
     assert!(exported_bytes > 0);
@@ -255,12 +268,7 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
         }])
         .unwrap();
     let imported_bytes = decode_shard
-        .import_kv_from_pool(
-            &pool_addr.to_string(),
-            &src_layouts,
-            &logical_keys,
-            &[20, 21],
-        )
+        .import_kv_from_pool(&pool, &src_layouts, &logical_keys, &[20, 21], Some(9))
         .unwrap();
     assert!(imported_bytes > 0);
 
@@ -269,11 +277,10 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
         .enumerate()
         .map(|(i, &tok)| {
             let got = &decode_shard
-                .submit(&FrameSubmission::of(make_step(
-                    &[tok],
-                    32 + i as u32,
-                    &[20, 21, 22],
-                )))
+                .submit(&FrameSubmission::of(
+                    TOP_RUNG,
+                    make_step(&[tok], 32 + i as u32, &[20, 21, 22], 9),
+                ))
                 .unwrap()
                 .steps[0]
                 .readouts[0]

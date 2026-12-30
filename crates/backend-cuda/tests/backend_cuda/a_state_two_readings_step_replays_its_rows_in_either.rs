@@ -39,8 +39,6 @@ fn a_state_two_readings_step_replays_its_rows_in_either() {
         "haru(size=micro).poem",
         &[
             ("\ndef config(", MICRO),
-            (r#"unless_part("audio", residual_lora(c.hidden))"#, "None"),
-            (r#""dense": held, "audio": held"#, r#""dense": held"#),
             (
                 "            trunk(s, inputs)\n",
                 r#"            switch("reading", ["one", "other"])

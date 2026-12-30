@@ -61,12 +61,12 @@ pub(super) fn router_extents(
     nonzero(op, "rows", logits.rows)?;
     nonzero(op, "the fan-out this router states", top_k)?;
     router_fan(op, top_k)?;
-    if experts > MAX_EXPERTS {
+    if experts > ROUTER_EXPERTS {
         return Err(refuse(
             op,
             format!(
-                "the expert count is {experts}, above the {MAX_EXPERTS} scores this router \
-                 stages in shared memory"
+                "the expert count is {experts}, above the {ROUTER_EXPERTS} scores this router \
+                 holds"
             ),
         ));
     }
@@ -245,12 +245,12 @@ pub fn topk_sigmoid_sink(
             ),
         ));
     }
-    if width > MAX_EXPERTS {
+    if width > ROUTER_EXPERTS {
         return Err(refuse(
             OP,
             format!(
-                "the expert count is {width}, above the {MAX_EXPERTS} scores this router \
-                 stages in shared memory"
+                "the expert count is {width}, above the {ROUTER_EXPERTS} scores this router \
+                 holds"
             ),
         ));
     }

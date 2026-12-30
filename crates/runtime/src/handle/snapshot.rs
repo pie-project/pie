@@ -167,6 +167,9 @@ struct Manifest {
     folded: u64,
     prompt_pages: u64,
     logged: crate::store::kv::hash::Rows,
+    /// What the adapter its rows were computed with is, by content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adapter: Option<String>,
     /// Each page's key, where sealed.
     pages: Vec<Option<String>>,
     /// Each page's file under `pages/`, which holds what `kv/` links.
@@ -228,6 +231,10 @@ struct SavedState {
     /// same bytes and holds its rows elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ring_cut: Option<u32>,
+    /// The group of a clip's frames the record holds
+    /// ([`poem_ir::LaneClass::frames`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frames: Option<u32>,
     /// A hybrid's window-buffer table (CONTRACT-BC 19, 21), beside the rs
     /// list's `buffer`, its slots' bytes after the buffer's, and its base.
     #[serde(default)]
@@ -818,6 +825,7 @@ fn saved_state(rs: &RsWorkingSet, set: &RsExport, bytes: u64) -> SavedState {
         bytes,
         window_state: crate::model::model().rs_caps().window_state,
         ring_cut: crate::model::model().rs_caps().ring_cut,
+        frames: set.frames,
         window_buffer: set.wbuffer.iter().map(Option::is_some).collect(),
         window_base: set.wbase,
     }
@@ -1157,6 +1165,7 @@ async fn finish(
         folded: set.folded,
         prompt_pages: set.prompt_pages,
         logged: set.logged.clone(),
+        adapter: kv.adapter.and_then(identity).map(|adapter| hex(&adapter)),
         pages: set
             .pages
             .iter()
@@ -1236,8 +1245,9 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
             "snapshot `{name}` was kept by another model or layout"
         )));
     }
+    let adapter = served_adapter(name, &manifest)?;
     if manifest.shards.is_some() {
-        let held = load_on_shards(holder, tenant, &dir, &stores, manifest).await?;
+        let held = load_on_shards(holder, tenant, &dir, &stores, manifest, adapter).await?;
         touch(&dir).await;
         return Ok(held);
     }
@@ -1327,12 +1337,39 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
         .map(|slot| KvPageBacking::Swapped(HostKvSlotId(slot)))
         .collect();
     let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
-        kv.import(exported, backings, tenant, holder)
+        kv.import(
+            exported,
+            backings,
+            tenant,
+            holder,
+            adapter.and_then(identity),
+        )
     })
     .map_err(|error| failed("taking the pages in", error))?;
-    let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size);
+    let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size).adapted(adapter);
     touch(&dir).await;
     Ok(Held::park(holder, kv, rs, restored(cursor)))
+}
+
+/// What the served adapter `id` is.
+fn identity(id: u32) -> Option<[u8; 32]> {
+    let served = artifact::adapters::served();
+    Some(served.get(id as usize)?.fitted.identity)
+}
+
+/// The served adapter the snapshot `name` was computed with, if with one: none
+/// other goes on from its rows.
+fn served_adapter(name: &str, manifest: &Manifest) -> Result<Option<u32>, HandleError> {
+    let Some(adapter) = &manifest.adapter else {
+        return Ok(None);
+    };
+    let served = artifact::adapters::served();
+    let id = (served.iter()).position(|at| hex(&at.fitted.identity) == *adapter);
+    id.map(|id| Some(id as u32)).ok_or_else(|| {
+        HandleError::invalid(format!(
+            "snapshot `{name}` was computed with an adapter that is not served"
+        ))
+    })
 }
 
 fn restored(cursor: SavedCursor) -> Cursor {
@@ -1377,6 +1414,7 @@ async fn load_on_shards(
     dir: &Path,
     stores: &store_registry::Stores,
     manifest: Manifest,
+    adapter: Option<u32>,
 ) -> Result<Held, HandleError> {
     let engine = 0;
     let shares = manifest
@@ -1495,10 +1533,16 @@ async fn load_on_shards(
     };
     let backings = pages.into_iter().map(KvPageBacking::Resident).collect();
     let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
-        kv.import(exported, backings, tenant, holder)
+        kv.import(
+            exported,
+            backings,
+            tenant,
+            holder,
+            adapter.and_then(identity),
+        )
     })
     .map_err(|error| failed("taking the pages in", error))?;
-    let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size);
+    let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size).adapted(adapter);
     Ok(Held::park(holder, kv, rs, restored(cursor)))
 }
 
@@ -1531,6 +1575,7 @@ fn state_set(saved: &SavedState, grant: &crate::store::rs::RsGrant) -> RsExport 
         frozen: saved.frozen,
         wbuffer,
         wbase: saved.window_base,
+        frames: saved.frames,
     }
 }
 
@@ -1584,6 +1629,7 @@ async fn load_state(
         frozen: saved.frozen,
         wbuffer,
         wbase: saved.window_base,
+        frames: saved.frames,
     };
     let id = store.import(geom, set);
     Ok(RsWorkingSet::new(0, engine, id, geom))
@@ -1657,6 +1703,7 @@ mod tests {
             state_size: 4096,
             buffer_page_size: 16,
             window_state: true,
+            folds_as_run: false,
             ring_cut: Some(15),
         };
         let kept = |cut: &str| -> SavedState {
@@ -1701,6 +1748,7 @@ mod tests {
             folded: 0,
             prompt_pages: 0,
             logged: crate::store::kv::hash::Rows::default(),
+            adapter: None,
             pages: Vec::new(),
             files: Vec::new(),
             state: None,

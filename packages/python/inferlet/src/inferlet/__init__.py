@@ -27,7 +27,7 @@ A Python inferlet is run as source by the Python language component
 
 from __future__ import annotations
 
-from . import chat, eta, frames, grammar, mask, media, model, session, tokenizer
+from . import chat, eta, frames, grammar, mask, media, model, session, system, tokenizer
 
 __all__ = [
     "chat",
@@ -38,6 +38,7 @@ __all__ = [
     "media",
     "model",
     "session",
+    "system",
     "tokenizer",
 ]
 

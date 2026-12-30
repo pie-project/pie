@@ -17,7 +17,7 @@ pub(super) fn matmul_select_mxfp4(
 ) -> Result<(), Error> {
     const MXFP4_BLOCK: u32 = 32;
 
-    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(codes.dtype, Dtype::U8, "an mxfp4 bank's codes are u8");
     debug_assert_eq!(scales.dtype, Dtype::U8, "an mxfp4 bank's scales are u8");
     debug_assert!(
@@ -117,6 +117,35 @@ pub(super) fn matmul_select_mxfp4(
                 )
             }),
             &args,
+        );
+    }
+    // The streams multiply on the matrix core, which takes 16-bit rows.
+    if x.dtype == Dtype::F32 {
+        return ctx.fire(
+            op,
+            Fire::at(kernel(
+                "linear/quant.hip",
+                &format!("::pie::linear::moe_matmul_select_mxfp4_plain<{t}>"),
+            ))
+            .apply(Launch::grid(
+                [fan.route_count, y.width.div_ceil(4), 1],
+                [256, 1, 1],
+            )),
+            &[
+                x.arg(),
+                routes.arg(),
+                codes.arg(),
+                scales.arg(),
+                bias.map_or(ArgValue::ABSENT, |bias| bias.arg()),
+                y.arg(),
+                fan.top_k.arg(),
+                act_div.arg(),
+                n.arg(),
+                k.arg(),
+                ctx.stage(),
+                ArgValue::Ptr(table.table),
+                ArgValue::Ptr(table.hits),
+            ],
         );
     }
     let (launch, rows) = stream_launch(
@@ -424,6 +453,7 @@ pub fn matmul_select_fp8_quantized(
             "the quantized rows are not x's codes beside a scale a 128-wide block",
         ));
     }
+    crate::kernels_cuda::linear::act_quant::fp8_core(op)?;
     // A table that streams names pool slots or the weight cache's host
     // copy (pinned, or the file's mapping): the tiles read an expert's
     // codes and factors where its entries say, device or host, as the
@@ -519,7 +549,7 @@ pub(super) fn matmul_select_mlxu4(
 ) -> Result<(), Error> {
     const UNIT: u32 = 32;
 
-    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(
         codes.dtype,
         Dtype::U8,
@@ -608,7 +638,9 @@ pub(super) fn matmul_select_mlxu4(
         );
     }
     let tuning = ctx.tuning();
-    if tuning.affine_grouped() && fan.route_count >= tuning.affine_grouped_from() {
+    if tuning.affine_grouped()
+        && fan.route_count > tuning.affine_grouped_reuse().saturating_mul(experts)
+    {
         let ordered = route_order(ctx, op, routes, &fan, experts, group_routes(&fan, experts))?;
         let wmma = x.dtype == Dtype::Bf16 && tuning.affine_wmma();
         let entry = if wmma {
@@ -654,6 +686,29 @@ pub(super) fn matmul_select_mlxu4(
                 )
             }),
             &args,
+        );
+    }
+    // The streams multiply on the matrix core, which takes 16-bit rows.
+    if x.dtype == Dtype::F32 {
+        return ctx.fire(
+            op,
+            Fire::at(kernel("linear/quant.hip", &format!("::pie::linear::moe_matmul_select_mlxu4_plain<{t}, ::pie::i32({bits}), ::pie::i32({group})>")))
+                .apply(Launch::grid([fan.route_count, y.width.div_ceil(4), 1], [256, 1, 1])),
+            &[
+                x.arg(),
+                routes.arg(),
+                codes.arg(),
+                scales.arg(),
+                biases.arg(),
+                y.arg(),
+                fan.top_k.arg(),
+                act_div.arg(),
+                n.arg(),
+                k.arg(),
+                ctx.stage(),
+                ArgValue::Ptr(table.table),
+                ArgValue::Ptr(table.hits),
+            ],
         );
     }
     let (launch, rows) = stream_launch(

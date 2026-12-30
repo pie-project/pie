@@ -106,7 +106,9 @@ fn row_plane_lanes_past_the_ceiling_beside_a_readout_lane_each_read_out_theirs()
 /// tokens, and each fire `fires` names served: its lanes (`reading`,
 /// tokens) each read back bit for bit, a `float` lane (an `every`
 /// lane, which names them) every row of its tokens' table rows, a `text` lane its last, a `named` lane (a `float`
-/// lane naming rows 5 and 1) those.
+/// lane naming rows 5 and 1) those. Each fire twice at the seat its load laid,
+/// then twice at one far too short for it: the seat grows, and what the fires
+/// at the longer one recorded is not replayed into it.
 fn served(
     model: &impl ForwardHybrid,
     tag: &str,
@@ -137,7 +139,6 @@ fn served(
         buckets: vec![16, 32, TOKENS],
         readouts_per_lane: poem_compiler::arena::readouts_per_lane(&trace),
         lane_readouts: poem_compiler::arena::lane_readouts(&trace),
-        max_adapters: 0,
     };
     let ceiling = poem_compiler::arena::readouts_ceiling(&budget);
     assert!(
@@ -199,9 +200,16 @@ fn served(
     };
     let mut named = Vec::new();
     fires(&mut named);
-    for lanes in named {
+    let short = 4;
+    let passes = [false, false, true, false];
+    for (lanes, cut) in (named.iter()).flat_map(|lanes| passes.map(|cut| (lanes, cut))) {
+        if cut {
+            let shell = engine.loaded_mut().expect("loaded");
+            shell.lay_readouts(short).expect("the short seats");
+            assert!(shell.laid_readouts().iter().all(|&bytes| bytes < 64));
+        }
         let what = format!(
-            "lanes {:?}, a ceiling of {ceiling}",
+            "lanes {:?}, a ceiling of {ceiling}, its seat cut {cut}",
             lanes
                 .iter()
                 .map(|(reading, tokens)| (*reading, tokens.len()))
@@ -209,7 +217,7 @@ fn served(
         );
         let step = Step {
             lanes: (0..)
-                .zip(&lanes)
+                .zip(lanes)
                 .map(|(slot, (reading, tokens))| lane(slot, reading, tokens.clone()))
                 .collect(),
             attachments: Vec::new(),
@@ -218,7 +226,7 @@ fn served(
             shape: None,
         };
         let mut ticket = engine
-            .submit(&FrameSubmission::of(step))
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
             .unwrap_or_else(|why| panic!("{what}: the fire is served: {why}"));
         engine
             .settle_frame(&mut ticket)
@@ -234,6 +242,15 @@ fn served(
             assert_eq!(
                 got, want,
                 "{what}: lane {at} ({reading}) reads out its rows, bit for bit"
+            );
+        }
+        let rows: usize = lanes.iter().map(|(_, tokens)| tokens.len()).sum();
+        if cut && lanes.iter().all(|(reading, _)| *reading == "float") {
+            let seats = engine.loaded_mut().expect("loaded").laid_readouts();
+            let took = rows as u64 * u64::from(WIDTH) * 2;
+            assert!(
+                seats.iter().any(|&bytes| bytes >= took),
+                "{what}: {seats:?} bytes for {took}"
             );
         }
     }

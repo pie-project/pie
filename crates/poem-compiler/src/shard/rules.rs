@@ -165,7 +165,7 @@ fn heads(name: &str) -> Option<Heads> {
         "linear.rel_bias" => Heads::of(&["x"], &["heads"]),
         "ssm.mamba2" => Heads::of(&["xbc", "dt", "z"], &["heads", "groups"]).cache(Cache::Split),
         "ssm.gated_delta" => {
-            Heads::of(&["qkv", "z", "gates"], &["k_heads", "v_heads"]).cache(Cache::Split)
+            Heads::of(&["qkv", "gates"], &["k_heads", "v_heads"]).cache(Cache::Split)
         }
         "ssm.kda" => Heads::of(&["mixed", "f", "b"], &["heads"]).cache(Cache::Split),
         _ => return None,

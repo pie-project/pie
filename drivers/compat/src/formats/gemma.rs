@@ -32,12 +32,13 @@ pub enum Format {
     Gemma4,
 }
 
-/// The template as `args` state it: `{ format, thought_cue, image_size }`.
+/// The template as `args` state it: `{ format, thought_cue, vision }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     pub format: Format,
     /// With thinking off the cue ends in a thought channel opened and
-    /// closed (Gemma 4's 12B, 26B-A4B and 31B; not its E2B and E4B).
+    /// closed (Gemma 4's 12B, 26B-A4B and 31B; not its E2B and E4B, nor
+    /// DiffusionGemma).
     pub thought_cue: bool,
     /// How the release reads a picture; `None` refuses one (Gemma 2).
     pub vision: Option<Vision>,
@@ -48,7 +49,7 @@ const FORMATS: &[(&str, Variant)] = &[
     ("gemma2", Variant::of(Format::Gemma2, false)),
     ("gemma3", Variant::of(Format::Gemma3, false)),
     ("gemma4", Variant::of(Format::Gemma4, true)),
-    // Gemma 4's E2B and E4B.
+    // Gemma 4's E2B and E4B, and DiffusionGemma.
     ("gemma4_e", Variant::of(Format::Gemma4, false)),
 ];
 
@@ -67,23 +68,10 @@ impl Variant {
         let mut args = Args::of("Gemma", model, args)?;
         let mut variant = args.format(FORMATS)?;
         args.flag("thought_cue", &mut variant.thought_cue)?;
-        // A miniature's square, which its pictures are read at.
-        let side = Vision::side(args.take("image_size"))?;
+        variant.vision = args.vision()?;
         args.finish()?;
         if variant.thought_cue && variant.format != Format::Gemma4 {
             return Err("`args.thought_cue`: this `format` has no thought channel".into());
-        }
-        variant.vision = match variant.format {
-            Format::Gemma2 => None,
-            Format::Gemma3 => Some(Vision::gemma3(side.unwrap_or(896))),
-            Format::Gemma4 => Some(Vision::gemma4()),
-        };
-        if side.is_some() && variant.format != Format::Gemma3 {
-            return Err(
-                "`args.image_size` is the side of Gemma 3's square: this `format` reads no \
-                 fixed one"
-                    .into(),
-            );
         }
         Ok(variant)
     }
@@ -103,10 +91,16 @@ impl Variant {
     }
 
     /// The conversation and the cue, and whether the cue left a thought
-    /// open. `spans` are each message's pictures, as tokens.
-    pub fn write(&self, req: &ChatRequest, spans: &[Vec<Span>]) -> Result<(Pieces, bool), String> {
+    /// open. `spans` are each message's pictures, as tokens, and `sounds` its
+    /// clips.
+    pub fn write(
+        &self,
+        req: &ChatRequest,
+        spans: &[Vec<Span>],
+        sounds: &[Vec<Span>],
+    ) -> Result<(Pieces, bool), String> {
         match self.format {
-            Format::Gemma4 => self.gemma4(req, spans),
+            Format::Gemma4 => self.gemma4(req, spans, sounds),
             _ => Ok((self.turns(req, spans)?, false)),
         }
     }
@@ -158,7 +152,8 @@ impl Variant {
                             .control("\n\n")
                             .span(span(spans, skipped + at, *i))
                             .control("\n\n"),
-                        Part::Audio(_) => &mut p,
+                        Part::Said(mark, text) => p.push(*mark, text),
+                        Part::Audio(_) | Part::Video(_) => &mut p,
                     };
                 }
             }
@@ -168,7 +163,12 @@ impl Variant {
         Ok(p)
     }
 
-    fn gemma4(&self, req: &ChatRequest, spans: &[Vec<Span>]) -> Result<(Pieces, bool), String> {
+    fn gemma4(
+        &self,
+        req: &ChatRequest,
+        spans: &[Vec<Span>],
+        sounds: &[Vec<Span>],
+    ) -> Result<(Pieces, bool), String> {
         let thinks = req.thinking == Thinking::Enabled;
         let mut p = Pieces::new();
         p.control(BOS);
@@ -263,7 +263,14 @@ impl Variant {
                         empty = false;
                         p.span(span(spans, skipped + at, *i));
                     }
-                    Part::Audio(_) => {}
+                    Part::Said(mark, text) => {
+                        p.push(*mark, text);
+                    }
+                    Part::Video(_) => {}
+                    Part::Audio(i) => {
+                        empty = false;
+                        p.span(span(sounds, skipped + at, *i));
+                    }
                 }
             }
 
@@ -350,7 +357,7 @@ fn role(m: &Message) -> &'static str {
     }
 }
 
-/// The tokens of picture `i` of message `at`.
+/// The tokens of picture (or clip) `i` of message `at`.
 fn span(spans: &[Vec<Span>], at: usize, i: usize) -> Span {
     let span = spans.get(at).and_then(|message| message.get(i));
     span.cloned().unwrap_or_default()
@@ -364,13 +371,14 @@ fn system_text(m: &Message) -> String {
     }
     let texts = m.parts.iter().filter_map(|part| match part {
         Part::Text(text) => Some(format!("{} ", text.trim())),
-        Part::Image(_) | Part::Audio(_) => None,
+        _ => None,
     });
     texts.collect()
 }
 
-/// A past answer without the thought channels its text still spells.
-fn without_thoughts(text: &str) -> String {
+/// An answer without the thought channels its text still spells.
+#[must_use]
+pub fn without_thoughts(text: &str) -> String {
     text.split(CHANNEL_CLOSE)
         .map(|part| part.split(CHANNEL_OPEN).next().unwrap_or_default())
         .collect()
@@ -397,7 +405,7 @@ mod tests {
             ("gemma3", "user\ns\n\nsee\n\n", "\n\nwhat?<end_of_turn>"),
             ("gemma4", "<|turn>user\nsee", "what?<turn|>"),
         ] {
-            let (pieces, _) = variant(format).write(&req, &spans).unwrap();
+            let (pieces, _) = variant(format).write(&req, &spans, &[]).unwrap();
             let encoded = pieces.encode(|run| {
                 run.iter()
                     .flat_map(|(_, text)| text.bytes().map(u32::from))
@@ -426,7 +434,7 @@ mod tests {
                 &json!({"format": "gemma4"}),
                 &json!({"thought_cue": v == "quiet"}),
             );
-            let (pieces, inside) = variant.unwrap().write(req, &[]).unwrap();
+            let (pieces, inside) = variant.unwrap().write(req, &[], &[]).unwrap();
             (pieces.text(), inside)
         };
         let tool = r#"{"type":"function","function":{"name":"f"}}"#.to_string();

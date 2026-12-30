@@ -492,6 +492,8 @@ impl Composer {
         draws(&step, recent, units, drawn);
 
         let (from, mut sent) = (said.len(), said.len());
+        let landing = |at: usize| if at == from { first } else { drawn };
+        let mut taken = from;
         let end = loop {
             while sent < stage.limit && sent - said.len() <= sent_ahead {
                 let pass = if sent == from {
@@ -506,8 +508,8 @@ impl Composer {
             if said.len() == sent {
                 break End::Limit;
             }
-            let landed = if said.len() == from { first } else { drawn };
-            let token = landed.take_host::<Vec<i32>>().await?[0] as u32;
+            let token = landing(taken).take_host::<Vec<i32>>().await?[0] as u32;
+            taken += 1;
             if stage.stops.contains(&token) {
                 break End::Stop(token);
             }
@@ -518,6 +520,12 @@ impl Composer {
                 break End::Stall;
             }
         };
+        // Those sent past the end run whatever becomes of them: waited for,
+        // they share no fire with what the caller sends next, whose rows
+        // would round by how many of them were left.
+        for at in taken..sent {
+            landing(at).take_host::<Vec<i32>>().await?;
+        }
         pipe.close();
         Ok(end)
     }
@@ -819,35 +827,42 @@ impl Composed {
         let first = text + lyrics + 2;
         let rows = first + frames + pad;
 
-        // A pass an encoder, each writing its rows over what is there.
+        // Each encoder's rows, all read out (a pass the most a load reads
+        // out), written over what is there.
         let lanes = [lane::Lane::of("text")?, lane::Lane::of("lyrics")?];
         let width = lanes[0].width("hidden")?;
         let context = Channel::new([rows, width], dtype::f32).queued();
         let sets = [WorkingSet::new(), WorkingSet::new()];
+        let mut written = false;
         for (at, (lane, words)) in lanes.iter().zip([&self.text, &self.lyrics]).enumerate() {
-            let (from, n) = ([0, text][at], words.len() as u32);
-            let pass = ForwardPass::new();
-            lane.switch(&pass, 0)?;
-            pass.embed(
-                &Channel::from_iter(words.iter().map(|&t| t as i32)),
-                &Channel::from([0u32, n]),
-            )?;
-            pass.state(&[&sets[at]], StateGeometry::default())?;
-            pass.readout(&Channel::from_iter(0..n))?;
-            pass.epilogue(move || {
-                let r = iota(rows);
-                let own = and(ge(&r, from), lt(&r, from + n));
-                let row = select(&own, &r - from, broadcast(0u32, [rows]));
-                let read = gather(intrinsics::output_rows(0, "hidden", n), row);
-                let own = reshape(cast(own, dtype::f32), [rows, 1]);
-                let read = &read * &broadcast(own, [rows, width]);
-                if at == 0 {
-                    context.put(read);
-                } else {
-                    context.put(&context.take() + &read);
-                }
-            });
-            pass.submit(pipe).context("the song's words")?;
+            let most = lane::most_read(&lane.decl);
+            for cut in lane::prefill_cuts(words.len() as u32, most) {
+                let (from, n) = ([0, text][at] + cut.start, cut.len() as u32);
+                let part = &words[cut.start as usize..cut.end as usize];
+                let pass = ForwardPass::new();
+                lane.switch(&pass, 0)?;
+                pass.embed(
+                    &Channel::from_iter(part.iter().map(|&t| t as i32)),
+                    &Channel::from([0u32, n]),
+                )?;
+                pass.state(&[&sets[at]], StateGeometry::folding())?;
+                pass.readout(&Channel::from_iter(0..n))?;
+                let first = !std::mem::replace(&mut written, true);
+                pass.epilogue(move || {
+                    let r = iota(rows);
+                    let own = and(ge(&r, from), lt(&r, from + n));
+                    let row = select(&own, &r - from, broadcast(0u32, [rows]));
+                    let read = gather(intrinsics::output_rows(0, "hidden", n), row);
+                    let own = reshape(cast(own, dtype::f32), [rows, 1]);
+                    let read = &read * &broadcast(own, [rows, width]);
+                    if first {
+                        context.put(read);
+                    } else {
+                        context.put(&context.take() + &read);
+                    }
+                });
+                pass.submit(pipe).context("the song's words")?;
+            }
         }
 
         // Each row's kind (the prompt's, the lyrics', the voice's, the

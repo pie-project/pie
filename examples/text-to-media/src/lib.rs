@@ -386,6 +386,23 @@ async fn main(input: Input) -> Result<Output> {
             conditioned(&pipe, &stated, &inputs, &texts, &mut trace)?
         }
     };
+    // (the blocks each lane skips, where the model states it reads them: its
+    // unconditional's its release's, a prompt's none)
+    if let Some(skips) = model::meta_value()?.get("skips") {
+        let input = skips["input"].as_str().ok_or("`skips` names no input")?;
+        let blocks = skips["blocks"].as_u64().ok_or("`skips` counts no blocks")?;
+        let own: Vec<u64> = (skips["unconditional"].as_array().into_iter().flatten())
+            .filter_map(serde_json::Value::as_u64)
+            .collect();
+        let last = encoded.len() - 1;
+        for (i, made) in encoded.iter_mut().enumerate() {
+            let skipped = |b: u64| cfg && i == last && own.contains(&b);
+            let row: Vec<f32> = (0..blocks)
+                .map(|b| f32::from(u8::from(skipped(b))))
+                .collect();
+            made.insert(input.to_string(), Channel::from(row));
+        }
+    }
     let uncond = cfg.then(|| encoded.pop()).flatten();
     let conds: Vec<_> = encoded.into_iter().map(|c| (c, uncond.clone())).collect();
 
@@ -730,7 +747,7 @@ async fn main(input: Input) -> Result<Output> {
             .unwrap_or(if frames == 1 { "png" } else { "mp4" })
         {
             "png" => (ImageFormat::Png, "png"),
-            "mp4" => (ImageFormat::Mp4H264, "mp4"),
+            "mp4" => (ImageFormat::Mp4, "mp4"),
             "y4m" => (ImageFormat::Y4m, "y4m"),
             "rgb8" => (ImageFormat::RawRgb8, "rgb"),
             other => {

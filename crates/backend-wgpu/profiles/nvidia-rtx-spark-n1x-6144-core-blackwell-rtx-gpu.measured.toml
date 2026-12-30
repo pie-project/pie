@@ -2,7 +2,7 @@ api = 1
 
 # The stored measurements of NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU), each under its key: what a load of this device
 # takes where the user's own file stores none under a matching key. Written by
-# `pie tune export`; not edited by hand.
+# `pie-tune export`; not edited by hand.
 [rates]
 launch_ns = 4843
 gemm_tflops_by_rows = [
@@ -114,4 +114,4 @@ measured_by = [
 ]
 
 [provenance]
-rates = "pie tune export: NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)'s stored measurements, each under its key"
+rates = "pie-tune export: NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)'s stored measurements, each under its key"

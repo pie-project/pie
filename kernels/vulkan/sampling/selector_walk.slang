@@ -34,10 +34,18 @@ struct Params {
     uint indptr_at;
     uint lanes;
     uint rows;
-    // The half of its binding `hp`'s first value is.
-    uint hp_skip;
+    // The element of each plane, bound whole, the launch's rows start at.
+    uint cand_from;
+    uint unary_from;
+    uint hp_from;
+    uint tokens_from;
+    uint picks_from;
 };
 PIE_PARAMS_FIRED(8, Params, params);
+
+int cand_at(uint row, uint c) {
+    return cand[PIE_FIRE(cand_from) + row * params.k + c];
+}
 
 groupshared int walk_begin;
 groupshared int walk_end;
@@ -68,26 +76,26 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     }
     if (c == 0u) {
         if (params.first > 0u) {
-            picks[begin] = cand[uint(begin) * k];
+            picks[PIE_FIRE(picks_from) + uint(begin)] = cand_at(uint(begin), 0u);
         }
-        prev = tokens[begin];
+        prev = tokens[PIE_FIRE(tokens_from) + uint(begin)];
     }
     GroupMemoryBarrierWithGroupSync();
     for (uint row = uint(begin) + params.first; row < uint(end); row++) {
         if (c < k) {
             int from = prev;
-            int to = cand[row * k + c];
+            int to = cand_at(row, c);
             float sum = 0.0;
             if (from >= 0 && from < params.vocab && to >= 0 && to < params.vocab) {
                 for (uint d = 0u; d < rank; d++) {
                     float a = bf16_at(pred, uint(from) * rank + d);
                     if (params.has_hp != 0u) {
-                        a *= bf16_at(hp, PIE_FIRE(hp_skip) + row * rank + d);
+                        a *= bf16_at(hp, PIE_FIRE(hp_from) + row * rank + d);
                     }
                     sum += a * bf16_at(succ, uint(to) * rank + d);
                 }
             }
-            score[c] = unary[row * k + c] + sum;
+            score[c] = unary[PIE_FIRE(unary_from) + row * k + c] + sum;
         }
         GroupMemoryBarrierWithGroupSync();
         if (c == 0u) {
@@ -97,8 +105,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
                     best = j;
                 }
             }
-            prev = cand[row * k + best];
-            picks[row] = prev;
+            prev = cand_at(row, best);
+            picks[PIE_FIRE(picks_from) + row] = prev;
         }
         GroupMemoryBarrierWithGroupSync();
     }

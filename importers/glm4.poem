@@ -2,15 +2,66 @@
 # `models/glm4.poem` makes: Transformers' safetensors under `model.`, each
 # expert apart: as released (bf16), as Z.ai releases it in FP8 (a scale a
 # row, dequantized as read) or as NVIDIA's ModelOpt exports it in NVFP4. The
-# draft layer stored after the last is not read. Each weight is read under
+# draft layer stored after the last is the part `mtp`, its own copies of the
+# table and the head passed over for the trunk's. Each weight is read under
 # its canonical name, the path of its field in the model's state.
 
-load("../models/glm4.poem", "config")
 load("./lib/chat.poem", "templated")
-load("./lib/codec.poem", "passes_draft", "read_bank", "read_weight", "told")
+load("./lib/codec.poem", "cuts_layers", "dequantized", "land", "layer_after", "passes_draft", "read_bank", "read_from", "read_weight")
 load("./lib/rope.poem", "computes")
 
-def read(b, s):
+def read_layer(b, layer, n, part = None):
+    """A decoder layer whose tensors `n` names by their leaves."""
+    w = lambda leaf, name: read_weight(b, leaf, n(name), quantized = "widen", part = part)
+    a = layer.attn
+    w(layer.mlp_norm.w, "post_attention_layernorm.weight")
+    for p, name in [(a.q, "q_proj"), (a.k, "k_proj"), (a.v, "v_proj")]:
+        w(p.w, "self_attn.{}.weight".format(name))
+        w(p.bias, "self_attn.{}.bias".format(name))
+    w(a.o, "self_attn.o_proj.weight")
+    if hasattr(a, "q_norm"):
+        w(a.q_norm.w, "self_attn.q_norm.weight")
+        w(a.k_norm.w, "self_attn.k_norm.weight")
+    f = layer.mlp
+    if not hasattr(f, "router"):
+        w(f.gate, "mlp.gate_proj.weight")
+        w(f.up, "mlp.up_proj.weight")
+        w(f.down, "mlp.down_proj.weight")
+        return
+    w(f.router, "mlp.gate.weight")
+    w(f.bias, "mlp.gate.e_score_correction_bias")
+    w(f.shared.gate, "mlp.shared_experts.gate_proj.weight")
+    w(f.shared.up, "mlp.shared_experts.up_proj.weight")
+    w(f.shared.down, "mlp.shared_experts.down_proj.weight")
+    e = lambda i, leg: n("mlp.experts.{}.{}.weight".format(i, leg))
+    for bank, leg in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+        read_bank(b, bank, [[e(i, leg)] for i in range(f.gate.shape[0])], part = part)
+
+def read_mtp(b, s, hidden, cut):
+    """The draft head, the layer after the release's last, as the part `mtp`:
+    its fused `eh_proj` cut in two. It reads the trunk's table and head,
+    whose copies the release holds beside it."""
+    m = s.mtp
+    draft = layer_after("model.layers.{}.{}".format, "eh_proj.weight", len(s.layers), cut)
+    n = lambda leaf: "model.layers.{}.{}".format(draft, leaf)
+    b.passes_over(n("embed_tokens."))
+    b.passes_over(n("shared_head.head."))
+    w = lambda leaf, name: read_weight(b, leaf, n(name), quantized = "widen", part = "mtp")
+    w(m.pre_fc.embedding.w, "enorm.weight")
+    w(m.pre_fc.hidden.w, "hnorm.weight")
+    eh = n("eh_proj.weight")
+
+    def halves():
+        whole = dequantized(b, eh)
+        land(b, m.fc_embed, whole.slice(1, 0, hidden))
+        land(b, m.fc_hidden, whole.slice(1, hidden, hidden))
+
+    read_from(b, [(m.fc_embed, eh), (m.fc_hidden, eh)], halves, part = "mtp")
+    w(m.mixer_norm.w, "input_layernorm.weight")
+    read_layer(b, m, n, part = "mtp")
+    w(m.norm.w, "shared_head.norm.weight")
+
+def read(b, s, c):
     """A Transformers checkpoint under `model.`: each expert apart, a dense
     layer's MLP `mlp.`, a routed one's router, score bias and shared expert
     beside its banks. A leg stored quantized where its weight is not is
@@ -19,49 +70,40 @@ def read(b, s):
     w(s.embed, "model.embed_tokens.weight")
     w(s.final_norm.w, "model.norm.weight")
     w(s.head, "lm_head.weight")
-    passes_draft(b, "model.layers.{}.".format(len(s.layers)))
+    if hasattr(s, "mtp"):
+        read_mtp(b, s, s.final_norm.w.shape[0], cuts_layers(c))
+    else:
+        passes_draft(b, "model.layers.{}.".format(len(s.layers)))
     for l, layer in enumerate(s.layers):
         n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
-        a = layer.attn
         w(layer.attn_norm.w, n("input_layernorm.weight"))
-        for p, name in [(a.q, "q_proj"), (a.k, "k_proj"), (a.v, "v_proj")]:
-            w(p.w, n("self_attn.{}.weight".format(name)))
-            w(p.bias, n("self_attn.{}.bias".format(name)))
-        w(a.o, n("self_attn.o_proj.weight"))
-        if hasattr(a, "q_norm"):
-            w(a.q_norm.w, n("self_attn.q_norm.weight"))
-            w(a.k_norm.w, n("self_attn.k_norm.weight"))
-        w(layer.mlp_norm.w, n("post_attention_layernorm.weight"))
-        f = layer.mlp
-        if not hasattr(f, "router"):
-            w(f.gate, n("mlp.gate_proj.weight"))
-            w(f.up, n("mlp.up_proj.weight"))
-            w(f.down, n("mlp.down_proj.weight"))
-            continue
-        w(f.router, n("mlp.gate.weight"))
-        w(f.bias, n("mlp.gate.e_score_correction_bias"))
-        w(f.shared.gate, n("mlp.shared_experts.gate_proj.weight"))
-        w(f.shared.up, n("mlp.shared_experts.up_proj.weight"))
-        w(f.shared.down, n("mlp.shared_experts.down_proj.weight"))
-        e = lambda i, leg: n("mlp.experts.{}.{}.weight".format(i, leg))
-        count = f.gate.shape[0]
-        for bank, leg in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
-            read_bank(b, bank, [[e(i, leg)] for i in range(count)])
+        read_layer(b, layer, n)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     last = "model.layers.{}.mlp.gate.e_score_correction_bias".format(len(s.layers) - 1)
     return [checkpoint(
         "hf",
-        told = told,
         recognizes = lambda ckpt: has("model.layers.0.self_attn.q_proj.bias") and has(last),
-        # 4.7 dropped the word that turns thinking off.
-        states = dict(computes(c.theta, c.norm_eps), **templated(c, {
+        # 4.6 is 4.5 at a longer context; 4.7 dropped the word that turns
+        # thinking off.
+        states = dict(computes(c.theta, c.norm_eps), max_position_embeddings = telltale(c.context), **templated(c, {
             "glm45": wording(has = ["/nothink"]),
             "glm47": wording(lacks = ["/nothink"]),
         })),
-        extra = read,
+        extra = lambda b, s: read(b, s, c),
     )]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    ends = compute(target) if target == dtype.nvfp4 else target
+    return {
+        "embed": ends,
+        "head": ends,
+        "mtp.fc_*": ends,
+    }
+
+# The file that answers for it.
+serves = "glm.wasm"

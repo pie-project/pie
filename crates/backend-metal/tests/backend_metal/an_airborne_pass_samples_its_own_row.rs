@@ -23,7 +23,7 @@ use eta_ir::container::{
 };
 use eta_ir::op::Op;
 use eta_ir::registry::{Axis, EngineCaps, GeometryClass, OutputDecl, Port, PortMask, Stage};
-use eta_ir::types::{Dtype as EtaDtype, Shape};
+use eta_ir::types::{Dtype as EtaDtype, Literal, Shape};
 
 use backend_metal::serve::{Attached, Seated, StepView};
 use backend_metal::{Done, Lane, Shell};
@@ -43,8 +43,9 @@ const FIRST_TOKEN: i32 = 42;
 
 /// A decode envelope's least form: its token rides channel 1 (`tok`,
 /// seeded), which `embed_tokens` reads; the epilogue puts the logits'
-/// argmax on channel 0 for the host and as the next token on `tok`.
-fn program(vocab: u32) -> ProgramRegistration {
+/// argmax on channel 0 for the host and, `past` ids on, as the next token
+/// on `tok`.
+fn program(vocab: u32, past: i32) -> ProgramRegistration {
     let logits = OutputDecl {
         name: "logits".into(),
         axis: Axis::Row,
@@ -87,7 +88,9 @@ fn program(vocab: u32) -> ProgramRegistration {
                 Op::ReduceArgmax(0),
                 Op::ChanPut { chan: 0, value: 1 },
                 Op::ChanTake(1),
-                Op::ChanPut { chan: 1, value: 1 },
+                Op::Const(Literal::I32(past)),
+                Op::Add(1, 3),
+                Op::ChanPut { chan: 1, value: 4 },
             ],
         }],
         externs: Vec::new(),
@@ -115,9 +118,9 @@ fn program(vocab: u32) -> ProgramRegistration {
 
 /// Binds the envelope as a decode envelope at `slot`'s places, `tok`
 /// seeded with [`FIRST_TOKEN`].
-fn bind_envelope(shell: &mut Shell, vocab: u32, slot: u32) -> engine::InstanceId {
+fn bind_envelope(shell: &mut Shell, vocab: u32, slot: u32, past: i32) -> engine::InstanceId {
     let program = shell
-        .register_program(&program(vocab))
+        .register_program(&program(vocab, past))
         .expect("the program registers");
     let facts = shell.program_facts(program).expect("the program's facts");
     let layout = shell.pool_layout();
@@ -283,8 +286,8 @@ fn argmaxes(fixture: &Fixture, airborne: bool) -> Vec<Vec<u8>> {
     shell
         .register_shared_channel(engine::ChannelId(90), shape, &run)
         .expect("the shared reader ring registers");
-    let id = bind_envelope(&mut shell, vocab, 0);
-    let idle = bind_envelope(&mut shell, vocab, 1);
+    let id = bind_envelope(&mut shell, vocab, 0, 0);
+    let idle = bind_envelope(&mut shell, vocab, 1, 0);
     shell.open(0).expect("the envelope's slot opens");
     let (tx, rx) = mpsc::channel();
     // Frame 1 held on the device until frame 2 is staged: its epilogue is
@@ -344,4 +347,35 @@ fn an_airborne_pass_samples_its_own_row() {
         "a pass in flight samples its own lane's row: frame 2's staging, its lane moved to \
          row 0, leaves frame 1's binding as it was"
     );
+}
+
+/// A pass that embeds an id the pass before it put past the token table
+/// faults where it lands, its own lane alone; the plain lane beside it
+/// commits.
+#[test]
+fn a_fed_token_past_the_table_faults_its_own_lane() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let fixture = fixture_of("qwen3(layers=2,size=0p6b)", None);
+    let mut shell = load_ahead(&fixture, 1024, None, engine::runahead::Runahead::of(2));
+    let vocab = engine::ports::token_rows(&fixture.trace).expect("a token table");
+    let id = bind_envelope(&mut shell, vocab, 0, vocab as i32);
+    shell.open(0).expect("the envelope's slot opens");
+    shell.open(PLAIN_SLOT).expect("the plain slot opens");
+    let (tx, rx) = mpsc::channel();
+    backend_metal::device::hold_next_frame();
+    submit(&mut shell, &fixture, id, 1, false, &tx);
+    submit(&mut shell, &fixture, id, 2, true, &tx);
+    backend_metal::device::release_held_frame();
+    heard(&rx, 1);
+    let (_, outcome) = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("step 2 is told");
+    assert_eq!(outcome.faulted.len(), 1, "{outcome:?}");
+    let fault = &outcome.faulted[0];
+    assert_eq!((fault.lane, fault.instance), (1, Some(id)));
+    assert!(fault.reason.contains("is out of range for a vocabulary of"));
 }

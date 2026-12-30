@@ -346,7 +346,8 @@ kernel(
 
 # 8. gather.pixels
 def _metal_pixels(call, dev):
-    if call.dtype("x") != dtype.u8 or call.dtype("y") != dtype.bf16:
+    entry = {dtype.bf16: "pixels_bfloat16", dtype.f32: "pixels_float32"}.get(call.dtype("y"))
+    if call.dtype("x") != dtype.u8 or entry == None:
         return None
     patch = call.attr("patch", 0)
     order = call.attr("order", 0)
@@ -364,7 +365,7 @@ def _metal_pixels(call, dev):
     g, b = _cols_bounded(y_width, rows)
     return launch(
         source = "pixels.metal",
-        entry = "pixels_bfloat16",
+        entry = entry,
         grid = g,
         block = b,
         args = [

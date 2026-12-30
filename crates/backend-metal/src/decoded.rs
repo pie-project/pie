@@ -112,6 +112,60 @@ pub(crate) fn decode_affine(
     Ok(out)
 }
 
+/// `n` rows by `k` columns of block codes (`format`) as bf16, each code under
+/// its block's scale and, NVFP4's, its row's tensor scale (`gains`).
+pub(crate) fn decode_block(
+    format: crate::kernels_metal::BankFormat,
+    codes: &[u8],
+    scales: &[u8],
+    gains: Option<&[u8]>,
+    n: usize,
+    k: usize,
+) -> Result<Vec<u8>, String> {
+    use crate::kernels_metal::BankFormat;
+    use checkpoint::codec::{fp8::fp8_e4m3_to_f32, mxfp4, mxfp8, nvfp4};
+    let word = |plane: &[u8], at: usize| {
+        let bytes = [0, 1, 2, 3].map(|byte| plane.get(at * 4 + byte).copied());
+        let [Some(a), Some(b), Some(c), Some(d)] = bytes else {
+            return None;
+        };
+        Some(f32::from_le_bytes([a, b, c, d]))
+    };
+    let short = || format!("its planes hold less than {n} rows of {k} {format:?} codes");
+    // e4m3 codes, each under the factor `factor` reads for its block.
+    let blocks = |rows: usize, columns: usize, factor: &dyn Fn(usize) -> Option<f32>| {
+        let across = k.div_ceil(columns);
+        (0..n * k)
+            .map(|at| {
+                let block = at / k / rows * across + at % k / columns;
+                Some(fp8_e4m3_to_f32(*codes.get(at)?) * factor(block)?)
+            })
+            .collect::<Option<Vec<f32>>>()
+            .ok_or_else(short)
+    };
+    let exponent = |at: usize| scales.get(at).map(|&code| mxfp8::e8m0_scale(code));
+    let said = |why: checkpoint::error::Error| why.to_string();
+    let values = match format {
+        BankFormat::Mxfp4 => mxfp4::decode(codes, scales).map_err(said)?,
+        BankFormat::Nvfp4 => {
+            let gains = (0..n)
+                .map(|row| word(gains?, row))
+                .collect::<Option<Vec<_>>>();
+            nvfp4::decode(codes, scales, &gains.ok_or_else(short)?, n, k).map_err(said)?
+        }
+        BankFormat::Mxfp8 => blocks(1, 32, &exponent)?,
+        BankFormat::Fp8b32 => blocks(32, 32, &exponent)?,
+        BankFormat::Fp8b128 => blocks(128, 128, &exponent)?,
+        BankFormat::RowFp8 => blocks(1, 128, &|at| word(scales, at))?,
+        BankFormat::TileFp8 => blocks(128, 128, &|at| word(scales, at))?,
+        BankFormat::Affine => return Err("affine codes are no block's".to_owned()),
+    };
+    Ok(values
+        .into_iter()
+        .flat_map(|value| f32_to_bf16(value).to_le_bytes())
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

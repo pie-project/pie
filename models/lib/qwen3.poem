@@ -1,0 +1,56 @@
+# A dense Qwen3 stack (`load("//lib/qwen3.poem", ...)`) over rows a model
+# embeds for itself: a speech model's text beside its codes, or a frame's codes
+# after one another.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+
+def stack_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, kv = None):
+    """A layer of the stack, its kv rows kept at the dtype `kv` (the
+    deployment's where none)."""
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    attn_norm = rmsnorm(hidden, eps = eps)
+    s = struct(
+        attn_norm = attn_norm,
+        q = linear(hidden, q_heads * head_dim),
+        k = linear(hidden, kv_heads * head_dim),
+        v = linear(hidden, kv_heads * head_dim),
+        o = linear(q_heads * head_dim, hidden),
+        q_norm = rmsnorm_head(head_dim, eps = eps),
+        k_norm = rmsnorm_head(head_dim, eps = eps),
+        mlp_norm = rmsnorm(hidden, eps = eps),
+        mlp = swiglu(hidden, inter),
+        kv = state([tokens, 2, kv_heads, head_dim], kv),
+    )
+
+    def forward(s, y, positions):
+        x = s.attn_norm(y)
+        q = s.q_norm(s.q(x))
+        k = s.k_norm(s.k(x))
+        v = s.v(x)
+        if theta != None:
+            q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotary.full(), k = k)
+        k, v = s.kv.append(k, v)
+        o = attend(q, k, v, head_dim, sm_scale)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def qwen3_stack(n_layers, hidden, q_heads, kv_heads, head_dim, inter, theta, eps, kv = None):
+    """A dense Qwen3 stack: pre-norm attention with q and k normed per head,
+    a SwiGLU MLP, and the stack's final norm. One of no `theta` turns no head:
+    its rows know no position."""
+    s = struct(
+        layers = [stack_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, kv) for _ in range(n_layers)],
+        norm = rmsnorm(hidden, eps = eps),
+    )
+
+    def forward(s, arm, y):
+        positions = arm.positions()
+        for layer in s.layers:
+            y = layer(y, positions)
+        return s.norm(y)
+
+    return module(s, forward)

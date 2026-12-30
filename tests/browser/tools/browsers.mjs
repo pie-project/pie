@@ -24,11 +24,16 @@ function loadPlaywright() {
 export const playwright = loadPlaywright();
 export const { chromium } = playwright;
 
+// The machine's own GPU: Metal's on a Mac, where Vulkan's flags leave the
+// software adapter alone.
+const gpuArgs =
+  process.platform === "darwin"
+    ? ["--use-angle=metal"]
+    : ["--enable-features=Vulkan,WebGPU", "--use-angle=vulkan", "--use-vulkan=native"];
+
 export const chromeArgs = [
   "--enable-unsafe-webgpu",
-  "--enable-features=Vulkan,WebGPU",
-  "--use-angle=vulkan",
-  "--use-vulkan=native",
+  ...gpuArgs,
   "--enable-dawn-features=allow_unsafe_apis",
   "--ignore-gpu-blocklist",
   "--js-flags=--experimental-wasm-jspi",

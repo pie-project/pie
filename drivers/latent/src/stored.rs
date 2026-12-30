@@ -97,10 +97,12 @@ impl Piece {
 /// What the steps draw over: a prompt's sequence, read.
 pub struct Stored {
     pub set: WorkingSet,
-    /// The slots it holds, the first the picture drawn writes.
+    /// The slots before the picture drawn's: those it holds, and a timestep's
+    /// where each step writes one.
     pub slots: u32,
-    /// The position of the picture drawn.
-    pub position: u32,
+    /// The position of the picture drawn, every row's; none where a row's is
+    /// its own slot.
+    pub position: Option<u32>,
 }
 
 /// The slots a sequence takes before the picture drawn: its prompt's text
@@ -168,7 +170,7 @@ pub fn read(
     Ok(Stored {
         set,
         slots,
-        position,
+        position: Some(position),
     })
 }
 

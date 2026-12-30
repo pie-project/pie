@@ -5,20 +5,15 @@
 # not keep them. Each weight is read under its canonical name, the path of
 # its field in the model's state.
 
-load("../models/ernie5.poem", "config")
-load("./lib/codec.poem", "land", "mxfp4_widened", "read_expr", "read_tensor", "read_weight", "notes_leaf", "told")
+load("./lib/codec.poem", "land", "mxfp4_widened", "read_expr", "read_from", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
-def read_hc(b, hc, prefix):
-    read_tensor(b, hc.base, prefix + ".bias")
+def read_hc(b, hc, prefix, part = None):
+    read_tensor(b, hc.base, prefix + ".bias", part = part)
     mp = prefix + ".mapping_proj.weight"
     alphas = [prefix + ".alpha_pre", prefix + ".alpha_post", prefix + ".alpha_res"]
-    if not b.reads_weights:
-        notes_leaf(b, hc.dynamic, mp)
-        notes_leaf(b, hc.scale, alphas)
-        return
-    b.read_expr(hc.dynamic, src(mp).permute([hc.dynamic.shape[1], hc.dynamic.shape[0]], [1, 0], stored(mp)))
-    b.read_expr(hc.scale, concat(0, [src(a) for a in alphas]))
+    read_expr(b, hc.dynamic, mp, lambda: src(mp).permute([hc.dynamic.shape[1], hc.dynamic.shape[0]], [1, 0], stored(mp)), part = part)
+    read_expr(b, hc.scale, alphas, lambda: concat(0, [src(a) for a in alphas]), part = part)
 
 def read_mla(b, a, n):
     read_weight(b, a.q_a_proj, n("self_attn.q_a_proj.weight"), quantized = "widen")
@@ -37,42 +32,104 @@ def read_mla(b, a, n):
     read_tensor(b, ix.k_norm.w, n("self_attn.core_attention.indexer.k_norm.weight"))
     read_tensor(b, ix.k_norm.bias, n("self_attn.core_attention.indexer.k_norm.bias"))
 
-def read_vha(b, a, n):
-    read_weight(b, a.q_down, n("self_attn.linear_q_down_proj.weight"), quantized = "widen")
-    read_tensor(b, a.q_norm.w, n("self_attn.q_layernorm.weight"))
-    read_weight(b, a.q_up, n("self_attn.linear_q_up_proj.weight"), quantized = "widen")
-    read_weight(b, a.kv_down, n("self_attn.linear_kv_proj.weight"), quantized = "widen")
-    read_tensor(b, a.kv_norm.w, n("self_attn.kv_layernorm.weight"))
-    read_weight(b, a.gate, n("self_attn.gate_proj.weight"), quantized = "widen")
-    read_tensor(b, a.o_down, n("self_attn.linear_o_group_proj"))
-    read_weight(b, a.o_up, n("self_attn.o_proj.weight"), quantized = "widen")
-    read_tensor(b, a.sink, n("self_attn.core_attention.attn_sink"))
+def read_vha(b, a, n, part = None):
+    read_weight(b, a.q_down, n("self_attn.linear_q_down_proj.weight"), quantized = "widen", part = part)
+    read_tensor(b, a.q_norm.w, n("self_attn.q_layernorm.weight"), part = part)
+    read_weight(b, a.q_up, n("self_attn.linear_q_up_proj.weight"), quantized = "widen", part = part)
+    read_weight(b, a.kv_down, n("self_attn.linear_kv_proj.weight"), quantized = "widen", part = part)
+    read_tensor(b, a.kv_norm.w, n("self_attn.kv_layernorm.weight"), part = part)
+    read_weight(b, a.gate, n("self_attn.gate_proj.weight"), quantized = "widen", part = part)
+    read_tensor(b, a.o_down, n("self_attn.linear_o_group_proj"), part = part)
+    read_weight(b, a.o_up, n("self_attn.o_proj.weight"), quantized = "widen", part = part)
+    read_tensor(b, a.sink, n("self_attn.core_attention.attn_sink"), part = part)
+    if a.compressor == None:
+        return
     cp = lambda leaf: n("self_attn.core_attention.compressor." + leaf)
-    read_tensor(b, a.compressor.wkv, cp("linear_wkv.weight"))
-    read_tensor(b, a.compressor.wgate, cp("linear_wgate.weight"))
-    read_tensor(b, a.compressor.ape, cp("ape"))
-    read_tensor(b, a.compressor.norm.w, cp("norm.weight"))
+    read_tensor(b, a.compressor.wkv, cp("linear_wkv.weight"), part = part)
+    read_tensor(b, a.compressor.wgate, cp("linear_wgate.weight"), part = part)
+    read_tensor(b, a.compressor.ape, cp("ape"), part = part)
+    read_tensor(b, a.compressor.norm.w, cp("norm.weight"), part = part)
 
-def read_experts(b, bank, n, leaf, count):
+def read_experts(b, bank, n, leaf, count, part = None):
     """A routed bank from each expert's leg `leaf`: MXFP4 codes and
     exponents as released where the deployment keeps them, widened by their
     exponents where it does not, else the legs stacked as stored."""
     names = [n("block_sparse_moe.experts.{}.{}.weight".format(e, leaf)) for e in range(count)]
     sc_names = [k + "_scale_inv" for k in names]
-    if not b.reads_weights:
-        notes_leaf(b, bank, names)
-    elif bank.dtype in [dtype.mxfp4, dtype.mxfp4a8] and has(sc_names[0]):
-        b.extend([
-            tensor(bank.name, concat(0, [src(k).transmute([1] + bank.shape[1:], encoding(dtype.mxfp4)) for k in names]), encoding(dtype.mxfp4), shape = bank.shape),
-            tensor(scales_name(bank.name), concat(0, [src(k).transmute([1] + scales_shape(bank)[1:], encoding(dtype.e8m0)) for k in sc_names]), encoding(dtype.e8m0), shape = scales_shape(bank), scaling = bank),
-        ])
-    elif has(sc_names[0]):
-        land(b, bank, concat(0, [mxfp4_widened(b, k, sc).transmute([1] + bank.shape[1:], raw(dtype.bf16)) for k, sc in zip(names, sc_names)]))
+    def lay():
+        if bank.dtype in [dtype.mxfp4, dtype.mxfp4a8] and has(sc_names[0]):
+            b.extend([
+                tensor(bank.name, concat(0, [src(k).transmute([1] + bank.shape[1:], encoding(dtype.mxfp4)) for k in names]), encoding(dtype.mxfp4), shape = bank.shape),
+                tensor(scales_name(bank.name), concat(0, [src(k).transmute([1] + scales_shape(bank)[1:], encoding(dtype.e8m0)) for k in sc_names]), encoding(dtype.e8m0), shape = scales_shape(bank), scaling = bank),
+            ])
+        elif has(sc_names[0]):
+            land(b, bank, concat(0, [mxfp4_widened(b, k, sc).transmute([1] + bank.shape[1:], raw(dtype.bf16)) for k, sc in zip(names, sc_names)]))
+        else:
+            dims = list(bank.shape)
+            if bank.cut_axis != None:
+                dims[bank.cut_axis] = -1
+            b.read_expr(bank, concat(0, [src(k) for k in names]).transmute(dims, stored(names[0])))
+
+    read_from(b, [(bank, names)], lay, part = part)
+
+def read_collapse(b, hc, at, part = None):
+    """The streams' collapse before a norm."""
+    read_tensor(b, hc.base, at + "hc_head_base", part = part)
+    hf = at + "hc_head_fn"
+    read_expr(b, hc.dynamic, hf, lambda: src(hf).permute([hc.dynamic.shape[1], hc.dynamic.shape[0]], [1, 0], stored(hf)), part = part)
+    read_tensor(b, hc.scale, at + "hc_head_scale", part = part)
+
+def read_layer(b, w, c, at, part = None):
+    """A layer under `at`, the trunk's or a stage of the drafter's."""
+    n = lambda leaf: at + leaf
+    read_hc(b, w.attn_hc, n("self_attention_hyper_connection"), part = part)
+    read_hc(b, w.mlp_hc, n("mlp_hyper_connection"), part = part)
+    read_tensor(b, w.attn_norm.w, n("input_layernorm.weight"), part = part)
+    read_tensor(b, w.mlp_norm.w, n("post_attention_layernorm.weight"), part = part)
+    if hasattr(w.attn, "q_a_proj"):
+        read_mla(b, w.attn, n)
     else:
-        dims = list(bank.shape)
-        if bank.cut_axis != None:
-            dims[bank.cut_axis] = -1
-        b.read_expr(bank, concat(0, [src(k) for k in names]).transmute(dims, stored(names[0])))
+        read_vha(b, w.attn, n, part = part)
+    if c.vha_rank:
+        read_tensor(b, w.attn.vha_u, n("self_attn.vha_postmix_U"), part = part)
+        read_tensor(b, w.attn.vha_v, n("self_attn.vha_postmix_V"), part = part)
+    f = w.mlp
+    if not hasattr(f, "router"):
+        read_weight(b, f.gate, n("mlp.gate_proj.weight"), quantized = "widen", part = part)
+        read_weight(b, f.up, n("mlp.up_proj.weight"), quantized = "widen", part = part)
+        read_weight(b, f.down, n("mlp.down_proj.weight"), quantized = "widen", part = part)
+        return
+    read_tensor(b, f.router, n("block_sparse_moe.gate.weight"), part = part)
+    if c.split_routing:
+        read_tensor(b, f.router_1, n("block_sparse_moe.gate.weight_1"), part = part)
+    if c.learned_scaling:
+        read_tensor(b, f.gain, n("block_sparse_moe.gate.routed_scaling_factor_param"), part = part)
+    read_tensor(b, f.bias, n("block_sparse_moe.e_score_correction_bias"), part = part)
+    read_weight(b, f.fc1_latent, n("block_sparse_moe.fc1_latent_proj.weight"), quantized = "widen", part = part)
+    read_tensor(b, f.latent_norm.w, n("block_sparse_moe.latent_norm.weight"), part = part)
+    read_weight(b, f.fc2_latent, n("block_sparse_moe.fc2_latent_proj.weight"), quantized = "widen", part = part)
+    read_experts(b, f.gate, n, "w1", c.experts, part = part)
+    read_experts(b, f.up, n, "w3", c.experts, part = part)
+    read_experts(b, f.down, n, "w2", c.experts, part = part)
+    sh = lambda leaf: n("block_sparse_moe.shared_experts.{}.weight".format(leaf))
+    read_weight(b, f.shared.gate, sh("w1"), quantized = "widen", part = part)
+    read_weight(b, f.shared.up, sh("w3"), quantized = "widen", part = part)
+    read_weight(b, f.shared.down, sh("w2"), quantized = "widen", part = part)
+
+def read_dspark(b, s, c):
+    """The block drafter, the part `dspark`, under `model.mtp.`."""
+    d, at, part = s.dspark, "model.mtp.", "dspark"
+    read_weight(b, d.main_proj, at + "feature_projection.weight", quantized = "widen", part = part)
+    read_tensor(b, d.main_norm.w, at + "feature_norm.weight", part = part)
+    for i, w in enumerate(d.stages):
+        read_layer(b, w, c, "{}{}.".format(at, i), part = part)
+    read_collapse(b, s.dspark_out, at + "mhc_contract.", part = part)
+    read_tensor(b, d.norm.w, at + "norm.weight", part = part)
+    # (stored a column a token)
+    w1 = at + "markov_head.markov_w1.weight"
+    read_expr(b, d.markov_embed, w1, lambda: src(w1).permute([d.markov_embed.shape[1], d.markov_embed.shape[0]], [1, 0], stored(w1)), part = part)
+    read_tensor(b, d.markov_head, at + "markov_head.markov_w2.weight", part = part)
+    read_tensor(b, d.sure, at + "confidence_head.projection.weight", part = part)
 
 def read_hf(b, s, c):
     read_tensor(b, s.embed, "model.embed_tokens.weight")
@@ -81,61 +138,51 @@ def read_hf(b, s, c):
     if c.multimax:
         read_tensor(b, s.multimax_ranges, "model.lm_head.multimax_ranges")
         read_tensor(b, s.multimax_ts, "model.lm_head.multimax_ts")
-    # The streams' collapse before the final norm.
-    hc = s.hc_out
-    read_tensor(b, hc.base, "model.mhc_contract.hc_head_base")
-    hf = "model.mhc_contract.hc_head_fn"
-    read_expr(b, hc.dynamic, hf, lambda: src(hf).permute([hc.dynamic.shape[1], hc.dynamic.shape[0]], [1, 0], stored(hf)))
-    read_tensor(b, hc.scale, "model.mhc_contract.hc_head_scale")
+    read_collapse(b, s.hc_out, "model.mhc_contract.")
     for l, w in enumerate(s.layers):
-        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
-        read_hc(b, w.attn_hc, n("self_attention_hyper_connection"))
-        read_hc(b, w.mlp_hc, n("mlp_hyper_connection"))
-        read_tensor(b, w.attn_norm.w, n("input_layernorm.weight"))
-        read_tensor(b, w.mlp_norm.w, n("post_attention_layernorm.weight"))
-        if hasattr(w.attn, "q_a_proj"):
-            read_mla(b, w.attn, n)
-        else:
-            read_vha(b, w.attn, n)
-        if c.vha_rank:
-            read_tensor(b, w.attn.vha_u, n("self_attn.vha_postmix_U"))
-            read_tensor(b, w.attn.vha_v, n("self_attn.vha_postmix_V"))
-        f = w.mlp
-        if not hasattr(f, "router"):
-            read_weight(b, f.gate, n("mlp.gate_proj.weight"), quantized = "widen")
-            read_weight(b, f.up, n("mlp.up_proj.weight"), quantized = "widen")
-            read_weight(b, f.down, n("mlp.down_proj.weight"), quantized = "widen")
-            continue
-        read_tensor(b, f.router, n("block_sparse_moe.gate.weight"))
-        if c.split_routing:
-            read_tensor(b, f.router_1, n("block_sparse_moe.gate.weight_1"))
-        if c.learned_scaling:
-            read_tensor(b, f.gain, n("block_sparse_moe.gate.routed_scaling_factor_param"))
-        read_tensor(b, f.bias, n("block_sparse_moe.e_score_correction_bias"))
-        read_weight(b, f.fc1_latent, n("block_sparse_moe.fc1_latent_proj.weight"), quantized = "widen")
-        read_tensor(b, f.latent_norm.w, n("block_sparse_moe.latent_norm.weight"))
-        read_weight(b, f.fc2_latent, n("block_sparse_moe.fc2_latent_proj.weight"), quantized = "widen")
-        read_experts(b, f.gate, n, "w1", c.experts)
-        read_experts(b, f.up, n, "w3", c.experts)
-        read_experts(b, f.down, n, "w2", c.experts)
-        sh = lambda leaf: n("block_sparse_moe.shared_experts.{}.weight".format(leaf))
-        read_weight(b, f.shared.gate, sh("w1"), quantized = "widen")
-        read_weight(b, f.shared.up, sh("w3"), quantized = "widen")
-        read_weight(b, f.shared.down, sh("w2"), quantized = "widen")
+        read_layer(b, w, c, "model.layers.{}.".format(l))
+    if s.dspark != None:
+        read_dspark(b, s, c)
 
-def checkpoints(b, s, m):
-    """The formats an ERNIE-5.5 Flash release is read in, onto the model `m`."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats an ERNIE-5.5 Flash release is read in, onto the model of
+    dimensions `c`."""
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.leaves_out("the optional gates that index a long prompt by fewer heads", ["flashindexer/"])
+    b.leaves_out("the head that drafts its next tokens", ["model.mtp."])
     # (its rope is stretched sixteen times)
     states = dict(computes(c.theta, c.norm_eps, 16.0), compress_rope_theta = c.compress_theta)
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.vha_postmix_U"),
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    # Under MXFP4 the experts alone take it, as released.
+    dense = compute(target) if target == dtype.mxfp4 else target
+    kept = {}
+    for layers in ["layers.*.", "dspark.stages.*."]:
+        kept.update({
+            layers + "attn.**": dense,
+            layers + "mlp.**": dense,
+            layers + "attn.o_down": dtype.bf16,
+            layers + "mlp.router*": compute(target),
+        })
+    return kept | {
+        "layers.*.attn.compressor.**": compute(target),
+        "layers.*.attn.indexer.k_proj": compute(target),
+        "layers.*.attn.indexer.weights_proj": compute(target),
+        "layers.*.attn.kv_b_proj": dtype.bf16,
+        "dspark.main_proj": dense,
+        "dspark.markov_*": dtype.bf16,
+        "dspark.sure": dtype.bf16,
+    }
+
+# The file that answers for it.
+serves = "invoke.wasm"
