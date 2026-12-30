@@ -114,7 +114,7 @@ pub(crate) fn shape(
         .scalar_axes
         .iter()
         .any(|a| a.field == poem_ir::ScalarField::LaneTokens);
-    let rep = poem_compiler::regime::desugar_with_defaults(trace, &[])?;
+    let rep = poem_compiler::regime::desugar_with_defaults(trace)?;
     let desugared_single_token = (!had_single_token)
         .then(|| {
             trace
@@ -136,7 +136,6 @@ pub(crate) fn shape(
             expanded_nodes = rep.expanded_nodes,
             arm_nodes = rep.arm_nodes_created,
             merges = rep.merges_created,
-            prepares = rep.prepares.len(),
             "desugared RegimeSplits to Guard + Def::Merge"
         );
     }
@@ -773,17 +772,7 @@ pub(super) fn bake(
         !no_kernels,
     )?;
     // Zero-Cliff Weight Materialization Gate (Poem v3.5 §5.2).
-    let zc = poem_compiler::zero_cliff::enforce_zero_cliff(
-        &boot.trace,
-        poem_compiler::zero_cliff::ZeroCliffPolicy::default(),
-    )?;
-    if !zc.load_time_evals.is_empty() {
-        tracing::info!(
-            load_time_evals = zc.load_time_evals.len(),
-            covered_weight_nodes = zc.covered_weight_nodes,
-            "zero-cliff weight gate complete"
-        );
-    }
+    poem_compiler::zero_cliff::enforce_zero_cliff(&boot.trace)?;
     // The tables the weight cache streams by their rows keep their copy on
     // the pinned host tier: a row not cached is read from it in place. Told
     // of the trace as the load runs it: a table whose gather a rewrite

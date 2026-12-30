@@ -15,8 +15,6 @@ pub struct RegimeDesugarReport {
     pub expanded_nodes: usize,
     pub arm_nodes_created: usize,
     pub merges_created: usize,
-    /// None: backend-cuda says how many.
-    pub prepares: Vec<()>,
 }
 
 /// Returns `true` when `node`'s guard is restricted exclusively to single-token
@@ -62,10 +60,7 @@ const PARTED: &[&str] = &[
 
 /// Parts each op of [`PARTED`] of `trace` by whether a lane brings one token.
 /// A trace of none gains no fact.
-pub fn desugar_with_defaults(
-    trace: &mut Trace,
-    _extra: &[()],
-) -> Result<RegimeDesugarReport, Error> {
+pub fn desugar_with_defaults(trace: &mut Trace) -> Result<RegimeDesugarReport, Error> {
     let parted = |node: &Node| PARTED.contains(&node.op.name());
     if !trace.nodes.iter().any(parted) {
         return Ok(RegimeDesugarReport::default());
@@ -533,7 +528,7 @@ mod tests {
         let mut trace = crate::catalog::deployment("gemma4(size=e2b)-bf16-kv-bf16")
             .expect("gemma4(size=e2b)-bf16-kv-bf16 in catalog")
             .trace(poem_ir::Platform::Metal);
-        desugar_with_defaults(&mut trace, &[]).expect("desugar succeeds");
+        desugar_with_defaults(&mut trace).expect("desugar succeeds");
 
         let single_bit = trace
             .facts

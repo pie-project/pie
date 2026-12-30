@@ -106,7 +106,7 @@ pub enum Error {
     #[error(
         "zero-cliff weight materialization rejected at node {node}: weight-only subgraph over \
          {weights:?} ({estimated_bytes} B) is neither claimed by a kernel Cover nor \
-         load-time constant-evaluated (pass `--allow-weight-expand` if HBM permits)"
+         an embedding's table or a norm's weight"
     )]
     UncoveredWeightMaterialization {
         node: u32,

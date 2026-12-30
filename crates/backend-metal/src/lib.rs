@@ -308,7 +308,7 @@ mod tests {
         let row = poem_compiler::catalog::deployment("gemma4(size=e2b)-bf16-kv-bf16")
             .expect("gemma4(size=e2b)-bf16-kv-bf16 in catalog");
         let mut trace = row.trace(poem_ir::Platform::Metal);
-        poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
+        poem_compiler::regime::desugar_with_defaults(&mut trace)
             .expect("gemma4(size=e2b) regime desugar");
         let covered = poem_compiler::fuse::select::annotate_specs(
             trace,

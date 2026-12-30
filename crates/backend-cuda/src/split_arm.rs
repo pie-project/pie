@@ -553,7 +553,7 @@ mod tests {
             .expect("Qwen3.5-0.8B is a catalog deployment")
             .try_trace(poem_ir::Platform::Cuda)
             .expect("Qwen3.5-0.8B traces");
-        poem_compiler::regime::desugar_with_defaults(&mut trace, &[]).expect("desugars");
+        poem_compiler::regime::desugar_with_defaults(&mut trace).expect("desugars");
         trace
     }
 

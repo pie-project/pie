@@ -847,7 +847,7 @@ mod tests {
             .unwrap()
             .trace("flux2.poem", poem::Platform::Cuda, &Knobs::default())
             .unwrap();
-        poem_compiler::regime::desugar_with_defaults(&mut trace, &[]).unwrap();
+        poem_compiler::regime::desugar_with_defaults(&mut trace).unwrap();
         let classes = poem_ir::check::classes::resolve_classes(&trace).unwrap();
         let patchify = trace
             .nodes

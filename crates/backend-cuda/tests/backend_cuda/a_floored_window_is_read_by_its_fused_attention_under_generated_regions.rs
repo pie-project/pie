@@ -38,7 +38,7 @@ enum Load {
 /// where `branches` says.
 fn covered(name: &str, catalog: &CompiledCatalog, branches: bool, load: Load) -> Trace {
     let mut trace = poem_compiler::testing::deployment(name).trace(Platform::Cuda);
-    poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
+    poem_compiler::regime::desugar_with_defaults(&mut trace)
         .unwrap_or_else(|why| panic!("{name}: {why}"));
     let none = BTreeMap::new();
     let mut trace = annotate_specs_where(trace, catalog, |s| s.stage == KernelStage::Pre, &none);

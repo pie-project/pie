@@ -149,7 +149,7 @@ pub fn swept(trace: &Trace) -> Result<(), Error> {
 /// ([`regime::desugar_with_defaults`]), which is a bit more.
 pub fn swept_on(platform: poem::Platform, mut trace: Trace) -> Result<(), Error> {
     if platform == poem::Platform::Cuda {
-        regime::desugar_with_defaults(&mut trace, &[])?;
+        regime::desugar_with_defaults(&mut trace)?;
     }
     swept(&trace)
 }
