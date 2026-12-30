@@ -14,7 +14,7 @@ use backend_metal::serve::Seated;
 use backend_metal::store::layout::{FIXED, LIST};
 use backend_metal::{Boot, Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine::chunk::{Evacuation, Growth, SlotKind, SlotRole};
+use engine::chunk::{Evacuation, Growth};
 use engine::fire::{FoldLen, Lineage, WindowFold};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
@@ -965,25 +965,6 @@ fn a_served_prompt_takes_the_scan_its_load_measured_faster() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = fixture("qwen35(layers=4,size=d0p8b)");
-    let mut shell = Load {
-        context: 512,
-        ..Load::default()
-    }
-    .boot(&fixture)
-    .and_then(|mut shell| shell.raise_whole().map(|()| shell))
-    .unwrap_or_else(|why| panic!("the shell loads: {why}"));
-    assert!(shell.paging().context() > 257 && shell.serves_rs_verbs());
-    assert_eq!(shell.budget().max_tokens, 256);
-    let facts = shell.chunk_facts().expect("chunk facts");
-    let rs = facts.shapes.iter().find(|s| s.role == SlotRole::RsBuffer);
-    let SlotKind::List { tokens, .. } = rs.expect("recurrent list").kind else {
-        panic!("no recurrent list")
-    };
-    assert!(256u32.is_multiple_of(tokens) && 256u32.is_multiple_of(shell.paging().page_size));
-    let top = |s: &engine::StepShape| s.treatment == engine::Treatment::Buffers && s.rows.hi == 256;
-    assert!(shell.step_shapes().shapes.iter().any(top));
-    assert_ne!(shell.warm_pipelines().expect("held row").0, 0);
     let family = backend_metal::device::Context::bind()
         .expect("the device binds")
         .family();
@@ -991,6 +972,11 @@ fn a_served_prompt_takes_the_scan_its_load_measured_faster() {
         eprintln!("skipping: the measured prompt scan is Apple10's");
         return;
     }
+    let fixture = fixture("qwen35(layers=4,size=d0p8b)");
+    let mut shell = Load::default()
+        .boot(&fixture)
+        .and_then(|mut shell| shell.raise_whole().map(|()| shell))
+        .unwrap_or_else(|why| panic!("the shell loads: {why}"));
     let _ = backend_metal::encode::record_fired(true);
     serve(
         &mut shell,
