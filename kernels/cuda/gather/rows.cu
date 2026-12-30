@@ -305,20 +305,29 @@ __global__ void split_qkv_padded_vec8(const bf16* __restrict__ src, bf16* __rest
                                           d);
 }
 
+// tight[n] = wide[index[n]], `units` U a row, a block a row, `fan` of them a row
+// of the window. Past the live rows nothing wrote `index`, and none is read.
 template <class U>
-__global__ void gather_rows(
-    const U* __restrict__ wide,
-    U* __restrict__ tight,
-    const i32* __restrict__ index,
-    int units)
+__device__ __forceinline__ void gather_rows_rows(Live live, const U* __restrict__ wide,
+                                                 U* __restrict__ tight,
+                                                 const i32* __restrict__ index, int units, int fan)
 {
     const int n = static_cast<int>(blockIdx.x);
+    if (live.past<int>(n, fan)) return;
     const U* src = wide + static_cast<long long>(index[n]) * units;
     U* dst = tight + static_cast<long long>(n) * units;
     for (int i = static_cast<int>(threadIdx.x); i < units;
          i += static_cast<int>(blockDim.x)) {
         dst[i] = src[i];
     }
+}
+
+template <class U>
+__global__ void gather_rows(const U* __restrict__ wide, U* __restrict__ tight,
+                            const i32* __restrict__ index, int units, int fan, FireWindow win)
+{
+    windowed<&gather_rows_rows<U>>(win, wide, by_rows(tight, units * fan), by_rows(index, fan),
+                                   units, fan);
 }
 
 template <class U>

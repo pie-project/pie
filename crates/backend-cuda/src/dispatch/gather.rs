@@ -1409,15 +1409,22 @@ impl Run<'_> {
                             poem_ir::BoundAttr::Bool(aligned16),
                             poem_ir::BoundAttr::Bool(aligned4),
                         ],
-                        crate::plugins::PrimitiveMeta {
-                            unwindowed: true,
-                            ..Default::default()
-                        },
+                        // (its index is a value of the fire's: unwritten past
+                        // the live rows)
+                        crate::plugins::PrimitiveMeta::default(),
                     )? {
                         return Ok(());
                     }
                 }
-                gather::gather_rows(self.ctx(), wide, self.tensor(*rows), &mut self.tensor(*y))
+                let (index, fan) = (self.tensor(*rows), self.plane_fan(*y).max(1));
+                let gather =
+                    || gather::gather_rows(self.ctx(), wide, index, fan, &mut self.tensor(*y));
+                // (rows of their own: the window's say nothing of them)
+                if self.unwindowed_shaped(*y) || self.expert_shaped(*y) {
+                    self.unseated(gather)
+                } else {
+                    gather()
+                }
             }
             Gather::Slice {
                 x,

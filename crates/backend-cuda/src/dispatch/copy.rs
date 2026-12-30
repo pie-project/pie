@@ -232,7 +232,7 @@ impl Run<'_> {
             if out {
                 gather::scatter_rows(self.ctx(), tight, index, &mut wide)?;
             } else {
-                gather::gather_rows(self.ctx(), wide, index, &mut tight)?;
+                self.unseated(|| gather::gather_rows(self.ctx(), wide, index, 1, &mut tight))?;
             }
         }
         self.set_copy(plan);

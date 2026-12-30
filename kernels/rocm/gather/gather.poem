@@ -401,6 +401,8 @@ def _gather_rows(call, dev):
             OUT("y", offset = False),
             IN("rows", offset = False),
             per_row,
+            call.fan,
+            WINDOW,
         ],
     )
 

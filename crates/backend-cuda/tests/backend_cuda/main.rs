@@ -67,6 +67,9 @@ mod a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane;
 mod a_gated_delta_answers_the_host_reference;
 #[cfg(feature = "device")]
 mod a_gated_delta_product_answers_the_host_reference;
+#[cfg(feature = "device")]
+#[cfg(feature = "cuda")]
+mod a_gather_reads_no_index_past_the_live_rows;
 mod a_grid_tap_answers_the_host_reference;
 mod a_group_norm_of_more_groups_than_a_block_s_threads;
 mod a_group_past_its_pairs_lanes_flies_in_flights;

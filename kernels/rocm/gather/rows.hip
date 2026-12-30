@@ -329,13 +329,26 @@ __global__ void split_rows(const T* __restrict__ src, T* __restrict__ left, T* _
                                   left_dim, right_dim, fan);
 }
 
-// tight[n] = wide[index[n]], `units` U per row. One block per row.
+// tight[n] = wide[index[n]], `units` U a row, a block a row, `fan` of them a row
+// of the window. Past the live rows nothing wrote `index`, and none is read.
+template <class U>
+__device__ __forceinline__ void gather_rows_rows(Live live, const U* __restrict__ wide,
+                                                 U* __restrict__ tight,
+                                                 const i32* __restrict__ index, int units, int fan)
+{
+    const long long n = blockIdx.x;
+    if (live.past<long long>(n, fan)) return;
+    const U* src = wide + static_cast<long long>(index[n]) * units;
+    U* dst = tight + n * units;
+    for (int i = threadIdx.x; i < units; i += blockDim.x) dst[i] = src[i];
+}
+
 template <class U>
 __global__ void gather_rows(const U* __restrict__ wide, U* __restrict__ tight,
-                            const i32* __restrict__ index, int units) {
-    const U* src = wide + static_cast<long long>(index[blockIdx.x]) * units;
-    U* dst = tight + static_cast<long long>(blockIdx.x) * units;
-    for (int i = threadIdx.x; i < units; i += blockDim.x) dst[i] = src[i];
+                            const i32* __restrict__ index, int units, int fan, FireWindow win)
+{
+    windowed<&gather_rows_rows<U>>(win, wide, by_rows(tight, units * fan), by_rows(index, fan),
+                                   units, fan);
 }
 
 // wide[index[n]] = tight[n], `units` U per row. One block per row.
