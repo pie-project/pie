@@ -144,13 +144,6 @@ impl Session {
                         ),
                     );
 
-                    // Prefills a peer asked for streamed that went whole:
-                    // this engine streams no layer out as it computes.
-                    stats.insert(
-                        format!("{}.offload.prefill_unstreamed", model_name),
-                        serde_json::Value::from(crate::offload::stream::unstreamed()),
-                    );
-
                     let inf = crate::scheduler::get_stats().await;
                     // How often the engine lanes slept between requests,
                     // and stayed awake for work owed them instead.

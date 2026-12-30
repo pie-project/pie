@@ -1040,11 +1040,10 @@ fn uncuttable(lane: &engine::fire::Lane, facts: &poem_ir::Facts) -> Option<&'sta
             ..
         }
     );
-    let checks: [(bool, &'static str); 9] = [
+    let checks: [(bool, &'static str); 8] = [
         (lane.kv_less, "it holds no kv slots"),
         (lane.mask.is_some(), "it states a mask"),
         (!lane.inputs.is_empty(), "it feeds guest inputs"),
-        (lane.tap.is_some(), "it taps its rows"),
         (lane.reports != 0, "it asks its fold reported"),
         (
             device_fold,

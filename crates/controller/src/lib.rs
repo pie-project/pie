@@ -243,10 +243,6 @@ impl ControllerHandle {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub fn locate(&self, asker: WorkerId, keys: &[Key]) -> Vec<(WorkerId, String, u32)> {
-        self.directory.holders(asker, keys)
-    }
-
     pub fn link(&self, worker: WorkerId) -> Option<String> {
         self.directory.link(worker)
     }
@@ -614,10 +610,6 @@ mod tests {
         assert_eq!(view.epoch, 1);
         assert_eq!(view.groups[0].1.sites, vec![WorkerId(4)]);
         assert_eq!(handle.link(WorkerId(4)), None);
-        assert_eq!(
-            handle.locate(WorkerId(9), &[[1; 32]]),
-            vec![(WorkerId(4), "w:4".to_string(), 1)]
-        );
         assert_eq!(handle.watch_directory_poll(0).await.epoch, 1);
 
         handle.report_state(WorkerId(4), StateReport::default());

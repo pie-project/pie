@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::AdapterRegistration;
 use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
-use crate::engine::{LaneFault, StepDone, StepOutcome, TapGroups, Tapped};
+use crate::engine::{LaneFault, StepDone, StepOutcome};
 use crate::error::{Error, Result};
 use crate::fire::{FireTicket, FrameId, Step};
 use crate::load::{FireCeiling, LoadRequest, Loaded};
@@ -337,7 +337,6 @@ pub struct ShardFacts {
     pub device_facts: Option<DeviceFacts>,
     pub readout_facts: ReadoutFacts,
     pub fire_ceiling: Option<FireCeiling>,
-    pub tap_groups: Option<TapGroups>,
     pub cover_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_consensus_digest: Option<[u8; 32]>,
@@ -351,7 +350,6 @@ pub struct ShardFacts {
     #[serde(default)]
     pub channel_hold_policy: ChannelHoldPolicy,
     pub supports_peers: bool,
-    pub supports_taps: bool,
     #[serde(default)]
     pub supports_vm_memory: bool,
     /// The shard packs the records of partly filled chunks to free whole ones.
@@ -871,7 +869,6 @@ pub enum ShardEvent {
         #[serde(default)]
         outbound_drained: bool,
     },
-    Tapped(Tapped),
     EvictedDroppable {
         kind: PageKind,
         pages: Vec<u32>,

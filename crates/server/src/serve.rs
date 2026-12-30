@@ -8,7 +8,6 @@ use ids::WorkerId;
 use crate::boot::{Embedded, Engine, Summary};
 use crate::config;
 use crate::link::{control, gateway, peer};
-use transport::agent as kv;
 
 fn gateway_url(addrs: &[String]) -> String {
     if addrs.is_empty() {
@@ -20,8 +19,6 @@ fn gateway_url(addrs: &[String]) -> String {
 
 /// A running cluster worker linked to `pie-controller` and its gateways.
 pub struct WorkerHandle {
-    /// Closed before the runtime: the kv it lets peers read is the runtime's.
-    kv_agent: Option<kv::KvAgent>,
     runtime: Option<runtime::bootstrap::BootstrapHandle>,
     ep_watch_guard: Option<crate::rendezvous::EpWatchGuard>,
     control_tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -101,7 +98,6 @@ impl WorkerHandle {
         if let Some(guard) = &self.ep_watch_guard {
             guard.mark_clean_shutdown();
         }
-        drop(self.kv_agent.take());
     }
 
     pub async fn shutdown(mut self) {
@@ -164,7 +160,7 @@ pub async fn run_mesh(
         cfg.cluster.ep_group = Some(ep);
     }
 
-    let (model, mut booted, kv_agent) = boot_decode(&cfg, mesh).await?;
+    let (model, mut booted) = boot_decode(&cfg, mesh).await?;
     let controller = ControllerLink::dial_with_retry(&cfg.cluster.controller, STARTUP_DIAL_TIMEOUT)
         .await
         .with_context(|| format!("dialing controller at {}", cfg.cluster.controller))?;
@@ -197,7 +193,6 @@ pub async fn run_mesh(
 
     log_serving(&cfg, &url);
     Ok(WorkerHandle {
-        kv_agent,
         runtime: Some(booted.runtime),
         ep_watch_guard: booted.ep_watch_guard.take(),
         control_tasks,
@@ -207,13 +202,12 @@ pub async fn run_mesh(
     })
 }
 
-/// Boots a worker on its configured engine, with offload set up: its model,
-/// the runtime, and the kv agent peers read it through, which must close
-/// before the runtime does.
+/// Boots a worker on its configured engine, with offload set up: its model
+/// and the runtime.
 async fn boot_decode(
     user_cfg: &config::Config,
     mesh: Option<crate::rendezvous::RendezvousMesh>,
-) -> Result<(String, Embedded, Option<kv::KvAgent>)> {
+) -> Result<(String, Embedded)> {
     let mut loaded = Embedded::load_with_mesh(
         user_cfg,
         Engine::Configured,
@@ -221,47 +215,24 @@ async fn boot_decode(
         mesh,
     )?;
     let model = std::mem::take(&mut loaded.model);
-    let kv_handle = loaded.kv_handle.take();
     let booted = loaded.start().await?;
     runtime::offload::configure(user_cfg.offload.prefill_min_suffix_tokens);
     runtime::offload::set_pool_addr(None);
-    if let Some(handle) = kv_handle {
-        runtime::offload::set_home_kv_handle(handle);
-    }
-    let kv_agent = start_peers(user_cfg).await?;
-    Ok((model, booted, kv_agent))
+    start_peers(user_cfg).await?;
+    Ok((model, booted))
 }
 
 /// Serves other workers' passes. The workers this one's passes go to are
 /// the cluster's to name (`placement/helpers`).
-async fn start_peers(user_cfg: &config::Config) -> Result<Option<kv::KvAgent>> {
+async fn start_peers(user_cfg: &config::Config) -> Result<()> {
     let engine = user_cfg.engine.kind.as_str();
-    // Its kv agent first: the hello says whether peers can read it in place.
-    let kv_agent = if let Some(handle) = runtime::offload::home_kv_handle() {
-        let name = match &user_cfg.offload.listen {
-            Some(listen) => peer::bulk_addr(listen)?,
-            None => format!("pie-worker-{}", std::process::id()),
-        };
-        // SAFETY: `handle` is what `boot_decode` stored: the first engine
-        // group's own export of its paged kv arenas, which the engine backs
-        // whole at load and frees only when the runtime drops. Peers touch
-        // only pages the offload protocol hands them. The agent drops first:
-        // here if the rest of this boot fails, else in `WorkerHandle`, which
-        // closes it before it shuts the runtime down.
-        #[allow(unsafe_code)]
-        Some(unsafe { kv::open(&name, handle) }?)
-    } else {
-        None
-    };
     let hello = peer::hello(WorkerId(0), engine);
     peer::set_hello(hello.clone());
     if let Some(listen) = &user_cfg.offload.listen {
         peer::serve(listen, hello.clone()).await?;
-        peer::set_listen(peer::bulk_addr(listen)?);
         peer::set_link(listen.clone());
     }
-    peer::clients();
-    Ok(kv_agent)
+    Ok(())
 }
 
 /// The verbose banner goes to stderr; the ready line is the CLI's to print,

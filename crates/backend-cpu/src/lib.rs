@@ -335,8 +335,6 @@ pub struct CpuBackend {
     trace: Option<Trace>,
     owns_eta: bool,
     pp_stage: u32,
-    /// Stage-local direct-exit bulk output ports (`PortKind::BulkOutput`, Rev 7 §2.3).
-    bulk_output_ports: BTreeMap<String, poem_ir::PortId>,
     guest: GuestPlane,
     page_size: u32,
     max_context: u32,
@@ -399,7 +397,6 @@ impl CpuBackend {
             trace: None,
             owns_eta: true,
             pp_stage: 0,
-            bulk_output_ports: BTreeMap::new(),
             guest: GuestPlane::default(),
             page_size: 16,
             max_context: 4096,
@@ -915,13 +912,6 @@ fn select_readout(out: &crate::forward::Output, readout: &Readout) -> Option<Lan
         values: picked,
         clips: Vec::new(),
     })
-}
-
-fn output_to_le_bytes(out: &crate::forward::Output) -> Vec<u8> {
-    match &out.values {
-        Values::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-        Values::I32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-    }
 }
 
 /// A stream unit's members' rows on each axis an output may lie on.
@@ -1693,16 +1683,6 @@ impl Backend for CpuBackend {
             .target(max_context.div_ceil(page_size), max_lanes.max(1));
         self.owns_eta = owns_eta;
         self.pp_stage = plan.coord.pp_stage;
-        self.bulk_output_ports.clear();
-        if let Some(ga) = &plan.global_analysis {
-            for port in &ga.ports {
-                if port.kind == poem_ir::PortKind::BulkOutput
-                    && port.producer_stage == Some(plan.coord.pp_stage)
-                {
-                    self.bulk_output_ports.insert(port.name.clone(), port.id);
-                }
-            }
-        }
         self.slots.clear();
         self.slot_pages.clear();
         self.kv_page_store.clear();
@@ -1817,7 +1797,6 @@ impl Backend for CpuBackend {
                 page_size: Some(page_size),
                 context: Default::default(),
             }),
-            tap_groups: Some(vec![vec![(0, u64::from(page_size) * 4)]]),
             cover_fingerprint: None,
             kernel_consensus_digest: None,
             committed_covers: Vec::new(),
@@ -1833,7 +1812,6 @@ impl Backend for CpuBackend {
                 engine::wire::ChannelHoldPolicy::None
             },
             supports_peers: true,
-            supports_taps: true,
             supports_vm_memory: true,
             vm_packs_records: false,
             vm_swap_pages: 0,
@@ -2852,13 +2830,7 @@ impl CpuBackend {
                     }
                     let outs = unit_outs.remove(&lane_idx).unwrap_or_default();
                     for out in &outs {
-                        if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
-                            self.emit(ShardEvent::Tapped(engine::Tapped {
-                                tag: packet.frame_id.0,
-                                group: port_id.0,
-                                bytes: Ok(output_to_le_bytes(out)),
-                            }));
-                        } else if !matches!(lane.readout, Readout::None) {
+                        if !matches!(lane.readout, Readout::None) {
                             // the pass's rows read out already: every row is its readout
                             let rows = (0..u32::try_from(out.rows).unwrap_or(u32::MAX)).collect();
                             step_readouts.extend(select_readout(out, &Readout::Rows(rows)));
@@ -2903,35 +2875,10 @@ impl CpuBackend {
                         })
                     })?
                 };
-                let mut direct_taps: Vec<engine::Tapped> = Vec::new();
                 for out in &outs {
-                    if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
-                        direct_taps.push(engine::Tapped {
-                            tag: packet.frame_id.0,
-                            group: port_id.0,
-                            bytes: Ok(output_to_le_bytes(out)),
-                        });
-                    } else if let Some(ro) =
-                        select_readout(out, &self.rows_read(out, &lane.readout))
-                    {
+                    if let Some(ro) = select_readout(out, &self.rows_read(out, &lane.readout)) {
                         step_readouts.push(ro);
                     }
-                }
-                if let Some(tap) = &lane.tap {
-                    let mut raw = Vec::new();
-                    raw.extend_from_slice(&self.pp_stage.to_le_bytes());
-                    raw.extend_from_slice(&lane.slot.to_le_bytes());
-                    for &tok in tokens {
-                        raw.extend_from_slice(&tok.to_le_bytes());
-                    }
-                    direct_taps.push(engine::Tapped {
-                        tag: tap.tag,
-                        group: self.pp_stage,
-                        bytes: Ok(raw),
-                    });
-                }
-                for tapped in direct_taps {
-                    self.emit(ShardEvent::Tapped(tapped));
                 }
                 lane_outputs.push(outs);
             }

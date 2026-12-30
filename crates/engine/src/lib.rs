@@ -59,8 +59,7 @@ pub use engine::{
     BehindNeed, BehindSeat, BehindServing, CapacitySink, CapacityUpdate, Channels, Completion,
     CompletionSink, DeviceAnswer, DeviceFaultSink, Engine, EvictionSink, HostRoom, KvWrites,
     Landing, LandingSink, LaneFault, LostBy, Peers, Pool, Prepared, ProgramCompile, Programs,
-    SettledTokens, StepDone, StepOutcome, TapGroups, TapSink, Tapped, Taps, Tiers, WeightCache,
-    device_ended, note_device_ended,
+    SettledTokens, StepDone, StepOutcome, Tiers, WeightCache, device_ended, note_device_ended,
 };
 pub use error::{DEVICE_LOST, Error, REQUEST_REFUSED, Result, UNSERVED, device_lost};
 pub use fire::{

@@ -455,11 +455,6 @@ pub trait Control {
     /// lost since its last report: the directory's one input.
     async fn report_state(worker: WorkerId, report: StateReport);
 
-    /// The workers other than `asker`, reachable by their peers, that hold a
-    /// run of `keys` from the first: id, address and run length, longest
-    /// first.
-    async fn locate(asker: WorkerId, keys: Vec<Key>) -> Vec<(WorkerId, String, u32)>;
-
     /// Where `worker`'s peer link listens.
     async fn link(worker: WorkerId) -> Option<String>;
 

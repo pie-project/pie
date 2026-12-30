@@ -387,10 +387,6 @@ pub struct Lane {
     /// committed.
     #[serde(default)]
     pub reports: u64,
-    /// Pages of this lane's to read out as the fire computes them; only to
-    /// an engine that taps ([`crate::Taps::groups`]).
-    #[serde(default)]
-    pub tap: Option<Tap>,
     /// The lane's slot refs of the kv list, of the window buffer
     /// ([`crate::SlotRole::WindowBuffer`]) and of each window list, in token
     /// order, by the shapes of the engine's [`crate::chunk::ChunkFacts`]
@@ -443,16 +439,6 @@ pub struct Lane {
     /// lane's too; no two name the same `dst`.
     #[serde(default)]
     pub slot_copies: Vec<(ShapeId, Vec<[u32; 2]>)>,
-}
-
-/// Pool pages `pages[i]` read into host kv slots `slots[i]` as the fire
-/// writes them, a group of their planes at a time (a layer's), each group
-/// told to the engine's tap sink under `tag` as it lands.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tap {
-    pub tag: u64,
-    pub pages: Vec<u32>,
-    pub slots: Vec<u32>,
 }
 
 /// The channel a lane feeds guest input `id` from.

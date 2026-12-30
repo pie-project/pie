@@ -503,35 +503,11 @@ pub(crate) async fn host_kv_layout(engine_id: usize) -> Option<state::PageLayout
     layout
 }
 
-type Known = Option<Option<::engine::TapGroups>>;
-static GROUPS: std::sync::Mutex<Vec<Known>> = std::sync::Mutex::new(Vec::new());
-
-/// The groups the engine reads a tapped page's planes out in, as spans of a
-/// host slot; `None` where it taps nothing. Once asked, known.
-pub(crate) async fn tap_groups(engine_id: usize) -> Result<Option<::engine::TapGroups>> {
-    if let Some(Some(known)) = GROUPS.lock().unwrap().get(engine_id) {
-        return Ok(known.clone());
-    }
-    let bytes = scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::TapGroups)
-        .await
-        .map_err(|error| anyhow!("engine {engine_id}'s tap groups: {error}"))?;
-    let groups: Option<::engine::TapGroups> = serde_json::from_slice(&bytes)
-        .map_err(|error| anyhow!("engine {engine_id}'s tap groups did not parse: {error}"))?;
-    let mut known = GROUPS.lock().unwrap();
-    if known.len() <= engine_id {
-        known.resize(engine_id + 1, None);
-    }
-    known[engine_id] = Some(groups.clone());
-    Ok(groups)
-}
-
 /// Forgets the boot's schedulers and what their engines answered, for
 /// [`crate::bootstrap::reset`].
 pub(crate) fn reset() {
     handle_registry().write().unwrap().clear();
     LAYOUTS.lock().unwrap().clear();
-    GROUPS.lock().unwrap().clear();
     FRAME_SIZE.store(0, Ordering::Relaxed);
     HOST_COVER.store(0, Ordering::Relaxed);
     RING_CELLS.store(0, Ordering::Relaxed);

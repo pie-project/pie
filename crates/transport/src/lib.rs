@@ -1,5 +1,3 @@
-#[cfg(feature = "tcp")]
-pub mod agent;
 pub mod backends;
 pub mod core;
 pub mod error;

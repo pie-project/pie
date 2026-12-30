@@ -316,7 +316,7 @@ impl<D: DeviceDriver> ShardCore<D> {
         &self.driver
     }
 
-    /// Primes completion/tap sinks and captures capabilities from a pre-built
+    /// Primes the completion sinks and captures capabilities from a pre-built
     /// [`DriverLoaded`] without invoking [`DeviceDriver::load`] (used by unit-test mocks).
     pub fn prime_without_load(&mut self, info: DriverLoaded) -> ShardFacts {
         self.install_sinks();
@@ -332,7 +332,6 @@ impl<D: DeviceDriver> ShardCore<D> {
             device_facts: info.device_facts,
             readout_facts: info.readout_facts,
             fire_ceiling: info.fire_ceiling,
-            tap_groups: info.tap_groups,
             cover_fingerprint: info.cover_fingerprint,
             kernel_consensus_digest: info
                 .kernel_consensus_digest
@@ -350,7 +349,6 @@ impl<D: DeviceDriver> ShardCore<D> {
             supports_channels: info.supports_channels,
             channel_hold_policy: info.channel_hold_policy,
             supports_peers: info.supports_peers,
-            supports_taps: info.supports_taps,
             supports_vm_memory: false,
             vm_packs_records: false,
             vm_swap_pages: 0,
@@ -824,10 +822,6 @@ impl<D: DeviceDriver> ShardCore<D> {
                     },
                 );
             }));
-        let (sink, events) = (Arc::clone(&self.sink), Arc::clone(&self.events));
-        self.driver.on_tapped(Arc::new(move |t| {
-            push_event(&sink, &events, ShardEvent::Tapped(t))
-        }));
         // A device that died under the engine settles nothing more: its fault
         // is the shard's fatal fault, which fails what is in flight and ends
         // the process in the structured fatal exit.
@@ -1582,7 +1576,6 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             device_facts: info.device_facts,
             readout_facts: info.readout_facts,
             fire_ceiling: info.fire_ceiling,
-            tap_groups: info.tap_groups,
             cover_fingerprint: info.cover_fingerprint,
             kernel_consensus_digest: info
                 .kernel_consensus_digest
@@ -1600,7 +1593,6 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             supports_channels: info.supports_channels,
             channel_hold_policy: info.channel_hold_policy,
             supports_peers: info.supports_peers,
-            supports_taps: info.supports_taps,
             supports_vm_memory: vm_active,
             vm_packs_records: self.vm_pool.packs_records(),
             vm_swap_pages: self.vm_pool.swap_kv_pages(),

@@ -1387,9 +1387,6 @@ impl Lane {
             if let Err(error) = engine.bind_thread() {
                 tracing::error!(engine_idx, %error, "engine lane could not bind its thread");
             }
-            if engine.supports_taps() {
-                engine.subscribe_taps(crate::offload::stream::sink());
-            }
             let asynchronous = crate::engine::verbs::settles_asynchronously(engine);
             if asynchronous {
                 engine.on_complete(std::sync::Arc::new(
@@ -2455,10 +2452,6 @@ impl Lane {
                     HostKvOp::WriteTier(_, _) => Err(anyhow::Error::from(
                         ::engine::Error::unsupported(engine.kind(), "write_tier_slots"),
                     )),
-                    HostKvOp::TapGroups => {
-                        let groups = engine.tap_groups();
-                        Ok(serde_json::to_vec(&groups).unwrap_or_default())
-                    }
                     HostKvOp::BeamList(instance, beam) => engine
                         .beam_list(instance, beam)
                         .map(|list| list.iter().flat_map(|page| page.to_le_bytes()).collect())

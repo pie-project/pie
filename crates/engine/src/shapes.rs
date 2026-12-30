@@ -154,7 +154,7 @@ impl std::fmt::Display for Span {
 /// What a step's lanes carry beside their rows, each a class of lane the
 /// step builder puts in any step beside any other: an attention mask, an
 /// adapter, a guest input fed from a channel, rs snapshots landed mid-lane, a
-/// tap, a kv-less float lane. A shape states the attachments its lanes may
+/// kv-less float lane. A shape states the attachments its lanes may
 /// carry, in any subset and on any of its lanes; a composition carries those
 /// its lanes do. An engine whose bodies key on one records the shape with and
 /// without it.
@@ -164,12 +164,11 @@ pub struct Attachments {
     pub adapter: bool,
     pub inputs: bool,
     pub snapshots: bool,
-    pub tap: bool,
     pub float: bool,
 }
 
 impl Attachments {
-    /// The attachments a load's lanes can carry: a mask, a tap and a float
+    /// The attachments a load's lanes can carry: a mask and a float
     /// lane whatever it states (the runtime forms them where a program asks;
     /// an engine refuses a lane it cannot serve by name), an adapter where it
     /// serves adapters (`Capabilities::has_lora`), guest inputs where its
@@ -182,7 +181,6 @@ impl Attachments {
             adapter,
             inputs,
             snapshots,
-            tap: true,
             float: true,
         }
     }
@@ -195,7 +193,6 @@ impl Attachments {
             adapter: lane.adapter.is_some(),
             inputs: !lane.inputs.is_empty(),
             snapshots: !lane.rs_snapshots.is_empty(),
-            tap: lane.tap.is_some(),
             float: lane.kv_less,
         }
     }
@@ -207,7 +204,6 @@ impl Attachments {
             adapter: self.adapter | other.adapter,
             inputs: self.inputs | other.inputs,
             snapshots: self.snapshots | other.snapshots,
-            tap: self.tap | other.tap,
             float: self.float | other.float,
         }
     }
@@ -224,7 +220,6 @@ impl Attachments {
             (self.adapter, "adapter"),
             (self.inputs, "inputs"),
             (self.snapshots, "snapshots"),
-            (self.tap, "tap"),
             (self.float, "float"),
         ]
         .into_iter()

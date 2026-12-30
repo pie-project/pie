@@ -258,25 +258,6 @@ impl Directory {
     pub fn link(&self, worker: WorkerId) -> Option<String> {
         self.inner.lock().unwrap().links.get(&worker).cloned()
     }
-
-    /// The workers other than `asker`, reachable by their peers, that hold a
-    /// run of `keys` from the first: id, address and run length, longest
-    /// first.
-    pub fn holders(&self, asker: WorkerId, keys: &[Key]) -> Vec<(WorkerId, String, u32)> {
-        let inner = self.inner.lock().unwrap();
-        let mut holders: Vec<_> = inner
-            .held
-            .iter()
-            .filter(|(worker, _)| **worker != asker)
-            .filter_map(|(worker, held)| {
-                let addr = inner.peers.get(worker)?;
-                let run = keys.iter().take_while(|key| held.contains(*key)).count();
-                (run > 0).then(|| (*worker, addr.clone(), run as u32))
-            })
-            .collect();
-        holders.sort_by_key(|(worker, _, run)| (std::cmp::Reverse(*run), worker.0));
-        holders
-    }
 }
 
 #[cfg(test)]
@@ -285,57 +266,6 @@ mod tests {
 
     fn key(n: u8) -> Key {
         [n; 32]
-    }
-
-    #[test]
-    fn the_longest_run_from_the_first_key_wins_and_the_asker_is_never_named() {
-        let directory = Directory::default();
-        directory.report(
-            WorkerId(1),
-            Some("a:1".into()),
-            vec![key(1), key(2)],
-            vec![],
-            true,
-        );
-        directory.report(
-            WorkerId(2),
-            Some("b:2".into()),
-            vec![key(1), key(2), key(3)],
-            vec![],
-            true,
-        );
-        // Holds a later key but not the first: no run.
-        directory.report(WorkerId(3), Some("c:3".into()), vec![key(3)], vec![], true);
-        let keys = [key(1), key(2), key(3)];
-        assert_eq!(
-            directory.holders(WorkerId(9), &keys).into_iter().next(),
-            Some((WorkerId(2), "b:2".into(), 3))
-        );
-        assert_eq!(
-            directory.holders(WorkerId(2), &keys).into_iter().next(),
-            Some((WorkerId(1), "a:1".into(), 2))
-        );
-
-        directory.report(WorkerId(2), None, vec![], vec![key(2)], false);
-        assert_eq!(
-            directory
-                .holders(WorkerId(9), &keys)
-                .into_iter()
-                .next()
-                .map(|h| h.2),
-            Some(2)
-        );
-        directory.forget(WorkerId(1));
-        assert_eq!(
-            directory.holders(WorkerId(9), &keys).into_iter().next(),
-            Some((WorkerId(2), "b:2".into(), 1))
-        );
-        // A full report replaces what was said before.
-        directory.report(WorkerId(2), None, vec![], vec![], true);
-        assert_eq!(
-            directory.holders(WorkerId(9), &keys).into_iter().next(),
-            None
-        );
     }
 
     #[test]

@@ -363,14 +363,10 @@ impl WorkerControl for WorkerControlServer {
     async fn replicate(
         self,
         _: tarpc::context::Context,
-        keys: Vec<[u8; 32]>,
-        from: String,
+        _keys: Vec<[u8; 32]>,
+        _from: String,
     ) -> Result<u32, String> {
-        let pages = runtime::offload::prefill::replicate(keys, from.clone())
-            .await
-            .map_err(|e| format!("{e:#}"))?;
-        tracing::info!(target: "pie::offload", pages, %from, "kept a run another worker holds");
-        Ok(u32::try_from(pages).unwrap_or(u32::MAX))
+        Err("a worker takes no kv from another".into())
     }
 
     async fn feed(

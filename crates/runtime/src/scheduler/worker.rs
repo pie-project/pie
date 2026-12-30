@@ -496,8 +496,6 @@ pub(crate) enum HostKvOp {
         allow(dead_code, reason = "the browser has no host or disk tier")
     )]
     WriteTier(Vec<(::engine::chunk::ShapeId, Vec<u32>)>, Vec<u8>),
-    /// The engine's tap groups (`Taps::groups`), as JSON.
-    TapGroups,
     /// A beam group's beam's page list (`Programs::beam_list`), little-endian
     /// u32s: behind every fire queued before it.
     BeamList(::engine::InstanceId, u32),

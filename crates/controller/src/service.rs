@@ -72,15 +72,6 @@ impl Control for ControlServer {
         self.handle.report_state(worker, report);
     }
 
-    async fn locate(
-        self,
-        _: tarpc::context::Context,
-        asker: WorkerId,
-        keys: Vec<fabric::control::Key>,
-    ) -> Vec<(WorkerId, String, u32)> {
-        self.handle.locate(asker, &keys)
-    }
-
     async fn link(self, _: tarpc::context::Context, worker: WorkerId) -> Option<String> {
         self.handle.link(worker)
     }

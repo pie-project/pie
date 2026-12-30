@@ -12,7 +12,6 @@ use crate::weights;
 pub(crate) struct LoadedModelEngines {
     pub(crate) model: String,
     pub(crate) caps: EngineCapabilities,
-    pub(crate) kv_handle: Option<engine::KvHandle>,
     pub(crate) engines: ModelEngines,
     pub(crate) metadata: runtime::model::ModelMetadata,
     #[cfg(feature = "net")]
@@ -206,7 +205,6 @@ fn load_engines(
             .runtime
             .max_concurrent_processes
             .and_then(|n| u32::try_from(n).ok());
-        residency.kv_export = user_cfg.offload.transfer == crate::config::OffloadTransfer::Nixl;
 
         #[cfg(feature = "net")]
         #[allow(irrefutable_let_patterns)]
@@ -292,12 +290,10 @@ fn load_engines(
         .first()
         .map(|group| group.caps.clone())
         .context("no engine capabilities available for control-plane registration")?;
-    let kv_handle = None;
     Ok(LoadedModelEngines {
         metadata,
         model: user_cfg.model.name.clone(),
         caps,
-        kv_handle,
         engines: engine_groups,
         #[cfg(feature = "net")]
         ep_watch_guard,
@@ -382,12 +378,6 @@ pub struct Loaded {
         )
     )]
     pub(crate) model: String,
-    /// The kv the engine exported, for peers to read in place.
-    #[cfg_attr(
-        not(feature = "net"),
-        allow(dead_code, reason = "only the networked worker offers its kv to peers")
-    )]
-    pub(crate) kv_handle: Option<engine::KvHandle>,
     #[cfg(feature = "net")]
     pub(crate) ep_watch_guard: Option<crate::rendezvous::EpWatchGuard>,
     summary: Summary,
@@ -439,7 +429,6 @@ fn load(
     let LoadedModelEngines {
         model,
         caps,
-        kv_handle,
         engines,
         metadata,
         #[cfg(feature = "net")]
@@ -465,7 +454,6 @@ fn load(
         .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model,
-        kv_handle,
         #[cfg(feature = "net")]
         ep_watch_guard,
         summary,
@@ -518,7 +506,6 @@ fn load_without_engine(
     .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model: m.name.clone(),
-        kv_handle: None,
         #[cfg(feature = "net")]
         ep_watch_guard: None,
         summary: Summary {

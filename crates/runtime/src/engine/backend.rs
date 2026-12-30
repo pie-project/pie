@@ -541,7 +541,6 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
         device_facts: engine.device_facts().cloned(),
         readout_facts: engine.readout_facts().unwrap_or_default(),
         fire_ceiling: engine.fire_ceiling(),
-        tap_groups: engine.taps().and_then(|t| t.groups()),
         cover_fingerprint: engine.cover_fingerprint(),
         kernel_consensus_digest: engine.kernel_consensus_digest(),
         committed_covers: engine.committed_covers(),
@@ -556,7 +555,6 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
         supports_channels: engine.channels_ref().is_some(),
         channel_hold_policy: ::engine::driver::channel_hold_policy_of(&engine),
         supports_peers: engine.peers().is_some(),
-        supports_taps: engine.taps().is_some(),
         initial_chunk_table: None,
     };
     let mut core = shard::ShardCore::new(TestEngineDriver {

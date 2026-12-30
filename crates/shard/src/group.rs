@@ -20,7 +20,6 @@ use engine::wire::{
 };
 use engine::{
     CapacitySink, CapacityUpdate, CompletionSink, EvictionSink, Prepared, ProgramCompile,
-    TapGroups, TapSink, Tapped,
 };
 
 use crate::Shard;
@@ -330,7 +329,6 @@ struct GroupEvents {
     eviction_sink: Option<EvictionSink>,
     completion_sink: Option<CompletionSink>,
     capacity_sink: Option<CapacitySink>,
-    tap_sink: Option<TapSink>,
     split_steps: VecDeque<(FrameId, u32)>,
     in_flight_steps: Vec<(engine::StepDone, u32)>,
     /// The next tokens the eta's settled steps left each instance, taken by
@@ -349,7 +347,6 @@ impl GroupEvents {
             eviction_sink: None,
             completion_sink: None,
             capacity_sink: None,
-            tap_sink: None,
             split_steps: VecDeque::new(),
             in_flight_steps: Vec::new(),
             next_tokens: HashMap::new(),
@@ -363,7 +360,6 @@ enum PendingCallback {
     Complete(CompletionSink, engine::StepDone, engine::StepOutcome),
     FaultComplete(CompletionSink, Vec<(engine::StepDone, u32)>, String),
     Capacity(CapacitySink, CapacityUpdate),
-    Tap(TapSink, Tapped),
 }
 
 pub type ShardLiveSnapshot = (String, Vec<(String, u64)>);
@@ -767,9 +763,6 @@ impl ShardGroup {
                         ShardEvent::EvictedDroppable { kind, pages } => {
                             g.eviction_sink.clone().map(|s| PendingCallback::Evict(s, *kind, pages.clone()))
                         }
-                        ShardEvent::Tapped(t) => {
-                            g.tap_sink.clone().map(|s| PendingCallback::Tap(s, t.clone()))
-                        }
                         ShardEvent::Fault(reason) => {
                             push_bounded(&mut g.faults, ShardFaultRecord { shard_id, pp_stage, tp_rank, reason: reason.clone() });
                             let lost = std::mem::take(&mut g.in_flight_steps);
@@ -805,7 +798,6 @@ impl ShardGroup {
                         }
                     }
                     Some(PendingCallback::Capacity(s, a)) => s(a),
-                    Some(PendingCallback::Tap(s, t)) => s(t),
                     None => {}
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1071,9 +1063,6 @@ impl ShardGroup {
     }
     pub fn on_completion(&self, sink: CompletionSink) {
         self.events.lock().unwrap().completion_sink = Some(sink);
-    }
-    pub fn on_tap(&self, sink: TapSink) {
-        self.events.lock().unwrap().tap_sink = Some(sink);
     }
     #[must_use]
     pub fn capacity(&self) -> ShardGroupCapacity {
@@ -1611,14 +1600,6 @@ impl ShardGroup {
             true
         }
     }
-    #[must_use]
-    pub fn supports_taps(&self) -> bool {
-        if self.spec.is_solo() {
-            self.eta_shard().supports_taps()
-        } else {
-            self.facts.values().any(|f| f.tap_groups.is_some())
-        }
-    }
     /// [`engine::wire::ShardFacts::vm_packs_records`]; no pool of a group does.
     #[must_use]
     pub fn vm_packs_records(&self) -> bool {
@@ -2147,29 +2128,6 @@ impl ShardGroup {
         }
         Ok(total)
     }
-
-    #[must_use]
-    pub fn tap_groups(&self) -> Option<TapGroups> {
-        if self.spec.is_solo() {
-            return self.eta_shard().tap_groups();
-        }
-        let combined: Vec<_> = self
-            .facts
-            .values()
-            .filter_map(|f| f.tap_groups.as_ref())
-            .flatten()
-            .cloned()
-            .collect();
-        (!combined.is_empty()).then_some(combined)
-    }
-
-    pub fn subscribe_taps(&mut self, sink: TapSink) {
-        if self.spec.is_solo() {
-            self.eta_shard_mut().subscribe_taps(sink);
-        } else {
-            self.on_tap(sink);
-        }
-    }
 }
 
 impl Drop for ShardGroup {
@@ -2669,7 +2627,6 @@ mod tests {
                     device_facts: None,
                     readout_facts: engine::program::ReadoutFacts::default(),
                     fire_ceiling: None,
-                    tap_groups: None,
                     cover_fingerprint: None,
                     kernel_consensus_digest: None,
                     committed_covers: Vec::new(),
@@ -2681,7 +2638,6 @@ mod tests {
                     supports_channels: false,
                     channel_hold_policy: engine::wire::ChannelHoldPolicy::None,
                     supports_peers: false,
-                    supports_taps: false,
                     supports_vm_memory: false,
                     vm_packs_records: false,
                     vm_swap_pages: 0,

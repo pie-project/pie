@@ -1618,8 +1618,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 )
                 .await;
             }
-            // A pass that computes a run a peer streams taps its fires.
-            crate::offload::stream::bind(pid, &stores, ws.id, u64::from(lane.kv.held), slots);
         }
         let folds = fold.of(0).map_or(0, |count| {
             u64::from(count).min(full.lanes[0].tokens.len() as u64)
@@ -2439,7 +2437,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 record_submit_failure(ctx, &fwd, &pipeline_failure, &refusal);
                 return Ok(Err(refusal));
             }
-            crate::offload::stream::tap(pid, &stores, &mut req);
             rs_prepared.apply_to(&mut req);
             debug_assert_eq!(
                 untagged_device_fold(&req),

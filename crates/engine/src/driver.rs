@@ -10,7 +10,7 @@ use crate::adapter::AdapterRegistration;
 use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use crate::chunk::{ChunkTable, Evacuation, ShapeId, SlotCopy, WeightResidency};
-use crate::engine::{CompletionSink, HostRoom, TapGroups, TapSink};
+use crate::engine::{CompletionSink, HostRoom};
 use crate::error::{Error, Result};
 use crate::fire::{FrameId, FrameSubmission, FrameTicket, Step};
 use crate::live::Live;
@@ -30,7 +30,6 @@ pub struct DriverLoaded {
     pub device_facts: Option<DeviceFacts>,
     pub readout_facts: ReadoutFacts,
     pub fire_ceiling: Option<FireCeiling>,
-    pub tap_groups: Option<TapGroups>,
     pub cover_fingerprint: Option<String>,
     pub kernel_consensus_digest: Option<[u8; 32]>,
     pub committed_covers: &'static [&'static str],
@@ -45,7 +44,6 @@ pub struct DriverLoaded {
     pub supports_channels: bool,
     pub channel_hold_policy: ChannelHoldPolicy,
     pub supports_peers: bool,
-    pub supports_taps: bool,
     pub initial_chunk_table: Option<ChunkTable>,
 }
 
@@ -136,7 +134,7 @@ pub trait DeviceDriver: Send {
         Ok(control)
     }
 
-    // --- 3. Shard-local Physical Pool, Tiers, Weights, Peers & Taps ---
+    // --- 3. Shard-local Physical Pool, Tiers, Weights & Peers ---
 
     fn chunk_table(&mut self) -> Result<ChunkTable> {
         Err(Error::unsupported(self.kind(), "chunk_table"))
@@ -220,8 +218,6 @@ pub trait DeviceDriver: Send {
     fn write_device_kv_bytes(&mut self, _phys_pages: &[u32], _bytes: &[u8]) -> Result<()> {
         Err(Error::unsupported(self.kind(), "write_device_kv_bytes"))
     }
-
-    fn on_tapped(&mut self, _sink: TapSink) {}
 
     // --- 4. Guest Programs & Channels ---
 
@@ -414,9 +410,6 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     fn write_device_kv_bytes(&mut self, phys_pages: &[u32], bytes: &[u8]) -> Result<()> {
         (**self).write_device_kv_bytes(phys_pages, bytes)
     }
-    fn on_tapped(&mut self, sink: TapSink) {
-        (**self).on_tapped(sink)
-    }
     fn prewarm_programs(&mut self, regs: &[ProgramRegistration]) -> Result<()> {
         (**self).prewarm_programs(regs)
     }
@@ -508,14 +501,11 @@ pub fn driver_loaded_from_engine(
     let supports_programs = eng.programs_ref().is_some();
     let supports_channels = eng.channels_ref().is_some();
     let supports_peers = eng.peers().is_some();
-    let supports_taps = eng.taps().is_some();
-    let tap_groups = eng.taps().and_then(|t| t.groups());
     Ok(DriverLoaded {
         loaded,
         device_facts,
         readout_facts,
         fire_ceiling: eng.fire_ceiling(),
-        tap_groups,
         cover_fingerprint: eng.cover_fingerprint(),
         kernel_consensus_digest: eng.kernel_consensus_digest(),
         committed_covers: eng.committed_covers(),
@@ -530,7 +520,6 @@ pub fn driver_loaded_from_engine(
         supports_channels,
         channel_hold_policy,
         supports_peers,
-        supports_taps,
         initial_chunk_table,
     })
 }
@@ -746,11 +735,6 @@ macro_rules! impl_device_driver_for_engine {
                 $crate::Engine::peers(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "write_device_kv_bytes"))?
                     .write_device_kv_bytes(phys_pages, bytes)
-            }
-            fn on_tapped(&mut self, sink: $crate::TapSink) {
-                if let Some(t) = $crate::Engine::taps(self) {
-                    t.subscribe(sink);
-                }
             }
             fn prewarm_programs(&mut self, regs: &[$crate::ProgramRegistration]) -> $crate::Result<()> {
                 let k = $crate::Engine::kind(self);

@@ -36,7 +36,6 @@ use engine::wire::{
 };
 use engine::{
     CapacitySink, CapacityUpdate, CompletionSink, EvictionSink, Prepared, ProgramCompile,
-    TapGroups, TapSink,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -93,7 +92,6 @@ macro_rules! apply_unit {
 #[derive(Default)]
 struct EventBridge {
     completion: Option<CompletionSink>,
-    taps: Option<TapSink>,
     evicted: Option<EvictionSink>,
     capacity: Option<CapacitySink>,
     /// Where the shard's own fatal fault goes when no `custom` sink (a
@@ -467,7 +465,7 @@ impl Shard {
 }
 
 fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
-    let (completion, taps, evicted, capacity, fault, custom) = {
+    let (completion, evicted, capacity, fault, custom) = {
         let mut g = bridge.lock().unwrap();
         if let ShardEvent::StepSettled {
             outbound_cells,
@@ -522,7 +520,6 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
         g.settled.notify_all();
         (
             g.completion.clone(),
-            g.taps.clone(),
             g.evicted.clone(),
             g.capacity.clone(),
             g.fault.clone(),
@@ -536,11 +533,6 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
         ShardEvent::StepSettled { done, outcome, .. } => {
             if let Some(cb) = completion {
                 cb(done, outcome);
-            }
-        }
-        ShardEvent::Tapped(t) => {
-            if let Some(cb) = taps {
-                cb(t);
             }
         }
         ShardEvent::EvictedDroppable { kind, pages } => {
@@ -674,10 +666,6 @@ impl Shard {
     #[must_use]
     pub fn supports_peers(&self) -> bool {
         self.facts.as_ref().is_some_and(|f| f.supports_peers)
-    }
-    #[must_use]
-    pub fn supports_taps(&self) -> bool {
-        self.facts.as_ref().is_some_and(|f| f.supports_taps)
     }
     #[must_use]
     pub fn supports_vm_memory(&self) -> bool {
@@ -1061,14 +1049,6 @@ impl Shard {
         )
     }
 
-    #[must_use]
-    pub fn tap_groups(&self) -> Option<TapGroups> {
-        self.facts.as_ref().and_then(|f| f.tap_groups.clone())
-    }
-    pub fn subscribe_taps(&mut self, sink: TapSink) {
-        self.bridge.lock().unwrap().taps = Some(sink);
-    }
-
     pub fn alloc_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> {
         if pages.is_empty() {
             return Ok(());
@@ -1316,7 +1296,6 @@ mod tests {
                 device_facts: None,
                 readout_facts: ReadoutFacts::default(),
                 fire_ceiling: None,
-                tap_groups: None,
                 cover_fingerprint: None,
                 kernel_consensus_digest: None,
                 committed_covers: Vec::new(),
@@ -1328,7 +1307,6 @@ mod tests {
                 supports_channels: false,
                 channel_hold_policy: engine::wire::ChannelHoldPolicy::None,
                 supports_peers: false,
-                supports_taps: false,
                 supports_vm_memory: false,
                 vm_packs_records: false,
                 vm_swap_pages: 0,

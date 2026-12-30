@@ -259,22 +259,6 @@ pub enum Landing {
 /// token and its [`Landing`], from any thread.
 pub type LandingSink = std::sync::Arc<dyn Fn(u64, Landing) + Send + Sync>;
 
-/// A group of a tapped lane's pages, read out: each page's spans of group
-/// `group` (of [`Taps::groups`]), page after page; or why not. A tap
-/// that fails says so once, for its first group not told.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tapped {
-    pub tag: u64,
-    pub group: u32,
-    pub bytes: std::result::Result<Vec<u8>, String>,
-}
-
-pub type TapSink = std::sync::Arc<dyn Fn(Tapped) + Send + Sync>;
-
-/// The groups a tap reads a page's planes out in, each its spans `(offset,
-/// bytes)` of a host kv slot.
-pub type TapGroups = Vec<Vec<(u64, u64)>>;
-
 /// What the host can still give this process now, in bytes, read afresh on
 /// each call: for a device that shares the host's memory, what it has
 /// available less what the platform defends past that and the floor;
@@ -581,10 +565,6 @@ pub trait Engine: Send {
     }
 
     fn peers(&mut self) -> Option<&mut dyn Peers> {
-        None
-    }
-
-    fn taps(&mut self) -> Option<&mut dyn Taps> {
         None
     }
 }
@@ -1150,15 +1130,6 @@ pub trait Peers: Engine {
         let _ = (pool_addr, src_layouts, logical_keys, local_pages, record);
         Err(Error::unsupported(self.kind(), "import_kv_from_pool"))
     }
-}
-
-pub trait Taps: Engine {
-    /// The groups a tapped page's planes are read out in, each as spans
-    /// `(offset, bytes)` of a host kv slot, in the order they land; `None`:
-    /// this engine taps nothing.
-    fn groups(&self) -> Option<TapGroups>;
-
-    fn subscribe(&mut self, sink: TapSink);
 }
 
 // `Engine` stays object safe: the runtime holds engines as `dyn Engine`.

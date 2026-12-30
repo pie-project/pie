@@ -76,7 +76,6 @@ pub fn pieces(
         }
         if lane.mask.is_some()
             || !lane.inputs.is_empty()
-            || lane.tap.is_some()
             || matches!(lane.readout, Readout::Rows(_))
         {
             return Err(refuse(
