@@ -124,12 +124,6 @@ pub fn set_worker_tag(tag: String) {
     GENERATION.fetch_add(1, Ordering::Release);
 }
 
-/// Records this worker's node identifier so `BudgetScope::Node` directives match.
-pub fn set_node_tag(node: String) {
-    *NODE_TAG.write() = Some(node);
-    GENERATION.fetch_add(1, Ordering::Release);
-}
-
 /// Returns this worker's typed PLEX worker tag (defaults to `"rt:0"` in standalone mode).
 pub fn worker_tag() -> String {
     WORKER_TAG
@@ -214,15 +208,6 @@ pub fn poll_change(
     poll_change_at(last_gen, last_applied, None, None, Instant::now())
 }
 
-/// Convenience wrapper for [`poll_change_at`] scoped to an explicit shard id.
-pub fn poll_change_for_shard(
-    shard: Option<u32>,
-    last_gen: &mut u64,
-    last_applied: &mut Option<(Option<u64>, f32)>,
-) -> Option<EffectiveBudget> {
-    poll_change_at(last_gen, last_applied, shard, None, Instant::now())
-}
-
 /// Configures this worker's static CLI floor (`--budget-device` / `--yield`).
 pub fn set_static_floor(device_bytes: Option<u64>, yield_ratio: f32) {
     let device_bytes = device_bytes.filter(|&b| b > 0);
@@ -236,11 +221,6 @@ pub fn set_static_floor(device_bytes: Option<u64>, yield_ratio: f32) {
         yield_ratio,
     };
     GENERATION.fetch_add(1, Ordering::Release);
-}
-
-/// Returns the worker's configured static CLI floor.
-pub fn static_floor() -> StaticFloor {
-    *STATIC_FLOOR.read()
 }
 
 fn make_leased_row(directive: BudgetDirective, now: Instant) -> LeasedRow {

@@ -88,12 +88,6 @@ pub struct WeightShape {
 }
 
 impl WeightShape {
-    /// Every atom resident: the bytes the weight takes unstreamed.
-    #[must_use]
-    pub fn all_bytes(&self) -> u64 {
-        self.slot_bytes.saturating_mul(u64::from(self.count))
-    }
-
     #[must_use]
     pub fn floor_bytes(&self) -> u64 {
         self.slot_bytes.saturating_mul(u64::from(self.floor_slots))

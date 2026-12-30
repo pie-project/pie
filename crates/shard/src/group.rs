@@ -87,13 +87,6 @@ fn notify_fatal_shard_fault(reason: String) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DrainReport {
-    pub reason: String,
-    pub failed_cohorts: usize,
-    pub poisoned_shards: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardMemberSpec {
     pub shard_id: u32,
     pub coord: ShardCoord,
@@ -250,10 +243,6 @@ impl ShardGroupCapacity {
         Ok(())
     }
     #[must_use]
-    pub fn all_reported(&self) -> bool {
-        self.per_shard.len() == self.spec.member_count()
-    }
-    #[must_use]
     pub fn effective_capacity_pages(&self) -> u32 {
         self.per_shard
             .values()
@@ -308,11 +297,6 @@ impl ShardGroupCapacity {
             .map(|c| c.pressure)
             .fold(0.0f32, f32::max)
     }
-    #[must_use]
-    pub fn free_logical_pages(&self) -> u32 {
-        self.effective_capacity_pages()
-            .saturating_sub(self.effective_pinned_pages())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,9 +326,7 @@ fn push_bounded<T>(buf: &mut VecDeque<T>, item: T) {
 
 struct GroupEvents {
     capacity: ShardGroupCapacity,
-    evictions: VecDeque<(u32, PageKind, Vec<u32>)>,
     faults: VecDeque<ShardFaultRecord>,
-    tapped: VecDeque<(u32, u32, Tapped)>,
     eviction_sink: Option<EvictionSink>,
     completion_sink: Option<CompletionSink>,
     capacity_sink: Option<CapacitySink>,
@@ -363,9 +345,7 @@ impl GroupEvents {
     fn new(spec: ShardGroupSpec) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             capacity: ShardGroupCapacity::new(spec),
-            evictions: VecDeque::new(),
             faults: VecDeque::new(),
-            tapped: VecDeque::new(),
             eviction_sink: None,
             completion_sink: None,
             capacity_sink: None,
@@ -785,11 +765,9 @@ impl ShardGroup {
                             g.capacity_sink.clone().map(|s| PendingCallback::Capacity(s, agg))
                         }
                         ShardEvent::EvictedDroppable { kind, pages } => {
-                            push_bounded(&mut g.evictions, (shard_id, *kind, pages.clone()));
                             g.eviction_sink.clone().map(|s| PendingCallback::Evict(s, *kind, pages.clone()))
                         }
                         ShardEvent::Tapped(t) => {
-                            push_bounded(&mut g.tapped, (shard_id, pp_stage, t.clone()));
                             g.tap_sink.clone().map(|s| PendingCallback::Tap(s, t.clone()))
                         }
                         ShardEvent::Fault(reason) => {
@@ -1077,24 +1055,6 @@ impl ShardGroup {
         Ok(())
     }
 
-    fn apply_all_transactional(&self, m: ShardMutation, rollback: ShardMutation) -> Result<()> {
-        let mut done = Vec::with_capacity(self.shards.len());
-        for (&id, sh) in &self.shards {
-            match sh.apply(vec![m.clone()]) {
-                Ok(_) => done.push(id),
-                Err(err) => {
-                    for rid in done {
-                        if let Some(s) = self.shards.get(&rid) {
-                            let _ = s.apply(vec![rollback.clone()]);
-                        }
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        Ok(())
-    }
-
     #[must_use]
     pub fn spec(&self) -> &ShardGroupSpec {
         &self.spec
@@ -1119,64 +1079,25 @@ impl ShardGroup {
     pub fn capacity(&self) -> ShardGroupCapacity {
         self.events.lock().unwrap().capacity.clone()
     }
-    pub fn drain_evictions(&self) -> Vec<(u32, PageKind, Vec<u32>)> {
-        std::mem::take(&mut self.events.lock().unwrap().evictions).into()
-    }
-    pub fn drain_faults(&self) -> Vec<ShardFaultRecord> {
-        std::mem::take(&mut self.events.lock().unwrap().faults).into()
-    }
-    pub fn drain_taps(&self) -> Vec<(u32, u32, Tapped)> {
-        std::mem::take(&mut self.events.lock().unwrap().tapped).into()
-    }
 
-    pub fn drain_on_fatal_fault(
-        &self,
-        failed_shard: u32,
-        reason: impl Into<String>,
-        active_cohorts: usize,
-    ) -> DrainReport {
-        let reason = reason.into();
-        let (pp_stage, tp_rank) = self
-            .spec
-            .member(failed_shard)
-            .map_or((0, 0), |m| (m.coord.pp_stage, m.coord.tp_rank));
-        let mut g = self.events.lock().unwrap();
-        push_bounded(
-            &mut g.faults,
-            ShardFaultRecord {
-                shard_id: failed_shard,
-                pp_stage,
-                tp_rank,
-                reason: reason.clone(),
-            },
-        );
-        g.evictions.clear();
-        DrainReport {
-            reason,
-            failed_cohorts: active_cohorts,
-            poisoned_shards: self.shards.len(),
+    fn apply_all_transactional(&self, m: ShardMutation, rollback: ShardMutation) -> Result<()> {
+        let mut done = Vec::with_capacity(self.shards.len());
+        for (&id, sh) in &self.shards {
+            match sh.apply(vec![m.clone()]) {
+                Ok(_) => done.push(id),
+                Err(err) => {
+                    for rid in done {
+                        if let Some(s) = self.shards.get(&rid) {
+                            let _ = s.apply(vec![rollback.clone()]);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         }
+        Ok(())
     }
 
-    pub fn alloc_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
-        self.apply_all(ShardMutation::AllocPages {
-            kind,
-            pages: pages.to_vec(),
-        })
-    }
-    pub fn unpin_pages(&self, kind: PageKind, pages: &[u32], mode: UnpinMode) -> Result<()> {
-        self.apply_all(ShardMutation::UnpinPages {
-            kind,
-            pages: pages.to_vec(),
-            mode,
-        })
-    }
-    pub fn free_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
-        self.apply_all(ShardMutation::FreePages {
-            kind,
-            pages: pages.to_vec(),
-        })
-    }
     pub fn pin_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
         self.apply_all_transactional(
             ShardMutation::PinPages {
@@ -1190,49 +1111,11 @@ impl ShardGroup {
             },
         )
     }
-    pub fn alloc_record(&self, record: u32) -> Result<()> {
-        self.alloc_pages(PageKind::Record, &[record])
-    }
-    pub fn unpin_records(&self, records: &[u32], mode: UnpinMode) -> Result<()> {
-        self.unpin_pages(PageKind::Record, records, mode)
-    }
-    pub fn pin_records(&self, records: &[u32]) -> Result<()> {
-        self.pin_pages(PageKind::Record, records)
-    }
-
-    pub fn ensure_fire_tokens(&self, min_tokens: u32) -> Result<u32> {
-        let mut min_ceiling = u32::MAX;
-        for sh in self.shards.values() {
-            if let Some(ApplyResult::U32(n)) = sh
-                .apply(vec![ShardMutation::EnsureFireTokens(min_tokens)])?
-                .results
-                .first()
-            {
-                min_ceiling = min_ceiling.min(*n);
-            }
-        }
-        Ok(if min_ceiling == u32::MAX {
-            0
-        } else {
-            min_ceiling
+    pub fn alloc_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
+        self.apply_all(ShardMutation::AllocPages {
+            kind,
+            pages: pages.to_vec(),
         })
-    }
-
-    pub fn update_shard_budget(
-        &self,
-        shard_id: u32,
-        device_bytes: Option<u64>,
-        yield_ratio: f32,
-    ) -> Result<()> {
-        let sh = self
-            .shards
-            .get(&shard_id)
-            .ok_or_else(|| Error::Invalid(format!("unknown shard_id {shard_id}")))?;
-        sh.apply(vec![ShardMutation::UpdateBudget {
-            device_bytes,
-            yield_ratio,
-        }])?;
-        Ok(())
     }
 
     pub fn fire_wave(&mut self, cohort: CohortId, mut packet: FramePacket) -> Result<WaveResult> {
@@ -1832,7 +1715,6 @@ impl ShardGroup {
         }
         let frame_id = FrameId(self.next_frame_id);
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
-        let page_size = self.eta_shard().page_size();
         let mut pending = self.eta_shard().take_pending_inbound();
         let use_overlay = self.has_gpu_overlay
             || self
@@ -1843,7 +1725,7 @@ impl ShardGroup {
             .iter()
             .enumerate()
             .map(|(idx, step)| {
-                let base = StepControl::from_step(step, page_size);
+                let base = StepControl::from_step(step);
                 let control = if use_overlay && !step.attachments.is_empty() {
                     let mut mask = vec![0u64; step.lanes.len().div_ceil(64).max(1)];
                     for att in &step.attachments {
@@ -1938,12 +1820,6 @@ impl ShardGroup {
     }
     pub fn open_channel(&mut self, reg: &ChannelRegistration) -> Result<RegisteredChannel> {
         self.eta_shard_mut().open_channel(reg)
-    }
-    pub fn open_channels(
-        &mut self,
-        regs: &[ChannelRegistration],
-    ) -> Result<Vec<RegisteredChannel>> {
-        self.eta_shard_mut().open_channels(regs)
     }
     pub fn open_channels_and_bind(
         &mut self,
@@ -2676,7 +2552,7 @@ mod tests {
             frame_id: FrameId(1),
             wave_slot: WaveSlot(0),
             steps: vec![StepPacket {
-                control: ControlPlan::Inline(StepControl::from_step(&step, 16)),
+                control: ControlPlan::Inline(StepControl::from_step(&step)),
                 step,
                 inbound_cells: vec![],
             }],
@@ -2953,7 +2829,7 @@ mod tests {
             frame_id: FrameId(7),
             wave_slot: WaveSlot(0),
             steps: vec![StepPacket {
-                control: ControlPlan::Inline(StepControl::from_step(&step, 16)),
+                control: ControlPlan::Inline(StepControl::from_step(&step)),
                 step,
                 inbound_cells: vec![],
             }],
@@ -3068,22 +2944,8 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(mine.len(), 1, "the fatal hook fires once: {mine:?}");
-        let faults = group.drain_faults();
+        let faults = &group.events.lock().unwrap().faults;
         assert_eq!(faults.len(), 1, "the group records the fault");
         assert!(faults[0].reason.contains("error 700"), "{:?}", faults[0]);
-    }
-
-    #[test]
-    fn shard_group_eviction_buffer_is_bounded_under_sustained_evictions() {
-        let mut buf = VecDeque::new();
-        for i in 0..1000u32 {
-            push_bounded(&mut buf, (0u32, PageKind::Kv, vec![i]));
-        }
-        assert_eq!(buf.len(), MAX_BUFFERED_EVENTS);
-        assert_eq!(
-            buf.front().unwrap().2,
-            vec![1000 - MAX_BUFFERED_EVENTS as u32]
-        );
-        assert_eq!(buf.back().unwrap().2, vec![999]);
     }
 }

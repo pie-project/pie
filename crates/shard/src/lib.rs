@@ -48,7 +48,7 @@ pub fn local_snapshot_dir(root: &std::path::Path) -> std::path::PathBuf {
 }
 
 pub use core::ShardCore;
-pub use group::{DRAIN_GRACE, DrainReport};
+pub use group::DRAIN_GRACE;
 
 /// Ends a shard's peer waits from another thread (`Shard::peer_abort`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -225,11 +225,6 @@ impl Shard {
             bridge,
             false,
         )
-    }
-
-    pub fn local_opened(backend: Box<dyn Backend>, facts: ShardFacts) -> Self {
-        let kind_static = intern_kind(&facts.kind);
-        Self::local_opened_with_kind(backend, kind_static, facts)
     }
 
     pub fn local_opened_with_kind(
@@ -466,9 +461,6 @@ impl Shard {
             .ok_or_else(|| Error::Invalid("empty ApplyAck from shard".into()))
     }
 
-    pub(crate) fn page_size(&self) -> u32 {
-        self.facts.as_ref().map_or(16, |f| f.page_size.max(1))
-    }
     pub(crate) fn take_pending_inbound(&self) -> Vec<(InstanceId, u32, Vec<u8>)> {
         std::mem::take(&mut *self.pending_inbound.lock().unwrap())
     }
@@ -738,12 +730,11 @@ impl Shard {
     pub fn submit(&mut self, frame: &FrameSubmission) -> Result<FrameTicket> {
         let frame_id = FrameId(self.next_frame_id);
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
-        let page_size = self.page_size();
         let mut pending = self.take_pending_inbound();
         let barrier = self.bridge.lock().unwrap().completion.is_none();
         if self.is_local && pending.is_empty() {
             match &mut *self.transport.lock().unwrap() {
-                Transport::Local(b) => return b.fire_local(frame_id, frame, page_size, barrier),
+                Transport::Local(b) => return b.fire_local(frame_id, frame, barrier),
                 #[cfg(not(target_arch = "wasm32"))]
                 _ => {}
             }
@@ -753,7 +744,7 @@ impl Shard {
             .iter()
             .enumerate()
             .map(|(i, step)| StepPacket {
-                control: ControlPlan::Inline(StepControl::from_step(step, page_size)),
+                control: ControlPlan::Inline(StepControl::from_step(step)),
                 step: step.clone(),
                 inbound_cells: if i == 0 {
                     std::mem::take(&mut pending)
@@ -910,36 +901,6 @@ impl Shard {
             return Err(Error::unsupported(self.kind_static, "register_channel"));
         }
         apply_expect!(self, ShardMutation::OpenChannel(reg.clone()), ApplyResult::RegisteredChannel(c) => c)
-    }
-
-    pub fn open_channels(
-        &mut self,
-        regs: &[ChannelRegistration],
-    ) -> Result<Vec<RegisteredChannel>> {
-        if regs.is_empty() {
-            return Ok(Vec::new());
-        }
-        if !self.supports_channels() {
-            return Err(Error::unsupported(self.kind_static, "register_channel"));
-        }
-        let mutations = regs
-            .iter()
-            .cloned()
-            .map(ShardMutation::OpenChannel)
-            .collect();
-        let ack = self.apply(mutations)?;
-        let mut out = Vec::with_capacity(regs.len());
-        for res in ack.results {
-            match res {
-                ApplyResult::RegisteredChannel(c) => out.push(c),
-                other => {
-                    return Err(Error::Invalid(format!(
-                        "unexpected ApplyResult for OpenChannel batch: {other:?}"
-                    )));
-                }
-            }
-        }
-        Ok(out)
     }
 
     pub fn open_channels_and_bind(
@@ -1512,7 +1473,7 @@ mod tests {
         assert!(matches!(ack.results.last(), Some(ApplyResult::U32(4096))));
 
         let step = sample_step(42);
-        let ctrl = StepControl::from_step(&step, 16);
+        let ctrl = StepControl::from_step(&step);
         let fired = shard
             .fire(FramePacket {
                 frame_id: FrameId(7),
@@ -1541,7 +1502,7 @@ mod tests {
                 frame_id: FrameId(8),
                 wave_slot: WaveSlot(0),
                 steps: vec![StepPacket {
-                    control: ControlPlan::Inline(StepControl::from_step(&bad, 16)),
+                    control: ControlPlan::Inline(StepControl::from_step(&bad)),
                     step: bad,
                     inbound_cells: Vec::new(),
                 }],

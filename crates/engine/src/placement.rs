@@ -54,16 +54,6 @@ pub struct Move {
 }
 
 impl Placement {
-    /// Slots per rank for `experts` over `ranks`, with `replicas` extra slots
-    /// on each rank: the logical experts rounded up to a multiple of `ranks`.
-    #[must_use]
-    pub const fn slots_for(experts: u32, ranks: u32, replicas: u32) -> u32 {
-        if ranks == 0 {
-            return 0;
-        }
-        experts.div_ceil(ranks) + replicas
-    }
-
     /// The placement at load: expert `p % experts` in physical slot `p`, so
     /// with no extra slots each rank holds a contiguous run of experts, and
     /// the extra slots hold the first experts again.

@@ -115,12 +115,6 @@ impl RunNeed {
             .map_or(0, |&(_, pieces)| pieces)
     }
 
-    /// Itself where it asks any chunk, else none.
-    #[must_use]
-    pub fn filter_chunks(self) -> Option<Self> {
-        (self.chunks() > 0).then_some(self)
-    }
-
     /// The chunks it asks in all.
     #[must_use]
     pub fn chunks(&self) -> u64 {
@@ -1132,16 +1126,6 @@ pub trait PoolPort: Send + Sync + 'static {
     fn unpark_need(&self, pid: ProcessId) -> RunNeed {
         let _ = pid;
         RunNeed::default()
-    }
-    /// The physical chunks the kv `pages` lie in: each chunk, the slots it
-    /// holds in all, and how many of `pages` lie there. Empty where the
-    /// pool keeps no chunks.
-    fn kv_pages_by_chunk(
-        &self,
-        pages: &[crate::store::kv::page_table::PhysicalKvPageId],
-    ) -> Vec<(u32, u32, u32)> {
-        let _ = pages;
-        Vec::new()
     }
     /// The chunks the device pool holds for kv and state at most (its
     /// chunks past the reserved and the activation's): the most runs of

@@ -179,12 +179,6 @@ impl Ledger {
         self.capacity
     }
 
-    /// What the device has now: a governor's target moves it, a measured
-    /// `outside` does not (that is an entry).
-    pub fn set_capacity(&mut self, capacity: u64) {
-        self.capacity = capacity;
-    }
-
     /// `owner` holds `bytes` of `class` now, whatever it held before.
     pub fn enter(&mut self, class: Class, owner: &'static str, bytes: u64) {
         if bytes == 0 {
@@ -251,45 +245,6 @@ impl Ledger {
             });
         }
         Ok(())
-    }
-
-    /// The largest rung, a power of two of tokens from `least` up, whose
-    /// fire fits beside everything entered but the fire class and
-    /// `floor_state` more bytes of state (one working set at the declared
-    /// context): the top of the ladder, derived. `fire_at` is a rung's
-    /// whole footprint and only grows with it. `None`: not even `least`
-    /// fits, and the load is refused.
-    #[must_use]
-    pub fn largest_rung(
-        &self,
-        least: u32,
-        floor_state: u64,
-        fire_at: impl Fn(u32) -> u64,
-    ) -> Option<u32> {
-        let chunked = |bytes: u64| {
-            bytes
-                .div_ceil(self.chunk_bytes)
-                .saturating_mul(self.chunk_bytes)
-        };
-        let beside = Class::ALL
-            .iter()
-            .filter(|class| **class != Class::Fire)
-            .fold(0u64, |sum, class| {
-                sum.saturating_add(chunked(self.bytes(*class)))
-            })
-            .saturating_add(chunked(floor_state));
-        let fits = |rung: u32| beside.saturating_add(chunked(fire_at(rung))) <= self.capacity;
-        let mut rung = least.max(1).next_power_of_two();
-        if !fits(rung) {
-            return None;
-        }
-        while let Some(next) = rung.checked_mul(2) {
-            if !fits(next) {
-                break;
-            }
-            rung = next;
-        }
-        Some(rung)
     }
 
     /// The ledger against what the device reports as in use.
@@ -441,20 +396,5 @@ mod tests {
         ledger.enter(Class::Fire, "seats", MIB + 1);
         assert_eq!((beside, ledger.room()), (68 * MIB, 68 * MIB));
         assert_eq!(ledger.room_beside(&[(Class::State, 200 * MIB)]), 0);
-    }
-
-    #[test]
-    fn the_top_rung_is_the_largest_power_of_two_that_fits_beside_the_floor() {
-        let mut ledger = Ledger::new(MIB, 1000 * MIB);
-        ledger.enter(Class::Model, "weights", 400 * MIB);
-        ledger.enter(Class::Outside, "bodies", 50 * MIB);
-        // A fire entered at some rung is not what the next rung stands beside.
-        ledger.enter(Class::Fire, "arena", 300 * MIB);
-        let fire_at = |rung: u32| u64::from(rung) * MIB / 16;
-        // 400 + 50 + 100 of floor state leave 450: 4096 tokens take 256, 8192 take 512.
-        assert_eq!(ledger.largest_rung(256, 100 * MIB, fire_at), Some(4096));
-        assert_eq!(ledger.largest_rung(256, 540 * MIB, fire_at), None);
-        assert_eq!(rungs(256, 4096), vec![256, 512, 1024, 2048, 4096]);
-        assert_eq!(rungs(300, 4096), vec![512, 1024, 2048, 4096]);
     }
 }

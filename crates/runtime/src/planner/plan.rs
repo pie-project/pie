@@ -303,13 +303,6 @@ impl ResidencyPlanner {
         self.stats.refusal_repeats.load(Ordering::Relaxed)
     }
 
-    /// A pass's time by phase, in total microseconds: its steps, the wants
-    /// published after them, the rest ([`super::stats::PlannerStats::plan_phase_us`]).
-    #[must_use]
-    pub fn phase_census(&self) -> [u64; 3] {
-        [0, 1, 2].map(|phase| self.stats.plan_phase_us[phase].load(Ordering::Relaxed))
-    }
-
     /// Every opened chunk, by the live slots it holds and the state of the
     /// processes holding them: `firing` / `running` (resident, not queued,
     /// a fire in flight or none), `queued` / `queued-firing` (resident,

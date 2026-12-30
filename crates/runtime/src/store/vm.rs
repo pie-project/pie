@@ -615,12 +615,6 @@ impl VmTracker {
         self.take_gate.read().unwrap()
     }
 
-    /// Number of `ShardMutation::UpdateBudget` transitions enacted from `policy::budgets`.
-    #[must_use]
-    pub fn budget_updates(&self) -> u64 {
-        self.budget_ops.load(Ordering::Relaxed)
-    }
-
     /// Registers a handler notified on every `EvictedDroppable` event (invalidates `KvStore` cache).
     pub fn set_eviction_handler(&self, handler: VmEvictionHandler) {
         self.state.lock().unwrap().eviction_handler = Some(handler);

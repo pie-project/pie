@@ -316,10 +316,6 @@ impl<D: DeviceDriver> ShardCore<D> {
         &self.driver
     }
 
-    pub fn inner_mut(&mut self) -> &mut D {
-        &mut self.driver
-    }
-
     /// Primes completion/tap sinks and captures capabilities from a pre-built
     /// [`DriverLoaded`] without invoking [`DeviceDriver::load`] (used by unit-test mocks).
     pub fn prime_without_load(&mut self, info: DriverLoaded) -> ShardFacts {
@@ -1127,10 +1123,8 @@ impl<D: DeviceDriver> ShardCore<D> {
         &mut self,
         client_frame_id: engine::fire::FrameId,
         frame: &FrameSubmission,
-        page_size: u32,
         barrier: bool,
     ) -> Result<engine::fire::FrameTicket> {
-        let _ = page_size;
         if frame.steps.is_empty() {
             return Err(Error::Invalid("FrameSubmission carries no steps".into()));
         }
@@ -1643,10 +1637,9 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         &mut self,
         client_frame_id: engine::fire::FrameId,
         frame: &FrameSubmission,
-        page_size: u32,
         barrier: bool,
     ) -> Result<engine::fire::FrameTicket> {
-        let res = self.fire_local_inner(client_frame_id, frame, page_size, barrier);
+        let res = self.fire_local_inner(client_frame_id, frame, barrier);
         if let Err(e) = &res
             && self.multi_shard
         {
@@ -1931,7 +1924,7 @@ mod tests {
                 steps: Vec::new(),
                 cleared: engine::fire::TOP_RUNG,
             };
-            assert!(Backend::fire_local(&mut core, FrameId(8), &empty, 16, true).is_err());
+            assert!(Backend::fire_local(&mut core, FrameId(8), &empty, true).is_err());
             let got = aborts.lock().unwrap().clone();
             if multi {
                 assert_eq!(got.len(), 2, "both fire paths abort: {got:?}");
@@ -1997,7 +1990,7 @@ mod tests {
             };
             let said: Vec<String> = (0..5)
                 .map(|id| {
-                    let fired = Backend::fire_local(&mut core, FrameId(id), &frame, 16, false);
+                    let fired = Backend::fire_local(&mut core, FrameId(id), &frame, false);
                     fired.expect_err("lost").to_string()
                 })
                 .collect();

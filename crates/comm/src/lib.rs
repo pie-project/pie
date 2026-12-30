@@ -203,8 +203,6 @@ pub enum CommAuth {
     None,
     /// Pre-shared cluster secret identifier (secret material never rides wire JSON).
     SharedSecret { token_id: String },
-    /// Mutual TLS peer certificate fingerprint.
-    Mtls { cert_fingerprint: String },
 }
 
 /// Addressable peer endpoint participating in a communicator channel.

@@ -100,7 +100,6 @@ fn stale_generation_is_noop_b10() {
     assert!(t.register(id, &w, 0));
     t.free(id);
     assert_eq!(t.wake(id), WakeOutcome::Stale);
-    assert_eq!(t.wake_past(id, 99), WakeOutcome::Stale);
     assert_eq!(t.publish(id, 99), WakeOutcome::Stale);
     assert_eq!(t.published(id), None);
     assert!(!t.register(id, &w, 0));

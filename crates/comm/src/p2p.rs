@@ -574,25 +574,6 @@ impl P2pMesh {
         )
     }
 
-    /// Connects directly to all topology-required peers using an explicit
-    /// [`VerbsDriver`] + [`DeviceBudgetRegistry`] when `cfg.transport == CommTransportKind::TbRdma`.
-    pub fn connect_with_rdma_driver(
-        cfg: &CommChannelConfig,
-        auth_token: Option<&str>,
-        rdma_driver: Arc<dyn VerbsDriver>,
-        rdma_budget: Arc<DeviceBudgetRegistry>,
-        rdma_opts: TbRdmaOptions,
-    ) -> CommResult<Self> {
-        Self::connect_with_rdma_driver_waiting(
-            cfg,
-            auth_token,
-            rdma_driver,
-            rdma_budget,
-            rdma_opts,
-            &PeerWait::unregistered(),
-        )
-    }
-
     /// [`Self::connect_with_rdma_driver`] whose wait for peers not up yet
     /// ends only on `wait`'s abort.
     pub fn connect_with_rdma_driver_waiting(
@@ -637,7 +618,6 @@ impl P2pMesh {
                 })?;
                 Some(secret.to_string())
             }
-            CommAuth::Mtls { .. } => auth_token.map(str::to_string),
         };
 
         let listener = if !accept_expected.is_empty() {

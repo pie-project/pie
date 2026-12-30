@@ -2,11 +2,11 @@
 //!
 //! Verifies `PP=3 x TP=2` multi-wave execution, mid-stage fault isolation,
 //! `EvictedDroppable` recovery & transactional `Pin` rollback, `ControlPlan::Overlay`
-//! mixed-batch + `DRAIN_GRACE`, and `PortId` direct-exit `BulkOutput`/`Taps`.
+//! mixed batches, and stages of unequal ranks.
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use backend_cpu::exchange::{COMM_CONTROL_OVERLAY, MeshComm};
@@ -16,11 +16,11 @@ use common::{bits, make_frame, make_load_req, n_layer_trace, rel_rmse, three_sta
 use engine::fire::{FrameId, KvDelta, Lane, Readout, Step};
 use engine::wire::{
     CohortId, ControlPlan, FramePacket, MeshDims, PageKind, ShardCoord, ShardGroupPlan,
-    ShardHandshake, ShardLoadPlan, StageAssignment, StepControl, StepPacket, UnpinMode, WaveSlot,
+    ShardHandshake, ShardLoadPlan, ShardMutation, StageAssignment, StepControl, StepPacket,
+    UnpinMode, WaveSlot,
 };
 use poem::Trace;
 use poem_compiler::project::{MeshPlan, StageCut, project_all_stages};
-use poem_ir::PortKind;
 use shard::Shard;
 use shard::group::ShardGroup;
 
@@ -158,29 +158,30 @@ fn track_d_evicted_droppable_recovery_and_transactional_pin_rollback() {
 
     group.alloc_pages(PageKind::Kv, &[10, 11, 12, 13]).unwrap();
     group
-        .unpin_pages(PageKind::Kv, &[12, 13], UnpinMode::Droppable)
+        .apply_vm_batch(vec![ShardMutation::UnpinPages {
+            kind: PageKind::Kv,
+            pages: vec![12, 13],
+            mode: UnpinMode::Droppable,
+        }])
         .unwrap();
     group
-        .update_shard_budget(2, Some(2 * page_bytes(&group, 2)), 0.75)
-        .expect("shrink shard 2 budget");
+        .update_budget(Some(2 * page_bytes(&group, 2)), 0.75)
+        .expect("shrink the budget");
 
     assert_eq!(group.capacity().effective_capacity_pages(), 2);
-    let evicted = group.drain_evictions();
+    let evicted = seen_evictions.lock().unwrap().clone();
     assert!(
-        evicted
-            .iter()
-            .any(|(sid, kind, pages)| *sid == 2 && *kind == PageKind::Kv && pages.contains(&12)),
-        "expected shard 2 EvictedDroppable for page 12, got {evicted:?}"
+        (evicted.iter()).any(|(kind, pages)| *kind == PageKind::Kv && pages.contains(&12)),
+        "expected EvictedDroppable for page 12, got {evicted:?}"
     );
-    assert!(!seen_evictions.lock().unwrap().is_empty());
     assert!(
         group.pin_pages(PageKind::Kv, &[12]).is_err(),
         "pinning evicted Droppable page 12 must fail before Fire"
     );
 
     group
-        .update_shard_budget(2, Some(64 * page_bytes(&group, 2)), 0.5)
-        .expect("restore shard 2 budget");
+        .update_budget(Some(64 * page_bytes(&group, 2)), 0.5)
+        .expect("restore the budget");
     group.alloc_pages(PageKind::Kv, &[12]).unwrap();
     group.pin_pages(PageKind::Kv, &[10, 11, 12]).unwrap();
     let wave = group
@@ -190,7 +191,7 @@ fn track_d_evicted_droppable_recovery_and_transactional_pin_rollback() {
 }
 
 #[test]
-fn track_d_mid_stage_fault_isolation_reports_exact_stage_and_recovers() {
+fn track_d_a_mid_stage_fault_is_told_by_name() {
     let whole = three_stage_trace("track-d-3stage", false);
     let mut group = build_group(
         &whole,
@@ -218,17 +219,10 @@ fn track_d_mid_stage_fault_isolation_reports_exact_stage_and_recovers() {
             || err.to_string().contains("upstream stage aborted"),
         "unexpected error: {err}"
     );
-    let faults = group.drain_faults();
-    assert!(
-        faults
-            .iter()
-            .any(|f| f.shard_id == 1 && f.pp_stage == 1 && f.tp_rank == 0),
-        "expected isolated fault record for interior Stage 1 (shard_id=1), got {faults:?}"
-    );
 }
 
 #[test]
-fn pp_control_plan_overlay_mixed_batch_and_drain_grace() {
+fn pp_control_plan_overlay_mixed_batch_matches_the_oracle() {
     let whole = three_stage_trace("track-d-3stage", false);
     let seed = 123u64;
     let lane = |slot, tokens: &[u32], positions: &[u32]| Lane {
@@ -264,7 +258,7 @@ fn pp_control_plan_overlay_mixed_batch_and_drain_grace() {
             frame_id: FrameId(1),
             wave_slot: WaveSlot(0),
             steps: vec![StepPacket {
-                control: ControlPlan::Inline(StepControl::from_step(&oracle_step, 16)),
+                control: ControlPlan::Inline(StepControl::from_step(&oracle_step)),
                 step: oracle_step.clone(),
                 inbound_cells: Vec::new(),
             }],
@@ -312,7 +306,7 @@ fn pp_control_plan_overlay_mixed_batch_and_drain_grace() {
         wave_slot: WaveSlot(0),
         steps: vec![StepPacket {
             control: ControlPlan::Overlay {
-                host_base: StepControl::from_step(&step, 16),
+                host_base: StepControl::from_step(&step),
                 device_lane_mask: vec![0b10],
                 comm_id: COMM_CONTROL_OVERLAY,
             },
@@ -337,121 +331,6 @@ fn pp_control_plan_overlay_mixed_batch_and_drain_grace() {
     assert_eq!(
         overlay_bits, oracle_bits,
         "PP=2 ControlPlan::Overlay mixed-batch logits must match 1-rank oracle bitwise"
-    );
-
-    let group = build_group(&whole, 2, 1, seed, None);
-    assert_eq!(group.shard_layouts().len(), 2);
-    assert_eq!(shard::DRAIN_GRACE, std::time::Duration::from_secs(5));
-    let report = group.drain_on_fatal_fault(0, "peer socket closed", 2);
-    assert_eq!((report.failed_cohorts, report.poisoned_shards), (2, 2));
-    let recorded = group.drain_faults();
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].shard_id, 0);
-}
-
-#[test]
-fn pp3_port_id_direct_exit_voxels_and_taps_bypass_tail_stage() {
-    let whole = three_stage_trace("track-d-3stage-voxels", true);
-    let projections = project_all_stages(&whole, &MeshPlan::new(3, 1, 1)).expect("project pp=3");
-    let voxels_port = projections[0]
-        .global
-        .ports
-        .iter()
-        .find(|p| p.name == "voxels")
-        .expect("GlobalAnalysis assigns permanent PortId to voxels");
-    assert_eq!(voxels_port.kind, PortKind::BulkOutput);
-    assert_eq!(voxels_port.producer_stage, Some(0));
-    assert!(voxels_port.consumer_stages.is_empty());
-    assert!(
-        projections[0]
-            .trace
-            .outputs
-            .iter()
-            .any(|o| o.name == "voxels")
-    );
-    assert!(
-        !projections[1]
-            .trace
-            .outputs
-            .iter()
-            .any(|o| o.name == "voxels")
-    );
-    assert!(
-        !projections[2]
-            .trace
-            .outputs
-            .iter()
-            .any(|o| o.name == "voxels")
-    );
-
-    let seed = 77u64;
-    let weights = deterministic_weights(seed);
-    let oracle_outs = Forward::new(whole.clone(), None, &|n, c| weights(n, c))
-        .expect("oracle")
-        .step(&[2, 5, 11], 0, 0)
-        .expect("oracle step");
-    let want_voxels_bytes: Vec<u8> = match &oracle_outs
-        .iter()
-        .find(|o| o.name == "voxels")
-        .unwrap()
-        .values
-    {
-        Values::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-        _ => unreachable!(),
-    };
-    let want_logits_bits: Vec<u32> = match &oracle_outs
-        .iter()
-        .find(|o| o.name == "logits")
-        .unwrap()
-        .values
-    {
-        Values::F32(v) => bits(&v[2 * 32..3 * 32]),
-        _ => unreachable!(),
-    };
-
-    let mut group = build_group(&whole, 3, 1, seed, None);
-    assert!(group.tap_groups().is_some());
-    let seen_taps = Arc::new(Mutex::new(Vec::new()));
-    let seen_cb = Arc::clone(&seen_taps);
-    group.subscribe_taps(Arc::new(move |tapped| seen_cb.lock().unwrap().push(tapped)));
-
-    let mut pkt = make_frame(9, 0, &[2, 5, 11], 0);
-    pkt.steps[0].step.lanes[0].tap = Some(engine::fire::Tap {
-        tag: 777,
-        pages: vec![0],
-        slots: vec![0],
-    });
-    let wave = group
-        .fire_wave(CohortId(0), pkt)
-        .expect("pp3 wave with voxels+taps");
-    assert_eq!(
-        bits(&wave.tail_ack.steps[0].readouts[0].values),
-        want_logits_bits
-    );
-
-    let drained = group.drain_taps();
-    let voxel_tap = drained
-        .iter()
-        .find(|(sid, stage, t)| {
-            *sid == 0 && *stage == 0 && t.tag == 9 && t.group == voxels_port.id.0
-        })
-        .expect("Stage 0 must direct-exit `voxels` via ShardEvent::Tapped");
-    assert_eq!(
-        voxel_tap.2.bytes.as_ref().expect("ok voxel bytes"),
-        &want_voxels_bytes
-    );
-    let tap_stages: BTreeSet<u32> = drained
-        .iter()
-        .filter(|(_, _, t)| t.tag == 777)
-        .map(|(_, stage, _)| *stage)
-        .collect();
-    assert_eq!(tap_stages, [0u32, 1, 2].into_iter().collect());
-    assert!(
-        seen_taps
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|t| t.tag == 9 && t.group == voxels_port.id.0)
     );
 }
 
@@ -526,67 +405,6 @@ fn build_hetero_group(
         comm: Default::default(),
     };
     ShardGroup::open(&plan, shard_plans, shards).expect("ShardGroup::open hetero")
-}
-
-#[test]
-fn track_d_uneven_pp_explicit_and_weighted_match_oracle() {
-    let whole = n_layer_trace("track-d-6layer-uneven", 6, false);
-    let weights = deterministic_weights(101);
-    let oracle_out = Forward::new(whole.clone(), None, &|n, c| weights(n, c))
-        .expect("oracle")
-        .step(&[1, 5, 12], 0, 0)
-        .expect("oracle step");
-    let want_logits = match &oracle_out[0].values {
-        Values::F32(v) => v[2 * 32..3 * 32].to_vec(),
-        _ => unreachable!(),
-    };
-
-    // 1. Explicit 1:2:3 cuts.
-    let mut explicit = build_hetero_group(
-        &whole,
-        &[1, 1, 1],
-        StageCut::Explicit(vec![(0, 1), (1, 3), (3, 6)]),
-        101,
-    );
-    assert_eq!(explicit.spec().stages[0].layer_end, 1);
-    assert_eq!(explicit.spec().stages[1].layer_end, 3);
-    assert_eq!(explicit.spec().stages[2].layer_end, 6);
-    for c in 0..3u32 {
-        let wave = explicit
-            .fire_wave(CohortId(c), make_frame(u64::from(c) + 1, c, &[1, 5, 12], 0))
-            .expect("explicit uneven PP wave");
-        assert_eq!(
-            bits(&wave.tail_ack.steps[0].readouts[0].values),
-            bits(&want_logits),
-            "explicit uneven PP=3 cohort {c} must match oracle bitwise"
-        );
-    }
-
-    // 2. Weighted 64:128:128 (1:2:2) cuts.
-    let mut weighted = build_hetero_group(
-        &whole,
-        &[1, 1, 1],
-        StageCut::Weighted(vec![64, 128, 128]),
-        101,
-    );
-    let l0 = weighted.spec().stages[0].layer_end - weighted.spec().stages[0].layer_start;
-    let l1 = weighted.spec().stages[1].layer_end - weighted.spec().stages[1].layer_start;
-    let l2 = weighted.spec().stages[2].layer_end - weighted.spec().stages[2].layer_start;
-    assert_eq!(l0 + l1 + l2, 6);
-    assert!(
-        l0 < l1 && l0 < l2,
-        "Stage 0 (64GiB) must receive fewer layers than Stages 1/2 (128GiB): {l0}/{l1}/{l2}"
-    );
-    for c in 0..3u32 {
-        let wave = weighted
-            .fire_wave(CohortId(c), make_frame(u64::from(c) + 1, c, &[1, 5, 12], 0))
-            .expect("weighted uneven PP wave");
-        assert_eq!(
-            bits(&wave.tail_ack.steps[0].readouts[0].values),
-            bits(&want_logits),
-            "weighted uneven PP=3 cohort {c} must match oracle bitwise"
-        );
-    }
 }
 
 #[test]

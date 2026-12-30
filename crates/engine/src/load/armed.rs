@@ -137,19 +137,6 @@ pub fn capture_row_bytes(context: u32, page_size: u32) -> u64 {
     (u64::from(context) + u64::from(pages)) * size_of::<f32>() as u64
 }
 
-/// The room arming lends a scored fire's capture rows: a lane's rows for
-/// each of the widest fire's `lanes`, where the lattice arms a scored class;
-/// none where it arms none. The load holds it beside its synthetic fires'
-/// state, counted before ready.
-#[must_use]
-pub fn arming_capture_room(scored: bool, lanes: u32, context: u32, page_size: u32) -> u64 {
-    if scored {
-        u64::from(lanes).saturating_mul(capture_row_bytes(context, page_size))
-    } else {
-        0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

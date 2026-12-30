@@ -2318,10 +2318,6 @@ impl ResidencyPlanner {
         })
     }
 
-    pub fn can_pause(&self) -> bool {
-        self.port.suspend_capable()
-    }
-
     /// Suspends `pid` to give back the room its parked items hold on the
     /// device: a bind of its short of room it holds part of itself would
     /// wait on itself ([`crate::store::roles::bind_when_resident`]).

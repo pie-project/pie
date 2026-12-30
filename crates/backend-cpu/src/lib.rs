@@ -3496,7 +3496,7 @@ mod tests {
                     frame_id: FrameId(0),
                     wave_slot: WaveSlot(0),
                     steps: vec![StepPacket {
-                        control: ControlPlan::Inline(StepControl::from_step(&step, PAGE)),
+                        control: ControlPlan::Inline(StepControl::from_step(&step)),
                         step,
                         inbound_cells: Vec::new(),
                     }],
@@ -3604,7 +3604,7 @@ mod tests {
                 wave_slot: WaveSlot(0),
                 cleared: engine::fire::TOP_RUNG,
                 steps: vec![StepPacket {
-                    control: ControlPlan::Inline(StepControl::from_step(&step, PAGE)),
+                    control: ControlPlan::Inline(StepControl::from_step(&step)),
                     step,
                     inbound_cells: Vec::new(),
                 }],
@@ -3703,7 +3703,7 @@ mod tests {
                     wave_slot: WaveSlot(0),
                     cleared: engine::fire::TOP_RUNG,
                     steps: vec![StepPacket {
-                        control: ControlPlan::Inline(StepControl::from_step(&step, PAGE)),
+                        control: ControlPlan::Inline(StepControl::from_step(&step)),
                         step,
                         inbound_cells: Vec::new(),
                     }],
@@ -4064,7 +4064,7 @@ mod tests {
 
         // Fire with explicit StepControl on WaveSlot(2) records control cleanly.
         let step = step_for(0, vec![1, 2], vec![0, 1], 0);
-        let ctrl = StepControl::from_step(&step, PAGE);
+        let ctrl = StepControl::from_step(&step);
         let ack = backend
             .fire(FramePacket {
                 frame_id: FrameId(9),

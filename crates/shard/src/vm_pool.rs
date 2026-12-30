@@ -587,17 +587,6 @@ impl VmPool {
         self.supports_tiers = supports_tiers;
     }
 
-    /// Overrides the OS memory-pressure source (used in tests and custom host hooks).
-    pub fn set_pressure_source(&mut self, source: Option<engine::pressure::Source>) {
-        self.pressure_source = source;
-        self.last_pressure_failed = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.last_pressure_at = None;
-            self.last_tick_at = None;
-        }
-    }
-
     /// Whether a sequence's state is pinned, its kv pages or its records:
     /// work in flight, a fire coming.
     #[must_use]

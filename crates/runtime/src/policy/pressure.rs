@@ -136,11 +136,6 @@ pub struct Ledger {
 /// its governor last read it.
 static LEDGERS: RwLock<BTreeMap<usize, Ledger>> = RwLock::new(BTreeMap::new());
 
-/// `engine`'s model cache bytes now: what its governor reads each tick.
-pub fn set_model(engine: usize, model: u64) {
-    LEDGERS.write().unwrap().entry(engine).or_default().model = model;
-}
-
 /// What `engine`'s driver holds outside its span: a load fact, set once
 /// when the engine is registered.
 pub fn set_outside(engine: usize, outside: u64) {
@@ -247,11 +242,6 @@ pub fn raise(tier: Tier, from: usize, short_bytes: u64) {
     super::report(Event::TierPressure(tier, reading));
 }
 
-/// The waiters from `from` on `tier` are all served.
-pub fn relieve(tier: Tier, from: usize) {
-    raise(tier, from, 0);
-}
-
 /// Where `tier` stands now.
 pub fn reading(tier: Tier) -> Reading {
     let gauges = GAUGES.lock().unwrap();
@@ -284,13 +274,6 @@ pub fn scale_of(engine: usize) -> Scale {
         .get(engine)
         .copied()
         .unwrap_or_default()
-}
-
-/// The scale every engine shares, if known: they run one model.
-pub fn common_scale() -> Option<Scale> {
-    let scales = SCALES.read().unwrap();
-    let first = *scales.first()?;
-    scales.iter().all(|s| *s == first).then_some(first)
 }
 
 /// The installed meter's reading, or the stores'.

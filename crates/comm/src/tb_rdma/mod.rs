@@ -55,7 +55,6 @@ pub fn active_rdma_devices() -> Vec<String> {
 }
 pub const MAX_CQ_PER_DEVICE: usize = 6;
 pub const MAX_PD_PER_DEVICE: usize = 6;
-pub const MAX_SGE: usize = 1;
 pub const PAGE_ALIGN_BYTES: usize = 16 * 1024;
 /// Path MTU (`IBV_MTU_4096`). A UC `SEND` only completes into a receive whose
 /// SGE spans the same number of MTU packets (`len > sge_len - UC_MTU_BYTES`);
@@ -217,24 +216,6 @@ pub trait VerbsEndpoint: Send + Sync {
     fn post_recv(&self, wr_id: u64, offset: usize, len: usize) -> CommResult<()>;
     /// Posts a signaled UC `IBV_WR_SEND` of `len` bytes from the send MR at `offset`.
     fn post_send(&self, wr_id: u64, offset: usize, len: usize) -> CommResult<()>;
-    /// One-sided `RDMA_WRITE(_WITH_IMM)`: macOS TB5 RDMA completes a write
-    /// locally but never lands it (and never completes `WITH_IMM`), so no
-    /// driver implements it; kept so tests pin that hardware behaviour.
-    fn post_rdma_write_with_imm(
-        &self,
-        _wr_id: u64,
-        _local_offset: usize,
-        _len: usize,
-        _remote_addr: u64,
-        _remote_rkey: u32,
-        _imm_data: u32,
-    ) -> CommResult<()> {
-        Err(CommError::Unsupported(
-            "macOS TB5 RDMA delivers only two-sided SEND/RECV; one-sided RDMA_WRITE / \
-             RDMA_WRITE_WITH_IMM never land"
-                .into(),
-        ))
-    }
     fn poll_cq(&self, out: &mut Vec<WcEntry>) -> CommResult<usize>;
     fn write_send_buf(&self, offset: usize, src: &[u8]) -> CommResult<()>;
     fn read_recv_buf(&self, offset: usize, dst: &mut [u8]) -> CommResult<()>;
@@ -345,11 +326,6 @@ impl DeviceBudgetRegistry {
             cqs,
             pds,
         })
-    }
-
-    #[must_use]
-    pub fn qp_in_use(&self, device: &str) -> usize {
-        self.counts.lock().unwrap().get(device).map_or(0, |e| e.0)
     }
 }
 
@@ -1775,19 +1751,6 @@ pub mod mock {
         pub fn corrupt_next_send(&self, src_qpn: u32) {
             if let Some(qp) = self.qp(src_qpn) {
                 qp.lock().unwrap().corrupt_next_send = true;
-            }
-        }
-
-        /// Injects a fatal non-zero `ibv_wc_status` into `qpn`'s CQ (simulating peer death).
-        pub fn inject_cq_error(&self, qpn: u32, status: i32) {
-            if let Some(qp) = self.qp(qpn) {
-                qp.lock().unwrap().cq.push_back(WcEntry {
-                    wr_id: 0xDEAD,
-                    status,
-                    opcode: WcOpcode::Send,
-                    byte_len: 0,
-                    imm_data: 0,
-                });
             }
         }
     }

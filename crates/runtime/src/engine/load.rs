@@ -94,13 +94,6 @@ fn composed(
     Ok(deploy)
 }
 
-/// How the deployment `name` is served, where this build serves one so
-/// named: what a config picks by.
-#[must_use]
-pub fn deploy_of(name: &str) -> Option<poem::star::Deploy> {
-    deployment(name).ok().map(|deployment| deployment.deploy)
-}
-
 /// The checkpoint at `checkpoint`, of a release directory the files `files`
 /// a program's import names alone, where it names them.
 pub fn open_source(checkpoint: &Path, files: Option<&[Vec<String>]>) -> Result<ztensor::Source> {
