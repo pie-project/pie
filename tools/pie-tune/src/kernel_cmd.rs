@@ -1,6 +1,6 @@
 //! `pie-tune kernel`: inspect built-in static kernel catalogs, export hot `CoverTask`
-//! specs, build offline recipes, verify drop-in packs in an isolated worker
-//! process, and tune `kernels.lock` with 5% hysteresis (`N6.0` / `N6.1d`).
+//! specs, build offline recipes, and verify drop-in packs in an isolated worker
+//! process.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,10 +10,6 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 
 use crate::ui::{Answer, Mark, Palette};
-
-/// Minimum relative latency improvement required by `pie-tune kernel tune` before a
-/// candidate pack replaces the baseline (`>= 5%` hysteresis).
-pub const HYSTERESIS_MIN_GAIN: f32 = 0.05;
 
 #[derive(Debug, Clone, Default)]
 pub struct KernelGlobals {
@@ -42,9 +38,6 @@ pub enum KernelCmd {
     /// Internal out-of-process worker invoked by `pie-tune kernel test` for crash isolation.
     #[command(hide = true, name = "verify-internal")]
     VerifyInternal(TestArgs),
-
-    /// Select fastest verified packs with >= 5% hysteresis and emit `kernels.lock`.
-    Tune(TuneArgs),
 }
 
 #[derive(Args, Debug)]
@@ -91,19 +84,6 @@ pub struct TestArgs {
     pub target: String,
 }
 
-#[derive(Args, Debug)]
-pub struct TuneArgs {
-    /// Drop-in kernel pack folder to benchmark/compare against built-ins.
-    #[arg(long)]
-    pub dir: Option<PathBuf>,
-    /// Backend target (`cuda`, `rocm`, `metal`, `gpu`, `xla`).
-    #[arg(short = 't', long, default_value = "cuda")]
-    pub target: String,
-    /// Output lockfile path (`kernels.lock`).
-    #[arg(short = 'o', long, default_value = "kernels.lock")]
-    pub out: PathBuf,
-}
-
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct CoverTask {
     pub task_id: String,
@@ -113,24 +93,6 @@ pub struct CoverTask {
     pub occurrences: usize,
     pub ops: Vec<String>,
     pub buckets: Vec<u32>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
-pub struct LockEntry {
-    pub symbol: String,
-    pub form: String,
-    pub target: String,
-    pub impl_blake3: String,
-    pub baseline_cost_us: f32,
-    pub selected_cost_us: f32,
-    pub gain_pct: f32,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
-pub struct KernelsLock {
-    pub target: String,
-    pub hysteresis_min_gain: f32,
-    pub entries: Vec<LockEntry>,
 }
 
 #[derive(serde::Serialize)]
@@ -304,18 +266,6 @@ pub fn run(cmd: KernelCmd, globals: &KernelGlobals) -> Result<Answer> {
                     "validated {verified} kernel spec(s) in {} (target={})",
                     args.dir.display(),
                     args.target
-                ),
-            }))
-        }
-        KernelCmd::Tune(args) => {
-            let lock = tune_and_write_lock(args.dir.as_deref(), &args.target, &args.out)?;
-            Ok(Answer::report(SimpleReport {
-                action: "tune".into(),
-                detail: format!(
-                    "wrote {} ({} locked winning spec(s), >= {:.0}% hysteresis)",
-                    args.out.display(),
-                    lock.entries.len(),
-                    lock.hysteresis_min_gain * 100.0
                 ),
             }))
         }
@@ -518,106 +468,5 @@ fn verify_impl_artifacts(symbol: &str, kimpl: &poem_ir::KernelImpl) -> Result<()
                 })?;
             Ok(())
         }
-    }
-}
-
-/// Evaluates candidate specs in `dir` against built-in baseline specs using
-/// `>= 5%` hysteresis (`(base - cand) / base >= 0.05`) and writes `kernels.lock`.
-pub fn tune_and_write_lock(
-    dir: Option<&Path>,
-    target: &str,
-    out_path: &Path,
-) -> Result<KernelsLock> {
-    let baseline = poem_compiler::kernels::builtin_specs(target);
-    let base_by_key: BTreeMap<(String, String), &poem_ir::KernelSpec> = baseline
-        .iter()
-        .map(|s| ((s.symbol.clone(), s.form.clone()), s))
-        .collect();
-
-    let mut patterns = poem_compiler::kernels::builtin_patterns(target).to_vec();
-    let mut specs = baseline.to_vec();
-    if let Some(d) = dir {
-        poem_compiler::kernels::try_overlay_user_dir(d, target, &mut patterns, &mut specs)
-            .map_err(|e| anyhow::anyhow!("overlay failed during tune: {e}"))?;
-    }
-
-    let mut entries = Vec::new();
-    for spec in &specs {
-        let key = (spec.symbol.clone(), spec.form.clone());
-        let (base_cost, gain) = match base_by_key.get(&key) {
-            Some(base) if base.impl_hash == spec.impl_hash => continue,
-            Some(base) if base.cost_us > 0.0 => {
-                let g = (base.cost_us - spec.cost_us) / base.cost_us;
-                if g < HYSTERESIS_MIN_GAIN {
-                    continue;
-                }
-                (base.cost_us, g)
-            }
-            Some(base) => (base.cost_us, 1.0),
-            None => (spec.cost_us, 1.0),
-        };
-        entries.push(LockEntry {
-            symbol: spec.symbol.clone(),
-            form: spec.form.clone(),
-            target: target.to_owned(),
-            impl_blake3: poem_ir::PlanDigest(spec.impl_hash).to_hex(),
-            baseline_cost_us: base_cost,
-            selected_cost_us: spec.cost_us,
-            gain_pct: gain * 100.0,
-        });
-    }
-
-    let lock = KernelsLock {
-        target: target.to_owned(),
-        hysteresis_min_gain: HYSTERESIS_MIN_GAIN,
-        entries,
-    };
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let body = serde_json::to_string_pretty(&lock)?;
-    std::fs::write(out_path, body).with_context(|| format!("write {}", out_path.display()))?;
-    Ok(lock)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kernel_tune_applies_5_percent_hysteresis_and_writes_lockfile() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cuda_dir = tmp.path().join("cuda");
-        std::fs::create_dir_all(&cuda_dir).unwrap();
-        // `fused.rmsnorm` built-in cost_us is 20.0; 19.5 is only 2.5% faster (must be skipped!),
-        // whereas 12.0 is 40% faster (must be locked!).
-        std::fs::write(cuda_dir.join("dummy.ptx"), ".version 8.0\n").unwrap();
-        std::fs::write(
-            cuda_dir.join("optim.poem"),
-            r#"
-optim(
-    symbol = "fused.rmsnorm",
-    target = "cuda",
-    cost_us = 12.0,
-    impl = cuda_launch(binary = file("dummy.ptx"), entry = "k"),
-)
-optim(
-    symbol = "fused.residual_add",
-    target = "cuda",
-    cost_us = 19.5,
-    impl = cuda_launch(binary = file("dummy.ptx"), entry = "k"),
-)
-"#,
-        )
-        .unwrap();
-
-        let lock_path = tmp.path().join("kernels.lock");
-        let lock = tune_and_write_lock(Some(tmp.path()), "cuda", &lock_path).unwrap();
-        assert_eq!(lock.entries.len(), 1);
-        assert_eq!(lock.entries[0].symbol, "fused.rmsnorm");
-        assert!(lock.entries[0].gain_pct >= 5.0);
-        assert!(lock_path.is_file());
     }
 }

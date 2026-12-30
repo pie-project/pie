@@ -4721,7 +4721,6 @@ dependencies = [
  "runtime",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tune",
 ]

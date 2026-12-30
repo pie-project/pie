@@ -40,8 +40,5 @@ serde_json = "1.0"
 tokio = { version = "1.53", features = ["full"] }
 tune = { path = "../../crates/tune" }
 
-[dev-dependencies]
-tempfile = "3"
-
 [lints]
 workspace = true
