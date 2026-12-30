@@ -206,5 +206,10 @@ mod tests {
             d.finish();
             assert_eq!(d.tool_calls[0].arguments, arguments);
         }
+        let lfm = crate::formats::lfm::Variant {
+            format: crate::formats::lfm::Format::Lfm3,
+        };
+        let read = lfm.calls(&String::from_utf8_lossy(&LITERAL(6)), &tools);
+        assert_eq!(read, [("f".to_string(), r#"{"a":true}"#.to_string())]);
     }
 }

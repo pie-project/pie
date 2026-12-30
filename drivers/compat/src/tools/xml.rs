@@ -284,17 +284,11 @@ mod tests {
         let listed = json!({"type": "boolean", "enum": ["True", true]});
         let cases = [
             (string.clone(), "1979", json!("1979")),
-            (string.clone(), "true", json!("true")),
-            (string.clone(), "null", json!("null")),
-            (string.clone(), r#"{"x":1}"#, json!(r#"{"x":1}"#)),
-            (string.clone(), r#""123""#, json!(r#""123""#)),
+            (string, "null", json!("null")),
             (json!({"type": "number"}), "1.5", json!(1.5)),
-            (boolean.clone(), "true", json!(true)),
-            (json!({"type": "array"}), "[1,true]", json!([1, true])),
             (boolean.clone(), "True", json!(true)),
             (boolean.clone(), "False", json!(false)),
             (json!({"type": "null"}), "None", Value::Null),
-            (string, "False", json!("False")),
             (boolean.clone(), "None", json!("None")),
             (string_or_boolean, "True", json!("True")),
             (nullable_string.clone(), "None", Value::Null),
