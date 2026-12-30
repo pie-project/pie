@@ -1,19 +1,9 @@
 //! The layout family against host references.
 
+use crate::common::host::data;
 use backend_xla::bench::{Bench, assert_close, round_bf16};
 use backend_xla::lower::stablehlo::gather;
 use dtype::Dtype;
-
-fn data(n: usize, seed: u32) -> Vec<f32> {
-    (0..n)
-        .map(|i| {
-            let h = (i as u32)
-                .wrapping_mul(2_654_435_761)
-                .wrapping_add(seed.wrapping_mul(40503));
-            round_bf16(((h >> 8) % 2000) as f32 / 1000.0 - 1.0)
-        })
-        .collect()
-}
 
 fn rows_of(x: &[f32], width: usize, ids: &[i32]) -> Vec<f32> {
     ids.iter()
@@ -206,9 +196,7 @@ fn row_moves_gather_scatter_and_permute() {
     let gi = b.i32(3, 1, &[6, 0, 3]);
     let g = b.zeros(Dtype::Bf16, 3, width as u32);
     let t = b.bf16(3, width as u32, &tight);
-    let si = b.i32(3, 1, &[4, 99, 1]);
-    let s = b.bf16(7, width as u32, &wide);
-    let li = b.i32(3, 1, &[-1, 2, 5]);
+    let li = b.i32(3, 1, &[-1, 99, 5]);
     let live = b.bf16(7, width as u32, &wide);
     let pi = b.i32(4, 1, &[2, 5, 0, 1]);
     let pk = b.zeros(Dtype::Bf16, 3, width as u32);
@@ -221,14 +209,6 @@ fn row_moves_gather_scatter_and_permute() {
                 let o_tight = g;
                 let v = gather::gather_rows(l.f(), wide_v, index_v, o_tight.landing())?;
                 l.land(o_tight, v)
-            })?;
-            backend_xla::lower::lower(ctx, |l| {
-                let index_v = l.read(si)?;
-                let tight_v = l.read(t)?;
-                let wide_v = l.read(s)?;
-                let o_wide = s;
-                let v = gather::scatter_rows(l.f(), tight_v, index_v, wide_v)?;
-                l.land(o_wide, v)
             })?;
             backend_xla::lower::lower(ctx, |l| {
                 let routes_v = l.read(li)?;
@@ -269,8 +249,7 @@ fn row_moves_gather_scatter_and_permute() {
         }
         out
     };
-    assert_close(&b.read_f32(s), &scattered(&[4, 99, 1]), 0.0, 0.0);
-    assert_close(&b.read_f32(live), &scattered(&[-1, 2, 5]), 0.0, 0.0);
+    assert_close(&b.read_f32(live), &scattered(&[-1, 99, 5]), 0.0, 0.0);
     assert_close(
         &b.read_f32(pk),
         &rows_of(&wide, width, &[2, 5, 0]),

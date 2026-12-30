@@ -4,10 +4,8 @@
 //! a tail whose length reaches no program text. Over a dry device: nothing
 //! runs, every new program is counted.
 
-use std::path::Path;
-
 use crate::common_llm::{Refs, Seq};
-use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
+use backend_xla::{Lane, Seated, Shell};
 use poem::{Platform, Request};
 use poem_compiler::Budget;
 
@@ -36,34 +34,24 @@ fn shell_of(name: &str, steps: Option<&engine::StepRules>, (lanes, tokens): (u32
             ..engine::load::Budgets::default()
         },
     );
-    let contract = checkpoint::contract::ModelContract {
-        alignment: 1,
-        tensors: Vec::new(),
-        factors: Default::default(),
-    };
-    Shell::load_dry(
-        Boot {
-            trace,
-            contract: &contract,
-            checkpoint: Path::new("/dev/null"),
-            budget: Budget {
-                max_lanes: lanes,
-                max_tokens: tokens,
-                buckets: Vec::new(),
-                readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
-                lane_readouts: 0,
-            },
-            patches,
-            page_size: PAGE,
-            context: CONTEXT,
-            slots: SLOTS,
-            kv_budget: Some(kv_budget),
-            allowance: engine::Allowance::WHOLE,
-            device: &DeviceBoot::default(),
-            steps,
+    crate::common::dry(
+        trace,
+        Budget {
+            max_lanes: lanes,
+            max_tokens: tokens,
+            buckets: Vec::new(),
+            readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+            lane_readouts: 0,
         },
         None,
-        false,
+        |boot| {
+            boot.patches = patches;
+            boot.page_size = PAGE;
+            boot.context = CONTEXT;
+            boot.slots = SLOTS;
+            boot.kv_budget = Some(kv_budget);
+            boot.steps = steps;
+        },
     )
     .expect("the dry shell loads")
 }

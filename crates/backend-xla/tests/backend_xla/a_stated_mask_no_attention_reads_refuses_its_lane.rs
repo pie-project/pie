@@ -2,9 +2,7 @@
 //! lane that states one, by name; the lanes beside it fire. Over a dry
 //! device: a fire is staged and lowered, not run.
 
-use std::path::Path;
-
-use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
+use backend_xla::{Lane, Seated, Shell};
 use engine::fire::{Mask, Masking};
 use poem::ops::{attn, elemwise, gather};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, fact, trace_hybrid};
@@ -59,26 +57,13 @@ fn load() -> Shell {
     let paging =
         backend_xla::store::kv::Paging::of(PAGE, ROWS, SLOTS, pages).expect("the paging lays out");
     let kv_budget = backend_xla::store::pool_demand(&trace, paging).expect("the pools size");
-    let contract = checkpoint::contract::ModelContract {
-        alignment: 1,
-        tensors: Vec::new(),
-        factors: Default::default(),
-    };
-    let boot = Boot {
-        trace,
-        contract: &contract,
-        checkpoint: Path::new("/dev/null"),
-        budget: Budget::new(SLOTS, ROWS),
-        patches: None,
-        page_size: PAGE,
-        context: ROWS,
-        slots: SLOTS,
-        kv_budget: Some(kv_budget),
-        allowance: engine::Allowance::WHOLE,
-        device: &DeviceBoot::default(),
-        steps: Some(&engine::StepRules::runtime()),
-    };
-    Shell::load_dry(boot, None, false).unwrap_or_else(|why| panic!("it loads: {why}"))
+    crate::common::dry(trace, Budget::new(SLOTS, ROWS), None, |boot| {
+        boot.context = ROWS;
+        boot.slots = SLOTS;
+        boot.kv_budget = Some(kv_budget);
+        boot.steps = Some(crate::common::rules());
+    })
+    .unwrap_or_else(|why| panic!("it loads: {why}"))
 }
 
 /// The lane a step is refused for, `masked` saying which of its lanes state

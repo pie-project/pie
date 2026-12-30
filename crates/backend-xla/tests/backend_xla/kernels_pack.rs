@@ -1,7 +1,6 @@
 //! The weight storage contract (`backend_xla::lower::stablehlo::pack`): banks landed the way
-//! the engine lands them (`backend_xla::pack`) — codes one per element in a
-//! native narrow type, mxfp4 pre-scaled to e5m2 — read by the dense, routed
-//! and gather kernels.
+//! the engine lands them (`backend_xla::pack`), codes one per element in a
+//! native narrow type, read by the routed kernels.
 //! The device types come from `backend_xla::trace::storage`, as the engine's
 //! tracer makes them.
 
@@ -76,7 +75,6 @@ impl Native {
         ) -> Result<(), backend_xla::lower::stablehlo::Error>,
     ) -> bool {
         let Some(client) = client() else {
-            eprintln!("skipped: the grouped kernels run on a TPU alone, and no plugin opens one");
             return false;
         };
         let tracer = Tracer {
@@ -190,90 +188,37 @@ const E2M1: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 
-/// A host bank of `rows` weight rows of `k`: its f32 weights and the
+/// A host mxfp4 bank of `rows` weight rows of `k`: its f32 weights and the
 /// checkpoint's planes, packed low bits first.
 struct HostBank {
     w: Vec<f32>,
     codes: Vec<u8>,
-    scales: Vec<f32>,
-    biases: Vec<f32>,
     exps: Vec<u8>,
-    dtype: Dtype,
-    group: u32,
-    bits: u32,
-}
-
-fn pack_codes(q: &[u32], bits: u32) -> Vec<u8> {
-    let per = (8 / bits) as usize;
-    q.chunks(per)
-        .map(|c| {
-            c.iter()
-                .enumerate()
-                .fold(0u8, |a, (j, &v)| a | ((v as u8) << (j as u32 * bits)))
-        })
-        .collect()
 }
 
 fn mxfp4(rows: usize, k: usize, seed: u32) -> HostBank {
-    let q: Vec<u32> = (0..rows * k).map(|i| hash(i, seed) % 16).collect();
+    let q: Vec<u8> = (0..rows * k).map(|i| (hash(i, seed) % 16) as u8).collect();
     let exps: Vec<u8> = (0..rows * k / 32)
         .map(|i| 122 + (hash(i, seed + 1) % 5) as u8)
         .collect();
     let w = (0..rows * k)
-        .map(|i| E2M1[q[i] as usize] * 2f32.powi(i32::from(exps[i / 32]) - 127))
+        .map(|i| E2M1[usize::from(q[i])] * 2f32.powi(i32::from(exps[i / 32]) - 127))
         .collect();
-    HostBank {
-        w,
-        codes: pack_codes(&q, 4),
-        scales: Vec::new(),
-        biases: Vec::new(),
-        exps,
-        dtype: Dtype::Mxfp4,
-        group: 32,
-        bits: 4,
-    }
+    let codes = q.chunks(2).map(|c| c[0] | c[1] << 4).collect();
+    HostBank { w, codes, exps }
 }
 
 impl HostBank {
-    /// Lands the bank as the engine does, `lead` rows of `width` codes each
-    /// (a routed bank: one row per expert); `prescale` lands mxfp4 as e5m2.
-    fn land(&self, nat: &mut Native, lead: u32, prescale: bool) -> Bank {
-        let codes_per_row = (self.w.len() / lead as usize) as u32;
-        let factors = codes_per_row / self.group;
-        let codes = if self.dtype == Dtype::Mxfp4 {
-            if prescale {
-                let w = pack::mxfp4_e5m2(&self.codes, &self.exps).expect("exact");
-                nat.add(Dtype::E5m2, lead, codes_per_row, w)
-            } else {
-                nat.add(
-                    Dtype::Mxfp4,
-                    lead,
-                    codes_per_row / 2,
-                    pack::land(Dtype::Mxfp4, &self.codes).unwrap(),
-                )
-            }
-        } else {
-            nat.add(
-                self.dtype,
-                lead,
-                codes_per_row,
-                pack::land(self.dtype, &self.codes).unwrap(),
-            )
-        };
-        let (scales, biases) = if self.dtype == Dtype::Mxfp4 {
-            (nat.add(Dtype::E8m0, lead, factors, self.exps.clone()), None)
-        } else {
-            (
-                nat.bf16(lead, factors, &self.scales),
-                Some(nat.bf16(lead, factors, &self.biases)),
-            )
-        };
+    /// Lands the bank as the engine does, a row for each of `experts`.
+    fn land(&self, nat: &mut Native, experts: u32) -> Bank {
+        let k = (self.w.len() / experts as usize) as u32;
+        let codes = pack::land(Dtype::Mxfp4, &self.codes).unwrap();
         Bank {
-            codes,
-            scales,
-            biases,
-            group: self.group,
-            bits: self.bits,
+            codes: nat.add(Dtype::Mxfp4, experts, k / 2, codes),
+            scales: nat.add(Dtype::E8m0, experts, k / 32, self.exps.clone()),
+            biases: None,
+            group: 32,
+            bits: 4,
         }
     }
 }
@@ -348,30 +293,30 @@ fn mxfp4_codes_run_the_grouped_matmul_kernel() {
                 routes.iter().flat_map(|r| r.to_le_bytes()).collect(),
             );
             let bt = nat.bf16(e as u32, n as u32, &bias);
-            let landed = bank.land(&mut nat, e as u32, false);
+            let landed = bank.land(&mut nat, e as u32);
             let plain = nat.bf16((t * tk) as u32, n as u32, &vec![7.0; t * tk * n]);
             let biased = nat.bf16((t * tk) as u32, n as u32, &vec![7.0; t * tk * n]);
             let ran = nat.run(|ctx| {
-                backend_xla::lower::lower(ctx, |l| {
-                    let x_v = l.read(xt)?;
-                    let routes_v = l.read(rt)?;
-                    let y_v = l.read(plain)?;
-                    let bank_v = l.bank(landed)?;
-                    let tuning = l.tuning();
-                    let v = moe::matmul_select_quant(l.f(), x_v, bank_v, routes_v, y_v, tuning)?;
-                    l.land(plain, v)
-                })?;
-                backend_xla::lower::lower(ctx, |l| {
-                    let x_v = l.read(xt)?;
-                    let routes_v = l.read(rt)?;
-                    let bias_v = l.read(bt)?;
-                    let y_v = l.read(biased)?;
-                    let bank_v = l.bank(landed)?;
-                    let tuning = l.tuning();
-                    let v =
-                        moe::matmul_select_bias(l.f(), x_v, bank_v, bias_v, routes_v, y_v, tuning)?;
-                    l.land(biased, v)
-                })
+                for (bias, y) in [(None, plain), (Some(bt), biased)] {
+                    backend_xla::lower::lower(ctx, |l| {
+                        let (x_v, r_v, y_v) = (l.read(xt)?, l.read(rt)?, l.read(y)?);
+                        let bias_v = l.read_opt(bias)?;
+                        let bank_v = l.bank(landed)?;
+                        let tuning = l.tuning();
+                        let (v, _) = moe::matmul_select_tiled(
+                            l.f(),
+                            x_v,
+                            bank_v,
+                            bias_v,
+                            r_v,
+                            y_v,
+                            tuning,
+                            None,
+                        )?;
+                        l.land(y, v)
+                    })?;
+                }
+                Ok(())
             });
             if !ran {
                 return;

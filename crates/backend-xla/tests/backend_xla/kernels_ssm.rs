@@ -1,29 +1,17 @@
 //! The recurrent (SSM) family against sequential host references.
 
+use crate::common::host::Rng;
 use backend_xla::bench::{Bench, assert_close, round_bf16};
 use backend_xla::handle::{RaggedTensor, RecurrentPool, Tensor};
 use dtype::Dtype;
 
 const DROP: i32 = i32::MAX;
 
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-    fn bf16s(&mut self, n: usize, scale: f32) -> Vec<f32> {
-        (0..n).map(|_| round_bf16(self.next() * scale)).collect()
-    }
-    fn f32s(&mut self, n: usize, lo: f32, hi: f32) -> Vec<f32> {
-        (0..n)
-            .map(|_| lo + (self.next() * 0.5 + 0.5) * (hi - lo))
-            .collect()
-    }
+/// `n` values of `[lo, hi)`.
+fn f32s(rng: &mut Rng, n: usize, lo: f32, hi: f32) -> Vec<f32> {
+    (0..n)
+        .map(|_| lo + (rng.next() * 0.5 + 0.5) * (hi - lo))
+        .collect()
 }
 
 fn silu(z: f32) -> f32 {
@@ -333,7 +321,7 @@ fn the_decode_conv_and_short_conv_shift_their_windows() {
     let mut rng = Rng(7);
     let xs = rng.bf16s(rows as usize * c, 1.0);
     let ws = rng.bf16s(c * k, 0.5);
-    let bank0 = rng.f32s(slots * hist * c, -1.0, 1.0);
+    let bank0 = f32s(&mut rng, slots * hist * c, -1.0, 1.0);
     let slot_of = [3, 0, DROP, 1];
 
     for residual in [false, true] {
@@ -446,7 +434,7 @@ fn a_conv_s_own_taps_add_to_its_weight_s() {
     let hist = k;
     let mut rng = Rng(23);
     let ws = rng.bf16s(c * k, 0.5);
-    let bank0 = rng.f32s(slots * hist * c, -1.0, 1.0);
+    let bank0 = f32s(&mut rng, slots * hist * c, -1.0, 1.0);
     // One lane's rows from its kept rows `past`, each row its own taps.
     let host = |xs: &[f32], own: &[f32], past: &[f32], residual: bool| -> (Vec<f32>, Vec<f32>) {
         let n = xs.len() / c;
@@ -479,7 +467,7 @@ fn a_conv_s_own_taps_add_to_its_weight_s() {
         // A decode: a lane a row.
         let rows = 3usize;
         let xs = rng.bf16s(rows * c, 1.0);
-        let own = rng.f32s(rows * groups * k, -0.5, 0.5);
+        let own = f32s(&mut rng, rows * groups * k, -0.5, 0.5);
         let slot_of = [2, 0, 1];
         let mut b = Bench::new();
         let x = b.bf16(rows as u32, c as u32, &xs);
@@ -512,7 +500,7 @@ fn a_conv_s_own_taps_add_to_its_weight_s() {
         let lens = [5usize, 2];
         let rows: usize = lens.iter().sum();
         let xs = rng.bf16s(rows * c, 1.0);
-        let own = rng.f32s(rows * groups * k, -0.5, 0.5);
+        let own = f32s(&mut rng, rows * groups * k, -0.5, 0.5);
         let lane_slot = [1usize, 2];
         let mut slot_of = Vec::new();
         for (lane, n) in lens.iter().enumerate() {
@@ -733,8 +721,8 @@ fn gdn_inputs(rng: &mut Rng, g: &Gdn, rows: usize) -> (Vec<f32>, Vec<f32>) {
     let qkv = rng.bf16s(rows * g.width(), 1.0);
     let mut gates = Vec::with_capacity(rows * 2 * g.hv);
     for _ in 0..rows {
-        gates.extend(rng.f32s(g.hv, -1.5, -0.01));
-        gates.extend(rng.f32s(g.hv, 0.05, 0.95));
+        gates.extend(f32s(rng, g.hv, -1.5, -0.01));
+        gates.extend(f32s(rng, g.hv, 0.05, 0.95));
     }
     (qkv, gates)
 }
@@ -750,7 +738,7 @@ fn the_gated_delta_step_folds_one_token_per_lane() {
     let (rows, slots) = (4usize, 5usize);
     let mut rng = Rng(21);
     let (qkv, gates) = gdn_inputs(&mut rng, &g, rows);
-    let bank0 = rng.f32s(slots * g.stride(), -0.5, 0.5);
+    let bank0 = f32s(&mut rng, slots * g.stride(), -0.5, 0.5);
     let slot_of = [2i32, DROP, 0, 4];
     let mut b = Bench::new();
     let x = b.bf16(rows as u32, g.width() as u32, &qkv);
@@ -849,11 +837,17 @@ fn a_gated_delta_product_folds_each_of_a_row_s_updates() {
         let committed = lanes[0].1.is_some();
         let qkv = rng.bf16s(rows * width, 1.0);
         let gates: Vec<f32> = (0..rows)
-            .flat_map(|_| [rng.f32s(hv, -0.5, -0.01), rng.f32s(hv * N, 0.05, 0.95)].concat())
+            .flat_map(|_| {
+                [
+                    f32s(&mut rng, hv, -0.5, -0.01),
+                    f32s(&mut rng, hv * N, 0.05, 0.95),
+                ]
+                .concat()
+            })
             .collect();
         let slots = 4usize;
         let slot_of = [2usize, 0, 3];
-        let bank0 = rng.f32s(slots * slot, -0.5, 0.5);
+        let bank0 = f32s(&mut rng, slots * slot, -0.5, 0.5);
         let mut b = Bench::new();
         let x = b.bf16(rows as u32, width as u32, &qkv);
         let g = b.f32(rows as u32, gated as u32, &gates);
@@ -1000,9 +994,9 @@ impl M2 {
                 .map(|_| round_bf16(-3.0 + 2.0 * (rng.next() + 1.0)))
                 .collect(),
             z: rng.bf16s(rows * self.inner(), 2.0),
-            a_log: rng.f32s(self.heads, -1.0, 1.0),
-            dt_bias: rng.f32s(self.heads, -0.5, 0.5),
-            d: rng.f32s(self.heads, 0.5, 1.5),
+            a_log: f32s(rng, self.heads, -1.0, 1.0),
+            dt_bias: f32s(rng, self.heads, -0.5, 0.5),
+            d: f32s(rng, self.heads, 0.5, 1.5),
             norm: (0..self.inner())
                 .map(|_| round_bf16(1.0 + 0.5 * rng.next()))
                 .collect(),
@@ -1072,7 +1066,7 @@ fn the_mamba2_step_folds_one_token_per_lane() {
     let (rows, slots) = (4usize, 5usize);
     let mut rng = Rng(41);
     let i = m.inputs(&mut rng, rows);
-    let bank0 = rng.f32s(slots * m.stride(), -0.5, 0.5);
+    let bank0 = f32s(&mut rng, slots * m.stride(), -0.5, 0.5);
     let slot_of = [2i32, DROP, 0, 4];
     let mut b = Bench::new();
     let x = b.bf16(rows as u32, m.width() as u32, &i.xbc);

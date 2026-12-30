@@ -4,54 +4,7 @@
 //! seats nowhere, so running their nodes one by one read values no slot
 //! holds. Over a dry device: nothing runs, every program is traced.
 
-use std::path::Path;
-
-use backend_xla::{Boot, DeviceBoot, Shell};
-use poem::Platform;
-use poem_compiler::Budget;
-
-const PAGE: u32 = 16;
-const CONTEXT: u32 = 256;
-const SLOTS: u32 = 2;
-
-fn shell(name: &str) -> Shell {
-    let deployment = poem_compiler::catalog::deployment(name).expect("the deployment is listed");
-    let trace = deployment.trace(Platform::Xla);
-    let paging =
-        backend_xla::store::kv::Paging::of(PAGE, CONTEXT, SLOTS, u64::from(SLOTS * CONTEXT / PAGE))
-            .expect("the paging lays out");
-    let kv_budget = backend_xla::store::pool_demand(&trace, paging).expect("the pools size");
-    let contract = checkpoint::contract::ModelContract {
-        alignment: 1,
-        tensors: Vec::new(),
-        factors: Default::default(),
-    };
-    Shell::load_dry(
-        Boot {
-            trace,
-            contract: &contract,
-            checkpoint: Path::new("/dev/null"),
-            budget: Budget {
-                max_lanes: 2,
-                max_tokens: 32,
-                buckets: Vec::new(),
-                readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
-                lane_readouts: 0,
-            },
-            patches: None,
-            page_size: PAGE,
-            context: CONTEXT,
-            slots: SLOTS,
-            kv_budget: Some(kv_budget),
-            allowance: engine::Allowance::WHOLE,
-            device: &DeviceBoot::default(),
-            steps: None,
-        },
-        None,
-        false,
-    )
-    .expect("the dry shell loads")
-}
+use backend_xla::Shell;
 
 /// Whether `shell`'s trace holds a cover offering `symbol` over values
 /// rowed by the fire's readouts: a node of a readout slice.
@@ -78,23 +31,15 @@ fn covers_a_readout(shell: &Shell, symbol: &str) -> bool {
     })
 }
 
-fn lays_its_readouts(name: &str, symbol: &str) {
-    let mut shell = shell(name);
-    assert!(
-        covers_a_readout(&shell, symbol),
-        "{name}: no `{symbol}` cover over the readout rows, which this case is of"
-    );
-    shell
-        .prewarm()
-        .expect("the ladder and its readout programs lay");
-}
-
 #[test]
-fn a_head_s_bias_add_cover_runs_whole_in_the_readout_program() {
-    lays_its_readouts("phi2(layers=2)-bf16-kv-bf16", "fused.add_bias");
-}
-
-#[test]
-fn a_final_softcap_cover_runs_whole_in_the_readout_program() {
-    lays_its_readouts("gemma2(layers=2)-bf16-kv-bf16", "fused.softcap");
+fn a_cover_of_the_readout_runs_whole_in_the_readout_program() {
+    for (name, symbol) in [
+        ("phi2(layers=2)-bf16-kv-bf16", "fused.add_bias"),
+        ("gemma2(layers=2)-bf16-kv-bf16", "fused.softcap"),
+    ] {
+        assert!(
+            covers_a_readout(&crate::common::ladder(name), symbol),
+            "{name}: no `{symbol}` cover over the readout rows, which this case is of"
+        );
+    }
 }

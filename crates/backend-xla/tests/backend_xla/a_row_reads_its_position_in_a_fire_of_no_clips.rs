@@ -4,9 +4,7 @@
 //! clip in its fire, is refused by name. Over a dry device: the fire is
 //! traced, and none is run.
 
-use std::path::Path;
-
-use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
+use backend_xla::{Lane, Seated};
 use poem::ops::{conv, elemwise};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, fact, trace_hybrid};
 use poem_compiler::{Budget, VoxelLadder};
@@ -36,31 +34,16 @@ impl ForwardHybrid for CellsBesideAClip {
 
 #[test]
 fn a_row_reads_its_position_in_a_fire_of_no_clips() {
-    let contract = checkpoint::contract::ModelContract {
-        alignment: 1,
-        tensors: Vec::new(),
-        factors: Default::default(),
-    };
     let trace = trace_hybrid("cells-beside-a-clip", &CellsBesideAClip, Platform::Xla);
     let word = |reading| (trace.facts).word(&Request::new(5, false).switched("reading", reading));
     let (text, clip) = (word("text"), word("clip"));
-    let mut shell = Shell::load_dry(
-        Boot {
-            trace,
-            contract: &contract,
-            checkpoint: Path::new("/dev/null"),
-            budget: Budget::new(4, 16),
-            patches: None,
-            page_size: 16,
-            context: 64,
-            slots: 4,
-            kv_budget: None,
-            allowance: engine::Allowance::WHOLE,
-            device: &DeviceBoot::default(),
-            steps: None,
-        },
+    let mut shell = crate::common::dry(
+        trace,
+        Budget::new(4, 16),
         Some(VoxelLadder::new(64, 4)),
-        false,
+        |boot| {
+            boot.context = 64;
+        },
     )
     .expect("the dry shell loads");
     let mut fire = |word| {

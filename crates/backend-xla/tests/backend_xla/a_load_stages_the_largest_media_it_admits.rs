@@ -2,38 +2,23 @@
 //! Gemma 4 12B admitted pictures of 2,608 patches and had room for 1,793, and
 //! two clips a program admits were refused past the slab. Over a dry device.
 
-use std::path::Path;
-
 use backend_xla::dit::Clips;
-use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
+use backend_xla::{Lane, Seated, Shell};
 use poem::star::Deploy;
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows};
 use poem_ir::{InputAxis, RowCount, Trace};
 
 fn load(trace: Trace, tokens: u32, patches: Option<poem_compiler::PatchLadder>) -> Shell {
-    let contract = checkpoint::contract::ModelContract {
-        alignment: 1,
-        tensors: Vec::new(),
-        factors: Default::default(),
-    };
     let voxels = poem_compiler::VoxelLadder::of(&trace, None, None, 2);
-    Shell::load_dry(
-        Boot {
-            trace,
-            contract: &contract,
-            checkpoint: Path::new("/dev/null"),
-            budget: poem_compiler::Budget::new(64, tokens),
-            patches,
-            page_size: 16,
-            context: 2048,
-            slots: 4,
-            kv_budget: None,
-            allowance: engine::Allowance::WHOLE,
-            device: &DeviceBoot::default(),
-            steps: Some(&engine::StepRules::runtime()),
-        },
+    crate::common::dry(
+        trace,
+        poem_compiler::Budget::new(64, tokens),
         voxels,
-        false,
+        |boot| {
+            boot.patches = patches;
+            boot.context = 2048;
+            boot.steps = Some(crate::common::rules());
+        },
     )
     .unwrap()
 }

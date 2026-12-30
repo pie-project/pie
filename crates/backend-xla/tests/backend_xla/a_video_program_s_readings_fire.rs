@@ -3,39 +3,19 @@
 //! names a record only where its class keeps a state, as the runtime states
 //! it. Over a dry device.
 
-use std::path::Path;
-
 use backend_xla::dit::Clips;
 use backend_xla::serve::InputCell;
-use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
+use backend_xla::{Lane, Seated, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_ir::{InputAxis, Trace};
 
 pub fn load(trace: Trace) -> Shell {
     let voxels = poem_compiler::VoxelLadder::of(&trace, None, None, 8);
-    let contract = checkpoint::contract::ModelContract {
-        alignment: 1,
-        tensors: Vec::new(),
-        factors: Default::default(),
-    };
-    Shell::load_dry(
-        Boot {
-            trace,
-            contract: &contract,
-            checkpoint: Path::new("/dev/null"),
-            budget: poem_compiler::Budget::new(8, 2608),
-            patches: None,
-            page_size: 16,
-            context: 2048,
-            slots: 8,
-            kv_budget: None,
-            allowance: engine::Allowance::WHOLE,
-            device: &DeviceBoot::default(),
-            steps: Some(&engine::StepRules::runtime()),
-        },
-        voxels,
-        false,
-    )
+    crate::common::dry(trace, poem_compiler::Budget::new(8, 2608), voxels, |boot| {
+        boot.context = 2048;
+        boot.slots = 8;
+        boot.steps = Some(crate::common::rules());
+    })
     .unwrap_or_else(|why| panic!("the program loads: {why}"))
 }
 

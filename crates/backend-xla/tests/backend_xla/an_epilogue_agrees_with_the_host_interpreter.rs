@@ -171,7 +171,7 @@ fn device() -> Option<Dev> {
     if std::env::var_os("PIE_XLA_PLUGIN").is_none()
         && std::env::var_os("TPU_LIBRARY_PATH").is_none()
     {
-        eprintln!("no PJRT plugin named: skipping");
+        backend_xla::bench::skipped("none is named");
         return None;
     }
     let lock = backend_xla::bench::lock_device();
@@ -181,7 +181,7 @@ fn device() -> Option<Dev> {
             _lock: lock,
         }),
         Err(e) => {
-            eprintln!("no device ({e}): skipping");
+            backend_xla::bench::skipped(&e.to_string());
             None
         }
     }
