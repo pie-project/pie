@@ -392,8 +392,10 @@ pub struct VmPool {
     budget_chunks: u32,
     base_device_bytes: Option<u64>,
     yield_ratio: f32,
+    #[cfg(not(target_arch = "wasm32"))]
     pressure_source: Option<engine::pressure::Source>,
     last_pressure: f64,
+    #[cfg(not(target_arch = "wasm32"))]
     last_pressure_failed: bool,
     #[cfg(not(target_arch = "wasm32"))]
     last_pressure_at: Option<std::time::Instant>,
@@ -529,8 +531,10 @@ impl VmPool {
             budget_chunks: 0,
             base_device_bytes: None,
             yield_ratio: 0.0,
+            #[cfg(not(target_arch = "wasm32"))]
             pressure_source: None,
             last_pressure: 0.0,
+            #[cfg(not(target_arch = "wasm32"))]
             last_pressure_failed: false,
             #[cfg(not(target_arch = "wasm32"))]
             last_pressure_at: None,

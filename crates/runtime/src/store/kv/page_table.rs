@@ -2396,6 +2396,7 @@ impl KvPageTable {
     }
 
     /// The tokens' hashes of the page at `location`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn token_hashes_at(&self, location: &TriePageLocation) -> Option<&[Option<Hash256>]> {
         match &self.nodes.get(location.node)?.pages {
             Pages::Owned { token_hashes, .. } => {

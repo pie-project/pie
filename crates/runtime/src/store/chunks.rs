@@ -417,6 +417,7 @@ impl<I: PoolId> ShapePool<I> {
     /// The VM-relative logical id of this pool's slot `id`, as the shards'
     /// `VmPool` names it ([`Self::slot_for_vm_id`]'s inverse); `None` where
     /// no VM tracker is attached.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn vm_lid(&self, id: I) -> Option<u32> {
         self.vm.as_ref()?;

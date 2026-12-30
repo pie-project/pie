@@ -758,6 +758,7 @@ impl RsStore {
     /// The shards' logical ids of `set`'s record (its folded slot), its rs
     /// list pages and its window-buffer pages, kind by kind; `None` where no
     /// VM tracker is attached.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn vm_units(&self, set: &RsExport) -> Option<Vec<(::engine::wire::PageKind, Vec<u32>)>> {
         use ::engine::wire::PageKind;
