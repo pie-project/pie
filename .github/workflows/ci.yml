@@ -354,7 +354,12 @@ jobs:
       # The runner image carries the NDK (ANDROID_NDK_HOME) and the SDK.
       - name: cargo clippy (Android)
         run: cargo ndk -t arm64-v8a -P 29 clippy --no-deps -p pie-kotlin-core -- -D warnings
+      # Whole-program optimization of the library takes about all the memory a
+      # runner has, which is then shut down.
       - run: bash packages/kotlin/build-native.sh
+        env:
+          CARGO_PROFILE_DIST_LTO: thin
+          CARGO_PROFILE_DIST_CODEGEN_UNITS: "16"
       - run: ./gradlew test assembleRelease
         working-directory: packages/kotlin
 
