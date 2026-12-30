@@ -1,5 +1,4 @@
-//! Hardware profile measurement and kernel manifest verification/tuning CLI
-//! (`pie-tune`).
+//! Hardware profile measurement and kernel manifest checks (`pie-tune`).
 
 use daemon::ui;
 
@@ -20,7 +19,7 @@ static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(
     name = "pie-tune",
     version,
-    about = "Hardware device profile measurement, and kernel manifest tuning tool",
+    about = "Hardware device profile measurement and kernel manifest checks",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -65,7 +64,7 @@ enum Command {
         cmd: profile_cmd::ProfileCmd,
     },
 
-    /// Inspect, validate, build, verify out-of-process, or tune `.poem` kernel manifests.
+    /// List a target's kernel specs, or check a manifest or a folder of them.
     Kernel {
         #[command(subcommand)]
         cmd: kernel_cmd::KernelCmd,
@@ -117,12 +116,6 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
     let cache_dir = cli
         .cache_dir
         .unwrap_or_else(daemon::paths::default_cache_dir);
-    let globals = kernel_cmd::KernelGlobals {
-        log_level: cli.log_level.clone(),
-        kernels_dir: cli.kernels_dir.clone(),
-        models_dir: cli.models_dir.clone(),
-    };
-
     let answer = match cli.command {
         None => {
             let device = cli.device;
@@ -138,7 +131,7 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
             tokio::task::spawn_blocking(move || profile_cmd::run(cmd, &cache_dir)).await??
         }
         Some(Command::Kernel { cmd }) => {
-            tokio::task::spawn_blocking(move || kernel_cmd::run(cmd, &globals)).await??
+            tokio::task::spawn_blocking(move || kernel_cmd::run(cmd)).await??
         }
     };
 
