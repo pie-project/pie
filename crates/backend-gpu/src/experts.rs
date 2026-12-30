@@ -1041,7 +1041,7 @@ fn admit_streaming(tiers: Tiers) -> Result<()> {
         return Ok(());
     }
     Err(Fault::Residency(format!(
-        "this load keeps {} bytes of token-id tables or routed experts off the device, \
+        "this load keeps {} bytes of hashed tables or routed experts off the device, \
          read from the checkpoint between steps, and a browser host maps no file: serve a \
          smaller checkpoint",
         tiers.host

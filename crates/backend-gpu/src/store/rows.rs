@@ -75,10 +75,14 @@ fn fill_threads() -> usize {
 /// The tables a plain token-id gather alone reads: bf16, two axes, from
 /// the checkpoint, every reader a `Gather::Embed` with no weights, scales or
 /// concat over the table's own rows. A table of one row is none: every gather
-/// reads it whole.
+/// reads it whole. In a browser none is, for it maps no file to read rows of:
+/// the device holds each table whole.
 #[must_use]
 pub fn streamed(trace: &Trace) -> Vec<usize> {
     use poem_ir::residency::{Residency, residency};
+    if cfg!(target_arch = "wasm32") {
+        return Vec::new();
+    }
     let classes = residency(trace);
     let mut out = Vec::new();
     let mut inputs = Vec::new();
