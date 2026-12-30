@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! The host now sends a still as raw patch bytes in block order; the tower
 //! normalizes, lays out and taps the position table on the device. Both
 //! kernels must land what the host's own arithmetic once did: Qwen's
@@ -252,11 +250,10 @@ fn still(h: u32, w: u32) -> Rgb8 {
 
 #[test]
 fn the_tower_reads_pixels_as_the_host_cut_them() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
 

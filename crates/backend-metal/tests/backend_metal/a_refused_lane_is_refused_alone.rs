@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A lane the engine refuses for its own sake (here one routed to an
 //! adapter on a load that corrects nothing: `Fault::Adapterless`) refuses
 //! that lane alone, through the `Engine` contract the runtime drives
@@ -182,11 +180,9 @@ fn loaded(name: &str, trace: &Trace, table: &[f32]) -> (backend_metal::Metal, st
 
 #[test]
 fn a_refused_lane_is_refused_alone() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let table = table();
     let trace = poem::trace_hybrid(NAME, &Rows, Platform::Metal);
     let (mut engine, dir) = loaded(NAME, &trace, &table);
@@ -289,11 +285,9 @@ fn a_refused_lane_is_refused_alone() {
 /// the most is refused alone, before the step runs.
 #[test]
 fn a_readout_the_device_has_no_room_for_refuses_its_lane() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let table = table();
     let trace = poem::trace_hybrid(NAME, &Rows, Platform::Metal);
     let (mut engine, dir) = loaded("readout-room", &trace, &table);

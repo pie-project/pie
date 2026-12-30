@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! Every op behind another class's rows ([`crate::paired`]).
 
 use backend_metal::{DeviceBoot, Metal, Top};
@@ -37,70 +36,56 @@ impl Rig for Suite {
 
 #[test]
 fn every_op_behind_another_classs_rows_answers_as_alone() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     fire_all::<Suite>();
 }
 
 #[test]
 fn a_set_that_reads_no_page_answers_without_one() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     crate::pageless::fire_all::<Suite>();
 }
 
 #[test]
 fn a_set_that_names_no_record_answers_beside_one_that_does() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     crate::pageless::fire_recordless::<Suite>();
 }
 
 #[test]
 fn a_lane_folding_behind_its_rows_answers_as_one_folding_them_all() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     crate::folds::fold_all::<Suite>();
 }
 
 #[test]
 fn a_result_over_what_it_reads_answers_as_one_apart() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     crate::paired::over_all::<Suite>();
 }
 
 #[test]
 fn a_fork_inside_a_page_answers_as_one_that_shares_nothing() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     crate::forks::fork_all::<Suite>();
 }
 
 #[test]
 fn a_lane_answers_the_same_whatever_stands_beside_it() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     crate::paired::beside_all::<Suite>();
 }

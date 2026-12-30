@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! `attn.voxel_window` answers a host reference on either kernel: two clips
 //! of a fire behind another class's rows, no side of the first a whole number
 //! of tiles, and the second narrower than the box; the same bits by strips.
@@ -61,10 +60,10 @@ fn reference([q, k, v]: [&[f32]; 3]) -> Vec<f64> {
 
 #[test]
 fn a_voxel_attends_the_box_around_it() {
-    let _device = crate::device_alone();
-    let Ok(dev) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let dev = Context::bind().expect("the device binds");
     let (handles, pipes) = (Handles::new(), Pipelines::new());
     let upload = |bytes: &[u8]| {
         let mut buffer = Buffer::zeroed(&dev, bytes.len() as u64).unwrap();

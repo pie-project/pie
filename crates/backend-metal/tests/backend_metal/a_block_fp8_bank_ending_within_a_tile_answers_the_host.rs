@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A model whose routed block FP8 banks end part way through a tile, along
 //! their rows and across them, loads as it is stored and answers as the host
 //! does over the values its codes and factors hold.
@@ -38,10 +36,9 @@ const BANKS: [&str; 2] = ["up", "down"];
 
 #[test]
 fn a_block_fp8_bank_ending_within_a_tile_answers_the_host() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let source = Source::files([("m.poem", PROGRAM)]).expect("a source");
     let program = Program::open(&source, "m.poem").unwrap_or_else(|why| panic!("{why:#}"));
     let trace = |stored: Dtype| {

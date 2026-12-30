@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A prompt's scans land the state as of a row inside it in a slot of its
 //! own, bit for bit the state the same scan over just the rows before it
 //! leaves: the staged, simdgroup and plain prompt scans, the committed scans
@@ -261,11 +259,10 @@ fn gated_delta(
 
 #[test]
 fn a_prompt_scan_lands_its_snapshots() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let gpu = Gpu {
         device,
         handles: Handles::new(),

@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! The kernels an f16 model takes (`models/f5_tts.poem`) answer the host's
 //! f64 over f16 planes: a dense product, the convolutions, both rotations and
 //! the two attentions. Their terms run past f16's largest, 65504, so a sum or
@@ -152,11 +150,10 @@ fn attended(q: &[f32], keys: &[f32], values: &[f32], scale: f64) -> Vec<f64> {
 
 #[test]
 fn an_f16_plane_runs_as_the_host_does() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let bench = Bench {
         device,
         handles: Handles::new(),

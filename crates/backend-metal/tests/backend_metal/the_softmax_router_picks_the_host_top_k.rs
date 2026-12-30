@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! Pins the softmax router (`router_topk`, plain and scaled) to a host top-k:
 //! each row's experts ranked by score, the lowest-numbered first among equal
 //! scores, and their weights the softmax over the chosen (or over every
@@ -21,11 +19,10 @@ fn seen(v: f32) -> f32 {
 
 #[test]
 fn the_softmax_router_picks_the_host_top_k() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let pipelines = Pipelines::new();
     let rows = 5u32;
     let mut failures = Vec::new();

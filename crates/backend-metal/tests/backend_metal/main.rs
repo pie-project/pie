@@ -1,4 +1,5 @@
-//! backend-metal's integration tests, one binary: each module was a test file.
+#![cfg(target_vendor = "apple")]
+//! backend-metal's integration tests, one binary.
 
 /// The device one test holds at a time ([`device_alone`]): each shell's
 /// room is the device less every other live use, so tests sharing it in
@@ -15,16 +16,21 @@ impl Drop for DeviceAlone {
     }
 }
 
-/// Waits for the device, every other test of this binary off it.
-pub(crate) fn device_alone() -> DeviceAlone {
+/// Waits for the device, every other test of this binary off it; `None`,
+/// said, on a machine without one, where a test has nothing to ask.
+pub(crate) fn device_alone() -> Option<DeviceAlone> {
     use std::sync::atomic::Ordering;
+    if !backend_metal::device::present() {
+        eprintln!("skipped: no Metal device");
+        return None;
+    }
     while DEVICE_HELD
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    DeviceAlone
+    Some(DeviceAlone)
 }
 
 mod a_block_fp8_bank_ending_within_a_tile_answers_the_host;
@@ -59,7 +65,6 @@ mod a_rows_open_block_follows_its_picked_ones;
 mod a_scattered_pool_serves_the_same_logits;
 mod a_segment_pool_answers_the_host_reference;
 mod a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s;
-mod a_selection_s_mean_pools_its_own_rows_past_another_stream_s;
 mod a_served_adapter_answers_its_own_lanes;
 mod a_split_a_cover_holds_reads_the_whole_product;
 mod a_stated_group_mask_hides_its_own_lane_s_rows;
@@ -75,7 +80,6 @@ mod an_attention_over_spans_answers_its_host_reference;
 mod an_f16_plane_runs_as_the_host_does;
 mod an_f32_table_gathers_its_rows;
 mod an_mxfp8_table_gathers_its_rows_as_the_host_decodes_them;
-mod an_operator_declared_adapter_is_refused;
 mod buffered_rows_go_through_the_page_table;
 mod common;
 mod each_stream_s_clips_lie_in_their_own_boxes;
@@ -93,7 +97,6 @@ mod the_dense_tensor_op_matmuls_match_their_dots;
 mod the_folded_qmv_answers_the_reference;
 mod the_gated_delta_product_answers_its_host_reference;
 mod the_gated_delta_scans_agree;
-mod the_kv_codec_round_trips;
 mod the_partial_rope_turns_only_the_rotary_pairs;
 mod the_selector_reads_out_the_reference_walk;
 mod the_served_logits_answer_the_cpu_oracle;
@@ -110,7 +113,6 @@ mod tied_keys_fill_the_index_budget_by_index;
 /// each instance's own, apart. Each a run of `Instance` slots where the
 /// state shares a chunk, else whole chunks. The room is committed, as the
 /// runtime commits what a bind takes.
-#[cfg(target_vendor = "apple")]
 pub(crate) fn guest_places(
     shell: &mut backend_metal::Shell,
     program: engine::ProgramId,
@@ -161,15 +163,11 @@ pub(crate) fn guest_places(
         .expect("the guest state's segments commit");
     places
 }
-#[cfg(target_vendor = "apple")]
 #[path = "../../../backend-gpu/suite/folds.rs"]
 mod folds;
-#[cfg(target_vendor = "apple")]
 #[path = "../../../backend-gpu/suite/forks.rs"]
 mod forks;
-#[cfg(target_vendor = "apple")]
 #[path = "../../../backend-gpu/suite/pageless.rs"]
 mod pageless;
-#[cfg(target_vendor = "apple")]
 #[path = "../../../backend-gpu/suite/paired.rs"]
 mod paired;

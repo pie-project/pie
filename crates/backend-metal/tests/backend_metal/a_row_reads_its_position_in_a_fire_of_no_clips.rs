@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! A class whose rows read their cells of the token grid (`conv.cells`)
 //! answers each row's position in a fire that carries no clip: a text
 //! connector's rows beside no picture.
@@ -26,11 +25,9 @@ impl ForwardHybrid for Cells {
 
 #[test]
 fn a_row_reads_its_position_in_a_fire_of_no_clips() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("pie-metal-clipless-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");

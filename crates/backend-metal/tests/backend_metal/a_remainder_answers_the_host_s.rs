@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! `elemwise.binary`'s remainder is Python's `%`, exact at whole numbers past
 //! 2^23, where a quotient a hair under a whole one can round up to it.
 
@@ -14,11 +12,10 @@ const MOD: u32 = 4;
 
 #[test]
 fn a_remainder_answers_the_host_s() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let (handles, pipelines) = (Handles::new(), Pipelines::new());
     let mut pairs: Vec<(f32, f32)> = (1..4099).map(|k| ((k * 4093 - 1) as f32, 4093.0)).collect();
     pairs.extend((-9..9).flat_map(|x| [3.0, -3.0, 0.75].map(|m| (x as f32 * 0.5, m))));

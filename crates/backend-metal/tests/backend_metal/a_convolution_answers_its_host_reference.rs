@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! A convolution answers a host reference over every way its taps reach its
 //! voxels: neighbours, strides, dilations, edges padded with zeros, their
 //! edge voxel or the voxels mirrored inside them, frames causal in time, pictures narrower than the kernel, and
@@ -24,10 +23,10 @@ struct Case {
 
 #[test]
 fn a_convolution_answers_its_host_reference() {
-    let _device = crate::device_alone();
-    let Ok(dev) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let dev = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipes = Pipelines::new();
     // The forms of a GPU without tensor ops, and the tensor-op one where this

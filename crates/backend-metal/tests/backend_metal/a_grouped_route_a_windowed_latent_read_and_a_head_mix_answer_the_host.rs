@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! Five kernels held to a host reference: the sigmoid router whose pick is
 //! limited to its best groups of experts, the latent attention that reads a
 //! window or a selection of its rows, the index that makes the selection, and
@@ -67,11 +65,10 @@ impl Bench {
 
 #[test]
 fn a_grouped_route_a_windowed_latent_read_and_a_head_mix_answer_the_host() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let mut bench = Bench {
         device,
         pipelines: Pipelines::new(),

@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A routed affine bank of 4-bit codes in 32-code groups (what a GGUF's Q4_0
 //! is imported to) or 8-bit ones in 64-code groups (its Q6_K) answers each route's dot with its expert's decoded rows: a
 //! route at a time, under an expert bias and without, and sorted at each row
@@ -34,10 +32,10 @@ fn an_8_bit_bank_s_rows_answer_their_dots() {
 fn answer(bits: u32, group: u32) {
     let routed = (bits, group) != (8, 32);
     let code = |at: u64| noise(at) & (0xff >> (8 - bits));
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     // (row tile, experts, tokens); a tile of one is the per-route select.

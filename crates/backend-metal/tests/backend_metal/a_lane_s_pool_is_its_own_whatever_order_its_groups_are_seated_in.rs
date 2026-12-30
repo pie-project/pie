@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A lane's pooled row is its own whatever order the fire's groups are
 //! seated in: a packing lays its lanes group by group, so where two groups'
 //! lanes are seated in turn a packed segment's place is another lane's seat.
@@ -16,11 +14,9 @@ const MASK: u32 = 32;
 
 #[test]
 fn a_lane_s_pool_is_its_own_whatever_order_its_groups_are_seated_in() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let fixture = fixture_of("esm2(size=t12_35m)", Some(2));
     let mut shell = load_with(&fixture, 256);
     let texts: [&[u32]; 4] = [

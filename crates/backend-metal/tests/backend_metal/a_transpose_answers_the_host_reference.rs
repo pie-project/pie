@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! `gather.transpose`: each row's axes permuted, its elements' bits
 //! unchanged, as the host's reference (`backend-cpu`) lands them.
 
@@ -31,11 +29,10 @@ fn source(dims: &[u32], perm: &[u8], i: u32) -> u32 {
 
 #[test]
 fn a_transpose_answers_the_host_reference() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let (handles, pipelines) = (Handles::new(), Pipelines::new());
     for (dims, perm) in CASES {
         let width: u32 = dims.iter().product();

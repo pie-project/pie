@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! `elemwise.rope` on Metal rotates the first `rotary_dim`
 //! entries of a head as pairs `(i, i + rotary_dim/2)` at
 //! `pos * theta^(-2i/rotary_dim)` and leaves the rest alone, the way HF
@@ -127,11 +125,10 @@ fn check(
 
 #[test]
 fn the_partial_rope_turns_only_the_rotary_pairs() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     // a full rotary head turns end to end

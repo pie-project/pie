@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 use crate::common::{bf16_bytes, bf16_round};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
@@ -83,16 +81,15 @@ impl Dev {
 
 #[test]
 fn the_selector_reads_out_the_reference_walk_every_case() {
-    let _device = crate::device_alone();
+    let Some(_device) = crate::device_alone() else {
+        return;
+    };
     topk_answers_the_host_sort_with_ties_low_and_nans_never();
     the_walk_picks_what_the_reference_picks();
 }
 
 fn topk_answers_the_host_sort_with_ties_low_and_nans_never() {
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
-        return;
-    };
+    let device = Context::bind().expect("the device binds");
     let dev = Dev {
         device,
         handles: Handles::new(),
@@ -146,10 +143,7 @@ fn topk_answers_the_host_sort_with_ties_low_and_nans_never() {
 }
 
 fn the_walk_picks_what_the_reference_picks() {
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
-        return;
-    };
+    let device = Context::bind().expect("the device binds");
     let dev = Dev {
         device,
         handles: Handles::new(),

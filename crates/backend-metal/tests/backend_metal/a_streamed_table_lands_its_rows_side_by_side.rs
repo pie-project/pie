@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! `gather.embed` side by side over a bf16 table read through the weight
 //! cache's row table: each id lands its row out of the block its address
 //! names, wherever that block lies, and is counted there; an id past the
@@ -12,11 +10,10 @@ use poem_ir::Dtype;
 
 #[test]
 fn a_streamed_table_lands_its_rows_side_by_side() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let (handles, pipelines) = (Handles::new(), Pipelines::new());
     // Three blocks of two rows, the last a row short, in slots out of order.
     let (vocab, width, block_rows) = (5usize, 4usize, 2usize);
