@@ -90,6 +90,22 @@ pub(crate) fn refuse(op: &'static str, detail: impl Into<String>) -> Error {
     }
 }
 
+/// Refuses `op` where `what` a program states is not as the kernel reads it.
+pub(crate) fn reads<T: PartialEq + std::fmt::Debug>(
+    op: &'static str,
+    what: &str,
+    stated: T,
+    want: T,
+) -> Result<(), Error> {
+    if stated == want {
+        return Ok(());
+    }
+    Err(refuse(
+        op,
+        format!("{what} is {stated:?}, and this kernel reads {want:?}"),
+    ))
+}
+
 pub(crate) fn nonzero(op: &'static str, axis: &'static str, v: u32) -> Result<u32, Error> {
     if v == 0 {
         return Err(refuse(op, format!("`{axis}` is zero")));

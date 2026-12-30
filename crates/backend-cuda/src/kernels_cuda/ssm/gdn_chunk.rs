@@ -1,7 +1,7 @@
 //! Host-only: chunked Gated Delta Net host launcher (`ssm/gdn_chunk.cu`).
 
 use super::*;
-use crate::kernels_cuda::jit::kernel;
+use crate::kernels_cuda::jit::{kernel, reads};
 use crate::kernels_cuda::ssm_walk::{GdnDevice, GdnShape, GdnWalk, SCAN_BV, scan_smem_at};
 
 const GDN_CHUNK: &str = "ssm/gdn_chunk.cu";
@@ -523,7 +523,7 @@ fn gated_delta_chunked_inner(
 
     const SCAN_WARPS: u32 = 4;
 
-    debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
+    reads(OP, "`gates`", gates.dtype, Dtype::F32)?;
     // A short fire (a verify, a fold) scans its rows in order instead.
     let device = GdnDevice {
         wide: qkv.data.dtype == Dtype::F32,

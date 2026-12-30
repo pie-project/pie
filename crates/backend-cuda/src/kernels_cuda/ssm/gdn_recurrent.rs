@@ -2,7 +2,7 @@
 //! (owned on CUDA by `kernels/cuda/ssm/ssm.poem`).
 
 use super::*;
-use crate::kernels_cuda::jit::kernel;
+use crate::kernels_cuda::jit::{kernel, reads};
 
 const GDN_RECURRENT: &str = "ssm/gdn_recurrent.cu";
 
@@ -20,7 +20,7 @@ pub fn gated_delta(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
 
-    debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
+    reads(OP, "`gates`", gates.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     seated(OP, state, "gdn_step", true, false, false)?;
@@ -432,16 +432,10 @@ pub fn gated_delta_carried(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
     let elem = conv1d::element(OP, qkv.dtype)?;
-    debug_assert!(
-        gated.ba.dtype == qkv.dtype && gated.dt_bias.dtype == qkv.dtype,
-        "`{OP}` reads its rows, its gates' rows and their bias in one element"
-    );
-    debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
-    debug_assert_eq!(
-        gated.a_log.dtype,
-        Dtype::F32,
-        "`{OP}` reads an f32 decay bank"
-    );
+    reads(OP, "`ba`", gated.ba.dtype, qkv.dtype)?;
+    reads(OP, "`dt_bias`", gated.dt_bias.dtype, qkv.dtype)?;
+    reads(OP, "`gates`", gates.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", gated.a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     seated(OP, state, "gdn_step_carried", true, false, false)?;
@@ -667,7 +661,7 @@ pub fn gated_delta_fold(
         return Ok(());
     }
     let elem = conv1d::element(OP, dt_bias.dtype)?;
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     if k_dim > 128
         || !k_dim.is_multiple_of(16)
         || !v_dim.is_multiple_of(16)

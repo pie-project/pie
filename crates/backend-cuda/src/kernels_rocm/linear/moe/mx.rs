@@ -20,10 +20,9 @@ pub(super) fn matmul_select_mxfp4(
     let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(codes.dtype, Dtype::U8, "an mxfp4 bank's codes are u8");
     debug_assert_eq!(scales.dtype, Dtype::U8, "an mxfp4 bank's scales are u8");
-    debug_assert!(
-        bias.is_none_or(|bias| bias.dtype == x.dtype),
-        "the expert bias rides the activation's dtype"
-    );
+    if let Some(bias) = bias {
+        reads(op, "the experts' bias", bias.dtype, x.dtype)?;
+    }
     let fan = selected(op, x, routes, y)?;
     if x.width == 0 || !x.width.is_multiple_of(MXFP4_BLOCK) {
         return Err(refuse(

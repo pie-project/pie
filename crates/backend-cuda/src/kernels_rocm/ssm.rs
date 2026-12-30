@@ -56,7 +56,7 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, reads, refuse, stated,
 };
 use crate::kernels_cuda::tensor::{RaggedTensor, RecurrentPool, StateRows, Tensor};
 
@@ -1012,8 +1012,8 @@ pub fn gdn_gates(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gdn_gates";
     let elem = element(OP, ba.dtype)?;
-    debug_assert_eq!(dt_bias.dtype, ba.dtype, "`{OP}` reads one element");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, ba.dtype)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` lands an f32 decay row");
     if ba.width == 0 || !ba.width.is_multiple_of(2) {
         return Err(refuse(
@@ -1095,15 +1095,19 @@ impl Delta {
                 ),
             ));
         }
-        debug_assert_eq!(
+        reads(
+            op,
+            "the `[q | k | v]` row's width",
             u64::from(qkv.width),
             2 * u64::from(k_heads) * u64::from(k_dim) + u64::from(v_heads) * u64::from(v_dim),
-            "the post-convolution qkv's row is the four stated head numbers"
-        );
-        debug_assert!(
-            gates.rows == qkv.rows && gates.width == 2 * v_heads,
-            "the fused `[g_log | beta]` row is two entries per value head"
-        );
+        )?;
+        reads(
+            op,
+            "the `[g_log | beta]` row's width",
+            gates.width,
+            2 * v_heads,
+        )?;
+        debug_assert_eq!(gates.rows, qkv.rows, "one gate row a row");
         debug_assert!(
             y.rows == qkv.rows && u64::from(y.width) == u64::from(v_heads) * u64::from(v_dim),
             "the recurrence lands one value plane per row"
@@ -1400,7 +1404,7 @@ pub fn gated_delta(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
 
-    debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
+    reads(OP, "`gates`", gates.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     seated(
@@ -1470,16 +1474,10 @@ pub fn gated_delta_carried(
     carry: &Carry,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
-    debug_assert!(
-        gated.ba.dtype == qkv.dtype && gated.dt_bias.dtype == qkv.dtype,
-        "`{OP}` reads its rows, its gates' rows and their bias in one element"
-    );
-    debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
-    debug_assert_eq!(
-        gated.a_log.dtype,
-        Dtype::F32,
-        "`{OP}` reads an f32 decay bank"
-    );
+    reads(OP, "`ba`", gated.ba.dtype, qkv.dtype)?;
+    reads(OP, "`dt_bias`", gated.dt_bias.dtype, qkv.dtype)?;
+    reads(OP, "`gates`", gates.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", gated.a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     seated(OP, state, "ssm_gdn_step_carried", true, false, false)?;
@@ -1830,7 +1828,7 @@ pub fn gated_delta_chunked(
     /// State columns a scan block owns.
     const SCAN_BV: u32 = 128;
 
-    debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
+    reads(OP, "`gates`", gates.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv.data, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     let lanes = requests(OP, qkv)?;
@@ -2163,19 +2161,16 @@ impl Kda {
                 format!("the KDA plane will not size: {heads} heads x {head_dim} wide"),
             )
         })?;
-        debug_assert_eq!(
+        reads(
+            op,
+            "the `[q | k | v]` row's width",
             u64::from(mixed.width),
             3 * u64::from(width),
-            "the post-convolution `[q | k | v]` row is three head planes"
-        );
-        debug_assert!(
-            f.rows == mixed.rows && f.width == width,
-            "the forget projection's row is one head plane"
-        );
-        debug_assert!(
-            b.rows == mixed.rows && b.width == heads,
-            "the beta projection's row is one entry per head"
-        );
+        )?;
+        reads(op, "the forget projection's width", f.width, width)?;
+        debug_assert_eq!(f.rows, mixed.rows, "one forget row a row");
+        reads(op, "the beta projection's width", b.width, heads)?;
+        debug_assert_eq!(b.rows, mixed.rows, "one beta row a row");
         debug_assert!(
             y.rows == mixed.rows && y.width == width,
             "the recurrence lands one head plane per row"
@@ -2327,8 +2322,8 @@ pub fn kda(
     const STEP_BLOCK: u32 = 256;
 
     let elem = element(OP, mixed.dtype)?;
-    debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Kda::of(OP, mixed, f, b, y, heads, head_dim)?;
     f32_state(OP, state)?;
@@ -2398,8 +2393,8 @@ pub fn kda_carried(
     const STEP_BLOCK: u32 = 256;
 
     let elem = element(OP, mixed.dtype)?;
-    debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Kda::of(OP, mixed, f, b, y, heads, head_dim)?;
     f32_state(OP, state)?;
@@ -2579,8 +2574,8 @@ pub fn kda_chunked(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.kda_chunked";
 
-    debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Kda::of(OP, mixed.data, f, b, y, heads, head_dim)?;
     let lanes = requests(OP, mixed)?;

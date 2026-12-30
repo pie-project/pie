@@ -2,7 +2,9 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::elemwise::hc::MAX_HC_MULT;
-use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, kernel, nonzero, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, ArgValue, Ctx, Fire, Launch, kernel, nonzero, reads, refuse, stated,
+};
 use crate::kernels_cuda::tensor::Tensor;
 
 const FILE: &str = "elemwise/hc.hip";
@@ -81,10 +83,8 @@ pub fn project(
     mixes: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.hc_project";
-    debug_assert!(
-        normed.dtype == Dtype::F32 && hc_fn.dtype == Dtype::F32 && mixes.dtype == Dtype::F32,
-        "`{OP}` projects an f32 row through an f32 plane into an f32 row"
-    );
+    reads(OP, "the stream row", normed.dtype, Dtype::F32)?;
+    reads(OP, "the dynamic plane", hc_fn.dtype, Dtype::F32)?;
     debug_assert_eq!(
         mixes.rows, normed.rows,
         "the projection lands one mix row per stream row"

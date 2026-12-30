@@ -33,7 +33,7 @@ use crate::kernels_cuda::attn::fa2::abi::{
     Buffers, DecodeRelParams, PrefillRelParams, make_decode_params, make_prefill_params,
 };
 use crate::kernels_cuda::attn::plan::{DecodePlan, PrefillPlan};
-use crate::kernels_cuda::jit::{Ctx, dtype_dispatch, refuse, stated};
+use crate::kernels_cuda::jit::{Ctx, dtype_dispatch, reads, refuse, stated};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 
 const NO_SOFT_CAP: f32 = 0.0;
@@ -194,7 +194,7 @@ fn fa2_decode_with(
     let (mut params, split) =
         make_decode_params(plan, &bufs, window_left, NO_SOFT_CAP, sm_scale, false);
     if let Some(bits) = mask {
-        debug_assert_eq!(bits.dtype, Dtype::U8, "`{op}` reads packed u8 mask bits");
+        reads(op, "the mask", bits.dtype, Dtype::U8)?;
         let (Some(indptr), Some(origin)) = (plan.mask_indptr, plan.mask_origin) else {
             return Err(refuse(
                 op,
@@ -589,7 +589,7 @@ pub fn masked(
     o: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.prefill";
-    debug_assert_eq!(mask.dtype, Dtype::U8, "`{OP}` reads packed u8 mask bits");
+    reads(OP, "the mask", mask.dtype, Dtype::U8)?;
     plan.accepts(OP, head_dim, None, window)?;
     let mask_indptr = mask_offsets(OP, plan)?;
     fa2_prefill(
@@ -622,7 +622,7 @@ pub fn masked_lse(
     lse: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.prefill";
-    debug_assert_eq!(mask.dtype, Dtype::U8, "`{OP}` reads packed u8 mask bits");
+    reads(OP, "the mask", mask.dtype, Dtype::U8)?;
     plan.accepts(OP, head_dim, None, window)?;
     let mask_indptr = mask_offsets(OP, plan)?;
     fa2_prefill(
@@ -815,10 +815,9 @@ pub fn kv_append(
 ) -> Result<(), Error> {
     const OP: &str = "attn.kv_append";
     dtype_dispatch!(OP, k.data.dtype, { Bf16 => () });
-    debug_assert!(
-        v.rows == k.data.rows && v.width == k.data.width && v.dtype == k.data.dtype,
-        "the value plane is appended beside the key plane, one rectangle"
-    );
+    reads(OP, "the values' element", v.dtype, k.data.dtype)?;
+    reads(OP, "the values' width", v.width, k.data.width)?;
+    debug_assert_eq!(v.rows, k.data.rows, "one value row a key row");
     kv_append::write_kv_to_pages(ctx, OP, k.data, v, k.indptr, pool, write_page, write_offset)
 }
 

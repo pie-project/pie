@@ -31,7 +31,7 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::attn::plan::{DecodePlan, PrefillPlan};
-use crate::kernels_cuda::jit::{Ctx, dtype_dispatch, refuse, stated};
+use crate::kernels_cuda::jit::{Ctx, dtype_dispatch, reads, refuse, stated};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 
 fn attention_lands(op: &'static str, q: Tensor, o: &Tensor) {
@@ -461,7 +461,7 @@ pub fn masked(
     o: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.prefill";
-    debug_assert_eq!(mask.dtype, Dtype::U8, "`{OP}` reads packed u8 mask bits");
+    reads(OP, "the mask", mask.dtype, Dtype::U8)?;
     plan.accepts(OP, head_dim, None, window)?;
     let Some(mask_indptr) = plan.mask_indptr else {
         return Err(refuse(
@@ -499,7 +499,7 @@ pub fn masked_lse(
     lse: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.prefill";
-    debug_assert_eq!(mask.dtype, Dtype::U8, "`{OP}` reads packed u8 mask bits");
+    reads(OP, "the mask", mask.dtype, Dtype::U8)?;
     plan.accepts(OP, head_dim, None, window)?;
     let Some(mask_indptr) = plan.mask_indptr else {
         return Err(refuse(
@@ -695,10 +695,9 @@ pub fn kv_append(
 ) -> Result<(), Error> {
     const OP: &str = "attn.kv_append";
     dtype_dispatch!(OP, k.data.dtype, { Bf16 => () });
-    debug_assert!(
-        v.rows == k.data.rows && v.width == k.data.width && v.dtype == k.data.dtype,
-        "the value plane is appended beside the key plane, one rectangle"
-    );
+    reads(OP, "the values' element", v.dtype, k.data.dtype)?;
+    reads(OP, "the values' width", v.width, k.data.width)?;
+    debug_assert_eq!(v.rows, k.data.rows, "one value row a key row");
     kv::write_kv_to_pages(ctx, OP, k.data, v, k.indptr, pool, write_page, write_offset)
 }
 

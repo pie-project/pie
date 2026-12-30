@@ -48,7 +48,7 @@ pub enum Attn {
         plan: ValueId,
         #[input(CACHE)]
         cache: ValueId,
-        #[input]
+        #[input(U8)]
         mask: Option<ValueId>,
         #[input(I32)]
         selection: Option<ValueId>,

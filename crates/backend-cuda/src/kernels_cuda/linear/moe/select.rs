@@ -6,7 +6,7 @@ use super::select_fp4::{matmul_select_mlxu4, matmul_select_mxfp4};
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, reads, refuse, stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 use dtype::Dtype;
@@ -512,7 +512,7 @@ pub(crate) fn select_gemv(
         F16 => ("::pie::f16", 8),
         F32 => ("float", 4),
     });
-    debug_assert_eq!(bank.dtype, x.dtype, "the bank rides the activation's dtype");
+    reads(op, "the bank", bank.dtype, x.dtype)?;
     let fan = selected(op, x, routes, y)?;
     if fan.route_count == 0 {
         return Ok(());

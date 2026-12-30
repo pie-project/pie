@@ -3,7 +3,8 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Kernel, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Kernel, Launch, dtype_dispatch, kernel, nonzero, reads, refuse,
+    stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 

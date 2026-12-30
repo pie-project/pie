@@ -54,10 +54,7 @@ pub(super) fn router_extents(
     experts: u32,
     top_k: u32,
 ) -> Result<(i32, i32), Error> {
-    debug_assert_eq!(
-        logits.width, experts,
-        "the router's row is the expert count the statement states"
-    );
+    reads(op, "the experts the router scores", logits.width, experts)?;
     nonzero(op, "rows", logits.rows)?;
     nonzero(op, "the fan-out this router states", top_k)?;
     router_fan(op, top_k)?;
@@ -117,15 +114,8 @@ pub fn topk_softmax_scaled(
 ) -> Result<(), Error> {
     const OP: &str = "linear.moe_route";
     let t = dtype_dispatch!(OP, logits.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    debug_assert_eq!(
-        scale.dtype, logits.dtype,
-        "the gain is read at the router's own width"
-    );
-    debug_assert_eq!(
-        scale.rows * scale.width,
-        experts,
-        "the gain is indexed by expert, so it holds one entry per expert"
-    );
+    reads(OP, "the gain", scale.dtype, logits.dtype)?;
+    reads(OP, "the gain's entries", scale.rows * scale.width, experts)?;
     ranked_planes(OP, logits, top_k, routes, weights);
     let (e, k) = router_extents(OP, logits, experts, top_k)?;
     ctx.fire(
@@ -255,14 +245,10 @@ pub fn topk_sigmoid_sink(
         ));
     }
     if let Some(bias) = &correction_bias {
-        debug_assert_eq!(
-            bias.dtype,
-            Dtype::F32,
-            "`{OP}` reads an f32 correction bias"
-        );
+        reads(OP, "the correction bias", bias.dtype, Dtype::F32)?;
     }
     if let Some(scale) = &global_scale {
-        debug_assert_eq!(scale.dtype, Dtype::F32, "`{OP}` reads an f32 global scale");
+        reads(OP, "the global scale", scale.dtype, Dtype::F32)?;
     }
     ctx.fire(
         OP,
@@ -300,11 +286,7 @@ pub fn topk_sqrt_softplus(
 ) -> Result<(), Error> {
     const OP: &str = "linear.moe_route";
     let t = dtype_dispatch!(OP, logits.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    debug_assert_eq!(
-        bias.dtype,
-        Dtype::F32,
-        "`{OP}` reads an f32 correction bias"
-    );
+    reads(OP, "the correction bias", bias.dtype, Dtype::F32)?;
     ranked_router(
         ctx,
         OP,

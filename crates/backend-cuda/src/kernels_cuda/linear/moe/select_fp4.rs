@@ -4,7 +4,7 @@
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, reads, refuse, stated,
 };
 use crate::kernels_cuda::linear::affine::OffsetKind;
 use crate::kernels_cuda::linear::dequant::{Planes, planes};
@@ -901,10 +901,9 @@ pub(super) fn matmul_select_mxfp4(
     let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(codes.dtype, Dtype::U8, "an mxfp4 bank's codes are u8");
     debug_assert_eq!(scales.dtype, Dtype::U8, "an mxfp4 bank's scales are u8");
-    debug_assert!(
-        bias.is_none_or(|bias| bias.dtype == x.dtype),
-        "the expert bias rides the activation's dtype"
-    );
+    if let Some(bias) = bias {
+        reads(op, "the experts' bias", bias.dtype, x.dtype)?;
+    }
     let fan = selected(op, x, routes, y)?;
     #[cfg(feature = "cuda")]
     if mxfp4_mma_worth(ctx, x, y, seat, &fan, codes.rows, table) {
