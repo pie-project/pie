@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use eta_ir::artifact::{EmittedKernel, LaunchPackage, RegionAnalysis};
+use eta_ir::artifact::{EmittedKernel, LaunchPackage};
 use eta_ir::registry::GeometryClass;
 
 use crate::channel::ChannelSeed;
@@ -30,7 +30,6 @@ pub struct ProgramRegistration {
     pub program_hash: u64,
     pub emitted_kernels: Vec<EmittedKernel>,
     pub emitter_version: u32,
-    pub region_analysis: Vec<RegionAnalysis>,
     pub launch: LaunchPackage,
     pub reference_ptir: Vec<u8>,
 }

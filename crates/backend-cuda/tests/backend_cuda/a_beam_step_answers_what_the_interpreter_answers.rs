@@ -39,7 +39,6 @@ fn fired_over(
         program_hash: 0xbea0_0000 ^ u64::from(case.rows),
         emitted_kernels: emit_program(backend, &stages, &case.bound),
         emitter_version: backend.emitter_version(),
-        region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
         launch: eta_compiler::codegen::launch::build(&case.bound, &stages),
         ..Default::default()
     };

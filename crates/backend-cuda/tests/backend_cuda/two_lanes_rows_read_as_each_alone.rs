@@ -79,7 +79,6 @@ fn read(context: &Context, rows: [u32; 2], held: &[f32], lanes: u32) -> Vec<Vec<
         program_hash: 0x2a11 + u64::from(rows[0] * 2 + lanes),
         emitted_kernels: emit_program(backend, &stages, &bound),
         emitter_version: backend.emitter_version(),
-        region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
         launch: eta_compiler::codegen::launch::build(&bound, &stages),
         ..Default::default()
     };

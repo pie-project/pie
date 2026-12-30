@@ -5,7 +5,6 @@
 pub mod fused;
 pub mod matmul;
 pub mod order;
-pub mod region_analysis;
 pub mod rows;
 pub mod runtime;
 pub mod sampler;
@@ -19,7 +18,7 @@ pub use matmul::{emit_matmul_region, is_matmul_region};
 pub use order::{emit_order_region, is_order_region};
 pub use runtime::Dialect;
 pub use scan::{emit_scan_region, is_scan_region};
-pub use validate::{second_party_region_supported, validate_generated_region};
+pub use validate::validate_generated_region;
 
 use crate::codegen::error::EmitError;
 use crate::plan::{CompiledStage, Region};

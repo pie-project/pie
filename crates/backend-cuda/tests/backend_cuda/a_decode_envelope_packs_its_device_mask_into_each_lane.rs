@@ -185,7 +185,6 @@ fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> eng
             program_hash: 0xbea0 + u64::from(beams),
             emitted_kernels: emit_program(backend, &stages, &bound),
             emitter_version: backend.emitter_version(),
-            region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
             launch,
             ..Default::default()
         })

@@ -537,7 +537,6 @@ impl Rig {
             program_hash: 0xd17 ^ salt,
             emitted_kernels: emit_program(backend, &stages, &bound),
             emitter_version: backend.emitter_version(),
-            region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
             launch,
             ..Default::default()
         };

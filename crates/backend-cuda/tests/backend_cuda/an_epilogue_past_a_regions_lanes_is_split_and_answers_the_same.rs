@@ -99,9 +99,6 @@ fn an_epilogue_past_a_regions_lanes_is_split_and_answers_the_same() {
                     program_hash: 0x5_1117 + u64::from(lanes),
                     emitted_kernels: emit_program(backend, &stages, &bound),
                     emitter_version: backend.emitter_version(),
-                    region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(
-                        &stages,
-                    ),
                     launch: eta_compiler::codegen::launch::build(&bound, &stages),
                     ..Default::default()
                 },

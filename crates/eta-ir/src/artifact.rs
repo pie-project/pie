@@ -1,5 +1,5 @@
 //! Pure value types representing compiled ETA guest-program artifacts
-//! (`LibraryForms`, `LaunchPackage`, `EmittedKernel`, `RegionAnalysis`).
+//! (`LibraryForms`, `LaunchPackage`, `EmittedKernel`).
 //!
 //! Hosted in the leaf `eta-ir` crate so `crates/engine` carries the full
 //! guest-program wire contract without depending on `crates/eta-compiler`.
@@ -120,27 +120,6 @@ pub struct EmittedKernel {
     pub source: Arc<str>,
     pub error: String,
     pub steps: Vec<u32>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct DirectArgmax {
-    pub node: u32,
-    pub source_value: u32,
-    /// The slot of the output it scans in its lane's table.
-    pub output: u16,
-    pub requires_single_row: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct RegionAnalysis {
-    pub stage_index: u32,
-    pub region_index: u32,
-    pub second_party_supported: bool,
-    pub generated_valid: bool,
-    pub direct_argmax: Vec<DirectArgmax>,
-    pub skipped: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

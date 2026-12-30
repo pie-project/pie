@@ -3,8 +3,7 @@
 
 pub use super::simt::{
     emitted_order, folded_reductions, fused, is_matmul_region, is_order_region, is_scan_region,
-    matmul, order, region_analysis, rows, runtime, sampler, scan, second_party_region_supported,
-    spent_values, validate, validate_generated_region,
+    matmul, order, rows, runtime, sampler, scan, spent_values, validate, validate_generated_region,
 };
 
 use super::simt::{self, Dialect};

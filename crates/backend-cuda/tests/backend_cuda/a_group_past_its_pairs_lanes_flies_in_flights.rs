@@ -69,9 +69,6 @@ fn register(context: &Context, plane: &mut ProgramPlane) -> engine::ProgramId {
                 program_hash: 0xf119,
                 emitted_kernels: emit_program(backend, &stages, &bound),
                 emitter_version: backend.emitter_version(),
-                region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(
-                    &stages,
-                ),
                 launch: eta_compiler::codegen::launch::build(&bound, &stages),
                 ..Default::default()
             },

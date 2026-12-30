@@ -126,7 +126,6 @@ fn register(shell: &mut Shell) -> engine::ProgramId {
             program_hash: 0x9e57,
             emitted_kernels: emit_program(backend, &stages, &bound),
             emitter_version: backend.emitter_version(),
-            region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
             launch,
             ..Default::default()
         })

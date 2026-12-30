@@ -150,7 +150,6 @@ pub(crate) fn bind(
             program_hash: 0xf100_0000 + first_channel,
             emitted_kernels: emit_program(backend, &stages, &bound),
             emitter_version: backend.emitter_version(),
-            region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
             launch,
             ..Default::default()
         })
