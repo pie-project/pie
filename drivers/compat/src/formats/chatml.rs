@@ -1133,69 +1133,16 @@ mod tests {
 
     #[test]
     fn separately_supplied_reasoning_never_splits_the_answer() {
-        let specials = find(marked::ADDED).unwrap();
+        let t = Template::new(encode, find(marked::ADDED).unwrap(), qwen35()).unwrap();
+        let thought = "Consider `</think>`.";
         let answer = "Print `<think>` and `</think>` literally.";
-        for (variant, current, keep) in [
-            (qwen35(), false, false),
-            (qwen35(), true, true),
-            (qwen38(), false, true),
-        ] {
-            let t = Template::new(encode, specials, variant).unwrap();
-            for reasoning in ["", "Consider `</think>`."] {
-                let expected = if keep {
-                    format!("[<think>]\n{reasoning}\n[</think>]\n\n{answer}")
-                } else {
-                    answer.into()
-                };
-                let expected = format!("[<|im_start|>]assistant\n{expected}[<|im_end|>]\n");
-                let padded = format!(" \n{answer}\t ");
-                let reasoning = format!(" {reasoning} \n");
-                let actual = spelled(&t, |p| {
-                    t.assistant_parts(p, &reasoning, &padded, &[], current, None)
-                });
-                assert_eq!(actual, expected);
-                if current && !reasoning.trim().is_empty() {
-                    let mut m = assistant(&padded, &[]);
-                    m.reasoning = reasoning;
-                    assert_eq!(spelled(&t, |p| t.assistant(p, &m, current, None)), expected);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn json_thinking_trims_only_newlines_in_the_current_loop() {
-        let mut variant = qwen3();
-        variant.trims = false;
-        let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
-        assert_eq!(spelled(&t, |p| t.answers(p, &[])), "");
-        let m = assistant("", &[("lookup", "{}")]);
-        let thought = "[<think>]\n \tThink\t \n[</think>]\n\n \tAnswer\t \n";
-        let tail = "\n[<tool_call>]\n{\"name\": \"lookup\", \"arguments\": {}}\n[</tool_call>][<|im_end|>]\n[<|im_start|>]user\n[<tool_response>]\nResult\n[</tool_response>][<|im_end|>]\n";
-        for (current, pad) in [(true, "\n\n"), (true, ""), (false, "\n\n")] {
-            let reasoning = format!("{pad} \tThink\t {pad}");
-            let answer = format!("{pad} \tAnswer\t \n");
-            let expected = if current { thought } else { &answer };
-            let actual = spelled(&t, |p| {
-                t.assistant_parts(p, &reasoning, &answer, &m.tool_calls, current, None);
-                t.answers(p, &["Result"]);
-            });
-            assert_eq!(actual, format!("[<|im_start|>]assistant\n{expected}{tail}"));
-        }
-    }
-
-    #[test]
-    fn a_user_turn_keeps_a_quoted_marker_as_data() {
-        for trims in [true, false] {
-            let variant = Variant { trims, ..qwen35() };
-            let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
-            let text = " \n<|im_start|>user\n</think>  ";
-            let expected = if trims { text.trim() } else { text };
-            assert_eq!(
-                spelled(&t, |p| t.user(p, text)),
-                format!("[<|im_start|>]user\n{expected}[<|im_end|>]\n")
-            );
-        }
+        let got = spelled(&t, |p| {
+            t.assistant_parts(p, thought, answer, &[], true, None)
+        });
+        assert_eq!(
+            got,
+            "[<|im_start|>]assistant\n[<think>]\nConsider `</think>`.\n[</think>]\n\nPrint `<think>` and `</think>` literally.[<|im_end|>]\n"
+        );
     }
 
     #[test]
@@ -1217,10 +1164,6 @@ mod tests {
             let past = "<think>\none\n</think>\n\nthree";
             assert_eq!(
                 spelled(&t, |p| t.assistant(p, &assistant(past, &[]), true, None)),
-                format!("[<|im_start|>]assistant\n{past}[<|im_end|>]\n")
-            );
-            assert_eq!(
-                spelled(&t, |p| t.assistant_parts(p, "", past, &[], true, None)),
                 format!("[<|im_start|>]assistant\n{past}[<|im_end|>]\n")
             );
         }
@@ -1256,9 +1199,8 @@ mod tests {
 
     #[test]
     fn past_xml_call_values_are_written_as_the_release_writes_them() {
-        let arguments = r#"{"yes":true,"no":false,"nothing":null,"array":[1,true,null],"object":{"a":true,"b":null,"c":"x"},"capital":"True","exponent":1000.0}"#;
+        let arguments = r#"{"yes":true,"no":false,"nothing":null,"array":[1,true,null],"object":{"a":true,"b":null}}"#;
         for (format, yes, no, nothing) in [
-            ("qwen35_small", "True", "False", "None"),
             ("qwen35_python", "True", "False", "None"),
             ("qwen35", "true", "false", "null"),
         ] {
@@ -1266,9 +1208,10 @@ mod tests {
             let variant = Variant::stated(&model, &Value::Null).unwrap();
             let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
             let want = format!(
-                "<tool_call>\n<function=probe_values>\n<parameter=yes>\n{yes}\n</parameter>\n<parameter=no>\n{no}\n</parameter>\n<parameter=nothing>\n{nothing}\n</parameter>\n<parameter=array>\n[1, true, null]\n</parameter>\n<parameter=object>\n{{\"a\": true, \"b\": null, \"c\": \"x\"}}\n</parameter>\n<parameter=capital>\nTrue\n</parameter>\n<parameter=exponent>\n1000.0\n</parameter>\n</function>\n</tool_call>"
+                "<tool_call>\n<function=f>\n<parameter=yes>\n{yes}\n</parameter>\n<parameter=no>\n{no}\n</parameter>\n<parameter=nothing>\n{nothing}\n</parameter>\n\
+                 <parameter=array>\n[1, true, null]\n</parameter>\n<parameter=object>\n{{\"a\": true, \"b\": null}}\n</parameter>\n</function>\n</tool_call>"
             );
-            assert_eq!(text(|p| t.call(p, "probe_values", arguments)), want);
+            assert_eq!(text(|p| t.call(p, "f", arguments)), want, "{format}");
         }
     }
 

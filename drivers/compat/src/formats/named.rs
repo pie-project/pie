@@ -634,8 +634,8 @@ mod tests {
             ("3p6_27b", "qwen35"),
             ("3p6_35b_a3b", "qwen35"),
         ] {
-            let spelling = format!("qwen35(size={size})");
-            assert_eq!(meta(&spelling)["format"], format, "{size}");
+            let model = format!("qwen35(size={size})");
+            assert_eq!(meta(&model)["format"], format, "{size}");
         }
     }
 
