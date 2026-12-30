@@ -252,7 +252,8 @@ mod tests {
     #[test]
     fn every_subgroup_kernel_runs_in_a_shape_the_device_is_asked() {
         let mut seen = 0;
-        for (key, _, wgsl) in backend_gpu::kernels_slang::WGSL {
+        for (key, ..) in backend_gpu::kernels_slang::WGSL {
+            let wgsl = backend_gpu::kernels_slang::wgsl(key).expect("a key of the table");
             if !wgsl.contains("subgroupShuffleXor") {
                 continue;
             }
