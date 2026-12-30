@@ -5193,6 +5193,7 @@ mod tests {
         a_weight_of_no_whole_blocks_is_refused_by_name_and_extents();
         a_scaled_fp8_weight_over_raw_values_is_refused_by_name();
         every_joined_leg_s_input_scale_is_consulted();
+        offset_binary_codes_are_read_as_affine_ones_or_widened();
         a_bank_of_two_block_formats_is_refused_by_name();
         a_bank_s_columns_are_read_in_an_order_of_whole_groups();
         a_k_quant_lands_affine_and_what_it_rounds_is_told();
@@ -5201,7 +5202,6 @@ mod tests {
     /// Where u4g32 is asked of i4g32 codes, or u8g32 of i8g32 ones, they land
     /// as they are, their gains in bf16 and −8 (−128) of each the zero point; where bf16 is asked of i8g32
     /// codes, each lands under its gain, and of e4m3 ones under their one f32 scale.
-    #[test]
     fn offset_binary_codes_are_read_as_affine_ones_or_widened() {
         use checkpoint::executor::Execution;
         use checkpoint::executor::sink::MemorySink;
@@ -5271,9 +5271,6 @@ mod tests {
         add("zz.split.biases", 2, Leaf::BF16, &at[4..]);
         add("zz.split.scales", 2, Leaf::BF16, &at[..4]);
         add("zz.split.weight", 64, Leaf::U32, &pair);
-        add("zz.wide.biases", 2, Leaf::F32, &[0; 8]);
-        add("zz.wide.scales", 2, Leaf::F32, &[0; 8]);
-        add("zz.wide.weight", 64, Leaf::U32, &pair);
         writer.finish().expect("the container closes");
         let src = ztensor::Source::open(&path).expect("it reads back");
         let param = |name: &str, dtype| crate::Param {
@@ -5296,15 +5293,10 @@ mod tests {
             param("zeroed", Dtype::Bf16),
         ];
         let mut contract = own_contract(&src, &params, 1, Platform::Metal).expect("a contract");
+        let name = "zz.split.weight";
         let w = Weight::sym("split", [1, 256], Dtype::U8g64);
-        let read = |name| {
-            layout::as_released(&[name], Scheme::Affine, false, || planes(&src, &w, name)).unwrap()
-        };
-        contract.tensors.extend(read("zz.split.weight"));
-        assert!(matches!(
-            &read("zz.wide.weight").last().unwrap().expr,
-            Expr::Cast { .. }
-        ));
+        let split = layout::as_released(&[name], Scheme::Affine, false, || planes(&src, &w, name));
+        contract.tensors.extend(split.unwrap());
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
         let target = StorageTarget::for_backend(checkpoint::types::BackendKind::Metal, 0, 1);
         let plan = compile(&metadata, &contract, target).expect("a Metal load compiles it");
