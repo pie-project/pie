@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use poem_ir::{Def, Guard, Node, Operands, ScalarField, Trace, ValueDecl, ValueId};
+use poem_ir::{Def, Guard, Node, Operands, Trace, ValueDecl, ValueId};
 
 use crate::error::Error;
 
@@ -17,30 +17,13 @@ pub struct RegimeDesugarReport {
     pub merges_created: usize,
 }
 
-/// Returns `true` when `node`'s guard is restricted exclusively to single-token
-/// (`lane.tokens == 1` / `Builtin::SingleToken`) requests.
+/// Whether `node` runs for one-token lanes alone (`Builtin::SingleToken`).
 #[must_use]
 pub fn is_step_arm(trace: &Trace, node: &Node) -> bool {
-    let single_bit = trace
+    trace
         .facts
-        .table
-        .iter()
-        .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken));
-    let scalar_one_bit = trace
-        .facts
-        .scalar_axes
-        .iter()
-        .find(|a| a.field == ScalarField::LaneTokens && a.cutpoints.first().copied() == Some(1))
-        .and_then(|_| {
-            trace.facts.table.iter().position(|f| {
-                *f == poem_ir::Fact::ScalarInterval {
-                    field: ScalarField::LaneTokens,
-                    index: 0,
-                }
-            })
-        });
-    let implies_bit = |b: usize| node.guard.implies(&Guard::Fact(b as u8));
-    single_bit.is_some_and(implies_bit) || scalar_one_bit.is_some_and(implies_bit)
+        .single_token()
+        .is_some_and(|bit| node.guard.implies(&Guard::Fact(bit)))
 }
 
 /// The ops parted: the recurrences, the n-gram ids, the pools' boundaries and

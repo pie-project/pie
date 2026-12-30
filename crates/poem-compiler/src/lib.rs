@@ -372,37 +372,15 @@ pub fn arena_clips(
     Ok(map)
 }
 
-/// Returns the set of decode-only classes (`tokens <= 1`, via either `Builtin::SingleToken`
-/// or `ScalarField::LaneTokens` interval 0 where `cutpoints[0] == 1`).
+/// The classes of one-token lanes alone (`Builtin::SingleToken`).
 #[must_use]
 pub fn decode_classes(trace: &Trace, classes: &poem_ir::ClassTable) -> poem_ir::ClassSet {
     let mut out = poem_ir::ClassSet::default();
-    let single_bit = trace
-        .facts
-        .table
-        .iter()
-        .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken));
-    let scalar_decode_bit = trace
-        .facts
-        .scalar_axes
-        .iter()
-        .find(|a| {
-            a.field == poem_ir::ScalarField::LaneTokens && a.cutpoints.first().copied() == Some(1)
-        })
-        .and_then(|_| {
-            trace.facts.table.iter().position(|f| {
-                *f == poem_ir::Fact::ScalarInterval {
-                    field: poem_ir::ScalarField::LaneTokens,
-                    index: 0,
-                }
-            })
-        });
+    let Some(bit) = trace.facts.single_token() else {
+        return out;
+    };
     for (ci, class) in classes.classes.iter().enumerate() {
-        let is_decode = class.words.iter().all(|&w| {
-            single_bit.is_some_and(|b| (w & (1u64 << b)) != 0)
-                || scalar_decode_bit.is_some_and(|b| (w & (1u64 << b)) != 0)
-        });
-        if is_decode {
+        if class.words.iter().all(|&word| word & (1u64 << bit) != 0) {
             out.insert(ci);
         }
     }

@@ -41,10 +41,7 @@ pub use decode::{
     decode_sinusoid, decode_sinusoid_prefix, gdn_gates_of, gdn_gates_of_slices,
 };
 pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute};
-pub use fact::{
-    Builtin, Decode, DefaultFire, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField,
-    SwitchDecl,
-};
+pub use fact::{Builtin, Decode, DefaultFire, Fact, Facts, ScalarAxis, ScalarField, SwitchDecl};
 pub use guard::Guard;
 pub use kernel::{
     BlasGemmPass, BucketArm, ConcreteLaunchPlan, ConfigureModule, ConfigureVariant, ConstantValue,
