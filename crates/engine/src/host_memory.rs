@@ -528,21 +528,137 @@ mod tests {
         assert_eq!(read(Some(OWN), &[]).unwrap().cgroup, None);
     }
 
+    /// What a v2 group's files leave of its limit: each case's files, the room
+    /// under the tightest group of the process's path (`None`: no limit), and
+    /// so what is available of the host's 100 GiB. File cache is room, active
+    /// or inactive, less what is mapped (a load's weights among it), dirty or
+    /// under writeback; a `memory.high` caps as a `memory.max` does.
     #[test]
-    fn a_cgroup_max_below_available_caps_it() {
-        let texts = [
-            ("/cg/user.slice/memory.max", format!("{}\n", 150 * GIB)),
-            ("/cg/user.slice/memory.current", format!("{}\n", 90 * GIB)),
+    fn a_cgroup_v2_caps_the_room_its_files_leave() {
+        const SCOPE: &str = "/cg/user.slice/user-0.slice/session-1.scope";
+        const SLICE: &str = "/cg/user.slice";
+        // (GiB of a file cache's inactive, active, mapped, dirty, writeback)
+        let stat = |[inactive, active, mapped, dirty, writeback]: [u64; 5]| {
+            [
+                ("inactive_file", inactive),
+                ("active_file", active),
+                ("file_mapped", mapped),
+                ("file_dirty", dirty),
+                ("file_writeback", writeback),
+                ("shmem", 3),
+            ]
+            .map(|(key, gib)| format!("{key} {}\n", gib * GIB))
+            .concat()
+        };
+        let limit = |gib: Option<u64>| gib.map_or("max\n".into(), |gib| format!("{}\n", gib * GIB));
+        type Group = (
+            &'static str,
+            Option<u64>,
+            Option<Option<u64>>,
+            u64,
+            Option<[u64; 5]>,
+        );
+        let cases: [(&str, &str, &[Group], Option<u64>); 13] = [
+            ("max", OWN, &[(SLICE, Some(150), None, 90, None)], Some(60)),
+            (
+                "over its cap",
+                OWN,
+                &[(SLICE, Some(10), None, 11, None)],
+                Some(0),
+            ),
+            (
+                "past the host",
+                OWN,
+                &[(SLICE, Some(400), None, 10, None)],
+                Some(390),
+            ),
+            (
+                "high",
+                OWN,
+                &[(SLICE, Some(150), Some(Some(120)), 90, None)],
+                Some(30),
+            ),
+            (
+                "high alone",
+                OWN,
+                &[(SLICE, None, Some(Some(120)), 90, None)],
+                Some(30),
+            ),
+            (
+                "cache",
+                OWN,
+                &[(SLICE, Some(150), None, 115, Some([60, 36, 0, 0, 0]))],
+                Some(131),
+            ),
+            (
+                "cache held",
+                OWN,
+                &[(SLICE, Some(100), None, 92, Some([30, 47, 20, 4, 1]))],
+                Some(60),
+            ),
+            (
+                "all held",
+                OWN,
+                &[(SLICE, Some(100), None, 92, Some([30, 47, 90, 0, 0]))],
+                Some(8),
+            ),
+            (
+                "inner",
+                OWN,
+                &[
+                    (SCOPE, Some(21), None, 1, None),
+                    (SLICE, Some(65), None, 5, None),
+                ],
+                Some(20),
+            ),
+            (
+                "outer",
+                OWN,
+                &[
+                    (SCOPE, Some(61), None, 1, None),
+                    (SLICE, Some(25), None, 5, None),
+                ],
+                Some(20),
+            ),
+            (
+                "no limit",
+                OWN,
+                &[(SCOPE, None, None, 1, None), (SLICE, None, None, 2, None)],
+                None,
+            ),
+            (
+                "inner unlimited",
+                OWN,
+                &[
+                    (SCOPE, None, None, 1, None),
+                    (SLICE, Some(12), None, 2, None),
+                ],
+                Some(10),
+            ),
+            (
+                "root, none above",
+                "0::/\n",
+                &[
+                    ("/cg", Some(8), None, 3, None),
+                    ("", Some(1), None, 0, None),
+                ],
+                Some(5),
+            ),
         ];
-        let got = read(Some(OWN), &texts).unwrap();
-        assert_eq!(got.cgroup, Some(60 * GIB));
-        assert_eq!(got.bytes(), 60 * GIB);
-        // A group over its cap leaves nothing.
-        let over = [
-            ("/cg/user.slice/memory.max", format!("{}", 10 * GIB)),
-            ("/cg/user.slice/memory.current", format!("{}", 11 * GIB)),
-        ];
-        assert_eq!(read(Some(OWN), &over).unwrap().bytes(), 0);
+        for (what, own, groups, room) in cases {
+            let mut texts = Vec::new();
+            for &(dir, max, high, current, cache) in groups {
+                texts.push((format!("{dir}/memory.max"), limit(max)));
+                texts.extend(high.map(|high| (format!("{dir}/memory.high"), limit(high))));
+                texts.push((format!("{dir}/memory.current"), limit(Some(current))));
+                texts.extend(cache.map(|cache| (format!("{dir}/memory.stat"), stat(cache))));
+            }
+            let texts: Vec<(&str, String)> =
+                (texts.iter()).map(|(p, t)| (&**p, t.clone())).collect();
+            let got = read(Some(own), &texts).unwrap();
+            assert_eq!(got.cgroup, room.map(|gib| gib * GIB), "{what}");
+            assert_eq!(got.bytes(), HOST.min(got.cgroup.unwrap_or(HOST)), "{what}");
+        }
     }
 
     /// A container under cgroup v1 (Docker's cgroupfs driver): the memory
@@ -645,150 +761,6 @@ mod tests {
         assert_eq!(v1.oom_kills, Some(3));
         assert_eq!(v1.limit, Some(93_999_996_928));
         assert_eq!(counted_of("", root, |_| None), Counted::default());
-    }
-
-    #[test]
-    fn a_cgroups_memory_high_below_its_max_caps_it() {
-        // where the kernel throttles the group, below where its charges fail
-        let texts = [
-            ("/cg/user.slice/memory.max", format!("{}\n", 150 * GIB)),
-            ("/cg/user.slice/memory.high", format!("{}\n", 120 * GIB)),
-            ("/cg/user.slice/memory.current", format!("{}\n", 90 * GIB)),
-        ];
-        assert_eq!(read(Some(OWN), &texts).unwrap().cgroup, Some(30 * GIB));
-        // a high alone, its max unset
-        let high = [
-            ("/cg/user.slice/memory.max", "max\n".to_string()),
-            ("/cg/user.slice/memory.high", format!("{}\n", 120 * GIB)),
-            ("/cg/user.slice/memory.current", format!("{}\n", 90 * GIB)),
-        ];
-        assert_eq!(read(Some(OWN), &high).unwrap().cgroup, Some(30 * GIB));
-    }
-
-    #[test]
-    fn a_cgroups_page_cache_is_room_active_or_inactive() {
-        // 150 GiB capped, 115 GiB charged of which 96 GiB is file cache,
-        // 60 GiB of it inactive: 131 GiB of room, not 35.
-        let texts = [
-            ("/cg/user.slice/memory.max", format!("{}\n", 150 * GIB)),
-            ("/cg/user.slice/memory.current", format!("{}\n", 115 * GIB)),
-            (
-                "/cg/user.slice/memory.stat",
-                format!(
-                    "anon {}\nfile {}\ninactive_file {}\nactive_file {}\n",
-                    19 * GIB,
-                    96 * GIB,
-                    60 * GIB,
-                    36 * GIB
-                ),
-            ),
-        ];
-        assert_eq!(read(Some(OWN), &texts).unwrap().cgroup, Some(131 * GIB));
-    }
-
-    /// File pages mapped (a load's own weights among them), dirty or under
-    /// writeback are not room; shmem and unevictable pages are on no file
-    /// list, so they take nothing more away.
-    #[test]
-    fn mapped_dirty_and_writeback_pages_are_not_room() {
-        let stat = |mapped: u64, dirty: u64, writeback: u64| {
-            format!(
-                "anon {}\nfile {}\nfile_mapped {}\nfile_dirty {}\nfile_writeback {}\n\
-                 shmem {}\ninactive_file {}\nactive_file {}\nunevictable {}\n",
-                10 * GIB,
-                80 * GIB,
-                mapped,
-                dirty,
-                writeback,
-                3 * GIB,
-                30 * GIB,
-                47 * GIB,
-                2 * GIB,
-            )
-        };
-        let room = |stat: String| {
-            let texts = [
-                ("/cg/user.slice/memory.max", format!("{}\n", 100 * GIB)),
-                ("/cg/user.slice/memory.current", format!("{}\n", 92 * GIB)),
-                ("/cg/user.slice/memory.stat", stat),
-            ];
-            read(Some(OWN), &texts).unwrap().cgroup
-        };
-        // 77 GiB on the file lists, none held: 100 less 15
-        assert_eq!(room(stat(0, 0, 0)), Some(85 * GIB));
-        // 20 GiB of weights mapped, 4 dirty, 1 under writeback
-        assert_eq!(room(stat(20 * GIB, 4 * GIB, GIB)), Some(60 * GIB));
-        // more held than the lists hold leaves the charge whole
-        assert_eq!(room(stat(90 * GIB, 0, 0)), Some(8 * GIB));
-    }
-
-    #[test]
-    fn a_cgroup_leaving_more_than_available_leaves_available() {
-        let texts = [
-            ("/cg/user.slice/memory.max", format!("{}", 400 * GIB)),
-            ("/cg/user.slice/memory.current", format!("{}", 10 * GIB)),
-        ];
-        assert_eq!(read(Some(OWN), &texts).unwrap().bytes(), HOST);
-    }
-
-    #[test]
-    fn the_tightest_ancestor_binds_inner_or_outer() {
-        let scope = "/cg/user.slice/user-0.slice/session-1.scope";
-        let slice = "/cg/user.slice";
-        let nested = |inner: u64, outer: u64| {
-            [
-                (format!("{scope}/memory.max"), format!("{}", inner + GIB)),
-                (format!("{scope}/memory.current"), format!("{GIB}")),
-                (
-                    format!("{slice}/memory.max"),
-                    format!("{}", outer + 5 * GIB),
-                ),
-                (format!("{slice}/memory.current"), format!("{}", 5 * GIB)),
-            ]
-        };
-        fn texts(n: &[(String, String); 4]) -> Vec<(&str, String)> {
-            n.iter().map(|(p, t)| (p.as_str(), t.clone())).collect()
-        }
-        // The inner (own) group is tighter.
-        let inner = nested(20 * GIB, 60 * GIB);
-        assert_eq!(read(Some(OWN), &texts(&inner)).unwrap().bytes(), 20 * GIB);
-        // The outer (slice) group is tighter.
-        let outer = nested(60 * GIB, 20 * GIB);
-        assert_eq!(read(Some(OWN), &texts(&outer)).unwrap().bytes(), 20 * GIB);
-    }
-
-    #[test]
-    fn max_means_no_limit() {
-        let texts = [
-            (
-                "/cg/user.slice/user-0.slice/session-1.scope/memory.max",
-                "max\n".to_string(),
-            ),
-            (
-                "/cg/user.slice/user-0.slice/session-1.scope/memory.current",
-                format!("{GIB}"),
-            ),
-            ("/cg/user.slice/memory.max", "max\n".to_string()),
-            ("/cg/user.slice/memory.current", format!("{}", 2 * GIB)),
-        ];
-        let got = read(Some(OWN), &texts).unwrap();
-        assert_eq!(got.cgroup, None);
-        assert_eq!(got.bytes(), HOST);
-        // An unlimited inner group under a capped outer one: the outer binds.
-        let mut capped = texts.to_vec();
-        capped[2].1 = format!("{}", 12 * GIB);
-        assert_eq!(read(Some(OWN), &capped).unwrap().bytes(), 10 * GIB);
-    }
-
-    #[test]
-    fn the_root_group_is_read_and_the_walk_stops_there() {
-        let texts = [
-            ("/cg/memory.max", format!("{}", 8 * GIB)),
-            ("/cg/memory.current", format!("{}", 3 * GIB)),
-            ("/memory.max", format!("{GIB}")),
-            ("/memory.current", "0".to_string()),
-        ];
-        assert_eq!(read(Some("0::/\n"), &texts).unwrap().bytes(), 5 * GIB);
     }
 
     #[test]
