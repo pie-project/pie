@@ -22,8 +22,6 @@ vulkan = ["server/vulkan"]
 wgpu = ["server/wgpu"]
 xla = ["server/xla"]
 cerebras = ["server/cerebras"]
-profile-fire = ["server/profile-fire"]
-test-slot-fill = ["server/test-slot-fill"]
 fault-injection = ["server/fault-injection"]
 
 [dependencies]

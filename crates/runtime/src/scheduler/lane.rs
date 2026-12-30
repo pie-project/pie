@@ -18,10 +18,9 @@ use anyhow::{Result, anyhow};
 use super::stats::SchedulerStats;
 use crate::store::kv::page_table::PhysicalKvPageId;
 use crate::store::registry::with_kv_lock;
-use crate::store::roles::Pump;
 use crate::store::vm::GuestItem;
 
-use super::worker::{BindRespond, HostKvOp, PoolCopy, PoolOp, QueuedItem};
+use super::worker::{BindRespond, HostKvOp, PageClone, PoolOp, QueuedItem};
 
 /// How a refusal reads where the VM flush found the device short of room
 /// before the frame's first step: its steps came back with it.
@@ -270,9 +269,6 @@ enum LaneRequest {
         step: u32,
         outcome: ::engine::StepOutcome,
     },
-    /// Turns an idle lane so it takes up what its engine measures behind
-    /// serving ([`open_behind`]): nothing else.
-    Behind,
 }
 
 pub(super) enum LaneCommit {
@@ -284,10 +280,6 @@ pub(super) enum LaneCommit {
     },
     BindFinished {
         pipeline_id: Option<ProcessId>,
-        /// The bind found no room for its guest state and registered
-        /// nothing: its process waits for room
-        /// ([`crate::store::roles::bind_when_resident`]), off the frame.
-        waits: bool,
     },
     CloseInstance {
         id: ::engine::InstanceId,
@@ -312,14 +304,9 @@ impl LaneCommit {
     }
 }
 
-/// The instance and channel slots of engine `engine_idx`'s pool, where it
-/// states their shapes (the serving model's stores, model 0).
-/// A step on its way through the engine: the instances it attaches, and
-/// what they name in the roles, read until it lands
-/// ([`crate::store::roles::Roles::reading`]).
-/// A fired step's attachments and what they name in the roles, until its
-/// landing takes them (`None` once landed: steps land in any order).
-type LandingReads = Option<(Vec<::engine::InstanceId>, Vec<crate::store::roles::Owner>)>;
+/// The instances a fired step attaches, until its landing takes them
+/// (`None` once landed: steps land in any order).
+type Landed = Option<Vec<::engine::InstanceId>>;
 
 /// A lane's queues: frames to fire, controls, and the landings of the
 /// steps it fired.
@@ -336,13 +323,13 @@ struct Landing {
     outcome: ::engine::StepOutcome,
 }
 
-/// Takes step `step` of `frame`'s reads at its landing, and the frame's
+/// Takes step `step` of `frame`'s instances at its landing, and the frame's
 /// entry once every step of it has landed, in whatever order they land.
 fn take_landing(
-    landed: &mut HashMap<::engine::FrameId, Vec<LandingReads>>,
+    landed: &mut HashMap<::engine::FrameId, Vec<Landed>>,
     frame: ::engine::FrameId,
     step: usize,
-) -> LandingReads {
+) -> Landed {
     let steps = landed.get_mut(&frame)?;
     let taken = steps.get_mut(step).and_then(Option::take);
     if steps.iter().all(Option::is_none) {
@@ -352,47 +339,27 @@ fn take_landing(
 }
 
 /// Closes instance `id`'s books on the lane once the engine answered its
-/// close (`closed`, the standing guest bytes it states after): its channels
-/// unbound, its role items closed (its slots go back once no step on its
-/// way names them, and a pair, channel or adapter it shares is held by it
-/// no more), and the pool told. A close the engine refused (an instance a
+/// close (`closed`): its channels
+/// unbound and the pool told. A close the engine refused (an instance a
 /// failed fire left unusable) is closed all the same: in the engine's eyes
-/// no fire of it can run again. Kept, a failed process's items would stay
-/// on the device and in its pair for good (pairs of dead processes on the
-/// device and the host, a bind short with most chunks free).
+/// no fire of it can run again.
 pub(crate) fn close_books(
     id: ::engine::InstanceId,
-    closed: anyhow::Result<u64>,
+    closed: anyhow::Result<()>,
     channels: &mut crate::engine::channel::ChannelJoin,
-    roles: Option<&crate::store::roles::RolesHandle>,
     shared: Option<&crate::store::shared::Shared>,
 ) {
-    let standing = match closed {
-        Ok(standing) => Some(standing),
-        Err(err) => {
-            tracing::warn!(
-                instance_id = id.0,
-                ?err,
-                "scheduler close_instance failed; its slots go back all the same"
-            );
-            None
-        }
-    };
+    if let Err(err) = closed {
+        tracing::warn!(
+            instance_id = id.0,
+            ?err,
+            "scheduler close_instance failed; its slots go back all the same"
+        );
+    }
     channels.unbind(id);
-    if let Some(roles) = roles {
-        roles.lock().unwrap().close_instance(id);
-    }
     if let Some(shared) = shared {
-        let mut pool = shared.lock().unwrap();
-        pool.instance_closed(id);
-        if let Some(standing) = standing {
-            pool.standing_stated(standing);
-        }
+        shared.lock().unwrap().instance_closed(id);
     }
-}
-
-fn roles_of(engine_idx: usize) -> Option<crate::store::roles::RolesHandle> {
-    crate::store::registry::try_get(0, engine_idx).and_then(|stores| stores.roles)
 }
 
 /// Notes the frame engine `engine` is handed (the process's `fire`th), for
@@ -428,25 +395,6 @@ fn note_fire(_engine: usize, _fire: u64, _frame: &::engine::fire::FrameSubmissio
 /// engine's shared pool that is not handed out (its chunk not open for the
 /// shape, or the slot free in it) is refused, saying which: a page table
 /// entry the engine would read or write through unassigned memory.
-/// A step of `frame` wider than the rung the engine holds, `held` rows
-/// ([`crate::store::shared::engine_rows`]): its token rows or its lanes
-/// past them. The engine lays a fire's inputs for the rung it was told, so
-/// such a step would run its tables past their regions; it is refused by
-/// name before the engine stages anything.
-fn past_rung(held: u32, frame: &crate::engine::FrameFire) -> Option<String> {
-    frame.steps.iter().enumerate().find_map(|(at, step)| {
-        let rows = step.submission.rows();
-        let lanes = u32::try_from(step.submission.lanes.len()).unwrap_or(u32::MAX);
-        (rows > held || lanes > held).then(|| {
-            format!(
-                "step {at} of a fire takes {rows} token rows over {lanes} lanes, past the \
-                 {held} rows of the activation rung the engine holds: no step wider than the \
-                 rung the engine was told reaches it"
-            )
-        })
-    })
-}
-
 fn unassigned_ref(engine_idx: usize, frame: &crate::engine::FrameFire) -> Option<String> {
     // In a debug build: a stale request (built before its stores let its
     // slots go, fired after) is named at its source, whatever the path.
@@ -466,8 +414,7 @@ pub(crate) fn unassigned_ref_of(
 ) -> Option<String> {
     let shared = stores.shared.clone()?;
     let list = shared.lock().unwrap().list().map(|list| list.id);
-    // Read off the pool's lock: the kv store and the roles take it
-    // themselves. Each lane's set's pages as its table stands now, and the
+    // Read off the pool's lock: the kv store takes it itself. Each lane's set's pages as its table stands now, and the
     // pool slot ref each kv page a lane names holds (a page id is not one).
     let (sets, credits) = with_kv_lock(&stores.kv, "slot-ref-check", |kv| {
         let sets: HashMap<_, _> = frame
@@ -487,38 +434,6 @@ pub(crate) fn unassigned_ref_of(
             .collect();
         (sets, credits)
     });
-    let instance_slots = |id: ::engine::InstanceId| {
-        stores
-            .roles
-            .as_ref()
-            .map(|roles| roles.lock().unwrap().fire_slots_of(id))
-            .unwrap_or_default()
-    };
-    let named: Vec<
-        Vec<
-            Vec<(
-                String,
-                crate::store::slots::ShapeId,
-                crate::store::slots::Slot,
-            )>,
-        >,
-    > = frame
-        .steps
-        .iter()
-        .map(|step| {
-            let mut seen = std::collections::BTreeSet::new();
-            step.instances
-                .iter()
-                .map(|&id| {
-                    if seen.insert(id) {
-                        instance_slots(id)
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .collect()
-        })
-        .collect();
     let rs = stores.rs.lock().unwrap();
     let pool = shared.lock().unwrap();
     frame.steps.iter().enumerate().find_map(|(at, step)| {
@@ -534,7 +449,7 @@ pub(crate) fn unassigned_ref_of(
                 None => "fire unknown".to_string(),
             }
         };
-        let lane_fault = step.submission.lanes.iter().enumerate().find_map(|(lane_at, lane)| {
+        step.submission.lanes.iter().enumerate().find_map(|(lane_at, lane)| {
             let instance = step.instances.get(lane_at);
             let set = step.lane_sets.get(lane_at).copied().flatten();
             let fixed: Vec<(::engine::chunk::ShapeId, Vec<u32>)> = lane
@@ -598,16 +513,6 @@ pub(crate) fn unassigned_ref_of(
                  stores let the slot go",
                 fire_of(lane_at)
             ))
-        });
-        lane_fault.or_else(|| {
-            named.get(at)?.iter().flatten().find_map(|(what, shape, slot)| {
-                (!pool.pool().is_held(*shape, *slot)).then(|| {
-                    format!(
-                        "step {at} binds {what} on slot {slot:?}, which the pool does not hold for \
-                         its shape: an instance's part named past its release"
-                    )
-                })
-            })
         })
     })
 }
@@ -870,9 +775,7 @@ impl Drop for InCall {
 /// A control item's call, said.
 fn control_call(item: &QueuedItem) -> std::borrow::Cow<'static, str> {
     match item {
-        QueuedItem::CopyTracked { plan, .. } => {
-            format!("{} ({})", plan.label(), plan.describe()).into()
-        }
+        QueuedItem::CopyTracked { plan, .. } => plan.describe().into(),
         QueuedItem::Pool { op, .. } => format!("a pool op {}", op.name()).into(),
         QueuedItem::HostKv { .. } => "a read or write of host kv".into(),
         QueuedItem::PrepareProgram { .. } => "a guest program's build".into(),
@@ -881,7 +784,7 @@ fn control_call(item: &QueuedItem) -> std::borrow::Cow<'static, str> {
         QueuedItem::CloseInstance { .. } | QueuedItem::CloseChannels { .. } => {
             "an instance's close".into()
         }
-        QueuedItem::Launch(_) | QueuedItem::FireFacts { .. } => "a control".into(),
+        QueuedItem::Launch(_) => "a control".into(),
     }
 }
 
@@ -912,14 +815,11 @@ fn fail_request(request: LaneRequest, why: &str) {
                 QueuedItem::FinishProgram { response, .. } => {
                     let _ = response.send(Err(anyhow!("{why}")));
                 }
-                QueuedItem::FireFacts { response, .. } => {
-                    let _ = response.send(Err(anyhow!("{why}")));
-                }
                 _ => {}
             }
             let _ = reply.send(commit);
         }
-        LaneRequest::Shutdown { .. } | LaneRequest::Landed { .. } | LaneRequest::Behind => {}
+        LaneRequest::Shutdown { .. } | LaneRequest::Landed { .. } => {}
     }
 }
 
@@ -928,112 +828,8 @@ fn fail_request(request: LaneRequest, why: &str) {
 /// on its queues until something came.
 pub(crate) static LANE_SLEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The requests an engine lane found waiting at once after a slice of what
-/// its engine measures behind serving (`Engine::measure_behind`): each
-/// arrived while the slice ran, and waited at most its length.
-pub(crate) static BEHIND_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Every lane's submissions to its engine, all engines together: a point an
-/// engine times behind serving that sees it move ran beside other work.
+/// Every lane's submissions to its engine, all engines together.
 static SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Whether the runtime is ready: measuring behind serving runs only after
-/// (nothing of it lengthens a boot, or lies beside the host cover's warm
-/// runs).
-static BEHIND_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether a lane said its behind work waits for a live process.
-static BEHIND_SAID_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Every lane turned once ([`LaneRequest::Behind`]) once the runtime is
-/// ready: where the last live process's pipeline parked or closed, so a lane
-/// asleep since takes up its engine's behind work without waiting for a
-/// request. Nothing before ready.
-pub(crate) fn turn_behind() {
-    if !BEHIND_OPEN.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    if let Ok(mut lanes) = LANES.try_lock() {
-        lanes.retain(|lane| lane.send(LaneRequest::Behind).is_ok());
-    }
-}
-
-/// The served steps' recent times, ns (each frame's submit to its first
-/// step's landing, or the submit itself where the engine settles inside
-/// it): the grace behind work waits after the last pipeline closes is the
-/// longest of them ([`behind_grace`]).
-static STEPS_SEEN: std::sync::Mutex<std::collections::VecDeque<u64>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
-
-/// When each frame was submitted, by id, until its first step lands.
-static SUBMITTED_AT: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<u64, crate::rt::Instant>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-/// Whether any engine stated behind work at its lane's last idle turn: no
-/// delayed turn is started without.
-static BEHIND_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The served steps kept for the grace.
-const STEPS_KEPT: usize = 16;
-
-/// A served step of `ns`.
-pub(crate) fn note_step(ns: u64) {
-    let mut seen = STEPS_SEEN.lock().unwrap();
-    if seen.len() == STEPS_KEPT {
-        seen.pop_front();
-    }
-    seen.push_back(ns);
-}
-
-/// How long behind work waits after the last pipeline parks or closes: the
-/// longest recent served step on this runtime (derived from the load's own
-/// steps; none before any step is served).
-#[must_use]
-pub(crate) fn behind_grace() -> std::time::Duration {
-    std::time::Duration::from_nanos(
-        STEPS_SEEN
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(0),
-    )
-}
-
-/// The last pipeline parked or closed: the lanes are turned once the grace
-/// ([`behind_grace`]) has passed with no pipeline opening, never before.
-/// A pipeline opening meanwhile cancels the turn. Nothing where no engine
-/// has behind work left.
-pub(crate) fn turn_behind_after() {
-    if !BEHIND_OPEN.load(std::sync::atomic::Ordering::Acquire)
-        || !BEHIND_PENDING.load(std::sync::atomic::Ordering::Acquire)
-    {
-        return;
-    }
-    let grace = behind_grace();
-    let opened = crate::pipeline::opened();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = crate::rt::thread::Builder::new()
-            .name("pie-behind-grace".into())
-            .spawn(move || {
-                std::thread::sleep(grace);
-                if crate::pipeline::none_active() && crate::pipeline::opened() == opened {
-                    turn_behind();
-                }
-            });
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (grace, opened);
-        turn_behind();
-    }
-}
-
-/// Whether a lane said its behind work waits for ready.
-static BEHIND_SAID_EARLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 std::thread_local! {
     /// Set on an engine lane's own thread as it starts.
@@ -1051,55 +847,18 @@ pub(crate) fn on_engine_lane() -> bool {
     ENGINE_LANE.with(std::cell::Cell::get)
 }
 
-/// Every lane's control queue, to turn it once the runtime is ready
-/// ([`open_behind`]).
-static LANES: std::sync::Mutex<Vec<crate::rt::channel::Sender<LaneRequest>>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// The runtime is ready: the engines' lanes may run what their engines
-/// measure behind serving, where they idle. Each is turned once, so a lane
-/// asleep since before ready takes it up without waiting for a request;
-/// from there an idle lane keeps turning while its engine has a slice to
-/// run, and sleeps once it has none.
-pub(crate) fn open_behind() {
-    BEHIND_OPEN.store(true, std::sync::atomic::Ordering::Release);
-    // A lane that has shut down drops out.
-    let mut lanes = LANES.lock().unwrap();
-    lanes.retain(|lane| lane.send(LaneRequest::Behind).is_ok());
-    tracing::debug!(
-        lanes = lanes.len(),
-        "behind serving: ready; each engine lane turned once to take up its behind work"
-    );
-    drop(lanes);
-    // A pipeline that closed before ready (the load's warm run) turned no
-    // lane, and its grace may still hold the turn above off.
-    turn_behind_after();
-}
-
 /// The times an engine lane found nothing queued and stayed awake: a fire
 /// of its own owed its landing, or fires it settled that its scheduler has
 /// not parked since.
 pub(crate) static LANE_AWAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Forgets the boot's lanes, their calls, counts and behind-serving state,
-/// for [`crate::bootstrap::reset`]: the next boot is not ready until it
-/// says so.
+/// Forgets the boot's lanes, their calls and counts, for
+/// [`crate::bootstrap::reset`].
 pub(crate) fn reset() {
     use std::sync::atomic::Ordering::Relaxed;
     LANE_NOW.lock().unwrap().clear();
-    LANES.lock().unwrap().clear();
-    STEPS_SEEN.lock().unwrap().clear();
-    SUBMITTED_AT.lock().unwrap().clear();
-    for count in [&LANE_SLEEPS, &BEHIND_WAITS, &SUBMITS, &LANE_AWAITS] {
+    for count in [&LANE_SLEEPS, &SUBMITS, &LANE_AWAITS] {
         count.store(0, Relaxed);
-    }
-    for flag in [
-        &BEHIND_OPEN,
-        &BEHIND_SAID_LIVE,
-        &BEHIND_PENDING,
-        &BEHIND_SAID_EARLY,
-    ] {
-        flag.store(false, Relaxed);
     }
 }
 
@@ -1172,7 +931,6 @@ impl Lane {
         let (landed_tx, landed_rx) = crate::rt::channel::unbounded::<LaneRequest>();
         let parks = Arc::new(SchedulerParks::default());
         let lane_parks = Arc::clone(&parks);
-        LANES.lock().unwrap().push(control_tx.clone());
         let thread = crate::rt::thread::Builder::new()
             .name(format!("pie-engine-{engine_idx}"))
             .spawn(move || {
@@ -1262,26 +1020,11 @@ impl Lane {
         queues: &Queues,
         turn: &mut LaneTurn,
         awake: impl Fn() -> bool,
-        mut behind: impl FnMut() -> Option<std::time::Duration>,
+        mut idle: impl FnMut(),
     ) -> std::result::Result<LaneRequest, ()> {
         use crate::rt::channel::TryRecvError;
         use std::sync::atomic::Ordering::Relaxed;
         let mut awaited = false;
-        // The slice of measuring behind serving that just ran: a request
-        // found at once after it arrived while it ran, and waited at most
-        // its length.
-        let mut sliced: Option<std::time::Duration> = None;
-        let waited = |sliced: Option<std::time::Duration>| {
-            if let Some(slice) = sliced {
-                BEHIND_WAITS.fetch_add(1, Relaxed);
-                tracing::info!(
-                    waited_most_ms = slice.as_secs_f64() * 1e3,
-                    waits = BEHIND_WAITS.load(Relaxed),
-                    "a request arrived while the engine measured behind serving: it waited one \
-                     slice at most"
-                );
-            }
-        };
         let Queues {
             launch: launch_rx,
             control: control_rx,
@@ -1291,14 +1034,12 @@ impl Lane {
             // A landing first: a guest waits on what it put, and it takes
             // no turn from either queue.
             if let Ok(request) = landed_rx.try_recv() {
-                waited(sliced);
                 return Ok(request);
             }
             if turn.control_due() {
                 match control_rx.try_recv() {
                     Ok(request) => {
                         turn.took_control();
-                        waited(sliced);
                         return Ok(request);
                     }
                     Err(TryRecvError::Disconnected) => {
@@ -1310,7 +1051,6 @@ impl Lane {
             match launch_rx.try_recv() {
                 Ok(request) => {
                     turn.took_launch();
-                    waited(sliced);
                     return Ok(request);
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -1321,7 +1061,6 @@ impl Lane {
             match control_rx.try_recv() {
                 Ok(request) => {
                     turn.took_control();
-                    waited(sliced);
                     return Ok(request);
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -1339,12 +1078,7 @@ impl Lane {
                 std::hint::spin_loop();
                 continue;
             }
-            // Idle: one slice of what the engine measures behind serving,
-            // then the channels again; asleep once it has none to run.
-            sliced = behind();
-            if sliced.is_some() {
-                continue;
-            }
+            idle();
             LANE_SLEEPS.fetch_add(1, Relaxed);
             let mut select = crate::rt::channel::Select::new();
             select.recv(launch_rx);
@@ -1352,19 +1086,6 @@ impl Lane {
             select.recv(landed_rx);
             select.ready();
         }
-    }
-
-    /// One slice of what the engine measures behind serving, where it has
-    /// any: the slice's length where it fired. Where its next slice fires
-    /// on the pool ([`::engine::Engine::behind_need`]), the slots one point
-    /// takes are taken for it first ([`take_behind`]) and given back after.
-    /// A fault in it ends that measuring, said; serving goes on.
-    fn measure_behind(
-        _engine_idx: usize,
-        _engine: &mut Option<EngineBox>,
-        _arrived: &dyn Fn() -> bool,
-    ) -> Option<std::time::Duration> {
-        None
     }
 
     fn run(
@@ -1378,8 +1099,7 @@ impl Lane {
         let mut channels = ChannelJoin::new();
         // The pool's instance and channel slots, looked up at the first
         // fire (the stores are registered before any process runs).
-        let roles = std::cell::OnceCell::new();
-        let mut landed_instances: HashMap<::engine::FrameId, Vec<LandingReads>> = HashMap::new();
+        let mut landed_instances: HashMap<::engine::FrameId, Vec<Landed>> = HashMap::new();
         let broker = crate::engine::CompletionBroker::new();
         let settlements = crate::engine::completion::FrameSettlements::new();
         let inline_faults: InlineFaults = Arc::default();
@@ -1446,20 +1166,11 @@ impl Lane {
                 None => {
                     let owed = !landed_instances.is_empty();
                     let awake = || owed || settled_at == Some(parks.count());
-                    // An arrival: a request queued on the lane, or a process
-                    // opening a pipeline (a request the scheduler is still
-                    // binding reaches the lane only later).
-                    let arrived = || {
-                        !queues.launch.is_empty()
-                            || !queues.control.is_empty()
-                            || !queues.landed.is_empty()
-                            || !crate::pipeline::none_active()
-                    };
                     // Idle, nothing in flight: the VM mutations queued since
                     // the last fire (a released set's unpins and frees) reach
                     // the engine now, in order, rather than ahead of the
                     // next fire's submit.
-                    let behind = || {
+                    let idle = || {
                         if let Some(engine) = engine.as_mut()
                             && let Err(error) = crate::store::vm::flush_pending_ops(
                                 engine_idx,
@@ -1469,9 +1180,8 @@ impl Lane {
                         {
                             tracing::debug!(%error, "vm flush while idle; the next fire flushes");
                         }
-                        Self::measure_behind(engine_idx, &mut engine, &arrived)
                     };
-                    match Self::next_request(&queues, &mut lane_turn, awake, behind) {
+                    match Self::next_request(&queues, &mut lane_turn, awake, idle) {
                         Ok(request) => request,
                         Err(()) => break,
                     }
@@ -1487,9 +1197,7 @@ impl Lane {
                 LaneRequest::Control { .. } => Some(LaneWork::Control),
                 LaneRequest::Launch { prefill: true, .. } => Some(LaneWork::Prefill),
                 LaneRequest::Launch { .. } => Some(LaneWork::Launch),
-                LaneRequest::Shutdown { .. } | LaneRequest::Landed { .. } | LaneRequest::Behind => {
-                    None
-                }
+                LaneRequest::Shutdown { .. } | LaneRequest::Landed { .. } => None,
             };
             let _lane_charge = LaneCharge {
                 stats: &stats,
@@ -1521,39 +1229,26 @@ impl Lane {
                             });
                         }
                         let mut placement = Vec::new();
-                        let fault = past_rung(
-                            crate::store::shared::engine_rows(engine_idx),
-                            &frame,
-                        )
-                        .or_else(|| {
-                            let stale = unassigned_ref(engine_idx, &frame);
-                            if let Some(why) = &stale {
-                                tracing::error!(engine = engine_idx, %why, "a fire names a slot the pool has not handed out: refused before the engine reads it");
-                            }
-                            stale
-                        });
+                        let stale = unassigned_ref(engine_idx, &frame);
+                        if let Some(why) = &stale {
+                            tracing::error!(engine = engine_idx, %why, "a fire names a slot the pool has not handed out: refused before the engine reads it");
+                        }
                         let result = match engine.as_mut() {
-                            // A fire wider than the rung the engine holds,
-                            // or naming a slot nobody was handed, is refused
-                            // before the engine reads it.
-                            _ if fault.is_some() => Err(fault.unwrap_or_default().into()),
+                            _ if stale.is_some() => Err(stale.unwrap_or_default().into()),
                             Some(engine) => {
-                                crate::probe_fire!(stats.fire.execute.engine_fire_us, {
-                                    Self::fire_frame(
-                                        engine_idx,
-                                        engine,
-                                        &channels,
-                                        roles.get_or_init(|| roles_of(engine_idx)).as_ref(),
-                                        &mut frame,
-                                        &queues,
-                                        &mut stash,
-                                        &broker,
-                                        &settlements,
-                                        &inline_faults,
-                                        &mut landed_instances,
-                                        &mut placement,
-                                    )
-                                })
+                                Self::fire_frame(
+                                    engine_idx,
+                                    engine,
+                                    &channels,
+                                    &mut frame,
+                                    &queues,
+                                    &mut stash,
+                                    &broker,
+                                    &settlements,
+                                    &inline_faults,
+                                    &mut landed_instances,
+                                    &mut placement,
+                                )
                                 .map_err(|message| {
                                     let placement = std::mem::take(&mut placement);
                                     // Refused for placement, the frame's
@@ -1610,7 +1305,6 @@ impl Lane {
                             engine_idx,
                             &mut engine,
                             &mut channels,
-                            &broker,
                             *item,
                             !landed_instances.is_empty(),
                         )
@@ -1625,7 +1319,6 @@ impl Lane {
                 }
                 // Nothing to do but turn: the lane, idle again, runs what
                 // its engine measures behind serving.
-                LaneRequest::Behind => false,
                 LaneRequest::Landed {
                     frame,
                     step,
@@ -1634,7 +1327,6 @@ impl Lane {
                     Self::land(
                         engine.as_mut(),
                         &channels,
-                        roles.get_or_init(|| roles_of(engine_idx)).as_ref(),
                         &mut landed_instances,
                         &settlements,
                         &broker,
@@ -1653,18 +1345,6 @@ impl Lane {
                      behind it rather than leaving them in flight"
                 );
                 settlements.close_all(&broker);
-                // No step of the lane's lands now: what they named is read
-                // no more, and goes back as their closes come.
-                if let Some(roles) = roles.get_or_init(|| roles_of(engine_idx)).as_ref() {
-                    let mut roles = roles.lock().unwrap();
-                    for (_, reads) in landed_instances
-                        .drain()
-                        .flat_map(|(_, steps)| steps)
-                        .flatten()
-                    {
-                        roles.landed(&reads);
-                    }
-                }
                 if let Some(stashed) = stash.take() {
                     fail_request(stashed, "the engine lane is down after a panic");
                 }
@@ -1680,7 +1360,6 @@ impl Lane {
             QueuedItem::Launch(_) => unreachable!(),
             QueuedItem::RegisterChannelsBind { pipeline_id, .. } => LaneCommit::BindFinished {
                 pipeline_id: *pipeline_id,
-                waits: false,
             },
             QueuedItem::CopyTracked { .. } => LaneCommit::AsyncControl {
                 result: Err(why.to_string()),
@@ -1690,8 +1369,7 @@ impl Lane {
             | QueuedItem::HostKv { .. }
             | QueuedItem::Pool { .. }
             | QueuedItem::PrepareProgram { .. }
-            | QueuedItem::FinishProgram { .. }
-            | QueuedItem::FireFacts { .. } => LaneCommit::None,
+            | QueuedItem::FinishProgram { .. } => LaneCommit::None,
         }
     }
 
@@ -1699,7 +1377,7 @@ impl Lane {
         std::mem::forget(engine);
         drop(channels);
         let mut turn = LaneTurn::default();
-        while let Ok(request) = Self::next_request(queues, &mut turn, || false, || None) {
+        while let Ok(request) = Self::next_request(queues, &mut turn, || false, || {}) {
             if let LaneRequest::Shutdown { response } = request {
                 let _ = response.send((None, ChannelJoin::new()));
                 return;
@@ -1716,14 +1394,13 @@ impl Lane {
         engine_idx: usize,
         engine: &mut EngineBox,
         channels: &ChannelJoin,
-        roles: Option<&crate::store::roles::RolesHandle>,
         frame: &mut crate::engine::FrameFire,
         queues: &Queues,
         stash: &mut Option<LaneRequest>,
         broker: &crate::engine::CompletionBroker,
         settlements: &std::sync::Arc<crate::engine::completion::FrameSettlements>,
         inline_faults: &InlineFaults,
-        landed: &mut HashMap<::engine::FrameId, Vec<LandingReads>>,
+        landed: &mut HashMap<::engine::FrameId, Vec<Landed>>,
         placement: &mut Vec<u32>,
     ) -> std::result::Result<SubmissionCompletion, String> {
         use crate::engine::completion;
@@ -1745,9 +1422,7 @@ impl Lane {
         for step in &pending {
             for attachment in &step.attachments {
                 let instance = attachment.instance;
-                if let Err(error) = crate::store::roles::pump(roles, instance, Pump::In, || {
-                    channels.pump_in(engine.as_mut(), instance)
-                }) {
+                if let Err(error) = channels.pump_in(engine.as_mut(), instance) {
                     return Err(format!("channel publish: {error}"));
                 }
             }
@@ -1769,30 +1444,6 @@ impl Lane {
                 steps: pending,
                 cleared: u32::try_from(frame.cleared).unwrap_or(::engine::fire::TOP_RUNG),
             };
-            // What each step's attachments name (their instances, and the
-            // pair, channels and adapter each shares) is read until the step
-            // lands: let go meanwhile (a last close, a park), it waits for
-            // that. A step the engine did not fire is read no more.
-            let mut reads: Vec<Vec<crate::store::roles::Owner>> = submitted
-                .steps
-                .iter()
-                .map(|step| {
-                    roles.map_or_else(Vec::new, |roles| {
-                        roles
-                            .lock()
-                            .unwrap()
-                            .reading(step.attachments.iter().map(|a| a.instance))
-                    })
-                })
-                .collect();
-            let let_go = |reads: &[Vec<crate::store::roles::Owner>]| {
-                if let Some(roles) = roles {
-                    let mut roles = roles.lock().unwrap();
-                    for reads in reads {
-                        roles.landed(reads);
-                    }
-                }
-            };
             tracing::debug!(
                 steps = submitted.steps.len(),
                 "submitting a frame to the engine"
@@ -1803,7 +1454,6 @@ impl Lane {
             if let Err(error) =
                 crate::store::vm::flush_before_fire(engine_idx, engine.as_mut(), &submitted)
             {
-                let_go(&reads);
                 // Refused for room before any step of the frame ran, the
                 // flush put its queue back and the engine read nothing: the
                 // steps go back into `frame`, lanes and all, so their fires
@@ -1821,21 +1471,6 @@ impl Lane {
             let fire = SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
             note_fire(engine_idx, fire, &submitted);
             let submit_result = engine.submit_wave(frame.wave_slot, &submitted);
-            // A served step's time, for the grace behind work waits: the
-            // submit itself where the engine settles inside it, else from
-            // here to its first step's landing.
-            match &submit_result {
-                // A ticket of no step lands nothing.
-                Ok(ticket) if asynchronous && ticket.steps.is_empty() => {}
-                Ok(ticket) if asynchronous => {
-                    SUBMITTED_AT
-                        .lock()
-                        .unwrap()
-                        .insert(ticket.id.0, submit_start);
-                }
-                Ok(_) => note_step(submit_start.elapsed().as_nanos() as u64),
-                Err(_) => {}
-            }
             tracing::debug!(
                 target: "pie::launch",
                 steps = submitted.steps.len(),
@@ -1849,24 +1484,15 @@ impl Lane {
                 }
                 Err(::engine::Error::Lanes(refused)) => (None, refused),
                 Err(error) if error.is_retryable() => {
-                    let_go(&reads);
                     return Err(format!(
                         "frame admission answered a retryable refusal past static \
                          admission, which the frame contract forbids: {error}"
                     ));
                 }
                 Err(error) => {
-                    let_go(&reads);
-                    if matches!(
-                        error,
-                        ::engine::Error::Impossible(_) | ::engine::Error::Placement { .. }
-                    ) {
-                        crate::store::shared::programs::impossible_submission(engine_idx, &error);
-                    }
                     // Refused for where state lies before any step of the
                     // frame ran: the steps go back into `frame`, lanes and
-                    // all, so their fires go again whole once the state
-                    // moves. Past a step that ran, the refusal fails what is
+                    // all, so their fires go again whole, once. Past a step that ran, the refusal fails what is
                     // left like any other: going again would fire the ran
                     // steps twice.
                     if let ::engine::Error::Placement { chunks, .. } = &error
@@ -1890,34 +1516,21 @@ impl Lane {
             // per executed step inside `ShardCore` (and mirrored to proxy `Live`
             // handles for non-local shards) so local Eta-owners never double-count.
             let ran_at = at..at + ran.len();
-            let unfired = reads.split_off(ran.len().min(reads.len()));
-            let_go(&unfired);
-
-            match &ticket {
-                Some(ticket) if asynchronous && !ran.is_empty() => {
-                    landed.insert(
-                        ticket.id,
-                        ran.iter()
-                            .zip(reads)
-                            .map(|(step, reads)| {
-                                Some((step.attachments.iter().map(|a| a.instance).collect(), reads))
-                            })
-                            .collect(),
-                    );
-                }
-                // Settled inside `submit` (or nothing fired): the device is
-                // done with what it named.
-                _ => let_go(&reads),
+            if let Some(ticket) = &ticket
+                && asynchronous
+                && !ran.is_empty()
+            {
+                let instances = |step: &::engine::Step| {
+                    Some(step.attachments.iter().map(|a| a.instance).collect())
+                };
+                landed.insert(ticket.id, ran.iter().map(instances).collect());
             }
             let mut wakes: Vec<Vec<u64>> = vec![Vec::new(); ran.len()];
             for (step, woken) in ran.iter().zip(&mut wakes) {
                 for attachment in &step.attachments {
                     let deferred = asynchronous.then_some(&mut *woken);
                     let instance = attachment.instance;
-                    if let Err(error) =
-                        crate::store::roles::pump(roles, instance, Pump::Out, || {
-                            channels.pump_out_with(engine.as_mut(), instance, deferred)
-                        })
+                    if let Err(error) = channels.pump_out_with(engine.as_mut(), instance, deferred)
                     {
                         return Err(format!("channel take: {error}"));
                     }
@@ -1999,15 +1612,7 @@ impl Lane {
                     if booked.iter().any(|(id, ..)| *id == at_frame) {
                         held.push(landing);
                     } else {
-                        Self::land(
-                            Some(engine),
-                            channels,
-                            roles,
-                            landed,
-                            settlements,
-                            broker,
-                            landing,
-                        );
+                        Self::land(Some(engine), channels, landed, settlements, broker, landing);
                     }
                 }
                 pending = rest;
@@ -2049,15 +1654,7 @@ impl Lane {
             );
         }
         for landing in held {
-            Self::land(
-                Some(engine),
-                channels,
-                roles,
-                landed,
-                settlements,
-                broker,
-                landing,
-            );
+            Self::land(Some(engine), channels, landed, settlements, broker, landing);
         }
         Ok(completion)
     }
@@ -2073,13 +1670,11 @@ impl Lane {
     }
 
     /// Step `landing.step` of engine frame `landing.frame` landed: its
-    /// instances' channels are taken, what it named is let go, and its
-    /// fires settle.
+    /// instances' channels are taken and its fires settle.
     fn land(
         mut engine: Option<&mut EngineBox>,
         channels: &ChannelJoin,
-        roles: Option<&crate::store::roles::RolesHandle>,
-        landed: &mut HashMap<::engine::FrameId, Vec<LandingReads>>,
+        landed: &mut HashMap<::engine::FrameId, Vec<Landed>>,
         settlements: &crate::engine::completion::FrameSettlements,
         broker: &crate::engine::CompletionBroker,
         landing: Landing,
@@ -2092,29 +1687,16 @@ impl Lane {
         if (::engine::StepDone { frame, step }) == ::engine::StepDone::WAKE {
             return;
         }
-        if step == 0
-            && let Some(at) = SUBMITTED_AT.lock().unwrap().remove(&frame.0)
-        {
-            note_step(at.elapsed().as_nanos() as u64);
-        }
         // Taken, not read: a frame's steps land in any order (an engine
         // tells a step with no instance from its device's completion, one
-        // with instances at a later harvest), and each step's reads go back
-        // at its own landing.
-        let (instances, reads) = take_landing(landed, frame, step as usize).unwrap_or_default();
+        // with instances at a later harvest).
+        let instances = take_landing(landed, frame, step as usize).unwrap_or_default();
         if let Some(engine) = engine.as_mut() {
             for instance in instances {
-                if let Err(error) = crate::store::roles::pump(roles, instance, Pump::Out, || {
-                    channels.pump_out(engine.as_mut(), instance)
-                }) {
+                if let Err(error) = channels.pump_out(engine.as_mut(), instance) {
                     tracing::error!(frame = frame.0, step, %error, "channel take after landing");
                 }
             }
-        }
-        // What the step named is read no more: let go under it, it goes
-        // back now.
-        if let Some(roles) = roles {
-            roles.lock().unwrap().landed(&reads);
         }
         tracing::debug!(frame = frame.0, step, "channels pumped out after landing");
         settlements.settled(frame, step as usize, &outcome, broker);
@@ -2124,7 +1706,6 @@ impl Lane {
         engine_idx: usize,
         engine: &mut Option<EngineBox>,
         channels: &mut ChannelJoin,
-        broker: &crate::engine::CompletionBroker,
         item: QueuedItem,
         device_busy: bool,
     ) -> LaneCommit {
@@ -2143,19 +1724,6 @@ impl Lane {
                 let _ = response.send(registered);
                 LaneCommit::None
             }
-            QueuedItem::FireFacts { key, response } => {
-                let asked = backend(engine).and_then(|engine| {
-                    let facts = engine.fire_facts(key.program)?;
-                    if let Some(shared) =
-                        crate::store::registry::try_get(0, engine_idx).and_then(|s| s.shared)
-                    {
-                        shared.lock().unwrap().fire_facts_learned(key, &facts);
-                    }
-                    Ok(())
-                });
-                let _ = response.send(asked);
-                LaneCommit::None
-            }
             QueuedItem::RegisterChannelsBind {
                 pipeline_id,
                 plans,
@@ -2169,10 +1737,7 @@ impl Lane {
                         program_id = bind.program_id().0,
                         "scheduler RPC cancelled before resource creation"
                     );
-                    return LaneCommit::BindFinished {
-                        pipeline_id,
-                        waits: false,
-                    };
+                    return LaneCommit::BindFinished { pipeline_id };
                 }
                 let engine = match backend(engine) {
                     Ok(engine) => engine,
@@ -2180,10 +1745,7 @@ impl Lane {
                         if response.send(Err(error)).is_err() {
                             Self::release_wait_slots([bind.pacing_wait_id]);
                         }
-                        return LaneCommit::BindFinished {
-                            pipeline_id,
-                            waits: false,
-                        };
+                        return LaneCommit::BindFinished { pipeline_id };
                     }
                 };
                 // Flush any pending VM frees/unpins before opening channels or binding
@@ -2251,10 +1813,9 @@ impl Lane {
                                     Self::release_registered_channel_wait_slots(&registered);
                                     Err((Vec::new(), cause))
                                 } else {
-                                    let standing = raw_bound.standing_guest_bytes;
                                     let bound = BoundInstance::new(&raw_bound, bind.pacing_wait_id);
                                     channels.bind(bound.instance_id, bind.binding.channels.clone());
-                                    Ok((registered, bound, standing))
+                                    Ok((registered, bound))
                                 }
                             }
                             Err(error) => Err((Vec::new(), anyhow::Error::from(error))),
@@ -2273,15 +1834,12 @@ impl Lane {
                                 );
                                 Lane::release_registered_channel_wait_slots(&registered);
                                 Self::release_wait_slots([bind.pacing_wait_id]);
-                                return LaneCommit::BindFinished {
-                                    pipeline_id,
-                                    waits: false,
-                                };
+                                return LaneCommit::BindFinished { pipeline_id };
                             }
                             match crate::store::vm::guest_take(engine_idx, engine, |engine| {
                                 Self::bind(engine, channels, &bind)
                             }) {
-                                Ok((bound, standing)) => Ok((registered, bound, standing)),
+                                Ok(bound) => Ok((registered, bound)),
                                 Err(error) => Err((registered, error)),
                             }
                         }
@@ -2289,7 +1847,7 @@ impl Lane {
                     }
                 };
                 match batch_result {
-                    Ok((registered, bound, standing)) => {
+                    Ok((registered, bound)) => {
                         if response.is_closed() {
                             let _ = engine.close_instance(bound.instance_id);
                             channels.unbind(bound.instance_id);
@@ -2302,28 +1860,13 @@ impl Lane {
                             );
                             Lane::release_registered_channel_wait_slots(&registered);
                             Self::release_wait_slots([bind.pacing_wait_id]);
-                            return LaneCommit::BindFinished {
-                                pipeline_id,
-                                waits: false,
-                            };
+                            return LaneCommit::BindFinished { pipeline_id };
                         }
-                        if let Some(shared) =
-                            crate::store::registry::try_get(0, engine_idx).and_then(|s| s.shared)
+                        if bind.binding.geometry == eta_ir::registry::GeometryClass::DeviceGeometry
+                            && let Some(shared) = crate::store::registry::try_get(0, engine_idx)
+                                .and_then(|s| s.shared)
                         {
-                            let mut pool = shared.lock().unwrap();
-                            pool.instance_bound(
-                                bound.instance_id,
-                                crate::store::shared::programs::FireKey {
-                                    program: bind.program_id(),
-                                    extents: bind.binding.extents,
-                                },
-                            );
-                            pool.standing_stated(standing);
-                            if bind.binding.geometry
-                                == eta_ir::registry::GeometryClass::DeviceGeometry
-                            {
-                                pool.geometry_on_device(bound.instance_id);
-                            }
+                            shared.lock().unwrap().geometry_on_device(bound.instance_id);
                         }
                         if let Some(tracker) = &tracker {
                             let rings = registered.iter().map(|channel| channel.binding.channel_id);
@@ -2358,10 +1901,7 @@ impl Lane {
                             Self::release_registered_channel_wait_slots(&registered);
                             Self::release_wait_slots([bind.pacing_wait_id]);
                         }
-                        LaneCommit::BindFinished {
-                            pipeline_id,
-                            waits: false,
-                        }
+                        LaneCommit::BindFinished { pipeline_id }
                     }
                 }
             }
@@ -2372,7 +1912,7 @@ impl Lane {
                         engine.as_mut(),
                         &plan.records(),
                     )?;
-                    copy_settled_on_landing(engine, broker, plan)
+                    clone_pages(engine, plan)
                 }) {
                     Ok(native_completion) => LaneCommit::AsyncControl {
                         result: Ok(native_completion),
@@ -2387,33 +1927,6 @@ impl Lane {
             QueuedItem::Pool { op, response } => {
                 let result = backend(engine).and_then(|engine| {
                     match op {
-                        PoolOp::CommitSegments(_) => Err(::engine::Error::unsupported(
-                            engine.kind(),
-                            "commit_segments",
-                        )),
-                        PoolOp::ReleaseSegments(_) => Err(::engine::Error::unsupported(
-                            engine.kind(),
-                            "release_segments",
-                        )),
-                        PoolOp::CommitSpan(_) => {
-                            Err(::engine::Error::unsupported(engine.kind(), "commit_span"))
-                        }
-                        PoolOp::Rung { .. } => {
-                            Err(::engine::Error::unsupported(engine.kind(), "set_rung"))
-                        }
-                        PoolOp::ReleaseSpan(_) => {
-                            Err(::engine::Error::unsupported(engine.kind(), "release_span"))
-                        }
-                        PoolOp::Evacuate(_) => {
-                            Err(::engine::Error::unsupported(engine.kind(), "evacuate"))
-                        }
-                        PoolOp::SettleCopies => {
-                            Err(::engine::Error::unsupported(engine.kind(), "settle_copies"))
-                        }
-                        PoolOp::CheckTable(_) => {
-                            Err(::engine::Error::unsupported(engine.kind(), "chunk_table"))
-                        }
-                        PoolOp::Rebind(_) => Ok(()),
                         PoolOp::ReadMemory(answer) => {
                             engine.drain_local_events();
                             let _ = answer.send(device_busy);
@@ -2436,22 +1949,6 @@ impl Lane {
             }
             QueuedItem::HostKv { op, response } => {
                 let result = backend(engine).and_then(|engine| match op {
-                    HostKvOp::Write(_, _) => Err(anyhow::Error::from(
-                        ::engine::Error::unsupported(engine.kind(), "write_host_kv"),
-                    )),
-                    HostKvOp::CopyRead(_, _) => Err(anyhow::Error::from(
-                        ::engine::Error::unsupported(engine.kind(), "copy_kv"),
-                    )),
-                    HostKvOp::Read(_) => Err(anyhow::Error::from(::engine::Error::unsupported(
-                        engine.kind(),
-                        "read_host_kv",
-                    ))),
-                    HostKvOp::ReadTier(_) => Err(anyhow::Error::from(
-                        ::engine::Error::unsupported(engine.kind(), "read_tier_slots"),
-                    )),
-                    HostKvOp::WriteTier(_, _) => Err(anyhow::Error::from(
-                        ::engine::Error::unsupported(engine.kind(), "write_tier_slots"),
-                    )),
                     HostKvOp::BeamList(instance, beam) => engine
                         .beam_list(instance, beam)
                         .map(|list| list.iter().flat_map(|page| page.to_le_bytes()).collect())
@@ -2463,8 +1960,6 @@ impl Lane {
                         pool_addr,
                         logical_keys,
                         pages,
-                        // (a pass whose sets keep a record is not sent away:
-                        // `offload::prefill`)
                     } => engine
                         .export_kv_to_pool(&pool_addr, &logical_keys, &pages, None)
                         .map(|meta| serde_json::to_vec(&meta).unwrap_or_default())
@@ -2484,7 +1979,6 @@ impl Lane {
                         )
                         .map(|transferred| serde_json::to_vec(&transferred).unwrap_or_default())
                         .map_err(Into::into),
-                    HostKvOp::Layout => Ok(Vec::new()),
                     // The ids a snapshot names reach the shards first: a
                     // load's fresh ones were only noted here.
                     HostKvOp::SaveSlots {
@@ -2527,13 +2021,7 @@ impl Lane {
                     tracker.guest_closed([GuestItem::Instance(id)], guest);
                 }
                 let shared = crate::store::registry::try_get(0, engine_idx).and_then(|s| s.shared);
-                close_books(
-                    id,
-                    closed,
-                    channels,
-                    roles_of(engine_idx).as_ref(),
-                    shared.as_ref(),
-                );
+                close_books(id, closed, channels, shared.as_ref());
                 LaneCommit::CloseInstance { id }
             }
             QueuedItem::CloseChannels { ids } => {
@@ -2551,9 +2039,6 @@ impl Lane {
                         valid.push(id);
                     } else {
                         channels.remove(id);
-                        if let Some(roles) = roles_of(engine_idx) {
-                            roles.lock().unwrap().close_channel(id);
-                        }
                     }
                 }
                 if !valid.is_empty() {
@@ -2564,13 +2049,8 @@ impl Lane {
                                 Err(_) => false,
                             };
                             if batch_ok {
-                                let roles = roles_of(engine_idx);
-                                let mut roles_guard = roles.as_ref().map(|r| r.lock().unwrap());
                                 for id in valid {
                                     channels.remove(id);
-                                    if let Some(ref mut r) = roles_guard {
-                                        r.close_channel(id);
-                                    }
                                 }
                             } else {
                                 // Partial failure fallback: close individually so healthy channels still free.
@@ -2578,9 +2058,6 @@ impl Lane {
                                     match Self::close_channel(engine, id) {
                                         Ok(()) => {
                                             channels.remove(id);
-                                            if let Some(roles) = roles_of(engine_idx) {
-                                                roles.lock().unwrap().close_channel(id);
-                                            }
                                         }
                                         Err(err) => {
                                             tracing::warn!(
@@ -2616,12 +2093,11 @@ impl Lane {
         engine: &mut shard::group::ShardGroup,
         channels: &mut ChannelJoin,
         plan: &crate::engine::InstanceBindingPlan,
-    ) -> Result<(BoundInstance, u64)> {
+    ) -> Result<BoundInstance> {
         let bound = engine.bind_instance(&plan.binding)?;
-        let standing = bound.standing_guest_bytes;
         let bound = BoundInstance::new(&bound, plan.pacing_wait_id);
         channels.bind(bound.instance_id, plan.binding.channels.clone());
-        Ok((bound, standing))
+        Ok(bound)
     }
 
     fn close_channel(engine: &mut EngineBox, id: ::engine::ChannelId) -> Result<()> {
@@ -2680,9 +2156,6 @@ impl Lane {
             match Self::close_channel(engine, channel_id) {
                 Ok(()) => {
                     channels.remove(channel_id);
-                    if let Some(roles) = roles_of(channel.engine_id) {
-                        roles.lock().unwrap().close_channel(channel_id);
-                    }
                 }
                 Err(error) => {
                     tracing::error!(
@@ -2722,10 +2195,6 @@ impl Lane {
     }
 }
 
-/// Runs `plan` on `engine`: its completion settles once the copy has read
-/// its sources, so what waits on it gives them back only then, not while the
-/// copy may still read slots another owner now writes
-/// ([`::engine::Tiers::copy_landing`]).
 /// Flushes the queued VM mutations ahead of a snapshot's turn over `slots`.
 fn flush_for_slots(
     engine_idx: usize,
@@ -2737,45 +2206,15 @@ fn flush_for_slots(
     crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut(), &named)
 }
 
-fn copy_settled_on_landing(
+fn clone_pages(
     engine: &mut EngineBox,
-    _broker: &crate::engine::CompletionBroker,
-    plan: PoolCopy,
+    PageClone { kind, pairs }: PageClone,
 ) -> anyhow::Result<SubmissionCompletion> {
-    match plan {
-        PoolCopy::Kv(plan) => {
-            if matches!(plan.src, ::engine::transfer::MemoryDomain::Device { .. })
-                && plan.src == plan.dst
-                && plan.moves.is_empty()
-                && plan.windowed.is_empty()
-                && engine.supports_vm_memory()
-            {
-                let pairs: Vec<(u32, u32)> = plan
-                    .src_page_ids
-                    .into_iter()
-                    .zip(plan.dst_page_ids)
-                    .collect();
-                return crate::engine::verbs::settled(
-                    engine.clone_pages(::engine::wire::PageKind::Kv, &pairs),
-                );
-            }
-            crate::engine::verbs::settled(Err(::engine::Error::unsupported(
-                engine.kind(),
-                "copy_kv",
-            )))
-        }
-        PoolCopy::ClonePages { kind, pairs } => {
-            crate::engine::verbs::settled(if engine.supports_vm_memory() {
-                engine.clone_pages(kind, &pairs)
-            } else {
-                Err(::engine::Error::unsupported(engine.kind(), "clone_pages"))
-            })
-        }
-        PoolCopy::Slots(_) => Err(anyhow::Error::from(::engine::Error::unsupported(
-            engine.kind(),
-            "copy_slots",
-        ))),
-    }
+    crate::engine::verbs::settled(if engine.supports_vm_memory() {
+        engine.clone_pages(kind, &pairs)
+    } else {
+        Err(::engine::Error::unsupported(engine.kind(), "clone_pages"))
+    })
 }
 
 #[cfg(test)]

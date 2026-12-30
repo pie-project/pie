@@ -19,39 +19,13 @@ pub(crate) struct TestLane {
     pub(crate) pins_refused: std::collections::VecDeque<::engine::Error>,
 }
 
-/// One copy handed to the lane, unlanded.
-pub(crate) struct LaneCopy {
-    /// Down to the disk tier.
-    pub(crate) to_disk: bool,
-    /// Up from the disk tier.
-    pub(crate) from_disk: bool,
-    /// The slots it copies, shape by shape (a shared pool's every copy).
-    pub(crate) slots: Option<::engine::chunk::SlotCopy>,
-    completion: ControlCompletion,
-}
+/// One page clone handed to the lane, unlanded.
+pub(crate) struct LaneCopy(ControlCompletion);
 
 impl LaneCopy {
-    /// The copy lands: its completion resolves.
+    /// The clone lands: its completion resolves.
     pub(crate) fn land(self) {
-        self.completion.resolve(&Ok(()));
-    }
-
-    /// The copy did not land (`engine::Landing::Failed`): its
-    /// destination is not to be trusted, its sources hold what they
-    /// held.
-    pub(crate) fn fail_landing(self, why: &str) {
-        self.completion.resolve(&Err(anyhow::Error::new(
-            crate::engine::completion::CopyLandingFailed(why.to_string()),
-        )));
-    }
-
-    /// The tier it copies down to is full (`engine::Error::TierFull`):
-    /// nothing on the device changed.
-    pub(crate) fn refuse_tier_full(self) {
-        self.completion
-            .resolve(&Err(anyhow::Error::new(::engine::Error::TierFull(
-                "the disk tier's slot file is full (test lane)".into(),
-            ))));
+        self.0.resolve(&Ok(()));
     }
 }
 
@@ -68,10 +42,6 @@ impl TestLane {
                 program_finished: Default::default(),
                 accepting: AtomicBool::new(true),
                 stats: Arc::new(SchedulerStats::default()),
-                device_domain: ::engine::MemoryDomain::Device {
-                    ordinal: 0,
-                    reach: ::engine::DeviceReach::Peer,
-                },
                 codegen_backend: None,
             }),
         };
@@ -89,40 +59,13 @@ impl TestLane {
     }
 
     /// The copies submitted since the last take, in order; every pool
-    /// request is answered, a rebind by `rebind` as the lane runs it
-    /// (`store::roles::rebind`), every other item dropped.
-    pub(crate) fn take(
-        &mut self,
-        rebind: &mut dyn FnMut(::engine::Rebind) -> Result<()>,
-    ) -> Vec<LaneCopy> {
+    /// request is answered, every other item dropped.
+    pub(crate) fn take(&mut self) -> Vec<LaneCopy> {
         let mut copies = Vec::new();
         self.give_backs.clear();
         while let Ok(item) = self.rx.try_recv() {
             match item {
-                SchedulerItem::CopyTracked { plan, completion } => {
-                    let disk = ::engine::MemoryDomain::LocalDisk;
-                    let (to_disk, from_disk) = match &plan {
-                        PoolCopy::Slots(copy) => (copy.dst == disk, copy.src == disk),
-                        PoolCopy::Kv(copy) => (copy.dst == disk, copy.src == disk),
-                        PoolCopy::ClonePages { .. } => (false, false),
-                    };
-                    let slots = match &plan {
-                        PoolCopy::Slots(copy) => Some(copy.clone()),
-                        _ => None,
-                    };
-                    copies.push(LaneCopy {
-                        to_disk,
-                        from_disk,
-                        slots,
-                        completion,
-                    });
-                }
-                SchedulerItem::Pool {
-                    op: PoolOp::Rebind(change),
-                    response,
-                } => {
-                    let _ = response.send(rebind(change));
-                }
+                SchedulerItem::CopyTracked { completion, .. } => copies.push(LaneCopy(completion)),
                 SchedulerItem::Pool {
                     op: PoolOp::ReadMemory(answer),
                     response,

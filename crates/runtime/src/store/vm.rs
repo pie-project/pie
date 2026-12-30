@@ -1455,9 +1455,8 @@ fn shared_line() -> String {
     let shared = shared.lock().unwrap();
     let room = shared.room();
     let line = format!(
-        "{room:?} used_state_chunks={} state_chunks_now={} records_available={}",
+        "{room:?} used_state_chunks={} records_available={}",
         shared.used_state_chunks(),
-        shared.state_chunks_now(),
         shared.records_available()
     );
     drop(shared);
@@ -1644,7 +1643,6 @@ pub(crate) mod tests {
                 },
                 ports: PortMask::NONE,
                 geometry: GeometryClass::Host,
-                kv_handle: None,
                 media_encode: false,
                 rs_verbs: false,
                 windowed_state: false,

@@ -25,11 +25,10 @@ pub enum RelistNeeds {
     Copies(Vec<PhysicalKvPageId>),
 }
 
-use ::engine::transfer::MemoryDomain;
 use hash::Hash256;
 use page_table::{
-    DiskKvSlotId, HostKvSlotId, KeptPath, KvPageBacking, KvPageTable, KvTableError, NodeId,
-    PhysicalKvPageId, PublishedPage, ReclaimQuote, TriePageLocation, WorkingSetId,
+    KeptPath, KvPageBacking, KvPageTable, KvTableError, NodeId, PhysicalKvPageId, PublishedPage,
+    ReclaimQuote, TriePageLocation, WorkingSetId,
 };
 pub(crate) use write::PageCommit;
 use write::{KvPreparedWrite, PreparedTarget};
@@ -44,7 +43,6 @@ type CacheMap = std::collections::BTreeMap<u64, KeptEntry>;
 #[cfg(not(test))]
 type CacheMap = HashMap<u64, KeptEntry>;
 use crate::store::chunks::{ShapePool, ShapeRun};
-use crate::store::pool::Pool;
 use crate::store::slots::ShapeKind;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -80,12 +78,11 @@ impl WriteClassification {
 }
 
 /// A suspended or restored page: its trie location, the device page it
-/// leaves or lands in, and its `Swapped` or `OnDisk` backing.
+/// leaves or lands in.
 #[derive(Debug)]
 pub struct SwapPage {
     pub location: TriePageLocation,
     pub gpu_id: PhysicalKvPageId,
-    pub swapped: KvPageBacking,
 }
 
 #[derive(Debug)]
@@ -106,59 +103,6 @@ impl KvResidencyTxn {
 
     /// How many pages move.
     pub fn moved(&self) -> usize {
-        self.pages.len()
-    }
-
-    pub fn copy_plans(&self) -> Vec<(MemoryDomain, Vec<u32>, Vec<u32>)> {
-        let mut plans: Vec<(MemoryDomain, Vec<u32>, Vec<u32>)> = Vec::new();
-        for page in &self.pages {
-            let (tier, slot) = match page.swapped {
-                KvPageBacking::Swapped(slot) => (MemoryDomain::HostPinned, slot.0),
-                KvPageBacking::OnDisk(slot) => (MemoryDomain::LocalDisk, slot.0),
-                KvPageBacking::Resident(_) | KvPageBacking::Aside(_) => {
-                    unreachable!("a swap page is backed below the device")
-                }
-            };
-            match plans.iter_mut().find(|(at, ..)| *at == tier) {
-                Some((_, gpu, slots)) => {
-                    gpu.push(page.gpu_id.0);
-                    slots.push(slot);
-                }
-                None => plans.push((tier, vec![page.gpu_id.0], vec![slot])),
-            }
-        }
-        plans
-    }
-
-    pub fn page_count(&self) -> usize {
-        self.pages.len()
-    }
-}
-
-/// Idle cache parked on the host going on down to disk (CONTRACT-BC 22:
-/// a shared pool's kv list slots, HostPinned -> LocalDisk by `copy_slots`):
-/// each page's host slot and the disk slot it lands in.
-#[derive(Debug)]
-pub struct KvSpillTxn {
-    pages: Vec<(TriePageLocation, HostKvSlotId, DiskKvSlotId)>,
-    shape: ::engine::chunk::ShapeId,
-}
-
-impl KvSpillTxn {
-    /// The list shape the slots are of.
-    pub fn shape(&self) -> ::engine::chunk::ShapeId {
-        self.shape
-    }
-
-    /// The host slots to copy, and the disk slots they go to.
-    pub fn copy_plan(&self) -> (Vec<u32>, Vec<u32>) {
-        self.pages
-            .iter()
-            .map(|(_, host, disk)| (host.0, disk.0))
-            .unzip()
-    }
-
-    pub fn page_count(&self) -> usize {
         self.pages.len()
     }
 }
@@ -219,33 +163,10 @@ impl KvRelocateTxn {
             .unzip()
     }
 
-    pub fn page_count(&self) -> usize {
-        self.pages.len()
-    }
-
     /// The chunks it empties, logical.
     pub fn chunks(&self) -> &[u32] {
         &self.chunks
     }
-}
-
-/// The kv pages held on every tier ([`KvStore::census`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KvCensus {
-    /// Pages held anywhere: the device's list slots out, the host tier's,
-    /// and the disk's slots less the whole disk chunks other state holds
-    /// (`guest_disk`). A page a move holds on two tiers counts twice while
-    /// the move is under way: both slots are taken.
-    pub held: u64,
-    /// The disk slots whole disk chunks hold for parked guest parts
-    /// ([`KvStore::take_disk_chunks`]).
-    pub guest_disk: u64,
-    /// Of `held`, the second slots of the pages moves hold on two tiers.
-    pub moving: u64,
-    /// Of those, the pages only idle cache holds, on every tier.
-    pub idle: u64,
-    /// The disk tier's slots.
-    pub disk_slots: u32,
 }
 
 pub struct KvStore {
@@ -260,10 +181,6 @@ pub struct KvStore {
     pool: ShapePool<PhysicalKvPageId>,
     /// Pages a waiter found short, past what is committed.
     short_pages: u32,
-    /// Host slots: a pinned run's, or the slot refs of the list shape of
-    /// an engine's host tier (CONTRACT-BC 22).
-    host_pool: ShapePool<HostKvSlotId>,
-    disk_pool: Pool<DiskKvSlotId>,
     /// The list shape the pages are slots of, where they are a shared
     /// pool's: tier moves name it.
     shape: Option<::engine::chunk::ShapeId>,
@@ -326,11 +243,9 @@ pub struct KvStore {
     /// The same for idle cache below the device: see
     /// [`Self::below_device_cache_pages`].
     #[allow(clippy::type_complexity)]
-    below_cached: std::cell::Cell<Option<(Instant, std::time::Duration, (u32, u32))>>,
     /// The same for what of it the retention keys let go, and the keys'
     /// revision it was read under: see [`Self::droppable_below_device`].
     #[allow(clippy::type_complexity)]
-    droppable_below: std::cell::Cell<Option<(Instant, std::time::Duration, u64, (u32, u32))>>,
     /// The reclaim order the last reclaim left: see [`Self::kept_order`].
     order: Option<KeptOrder>,
     /// The owners (an entry of none, by its id) whose entries joined or left
@@ -343,9 +258,6 @@ pub struct KvStore {
     returning: HashSet<PhysicalKvPageId>,
     /// While a reclaim runs, the device pages it lets go.
     reclaiming: Option<Vec<PhysicalKvPageId>>,
-    /// The disk slots whole disk chunks hold for state other than kv
-    /// ([`Self::take_disk_chunks`]): a parked guest part's.
-    guest_disk_slots: u32,
     /// Reverse index from resident device page ID -> cache entry keys whose path
     /// references that page, enabling O(|evicted|) invalidation in `on_vm_evicted_pages`.
     cache_page_keys: HashMap<u32, Vec<u64>>,
@@ -455,34 +367,17 @@ pub struct CachedWorkingSet {
 impl KvStore {
     #[cfg(test)]
     pub fn new(capacity: u32, seed: Hash256) -> Self {
-        Self::new_with_swap(capacity, 0, 0, seed)
-    }
-
-    #[cfg(test)]
-    pub fn new_with_swap(
-        capacity: u32,
-        host_capacity: u32,
-        disk_capacity: u32,
-        seed: Hash256,
-    ) -> Self {
         Self::with_pages(
             ShapeRun {
                 device: capacity,
                 ..ShapeRun::default()
             },
-            host_capacity,
-            disk_capacity,
             seed,
         )
     }
 
     /// A store whose device pages are the list shape `pages` states.
-    pub fn with_pages(
-        pages: ShapeRun,
-        host_capacity: u32,
-        disk_capacity: u32,
-        seed: Hash256,
-    ) -> Self {
+    pub fn with_pages(pages: ShapeRun, seed: Hash256) -> Self {
         Self::with_pool(
             ShapePool::new(
                 ShapeKind::List,
@@ -490,27 +385,17 @@ impl KvStore {
                 pages.ids_from,
                 pages.device,
             ),
-            host_capacity,
-            disk_capacity,
             seed,
         )
     }
 
     /// A store whose device pages are `pool`'s ids: a pinned run's, or the
     /// slot refs of a shared pool's list shape.
-    pub fn with_pool(
-        pool: ShapePool<PhysicalKvPageId>,
-        host_capacity: u32,
-        disk_capacity: u32,
-        seed: Hash256,
-    ) -> Self {
-        let slot_bytes = pool.slot_bytes();
+    pub fn with_pool(pool: ShapePool<PhysicalKvPageId>, seed: Hash256) -> Self {
         Self {
             table: KvPageTable::new(),
             pool,
             short_pages: 0,
-            host_pool: ShapePool::new(ShapeKind::List, slot_bytes, 0, host_capacity),
-            disk_pool: Pool::new(disk_capacity),
             shape: None,
             flat: HashMap::new(),
             aside: 0,
@@ -541,13 +426,10 @@ impl KvStore {
             left: HashSet::new(),
             reclaimable: std::cell::Cell::new(None),
             idle_moved: std::cell::Cell::new(false),
-            below_cached: std::cell::Cell::new(None),
-            droppable_below: std::cell::Cell::new(None),
             order: None,
             reorder: rustc_hash::FxHashSet::default(),
             returning: HashSet::new(),
             reclaiming: None,
-            guest_disk_slots: 0,
             cache_page_keys: HashMap::new(),
             restated: None,
             cache_key_pages: HashMap::new(),
@@ -556,30 +438,13 @@ impl KvStore {
         }
     }
 
-    /// The pages are slot refs of the shared pool's list shape `shape`;
-    /// `host` (slot refs of the host tier's list shape) is where they are
-    /// suspended and demoted to, and `disk_slots` slots of the engine's
-    /// kv slot file below it (CONTRACT-BC 22).
-    pub fn set_tiers(
-        &mut self,
-        shape: ::engine::chunk::ShapeId,
-        host: Option<ShapePool<HostKvSlotId>>,
-        disk_slots: u32,
-    ) {
+    /// The pages are slot refs of the shared pool's list shape `shape`.
+    pub fn set_shape(&mut self, shape: ::engine::chunk::ShapeId) {
         self.shape = Some(shape);
-        if let Some(host) = host {
-            self.host_pool = host;
-        }
-        self.disk_pool = Pool::new(disk_slots);
     }
 
-    /// Calls `signal` each time a reader outside the fleet ends, or host or
-    /// disk slots come free: room a waiter blocked on swap room (a victim's
-    /// move with no slot below) waits on.
+    /// Calls `signal` each time a reader outside the fleet ends.
     pub fn set_room_signal(&mut self, signal: super::slots::RoomSignal) {
-        self.host_pool
-            .set_room_signal(signal.clone(), super::slots::RoomTier::Swap);
-        self.disk_pool.set_room_signal(signal.clone());
         self.reader_signal = Some(signal);
     }
 
@@ -1071,10 +936,8 @@ impl KvStore {
             return Vec::new();
         };
         let shared = shared.lock().unwrap();
-        self.table
-            .device_pages_by_reader()
-            .into_iter()
-            .filter_map(|(_, id, _)| self.pool.credit_ref(id).map(|c| shared.slot(shape, c)))
+        (self.table.device_page_ids().into_iter())
+            .filter_map(|id| self.pool.credit_ref(id).map(|c| shared.slot(shape, c)))
             .collect()
     }
 
@@ -1354,7 +1217,6 @@ impl KvStore {
                 at if self.put_out(&at) => return Ok(None),
                 KvPageBacking::Resident(_) => {}
                 KvPageBacking::Aside(id) => aside.push((at, id)),
-                KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) => return Ok(None),
             }
         }
         if granted.len() < aside.len() {
@@ -1411,41 +1273,6 @@ impl KvStore {
         freed
     }
 
-    /// Moves the pages of `want` whole device chunks of idle cache below the
-    /// device ([`Self::idle_chunks`]), as [`Self::prepare_demote`] moves a
-    /// group's: those chunks' pages alone, where every row of what holds
-    /// them lets it on the host and the tiers below have the room.
-    pub fn prepare_demote_chunks(
-        &mut self,
-        want: u32,
-        keys: impl Keys,
-    ) -> Result<Option<KvResidencyTxn>, KvStoreError> {
-        if !keys.cache_may_go_below() {
-            return Ok(None);
-        }
-        let mut pages = Vec::new();
-        let mut disk = self.disk_pool.available();
-        for chunk in self.idle_chunks(want, &keys) {
-            let tiers = chunk.by.iter().fold(retention::ALL_TIERS, |tiers, &id| {
-                tiers & self.tiers_of(id, &keys)
-            });
-            if tiers & retention::HOST == 0 {
-                return Ok(None);
-            }
-            if tiers & retention::DISK == 0 {
-                disk = 0;
-            }
-            pages.extend(chunk.pages);
-        }
-        let host = self.host_pool.available();
-        if pages.is_empty() || host + disk < pages.len() {
-            return Ok(None);
-        }
-        let on_host = host.min(pages.len());
-        self.prepare_move_out_split(&HashSet::new(), pages, on_host)
-            .map(Some)
-    }
-
     /// The device chunks to open for `want` from idle cache, each held by
     /// nothing else: the lowest retention key first, as far as the keys let
     /// it, and of one key's chunks the one whose newest entry was used
@@ -1491,7 +1318,7 @@ impl KvStore {
             }
             opens = chunks
                 .iter()
-                .filter(|chunk| chunk.settled && chunk.used > 0)
+                .filter(|chunk| chunk.used > 0)
                 .filter_map(|chunk| {
                     let idle = held
                         .remove(&chunk.logical)
@@ -1681,24 +1508,6 @@ impl KvStore {
         }
     }
 
-    /// [`Self::order_of`] the entries no live set reads, at rest, that hold a
-    /// page on the tier `held` reads.
-    fn order_where(
-        &self,
-        keys: &impl Keys,
-        held: fn(&KvPageTable, NodeId) -> bool,
-    ) -> Vec<OrderGroup> {
-        let unused: HashSet<NodeId> = self.table.unused_cache_roots().into_iter().collect();
-        if unused.is_empty() {
-            return Vec::new();
-        }
-        let ids = self.cache.iter().filter(|(_, entry)| {
-            let root = entry.path.terminal;
-            unused.contains(&root) && !self.table.in_move_at(root) && held(&self.table, root)
-        });
-        self.order_of(keys, ids.map(|(&id, _)| id))
-    }
-
     /// The entries `ids` (each in the cache), in groups: the lowest retention
     /// key first, least recently used among equals.
     fn order_of(&self, keys: &impl Keys, ids: impl Iterator<Item = u64>) -> Vec<OrderGroup> {
@@ -1751,38 +1560,11 @@ impl KvStore {
             .collect()
     }
 
-    /// Moves idle cache off the device, host first and what the host
-    /// cannot take to disk (as a suspend's pages go), lowest retention key
-    /// first: one group, up to `room` pages. Only cache whose tiers
-    /// name the host moves: the rest is dropped when its room is wanted.
-    pub fn prepare_demote(
-        &mut self,
-        room: usize,
-        keys: impl Keys,
-    ) -> Result<Option<KvResidencyTxn>, KvStoreError> {
-        // No row lets idle cache below the device: nothing moves down, and
-        // nothing need be walked to find that.
-        if !keys.cache_may_go_below() {
-            return Ok(None);
-        }
-        self.prepare_demote_where(room, keys, false)
-    }
-
     /// The tiers idle cache entry `id`'s KV may sit on.
     fn tiers_of(&self, id: u64, keys: &impl Keys) -> u8 {
         self.cache.get(&id).map_or(retention::ALL_TIERS, |entry| {
             keys.cache_tiers_at(entry.owner, self.key_token(entry.path.pages))
         })
-    }
-
-    /// Idle cache a `retention/tiers` row keeps off the device, moved down
-    /// now, whatever its key and whether or not its room is wanted.
-    pub fn prepare_demote_now(
-        &mut self,
-        keys: impl Keys,
-    ) -> Result<Option<KvResidencyTxn>, KvStoreError> {
-        let room = self.host_pool.available() + self.disk_pool.available();
-        self.prepare_demote_where(room, keys, true)
     }
 
     /// States to a shard that keeps its own tiers which idle cache its rows
@@ -1825,9 +1607,7 @@ impl KvStore {
         }
     }
 
-    /// Idle cache whose row lets it sit nowhere, or not where it is (on
-    /// the host, a row without the host; on disk, a row without the disk),
-    /// dropped now. How many entries.
+    /// Idle cache whose row lets it sit nowhere, dropped now. How many entries.
     pub fn drop_disallowed(&mut self, keys: impl Keys) -> usize {
         self.split_at_steps(&keys, self.cache.keys().copied().collect());
         let unused: HashSet<NodeId> = self.table.unused_cache_roots().into_iter().collect();
@@ -1835,13 +1615,7 @@ impl KvStore {
             .cache
             .iter()
             .filter(|(_, entry)| unused.contains(&entry.path.terminal))
-            .filter(|(id, entry)| {
-                let tiers = self.tiers_of(**id, &keys);
-                let root = entry.path.terminal;
-                tiers == 0
-                    || (tiers & retention::HOST == 0 && self.table.holds_on_host(root))
-                    || (tiers & retention::DISK == 0 && self.table.holds_on_disk(root))
-            })
+            .filter(|(id, _)| self.tiers_of(**id, &keys) == 0)
             .map(|(&id, _)| id)
             .collect();
         if gone.is_empty() {
@@ -1849,643 +1623,6 @@ impl KvStore {
         }
         tracing::debug!(target: "pie::retention", entries = gone.len(), "dropped: their row allows no tier they are on");
         self.drop_entries(gone, By::Policy)
-    }
-
-    /// [`Self::prepare_demote`], or (`now`) only cache whose row keeps it
-    /// off the device and lets it on the host. Cache whose row keeps it off
-    /// the host is never moved down: it is dropped when its room is wanted.
-    fn prepare_demote_where(
-        &mut self,
-        room: usize,
-        keys: impl Keys,
-        now: bool,
-    ) -> Result<Option<KvResidencyTxn>, KvStoreError> {
-        if room == 0 {
-            return Ok(None);
-        }
-        let order = self.kept_order(&keys);
-        let reads = self.table.live_reads();
-        // The device holds the highest keys first: idle cache keyed lower
-        // that may not move down is dropped (the caller's reclaim) before
-        // anything keyed above it moves down. A sweep (`now`) moves what its
-        // row keeps off the device whatever lies below.
-        let mut floor = None;
-        let mut below = Vec::new();
-        for (key, ids, _) in order.groups() {
-            let ids = self.at_rest(ids, &reads);
-            if ids.is_empty() {
-                continue;
-            }
-            if !now
-                && ids
-                    .iter()
-                    .all(|&id| self.tiers_of(id, &keys) & retention::HOST == 0)
-                && self.table.frees_device_pages(&self.roots(&ids))
-            {
-                floor = Some(*key);
-                break;
-            }
-            below.push((*key, ids));
-        }
-        self.keep_order(order, &keys);
-        let mut groups: Vec<(i64, Vec<u64>)> = below
-            .into_iter()
-            .filter(|(key, _)| floor.is_none_or(|floor| *key < floor))
-            .map(|(key, ids)| {
-                let ids: Vec<u64> = ids
-                    .into_iter()
-                    .filter(|&id| {
-                        let tiers = self.tiers_of(id, &keys);
-                        tiers & retention::HOST != 0 && (!now || tiers & retention::DEVICE == 0)
-                    })
-                    .collect();
-                (key, ids)
-            })
-            .filter(|(_, ids)| !ids.is_empty())
-            .collect();
-        for last in [false, true] {
-            let mut later = Vec::new();
-            for (key, ids) in std::mem::take(&mut groups) {
-                if !last && !self.table.frees_device_pages(&self.roots(&ids)) {
-                    later.push((key, ids));
-                    continue;
-                }
-                // What a higher key also covers stays with it.
-                let above = self.above(key, &keys);
-                let mut pages = self.table.cache_only_pages(&self.roots(&ids), &above);
-                if pages.is_empty() {
-                    continue;
-                }
-                // Each tier holds the highest keys first: short of free slots
-                // below, the group's room comes from idle cache the host
-                // holds keyed lower, lowest first. Keyed alike (no policy),
-                // nothing is displaced and a demote takes free slots only.
-                // Disk is room only for a group every row of which lets it
-                // on disk; the rest moves to the host or nowhere.
-                let disk = if ids
-                    .iter()
-                    .all(|&id| self.tiers_of(id, &keys) & retention::DISK != 0)
-                {
-                    self.disk_pool.available()
-                } else {
-                    0
-                };
-                let want = pages.len().min(room);
-                if self.host_pool.available() + disk < want {
-                    let host = want.saturating_sub(disk);
-                    if self.drop_entries_off_device(host, &keys, Some(key)) > 0 {
-                        // Dropping can compact the pages just listed.
-                        pages = self.table.cache_only_pages(&self.roots(&ids), &above);
-                    }
-                }
-                let free = self.host_pool.available() + disk;
-                if pages.is_empty() {
-                    continue;
-                }
-                // The lowest group finds no room below: it is dropped (the
-                // caller's reclaim) before anything keyed above it moves down.
-                if free == 0 {
-                    return Ok(None);
-                }
-                pages.truncate(room.min(free));
-                tracing::debug!(target: "pie::kv", pages = pages.len(), "demote");
-                let txn = self.prepare_move_out(&HashSet::new(), pages)?;
-                return Ok(Some(txn));
-            }
-            groups = later;
-        }
-        Ok(None)
-    }
-
-    /// Moves idle cache parked on the host on down to disk, lowest
-    /// retention key first, until `wanted` pages go or the disk is full:
-    /// what a host short of room would otherwise drop. Only a shared pool's kv
-    /// list moves host -> disk (CONTRACT-BC 22), and only cache whose tiers
-    /// name the disk is copied: the rest on the host is dropped when the
-    /// host's room is wanted (`prepare_suspend`). `None`
-    /// when nothing is left to copy.
-    pub fn prepare_spill(&mut self, wanted: usize, keys: impl Keys) -> Option<KvSpillTxn> {
-        let shape = self.shape?;
-        let mut room = self.disk_pool.available();
-        self.split_at_steps(&keys, self.cache.keys().copied().collect());
-        let mut pages: Vec<(TriePageLocation, HostKvSlotId)> = Vec::new();
-        let mut taken: HashSet<TriePageLocation> = HashSet::new();
-        for (key, ids, _) in self.order_where(&keys, KvPageTable::holds_on_host) {
-            if pages.len() >= wanted || room == 0 {
-                break;
-            }
-            // Only what its tiers let on disk goes there: the rest is dropped
-            // when the host's room is wanted.
-            let ids: Vec<u64> = ids
-                .into_iter()
-                .filter(|&id| self.tiers_of(id, &keys) & retention::DISK != 0)
-                .collect();
-            if ids.is_empty() {
-                continue;
-            }
-            // What a higher key also covers stays with it.
-            let above = self.above(key, &keys);
-            let mut group = self.table.cache_only_host_slots(&self.roots(&ids), &above);
-            group.retain(|(location, _)| !taken.contains(location));
-            group.truncate(room.min(wanted - pages.len()));
-            room -= group.len();
-            taken.extend(group.iter().map(|&(at, _)| at));
-            pages.extend(group);
-        }
-        self.below_cached.set(None);
-        self.droppable_below.set(None);
-        if pages.is_empty() {
-            return None;
-        }
-        let disk = self
-            .disk_pool
-            .try_alloc_n(pages.len())
-            .expect("counted above");
-        self.table
-            .pin_swap_locations(pages.iter().map(|&(location, _)| location));
-        tracing::debug!(target: "pie::kv", pages = pages.len(), "spill host to disk");
-        Some(KvSpillTxn {
-            pages: pages
-                .into_iter()
-                .zip(disk)
-                .map(|((location, host), disk)| (location, host, disk))
-                .collect(),
-            shape,
-        })
-    }
-
-    /// `n` whole disk chunks of the slot file for something other than kv
-    /// (a parked role's slots, laid out in a chunk of their own shape as on
-    /// the device, CONTRACT-BC 22, [`crate::store::roles::DiskSlots`]), a
-    /// disk chunk `per_chunk` kv slots, as chunk ids, all or none: counted
-    /// out of the disk's room as kv's are.
-    pub fn take_disk_chunks(&mut self, n: usize, per_chunk: u32) -> Option<Vec<u32>> {
-        let per_chunk = per_chunk.max(1);
-        let firsts = self.disk_pool.try_alloc_aligned_runs(n, per_chunk)?;
-        self.below_cached.set(None);
-        self.droppable_below.set(None);
-        self.guest_disk_slots += firsts.len() as u32 * per_chunk;
-        Some(firsts.into_iter().map(|slot| slot.0 / per_chunk).collect())
-    }
-
-    /// The kv pages held on every tier, each once, and the idle cache's
-    /// among them, read now ([`KvCensus`]): what the capacity gate counts
-    /// kv by (`planner::PoolPort::capacity_census`).
-    #[must_use]
-    pub fn census(&self) -> KvCensus {
-        let disk_out = self
-            .disk_pool
-            .capacity()
-            .saturating_sub(self.disk_pool.available() as u32);
-        let roots = self.table.unused_cache_roots();
-        let (idle_host, idle_disk) =
-            if self.host_pool.capacity() == 0 && self.disk_pool.capacity() == 0 {
-                (0, 0)
-            } else {
-                self.table.cache_only_below_device(&roots, &[])
-            };
-        KvCensus {
-            held: u64::from(self.pool.out())
-                + u64::from(self.host_pool.out())
-                + u64::from(disk_out.saturating_sub(self.guest_disk_slots)),
-            guest_disk: u64::from(self.guest_disk_slots),
-            moving: self.table.moving_pages() as u64,
-            idle: u64::from(self.table.device_pages_freed(&roots))
-                + u64::from(idle_host)
-                + u64::from(idle_disk),
-            disk_slots: self.disk_pool.capacity(),
-        }
-    }
-
-    /// The device's list chunks and the pages in each that may move, by
-    /// logical chunk: each chunk's used slots, and its pages with the
-    /// processes reading them (`None` for a chunk one of whose slots stays:
-    /// a page a move or pin holds, one read by a set of a process
-    /// `may_move` refuses, or a slot let go and still waiting on a fire).
-    /// Chunks a chunk move or copy holds are left out as sources and as
-    /// destinations alike.
-    fn list_chunk_pages(
-        &self,
-        may_move: MayMove<'_>,
-    ) -> Option<(
-        u32,
-        Vec<crate::store::slots::SingleChunk>,
-        BTreeMap<u32, ChunkPages>,
-    )> {
-        let (shared, shape) = self.pool.shared_shape()?;
-        let (spc, chunks) = shared.lock().unwrap().single_chunks(shape);
-        if spc == 0 {
-            return None;
-        }
-        let base = self.pool.base();
-        let mut by_chunk: BTreeMap<u32, ChunkPages> = BTreeMap::new();
-        for (location, id, readers) in self.table.device_pages_by_reader() {
-            let chunk = id.0.saturating_sub(base) / spc;
-            let entry = by_chunk
-                .entry(chunk)
-                .or_insert_with(|| Some((Vec::new(), BTreeSet::new(), BTreeSet::new())));
-            let Some((pages, running, parked)) = entry else {
-                continue;
-            };
-            let movable = readers.is_some_and(|readers| {
-                readers.into_iter().all(|(ws, suspended)| {
-                    match self.table.owner(ws).ok().flatten() {
-                        Some(pid) if may_move(pid, suspended) => {
-                            if suspended {
-                                parked.insert(pid);
-                            } else {
-                                running.insert(pid);
-                            }
-                            true
-                        }
-                        _ => false,
-                    }
-                })
-            });
-            if movable {
-                pages.push((location, id));
-            } else {
-                *entry = None;
-            }
-        }
-        Some((spc, chunks, by_chunk))
-    }
-
-    /// The list chunks a compaction empties for `wanted` whole chunks
-    /// ([`ListCompaction`]): free list slots scattered across partly used
-    /// chunks are room a bind or a restore of whole chunks cannot take, and
-    /// moving the pages of the emptiest chunks into the free slots of the
-    /// rest frees those chunks whole. A chunk is a source only where every
-    /// slot it holds is a page that may move (`may_move` names the
-    /// processes whose sets may be fenced for it, and the parked ones whose
-    /// restore may wait for it); its pages go to the free slots of the
-    /// chunks left, fullest first. Fewest pages first, then the lowest
-    /// chunk: as many chunks as `wanted`, or as many as the free slots
-    /// elsewhere take. `None` where none empties.
-    #[must_use]
-    pub fn plan_list_compaction(
-        &self,
-        wanted: u32,
-        may_move: MayMove<'_>,
-    ) -> Option<ListCompaction> {
-        let (spc, chunks, by_chunk) = self.list_chunk_pages(may_move)?;
-        let mut room: u64 = chunks
-            .iter()
-            .filter(|chunk| chunk.settled)
-            .map(|chunk| u64::from(spc - chunk.used))
-            .sum();
-        #[allow(clippy::type_complexity)]
-        let mut sources: Vec<(u32, u32, &BTreeSet<ProcessId>, &BTreeSet<ProcessId>)> = chunks
-            .iter()
-            .filter(|chunk| chunk.settled && chunk.used > 0)
-            .filter_map(|chunk| {
-                let (pages, running, parked) = by_chunk.get(&chunk.logical)?.as_ref()?;
-                (pages.len() as u32 == chunk.used).then_some((
-                    chunk.used,
-                    chunk.logical,
-                    running,
-                    parked,
-                ))
-            })
-            .collect();
-        sources.sort_unstable_by_key(|&(used, logical, ..)| (used, logical));
-        let (mut picked, mut moving) = (Vec::new(), 0u64);
-        let (mut readers, mut parked) = (BTreeSet::new(), BTreeSet::new());
-        for (used, logical, running, held) in sources {
-            if picked.len() as u32 >= wanted {
-                break;
-            }
-            // Emptied, it is no destination: its free slots leave the room.
-            let left = room - u64::from(spc - used);
-            if moving + u64::from(used) > left {
-                continue;
-            }
-            room = left;
-            moving += u64::from(used);
-            picked.push(logical);
-            readers.extend(running.iter().copied());
-            parked.extend(held.iter().copied());
-        }
-        (!picked.is_empty()).then(|| ListCompaction {
-            chunks: picked,
-            pages: moving as usize,
-            readers: readers.into_iter().collect(),
-            parked: parked.into_iter().collect(),
-        })
-    }
-
-    /// Takes `plan`'s pages out of their chunks: each chunk whose every
-    /// slot still holds a page that may move (`fenced` names the running
-    /// processes whose sets are fenced now, none of their fires in flight;
-    /// the plan's parked ones are held from their restore) has its
-    /// pages given fresh slots in the partly filled chunks outside the plan
-    /// and pinned as a move's until [`Self::commit_relocate`] or
-    /// [`Self::abort_relocate`]. A chunk that changed since the plan (a
-    /// page taken into it, a reader not fenced) is left where it lies.
-    /// `None` where no chunk of the plan still empties.
-    pub fn prepare_relocate(
-        &mut self,
-        plan: &ListCompaction,
-        fenced: &HashSet<ProcessId>,
-    ) -> Option<KvRelocateTxn> {
-        let may_move = |pid: ProcessId, suspended: bool| {
-            if suspended {
-                plan.parked.contains(&pid)
-            } else {
-                fenced.contains(&pid)
-            }
-        };
-        let (_, chunks, by_chunk) = self.list_chunk_pages(&may_move)?;
-        let used: HashMap<u32, (u32, bool)> = chunks
-            .iter()
-            .map(|chunk| (chunk.logical, (chunk.used, chunk.settled)))
-            .collect();
-        let mut emptied = Vec::new();
-        let mut pages = Vec::new();
-        for &logical in &plan.chunks {
-            let Some(&(count, true)) = used.get(&logical) else {
-                continue;
-            };
-            let Some(Some((movable, ..))) = by_chunk.get(&logical) else {
-                continue;
-            };
-            if movable.len() as u32 != count || count == 0 {
-                continue;
-            }
-            emptied.push(logical);
-            pages.extend(movable.iter().copied());
-        }
-        if pages.is_empty() {
-            return None;
-        }
-        // Chunks a copy or a chunk move holds take no page either.
-        let outside: BTreeSet<u32> = emptied
-            .iter()
-            .copied()
-            .chain(
-                chunks
-                    .iter()
-                    .filter(|chunk| !chunk.settled)
-                    .map(|chunk| chunk.logical),
-            )
-            .collect();
-        let to = self.pool.try_alloc_outside(pages.len(), &outside)?;
-        self.table
-            .pin_swap_locations(pages.iter().map(|&(location, _)| location));
-        Some(KvRelocateTxn {
-            pages: pages
-                .into_iter()
-                .zip(to)
-                .map(|((location, from), to)| (location, from, to))
-                .collect(),
-            shape: self.shape,
-            chunks: emptied,
-        })
-    }
-
-    /// The copy of `txn` landed: each page reads its new slot from now on
-    /// (every working set's table is read again), and its old slot goes
-    /// back, its chunk free once all of them have. No fire reads the old
-    /// slots: their readers were fenced with no fire in flight, and the
-    /// copy out of them, ordered behind every fire before it, has landed.
-    pub fn commit_relocate(&mut self, txn: KvRelocateTxn) -> Result<usize, KvStoreError> {
-        let replacements: Vec<_> = txn
-            .pages
-            .iter()
-            .map(|&(location, from, to)| {
-                (
-                    location,
-                    KvPageBacking::Resident(from),
-                    KvPageBacking::Resident(to),
-                )
-            })
-            .collect();
-        if let Err(error) = self.table.replace_backings(&replacements) {
-            self.abort_relocate(txn);
-            return Err(error.into());
-        }
-        self.reindex_cache_after_replace(&replacements);
-        let freed = self
-            .table
-            .unpin_swap_locations(txn.pages.iter().map(|&(location, ..)| location));
-        for flat in self.flat.values_mut() {
-            *flat = None;
-        }
-        let count = txn.pages.len();
-        self.give_back(txn.pages.into_iter().map(|(_, from, _)| from).collect());
-        self.end_move(freed);
-        Ok(count)
-    }
-
-    /// `txn` did not land: its pages stay where they lay, and the slots
-    /// taken for them go back (the copy into them settled first).
-    pub fn abort_relocate(&mut self, txn: KvRelocateTxn) {
-        let freed = self
-            .table
-            .unpin_swap_locations(txn.pages.iter().map(|&(location, ..)| location));
-        self.pool
-            .release_reserved(txn.pages.into_iter().map(|(_, _, to)| to).collect());
-        self.end_move(freed);
-    }
-
-    /// The disk tier's free slots, idle cache's not counted.
-    #[must_use]
-    pub fn disk_free_slots(&self) -> usize {
-        self.disk_pool.available()
-    }
-
-    /// Chunks [`Self::take_disk_chunks`] took, free again.
-    pub fn give_disk_chunks(&mut self, chunks: &[u32], per_chunk: u32) {
-        let per_chunk = per_chunk.max(1);
-        let firsts: Vec<DiskKvSlotId> = chunks
-            .iter()
-            .map(|&chunk| DiskKvSlotId(chunk * per_chunk))
-            .collect();
-        self.disk_pool.release_runs(&firsts, per_chunk);
-        self.below_cached.set(None);
-        self.droppable_below.set(None);
-        self.guest_disk_slots = self
-            .guest_disk_slots
-            .saturating_sub(firsts.len() as u32 * per_chunk);
-    }
-
-    /// Parked sets' pages on the host going on down to disk, the sets of
-    /// `order` first (the victim order: what would be evicted first), until
-    /// `wanted` pages go or the disk is full: host room for a parked
-    /// process's role slots, older parked kv going below the newer role
-    /// state. A page another move holds stays.
-    /// `None` when nothing goes.
-    pub fn prepare_parked_spill(
-        &mut self,
-        wanted: usize,
-        order: &[WorkingSetId],
-    ) -> Option<KvSpillTxn> {
-        let shape = self.shape?;
-        let mut room = self.disk_pool.available();
-        let mut pages: Vec<(TriePageLocation, HostKvSlotId)> = Vec::new();
-        let mut taken: HashSet<TriePageLocation> = HashSet::new();
-        for &ws in order {
-            if pages.len() >= wanted || room == 0 {
-                break;
-            }
-            let Ok(swapped) = self.table.swapped_pages(&HashSet::from([ws])) else {
-                continue;
-            };
-            let mut group: Vec<(TriePageLocation, HostKvSlotId)> = swapped
-                .into_iter()
-                .filter_map(|(location, backing)| match backing {
-                    KvPageBacking::Swapped(host) => Some((location, host)),
-                    _ => None,
-                })
-                .filter(|&(location, _)| {
-                    !taken.contains(&location) && !self.table.page_location_pinned(location)
-                })
-                .collect();
-            group.truncate(room.min(wanted.saturating_sub(pages.len())));
-            room -= group.len();
-            taken.extend(group.iter().map(|&(at, _)| at));
-            pages.extend(group);
-        }
-        self.below_cached.set(None);
-        self.droppable_below.set(None);
-        if pages.is_empty() {
-            return None;
-        }
-        let disk = self
-            .disk_pool
-            .try_alloc_n(pages.len())
-            .expect("counted above");
-        self.table
-            .pin_swap_locations(pages.iter().map(|&(location, _)| location));
-        tracing::debug!(target: "pie::kv", pages = pages.len(), "parked kv host to disk");
-        Some(KvSpillTxn {
-            pages: pages
-                .into_iter()
-                .zip(disk)
-                .map(|((location, host), disk)| (location, host, disk))
-                .collect(),
-            shape,
-        })
-    }
-
-    /// The spill that makes host room for suspending `working_sets`, where
-    /// the host is short of it: host room is for what is paused before what
-    /// is cached, and cache that goes on down to disk is not dropped.
-    pub fn prepare_suspend_spill(
-        &mut self,
-        working_sets: &HashSet<WorkingSetId>,
-        keys: impl Keys,
-    ) -> Option<KvSpillTxn> {
-        self.shape?;
-        let pages = self.table.movable_resident_pages(working_sets).ok()?.len();
-        let short = pages.saturating_sub(self.host_pool.available());
-        if short == 0 {
-            return None;
-        }
-        self.prepare_spill(short, keys)
-    }
-
-    /// The spill's pages are on disk now: their host slots go back. Answers
-    /// the pages moved.
-    pub fn commit_spill(&mut self, txn: KvSpillTxn) -> usize {
-        let replacements: Vec<_> = txn
-            .pages
-            .iter()
-            .map(|&(location, host, disk)| {
-                (
-                    location,
-                    KvPageBacking::Swapped(host),
-                    KvPageBacking::OnDisk(disk),
-                )
-            })
-            .collect();
-        if self.table.replace_backings(&replacements).is_err() {
-            self.abort_spill(txn);
-            return 0;
-        }
-        self.reindex_cache_after_replace(&replacements);
-        let freed = self
-            .table
-            .unpin_swap_locations(txn.pages.iter().map(|&(location, ..)| location));
-        let count = txn.pages.len();
-        self.host_pool
-            .release_reserved(txn.pages.into_iter().map(|(_, host, _)| host).collect());
-        self.below_cached.set(None);
-        self.droppable_below.set(None);
-        self.end_move(freed);
-        tracing::debug!(target: "pie::kv", pages = count, "spilled host to disk");
-        count
-    }
-
-    /// The pages stay on the host; the disk slots go back.
-    pub fn abort_spill(&mut self, txn: KvSpillTxn) {
-        let freed = self
-            .table
-            .unpin_swap_locations(txn.pages.iter().map(|&(location, ..)| location));
-        self.disk_pool
-            .release_reserved(txn.pages.into_iter().map(|(.., disk)| disk).collect());
-        self.end_move(freed);
-    }
-
-    /// Idle cache pages parked on the host that only the cache reads: what
-    /// a host short of room can move on down to disk.
-    pub fn host_cache_pages(&self) -> u32 {
-        self.below_device_cache_pages().0
-    }
-
-    /// Idle cache pages below the device that only the cache reads,
-    /// `(on the host, on disk)`: dropping them frees their slots for any
-    /// demand. A count stands as [`Self::reclaimable_cache_pages`]' does.
-    pub fn below_device_cache_pages(&self) -> (u32, u32) {
-        if self.host_pool.capacity() == 0 && self.disk_pool.capacity() == 0 {
-            return (0, 0);
-        }
-        if let Some((at, took, pages)) = self.below_cached.get()
-            && at.elapsed() < std::time::Duration::from_secs(1).max(took * 50)
-        {
-            return pages;
-        }
-        let began = Instant::now();
-        let roots = self.table.unused_cache_roots();
-        let pages = self.table.cache_only_below_device(&roots, &[]);
-        self.below_cached.set(Some((began, began.elapsed(), pages)));
-        pages
-    }
-
-    /// [`Self::below_device_cache_pages`] as a demand may take it by
-    /// dropping idle cache ([`Self::drop_entries_off_device`]): below the
-    /// device no key keeps it, it only orders what goes. A count stands as
-    /// [`Self::below_device_cache_pages`]' does, under the keys' revision;
-    /// under keys of none it is taken each time.
-    pub fn droppable_below_device(&self, keys: impl Keys) -> (u32, u32) {
-        if self.host_pool.capacity() == 0 && self.disk_pool.capacity() == 0 {
-            return (0, 0);
-        }
-        let revision = keys.revision();
-        if let (Some(revision), Some((at, took, read, pages))) =
-            (revision, self.droppable_below.get())
-            && read == revision
-            && at.elapsed() < std::time::Duration::from_secs(1).max(took * 50)
-        {
-            return pages;
-        }
-        let began = Instant::now();
-        let unused: HashSet<NodeId> = self.table.unused_cache_roots().into_iter().collect();
-        let (mut droppable, kept): (Vec<NodeId>, Vec<NodeId>) = (Vec::new(), Vec::new());
-        for entry in self.cache.values() {
-            let root = entry.path.terminal;
-            if !unused.contains(&root) {
-                continue;
-            }
-            // Keys order what goes, never keep it (PLEX 1.1): all of it is room.
-            droppable.push(root);
-        }
-        let pages = self.table.cache_only_below_device(&droppable, &kept);
-        if let Some(revision) = revision {
-            self.droppable_below
-                .set(Some((began, began.elapsed(), revision, pages)));
-        }
-        pages
     }
 
     pub fn below_device(&self, run: &[TriePageLocation]) -> usize {
@@ -2497,74 +1634,6 @@ impl KvStore {
                 )
             })
             .count()
-    }
-
-    /// The run stays held, after the commit too, until
-    /// [`Self::release_reader`]: what brought it up maps it in first.
-    pub fn prepare_promote(
-        &mut self,
-        run: &[TriePageLocation],
-        granted: &mut Vec<PhysicalKvPageId>,
-    ) -> Result<Option<KvResidencyTxn>, KvStoreError> {
-        let Some(last) = run.last() else {
-            return Ok(None);
-        };
-        let mut below = Vec::new();
-        for &location in run {
-            if self.table.page_location_pinned(location) {
-                return Ok(None);
-            }
-            match self.table.backing_at(&location)? {
-                at if self.put_out(&at) => return Ok(None),
-                KvPageBacking::Resident(_) => {}
-                swapped => below.push((location, swapped)),
-            }
-        }
-        if below.is_empty() {
-            return Ok(None);
-        }
-        if granted.len() < below.len() {
-            return Err(KvStoreError::GrantMismatch {
-                required: below.len(),
-                granted: granted.len(),
-            });
-        }
-        self.table.pin(last.node);
-        let gpu: Vec<PhysicalKvPageId> = granted.drain(..below.len()).collect();
-        let pages: Vec<SwapPage> = below
-            .into_iter()
-            .zip(gpu)
-            .map(|((location, swapped), gpu_id)| SwapPage {
-                location,
-                gpu_id,
-                swapped,
-            })
-            .collect();
-        self.table
-            .pin_swap_locations(pages.iter().map(|page| page.location));
-        Ok(Some(KvResidencyTxn {
-            working_sets: HashSet::new(),
-            pages,
-            pinned: vec![last.node],
-            shape: self.shape,
-        }))
-    }
-
-    pub fn commit_promote(&mut self, mut txn: KvResidencyTxn) -> Result<ReaderPin, KvStoreError> {
-        let pinned = std::mem::take(&mut txn.pinned);
-        match self.commit_restore(txn) {
-            Ok(_) => Ok(ReaderPin {
-                nodes: pinned,
-                outside: false,
-            }),
-            Err(error) => {
-                self.release_reader(ReaderPin {
-                    nodes: pinned,
-                    outside: false,
-                });
-                Err(error)
-            }
-        }
     }
 
     /// Each cache entry's pages by key, from token 0: the runs this worker
@@ -2626,74 +1695,16 @@ impl KvStore {
         Ok(logged.cut(0, rows as usize).text().map(<[u32]>::to_vec))
     }
 
-    ///
-    /// None on a shared pool: its host slots are slot refs of the host
-    /// tier, which the engine's byte reads and writes (`read_host_kv`) do
-    /// not name.
-    /// The shared pool's list shape the pages are slots of; `None` for a
-    /// pinned pool.
-    pub fn shared_list(&self) -> Option<::engine::chunk::ShapeId> {
-        self.shape
-    }
-
-    pub fn alloc_host_slots(&mut self, n: usize) -> Option<Vec<HostKvSlotId>> {
-        if self.shape.is_some() {
-            return None;
-        }
-        self.host_pool.try_alloc_n(n)
-    }
-
-    /// A shared pool's host slots for a read or a write none of the
-    /// planner's: kv list slots of its host tier, whose bytes the engine
-    /// reads and writes by those refs (`Tiers::read`), not by
-    /// `read_host_kv`. `None` off a shared pool, or if the host lacks them.
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(dead_code, reason = "the browser has no host or disk tier")
-    )]
-    pub fn alloc_tier_slots(&mut self, n: usize) -> Option<Vec<HostKvSlotId>> {
-        self.shape?;
-        self.host_pool.try_alloc_n(n)
-    }
-
     /// Gives reserved backings back to the pools they came from.
     fn release_backings(&mut self, backings: Vec<KvPageBacking>) {
-        let (mut device, mut host, mut disk) = (Vec::new(), Vec::new(), Vec::new());
-        for backing in backings {
-            match backing {
-                KvPageBacking::Resident(page) | KvPageBacking::Aside(page) => device.push(page),
-                KvPageBacking::Swapped(slot) => host.push(slot),
-                KvPageBacking::OnDisk(slot) => disk.push(slot),
-            }
-        }
+        let device: Vec<_> = backings
+            .into_iter()
+            .map(|backing| match backing {
+                KvPageBacking::Resident(page) | KvPageBacking::Aside(page) => page,
+            })
+            .collect();
         self.check_given_back(&device, "reserved backings given back");
         self.pool.release_reserved(device);
-        self.host_pool.release_reserved(host);
-        self.disk_pool.release_reserved(disk);
-    }
-
-    pub fn free_host_slots(&mut self, slots: Vec<HostKvSlotId>) {
-        self.host_pool.release_reserved(slots);
-    }
-
-    /// Pages another worker sealed, kept here as one cache entry in the host
-    /// tier: `slots` already hold their bytes. A pass whose rows they cover
-    /// promotes them as it would pages this worker demoted. They extend the
-    /// sealed pages `prefix` names, which must be found here whole; an empty
-    /// `prefix` starts at token 0.
-    pub fn import_cached(
-        &mut self,
-        prefix: &[Hash256],
-        token_hashes: Vec<Vec<Option<Hash256>>>,
-        page_hashes: Vec<Hash256>,
-        slots: Vec<HostKvSlotId>,
-    ) -> bool {
-        self.import_cached_at(
-            prefix,
-            token_hashes,
-            page_hashes,
-            slots.into_iter().map(KvPageBacking::Swapped).collect(),
-        )
     }
 
     /// [`Self::import_cached`] for pages that sit anywhere: host slots, or
@@ -2746,19 +1757,6 @@ impl KvStore {
         );
         self.note_change(node, true);
         true
-    }
-
-    /// The tokens' hashes of every page of `run`, page after page: what a
-    /// worker that keeps the run without computing it needs to go on from
-    /// it. `None` when a page of it is not hashed whole.
-    pub fn run_slots(&self, run: &[TriePageLocation]) -> Option<Vec<Hash256>> {
-        let mut slots = Vec::new();
-        for location in run {
-            for hash in self.table.token_hashes_at(location)? {
-                slots.push((*hash)?);
-            }
-        }
-        Some(slots)
     }
 
     /// A run of sealed pages, held so it is neither moved nor reclaimed while
@@ -2876,12 +1874,6 @@ impl KvStore {
                 });
             }
         }
-    }
-
-    /// Whether a slot below the device is in use.
-    pub fn holds_below_device(&self) -> bool {
-        self.host_pool.available() < self.host_pool.capacity() as usize
-            || self.disk_pool.available() < self.disk_pool.capacity() as usize
     }
 
     /// Whether a reader outside the fleet holds pages here
@@ -3547,47 +2539,6 @@ impl KvStore {
         }
     }
 
-    /// Refreshes `cache_page_keys` / `cache_key_pages` whenever `replace_backings`
-    /// swaps a page in, swaps a page out, or relocates a resident page ID.
-    fn reindex_cache_after_replace(
-        &mut self,
-        replacements: &[(TriePageLocation, KvPageBacking, KvPageBacking)],
-    ) {
-        if self.cache_node_keys.is_empty() || replacements.is_empty() {
-            return;
-        }
-        let mut affected: HashSet<u64> = HashSet::new();
-        for (loc, old_b, new_b) in replacements {
-            if (matches!(old_b, KvPageBacking::Resident(_))
-                || matches!(new_b, KvPageBacking::Resident(_)))
-                && let Some(ks) = self.cache_node_keys.get(&loc.node)
-            {
-                affected.extend(ks.iter().copied());
-            }
-        }
-        for key in affected {
-            if let Some(old_pages) = self.cache_key_pages.remove(&key) {
-                for pid in old_pages {
-                    if let Some(ks) = self.cache_page_keys.get_mut(&pid) {
-                        ks.retain(|&k| k != key);
-                        if ks.is_empty() {
-                            self.cache_page_keys.remove(&pid);
-                        }
-                    }
-                }
-            }
-            if let Some(terminal) = self.cache.get(&key).map(|e| e.path.terminal) {
-                let pages = self.table.path_kept_page_ids(terminal);
-                for &pid in &pages {
-                    self.cache_page_keys.entry(pid).or_default().push(key);
-                }
-                if !pages.is_empty() {
-                    self.cache_key_pages.insert(key, pages);
-                }
-            }
-        }
-    }
-
     fn recycle_backings(&mut self, backings: Vec<KvPageBacking>, epoch: u64) {
         if !backings.is_empty() {
             tracing::debug!(target: "runtime::store::kv", epoch, ?backings, "backings let go");
@@ -3601,7 +2552,6 @@ impl KvStore {
             .collect();
         self.check_given_back(&resident, "backings let go");
         let (mut resident, mut off) = (Vec::new(), Vec::new());
-        let mut swapped = Vec::new();
         for backing in backings {
             match backing {
                 KvPageBacking::Resident(id) if self.put_out(&backing) => off.push(id),
@@ -3610,7 +2560,6 @@ impl KvStore {
                     self.aside -= 1;
                     off.push(id);
                 }
-                swapped_backing => swapped.push(swapped_backing),
             }
         }
         if let Some(reclaiming) = &mut self.reclaiming {
@@ -3627,7 +2576,6 @@ impl KvStore {
         self.pool.recycle_after_epoch(resident, epoch);
         // Read by no fire since it left the device, unless one copies it.
         self.give_back(off);
-        self.release_swapped(swapped);
     }
 
     /// Gives back device pages whose sets' fires have all settled: now, or
@@ -3659,21 +2607,6 @@ impl KvStore {
     fn copied_through(&self, id: PhysicalKvPageId) -> u64 {
         let copied = self.copied.iter().filter(|&&(page, _)| page == id);
         copied.map(|&(_, epoch)| epoch).max().unwrap_or(0)
-    }
-
-    fn release_swapped(&mut self, backings: impl IntoIterator<Item = KvPageBacking>) {
-        let (mut host, mut disk) = (Vec::new(), Vec::new());
-        for backing in backings {
-            match backing {
-                KvPageBacking::Swapped(slot) => host.push(slot),
-                KvPageBacking::OnDisk(slot) => disk.push(slot),
-                KvPageBacking::Resident(_) | KvPageBacking::Aside(_) => {
-                    unreachable!("released below the device")
-                }
-            }
-        }
-        self.host_pool.release_reserved(host);
-        self.disk_pool.release_reserved(disk);
     }
 
     pub fn write_demand(
@@ -3958,11 +2891,6 @@ impl KvStore {
         )
     }
 
-    /// The shared pool's kv list shape its pages are slots of, if any.
-    pub fn list_shape(&self) -> Option<::engine::chunk::ShapeId> {
-        self.shape
-    }
-
     /// Whether `ws` is in a move now.
     pub fn set_in_move(&self, ws: WorkingSetId) -> bool {
         self.table.in_move(&HashSet::from([ws])).unwrap_or(false)
@@ -4189,263 +3117,6 @@ impl KvStore {
         emptied.saturating_sub(u32::try_from(opened).unwrap_or(u32::MAX))
     }
 
-    /// Host room is for what is paused before what is cached, as far as the
-    /// retention keys let the cache go ([`Self::drop_entries_off_device`],
-    /// [`Self::make_swap_room`]): past that the suspend is refused as
-    /// [`KvStoreError::HostSwapFull`], and waits for room.
-    pub fn prepare_suspend(
-        &mut self,
-        working_sets: &HashSet<WorkingSetId>,
-        keys: impl Keys,
-    ) -> Result<Option<KvResidencyTxn>, KvStoreError> {
-        let mut pages = self.table.movable_resident_pages(working_sets)?;
-        if self.host_pool.available() < pages.len() {
-            self.drop_entries_off_device(pages.len(), &keys, None);
-            // Dropping can compact the pages just listed: list them again.
-            pages = self.table.movable_resident_pages(working_sets)?;
-        }
-        if pages.is_empty() {
-            return Ok(None);
-        }
-        let available = self.make_swap_room(pages.len(), &keys);
-        if available < pages.len() {
-            return Err(KvStoreError::HostSwapFull {
-                requested: pages.len(),
-                available,
-            });
-        }
-        Ok(Some(self.prepare_move_out(working_sets, pages)?))
-    }
-
-    /// Its readers are suspended already and stay so.
-    pub fn prepare_sweep(
-        &mut self,
-        keep: &HashSet<WorkingSetId>,
-        room: usize,
-        order: &[(WorkingSetId, u64)],
-        wanted: usize,
-        keys: impl Keys,
-    ) -> Result<Option<KvResidencyTxn>, KvStoreError> {
-        self.prepare_sweep_with(keep, room, order, wanted, true, &keys)
-    }
-
-    /// [`Self::prepare_sweep`] of the tails alone: the heads `order` names
-    /// stay even when fewer pages than wanted move.
-    pub fn prepare_tail_sweep(
-        &mut self,
-        keep: &HashSet<WorkingSetId>,
-        room: usize,
-        order: &[(WorkingSetId, u64)],
-        wanted: usize,
-        keys: impl Keys,
-    ) -> Result<Option<KvResidencyTxn>, KvStoreError> {
-        self.prepare_sweep_with(keep, room, order, wanted, false, &keys)
-    }
-
-    fn prepare_sweep_with(
-        &mut self,
-        keep: &HashSet<WorkingSetId>,
-        room: usize,
-        order: &[(WorkingSetId, u64)],
-        wanted: usize,
-        spare_heads: bool,
-        keys: &impl Keys,
-    ) -> Result<Option<KvResidencyTxn>, KvStoreError> {
-        // In tokens as a policy states them, in pages here.
-        let page = u64::from(self.page_size.max(1));
-        let order: Vec<_> = order
-            .iter()
-            .map(|&(ws, tokens)| (ws, tokens.div_ceil(page)))
-            .collect();
-        let order = &order[..];
-        let mut pages = self.table.stranded_pages(keep, order, wanted, spare_heads);
-        if self.swap_available() < pages.len().min(room) {
-            let wanted = pages
-                .len()
-                .min(room)
-                .saturating_sub(self.disk_pool.available());
-            self.drop_entries_off_device(wanted, keys, None);
-            // Dropping can compact the pages just listed: list them again.
-            pages = self.table.stranded_pages(keep, order, wanted, spare_heads);
-        }
-        let available = self.make_swap_room(pages.len().min(room), keys);
-        pages.truncate(room.min(available));
-        if pages.is_empty() {
-            return Ok(None);
-        }
-        // Only the readers of what moves: one whose pages all stayed may be
-        // restored while this is out.
-        let readers = self.table.suspended_readers(&pages);
-        Ok(Some(self.prepare_move_out(&readers, pages)?))
-    }
-
-    fn swap_available(&self) -> usize {
-        self.host_pool.available() + self.disk_pool.available()
-    }
-
-    /// Frees swap slots for `wanted` pages, dropping idle cache on the disk
-    /// if it must ([`Self::idle_on_disk`]): the disk is the last tier, so
-    /// what it holds has nowhere lower to go, and yields to running work
-    /// whatever its key. Answers the slots free.
-    fn make_swap_room(&mut self, wanted: usize, keys: &impl Keys) -> usize {
-        let free = self.host_pool.available() + self.disk_pool.available();
-        if free < wanted {
-            self.yield_disk(wanted - free, keys);
-        }
-        let free = self.host_pool.available() + self.disk_pool.available();
-        if free < wanted {
-            // What idle cache below the device was counted to give is gone.
-            self.below_cached.set(None);
-            self.droppable_below.set(None);
-        }
-        free
-    }
-
-    /// The unused entries holding pages on disk, in the order they go: one
-    /// with pages on the device too after those with none, first those whose
-    /// tiers row does not name the disk, then the lowest retention key, then
-    /// the least recently used. Keys and rows only order: everything here may
-    /// go (the disk has no lower tier).
-    fn idle_on_disk(&self, keys: &impl Keys) -> Vec<(Instant, u64)> {
-        if self.disk_pool.capacity() == 0 || self.cache.is_empty() {
-            return Vec::new();
-        }
-        let unused: HashSet<NodeId> = self.table.unused_cache_roots().into_iter().collect();
-        let mut entries: Vec<(bool, bool, i64, Instant, u64)> = self
-            .cache
-            .iter()
-            .filter(|(_, entry)| {
-                let root = entry.path.terminal;
-                unused.contains(&root)
-                    && !self.table.in_move_at(root)
-                    && self.table.holds_on_disk(root)
-            })
-            .map(|(&id, entry)| {
-                let resident = self.table.holds_resident(entry.path.terminal);
-                let kept = self.tiers_of(id, keys) & retention::DISK != 0;
-                let key = keys.key_at(entry.owner, self.key_token(entry.path.pages));
-                (resident, kept, key, entry.last_use, id)
-            })
-            .collect();
-        entries.sort_unstable();
-        entries.into_iter().map(|(.., at, id)| (at, id)).collect()
-    }
-
-    /// Drops idle cache on the disk until `wanted` slots are free:
-    /// [`Self::idle_on_disk`] in order.
-    fn yield_disk(&mut self, wanted: usize, keys: &impl Keys) {
-        let idle = self.idle_on_disk(keys);
-        let start = self.disk_pool.available();
-        let freed = |store: &Self| store.disk_pool.available().saturating_sub(start);
-        for (_, id) in idle {
-            if freed(self) >= wanted {
-                break;
-            }
-            self.drop_entries(vec![id], By::Host);
-        }
-        tracing::debug!(target: "pie::kv", wanted, freed = freed(self), "idle cache on disk dropped for swap");
-    }
-
-    /// Drops idle cache held on the host until it has `wanted` slots free:
-    /// the lowest retention key first, then the least recently used, so the
-    /// host keeps the higher keys as the device does. Only what holds host
-    /// slots: an entry held on disk alone frees none, and dropping it lost
-    /// cache for no room. What its row lets on disk went there first, where
-    /// the disk had room (`prepare_suspend_spill`, a demote's spill); the
-    /// rest has no lower tier and is dropped. No lookup hits what goes, and
-    /// no one will bring it back.
-    fn drop_entries_off_device(
-        &mut self,
-        wanted: usize,
-        keys: &impl Keys,
-        below: Option<i64>,
-    ) -> usize {
-        let unused: HashSet<NodeId> = self.table.unused_cache_roots().into_iter().collect();
-        let mut entries: Vec<(i64, Instant, u64)> = self
-            .cache
-            .iter()
-            .filter(|(_, entry)| {
-                unused.contains(&entry.path.terminal)
-                    && !self.table.settled_on_device(entry.path.terminal)
-                    && self.table.holds_on_host(entry.path.terminal)
-            })
-            .map(|(&id, entry)| {
-                let key = keys.key_at(entry.owner, self.key_token(entry.path.pages));
-                (key, entry.last_use, id)
-            })
-            .filter(|&(key, _, _)| below.is_none_or(|below| key < below))
-            .collect();
-        entries.sort_unstable();
-        let mut dropped = Vec::new();
-        for (key, _, id) in entries {
-            if self.host_pool.available() >= wanted {
-                break;
-            }
-            self.drop_entries(vec![id], By::Host);
-            dropped.push(key);
-        }
-        tracing::debug!(target: "pie::kv", entries = dropped.len(), keys = ?dropped, wanted, ?below, "dropped off device");
-        dropped.len()
-    }
-
-    pub fn mark_suspended(&mut self, working_sets: &HashSet<WorkingSetId>) {
-        self.table.set_suspended(working_sets, true);
-    }
-
-    fn prepare_move_out(
-        &mut self,
-        working_sets: &HashSet<WorkingSetId>,
-        pages: Vec<(TriePageLocation, PhysicalKvPageId)>,
-    ) -> Result<KvResidencyTxn, KvStoreError> {
-        // Host first; what host cannot take goes to disk.
-        let on_host = self.host_pool.available().min(pages.len());
-        self.prepare_move_out_split(working_sets, pages, on_host)
-    }
-
-    /// [`Self::prepare_move_out`] with the first `on_host` pages to the host
-    /// and the rest to disk; both counted free by the caller.
-    fn prepare_move_out_split(
-        &mut self,
-        working_sets: &HashSet<WorkingSetId>,
-        pages: Vec<(TriePageLocation, PhysicalKvPageId)>,
-        on_host: usize,
-    ) -> Result<KvResidencyTxn, KvStoreError> {
-        let host = self.host_pool.try_alloc_n(on_host).expect("counted above");
-        let disk = self
-            .disk_pool
-            .try_alloc_n(pages.len() - on_host)
-            .expect("counted above");
-        let swapped: Vec<KvPageBacking> = host
-            .into_iter()
-            .map(KvPageBacking::Swapped)
-            .chain(disk.into_iter().map(KvPageBacking::OnDisk))
-            .collect();
-        let pinned = match self.table.pin_working_sets(working_sets) {
-            Ok(pinned) => pinned,
-            Err(error) => {
-                self.release_swapped(swapped);
-                return Err(error.into());
-            }
-        };
-        let pages: Vec<SwapPage> = pages
-            .into_iter()
-            .zip(swapped)
-            .map(|((location, gpu_id), swapped)| SwapPage {
-                location,
-                gpu_id,
-                swapped,
-            })
-            .collect();
-        self.table
-            .pin_swap_locations(pages.iter().map(|page| page.location));
-        Ok(KvResidencyTxn {
-            working_sets: working_sets.clone(),
-            pages,
-            pinned,
-            shape: self.shape,
-        })
-    }
-
     fn unpin_move(&mut self, txn: &KvResidencyTxn) -> Vec<KvPageBacking> {
         let mut freed = self.table.unpin_terminals(&txn.pinned);
         freed.extend(
@@ -4459,57 +3130,6 @@ impl KvStore {
         self.recycle_backings(freed, self.current_epoch());
         self.retire_idle();
         self.moved.notify_waiters();
-    }
-
-    pub fn commit_suspend(&mut self, txn: KvResidencyTxn) -> Result<usize, KvStoreError> {
-        let replacements: Vec<_> = txn
-            .pages
-            .iter()
-            .map(|page| {
-                (
-                    page.location,
-                    KvPageBacking::Resident(page.gpu_id),
-                    page.swapped,
-                )
-            })
-            .collect();
-        if let Err(error) = self.table.replace_backings(&replacements) {
-            self.abort_suspend(txn);
-            return Err(error.into());
-        }
-        self.reindex_cache_after_replace(&replacements);
-        self.table.set_suspended(&txn.working_sets, true);
-        let freed = self.unpin_move(&txn);
-        for &ws in &txn.working_sets {
-            self.refresh_flat(ws);
-        }
-        let count = txn.pages.len();
-        tracing::debug!(
-            target: "runtime::store::kv",
-            sets = ?txn.working_sets,
-            moved = ?txn.pages.iter().map(|page| page.gpu_id.0).collect::<Vec<_>>(),
-            left_resident = ?self.table.resident_ids(&txn.working_sets),
-            "a suspend committed: its device pages go back, those left resident another reads"
-        );
-        // No fire still in flight can read these pages: the suspend waited
-        // for every fire of the process to settle (its fence is up and its
-        // leases quiesced), the pages are its own (a shared page does not
-        // move), and the copy out of them, ordered behind every fire
-        // submitted before it, has landed. They go back now, not behind the
-        // newest fire's epoch: held there, they stood as deficit while
-        // unrelated fires ran, and each suspend that landed so was followed
-        // by as many more (Qwen3-8B c256: 841 suspends where main moves 338).
-        let given: Vec<PhysicalKvPageId> = txn.pages.iter().map(|page| page.gpu_id).collect();
-        self.check_given_back(&given, "a suspend's commit");
-        self.give_back(given);
-        self.end_move(freed);
-        Ok(count)
-    }
-
-    pub fn abort_suspend(&mut self, txn: KvResidencyTxn) {
-        let freed = self.unpin_move(&txn);
-        self.release_swapped(txn.pages.into_iter().map(|page| page.swapped));
-        self.end_move(freed);
     }
 
     pub fn swapped_page_count(
@@ -4609,11 +3229,7 @@ impl KvStore {
             }]
         };
         let pages = (away.into_iter())
-            .map(|(location, gpu_id)| SwapPage {
-                location,
-                gpu_id,
-                swapped: KvPageBacking::Resident(gpu_id),
-            })
+            .map(|(location, gpu_id)| SwapPage { location, gpu_id })
             .collect();
         let txn = KvResidencyTxn {
             working_sets,
@@ -4669,84 +3285,6 @@ impl KvStore {
         Ok(self.table.held_pages(working_sets)?)
     }
 
-    pub fn prepare_restore(
-        &mut self,
-        working_sets: &HashSet<WorkingSetId>,
-        granted: &mut Vec<PhysicalKvPageId>,
-    ) -> Result<KvResidencyTxn, KvStoreError> {
-        if self.table.in_move(working_sets)? {
-            return Err(KvStoreError::MoveInFlight);
-        }
-        let swapped = self.table.swapped_pages(working_sets)?;
-        if granted.len() < swapped.len() {
-            return Err(KvStoreError::GrantMismatch {
-                required: swapped.len(),
-                granted: granted.len(),
-            });
-        }
-        let pinned = self.table.pin_working_sets(working_sets)?;
-        let gpu_pages: Vec<PhysicalKvPageId> = granted.drain(..swapped.len()).collect();
-        let pages: Vec<SwapPage> = swapped
-            .into_iter()
-            .zip(gpu_pages)
-            .map(|((location, swapped), gpu_id)| SwapPage {
-                location,
-                gpu_id,
-                swapped,
-            })
-            .collect();
-        self.table
-            .pin_swap_locations(pages.iter().map(|page| page.location));
-        Ok(KvResidencyTxn {
-            working_sets: working_sets.clone(),
-            pages,
-            pinned,
-            shape: self.shape,
-        })
-    }
-
-    pub fn commit_restore(&mut self, txn: KvResidencyTxn) -> Result<usize, KvStoreError> {
-        let replacements: Vec<_> = txn
-            .pages
-            .iter()
-            .map(|page| {
-                (
-                    page.location,
-                    page.swapped,
-                    KvPageBacking::Resident(page.gpu_id),
-                )
-            })
-            .collect();
-        if let Err(error) = self.table.replace_backings(&replacements) {
-            self.abort_restore(txn);
-            return Err(error.into());
-        }
-        self.reindex_cache_after_replace(&replacements);
-        self.table.set_suspended(&txn.working_sets, false);
-        let freed = self.unpin_move(&txn);
-        for &ws in &txn.working_sets {
-            self.refresh_flat(ws);
-        }
-        tracing::debug!(
-            target: "runtime::store::kv",
-            sets = ?txn.working_sets,
-            placed = ?txn.pages.iter().map(|page| page.gpu_id.0).collect::<Vec<_>>(),
-            resident = ?self.table.resident_ids(&txn.working_sets),
-            "a restore committed"
-        );
-        let count = txn.pages.len();
-        self.release_swapped(txn.pages.into_iter().map(|page| page.swapped));
-        self.end_move(freed);
-        Ok(count)
-    }
-
-    pub fn abort_restore(&mut self, txn: KvResidencyTxn) {
-        let freed = self.unpin_move(&txn);
-        self.pool
-            .release_reserved(txn.pages.into_iter().map(|page| page.gpu_id).collect());
-        self.end_move(freed);
-    }
-
     #[cfg(test)]
     pub fn lookup(&self, ws: WorkingSetId, index: u64) -> Result<PhysicalKvPageId, KvStoreError> {
         Ok(self.table.lookup(ws, index)?)
@@ -4774,14 +3312,6 @@ impl KvStore {
         self.pool.wait(u64::from(self.short_pages));
     }
 
-    /// No waiter is short any more (a shared pool: a reservation went through).
-    pub fn clear_short(&mut self) {
-        if self.short_pages > 0 {
-            self.short_pages = 0;
-            self.pool.wait(0);
-        }
-    }
-
     /// Pages handed out: what is said of the pool to anyone deciding on its
     /// fullness comes from here.
     pub fn pages_out(&self) -> u32 {
@@ -4801,24 +3331,6 @@ impl KvStore {
     /// The device pages' slot pool: what is held and wanted of it.
     pub fn page_pool(&self) -> &ShapePool<PhysicalKvPageId> {
         &self.pool
-    }
-
-    pub fn host_swap_available(&self) -> usize {
-        self.host_pool.available()
-    }
-
-    pub fn host_swap_capacity(&self) -> u32 {
-        self.host_pool.capacity()
-    }
-
-    /// The disk tier's free slots. What idle cache there would give is
-    /// counted apart ([`Self::droppable_below_device`]).
-    pub fn disk_swap_available(&self) -> usize {
-        self.disk_pool.available()
-    }
-
-    pub fn disk_swap_capacity(&self) -> u32 {
-        self.disk_pool.capacity()
     }
 
     #[cfg(test)]

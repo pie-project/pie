@@ -77,17 +77,13 @@ impl ResidencyPlanner {
             && self.nonresident.load(Ordering::Acquire) == 0;
         if uncontended {
             self.take_idle_room(demand.kv_pages);
-            // The room read, the growth held back and the grant taken as one
-            // step: a burst of prompts read apart from their grants would each
-            // see the room the others are about to take, and seat lanes their
-            // first page boundary finds short.
+            // The room read and the grant taken as one step: a burst of prompts
+            // read apart from their grants would each see the room the others
+            // are about to take.
             let _seating = self.seating.lock();
             if !demand.rs.is_zero() {
-                let (rs_free, rs_total) = self.port.rs_stats();
-                let reserve =
-                    self.lock_inner()
-                        .seating_reserve(pid, self.rs_growth(), demand.rs, rs_total);
-                if !self.port.rs_fits(rs_free, demand.rs.add(reserve)) {
+                let (rs_free, _) = self.port.rs_stats();
+                if !self.port.rs_fits(rs_free, demand.rs) {
                     return None;
                 }
             }
@@ -153,59 +149,26 @@ impl ResidencyPlanner {
         // as never fitting ([`PlannerError::Impossible`],
         // [`PlannerError::PastPool`]) by the ask itself.
         if newcomer && demand.kv_pages > 0 && demand.kv_pages <= self.device_pages_most() {
-            let (device, host, disk) = (
-                self.port.device_stats(),
-                self.port.host_stats(),
-                self.port.disk_stats(),
-            );
+            let (device, host) = (self.port.device_stats(), self.port.host_stats());
             let room = u64::from(device.0) + u64::from(self.swap_stats().0);
             // Free room read first: counting the rest walks the cache.
             let need = u64::from(demand.kv_pages);
-            let mut fits = need <= room;
-            if !fits {
-                let room = room + u64::from(self.port.commit_room());
-                fits = need <= room || need <= room + u64::from(self.port.idle_room());
-            }
+            let fits = need <= room || need <= room + u64::from(self.port.idle_room());
             if !fits {
                 let error = PlannerError::AdmissionRefused {
                     need: demand.kv_pages,
                     device,
                     host,
-                    disk,
                 };
                 tracing::warn!(%pid, %error, "planner: a newcomer is refused at admission");
                 self.with_inner(|inner| inner.handed.insert(pid, error));
                 return Err(error);
             }
         }
-        let acquired = self
-            .acquire_inner(pid, Some(quorum_id), demand, false)
-            .await;
+        let acquired = self.acquire_inner(pid, Some(quorum_id), demand).await;
         if matches!(acquired, Ok(Acquired::Granted(_))) {
             self.note_peak(pid, demand);
         }
-        self.hand(pid, acquired)
-    }
-
-    /// `pid`'s ask of `pages` kv pages for an activation rise that cannot
-    /// fire narrower (a piece no cut brings under the rung held, a
-    /// program's fire term): a keyed demand, served in the requester's key
-    /// order like any, its grant given back at once for the rise to take.
-    /// The requester's own pages in the span are moved by the rise, never
-    /// freed, so they weigh in no hog check, and a pool
-    /// whose rise cannot seat what one process holds was refused at load
-    /// (its largest rung beside one sequence at the context).
-    pub async fn acquire_rise(
-        self: &Arc<Self>,
-        pid: ProcessId,
-        quorum_id: ProcessId,
-        pages: u32,
-    ) -> Result<Acquired, PlannerError> {
-        let demand = Demand {
-            kv_pages: pages,
-            rs: crate::store::rs::RsUnits::default(),
-        };
-        let acquired = self.acquire_inner(pid, Some(quorum_id), demand, true).await;
         self.hand(pid, acquired)
     }
 
@@ -223,7 +186,7 @@ impl ResidencyPlanner {
             inner.procs.insert(pid, proc);
         });
         let request = SnapshotRequest(self.clone(), pid);
-        match self.acquire_inner(pid, None, demand, false).await {
+        match self.acquire_inner(pid, None, demand).await {
             Ok(Acquired::Granted(grant)) => Some((grant, request)),
             _ => None,
         }
@@ -232,7 +195,7 @@ impl ResidencyPlanner {
     pub(super) fn refuse_snapshot(&self, key: EntryKey) -> bool {
         let notify = self.with_inner(|inner| {
             let (head, _) = inner.unmet_head()?;
-            if head != key || !inner.evicting.is_empty() || !inner.parked_moving.is_empty() {
+            if head != key || !inner.evicting.is_empty() {
                 return None;
             }
             let WaitKind::Allocation {
@@ -260,7 +223,6 @@ impl ResidencyPlanner {
         pid: ProcessId,
         quorum_id: Option<ProcessId>,
         demand: Demand,
-        rise: bool,
     ) -> Result<Acquired, PlannerError> {
         let snapshot = quorum_id.is_none();
         if !snapshot && let Some(grant) = self.grant_now(pid, demand) {
@@ -274,7 +236,7 @@ impl ResidencyPlanner {
         // passed idle and failed under load; the capacity gate that kept a
         // finisher growing on the device alone is gone, and a process that
         // outgrows the room is the planner's to move, as every other is.
-        if demand.kv_pages > kv_total && !rise {
+        if demand.kv_pages > kv_total {
             if let Some(room) = self.port.room() {
                 return Err(PlannerError::PastPool {
                     need: demand.kv_pages,
@@ -290,7 +252,7 @@ impl ResidencyPlanner {
         // state together past the pool never fit, whatever the process holds
         // (an empty-handed ask is caught here, not by a wedge's verdict).
         let state_pages = self.port.rs_as_pages(demand.rs);
-        if !rise && state_pages > 0 && demand.kv_pages.saturating_add(state_pages) > kv_total {
+        if state_pages > 0 && demand.kv_pages.saturating_add(state_pages) > kv_total {
             let need = demand.kv_pages.saturating_add(state_pages);
             if let Some(room) = self.port.room() {
                 return Err(PlannerError::PastPool { need, room });
@@ -312,30 +274,20 @@ impl ResidencyPlanner {
             }
             // Short of state, a resident process quotes again once idle
             // cache is dropped, or else the snapshots sharing its own state,
-            // instead of parking. Idle kv cache its tiers row lets on a
-            // lower tier with room moves there first and is not dropped: the
-            // waiter parks, and the move's landing wakes the planner.
+            // instead of parking.
             let resident = self.with_inner(|inner| {
                 inner.procs.get(&pid).is_some_and(|proc| {
                     proc.state == Residency::Resident && !inner.killing.contains(&pid)
                 })
             });
-            if !snapshot && !rs_free.covers(demand.rs) && resident && !self.port.grow_rs(demand.rs)
-            {
+            if !snapshot && !rs_free.covers(demand.rs) && resident {
                 // What this frees may be what an older waiter parked on.
                 let short = super::pool::IdleShort {
                     kv_pages: self.port.rs_as_pages(demand.rs.sub(rs_free)),
                     rs: true,
                     chunks: 0,
                 };
-                // A demote on its way is room on its way back, as a
-                // reclaim's returning pages are.
-                let outcome = if short.kv_pages > 0 && self.demote_idle(short.kv_pages) {
-                    super::residency_planner::IdleOutcome::Returning
-                } else {
-                    self.reclaim_idle_once(short)
-                };
-                match outcome {
+                match self.reclaim_idle_once(short) {
                     super::residency_planner::IdleOutcome::Freed => {
                         self.pages_freed();
                         return Ok(Acquired::Requote);
@@ -372,7 +324,6 @@ impl ResidencyPlanner {
                     notify: notify.clone(),
                     outcome: None,
                     yielded: false,
-                    rise,
                     snapshot,
                 },
             );
@@ -644,7 +595,6 @@ impl ResidencyPlanner {
                 tracing::warn!(%pid, %error, "planner: a restore past the device pool is refused");
                 return Err(error);
             }
-            self.stats.gate_parks.fetch_add(1, Ordering::Relaxed);
             // Waiting its restore turn: its owner is parked here.
             let _parked = crate::inferlet::process::parks_here();
             Self::await_residency_change(&signal, || {
@@ -693,19 +643,6 @@ impl ResidencyPlanner {
                 && proc.state == Residency::Evicted
             {
                 proc.parked = Some(demand);
-                // What its restore learned of the room is the room's then:
-                // queued again ([`Self::wait_resident`]) it starts from
-                // the room as it stands.
-                proc.roles_short = None;
-                proc.roles_free_retry = None;
-                proc.roles_free_short = None;
-                proc.roles_short_gives = None;
-                proc.roles_short_runs = None;
-                proc.roles_short_free = None;
-                proc.last_refusal = None;
-                proc.roles_short_stood = None;
-                proc.roles_refused = None;
-                proc.roles_short_mismatch = None;
                 return true;
             }
             false
@@ -727,17 +664,13 @@ pub enum BindRoomWait {
     Served,
     /// Its process is being evicted: the bind waits for its restore.
     Withdrawn,
-    /// It waited for what idle cache gives alone
-    /// ([`ResidencyPlanner::wait_idle_room`]), and that gives no more.
-    IdleOut,
 }
 
 impl ResidencyPlanner {
     /// Waits, queued in the planner beside admissions and restores, until
     /// the device pool holds `pieces` free runs of `run` adjacent chunks
     /// for a bind of `pid`'s short of room for its guest state
-    /// (`store::roles::RolesError::BindShort`). The planner funds it as it
-    /// funds a restore short of room for its roles: idle cache dropped
+    /// (`store::bind::BindShort`). The planner funds it: idle cache dropped
     /// first, then, the fleet stalled, a resident parked by its victim
     /// choice; the bind is sent again once served. `Err` where `pid` is
     /// gone. Woken by its own serve, never a clock.
@@ -780,138 +713,35 @@ impl ResidencyPlanner {
                 }),
             );
         }
-        self.wait_room(pid, (run, pieces, singles), pages, None, false)
-            .await
-            .map(|(wait, _registration)| wait)
+        self.wait_room(pid, (run, pieces, singles), pages).await
     }
 
-    /// [`Self::wait_bind_room`] for what idle cache gives alone: no process
-    /// is moved for it, and once idle cache gives no more it ends
-    /// ([`BindRoomWait::IdleOut`]).
-    pub async fn wait_idle_room(
-        self: &Arc<Self>,
-        pid: ProcessId,
-        run: u32,
-        pieces: u32,
-        singles: u32,
-    ) -> Result<BindRoomWait, PlannerError> {
-        if self.port.idle_room() == 0 {
-            return Ok(BindRoomWait::IdleOut);
-        }
-        let pages = self
-            .port
-            .chunks_as_pages(run.max(1).saturating_mul(pieces).saturating_add(singles));
-        self.wait_room(pid, (run, pieces, singles), pages, None, true)
-            .await
-            .map(|(wait, _registration)| wait)
-    }
-
-    /// `pid`'s raise of the activation to `rung` (tokens) short of room,
-    /// a walk's raise to frames its scheduler holds out under a lowered cap
-    /// (`store::shared::owe_cut_rows`): queued in the planner by `pid`'s
-    /// key beside admissions, restores and binds, and funded exactly as a
-    /// bind's room is (idle cache first, a grow, parked state down a tier,
-    /// then the occupants of the chunks it takes by the chunk map, under
-    /// the key rule), however long; completions, evictions landed and room
-    /// moved quote it again. Once its room stands `take` runs (the raise,
-    /// its moves and the engine's copy) with the queue held behind it, so
-    /// no head after it is served into that room first; its result is
-    /// returned. A rung that could never fit the pool alone is refused by
-    /// name, at once ([`PlannerError::PastRung`]). `Ok(None)` where `pid`
-    /// is being evicted meanwhile (its frames leave with it).
-    pub async fn fund_rise<T, F>(
-        self: &Arc<Self>,
-        pid: ProcessId,
-        rung: u32,
-        take: impl FnOnce() -> F,
-    ) -> Result<Option<T>, PlannerError>
-    where
-        F: std::future::Future<Output = T>,
-    {
-        let funded = self.fund_rise_inner(pid, rung, take).await;
-        self.hand(pid, funded)
-    }
-
-    async fn fund_rise_inner<T, F>(
-        self: &Arc<Self>,
-        pid: ProcessId,
-        rung: u32,
-        take: impl FnOnce() -> F,
-    ) -> Result<Option<T>, PlannerError>
-    where
-        F: std::future::Future<Output = T>,
-    {
-        let pieces = match self.port.rise_room(pid, rung) {
-            super::pool::RiseRoom::Past { need, own, total } => {
-                return Err(PlannerError::PastRung {
-                    rung,
-                    need,
-                    own,
-                    total,
-                });
-            }
-            super::pool::RiseRoom::Fits => return Ok(Some(take().await)),
-            super::pool::RiseRoom::Short { pieces } => pieces,
-        };
-        let pages = self.port.chunks_as_pages(pieces);
-        let (wait, registration) = self
-            .wait_room(pid, (1, pieces, 0), pages, Some(rung), false)
-            .await?;
-        if wait == BindRoomWait::Withdrawn {
-            return Ok(None);
-        }
-        // Served: it fits, or (the pool shrank under it) never will.
-        if let super::pool::RiseRoom::Past { need, own, total } = self.port.rise_room(pid, rung) {
-            return Err(PlannerError::PastRung {
-                rung,
-                need,
-                own,
-                total,
-            });
-        }
-        let taken = take().await;
-        // Off the queue: the heads behind it are planned again.
-        drop(registration);
-        Ok(Some(taken))
-    }
-
-    /// Queues `pid`'s wait for room (a bind's runs, or a rung raise's
-    /// chunks: `rise`) and waits until it is served or withdrawn; the
-    /// registration that takes it off the queue is handed back, held for
-    /// as long as the caller keeps the room the wait was served.
+    /// Queues `pid`'s wait for a bind's runs and waits until it is served or
+    /// withdrawn.
     async fn wait_room(
         self: &Arc<Self>,
         pid: ProcessId,
         (run, pieces, singles): (u32, u32, u32),
         pages: u32,
-        rise: Option<u32>,
-        idle: bool,
-    ) -> Result<(BindRoomWait, Option<WaitRegistration<'_>>), PlannerError> {
+    ) -> Result<BindRoomWait, PlannerError> {
         let notify = Arc::new(Notify::new());
         let need = (run, pieces, singles);
-        let now = (rise.is_none() && !idle).then(|| self.bind_room_now(run));
+        let now = self.bind_room_now(run);
         let key = self
             .with_inner(|inner| {
-                // Evicting already, it waits for its restore instead. A
-                // rung raise for its capped frame waits on: its eviction
-                // waits on that frame, which goes only once raised.
+                // Evicting already, it waits for its restore instead.
                 let proc = inner.procs.get(&pid)?;
-                let raising = rise.is_some() && proc.state == Residency::Evicting;
-                if proc.state != Residency::Resident && !raising {
+                if proc.state != Residency::Resident {
                     return Some(None);
                 }
                 // Its bind asks its room again: what an eviction it was
                 // withdrawn by left pending is this ask now.
-                if rise.is_none()
-                    && let Some(proc) = inner.procs.get_mut(&pid)
-                {
+                if let Some(proc) = inner.procs.get_mut(&pid) {
                     proc.bind_room = None;
-                    if let Some(now) = now {
-                        proc.bind_waits_from = Some(now);
-                        match &mut proc.bind_tries {
-                            Some(tries) if tries.need == need => tries.asked_again(now),
-                            tries => *tries = None,
-                        }
+                    proc.bind_waits_from = Some(now);
+                    match &mut proc.bind_tries {
+                        Some(tries) if tries.need == need => tries.asked_again(now),
+                        tries => *tries = None,
                     }
                 }
                 Some(Some({
@@ -925,20 +755,18 @@ impl ResidencyPlanner {
                             notify: notify.clone(),
                             served: false,
                             withdrawn: false,
-                            rise,
-                            idle: idle.then_some(super::wait::IdleWait::Waits),
                         },
                     )
                 }))
             })
             .ok_or(PlannerError::Cancelled)?;
         let Some(key) = key else {
-            return Ok((BindRoomWait::Withdrawn, None));
+            return Ok(BindRoomWait::Withdrawn);
         };
         // Queued for room: its owner is parked here until served.
         let _parked = crate::inferlet::process::parks_here();
         // Off the queue however the wait ends.
-        let registration = WaitRegistration {
+        let _registration = WaitRegistration {
             planner: self,
             key,
             active: true,
@@ -956,49 +784,30 @@ impl ResidencyPlanner {
                 let key = inner.locate(key)?;
                 match inner.queue.get(&key)?.kind {
                     WaitKind::BindRoom {
-                        served,
-                        withdrawn,
-                        idle,
-                        ..
-                    } => Some((served, withdrawn, idle)),
+                        served, withdrawn, ..
+                    } => Some((served, withdrawn)),
                     _ => None,
                 }
             });
-            let out = matches!(served, Some((_, false, Some(super::wait::IdleWait::Out))));
-            if out {
-                return Ok((BindRoomWait::IdleOut, Some(registration)));
-            }
-            match served.map(|(served, withdrawn, _)| (served, withdrawn)) {
+            match served {
                 None => {
                     return Err(self
                         .with_inner(|inner| inner.failed.get(&pid).copied())
                         .unwrap_or(PlannerError::Cancelled));
                 }
-                Some((_, true)) => return Ok((BindRoomWait::Withdrawn, Some(registration))),
-                Some((true, false)) => return Ok((BindRoomWait::Served, Some(registration))),
+                Some((_, true)) => return Ok(BindRoomWait::Withdrawn),
+                Some((true, false)) => return Ok(BindRoomWait::Served),
                 Some((false, false)) if self.returns.epoch() != seen => self.wake_planner(),
                 Some((false, false)) => {
-                    // Room that comes free or moves (the rung lowered or
-                    // raised, a segment committed, guest state given back)
-                    // has the planner quote the waiting head again, not only
-                    // its own serve: it never waits on room that is there.
-                    let (model, engine) = self.port.locus();
-                    let rung = crate::store::shared::rung_watch(engine);
-                    let given = crate::store::registry::try_get(model, engine)
-                        .and_then(|stores| stores.roles)
-                        .map(|roles| roles.lock().unwrap().room_watch());
-                    let given = async move {
-                        match given {
-                            Some(watch) => watch.freed().await,
-                            None => std::future::pending().await,
-                        }
-                    };
+                    // Room that comes free or moves has the planner quote the
+                    // waiting head again, not only its own serve: it never
+                    // waits on room that is there.
+                    let given = crate::store::shared::room_watch(self.port.locus().1);
                     tokio::select! {
                         // In order, never at random: a seeded run takes the same branch.
                         biased;
                         () = notified => {}
                         () = returned => self.wake_planner(),
-                        () = rung => self.wake_planner(),
                         () = given => self.wake_planner(),
                     }
                 }
@@ -1024,8 +833,6 @@ impl ResidencyPlanner {
             let waiter = inner.queue.get(&inner.locate(key)?)?;
             let WaitKind::BindRoom {
                 run,
-                rise: None,
-                idle: None,
                 served: false,
                 withdrawn: false,
                 ..
@@ -1056,15 +863,13 @@ impl ResidencyPlanner {
     }
 
     /// Whether `key` is a bind waiting for its runs, not for idle cache's
-    /// room alone nor for a rung's.
+    /// room alone.
     pub(super) fn waits_at_bind(&self, key: EntryKey) -> bool {
         self.with_inner(|inner| {
             let waiter = inner.queue.get(&inner.locate(key)?)?;
             Some(matches!(
                 waiter.kind,
                 WaitKind::BindRoom {
-                    rise: None,
-                    idle: None,
                     served: false,
                     withdrawn: false,
                     ..
@@ -1084,32 +889,6 @@ impl ResidencyPlanner {
         held.is_some_and(|held| held == self.bind_room_now(run))
     }
 
-    /// The head bind waits for idle cache's room alone, and idle cache gives
-    /// no more: told so, it leaves the queue. Whether it was one.
-    pub(super) fn idle_out(self: &Arc<Self>, key: EntryKey) -> bool {
-        let notify = self.with_inner(|inner| {
-            let key = inner.locate(key)?;
-            match &mut inner.queue.get_mut(&key)?.kind {
-                WaitKind::BindRoom {
-                    idle: Some(idle),
-                    served,
-                    notify,
-                    withdrawn: false,
-                    ..
-                } => {
-                    *idle = super::wait::IdleWait::Out;
-                    *served = true;
-                    Some(notify.clone())
-                }
-                _ => None,
-            }
-        });
-        if let Some(notify) = &notify {
-            notify.notify_waiters();
-        }
-        notify.is_some()
-    }
-
     /// The head bind's runs stand free: it is told, to take them.
     pub(super) fn serve_bind_room(self: &Arc<Self>, key: EntryKey) {
         let asked = self.with_inner(|inner| {
@@ -1119,8 +898,6 @@ impl ResidencyPlanner {
                     run,
                     pieces,
                     singles,
-                    rise: None,
-                    idle: None,
                     ..
                 } => Some((run, pieces, singles)),
                 _ => None,

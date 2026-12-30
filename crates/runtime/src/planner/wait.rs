@@ -18,18 +18,13 @@ pub(super) enum WaitKind {
         notify: Arc<Notify>,
         outcome: Option<Result<AllocationGrant, PlannerError>>,
         yielded: bool,
-        /// An activation rise's room ([`super::ResidencyPlanner::acquire_rise`]):
-        /// its pages are given back at once, so it holds nothing past its
-        /// grant, and the requester's own pages it moves are no ask of its.
-        rise: bool,
         snapshot: bool,
     },
     Restore {
         demand: Demand,
     },
     /// A bind short of device room for its guest state, `pieces` runs of
-    /// `run` adjacent chunks (`store::roles::RolesError::BindShort`):
-    /// funded as a restore short of room for its roles is, idle cache
+    /// `run` adjacent chunks (`store::bind::BindShort`): funded by idle cache
     /// first, then a resident parked by the planner's victim choice;
     /// `served` once the pool holds the runs free, the bind to take them.
     /// `pages`: the kv pages that, moved out whole, free its chunks.
@@ -46,27 +41,7 @@ pub(super) enum WaitKind {
         notify: Arc<Notify>,
         served: bool,
         withdrawn: bool,
-        /// A rung raise short of room, its rung's tokens
-        /// ([`super::ResidencyPlanner::fund_rise`]): served once the raise
-        /// fits ([`super::PoolPort::rise_room`]), `pieces` (of a run of
-        /// one) the free chunks it takes, kept current by each plan, so
-        /// its victims are picked by the chunk map as a bind's are. Once
-        /// served it holds the queue until the raise is taken (its waiter
-        /// leaves): no head behind it is served into the room it was
-        /// funded.
-        rise: Option<u32>,
-        /// It waits for what idle cache gives alone
-        /// ([`super::ResidencyPlanner::wait_idle_room`]).
-        idle: Option<IdleWait>,
     },
-}
-
-/// Where a bind's wait for idle cache's room stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum IdleWait {
-    Waits,
-    /// Idle cache gives no more.
-    Out,
 }
 
 pub(super) struct Waiter {
@@ -121,10 +96,6 @@ impl Waiter {
         }
     }
 
-    /// The pages its own room stands for, beside its kv (a bind's runs of
-    /// chunks, [`WaitKind::BindRoom`]).
-    /// A rung raise served and not yet taken: it holds the queue
-    /// ([`WaitKind::BindRoom::rise`]).
     /// Served and not yet taken: an allocation's grant waiting for its
     /// waiter, a bind's room served and not taken.
     pub(super) fn untaken(&self) -> bool {
@@ -139,18 +110,8 @@ impl Waiter {
         }
     }
 
-    pub(super) fn rise_untaken(&self) -> bool {
-        matches!(
-            self.kind,
-            WaitKind::BindRoom {
-                rise: Some(_),
-                served: true,
-                withdrawn: false,
-                ..
-            }
-        )
-    }
-
+    /// The pages its own room stands for, beside its kv (a bind's runs of
+    /// chunks, [`WaitKind::BindRoom`]).
     pub(super) fn room_pages(&self) -> u32 {
         match &self.kind {
             WaitKind::BindRoom { pages, .. } => *pages,
@@ -177,7 +138,6 @@ impl Waiter {
             WaitKind::Allocation { snapshot: true, .. } => "snapshot load",
             WaitKind::Allocation { .. } => "allocation",
             WaitKind::Restore { .. } => "restore",
-            WaitKind::BindRoom { rise: Some(_), .. } => "rise room",
             WaitKind::BindRoom { .. } => "bind room",
         }
     }

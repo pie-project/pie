@@ -103,22 +103,18 @@ pub(crate) async fn hold_prefix<C: FireContext>(
     };
     let folds = rows.len() as u64;
     let tracked = crate::store::vm::tracker(ws.engine).is_some();
-    let promoted = if tracked {
-        super::promote::take_up(
-            ctx,
-            &stores,
-            ws,
-            &full,
-            rows,
-            &slots,
-            attach,
-            folds,
-            pipeline_id,
-        )
-        .await
-    } else {
-        promote(ctx, &stores, ws, &full, rows, &slots, pipeline_id).await
-    }
+    let promoted = super::promote::take_up(
+        ctx,
+        &stores,
+        ws,
+        &full,
+        rows,
+        &slots,
+        attach,
+        folds,
+        pipeline_id,
+    )
+    .await
     .unwrap_or_else(|error| {
         tracing::debug!(%error, "hold: bringing kept pages back to the device");
         None

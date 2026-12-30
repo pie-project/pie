@@ -178,23 +178,9 @@ impl ResidencyPlanner {
         (picks, unhostable)
     }
 
-    /// Free and total slots suspended kv can go to: host, then disk. The
-    /// slots only idle cache its keys let go holds there count as free: a
-    /// suspend makes its room by dropping it (`KvStore::make_swap_room`);
-    /// what a key keeps above the floor is full, and asked for with tier
-    /// pressure. Counted as full,
-    /// a disk tier holding idle cache made every victim unhostable, and a
-    /// head the pool fits alone waited with nothing issued.
+    /// Free and total slots suspended kv can go to.
     pub(super) fn swap_stats(&self) -> (u32, u32) {
-        let (host_free, host_total) = self.port.host_stats();
-        let (disk_free, disk_total) = self.port.disk_stats();
-        let (host_idle, disk_idle) = self.port.idle_below_device();
-        let free = host_free
-            .saturating_add(disk_free)
-            .saturating_add(host_idle)
-            .saturating_add(disk_idle)
-            .min(host_total.saturating_add(disk_total));
-        (free, host_total + disk_total)
+        self.port.host_stats()
     }
 
     /// The room below the device: swap slots for pages, host rows for rs.
@@ -205,144 +191,39 @@ impl ResidencyPlanner {
         }
     }
 
-    /// A list compaction for `head`'s `wanted` whole chunks
-    /// ([`crate::store::kv::KvStore::plan_list_compaction`]): the pages the
-    /// planner gathered for its heads, unwritten, are taken again first,
+    /// The pages the planner gathered for its heads, unwritten, taken again,
     /// the fullest chunks first (no copy: the chunks only they held stand
-    /// free at once); then one is planned over the pages of every resident
-    /// process with no fire in flight and every parked one, its chunks the
-    /// emptiest, and sent where it empties what is still wanted. True
-    /// where room came or a compaction is on its way.
-    pub(super) fn compact_lists(self: &Arc<Self>, head: ProcessId, wanted: u32) -> bool {
-        if self.with_inner(|inner| inner.relocating.is_some())
-            || self.list_compaction_failed.load(Ordering::Acquire) == self.compaction_room()
-        {
-            return false;
-        }
-        let before = self.port.free_chunks();
+    /// free at once). True where a chunk came free.
+    pub(super) fn repack_gathered(self: &Arc<Self>, head: ProcessId) -> bool {
         // Packed once with nothing landed since, the head would gather its
         // pages again from the chunks the packing freed and pack them again,
         // pass after pass: packed again only once something has landed.
         let landed = self.landed();
-        let gathered = if self.repacked_at.load(Ordering::Acquire) == landed {
-            Vec::new()
-        } else {
-            self.with_inner(|inner| std::mem::take(inner.accum.lend()))
-        };
-        let wanted = if gathered.is_empty() {
-            wanted
-        } else {
-            let packed = self.port.repack_device(gathered);
-            self.with_inner(|inner| inner.accum.lend().extend(packed));
-            let freed = self.port.free_chunks().saturating_sub(before);
-            if freed > 0 {
-                self.repacked_at.store(landed, Ordering::Release);
-                tracing::debug!(
-                    %head,
-                    freed,
-                    "planner: the pages gathered for the heads are taken again, the fullest chunks first"
-                );
-                self.returns.given();
-                return true;
-            }
-            wanted
-        };
-        // Running ones with no fire in flight are fenced for it; parked
-        // ones, their state not moving, wait for it to restore.
-        let Some((running, parked)) = self.with_inner(|inner| {
-            inner.relocating.is_none().then(|| {
-                let mut running = super::PidSet::default();
-                let mut parked = super::PidSet::default();
-                for (pid, proc) in inner.procs.iter() {
-                    if inner.killing.contains(pid) || inner.evicting.contains_key(pid) {
-                        continue;
-                    }
-                    match proc.state {
-                        Residency::Resident if !proc.firing() || proc.bind_waiting => {
-                            running.insert(*pid);
-                        }
-                        Residency::Evicted if !inner.parked_moving.contains(pid) => {
-                            parked.insert(*pid);
-                        }
-                        _ => {}
-                    }
-                }
-                (running, parked)
-            })
-        }) else {
-            return false;
-        };
-        let may_move = |pid: ProcessId, suspended: bool| {
-            if suspended {
-                parked.contains(&pid)
-            } else {
-                running.contains(&pid)
-            }
-        };
-        let Some(plan) = self.port.plan_list_compaction(wanted, &may_move) else {
-            return false;
-        };
-        if (plan.chunks.len() as u32) < wanted {
-            tracing::debug!(
-                %head,
-                wanted,
-                emptiable = plan.chunks.len(),
-                "planner: a list compaction would empty too few chunks for the head"
-            );
+        if self.repacked_at.load(Ordering::Acquire) == landed {
             return false;
         }
-        self.with_inner(|inner| {
-            inner.relocating = Some(plan.readers.iter().chain(&plan.parked).copied().collect());
-        });
-        self.stats.list_compactions.fetch_add(1, Ordering::Relaxed);
+        let before = self.port.free_chunks();
+        let gathered = self.with_inner(|inner| std::mem::take(inner.accum.lend()));
+        if gathered.is_empty() {
+            return false;
+        }
+        let packed = self.port.repack_device(gathered);
+        self.with_inner(|inner| inner.accum.lend().extend(packed));
+        let freed = self.port.free_chunks().saturating_sub(before);
+        if freed == 0 {
+            return false;
+        }
+        self.repacked_at.store(landed, Ordering::Release);
         tracing::debug!(
             %head,
-            wanted,
-            chunks = ?plan.chunks,
-            pages = plan.pages,
-            readers = ?plan.readers,
-            parked = ?plan.parked,
-            "planner: a list compaction moves the emptiest list chunks' pages to free whole chunks"
+            freed,
+            "planner: the pages gathered for the heads are taken again, the fullest chunks first"
         );
-        super::exec::spawn_compact_lists(self.clone(), plan);
+        self.returns.given();
         true
     }
 
-    /// A list compaction ended, its pages moved or why none did: its
-    /// readers' fires run again, and the room it made is planned on.
-    pub(super) fn list_compaction_done(self: &Arc<Self>, moved: Result<usize, String>) {
-        let signals: Vec<_> = self.with_inner(|inner| {
-            let fenced = inner.relocating.take().unwrap_or_default();
-            fenced
-                .iter()
-                .filter_map(|pid| inner.procs.get(pid).map(|proc| proc.signal.clone()))
-                .collect()
-        });
-        for signal in signals {
-            signal.notify_waiters();
-        }
-        match moved {
-            Ok(pages) => {
-                self.list_compaction_failed
-                    .store(u64::MAX, Ordering::Release);
-                tracing::debug!(pages, "planner: a list compaction landed");
-            }
-            Err(why) => {
-                self.list_compaction_failed
-                    .store(self.compaction_room(), Ordering::Release);
-                tracing::debug!(%why, "planner: a list compaction moved nothing");
-            }
-        }
-        self.events.fetch_add(1, Ordering::AcqRel);
-        self.pages_freed();
-    }
-
     pub(super) fn plan_eviction(self: &Arc<Self>) {
-        // A list compaction on its way fences its readers: no eviction
-        // plans until it lands (it is in flight, and its room comes).
-        if self.with_inner(|inner| inner.relocating.is_some()) {
-            return;
-        }
         let Some(victims) = self.victim_set() else {
             return;
         };
@@ -427,9 +308,6 @@ impl ResidencyPlanner {
         // of adjacent chunks): pages moved anywhere free none of them, so
         // the occupants of the cheapest chunks it could take, each free or
         // emptied whole by evicting them, are the picks, every one of them.
-        // So is a restore whose role slots are short of runs of chunks
-        // ([`super::proc::Proc::roles_short`]): its unpark retakes its dead
-        // parts fresh, in their class.
         // A restore head's own takes placed first by the store's takes
         // ([`Self::head_placement`]): its runs are what does not stand once
         // they are, laid in the room they leave. Read as a mirror of the
@@ -440,60 +318,23 @@ impl ResidencyPlanner {
             (true, Some(need)) => self.head_placement(victims.head, need),
             _ => None,
         };
-        // Its placement stands where a refusal taken with nothing else in
-        // flight left the room (the placement and the takes differ, said
-        // as a planner bug): the head never waits on it. Its need is
-        // planned as if the placement did not stand, in chunks only moves
-        // empty (the free ones its takes refused are no room), the map's
-        // candidates moved in the policy's order.
-        // So too after a pass settled with the head waiting and nothing in
-        // flight (the progress invariant, [`Self::dump_stall`]).
+        // After a pass settled with the head waiting and nothing in flight
+        // (the progress invariant, [`Self::dump_stall`]), its placement and
+        // the takes differ: the head never waits on it.
         // There its whole need is planned on the map as it stands, the
         // placement's reading of the room set aside.
         // Something in flight since the stall moves the generation: that is
         // progress, and the pass plans as any other.
         let forced = self.force_moves.swap(false, Ordering::AcqRel)
             && self.with_inner(|inner| inner.nothing_in_flight());
-        let mismatch = placement
-            .as_ref()
-            .is_some_and(super::pool::RestorePlacement::stands)
-            && self.no_more_room_than_refused(victims.head_pid);
-        // Said only where the placement was read and stands: a refusal in
-        // the same room read with no placement (a send held until more
-        // chunks stand free) is a wait, not this mismatch, and said as one
-        // it was most of the field's "placement and takes differ" lines.
-        if mismatch
-            && self.with_inner(|inner| {
-                inner.nothing_in_flight()
-                    && inner
-                        .procs
-                        .get(&victims.head_pid)
-                        .is_some_and(|proc| proc.roles_short_quiet)
-            })
-        {
-            tracing::error!(
-                pid = %victims.head_pid,
-                free = self.port.free_chunks(),
-                "planner: a restore refused with nothing else in flight stands in the \
-                 placement in the same room (a planner bug: the placement and the takes differ)"
-            );
-        }
         if forced {
             self.stats.forced_passes.fetch_add(1, Ordering::Relaxed);
             // Each forced pass is a placement disagreement still in the
             // planner: said once, with what a replay snapshot needs.
-            let (refusal, end) = self.with_inner(|inner| {
-                let refusal = inner.procs.get(&victims.head_pid).map(|proc| {
-                    format!(
-                        "roles_short={:?} bind_room={:?} refused_free={:?} quiet={} why={:?}",
-                        proc.roles_short.map(|need| (need.run, need.pieces)),
-                        proc.bind_room.map(|need| (need.run, need.pieces)),
-                        proc.roles_short_free,
-                        proc.roles_short_quiet,
-                        proc.roles_short_why,
-                    )
-                });
-                (refusal, inner.plan_fields(victims.head).0)
+            let (bind_room, end) = self.with_inner(|inner| {
+                let bind = (inner.procs.get(&victims.head_pid)).and_then(|proc| proc.bind_room);
+                let end = inner.plan_fields(victims.head).0;
+                (bind.map(|need| (need.run, need.pieces)), end)
             });
             tracing::warn!(
                 head = %victims.head_pid,
@@ -504,26 +345,22 @@ impl ResidencyPlanner {
                 rs_short = ?victims.rs_short,
                 short = ?placement.as_ref().map(|placement| &placement.short),
                 own_opened = ?placement.as_ref().map(|placement| placement.opened.len()),
-                bind_free_runs_after_own = ?placement.as_ref().and_then(|placement| placement.bind_free_runs),
-                room = ?placement.as_ref().and_then(|placement| placement.room),
-                refusal = %refusal.unwrap_or_default(),
+                ?bind_room,
                 free_chunks = self.port.free_chunks(),
                 %end,
                 "planner: a pass forced for a head left waiting with nothing in flight \
                  (a placement disagreement: its snapshot)"
             );
         }
-        if let (true, true, Some(head)) = (
-            forced || mismatch,
-            victims.restore,
-            self.head_room(victims.head),
-        ) {
+        if forced
+            && victims.restore
+            && let Some(head) = self.head_room(victims.head)
+        {
             shape = Some(head);
         }
         // The whole chunks its placement lacks, read before a forced pass
         // sets the placement aside: what it leaves short past the free
-        // chunks its own takes leave (those stand short as runs only, which
-        // a chunk compaction lays), what a list compaction frees.
+        // chunks its own takes leave.
         let placed_short: Option<u32> = placement.as_ref().map(|placement| {
             let short: u32 = placement
                 .short
@@ -537,22 +374,9 @@ impl ResidencyPlanner {
                 .saturating_sub(u32::try_from(placement.opened.len()).unwrap_or(u32::MAX));
             short.saturating_sub(left)
         });
-        let placement = placement.filter(|_| !(mismatch || forced));
+        let placement = placement.filter(|_| !forced);
         if let Some(placement) = &placement {
             shape = Some(placement.short.clone());
-        }
-        // Kv the head lacks, with parked state lying on the device (role
-        // slots its park found no room below for, as on a home with no host
-        // tier): that state moves down a tier first, no one running on it.
-        // Left there, a first frame short of kv waited behind chunks only a
-        // move of parked state could empty.
-        if shape.is_none()
-            && victims.deficit.pages > 0
-            && self.park_down_for_pages(victims.head_pid, victims.deficit.pages)
-        {
-            self.plan_ended(victims.head, "parked state moves down", host_short, &[]);
-            self.note_short(victims.head, 0, 0);
-            return;
         }
         // A process made no progress since its last move is spared only
         // while something in flight may move it on: with nothing in flight
@@ -563,27 +387,16 @@ impl ResidencyPlanner {
         let quiet = self.with_inner(|inner| inner.nothing_in_flight());
         let candidates = victims.candidates(quiet);
         let residents: Vec<ProcessId> = candidates.iter().map(|&(pid, _)| pid).collect();
-        // Parked state lying on the device is an occupant too: a chunk it
-        // shares with residents empties once both move, it down a tier and
-        // they off the device.
         let map = shape.as_ref().map(|_| {
             let mut map = self.occupants(&residents);
-            map.merge(self.parked_map(victims.head_pid));
             if let Some(placement) = &placement {
                 placement.lay(&mut map);
             }
-            if mismatch {
-                map.free.clear();
-            }
             map
         });
-        // Short of whole chunks with free list slots scattered across
-        // partly used list chunks: moving the pages of the emptiest into
-        // the free slots of the rest frees them whole, no process leaving
-        // the device for it (a list compaction). Each chunk it frees counts
-        // as the chunks free now do; runs of adjacent chunks are then laid
-        // by the chunk compaction below, as for any free chunks. Only with
-        // nothing in flight: a move on its way changes the room first.
+        // Short of whole chunks, the pages gathered for the heads are laid
+        // together first, only with nothing in flight: a move on its way
+        // changes the room first.
         if let Some(need) = shape.as_ref()
             && self.with_inner(|inner| inner.nothing_in_flight())
         {
@@ -594,10 +407,10 @@ impl ResidencyPlanner {
                     .sum::<u32>()
                     .saturating_sub(self.port.free_chunks())
             });
-            if wanted > 0 && self.compact_lists(victims.head_pid, wanted) {
+            if wanted > 0 && self.repack_gathered(victims.head_pid) {
                 self.plan_ended(
                     victims.head,
-                    "a list compaction frees whole chunks",
+                    "the gathered pages laid together free whole chunks",
                     host_short,
                     &[],
                 );
@@ -605,52 +418,8 @@ impl ResidencyPlanner {
                 return;
             }
         }
-        // No eviction forms the head's runs (a chunk in every window holds
-        // what no move off the device clears: a resident ranked above the
-        // head, the head's own live parts, a shared item a resident holds,
-        // a victim no swap room takes): moving chunks is the only way, and
-        // a compaction is asked for them; without one such heads wait for
-        // good with the pool able to stand their runs.
-        // Only with nothing in flight: an eviction on its way (its victim
-        // no candidate now, the map empty of it) forms the runs as it lands,
-        // and a compaction asked meanwhile waited on what it would make.
-        if let (Some((run, pieces)), Some(need), Some(map)) = (
-            shape.as_ref().and_then(RunNeed::longest),
-            shape.as_ref(),
-            map.as_ref(),
-        ) && map.cheapest_need(need).is_none()
-            && self.with_inner(|inner| inner.nothing_in_flight())
-            && self.port.compaction_comes(
-                run,
-                // A restore's short is what its own takes leave short: the
-                // runs that stand now go to its own pieces first, so the
-                // compaction stands that many more (else free runs its
-                // unpark takes read as standing, and no compaction is
-                // asked).
-                if placement.is_some() {
-                    self.port.guest_free_runs(run).saturating_add(pieces)
-                } else {
-                    pieces
-                },
-            )
-        {
-            self.stats.compaction_waits.fetch_add(1, Ordering::Relaxed);
-            self.plan_ended(victims.head, "compaction asked", host_short, &[]);
-            tracing::debug!(
-                head = %victims.head_pid,
-                run,
-                pieces,
-                "planner: no eviction forms the head's runs; a compaction moves chunks for them"
-            );
-            self.note_short(victims.head, 0, 0);
-            return;
-        }
         let (candidates, wanted, occupants) =
             chunk_picks(candidates, victims.deficit, shape.as_ref(), map.as_ref());
-        let (occupants, parked): (Vec<ProcessId>, Vec<ProcessId>) = occupants
-            .into_iter()
-            .partition(|pid| residents.contains(pid));
-        let parking_down = !parked.is_empty() && self.park_down(victims.head_pid, parked);
         let (mut picks, unhostable) =
             self.quote_and_pick(candidates, wanted, room, victims.rs_pages, model, engine);
         // An occupant with no kv or state to move (only guest scratch,
@@ -662,7 +431,7 @@ impl ResidencyPlanner {
             }
         }
         if let Some(need) = shape.as_ref() {
-            let (run, pieces) = need.longest().unwrap_or((1, 0));
+            let (run, _) = need.longest().unwrap_or((1, 0));
             tracing::debug!(
                 head = %victims.head_pid,
                 ?need,
@@ -675,33 +444,16 @@ impl ResidencyPlanner {
             // the planner's map and the pool's own count, so a stall names
             // its cause.
             if picks.is_empty() {
-                // A restore head: what was recorded for it (a bind's need
-                // at its suspend, or its last unpark's shortfall) and what
-                // its restore would take back.
-                let (recorded, head) = self.with_inner(|inner| {
-                    let head = inner.queue.get(&victims.head).and_then(|waiter| {
-                        matches!(waiter.kind, WaitKind::Restore { .. }).then_some(waiter.pid)
-                    });
-                    let recorded = head.and_then(|pid| inner.procs.get(&pid)).map(|proc| {
-                        format!(
-                            "bind_room={:?} roles_short={:?} roles_short_why={:?} \
-                             roles_free_short={:?} map_vs_refusal_runs={:?}",
-                            proc.bind_room.map(|need| (need.run, need.pieces)),
-                            proc.roles_short.map(|need| (need.run, need.pieces)),
-                            proc.roles_short_why,
-                            proc.roles_free_short,
-                            proc.roles_short_mismatch,
-                        )
-                    });
-                    (recorded, head)
+                // The need of the bind the head was evicted under.
+                let recorded = self.with_inner(|inner| {
+                    let pid = inner.queue.get(&victims.head)?.pid;
+                    let bind = inner.procs.get(&pid)?.bind_room?;
+                    Some((bind.run, bind.pieces))
                 });
                 tracing::debug!(
                     map = %map.as_ref().map(|map| map.explain(run)).unwrap_or_default(),
                     pool = %self.port.chunk_census(run),
-                    head_recorded = %recorded.unwrap_or_default(),
-                    head_unpark = %head
-                        .map(|pid| self.port.unpark_census(pid, Some((run, pieces))))
-                        .unwrap_or_default(),
+                    head_recorded = ?recorded,
                     "planner: no run for the head and no one to move: census"
                 );
             }
@@ -715,7 +467,6 @@ impl ResidencyPlanner {
                     inner.host_swap_blocked.insert(*pid);
                 }
             });
-            self.record_host_swap_exhaustion();
         }
         if snapshot {
             if picks.is_empty() {
@@ -725,25 +476,10 @@ impl ResidencyPlanner {
             }
             return;
         }
-        if picks.is_empty() && parking_down {
-            self.plan_ended(
-                victims.head,
-                "parked state moves down",
-                host_short,
-                &unhostable,
-            );
-            // The parked state's move funds it: nothing for the policy yet.
-            self.note_short(victims.head, 0, 0);
-            return;
-        }
-        // A placement mismatch with nothing to move: its placement stands
-        // and no move makes more room, so the takes decide. It is sent on
-        // its placement, never held (held, it waits on a policy pick with
-        // nothing in flight). Refused again
-        // on the same room, the repeat is counted and planned for as any.
+        // The map stands the head with no move and its store refuses it: the
+        // two disagree, nothing moves, the takes decide. It is sent once a
+        // room on its placement, never held with nothing in flight.
         let free_now = self.port.free_chunks();
-        // So too where the map stands the head with no move and its store
-        // refuses it: the two disagree, nothing moves, the takes decide.
         let map_stands_store_refuses = victims.restore
             && placement
                 .as_ref()
@@ -752,7 +488,7 @@ impl ResidencyPlanner {
                 (shape.as_ref(), map.as_ref()),
                 (Some(need), Some(map)) if map.cheapest_need(need).is_some_and(|moves| moves.is_empty())
             );
-        let send_once = (mismatch || map_stands_store_refuses)
+        let send_once = map_stands_store_refuses
             && picks.is_empty()
             && self.with_inner(|inner| {
                 inner.procs.get_mut(&victims.head_pid).is_some_and(|proc| {
@@ -760,7 +496,6 @@ impl ResidencyPlanner {
                         return false;
                     }
                     proc.mismatch_sent_at = Some(free_now);
-                    proc.roles_short_free = None;
                     proc.send_regardless = true;
                     true
                 })
@@ -812,8 +547,7 @@ impl ResidencyPlanner {
             if let Some(stands) = fits
                 && unhostable.is_empty()
             {
-                // Its own check's refusal is the line's `why`
-                // (`roles_short_why`); a free chunk's event pokes the plan.
+                // A free chunk's event pokes the plan.
                 let end = if stands {
                     "the head's placement stands: sent again once room is given back since its refusal"
                 } else {
@@ -823,21 +557,10 @@ impl ResidencyPlanner {
                 self.note_short(victims.head, 0, 0);
                 return;
             }
-            // Room the governor's target holds back (segments it keeps
-            // unmapped) is room no move here makes: the head waits on the
-            // target's rise, an outside event as the policy's answer is,
-            // and is never failed for it (over-demand waits and is served
-            // slower). The rise wakes the planner.
-            let held_back = self.port.held_back();
-            if held_back > 0 {
-                self.stats.target_waits.fetch_add(1, Ordering::Relaxed);
-            }
             self.plan_ended(
                 victims.head,
                 if !unhostable.is_empty() {
                     "every pick unhostable: the policy is asked"
-                } else if held_back > 0 {
-                    "waits on the governor's target: room it holds back, the policy asked"
                 } else if blocked {
                     "every candidate blocked: its move found no room below or nothing to move"
                 } else {
@@ -870,39 +593,27 @@ impl ResidencyPlanner {
             {
                 // Only moves a step can make: the victim set's members (the
                 // head's own parts, a process in a fire, one the finisher's
-                // gate or its request keeps, are no move made for it) and
-                // parked state's moves down. Read over every process, the
+                // gate or its request keeps, are no move made for it). Read over every process, the
                 // map names residents no step moves (guest channels packed in
                 // one chunk beside firing processes', residents kept in
                 // their requests), and a wait on them is said as a bug.
                 let everyone: Vec<ProcessId> =
                     victims.members.iter().map(|victim| victim.pid).collect();
-                let mut all = self.occupants(&everyone);
-                all.merge(self.parked_map(victims.head_pid));
+                let all = self.occupants(&everyone);
                 // A named one whose move found no room below (or nothing to
                 // move) waits on the room the policy is asked for here: the
                 // ask is the step, and the block lifts as that room comes
                 // ([`Self::lapse_blocks`]). One restored for a head and not
                 // fired since, able to fire, is spared by the anti-thrash
-                // rule and fires next: its fire landing plans again. A
-                // parked one whose state's move down was refused at this
-                // room (the tier below full) waits on the room below the
-                // policy is asked for, as a blocked resident does. Only a
+                // rule and fires next: its fire landing plans again. Only a
                 // named one none of these holds back is a move this pass
                 // missed.
-                let parked_down_refused =
-                    self.park_down_failed.load(Ordering::Acquire) == self.park_down_room();
                 let movable = |named: &Vec<ProcessId>| {
                     self.with_inner(|inner| {
                         named.iter().any(|pid| {
-                            let parked = inner
-                                .procs
-                                .get(pid)
-                                .is_some_and(|proc| proc.state != Residency::Resident);
                             !inner.host_swap_blocked.contains(pid)
                                 && !inner.prepare_blocked.contains(pid)
                                 && !inner.unfired_protects(*pid)
-                                && !(parked && parked_down_refused)
                         })
                     })
                 };
@@ -954,15 +665,10 @@ impl ResidencyPlanner {
                         ?states,
                         ?sources,
                         ?chunks,
-                        parked_down_refused_at_this_room = self.park_down_failed.load(Ordering::Acquire)
-                            == self.park_down_room(),
                         "planner: the policy asked with nothing in flight while the map names moves \
                          for the head (a planner bug: no step found)"
                     );
                 }
-            }
-            if held_back > 0 {
-                return;
             }
             // No move goes below: every candidate's move found no room on
             // the tiers below and nothing is in flight that frees any.
@@ -1010,34 +716,6 @@ impl ResidencyPlanner {
                     || blocked
                     || none_lands()
                     || refused_here());
-            // Before anyone fails, the device's room after a compaction:
-            // where moving chunks stands the head's runs, a compaction is
-            // asked and no one fails (the simulation's Metal seed 44: 445
-            // of 656 pages free, 17 whole chunks, failed for runs of three
-            // a compaction lays).
-            if tier_full
-                && let Some((run, pieces)) = shape.as_ref().and_then(RunNeed::longest)
-                && self.port.compaction_comes(
-                    run,
-                    if placement.is_some() {
-                        self.port.guest_free_runs(run).saturating_add(pieces)
-                    } else {
-                        pieces
-                    },
-                )
-            {
-                self.stats.compaction_waits.fetch_add(1, Ordering::Relaxed);
-                self.plan_ended(victims.head, "compaction asked", host_short, &[]);
-                tracing::debug!(
-                    head = %victims.head_pid,
-                    run,
-                    pieces,
-                    "planner: every tier full but the device's runs a compaction lays: a compaction \
-                     moves chunks for the head, no one failed"
-                );
-                self.note_short(victims.head, 0, 0);
-                return;
-            }
             // The bind itself, where no other holds room its failure gives.
             if tier_full
                 && (self.fail_tiers_full(None)
@@ -1072,40 +750,8 @@ impl ResidencyPlanner {
         }
     }
 
-    /// Whether `pid`'s last refusal was taken with no fewer chunks free than
-    /// now, read anew: what a send reads (more room come, it goes again;
-    /// the moves it plans read the store's placement, [`Self::head_placement`]).
-    pub(super) fn no_more_room_than_refused(&self, pid: ProcessId) -> bool {
-        let free = self.port.free_chunks();
-        let gives = self.port.room_gives();
-        self.with_inner(|inner| {
-            let Some(proc) = inner.procs.get(&pid) else {
-                return false;
-            };
-            // The room moved where more chunks stand free, or where any was
-            // given back since (a compaction's run opened, a release): read
-            // as a count alone, a compaction that opens a second run while
-            // takes elsewhere leave fewer chunks free stands the placement,
-            // and the restore would hold for good on "no more room".
-            if !proc.roles_short_free.is_some_and(|left| free <= left)
-                || proc.roles_short_gives != Some(gives)
-            {
-                return false;
-            }
-            // Refused while another's take could race it, and nothing in
-            // flight now: no race can come again, the placement is exact,
-            // and it is sent. Held, it would wait for room no event brings.
-            // Refused with nothing
-            // else in flight, it is held in that room; where its placement
-            // stands there, the eviction plan says the mismatch.
-            let quiet_now = inner.nothing_in_flight();
-            !quiet_now || proc.roles_short_quiet
-        })
-    }
-
     /// Records where a plan pass stopped for the queue's head short of
-    /// the eviction plan (a grow, parked state moving down, something in
-    /// flight): every stall line then says where its head's plan stopped,
+    /// the eviction plan (something in flight): every stall line then says where its head's plan stopped,
     /// with the same fields an eviction plan's end carries.
     pub(super) fn plan_stopped(&self, ended: &'static str) {
         let Some(head) = self.with_inner(|inner| inner.unmet_head().map(|(key, _)| key)) else {
@@ -1177,15 +823,11 @@ impl ResidencyPlanner {
     /// block of a victim is set on ([`Self::lapse_blocks`]).
     pub(super) fn pool_now(&self) -> (u64, u32) {
         let (host_free, _) = self.port.host_stats();
-        let (disk_free, _) = self.port.disk_stats();
         // A fire landed is a change too: a victim whose move found nothing
         // to move (its state still settling) may find it settled now, and
         // would stay blocked for good where no room comes back.
         let landed = self.stats.fires_landed.load(Ordering::Relaxed);
-        (
-            self.port.room_gives().wrapping_add(landed),
-            host_free.saturating_add(disk_free),
-        )
+        (self.port.room_gives().wrapping_add(landed), host_free)
     }
 
     /// Victims blocked (their move found no swap room, or nothing to move)
@@ -1217,8 +859,7 @@ impl ResidencyPlanner {
     pub(super) fn victim_set(&self) -> Option<VictimSet> {
         self.lapse_blocks();
         let (free, _) = self.port.device_stats();
-        let (rs_free, rs_total) = self.port.rs_stats();
-        let rs_growth = self.rs_growth();
+        let (rs_free, _) = self.port.rs_stats();
         let (mut victims, spare, state_pages) = self.with_inner(|inner| {
             let (head, waiter) = inner.unmet_head()?;
             // What the device still has free and an eviction in flight
@@ -1239,8 +880,7 @@ impl ResidencyPlanner {
                 .kv_need()
                 .saturating_sub(inner.accum.len() as u32)
                 .saturating_sub(expected.pages.saturating_add(free));
-            let need = waiter.rs_need();
-            let ask = need.add(inner.seating_reserve(waiter.pid, rs_growth, need, rs_total));
+            let ask = waiter.rs_need();
             let chunks = self.port.rs_short_chunks(ask.sub(expected.rs));
             let state_pages = self.port.chunks_as_pages(chunks);
             let deficit = Reclaim {
@@ -1258,12 +898,6 @@ impl ResidencyPlanner {
             // Read once for every member, each only where some member
             // needs it: per member, the anti-thrash rule's own reads (the
             // queue, then every process) cost a pass tenfold.
-            // A process whose frame waits for a raise (cut wider than the
-            // cap) is no victim: its eviction waits on that frame, which
-            // goes only once raised: evicted, its eviction would wait on
-            // its own frame for good.
-            let capped_owner = crate::store::shared::owed_by(self.port.locus().1)
-                .filter(|_| crate::store::shared::owed_cut_rows(self.port.locus().1) > 0);
             let quiet_cell = std::cell::OnceCell::new();
             let quiet = || *quiet_cell.get_or_init(|| inner.nothing_in_flight());
             let waiting_cell = std::cell::OnceCell::<HashSet<ProcessId>>::new();
@@ -1295,7 +929,6 @@ impl ResidencyPlanner {
                     **pid != waiter.pid
                         && !proc.snapshot
                         && (!waiter.is_snapshot() || proc.holder && proc.idle)
-                        && Some(**pid) != capped_owner
                         // One rule: any resident process not in a fire in
                         // flight is a candidate for the victim order (rank
                         // first) to choose from, whatever its admission,
@@ -1651,7 +1284,6 @@ impl ResidencyPlanner {
         if !self.commit_evictions(head, picks, true) {
             return false;
         }
-        self.stats.e6_relaxations.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -1661,9 +1293,7 @@ impl ResidencyPlanner {
             Some(head.kv_need().saturating_sub(inner.accum.len() as u32))
         });
         let salvaged = missing.is_some_and(|missing| missing > 0 && self.absorb_free(missing));
-        if salvaged {
-            self.stats.salvages.fetch_add(1, Ordering::Relaxed);
-        }
+        if salvaged {}
         salvaged
     }
 
@@ -1829,7 +1459,6 @@ mod chunk_picks_tests {
             held: vec![held(9, 2, &[(1, 2)]), held(11, 1, &[(2, 1)])],
             free: (4..8).chain(12..16).collect(),
             headroom: Some(64),
-            segment_chunks: 0,
         };
         assert_eq!(standing.cheapest_runs(4, 1), Some(vec![]), "a run stands");
         let (kept, _, occupants) = chunk_picks(
@@ -1847,7 +1476,6 @@ mod chunk_picks_tests {
             held: vec![held(1, 3, &[(1, 1)]), held(3, 3, &[(2, 1)])],
             free: vec![0, 2, 4],
             headroom: Some(64),
-            segment_chunks: 0,
         };
         assert_eq!(
             scattered.cheapest_runs(3, 1),
@@ -1892,7 +1520,6 @@ mod order_tests {
             held: vec![held(1, 1, 1), held(2, 2, 5)],
             free: vec![],
             headroom: None,
-            segment_chunks: 0,
         };
         let need = RunNeed::one(1, 1);
         assert_eq!(

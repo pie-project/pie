@@ -106,8 +106,7 @@ impl ResidencyPlanner {
         // Its first fire since a restore or a bind's serve ends what held
         // waiters behind it (a victim's restore held for the head it was
         // evicted for, the next bind-suspended restore): they plan now, not
-        // when this fire lands, and not never where its landing is quiet
-        // ([`Self::head_refused_on_room_unmoved`]).
+        // when this fire lands.
         if eligible
             && self
                 .returns
@@ -137,15 +136,8 @@ impl ResidencyPlanner {
             .fires_landed
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // After the count drops: a poke read before it would see the fire
-        // still in flight and wait on a settling that has passed. A head
-        // refused on room that has not moved since is not planned again
-        // for it: fire landings would re-plan such a head at hundreds a
-        // second.
-        if self.head_refused_on_room_unmoved() {
-            self.pages_freed_quietly();
-        } else {
-            self.pages_freed();
-        }
+        // still in flight and wait on a settling that has passed.
+        self.pages_freed();
     }
 
     /// A parked process whose fires have stood unsettled past
@@ -407,7 +399,6 @@ impl ResidencyPlanner {
                 held: self.device_pages_held(pid),
                 device: self.port.device_stats(),
                 host: self.port.host_stats(),
-                disk: self.port.disk_stats(),
             },
         };
         if !self.end_process(pid, error, None) {

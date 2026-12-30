@@ -10,10 +10,10 @@ use crate::inferlet::process::ProcessId;
 use crate::policy::retention::{Installed, Keys};
 use crate::rt::Instant;
 
+use crate::store::chunks::PoolId;
 use crate::store::chunks::{ShapePool, StorePools};
 use crate::store::genmap::{GenKey, GenMap};
 use crate::store::kv::hash::Hash256;
-use crate::store::pool::PoolId;
 use crate::store::shared::Shared;
 use crate::store::slots::{Demand, Holder, ShapeKind};
 use write::{
@@ -85,8 +85,6 @@ pub enum RsError {
          in place, laid before the checkpoint was taken"
     )]
     CheckpointUnsettled,
-    #[error("a checkpoint asked here is not kept: its state is parked on the host")]
-    CheckpointOnHost,
     #[error("another move holds a slot of this one's")]
     MoveInFlight,
 }
@@ -189,109 +187,6 @@ impl RsGrant {
     }
 }
 
-/// A move between a shared pool and its host tier, stated by slot shape
-/// (CONTRACT-BC 22): for each shape, the `(device, host)` slot refs it
-/// moves, a record's every piece of every fixed shape.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RsCopyPlan {
-    pub shared: Vec<(::engine::chunk::ShapeId, Vec<(u32, u32)>)>,
-    /// The same, `(device, disk)`: slot refs of the disk tier's slot file,
-    /// a disk chunk laid out as a device chunk of the shape, where no host
-    /// tier holds the state ([`RsStore::set_disk`]).
-    pub disk: Vec<(::engine::chunk::ShapeId, Vec<(u32, u32)>)>,
-}
-
-/// The first id of a disk row ([`RsStore::set_disk`]): past every host
-/// pool's ids.
-const DISK_ROWS: u32 = 1 << 30;
-
-/// The disk tier a shared pool's state parks on where no host tier holds
-/// it (a load on unified memory states none, so an evicted process's
-/// records and rs list slots kept their device chunks): whole chunks of the
-/// slot file, each laid out as a device chunk of one shape (CONTRACT-BC 22),
-/// counted against the disk's budget with kv's.
-struct RsDisk {
-    slots: std::sync::Arc<dyn crate::store::roles::DiskSlots>,
-    /// The slots of each engine shape a disk chunk holds, as a device chunk.
-    per_chunk: HashMap<::engine::chunk::ShapeId, u32>,
-    /// Each shape's disk chunks and the slots free in each.
-    chunks: HashMap<::engine::chunk::ShapeId, BTreeMap<u32, BTreeSet<u32>>>,
-    rows: HashMap<RsSlotId, DiskRow>,
-    free_ids: Vec<u32>,
-    next: u32,
-    /// A record's shapes and its pieces of each; the pages' shape (the rs
-    /// list's).
-    records: Vec<(::engine::chunk::ShapeId, u32)>,
-    list: Option<::engine::chunk::ShapeId>,
-    /// A hybrid's window buffer's shape.
-    wshape: Option<::engine::chunk::ShapeId>,
-}
-
-/// A device slot parked on disk: what it was (a page or a record) and its
-/// disk refs by shape.
-struct DiskRow {
-    page: bool,
-    /// A hybrid's window-buffer slot.
-    wpage: bool,
-    refs: Vec<(::engine::chunk::ShapeId, Vec<u32>)>,
-}
-
-impl RsDisk {
-    /// `n` free slots of `shape` in its disk chunks, opening whole chunks
-    /// for what they lack; all or none.
-    fn take(&mut self, shape: ::engine::chunk::ShapeId, n: usize) -> Option<Vec<u32>> {
-        let per_chunk = *self.per_chunk.get(&shape)?;
-        let chunks = self.chunks.entry(shape).or_default();
-        let free: usize = chunks.values().map(BTreeSet::len).sum();
-        if free < n {
-            let opened = (n - free).div_ceil(per_chunk as usize);
-            for chunk in self.slots.take_chunks(opened)? {
-                chunks.insert(chunk, (0..per_chunk).collect());
-            }
-        }
-        let mut refs = Vec::with_capacity(n);
-        for (&chunk, slots) in chunks.iter_mut() {
-            while refs.len() < n {
-                let Some(index) = slots.pop_first() else {
-                    break;
-                };
-                refs.push(chunk * per_chunk + index);
-            }
-            if refs.len() == n {
-                break;
-            }
-        }
-        Some(refs)
-    }
-
-    /// `refs` of `shape` free again; a chunk wholly free goes back to the
-    /// slot file.
-    fn give(&mut self, shape: ::engine::chunk::ShapeId, refs: &[u32]) {
-        let Some(&per_chunk) = self.per_chunk.get(&shape) else {
-            return;
-        };
-        let chunks = self.chunks.entry(shape).or_default();
-        let mut emptied = Vec::new();
-        for &slot in refs {
-            let (chunk, index) = (slot / per_chunk, slot % per_chunk);
-            if let Some(free) = chunks.get_mut(&chunk) {
-                free.insert(index);
-                if free.len() == per_chunk as usize {
-                    emptied.push(chunk);
-                }
-            }
-        }
-        emptied.sort_unstable();
-        emptied.dedup();
-        for chunk in &emptied {
-            chunks.remove(chunk);
-        }
-        if !emptied.is_empty() {
-            self.slots.give_chunks(&emptied);
-        }
-    }
-}
-
 /// What a set holds, in its own numbering: see [`RsEntry`].
 #[derive(Debug, Clone)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -335,33 +230,18 @@ struct RsEntry {
     frames: Option<u32>,
 }
 
-#[derive(Debug)]
-pub struct RsResidencyTxn {
-    scope: Vec<RsWorkingSetId>,
-    moves: Vec<(RsSlotId, RsSlotId)>,
-    plan: RsCopyPlan,
-}
-
-impl RsResidencyTxn {
-    pub fn copy_plan(&self) -> &RsCopyPlan {
-        &self.plan
-    }
-}
-
 #[derive(Debug, Default)]
 struct Touch {
     writes: Vec<RsSlotId>,
     reads: Vec<RsSlotId>,
 }
 
-/// One numbering covers four pools: device state slots from 0, then device
-/// buffer pages, then host slots and pages. An engine numbers each kind from 0
+/// One numbering covers the pools: state slots from 0, then buffer pages,
+/// then window-buffer pages. An engine numbers each kind from 0
 /// ([`RsStore::engine_id`]).
 pub struct RsStore {
     slots: ShapePool<RsSlotId>,
     pages: ShapePool<RsSlotId>,
-    host_slots: ShapePool<RsSlotId>,
-    host_pages: ShapePool<RsSlotId>,
     pages_at: u32,
     refs: HashMap<RsSlotId, u32>,
     working_sets: GenMap<RsWsMarker, RsEntry>,
@@ -406,9 +286,6 @@ pub struct RsStore {
     /// whatever a set's geometry says, and the buffer starts at a multiple
     /// of it.
     rs_tokens: Option<u32>,
-    /// The disk tier state parks on where no host row is free
-    /// ([`Self::set_disk`]).
-    disk: Option<RsDisk>,
     /// The buffer pages are the window buffer's slots (CONTRACT-BC 19,
     /// 21): an empty buffer starts where a fire's rows first stay unfolded
     /// ([`Self::own_folds_unbuffered`]), not where the set is folded.
@@ -418,10 +295,8 @@ pub struct RsStore {
     /// their own beside it or not: such state folds every row a fire writes.
     folds_as_run: bool,
     /// A hybrid's window buffer (an rs list beside it, CONTRACT-BC 19, 21):
-    /// its device slots numbered past the pages, its host rows past the host
-    /// pages', and its slot's rows. Empty pools and `None` elsewhere.
+    /// its device slots numbered past the pages, and its slot's rows. Empty pools and `None` elsewhere.
     wpages: ShapePool<RsSlotId>,
-    host_wpages: ShapePool<RsSlotId>,
     w_tokens: Option<u32>,
 }
 
@@ -441,12 +316,9 @@ impl RsStore {
     /// The fixed shapes' pools: state slots of `slot_bytes` and buffer
     /// pages of `page_bytes`, on the device alone.
     fn fixed(slot_bytes: u64, slots: u32, page_bytes: u64, pages: u32) -> Self {
-        let host = slots + pages;
         Self::build(
             ShapePool::new(ShapeKind::Fixed, slot_bytes, 0, slots),
             ShapePool::new(ShapeKind::Fixed, page_bytes, slots, pages),
-            ShapePool::new(ShapeKind::Fixed, slot_bytes, host, 0),
-            ShapePool::new(ShapeKind::Fixed, page_bytes, host, 0),
             slots,
         )
     }
@@ -474,11 +346,7 @@ impl RsStore {
     /// list's are. Its sets fold, fork, share, park and snapshot as an rs
     /// set does; the lanes name the pages in `Lane::tables` and the fold in
     /// `Lane::window` ([`crate::pipeline::fire::rs::apply_shared`]).
-    ///
-    /// `host`, the engine's host tier (CONTRACT-BC 22), backs the host rows
-    /// a suspend parks state in: records and rs list slots, each of its own
-    /// shape, past the device's ids.
-    pub fn shared(shared: &Shared, host: Option<&Shared>) -> Self {
+    pub fn shared(shared: &Shared) -> Self {
         let (fixed, rs_list, hybrid) = {
             let pool = shared.lock().unwrap();
             let hybrid = pool.rs_list().and(pool.window_buffer());
@@ -494,27 +362,12 @@ impl RsStore {
             || ShapePool::new(ShapeKind::List, 0, records, 0),
             |list| ShapePool::shared_from(shared, list, records),
         );
-        // A hybrid's window buffer: device slots past the pages, host rows
-        // past the host pages'.
+        // A hybrid's window buffer: slots past the pages.
         let wpages = hybrid.map_or_else(
             || ShapePool::new(ShapeKind::List, 0, pages.ids_end(), 0),
             |list| ShapePool::shared_from(shared, list, pages.ids_end()),
         );
-        let base = wpages.ids_end();
-        let host_slots = match host {
-            Some(host) if fixed => ShapePool::records(host, base),
-            _ => ShapePool::new(ShapeKind::Fixed, 0, base, 0),
-        };
-        let at = host_slots.ids_end();
-        let host_pages = match (host, rs_list) {
-            (Some(host), Some(list)) => ShapePool::shared_from(host, list, at),
-            _ => ShapePool::new(ShapeKind::List, 0, at, 0),
-        };
-        let host_wpages = match (host, hybrid) {
-            (Some(host), Some(list)) => ShapePool::shared_from(host, list, host_pages.ids_end()),
-            _ => ShapePool::new(ShapeKind::List, 0, host_pages.ids_end(), 0),
-        };
-        let mut store = Self::build(slots, pages, host_slots, host_pages, records);
+        let mut store = Self::build(slots, pages, records);
         store.rs_tokens = rs_list.map(|list| list.tokens.max(1));
         {
             let pool = shared.lock().unwrap();
@@ -522,7 +375,6 @@ impl RsStore {
             store.folds_as_run = pool.recurrent() && pool.rs_list().is_none();
         }
         store.wpages = wpages;
-        store.host_wpages = host_wpages;
         store.w_tokens = hybrid.map(|list| list.tokens.max(1));
         store
     }
@@ -530,17 +382,13 @@ impl RsStore {
     /// Attaches a logical VM tracker to this store's device record and buffer pools
     /// so `VmPool` mirrors every logical record / `RsBuffer` / `WindowBuffer` slot.
     pub fn attach_vm_tracker(&mut self, tracker: std::sync::Arc<crate::store::vm::VmTracker>) {
-        // Partition logical ID bands into strictly disjoint 1M-ID ranges (all well
-        // below DISK_ROWS) so suspended working sets retain logical IDs without
-        // overlapping across slots/pages/wpages/host pools.
+        // Partition logical ID bands into strictly disjoint 1M-ID ranges so suspended
+        // working sets retain logical IDs without overlapping across them.
         const BAND: u32 = 1 << 20;
         self.slots.set_vm_band(0, BAND);
         self.pages.set_vm_band(BAND, BAND);
         self.pages_at = BAND;
         self.wpages.set_vm_band(BAND * 2, BAND);
-        self.host_slots.set_vm_band(BAND * 3, BAND);
-        self.host_pages.set_vm_band(BAND * 4, BAND);
-        self.host_wpages.set_vm_band(BAND * 5, BAND);
         if self.slots.is_shared() {
             self.slots.attach_vm(
                 std::sync::Arc::clone(&tracker),
@@ -650,10 +498,7 @@ impl RsStore {
 
     /// Whether `id` is a hybrid's window-buffer slot or row.
     fn is_wpage(&self, id: RsSlotId) -> bool {
-        if let Some(row) = self.disk_row(id) {
-            return row.wpage;
-        }
-        self.hybrid() && (self.wpages.owns(id) || self.host_wpages.contains(id))
+        self.hybrid() && self.wpages.owns(id)
     }
 
     /// Whether `id` holds windowed layers' rows: a hybrid's window-buffer
@@ -708,18 +553,10 @@ impl RsStore {
         self.slots.is_shared() || self.pages.is_shared()
     }
 
-    fn build(
-        slots: ShapePool<RsSlotId>,
-        pages: ShapePool<RsSlotId>,
-        host_slots: ShapePool<RsSlotId>,
-        host_pages: ShapePool<RsSlotId>,
-        pages_at: u32,
-    ) -> Self {
+    fn build(slots: ShapePool<RsSlotId>, pages: ShapePool<RsSlotId>, pages_at: u32) -> Self {
         Self {
             slots,
             pages,
-            host_slots,
-            host_pages,
             pages_at,
             refs: HashMap::new(),
             working_sets: GenMap::new(),
@@ -738,216 +575,11 @@ impl RsStore {
             moved: std::sync::Arc::new(tokio::sync::Notify::new()),
             device_folded: std::sync::Arc::new(tokio::sync::Notify::new()),
             rs_tokens: None,
-            disk: None,
             window_buffer: false,
             folds_as_run: false,
             wpages: ShapePool::new(ShapeKind::List, 0, 0, 0),
-            host_wpages: ShapePool::new(ShapeKind::List, 0, 0, 0),
             w_tokens: None,
         }
-    }
-
-    /// Parks on `disk` too, the disk tier's slot file, where no host row is
-    /// free (no host tier at all on unified memory): each record's pieces
-    /// and each rs list slot in disk chunks of its own shape, as
-    /// the engine lays them out (CONTRACT-BC 22). Without it an evicted
-    /// process's state stayed on the device, its chunks held.
-    pub fn set_disk(
-        &mut self,
-        shared: &Shared,
-        disk: std::sync::Arc<dyn crate::store::roles::DiskSlots>,
-    ) {
-        if !self.is_shared() {
-            return;
-        }
-        let (per_chunk, records, list, wshape) = {
-            let pool = shared.lock().unwrap();
-            let wshape = pool.rs_list().and(pool.window_buffer()).map(|list| list.id);
-            let records: Vec<(::engine::chunk::ShapeId, u32)> = pool
-                .fixed()
-                .iter()
-                .map(|shape| (shape.id, shape.pieces))
-                .collect();
-            let list = pool.buffer_list().map(|list| list.id);
-            let engines: Vec<::engine::chunk::ShapeId> = pool
-                .fixed()
-                .iter()
-                .map(|shape| shape.id)
-                .chain(pool.buffer_list().map(|list| list.id))
-                .chain(wshape)
-                .collect();
-            let per_chunk = engines
-                .into_iter()
-                .filter_map(|engine| {
-                    let shape = pool.pool_shape(engine)?;
-                    let per_chunk = pool.pool().shape(shape)?.slots_per_chunk;
-                    (per_chunk > 0).then_some((engine, per_chunk))
-                })
-                .collect();
-            (per_chunk, records, list, wshape)
-        };
-        debug_assert!(
-            std::iter::once(&self.host_slots)
-                .chain([&self.host_pages, &self.host_wpages])
-                .all(|pool| pool.ids_end() < DISK_ROWS),
-            "host ids reach the disk rows'"
-        );
-        self.disk = Some(RsDisk {
-            slots: disk,
-            per_chunk,
-            chunks: HashMap::new(),
-            rows: HashMap::new(),
-            free_ids: Vec::new(),
-            next: 0,
-            records,
-            list,
-            wshape,
-        });
-    }
-
-    /// The disk tier's slot file, where state parks on it: what its free
-    /// room is read from, outside this store's lock.
-    #[must_use]
-    pub fn disk_slots(&self) -> Option<std::sync::Arc<dyn crate::store::roles::DiskSlots>> {
-        self.disk.as_ref().map(|disk| disk.slots.clone())
-    }
-
-    /// The rows the disk tier takes, `free_chunks` of its chunks free: for
-    /// each shape, the free chunks at that shape's slots a chunk (a disk
-    /// chunk holds any shape, CONTRACT-BC 22) and the free slots of its
-    /// partly used disk chunks; records by their pieces of each shape. What
-    /// a victim's state finds room in below the device where no host row is
-    /// free.
-    #[must_use]
-    pub fn disk_units(&self, free_chunks: u32) -> RsUnits {
-        let Some(disk) = self.disk.as_ref() else {
-            return RsUnits::default();
-        };
-        let share = u64::from(free_chunks);
-        let room = |shape: ::engine::chunk::ShapeId| -> u64 {
-            let open: u64 = disk.chunks.get(&shape).map_or(0, |chunks| {
-                chunks.values().map(|free| free.len() as u64).sum()
-            });
-            open + share * u64::from(disk.per_chunk.get(&shape).copied().unwrap_or(0))
-        };
-        let clamp = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
-        let slots = disk
-            .records
-            .iter()
-            .map(|&(shape, pieces)| room(shape) / u64::from(pieces.max(1)))
-            .min()
-            .map_or(0, clamp);
-        let pages = disk.list.map_or(0, |shape| clamp(room(shape)));
-        let wbuf = disk.wshape.map_or(0, |shape| clamp(room(shape)));
-        RsUnits {
-            wbuf,
-            ..RsUnits::of(slots, pages.saturating_add(wbuf))
-        }
-    }
-
-    /// Whether `id` is a disk row.
-    fn is_disk(&self, id: RsSlotId) -> bool {
-        id.0 >= DISK_ROWS
-    }
-
-    /// Whether `id` is a disk row: its state lies in the disk tier.
-    #[must_use]
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn on_disk(&self, id: RsSlotId) -> bool {
-        self.is_disk(id)
-    }
-
-    /// Disk rows for each of `ids` (device slots), in order; none unless
-    /// all fit.
-    fn take_disk_rows(&mut self, ids: &[RsSlotId]) -> Option<Vec<RsSlotId>> {
-        self.disk.as_ref()?;
-        type Row = (bool, bool, Vec<(::engine::chunk::ShapeId, Vec<u32>)>);
-        let rows: Vec<Row> = ids
-            .iter()
-            .map(|&id| {
-                (
-                    self.is_page(id),
-                    self.is_wpage(id),
-                    self.pool_of(id).slot_refs(id),
-                )
-            })
-            .collect();
-        let disk = self.disk.as_mut()?;
-        let mut taken: Vec<RsSlotId> = Vec::with_capacity(ids.len());
-        let mut failed = false;
-        'rows: for (page, wpage, device) in rows {
-            let mut refs = Vec::with_capacity(device.len());
-            for (shape, slots) in &device {
-                match disk.take(*shape, slots.len()) {
-                    Some(at) => refs.push((*shape, at)),
-                    None => {
-                        for (shape, at) in &refs {
-                            disk.give(*shape, at);
-                        }
-                        failed = true;
-                        break 'rows;
-                    }
-                }
-            }
-            let index = disk.free_ids.pop().unwrap_or_else(|| {
-                disk.next += 1;
-                disk.next - 1
-            });
-            let id = RsSlotId(DISK_ROWS + index);
-            disk.rows.insert(id, DiskRow { page, wpage, refs });
-            taken.push(id);
-        }
-        if failed {
-            self.give_disk_rows(taken);
-            return None;
-        }
-        Some(taken)
-    }
-
-    /// Disk rows free again, their slots back in their disk chunks.
-    fn give_disk_rows(&mut self, ids: impl IntoIterator<Item = RsSlotId>) {
-        let Some(disk) = self.disk.as_mut() else {
-            return;
-        };
-        for id in ids {
-            if let Some(row) = disk.rows.remove(&id) {
-                for (shape, refs) in &row.refs {
-                    disk.give(*shape, refs);
-                }
-                disk.free_ids.push(id.0 - DISK_ROWS);
-            }
-        }
-    }
-
-    /// The refs of an off-device row (a host row, or a disk row), by shape.
-    fn row_refs(&self, id: RsSlotId) -> Vec<(::engine::chunk::ShapeId, Vec<u32>)> {
-        if self.is_disk(id) {
-            return self
-                .disk
-                .as_ref()
-                .and_then(|disk| disk.rows.get(&id))
-                .map(|row| row.refs.clone())
-                .unwrap_or_default();
-        }
-        self.host_pool_of(id).slot_refs(id)
-    }
-
-    /// The disk row `id`, where it is one.
-    fn disk_row(&self, id: RsSlotId) -> Option<&DiskRow> {
-        if !self.is_disk(id) {
-            return None;
-        }
-        self.disk.as_ref()?.rows.get(&id)
-    }
-
-    /// In a shared pool, records that waiters are short `need` of each of
-    /// this store's shapes, so the pool's segment walker commits for them;
-    /// `RsUnits::default()` clears it.
-    pub fn note_short_shared(&mut self, need: RsUnits) {
-        self.slots.wait(u64::from(need.slots));
-        self.pages
-            .wait(u64::from(need.pages.saturating_sub(need.wbuf)));
-        self.wpages.wait(u64::from(need.wbuf));
     }
 
     /// What stands free.
@@ -1023,14 +655,8 @@ impl RsStore {
 
     #[must_use]
     pub fn engine_id(&self, id: RsSlotId) -> u32 {
-        if self.host_wpages.contains(id) {
-            id.0 - self.host_wpages.base()
-        } else if self.wpages.owns(id) {
+        if self.wpages.owns(id) {
             id.0 - self.wpages.base()
-        } else if self.host_pages.contains(id) {
-            id.0 - self.host_pages.base()
-        } else if self.host_slots.contains(id) {
-            id.0 - self.host_slots.base()
         } else if self.is_page(id) {
             id.0 - self.pages_at
         } else {
@@ -1044,12 +670,7 @@ impl RsStore {
     }
 
     fn is_page(&self, id: RsSlotId) -> bool {
-        if let Some(row) = self.disk_row(id) {
-            return row.page;
-        }
-        (id.0 >= self.pages_at && id.0 < self.host_slots.base())
-            || self.host_pages.contains(id)
-            || self.host_wpages.contains(id)
+        id.0 >= self.pages_at
     }
 
     fn units(&self, ids: impl IntoIterator<Item = RsSlotId>) -> RsUnits {
@@ -1077,28 +698,6 @@ impl RsStore {
         }
     }
 
-    fn host_pool(&mut self, id: RsSlotId) -> &mut ShapePool<RsSlotId> {
-        if self.host_wpages.contains(id) {
-            &mut self.host_wpages
-        } else if self.is_page(id) {
-            &mut self.host_pages
-        } else {
-            &mut self.host_slots
-        }
-    }
-
-    /// The host pool a device slot `id` parks in: the window buffer's,
-    /// the pages' (the rs list) or the records'.
-    fn host_pool_for(&mut self, id: RsSlotId) -> &mut ShapePool<RsSlotId> {
-        if self.is_wpage(id) {
-            &mut self.host_wpages
-        } else if self.is_page(id) {
-            &mut self.host_pages
-        } else {
-            &mut self.host_slots
-        }
-    }
-
     fn recycle(&mut self, ids: Vec<RsSlotId>, epoch: u64) {
         for id in ids {
             self.device_pool(id).recycle_after_epoch(vec![id], epoch);
@@ -1108,16 +707,6 @@ impl RsStore {
     fn release_device(&mut self, ids: impl IntoIterator<Item = RsSlotId>) {
         for id in ids {
             self.device_pool(id).release_reserved(vec![id]);
-        }
-    }
-
-    fn release_host(&mut self, ids: impl IntoIterator<Item = RsSlotId>) {
-        for id in ids {
-            if self.is_disk(id) {
-                self.give_disk_rows([id]);
-            } else {
-                self.host_pool(id).release_reserved(vec![id]);
-            }
         }
     }
 
@@ -1171,99 +760,6 @@ impl RsStore {
         })
     }
 
-    /// Whether `id` is a host row already.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn on_host(&self, id: RsSlotId) -> bool {
-        self.is_host(id) && !self.is_disk(id)
-    }
-
-    /// Host rows for a read or a write that is none of the planner's: state
-    /// slots first, then buffer pages. `None` if the host lacks either.
-    ///
-    /// A shared pool's host rows are slot refs of its host tier: records
-    /// (a slot of each fixed shape a piece) and rs list or window slots,
-    /// whose bytes the engine reads and writes by those refs
-    /// ([`Self::tier_refs`], `Tiers::read`).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn take_host(&mut self, slots: usize, pages: usize) -> Option<Vec<RsSlotId>> {
-        self.take_host_of(slots, pages, 0)
-    }
-
-    /// [`Self::take_host`], and `wpages` of a hybrid's window-buffer rows
-    /// after the pages.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn take_host_of(
-        &mut self,
-        slots: usize,
-        pages: usize,
-        wpages: usize,
-    ) -> Option<Vec<RsSlotId>> {
-        let mut rows = self.host_slots.try_alloc_n(slots)?;
-        let Some(buffer) = self.host_pages.try_alloc_n(pages) else {
-            self.host_slots.release_reserved(rows);
-            return None;
-        };
-        let Some(window) = self.host_wpages.try_alloc_n(wpages) else {
-            self.host_slots.release_reserved(rows);
-            self.host_pages.release_reserved(buffer);
-            return None;
-        };
-        rows.extend(buffer);
-        rows.extend(window);
-        Some(rows)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn give_host(&mut self, rows: Vec<RsSlotId>) {
-        self.release_host(rows);
-    }
-
-    /// A shared pool's host rows `rows` as the engine names them: for each
-    /// row in order, the refs of each shape it spans (a record's pieces, a
-    /// list slot), runs of one shape merged. The order the bytes of
-    /// `Tiers::read` lie in.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn tier_refs(&self, rows: &[RsSlotId]) -> Vec<(::engine::chunk::ShapeId, Vec<u32>)> {
-        let mut out: Vec<(::engine::chunk::ShapeId, Vec<u32>)> = Vec::new();
-        for &row in rows {
-            for (shape, refs) in self.row_refs(row) {
-                match out.last_mut() {
-                    Some((last, all)) if *last == shape => all.extend(refs),
-                    _ => out.push((shape, refs)),
-                }
-            }
-        }
-        out
-    }
-
-    /// A shared pool's copy of device rows to host rows, `(device, host)`
-    /// pairs, shape by shape: what `copy_slots` moves.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn tier_copies(
-        &self,
-        moves: &[(RsSlotId, RsSlotId)],
-    ) -> Vec<(::engine::chunk::ShapeId, Vec<(u32, u32)>)> {
-        let mut out: Vec<(::engine::chunk::ShapeId, Vec<(u32, u32)>)> = Vec::new();
-        for &(device, host) in moves {
-            let host_refs = self.row_refs(host);
-            for ((shape, device), (_, host)) in self
-                .pool_of(device)
-                .slot_refs(device)
-                .into_iter()
-                .zip(host_refs)
-            {
-                let pairs = device.into_iter().zip(host);
-                match out.iter_mut().find(|(at, _)| *at == shape) {
-                    Some((_, all)) => all.extend(pairs),
-                    None => out.push((shape, pairs.collect())),
-                }
-            }
-        }
-        out
-    }
-
-    /// A set of its own on host rows, as `export` said one stood.
-    #[cfg(not(target_arch = "wasm32"))]
     /// The shards' logical ids of `set`'s record (its folded slot), its rs
     /// list pages and its window-buffer pages, kind by kind; `None` where no
     /// VM tracker is attached.
@@ -1391,23 +887,6 @@ impl RsStore {
     /// ([`Self::device_fold_gate`] may have turned): arm it before looking.
     pub fn device_folds_ended(&self) -> std::sync::Arc<tokio::sync::Notify> {
         std::sync::Arc::clone(&self.device_folded)
-    }
-
-    /// The slots of `working_sets` a suspend leaves on the device: those a
-    /// fire on its way writes, and every slot of a set a fire on its way
-    /// folds by a count the device computes, or one that failed did, whose
-    /// record the engine alone knows the length of, and only where it
-    /// stands.
-    fn unsettled_slots(&self, working_sets: &HashSet<RsWorkingSetId>) -> HashSet<RsSlotId> {
-        let mut slots = self.busy_slots();
-        slots.extend(
-            working_sets
-                .iter()
-                .filter_map(|&ws| self.working_sets.get(ws))
-                .filter(|entry| entry.device_folds > 0 || entry.device_fold_failed.is_some())
-                .flat_map(Self::slots),
-        );
-        slots
     }
 
     /// Told whenever a move lets slots go ([`Self::in_move`] may have
@@ -1593,8 +1072,7 @@ impl RsStore {
 
     /// Refused by name when a fire on its way still writes it (one laid
     /// before the take, which writes it in place: [`Self::checkpoint_ahead`]
-    /// takes it before that fire is laid), or a suspend took it to the host.
-    /// A checkpoint is the folded state. Refused by name while the frozen length is behind the
+    /// takes it before that fire is laid). A checkpoint is the folded state. Refused by name while the frozen length is behind the
     /// record ([`Self::device_fold_gate`]): a checkpoint is a fork. False
     /// only for a state that holds nothing yet.
     pub fn checkpoint(
@@ -1606,9 +1084,6 @@ impl RsStore {
         let entry = self.entry(ws)?;
         if Self::empty(entry) {
             return Ok(false);
-        }
-        if self.holds_host(entry) {
-            return Err(RsError::CheckpointOnHost);
         }
         if self.unsettled(ws) {
             return Err(RsError::CheckpointUnsettled);
@@ -1640,9 +1115,6 @@ impl RsStore {
         if Self::empty(entry) {
             return Ok(None);
         }
-        if self.holds_host(entry) {
-            return Err(RsError::CheckpointOnHost);
-        }
         self.fork(ws).map(Some)
     }
 
@@ -1659,7 +1131,7 @@ impl RsStore {
         let owed = self
             .refs
             .iter()
-            .filter(|&(&id, &count)| count > 1 && !self.is_page(id) && !self.is_host(id))
+            .filter(|&(&id, &count)| count > 1 && !self.is_page(id))
             .count();
         self.slots.available() >= owed + saves
             || self.reclaim_checkpoints(Installed, true) > 0 && self.checkpoint_room(saves)
@@ -1694,7 +1166,7 @@ impl RsStore {
         }
         let (mut slots, mut pages, mut wpages) = (Vec::new(), Vec::new(), Vec::new());
         for &id in ids {
-            if self.is_host(id) || self.moving.contains(&id) {
+            if self.moving.contains(&id) {
                 continue;
             }
             if self.pending_touch.get(&id.0).copied().unwrap_or(0) > 0 {
@@ -1757,7 +1229,7 @@ impl RsStore {
             let Some(ws) = self.working_sets.get(entry.snapshot) else {
                 continue;
             };
-            let ids: Vec<RsSlotId> = Self::slots(ws).filter(|&id| !self.is_host(id)).collect();
+            let ids: Vec<RsSlotId> = Self::slots(ws).collect();
             let at = u64::from(Self::position(ws)).saturating_sub(1);
             if !of(entry.owner, &ids)
                 || keys.cache_tiers_at(entry.owner, at) & crate::policy::retention::HOST == 0
@@ -1782,9 +1254,6 @@ impl RsStore {
         }
         let (mut slots, mut pages, mut wpages) = (Vec::new(), Vec::new(), Vec::new());
         for &id in ids {
-            if self.is_host(id) {
-                continue;
-            }
             if self.is_wpage(id) {
                 wpages.push(id);
             } else if self.is_page(id) {
@@ -1827,27 +1296,13 @@ impl RsStore {
         dropped
     }
 
-    /// The checkpoints among `scope` let go (`hold` false) or take again
-    /// their cache entries' holds: around a move that renames their rows.
-    fn cache_holds_in(&mut self, scope: &HashSet<RsWorkingSetId>, hold: bool) {
-        let kept: Vec<(Hash256, RsWorkingSetId)> = self
-            .checkpoints
-            .iter()
-            .filter(|(_, entry)| scope.contains(&entry.snapshot))
-            .map(|(&key, entry)| (key, entry.snapshot))
-            .collect();
-        for (key, snapshot) in kept {
-            self.cache_holds(key, snapshot, hold);
-        }
-    }
-
     /// The checkpoint `key` takes (`hold`) or lets go its cache entry's
     /// hold on the device rows of `snapshot`.
     fn cache_holds(&mut self, key: Hash256, snapshot: RsWorkingSetId, hold: bool) {
         let Some(entry) = self.working_sets.get(snapshot) else {
             return;
         };
-        let ids: BTreeSet<RsSlotId> = Self::slots(entry).filter(|&id| !self.is_host(id)).collect();
+        let ids: BTreeSet<RsSlotId> = Self::slots(entry).collect();
         // By pool: state slots, pages, the window buffer.
         let mut by_pool: BTreeMap<u8, Vec<RsSlotId>> = BTreeMap::new();
         for id in ids {
@@ -1873,17 +1328,6 @@ impl RsStore {
         }
     }
 
-    /// The host pool `id` is one of.
-    fn host_pool_of(&self, id: RsSlotId) -> &ShapePool<RsSlotId> {
-        if self.host_wpages.contains(id) {
-            &self.host_wpages
-        } else if self.host_pages.contains(id) {
-            &self.host_pages
-        } else {
-            &self.host_slots
-        }
-    }
-
     /// The device pool `id` is one of.
     fn pool_of(&self, id: RsSlotId) -> &ShapePool<RsSlotId> {
         if self.is_wpage(id) {
@@ -1902,7 +1346,7 @@ impl RsStore {
         let mut ids = BTreeSet::new();
         for entry in self.checkpoints.values() {
             if let Some(snapshot) = self.working_sets.get(entry.snapshot) {
-                ids.extend(Self::slots(snapshot).filter(|&id| !self.is_host(id)));
+                ids.extend(Self::slots(snapshot));
             }
         }
         self.units(
@@ -1911,8 +1355,7 @@ impl RsStore {
         )
     }
 
-    /// Drops every checkpoint, its rows on the device or parked on the
-    /// host tier alike: what the weights a reload replaces computed, which
+    /// Drops every checkpoint: what the weights a reload replaces computed, which
     /// no later set may resume from. How many went.
     pub fn drop_cache(&mut self) -> usize {
         self.drop_checkpoints(|_, _| true)
@@ -1923,8 +1366,8 @@ impl RsStore {
         !self.checkpoints.is_empty()
     }
 
-    /// Not one parked on the host with the set it shares state with, or on
-    /// its way there or back: it is read from the device only. Nor one a
+    /// Not one put out with the set it shares state with, or on its way
+    /// back: it is read from the device only. Nor one a
     /// fire on its way writes, or folds by a count the device computes
     /// ([`Self::checkpoint_ahead`]): its state is not there yet.
     pub fn has_checkpoint(&self, key: &Hash256) -> bool {
@@ -1937,23 +1380,23 @@ impl RsStore {
         self.checkpoints.get(key).is_some_and(|entry| {
             !self.unsettled(entry.snapshot)
                 && self.device_fold_gate(entry.snapshot).is_ok()
-                && self.working_sets.get(entry.snapshot).is_some_and(|ws| {
-                    !self.holds_host(ws) && Self::slots(ws).all(|id| !self.moving.contains(&id))
-                })
+                && self
+                    .working_sets
+                    .get(entry.snapshot)
+                    .is_some_and(|ws| Self::slots(ws).all(|id| !self.moving.contains(&id)))
         })
     }
 
     /// Whether `id` is of a checkpoint set aside: held by a shard that keeps
     /// its own tiers, with no device room of the runtime's.
     fn is_aside(&self, id: RsSlotId) -> bool {
-        !self.is_host(id)
-            && if self.is_wpage(id) {
-                self.wpages.vm_is_suspended(id)
-            } else if self.is_page(id) {
-                self.pages.vm_is_suspended(id)
-            } else {
-                self.slots.vm_is_suspended(id)
-            }
+        if self.is_wpage(id) {
+            self.wpages.vm_is_suspended(id)
+        } else if self.is_page(id) {
+            self.pages.vm_is_suspended(id)
+        } else {
+            self.slots.vm_is_suspended(id)
+        }
     }
 
     /// `ids` by the pool each is of: state slots, buffer pages, the window
@@ -2053,7 +1496,7 @@ impl RsStore {
                 keys.cache_tiers_at(*owner, at) & crate::policy::retention::HOST != 0
             })
             .flat_map(|(_, ws)| Self::slots(ws))
-            .filter(|id| !live.contains(id) && !self.is_host(*id) && !self.moving.contains(id))
+            .filter(|id| !live.contains(id) && !self.moving.contains(id))
             .filter(|&id| self.newest_touch(id).is_none())
             .collect();
         // A slot stays out while a cache entry holds it.
@@ -2381,15 +1824,7 @@ impl RsStore {
         wbuffer_targets_src: Vec<(u32, Option<RsSlotId>)>,
         reserved: Option<&mut RsGrant>,
     ) -> Result<RsPreparedWrite, RsError> {
-        let folded = {
-            let entry = self.entry(ws)?;
-            // Fires lease the kv fence the suspend raised and quiesced, so none reaches here.
-            debug_assert!(
-                !self.holds_host(entry),
-                "an rs write on a suspended working set"
-            );
-            entry.folded
-        };
+        let folded = self.entry(ws)?.folded;
         let need = RsUnits {
             slots: u32::from(
                 write_state && (fresh || folded.is_none_or(|id| self.ref_count(id) > 1)),
@@ -2828,7 +2263,7 @@ impl RsStore {
         let mut held = BTreeSet::new();
         for ws in working_sets {
             if let Some(entry) = self.working_sets.get(ws) {
-                held.extend(Self::slots(entry).filter(|&id| !self.is_host(id)));
+                held.extend(Self::slots(entry));
             }
         }
         self.units(held)
@@ -2842,7 +2277,6 @@ impl RsStore {
             .working_sets
             .iter()
             .flat_map(|(_, entry)| Self::slots(entry))
-            .filter(|&id| !self.is_host(id))
             .collect();
         self.units(held)
     }
@@ -2859,52 +2293,9 @@ impl RsStore {
         let held = self.held_within(&scope);
         self.units(
             held.into_iter()
-                .filter(|&(id, within)| !self.is_host(id) && self.ref_count(id) > within)
+                .filter(|&(id, within)| self.ref_count(id) > within)
                 .map(|(id, _)| id),
         )
-    }
-
-    fn is_host(&self, id: RsSlotId) -> bool {
-        id.0 >= self.host_slots.base()
-    }
-
-    fn holds_host(&self, entry: &RsEntry) -> bool {
-        Self::slots(entry).any(|id| self.is_host(id))
-    }
-
-    /// Swaps `from` for `to` in every working set of `scope`, returning
-    /// how many held it.
-    fn swap_within(&mut self, scope: &[RsWorkingSetId], from: RsSlotId, to: RsSlotId) -> u32 {
-        let mut held = 0;
-        for &ws in scope {
-            if let Some(entry) = self.working_sets.get_mut(ws) {
-                for id in entry
-                    .folded
-                    .iter_mut()
-                    .chain(entry.buffer.iter_mut().flatten())
-                    .chain(entry.wbuffer.iter_mut().flatten())
-                {
-                    if *id == from {
-                        *id = to;
-                        held += 1;
-                    }
-                }
-            }
-        }
-        held
-    }
-
-    /// The units every working set holds on every tier, each slot once:
-    /// one figure wherever a slot lies, so a move changes no count (what
-    /// the capacity gate counts state by, `planner::PoolPort::capacity_census`).
-    #[must_use]
-    pub fn census_units(&self) -> RsUnits {
-        let held: BTreeSet<RsSlotId> = self
-            .working_sets
-            .iter()
-            .flat_map(|(_, entry)| Self::slots(entry))
-            .collect();
-        self.units(held)
     }
 
     fn held_within(&self, scope: &HashSet<RsWorkingSetId>) -> BTreeMap<RsSlotId, u32> {
@@ -2943,7 +2334,7 @@ impl RsStore {
         let shared = self.held_within(&scope);
         self.held_within(working_sets)
             .into_keys()
-            .filter(|id| !self.is_host(*id) && self.ref_count(*id) == shared[id])
+            .filter(|id| self.ref_count(*id) == shared[id])
             .collect()
     }
 
@@ -2965,16 +2356,8 @@ impl RsStore {
         self.units(self.private(working_sets))
     }
 
-    fn swapped(&self, working_sets: &HashSet<RsWorkingSetId>) -> Vec<RsSlotId> {
-        self.held_within(working_sets)
-            .into_keys()
-            .filter(|&id| self.is_host(id))
-            .collect()
-    }
-
     pub fn swapped_units(&self, working_sets: &HashSet<RsWorkingSetId>) -> RsUnits {
-        let mut out = self.units(self.swapped(working_sets));
-        out = out.add(self.units(self.away(working_sets)));
+        let out = self.units(self.away(working_sets));
         // Suspended by the time it is asked for, or not: the room is lent.
         let leaving = self
             .suspending
@@ -3002,11 +2385,7 @@ impl RsStore {
         let (mut going, mut leaving) = (Vec::new(), Vec::new());
         for &ws in working_sets {
             for id in (self.working_sets.get(ws).into_iter()).flat_map(Self::slots) {
-                if self.is_host(id)
-                    || self.out.contains(&id)
-                    || self.ref_count(id) != within[&id]
-                    || !seen.insert(id)
-                {
+                if self.out.contains(&id) || self.ref_count(id) != within[&id] || !seen.insert(id) {
                     continue;
                 }
                 if self.touched_on_card(id) {
@@ -3137,11 +2516,6 @@ impl RsStore {
         self.moved.notify_waiters();
     }
 
-    /// Host rows: state slots and buffer pages.
-    pub fn host_available(&self) -> RsUnits {
-        self.host_units(|pool| pool.available() as u32)
-    }
-
     /// Units currently parked in shard-autonomous VM swap (`Unpin(Preserve)`).
     /// Checkpoints set aside are none of them: they yield their place there.
     #[must_use]
@@ -3188,254 +2562,6 @@ impl RsStore {
         let used = self.vm_suspended_units();
         let free = total.sub(used);
         (free, total)
-    }
-
-    pub fn host_capacity(&self) -> RsUnits {
-        self.host_units(ShapePool::capacity)
-    }
-
-    /// `count` of the host pools: the records', the pages' and the window
-    /// buffer's.
-    fn host_units(&self, count: impl Fn(&ShapePool<RsSlotId>) -> u32) -> RsUnits {
-        let wbuf = count(&self.host_wpages);
-        RsUnits {
-            wbuf,
-            ..RsUnits::of(count(&self.host_slots), count(&self.host_pages) + wbuf)
-        }
-    }
-
-    /// Host rows for each of `ids`, in order, each of its own pool; none
-    /// unless all fit.
-    fn take_host_rows(&mut self, ids: &[RsSlotId]) -> Option<Vec<RsSlotId>> {
-        let mut taken: Vec<RsSlotId> = Vec::with_capacity(ids.len());
-        for &id in ids {
-            match self.host_pool_for(id).try_alloc_n(1) {
-                Some(row) => taken.extend(row),
-                None => {
-                    self.release_host(taken);
-                    return None;
-                }
-            }
-        }
-        Some(taken)
-    }
-
-    /// Parks the sets' private, settled slots in host rows, when rows for
-    /// all of them are free, and the checkpoints sharing them with them;
-    /// otherwise they stay on the device, nothing is dropped, and `None`
-    /// says so ([`Self::suspend_short`] tells what the host lacks). A set a
-    /// fire on its way folds by a count the device computes is not settled:
-    /// its slots stay where the engine holds the record
-    /// ([`device_folds_settled`] waits for it), as do those of a set such a
-    /// fire failed on, whose frozen length the record may stand past.
-    pub fn prepare_suspend(
-        &mut self,
-        working_sets: &HashSet<RsWorkingSetId>,
-    ) -> Option<RsResidencyTxn> {
-        let busy = self.unsettled_slots(working_sets);
-        let slots: Vec<RsSlotId> = self
-            .private(working_sets)
-            .into_iter()
-            .filter(|id| !busy.contains(id))
-            .collect();
-        if slots.is_empty() {
-            return None;
-        }
-        // Host rows where the host holds them all, else disk rows: with no
-        // host tier (unified memory) the state goes straight to disk.
-        let host = match self.take_host_rows(&slots) {
-            Some(host) => host,
-            None => self.take_disk_rows(&slots)?,
-        };
-        self.moving.extend(slots.iter().copied());
-        let scope = self.with_sharing(working_sets);
-        Some(self.txn(&scope, slots.into_iter().zip(host).collect()))
-    }
-
-    /// The host rows a suspend of `working_sets` would take beyond those
-    /// free: what keeps its state on the device. Zero when it fits.
-    pub fn suspend_short(&self, working_sets: &HashSet<RsWorkingSetId>) -> RsUnits {
-        let busy = self.unsettled_slots(working_sets);
-        let need = self.units(
-            self.private(working_sets)
-                .into_iter()
-                .filter(|id| !busy.contains(id)),
-        );
-        need.sub(self.host_available())
-    }
-
-    /// `working_sets` and the checkpoints sharing a slot with them: a move
-    /// takes them as one, so a checkpoint reads where its slot went.
-    fn with_sharing(&self, working_sets: &HashSet<RsWorkingSetId>) -> HashSet<RsWorkingSetId> {
-        let mut scope = self.sharing_checkpoints(working_sets);
-        scope.extend(working_sets.iter().copied());
-        scope
-    }
-
-    fn txn(
-        &self,
-        working_sets: &HashSet<RsWorkingSetId>,
-        moves: Vec<(RsSlotId, RsSlotId)>,
-    ) -> RsResidencyTxn {
-        // Only a shared pool has host rows to move to (CONTRACT-BC 22).
-        debug_assert!(self.is_shared() || moves.is_empty());
-        let mut plan = RsCopyPlan::default();
-        for &(from, to) in &moves {
-            let (device, host) = if self.is_host(from) {
-                (to, from)
-            } else {
-                (from, to)
-            };
-            let host_refs = self.row_refs(host);
-            let into = if self.is_disk(host) {
-                &mut plan.disk
-            } else {
-                &mut plan.shared
-            };
-            for ((shape, device), (_, host)) in self
-                .pool_of(device)
-                .slot_refs(device)
-                .into_iter()
-                .zip(host_refs)
-            {
-                let pairs: Vec<(u32, u32)> = device.into_iter().zip(host).collect();
-                match into.iter_mut().find(|(at, _)| *at == shape) {
-                    Some((_, all)) => all.extend(pairs),
-                    None => into.push((shape, pairs)),
-                }
-            }
-        }
-        RsResidencyTxn {
-            scope: working_sets.iter().copied().collect(),
-            moves,
-            plan,
-        }
-    }
-
-    /// One shared outside the set or dropped while the copy ran stays as it is.
-    pub fn commit_suspend(&mut self, txn: RsResidencyTxn) -> RsUnits {
-        let epoch = self.seq;
-        let busy = self.busy_slots();
-        let scope: HashSet<RsWorkingSetId> = txn.scope.iter().copied().collect();
-        let held = self.held_within(&scope);
-        self.cache_holds_in(&scope, false);
-        let mut freed = Vec::new();
-        self.moved.notify_waiters();
-        for (device, host) in txn.moves {
-            self.moving.remove(&device);
-            // A set released while the copy ran holds nothing; what it still
-            // holds is as private and settled as the prepare found it, since
-            // the process is fenced.
-            let within = held.get(&device).copied().unwrap_or(0);
-            if within == 0 {
-                self.release_host([host]);
-                continue;
-            }
-            debug_assert!(
-                self.ref_count(device) == within && !busy.contains(&device),
-                "an rs slot went shared or busy under its suspend"
-            );
-            self.swap_within(&txn.scope, device, host);
-            if let Some(count) = self.refs.remove(&device) {
-                self.refs.insert(host, count);
-            }
-            self.recycle(vec![device], epoch);
-            freed.push(device);
-        }
-        self.cache_holds_in(&scope, true);
-        self.retire_idle();
-        self.units(freed)
-    }
-
-    pub fn abort_suspend(&mut self, txn: RsResidencyTxn) {
-        for (device, _) in &txn.moves {
-            self.moving.remove(device);
-        }
-        self.moved.notify_waiters();
-        self.release_host(txn.moves.into_iter().map(|(_, host)| host));
-    }
-
-    pub fn prepare_restore(
-        &mut self,
-        working_sets: &HashSet<RsWorkingSetId>,
-        granted: &mut RsGrant,
-    ) -> Result<RsResidencyTxn, RsError> {
-        let swapped = self.swapped(working_sets);
-        let need = self.units(swapped.iter().copied());
-        if !granted.units().covers(need) {
-            return Err(RsError::GrantMismatch {
-                required: need,
-                granted: granted.units(),
-            });
-        }
-        // Each host row comes back as a slot of its own pool.
-        let mut slots: std::vec::IntoIter<RsSlotId> = granted
-            .slots
-            .drain(..need.slots as usize)
-            .collect::<Vec<_>>()
-            .into_iter();
-        let mut pages: std::vec::IntoIter<RsSlotId> = granted
-            .pages
-            .drain(..need.pages.saturating_sub(need.wbuf) as usize)
-            .collect::<Vec<_>>()
-            .into_iter();
-        let mut wpages: std::vec::IntoIter<RsSlotId> = granted
-            .wpages
-            .drain(..need.wbuf as usize)
-            .collect::<Vec<_>>()
-            .into_iter();
-        let mut moves = Vec::with_capacity(swapped.len());
-        for &host in &swapped {
-            let device = if self.is_wpage(host) {
-                wpages.next()
-            } else if self.is_page(host) {
-                pages.next()
-            } else {
-                slots.next()
-            };
-            moves.push((host, device.expect("the grant covers what was swapped")));
-        }
-        self.moving.extend(swapped.iter().copied());
-        let scope = self.with_sharing(working_sets);
-        Ok(self.txn(&scope, moves))
-    }
-
-    /// Swaps each host slot back for its device copy, returning the slots restored.
-    pub fn commit_restore(&mut self, txn: RsResidencyTxn) -> usize {
-        let scope: HashSet<RsWorkingSetId> = txn.scope.iter().copied().collect();
-        self.cache_holds_in(&scope, false);
-        let mut restored = 0;
-        self.moved.notify_waiters();
-        for (host, device) in txn.moves {
-            self.moving.remove(&host);
-            let within = self.swap_within(&txn.scope, host, device);
-            if within == 0 {
-                self.release_device([device]);
-                continue;
-            }
-            restored += 1;
-            // A fork made at rest reads the host copy still.
-            let others = self.ref_count(host) - within;
-            if others > 0 {
-                self.refs.insert(host, others);
-                self.refs.insert(device, within);
-                continue;
-            }
-            if let Some(count) = self.refs.remove(&host) {
-                self.refs.insert(device, count);
-            }
-            self.release_host([host]);
-        }
-        self.cache_holds_in(&scope, true);
-        restored
-    }
-
-    pub fn abort_restore(&mut self, txn: RsResidencyTxn) {
-        for (host, _) in &txn.moves {
-            self.moving.remove(host);
-        }
-        self.moved.notify_waiters();
-        self.release_device(txn.moves.into_iter().map(|(_, device)| device));
     }
 
     /// `need`'s state slots, rs pages and (a hybrid's) window-buffer
@@ -3550,11 +2676,7 @@ impl RsStore {
             self.refs.remove(&id);
             self.out.remove(&id);
             freed += 1;
-            if self.is_host(id) {
-                self.release_host([id]);
-            } else {
-                last.push(id);
-            }
+            last.push(id);
         }
         if last.is_empty() {
             return freed;
@@ -3704,10 +2826,6 @@ impl RsStore {
         }
         self.refs.remove(&id);
         self.out.remove(&id);
-        if self.is_host(id) {
-            self.release_host([id]);
-            return true;
-        }
         let epoch = self.newest_touch(id).unwrap_or_else(|| {
             self.inflight
                 .keys()

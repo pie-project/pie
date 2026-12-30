@@ -134,7 +134,6 @@ impl BatchScheduler {
                             launch.request.tokens(),
                             launch.wire_row_count(),
                             launch.request.sequence_readouts(),
-                            launch.request.rung_rows(),
                             program,
                             launch.request.kv_less(),
                         );
@@ -190,9 +189,6 @@ impl BatchScheduler {
             SchedulerItem::FinishProgram { prepared, response } => {
                 pending.push_back(QueuedItem::FinishProgram { prepared, response });
             }
-            SchedulerItem::FireFacts { key, response } => {
-                pending.push_back(QueuedItem::FireFacts { key, response });
-            }
             SchedulerItem::RegisterChannelsBind {
                 pipeline_id,
                 plans,
@@ -233,26 +229,6 @@ impl BatchScheduler {
                 }
             }
         }
-    }
-
-    /// Fails the queued launches of `fires` by `why`, unsubmitted: a raise
-    /// to the frames they were held in was refused by name.
-    pub(super) fn reject_fires_queued(pending: &mut PendingQueue, fires: &[u64], why: &str) {
-        if fires.is_empty() {
-            return;
-        }
-        let mut kept = VecDeque::with_capacity(pending.len());
-        while let Some(item) = pending.pop_front() {
-            match item {
-                QueuedItem::Launch(request) if fires.contains(&request.fire_id) => {
-                    request
-                        .completion
-                        .reject_unsubmitted(format!("scheduler: {why}"));
-                }
-                item => kept.push_back(item),
-            }
-        }
-        pending.replace(kept);
     }
 
     pub(super) fn reject_pipeline_queued(pending: &mut PendingQueue, pid: ProcessId) {

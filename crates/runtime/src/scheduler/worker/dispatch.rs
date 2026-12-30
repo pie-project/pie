@@ -436,16 +436,6 @@ impl BatchScheduler {
         let mut collisions: Vec<(usize, Box<PendingRequest>)> = Vec::new();
         while let Some(item) = pending.pop_front() {
             match item {
-                // An unframed launch past the pool's activation rung (SPEC
-                // decision 6) waits until the rung is back. A framed one was
-                // sealed under the cap, and its frame goes whole: the rung is
-                // not lowered under a sealed frame (`FramePolicy::cap_fires`).
-                QueuedItem::Launch(launch)
-                    if !launch.framed
-                        && launch.request.request.rung_rows() > limits.max_forward_tokens =>
-                {
-                    kept.push_back(QueuedItem::Launch(launch));
-                }
                 QueuedItem::Launch(launch) => match slot_of.get(&launch.fire_id) {
                     Some(&(wave, position)) => {
                         let slot = &mut slot_buffer[wave][position];
@@ -516,11 +506,6 @@ impl BatchScheduler {
             .flatten()
             .map(|req| req.request.tokens())
             .sum::<usize>();
-        let carried = survivors
-            .iter()
-            .flatten()
-            .map(|req| req.request.carried as usize)
-            .sum::<usize>();
         let step_lanes: Vec<(ProcessId, StepKind)> = survivors
             .iter()
             .flatten()
@@ -535,7 +520,7 @@ impl BatchScheduler {
             })
             .collect();
         let (mut submission, requests) =
-            batch::build_frame_submission(survivors, limits, page_size, stats);
+            batch::build_frame_submission(survivors, limits, page_size);
         submission.wave_slot = wave_slot.0;
         // Every step refused for a shape outside the stated set (a runtime
         // bug, its fires failed by name): nothing to post.
@@ -550,17 +535,6 @@ impl BatchScheduler {
                     .all(|step| !step.submission.lanes.is_empty()),
             "a fire posted to the engine carries at least one lane in every step"
         );
-        // A buffered step takes the stated buffered rung it pads to.
-        let padded = submission
-            .steps
-            .iter()
-            .filter_map(|step| {
-                let shape = step.submission.shape?;
-                let stated = step.shapes?.shapes.get(shape.id as usize)?;
-                (stated.treatment == ::engine::Treatment::Buffers).then_some(stated.rung as usize)
-            })
-            .max()
-            .unwrap_or(0);
         let batch_size = requests.len() as u64;
         for request in &requests {
             if let Some(instance) = instances.get_mut(&request.instance_id) {
@@ -574,7 +548,6 @@ impl BatchScheduler {
             started: Instant::now(),
             batch_size,
             total_tokens,
-            rung_rows: total_tokens.max(carried).max(padded),
             placement: Vec::new(),
             unfired: Vec::new(),
             behind: Vec::new(),

@@ -77,14 +77,6 @@ impl SlotPool {
         let _ = self.given.signal.set((signal, tier, counts));
     }
 
-    /// Test builds: each slot given back from here on is pushed to `queue`
-    /// as its physical byte range, for the engine that backs this pool to
-    /// poison before its next verb ([`::engine::chunk::PoisonQueue`]).
-    #[cfg(feature = "test-slot-fill")]
-    pub fn poison_into(&mut self, queue: ::engine::chunk::PoisonQueue) {
-        self.poison = PoisonTap(Some(queue));
-    }
-
     pub(super) fn slots_freed(&self) {
         if let Some((signal, tier, counts)) = self.given.signal.get() {
             (signal.0)(RoomCount {
@@ -95,25 +87,8 @@ impl SlotPool {
         }
     }
 
-    /// Every fire through `epoch` has retired: what waited on them is free.
-    /// The chunks fenced until `from` stay fenced until `to` instead.
-    pub fn refence(&mut self, from: u64, to: u64) {
-        if let Some(chunks) = self.fences.remove(&from) {
-            self.fences.entry(to).or_default().extend(chunks);
-        }
-    }
-
     pub fn retire_through(&mut self, epoch: u64) {
         self.retired = self.retired.max(epoch);
-        let later = self.fences.split_off(&(epoch.saturating_add(1)));
-        let mut due = std::mem::replace(&mut self.fences, later);
-        if epoch == u64::MAX {
-            due.append(&mut self.fences);
-        }
-        for chunk in due.into_values().flatten() {
-            self.fenced.clear(chunk);
-            self.reopen(chunk);
-        }
         let later = self.pending.split_off(&(epoch.saturating_add(1)));
         let due = std::mem::replace(&mut self.pending, later);
         let mut freed = false;
@@ -132,25 +107,6 @@ impl SlotPool {
         if freed {
             self.slots_freed();
         }
-    }
-
-    /// Per class of `shape` ([`ChunkMeta::class`]), its partly filled
-    /// chunks and their free slots: what segregating by class holds back.
-    pub fn partial_classes(&self, shape: ShapeId) -> Vec<(u32, usize, u64)> {
-        let Some(state) = self.shapes.get(shape as usize) else {
-            return Vec::new();
-        };
-        state
-            .partial
-            .iter()
-            .map(|(&class, chunks)| {
-                let free = chunks
-                    .iter()
-                    .map(|&(std::cmp::Reverse(used), _, _)| u64::from(state.spc() - used))
-                    .sum();
-                (class, chunks.len(), free)
-            })
-            .collect()
     }
 
     /// Slots let go and waiting on a fire.

@@ -169,9 +169,8 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         })
         .collect();
     // The fire stages its rows whole (the device places them, so it is never
-    // cut): it asks the activation rung for them as every pass does
-    // ([`RungAsk`]), and is staged once the rung takes them. It asks for
-    // the recurrent rows it may carry in as well: each lane's are bounded
+    // cut): some activation rung holds them, or it is refused by name. The
+    // recurrent rows it may carry in count as well: each lane's are bounded
     // by what stands unfolded in its set ([`device_lane_rows`]).
     let frozen = match lanes_frozen(
         &stores,
@@ -219,21 +218,7 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
     let compact = fire_compact(&stores, every_lane_one_run, false);
     let fire_lanes = u32::try_from(groups.iter().map(|(_, lanes)| lanes.len()).sum::<usize>())
         .unwrap_or(u32::MAX);
-    let rows = match replay_rung(&stores, ws.engine, counted, replayed, fire_lanes, compact) {
-        Ok(rows) => rows,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
-    let rung_ask = ask_rung(
-        &stores,
-        ws.engine,
-        pid,
-        quorum_pipeline_id,
-        rows as usize,
-        rows,
-    );
-    if let Some(ask) = rung_ask.as_ref()
-        && let Err(refusal) = ask.wait(rows).await
-    {
+    if let Err(refusal) = replay_rung(&stores, ws.engine, counted, replayed, fire_lanes, compact) {
         return Ok(Err(refusal));
     }
     let sets: Vec<(&KvWorkingSet, Written)> = group_sets
@@ -641,9 +626,6 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
     mark_device_folds(&stores, &completion, &mut parts);
     super::note_device_folds(&give_back, &parts);
     unsettle(&stores, &completion, &mut parts);
-    if let Some(ask) = rung_ask {
-        ask.until_settled(&completion);
-    }
     let reads = host_reads(&cells, &accesses);
     ticket_reservation.commit();
     advance_shadow(ctx, &fwd)?;

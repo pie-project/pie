@@ -18,9 +18,14 @@ use crate::store::registry;
 use ::engine::chunk::{ChunkFacts, SlotKind};
 
 use super::kv::page_table::WorkingSetId;
-use super::pool::PoolId;
 use super::shared::{Shared, SharedPool, TokenShape};
 use super::slots::{Demand, Holder, ShapeId, ShapeKind, Slot, SlotPool, SlotPoolFacts, SlotShape};
+
+/// An id a store numbers its slots by.
+pub trait PoolId: Copy {
+    fn from_index(index: u32) -> Self;
+    fn index(self) -> u32;
+}
 
 /// The holder a store's own allocations are taken under: the store's
 /// table, which refcounts them, holds each id it hands out.
@@ -124,18 +129,12 @@ impl<I: PoolId> ShapePool<I> {
         let slots = SlotPool::new(SlotPoolFacts {
             chunk_bytes: slot_bytes,
             total_chunks: capacity,
-            segment_chunks: 1,
-            run_chunks: 0,
-            committed_segments: capacity,
             reserved_chunks: 0,
             shapes: vec![SlotShape {
                 kind,
                 slot_bytes,
                 slots_per_chunk: 1,
             }],
-            act_chunks: Vec::new(),
-            span_on_demand: false,
-            act_span: None,
         });
         Self {
             slots: Backing::Own(Box::new(slots)),
@@ -169,10 +168,7 @@ impl<I: PoolId> ShapePool<I> {
                 u32::try_from(u64::from(chunks) * u64::from(shape.slots_per_chunk))
                     .unwrap_or(u32::MAX)
             };
-            let state = slots
-                .total_chunks()
-                .saturating_sub(slots.reserved_chunks())
-                .saturating_sub(slots.act_chunks(0));
+            let state = slots.total_chunks().saturating_sub(slots.reserved_chunks());
             (kind, refs(state), refs(slots.total_chunks()))
         };
         base.checked_add(ids_end)
@@ -530,35 +526,6 @@ impl<I: PoolId> ShapePool<I> {
         tracker.try_repin_local_or_build_ops(*kind, &lids)
     }
 
-    /// `n` ids from the partly filled chunks outside logical chunks
-    /// `outside`, opening none ([`super::shared::SharedPool::take_refs_outside`]);
-    /// `None` for a pool of no shared shape, or short of them.
-    /// VM callers use [`super::vm::take_pages`] before locking the store.
-    pub fn try_alloc_outside(
-        &mut self,
-        n: usize,
-        outside: &std::collections::BTreeSet<u32>,
-    ) -> Option<Vec<I>> {
-        let (shared, shape) = self.shared_shape()?;
-        let credits = shared
-            .lock()
-            .unwrap()
-            .take_refs_outside(shape, n as u64, outside)?;
-        let refs: Vec<u32> = if let Some(vm_ids) = &mut self.vm_ids {
-            credits.into_iter().map(|c| vm_ids.mint(c)).collect()
-        } else {
-            credits
-        };
-        if let Some((tracker, kind)) = &self.vm {
-            tracker.note_alloc(*kind, &refs);
-        }
-        Some(
-            refs.into_iter()
-                .map(|r| I::from_index(self.base + r))
-                .collect(),
-        )
-    }
-
     /// Whether the ids are an engine's shared pool's.
     pub fn is_shared(&self) -> bool {
         !matches!(self.slots, Backing::Own(_))
@@ -733,8 +700,8 @@ impl<I: PoolId> ShapePool<I> {
         };
         (0..self.capacity)
             .rev()
-            .find(|&segment| pool.segments().used(segment) > 0)
-            .map_or(0, |segment| segment + 1)
+            .find(|&chunk| pool.chunk_used(chunk) > 0)
+            .map_or(0, |chunk| chunk + 1)
     }
 
     /// Free ids. A shared pool's are bound by the device budget the shard
@@ -1072,18 +1039,12 @@ impl Seats {
             slots: SlotPool::new(SlotPoolFacts {
                 chunk_bytes: 0,
                 total_chunks: capacity,
-                segment_chunks: capacity.max(1),
-                run_chunks: 0,
-                committed_segments: u32::from(capacity > 0),
                 reserved_chunks: 0,
                 shapes: vec![SlotShape {
                     kind: ShapeKind::Fixed,
                     slot_bytes: 0,
                     slots_per_chunk: 1,
                 }],
-                act_chunks: Vec::new(),
-                span_on_demand: false,
-                act_span: None,
             }),
             capacity,
             of_state_slots: state_slots != 0,
@@ -1204,8 +1165,6 @@ pub struct ShapeRun {
     /// The slot ref of the device run's first slot: id `i` is ref
     /// `i - ids_from + ref_from`.
     pub ref_from: u32,
-    pub host: u32,
-    pub disk: u32,
 }
 
 /// What a store needs of an engine's [`ChunkFacts`]: the shared pool's
@@ -1279,7 +1238,7 @@ impl StorePools {
                     pools.kv = run;
                 }
                 // An instance's tables and a ring are taken on demand, no
-                // part of a record (`super::roles`).
+                // part of a record.
                 SlotKind::Fixed { .. } if !shape.role.replayable() => {}
                 SlotKind::Fixed { pieces } => {
                     pools.state.slot_bytes += shape.slot_bytes * u64::from(pieces);
@@ -1297,29 +1256,10 @@ pub struct SlotMeter;
 
 impl SlotMeter {
     fn engine(stores: &registry::Stores, tier: Tier) -> Option<Bytes> {
-        // Idle cache parked on the host is cache there too, not live: what
-        // a host short of room sends on down to disk.
-        let host_cached = |kv: &super::kv::KvStore| {
-            u64::from(kv.host_cache_pages()) * kv.page_pool().slot_bytes()
-        };
-        // A shared pool's host tier is one pool of chunks every shape
-        // shares (CONTRACT-BC 22): its bytes are its chunks'.
-        if tier == Tier::Host && stores.shared.is_some() {
-            let Some(host) = &stores.host else {
-                return Some(Bytes::default());
-            };
-            let cached =
-                registry::with_kv_lock(&stores.kv, "policy-pressure", |kv| host_cached(kv));
-            let (total, opened, live) = host.lock().unwrap().tier_bytes();
-            return Some(Bytes {
-                total,
-                state: opened,
-                live: live.saturating_sub(cached),
-                wanted: opened,
-                act: 0,
-            });
+        if tier == Tier::Host {
+            return Some(Bytes::default());
         }
-        let (kv, kv_page_bytes, capacity, cached, host_free, host_capacity, host_cache) =
+        let (kv, kv_page_bytes, capacity, cached) =
             registry::with_kv_lock(&stores.kv, "policy-pressure", |kv| {
                 let pool = kv.page_pool();
                 (
@@ -1327,9 +1267,6 @@ impl SlotMeter {
                     pool.slot_bytes(),
                     u64::from(pool.capacity()),
                     u64::from(kv.reclaimable_cache_pages()),
-                    kv.host_swap_available() as u64,
-                    u64::from(kv.host_swap_capacity()),
-                    host_cached(kv),
                 )
             });
         // A page of unknown size leaves the tier unread.
@@ -1341,39 +1278,16 @@ impl SlotMeter {
         let rows = |units: super::rs::RsUnits| {
             u64::from(units.slots) * slot_bytes + u64::from(units.pages) * page_bytes
         };
-        Some(match tier {
-            Tier::Device => {
-                let state = rs.device_demand();
-                let total = kv_page_bytes * capacity + rows(rs.capacity());
-                let kv_cached = cached * kv_page_bytes;
-                // Instance tables and rings on the device: state, none of
-                // it cache (no token rebuilds them).
-                let roles = stores
-                    .roles
-                    .as_ref()
-                    .map_or(0, |roles| roles.lock().unwrap().device_bytes());
-                Bytes {
-                    total,
-                    state: kv.live + state.live + roles,
-                    live: kv.live.saturating_sub(kv_cached)
-                        + state.live.saturating_sub(rows(rs.cache_only()))
-                        + roles,
-                    wanted: kv.wanted + state.wanted + roles,
-                    act: 0,
-                }
-            }
-            Tier::Host => {
-                let total = host_capacity * kv_page_bytes + rows(rs.host_capacity());
-                let held = (host_capacity - host_free.min(host_capacity)) * kv_page_bytes
-                    + rows(rs.host_capacity().sub(rs.host_available()));
-                Bytes {
-                    total,
-                    state: held,
-                    live: held.saturating_sub(host_cache),
-                    wanted: held,
-                    act: 0,
-                }
-            }
+        let state = rs.device_demand();
+        let total = kv_page_bytes * capacity + rows(rs.capacity());
+        let kv_cached = cached * kv_page_bytes;
+        Some(Bytes {
+            total,
+            state: kv.live + state.live,
+            live: kv.live.saturating_sub(kv_cached)
+                + state.live.saturating_sub(rows(rs.cache_only())),
+            wanted: kv.wanted + state.wanted,
+            act: 0,
         })
     }
 }
@@ -1416,7 +1330,6 @@ mod seats_tests {
         let facts = ChunkFacts {
             chunk_bytes: 4096,
             total_chunks: 4,
-            segment_chunks: 1,
             segments: SegmentFacts {
                 committed: 4,
                 max: 4,
@@ -1443,9 +1356,7 @@ mod seats_tests {
             }],
             ..ChunkFacts::default()
         };
-        let shared = Arc::new(Mutex::new(
-            SharedPool::new(&facts, 256).expect("shared pool"),
-        ));
+        let shared = Arc::new(Mutex::new(SharedPool::new(&facts).expect("shared pool")));
         let list = shared.lock().unwrap().list().expect("list shape");
         let mut pool: super::ShapePool<PhysicalKvPageId> = super::ShapePool::shared(&shared, list);
         let tracker = Arc::new(VmTracker::new(16));

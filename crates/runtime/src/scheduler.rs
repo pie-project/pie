@@ -17,12 +17,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Result, anyhow};
 
-pub(crate) use dispatch::{
-    TierKind, TierMove, clone_pages_tracked, close_channels, copy_tier_tracked,
-    register_channels_bind_classified,
-};
-pub(crate) use lane::open_behind;
-pub use stats::{AggregateStats, HostSubmitStats};
+pub(crate) use dispatch::{clone_pages_tracked, close_channels, register_channels_bind_classified};
+pub use stats::AggregateStats;
 pub use worker::BatchScheduler;
 use worker::SchedulerHandle;
 
@@ -36,43 +32,8 @@ pub(crate) struct ControlCompletion {
 }
 
 struct ControlCompletionState {
-    result: Mutex<Option<std::result::Result<(), (String, Refused)>>>,
+    result: Mutex<Option<std::result::Result<(), String>>>,
     notify: tokio::sync::Notify,
-}
-
-/// An engine refused a control (a copy) before reading or writing any of
-/// it: its submission was impossible as stated (`engine::Error::Impossible`).
-/// What it would have moved lies where it lay.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct RefusedUntouched(pub String);
-
-/// A copy down a tier failed writing to that tier because it is full
-/// (`engine::Error::TierFull`): nothing on the device changed, so it is
-/// refused untouched too, and the waiter takes the move back by name.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct TierBelowFull(pub String);
-
-/// A copy the engine answered as still landing did not land
-/// ([`::engine::Landing::Failed`]): its destination is not to be trusted
-/// and its sources hold what they held, so the move is taken back from
-/// them, never committed.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct LandingFailed(pub String);
-
-/// How an engine refused a control, read from its error.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Refused {
-    /// It failed: what it moved may be partly written.
-    Failed,
-    /// Refused before reading or writing any of it.
-    Untouched,
-    /// The tier it copied down to is full; nothing on the device changed.
-    TierFull,
-    /// It did not land: its sources hold what they held.
-    LandingFailed,
 }
 
 impl ControlCompletion {
@@ -88,49 +49,23 @@ impl ControlCompletion {
     pub(crate) async fn wait(&self) -> Result<()> {
         loop {
             if let Some(result) = self.inner.result.lock().unwrap().clone() {
-                return result.map_err(Self::error);
+                return result.map_err(anyhow::Error::msg);
             }
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(result) = self.inner.result.lock().unwrap().clone() {
-                return result.map_err(Self::error);
+                return result.map_err(anyhow::Error::msg);
             }
             notified.await;
         }
     }
 
-    fn error((message, refused): (String, Refused)) -> anyhow::Error {
-        match refused {
-            Refused::Untouched => anyhow::Error::new(RefusedUntouched(message)),
-            Refused::TierFull => anyhow::Error::new(TierBelowFull(message)),
-            Refused::LandingFailed => anyhow::Error::new(LandingFailed(message)),
-            Refused::Failed => anyhow::Error::msg(message),
-        }
-    }
-
     fn resolve(&self, result: &Result<()>) {
-        let result = result.as_ref().map(|_| ()).map_err(|error| {
-            let refused = error
-                .chain()
-                .find_map(|cause| {
-                    if cause
-                        .downcast_ref::<crate::engine::completion::CopyLandingFailed>()
-                        .is_some()
-                    {
-                        return Some(Refused::LandingFailed);
-                    }
-                    match cause.downcast_ref::<::engine::Error>() {
-                        Some(::engine::Error::TierFull(_)) => Some(Refused::TierFull),
-                        Some(
-                            ::engine::Error::Impossible(_) | ::engine::Error::Placement { .. },
-                        ) => Some(Refused::Untouched),
-                        _ => None,
-                    }
-                })
-                .unwrap_or(Refused::Failed);
-            (format!("{error:#}"), refused)
-        });
+        let result = result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| format!("{error:#}"));
         *self.inner.result.lock().unwrap() = Some(result);
         self.inner.notify.notify_waiters();
     }
@@ -196,90 +131,6 @@ pub(crate) fn scheduler_handle(engine_id: usize) -> Result<SchedulerHandle> {
         .get(engine_id)
         .and_then(|slot| slot.clone())
         .ok_or_else(|| anyhow!("engine {engine_id} has no scheduler"))
-}
-
-/// Device pages `device` copied into host slots `slots`, and those slots'
-/// bytes.
-pub(crate) async fn read_device_kv(
-    engine_id: usize,
-    device: Vec<u32>,
-    slots: Vec<u32>,
-) -> Result<Vec<u8>> {
-    let copy = ::engine::KvCopy {
-        src: device_domain(engine_id),
-        dst: ::engine::MemoryDomain::HostPinned,
-        src_page_ids: device,
-        dst_page_ids: slots.clone(),
-        moves: Vec::new(),
-        windowed: Vec::new(),
-    };
-    scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::CopyRead(copy, slots))
-        .await
-}
-
-/// Pages on `tier` copied into host slots `slots`, and those slots' bytes.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn read_tier_kv(
-    engine_id: usize,
-    tier: ::engine::MemoryDomain,
-    pages: Vec<u32>,
-    slots: Vec<u32>,
-) -> Result<Vec<u8>> {
-    let copy = ::engine::KvCopy {
-        src: tier,
-        dst: ::engine::MemoryDomain::HostPinned,
-        src_page_ids: pages,
-        dst_page_ids: slots.clone(),
-        moves: Vec::new(),
-        windowed: Vec::new(),
-    };
-    scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::CopyRead(copy, slots))
-        .await
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn read_host_kv(engine_id: usize, slots: Vec<u32>) -> Result<Vec<u8>> {
-    scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::Read(slots))
-        .await
-}
-
-/// The bytes of host tier slots, shape by shape, in order (CONTRACT-BC 22).
-#[cfg_attr(
-    target_arch = "wasm32",
-    allow(dead_code, reason = "the browser has no host or disk tier")
-)]
-pub(crate) async fn read_tier_slots(
-    engine_id: usize,
-    slots: Vec<(::engine::chunk::ShapeId, Vec<u32>)>,
-) -> Result<Vec<u8>> {
-    scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::ReadTier(slots))
-        .await
-}
-
-#[cfg_attr(
-    target_arch = "wasm32",
-    allow(dead_code, reason = "the browser has no host or disk tier")
-)]
-pub(crate) async fn write_tier_slots(
-    engine_id: usize,
-    slots: Vec<(::engine::chunk::ShapeId, Vec<u32>)>,
-    bytes: Vec<u8>,
-) -> Result<()> {
-    scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::WriteTier(slots, bytes))
-        .await
-        .map(drop)
-}
-
-pub(crate) async fn write_host_kv(engine_id: usize, slots: Vec<u32>, bytes: Vec<u8>) -> Result<()> {
-    scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::Write(slots, bytes))
-        .await
-        .map(drop)
 }
 
 /// A snapshot's save or load, told to the shards as ended when it goes: done,
@@ -451,69 +302,15 @@ pub(crate) fn flush_vm_nonblocking(engine_id: usize) {
     }
 }
 
-/// Waits until every copy engine `engine_id` was handed has landed: what an
-/// aborted move waits for before it gives back slots a copy may still write.
-pub(crate) async fn settle_copies(engine_id: usize) -> Result<()> {
-    pool(engine_id, worker::PoolOp::SettleCopies).await
-}
-
-/// Gives back an aborted move's slots once every copy it handed the engine
-/// has landed: its copies' completions (which may settle before a copy has
-/// written its destinations), then `settled`, every copy landed. A copy that
-/// did not settle keeps the slots out (`false`): reused under a late write,
-/// they would hold another owner's bytes.
-pub(crate) async fn abort_once_landed(
-    in_flight: Vec<ControlCompletion>,
-    settled: impl std::future::Future<Output = anyhow::Result<()>>,
-    abort: impl FnOnce(),
-) -> std::result::Result<(), String> {
-    for completion in in_flight {
-        let _ = completion.wait().await;
-    }
-    settled.await.map_err(|error| format!("{error:#}"))?;
-    abort();
-    Ok(())
-}
-
-/// Tells engine `engine_id` where moved pool slots lie now, on its lane
-/// ahead of every fire queued after it.
-pub(crate) async fn rebind_slots(engine_id: usize, rebind: ::engine::Rebind) -> Result<()> {
-    pool(engine_id, worker::PoolOp::Rebind(rebind)).await
-}
-
-static LAYOUTS: std::sync::Mutex<Vec<Option<Option<state::PageLayout>>>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// The engine's host-tier layout, once asked.
-pub(crate) async fn host_kv_layout(engine_id: usize) -> Option<state::PageLayout> {
-    if let Some(Some(known)) = LAYOUTS.lock().unwrap().get(engine_id) {
-        return known.clone();
-    }
-    let bytes = scheduler_handle(engine_id)
-        .ok()?
-        .host_kv(worker::HostKvOp::Layout)
-        .await
-        .ok()?;
-    let layout: Option<state::PageLayout> = serde_json::from_slice(&bytes).ok();
-    let mut layouts = LAYOUTS.lock().unwrap();
-    if layouts.len() <= engine_id {
-        layouts.resize(engine_id + 1, None);
-    }
-    layouts[engine_id] = Some(layout.clone());
-    layout
-}
-
 /// Forgets the boot's schedulers and what their engines answered, for
 /// [`crate::bootstrap::reset`].
 pub(crate) fn reset() {
     handle_registry().write().unwrap().clear();
-    LAYOUTS.lock().unwrap().clear();
     FRAME_SIZE.store(0, Ordering::Relaxed);
     HOST_COVER.store(0, Ordering::Relaxed);
     RING_CELLS.store(0, Ordering::Relaxed);
     FRAME_CEILING.store(0, Ordering::Relaxed);
     frame::reset();
-    probe::host_submit().reset();
     lane::reset();
     worker::BACKSTOP_RETIREMENTS.store(0, Ordering::Relaxed);
 }
@@ -735,22 +532,6 @@ pub async fn spawn(engine_indices: &[usize], page_size: u32) -> Result<Scheduler
     Ok(SchedulerShutdownHandle { schedulers })
 }
 
-pub(crate) fn device_domain(engine_idx: usize) -> ::engine::MemoryDomain {
-    // A test's own lane names its device ([`worker::test_lane::TestLane`]).
-    #[cfg(test)]
-    if let Some(domain) = TEST_HANDLES.with(|handles| {
-        handles
-            .borrow()
-            .iter()
-            .find(|(engine, _)| *engine == engine_idx)
-            .map(|(_, handle)| handle.device_domain())
-    }) {
-        return domain;
-    }
-    crate::engine::get_spec(engine_idx)
-        .map_or(::engine::MemoryDomain::HostPinned, |s| s.device_domain)
-}
-
 pub(crate) fn nudge(engine_idx: usize) {
     if let Ok(handle) = scheduler_handle(engine_idx) {
         let _ = handle.nudge();
@@ -850,102 +631,6 @@ pub(crate) fn last_batch_size() -> u64 {
                 .load(std::sync::atomic::Ordering::Relaxed)
         })
         .sum()
-}
-
-#[cfg(test)]
-mod abort_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    /// An aborted move's copy has settled (its completion resolved) but not
-    /// landed: its slots go back only once the engine says every copy has
-    /// landed, never before, and never at all if that fails.
-    #[tokio::test(flavor = "current_thread")]
-    async fn an_aborted_move_gives_back_its_slots_only_once_its_copies_land() {
-        let copy = ControlCompletion::new();
-        copy.resolve(&Ok(()));
-        let (landed, landing) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
-        let freed = Arc::new(AtomicBool::new(false));
-        let gave = Arc::clone(&freed);
-        let abort = tokio::spawn(abort_once_landed(
-            vec![copy],
-            async move { landing.await.expect("the test settles it") },
-            move || gave.store(true, Ordering::SeqCst),
-        ));
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !freed.load(Ordering::SeqCst),
-            "a copy that settled but has not landed keeps its slots out"
-        );
-        landed.send(Ok(())).expect("the abort waits on it");
-        abort.await.expect("the abort runs").expect("it settled");
-        assert!(freed.load(Ordering::SeqCst), "landed, the slots go back");
-
-        let copy = ControlCompletion::new();
-        copy.resolve(&Ok(()));
-        let freed = Arc::new(AtomicBool::new(false));
-        let gave = Arc::clone(&freed);
-        let refused = abort_once_landed(
-            vec![copy],
-            async { Err(anyhow::anyhow!("the engine could not settle")) },
-            move || gave.store(true, Ordering::SeqCst),
-        )
-        .await;
-        assert!(refused.is_err());
-        assert!(
-            !freed.load(Ordering::SeqCst),
-            "copies that did not settle keep their slots out"
-        );
-    }
-}
-
-#[cfg(test)]
-mod refused_untouched_tests {
-    use super::*;
-
-    /// An engine refusing a copy as impossible (before reading or writing
-    /// any of it) is told apart from a copy that failed: the waiter can
-    /// take the move back rather than fail the process.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_copy_refused_as_impossible_is_told_untouched() {
-        let refused = ControlCompletion::new();
-        refused.resolve(&Err(anyhow::Error::new(::engine::Error::Impossible(
-            "state chunk 1936 lies inside the carve".into(),
-        ))
-        .context("kv to LocalDisk copy")));
-        let error = refused.wait().await.expect_err("refused");
-        assert!(
-            error.downcast_ref::<RefusedUntouched>().is_some(),
-            "{error:#}"
-        );
-        let failed = ControlCompletion::new();
-        failed.resolve(&Err(anyhow::anyhow!("device lost")));
-        let error = failed.wait().await.expect_err("failed");
-        assert!(
-            error.downcast_ref::<RefusedUntouched>().is_none(),
-            "{error:#}"
-        );
-    }
-
-    /// A copy down to a full disk tier (the slot file's write failing
-    /// with `StorageFull`) is told as the tier below full, nothing on the
-    /// device changed: never a failed copy, never a string.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_copy_to_a_full_tier_is_told_as_the_tier_below_full() {
-        let full = ControlCompletion::new();
-        full.resolve(&Err(anyhow::Error::new(::engine::Error::TierFull(
-            "the disk tier's slot file is full: No space left on device".into(),
-        ))
-        .context("kv to LocalDisk copy")));
-        let error = full.wait().await.expect_err("refused");
-        assert!(error.downcast_ref::<TierBelowFull>().is_some(), "{error:#}");
-        assert!(
-            error.downcast_ref::<RefusedUntouched>().is_none(),
-            "{error:#}"
-        );
-    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

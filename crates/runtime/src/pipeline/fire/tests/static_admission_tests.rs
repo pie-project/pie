@@ -119,6 +119,7 @@ fn two_passes_putting_one_ring_get_distinct_cells_in_dispatch_order() {
                 frame: None,
                 room_held: None,
                 behind_held: None,
+                placement_refused: false,
                 held_since: None,
                 give_back: None,
             })

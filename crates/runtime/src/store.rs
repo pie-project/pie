@@ -1,14 +1,12 @@
-pub mod chunks;
+pub(crate) mod bind;
+pub(crate) mod chunks;
 pub(crate) mod genmap;
 pub(crate) mod kv;
-pub(crate) mod pool;
 pub(crate) mod registry;
-pub(crate) mod roles;
 pub(crate) mod rs;
-pub mod segments;
-pub mod shared;
-pub mod slots;
-pub mod vm;
+pub(crate) mod shared;
+pub(crate) mod slots;
+pub(crate) mod vm;
 pub mod waiting;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,7 +243,6 @@ pub static CACHED_FROM_BELOW_TOKENS: std::sync::atomic::AtomicU64 =
 /// [`crate::bootstrap::reset`].
 pub(crate) fn reset() {
     registry::reset();
-    shared::reset();
     vm::reset();
     waiting::reset();
     *KV_TOKENS_LAST.lock().unwrap() = None;

@@ -397,7 +397,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     verify_config(&config)?;
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((dir, budget)) = &config.snapshots {
-        crate::handle::snapshot::configure(dir.clone(), *budget)?;
+        crate::handle::snapshot::configure(dir.clone(), *budget);
     }
 
     if !config.skip_tracing {
@@ -630,11 +630,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             "the engines of one model read different guest inputs; they run different traces"
         );
     }
-    // A class that reads no kv is a float lane's (an encoder's, an
-    // embedding's): it reads out every row through the readout landing.
-    let float_lanes = engine_configs
-        .first()
-        .is_some_and(|engine| engine.classes.classes.iter().any(|class| !class.reads_kv));
     let mut classes = engine_configs
         .first()
         .map(|engine| engine.classes.clone())
@@ -771,49 +766,22 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                     "engine pools: the shared pool's slots hold {} tokens, the kv pages {kv_page_size}",
                     pools.page_size
                 );
-                let pool = crate::store::shared::SharedPool::new(
-                    &d.chunks,
-                    u32::try_from(d.limits.max_context).unwrap_or(u32::MAX),
-                )
-                .map_err(|error| anyhow::anyhow!("engine pools: {error}"))?;
-                let mut pool = pool;
-                // What the engine holds back of the range it stated is no
-                // sequence's from the first page on: a load fact, seeded
-                // here. An engine that arms at the weight residency it
-                // starts with says there what it still holds
-                // (`Shared::<Steered>::boot`), before the load returns.
-                pool.hold_back(d.chunks.held_bytes);
+                let mut pool = crate::store::shared::SharedPool::new(&d.chunks)
+                    .map_err(|error| anyhow::anyhow!("engine pools: {error}"))?;
                 if d.engine_backend.vm_packs_records() {
                     pool.shard_packs_records();
                 }
-                // A rung of `r` tokens carries `min(r, max_lanes)` lanes, as
-                // the engine counts them: what a program's fire term takes.
-                pool.set_max_lanes(u32::try_from(d.limits.max_forward_requests).unwrap_or(u32::MAX));
-                // The rows a fire reads out: counted beside the guest term
-                // where they land beside the activation, a lane reading
-                // more than a fixed store holds refused at its bind.
-                pool.set_readouts(
-                    readouts,
-                    u32::try_from(d.limits.max_readouts).unwrap_or(u32::MAX),
-                    float_lanes,
-                );
+                // A lane reading more rows than a fixed readout store holds is
+                // refused at its bind.
+                pool.set_readout_store(readouts.store_rows);
                 Some(std::sync::Arc::new(std::sync::Mutex::new(pool)))
             } else {
                 None
-            };
-            // Below a shared pool: the host chunks and the kv list's disk
-            // slots the engine states (CONTRACT-BC 22).
-            let tiers = if pools.shared {
-                crate::store::shared::Tiers::of(&d.chunks)
-                    .map_err(|error| anyhow::anyhow!("engine tiers: {error}"))?
-            } else {
-                crate::store::shared::Tiers::default()
             };
             Ok(crate::store::registry::EngineStores {
                 pools,
                 max_context: d.limits.max_context,
                 shared,
-                tiers,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -829,32 +797,23 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             }
         })
         .collect();
-    let kv_swap_capable = vm_swap_pages.first().copied().unwrap_or(0) > 0
-        || engine_configs.first().is_some_and(|d| {
-            if crate::store::shared::SharedPool::states_shared(&d.chunks) {
-                d.chunks.host_chunks > 0 || d.chunks.disk_chunks > 0
-            } else {
-                d.chunks.kv_host_pages() > 0 || d.chunks.kv_disk_pages() > 0
-            }
-        });
+    let kv_swap_capable = vm_swap_pages.first().copied().unwrap_or(0) > 0;
     if let Some(d) = engine_configs.first() {
         // What the planner admits against on a shared pool (its total,
         // `SharedPool::room`), beside the facts' count: the two count the
-        // same pages, the span a lowered rung lends in neither; said once
+        // same pages; said once
         // here so they cannot part silently.
-        let (planner_pages, lent_chunks) = arena_stores
+        let planner_pages = arena_stores
             .first()
             .and_then(|stores| stores.shared.as_ref())
-            .map_or((d.chunks.kv_device_pages(), 0), |shared| {
-                let room = shared.lock().unwrap().room();
-                (u64::from(room.list_slots), room.lent_chunks)
+            .map_or(d.chunks.kv_device_pages(), |shared| {
+                u64::from(shared.lock().unwrap().room().list_slots)
             });
         if planner_pages != d.chunks.kv_device_pages() {
             tracing::warn!(
                 facts_pages = d.chunks.kv_device_pages(),
                 planner_pages,
-                "the planner's kv total is not the engine's: the pinned weights or the \
-                 pool's ceiling take the difference"
+                "the planner's kv total is not the engine's"
             );
         }
         let unified = d
@@ -875,7 +834,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             tracing::info!(
                 device_pages = d.chunks.kv_device_pages(),
                 planner_pages,
-                lent_chunks,
                 host = "none",
                 disk_chunks = eff_disk_chunks,
                 chunk_bytes = d.chunks.chunk_bytes,
@@ -889,7 +847,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             tracing::info!(
                 device_pages = d.chunks.kv_device_pages(),
                 planner_pages,
-                lent_chunks,
                 host_chunks = eff_host_chunks,
                 disk_chunks = eff_disk_chunks,
                 vm_swap_pages = vm_swap_pages.first().copied().unwrap_or(0),
@@ -910,7 +867,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             tracing::warn!(
                 device_pages = d.chunks.kv_device_pages(),
                 planner_pages,
-                lent_chunks,
                 "no host or disk kv tier: pie cannot compute kv again, so kv \
                  pressure restarts processes"
             );
@@ -1166,9 +1122,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         }
     }
     active_guard.disarm();
-    // Ready: what an engine left to measure behind serving runs from here,
-    // where its lane idles.
-    crate::scheduler::open_behind();
     Ok(BootstrapHandle {
         port: bound_port,
         shutdown: Some(RuntimeShutdown {

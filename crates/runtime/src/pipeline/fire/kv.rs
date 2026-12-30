@@ -150,32 +150,23 @@ mod tests {
     }
 
     /// The page a fire copies is given out again only once that fire has
-    /// landed, though the set it was forked from is let go before, or parked.
+    /// landed, though the set it was forked from is let go before.
     #[test]
     fn a_page_a_fire_copies_is_held_until_the_fire_lands() {
-        for parked in [false, true] {
-            let mut store = KvStore::new_with_swap(8, 8, 0, nonce());
-            store.set_page_size(4);
-            let parent = store.create_working_set();
-            prefill(&mut store, parent, &(1..=8).collect::<Vec<_>>(), 4);
-            let child = store.fork(parent).unwrap();
-            let mut granted = store.reserve_device_pages(1).unwrap();
-            let (_, txn) = realize_written_reserved(&mut store, child, 1..2, &mut granted).unwrap();
-            assert_eq!(store.available_pages(), 5);
+        let mut store = KvStore::new(8, nonce());
+        store.set_page_size(4);
+        let parent = store.create_working_set();
+        prefill(&mut store, parent, &(1..=8).collect::<Vec<_>>(), 4);
+        let child = store.fork(parent).unwrap();
+        let mut granted = store.reserve_device_pages(1).unwrap();
+        let (_, txn) = realize_written_reserved(&mut store, child, 1..2, &mut granted).unwrap();
+        assert_eq!(store.available_pages(), 5);
 
-            if parked {
-                let sets = std::collections::HashSet::from([parent]);
-                let moved = store.prepare_suspend(&sets, |_| 0).unwrap();
-                let moved = moved.expect("the page only it holds");
-                assert_eq!(store.commit_suspend(moved).unwrap(), 1);
-            } else {
-                store.release_working_set(parent, store.retired_through());
-            }
-            store.retire_idle();
-            assert_eq!(store.available_pages(), 5, "its copy is still to be made");
-            settle(&mut store, txn.unwrap());
-            assert_eq!(store.available_pages(), 6, "the copy is made");
-        }
+        store.release_working_set(parent, store.retired_through());
+        store.retire_idle();
+        assert_eq!(store.available_pages(), 5, "its copy is still to be made");
+        settle(&mut store, txn.unwrap());
+        assert_eq!(store.available_pages(), 6, "the copy is made");
     }
 
     /// A page only the cache still holds while a fire is to copy it: the

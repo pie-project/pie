@@ -104,7 +104,7 @@ pub(crate) async fn finalize_op_detached(op: PendingOp) -> Anyhow<()> {
 /// Settles every fire `pid` has submitted, in each pipeline's order, from
 /// its own task where it is about to wait outside any gate that drains its
 /// pipelines (a bind waiting for room, or for its restore,
-/// [`crate::store::roles::bind_when_resident`]; a fire waiting for room,
+/// [`crate::store::bind::bind_when_resident`]; a fire waiting for room,
 /// [`acquire_as_fires_settle`]): each fire's leases on its
 /// working sets go back as it lands. It holds each pipeline's finalizer
 /// gate, so it is that pipeline's one finalizer and the one waiter on its

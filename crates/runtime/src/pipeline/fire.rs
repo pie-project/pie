@@ -45,7 +45,6 @@ mod reserve;
 mod retract;
 mod rows;
 pub mod rs;
-mod rung;
 pub mod shadow;
 mod submit;
 
@@ -59,7 +58,6 @@ pub(crate) use promote::*;
 use reserve::*;
 pub use retract::*;
 pub(crate) use rows::*;
-use rung::*;
 pub use submit::*;
 
 use std::collections::VecDeque;
@@ -1610,14 +1608,6 @@ mod static_admission_tests;
 #[cfg(test)]
 #[path = "fire/tests/mixed_lane_tests.rs"]
 mod mixed_lane_tests;
-
-/// A piece wider than the rung never waits on a rung that does not come:
-/// one of the held width fires at once, one wider asks its rise as a keyed
-/// demand, and a pass whose rise is short of free room fires at the rung
-/// held until room is given back.
-#[cfg(test)]
-#[path = "fire/tests/rung_wait_tests.rs"]
-mod rung_wait_tests;
 
 #[cfg(test)]
 #[path = "fire/tests/seat_wait_tests.rs"]

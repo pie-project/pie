@@ -4,8 +4,6 @@ use std::sync::atomic::Ordering;
 
 use tokio::sync::Notify;
 
-use crate::store::rs::RsUnits;
-
 use super::ProcessId;
 use super::grant::{AllocationGrant, Demand, DevicePageReservation, RsSlotReservation};
 use super::proc::{Proc, Residency};
@@ -50,10 +48,6 @@ pub(super) struct Inner {
     pub(super) handed: std::collections::HashMap<ProcessId, super::PlannerError>,
     pub(super) admitting: BTreeMap<(Rank, ProcessId), Arc<Notify>>,
     pub(super) to_end: super::to_end::ToEnd,
-    /// The evicted processes whose parked state is on its way down a tier
-    /// ([`super::ResidencyPlanner::park_down`]): none is restored until it
-    /// lands, so no restore misses an item moving under it.
-    pub(super) parked_moving: super::PidSet,
     /// The unservable head the last stall dump named, the pool's room
     /// count then, and when ([`super::ResidencyPlanner::dump_stall`]): one
     /// dump per head and room change, and again each
@@ -93,11 +87,6 @@ pub(super) struct Inner {
     /// them to keep room for); cleared as the pass ends, each heading the
     /// next pass again.
     pub(super) passed: Vec<(super::wait::EntryKey, ProcessId)>,
-    /// A list compaction on its way ([`super::ResidencyPlanner::compact_lists`]):
-    /// the processes whose sets it fenced (resident, but not so for their
-    /// fires until it lands), or `Some` of none for one that fenced no one.
-    /// One at a time, and in flight as a move is.
-    pub(super) relocating: Option<super::PidSet>,
     /// Every eviction landed (`Some` of the head it was made for, if any)
     /// and restore landed (`None`), in order, for the simulation's progress
     /// gate.
@@ -109,8 +98,7 @@ impl Inner {
     /// The fields every line of a head left unserved carries: where the
     /// last plan for `head` stopped, whether the room below was short and
     /// whom its quote found unhostable (`ended=none` where no plan has
-    /// stopped for it yet); and every victim blocked now and every restore
-    /// waiting on its rebinds.
+    /// stopped for it yet); and every victim blocked now.
     pub(super) fn plan_fields(&self, head: super::wait::EntryKey) -> (String, String) {
         use super::plan::some_pids;
         // Its own process's last end, whatever entry it was queued under
@@ -137,35 +125,8 @@ impl Inner {
             ),
             None => "ended=none host_short=false unhostable=0[]".to_owned(),
         };
-        let rebinding: Vec<String> = self
-            .procs
-            .iter()
-            .filter_map(|(pid, proc)| {
-                proc.rebind_waiting
-                    .as_ref()
-                    .map(|unbound| format!("{pid}: {unbound}"))
-            })
-            .collect();
-        // Rung raises waiting for room (capped frames' and rises'): each
-        // with its process, its rung and whether it was served.
-        let raises: Vec<String> = self
-            .queue
-            .values()
-            .filter_map(|waiter| match waiter.kind {
-                WaitKind::BindRoom {
-                    rise: Some(rung),
-                    served,
-                    withdrawn,
-                    ..
-                } => Some(format!(
-                    "{}: rung={rung} served={served} withdrawn={withdrawn}",
-                    waiter.pid
-                )),
-                _ => None,
-            })
-            .collect();
         let blocked = format!(
-            "host_swap_blocked={} prepare_blocked={} rebind_waiting={rebinding:?} raises={raises:?}",
+            "host_swap_blocked={} prepare_blocked={}",
             some_pids(self.host_swap_blocked.iter()),
             some_pids(self.prepare_blocked.iter())
         );
@@ -187,13 +148,11 @@ impl Inner {
     /// of a process such a bind suspended ([`super::proc::Proc::bind_room`]).
     pub(super) fn room_pages(&self, waiter: &super::wait::Waiter) -> u32 {
         let pending = match waiter.kind {
-            // A bind its suspension waits for, or role slots its last
-            // unpark was short of: pages that, moved out, free their chunks.
-            WaitKind::Restore { .. } => self.procs.get(&waiter.pid).map_or(0, |proc| {
-                let bind = proc.bind_room.map_or(0, |need| need.pages);
-                let roles = proc.roles_short.map_or(0, |need| need.pages);
-                bind.max(roles)
-            }),
+            // A bind its eviction withdrew: pages that, moved out, free its
+            // chunks.
+            WaitKind::Restore { .. } => (self.procs.get(&waiter.pid))
+                .and_then(|proc| proc.bind_room)
+                .map_or(0, |need| need.pages),
             _ => 0,
         };
         waiter.room_pages().max(pending)
@@ -246,56 +205,6 @@ impl Inner {
         self.admitting = blocked;
         for notify in go.into_values() {
             notify.notify_one();
-        }
-    }
-
-    /// What an unseated claim on `need` leaves free for seated lanes to grow into
-    /// (`growth` each), so seating a prompt never leaves one short at its next page.
-    pub(super) fn seating_reserve(
-        &self,
-        pid: ProcessId,
-        growth: RsUnits,
-        need: RsUnits,
-        capacity: RsUnits,
-    ) -> RsUnits {
-        // Nothing in flight: no seated lane grows before the claim.
-        if need.is_zero()
-            || growth.is_zero()
-            || self.procs.get(&pid).is_none_or(|proc| proc.seated)
-            || self.nothing_in_flight()
-        {
-            return RsUnits::default();
-        }
-        // The seated lanes whose next step needs room now: seated, running
-        // and resident, not waiting in the queue (one waiting asks for its
-        // room there, and grows before nothing). Counting every seated lane,
-        // or yielding only once the fleet read stalled by its waiters'
-        // kinds, holds back the growth of lanes that are all blocked, and an
-        // allocation with free runs standing goes ungranted.
-        let waiting: HashSet<ProcessId> = self
-            .queue
-            .values()
-            .filter(|waiter| waiter.is_unmet())
-            .map(|waiter| waiter.pid)
-            .collect();
-        let seated = u32::try_from(
-            self.procs
-                .iter()
-                .filter(|(lane, proc)| {
-                    proc.seated
-                        && !proc.idle
-                        && proc.state == Residency::Resident
-                        && !waiting.contains(*lane)
-                })
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
-        // One growth for each seated lane that needs room now (its next
-        // step's pages), never more than the pool.
-        RsUnits {
-            slots: growth.slots.saturating_mul(seated).min(capacity.slots),
-            pages: growth.pages.saturating_mul(seated).min(capacity.pages),
-            ..RsUnits::default()
         }
     }
 
@@ -693,10 +602,6 @@ impl Inner {
                 // waits for its restore, and nothing is funded for it
                 // meanwhile. Kept, the eviction would wait on fires whose
                 // finalizer is that bind, and the bind on the eviction.
-                // A rung raise for its capped frame is not: the frame is
-                // admitted work its eviction waits on, and it goes only
-                // once raised (withdrawn, the eviction waits on a capped
-                // frame for good).
                 WaitKind::BindRoom {
                     run,
                     pieces,
@@ -705,7 +610,6 @@ impl Inner {
                     notify,
                     served: false,
                     withdrawn,
-                    rise: None,
                     ..
                 } => {
                     *withdrawn = true;
@@ -809,10 +713,7 @@ impl Inner {
     }
 
     pub(super) fn no_work_in_progress(&self) -> bool {
-        self.nothing_in_flight()
-            && self.parked_moving.is_empty()
-            && !self.queue.values().any(Waiter::untaken)
-            && !self.queue.values().any(Waiter::rise_untaken)
+        self.nothing_in_flight() && !self.queue.values().any(Waiter::untaken)
     }
 
     /// Whether a process could fire as it stands: resident, admitted, not
@@ -908,64 +809,6 @@ impl Inner {
         wake
     }
 
-    /// Whether the restore of `pid`, the head, goes now, its kv gathered:
-    /// suspended processes come back as soon as their room stands, fires
-    /// in flight or none, every one it holds at once, not one a
-    /// completion. One whose role slots found no room last time
-    /// ([`super::proc::Proc::roles_short`]) goes again on the runs that
-    /// stand free, and has room made for its runs (idle cache, a coming
-    /// grow, then the occupants of the chunks it could take) only once
-    /// nothing in flight can free room, a fleet waiting at binds included:
-    /// funding it while the fleet decoded thrashed.
-    pub(super) fn restore_gate(&mut self, pid: ProcessId) -> RestoreGate {
-        let roles_short = self
-            .procs
-            .get(&pid)
-            .filter(|proc| proc.roles_short.is_some())
-            .and_then(super::proc::Proc::restore_need);
-        if self.completion_credit > 0 {
-            self.completion_credit -= 1;
-            return RestoreGate::Serve;
-        }
-        let stalled = self.nothing_in_flight();
-        // Short of runs for its roles: it goes again on runs that stand
-        // free whatever the fleet does (the plan looks, outside this lock);
-        // room is made for it by moving others only once nothing in flight
-        // can free room (a fleet waiting at binds included). Waiting for a
-        // completion while its runs stand free, it would wait on an event
-        // that need not come.
-        // Funded too while another process waits at a bind behind it: that
-        // bind goes only once the head is served, so the head's room comes
-        // from no completion of the waiter's, and a fleet whose decoders
-        // never stop firing is never stalled (a roles-short head starved
-        // behind a steady decoder with binds waiting on it).
-        if let Some(need) = roles_short {
-            return RestoreGate::Evict {
-                need,
-                fund: stalled || self.bind_waits_behind(pid),
-            };
-        }
-        // Its kv gathered (the step before), its rs and its bind's runs
-        // standing: it goes, fires in flight or none. Held for a page for
-        // each running lane past the pages it had already gathered, it would
-        // hold them idle while the fleet decodes, its need standing and
-        // never attempted; seated lanes' growth goes
-        // ahead of it anyway (`growth_first`).
-        RestoreGate::Serve
-    }
-
-    /// The head restore waiting on room for its roles goes again: room
-    /// was made for it ([`Step::EvictForRoles`](super::plan)).
-    pub(super) fn roles_retry_head(&mut self) {
-        let Some((_, waiter)) = self.unmet_head() else {
-            return;
-        };
-        let pid = waiter.pid;
-        if let Some(proc) = self.procs.get_mut(&pid) {
-            proc.roles_short = None;
-        }
-    }
-
     /// Sets the room the victims blocked now are blocked on: those blocked
     /// on another room go back among the candidates first. One stamp for
     /// every block, refreshed by a later block on more room, would hold an
@@ -1025,30 +868,9 @@ impl Inner {
         !bind_queued && (waits || self.nothing_in_flight())
     }
 
-    /// Nothing in flight can free room: no fire submitted and not landed,
-    /// no eviction, restore or kill under way. What the others wait on
-    /// (grants, binds, gates, anything not yet named) does not matter:
-    /// with nothing moving, only the planner moving a resident makes room.
-    /// Counting waiter kinds instead missed one each time (stalled, then
-    /// waiting at binds, then one resident between steps), and the fleet
-    /// stood still with nothing coming.
-    /// The kv pages restore `key` still gathers: its kv need less what the
-    /// head has gathered (`accum`, the head's alone).
-    pub(super) fn restore_kv_missing(&self, key: EntryKey) -> u32 {
-        let Some(waiter) = self.queue.get(&key) else {
-            return 0;
-        };
-        let gathered = if self.unmet_head().is_some_and(|(head, _)| head == key) {
-            u32::try_from(self.accum.len()).unwrap_or(u32::MAX)
-        } else {
-            0
-        };
-        waiter.kv_need().saturating_sub(gathered)
-    }
-
     /// A print of the planner's own book a pass reads: the queue (each
     /// entry and whether it is unmet), the pages gathered, the moves in
-    /// flight and parked state moving, and each process's residency,
+    /// flight, and each process's residency,
     /// fires, idleness and recorded needs. Part of the planner's generation
     /// ([`super::ResidencyPlanner::generation`]).
     pub(super) fn book_print(&self) -> u64 {
@@ -1069,10 +891,6 @@ impl Inner {
             .evicting
             .keys()
             .fold(0u64, |sum, pid| sum.wrapping_add(one(pid)));
-        let moving = self
-            .parked_moving
-            .iter()
-            .fold(0u64, |sum, pid| sum.wrapping_add(one(pid)));
         let procs = self.procs.iter().fold(0u64, |sum, (pid, proc)| {
             sum.wrapping_add(one((
                 pid,
@@ -1080,73 +898,41 @@ impl Inner {
                 proc.fires,
                 proc.fire_lapsed,
                 proc.idle,
-                proc.roles_short.map(|need| (need.run, need.pieces)),
                 proc.bind_room.map(|need| (need.run, need.pieces)),
             )))
         });
-        one((print, evicting, moving, procs))
+        one((print, evicting, procs))
     }
 
-    /// [`Self::nothing_in_flight`] but for `pid`'s own move.
-    pub(super) fn nothing_in_flight_but(&self, pid: ProcessId) -> bool {
-        self.relocating.is_none()
-            && self.evicting.keys().all(|evicting| *evicting == pid)
-            && !self.kill_in_flight()
-            && self.procs.iter().all(|(at, proc)| {
-                *at == pid
-                    || ((!proc.firing() || proc.bind_waiting)
-                        && match proc.state {
-                            Residency::Evicting => false,
-                            Residency::Restoring => proc.rebind_waiting.is_some(),
-                            _ => true,
-                        })
-            })
-    }
-
-    /// Whether `pid` is resident and none of its pages move under a list
-    /// compaction: its fires may run.
+    /// Whether `pid` is resident: its fires may run.
     pub(super) fn settled_resident(&self, pid: ProcessId) -> bool {
         self.procs
             .get(&pid)
             .is_none_or(|proc| proc.state == Residency::Resident)
-            && !self
-                .relocating
-                .as_ref()
-                .is_some_and(|fenced| fenced.contains(&pid))
     }
 
     pub(super) fn nothing_in_flight(&self) -> bool {
-        self.relocating.is_none()
-            && self.evicting.is_empty()
+        self.evicting.is_empty()
             && !self.kill_in_flight()
             && self.procs.values().all(|proc| {
                 // A fire held at a bind the store has not served is no fire
                 // submitted: nothing it waits on comes from it.
                 (!proc.firing() || proc.bind_waiting)
-                    && match proc.state {
-                        Residency::Evicting => false,
-                        // Waiting on its rebinds, it moves nothing: it is
-                        // waiting, not in flight ([`Proc::rebind_waiting`]).
-                        Residency::Restoring => proc.rebind_waiting.is_some(),
-                        _ => true,
-                    }
+                    && !matches!(proc.state, Residency::Evicting | Residency::Restoring)
             })
     }
 
     /// Whether nobody moves but the fires held for room, of which there is
     /// one: nothing else in flight, and no process that could fire.
     pub(super) fn only_held_fires_move(&self) -> bool {
-        let still = self.relocating.is_none()
-            && self.evicting.is_empty()
+        let still = self.evicting.is_empty()
             && !self.kill_in_flight()
-            && self.parked_moving.is_empty()
             && !self.queue.values().any(Waiter::untaken)
-            && !self.queue.values().any(Waiter::rise_untaken)
             && self.procs.values().all(|proc| {
                 (!proc.firing()
                     || proc.bind_waiting
                     || proc.fires <= proc.room_held + proc.behind_held)
-                    && (proc.state != Residency::Restoring || proc.rebind_waiting.is_some())
+                    && proc.state != Residency::Restoring
             });
         let waits = |pid: ProcessId| {
             let mut queue = self.queue.values();
@@ -1194,15 +980,6 @@ impl Inner {
             .map(|pid| (pid, first))
     }
 
-    /// Whether a process other than `head` waits at a bind for room
-    /// ([`super::proc::Proc::bind_waiting`]): read by each process's own
-    /// flag, never by counting the queue's waiter kinds.
-    pub(super) fn bind_waits_behind(&self, head: ProcessId) -> bool {
-        self.procs
-            .iter()
-            .any(|(pid, proc)| *pid != head && proc.bind_waiting)
-    }
-
     pub(super) fn fleet_stalled(&self) -> bool {
         if !self.evicting.is_empty() {
             return false;
@@ -1228,17 +1005,4 @@ impl Inner {
             Residency::Evicted => true,
         })
     }
-}
-
-/// What the head restore does now ([`Inner::restore_gate`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RestoreGate {
-    Serve,
-    /// Its role slots are short of `need`, `(run, pieces)` runs of whole
-    /// chunks: it goes again where they stand free, and (`fund`) room is
-    /// made for it ([`Step::EvictForRoles`](super::plan)).
-    Evict {
-        need: (u32, u32),
-        fund: bool,
-    },
 }

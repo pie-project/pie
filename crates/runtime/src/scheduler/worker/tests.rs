@@ -85,7 +85,7 @@ impl ::engine::Programs for PanickingEngine {
         Err(::engine::Error::unsupported(self.kind(), "bind_instance"))
     }
 
-    fn close(&mut self, _id: ::engine::InstanceId) -> ::engine::Result<u64> {
+    fn close(&mut self, _id: ::engine::InstanceId) -> ::engine::Result<()> {
         Err(::engine::Error::unsupported(self.kind(), "close_instance"))
     }
 
@@ -142,24 +142,6 @@ impl ::engine::Tiers for PanickingEngine {
         Err(::engine::Error::unsupported(self.kind(), "copy_slots"))
     }
 
-    fn read(
-        &mut self,
-        _slots: &[(::engine::chunk::ShapeId, Vec<u32>)],
-    ) -> ::engine::Result<Vec<u8>> {
-        Err(::engine::Error::unsupported(self.kind(), "read_tier_slots"))
-    }
-
-    fn write(
-        &mut self,
-        _slots: &[(::engine::chunk::ShapeId, Vec<u32>)],
-        _bytes: &[u8],
-    ) -> ::engine::Result<()> {
-        Err(::engine::Error::unsupported(
-            self.kind(),
-            "write_tier_slots",
-        ))
-    }
-
     fn copy_kv(&mut self, _copy: &::engine::KvCopy) -> ::engine::Result<()> {
         Err(::engine::Error::unsupported(self.kind(), "copy_kv"))
     }
@@ -190,7 +172,6 @@ fn a_refused_control_tells_its_tracked_completion() {
         &mut HashMap::new(),
         &mut CohortScheduler::new(1, 1, 1, 1),
         &rollback,
-        0,
     );
     assert!(controls.settling.is_empty());
     let told = crate::rt::block_on(async {
@@ -209,6 +190,7 @@ fn refused_request(fire: u64) -> Box<PendingRequest> {
         lora_program: false,
         room_held: None,
         behind_held: None,
+        placement_refused: false,
         held_since: None,
         give_back: None,
         logical_fire_id: fire,
@@ -731,7 +713,6 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
         request
     };
     let batch = |fire| HeldForPlacement {
-        chunks: Vec::new(),
         requests: vec![request(fire, one)],
         solo: false,
         funding: false,
@@ -841,7 +822,6 @@ fn bare_handle() -> SchedulerHandle {
             program_finished: Default::default(),
             accepting: AtomicBool::new(true),
             stats: Arc::new(SchedulerStats::default()),
-            device_domain: ::engine::MemoryDomain::HostPinned,
             codegen_backend: None,
         }),
     }
@@ -907,7 +887,6 @@ fn held_batch(
     waits: bool,
 ) -> HeldForPlacement {
     HeldForPlacement {
-        chunks: Vec::new(),
         requests: requests.into_iter().collect(),
         solo: false,
         funding: false,
@@ -1434,6 +1413,107 @@ fn fires_refused_together_for_room_that_stands_go_again_one_by_one() {
     crate::rt::test_clock::stop();
 }
 
+/// The engine refuses `requests`, fired together, with `why`, for `placement`.
+fn refused(
+    requests: Vec<Box<PendingRequest>>,
+    why: &str,
+    placement: &[u32],
+    held: &mut Vec<HeldForPlacement>,
+    engine: EngineId,
+) {
+    let lanes: Vec<::engine::Lane> = requests
+        .iter()
+        .flat_map(|request| request.request.lanes.iter().map(|shell| shell.lane.clone()))
+        .collect();
+    let member_lanes: Vec<u32> = (0..=requests.len() as u32).collect();
+    let step = crate::engine::StepFire {
+        fire_stamps: Vec::new(),
+        lane_sets: Vec::new(),
+        shapes: None,
+        submission: ::engine::Step {
+            lanes,
+            attachments: Vec::new(),
+            media: Vec::new(),
+            voxels: Vec::new(),
+            shape: None,
+        },
+        terminal_cells: Vec::new(),
+        completions: requests.iter().map(|r| r.completion.clone()).collect(),
+        member_lanes,
+        instances: requests.iter().map(|r| r.instance_id).collect(),
+        pipelines: requests.iter().map(|r| r.pipeline_id).collect(),
+    };
+    let mut flying = VecDeque::from([PendingLaunchBatch {
+        state: LaunchState::Failed(why.to_string()),
+        batch_size: requests.len() as u64,
+        total_tokens: requests.len(),
+        requests,
+        started: Instant::now(),
+        placement: placement.to_vec(),
+        unfired: vec![step],
+        behind: Vec::new(),
+        wave_slot: ::engine::wire::WaveSlot(0),
+        step_lanes: Vec::new(),
+    }]);
+    assert!(BatchScheduler::retire_ready_launches(
+        &mut flying,
+        &mut HashMap::new(),
+        &Arc::new(SchedulerStats::default()),
+        &mut CohortScheduler::new(1, 1, 1, 1),
+        held,
+        engine,
+    ));
+}
+
+/// What [`BatchScheduler::release_held`] sends of `held`, in order.
+fn sent_again(held: &mut Vec<HeldForPlacement>, engine: EngineId) -> Vec<QueuedLaunch> {
+    let mut pending = PendingQueue::default();
+    BatchScheduler::release_held(held, &mut pending, engine, None);
+    let mut launches = Vec::new();
+    while let Some(item) = pending.pop_front() {
+        if let QueuedItem::Launch(launch) = item {
+            launches.push(launch);
+        }
+    }
+    launches
+}
+
+/// Two fires the engine refuses for where their state lies go again once
+/// together, then one by one; the one it still refuses alone fails by name,
+/// and nothing of it is held.
+#[test]
+fn a_fire_refused_twice_for_where_state_lies_fails_by_name() {
+    let engine = 9_988;
+    let why = "impossible submission: chunk 7 lies in the carve";
+    let pipelines = [ProcessId::from_u128(0xa0), ProcessId::from_u128(0xa1)];
+    let requests: Vec<_> = (pipelines.iter().zip(950..))
+        .map(|(&pipeline, fire)| held_fire(fire, pipeline))
+        .collect();
+    let told: Vec<_> = requests.iter().map(|r| r.completion.clone()).collect();
+    let mut held = Vec::new();
+    refused(requests, why, &[7], &mut held, engine);
+    let again = sent_again(&mut held, engine);
+    assert_eq!(again.len(), 2);
+    assert!(again.iter().all(|launch| !launch.solo), "together, once");
+    let requests = again.into_iter().map(QueuedLaunch::into_request).collect();
+    refused(requests, why, &[7], &mut held, engine);
+    let mut alone = sent_again(&mut held, engine);
+    assert_eq!(alone.len(), 2);
+    assert!(alone.iter().all(|launch| launch.solo), "then one by one");
+    assert!(told.iter().all(|completion| !completion.is_settled()));
+    refused(
+        vec![alone.remove(0).into_request()],
+        why,
+        &[7],
+        &mut held,
+        engine,
+    );
+    assert!(held.is_empty(), "nothing waits for a move no one makes");
+    let error = told[0].check().expect("it ends").expect_err("it fails");
+    assert!(error.to_string().contains(why), "{error}");
+    assert!(!told[1].is_settled(), "the other goes on");
+}
+
 /// Pages out past the pool's total, every process's fire held: three fires
 /// of three processes refused together ("kv_pages exhausted: wanted 1, 0
 /// available") go again one by one once the room stood, and each, refused
@@ -1462,64 +1542,6 @@ fn fires_cut_and_refused_alone_stay_alone_until_they_land() {
             available: 0,
         }
     );
-    // The engine refuses `requests` fired together.
-    let refuse = |requests: Vec<Box<PendingRequest>>, held: &mut Vec<HeldForPlacement>| {
-        let lanes: Vec<::engine::Lane> = requests
-            .iter()
-            .flat_map(|request| request.request.lanes.iter().map(|shell| shell.lane.clone()))
-            .collect();
-        let member_lanes: Vec<u32> = (0..=requests.len() as u32).collect();
-        let step = crate::engine::StepFire {
-            fire_stamps: Vec::new(),
-            lane_sets: Vec::new(),
-            shapes: None,
-            submission: ::engine::Step {
-                lanes,
-                attachments: Vec::new(),
-                media: Vec::new(),
-                voxels: Vec::new(),
-                shape: None,
-            },
-            terminal_cells: Vec::new(),
-            completions: requests.iter().map(|r| r.completion.clone()).collect(),
-            member_lanes,
-            instances: requests.iter().map(|r| r.instance_id).collect(),
-            pipelines: requests.iter().map(|r| r.pipeline_id).collect(),
-        };
-        let mut flying = VecDeque::from([PendingLaunchBatch {
-            state: LaunchState::Failed(why.clone()),
-            batch_size: requests.len() as u64,
-            total_tokens: requests.len(),
-            rung_rows: requests.len(),
-            requests,
-            started: Instant::now(),
-            placement: Vec::new(),
-            unfired: vec![step],
-            behind: Vec::new(),
-            wave_slot: ::engine::wire::WaveSlot(0),
-            step_lanes: Vec::new(),
-        }]);
-        assert!(BatchScheduler::retire_ready_launches(
-            &mut flying,
-            &mut HashMap::new(),
-            &Arc::new(SchedulerStats::default()),
-            &mut CohortScheduler::new(1, 1, 1, 1),
-            held,
-            &mut HashSet::new(),
-            engine,
-        ));
-    };
-    let released = |held: &mut Vec<HeldForPlacement>| -> Vec<QueuedLaunch> {
-        let mut pending = PendingQueue::default();
-        BatchScheduler::release_held(held, &mut pending, engine, None);
-        let mut launches = Vec::new();
-        while let Some(item) = pending.pop_front() {
-            if let QueuedItem::Launch(launch) = item {
-                launches.push(launch);
-            }
-        }
-        launches
-    };
 
     crate::rt::test_clock::start();
     let mut held = Vec::new();
@@ -1528,13 +1550,13 @@ fn fires_cut_and_refused_alone_stay_alone_until_they_land() {
         .zip(900..)
         .map(|(&pid, fire)| held_fire_of(fire, ProcessId::from_u128(u128::from(fire)), pid))
         .collect();
-    refuse(together, &mut held);
+    refused(together, &why, &[], &mut held, engine);
     assert!(
         pids.iter().all(|&pid| planner.refused_alone(pid) == 0),
         "refused together: no fire's own"
     );
     crate::rt::test_clock::advance(super::ROOM_RETRY);
-    let cut = released(&mut held);
+    let cut = sent_again(&mut held, engine);
     assert_eq!(cut.len(), 3);
     assert!(
         cut.iter().all(|launch| launch.solo),
@@ -1543,14 +1565,14 @@ fn fires_cut_and_refused_alone_stay_alone_until_they_land() {
 
     // Each fired alone, each refused alone: the planner hears it.
     for launch in cut {
-        refuse(vec![launch.into_request()], &mut held);
+        refused(vec![launch.into_request()], &why, &[], &mut held, engine);
     }
     assert!(
         pids.iter().all(|&pid| planner.refused_alone(pid) == 1),
         "each refused alone, told so"
     );
     crate::rt::test_clock::advance(super::ROOM_RETRY);
-    let again = released(&mut held);
+    let again = sent_again(&mut held, engine);
     assert_eq!(again.len(), 3);
     assert!(
         again.iter().all(|launch| launch.solo),

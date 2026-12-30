@@ -189,30 +189,6 @@ impl Session {
                         serde_json::Value::from(inf.avg_batch_latency_us),
                     );
                     stats.insert(
-                        format!("{}.fire.execute.batch_build_us", model_name),
-                        serde_json::Value::from(inf.fire.execute.avg_batch_build_us),
-                    );
-                    stats.insert(
-                        format!("{}.fire.execute.engine_fire_us", model_name),
-                        serde_json::Value::from(inf.fire.execute.avg_engine_fire_us),
-                    );
-                    stats.insert(
-                        format!("{}.fire.execute.batch_build_us_sum", model_name),
-                        serde_json::Value::from(inf.fire.execute.batch_build_us_sum),
-                    );
-                    stats.insert(
-                        format!("{}.fire.execute.engine_fire_us_sum", model_name),
-                        serde_json::Value::from(inf.fire.execute.engine_fire_us_sum),
-                    );
-                    stats.insert(
-                        format!("{}.fire.post_dispatch.stats_update_us", model_name),
-                        serde_json::Value::from(inf.fire.post_dispatch.avg_stats_update_us),
-                    );
-                    stats.insert(
-                        format!("{}.fire.post_dispatch.stats_update_us_sum", model_name),
-                        serde_json::Value::from(inf.fire.post_dispatch.stats_update_us_sum),
-                    );
-                    stats.insert(
                         format!("{}.fire.quorum.inter_batch_bubble_us", model_name),
                         serde_json::Value::from(inf.fire.quorum.avg_inter_batch_bubble_us),
                     );

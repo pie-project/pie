@@ -142,30 +142,20 @@ fn classify_terminal_outcome(value: u32) -> TerminalOutcome {
 }
 
 #[derive(Debug)]
-enum SubmissionCompletionMode {
-    Terminal {
-        cell: OwnedTerminalCell,
-    },
-    /// Settled once published: a copy's landing, which has no outcome of
-    /// its own to tell.
-    Landed,
-}
-
-#[derive(Debug)]
 struct SubmissionCompletionState {
     slot: WakerSlotId,
     target_epoch: u64,
-    mode: SubmissionCompletionMode,
+    cell: OwnedTerminalCell,
     closed: AtomicBool,
     close_message: Mutex<Option<String>>,
 }
 
 impl SubmissionCompletionState {
-    fn new(slot: WakerSlotId, target_epoch: u64, mode: SubmissionCompletionMode) -> Self {
+    fn new(slot: WakerSlotId, target_epoch: u64) -> Self {
         Self {
             slot,
             target_epoch,
-            mode,
+            cell: OwnedTerminalCell::new(),
             closed: AtomicBool::new(false),
             close_message: Mutex::new(None),
         }
@@ -189,33 +179,19 @@ impl SubmissionCompletionState {
     }
 
     fn terminal_result(&self) -> Option<Result<()>> {
-        match &self.mode {
-            SubmissionCompletionMode::Terminal { cell } => match cell.load() {
-                TerminalOutcome::Pending => None,
-                TerminalOutcome::Success => Some(Ok(())),
-                TerminalOutcome::Failed => Some(Err(anyhow!(
-                    "engine operation published Failed terminal outcome"
-                ))),
-                TerminalOutcome::Retry => Some(Err(anyhow!(
-                    "engine control operation published unexpected Retry terminal outcome"
-                ))),
-                TerminalOutcome::Invalid(value) => Some(Err(anyhow!(
-                    "engine operation published invalid terminal outcome {value}"
-                ))),
-            },
-            SubmissionCompletionMode::Landed => Some(Ok(())),
+        match self.cell.load() {
+            TerminalOutcome::Pending => None,
+            TerminalOutcome::Success => Some(Ok(())),
+            TerminalOutcome::Failed => Some(Err(anyhow!(
+                "engine operation published Failed terminal outcome"
+            ))),
+            TerminalOutcome::Retry => Some(Err(anyhow!(
+                "engine control operation published unexpected Retry terminal outcome"
+            ))),
+            TerminalOutcome::Invalid(value) => Some(Err(anyhow!(
+                "engine operation published invalid terminal outcome {value}"
+            ))),
         }
-    }
-
-    fn terminal_cell_ptr(&self) -> Option<CellPtr> {
-        match &self.mode {
-            SubmissionCompletionMode::Terminal { cell } => Some(cell.as_mut_ptr()),
-            SubmissionCompletionMode::Landed => None,
-        }
-    }
-
-    fn expects_terminal_outcome(&self) -> bool {
-        matches!(&self.mode, SubmissionCompletionMode::Terminal { .. })
     }
 }
 
@@ -242,64 +218,16 @@ impl CompletionBroker {
         Self { inner }
     }
 
-    fn make_submission_completion(
-        &self,
-        target_epoch: u64,
-        mode: SubmissionCompletionMode,
-    ) -> SubmissionCompletion {
+    pub fn submission_completion(&self, target_epoch: u64) -> SubmissionCompletion {
         assert_valid_target_epoch(target_epoch);
         let slot = self.inner.table.alloc();
-        let state = Arc::new(SubmissionCompletionState::new(slot, target_epoch, mode));
+        let state = Arc::new(SubmissionCompletionState::new(slot, target_epoch));
         SubmissionCompletion::pending(Arc::clone(&self.inner), state)
-    }
-
-    pub fn submission_completion(&self, target_epoch: u64) -> SubmissionCompletion {
-        self.make_submission_completion(
-            target_epoch,
-            SubmissionCompletionMode::Terminal {
-                cell: OwnedTerminalCell::new(),
-            },
-        )
-    }
-
-    /// A completion that settles once [`Self::notify`] publishes its wait
-    /// id at `target_epoch`: a copy the engine answered as still landing
-    /// ([`::engine::Tiers::copy_landing`]), its wait id the copy's
-    /// token.
-    pub fn landing_completion(&self, target_epoch: u64) -> SubmissionCompletion {
-        self.make_submission_completion(target_epoch, SubmissionCompletionMode::Landed)
     }
 
     pub fn notify(&self, wait_id: u64, epoch: u64) {
         let _ = self.inner.table.publish(wait_id, epoch);
     }
-
-    /// A copy answered as still landing ended without landing
-    /// ([`::engine::Landing::Failed`]): its completion settles as
-    /// [`CopyLandingFailed`], never as landed. Its destination is not to be
-    /// trusted, and its sources hold what they held.
-    pub fn fail(&self, wait_id: u64, epoch: u64, why: String) {
-        failed_landings().lock().unwrap().insert(wait_id, why);
-        let _ = self.inner.table.publish(wait_id, epoch);
-    }
-}
-
-/// A copy that did not land, said by the engine
-/// ([`::engine::Landing::Failed`]): its destination is not to be trusted,
-/// its sources hold what they held before it.
-#[derive(Debug, thiserror::Error)]
-#[error("the copy did not land: {0}")]
-pub struct CopyLandingFailed(pub String);
-
-/// Forgets the boot's failed landings no one read.
-pub(crate) fn reset() {
-    failed_landings().lock().unwrap().clear();
-}
-
-/// The landing completions told failed, by wait id, until read.
-fn failed_landings() -> &'static Mutex<std::collections::HashMap<u64, String>> {
-    static FAILED: OnceLock<Mutex<std::collections::HashMap<u64, String>>> = OnceLock::new();
-    FAILED.get_or_init(Mutex::default)
 }
 
 #[derive(Clone)]
@@ -355,7 +283,7 @@ impl SubmissionCompletion {
 
     pub fn terminal_cell_ptr(&self) -> Option<CellPtr> {
         match &self.kind {
-            SubmissionCompletionKind::Pending(pending) => pending.state.terminal_cell_ptr(),
+            SubmissionCompletionKind::Pending(pending) => Some(pending.state.cell.as_mut_ptr()),
             SubmissionCompletionKind::ReadyOk => None,
         }
     }
@@ -384,17 +312,11 @@ impl SubmissionCompletion {
                 let target = pending.state.target_epoch;
                 match pending.broker.table.published(slot) {
                     Some(epoch) if epoch >= target => {
-                        if pending.state.expects_terminal_outcome() {
-                            pending.state.terminal_result().or_else(|| {
-                                Some(Err(anyhow!(
-                                    "engine callback published before terminal outcome settled"
-                                )))
-                            })
-                        } else if let Some(why) = failed_landings().lock().unwrap().remove(&slot) {
-                            Some(Err(anyhow::Error::new(CopyLandingFailed(why))))
-                        } else {
-                            Some(Ok(()))
-                        }
+                        pending.state.terminal_result().or_else(|| {
+                            Some(Err(anyhow!(
+                                "engine callback published before terminal outcome settled"
+                            )))
+                        })
                     }
                     Some(_) => None,
                     None => Some(pending.state.close_error()),

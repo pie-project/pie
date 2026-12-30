@@ -5,7 +5,6 @@ use crate::engine::{FrameFire, SchedulerLimits, StepFire};
 use crate::scheduler::ProcessId;
 
 use super::fire_plan;
-use super::stats::SchedulerStats;
 use super::worker::PendingRequest;
 
 pub(crate) struct StepBuild {
@@ -728,76 +727,73 @@ impl StepGroup {
 pub(crate) fn build_batch_request(
     requests: &mut [Box<PendingRequest>],
     page_size: u32,
-    stats: &SchedulerStats,
 ) -> StepBuild {
     let _ = page_size;
-    crate::probe_fire!(stats.fire.execute.batch_build_us, {
-        let mut lanes = Vec::with_capacity(requests.len());
-        let mut instance_ids = Vec::with_capacity(requests.len());
-        let mut boundary_programs = Vec::with_capacity(requests.len());
-        let mut terminal_cells = Vec::with_capacity(requests.len());
-        let mut completions = Vec::with_capacity(requests.len());
-        let mut member_lane_indptr = Vec::with_capacity(requests.len() + 1);
-        member_lane_indptr.push(0);
-        let mut media: Vec<engine::fire::StepMedia> = Vec::new();
-        let mut voxels: Vec<engine::fire::StepVoxels> = Vec::new();
-        // Group ids renumber past earlier members', so two passes' groups never merge.
-        let mut groups = 0u32;
-        for req in requests.iter_mut() {
-            let fires_after = req
-                .frame
-                .map(|stamp| stamp.fires.saturating_sub(stamp.slot + 1));
-            boundary_programs.push(req.request.boundary_program);
-            instance_ids.push(req.instance_id);
-            terminal_cells.push(req.completion.terminal_cell_ptr());
-            completions.push(req.completion.clone());
-            let base = u32::try_from(lanes.len()).unwrap_or(u32::MAX);
-            let mut own: Vec<u32> = Vec::new();
-            // Each lane moves into the step; its page ids stay with the
-            // request, which a fire refused for placement goes again by
-            // once its lanes come back from the step (`restore_lanes`).
-            lanes.extend(req.request.lanes.iter_mut().map(|fire_lane| {
-                let mut lane = std::mem::take(&mut fire_lane.lane);
-                lane.fires_after = fires_after;
-                lane.group = lane.group.map(|id| {
-                    let local = own.iter().position(|&seen| seen == id).unwrap_or_else(|| {
-                        own.push(id);
-                        own.len() - 1
-                    });
-                    groups + u32::try_from(local).unwrap_or(u32::MAX)
+    let mut lanes = Vec::with_capacity(requests.len());
+    let mut instance_ids = Vec::with_capacity(requests.len());
+    let mut boundary_programs = Vec::with_capacity(requests.len());
+    let mut terminal_cells = Vec::with_capacity(requests.len());
+    let mut completions = Vec::with_capacity(requests.len());
+    let mut member_lane_indptr = Vec::with_capacity(requests.len() + 1);
+    member_lane_indptr.push(0);
+    let mut media: Vec<engine::fire::StepMedia> = Vec::new();
+    let mut voxels: Vec<engine::fire::StepVoxels> = Vec::new();
+    // Group ids renumber past earlier members', so two passes' groups never merge.
+    let mut groups = 0u32;
+    for req in requests.iter_mut() {
+        let fires_after = req
+            .frame
+            .map(|stamp| stamp.fires.saturating_sub(stamp.slot + 1));
+        boundary_programs.push(req.request.boundary_program);
+        instance_ids.push(req.instance_id);
+        terminal_cells.push(req.completion.terminal_cell_ptr());
+        completions.push(req.completion.clone());
+        let base = u32::try_from(lanes.len()).unwrap_or(u32::MAX);
+        let mut own: Vec<u32> = Vec::new();
+        // Each lane moves into the step; its page ids stay with the
+        // request, which a fire refused for placement goes again by
+        // once its lanes come back from the step (`restore_lanes`).
+        lanes.extend(req.request.lanes.iter_mut().map(|fire_lane| {
+            let mut lane = std::mem::take(&mut fire_lane.lane);
+            lane.fires_after = fires_after;
+            lane.group = lane.group.map(|id| {
+                let local = own.iter().position(|&seen| seen == id).unwrap_or_else(|| {
+                    own.push(id);
+                    own.len() - 1
                 });
-                lane
-            }));
-            groups = groups.saturating_add(u32::try_from(own.len()).unwrap_or(u32::MAX));
-            member_lane_indptr.push(u32::try_from(lanes.len()).unwrap_or(u32::MAX));
-            media.extend(
-                std::mem::take(&mut req.request.media)
-                    .into_iter()
-                    .map(|mut row| {
-                        row.lane = row.lane.saturating_add(base);
-                        row
-                    }),
-            );
-            voxels.extend(
-                std::mem::take(&mut req.request.voxels)
-                    .into_iter()
-                    .map(|mut row| {
-                        row.lane = row.lane.saturating_add(base);
-                        row
-                    }),
-            );
-        }
-        StepBuild {
-            lanes,
-            media,
-            voxels,
-            instance_ids,
-            boundary_programs,
-            member_lane_indptr,
-            terminal_cells,
-            completions,
-        }
-    })
+                groups + u32::try_from(local).unwrap_or(u32::MAX)
+            });
+            lane
+        }));
+        groups = groups.saturating_add(u32::try_from(own.len()).unwrap_or(u32::MAX));
+        member_lane_indptr.push(u32::try_from(lanes.len()).unwrap_or(u32::MAX));
+        media.extend(
+            std::mem::take(&mut req.request.media)
+                .into_iter()
+                .map(|mut row| {
+                    row.lane = row.lane.saturating_add(base);
+                    row
+                }),
+        );
+        voxels.extend(
+            std::mem::take(&mut req.request.voxels)
+                .into_iter()
+                .map(|mut row| {
+                    row.lane = row.lane.saturating_add(base);
+                    row
+                }),
+        );
+    }
+    StepBuild {
+        lanes,
+        media,
+        voxels,
+        instance_ids,
+        boundary_programs,
+        member_lane_indptr,
+        terminal_cells,
+        completions,
+    }
 }
 
 /// Puts back into `requests` what the build moved out of them into
@@ -904,7 +900,6 @@ pub(crate) fn build_frame_submission(
     waves: Vec<Vec<Box<PendingRequest>>>,
     limits: SchedulerLimits,
     page_size: u32,
-    stats: &SchedulerStats,
 ) -> (FrameFire, Vec<Box<PendingRequest>>) {
     let mut step_groups: Vec<Vec<Box<PendingRequest>>> = Vec::new();
     PROMPT_IN.store(
@@ -1008,7 +1003,7 @@ pub(crate) fn build_frame_submission(
             .iter()
             .flat_map(|req| req.request.lanes.iter().map(|lane| lane.ws))
             .collect();
-        let build = build_batch_request(&mut group, page_size, stats);
+        let build = build_batch_request(&mut group, page_size);
         if let Some((tokens, page_refs, prefill_lanes, kv_len_max)) = traced {
             tracing::debug!(
                 "step lanes: members={} prefill_lanes={prefill_lanes} lanes={} tokens={tokens}/{} \
@@ -1095,6 +1090,7 @@ mod tests {
             frame: None,
             room_held: None,
             behind_held: None,
+            placement_refused: false,
             held_since: None,
             give_back: None,
         })
@@ -1537,7 +1533,7 @@ mod tests {
             pending(grouped(0), InstanceId(1)),
             pending(grouped(4), InstanceId(2)),
         ];
-        let step = build_batch_request(&mut requests, 16, &SchedulerStats::default());
+        let step = build_batch_request(&mut requests, 16);
         let groups: Vec<Option<u32>> = step.lanes.iter().map(|lane| lane.group).collect();
         assert_eq!(
             groups,
@@ -1554,7 +1550,6 @@ mod tests {
             ],
             limits(),
             16,
-            &SchedulerStats::default(),
         );
         let cells: Vec<_> = frame.terminal_cells().collect();
         assert_eq!(cells.len(), flattened.len());
@@ -1673,13 +1668,11 @@ mod tests {
                                 buffered_rungs.contains(&member.request.pads_to),
                                 "a buffered member asks its buffered rung"
                             );
-                            assert!(member.request.rung_rows() >= member.request.pads_to as usize);
                         } else {
                             assert_eq!(member.request.pads_to, 0);
                         }
                     }
-                    let (frame, flattened) =
-                        build_frame_submission(vec![wave], limits, 16, &SchedulerStats::default());
+                    let (frame, flattened) = build_frame_submission(vec![wave], limits, 16);
                     assert_eq!(
                         flattened.len(),
                         frame
@@ -1773,8 +1766,7 @@ mod tests {
                 // Each piece steps beside a few decodes, as a frame would.
                 let mut wave = vec![request];
                 wave.extend((10..13).map(|i| pending(decode(1, 1), InstanceId(i))));
-                let (frame, flattened) =
-                    build_frame_submission(vec![wave], limits, 16, &SchedulerStats::default());
+                let (frame, flattened) = build_frame_submission(vec![wave], limits, 16);
                 assert_eq!(flattened.len(), 4, "no member is dropped");
                 for step in &frame.steps {
                     let composition = ::engine::StepComposition::of(&step.submission.lanes);

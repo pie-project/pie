@@ -13,9 +13,7 @@
 //! manifest names each share by the digest its shard answered.
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,46 +25,39 @@ use crate::inferlet::ProcessId;
 use crate::inferlet::host::working_set::Cursor;
 use crate::model::RsCaps;
 use crate::planner::{self, Demand};
-use crate::scheduler::{self, TierKind, TierMove};
+use crate::scheduler;
 use crate::store::kv::hash::Hash256;
-use crate::store::kv::page_table::{ExportedPage, ExportedSet, HostKvSlotId, KvPageBacking};
+use crate::store::kv::page_table::{ExportedPage, ExportedSet, KvPageBacking};
 use crate::store::kv::working_set::KvWorkingSet;
 use crate::store::registry as store_registry;
 use crate::store::rs::working_set::RsWorkingSet;
-use crate::store::rs::{RsExport, RsGeometry, RsSlotId, RsUnits};
+use crate::store::rs::{RsExport, RsGeometry, RsUnits};
 
 pub(crate) mod maintenance;
 
 const VERSION: u32 = 3;
 /// Names are file names here, written out in hex.
 pub(crate) const MAX_NAME_BYTES: usize = 100;
-/// Pages read or written at a time: each passes through host slots of the
-/// tier live moves use.
-const CHUNK_PAGES: usize = 64;
-const SYNCS: usize = 8;
 const MANIFEST: &str = "manifest.json";
 const TOKENS: &str = "token-hashes.bin";
 const STATE: &str = "state.bin";
 const KV: &str = "kv";
-const SHARED: &str = "pages";
 /// A tenant's record of shares a save put on its shards and has not given
 /// back, one empty file a save (`owed-<id>`): written before the shards
 /// keep anything, removed once a manifest names the shares or the shards
 /// gave them back.
 const OWED: &str = "owed-";
 
-static STORE: crate::slot::Slot<(PathBuf, u64, Arc<std::fs::File>)> = crate::slot::Slot::new();
+static STORE: crate::slot::Slot<(PathBuf, u64)> = crate::slot::Slot::new();
 /// One save, load or delete at a time: a page's link count is what says
 /// whether it is still read.
 static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(crate) fn configure(dir: PathBuf, budget: u64) -> anyhow::Result<()> {
-    let guard = maintenance::lock(&dir, true)?;
+pub(crate) fn configure(dir: PathBuf, budget: u64) {
     if let Err(error) = sweep(&dir) {
         tracing::warn!(%error, "snapshots: leftovers of a crash stay on disk");
     }
-    let _ = STORE.set((dir, budget, Arc::new(guard)));
-    Ok(())
+    let _ = STORE.set((dir, budget));
 }
 
 /// The next boot states its own store, or none.
@@ -74,8 +65,8 @@ pub(crate) fn reset() {
     STORE.clear();
 }
 
-/// What a crash left: saves that never landed, deletes that never finished,
-/// and pages nothing links now.
+/// What a crash left: saves that never landed and deletes that never
+/// finished.
 fn sweep(root: &Path) -> std::io::Result<()> {
     let tenants = match std::fs::read_dir(root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -94,61 +85,13 @@ fn sweep(root: &Path) -> std::io::Result<()> {
                 std::fs::remove_dir_all(entry.path())?;
             }
         }
-        let shared = match std::fs::read_dir(tenant.join(SHARED)) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            other => other?,
-        };
-        for domain in shared {
-            for page in std::fs::read_dir(domain?.path())? {
-                let page = page?;
-                if links::count(&page.path(), &page.metadata()?)? == 1 {
-                    std::fs::remove_file(page.path())?;
-                }
-            }
-        }
     }
     Ok(())
-}
-
-/// A page file's hard link count and its identity on its volume: what
-/// `nlink` and `ino` give on Unix, and the file information Windows keeps.
-mod links {
-    use std::fs::Metadata;
-    use std::io;
-    use std::path::Path;
-
-    #[cfg(unix)]
-    pub fn count(_: &Path, meta: &Metadata) -> io::Result<u64> {
-        use std::os::unix::fs::MetadataExt;
-        Ok(meta.nlink())
-    }
-
-    #[cfg(unix)]
-    pub fn id(_: &Path, meta: &Metadata) -> io::Result<u64> {
-        use std::os::unix::fs::MetadataExt;
-        Ok(meta.ino())
-    }
-
-    #[cfg(windows)]
-    fn info(path: &Path) -> io::Result<winapi_util::file::Information> {
-        winapi_util::file::information(std::fs::File::open(path)?)
-    }
-
-    #[cfg(windows)]
-    pub fn count(path: &Path, _: &Metadata) -> io::Result<u64> {
-        Ok(info(path)?.number_of_links())
-    }
-
-    #[cfg(windows)]
-    pub fn id(path: &Path, _: &Metadata) -> io::Result<u64> {
-        Ok(info(path)?.file_index())
-    }
 }
 
 fn store() -> Result<(PathBuf, u64), HandleError> {
     STORE
         .get()
-        .map(|(root, budget, _)| (root, budget))
         .ok_or_else(|| HandleError::invalid("this server keeps no snapshots"))
 }
 
@@ -189,12 +132,6 @@ struct SavedShards {
     id: String,
     /// Each shard's digest of its share, in shard id order.
     digests: Vec<String>,
-}
-
-/// What writing a snapshot's pages came to.
-struct Spent {
-    files: Vec<String>,
-    bytes: u64,
 }
 
 /// Where the rows end. What is folded is the manifest's `folded`, the one
@@ -340,6 +277,19 @@ async fn blocking<T: Send + 'static>(
         .map_err(|error| failed("the snapshot store", error))
 }
 
+/// A file's identity on its volume.
+#[cfg(unix)]
+fn file_id(_: &Path, meta: &std::fs::Metadata) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(meta.ino())
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path, _: &std::fs::Metadata) -> std::io::Result<u64> {
+    let info = winapi_util::file::information(std::fs::File::open(path)?)?;
+    Ok(info.file_index())
+}
+
 /// The bytes on disk under `root`, a linked file once.
 fn used(root: &Path) -> std::io::Result<u64> {
     let (mut seen, mut bytes, mut dirs) = (HashSet::new(), 0, vec![root.to_path_buf()]);
@@ -354,273 +304,12 @@ fn used(root: &Path) -> std::io::Result<u64> {
             let meta = entry.metadata()?;
             if meta.is_dir() {
                 dirs.push(entry.path());
-            } else if seen.insert(links::id(&entry.path(), &meta)?) {
+            } else if seen.insert(file_id(&entry.path(), &meta)?) {
                 bytes += meta.len();
             }
         }
     }
     Ok(bytes)
-}
-
-fn alloc_slots(stores: &store_registry::Stores, n: usize) -> Result<Vec<u32>, HandleError> {
-    let tier = tier_list(stores).is_some();
-    store_registry::with_kv_lock(&stores.kv, "snapshot-host", |kv| {
-        if tier {
-            kv.alloc_tier_slots(n)
-        } else {
-            kv.alloc_host_slots(n)
-        }
-    })
-    .map(|slots| slots.into_iter().map(|slot| slot.0).collect())
-    .ok_or_else(|| HandleError::quota(format!("the host has no room for {n} kv pages")))
-}
-
-/// A shared pool's kv list shape, whose host slots are host tier slots
-/// read and written by their refs (CONTRACT-BC 22); `None` for today's
-/// pools.
-fn tier_list(stores: &store_registry::Stores) -> Option<::engine::chunk::ShapeId> {
-    let shared = stores.shared.as_ref()?;
-    shared.lock().unwrap().list().map(|list| list.id)
-}
-
-/// [`read_pages`] on a shared pool: each page not on the host is copied
-/// into a host tier slot first (from the device, or from disk), shape by
-/// shape as `copy_slots` moves them, and every page's slot is read there.
-async fn read_tier_pages(
-    engine: usize,
-    stores: &store_registry::Stores,
-    list: ::engine::chunk::ShapeId,
-    backings: &[KvPageBacking],
-) -> Result<Vec<u8>, HandleError> {
-    let off = backings
-        .iter()
-        .filter(|backing| !matches!(backing, KvPageBacking::Swapped(_)))
-        .count();
-    let scratch = alloc_slots(stores, off)?;
-    let mut free = scratch.iter().copied();
-    let (mut refs, mut device, mut disk) = (Vec::new(), Vec::new(), Vec::new());
-    for backing in backings {
-        let slot = match *backing {
-            KvPageBacking::Swapped(slot) => slot.0,
-            KvPageBacking::Resident(page) => {
-                let slot = free.next().expect("a slot for each off the host");
-                device.push((page.0, slot));
-                slot
-            }
-            KvPageBacking::OnDisk(page) => {
-                let slot = free.next().expect("a slot for each off the host");
-                disk.push((page.0, slot));
-                slot
-            }
-            KvPageBacking::Aside(_) => unreachable!("a set maps no page set aside"),
-        };
-        refs.push(slot);
-    }
-    let read = async {
-        for (pairs, source) in [
-            (device, None),
-            (disk, Some(::engine::MemoryDomain::LocalDisk)),
-        ] {
-            if pairs.is_empty() {
-                continue;
-            }
-            let (from, to) = pairs.into_iter().unzip();
-            let copy = TierMove {
-                kind: TierKind::KvSlots(list),
-                tier: ::engine::MemoryDomain::HostPinned,
-                out: true,
-                device: from,
-                slots: to,
-                source,
-            };
-            let completion = scheduler::copy_tier_tracked(engine, &copy)
-                .map_err(|error| failed("copying pages to the host", error))?;
-            completion
-                .wait()
-                .await
-                .map_err(|error| failed("copying pages to the host", error))?;
-        }
-        scheduler::read_tier_slots(engine, vec![(list, refs)])
-            .await
-            .map_err(|error| failed("reading pages", error))
-    }
-    .await;
-    free_slots(stores, scratch);
-    read
-}
-
-fn free_slots(stores: &store_registry::Stores, slots: Vec<u32>) {
-    store_registry::with_kv_lock(&stores.kv, "snapshot-host", |kv| {
-        kv.free_host_slots(slots.into_iter().map(HostKvSlotId).collect())
-    });
-}
-
-/// Reads `page`'s run of backings out, a kind at a time, in their order.
-async fn read_pages(
-    engine: usize,
-    stores: &store_registry::Stores,
-    backings: &[KvPageBacking],
-) -> Result<Vec<u8>, HandleError> {
-    if let Some(list) = tier_list(stores) {
-        return read_tier_pages(engine, stores, list, backings).await;
-    }
-    let scratch = alloc_slots(stores, backings.len())?;
-    let read = async {
-        let mut out: Vec<Vec<u8>> = vec![Vec::new(); backings.len()];
-        let swapped: Vec<(usize, u32)> = backings
-            .iter()
-            .enumerate()
-            .filter_map(|(at, backing)| match backing {
-                KvPageBacking::Swapped(slot) => Some((at, slot.0)),
-                _ => None,
-            })
-            .collect();
-        let mut pieces: Vec<(Vec<usize>, Vec<u8>)> = Vec::new();
-        if !swapped.is_empty() {
-            let slots = swapped.iter().map(|&(_, slot)| slot).collect();
-            let bytes = scheduler::read_host_kv(engine, slots).await;
-            pieces.push((
-                swapped.iter().map(|&(at, _)| at).collect(),
-                bytes.map_err(|error| failed("reading host pages", error))?,
-            ));
-        }
-        for tier in [true, false] {
-            let run: Vec<(usize, u32)> = backings
-                .iter()
-                .enumerate()
-                .filter_map(|(at, backing)| match (backing, tier) {
-                    (KvPageBacking::Resident(id), true) => Some((at, id.0)),
-                    (KvPageBacking::OnDisk(slot), false) => Some((at, slot.0)),
-                    _ => None,
-                })
-                .collect();
-            if run.is_empty() {
-                continue;
-            }
-            let domain = if tier {
-                scheduler::device_domain(engine)
-            } else {
-                ::engine::MemoryDomain::LocalDisk
-            };
-            let pages = run.iter().map(|&(_, page)| page).collect();
-            let slots = scratch[..run.len()].to_vec();
-            let bytes = scheduler::read_tier_kv(engine, domain, pages, slots).await;
-            pieces.push((
-                run.iter().map(|&(at, _)| at).collect(),
-                bytes.map_err(|error| failed("reading pages", error))?,
-            ));
-        }
-        for (indexes, bytes) in pieces {
-            let each = bytes.len() / indexes.len().max(1);
-            for (chunk, at) in bytes.chunks(each.max(1)).zip(indexes) {
-                out[at] = chunk.to_vec();
-            }
-        }
-        Ok::<_, HandleError>(out.concat())
-    }
-    .await;
-    free_slots(stores, scratch);
-    read
-}
-
-/// A set's recurrent state's bytes, and what the manifest says of it.
-async fn read_state(
-    engine: usize,
-    rs: &RsWorkingSet,
-    set: &RsExport,
-) -> Result<(SavedState, Vec<u8>), HandleError> {
-    let stores = store_registry::get(rs.model, rs.engine);
-    let held: Vec<RsSlotId> = set.folded.iter().copied().collect();
-    // A ring + buffer set's buffer is its window buffer's unfolded slots,
-    // its rings in its record.
-    let table = &set.buffer;
-    let pages: Vec<RsSlotId> = table
-        .iter()
-        .chain(&set.wbuffer)
-        .flatten()
-        .copied()
-        .collect();
-    if !stores.rs.lock().unwrap().is_shared() {
-        return Err(HandleError::invalid(
-            "a state outside a shared pool is not saved to the host",
-        ));
-    }
-    let bytes = read_tier_state(engine, &stores, &held, &pages).await?;
-    Ok((saved_state(rs, set, bytes.len() as u64), bytes))
-}
-
-/// The bytes of a set's state on a shared pool (CONTRACT-BC 22): `held`
-/// records, then `pages` rs list or window slots, each parked in a host tier
-/// slot first where it is on the device (`copy_slots`, shape by shape), then
-/// read there shape by shape (`read_tier_slots`) in [`RsStore::tier_refs`]
-/// order. The host slots it took for the read are given back.
-///
-/// [`RsStore::tier_refs`]: crate::store::rs::RsStore::tier_refs
-async fn read_tier_state(
-    engine: usize,
-    stores: &store_registry::Stores,
-    held: &[RsSlotId],
-    pages: &[RsSlotId],
-) -> Result<Vec<u8>, HandleError> {
-    let (copies, refs, scratch) = {
-        let mut store = stores.rs.lock().unwrap();
-        // Parked on the disk tier: read back with its process's restore.
-        if held.iter().chain(pages).any(|&id| store.on_disk(id)) {
-            return Err(HandleError::quota(
-                "this recurrent state is parked on disk; it is read once its process is restored",
-            ));
-        }
-        let off = |ids: &[RsSlotId], store: &crate::store::rs::RsStore| {
-            ids.iter().filter(|&&id| !store.on_host(id)).count()
-        };
-        let (slots, buffer) = (off(held, &store), off(pages, &store));
-        let scratch = store.take_host(slots, buffer).ok_or_else(|| {
-            HandleError::quota("the host has no room to read this recurrent state out")
-        })?;
-        // Off the host, in order: records take the records `take_host`
-        // gave first, list slots the slots after.
-        let mut free = scratch.iter().copied();
-        let mut moves = Vec::new();
-        let rows: Vec<RsSlotId> = held
-            .iter()
-            .chain(pages)
-            .map(|&id| {
-                if store.on_host(id) {
-                    id
-                } else {
-                    let row = free.next().expect("one row for each off the host");
-                    moves.push((id, row));
-                    row
-                }
-            })
-            .collect();
-        (store.tier_copies(&moves), store.tier_refs(&rows), scratch)
-    };
-    let read = async {
-        for (shape, pairs) in copies {
-            let (device, slots) = pairs.into_iter().unzip();
-            let copy = TierMove {
-                kind: TierKind::RsSlots(shape),
-                tier: ::engine::MemoryDomain::HostPinned,
-                out: true,
-                device,
-                slots,
-                source: None,
-            };
-            let completion = scheduler::copy_tier_tracked(engine, &copy)
-                .map_err(|error| failed("copying state to the host", error))?;
-            completion
-                .wait()
-                .await
-                .map_err(|error| failed("copying state to the host", error))?;
-        }
-        scheduler::read_tier_slots(engine, refs)
-            .await
-            .map_err(|error| failed("reading recurrent state", error))
-    }
-    .await;
-    stores.rs.lock().unwrap().give_host(scratch);
-    read
 }
 
 fn token_bytes(pages: &[ExportedPage]) -> Vec<u8> {
@@ -675,7 +364,7 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
             format!("a snapshot named `{name}` exists"),
         ));
     }
-    let Parts { kv, rs, cursor } = held.parts();
+    let Parts { kv, .. } = held.parts();
     let stores = store_registry::get(kv.model, kv.engine);
     // What is kept states the frozen length too, and a load takes it as
     // exact: a bound is not kept, and is refused before any byte is read.
@@ -694,90 +383,19 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
         stores: stores.clone(),
         pin: Some(pin),
     };
-    if let Some(lids) = vm_lids(&stores, &set) {
-        return save_on_shards(
-            held,
-            &stores,
-            set,
-            lids,
-            &tenant_root,
-            &root,
-            budget,
-            name,
-            dir,
-        )
-        .await;
-    }
-    async {
-        let rs_set = match rs {
-            Some(rs) => {
-                // What is kept states the frozen length a fold the device
-                // counts leaves: it settles first, and one that failed
-                // refuses the save by name.
-                crate::store::rs::device_folds_settled(&stores.rs, &[rs.id]).await;
-                let set = stores.rs.lock().unwrap().export(rs.id);
-                let set = set.map_err(|error| failed("reading recurrent state", error))?;
-                Some((rs, set))
-            }
-            None => None,
-        };
-        let state = match &rs_set {
-            Some((rs, set)) => Some(read_state(kv.engine, rs, set).await?),
-            None => None,
-        };
-        let tmp = tenant_root.join(format!("tmp-{}", Uuid::new_v4()));
-        let shared = tenant_root.join(SHARED).join(hex(&store_domain(&stores)));
-        let (t, s) = (tmp.clone(), shared.clone());
-        blocking(move || {
-            std::fs::create_dir_all(t.join(KV))?;
-            std::fs::create_dir_all(&s)
-        })
-        .await?;
-        let mut created = Vec::new();
-        // Written beside the pages, never shared: it counts in full.
-        let state_len = state.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64);
-        let spent = write_pages(
-            kv.engine,
-            &stores,
-            &set,
-            &tmp,
-            &shared,
-            budget.saturating_sub(state_len),
-            &root,
-            &mut created,
-        )
-        .await;
-        let result = match spent {
-            Ok((files, bytes)) => {
-                let spent = Spent { files, bytes };
-                finish(
-                    kv,
-                    &stores,
-                    cursor,
-                    name,
-                    set,
-                    state,
-                    spent,
-                    None,
-                    tmp.clone(),
-                    dir,
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
-        if result.is_err() {
-            // The pages this save put down are linked from nothing once its
-            // directory is gone: left there, they would count against the
-            // budget until a restart sweeps them.
-            let _ = blocking(move || {
-                std::fs::remove_dir_all(&tmp)?;
-                unlink_unread(&shared, &created)
-            })
-            .await;
-        }
-        result
-    }
+    let lids = vm_lids(&stores, &set)
+        .ok_or_else(|| HandleError::quota("some of this set's pages are not on the device"))?;
+    save_on_shards(
+        held,
+        &stores,
+        set,
+        lids,
+        &tenant_root,
+        &root,
+        budget,
+        name,
+        dir,
+    )
     .await
 }
 
@@ -798,9 +416,8 @@ impl Drop for Pinned {
     }
 }
 
-/// The shards' logical ids of `set`'s pages, where the shards keep their own
-/// memory and every page is on the device; `None` where a snapshot's bytes
-/// pass the runtime's host instead.
+/// The shards' logical ids of `set`'s pages, where every page is on the
+/// device.
 fn vm_lids(stores: &store_registry::Stores, set: &ExportedSet) -> Option<Vec<u32>> {
     let pages: Option<Vec<_>> = set
         .pages
@@ -813,8 +430,9 @@ fn vm_lids(stores: &store_registry::Stores, set: &ExportedSet) -> Option<Vec<u32
     store_registry::with_kv_lock(&stores.kv, "snapshot-vm", |kv| kv.vm_lids(&pages?))
 }
 
-/// The state a set's record and buffers stand for, its bytes kept elsewhere.
-fn saved_state(rs: &RsWorkingSet, set: &RsExport, bytes: u64) -> SavedState {
+/// The state a set's record and buffers stand for, its bytes kept by the
+/// shards.
+fn saved_state(rs: &RsWorkingSet, set: &RsExport) -> SavedState {
     SavedState {
         state_size: rs.geom.state_size,
         buffer_page_tokens: rs.geom.buffer_page_tokens,
@@ -822,7 +440,7 @@ fn saved_state(rs: &RsWorkingSet, set: &RsExport, bytes: u64) -> SavedState {
         buffer: set.buffer.iter().map(Option::is_some).collect(),
         base: set.base,
         frozen: set.frozen,
-        bytes,
+        bytes: 0,
         window_state: crate::model::model().rs_caps().window_state,
         ring_cut: crate::model::model().rs_caps().ring_cut,
         frames: set.frames,
@@ -831,7 +449,7 @@ fn saved_state(rs: &RsWorkingSet, set: &RsExport, bytes: u64) -> SavedState {
     }
 }
 
-/// [`save`] where the shards keep the bytes: each keeps its share of the
+/// The rest of [`save`]: each shard keeps its share of the
 /// pages, then the record and its buffers, unit by unit, on its own disk;
 /// the manifest names the shares.
 #[allow(clippy::too_many_arguments, reason = "one snapshot's parts")]
@@ -899,9 +517,6 @@ async fn save_on_shards(
         dropped().await;
         return Err(over_budget(have + fresh - budget));
     }
-    // What this save put down, as the host's path answers: a unit another
-    // snapshot keeps costs nothing again.
-    let bytes = fresh;
     let tmp = tenant_root.join(format!("tmp-{}", Uuid::new_v4()));
     let t = tmp.clone();
     blocking(move || std::fs::create_dir_all(t.join(KV))).await?;
@@ -911,15 +526,14 @@ async fn save_on_shards(
         cursor,
         name,
         set,
-        state.map(|(rs, set)| (saved_state(rs, &set, 0), Vec::new())),
-        Spent {
-            files: Vec::new(),
-            bytes,
-        },
-        Some(SavedShards {
+        state.map(|(rs, set)| saved_state(rs, &set)),
+        // What this save put down: a unit another snapshot keeps costs
+        // nothing again.
+        fresh,
+        SavedShards {
             id: id.clone(),
             digests: saved.iter().map(|(digest, ..)| hex(digest)).collect(),
-        }),
+        },
         tmp.clone(),
         dir,
     )
@@ -1004,130 +618,6 @@ fn store_domain(stores: &store_registry::Stores) -> Hash256 {
     store_registry::with_kv_lock(&stores.kv, "snapshot-domain", |kv| kv.domain())
 }
 
-/// Removes each of `names` under `shared` that no snapshot links, with what a
-/// write of it cut short left.
-fn unlink_unread(shared: &Path, names: &[String]) -> std::io::Result<()> {
-    for name in names {
-        for path in [shared.join(name), shared.join(format!("part-{name}"))] {
-            match std::fs::metadata(&path) {
-                Ok(meta) if links::count(&path, &meta)? == 1 => std::fs::remove_file(&path)?,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Each page into `tmp`, linked from `shared` where a page of the same bytes
-/// is there already: the file names, and the bytes written. A sealed page's
-/// key says so without reading it; one a decode wrote has none, so its bytes
-/// are read and hashed. What it puts down under `shared` is named in
-/// `created` as it goes, so a save that fails can take it back. A run that
-/// would pass `budget`, what the pages may take, is refused before it is
-/// written.
-#[allow(clippy::too_many_arguments, reason = "one snapshot's parts")]
-async fn write_pages(
-    engine: usize,
-    stores: &store_registry::Stores,
-    set: &ExportedSet,
-    tmp: &Path,
-    shared: &Path,
-    budget: u64,
-    root: &Path,
-    created: &mut Vec<String>,
-) -> Result<(Vec<String>, u64), HandleError> {
-    let mut files = vec![String::new(); set.pages.len()];
-    // Every page is read and named by its bytes: a key names the tokens a
-    // page holds, not the bytes a run of another fire's width wrote for them.
-    let wanted: Vec<usize> = (0..set.pages.len()).collect();
-    let have = {
-        let root = root.to_path_buf();
-        blocking(move || used(&root)).await?
-    };
-    let refuse = |total: u64| over_budget(total - budget);
-    if have > budget {
-        return Err(refuse(have));
-    }
-    let mut written = 0;
-    for run in wanted.chunks(CHUNK_PAGES) {
-        let backings: Vec<_> = run.iter().map(|&at| set.pages[at].backing).collect();
-        let bytes = read_pages(engine, stores, &backings).await?;
-        let each = bytes.len() / run.len();
-        let named: Vec<(usize, String, Vec<u8>)> = run
-            .iter()
-            .zip(bytes.chunks(each))
-            .map(|(&at, page)| {
-                (
-                    at,
-                    format!("c{}", hex(blake3::hash(page).as_bytes())),
-                    page.to_vec(),
-                )
-            })
-            .collect();
-        for (at, name, _) in &named {
-            files[*at] = name.clone();
-        }
-        let shared = shared.to_path_buf();
-        let fresh: Vec<(usize, String, Vec<u8>)> = {
-            let shared = shared.clone();
-            blocking(move || {
-                let mut seen = HashSet::new();
-                Ok(named
-                    .into_iter()
-                    .filter(|(_, name, _)| seen.insert(name.clone()) && !shared.join(name).exists())
-                    .collect())
-            })
-            .await?
-        };
-        let adding: u64 = fresh.iter().map(|(_, _, bytes)| bytes.len() as u64).sum();
-        if have + written + adding > budget {
-            return Err(refuse(have + written + adding));
-        }
-        created.extend(fresh.iter().map(|(_, name, _)| name.clone()));
-        written += blocking(move || {
-            let fresh: Vec<_> = fresh.iter().collect();
-            // A sync is the cost of a save: they run side by side.
-            let each = fresh.len().div_ceil(SYNCS).max(1);
-            std::thread::scope(|scope| {
-                let threads: Vec<_> = fresh
-                    .chunks(each)
-                    .map(|pages| scope.spawn(|| write_shared(&shared, pages)))
-                    .collect();
-                threads
-                    .into_iter()
-                    .try_for_each(|thread| thread.join().expect("a page's write panicked"))
-            })?;
-            Ok(fresh
-                .iter()
-                .map(|(_, _, bytes)| bytes.len() as u64)
-                .sum::<u64>())
-        })
-        .await?;
-    }
-    let (tmp, shared, names) = (tmp.join(KV), shared.to_path_buf(), files.clone());
-    blocking(move || {
-        for (at, name) in names.iter().enumerate() {
-            std::fs::hard_link(shared.join(name), tmp.join(at.to_string()))?;
-        }
-        Ok(())
-    })
-    .await?;
-    Ok((files, written))
-}
-
-fn write_shared(shared: &Path, pages: &[&(usize, String, Vec<u8>)]) -> std::io::Result<()> {
-    for (_, name, bytes) in pages {
-        let part = shared.join(format!("part-{name}"));
-        let mut file = std::fs::File::create(&part)?;
-        file.write_all(bytes)?;
-        file.sync_data()?;
-        std::fs::rename(part, shared.join(name))?;
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments, reason = "one snapshot's parts")]
 async fn finish(
     kv: &KvWorkingSet,
@@ -1135,18 +625,13 @@ async fn finish(
     cursor: &Cursor,
     name: &str,
     set: ExportedSet,
-    state: Option<(SavedState, Vec<u8>)>,
-    spent: Spent,
-    shards: Option<SavedShards>,
+    state: Option<SavedState>,
+    bytes: u64,
+    shards: SavedShards,
     tmp: PathBuf,
     dir: PathBuf,
 ) -> Result<Value, HandleError> {
-    let (state, state_bytes) = match state {
-        Some((saved, bytes)) => (Some(saved), bytes),
-        None => (None, Vec::new()),
-    };
     let tokens = cursor.tail.map_or(set.folded, u64::from);
-    let bytes = spent.bytes + state_bytes.len() as u64;
     let manifest = Manifest {
         version: VERSION,
         name: name.to_string(),
@@ -1171,14 +656,14 @@ async fn finish(
             .iter()
             .map(|page| page.key.as_ref().map(|key| hex(key)))
             .collect(),
-        files: spent.files,
+        files: Vec::new(),
         state,
-        shards,
+        shards: Some(shards),
     };
     let text = serde_json::to_vec(&manifest).map_err(|error| failed("the manifest", error))?;
     let hashes = token_bytes(&set.pages);
     blocking(move || {
-        std::fs::write(tmp.join(STATE), state_bytes)?;
+        std::fs::write(tmp.join(STATE), [])?;
         std::fs::write(tmp.join(TOKENS), hashes)?;
         std::fs::write(tmp.join(MANIFEST), text)?;
         sync_disk(&tmp)?;
@@ -1218,8 +703,7 @@ fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A working set as `name` stands, off the device: the next process to bind
-/// it brings it back as it would an evicted one.
+/// A working set as `name` stands.
 pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<Held, HandleError> {
     let dir = dir_of(&store()?.0, tenant, name)?;
     let _busy = BUSY.lock().await;
@@ -1246,109 +730,14 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
         )));
     }
     let adapter = served_adapter(name, &manifest)?;
-    if manifest.shards.is_some() {
-        let held = load_on_shards(holder, tenant, &dir, &stores, manifest, adapter).await?;
-        touch(&dir).await;
-        return Ok(held);
+    if manifest.shards.is_none() {
+        return Err(HandleError::invalid(format!(
+            "snapshot `{name}` was kept by an older build, its bytes by no shard"
+        )));
     }
-    let count = manifest.pages.len();
-    let tier = tier_list(&stores);
-    let slots = alloc_slots(&stores, count)?;
-    let filled = async {
-        for run in (0..count).collect::<Vec<_>>().chunks(CHUNK_PAGES) {
-            let files: Vec<PathBuf> = run
-                .iter()
-                .map(|at| dir.join(KV).join(at.to_string()))
-                .collect();
-            let bytes = blocking(move || {
-                let mut all = Vec::new();
-                for file in files {
-                    all.extend(std::fs::read(file)?);
-                }
-                Ok(all)
-            })
-            .await?;
-            let ids: Vec<u32> = run.iter().map(|&at| slots[at]).collect();
-            match tier {
-                // A shared pool's host slots are host tier slots.
-                Some(list) => scheduler::write_tier_slots(engine, vec![(list, ids)], bytes).await,
-                None => scheduler::write_host_kv(engine, ids, bytes).await,
-            }
-            .map_err(|error| failed("writing pages to the host", error))?;
-        }
-        Ok::<_, HandleError>(())
-    }
-    .await;
-    if let Err(error) = filled {
-        free_slots(&stores, slots);
-        return Err(error);
-    }
-    let (d, n) = (dir.clone(), count);
-    let (hashes, state_bytes) = match blocking(move || {
-        let hashes = std::fs::read(d.join(TOKENS))?;
-        let hashes = token_hashes(&hashes, n)
-            .ok_or_else(|| std::io::Error::other("its token hashes are cut short"))?;
-        Ok((hashes, std::fs::read(d.join(STATE))?))
-    })
-    .await
-    {
-        Ok(read) => read,
-        Err(error) => {
-            free_slots(&stores, slots);
-            return Err(error);
-        }
-    };
-    let rs = match &manifest.state {
-        Some(saved) => match load_state(engine, saved, &state_bytes).await {
-            Ok(rs) => Some(rs),
-            Err(error) => {
-                free_slots(&stores, slots);
-                return Err(error);
-            }
-        },
-        None => None,
-    };
-    let Manifest {
-        pages,
-        cursor,
-        page_len,
-        folded,
-        prompt_pages,
-        logged,
-        ..
-    } = manifest;
-    let exported = ExportedSet {
-        pages: pages
-            .into_iter()
-            .zip(hashes)
-            .map(|(key, token_hashes)| ExportedPage {
-                backing: KvPageBacking::Swapped(HostKvSlotId(0)),
-                key: key.as_deref().and_then(unhash),
-                token_hashes,
-            })
-            .collect(),
-        page_len,
-        folded,
-        prompt_pages,
-        logged,
-    };
-    let backings = slots
-        .into_iter()
-        .map(|slot| KvPageBacking::Swapped(HostKvSlotId(slot)))
-        .collect();
-    let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
-        kv.import(
-            exported,
-            backings,
-            tenant,
-            holder,
-            adapter.and_then(identity),
-        )
-    })
-    .map_err(|error| failed("taking the pages in", error))?;
-    let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size).adapted(adapter);
+    let held = load_on_shards(holder, tenant, &dir, &stores, manifest, adapter).await?;
     touch(&dir).await;
-    Ok(Held::park(holder, kv, rs, restored(cursor)))
+    Ok(held)
 }
 
 /// What the served adapter `id` is.
@@ -1579,63 +968,7 @@ fn state_set(saved: &SavedState, grant: &crate::store::rs::RsGrant) -> RsExport 
     }
 }
 
-async fn load_state(
-    engine: usize,
-    saved: &SavedState,
-    bytes: &[u8],
-) -> Result<RsWorkingSet, HandleError> {
-    let stores = store_registry::get(0, engine);
-    let geom = state_geometry(saved, crate::model::model().rs_caps())?;
-    let slots = usize::from(saved.folded);
-    let pages = saved.buffer.iter().filter(|&&page| page).count();
-    let wpages = saved.window_buffer.iter().filter(|&&page| page).count();
-    let rows = {
-        let mut store = stores.rs.lock().unwrap();
-        store
-            .take_host_of(slots, pages, wpages)
-            .ok_or_else(|| HandleError::quota("the host has no room for this recurrent state"))?
-    };
-    let tier = {
-        let store = stores.rs.lock().unwrap();
-        store.is_shared().then(|| store.tier_refs(&rows))
-    };
-    let written = match tier {
-        // A shared pool's host rows are host tier slots (CONTRACT-BC 22).
-        Some(refs) => scheduler::write_tier_slots(engine, refs, bytes.to_vec()).await,
-        None => Err(anyhow::anyhow!(
-            "a state outside a shared pool is not saved to the host"
-        )),
-    };
-    let mut store = stores.rs.lock().unwrap();
-    if let Err(error) = written {
-        store.give_host(rows);
-        return Err(failed("writing recurrent state to the host", error));
-    }
-    let mut buffered = rows[slots..].iter().copied();
-    let table: Vec<Option<RsSlotId>> = saved
-        .buffer
-        .iter()
-        .map(|&page| page.then(|| buffered.next().expect("counted above")))
-        .collect();
-    let wbuffer: Vec<Option<RsSlotId>> = saved
-        .window_buffer
-        .iter()
-        .map(|&page| page.then(|| buffered.next().expect("counted above")))
-        .collect();
-    let set = RsExport {
-        folded: saved.folded.then(|| rows[0]),
-        buffer: table,
-        base: saved.base,
-        frozen: saved.frozen,
-        wbuffer,
-        wbase: saved.window_base,
-        frames: saved.frames,
-    };
-    let id = store.import(geom, set);
-    Ok(RsWorkingSet::new(0, engine, id, geom))
-}
-
-/// Gives back a name; what its pages share with others stays.
+/// Gives back a name; what its shares have in common with others stays.
 pub(super) async fn delete(tenant: &str, name: &str) -> Result<Value, HandleError> {
     let store = store()?.0;
     let dir = dir_of(&store, tenant, name)?;
@@ -1666,9 +999,6 @@ pub(super) async fn list(tenant: &str, prefix: &str) -> Result<Value, HandleErro
 }
 
 #[cfg(test)]
-mod offline_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1676,21 +1006,13 @@ mod tests {
     fn a_crash_leaves_nothing_a_restart_keeps() {
         let root = std::env::temp_dir().join(format!("pie-snapshots-{}", Uuid::new_v4()));
         let tenant = root.join("t00");
-        let pages = tenant.join(SHARED).join("domain");
         std::fs::create_dir_all(tenant.join("tmp-1").join(KV)).unwrap();
         std::fs::create_dir_all(tenant.join("s00").join(KV)).unwrap();
-        std::fs::create_dir_all(&pages).unwrap();
-        std::fs::write(pages.join("linked"), b"a").unwrap();
-        std::fs::write(pages.join("orphan"), b"b").unwrap();
-        std::fs::write(pages.join("part-x"), b"c").unwrap();
-        std::fs::hard_link(pages.join("linked"), tenant.join("s00").join(KV).join("0")).unwrap();
 
         sweep(&root).unwrap();
 
         assert!(!tenant.join("tmp-1").exists());
-        assert!(pages.join("linked").exists(), "a snapshot reads it");
-        assert!(!pages.join("orphan").exists());
-        assert!(!pages.join("part-x").exists());
+        assert!(tenant.join("s00").exists(), "a name stays");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1769,29 +1091,6 @@ mod tests {
         );
         assert!(!tenant.join(format!("{OWED}landed")).exists());
         std::fs::remove_dir_all(tenant).unwrap();
-    }
-
-    #[test]
-    fn a_failed_save_takes_back_only_what_nothing_links() {
-        let root = std::env::temp_dir().join(format!("pie-snapshots-{}", Uuid::new_v4()));
-        let shared = root.join(SHARED).join("domain");
-        let kept = root.join("s00").join(KV);
-        std::fs::create_dir_all(&shared).unwrap();
-        std::fs::create_dir_all(&kept).unwrap();
-        std::fs::write(shared.join("mine"), b"a").unwrap();
-        std::fs::write(shared.join("part-cut"), b"b").unwrap();
-        std::fs::write(shared.join("theirs"), b"c").unwrap();
-        std::fs::hard_link(shared.join("theirs"), kept.join("0")).unwrap();
-        std::fs::write(shared.join("unnamed"), b"d").unwrap();
-
-        let names = ["mine", "cut", "theirs", "never"].map(String::from);
-        unlink_unread(&shared, &names).unwrap();
-
-        assert!(!shared.join("mine").exists());
-        assert!(!shared.join("part-cut").exists(), "a write cut short");
-        assert!(shared.join("theirs").exists(), "a snapshot links it");
-        assert!(shared.join("unnamed").exists(), "not this save's");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// What a save keeps states the frozen length: it waits for a fold the
