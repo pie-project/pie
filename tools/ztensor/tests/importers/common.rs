@@ -1,6 +1,5 @@
 //! A release written from names and shapes, and the check that an importer
 //! reads one whole onto its program. Each family's tests use some of it.
-#![allow(dead_code)]
 
 use std::collections::BTreeSet;
 use std::fs::File;
