@@ -1376,10 +1376,10 @@ pub fn models_dirs() -> Vec<PathBuf> {
 }
 
 /// The `models/` the tests and the tuners read: the directory
-/// `PIE_MODELS_DIR` names, else that of the checkout this crate is built in,
-/// else the first of [`models_dirs`] that is one. The checkout comes before
-/// an installed share: an edit to its `models/*.poem` is what its tests
-/// check.
+/// `PIE_MODELS_DIR` names, else that of the checkout this crate is built in
+/// ([`checkout_models`]), else the first of [`models_dirs`] that is one. The
+/// checkout comes before an installed share: an edit to its `models/*.poem`
+/// is what its tests check.
 ///
 /// # Panics
 ///
@@ -1387,10 +1387,9 @@ pub fn models_dirs() -> Vec<PathBuf> {
 #[must_use]
 pub fn models_dir() -> &'static Path {
     static DIR: LazyLock<PathBuf> = LazyLock::new(|| {
-        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
         let looked: Vec<PathBuf> = match std::env::var_os("PIE_MODELS_DIR") {
             Some(_) => models_dirs(),
-            None => std::iter::once(checkout).chain(models_dirs()).collect(),
+            None => checkout_models().into_iter().chain(models_dirs()).collect(),
         };
         match looked.iter().find(|dir| dir.is_dir()) {
             Some(dir) => dir.clone(),
@@ -1400,6 +1399,20 @@ pub fn models_dir() -> &'static Path {
         }
     });
     &DIR
+}
+
+/// The `models/` of the checkout this crate is built in. An optimized build
+/// that no test is part of names none: one distributed would name its
+/// builder's ([`models_dirs`] finds a checkout its executable lies in).
+fn checkout_models() -> Option<PathBuf> {
+    #[cfg(any(test, debug_assertions, feature = "test-support"))]
+    {
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models"))
+    }
+    #[cfg(not(any(test, debug_assertions, feature = "test-support")))]
+    {
+        None
+    }
 }
 
 /// The deployment `name` names: a program's target.
