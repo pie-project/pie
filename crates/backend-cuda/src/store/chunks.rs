@@ -338,11 +338,12 @@ impl Chunks {
     /// The chunk a pool of `fitted` chunks parts at ([`Chunks::state_fitted`]):
     /// the first whole block of segments a run lies across past the null chunk and every chunk the
     /// load seated weights in, which stay where they lie; `fitted` itself
-    /// where that leaves no chunk above it.
+    /// where that leaves no chunk above it, or the pool is to lie in one
+    /// run from its base (`contiguous`: another worker reads it in place).
     #[must_use]
-    pub fn parting(&self, fitted: u32) -> u32 {
+    pub fn parting(&self, fitted: u32, contiguous: bool) -> u32 {
         let fitted = fitted.min(self.total);
-        if fitted == self.total {
+        if contiguous || fitted == self.total {
             return fitted;
         }
         self.kept().min(fitted)
@@ -360,8 +361,8 @@ impl Chunks {
     /// to hold ([`Chunks::parting`]): what the load's own fires seated
     /// there is read by nothing, and the chunks from there on are placed
     /// under the activation ([`Chunks::state_fitted`]).
-    pub fn clear_past_parting(&mut self, pool: &mut PhysicalPool) -> Result<()> {
-        if self.skip.1 > 0 {
+    pub fn clear_past_parting(&mut self, pool: &mut PhysicalPool, contiguous: bool) -> Result<()> {
+        if contiguous || self.skip.1 > 0 {
             return Ok(());
         }
         let segment = self.layout.segment_chunks.max(1);
@@ -378,13 +379,14 @@ impl Chunks {
     /// The runtime's chunk `fitted + i` is the activation's chunk `i`, so
     /// what a smaller rung lends and the state's last chunks are one span.
     /// The skipped chunks lie under no chunk id the runtime names, and are
-    /// never backed. Where the pool is too small to part, the skipped chunks are those right under the activation.
-    pub fn state_fitted(&mut self, fitted: u32) -> Result<()> {
+    /// never backed. Where the pool is `contiguous`, or too small to part,
+    /// the skipped chunks are those right under the activation.
+    pub fn state_fitted(&mut self, fitted: u32, contiguous: bool) -> Result<()> {
         let fitted = fitted.min(self.total);
         if self.skip.1 > 0 && self.stated() == fitted {
             return Ok(());
         }
-        let parting = self.parting(fitted);
+        let parting = self.parting(fitted, contiguous);
         let chunk = self.layout.chunk_bytes;
         if parting < fitted {
             self.range.part(
@@ -395,6 +397,13 @@ impl Chunks {
         self.skip = (parting, self.total - fitted);
         self.range.limit(u64::from(fitted) * chunk);
         Ok(())
+    }
+
+    /// Whether the pool's chunks lie in one run from the range's base: none
+    /// skipped under any of them.
+    #[must_use]
+    pub fn in_one_run(&self) -> bool {
+        self.skip.0 >= self.stated()
     }
 
     /// Whether the state's chunks end where the activation starts: only
@@ -609,22 +618,24 @@ impl Chunks {
 
     /// The pages backing the first `chunks` chunks would take beyond what
     /// is backed now ([`Range::growth_of`]): as the range lays them now,
-    /// or (`placed`) as a pool of that many would be placed ([`Chunks::state_fitted`]).
-    pub fn growth_for(&self, chunks: u32, placed: bool) -> Result<u64> {
+    /// or (`placed`, with whether the pool lies in one run) as a pool of
+    /// that many would be placed ([`Chunks::state_fitted`]).
+    pub fn growth_for(&self, chunks: u32, placed: Option<bool>) -> Result<u64> {
         let chunk = self.layout.chunk_bytes;
-        let parted = if placed {
-            let chunks = chunks.min(self.total);
-            let parting = self.parting(chunks);
-            if parting < chunks {
-                (
-                    u64::from(parting) * chunk,
-                    u64::from(self.total - chunks) * chunk,
-                )
-            } else {
-                (u64::MAX, 0)
+        let parted = match placed {
+            Some(contiguous) => {
+                let chunks = chunks.min(self.total);
+                let parting = self.parting(chunks, contiguous);
+                if parting < chunks {
+                    (
+                        u64::from(parting) * chunk,
+                        u64::from(self.total - chunks) * chunk,
+                    )
+                } else {
+                    (u64::MAX, 0)
+                }
             }
-        } else {
-            self.range.parted()
+            None => self.range.parted(),
         };
         self.range.growth_of(
             self.segments_for(u64::from(chunks)),

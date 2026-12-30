@@ -471,6 +471,9 @@ pub struct Pools {
     /// holds, not the asked count (reserved for the asked count,
     /// Qwen3.5-0.8B's c64 ran ~1% slower on sm_120).
     whole_fit: bool,
+    /// The pool's chunks lie in one run from its base
+    /// ([`Pools::keep_contiguous`]).
+    contiguous: bool,
     airborne: Option<Airborne>,
     disk: Option<DiskTier>,
     /// Where the next host<->disk move is told how it ended
@@ -763,6 +766,7 @@ impl Pools {
             pinned: false,
             stated: None,
             whole_fit: false,
+            contiguous: false,
             airborne: None,
             disk: None,
             disk_told: DiskTell::default(),
@@ -2292,7 +2296,7 @@ impl Pools {
         let fitted = self.stated.map_or(self.fitted_chunks(), |stated| {
             stated.max(self.fitted_chunks())
         });
-        self.chunks.state_fitted(fitted)?;
+        self.chunks.state_fitted(fitted, self.contiguous)?;
         // The state's chunks of the segment the stated activation starts in
         // are backed from here on, as the runtime counts them.
         match self.chunks.hold_boundary(&mut self.pool)? {
@@ -2406,6 +2410,89 @@ impl Pools {
         }
         self.whole = true;
         Ok(())
+    }
+
+    /// The kv planes as another worker reads them: every declared page, one
+    /// region per paged plane, a page `p` at `base + p * page_stride`. A
+    /// windowed row is refused: its pages are named by its own window list, not
+    /// by the kv pages a peer reads.
+    pub fn export_kv(&mut self, ordinal: u32) -> Result<ExportedKv> {
+        if !self.windowed_planes().is_empty() {
+            return Err(Fault::Residency(
+                "a windowed kv row names its pages by its own window list, so it cannot be \
+                 handed to another worker by the kv pages it reads"
+                    .to_string(),
+            ));
+        }
+        if !self.chunks.in_one_run() {
+            return Err(Fault::program(
+                "store::chunks",
+                "a kv pool exported whose chunks do not lie in one run from its base: say it is \
+                 exported before the load's last fit (`Pools::keep_contiguous`)",
+            ));
+        }
+        if !self.whole {
+            self.back_whole()?;
+        }
+        // What the fit backs: the range reserves addresses past it.
+        let backed = self.chunk_bytes(self.fitted_chunks());
+        let mut regions = Vec::new();
+        // A kv plane's region is the pool from the plane's offset in a
+        // slot on: the page a slot ref `r` names starts `r` strides in,
+        // while its chunk lies where it was opened.
+        let grain = self
+            .chunks
+            .layout()
+            .shape(Kind::List)
+            .map_or(0, |shape| shape.grain);
+        for (plane, _) in self.paged_planes() {
+            regions.push(engine::KvRegion {
+                base: self.chunks.base() + plane.offset,
+                len: backed.saturating_sub(plane.offset),
+                page_stride: grain,
+                domain: engine::MemoryDomain::Device {
+                    ordinal,
+                    reach: engine::DeviceReach::Peer,
+                },
+            });
+        }
+        let (layers, heads, head_dim, dtype) = self
+            .shapes
+            .iter()
+            .find_map(|shape| match *shape {
+                Shape::Kv {
+                    windowed: false,
+                    dtype,
+                    keys_width,
+                    head_stride,
+                    ..
+                } => Some((dtype, keys_width, head_stride)),
+                _ => None,
+            })
+            .map(|(dtype, keys_width, head_stride)| {
+                let layers = self
+                    .shapes
+                    .iter()
+                    .filter(|shape| matches!(shape, Shape::Kv { .. }))
+                    .count();
+                (
+                    u32::try_from(layers).unwrap_or(u32::MAX),
+                    u32::try_from(keys_width / head_stride.max(1)).unwrap_or(u32::MAX),
+                    u32::try_from(head_stride).unwrap_or(u32::MAX),
+                    dtype,
+                )
+            })
+            .ok_or_else(|| {
+                Fault::Residency("this load pages no full-attention kv row to export".to_string())
+            })?;
+        Ok(ExportedKv {
+            regions,
+            layers,
+            heads,
+            head_dim,
+            dtype,
+            page_size: self.paging.page_size,
+        })
     }
 
     /// The bytes one windowed kv page holds over every windowed plane.

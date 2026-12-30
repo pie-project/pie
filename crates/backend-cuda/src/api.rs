@@ -936,6 +936,11 @@ impl Engine for Cuda {
             steps: steps.clone(),
         })
         .map_err(fault)?;
+        // Another worker reads the kv pages in place: the pool's chunks lie
+        // in one run from its base.
+        if residency.kv_export {
+            staged.shell.keep_contiguous();
+        }
         // Install host-bridged comm BEFORE `finish()` so arming admits host-comm
         // collective regions as `Admit::Island` inside captured CUDA graphs.
         if let Some(hc) = &self.host_comm {
@@ -988,6 +993,11 @@ impl Engine for Cuda {
                 )
                 .map_err(fault)?;
         }
+        let kv_handle = if residency.kv_export {
+            Some(shell.export_kv(self.boot.world).map_err(fault)?)
+        } else {
+            None
+        };
         let disk_pages = shell
             .seat_disk_kv(
                 residency.disk_kv_budget,
@@ -1078,6 +1088,7 @@ impl Engine for Cuda {
                 .with(Port::Fold)
                 .with(Port::Parents),
             geometry: GeometryClass::DeviceGeometry,
+            kv_handle,
             media_encode: false,
             rs_verbs: true,
             windowed_state,

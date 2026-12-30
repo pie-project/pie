@@ -1,5 +1,6 @@
 //! The host and disk tiers beside the device pool: their slots, the copies
-//! between them and the device, and the kv pages read and written as bytes.
+//! between them and the device, and the kv pages read and written as bytes
+//! or exported.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -144,6 +145,18 @@ pub(super) fn keep_edges(
     }
     Ok(())
 }
+/// What [`Pools::export_kv`] hands out: the planes' regions and the shape
+/// their pages have.
+#[derive(Debug, Clone)]
+pub struct ExportedKv {
+    pub regions: Vec<engine::KvRegion>,
+    pub layers: u32,
+    pub heads: u32,
+    pub head_dim: u32,
+    pub dtype: Dtype,
+    pub page_size: u32,
+}
+
 impl Pools {
     /// Seats the host tier of `budget` bytes: as many whole chunks of the
     /// state pool's size, in pageable memory the tier commits as moves
