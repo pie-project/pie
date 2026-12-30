@@ -984,8 +984,6 @@ fn layered(
         .collect()
 }
 
-/// not named (a row written before the kept kernel was recorded, or a range
-/// whose planes took different kernels): the curves' pick serves it.
 /// The range replaced the curves' kernel with the one the row names.
 const ROW_REPLACED: u32 = 1;
 /// The range kept the curves' kernel, which the row names (every plane
