@@ -141,12 +141,6 @@ pub struct Knobs {
     /// Disable all custom kernel covers (`--no-kernels` Reference Floor, N6.2):
     /// execute every primitive op directly on the Reference Floor + `poem-loop`.
     pub no_kernels: bool,
-    /// Disable `poem-loop` `SynthRegion` chain fusion, so the Reference Floor
-    /// runs every primitive unfused.
-    pub disable_synth_regions: bool,
-    /// Bypass PQ-tree C1P seriation and compile with `ClassOrder::Identity`
-    /// (declaration order).
-    pub force_identity_order: bool,
     /// A test's graph mode, and recording mode where given (none: the
     /// profile's bodies), in place of serving's captured bodies.
     #[cfg(feature = "test-pins")]

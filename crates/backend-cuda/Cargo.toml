@@ -53,10 +53,6 @@ miniz_oxide = { version = "0.9", optional = true }
 zstd = { version = "0.14", optional = true }
 
 [features]
-default = ["probe"]
-
-probe = []
-
 cuda = ["device", "dep:cudarc", "comm/cuda", "cudarc/cuda-13000", "cudarc/cupti"]
 
 # The same engine on AMD GPUs over HIP: internalized ROCm runtime, hiprtc and

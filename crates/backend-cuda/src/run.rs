@@ -813,11 +813,6 @@ pub struct Run<'c> {
     /// beside its bf16 row), for the projection that reads that row next.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     held: Option<HeldAct>,
-
-    /// The routed GLU rows that land read back through e4m3 already
-    /// ([`Run::lands_read_back`]).
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    read_back: Cell<Option<ValueId>>,
 }
 
 /// A producer's own fp8 1x128 copy of value `value` (at `ptr`, on the
@@ -888,7 +883,6 @@ impl<'c> Run<'c> {
             #[cfg(feature = "rocm")]
             fp8_holds: Vec::new(),
             held: None,
-            read_back: Cell::new(None),
         }
     }
 
@@ -921,23 +915,6 @@ impl<'c> Run<'c> {
 
     pub(crate) fn cover_scratch(&self, id: poem_ir::CoverId) -> (u64, u64) {
         self.arena.cover_scratch(id)
-    }
-
-    /// Whether `y`, a routed GLU's rows, lands as its e4m3 1x128 read-back: its one
-    /// reader, the routed down select, reads it back ([`Run::reading_back`]).
-    #[cfg(feature = "cuda")]
-    pub(crate) fn lands_read_back(&self, y: ValueId) -> bool {
-        self.read_back.get() == Some(y)
-    }
-
-    /// `f` with `rows` landing as their read-back ([`Run::lands_read_back`]).
-    #[cfg(feature = "cuda")]
-    #[allow(dead_code)]
-    pub(crate) fn reading_back<R>(&mut self, rows: ValueId, f: impl FnOnce(&mut Self) -> R) -> R {
-        let was = self.read_back.replace(Some(rows));
-        let r = f(self);
-        self.read_back.set(was);
-        r
     }
 
     /// The planes [`Run::hold_e4m3`] gave `act`'s producer, when `act` (at

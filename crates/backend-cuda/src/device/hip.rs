@@ -206,8 +206,6 @@ pub mod rt {
         cudaDevP2PAttrAccessSupported = 1,
         cudaDevP2PAttrNativeAtomicSupported = 2,
     }
-
-    pub const cudaHostAllocDefault: c_uint = 0;
     pub const cudaHostAllocPortable: c_uint = 1;
     pub const cudaHostAllocMapped: c_uint = 2;
     pub const cudaHostRegisterMapped: c_uint = 2;

@@ -195,18 +195,8 @@ impl Endpoint {
     }
 
     #[must_use]
-    pub fn words_host(&self) -> u64 {
-        self.words.host() as u64
-    }
-
-    #[must_use]
     pub fn mirror_device(&self) -> u64 {
         self.mirror.device()
-    }
-
-    #[must_use]
-    pub fn mirror_host(&self) -> u64 {
-        self.mirror.host() as u64
     }
 
     #[must_use]

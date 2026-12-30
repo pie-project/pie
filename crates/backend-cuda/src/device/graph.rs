@@ -352,11 +352,6 @@ impl GraphExec {
         }
     }
 
-    #[must_use]
-    pub fn patch_count(&self) -> usize {
-        self.patches.len()
-    }
-
     /// Patches every recorded Layer-1 kernel node in this [`GraphExec`] with
     /// fresh `(live_rows, offset_rows)` via `cuGraphExecKernelNodeSetParams`
     /// before launching the graph!

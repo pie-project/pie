@@ -632,19 +632,6 @@ impl Plane {
     /// and 136 more, a lane, and the room they are aligned in). A fire lays
     /// its wave's tables in one pair's room, the widest of those it
     /// carries: every lane of it names no more channels than that pair's.
-    /// Whether the (program, extents) pair's state is laid again at its
-    /// next fire; `None` where no instance of it ever bound. For a test.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn pair_stale(&self, program_id: ProgramId, extents: Extents) -> Option<bool> {
-        self.programs
-            .get(&program_id)?
-            .batches
-            .iter()
-            .find(|batch| batch.extents == extents)
-            .map(|batch| batch.stale)
-    }
-
     pub fn pair_room(&self, program_id: ProgramId, extents: Extents) -> Result<PairRoom> {
         let program = self
             .programs

@@ -81,14 +81,11 @@ pub(crate) fn shape(
     let grouped: &[&str] = if grouped { &crate::GROUPED } else { &[] };
     let mut profile = DeviceProfile::of(chip, num_sm, &crate::EXCLUSIVE, grouped);
     let no_kernels = knobs.no_kernels || poem_compiler::kernels::reference_floor_enabled();
-    if no_kernels && !knobs.disable_synth_regions {
+    if no_kernels {
         // `--no-kernels` Reference Floor always keeps `poem-loop` auto-fusion
         // active so pure-math primitives (`cast`, `binary`, `unary`, `reduce`)
         // synthesize automatically with 0 custom `Binding::Pack` covers.
         profile.synth_regions = true;
-    } else if knobs.disable_synth_regions {
-        profile.synth_regions = false;
-        profile.synth_anchors = false;
     }
     let mut catalog = if no_kernels {
         poem_compiler::kernels::empty_catalog()
@@ -3301,16 +3298,8 @@ pub(super) fn bake(
         patches: boot.patches.clone(),
         voxels: boot.voxels.clone(),
     };
-    let compiled = if boot.knobs.force_identity_order {
-        poem_compiler::compile_axes_with_order(
-            &boot.trace,
-            &budgets,
-            &profile,
-            Some(&poem_compiler::ClassOrder::Identity),
-        )?
-    } else {
-        poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, &carves)?
-    };
+    let compiled =
+        poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, &carves)?;
     if derive_voxels && boot.voxels.is_some() {
         let feeds = poem_exec::feeds::Feeds::of(&boot.trace, &compiled);
         let seats = poem_exec::feeds::voxel_seats(&boot.trace, &compiled, &feeds);

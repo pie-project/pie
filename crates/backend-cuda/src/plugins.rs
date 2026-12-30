@@ -554,8 +554,6 @@ pub struct LoadedPacks {
     /// the same call at the same rows at every rung and share it weighs.
     #[cfg(feature = "device")]
     stated_scratches: std::sync::Mutex<HashMap<(usize, String), StatedScratch>>,
-    /// Counter of `attn.paged` calls dispatched through Tier-1 `.poem` `PoemConfigure`.
-    attn_paged_dispatches: std::sync::atomic::AtomicU64,
     /// Persistent zeroed device slabs keyed by `spec_idx`.
     zeroed_slabs: HashMap<usize, Buffer>,
     /// Deduplicated per-step host/device plan slabs keyed by `shared_plan_key`.
@@ -623,7 +621,6 @@ impl Default for LoadedPacks {
             primitive_plans: std::sync::RwLock::new(HashMap::new()),
             #[cfg(feature = "device")]
             stated_scratches: std::sync::Mutex::new(HashMap::new()),
-            attn_paged_dispatches: std::sync::atomic::AtomicU64::new(0),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
             plan_states: HashMap::new(),
@@ -1501,13 +1498,6 @@ impl LoadedPacks {
         self.primitive_specs.contains_key("attn.paged")
     }
 
-    /// Number of `attn.paged` dispatches executed via Tier-1 `.poem` `PoemConfigure`.
-    #[must_use]
-    pub fn attn_paged_dispatches(&self) -> u64 {
-        self.attn_paged_dispatches
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     #[cfg(feature = "device")]
     #[allow(clippy::too_many_arguments)]
     fn resolve_seq_kv_meta_ptr(
@@ -1890,7 +1880,7 @@ impl LoadedPacks {
         live_rows: u32,
         mask_bits_ptr: u64,
     ) -> std::result::Result<bool, KernelError> {
-        let ran = self.try_dispatch_primitive(
+        self.try_dispatch_primitive(
             run,
             call,
             PrimitiveMeta {
@@ -1899,24 +1889,7 @@ impl LoadedPacks {
                 mask_bits_ptr,
                 ..Default::default()
             },
-        )?;
-        if ran && !crate::sizing::active() {
-            self.attn_paged_dispatches
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(ran)
-    }
-
-    /// Returns the number of loaded Tier-1 `.poem` kernel specs and Tier-2 `.so`
-    /// `PieKernelVtable` plugins.
-    #[must_use]
-    pub fn plugin_count(&self) -> usize {
-        self.registry.len()
-            + self
-                .specs
-                .iter()
-                .filter(|s| !matches!(s.impl_, KernelImpl::Builtin))
-                .count()
+        )
     }
 
     /// Dispatches a `Binding::Pack(bid)` realization if its [`KernelSpec::impl_`]

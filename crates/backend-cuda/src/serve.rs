@@ -535,18 +535,6 @@ impl Shell {
         banks
     }
 
-    /// This rank's expert-parallel state and its compute stream, for the
-    /// group's rebalance.
-    pub fn rebalance_view(&mut self) -> Option<(&mut crate::ep::EpRank, *mut core::ffi::c_void)> {
-        let stream = self.device.stream();
-        self.ep.as_mut().map(|ep| (ep, stream))
-    }
-
-    /// Waits for everything this shell has enqueued.
-    pub fn quiesce(&self) -> Result<()> {
-        self.device.synchronize()
-    }
-
     /// The token bucket a fire of `rows` rows composes at, or `None` past
     /// the widest.
     #[must_use]
@@ -1616,18 +1604,6 @@ impl Shell {
     /// What `program` bound at `extents` holds as state, as the pool lays
     /// it: each instance's lane scratch and its pair's tables
     /// ([`crate::program::Plane::pair_room`]).
-    /// Whether the pair's state is laid again at its next fire
-    /// ([`crate::program::Plane::pair_stale`]). For a test.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn pair_stale(
-        &self,
-        program: engine::ProgramId,
-        extents: eta_exec::Extents,
-    ) -> Option<bool> {
-        self.programs.pair_stale(program, extents)
-    }
-
     pub fn guest_state(
         &self,
         program: engine::ProgramId,
@@ -2040,67 +2016,8 @@ impl Shell {
         Ok(std::mem::take(&mut settled.logits))
     }
 
-    /// Executes one forward step without D2H raw-logit readout (matching on-device
-    /// sampling), returning `(host_prepare_us, total_step_us, graph_bodied)`.
-    pub fn step_timed(&mut self, lanes: &[Seated<'_>]) -> Result<(f64, f64, bool)> {
-        let t0 = std::time::Instant::now();
-        let prepared = FrameShell::prepare(
-            self,
-            StepView {
-                lanes,
-                cleared: engine::fire::TOP_RUNG,
-                attachments: &[],
-                media: &[],
-                voxels: &[],
-                shape: None,
-            },
-            None,
-        )?;
-        let bodied = prepared.bodied;
-        let prep_us = t0.elapsed().as_secs_f64() * 1e6;
-        let enqueued = FrameShell::enqueue(self, prepared)?;
-        let _settled = FrameShell::settle(self, enqueued)?;
-        self.device.synchronize()?;
-        let total_us = t0.elapsed().as_secs_f64() * 1e6;
-        Ok((prep_us, total_us, bodied))
-    }
-
-    pub fn step_voxels_timed(
-        &mut self,
-        lanes: &[Seated<'_>],
-        voxels: &[Clips<'_>],
-    ) -> Result<(f64, f64, bool)> {
-        let t0 = std::time::Instant::now();
-        let prepared = FrameShell::prepare(
-            self,
-            StepView {
-                lanes,
-                cleared: engine::fire::TOP_RUNG,
-                attachments: &[],
-                media: &[],
-                voxels,
-                shape: None,
-            },
-            None,
-        )?;
-        let bodied = prepared.bodied;
-        let prep_us = t0.elapsed().as_secs_f64() * 1e6;
-        let enqueued = FrameShell::enqueue(self, prepared)?;
-        let _settled = FrameShell::settle(self, enqueued)?;
-        self.device.synchronize()?;
-        let total_us = t0.elapsed().as_secs_f64() * 1e6;
-        Ok((prep_us, total_us, bodied))
-    }
-
     pub fn drain(&mut self) -> Result<()> {
         self.device.synchronize()
-    }
-
-    /// Real live allocator telemetry from the unified two-level VMM slab pool (M3):
-    /// returns `(committed_bytes, backed_bytes, high_water_bytes, activation_bytes, live_ssm_records)`.
-    #[must_use]
-    pub fn slab_telemetry(&self) -> (u64, u64, u64, u64, usize) {
-        self.pools.slab_telemetry()
     }
 
     pub(crate) fn records_bodies(&self) -> bool {

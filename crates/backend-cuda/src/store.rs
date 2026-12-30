@@ -497,19 +497,6 @@ pub struct Pools {
 }
 
 impl Pools {
-    /// Returns `(committed_bytes, backed_bytes, high_water_bytes, activation_bytes, live_ssm_records)`
-    /// directly from the unified slab pool and physical VMM allocator (M3).
-    #[must_use]
-    pub fn slab_telemetry(&self) -> (u64, u64, u64, u64, usize) {
-        (
-            self.chunks.committed_bytes(),
-            self.chunks.backed_bytes(),
-            self.chunks.high_water_bytes(),
-            self.chunks.activation_bytes(),
-            self.records.len(),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn reserve(
         device: i32,

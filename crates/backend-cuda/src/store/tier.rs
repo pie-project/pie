@@ -820,10 +820,6 @@ impl Pools {
         Ok(())
     }
 
-    pub fn unseat_disk(&mut self) {
-        self.disk = None;
-    }
-
     /// Copies whole kv pages between the device pool and the host pages,
     /// `device[i]` with `host[i]`: on `swap`, behind what `stream` has
     /// enqueued (the fires that wrote them), so the fires after run beside

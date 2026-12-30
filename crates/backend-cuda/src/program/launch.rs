@@ -550,12 +550,6 @@ impl Rings {
         );
     }
 
-    /// Where the instance's item lies now.
-    #[must_use]
-    pub const fn instance_base(&self) -> u64 {
-        self.registry
-    }
-
     #[must_use]
     pub const fn device(&self) -> crate::kernels_cuda::runtime::channel::Rings {
         self.device

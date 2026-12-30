@@ -505,12 +505,6 @@ impl Session {
         self.beam = beam;
     }
 
-    /// Where the instance's item lies now.
-    #[must_use]
-    pub fn instance_base(&self) -> u64 {
-        self.rings.instance_base()
-    }
-
     /// The device cell a decode envelope's beams' parents are read from,
     /// `(address, bytes)`: `[lanes]` u32, read by the engine's beam step on
     /// the device, never on the host. `Err` where the program computes them
