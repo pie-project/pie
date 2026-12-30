@@ -157,9 +157,11 @@ fn clone_one(
             })
     })?;
     let split = rope_norm_head(trace, split, &readers);
-    // `x`'s unguarded ancestors from the split point on.
+    // `x`'s unguarded ancestors from the split point on, those its arm's
+    // own nodes read among them (the gated-delta step's conv reads the split
+    // whose other half no node of the arm does).
     let mut ancestors = vec![false; trace.nodes.len()];
-    let mut stack = vec![x];
+    let mut stack: Vec<usize> = (0..=x).filter(|&n| own[n]).collect();
     let mut ins = Vec::new();
     while let Some(n) = stack.pop() {
         ins.clear();
