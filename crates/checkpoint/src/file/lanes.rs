@@ -61,6 +61,10 @@ impl Lanes {
     /// # Errors
     ///
     /// Where a page that does not read lies in the file, and why.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a tab, which is no unix, asks no clock here"
+    )]
     pub(super) fn read(&self, pages: Vec<u64>) -> Result<(), (u64, String)> {
         let pass = Arc::new(Pass {
             pages,
@@ -68,13 +72,13 @@ impl Lanes {
             unread: Mutex::new(None),
         });
         loop {
-            let began = Instant::now();
+            // (only unix reads a file at two places at once)
+            let began = cfg!(unix).then(Instant::now);
             if !pass.take(&self.artifact) {
                 break;
             }
             let left = (pass.pages.len()).saturating_sub(pass.next.load(Ordering::Relaxed));
-            // (only unix reads a file at two places at once)
-            if cfg!(unix) && left > TAKEN && began.elapsed() > WAITED {
+            if left > TAKEN && began.is_some_and(|began| began.elapsed() > WAITED) {
                 self.beside(&pass, left.div_ceil(TAKEN));
                 break;
             }
@@ -88,6 +92,10 @@ impl Lanes {
     }
 
     /// Reads what is left of `pass` by the caller and up to `most` lanes.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a tab, whose reads are timed by no clock, never comes here"
+    )]
     fn beside(&self, pass: &Arc<Pass>, most: usize) {
         let lanes = self.started.get_or_init(|| self.start());
         let (done, ends) = channel();
