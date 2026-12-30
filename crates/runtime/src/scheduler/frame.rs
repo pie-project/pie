@@ -255,8 +255,6 @@ impl FromIterator<u64> for QueuedFireIds {
 /// Ready lanes a seal passed over, by why ([`FramePolicy::seal`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct SealSkips {
-    /// A fire cut under a cap since lowered.
-    capped: usize,
     /// Past the wave's rows, tokens or readouts.
     unfit: usize,
     /// A prompt behind another in flight.
@@ -531,7 +529,7 @@ impl FramePolicy {
         tokens: usize,
         rows: usize,
     ) {
-        self.on_fire_reading(stamp, owner, fire_id, tokens, rows, rows, tokens, 0, false);
+        self.on_fire_reading(stamp, owner, fire_id, tokens, rows, rows, 0, false);
     }
 
     #[allow(clippy::too_many_arguments)]

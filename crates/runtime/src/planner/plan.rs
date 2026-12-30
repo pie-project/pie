@@ -245,12 +245,6 @@ impl ResidencyPlanner {
         )
     }
 
-    /// Restores refused again on the room their last refusal left.
-    #[must_use]
-    pub fn refusal_repeats(&self) -> u64 {
-        self.stats.refusal_repeats.load(Ordering::Relaxed)
-    }
-
     /// Every opened chunk, by the live slots it holds and the state of the
     /// processes holding them: `firing` / `running` (resident, not queued,
     /// a fire in flight or none), `queued` / `queued-firing` (resident,
@@ -469,12 +463,13 @@ impl ResidencyPlanner {
     }
 
     /// The pass ended with the queue's head unserved and nothing in flight
-    /// (no eviction, restore, fire or kill): only an outside event (an arrival, a departure, room
-    /// given back, a policy answer) plans again, and the engine's stall
-    /// watchdog sees no fire to time. Said once per head and room change,
-    /// with what the head asks, the queue, and, for a head short of whole
-    /// chunks, the pool's own census and the planner's map over every
-    /// process, so a silent scheduler names the head that holds it.
+    /// (no eviction, restore, fire or kill): only an outside event (an
+    /// arrival, a departure, room given back, a policy answer) plans again,
+    /// and the engine's stall watchdog sees no fire to time. Said once per
+    /// head and room change, with what the head asks, the queue, and, for a
+    /// head short of whole chunks, the pool's own census and the planner's
+    /// map over every process, so a silent scheduler names the head that
+    /// holds it.
     pub(super) fn dump_stall(self: &Arc<Self>) {
         let room_changes = self.port.room_changes();
         let gives = self.port.room_gives();
@@ -785,16 +780,16 @@ impl ResidencyPlanner {
     }
 
     /// The queue's head left stuck as a pass settles: no move named for it,
-    /// nothing in flight, no grant served and not yet taken. [`Self::plan`] passes such a head over for
-    /// the rest of the pass and plans the next waiter, so one behind it
-    /// that can go does (a decoder's page served from pages free, a restore
-    /// whose room below the head's moves need); each heads the next pass
-    /// again, planned first on whatever came back. Held at the stuck head,
-    /// nothing would move and nothing come that could move it (a bind
-    /// short of chunks only a full disk could empty, decoders behind it
-    /// that free pages would serve, nothing in flight). Read once a pass
-    /// where the stall dump read its head before: a firing fleet's pass
-    /// pays nothing more.
+    /// nothing in flight, no grant served and not yet taken. [`Self::plan`]
+    /// passes such a head over for the rest of the pass and plans the next
+    /// waiter, so one behind it that can go does (a decoder's page served
+    /// from pages free, a restore whose room below the head's moves need);
+    /// each heads the next pass again, planned first on whatever came back.
+    /// Held at the stuck head, nothing would move and nothing come that
+    /// could move it (a bind short of chunks only a full disk could empty,
+    /// decoders behind it that free pages would serve, nothing in flight).
+    /// Read once a pass where the stall dump read its head before: a firing
+    /// fleet's pass pays nothing more.
     pub(super) fn stuck_head(&self) -> Option<(EntryKey, ProcessId)> {
         self.with_inner(|inner| {
             let Some((key, waiter)) = inner.unmet_head() else {

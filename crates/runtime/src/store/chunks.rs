@@ -83,7 +83,6 @@ impl VmIdMap {
 #[derive(Clone, Debug)]
 pub struct ShapePool<I> {
     slots: Backing,
-    kind: ShapeKind,
     slot_bytes: u64,
     base: u32,
     /// The most ids that may be out: a shared pool's under its smallest
@@ -100,28 +99,6 @@ pub struct ShapePool<I> {
 }
 
 impl<I: PoolId> ShapePool<I> {
-    /// Calls `signal` each time this pool's ids come free, where they come
-    /// from: its own slot pool, or the shared one it takes a shape of.
-    pub fn set_room_signal(&self, signal: super::slots::RoomSignal, tier: super::slots::RoomTier) {
-        match &self.slots {
-            Backing::Own(pool) => pool.set_room_signal(signal, tier, Some(0)),
-            Backing::Shape(shared, shape) => {
-                shared
-                    .lock()
-                    .unwrap()
-                    .pool()
-                    .set_room_signal(signal, tier, Some(*shape));
-            }
-            Backing::Records(shared) => {
-                shared
-                    .lock()
-                    .unwrap()
-                    .pool()
-                    .set_room_signal(signal, tier, None);
-            }
-        }
-    }
-
     /// `capacity` ids from `base`, every one committed.
     pub fn new(kind: ShapeKind, slot_bytes: u64, base: u32, capacity: u32) -> Self {
         base.checked_add(capacity)
@@ -138,7 +115,6 @@ impl<I: PoolId> ShapePool<I> {
         });
         Self {
             slots: Backing::Own(Box::new(slots)),
-            kind,
             slot_bytes,
             base,
             capacity,
@@ -160,22 +136,20 @@ impl<I: PoolId> ShapePool<I> {
     /// [`Self::shared`] with id `base + r` naming slot ref `r`, for a store
     /// that numbers another pool's ids below them.
     pub fn shared_from(shared: &Shared, shape: TokenShape, base: u32) -> Self {
-        let (kind, capacity, ids_end) = {
+        let (capacity, ids_end) = {
             let pool = shared.lock().unwrap();
             let slots = pool.pool();
-            let kind = slots.shape(shape.pool).map_or(ShapeKind::List, |s| s.kind);
             let refs = |chunks: u32| {
                 u32::try_from(u64::from(chunks) * u64::from(shape.slots_per_chunk))
                     .unwrap_or(u32::MAX)
             };
             let state = slots.total_chunks().saturating_sub(slots.reserved_chunks());
-            (kind, refs(state), refs(slots.total_chunks()))
+            (refs(state), refs(slots.total_chunks()))
         };
         base.checked_add(ids_end)
             .expect("pool id range overflows u32");
         Self {
             slots: Backing::Shape(Arc::clone(shared), shape.pool),
-            kind,
             slot_bytes: shape.slot_bytes,
             base,
             capacity,
@@ -202,7 +176,6 @@ impl<I: PoolId> ShapePool<I> {
             .expect("pool id range overflows u32");
         Self {
             slots: Backing::Records(Arc::clone(shared)),
-            kind: ShapeKind::Fixed,
             slot_bytes,
             base,
             capacity,
@@ -418,7 +391,7 @@ impl<I: PoolId> ShapePool<I> {
                     .iter()
                     .map(|&chunk| Slot { chunk, index: 0 })
                     .collect();
-                pool.release(STORE, &slots, 0);
+                pool.release(STORE, &slots);
             }
             Backing::Shape(shared, shape) => {
                 shared.lock().unwrap().give_refs(*shape, credits);
@@ -814,20 +787,6 @@ impl<I: PoolId> ShapePool<I> {
         (self.base..self.ids_end).contains(&id.index())
     }
 
-    pub fn contains(&self, id: I) -> bool {
-        if let Some(vm_ids) = &self.vm_ids {
-            return id
-                .index()
-                .checked_sub(self.base)
-                .is_some_and(|rel| vm_ids.live.contains_key(&rel));
-        }
-        (self.base..self.base.saturating_add(self.capacity)).contains(&id.index())
-    }
-
-    pub fn kind(&self) -> ShapeKind {
-        self.kind
-    }
-
     pub fn slot_bytes(&self) -> u64 {
         self.slot_bytes
     }
@@ -853,7 +812,7 @@ impl<I: PoolId> ShapePool<I> {
                 })
                 .collect();
             if pool.held_by(&holder) >= slots.len() as u64 {
-                pool.release(holder, &slots, 0);
+                pool.release(holder, &slots);
             }
         });
     }
@@ -873,42 +832,6 @@ impl<I: PoolId> ShapePool<I> {
         }
     }
 
-    /// Ids `holder` holds a reference on (slots, in a shared pool's records).
-    pub fn held_by(&self, holder: &Holder) -> u64 {
-        match &self.slots {
-            Backing::Own(pool) => pool.held_by(holder),
-            Backing::Shape(shared, _) | Backing::Records(shared) => {
-                shared.lock().unwrap().pool().held_by(holder)
-            }
-        }
-    }
-
-    /// Records that waiters are short `ids` of this pool, replacing what
-    /// they were short before.
-    pub fn wait(&mut self, ids: u64) {
-        match &mut self.slots {
-            Backing::Own(pool) => {
-                if ids == 0 {
-                    pool.unwait(0);
-                } else {
-                    pool.wait(0, 0, ids);
-                }
-            }
-            Backing::Shape(shared, shape) => {
-                let mut shared = shared.lock().unwrap();
-                let waiter = u64::from(*shape);
-                if ids == 0 {
-                    shared.pool_mut().unwait(waiter);
-                } else {
-                    shared.pool_mut().wait(waiter, *shape, ids);
-                }
-            }
-            Backing::Records(shared) => {
-                shared.lock().unwrap().wait_records(ids);
-            }
-        }
-    }
-
     /// What is held and wanted of this pool, in bytes.
     pub fn demand(&self) -> Demand {
         let shape_demand = |pool: &SlotPool, shape: ShapeId| {
@@ -916,7 +839,7 @@ impl<I: PoolId> ShapePool<I> {
             let bytes = pool.shape(shape).map_or(0, |s| s.slot_bytes);
             Demand {
                 live: demand.live * bytes,
-                wanted: (demand.live + demand.cached + demand.waiting) * bytes,
+                wanted: (demand.live + demand.cached) * bytes,
             }
         };
         match &self.slots {
@@ -1134,7 +1057,7 @@ impl Seats {
             return false;
         };
         self.slots
-            .release(Holder::WorkingSet(ws.to_bits()), &held.slots, 0);
+            .release(Holder::WorkingSet(ws.to_bits()), &held.slots);
         true
     }
 
@@ -1147,11 +1070,6 @@ impl Seats {
     /// Whether a fire of `asked` lanes could ever be seated.
     pub fn could_seat(&self, asked: u32) -> bool {
         asked <= self.slots.total_chunks()
-    }
-
-    #[cfg(test)]
-    pub fn available(&self) -> u32 {
-        self.slots.available(0) as u32
     }
 }
 
@@ -1330,9 +1248,10 @@ mod seats_tests {
         let facts = ChunkFacts {
             chunk_bytes: 4096,
             total_chunks: 4,
+            segment_chunks: 4,
             segments: SegmentFacts {
-                committed: 4,
-                max: 4,
+                committed: 1,
+                max: 1,
                 ..SegmentFacts::default()
             },
             reserved: vec![ReservedRun {
@@ -1389,7 +1308,7 @@ mod seats_tests {
         for &id in &second {
             let credit = pool.credit_ref(id).expect("resident page has credit");
             let slot = sp.slot(list.pool, credit);
-            assert!(sp.pool().physical(slot.chunk).is_some());
+            assert!(sp.pool().chunk_used(slot.chunk) > 0);
         }
         drop(sp);
         for &id in &second {

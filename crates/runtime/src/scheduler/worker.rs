@@ -1660,7 +1660,7 @@ impl TrackedInstance {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// A test's own lane for an engine: the copies its planner and stores
 /// submit (`copy_tier_tracked`) are handed to the test, which lands each

@@ -8,8 +8,8 @@
 //! Chunks are opened lowest first, and a shape fills its fullest partly
 //! filled chunk first, so few chunks stay partly filled.
 //!
-//! A slot whose last holder lets go is not handed out again until the fire
-//! that last touched it retires; a chunk whose slots are all back is free again.
+//! A slot whose last holder lets go is free, and so is a chunk whose slots
+//! all are: a store gives back no slot a fire in flight still reads.
 //!
 //! A chunk holds one class while it is open, set as it opens
 //! ([`ChunkMeta::class`]): single slots ([`SlotPool::acquire`]) lie only in
@@ -79,10 +79,6 @@ impl Placement {
     }
 }
 
-/// Fixed sets each working set holds: the one its fires read. Derived, not
-/// configured.
-pub const FIXED_SETS_PER_WORKING_SET: u32 = 1;
-
 const NONE: u32 = u32::MAX;
 const NO_SHAPE: ShapeId = ShapeId::MAX;
 const WORD: u32 = u64::BITS;
@@ -125,27 +121,15 @@ pub struct Slot {
 pub enum Holder {
     WorkingSet(u64),
     CacheEntry(Hash256),
-    Snapshot(u64),
-    /// The weight cache's slots of weight shape `shape` (see
-    /// [`super::weights`]): `pinned`, its staging floor (and, not
-    /// streaming, every atom), held whatever the pressure; else the
-    /// resident atoms above the floor, which go first when the pool is
-    /// short.
-    Weights {
-        shape: ShapeId,
-        pinned: bool,
-    },
 }
 
 impl Holder {
-    /// Working sets, snapshots and the weights' staging floor keep their
-    /// slots live; a cache entry's slots, and resident weights above the
-    /// floor, are wanted but may go.
+    /// A working set keeps its slots live; a cache entry's are wanted but
+    /// may go.
     pub fn is_live(&self) -> bool {
         match self {
             Holder::CacheEntry(_) => false,
-            Holder::Weights { pinned, .. } => *pinned,
-            Holder::WorkingSet(_) | Holder::Snapshot(_) => true,
+            Holder::WorkingSet(_) => true,
         }
     }
 }
@@ -155,7 +139,7 @@ impl Holder {
 pub struct Demand {
     /// Slots a working set or a snapshot holds.
     pub live: u64,
-    /// Live, plus slots only cache entries hold, plus what waiters lack.
+    /// Live, plus slots only cache entries hold.
     pub wanted: u64,
 }
 
@@ -164,7 +148,6 @@ pub struct Demand {
 pub struct ShapeDemand {
     pub live: u64,
     pub cached: u64,
-    pub waiting: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -284,8 +267,6 @@ impl Bits {
 struct SlotRefs {
     live: u32,
     cache: u32,
-    /// The last fire that touched the slot.
-    touched: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -293,7 +274,7 @@ struct ChunkMeta {
     shape: ShapeId,
     /// The chunk's frame in its shape's slot arena.
     frame: u32,
-    /// Slots held or waiting on an epoch.
+    /// Slots held.
     used: u32,
     /// What the chunk holds while open ([`SINGLE`], a run length, or
     /// [`WHOLE`]): set as it opens, fixed until it is free again.
@@ -347,7 +328,6 @@ struct ShapeState {
     live: u64,
     /// Slots only cache entries hold.
     cached: u64,
-    waiting: u64,
 }
 
 impl ShapeState {
@@ -364,7 +344,6 @@ impl ShapeState {
             partial_free: 0,
             live: 0,
             cached: 0,
-            waiting: 0,
         }
     }
 
@@ -453,10 +432,7 @@ pub struct SlotPool {
     open: Bits,
     /// Chunks opened for a shape.
     held: u32,
-    pending: BTreeMap<u64, Vec<Slot>>,
-    retired: u64,
     holders: HashMap<Holder, u64>,
-    waiters: HashMap<u64, (ShapeId, u64)>,
     /// Told each time a chunk comes free for state ([`Self::room_watch`]).
     given: std::sync::Arc<RoomGiven>,
     /// Slots taken and given back since the pool was made: moved, the
@@ -565,10 +541,7 @@ impl SlotPool {
             chunks: vec![FREE_CHUNK; total as usize],
             open,
             held: 0,
-            pending: BTreeMap::new(),
-            retired: 0,
             holders: HashMap::new(),
-            waiters: HashMap::new(),
             given: std::sync::Arc::default(),
             changes: 0,
             budget: None,

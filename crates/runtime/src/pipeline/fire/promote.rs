@@ -357,13 +357,14 @@ where
 
 /// Maps in the sealed pages holding a keyed pass's first rows, short of its
 /// last row's page, which is read out so always computed; or, where a media
-/// run ends past them, the rows up to that end. Mapping freezes nothing: what the set has folded is what its passes state. A recurrent
-/// state is folded through the checkpoint it resumes from, so it resumes no
-/// further than the `folds` rows the pass folds.
-/// Async variant of [`supply`] used on the live fire path: when adopting an RS
-/// checkpoint whose droppable unpin was already flushed to a VM shard, runs
-/// `scheduler::pin_vm` synchronously BEFORE mapping KV pages, rolling back cleanly
-/// to a full prefill if the shard evicted the record before the pin landed.
+/// run ends past them, the rows up to that end. Mapping freezes nothing:
+/// what the set has folded is what its passes state. A recurrent state is
+/// folded through the checkpoint it resumes from, so it resumes no further
+/// than the `folds` rows the pass folds. Async variant of [`supply`] used on
+/// the live fire path: when adopting an RS checkpoint whose droppable unpin
+/// was already flushed to a VM shard, runs `scheduler::pin_vm` synchronously
+/// BEFORE mapping KV pages, rolling back cleanly to a full prefill if the
+/// shard evicted the record before the pin landed.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn supply_async(
     engine: usize,

@@ -669,7 +669,7 @@ pub enum BindRoomWait {
 impl ResidencyPlanner {
     /// Waits, queued in the planner beside admissions and restores, until
     /// the device pool holds `pieces` free runs of `run` adjacent chunks
-    /// for a bind of `pid`'s short of room for its guest state
+    /// for a bind of `pid`'s, short of room for its guest state
     /// (`store::bind::BindShort`). The planner funds it: idle cache dropped
     /// first, then, the fleet stalled, a resident parked by its victim
     /// choice; the bind is sent again once served. `Err` where `pid` is

@@ -76,7 +76,6 @@ impl RuntimeShutdown {
                 stuck_settles = stuck.0,
                 forced_passes = stuck.1,
                 oldest_wait_ms = stuck.2,
-                refusal_repeats = planner.refusal_repeats(),
                 "planner census at shutdown"
             );
         }

@@ -178,29 +178,6 @@ pub fn register_model_with_chunks(kv_page_size: u32, engines: &[EngineStores]) -
     REGISTRY.push(RwLock::new(stores))
 }
 
-// A test's own kv seed for the shared stores it registers on its thread
-// ([`set_test_kv_seed`]): a seeded simulation's page keys, and every order
-// read from them, the same on each run.
-#[cfg(test)]
-thread_local! {
-    static TEST_KV_SEED: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
-}
-
-/// Seeds the kv stores this thread registers next with `seed` (`None`:
-/// random again).
-#[cfg(test)]
-pub fn set_test_kv_seed(seed: Option<[u8; 32]>) {
-    TEST_KV_SEED.with(|cell| cell.set(seed));
-}
-
-fn kv_seed() -> [u8; 32] {
-    #[cfg(test)]
-    if let Some(seed) = TEST_KV_SEED.with(std::cell::Cell::get) {
-        return seed;
-    }
-    rand::random::<[u8; 32]>()
-}
-
 /// The indices [`reset`] emptied.
 static FREED: Mutex<std::collections::BTreeSet<usize>> =
     Mutex::new(std::collections::BTreeSet::new());
@@ -228,10 +205,7 @@ pub fn shared_stores(shared: &Shared, kv_page_size: u32, max_context: usize) -> 
         || ShapePool::new(ShapeKind::List, 0, 0, 0),
         |list| ShapePool::shared(shared, list),
     );
-    let mut kv = KvStore::with_pool(pages, kv_seed());
-    if let Some(list) = list {
-        kv.set_shape(list.id);
-    }
+    let mut kv = KvStore::with_pool(pages, rand::random::<[u8; 32]>());
     if let Some(identity) = crate::model::identity() {
         kv.set_domain(identity.domain());
     }

@@ -55,7 +55,6 @@ impl SlotPool {
                 *refs = SlotRefs {
                     live: u32::from(live),
                     cache: u32::from(!live),
-                    touched: 0,
                 };
                 let now = *refs;
                 state.reclassify(was, now);

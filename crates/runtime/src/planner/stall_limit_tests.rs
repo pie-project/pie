@@ -22,7 +22,7 @@ fn advance(seconds: u64) {
 async fn read(lane: &mut TestLane, ask: &mut Ask<'_>) -> Option<Result<Acquired, PlannerError>> {
     let limit = std::time::Duration::from_millis(350);
     assert!(tokio::time::timeout(limit, ask.as_mut()).await.is_err());
-    lane.take(&mut |_| Ok(()));
+    lane.take();
     tokio::time::timeout(limit, ask.as_mut()).await.ok()
 }
 

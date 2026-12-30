@@ -347,7 +347,6 @@ impl BatchScheduler {
                 in_flight_launches,
                 page_size,
                 limits,
-                stats,
                 wave_slot,
                 &waves,
             );
@@ -413,7 +412,6 @@ impl BatchScheduler {
         in_flight_launches: &mut VecDeque<PendingLaunchBatch>,
         page_size: u32,
         limits: SchedulerLimits,
-        stats: &Arc<SchedulerStats>,
         wave_slot: ::engine::wire::WaveSlot,
         waves: &[Vec<u64>],
     ) -> (bool, bool) {

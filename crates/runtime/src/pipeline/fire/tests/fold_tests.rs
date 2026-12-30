@@ -701,6 +701,8 @@ pub(crate) async fn ending(dropped: bool) -> Anyhow<Ending> {
     use crate::inferlet::process::residency::ResidentPipeline;
     let model = crate::store::registry::register_model(4, &[8], &[1]);
     let stores = crate::store::registry::get(model, 0);
+    let tracker = Arc::new(crate::store::vm::VmTracker::new(8));
+    stores.kv.lock().attach_vm_tracker(tracker);
     let id = {
         let mut kv = stores.kv.lock();
         let id = kv.create_working_set();

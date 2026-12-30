@@ -92,7 +92,8 @@ fn buffered_pool(records: u32) -> usize {
     )
 }
 
-/// A model of one shared pool of eight chunks, one of them reserved, whose `shapes` are each a kind, its slots a chunk, and a role.
+/// A model of one shared pool of seven chunks, one of them reserved, whose
+/// `shapes` are each a kind, its slots a chunk, and a role.
 fn pool_of(
     record_bytes: u64,
     shapes: &[(engine::chunk::SlotKind, u32, engine::chunk::SlotRole)],
@@ -112,8 +113,8 @@ fn pool_of(
     };
     let facts = ChunkFacts {
         chunk_bytes: 1 << 20,
-        total_chunks: 8,
-        segment_chunks: 8,
+        total_chunks: 7,
+        segment_chunks: 7,
         segments: SegmentFacts {
             committed: 1,
             max: 1,

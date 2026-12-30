@@ -376,8 +376,9 @@ impl ChunkMap {
         )
     }
 
-    /// The disjoint free runs of `run` adjacent chunks it holds, no more than its headroom opens: the map's figure for
-    /// the room a refusal read at that run ([`super::ResidencyPlanner::dump_stall`]).
+    /// The disjoint free runs of `run` adjacent chunks it holds, no more
+    /// than its headroom opens: the map's figure for the room a refusal read
+    /// at that run ([`super::ResidencyPlanner::dump_stall`]).
     #[must_use]
     pub fn free_runs(&self, run: u32) -> u32 {
         let run = run.max(1);

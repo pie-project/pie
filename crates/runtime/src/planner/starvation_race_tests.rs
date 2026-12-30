@@ -9,7 +9,7 @@ use tokio::sync::Notify;
 
 use crate::store::rs::RsUnits;
 
-use super::proc::{PendingBind, Proc, Residency};
+use super::proc::{Proc, Residency};
 use super::reclaim::Reclaim;
 use super::wait::{EntryKey, WaitKind};
 
@@ -545,8 +545,6 @@ async fn an_eviction_waits_for_a_fold_the_device_counts() {
         (true, None),
         (true, Some("pipeline: forward failed: device lost")),
     ] {
-        // No host rows: an eviction that gets as far as asking the store
-        // finds the host short and ends there, with no engine to copy.
         let model = crate::store::registry::register_model(16, &[4], &[2]);
         let stores = crate::store::registry::get(model, 0);
         let ws = {
@@ -579,6 +577,9 @@ async fn an_eviction_waits_for_a_fold_the_device_counts() {
         let planner = Arc::new(ResidencyPlanner::new(Arc::new(pool)));
         planner.register(pid);
         planner.note_admitted(pid);
+        planner.with_inner(|inner| {
+            let _ = inner.begin_eviction(pid, Reclaim::default());
+        });
 
         let mut evicting = std::pin::pin!(super::exec::evict(planner.clone(), pid));
         let asked = evicting.as_mut().now_or_never().is_some();
@@ -746,33 +747,6 @@ impl BindRoomPool {
             .unwrap_or_default();
         self.free.lock().extend(back);
         planner.pages_freed();
-    }
-
-    /// The kv chunks of residents no longer on the device go back free,
-    /// each a room given back: their moves landed.
-    fn land_moves(&self, planner: &ResidencyPlanner) -> u32 {
-        let gone: Vec<u32> = self
-            .kv
-            .lock()
-            .iter()
-            .filter(|&&(_, pid)| {
-                // Here a move finds no working set to copy (none is
-                // registered): one tried (blocked as found nothing) lands
-                // as one that copied would.
-                planner.with_inner(|inner| {
-                    inner.prepare_blocked.contains(&pid)
-                        || inner
-                            .procs
-                            .get(&pid)
-                            .is_none_or(|proc| proc.state != Residency::Resident)
-                })
-            })
-            .map(|&(chunk, _)| chunk)
-            .collect();
-        self.kv.lock().retain(|(chunk, _)| !gone.contains(chunk));
-        self.free.lock().extend(&gone);
-        self.gives.fetch_add(gone.len() as u64, Ordering::Relaxed);
-        gone.len() as u32
     }
 
     /// Whether `pieces` disjoint runs of `run` adjacent free ids stand.
@@ -1145,7 +1119,7 @@ async fn a_bind_that_can_never_fit_fails_led_by_its_code() {
             lacks: 7,
         })
     };
-    let failed = crate::store::bind::bind_when_resident::<(), String, _, _, _, _, _>(
+    let failed = crate::store::bind::bind_when_resident::<(), String, _, _, _, _>(
         pid,
         || async { Err(short()) },
         || async { Ok(()) },
@@ -1180,7 +1154,7 @@ async fn a_bind_that_can_never_fit_fails_led_by_its_code() {
     // A step past what the device gives one is no wait either: the engine's
     // refusal of the served bind, whatever it is said under, at the first try.
     let tries = std::cell::Cell::new(0);
-    let never = crate::store::bind::bind_when_resident::<(), String, _, _, _, _, _>(
+    let never = crate::store::bind::bind_when_resident::<(), String, _, _, _, _>(
         pid,
         || {
             tries.set(tries.get() + 1);

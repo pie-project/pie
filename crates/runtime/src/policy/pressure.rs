@@ -304,12 +304,11 @@ pub fn stores(tier: Tier) -> Option<Bytes> {
         let slot = |slots: u32| u64::from(slots).saturating_mul(scale.state_slot_bytes);
         let bytes = match tier {
             Tier::Device => {
-                let (capacity, out, wanted, kept) =
+                let (capacity, out, kept) =
                     store_registry::with_kv_lock(&stores.kv, "policy-pressure", |kv| {
                         (
                             kv.capacity_pages(),
                             kv.pages_out(),
-                            kv.pages_wanted(),
                             kv.reclaimable_cache_pages(),
                         )
                     });
@@ -324,7 +323,7 @@ pub fn stores(tier: Tier) -> Option<Bytes> {
                     state,
                     live: page(u64::from(out.saturating_sub(kept)))
                         .saturating_add(slot(in_use.min(held))),
-                    wanted: page(u64::from(wanted.max(out))).saturating_add(slot(asked.max(held))),
+                    wanted: page(u64::from(out)).saturating_add(slot(asked.max(held))),
                     act: 0,
                 }
             }

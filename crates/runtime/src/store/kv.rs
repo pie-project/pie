@@ -57,8 +57,6 @@ pub enum KvStoreError {
     CommitMismatch,
     #[error("allocation grant size mismatch: required {required}, granted {granted}")]
     GrantMismatch { required: usize, granted: usize },
-    #[error("host and disk KV swap exhausted: requested {requested}, available {available}")]
-    HostSwapFull { requested: usize, available: usize },
     #[error("another residency move holds pages of these working sets")]
     MoveInFlight,
 }
@@ -90,82 +88,12 @@ pub struct KvResidencyTxn {
     working_sets: HashSet<WorkingSetId>,
     pages: Vec<SwapPage>,
     pinned: Vec<NodeId>,
-    /// The list shape the pages are slots of, where they are a shared
-    /// pool's (CONTRACT-BC 22): the copy is the engine's `copy_slots`.
-    shape: Option<::engine::chunk::ShapeId>,
 }
 
 impl KvResidencyTxn {
-    /// The list shape the pages are slots of, on a shared pool.
-    pub fn shape(&self) -> Option<::engine::chunk::ShapeId> {
-        self.shape
-    }
-
     /// How many pages move.
     pub fn moved(&self) -> usize {
         self.pages.len()
-    }
-}
-
-/// What a list compaction empties ([`KvStore::plan_list_compaction`]):
-/// list chunks of the device whose every slot holds a page that may move,
-/// the fewest pages first, and the processes whose sets read those pages:
-/// those running, each fenced while its pages move (no fire of theirs
-/// reads them then), and those parked (their sets suspended), whose
-/// restore waits for it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ListCompaction {
-    /// The list chunks it empties, logical.
-    pub chunks: Vec<u32>,
-    /// The pages it moves.
-    pub pages: usize,
-    /// The running processes whose sets read them.
-    pub readers: Vec<ProcessId>,
-    /// The parked processes whose suspended sets read them.
-    pub parked: Vec<ProcessId>,
-}
-
-/// Who a list compaction's page may move for: a running set's process
-/// (`suspended` false) fenced for it, a suspended set's process held from
-/// its restore ([`KvStore::plan_list_compaction`]).
-pub type MayMove<'a> = &'a dyn Fn(ProcessId, bool) -> bool;
-
-/// A list chunk's pages and the processes reading them, running and
-/// parked; `None` for a chunk one of whose pages stays.
-type ChunkPages = Option<(
-    Vec<(TriePageLocation, PhysicalKvPageId)>,
-    BTreeSet<ProcessId>,
-    BTreeSet<ProcessId>,
-)>;
-
-/// A list compaction under way ([`KvStore::prepare_relocate`]): each page,
-/// its device slot and the slot it moves to, both of the device's list
-/// shape. The pages are pinned as a move's until it commits or aborts.
-#[derive(Debug)]
-pub struct KvRelocateTxn {
-    pages: Vec<(TriePageLocation, PhysicalKvPageId, PhysicalKvPageId)>,
-    shape: Option<::engine::chunk::ShapeId>,
-    /// The chunks it empties, logical.
-    chunks: Vec<u32>,
-}
-
-impl KvRelocateTxn {
-    /// The list shape the pages are slots of.
-    pub fn shape(&self) -> Option<::engine::chunk::ShapeId> {
-        self.shape
-    }
-
-    /// The device slots copied, and the device slots they go to.
-    pub fn copy_plan(&self) -> (Vec<u32>, Vec<u32>) {
-        self.pages
-            .iter()
-            .map(|(_, from, to)| (from.0, to.0))
-            .unzip()
-    }
-
-    /// The chunks it empties, logical.
-    pub fn chunks(&self) -> &[u32] {
-        &self.chunks
     }
 }
 
@@ -179,11 +107,6 @@ pub struct KvStore {
     table: KvPageTable,
     /// The list shape's slots, one a page.
     pool: ShapePool<PhysicalKvPageId>,
-    /// Pages a waiter found short, past what is committed.
-    short_pages: u32,
-    /// The list shape the pages are slots of, where they are a shared
-    /// pool's: tier moves name it.
-    shape: Option<::engine::chunk::ShapeId>,
     /// `None` while some are off the device.
     flat: HashMap<WorkingSetId, Option<Vec<PhysicalKvPageId>>>,
     /// How many pages are idle cache set aside ([`KvPageBacking::Aside`]).
@@ -395,8 +318,6 @@ impl KvStore {
         Self {
             table: KvPageTable::new(),
             pool,
-            short_pages: 0,
-            shape: None,
             flat: HashMap::new(),
             aside: 0,
             domain: hash::cache_domain(&seed),
@@ -436,11 +357,6 @@ impl KvStore {
             cache_node_keys: HashMap::new(),
             cache_key_nodes: HashMap::new(),
         }
-    }
-
-    /// The pages are slot refs of the shared pool's list shape `shape`.
-    pub fn set_shape(&mut self, shape: ::engine::chunk::ShapeId) {
-        self.shape = Some(shape);
     }
 
     /// Calls `signal` each time a reader outside the fleet ends.
@@ -926,19 +842,6 @@ impl KvStore {
     #[must_use]
     pub fn credit_ref(&self, id: PhysicalKvPageId) -> Option<u32> {
         self.pool.credit_ref(id)
-    }
-
-    /// Every page the trie keeps resident on the device, by its device slot
-    /// (for tests: each must lie in a slot the pool counts held).
-    #[cfg(test)]
-    pub(crate) fn device_page_slots(&self) -> Vec<crate::store::slots::Slot> {
-        let Some((shared, shape)) = self.pool.shared_shape() else {
-            return Vec::new();
-        };
-        let shared = shared.lock().unwrap();
-        (self.table.device_page_ids().into_iter())
-            .filter_map(|id| self.pool.credit_ref(id).map(|c| shared.slot(shape, c)))
-            .collect()
     }
 
     pub fn cached_working_sets(&self) -> Vec<CachedWorkingSet> {
@@ -1506,15 +1409,6 @@ impl KvStore {
             self.cache.insert(self.kept, KeptEntry { path, ..entry });
             self.note_change(path.terminal, true);
         }
-    }
-
-    /// The entries `ids` (each in the cache), in groups: the lowest retention
-    /// key first, least recently used among equals.
-    fn order_of(&self, keys: &impl Keys, ids: impl Iterator<Item = u64>) -> Vec<OrderGroup> {
-        self.placed(keys, ids)
-            .into_iter()
-            .map(|(_, group)| group)
-            .collect()
     }
 
     /// [`Self::order_of`], each group with its [`Place`].
@@ -3235,7 +3129,6 @@ impl KvStore {
             working_sets,
             pages,
             pinned,
-            shape: self.shape,
         };
         Ok((txn, ops))
     }
@@ -3307,21 +3200,10 @@ impl KvStore {
         self.pool.available()
     }
 
-    pub fn note_short(&mut self, pages: u32) {
-        self.short_pages = self.short_pages.max(pages);
-        self.pool.wait(u64::from(self.short_pages));
-    }
-
     /// Pages handed out: what is said of the pool to anyone deciding on its
     /// fullness comes from here.
     pub fn pages_out(&self) -> u32 {
         self.pool.out()
-    }
-
-    /// Pages out below the limit, and pages a waiter is short of on top. The
-    /// tail is on its way out and asks for nothing.
-    pub fn pages_wanted(&self) -> u32 {
-        self.pool.out().saturating_add(self.short_pages)
     }
 
     pub fn capacity_pages(&self) -> u32 {
@@ -3331,10 +3213,5 @@ impl KvStore {
     /// The device pages' slot pool: what is held and wanted of it.
     pub fn page_pool(&self) -> &ShapePool<PhysicalKvPageId> {
         &self.pool
-    }
-
-    #[cfg(test)]
-    pub(crate) fn table(&mut self) -> &mut KvPageTable {
-        &mut self.table
     }
 }

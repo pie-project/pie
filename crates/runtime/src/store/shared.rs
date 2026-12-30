@@ -441,18 +441,6 @@ impl SharedPool {
         &self.fixed
     }
 
-    pub(super) fn wait_records(&mut self, records: u64) {
-        for shape in &self.fixed {
-            let waiter = u64::MAX - 1 - u64::from(shape.pool);
-            if records == 0 {
-                self.pool.unwait(waiter);
-            } else {
-                self.pool
-                    .wait(waiter, shape.pool, records * u64::from(shape.pieces));
-            }
-        }
-    }
-
     /// Whether the pool lays recurrent-state records: the model holds state.
     #[must_use]
     pub fn holds_records(&self) -> bool {
@@ -628,22 +616,6 @@ impl SharedPool {
         self.pool.state_chunks()
     }
 
-    /// Chunks one working set takes at `context` tokens: its list slots, its
-    /// record, and an rs list slot for the rows a fire leaves unfolded.
-    fn working_set_chunks(&self, context: u32) -> u32 {
-        let per_chunk = |slots: u64, spc: u32| slots.div_ceil(u64::from(spc.max(1)));
-        let list = self.list.map_or(0, |list| {
-            per_chunk(
-                u64::from(context.div_ceil(list.tokens.max(1))),
-                list.slots_per_chunk,
-            )
-        });
-        // The rs list's or the window buffer's slot of rows a fire leaves
-        // unfolded; a windowed layer's ring rides in the record.
-        let rs = u64::from(self.rs_list.is_some()) + u64::from(self.window_buffer.is_some());
-        u32::try_from(list + rs + self.record_chunks(1)).unwrap_or(u32::MAX)
-    }
-
     // ---- slot refs of the list shapes ----
 
     /// The slot slot ref `slot_ref` of pool shape `shape` names.
@@ -677,7 +649,7 @@ impl SharedPool {
     /// The store lets `refs` of `shape` go; no fire reads them any more.
     pub fn give_refs(&mut self, shape: ShapeId, refs: &[u32]) {
         let slots: Vec<Slot> = refs.iter().map(|&r| self.slot(shape, r)).collect();
-        self.pool.release(STORE, &slots, 0);
+        self.pool.release(STORE, &slots);
     }
 
     // ---- records ----
@@ -805,7 +777,7 @@ impl SharedPool {
                 .and_then(Option::take)
                 .unwrap_or_else(|| panic!("record {id} is not out"));
             for slots in &record {
-                self.pool.release(STORE, slots, 0);
+                self.pool.release(STORE, slots);
             }
             self.free_records.insert(id);
         }
@@ -850,7 +822,7 @@ impl SharedPool {
                 }
             }
             left.extend(fresh);
-            self.pool.release(STORE, &left, 0);
+            self.pool.release(STORE, &left);
         }
     }
 

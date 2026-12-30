@@ -119,14 +119,13 @@ pub async fn run(
     let hb_task = spawn_heartbeat(
         control.clone(),
         id,
-        advertised.clone(),
+        advertised,
         Arc::clone(&force_full),
         Arc::clone(&report_now),
     );
     let state_task = spawn_state_reporter(
         control.clone(),
         id,
-        advertised,
         pool.clone(),
         force_full,
         Arc::clone(&report_now),
@@ -209,7 +208,6 @@ fn spawn_heartbeat(
 fn spawn_state_reporter(
     control: ControllerLink,
     id: PoolId,
-    advertised: String,
     pool: crate::Pool,
     force_full: Arc<AtomicBool>,
     report_now: Arc<Notify>,

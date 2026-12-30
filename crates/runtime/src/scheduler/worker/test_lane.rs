@@ -19,16 +19,6 @@ pub(crate) struct TestLane {
     pub(crate) pins_refused: std::collections::VecDeque<::engine::Error>,
 }
 
-/// One page clone handed to the lane, unlanded.
-pub(crate) struct LaneCopy(ControlCompletion);
-
-impl LaneCopy {
-    /// The clone lands: its completion resolves.
-    pub(crate) fn land(self) {
-        self.0.resolve(&Ok(()));
-    }
-}
-
 impl TestLane {
     pub(crate) fn install(engine: usize) -> Self {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SchedulerItem>();
@@ -58,14 +48,12 @@ impl TestLane {
         }
     }
 
-    /// The copies submitted since the last take, in order; every pool
-    /// request is answered, every other item dropped.
-    pub(crate) fn take(&mut self) -> Vec<LaneCopy> {
-        let mut copies = Vec::new();
+    /// Answers every pool and snapshot request made since the last take; any
+    /// other item is dropped.
+    pub(crate) fn take(&mut self) {
         self.give_backs.clear();
         while let Ok(item) = self.rx.try_recv() {
             match item {
-                SchedulerItem::CopyTracked { completion, .. } => copies.push(LaneCopy(completion)),
                 SchedulerItem::Pool {
                     op: PoolOp::ReadMemory(answer),
                     response,
@@ -100,7 +88,6 @@ impl TestLane {
                 _ => {}
             }
         }
-        copies
     }
 }
 

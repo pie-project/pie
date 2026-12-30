@@ -497,10 +497,11 @@ impl ResidencyPlanner {
 
     /// The drain task's beat while anyone waits, once a
     /// [`crate::policy::pressure::AGAIN`] for the whole planner, never one
-    /// per waiter: a shortfall that stands is said again, fires stood unsettled past their window are noted (a fleet that
-    /// stalls so is planned for), a waiter whose need the pool shrank under
-    /// is woken to be refused, and a stall that goes on is said again. It
-    /// plans nothing on the clock: events plan.
+    /// per waiter: a shortfall that stands is said again, fires stood
+    /// unsettled past their window are noted (a fleet that stalls so is
+    /// planned for), a waiter whose need the pool shrank under is woken to
+    /// be refused, and a stall that goes on is said again. It plans nothing
+    /// on the clock: events plan.
     pub(super) fn tick(self: &Arc<Self>) {
         // The backstop, never the main path: room that came free since the
         // last pass began and now meets what the head lacks (a free that
@@ -711,10 +712,11 @@ impl ResidencyPlanner {
         } else {
             u64::MAX
         };
-        // Short of state slots (records, rs list or window slots): slots of those shapes given back fill no chunk and move
-        // no kv slot, so no count the signal carries measures them; any
-        // room given back wakes it. Left to the free chunks' count, a
-        // restore short of its state would wait for a fire landing's poke.
+        // Short of state slots (records, rs list or window slots): slots of
+        // those shapes given back fill no chunk and move no kv slot, so no
+        // count the signal carries measures them; any room given back wakes
+        // it. Left to the free chunks' count, a restore short of its state
+        // would wait for a fire landing's poke.
         if rs_short {
             want_chunks = 0;
         }
@@ -893,10 +895,10 @@ impl ResidencyPlanner {
 
     /// The runs of whole chunks the head `key`'s step takes when it runs,
     /// `(run, pieces)`: a bind waiting for room, its runs; the restore of a
-    /// process evicted under such a wait, that bind's runs. One reading for the stall
-    /// record, the census, the chunk map's ask and the step: read apart,
-    /// the map asked less than the step took and moved no one. `None` for
-    /// a head short of kv alone.
+    /// process evicted under such a wait, that bind's runs. One reading for
+    /// the stall record, the census, the chunk map's ask and the step: read
+    /// apart, the map asked less than the step took and moved no one. `None`
+    /// for a head short of kv alone.
     pub(super) fn head_room(&self, key: EntryKey) -> Option<RunNeed> {
         // Read once a step of a pass: outside a pass (the wants published
         // after it, a test, a report) it is read as it stands.

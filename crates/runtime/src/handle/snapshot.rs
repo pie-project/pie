@@ -1104,8 +1104,7 @@ mod tests {
         configure(
             std::env::temp_dir().join(format!("pie-snapshots-{}", Uuid::new_v4())),
             u64::MAX,
-        )
-        .unwrap();
+        );
         let (held, stores, rs) = folding();
         let mut saving = Box::pin(save(&held, "tenant", "kept"));
         assert!(
@@ -1135,8 +1134,7 @@ mod tests {
         configure(
             std::env::temp_dir().join(format!("pie-snapshots-{}", Uuid::new_v4())),
             u64::MAX,
-        )
-        .unwrap();
+        );
         let held = unplaced();
         let refused = save(&held, "tenant", "bound").await;
         let refused = refused.expect_err("a bound is not kept");

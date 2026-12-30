@@ -750,9 +750,10 @@ impl ResidencyPlanner {
         }
     }
 
-    /// Records where a plan pass stopped for the queue's head short of
-    /// the eviction plan (something in flight): every stall line then says where its head's plan stopped,
-    /// with the same fields an eviction plan's end carries.
+    /// Records where a plan pass stopped for the queue's head short of the
+    /// eviction plan (something in flight): every stall line then says where
+    /// its head's plan stopped, with the same fields an eviction plan's end
+    /// carries.
     pub(super) fn plan_stopped(&self, ended: &'static str) {
         let Some(head) = self.with_inner(|inner| inner.unmet_head().map(|(key, _)| key)) else {
             return;
@@ -1292,9 +1293,7 @@ impl ResidencyPlanner {
             let (_, head) = inner.unmet_head()?;
             Some(head.kv_need().saturating_sub(inner.accum.len() as u32))
         });
-        let salvaged = missing.is_some_and(|missing| missing > 0 && self.absorb_free(missing));
-        if salvaged {}
-        salvaged
+        missing.is_some_and(|missing| missing > 0 && self.absorb_free(missing))
     }
 
     pub(super) fn serve_from_hoard(self: &Arc<Self>) -> bool {

@@ -202,9 +202,7 @@ impl SlotPool {
     }
 
     /// A copy of the pool for [`Self::place`]: every field a take reads
-    /// and writes, none of the bookkeeping no take reads (the slots
-    /// waiting on a fire, the holders' counts, the waiters, the fences'
-    /// epochs), so a placement costs the chunk tables' copy alone.
+    /// and writes, not the holders' counts, so a placement costs the chunk tables' copy alone.
     pub(super) fn scratch(&self) -> SlotPool {
         SlotPool {
             chunk_bytes: self.chunk_bytes,
@@ -214,10 +212,7 @@ impl SlotPool {
             chunks: self.chunks.clone(),
             open: self.open.clone(),
             held: self.held,
-            pending: BTreeMap::new(),
-            retired: self.retired,
             holders: HashMap::new(),
-            waiters: HashMap::new(),
             given: std::sync::Arc::default(),
             changes: 0,
             budget: self.budget.clone(),
@@ -303,16 +298,6 @@ impl SlotPool {
         }
         if !slots.is_empty() {
             *self.holders.entry(holder).or_default() += slots.len() as u64;
-        }
-    }
-
-    /// Notes that a fire at `epoch` touches `slots`: once let go, they wait
-    /// for it.
-    pub fn touch(&mut self, slots: &[Slot], epoch: u64) {
-        for &slot in slots {
-            let (state, at) = self.locate(slot);
-            let refs = &mut state.refs[at];
-            refs.touched = refs.touched.max(epoch);
         }
     }
 }

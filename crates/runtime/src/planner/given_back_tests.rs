@@ -206,13 +206,13 @@ async fn a_set_let_go_under_a_restore_costs_its_process_nothing_else() {
     lone.ends().await;
     let gone = ::engine::Error::NotResident { kind: "kv", id: 0 };
     lane.pins_refused.push_back(gone);
-    lane.take(&mut |_| Ok(()));
+    lane.take();
     beats().await;
 
     assert!(lane.pins_refused.is_empty(), "the shard was asked");
     // Asked anew, its pins land.
     for _ in 0..PASSES {
-        lane.take(&mut |_| Ok(()));
+        lane.take();
         beats().await;
     }
     planner.with_inner(|inner| assert!(!inner.failed.contains_key(&pid), "it is not failed"));

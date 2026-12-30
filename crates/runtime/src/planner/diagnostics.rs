@@ -5,8 +5,6 @@ use super::proc::Residency;
 use super::wait::WaitKind;
 use super::{ProcessId, ResidencyPlanner};
 
-const RUNNER_DUMP_CAP: usize = 24;
-
 impl ResidencyPlanner {
     pub fn debug_queue(&self) -> String {
         self.with_inner(|inner| {

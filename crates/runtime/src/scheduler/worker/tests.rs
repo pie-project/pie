@@ -4,7 +4,12 @@ use ::engine::Engine;
 mod give_back;
 mod refused_lane;
 
-struct PanickingEngine;
+/// Refuses or panics at all it is asked but the close of the channel `closes`
+/// names, which it notes there.
+#[derive(Default)]
+pub(in crate::scheduler) struct PanickingEngine {
+    pub(in crate::scheduler) closes: Option<(::engine::ChannelId, Arc<AtomicBool>)>,
+}
 
 impl ::engine::Engine for PanickingEngine {
     fn committed_covers(&self) -> &'static [&'static str] {
@@ -33,6 +38,14 @@ impl ::engine::Engine for PanickingEngine {
 
     fn settle_frame(&mut self, _ticket: &mut ::engine::FrameTicket) -> ::engine::Result<()> {
         Ok(())
+    }
+
+    fn channels(&mut self) -> Option<&mut dyn ::engine::Channels> {
+        Some(self)
+    }
+
+    fn channels_ref(&self) -> Option<&dyn ::engine::Channels> {
+        Some(self)
     }
 
     fn programs(&mut self) -> Option<&mut dyn ::engine::Programs> {
@@ -97,6 +110,39 @@ impl ::engine::Programs for PanickingEngine {
             self.kind(),
             "register_adapter",
         ))
+    }
+}
+
+impl ::engine::Channels for PanickingEngine {
+    fn open(
+        &mut self,
+        _: &::engine::ChannelRegistration,
+    ) -> ::engine::Result<::engine::RegisteredChannel> {
+        Err(::engine::Error::unsupported(
+            self.kind(),
+            "register_channel",
+        ))
+    }
+
+    fn close(&mut self, id: ::engine::ChannelId) -> ::engine::Result<()> {
+        match &self.closes {
+            Some((of, closed)) if *of == id => {
+                closed.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            _ => Err(::engine::Error::Closed {
+                what: "channel",
+                id: id.0,
+            }),
+        }
+    }
+
+    fn publish(&mut self, _: ::engine::InstanceId, _: u32, _: &[u8]) -> ::engine::Result<bool> {
+        Ok(false)
+    }
+
+    fn take(&mut self, _: ::engine::InstanceId, _: u32) -> ::engine::Result<Option<Vec<u8>>> {
+        Ok(None)
     }
 }
 
@@ -715,7 +761,6 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
     let batch = |fire| HeldForPlacement {
         requests: vec![request(fire, one)],
         solo: false,
-        funding: false,
         later: Vec::new(),
         room_after: None,
         held_at: None,
@@ -754,7 +799,9 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
 fn a_panicking_engine_fails_its_launch_instead_of_leaving_it_in_flight() {
     let mut lane = Lane::spawn(
         0,
-        Some(crate::engine::backend::wrap_test_engine(PanickingEngine)),
+        Some(crate::engine::backend::wrap_test_engine(
+            PanickingEngine::default(),
+        )),
         Arc::new(SchedulerStats::default()),
     );
 
@@ -889,7 +936,6 @@ fn held_batch(
     HeldForPlacement {
         requests: requests.into_iter().collect(),
         solo: false,
-        funding: false,
         later,
         // Short of room, it waits: no landing comes past this count.
         room_after: waits.then_some(u64::MAX),
@@ -1509,7 +1555,9 @@ fn a_fire_refused_twice_for_where_state_lies_fails_by_name() {
         engine,
     );
     assert!(held.is_empty(), "nothing waits for a move no one makes");
-    let error = told[0].check().expect("it ends").expect_err("it fails");
+    let error = futures::FutureExt::now_or_never(told[0].clone())
+        .expect("it ends")
+        .expect_err("it fails");
     assert!(error.to_string().contains(why), "{error}");
     assert!(!told[1].is_settled(), "the other goes on");
 }

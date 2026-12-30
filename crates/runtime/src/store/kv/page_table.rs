@@ -1775,22 +1775,6 @@ impl KvPageTable {
         chain
     }
 
-    /// Every page resident on the device.
-    #[cfg(test)]
-    pub(crate) fn device_page_ids(&self) -> Vec<PhysicalKvPageId> {
-        (self.nodes.iter())
-            .filter_map(|(_, node)| match &node.pages {
-                Pages::Owned { backings, .. } => Some(backings),
-                Pages::ParentSelection { .. } => None,
-            })
-            .flatten()
-            .filter_map(|backing| match backing {
-                KvPageBacking::Resident(id) => Some(*id),
-                KvPageBacking::Aside(_) => None,
-            })
-            .collect()
-    }
-
     /// The page ids along `terminal`'s ancestor path: those on the device, and
     /// those a shard keeps set aside ([`KvPageBacking::Aside`]).
     pub fn path_kept_page_ids(&self, terminal: NodeId) -> Vec<u32> {
@@ -2276,20 +2260,6 @@ impl KvPageTable {
             });
         }
         held
-    }
-
-    pub fn swapped_pages(
-        &self,
-        working_sets: &HashSet<WorkingSetId>,
-    ) -> Result<Vec<(TriePageLocation, KvPageBacking)>, KvTableError> {
-        Ok(self
-            .locations(working_sets)?
-            .into_iter()
-            .filter_map(|location| match self.backing_at(&location).ok()? {
-                KvPageBacking::Resident(_) => None,
-                swapped => Some((location, swapped)),
-            })
-            .collect())
     }
 
     /// How many of the pages `working_sets` map are where `counts` says.

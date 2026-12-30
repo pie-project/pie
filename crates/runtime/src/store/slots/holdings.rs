@@ -1,5 +1,5 @@
 //! What the pool holds, read: a slot's ref and chunk, free and partial room
-//! by shape, what fits, the demand, and the waiters short of room.
+//! by shape, what fits, and the demand.
 
 use super::*;
 
@@ -70,7 +70,7 @@ impl SlotPool {
     }
 
     /// Whether `slot` of `shape` is handed out: its chunk open for the shape
-    /// and the slot not free in it (held, or waiting on a fire's epoch).
+    /// and the slot not free in it (held).
     pub fn is_held(&self, shape: ShapeId, slot: Slot) -> bool {
         let Some(meta) = self.chunks.get(slot.chunk as usize) else {
             return false;
@@ -163,7 +163,6 @@ impl SlotPool {
             .map_or_else(ShapeDemand::default, |state| ShapeDemand {
                 live: state.live,
                 cached: state.cached,
-                waiting: state.waiting,
             })
     }
 
@@ -173,36 +172,9 @@ impl SlotPool {
             let bytes = state.shape.slot_bytes;
             Demand {
                 live: demand.live + state.live * bytes,
-                wanted: demand.wanted + (state.live + state.cached + state.waiting) * bytes,
+                wanted: demand.wanted + (state.live + state.cached) * bytes,
             }
         })
-    }
-
-    /// Records that `waiter` is parked short `slots` of `shape`, replacing
-    /// what it was short before.
-    pub fn wait(&mut self, waiter: u64, shape: ShapeId, slots: u64) {
-        self.unwait(waiter);
-        if let Some(state) = self.shapes.get_mut(shape as usize) {
-            state.waiting += slots;
-            self.waiters.insert(waiter, (shape, slots));
-        }
-    }
-
-    /// Whether no holder holds a slot of the pool: no working set, cache
-    /// entry, snapshot, store table or weight lies in any chunk.
-    pub fn holds_nothing(&self) -> bool {
-        self.holders.is_empty()
-    }
-
-    /// Whether any waiter is parked short of a slot.
-    pub fn waiting(&self) -> bool {
-        self.shapes.iter().any(|state| state.waiting > 0)
-    }
-
-    pub fn unwait(&mut self, waiter: u64) {
-        if let Some((shape, slots)) = self.waiters.remove(&waiter) {
-            self.shapes[shape as usize].waiting -= slots;
-        }
     }
 
     // ---- slots ----

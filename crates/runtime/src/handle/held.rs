@@ -302,6 +302,8 @@ pub(super) mod tests {
     pub(in crate::handle) fn folding() -> (Held, store_registry::Stores, RsWorkingSetId) {
         let model = store_registry::register_model(4, &[8], &[2]);
         let stores = store_registry::get(model, 0);
+        let tracker = std::sync::Arc::new(crate::store::vm::VmTracker::new(8));
+        stores.kv.lock().attach_vm_tracker(tracker);
         let kv = stores.kv.lock().create_working_set();
         let geom = RsGeometry {
             state_size: 8,

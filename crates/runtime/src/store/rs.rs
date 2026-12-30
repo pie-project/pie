@@ -295,7 +295,8 @@ pub struct RsStore {
     /// their own beside it or not: such state folds every row a fire writes.
     folds_as_run: bool,
     /// A hybrid's window buffer (an rs list beside it, CONTRACT-BC 19, 21):
-    /// its device slots numbered past the pages, and its slot's rows. Empty pools and `None` elsewhere.
+    /// its device slots numbered past the pages, and its slot's rows. Empty
+    /// pools and `None` elsewhere.
     wpages: ShapePool<RsSlotId>,
     w_tokens: Option<u32>,
 }
@@ -704,12 +705,6 @@ impl RsStore {
         }
     }
 
-    fn release_device(&mut self, ids: impl IntoIterator<Item = RsSlotId>) {
-        for id in ids {
-            self.device_pool(id).release_reserved(vec![id]);
-        }
-    }
-
     /// Records slots the fire published under `seq` reads beyond those it
     /// writes or copies, so none is recycled while it still reads them.
     pub fn note_reads(&mut self, seq: u64, ids: impl IntoIterator<Item = RsSlotId>) {
@@ -1072,9 +1067,10 @@ impl RsStore {
 
     /// Refused by name when a fire on its way still writes it (one laid
     /// before the take, which writes it in place: [`Self::checkpoint_ahead`]
-    /// takes it before that fire is laid). A checkpoint is the folded state. Refused by name while the frozen length is behind the
-    /// record ([`Self::device_fold_gate`]): a checkpoint is a fork. False
-    /// only for a state that holds nothing yet.
+    /// takes it before that fire is laid). A checkpoint is the folded state.
+    /// Refused by name while the frozen length is behind the record
+    /// ([`Self::device_fold_gate`]): a checkpoint is a fork. False only for
+    /// a state that holds nothing yet.
     pub fn checkpoint(
         &mut self,
         ws: RsWorkingSetId,

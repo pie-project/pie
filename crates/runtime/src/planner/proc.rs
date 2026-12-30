@@ -178,11 +178,6 @@ impl PendingBind {
     pub(super) fn runs(&self) -> super::pool::RunNeed {
         super::pool::RunNeed::of([(self.run, self.pieces), (1, self.singles)])
     }
-
-    /// The runs it asks as `(run, pieces)` entries, the longest first.
-    pub(super) fn entries(&self) -> Vec<(u32, u32)> {
-        self.runs().entries().to_vec()
-    }
 }
 
 impl Proc {

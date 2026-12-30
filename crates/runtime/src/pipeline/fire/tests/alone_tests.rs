@@ -187,7 +187,6 @@ fn stamped(
         id: ::engine::InstanceId(1),
         program: ::engine::ProgramId(1),
         geometry: Default::default(),
-        standing_guest_bytes: 0,
     };
     let mut pass = ForwardPass::default();
     pass.attach_bound(crate::pipeline::instance::BoundForwardPass {

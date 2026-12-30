@@ -647,6 +647,7 @@ impl VmTracker {
 
     /// Current active-pin debt (`pinned_pages.saturating_sub(target_capacity_pages)`).
     #[must_use]
+    #[cfg(test)]
     pub fn active_pin_debt(&self) -> u32 {
         let target = self.target_capacity_pages();
         if target == 0 {
@@ -659,6 +660,7 @@ impl VmTracker {
 
     /// Count of logical pages queued/flushed with `UnpinMode::Preserve`.
     #[must_use]
+    #[cfg(test)]
     pub fn unpin_preserve_count(&self) -> u64 {
         self.unpin_preserve_ops.load(Ordering::Relaxed)
     }
@@ -1427,6 +1429,7 @@ pub fn register_tracker(engine_idx: usize, tracker: Arc<VmTracker>) {
     trackers().write().unwrap().insert(engine_idx, tracker);
 }
 
+#[cfg(test)]
 pub fn unregister_tracker(engine_idx: usize) {
     trackers().write().unwrap().remove(&engine_idx);
 }

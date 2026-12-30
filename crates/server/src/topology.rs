@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use comm::{
     CommAuth, CommChannelConfig, CommGroupKind, CommTopology, CommTransportKind, LinkEndpoint,
     PeerEndpoint,

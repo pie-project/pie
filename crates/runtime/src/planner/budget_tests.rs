@@ -392,6 +392,58 @@ async fn a_lone_lane_short_under_a_fixed_budget_is_served_by_its_idle_checkpoint
     );
 }
 
+/// The room a lane lacks is idle cache a reader outside the fleet holds (a
+/// snapshot being saved, a helper's export): no reclaim takes it, no fire is in
+/// flight, and nobody fails for want of it while the reader reads. The reader's
+/// end frees no slot, it only leaves the cache idle: told of it alone, with no
+/// pass asked for, the planner takes the cache and serves the lane.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lane_waiting_on_cache_a_reader_holds_is_served_as_the_reader_ends() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker, None);
+    tracker.on_capacity(stated(2));
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+    let stores = get(model, 0);
+    let reader = crate::store::registry::with_kv_lock(&stores.kv, "test-reader", |kv| {
+        let ws = kv.create_shared_working_set();
+        kv_grown(kv, ws, u64::from(LIST));
+        let tokens: Vec<u32> = (0..LIST * PAGE_TOKENS).collect();
+        let slots = (kv.slot_hashes(ws, 0, &tokens, PAGE_TOKENS)).unwrap();
+        let slots = slots.unwrap();
+        let keys = kv.page_keys(ws, 0, &slots, PAGE_TOKENS).unwrap().unwrap();
+        kv.seal_rows(ws, 0, &slots, PAGE_TOKENS, &[]).unwrap();
+        kv.keep_checkpoint(ws, u64::from(LIST), None);
+        kv.release_working_set(ws, kv.current_epoch());
+        kv.retire_idle();
+        let run = kv.cached_run(&keys);
+        kv.pin_resident(&run).expect("cached on the device").0
+    });
+    let (pid, _residency) = kv_holder(&planner, model, u64::from(LIST));
+
+    let mut waits = ask(&planner, pid, pages(1));
+    let early = beat(&planner, &mut waits, PASSES).await;
+    assert!(early.is_none(), "{:?}", early.as_ref().map(said));
+
+    crate::store::registry::with_kv_lock(&stores.kv, "test-reader", |kv| {
+        kv.release_reader(reader);
+    });
+    let mut served = None;
+    for _ in 0..PASSES {
+        if served.is_none() {
+            served = waits.as_mut().now_or_never();
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        matches!(served, Some(Ok(Acquired::Granted(_) | Acquired::Requote))),
+        "{:?}; plan: {}",
+        served.as_ref().map(said),
+        head_end(&planner)
+    );
+}
+
 /// A small, seeded generator: the run is the same on every machine.
 struct Rng(u64);
 
@@ -1266,7 +1318,7 @@ async fn a_burst_granted_past_a_refused_segment_is_served() {
             }
             for _ in 0..8 {
                 tokio::task::yield_now().await;
-                test_lane.take(&mut |_| Ok(()));
+                test_lane.take();
             }
             for chunks in std::mem::take(&mut test_lane.asked) {
                 if beat >= free_after && backed < WHOLE {
@@ -1350,7 +1402,7 @@ async fn fires_held_for_memory_that_stays_away_give_way_until_the_rest_run() {
             );
             for _ in 0..8 {
                 tokio::task::yield_now().await;
-                test_lane.take(&mut |_| Ok(()));
+                test_lane.take();
                 for (pid, answer) in std::mem::take(&mut test_lane.give_backs) {
                     let of = lanes.iter_mut().find(|(of, ..)| *of == pid);
                     let went = of.map_or(0, |(.., fires)| {

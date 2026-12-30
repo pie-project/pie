@@ -666,12 +666,12 @@ mod slot_turn_tests {
             for _ in 0..turns {
                 assert!(came.is_none() && lane.ended.is_empty());
                 came = save.as_mut().now_or_never();
-                lane.take(&mut |_| Ok(()));
+                lane.take();
             }
             came = came.or_else(|| whole.and_then(|_| save.as_mut().now_or_never()));
             assert_eq!(came.map(|saved| saved.is_ok()), whole);
             drop(save);
-            lane.take(&mut |_| Ok(()));
+            lane.take();
             assert_eq!(std::mem::take(&mut lane.ended).len(), 1, "{whole:?}");
         }
     }

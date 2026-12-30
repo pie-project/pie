@@ -89,31 +89,6 @@ fn new_weights_find_no_page_the_old_ones_sealed() {
     assert!(store.cached_run(&old).is_empty());
 }
 
-/// Retention entries as `(owner, upto, key)`; a position no entry covers is 0.
-#[derive(Clone, Default)]
-struct Steps {
-    entries: Vec<(ProcessId, Option<u64>, i64)>,
-}
-
-impl Keys for Steps {
-    fn key_at(&self, owner: Option<ProcessId>, at: u64) -> i64 {
-        self.entries
-            .iter()
-            .filter(|(of, upto, _)| Some(*of) == owner && upto.is_none_or(|upto| at < upto))
-            .map(|&(_, _, key)| key)
-            .max()
-            .unwrap_or(0)
-    }
-
-    fn steps(&self, owner: ProcessId) -> Vec<u64> {
-        self.entries
-            .iter()
-            .filter(|(of, _, _)| *of == owner)
-            .filter_map(|&(_, upto, _)| upto)
-            .collect()
-    }
-}
-
 fn fork_shares_prefix_and_diverges_into_children() {
     let mut t = KvPageTable::new();
     let a = t.create_working_set();
@@ -143,13 +118,6 @@ fn release_reclaims_exclusive_suffix_but_keeps_shared_prefix() {
     assert_eq!(t.node_count(), 0);
 }
 
-fn pc(seed: u32) -> PageCommit {
-    PageCommit {
-        token_hashes: Vec::new(),
-        page_hash: Some(h(seed)),
-    }
-}
-
 fn prepare_write(store: &mut KvStore, ws: WorkingSetId, indexes: &[u64]) -> KvPreparedWrite {
     let need = store.write_demand(ws, indexes).unwrap();
     let mut granted = store.reserve_device_pages(need).unwrap();
@@ -161,23 +129,6 @@ fn prepare_write(store: &mut KvStore, ws: WorkingSetId, indexes: &[u64]) -> KvPr
 fn publish_prepared(store: &mut KvStore, prepared: KvPreparedWrite, commits: &[PageCommit]) {
     let seq = store.publish_prepared(prepared, commits).unwrap();
     store.settle(seq);
-}
-
-fn commit_fresh(
-    store: &mut KvStore,
-    ws: WorkingSetId,
-    n: u64,
-    epoch: u64,
-) -> Vec<PhysicalKvPageId> {
-    let start = store.page_len(ws).unwrap();
-    store.reserve(ws, n).unwrap();
-    let indexes: Vec<u64> = (start..start + n).collect();
-    let prepared = prepare_write(store, ws, &indexes);
-    let ids: Vec<PhysicalKvPageId> = prepared.targets().iter().map(|t| t.dst()).collect();
-    let commits: Vec<PageCommit> = (0..n as u32).map(|i| pc(1000 + i)).collect();
-    let _ = epoch;
-    publish_prepared(store, prepared, &commits);
-    ids
 }
 
 fn prompt(seed: u32, pages: u64) -> Vec<u32> {

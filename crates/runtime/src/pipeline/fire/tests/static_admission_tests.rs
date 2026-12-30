@@ -133,12 +133,7 @@ fn two_passes_putting_one_ring_get_distinct_cells_in_dispatch_order() {
                 .into_iter()
                 .map(|wave| wave.into_iter().map(fire).collect())
                 .collect();
-            let (frame, _) = crate::scheduler::batch::build_frame_submission(
-                waves,
-                limits,
-                16,
-                &crate::scheduler::stats::SchedulerStats::default(),
-            );
+            let (frame, _) = crate::scheduler::batch::build_frame_submission(waves, limits, 16);
             for step in &frame.steps {
                 let before = cursor;
                 for instance in &step.instances {

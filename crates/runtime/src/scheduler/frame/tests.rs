@@ -69,7 +69,7 @@ fn more_lanes_without_kv_than_a_frame_holds_take_turns() {
         for (at, &lane) in (0..).zip(&lanes) {
             let stamp = stamp(lane, step, 0, 1);
             let fire = at * STEPS + step;
-            policy.on_fire_reading(stamp, Some(lane), fire, 8346, 4, 0, 8346, 0, true);
+            policy.on_fire_reading(stamp, Some(lane), fire, 8346, 4, 0, 0, true);
         }
     }
     let queued: QueuedFireIds = (0..LANES as u64 * STEPS).collect();
@@ -314,7 +314,7 @@ fn a_lane_off_rows_without_kv_and_nothing_queued_holds_no_one() {
         let submit = |policy: &mut FramePolicy, at: usize, step: u64| {
             let (lane, fire) = (lanes[at], step * 3 + at as u64);
             let stamp = stamp(lane, step, 0, 1);
-            policy.on_fire_reading(stamp, Some(lane), fire, 8346, 4, 0, 8346, 0, true);
+            policy.on_fire_reading(stamp, Some(lane), fire, 8346, 4, 0, 0, true);
         };
         for step in 0..ahead {
             (0..3).for_each(|at| submit(&mut policy, at, step));
@@ -351,7 +351,7 @@ fn lanes_without_kv_half_a_step_apart_share_the_third_step() {
                 while submitted[at] < STEPS.min(landed[at] + ahead) {
                     let stamp = stamp(lanes[at], submitted[at], 0, 1);
                     let fire = at as u64 * STEPS + submitted[at];
-                    policy.on_fire_reading(stamp, Some(lanes[at]), fire, 8346, 4, 0, 8346, 0, true);
+                    policy.on_fire_reading(stamp, Some(lanes[at]), fire, 8346, 4, 0, 0, true);
                     submitted[at] += 1;
                 }
             }

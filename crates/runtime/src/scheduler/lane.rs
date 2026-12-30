@@ -339,10 +339,9 @@ fn take_landing(
 }
 
 /// Closes instance `id`'s books on the lane once the engine answered its
-/// close (`closed`): its channels
-/// unbound and the pool told. A close the engine refused (an instance a
-/// failed fire left unusable) is closed all the same: in the engine's eyes
-/// no fire of it can run again.
+/// close (`closed`): its channels unbound and the pool told. A close the
+/// engine refused (an instance a failed fire left unusable) is closed all
+/// the same: in the engine's eyes no fire of it can run again.
 pub(crate) fn close_books(
     id: ::engine::InstanceId,
     closed: anyhow::Result<()>,
@@ -1233,9 +1232,9 @@ impl Lane {
                         if let Some(why) = &stale {
                             tracing::error!(engine = engine_idx, %why, "a fire names a slot the pool has not handed out: refused before the engine reads it");
                         }
-                        let result = match engine.as_mut() {
-                            _ if stale.is_some() => Err(stale.unwrap_or_default().into()),
-                            Some(engine) => {
+                        let result = match (stale, engine.as_mut()) {
+                            (Some(why), _) => Err(why.into()),
+                            (None, Some(engine)) => {
                                 Self::fire_frame(
                                     engine_idx,
                                     engine,
@@ -1272,11 +1271,10 @@ impl Lane {
                                     }
                                 })
                             }
-                            None => Err(NO_BACKEND.to_string().into()),
+                            (None, None) => Err(NO_BACKEND.to_string().into()),
                         };
                         // Refused for where state lies, nothing was read or
-                        // written: its fires are fired again once the state
-                        // moves, so none of their cells is failed.
+                        // written: its fires are fired again, so none of their cells is failed.
                         refused.answered(fires, &result);
                         if result.as_ref().is_err_and(|refusal| {
                             refusal.placement.is_empty() && refusal.unfired.is_empty()

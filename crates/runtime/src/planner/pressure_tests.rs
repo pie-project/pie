@@ -4,7 +4,6 @@
 
 use super::*;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::store::kv::page_table::PhysicalKvPageId;
