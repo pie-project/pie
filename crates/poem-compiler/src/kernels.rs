@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use poem_ir::{KernelSpec, PatternSpec};
+use poem_ir::{KernelSpec, PatternSpec, SpecTable};
 
 use crate::fuse::select::CompiledCatalog;
 
@@ -19,41 +19,27 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/builtin_kernels.rs"));
 }
 
-static PATTERNS_CUDA: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_CUDA_BYTES).expect("cuda patterns")
-});
-static PATTERNS_ROCM: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_ROCM_BYTES).expect("rocm patterns")
-});
-static PATTERNS_METAL: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_METAL_BYTES).expect("metal patterns")
-});
-static PATTERNS_VULKAN: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_VULKAN_BYTES).expect("vulkan patterns")
-});
-static PATTERNS_WGPU: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_WGPU_BYTES).expect("wgpu patterns")
-});
-static PATTERNS_XLA: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_XLA_BYTES).expect("xla patterns")
-});
-static SPECS_CUDA: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_CUDA_BYTES).expect("cuda specs")
-});
-static SPECS_ROCM: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_ROCM_BYTES).expect("rocm specs")
-});
-static SPECS_METAL: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_METAL_BYTES).expect("metal specs")
-});
-static SPECS_VULKAN: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_VULKAN_BYTES).expect("vulkan specs")
-});
-static SPECS_WGPU: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_WGPU_BYTES).expect("wgpu specs")
-});
-static SPECS_XLA: LazyLock<Vec<KernelSpec>> =
-    LazyLock::new(|| rmp_serde::from_slice(generated::BUILTIN_SPECS_XLA_BYTES).expect("xla specs"));
+/// What a build embeds of one target, read the first time it is asked for.
+struct Builtin {
+    target: &'static str,
+    patterns: LazyLock<Vec<PatternSpec>>,
+    specs: LazyLock<Vec<KernelSpec>>,
+}
+
+fn builtin(target: &str) -> Option<&'static Builtin> {
+    static BUILTIN: LazyLock<Vec<Builtin>> = LazyLock::new(generated::builtin);
+    let target = if target == "gpu" { "vulkan" } else { target };
+    BUILTIN.iter().find(|held| held.target == target)
+}
+
+fn patterns(table: &[u8]) -> Vec<PatternSpec> {
+    rmp_serde::from_slice(table).expect("a table build.rs wrote")
+}
+
+fn specs(table: &[u8]) -> Vec<KernelSpec> {
+    let table: SpecTable = rmp_serde::from_slice(table).expect("a table build.rs wrote");
+    table.into_specs()
+}
 
 /// Looks up an embedded kernel source asset (e.g. `"cuda/elemwise/norm_k1.cu"`).
 #[must_use]
@@ -122,30 +108,14 @@ pub fn read_user_kernel_source(rel_path: &str) -> Option<String> {
 /// `"metal"`, `"vulkan"`, `"wgpu"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
 #[must_use]
 pub fn builtin_patterns(target: &str) -> &'static [PatternSpec] {
-    match target {
-        "cuda" => &PATTERNS_CUDA,
-        "rocm" => &PATTERNS_ROCM,
-        "metal" => &PATTERNS_METAL,
-        "vulkan" | "gpu" => &PATTERNS_VULKAN,
-        "wgpu" => &PATTERNS_WGPU,
-        "xla" => &PATTERNS_XLA,
-        _ => &[],
-    }
+    builtin(target).map_or(&[], |held| &held.patterns)
 }
 
 /// All built-in [`KernelSpec`]s for `target` (`"cuda"`, `"rocm"`, `"metal"`,
 /// `"vulkan"`, `"wgpu"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
 #[must_use]
 pub fn builtin_specs(target: &str) -> &'static [KernelSpec] {
-    match target {
-        "cuda" => &SPECS_CUDA,
-        "rocm" => &SPECS_ROCM,
-        "metal" => &SPECS_METAL,
-        "vulkan" | "gpu" => &SPECS_VULKAN,
-        "wgpu" => &SPECS_WGPU,
-        "xla" => &SPECS_XLA,
-        _ => &[],
-    }
+    builtin(target).map_or(&[], |held| &held.specs)
 }
 
 /// Builds a [`CompiledCatalog`] from the built-in tables for `target` alone
@@ -371,7 +341,7 @@ pub fn undeclared_attrs(patterns: &[PatternSpec], specs: &[KernelSpec]) -> Vec<S
         if !spec.symbol.starts_with("fused.") {
             continue;
         }
-        let source = launch.manifest_source.as_str();
+        let source = &*launch.manifest_source;
         let body_of = |name: &str| {
             let (_, body) = source.split_once(format!("\ndef {name}(").as_str())?;
             let ends = ["\nkernel(", "\ndef ", "\npattern_def("];
@@ -641,7 +611,7 @@ fn resolve_and_hash_impl(base_dir: &std::path::Path, spec: &mut KernelSpec) {
             cfg.base_dir = base_dir.to_string_lossy().into_owned();
             hasher.update(b":poem_configure:");
             hasher.update(cfg.manifest_source.as_bytes());
-            for (name, text) in &cfg.libraries {
+            for (name, text) in cfg.libraries.iter() {
                 hasher.update(name.as_bytes());
                 hasher.update(text.as_bytes());
             }

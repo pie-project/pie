@@ -46,8 +46,8 @@ pub use guard::Guard;
 pub use kernel::{
     BlasGemmPass, ConcreteLaunchPlan, ConfigureModule, ConfigureVariant, ConstantValue, KernelImpl,
     KernelSpec, KernelStage, LaunchArg, LaunchPass, MemsetZeroPass, PassOp, PatternAlt,
-    PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec, StepPrepareSpec, TensorReq, WhenValue,
-    plan_consensus_digest,
+    PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec, SpecTable, StepPrepareSpec, TensorReq,
+    WhenValue, plan_consensus_digest,
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{

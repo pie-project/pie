@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use allocative::Allocative;
 use poem_ir::kernel::BlasGemmKind;
@@ -44,10 +44,10 @@ use crate::star::values::{DtypeValue, PrecisionValue, WeightValue};
 #[derive(Default)]
 struct ManifestCtx {
     path: String,
-    source: String,
+    source: Arc<str>,
     base_dir: String,
     default_target: String,
-    libraries: Vec<(String, String)>,
+    libraries: Arc<[(String, String)]>,
 }
 
 thread_local! {
@@ -1641,7 +1641,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 .collect::<anyhow::Result<Vec<_>>>()?;
             KernelImpl::PoemConfigure(PoemConfigureSpec {
                 manifest_path: ctx_path,
-                manifest_source: ctx_src.clone(),
+                manifest_source: Arc::clone(&ctx_src),
                 libraries: ctx_libraries,
                 base_dir: ctx_base,
                 variants: parsed,
@@ -2025,7 +2025,7 @@ pub fn eval_backend_source(
             &mut *c.borrow_mut(),
             ManifestCtx {
                 path: filename.to_owned(),
-                source: source.to_owned(),
+                source: source.into(),
                 base_dir,
                 default_target,
                 libraries,
@@ -2184,7 +2184,7 @@ fn evaluate_configure_module(spec: &PoemConfigureSpec) -> anyhow::Result<FrozenM
     }
     let ast = AstModule::parse(
         &spec.manifest_path,
-        spec.manifest_source.clone(),
+        spec.manifest_source.to_string(),
         &star_dialect(),
     )
     .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;

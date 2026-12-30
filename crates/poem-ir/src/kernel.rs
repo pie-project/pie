@@ -8,6 +8,8 @@
 //! compute concrete template entry names, launch geometry, shared memory,
 //! Metal function constants, and `step_prepare` plans.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::cover::{BindingAbi, BoundAttr, LayoutReq};
@@ -499,12 +501,13 @@ pub struct ConfigureVariant {
 pub struct PoemConfigureSpec {
     /// Logical manifest path (e.g. `"cuda/elemwise/elemwise.poem"`).
     pub manifest_path: String,
-    /// Full `.poem` manifest source text (embedded by `build.rs` or loaded from `<kernels_dir>/`).
-    pub manifest_source: String,
+    /// Full `.poem` manifest source text (embedded by `build.rs` or loaded from `<kernels_dir>/`),
+    /// one text shared by every spec of the manifest.
+    pub manifest_source: Arc<str>,
     /// The `//lib/*.poem` sources the manifest loads, each by the name it
     /// loads it by: those it was evaluated against, so `configure` runs
     /// against the same.
-    pub libraries: Vec<(String, String)>,
+    pub libraries: Arc<[(String, String)]>,
     /// Relative directory inside `kernels/` (e.g. `"cuda/elemwise"`) for resolving `source = "norm.cu"`.
     pub base_dir: String,
     /// Ordered `(when, configure)` variants tried at `load()` time.
@@ -651,6 +654,58 @@ pub struct KernelSpec {
     pub impl_hash: [u8; 32],
 }
 
+/// A manifest's source and the libraries it loads.
+type ManifestTexts = (Arc<str>, Arc<[(String, String)]>);
+
+/// The specs of a target as a build embeds them: each manifest's texts once,
+/// beside the specs it declares, which hold none of their own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpecTable {
+    manifests: Vec<ManifestTexts>,
+    /// Each spec, by the manifest of `manifests` it launches by.
+    specs: Vec<(Option<usize>, KernelSpec)>,
+}
+
+impl SpecTable {
+    #[must_use]
+    pub fn of(specs: Vec<KernelSpec>) -> Self {
+        let mut manifests = Vec::new();
+        let specs = (specs.into_iter())
+            .map(|mut spec| {
+                let KernelImpl::PoemConfigure(launch) = &mut spec.impl_ else {
+                    return (None, spec);
+                };
+                let texts = (
+                    std::mem::replace(&mut launch.manifest_source, "".into()),
+                    std::mem::replace(&mut launch.libraries, [].into()),
+                );
+                let at = (manifests.iter().position(|held| *held == texts)).unwrap_or_else(|| {
+                    manifests.push(texts);
+                    manifests.len() - 1
+                });
+                (Some(at), spec)
+            })
+            .collect();
+        Self { manifests, specs }
+    }
+
+    /// The specs whole, those of a manifest sharing its texts.
+    #[must_use]
+    pub fn into_specs(self) -> Vec<KernelSpec> {
+        let Self { manifests, specs } = self;
+        (specs.into_iter())
+            .map(|(at, mut spec)| {
+                if let (Some(at), KernelImpl::PoemConfigure(launch)) = (at, &mut spec.impl_) {
+                    let (source, libraries) = &manifests[at];
+                    launch.manifest_source = Arc::clone(source);
+                    launch.libraries = Arc::clone(libraries);
+                }
+                spec
+            })
+            .collect()
+    }
+}
+
 impl KernelSpec {
     /// Default built-in realization spec for a symbol on `target`.
     #[must_use]
@@ -772,8 +827,8 @@ mod source_key_tests {
     fn at(base_dir: &str) -> PoemConfigureSpec {
         PoemConfigureSpec {
             manifest_path: String::new(),
-            manifest_source: String::new(),
-            libraries: Vec::new(),
+            manifest_source: "".into(),
+            libraries: [].into(),
             base_dir: base_dir.into(),
             variants: Vec::new(),
             module: super::ConfigureModule::default(),
