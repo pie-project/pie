@@ -386,7 +386,11 @@ fn rows_of_an_odd_width_land_beside_their_neighbours() {
                 let id = usize::try_from(ids[at / WIDE]).unwrap_or(VOCAB);
                 let row = if id < VOCAB { id } else { 0 };
                 let inside = (row0..row0 + count).contains(&(at / WIDE));
-                f64::from(if inside { values[row * WIDE + at % WIDE] } else { 1.0 })
+                f64::from(if inside {
+                    values[row * WIDE + at % WIDE]
+                } else {
+                    1.0
+                })
             })
             .collect();
         for cut in [false, true] {
@@ -394,10 +398,25 @@ fn rows_of_an_odd_width_land_beside_their_neighbours() {
             let landed = over(y, half(ids.len()));
             gpu.run(|c| {
                 if !cut {
-                    return embed(c, named, over(whole, half(VOCAB)), VOCAB as u32, landed, window);
+                    return embed(
+                        c,
+                        named,
+                        over(whole, half(VOCAB)),
+                        VOCAB as u32,
+                        landed,
+                        window,
+                    );
                 }
                 for (first, buf, rows) in runs {
-                    embed_rows(c, named, over(buf, half(rows)), first, VOCAB as u32, landed, window)?;
+                    embed_rows(
+                        c,
+                        named,
+                        over(buf, half(rows)),
+                        first,
+                        VOCAB as u32,
+                        landed,
+                        window,
+                    )?;
                 }
                 Ok(())
             });
