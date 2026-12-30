@@ -19,13 +19,17 @@ async def main():
     )
     async with Server(cfg) as server:
         client = await server.connect()
-        proc = await client.launch_process("text-completion", input={"prompt": "Hello"})
-        print(await proc.result())
+        answer = await client.serve(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "Hello"}]},
+        )
+        print(answer.body.decode())
 
 asyncio.run(main())
 ```
 
-`routes` mounts the HTTP APIs; see [drivers](https://github.com/pie-project/pie/blob/main/drivers/README.md).
+`routes` mounts the HTTP APIs, which `client.serve` asks in-process, with no
+listener; see [drivers](https://github.com/pie-project/pie/blob/main/drivers/README.md).
 
 ## Build from source
 
