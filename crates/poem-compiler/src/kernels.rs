@@ -34,9 +34,6 @@ static PATTERNS_VULKAN: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
 static PATTERNS_WGPU: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
     rmp_serde::from_slice(generated::BUILTIN_PATTERNS_WGPU_BYTES).expect("wgpu patterns")
 });
-static PATTERNS_CEREBRAS: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_CEREBRAS_BYTES).expect("cerebras patterns")
-});
 static PATTERNS_XLA: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
     rmp_serde::from_slice(generated::BUILTIN_PATTERNS_XLA_BYTES).expect("xla patterns")
 });
@@ -54,9 +51,6 @@ static SPECS_VULKAN: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
 });
 static SPECS_WGPU: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
     rmp_serde::from_slice(generated::BUILTIN_SPECS_WGPU_BYTES).expect("wgpu specs")
-});
-static SPECS_CEREBRAS: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_CEREBRAS_BYTES).expect("cerebras specs")
 });
 static SPECS_XLA: LazyLock<Vec<KernelSpec>> =
     LazyLock::new(|| rmp_serde::from_slice(generated::BUILTIN_SPECS_XLA_BYTES).expect("xla specs"));
@@ -125,7 +119,7 @@ pub fn read_user_kernel_source(rel_path: &str) -> Option<String> {
 }
 
 /// All built-in algebraic [`PatternSpec`]s for `target` (`"cuda"`, `"rocm"`,
-/// `"metal"`, `"vulkan"`, `"wgpu"`, `"cerebras"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
+/// `"metal"`, `"vulkan"`, `"wgpu"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
 #[must_use]
 pub fn builtin_patterns(target: &str) -> &'static [PatternSpec] {
     match target {
@@ -134,14 +128,13 @@ pub fn builtin_patterns(target: &str) -> &'static [PatternSpec] {
         "metal" => &PATTERNS_METAL,
         "vulkan" | "gpu" => &PATTERNS_VULKAN,
         "wgpu" => &PATTERNS_WGPU,
-        "cerebras" => &PATTERNS_CEREBRAS,
         "xla" => &PATTERNS_XLA,
         _ => &[],
     }
 }
 
 /// All built-in [`KernelSpec`]s for `target` (`"cuda"`, `"rocm"`, `"metal"`,
-/// `"vulkan"`, `"wgpu"`, `"cerebras"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
+/// `"vulkan"`, `"wgpu"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
 #[must_use]
 pub fn builtin_specs(target: &str) -> &'static [KernelSpec] {
     match target {
@@ -150,7 +143,6 @@ pub fn builtin_specs(target: &str) -> &'static [KernelSpec] {
         "metal" => &SPECS_METAL,
         "vulkan" | "gpu" => &SPECS_VULKAN,
         "wgpu" => &SPECS_WGPU,
-        "cerebras" => &SPECS_CEREBRAS,
         "xla" => &SPECS_XLA,
         _ => &[],
     }
@@ -230,7 +222,7 @@ pub fn load_catalog_with_overlay(
 #[cfg(all(feature = "star", any(test, feature = "test-support")))]
 #[must_use]
 pub fn all_catalog() -> CompiledCatalog {
-    const TARGETS: [&str; 7] = ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"];
+    const TARGETS: [&str; 6] = ["cuda", "rocm", "metal", "vulkan", "wgpu", "xla"];
     let mut seen = std::collections::BTreeSet::new();
     let all_pats: Vec<PatternSpec> = (TARGETS.iter().flat_map(|target| builtin_patterns(target)))
         .filter(|p| seen.insert((p.symbol.clone(), p.form.clone())))
@@ -871,7 +863,7 @@ mod tests {
 
         let mut total_checked = 0usize;
         let mut declined: Vec<String> = Vec::new();
-        for target in ["cuda", "rocm", "metal", "cerebras"] {
+        for target in ["cuda", "rocm", "metal"] {
             let specs = builtin_specs(target);
             let dev = DevSnapshot {
                 target: target.to_owned(),
@@ -2580,12 +2572,6 @@ mod tests {
                                 );
                             }
                         }
-                        "cerebras" => assert!(
-                            src.contains(&format!("fn {}", pass.entry)),
-                            "[{target}] `{}` CSL fn `{}` missing from `{full}`",
-                            spec.symbol,
-                            pass.entry
-                        ),
                         "metal" => {
                             let stem = pass
                                 .entry
@@ -3135,24 +3121,6 @@ kernel(
                     max_smem_optin: 16384,
                     ipc_p2p: false,
                     max_storage_buffers: 8,
-                    launch_ns: None,
-                    cached_gbps: None,
-                    rows_vec: false,
-                    ..Default::default()
-                },
-            ),
-            (
-                "cerebras",
-                Platform::Cuda,
-                poem::star::pattern::DevSnapshot {
-                    target: "cerebras".into(),
-                    sm_major: 3,
-                    sm_minor: 0,
-                    sm_count: 900_000,
-                    max_smem: 49152,
-                    max_smem_optin: 49152,
-                    ipc_p2p: false,
-                    max_storage_buffers: 16,
                     launch_ns: None,
                     cached_gbps: None,
                     rows_vec: false,

@@ -237,7 +237,8 @@ fn main() {
         "pub(crate) const SOURCES_DIGESTS: &[(&str, [u8; 32])] = &{sources_digests:?};\n\n"
     ));
 
-    for (&target, pats) in &backend_patterns {
+    // (a target of no manifest has its sources' digest alone)
+    for (&target, pats) in backend_patterns.iter().filter(|(_, p)| !p.is_empty()) {
         let fname = format!("builtin_patterns_{target}.bin");
         let bytes = rmp_serde::to_vec_named(pats).expect("encode builtin patterns");
         fs::write(out_dir.join(&fname), &bytes).expect("write builtin patterns");
@@ -248,7 +249,7 @@ fn main() {
     }
     generated.push('\n');
 
-    for (&target, specs) in &backend_specs {
+    for (&target, specs) in backend_specs.iter().filter(|(_, s)| !s.is_empty()) {
         let fname = format!("builtin_specs_{target}.bin");
         let bytes = rmp_serde::to_vec_named(specs).expect("encode builtin specs");
         fs::write(out_dir.join(&fname), &bytes).expect("write builtin specs");
