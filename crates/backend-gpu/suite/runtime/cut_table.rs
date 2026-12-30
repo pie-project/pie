@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use backend_gpu::kernels_slang::{Tier, linear::gemm::Tactic};
+use backend_gpu::kernels_slang::linear::gemm::{Kernel, Tactic, tile_for};
+use backend_gpu::kernels_slang::{Target, Tier};
 use engine::Engine;
 use engine::fire::{FrameSubmission, Lane, Readout, Step};
 use poem::ops::{elemwise, gather, linear};
@@ -160,8 +161,21 @@ fn a_dense_table_past_one_binding_answers_as_whole() {
             "vocab {vocab}, tied {tied}: the cut table's bits are the whole one's"
         );
         // (past the few rows the vector kernels take, so a tile answered)
+        // (WGSL runs an odd vocabulary by one kernel, whatever was picked)
+        let target = if backend::SPIRV {
+            Target::Spirv
+        } else {
+            Target::Wgsl
+        };
         for taken in tile.taken {
-            assert_eq!(taken.vector, 0, "a tile takes the rows: {tile:?}");
+            let kernel = tile_for(target, taken, vocab, WIDTH);
+            assert!(
+                !matches!(
+                    kernel,
+                    Kernel::Gemv | Kernel::GemvV { .. } | Kernel::PairsGemv { .. }
+                ),
+                "a tile takes the rows: {kernel:?} of {tile:?}"
+            );
             assert!(
                 !(tile.bf16 && taken.tier == Tier::Coopmat),
                 "matrices are of bf16 where the device multiplies them: {tile:?}"
