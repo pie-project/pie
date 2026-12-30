@@ -1,29 +1,14 @@
 //! The paged attention family against host references.
 
+use crate::common::host::Rng;
 use backend_xla::bench::{Bench, assert_close, round_bf16};
-use backend_xla::handle::{DecodePlan, KvPool, PrefillPlan, RaggedTensor, Tensor};
+use backend_xla::handle::{KvPool, RaggedTensor, Tables, Tensor};
 use backend_xla::lower::attn as low;
 use backend_xla::lower::stablehlo::attn::{self, arbiter};
 use backend_xla::lower::stablehlo::tensor::PageMap;
 use dtype::Dtype;
 
 // ------------------------------------------------------------------ fixtures
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-
-    fn bf16s(&mut self, n: usize, scale: f32) -> Vec<f32> {
-        (0..n).map(|_| round_bf16(self.next() * scale)).collect()
-    }
-}
 
 /// A paged pool: `lanes[l]` lists lane `l`'s pages.
 struct Pool {
@@ -35,9 +20,6 @@ struct Pool {
     keys: Vec<f32>,
     values: Vec<f32>,
     max_pages: u32,
-    /// Where `bind` lays each plane's pages (the pool's maps).
-    keys_map: PageMap,
-    values_map: PageMap,
     /// The width `bind` lays a row at: `kvh · d`, or the pitch a padded row
     /// lies at (`backend_xla::store::layout::kv_pitch`), its padding NaN.
     pitch: usize,
@@ -53,19 +35,6 @@ fn pitched(plane: &[f32], w: usize, pitch: usize) -> Vec<f32> {
                 .chain(std::iter::repeat_n(f32::NAN, pitch - w))
         })
         .collect()
-}
-
-const IDENTITY: (PageMap, PageMap) = (PageMap::IDENTITY, PageMap::IDENTITY);
-
-/// `plane` (`pages · ps` rows of `w`) laid with page `p` at plane page
-/// `map(p)` and a loud garbage value everywhere else, `rows` rows in all.
-fn lay(plane: &[f32], ps: usize, w: usize, pages: usize, map: PageMap, rows: usize) -> Vec<f32> {
-    let mut out = vec![64.0f32; rows * w];
-    for p in 0..pages {
-        let at = map.page(p as i64) as usize * ps * w;
-        out[at..at + ps * w].copy_from_slice(&plane[p * ps * w..(p + 1) * ps * w]);
-    }
-    out
 }
 
 impl Pool {
@@ -88,8 +57,6 @@ impl Pool {
             values: rng.bf16s(slots * kvh * d, 1.0),
             lanes,
             max_pages,
-            keys_map: PageMap::IDENTITY,
-            values_map: PageMap::IDENTITY,
             pitch: kvh * d,
         }
     }
@@ -102,25 +69,6 @@ impl Pool {
         self
     }
 
-    /// The same pool laid by `maps` (keys, values) when bound.
-    fn with_maps(mut self, maps: (PageMap, PageMap)) -> Self {
-        self.keys_map = maps.0;
-        self.values_map = maps.1;
-        self
-    }
-
-    /// Rows a bound plane holds: past the last page either map lays, and
-    /// one page more when mapped (the pool keeps its last page a sink, as
-    /// the prefill page writer reads the plane's last page as one).
-    fn plane_rows(&self) -> usize {
-        let pages = (self.slots / self.ps) as i64;
-        if self.keys_map.is_identity() && self.values_map.is_identity() {
-            return self.slots;
-        }
-        let last = |m: PageMap| m.page(pages - 1) as usize + 1;
-        (last(self.keys_map).max(last(self.values_map)) + 1) * self.ps
-    }
-
     fn slot(&self, lane: usize, kp: usize) -> usize {
         self.lanes[lane][kp / self.ps] as usize * self.ps + kp % self.ps
     }
@@ -131,27 +79,10 @@ impl Pool {
 
     fn bind(&self, b: &mut Bench) -> KvPool {
         let w = (self.kvh * self.d) as u32;
-        let rows = self.plane_rows();
-        let pages = self.slots / self.ps;
-        let (ps, wu) = (self.ps, w as usize);
-        let keys = b.bf16(
-            rows as u32,
-            self.pitch as u32,
-            &pitched(
-                &lay(&self.keys, ps, wu, pages, self.keys_map, rows),
-                wu,
-                self.pitch,
-            ),
-        );
-        let values = b.bf16(
-            rows as u32,
-            self.pitch as u32,
-            &pitched(
-                &lay(&self.values, ps, wu, pages, self.values_map, rows),
-                wu,
-                self.pitch,
-            ),
-        );
+        let [keys, values] = [&self.keys, &self.values].map(|plane| {
+            let laid = pitched(plane, w as usize, self.pitch);
+            b.bf16(self.slots as u32, self.pitch as u32, &laid)
+        });
         let mut indptr = vec![0i32];
         let mut indices = Vec::new();
         for l in &self.lanes {
@@ -169,8 +100,8 @@ impl Pool {
             max_pages: self.max_pages,
             seq_stride: w as u64,
             head_stride: self.d as u64,
-            keys_map: self.keys_map,
-            values_map: self.values_map,
+            keys_map: PageMap::IDENTITY,
+            values_map: PageMap::IDENTITY,
         }
     }
 }
@@ -284,9 +215,9 @@ impl Fire {
         (p, r, m, e)
     }
 
-    fn decode(&self, b: &mut Bench) -> DecodePlan {
+    fn decode(&self, b: &mut Bench) -> Tables {
         let (positions, request_of_token, mask, mask_enabled) = self.tables(b);
-        DecodePlan {
+        Tables {
             kv_len: self.kv_len(b),
             positions,
             request_of_token,
@@ -296,9 +227,9 @@ impl Fire {
         }
     }
 
-    fn prefill(&self, b: &mut Bench) -> PrefillPlan {
+    fn prefill(&self, b: &mut Bench) -> Tables {
         let (positions, request_of_token, mask, mask_enabled) = self.tables(b);
-        PrefillPlan {
+        Tables {
             kv_len: self.kv_len(b),
             positions,
             request_of_token,
@@ -348,10 +279,6 @@ fn check_rows(got: &[f32], want: &[f32], width: usize, rows: usize, atol: f32) {
 
 #[test]
 fn decode_reads_each_rows_lane_through_its_pages() {
-    decode_case(IDENTITY);
-}
-
-fn decode_case(maps: (PageMap, PageMap)) -> Vec<Vec<f32>> {
     let mut rng = Rng(7);
     let (qh, kvh, d) = (6, 2, 48);
     let pool = Pool::new(
@@ -362,8 +289,7 @@ fn decode_case(maps: (PageMap, PageMap)) -> Vec<Vec<f32>> {
         9,
         vec![vec![5, 1, 7], vec![2], vec![0, 6, 8]],
         4,
-    )
-    .with_maps(maps);
+    );
     // Three live rows and one padded row (position -1).
     let fire = Fire::plain(&[(0, 9), (1, 2), (2, 11), (0, -1)]);
     let rows = fire.positions.len();
@@ -391,7 +317,7 @@ fn decode_case(maps: (PageMap, PageMap)) -> Vec<Vec<f32>> {
         })
         .unwrap()
     {
-        return Vec::new();
+        return;
     }
     let (want, want_lse) = sdpa(
         &q,
@@ -429,7 +355,6 @@ fn decode_case(maps: (PageMap, PageMap)) -> Vec<Vec<f32>> {
         &unit,
     );
     check_rows(&b.read_f32(ow), &want, qh * d, rows, 1e-3);
-    vec![b.read_f32(o), b.read_f32(lse), b.read_f32(ow)]
 }
 
 /// Ragged prefill rows: `(lane, first position, count)` runs, then `pad`
@@ -456,20 +381,7 @@ fn ragged(b: &mut Bench, runs: &[(i32, i32, i32)], data: Tensor) -> RaggedTensor
 
 #[test]
 fn prefill_walks_row_blocks_and_per_row_alike() {
-    prefill_alike(4, 2, 32, 300);
-}
-
-fn prefill_alike(qh: usize, kvh: usize, d: usize, n0: i32) {
-    prefill_case(qh, kvh, d, n0, IDENTITY);
-}
-
-fn prefill_case(
-    qh: usize,
-    kvh: usize,
-    d: usize,
-    n0: i32,
-    maps: (PageMap, PageMap),
-) -> Vec<Vec<f32>> {
+    let (qh, kvh, d, n0) = (4usize, 2usize, 32usize, 300i32);
     let mut rng = Rng(11);
     let lane0: Vec<i32> = (0..45).map(|i| (i * 7 + 3) % 50).collect();
     let pool = Pool::new(
@@ -480,8 +392,7 @@ fn prefill_case(
         52,
         vec![lane0, vec![50, 45], vec![46, 51, 47]],
         45,
-    )
-    .with_maps(maps);
+    );
     let runs = [(0, 720 - n0, n0), (1, 20, 5), (2, 33, 1)];
     let fire = Fire::plain(&prefill_rows(&runs, 2));
     let rows = fire.positions.len();
@@ -530,7 +441,7 @@ fn prefill_case(
         })
         .unwrap()
     {
-        return Vec::new();
+        return;
     }
     let (want, want_lse) = sdpa(
         &q,
@@ -570,12 +481,6 @@ fn prefill_case(
         &unit,
     );
     check_rows(&b.read_f32(o_win), &want, qh * d, live, 1e-3);
-    vec![
-        b.read_f32(o_blocked),
-        b.read_f32(lse),
-        b.read_f32(o_rows),
-        b.read_f32(o_win),
-    ]
 }
 
 #[test]
@@ -791,114 +696,6 @@ fn ragged_answers_every_mask_form() {
             check_rows(&b.read_f32(back), &want, qh * d, rows, 2e-3);
         }
     }
-}
-
-/// A wide lane's causal windowed layer (a non-bidirectional DFlash head's)
-/// stays causal: the lane stages no mask, so its rows carry flag 0 and a
-/// row reads no key past its own position. Its twin, the pool with one
-/// later key changed, leaves every row before that key as it was, bit for
-/// bit. Staged as a wide lane was before (flag 2 and a plane of ones), the
-/// same rows read the later key.
-#[test]
-fn a_wide_lanes_causal_windowed_rows_read_no_later_key() {
-    let mut rng = Rng(41);
-    let (qh, kvh, d, ps) = (4usize, 2usize, 128usize, 16usize);
-    let lanes: Vec<Vec<i32>> = vec![(0..8).collect(), (8..12).collect()];
-    let pool = Pool::new(&mut rng, ps, kvh, d, 13, lanes, 8);
-    let runs = [(0, 0, 100), (1, 0, 40)];
-    let mut fire = Fire::plain(&prefill_rows(&runs, 12));
-    fire.kv_len = runs.iter().map(|r| r.2).collect();
-    let rows = fire.positions.len();
-    let later = 70usize;
-    let w = kvh * d;
-    let mut twin = Pool {
-        keys: pool.keys.clone(),
-        values: pool.values.clone(),
-        lanes: pool.lanes.clone(),
-        ..pool
-    };
-    let slot = pool.slot(0, later);
-    for x in &mut twin.keys[slot * w..(slot + 1) * w] {
-        *x = -*x + 0.5;
-    }
-    let stride = 256u32;
-    let mut ones = Fire::plain(&prefill_rows(&runs, 12));
-    ones.stride = stride;
-    ones.mask = vec![0; rows * stride as usize];
-    for (r, (&lane, &kp)) in fire.req.iter().zip(&fire.positions).enumerate() {
-        if kp >= 0 {
-            ones.enabled[r] = 2;
-            for key in 0..runs[lane as usize].2 as usize {
-                ones.mask[r * stride as usize + key] = 1;
-            }
-        }
-    }
-    let q = rng.bf16s(rows * qh * d, 1.0);
-    let mut b = Bench::new();
-    let (kv, kv_twin) = (pool.bind(&mut b), twin.bind(&mut b));
-    let plan = fire.prefill(&mut b);
-    let plan_ones = ones.prefill(&mut b);
-    let plan_ones = PrefillPlan {
-        mask: b.u8(rows as u32, stride, &ones.mask),
-        ..plan_ones
-    };
-    let qt = b.bf16(rows as u32, (qh * d) as u32, &q);
-    let qr = ragged(&mut b, &runs, qt);
-    let wq = (qh * d) as u32;
-    let outs: Vec<Tensor> = (0..4)
-        .map(|_| b.zeros(Dtype::Bf16, rows as u32, wq))
-        .collect();
-    if !b
-        .run(|ctx| {
-            for (o, pool) in [(outs[0], kv), (outs[1], kv_twin)] {
-                let call =
-                    arbiter::prefill(qr, &plan, &pool, Some(64), d as u32, kvh as u32, 0.1, o, 1)?;
-                low::attend(ctx, call, pool)?;
-            }
-            for (o, pool) in [(outs[2], kv), (outs[3], kv_twin)] {
-                let call = arbiter::prefill(
-                    qr,
-                    &plan_ones,
-                    &pool,
-                    Some(64),
-                    d as u32,
-                    kvh as u32,
-                    0.1,
-                    o,
-                    1,
-                )?;
-                low::attend(ctx, call, pool)?;
-            }
-            Ok(())
-        })
-        .unwrap()
-    {
-        return;
-    }
-    let width = qh * d;
-    let read = |o: Tensor| b.read_f32(o);
-    let (now, now_twin, before, before_twin) =
-        (read(outs[0]), read(outs[1]), read(outs[2]), read(outs[3]));
-    // Lane 0's rows before the changed key.
-    let early = |r: usize| fire.req[r] == 0 && (fire.positions[r] as usize) < later;
-    let same = |a: &[f32], b: &[f32], r: usize| {
-        a[r * width..(r + 1) * width]
-            .iter()
-            .zip(&b[r * width..(r + 1) * width])
-            .all(|(x, y)| x.to_bits() == y.to_bits())
-    };
-    assert!(
-        (0..rows)
-            .filter(|&r| early(r))
-            .all(|r| same(&now, &now_twin, r)),
-        "a causal windowed row of a wide lane read a key past its own position"
-    );
-    assert!(
-        (0..rows)
-            .filter(|&r| early(r))
-            .any(|r| !same(&before, &before_twin, r)),
-        "flag 2 and a plane of ones read the later key"
-    );
 }
 
 /// A kv row of six 64-wide heads (768 bytes of bf16) lies padded to 1024

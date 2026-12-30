@@ -83,12 +83,6 @@ impl Plane {
         u64::from(self.view) * 2
     }
 
-    /// Rows of its view the plane takes.
-    #[must_use]
-    pub fn view_rows(&self) -> u32 {
-        u32::try_from(self.bytes() / self.view_row_bytes().max(1)).unwrap_or(u32::MAX)
-    }
-
     #[must_use]
     pub fn row_bytes(&self) -> u64 {
         u64::from(self.width) * 2

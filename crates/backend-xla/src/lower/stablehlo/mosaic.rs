@@ -317,69 +317,6 @@ impl Body {
         Ok(self.op1("arith.bitcast", &[v], "", MTy::Vector(d, elem)))
     }
 
-    /// `dims` of VMEM ref `r` from `at`, every `strides[i]`-th along axis
-    /// `i` (`tpu.strided_load`).
-    pub fn strided_load(&mut self, r: V, at: &[V], strides: &[i64], dims: &[i64]) -> Built<V> {
-        let MTy::Ref(rd, elem, Space::Vmem) = self.ty(r).clone() else {
-            return bad(format!("a strided load from {}", self.ty(r)));
-        };
-        if rd.len() != at.len() || strides.len() != rd.len() || dims.len() != rd.len() {
-            return bad(format!("strided load of {dims:?} from {}", self.ty(r)));
-        }
-        let mut ops = vec![r];
-        for &i in at {
-            ops.push(self.as_index(i)?);
-        }
-        let st = strides
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        Ok(self.op1(
-            "tpu.strided_load",
-            &ops,
-            &format!("strides = array<i32: {st}>"),
-            MTy::Vector(dims.to_vec(), elem),
-        ))
-    }
-
-    /// `v` into VMEM ref `r` from `at`, every `strides[i]`-th along axis
-    /// `i` (`tpu.strided_store`).
-    pub fn strided_store(&mut self, v: V, r: V, at: &[V], strides: &[i64]) -> Built<()> {
-        let (MTy::Vector(vd, ve), MTy::Ref(rd, re, Space::Vmem)) =
-            (self.ty(v).clone(), self.ty(r).clone())
-        else {
-            return bad(format!(
-                "strided store of {} into {}",
-                self.ty(v),
-                self.ty(r)
-            ));
-        };
-        if ve != re || vd.len() != rd.len() || at.len() != rd.len() || strides.len() != rd.len() {
-            return bad(format!(
-                "strided store of {} into {}",
-                self.ty(v),
-                self.ty(r)
-            ));
-        }
-        let mut ops = vec![v, r];
-        for &i in at {
-            ops.push(self.as_index(i)?);
-        }
-        let st = strides
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        self.op(
-            "tpu.strided_store",
-            &ops,
-            &format!("strides = array<i32: {st}>"),
-            &[],
-        );
-        Ok(())
-    }
-
     pub fn cmpi(&mut self, p: ICmp, a: V, b: V) -> Built<V> {
         if self.ty(a) != self.ty(b) {
             return bad(format!("cmpi over {} and {}", self.ty(a), self.ty(b)));
@@ -1510,22 +1447,6 @@ fn float_lit(x: f64, elem: Elem) -> Built<String> {
         Elem::Bf16 => "0x7F80".into(),
         e => return bad(format!("an infinity of {e:?}")),
     })
-}
-
-/// Formats a `libtpu` `@tpu_custom_call` JSON `backend_config` payload for a
-/// drop-in Layer-1 `.mosaic.mlir` module (`KernelImpl::MosaicCall`).
-#[must_use]
-pub fn emit_external_mlir_config(mlir_body: &str, vmem_bytes: u64) -> String {
-    let body_b64 = base64(mlir_body.as_bytes());
-    if vmem_bytes > 0 {
-        format!(
-            "{{\"custom_call_config\": {{\"body\": \"{body_b64}\", \"serialization_format\": 1, \"needs_layout_passes\": true}}, \"scoped_memory_configs\": [{{\"memory_space\": 1, \"offset\": 0, \"size\": {vmem_bytes}}}]}}"
-        )
-    } else {
-        format!(
-            "{{\"custom_call_config\": {{\"body\": \"{body_b64}\", \"serialization_format\": 1, \"needs_layout_passes\": true}}}}"
-        )
-    }
 }
 
 /// Standard base64 with padding.

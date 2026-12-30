@@ -657,16 +657,9 @@ impl Plane {
         self.stages.planes = planes;
     }
 
-    /// Guest stages a fire compiled: a shape its program's registration
-    /// did not, which is a defect (a registration is its program's ready).
-    #[must_use]
-    pub fn fire_compiles(&self) -> u64 {
-        self.stages.fire_compiles
-    }
-
     /// Registers a program; where every stage lowers (its device form),
     /// compiles every stage for every shape a pass can take on `device`
-    /// (`Stages::compile_all`), so no pass compiles: a stage that does not
+    /// (`Stages::wanted`), so no pass compiles: a stage that does not
     /// compile refuses the registration.
     pub fn register(
         &mut self,
@@ -1140,14 +1133,6 @@ impl Plane {
         })
     }
 
-    #[must_use]
-    pub fn device_form(&self, program: ProgramId) -> (bool, Option<String>) {
-        (
-            self.forms.get(program).is_some(),
-            self.forms.refusal(program).map(ToString::to_string),
-        )
-    }
-
     pub fn close_instance(&mut self, id: InstanceId) -> Result<(), Refusal> {
         self.instances
             .remove(&id)
@@ -1471,37 +1456,18 @@ impl Plane {
     }
 
     /// Runs the guest passes of a fire's `attachments` (instance, first
-    /// lane, lanes): on the device, reading `kept` where it lies, for every
-    /// instance whose program lowered and whose outputs bind there —
-    /// instances of one program as one batched executable per stage — and
-    /// in the interpreter, over the rows downloaded from `kept`, for the
-    /// rest. Returns, per attachment, whether it ran on the device.
-    pub fn fire_guests(
-        &mut self,
-        device: &crate::device::Device,
-        attachments: &[(InstanceId, u32, u32)],
-        kept: Option<&crate::readout::Kept>,
-        pool: &mut Option<crate::pjrt::Buffer>,
-        at: Stage,
-    ) -> Result<Vec<bool>, Refusal> {
-        let (ran, faults) = self.fire_guests_with(device, attachments, kept, pool, None, at)?;
-        match faults.into_iter().next() {
-            Some((_, why)) => Err(Refusal::Program(why)),
-            None => Ok(ran),
-        }
-    }
-
-    /// `fire_guests`, with each device group's last stage left in flight
-    /// when `latch` is given: its puts land when their download does (and
-    /// release a hold on `latch` then), and the next fire's `embed_tokens`
-    /// can read them where they are. Every pass still in flight lands
-    /// before this one binds its roots. Answers which attachments ran on
-    /// the device and each instance whose pass faulted, with why: its
-    /// lanes fault, the others' passes stand. A pass that lands later
+    /// lane, lanes) on the device, reading `kept` where it lies, instances
+    /// of one program as one batched executable a stage. Each device group's
+    /// last stage is left in flight when `latch` is given: its puts land
+    /// when their download does (and release a hold on `latch` then), and
+    /// the next fire's `embed_tokens` can read them where they are. Every
+    /// pass still in flight lands before this one binds its roots. Answers
+    /// which attachments ran and each instance whose pass faulted, with why:
+    /// its lanes fault, the others' passes stand. A pass that lands later
     /// places its fault on `latch`.
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::type_complexity)]
-    pub(crate) fn fire_guests_with(
+    pub(crate) fn fire_guests(
         &mut self,
         device: &crate::device::Device,
         attachments: &[(InstanceId, u32, u32)],
@@ -1715,7 +1681,7 @@ impl Plane {
             tracing::info!(passes = on_device, "a guest pass ran on the device");
         }
         // Registration refused every program whose outputs a fire does not
-        // return on the device (`Stages::compile_all`), and every program
+        // return on the device (`Stages::wanted`), and every program
         // with a stage that does not lower: an attachment that did not run
         // is a fault, not a pass for another path.
         for (at, &(instance, lane, _)) in attachments.iter().enumerate() {

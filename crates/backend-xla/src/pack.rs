@@ -1,4 +1,4 @@
-//! The host side of the storage contract kernels-xla's `pack` declares:
+//! The host side of the storage contract `crate::lower::stablehlo` declares:
 //! the device type a bank's codes plane lands as, and the transforms that
 //! land a checkpoint plane's bytes in that form (PJRT's host layout).
 

@@ -6,7 +6,6 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::paged::{Paged, Tables, Walk, kv_heads_agree};
-use super::{DecodePlan, PrefillPlan};
 use crate::lower::stablehlo::error::Error;
 use crate::lower::stablehlo::tensor::{KvPool, RaggedTensor, Stored};
 
@@ -28,7 +27,7 @@ pub struct RelBias<T> {
 /// scaled logits lands, as a plain decode's.
 pub fn decode_rel<T: Stored>(
     q: T,
-    plan: &DecodePlan<T>,
+    plan: &Tables<T>,
     rel: RelBias<T>,
     window: Option<u32>,
     head_dim: u32,
@@ -39,7 +38,7 @@ pub fn decode_rel<T: Stored>(
     let call = rel_call(
         "attn.decode",
         q,
-        Tables::decode(plan),
+        *plan,
         rel,
         window,
         head_dim,
@@ -53,7 +52,7 @@ pub fn decode_rel<T: Stored>(
 
 pub fn prefill_rel<T: Stored>(
     q: RaggedTensor<T>,
-    plan: &PrefillPlan<T>,
+    plan: &Tables<T>,
     pool: &KvPool<T>,
     rel: RelBias<T>,
     window: Option<u32>,
@@ -68,7 +67,7 @@ pub fn prefill_rel<T: Stored>(
     let call = rel_call(
         OP,
         q.data,
-        Tables::prefill(plan),
+        *plan,
         rel,
         window,
         head_dim,

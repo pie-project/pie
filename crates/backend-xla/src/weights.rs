@@ -1076,7 +1076,7 @@ impl TensorSink for Landing<'_> {
     }
 }
 
-/// Weights for a dry shell (`crate::dry`): the handle table a landing would
+/// Weights for a dry shell: the handle table a landing would
 /// mint, and no buffers. A quantized param `X` pairs with the params
 /// `X.scales` (and `X.biases`) the plan declares beside it, as the landing
 /// plan's attachments pair them; an mxfp4 bank lands pre-scaled when

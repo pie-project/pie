@@ -411,33 +411,4 @@ pub mod linear {
             l.land(out, v)
         })
     }
-
-    /// A K-quant plane repacked into an affine bank's three planes.
-    pub fn kquant_to_affine(
-        ctx: &Ctx<'_>,
-        w: Tensor,
-        k: u32,
-        codes: Tensor,
-        scales: Tensor,
-        biases: Tensor,
-    ) -> Result<kquant::Scheme, Error> {
-        let mut scheme = None;
-        lower(ctx, |l| {
-            let w = l.read(kquant::view(w))?;
-            let (s, [q, sc, b]) = kquant::to_affine(
-                l.f(),
-                w,
-                k,
-                codes.landing(),
-                scales.landing(),
-                biases.landing(),
-            )?;
-            l.land(codes, q)?;
-            l.land(scales, sc)?;
-            l.land(biases, b)?;
-            scheme = Some(s);
-            Ok(())
-        })?;
-        Ok(scheme.expect("the lowering ran"))
-    }
 }

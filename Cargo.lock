@@ -629,7 +629,6 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "pie-profile",
- "poem-loop",
  "prost",
  "serde",
  "serde_json",

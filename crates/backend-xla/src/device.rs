@@ -85,7 +85,7 @@ pub struct Device {
     /// `None` on a dry device that only traces (see [`Device::dry`]).
     client: Option<Client>,
     /// A dry device keeps every program text it was handed, and runs
-    /// nothing: pools and weights hold no buffers (`crate::dry`).
+    /// nothing: pools and weights hold no buffers.
     dry: Option<Mutex<Vec<String>>>,
     /// The device lock (`PIE_XLA_LOCK=1`), held while the device is open.
     _lock: Option<crate::bench::DeviceLock>,
@@ -294,7 +294,6 @@ impl Device {
         Ok(self.client()?.upload(self.device()?, bytes, ty, &[len])?)
     }
 
-    /// Zeros of `dtype` over `[rows, width]`.
     /// Zeros of `dtype` over `[rows, width]`, or nothing on a dry device.
     pub fn zeros_or_dry(&self, dtype: Dtype, rows: u32, width: u32) -> Result<Option<Buffer>> {
         if self.is_dry() {

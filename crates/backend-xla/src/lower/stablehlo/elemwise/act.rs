@@ -45,30 +45,10 @@ fn unary(
     act(f, v)
 }
 
-/// `o = x·σ(x)`. Reference: kernels-metal `act_silu`.
-pub fn silu(f: &mut Func, x: Operand, o: Landing) -> Result<Val, Error> {
-    unary(f, "elemwise.unary", x, o, |f, v| Ok(f.silu(v)?))
-}
-
-/// `o = tanh(x)`. Reference: kernels-metal `act_tanh`.
-pub fn tanh(f: &mut Func, x: Operand, o: Landing) -> Result<Val, Error> {
-    unary(f, "elemwise.unary", x, o, |f, v| Ok(f.tanh(v)))
-}
-
-pub fn sqrt(f: &mut Func, x: Operand, o: Landing) -> Result<Val, Error> {
-    unary(f, "elemwise.unary", x, o, |f, v| Ok(f.sqrt(v)))
-}
-
 /// `o = ½x(1 + tanh(√(2/π)(x + 0.044715x³)))`. Reference: kernels-metal
 /// `act_gelu_tanh`.
 pub fn gelu_tanh(f: &mut Func, x: Operand, o: Landing) -> Result<Val, Error> {
     unary(f, "elemwise.unary", x, o, |f, v| Ok(f.gelu_tanh(v)?))
-}
-
-/// `o = ½x(1 + erf(x/√2))`, erf to 1.5e-7 (A&S 7.1.26), well under bf16.
-/// The GPUs refuse `Gelu { tanh: false }`; this serves it.
-pub fn gelu_erf(f: &mut Func, x: Operand, o: Landing) -> Result<Val, Error> {
-    unary(f, "elemwise.unary", x, o, |f, v| Ok(f.gelu_erf(v)?))
 }
 
 fn binary(
@@ -99,16 +79,6 @@ pub fn mul(f: &mut Func, x: Operand, y: Operand, z: Landing) -> Result<Val, Erro
 
 pub fn div(f: &mut Func, x: Operand, y: Operand, z: Landing) -> Result<Val, Error> {
     binary(f, "elemwise.binary", x, y, z, |f, a, b| Ok(f.div(a, b)?))
-}
-
-/// Floored, as Python's `%`.
-pub fn modulo(f: &mut Func, x: Operand, y: Operand, z: Landing) -> Result<Val, Error> {
-    binary(f, "elemwise.binary", x, y, z, |f, a, b| {
-        let q = f.div(a, b)?;
-        let q = f.floor(q);
-        let p = f.mul(b, q)?;
-        Ok(f.sub(a, p)?)
-    })
 }
 
 // ------------------------------------------------------------- modulation
@@ -273,61 +243,6 @@ fn gated_sum(
 }
 
 // ------------------------------------------------------------------ tables
-
-/// Timestep embedding: `y[n, i] = sin(scale·t[n]·f_i)`, `y[n, i + d/2] =
-/// cos(…)` (swapped when `flip_sin_cos`), `f_i = exp(-ln(max_period)·i/(d/2))`;
-/// an odd `dim` zeroes the last column. `t` is f32, read flat (`t[n]`).
-/// Reference: kernels-metal / kernels-cuda `sinusoid`.
-pub fn sinusoid(
-    f: &mut Func,
-    t: Operand,
-    dim: u32,
-    max_period: f32,
-    flip_sin_cos: bool,
-    scale: f32,
-    y: Landing,
-) -> Result<Val, Error> {
-    const OP: &str = "elemwise.sinusoid";
-    if t.dtype != Dtype::F32 || y.dtype != Dtype::F32 {
-        return Err(refuse(
-            OP,
-            "the timestep plane and the embedding are both f32",
-        ));
-    }
-    if dim < 2 || y.width != dim {
-        return Err(refuse(
-            OP,
-            format!("a {dim}-wide embedding into a {}-wide plane", y.width),
-        ));
-    }
-    if t.elements() < u64::from(y.rows) {
-        return Err(refuse(
-            OP,
-            format!("{} timesteps for {} rows", t.elements(), y.rows),
-        ));
-    }
-    let half = dim / 2;
-    let log_period = max_period.ln();
-    let freqs: Vec<f64> = (0..half)
-        .map(|i| f64::from((-log_period * i as f32 / half as f32).exp()))
-        .collect();
-    let (rows, h) = (i64::from(y.rows), i64::from(half));
-    let tv = positions_f32(f, OP, t, y.rows, 1)?;
-    let tv = f.reshape(tv, &[rows])?;
-    let tv = f.broadcast(tv, &[rows, h], &[0])?;
-    let fq = f.const_floats(Elem::F32, &freqs, &[h])?;
-    let fq = f.broadcast(fq, &[rows, h], &[1])?;
-    let a = f.mul(tv, fq)?;
-    let a = f.scale(a, f64::from(scale))?;
-    let s = f.sin(a);
-    let c = f.cos(a);
-    let mut parts = if flip_sin_cos { vec![c, s] } else { vec![s, c] };
-    if dim % 2 == 1 {
-        parts.push(f.const_f(Elem::F32, 0.0, &[rows, 1]));
-    }
-    let v = f.concat(&parts, 1)?;
-    Ok(v)
-}
 
 /// T5's bucket for a relative distance `d` (key minus query).
 fn relative_bucket(d: i32, bidirectional: bool, num_buckets: i32, log_ratio: f32) -> i32 {

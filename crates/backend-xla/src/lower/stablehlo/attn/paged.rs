@@ -23,7 +23,6 @@
 
 use dtype::Dtype;
 
-use super::{DecodePlan, PrefillPlan};
 use crate::lower::stablehlo::check::expect;
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Built, Cmp, Elem, Fold, Func, GatherDims, Malformed, Val};
@@ -1668,61 +1667,12 @@ fn tables_agree<T: Stored>(
     Ok(())
 }
 
-/// Validates the fire tables; the plan carries them into the attention.
-pub fn plan_decode<T: Stored>(
-    kv_len: T,
-    positions: T,
-    request_of_token: T,
-    mask: T,
-    mask_enabled: T,
-    mask_stride: u32,
-) -> Result<DecodePlan<T>, Error> {
-    tables_agree(
-        "attn.plan_decode",
-        positions,
-        request_of_token,
-        mask,
-        mask_enabled,
-    )?;
-    Ok(DecodePlan {
-        kv_len,
-        positions,
-        request_of_token,
-        mask,
-        mask_enabled,
-        mask_stride,
-    })
-}
-
-pub fn plan_prefill<T: Stored>(
-    kv_len: T,
-    positions: T,
-    request_of_token: T,
-    mask: T,
-    mask_enabled: T,
-    mask_stride: u32,
-) -> Result<PrefillPlan<T>, Error> {
-    tables_agree(
-        "attn.plan_prefill",
-        positions,
-        request_of_token,
-        mask,
-        mask_enabled,
-    )?;
-    Ok(PrefillPlan {
-        kv_len,
-        positions,
-        request_of_token,
-        mask,
-        mask_enabled,
-        mask_stride,
-    })
-}
-
-/// The fire tables an attention reads, whichever plan carried them.
-#[derive(Clone, Copy, Debug)]
+/// What a paged attention reads besides `q` and the pool: the fire's
+/// per-token positions and owning request, and the custom-mask plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tables<T> {
-    /// Each lane's keys once the fire lands: a wide row reads to here.
+    /// Each lane's keys once this fire lands (`have + rows`), i32: where a
+    /// wide row's keys end.
     pub kv_len: T,
     pub positions: T,
     pub request_of_token: T,
@@ -1731,29 +1681,21 @@ pub struct Tables<T> {
     pub mask_stride: u32,
 }
 
+impl<T: Stored> Tables<T> {
+    /// These tables, refused under `op` where they disagree.
+    pub fn agreed(self, op: &'static str) -> Result<Self, Error> {
+        tables_agree(
+            op,
+            self.positions,
+            self.request_of_token,
+            self.mask,
+            self.mask_enabled,
+        )?;
+        Ok(self)
+    }
+}
+
 impl<T: Copy> Tables<T> {
-    pub(crate) const fn decode(p: &DecodePlan<T>) -> Self {
-        Self {
-            kv_len: p.kv_len,
-            positions: p.positions,
-            request_of_token: p.request_of_token,
-            mask: p.mask,
-            mask_enabled: p.mask_enabled,
-            mask_stride: p.mask_stride,
-        }
-    }
-
-    pub(crate) const fn prefill(p: &PrefillPlan<T>) -> Self {
-        Self {
-            kv_len: p.kv_len,
-            positions: p.positions,
-            request_of_token: p.request_of_token,
-            mask: p.mask,
-            mask_enabled: p.mask_enabled,
-            mask_stride: p.mask_stride,
-        }
-    }
-
     pub(crate) fn with_mask(mut self, mask: T) -> Self {
         self.mask = mask;
         self
@@ -2625,7 +2567,7 @@ fn plain<T>(
 
 pub fn decode<T: Stored>(
     q: T,
-    plan: &DecodePlan<T>,
+    plan: &Tables<T>,
     window: Option<u32>,
     head_dim: u32,
     sm_scale: f32,
@@ -2634,7 +2576,7 @@ pub fn decode<T: Stored>(
     let call = plain(
         "attn.decode",
         q,
-        Tables::decode(plan),
+        *plan,
         window,
         head_dim,
         sm_scale,
@@ -2647,7 +2589,7 @@ pub fn decode<T: Stored>(
 
 pub fn decode_lse<T: Stored>(
     q: T,
-    plan: &DecodePlan<T>,
+    plan: &Tables<T>,
     window: Option<u32>,
     head_dim: u32,
     sm_scale: f32,
@@ -2657,7 +2599,7 @@ pub fn decode_lse<T: Stored>(
     let call = plain(
         "attn.decode",
         q,
-        Tables::decode(plan),
+        *plan,
         window,
         head_dim,
         sm_scale,
@@ -2707,7 +2649,7 @@ pub fn window_sink<T: Stored>(
 
 pub fn prefill<T: Stored>(
     q: RaggedTensor<T>,
-    plan: &PrefillPlan<T>,
+    plan: &Tables<T>,
     pool: &KvPool<T>,
     window: Option<u32>,
     head_dim: u32,
@@ -2720,7 +2662,7 @@ pub fn prefill<T: Stored>(
     let call = plain(
         OP,
         q.data,
-        Tables::prefill(plan),
+        *plan,
         window,
         head_dim,
         sm_scale,
@@ -2733,7 +2675,7 @@ pub fn prefill<T: Stored>(
 
 pub fn prefill_lse<T: Stored>(
     q: RaggedTensor<T>,
-    plan: &PrefillPlan<T>,
+    plan: &Tables<T>,
     pool: &KvPool<T>,
     window: Option<u32>,
     head_dim: u32,
@@ -2747,7 +2689,7 @@ pub fn prefill_lse<T: Stored>(
     let call = plain(
         OP,
         q.data,
-        Tables::prefill(plan),
+        *plan,
         window,
         head_dim,
         sm_scale,
@@ -2763,14 +2705,14 @@ pub fn prefill_lse<T: Stored>(
 /// [`super::arbiter::masked`] for the non-causal form.
 pub fn masked<T: Stored>(
     q: RaggedTensor<T>,
-    plan: &PrefillPlan<T>,
+    plan: &Tables<T>,
     mask: T,
     window: Option<u32>,
     head_dim: u32,
     sm_scale: f32,
     o: T,
 ) -> Result<Paged<T>, Error> {
-    let tables = Tables::prefill(plan).with_mask(mask);
+    let tables = (*plan).with_mask(mask);
     let call = plain(
         "attn.prefill",
         q.data,
@@ -2789,7 +2731,7 @@ pub fn masked<T: Stored>(
 /// `ratio`-wide key blocks per row (with `per_head`, a run per kv head).
 pub fn decode_selected<T: Stored>(
     q: T,
-    plan: &DecodePlan<T>,
+    plan: &Tables<T>,
     selection: T,
     window: Option<u32>,
     head_dim: u32,
@@ -2801,7 +2743,7 @@ pub fn decode_selected<T: Stored>(
     let mut call = plain(
         "attn.decode",
         q,
-        Tables::decode(plan),
+        *plan,
         window,
         head_dim,
         sm_scale,
@@ -2815,7 +2757,7 @@ pub fn decode_selected<T: Stored>(
 
 pub fn prefill_selected<T: Stored>(
     q: RaggedTensor<T>,
-    plan: &PrefillPlan<T>,
+    plan: &Tables<T>,
     selection: T,
     pool: &KvPool<T>,
     window: Option<u32>,
@@ -2831,7 +2773,7 @@ pub fn prefill_selected<T: Stored>(
     let mut call = plain(
         OP,
         q.data,
-        Tables::prefill(plan),
+        *plan,
         window,
         head_dim,
         sm_scale,

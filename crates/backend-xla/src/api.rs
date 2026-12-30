@@ -216,19 +216,6 @@ impl Xla {
         self.programs.tally()
     }
 
-    /// Guest stages compiled inside a fire, past their program's
-    /// registration: zero where every registration compiled every shape a
-    /// fire takes.
-    #[must_use]
-    pub fn guest_fire_compiles(&self) -> u64 {
-        self.programs.fire_compiles()
-    }
-
-    #[must_use]
-    pub fn capabilities(&self) -> Option<&Capabilities> {
-        self.caps.as_ref()
-    }
-
     pub fn open(&mut self, slot: u32) -> EngineResult<()> {
         self.loaded_mut()?.open(slot).map_err(fault)
     }
@@ -968,9 +955,6 @@ impl engine::Programs for Xla {
         self.refused(registered)
     }
 
-    /// The program checked and its stage shapes named here; its stages
-    /// compile in the returned compile, off the engine's thread, while
-    /// fires go on (`Plane::prepare`).
     /// The runtime's standard samplers' guest stages, compiled before ready
     /// at every batch rung exactly as their registrations compile them, so a
     /// request that registers one finds every stage compiled (the device's
@@ -1037,6 +1021,9 @@ impl engine::Programs for Xla {
         Ok(())
     }
 
+    /// The program checked and its stage shapes named here; its stages
+    /// compile in the returned compile, off the engine's thread, while
+    /// fires go on (`Plane::prepare`).
     fn prepare(
         &mut self,
         registration: &ProgramRegistration,
@@ -1803,7 +1790,7 @@ impl Xla {
             .device_and_pool();
         let (_, faults) = self
             .programs
-            .fire_guests_with(device, &prologues, None, pool, None, Stage::Prologue)
+            .fire_guests(device, &prologues, None, pool, None, Stage::Prologue)
             .map_err(refusal)?;
         for (instance, why) in faults {
             self.prologues.faulted(instance);
@@ -2582,7 +2569,7 @@ impl Xla {
                 .device_and_pool();
             let (ran, faults) = self
                 .programs
-                .fire_guests_with(
+                .fire_guests(
                     device,
                     &attached,
                     kept.as_deref(),

@@ -64,10 +64,3 @@ pub fn multi_device(tpu: bool, num_replicas: i64, num_partitions: i64, use_spmd:
     }
     .encode_to_vec()
 }
-
-/// One replica, one partition, placed by the client: every executable this
-/// engine builds runs on a single device; on a TPU, under [`TPU_FLAGS`].
-#[must_use]
-pub fn single_device(tpu: bool) -> Vec<u8> {
-    multi_device(tpu, 1, 1, false)
-}

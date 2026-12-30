@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "The XLA engine: a PJRT client (libtpu or any PJRT plugin, dlopened at runtime) that answers every Dispatch* trait by emitting kernels-xla StableHLO, tracing one fire into one executable and running it."
+description = "The XLA engine: a PJRT client (libtpu or any PJRT plugin, dlopened at runtime) that answers every Dispatch* trait by emitting StableHLO, tracing one fire into one executable and running it."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
@@ -14,7 +14,6 @@ path = "src/lib.rs"
 
 [dependencies]
 dtype = { package = "pie-dtype", path = "../dtype" }
-poem-loop = { path = "../poem-loop" }
 libloading = "0.9"
 libc = "0.2"
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
