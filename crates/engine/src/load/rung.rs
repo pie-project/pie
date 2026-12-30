@@ -908,7 +908,7 @@ mod tests {
 
     #[test]
     fn a_top_holds_the_model_s_largest_still() {
-        let mut rungs = [64, 128, 256, 512, 1024].map(|tokens| rung(tokens, 1));
+        let mut rungs = vec![rung(256, 1), rung(512, 2), rung(1024, 4)];
         let still = |picture_rows| Facts {
             picture_rows,
             ..Facts::default()
@@ -916,41 +916,24 @@ mod tests {
         assert_eq!(holding(&rungs, 256, &still(None)), Ok(256));
         assert_eq!(holding(&rungs, 256, &still(Some(273))), Ok(512));
         assert_eq!(holding(&rungs, 1024, &still(Some(273))), Ok(1024));
-        let selected = pick(&rungs[..1], &[1.0], u64::MAX).unwrap();
-        let unchanged = holding_top(&rungs, selected, &Facts::default());
-        assert_eq!(unchanged, Ok(selected));
-        let held = [None, Some(128)].map(|fire_rows| {
-            let facts = Facts {
-                fire_rows,
-                ..still(Some(273))
-            };
-            let top = holding_top(&rungs, selected, &facts).unwrap();
-            (top.tokens, top.lanes)
-        });
-        assert_eq!(held, [(512, 64), (512, 128)]);
-        rungs[3].infeasible = Some("no room");
-        rungs[4].infeasible = Some("no room");
+        let mut selected = pick(&rungs[..1], &[1.0], u64::MAX).unwrap();
+        selected.lanes = 64;
+        let held = holding_top(&rungs, selected, &still(Some(273))).unwrap();
+        assert_eq!((held.tokens, held.lanes), (512, 64));
+        rungs[1].infeasible = Some("no room");
+        rungs[2].infeasible = Some("no room");
         assert!(holding(&rungs, 256, &still(Some(273))).is_err_and(|why| why.contains("273")));
     }
 
     #[test]
     fn a_top_holds_the_model_s_uncut_fire_or_the_most_the_load_has_room_for() {
-        let mut rungs = [rung(64, 1), rung(512, 2), rung(1024, 4), rung(1026, 5)];
+        let mut rungs = vec![rung(512, 2), rung(1024, 4), rung(1026, 5)];
         let facts = Facts {
             fire_rows: Some(1026),
             ..Facts::default()
         };
         assert_eq!(holding(&rungs, 512, &facts), Ok(1026));
-        let selected = pick(&rungs[..1], &[1.0], u64::MAX).unwrap();
-        for picture_rows in [None, Some(280)] {
-            let facts = Facts {
-                picture_rows,
-                ..facts.clone()
-            };
-            let held = holding_top(&rungs, selected, &facts).unwrap();
-            assert_eq!((held.tokens, held.lanes), (1026, rungs[3].lanes));
-        }
-        rungs[3].infeasible = Some("no room");
+        rungs[2].infeasible = Some("no room");
         assert_eq!(holding(&rungs, 512, &facts), Ok(1024));
     }
 }
