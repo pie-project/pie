@@ -1,11 +1,11 @@
 #![cfg(feature = "device")]
-//! Regression gate (CUDA + ROCm): after a loaded, graph-armed shell serves a
+//! After a loaded, graph-armed shell serves a
 //! mixed multi-lane batch workload covering non-bucket decode lane counts
 //! (1..=8 including 3, 5, 6, 7), multi-lane mixed decode+prefill steps, and
 //! short/medium/long prefills, zero kernel instantiations and zero graph bodies
 //! may be built during serving (`Tally::Compiled == 0 && Tally::BuiltInFire == 0`).
 
-use crate::common_encoder::{Weights, contract_for};
+use crate::common::{Weights, contract_for};
 use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::Readout;
 use engine::live::Tally;

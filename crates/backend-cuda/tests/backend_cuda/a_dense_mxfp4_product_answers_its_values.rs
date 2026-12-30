@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::common::{contract_of, fnv};
 use backend_cuda::{Knobs, Lane, Shell};
-use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
+use poem::{Dtype, Input, Request, Weight, ops};
 use poem_compiler::Budget;
 
 const VOCAB: u32 = 64;
@@ -20,11 +20,7 @@ struct Dense {
     w: Weight,
 }
 
-impl ForwardHybrid for Dense {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
+impl Dense {
     fn forward(&self, inputs: Input) {
         let x = ops::gather::embed(&inputs.tokens(), &self.embed, VOCAB);
         let y = ops::linear::matmul(&x, &self.w);
@@ -83,7 +79,7 @@ fn a_dense_mxfp4_product_answers_its_values() {
         embed: Weight::sym("embed", [u64::from(VOCAB), K as u64], Dtype::Bf16),
         w: Weight::sym("w", [N as u64, K as u64], Dtype::Mxfp4),
     };
-    let trace = trace_hybrid("dense-mxfp4", &model, Platform::Cuda);
+    let trace = crate::common::recorded("dense-mxfp4", |inputs| model.forward(inputs));
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = dir.path().join("model.zt");
     let held = planes();

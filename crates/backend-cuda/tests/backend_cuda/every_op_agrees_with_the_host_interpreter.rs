@@ -27,8 +27,7 @@ use backend_cuda::device::{Buffer, Context};
 use backend_cuda::program::Plane;
 use backend_cuda::program::launch::INTRINSIC_STORAGE_F32;
 use backend_cuda::program::session::{Fired, Launched};
-use engine::{ChannelId, InstanceId, ProgramRegistration};
-use eta_compiler::codegen::program::{Backend, emit_program};
+use engine::{ChannelId, InstanceId};
 use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
@@ -944,16 +943,8 @@ struct Rig {
 
 impl Rig {
     fn register(&mut self, bound: &BoundTrace, hash: u64) -> Result<engine::ProgramId, String> {
-        let stages = compile_bound(bound);
-        let backend =
-            Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
-        let registration = ProgramRegistration {
-            program_hash: hash,
-            emitted_kernels: emit_program(backend, &stages, bound),
-            emitter_version: backend.emitter_version(),
-            launch: eta_compiler::codegen::launch::build(bound, &stages),
-            ..Default::default()
-        };
+        let _stages = compile_bound(bound);
+        let registration = crate::guest::registration(bound, hash);
         self.plane
             .register(&self.context, &registration)
             .map_err(|e| format!("the program does not compile for the device: {e:?}"))

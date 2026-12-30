@@ -9,9 +9,7 @@ use std::sync::Arc;
 use backend_cuda::device::Context;
 use backend_cuda::program::Endpoint;
 use backend_cuda::program::session::{Fired, Launched};
-use engine::{ChannelId, ProgramRegistration};
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
+use engine::ChannelId;
 use eta_exec::Extents;
 use eta_ir::container::{
     ChanDType, ChannelDecl, HostRole, PortBinding, PortSource, StageProgram, TraceContainer,
@@ -66,16 +64,8 @@ fn a_cell_no_op_reads_is_taken_and_not_copied() {
         return;
     }
     let bound = crate::bound::logits(program(), 16).expect("the program binds");
-    let stages = compile_bound(&bound);
     let context = Context::bind(0, None).expect("a device context");
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
-    let registration = ProgramRegistration {
-        program_hash: bound.hash,
-        emitted_kernels: emit_program(backend, &stages, &bound),
-        emitter_version: backend.emitter_version(),
-        launch: eta_compiler::codegen::launch::build(&bound, &stages),
-        ..Default::default()
-    };
+    let registration = crate::guest::registration(&bound, bound.hash);
     let mut plane = crate::guest::alone_plane();
     let program = plane.register(&context, &registration).expect("registers");
     let stream = context.stream();

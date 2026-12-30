@@ -7,9 +7,9 @@
 //! pool seats: the Qwen 3.5 miniature loads at that context with its
 //! staging and its slab a pool's pages, and serves.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::common::{contract_of, fnv};
+use crate::common::contract_of;
 use backend_cuda::Lane;
 use poem::star::{Program, Source};
 use poem::{Dtype, Platform, Request};
@@ -32,14 +32,6 @@ const STAGING_MAX: u64 = 384 << 20;
 /// the lanes' contexts.
 const SLAB_MAX: u64 = 192 << 20;
 
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn program() -> Program {
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     // The family's file is among them: the entry is it called with a size.
@@ -50,70 +42,19 @@ fn program() -> Program {
         .unwrap_or_else(|why| panic!("{why:#}"))
 }
 
-/// The trace's planes seeded by name, small around zero (a norm's around
-/// one).
-fn write_planes(path: &Path, trace: &Trace) {
-    let mut planes: Vec<_> = trace.params.iter().collect();
-    planes.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut writer = ztensor::Writer::create(path).expect("the checkpoint opens");
-    for param in planes {
-        let count = param.shape.iter().product::<u64>();
-        let norm = crate::common::is_norm_plane(&param.name);
-        let mut seed = fnv(&param.name);
-        let mut value = || {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
-            if norm { 1.0 + 0.05 * unit } else { 0.08 * unit }
-        };
-        let (leaf, bytes): (ztensor::Leaf, Vec<u8>) = match param.dtype {
-            Dtype::F32 => (
-                ztensor::Leaf::F32,
-                (0..count).flat_map(|_| value().to_le_bytes()).collect(),
-            ),
-            Dtype::Bf16 => (
-                ztensor::Leaf::BF16,
-                (0..count)
-                    .flat_map(|_| crate::common::bf16_bits(value()).to_le_bytes())
-                    .collect(),
-            ),
-            other => panic!(
-                "`{}` is stored {other:?}, which this test does not seed",
-                param.name
-            ),
-        };
-        writer
-            .add(param.name.as_str(), param.shape.clone(), leaf, &bytes)
-            .unwrap_or_else(|why| panic!("`{}`: {why}", param.name));
-    }
-    writer.finish().expect("the checkpoint closes");
-}
-
 /// The miniature, imported, loaded at [`CONTEXT`] tokens for `lanes`
 /// lanes and fires of `ceiling` rows; `None` with no CUDA device.
-fn load(lanes: u32, ceiling: u32) -> Option<(backend_cuda::Shell, Trace, String, Scratch)> {
+fn load(
+    lanes: u32,
+    ceiling: u32,
+) -> Option<(backend_cuda::Shell, Trace, String, tempfile::TempDir)> {
     if !crate::common::require_device() {
         return None;
     }
     let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
     let row = Deployment::of_target(program(), deploy).unwrap_or_else(|why| panic!("{}", why.0));
     let trace = row.trace(Platform::Cuda);
-    let dir = std::env::temp_dir().join(format!(
-        "pie-hybrid-staging-{}-{lanes}-{ceiling}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("the scratch directory is made");
-    let scratch = Scratch(dir);
-    let floats = scratch.0.join("floats.zt");
-    write_planes(&floats, &trace);
-    let artifact = scratch.0.join("serving.zt");
-    checkpoint::testkit::artifact::import(
-        &floats,
-        &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::canonical(),
-        &artifact,
-    )
-    .unwrap_or_else(|why| panic!("{} imports: {why}", row.name));
-    drop(std::fs::remove_file(&floats));
+    let (scratch, artifact, _) = crate::common::imported(&trace, crate::common::write_planes);
 
     let contract = contract_of(&artifact, &trace);
     let _turn = crate::common::budgeted_load();
@@ -123,27 +64,18 @@ fn load(lanes: u32, ceiling: u32) -> Option<(backend_cuda::Shell, Trace, String,
     let prospect = backend_cuda::weights::prospect(&trace, &contract, &artifact, target)
         .unwrap_or_else(|why| panic!("{why}"));
     let shell = backend_cuda::Shell::load(backend_cuda::Boot {
-        voxels: None,
         patches: backend_cuda::tune::patches(&trace, 1),
-        trace: trace.clone(),
-        contract: &contract,
-        checkpoint: &artifact,
-        budget: Budget::new(lanes, ceiling),
-        page_size: 16,
-        context: CONTEXT,
-        slots: lanes,
         kv_budget: None,
         allowance,
-        context_declared: false,
-        ordinal: 0,
-        knobs: backend_cuda::Knobs::default(),
-        cache_dir: None,
-        runahead: engine::runahead::Runahead::F1,
         residency: backend_cuda::experts::Plan::cut(&prospect.ranking),
-        world: backend_cuda::World::default(),
-        expert: backend_cuda::World::default(),
-        comm: core::ptr::null_mut(),
-        steps: engine::StepRules::runtime(),
+        ..crate::common::boot(
+            trace.clone(),
+            &contract,
+            &artifact,
+            Budget::new(lanes, ceiling),
+            CONTEXT,
+            lanes,
+        )
     })
     .unwrap_or_else(|why| panic!("{} loads: {why}", row.name));
     Some((shell, trace, row.name.clone(), scratch))

@@ -6,6 +6,7 @@
 //! rounding and a peak is its own element, of the rows the staged window
 //! names alone. A row of infinities peaks at one.
 
+use crate::common::f32_bytes;
 use backend_cuda::floor::{Staged, dispatch_reduce};
 use backend_cuda::kernels_cuda::Tensor;
 use poem::Dtype;
@@ -14,10 +15,6 @@ use poem_ir::{ReduceAxis, ReduceOp};
 const ROWS: usize = 9;
 /// The outputs of a row reduced by heads or strides.
 const OUTS: usize = 6;
-
-fn bytes(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
 
 #[test]
 fn a_floor_reduction_joins_every_thread_s_part_of_its_run() {
@@ -54,10 +51,10 @@ fn a_floor_reduction_joins_every_thread_s_part_of_its_run() {
                 })
                 .collect();
             let mut d_x = backend_cuda::device::Buffer::zeroed(x.len() * 4).expect("x");
-            d_x.write(0, &bytes(&x)).expect("upload x");
+            d_x.write(0, &f32_bytes(&x)).expect("upload x");
             let mut d_y = backend_cuda::device::Buffer::zeroed(ROWS * outs * 4).expect("y");
             for op in [ReduceOp::Sum, ReduceOp::Max, ReduceOp::Min] {
-                d_y.write(0, &bytes(&vec![poison; ROWS * outs]))
+                d_y.write(0, &f32_bytes(&vec![poison; ROWS * outs]))
                     .expect("poison y");
                 dispatch_reduce(
                     device.ctx(),

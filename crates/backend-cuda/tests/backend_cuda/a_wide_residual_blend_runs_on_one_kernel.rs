@@ -5,7 +5,7 @@
 //! threshold no blend is planned onto it.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use backend_cuda::{Boot, Knobs, Lane, Shell};
 use poem::star::{Program, Source};
@@ -16,14 +16,6 @@ use poem_ir::Trace;
 const VOCAB: usize = 64;
 const HIDDEN: usize = 1024;
 const PROMPT: [u32; 7] = [3, 41, 9, 27, 60, 14, 33];
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// `depth` blends in turn, each of `blocks` tables' rows and the blend
 /// before it, its norm's gain held at `gain`.
@@ -79,11 +71,9 @@ fn planes(trace: &Trace) -> BTreeMap<String, Vec<f32>> {
 
 /// A load of `trace` under the default profile, and its checkpoint's
 /// directory.
-fn load(trace: &Trace, planes: &BTreeMap<String, Vec<f32>>) -> (Shell, Scratch) {
-    let dir = std::env::temp_dir().join(format!("pie-blend-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("a scratch directory");
-    let scratch = Scratch(dir.clone());
+fn load(trace: &Trace, planes: &BTreeMap<String, Vec<f32>>) -> (Shell, tempfile::TempDir) {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let dir = scratch.path().to_path_buf();
     let ckpt = dir.join("blend.zt");
     let mut writer = ztensor::Writer::create(&ckpt).expect("a checkpoint writer");
     for (name, plane) in planes {

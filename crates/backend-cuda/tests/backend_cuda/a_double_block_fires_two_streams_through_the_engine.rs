@@ -1,23 +1,22 @@
 #![cfg(feature = "device")]
 
+use crate::common::{Lcg, Weights, assert_close, bf16};
 use crate::common_dit;
 
-use common_dit::{
-    HostRequest, Lcg, Rig, WIDTH, Weights, assert_close, attach, bf, frame, lane, reference,
-};
+use common_dit::{HostRequest, Rig, WIDTH, attach, frame, lane, reference};
 use engine::Engine;
 
 fn request(rng: &mut Lcg, text_rows: usize, image_rows: usize) -> HostRequest {
     let w = WIDTH as usize;
     let rows = text_rows + image_rows;
     HostRequest {
-        text: (0..text_rows * w).map(|_| bf(rng.unit())).collect(),
-        image: (0..image_rows * w).map(|_| bf(rng.unit())).collect(),
+        text: (0..text_rows * w).map(|_| bf16(rng.wide())).collect(),
+        image: (0..image_rows * w).map(|_| bf16(rng.wide())).collect(),
         text_rows,
         image_rows,
-        timestep: 0.5 + 0.5 * rng.unit(),
+        timestep: 0.5 + 0.5 * rng.wide(),
         positions: (0..rows)
-            .map(|r| [r as f32, (r % 3) as f32 + 0.25 * rng.unit()])
+            .map(|r| [r as f32, (r % 3) as f32 + 0.25 * rng.wide()])
             .collect(),
     }
 }

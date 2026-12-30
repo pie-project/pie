@@ -5,10 +5,8 @@
 use backend_cuda::device::{Buffer, Context};
 use backend_cuda::program::launch::INTRINSIC_STORAGE_F32;
 use backend_cuda::program::session::Fired;
-use engine::{ChannelId, ProgramRegistration};
-use eta_compiler::codegen::program::{Backend, emit_program};
+use engine::ChannelId;
 use eta_compiler::contract::{Accuracy, Binding, Case, Seat, beam_stage, split_stage, table_stage};
-use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
 use eta_ir::registry::GeometryClass;
 
@@ -33,15 +31,7 @@ fn fired_over(
     span: &dyn Fn(backend_cuda::program::Item<'_>, u64) -> backend_cuda::Result<u64>,
 ) -> Result<Vec<Vec<u8>>, String> {
     let context = Context::bind(0, None).expect("a device context");
-    let stages = compile_bound(&case.bound);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen");
-    let registration = ProgramRegistration {
-        program_hash: 0xbea0_0000 ^ u64::from(case.rows),
-        emitted_kernels: emit_program(backend, &stages, &case.bound),
-        emitter_version: backend.emitter_version(),
-        launch: eta_compiler::codegen::launch::build(&case.bound, &stages),
-        ..Default::default()
-    };
+    let registration = crate::guest::registration(&case.bound, 0xbea0_0000 ^ u64::from(case.rows));
     let mut plane = crate::guest::alone_plane();
     let program = plane
         .register(&context, &registration)

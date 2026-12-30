@@ -4,9 +4,7 @@
 use backend_cuda::device::{Buffer, Context};
 use backend_cuda::program::launch::INTRINSIC_STORAGE_RAW_I32;
 use backend_cuda::program::session::Fired;
-use engine::{ChannelId, ProgramRegistration};
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
+use engine::ChannelId;
 use eta_exec::Extents;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
@@ -57,15 +55,7 @@ fn an_output_of_ids_reads_as_stored() {
     let bound = eta_ir::validate::bind(container, vec![vec![decl]], EngineCaps::default())
         .expect("the epilogue binds");
     let context = Context::bind(0, None).expect("a CUDA context");
-    let stages = compile_bound(&bound);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
-    let registration = ProgramRegistration {
-        program_hash: 0x1d5,
-        emitted_kernels: emit_program(backend, &stages, &bound),
-        emitter_version: backend.emitter_version(),
-        launch: eta_compiler::codegen::launch::build(&bound, &stages),
-        ..Default::default()
-    };
+    let registration = crate::guest::registration(&bound, 0x1d5);
     let mut plane = crate::guest::alone_plane();
     let program = plane
         .register(&context, &registration)

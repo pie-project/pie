@@ -17,7 +17,7 @@
 //! sequence, the reference's greedy picks, and each step's logits stay
 //! within a share of their spread or of the ops' own carry ([`close`]).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use backend_cuda::{Boot, Lane, Shell};
@@ -26,8 +26,6 @@ use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_compiler::testing;
 use poem_ir::Trace;
-
-const PAGE: u32 = 16;
 
 /// Each chain's ops as their own kernels, and each matmul's epilogue.
 const OPS: &str = "[compiler]\nsynth_regions = false\nsynth_anchors = false\n";
@@ -38,55 +36,13 @@ fn serialized() -> MutexGuard<'static, ()> {
     ONE_AT_A_TIME.lock().expect("one at a time lock poisoned")
 }
 
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A bf16 (f32 where the plan states one) checkpoint of `trace`'s own
-/// planes, seeded by name: norms near one, the rest small.
-fn write_checkpoint(path: &Path, trace: &Trace) {
-    let mut writer =
-        ztensor::Writer::create(path).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
-    let mut planes: Vec<_> = trace.params.iter().collect();
-    planes.sort_by(|a, b| a.name.cmp(&b.name));
-    for param in planes {
-        let wide = match param.dtype {
-            Dtype::Bf16 => false,
-            Dtype::F32 => true,
-            other => panic!("`{}` is {other:?}, neither bf16 nor f32", param.name),
-        };
-        let count: usize = param.shape.iter().product::<u64>() as usize;
-        let norm = crate::common::is_norm_plane(&param.name);
-        let bytes = crate::common::seeded_plane(&param.name, count, norm, wide);
-        writer
-            .add(
-                param.name.as_str(),
-                param.shape.clone(),
-                if wide {
-                    ztensor::Leaf::F32
-                } else {
-                    ztensor::Leaf::BF16
-                },
-                &bytes,
-            )
-            .unwrap_or_else(|why| panic!("`{}`: {why}", param.name));
-    }
-    writer
-        .finish()
-        .unwrap_or_else(|why| panic!("{}: {why}", path.display()));
-}
-
 /// A catalog model's trace and a seeded checkpoint of its planes.
 struct Fixture {
     model: &'static str,
     trace: Trace,
     contract: ModelContract,
     container: PathBuf,
-    _dir: Scratch,
+    _dir: tempfile::TempDir,
 }
 
 fn fixture(model: &'static str) -> Fixture {
@@ -106,16 +62,10 @@ fn packed_fixture_kv(model: &'static str, kv: Dtype) -> Fixture {
 }
 
 fn fixture_of(model: &'static str, trace: Trace) -> Fixture {
-    let dir = std::env::temp_dir().join(format!("pie-synth-{model}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    // Owned from before its first byte is written: a checkpoint write that
-    // panics (a full disk) or a contract that does not read unwinds through
-    // this guard and takes the directory, ~10 GB for the largest models,
-    // with it.
-    let scratch = Scratch(dir.clone());
-    std::fs::create_dir_all(&dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display()));
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let dir = scratch.path().to_path_buf();
     let container = dir.join("model.zt");
-    write_checkpoint(&container, &trace);
+    crate::common::write_planes(&container, &trace);
     let source = ztensor::Source::open(&container).expect("the fixture opens");
     let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
         .expect("a container of the plan's own planes is read by the plan's own names");
@@ -151,19 +101,6 @@ fn load_exporting(fixture: &Fixture, overrides: &str, tokens: u32) -> Shell {
 /// What [`load`] boots.
 fn boot_of<'a>(fixture: &'a Fixture, overrides: &str, tokens: u32) -> Boot<'a> {
     Boot {
-        trace: fixture.trace.clone(),
-        contract: &fixture.contract,
-        checkpoint: &fixture.container,
-        budget: Budget::new(1, tokens),
-        patches: None,
-        voxels: None,
-        page_size: PAGE,
-        context: 2 * tokens,
-        slots: 1,
-        kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
-        allowance: engine::Allowance::WHOLE,
-        context_declared: false,
-        ordinal: 0,
         // The fixture's own profile directory: the first load times each
         // decode product's kernels and keeps its picks there, and every
         // later load of the model serves them. Unkept, each load picks
@@ -171,16 +108,17 @@ fn boot_of<'a>(fixture: &'a Fixture, overrides: &str, tokens: u32) -> Boot<'a> {
         // runs rounds its sums another way.
         knobs: backend_cuda::Knobs {
             chip: Some(backend_cuda::chip::profile(overrides)),
-            profiles: Some(fixture._dir.0.clone()),
+            profiles: Some(fixture._dir.path().to_path_buf()),
             ..backend_cuda::Knobs::default()
         },
-        cache_dir: None,
-        runahead: engine::runahead::Runahead::F1,
-        residency: backend_cuda::experts::Plan::default(),
-        world: backend_cuda::World::default(),
-        expert: backend_cuda::World::default(),
-        comm: core::ptr::null_mut(),
-        steps: engine::StepRules::runtime(),
+        ..crate::common::boot(
+            fixture.trace.clone(),
+            &fixture.contract,
+            &fixture.container,
+            Budget::new(1, tokens),
+            2 * tokens,
+            1,
+        )
     }
 }
 

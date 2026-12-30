@@ -8,85 +8,27 @@
 //! run ahead for it. A lane the engine refuses before the shell is asked
 //! of it holds the passes beside it all the same.
 
-use std::path::Path;
+use crate::common::Weights;
 use std::sync::Arc;
 
 use backend_cuda::program::Endpoint;
 use backend_cuda::serve::{Attached, StepView};
-use backend_cuda::{Boot, Fault, Lane, Seated, Shell};
-use engine::ProgramRegistration;
+use backend_cuda::{Fault, Lane, Seated, Shell};
 use engine::frame::Shell as FrameShell;
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::{GeometryClass, PortMask, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
-use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops};
-use poem_compiler::Budget;
+use poem::Request;
 
-use crate::common_encoder::{Weights, contract_for};
+use crate::common::micro::{self, PAGE, VOCAB};
 
-const VOCAB: u32 = 64;
-const WIDTH: u64 = 128;
-const HEAD_DIM: u32 = 64;
-const HEADS: u32 = 2;
-const KV_ROW: &str = "kv";
-const PAGE: u32 = 16;
 const SLOTS: u32 = 2;
 /// The host-written channel each prologue takes a cell of.
 const TAKEN: u32 = 0;
 /// Cells published on it ahead of the steps.
 const CELLS: u32 = 8;
-
-/// One attention layer over the embeddings.
-struct Micro;
-
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        let mut spec = StateRows::new();
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
-        spec
-    }
-
-    fn forward(&self, inputs: Input) {
-        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        let table = w("embed", u64::from(VOCAB), WIDTH);
-        let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
-        let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
-        let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
-        ops::attn::kv_append(
-            &k,
-            Some(&v),
-            inputs.kv(KV_ROW),
-            &inputs.write_page(KV_ROW),
-            &inputs.write_offset(KV_ROW),
-        );
-        let a = ops::attn::attend(
-            &q, &inputs, KV_ROW, HEADS, HEADS, HEAD_DIM, 0.125, None, None, None, false, None,
-            None, false, false,
-        );
-        let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
-        let logits = ops::linear::lm_head(&h, &table);
-        poem::output("logits", &logits, None);
-    }
-}
-
-fn shell(trace: poem::Trace, path: &Path) -> Shell {
-    let contract = contract_for(&trace, path).expect("the random planes fit the trace");
-    let mut shell = Shell::load(Boot {
-        ..crate::common::boot(trace, &contract, path, Budget::new(2, 64), 256, SLOTS)
-    })
-    .expect("the shell loads");
-    for slot in 0..SLOTS {
-        shell.open(slot).expect("a slot opens");
-    }
-    shell
-}
 
 /// A prologue taking a cell of a host-written channel and putting one on
 /// a host-read one: each run moves the written channel's head by one.
@@ -114,34 +56,16 @@ fn taking_prologue() -> TraceContainer {
 /// An instance of the taking prologue, `CELLS` cells published to it.
 fn bind(shell: &mut Shell, guest: &mut crate::guest::Guest, hash: u64) -> engine::InstanceId {
     let bound = crate::bound::logits(taking_prologue(), VOCAB).expect("the prologue binds");
-    let stages = compile_bound(&bound);
-    let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let program = shell
-        .register_program(&ProgramRegistration {
-            program_hash: hash,
-            emitted_kernels: emit_program(backend, &stages, &bound),
-            emitter_version: backend.emitter_version(),
-            launch,
-            ..Default::default()
-        })
+        .register_program(&crate::guest::registration(&bound, hash))
         .expect("the program registers");
-    let slots = guest.slots(
-        &shell.program_facts(program).expect("the program's facts"),
-        |_| false,
-    );
     let extents = Extents {
         row_count: 1,
         sampled_rows: 1,
         query_len: 1,
         ..Extents::default()
     };
-    let (scratch, pair) = guest.places(
-        (program, extents),
-        &shell
-            .guest_state(program, extents)
-            .expect("the program's guest state"),
-    );
+    let seat = guest.seat(shell, program, extents, |_| false);
     let stream = shell.stream();
     let endpoint = |role| {
         Some(Arc::new(
@@ -158,14 +82,7 @@ fn bind(shell: &mut Shell, guest: &mut crate::guest::Guest, hash: u64) -> engine
             PortMask::NONE,
             &[endpoint(HostRole::Writer), endpoint(HostRole::Reader)],
             &[engine::ChannelId(first), engine::ChannelId(first + 1)],
-            backend_cuda::program::Slots {
-                instance_chunks: None,
-                instance: slots.0,
-                rings: slots.1,
-                scratch,
-                pair,
-                pair_generation: 0,
-            },
+            seat,
         )
         .expect("the instance binds");
     let session = shell
@@ -260,16 +177,18 @@ fn a_pass_beside_a_refused_lane_runs_its_prologue_once() {
     if !crate::common::require_device() {
         return;
     }
-    let trace = poem::trace_hybrid("held-prologue-micro", &Micro, Platform::Cuda);
+    let trace = micro::trace("held-prologue-micro");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&trace, 4409).write(dir.path());
-    let mut shell = shell(trace.clone(), &path);
-    let facts = shell.chunk_facts().expect("the chunk facts");
-    let segments = facts.segments.committed.max(1);
-    shell
-        .commit_segments(segments)
-        .expect("the first segment commits");
-    let mut guest = crate::guest::Guest::of(&facts, segments * facts.segment_chunks);
+    let mut shell = micro::load(
+        &trace,
+        &path,
+        (2, 64),
+        micro::CONTEXT,
+        SLOTS,
+        backend_cuda::Knobs::default(),
+    );
+    let mut guest = crate::guest::Guest::in_shell(&mut shell);
     let (beside, refused) = (
         bind(&mut shell, &mut guest, 0x51),
         bind(&mut shell, &mut guest, 0x52),
@@ -409,7 +328,7 @@ fn a_pass_beside_a_lane_the_engine_refuses_runs_its_prologue_once() {
     if !crate::common::require_device() {
         return;
     }
-    let trace = poem::trace_hybrid("held-prologue-micro", &Micro, Platform::Cuda);
+    let trace = micro::trace("held-prologue-micro");
     let weights = Weights::random(&trace, 4409);
     let mut rig = crate::common_encoder::Rig::load_trace(
         trace.clone(),

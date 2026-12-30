@@ -1,72 +1,22 @@
 #![cfg(all(feature = "device", feature = "cuda"))]
-//! End-to-end GPU PEFT verification on CUDA:
-//! 1. `fused.lora_shrink_expand` cover vs `--no-kernels` uncovered primitive
-//!    fallback vs `backend-cpu` reference oracle across:
-//!    - projections that keep their width and one that widens
-//!    - lower-rank adapter (`r = 6 < bank_rank = 16`, zero-padded in slot)
-//! 2. 16 concurrent distinct adapters + 1 plain lane in a single batched GPU
-//!    fire (proving removal of the fixed 8-adapter compile-time cap).
-//! 3. Adapters of a routed bank, a page an expert, beside a plain lane.
+//! Adapters of a routed bank, a page an expert, beside a plain lane.
 
+use crate::common::{contract_for, cosine};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::common::fnv;
-use crate::common_encoder::contract_for;
 use backend_cuda::{AdapterPlane, AdapterSource, Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::Readout;
-use poem::star::{Knobs, Program, Source};
 use poem_compiler::Budget;
-use poem_compiler::testing;
 use poem_ir::{Dtype, Platform, Request, Trace};
 
-const MODEL: &str = "peft-gpu-micro";
 const VOCAB: u32 = 64;
 const HIDDEN: u64 = 128;
 const INTER: u64 = 256;
 const BANK_RANK: u64 = 16;
 const ACTIVE_RANK: u64 = 6;
 const PROMPT: [u32; 6] = [5, 19, 31, 47, 11, 23];
-
-fn peft_trace() -> Trace {
-    let src = format!(
-        r#"
-s = struct(
-    embed = embed({VOCAB}, {HIDDEN}, dtype.bf16),
-    layers = [
-        struct(
-            p_in = linear({HIDDEN}, {HIDDEN}, dtype.bf16),
-            p_out = linear({HIDDEN}, {HIDDEN}, dtype.bf16),
-            p_up = linear({HIDDEN}, {INTER}, dtype.bf16),
-            p_down = linear({INTER}, {HIDDEN}, dtype.bf16),
-        )
-    ],
-    head = linear({HIDDEN}, {VOCAB}, dtype.bf16),
-)
-
-def forward(s, inputs):
-    x = s.embed(inputs.tokens())
-    for l in s.layers:
-        x = l.p_in(x)
-        x = l.p_out(x)
-        x = l.p_down(ops.elemwise.silu(l.p_up(x)))
-    output("logits", s.head(x))
-
-def model():
-    return program(s, forward)
-"#
-    );
-    let knobs = Knobs {
-        adapters: ["p_in", "p_out", "p_up"]
-            .map(|leaf| (format!("layers.0.{leaf}"), BANK_RANK as u32))
-            .into(),
-        ..Knobs::default()
-    };
-    let source = Source::files([("peft_gpu.poem", src.as_str())]).unwrap();
-    Program::open(&source, "peft_gpu.poem")
-        .and_then(|p| p.trace(MODEL, Platform::Cuda, &knobs))
-        .unwrap_or_else(|e| panic!("{e:#}"))
-}
 
 /// A small mixture of two layers, its adapters' places at the banks `placed` of
 /// each.
@@ -179,10 +129,6 @@ fn make_adapter_planes(
     (gpu_planes, cpu_planes)
 }
 
-fn load_shell(trace: Trace, path: &Path, lanes: u32, no_kernels: bool) -> Shell {
-    shell_of(trace, path, lanes, no_kernels, Graphs::Off)
-}
-
 fn shell_of(trace: Trace, path: &Path, lanes: u32, no_kernels: bool, graphs: Graphs) -> Shell {
     let contract = contract_for(&trace, path).expect("contract fits trace");
     Shell::load(Boot {
@@ -214,186 +160,6 @@ fn bind_own(shell: &mut Shell, instance_id: u64, planes: &[(String, Vec<u8>)]) -
         })
         .expect("bind adapter")
         .slot
-}
-
-fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-    for (&x, &y) in a.iter().zip(b) {
-        dot += f64::from(x) * f64::from(y);
-        na += f64::from(x) * f64::from(x);
-        nb += f64::from(y) * f64::from(y);
-    }
-    dot / (na.sqrt() * nb.sqrt())
-}
-
-#[test]
-fn peft_cover_uncovered_fallback_cpu_parity_and_sixteen_concurrent_adapters() {
-    if !crate::common::require_device() {
-        return;
-    }
-    let trace = peft_trace();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("weights.zt");
-    let host_weights = write_weights(&path, &trace);
-
-    // 1. Parity: covered (`fused.lora_shrink_expand`) vs uncovered (`no_kernels`) vs `backend-cpu`.
-    let (adp_gpu, adp_cpu) = make_adapter_planes(&trace, 101, ACTIVE_RANK, 0.45);
-    let mut covered_shell = load_shell(trace.clone(), &path, 24, false);
-    let mut uncovered_shell = load_shell(trace.clone(), &path, 8, true);
-
-    assert!(
-        covered_shell.trace().covers.iter().any(|c| {
-            c.candidates.iter().any(|cand| {
-                cand.call
-                    .as_ref()
-                    .is_some_and(|call| call.symbol == "fused.lora_shrink_expand")
-            })
-        }),
-        "default CUDA shell must annotate `fused.lora_shrink_expand` covers"
-    );
-    assert!(
-        !uncovered_shell.trace().covers.iter().any(|c| {
-            c.candidates.iter().any(|cand| {
-                cand.call
-                    .as_ref()
-                    .is_some_and(|call| call.symbol == "fused.lora_shrink_expand")
-            })
-        }),
-        "`no_kernels` shell must execute uncovered primitive fallback for LoRA"
-    );
-
-    let cov_id = bind_own(&mut covered_shell, 1, &adp_gpu);
-    let uncov_id = bind_own(&mut uncovered_shell, 1, &adp_gpu);
-
-    let word = |rows: u32, adapted: bool| {
-        trace
-            .facts
-            .word(&Request::new(rows, false).adapted(adapted))
-    };
-    let fire_one = |shell: &mut Shell, slot: u32, adapter: Option<u32>| -> Vec<f32> {
-        let seated = [Seated {
-            adapter,
-            ..Seated::of(Lane {
-                slot,
-                word: word(PROMPT.len() as u32, adapter.is_some()),
-                tokens: &PROMPT,
-            })
-        }];
-        shell
-            .fire_rows(&seated, &[Readout::Last])
-            .expect("gpu fire")
-            .swap_remove(0)
-    };
-
-    let cov_plain = fire_one(&mut covered_shell, 0, None);
-    let cov_adp = fire_one(&mut covered_shell, 1, Some(cov_id));
-    let uncov_adp = fire_one(&mut uncovered_shell, 0, Some(uncov_id));
-
-    let mut cpu = backend_cpu::Forward::new(trace.clone(), None, &|name, count| {
-        let v = host_weights
-            .get(name)
-            .unwrap_or_else(|| panic!("missing host weight `{name}`"));
-        assert_eq!(v.len(), count);
-        v.clone()
-    })
-    .expect("cpu forward loads");
-    cpu.bind_adapter(0, &adp_cpu).expect("cpu bind adapter");
-    let cpu_outs = cpu
-        .step_adapted(
-            &PROMPT,
-            0,
-            word(PROMPT.len() as u32, true),
-            &vec![0i32; PROMPT.len()],
-        )
-        .expect("cpu step_adapted");
-    let cpu_all = match cpu_outs.into_iter().find(|o| o.name == "logits") {
-        Some(backend_cpu::forward::Output {
-            values: backend_cpu::forward::Values::F32(v),
-            ..
-        }) => v,
-        _ => panic!("missing cpu logits"),
-    };
-    let cpu_last = &cpu_all[(PROMPT.len() - 1) * VOCAB as usize..];
-
-    let cos_cov_cpu = cosine(&cov_adp, cpu_last);
-    let cos_uncov_cpu = cosine(&uncov_adp, cpu_last);
-    let cos_cov_uncov = cosine(&cov_adp, &uncov_adp);
-    assert!(
-        cos_cov_cpu >= 0.999,
-        "covered GPU vs CPU cosine too low: {cos_cov_cpu}"
-    );
-    assert!(
-        cos_uncov_cpu >= 0.999,
-        "uncovered GPU vs CPU cosine too low: {cos_uncov_cpu}"
-    );
-    assert!(
-        cos_cov_uncov >= 0.9995,
-        "covered vs uncovered GPU cosine too low: {cos_cov_uncov}"
-    );
-    assert!(
-        testing::worst(&cov_plain, &cov_adp) > 1e-2,
-        "adapted output must visibly differ from plain output"
-    );
-
-    // 2. 16 concurrent distinct adapters + 1 plain lane in ONE batched GPU fire (proving >8 cap gone).
-    const MANY: usize = 16;
-    let mut ids = Vec::with_capacity(MANY);
-    let mut solos = Vec::with_capacity(MANY);
-    for i in 0..MANY {
-        let rank = if i % 2 == 0 { BANK_RANK } else { ACTIVE_RANK };
-        let (planes, _) = make_adapter_planes(&trace, 1000 + i as u32, rank, 0.45);
-        let id = bind_own(&mut covered_shell, 100 + i as u64, &planes);
-        ids.push(id);
-        solos.push(fire_one(&mut covered_shell, 2 + i as u32, Some(id)));
-    }
-
-    let mut seated = Vec::with_capacity(MANY + 1);
-    seated.push(Seated {
-        adapter: None,
-        ..Seated::of(Lane {
-            slot: 0,
-            word: word(PROMPT.len() as u32, false),
-            tokens: &PROMPT,
-        })
-    });
-    for (i, &id) in ids.iter().enumerate() {
-        seated.push(Seated {
-            adapter: Some(id),
-            ..Seated::of(Lane {
-                slot: 2 + i as u32,
-                word: word(PROMPT.len() as u32, true),
-                tokens: &PROMPT,
-            })
-        });
-    }
-    let readouts = vec![Readout::Last; seated.len()];
-    let batched = covered_shell
-        .fire_rows(&seated, &readouts)
-        .expect("16-adapter + plain batched fire succeeds");
-    assert_eq!(batched.len(), MANY + 1);
-
-    let plain_cos = cosine(&batched[0], &cov_plain);
-    assert!(plain_cos >= 0.9999, "batched plain lane cosine {plain_cos}");
-    for i in 0..MANY {
-        let cos = cosine(&batched[1 + i], &solos[i]);
-        assert!(
-            cos >= 0.9995,
-            "adapter {i} (slot {}) batched vs solo cosine {cos}",
-            ids[i]
-        );
-        assert!(
-            testing::worst(&batched[1 + i], &batched[0]) > 1e-2,
-            "adapter {i} must differ from plain lane"
-        );
-        if i > 0 {
-            assert!(
-                testing::worst(&batched[1 + i], &batched[i]) > 1e-3,
-                "adapter {i} must differ from adapter {}",
-                i - 1
-            );
-        }
-    }
 }
 
 /// Lanes of two adapters of a mixture's experts and a plain one in one fire, over

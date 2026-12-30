@@ -8,8 +8,7 @@
 use backend_cuda::device::{Buffer, Context};
 use backend_cuda::program::launch::INTRINSIC_STORAGE_F32;
 use backend_cuda::program::session::{Fired, Launched};
-use engine::{ChannelId, ProgramRegistration};
-use eta_compiler::codegen::program::{Backend, emit_program};
+use engine::ChannelId;
 use eta_compiler::plan::{LANES_PER_REGION, compile_bound};
 use eta_exec::Extents;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
@@ -90,18 +89,10 @@ fn an_epilogue_past_a_regions_lanes_is_split_and_answers_the_same() {
         }
         let context = Context::bind(0, None).expect("a CUDA context");
         let mut plane = crate::guest::alone_plane();
-        let backend =
-            Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
         let program = plane
             .register(
                 &context,
-                &ProgramRegistration {
-                    program_hash: 0x5_1117 + u64::from(lanes),
-                    emitted_kernels: emit_program(backend, &stages, &bound),
-                    emitter_version: backend.emitter_version(),
-                    launch: eta_compiler::codegen::launch::build(&bound, &stages),
-                    ..Default::default()
-                },
+                &crate::guest::registration(&bound, 0x5_1117 + u64::from(lanes)),
             )
             .unwrap_or_else(|e| panic!("{lanes} lanes compile for the device: {e:?}"));
         let ids: Vec<ChannelId> = (1..=u64::from(lanes)).map(ChannelId).collect();

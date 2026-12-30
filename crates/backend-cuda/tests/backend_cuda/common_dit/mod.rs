@@ -1,26 +1,18 @@
+use crate::common::{Weights, bf16, contract_for, matmul_bf16};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
-use checkpoint::contract::ModelContract;
-use checkpoint::file::emit::{self, Object};
-use checkpoint::layout::Records;
 use engine::channel::ChannelRegistration;
 use engine::fire::{Attachment, FrameSubmission, InputFeed, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Loaded, Residency};
-use engine::program::{InstanceBinding, ProgramRegistration};
+use engine::program::InstanceBinding;
 use engine::{ChannelId, InstanceId, ProgramId};
 use engine::{Channels, Engine, Programs};
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::{GeometryClass, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
 use poem::fact;
-use poem::{
-    Dtype, ForwardHybrid, Input, ModulateForm, Platform, RaggedMask, Request, RopeForm, StateRows,
-    Trace, Value, Weight, ops, trace_hybrid,
-};
+use poem::{Dtype, Input, ModulateForm, RaggedMask, Request, RopeForm, Trace, Value, Weight, ops};
 use poem_ir::InputAxis;
 
 pub const WIDTH: u32 = 32;
@@ -30,196 +22,92 @@ pub const SM_SCALE: f32 = 0.125;
 pub const THETA: f32 = 10_000.0;
 pub const NAME: &str = "dit-mini";
 
-pub struct DoubleBlock;
-
-impl ForwardHybrid for DoubleBlock {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-    fn forward(&self, inputs: Input) {
-        inputs.recorder().declare_switch(
-            "stream",
-            &["text", "image", "video", "audio", "context", "reference"],
-        );
-        let (txt, img) = (
-            inputs.on(fact::switch_is("stream", "text")),
-            inputs.on(!fact::switch_is("stream", "text")),
-        );
-        let w = |name: &str, out: u32, inner: u32| {
-            Weight::sym(name, [u64::from(out), u64::from(inner)], Dtype::Bf16)
-        };
-        let x_txt = txt.input("latents", Dtype::Bf16, InputAxis::Row, WIDTH, None);
-        let x_img = img.input("latents", Dtype::Bf16, InputAxis::Row, WIDTH, None);
-        let t = inputs.input("timestep", Dtype::F32, InputAxis::Lane, 1, None);
-        let pos = inputs.input("positions", Dtype::F32, InputAxis::Row, 2, None);
-        let emb = ops::elemwise::sinusoid(&t, FREQ, THETA, true, 1.0);
-        let emb = ops::elemwise::silu(&emb);
-        let m = ops::linear::matmul(&emb, &w("ada", 2 * WIDTH, FREQ));
-        let lanes = inputs.request_of_token();
-        let condition = |x: &Value| {
-            let normed = ops::elemwise::layernorm_no_scale(x, 1e-6);
-            ops::elemwise::modulate(&normed, &m, Some(&lanes), ModulateForm::ScaleShift)
-        };
-        let h_txt = condition(&x_txt);
-        let h_img = condition(&x_img);
-        let project = |h: &Value, prefix: &str| {
-            (
-                ops::linear::matmul(h, &w(&format!("{prefix}.q"), HEAD_DIM, WIDTH)),
-                ops::linear::matmul(h, &w(&format!("{prefix}.k"), HEAD_DIM, WIDTH)),
-                ops::linear::matmul(h, &w(&format!("{prefix}.v"), HEAD_DIM, WIDTH)),
-            )
-        };
-        let (qt, kt, vt) = project(&h_txt, "txt");
-        let (qi, ki, vi) = project(&h_img, "img");
-        let q = Value::merge(vec![qt, qi]);
-        let k = Value::merge(vec![kt, ki]);
-        let v = Value::merge(vec![vt, vi]);
-        let dims = [HEAD_DIM / 2, HEAD_DIM / 2, 0, 0];
-        let thetas = [THETA, THETA, 0.0, 0.0];
-        let q = ops::elemwise::rope_axes(
-            &q,
-            &pos,
-            dims,
-            thetas,
-            RopeForm::Interleaved,
-            HEAD_DIM,
-            HEAD_DIM,
-        );
-        let k = ops::elemwise::rope_axes(
-            &k,
-            &pos,
-            dims,
-            thetas,
-            RopeForm::Interleaved,
-            HEAD_DIM,
-            HEAD_DIM,
-        );
-        let perm = inputs.row_permutation();
-        let indptr = inputs.group_indptr();
-        let o = ops::attn::ragged(
-            &ops::gather::pack_rows(&q, &perm),
-            &ops::gather::pack_rows(&k, &perm),
-            &ops::gather::pack_rows(&v, &perm),
-            &indptr,
-            &indptr,
-            HEAD_DIM,
-            SM_SCALE,
-            RaggedMask::GroupBlockDiagonal,
+fn double_block(inputs: Input) {
+    inputs.recorder().declare_switch(
+        "stream",
+        &["text", "image", "video", "audio", "context", "reference"],
+    );
+    let (txt, img) = (
+        inputs.on(fact::switch_is("stream", "text")),
+        inputs.on(!fact::switch_is("stream", "text")),
+    );
+    let w = |name: &str, out: u32, inner: u32| {
+        Weight::sym(name, [u64::from(out), u64::from(inner)], Dtype::Bf16)
+    };
+    let x_txt = txt.input("latents", Dtype::Bf16, InputAxis::Row, WIDTH, None);
+    let x_img = img.input("latents", Dtype::Bf16, InputAxis::Row, WIDTH, None);
+    let t = inputs.input("timestep", Dtype::F32, InputAxis::Lane, 1, None);
+    let pos = inputs.input("positions", Dtype::F32, InputAxis::Row, 2, None);
+    let emb = ops::elemwise::sinusoid(&t, FREQ, THETA, true, 1.0);
+    let emb = ops::elemwise::silu(&emb);
+    let m = ops::linear::matmul(&emb, &w("ada", 2 * WIDTH, FREQ));
+    let lanes = inputs.request_of_token();
+    let condition = |x: &Value| {
+        let normed = ops::elemwise::layernorm_no_scale(x, 1e-6);
+        ops::elemwise::modulate(&normed, &m, Some(&lanes), ModulateForm::ScaleShift)
+    };
+    let h_txt = condition(&x_txt);
+    let h_img = condition(&x_img);
+    let project = |h: &Value, prefix: &str| {
+        (
+            ops::linear::matmul(h, &w(&format!("{prefix}.q"), HEAD_DIM, WIDTH)),
+            ops::linear::matmul(h, &w(&format!("{prefix}.k"), HEAD_DIM, WIDTH)),
+            ops::linear::matmul(h, &w(&format!("{prefix}.v"), HEAD_DIM, WIDTH)),
         )
-        .unwrap();
-        let o = ops::gather::unpack_rows(&o, &perm);
-        let (o_txt, o_img) = (
-            o.on(fact::switch_is("stream", "text")),
-            o.on(!fact::switch_is("stream", "text")),
-        );
-        let y_txt = ops::linear::matmul(&o_txt, &w("txt.o", WIDTH, HEAD_DIM));
-        let y_img = ops::linear::matmul(&o_img, &w("img.o", WIDTH, HEAD_DIM));
-        let r_txt = ops::elemwise::residual_add(&x_txt, &y_txt);
-        let r_img = ops::elemwise::residual_add(&x_img, &y_img);
-        let out = Value::merge(vec![r_txt, r_img]);
-        poem::output("velocity", &out, None);
-    }
+    };
+    let (qt, kt, vt) = project(&h_txt, "txt");
+    let (qi, ki, vi) = project(&h_img, "img");
+    let q = Value::merge(vec![qt, qi]);
+    let k = Value::merge(vec![kt, ki]);
+    let v = Value::merge(vec![vt, vi]);
+    let dims = [HEAD_DIM / 2, HEAD_DIM / 2, 0, 0];
+    let thetas = [THETA, THETA, 0.0, 0.0];
+    let q = ops::elemwise::rope_axes(
+        &q,
+        &pos,
+        dims,
+        thetas,
+        RopeForm::Interleaved,
+        HEAD_DIM,
+        HEAD_DIM,
+    );
+    let k = ops::elemwise::rope_axes(
+        &k,
+        &pos,
+        dims,
+        thetas,
+        RopeForm::Interleaved,
+        HEAD_DIM,
+        HEAD_DIM,
+    );
+    let perm = inputs.row_permutation();
+    let indptr = inputs.group_indptr();
+    let o = ops::attn::ragged(
+        &ops::gather::pack_rows(&q, &perm),
+        &ops::gather::pack_rows(&k, &perm),
+        &ops::gather::pack_rows(&v, &perm),
+        &indptr,
+        &indptr,
+        HEAD_DIM,
+        SM_SCALE,
+        RaggedMask::GroupBlockDiagonal,
+    )
+    .unwrap();
+    let o = ops::gather::unpack_rows(&o, &perm);
+    let (o_txt, o_img) = (
+        o.on(fact::switch_is("stream", "text")),
+        o.on(!fact::switch_is("stream", "text")),
+    );
+    let y_txt = ops::linear::matmul(&o_txt, &w("txt.o", WIDTH, HEAD_DIM));
+    let y_img = ops::linear::matmul(&o_img, &w("img.o", WIDTH, HEAD_DIM));
+    let r_txt = ops::elemwise::residual_add(&x_txt, &y_txt);
+    let r_img = ops::elemwise::residual_add(&x_img, &y_img);
+    let out = Value::merge(vec![r_txt, r_img]);
+    poem::output("velocity", &out, None);
 }
 
 pub fn trace() -> Trace {
-    trace_hybrid(NAME, &DoubleBlock, Platform::Cuda)
-}
-
-pub fn to_bf16(x: f32) -> u16 {
-    let bits = x.to_bits();
-    let round = 0x7fff + ((bits >> 16) & 1);
-    ((bits.wrapping_add(round)) >> 16) as u16
-}
-
-pub fn from_bf16(v: u16) -> f32 {
-    f32::from_bits(u32::from(v) << 16)
-}
-
-pub fn bf(x: f32) -> f32 {
-    from_bf16(to_bf16(x))
-}
-
-pub struct Lcg(u64);
-
-impl Lcg {
-    pub fn seeded(seed: u64) -> Lcg {
-        Lcg(seed ^ 0x9e37_79b9_7f4a_7c15)
-    }
-
-    pub fn unit(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let bits = (self.0 >> 40) as u32;
-        (bits as f32 / 8_388_608.0) - 1.0
-    }
-}
-
-pub struct Weights {
-    pub planes: BTreeMap<String, (Vec<u64>, Vec<f32>)>,
-}
-
-impl Weights {
-    pub fn random(trace: &Trace, seed: u64) -> Weights {
-        let mut rng = Lcg::seeded(seed);
-        let mut planes = BTreeMap::new();
-        for param in &trace.params {
-            let shape: Vec<u64> = param.shape.clone();
-            let count: u64 = shape.iter().product();
-            let fan_in = shape.last().copied().unwrap_or(1) as f32;
-            let scale = 1.0 / fan_in.sqrt();
-            let values: Vec<f32> = (0..count).map(|_| bf(rng.unit() * scale)).collect();
-            planes.insert(param.name.clone(), (shape, values));
-        }
-        Weights { planes }
-    }
-
-    pub fn get(&self, name: &str) -> &[f32] {
-        &self
-            .planes
-            .get(name)
-            .unwrap_or_else(|| panic!("no plane {name}"))
-            .1
-    }
-
-    pub fn write(&self, dir: &Path) -> PathBuf {
-        let path = dir.join(format!("cuda-{NAME}.zt"));
-        let bytes: Vec<(String, Vec<u64>, Vec<u8>)> = self
-            .planes
-            .iter()
-            .map(|(name, (shape, values))| {
-                (
-                    name.clone(),
-                    shape.clone(),
-                    values
-                        .iter()
-                        .flat_map(|v| to_bf16(*v).to_le_bytes())
-                        .collect(),
-                )
-            })
-            .collect();
-        let objects: Vec<Object<'_>> = bytes
-            .iter()
-            .map(|(name, shape, raw)| Object::leaf(name, shape.clone(), ztensor::Leaf::BF16, raw))
-            .collect();
-        emit::write(
-            &path,
-            &Records::canonical(),
-            &Default::default(),
-            4096,
-            &objects,
-            |o, p, _| panic!("{o}/{p} is not streamed here"),
-        )
-        .expect("the artifact writes");
-        path
-    }
-}
-
-pub fn contract_for(trace: &Trace, path: &Path) -> Result<ModelContract, String> {
-    let source = ztensor_compat::index(path).map_err(|why| why.to_string())?;
-    poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
-        .map_err(|why| why.to_string())
+    crate::common::recorded(NAME, double_block)
 }
 
 pub struct HostRequest {
@@ -229,20 +117,6 @@ pub struct HostRequest {
     pub image_rows: usize,
     pub timestep: f32,
     pub positions: Vec<[f32; 2]>,
-}
-
-pub fn matmul_bf16(x: &[f32], rows: usize, k: usize, w: &[f32], n: usize) -> Vec<f32> {
-    let mut y = vec![0f32; rows * n];
-    for r in 0..rows {
-        for c in 0..n {
-            let mut acc = 0f32;
-            for i in 0..k {
-                acc = x[r * k + i].mul_add(w[c * k + i], acc);
-            }
-            y[r * n + c] = bf(acc);
-        }
-    }
-    y
 }
 
 pub fn matmul_f32(x: &[f32], rows: usize, k: usize, w: &[f32], n: usize) -> Vec<f32> {
@@ -283,7 +157,7 @@ pub fn condition(x: &[f32], rows: usize, m: &[f32]) -> Vec<f32> {
         let inv = 1.0 / (var + 1e-6).sqrt();
         for c in 0..w {
             let normed = (row[c] - mean) * inv;
-            y[r * w + c] = bf(normed.mul_add(1.0 + m[c], m[w + c]));
+            y[r * w + c] = bf16(normed.mul_add(1.0 + m[c], m[w + c]));
         }
     }
     y
@@ -300,8 +174,8 @@ pub fn rope(x: &mut [f32], rows: usize, positions: &[[f32; 2]]) {
                 let (s, c) = angle.sin_cos();
                 let a = x[r * hd + base + 2 * i];
                 let b = x[r * hd + base + 2 * i + 1];
-                x[r * hd + base + 2 * i] = bf(a * c - b * s);
-                x[r * hd + base + 2 * i + 1] = bf(a * s + b * c);
+                x[r * hd + base + 2 * i] = bf16(a * c - b * s);
+                x[r * hd + base + 2 * i + 1] = bf16(a * s + b * c);
             }
         }
     }
@@ -320,9 +194,9 @@ pub fn attention(q: &[f32], k: &[f32], v: &[f32], rows: usize) -> Vec<f32> {
         for d in 0..hd {
             let mut acc = 0f32;
             for j in 0..rows {
-                acc += bf(weights[j] / mass) * v[j * hd + d];
+                acc += bf16(weights[j] / mass) * v[j * hd + d];
             }
-            o[i * hd + d] = bf(acc);
+            o[i * hd + d] = bf16(acc);
         }
     }
     o
@@ -362,7 +236,7 @@ pub fn reference(weights: &Weights, request: &HostRequest) -> (Vec<f32>, Vec<f32
     let y_txt = matmul_bf16(o_txt, request.text_rows, hd, weights.get("txt.o"), w);
     let y_img = matmul_bf16(o_img, request.image_rows, hd, weights.get("img.o"), w);
     let fold =
-        |y: &[f32], x: &[f32]| -> Vec<f32> { y.iter().zip(x).map(|(a, b)| bf(a + b)).collect() };
+        |y: &[f32], x: &[f32]| -> Vec<f32> { y.iter().zip(x).map(|(a, b)| bf16(a + b)).collect() };
     (fold(&y_txt, &request.text), fold(&y_img, &request.image))
 }
 
@@ -529,17 +403,7 @@ impl Rig {
 
     pub fn register(&mut self, container: TraceContainer, salt: u64) -> ProgramId {
         let bound = crate::bound::loaded(container, &self.loaded.caps).expect("the epilogue binds");
-        let stages = compile_bound(&bound);
-        let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-        let backend =
-            Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
-        let registration = ProgramRegistration {
-            program_hash: 0xd17 ^ salt,
-            emitted_kernels: emit_program(backend, &stages, &bound),
-            emitter_version: backend.emitter_version(),
-            launch,
-            ..Default::default()
-        };
+        let registration = crate::guest::registration(&bound, 0xd17 ^ salt);
         self.engine
             .register(&registration)
             .expect("the program registers")
@@ -694,14 +558,4 @@ pub fn frame(lanes: Vec<Lane>, attachments: Vec<Attachment>) -> FrameSubmission 
             shape: None,
         },
     )
-}
-
-pub fn assert_close(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}: length");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert!(
-            (g - w).abs() <= 4.0e-2 * w.abs().max(1.0),
-            "{what} at {i}: device {g} against host {w}"
-        );
-    }
 }

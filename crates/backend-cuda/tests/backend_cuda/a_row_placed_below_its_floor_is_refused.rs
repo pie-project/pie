@@ -5,15 +5,11 @@
 //! it may write (`KvDelta::write_end`), refuses that lane by name before
 //! any of it runs, and the shared page another lane reads is unchanged.
 
-use std::path::Path;
-
-use crate::common_encoder::{Weights, contract_for};
+use crate::common::Weights;
+use crate::common::micro::{self, PAGE, VOCAB};
 use backend_cuda::serve::Attached;
-use backend_cuda::{Boot, Fault, Graphs, Lane, Seated, Shell};
-use engine::ProgramRegistration;
+use backend_cuda::{Fault, Graphs, Lane, Seated, Shell};
 use engine::chunk::{SlotKind, SlotRole};
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
 use eta_ir::container::{
     ChanDType, ChannelDecl, HostRole, PortBinding, PortSource, StageProgram, TraceContainer,
@@ -21,66 +17,7 @@ use eta_ir::container::{
 use eta_ir::op::Op;
 use eta_ir::registry::{GeometryClass, Port, PortMask, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
-use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops};
-use poem_compiler::Budget;
-
-pub(crate) const VOCAB: u32 = 64;
-const WIDTH: u64 = 128;
-const HEAD_DIM: u32 = 64;
-const HEADS: u32 = 2;
-const KV_ROW: &str = "kv";
-pub(crate) const PAGE: u32 = 16;
-
-pub(crate) struct Micro;
-
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        let mut spec = StateRows::new();
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
-        spec
-    }
-
-    fn forward(&self, inputs: Input) {
-        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        let table = w("embed", u64::from(VOCAB), WIDTH);
-        let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
-        let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
-        let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
-        ops::attn::kv_append(
-            &k,
-            Some(&v),
-            inputs.kv(KV_ROW),
-            &inputs.write_page(KV_ROW),
-            &inputs.write_offset(KV_ROW),
-        );
-        let a = ops::attn::attend(
-            &q, &inputs, KV_ROW, HEADS, HEADS, HEAD_DIM, 0.125, None, None, None, false, None,
-            None, false, false,
-        );
-        let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
-        let logits = ops::linear::lm_head(&h, &table);
-        poem::output("logits", &logits, None);
-    }
-}
-
-pub(crate) fn shell(trace: poem::Trace, path: &Path) -> Shell {
-    let contract = contract_for(&trace, path).expect("the random planes fit the trace");
-    let mut shell = Shell::load(Boot {
-        page_size: PAGE,
-        knobs: backend_cuda::Knobs {
-            pin: Some((Graphs::Off, None)),
-            ..backend_cuda::Knobs::default()
-        },
-        ..crate::common::boot(trace, &contract, path, Budget::new(2, 64), 256, 2)
-    })
-    .expect("the shell loads");
-    shell.open(0).expect("slot 0 opens");
-    shell.open(1).expect("slot 1 opens");
-    shell
-}
+use poem::Request;
 
 fn const_port(port: Port, words: &[u32]) -> PortBinding {
     PortBinding {
@@ -142,26 +79,16 @@ pub(crate) fn bind(
     first_channel: u64,
 ) -> engine::InstanceId {
     let bound = crate::bound::logits(placing(9, slots, PAGE + 1), VOCAB).expect("the ports bind");
-    let stages = compile_bound(&bound);
-    let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let program = shell
-        .register_program(&ProgramRegistration {
-            program_hash: 0xf100_0000 + first_channel,
-            emitted_kernels: emit_program(backend, &stages, &bound),
-            emitter_version: backend.emitter_version(),
-            launch,
-            ..Default::default()
-        })
+        .register_program(&crate::guest::registration(
+            &bound,
+            0xf100_0000 + first_channel,
+        ))
         .expect("the program registers");
     let count = bound.container.channels.len();
     let ids: Vec<engine::ChannelId> = (0..count as u64)
         .map(|at| engine::ChannelId(first_channel + at))
         .collect();
-    let slots = guest.slots(
-        &shell.program_facts(program).expect("the program's facts"),
-        |_| false,
-    );
     let extents = Extents {
         row_count: 1,
         token_count: 1,
@@ -169,12 +96,7 @@ pub(crate) fn bind(
         query_len: 1,
         ..Extents::default()
     };
-    let (scratch, pair) = guest.places(
-        (program, extents),
-        &shell
-            .guest_state(program, extents)
-            .expect("the program's guest state"),
-    );
+    let seat = guest.seat(shell, program, extents, |_| false);
     shell
         .bind_program(
             program,
@@ -184,14 +106,7 @@ pub(crate) fn bind(
             PortMask::NONE,
             &vec![None; count],
             &ids,
-            backend_cuda::program::Slots {
-                instance_chunks: None,
-                instance: slots.0,
-                rings: slots.1,
-                scratch,
-                pair,
-                pair_generation: 0,
-            },
+            seat,
         )
         .expect("the device-geometry instance binds")
 }
@@ -266,10 +181,17 @@ pub(crate) struct Fixture {
 }
 
 pub(crate) fn fixture() -> Fixture {
-    let trace = poem::trace_hybrid("write-floor-micro", &Micro, Platform::Cuda);
+    let trace = micro::trace("write-floor-micro");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&trace, 2718).write(dir.path());
-    let mut shell = shell(trace.clone(), &path);
+    let mut shell = micro::load(
+        &trace,
+        &path,
+        (2, 64),
+        micro::CONTEXT,
+        2,
+        micro::pinned(Graphs::Off),
+    );
     let facts = shell.chunk_facts().expect("the chunk facts");
     shell.take_refs();
     let segments = facts.segments.committed.max(1);

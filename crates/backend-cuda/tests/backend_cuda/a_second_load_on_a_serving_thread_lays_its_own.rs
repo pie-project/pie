@@ -5,7 +5,8 @@
 //! buffer asked by serving stays refused
 //! (`a_buffer_asked_after_ready_is_refused_by_name`).
 
-use crate::common_encoder::{Rig, Weights, trace};
+use crate::common::Weights;
+use crate::common_encoder::{Rig, trace};
 use backend_cuda::Graphs;
 use backend_cuda::device::alloc;
 

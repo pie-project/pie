@@ -2,7 +2,7 @@
 //! its planes seeded by name as floats (a packed plane encoded by the
 //! import), its load, and the drift between two answers of one row.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use backend_cuda::Shell;
 #[cfg(feature = "cuda")]
@@ -19,21 +19,13 @@ use poem_compiler::catalog::Deployment;
 use poem_compiler::testing;
 use poem_ir::Trace;
 
-use super::{contract_of, fnv};
+use super::fnv;
 
 /// The tokens a fire of a lane reads as long a context as a test states.
 pub const CONTEXT: u32 = 1024;
 /// The tokens a kv page holds.
 #[cfg(feature = "cuda")]
 pub const PAGE: u32 = 16;
-
-pub struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// `entry`'s trace under `deploy`, the file `family` its program is stated in
 /// (its family's, or one of `lib/`) restated as
@@ -111,7 +103,7 @@ fn write_floats(path: &Path, trace: &Trace) {
 
 /// The miniature of `trace` imported and loaded for `slots` lanes of
 /// [`CONTEXT`] tokens, its experts laid as a serve lays them.
-pub fn load(trace: &Trace, tag: &str, slots: u32) -> (Shell, Scratch) {
+pub fn load(trace: &Trace, tag: &str, slots: u32) -> (Shell, tempfile::TempDir) {
     load_with(trace, tag, slots, backend_cuda::Knobs::default())
 }
 
@@ -121,7 +113,7 @@ pub fn load_with(
     tag: &str,
     slots: u32,
     knobs: backend_cuda::Knobs,
-) -> (Shell, Scratch) {
+) -> (Shell, tempfile::TempDir) {
     load_placed(trace, tag, slots, knobs, 0)
 }
 
@@ -132,22 +124,8 @@ pub fn load_placed(
     slots: u32,
     knobs: backend_cuda::Knobs,
     off: usize,
-) -> (Shell, Scratch) {
-    let dir = std::env::temp_dir().join(format!("pie-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("the scratch directory is made");
-    let scratch = Scratch(dir);
-    let floats = scratch.0.join("floats.zt");
-    write_floats(&floats, trace);
-    let artifact = scratch.0.join("serving.zt");
-    checkpoint::testkit::artifact::import(
-        &floats,
-        &contract_of(&floats, trace),
-        &checkpoint::layout::Records::canonical(),
-        &artifact,
-    )
-    .unwrap_or_else(|why| panic!("{tag} imports: {why}"));
-    drop(std::fs::remove_file(&floats));
-    let contract = contract_of(&artifact, trace);
+) -> (Shell, tempfile::TempDir) {
+    let (scratch, artifact, contract) = super::imported(trace, write_floats);
     let target =
         checkpoint::plan::StorageTarget::for_backend(checkpoint::types::BackendKind::Cuda, 0, 1);
     let prospect = backend_cuda::weights::prospect(trace, &contract, &artifact, target)

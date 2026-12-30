@@ -6,50 +6,43 @@
 //! non-context row reads the video lane's first position, each stream
 //! answering through its own arm.
 
-use crate::common_dit::{Rig, WIDTH, Weights, attach, lane};
-use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Value, fact, ops, trace_hybrid};
+use crate::common::Weights;
+use crate::common_dit::{Rig, WIDTH, attach, lane};
+use poem::{Dtype, Input, Value, fact, ops};
 use poem_ir::InputAxis;
 
-struct Peer;
-
-impl ForwardHybrid for Peer {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
-    fn forward(&self, inputs: Input) {
-        inputs
-            .recorder()
-            .declare_switch("stream", &["context", "video", "audio"]);
-        let context = fact::switch_is("stream", "context");
-        let video = fact::switch_is("stream", "video");
-        let audio = fact::switch_is("stream", "audio");
-        let rest = inputs.on(!context.clone());
-        let videos = rest.on(video.clone());
-        let _x = inputs.input("latents", Dtype::Bf16, InputAxis::Row, WIDTH, None);
-        let _t = inputs.input("timestep", Dtype::F32, InputAxis::Lane, 1, None);
-        let pos = inputs.input("positions", Dtype::F32, InputAxis::Row, 2, None);
-        let packed = ops::gather::pack_rows(
-            &pos.on(!context.clone()).on(video.clone()),
-            &videos.row_permutation(),
-        );
-        let peer = ops::gather::group_first(
-            &packed,
-            &videos.group_indptr(),
-            &rest.group_of_lane(),
-            &rest.request_of_token(),
-        );
-        let on_video = peer.on(video);
-        let on_audio = peer.on(audio);
-        let peer = Value::merge(vec![
-            ops::elemwise::fill_width(&pos.on(context), 2, -1.0),
-            ops::elemwise::add(&on_video, &on_video),
-            ops::elemwise::sqrt(&on_audio),
-        ]);
-        let pad = ops::elemwise::fill_width(&peer, WIDTH - 2, 0.0);
-        let out = ops::gather::concat_cols(&[&peer, &pad]);
-        poem::output("velocity", &ops::elemwise::cast(&out, Dtype::Bf16), None);
-    }
+fn peer(inputs: Input) {
+    inputs
+        .recorder()
+        .declare_switch("stream", &["context", "video", "audio"]);
+    let context = fact::switch_is("stream", "context");
+    let video = fact::switch_is("stream", "video");
+    let audio = fact::switch_is("stream", "audio");
+    let rest = inputs.on(!context.clone());
+    let videos = rest.on(video.clone());
+    let _x = inputs.input("latents", Dtype::Bf16, InputAxis::Row, WIDTH, None);
+    let _t = inputs.input("timestep", Dtype::F32, InputAxis::Lane, 1, None);
+    let pos = inputs.input("positions", Dtype::F32, InputAxis::Row, 2, None);
+    let packed = ops::gather::pack_rows(
+        &pos.on(!context.clone()).on(video.clone()),
+        &videos.row_permutation(),
+    );
+    let peer = ops::gather::group_first(
+        &packed,
+        &videos.group_indptr(),
+        &rest.group_of_lane(),
+        &rest.request_of_token(),
+    );
+    let on_video = peer.on(video);
+    let on_audio = peer.on(audio);
+    let peer = Value::merge(vec![
+        ops::elemwise::fill_width(&pos.on(context), 2, -1.0),
+        ops::elemwise::add(&on_video, &on_video),
+        ops::elemwise::sqrt(&on_audio),
+    ]);
+    let pad = ops::elemwise::fill_width(&peer, WIDTH - 2, 0.0);
+    let out = ops::gather::concat_cols(&[&peer, &pad]);
+    poem::output("velocity", &ops::elemwise::cast(&out, Dtype::Bf16), None);
 }
 
 #[test]
@@ -57,7 +50,7 @@ fn a_group_first_run_over_another_stream_s_rows_reads_its_packed_rows() {
     if !crate::common::require_device() {
         return;
     }
-    let plan = trace_hybrid("peer", &Peer, Platform::Cuda);
+    let plan = crate::common::recorded("peer", peer);
     let weights = Weights::random(&plan, 7);
     let mut rig = Rig::load_plan(plan, &weights, 32, vec![32]);
     let rows = 3u32;

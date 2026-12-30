@@ -2,89 +2,21 @@
 //! A guest program's state lies in `Instance` slots: it changes owner clean,
 //! and parks, unparks and evacuations move it whole or not at all.
 
-use std::path::Path;
-
-use crate::common_encoder::{Weights, contract_for};
+use crate::common::Weights;
+use crate::common::micro::{self, VOCAB};
 use backend_cuda::serve::{Attached, StepView};
-use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
-use engine::ProgramRegistration;
+use backend_cuda::{Graphs, Lane, Seated, Shell};
 use engine::frame::Shell as FrameShell;
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::{GeometryClass, PortMask, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
-use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops};
-use poem_compiler::Budget;
+use poem::Request;
 
-const VOCAB: u32 = 64;
-const WIDTH: u64 = 128;
-const HEAD_DIM: u32 = 64;
-const HEADS: u32 = 2;
-const KV_ROW: &str = "kv";
 /// A decode row a lane: 64 lanes are a fire of 64 rows.
 const ROWS: u32 = 1;
 const LANES: u32 = 64;
-
-struct Micro;
-
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        let mut spec = StateRows::new();
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
-        spec
-    }
-
-    fn forward(&self, inputs: Input) {
-        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        let table = w("embed", u64::from(VOCAB), WIDTH);
-        let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
-        let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
-        let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
-        ops::attn::kv_append(
-            &k,
-            Some(&v),
-            inputs.kv(KV_ROW),
-            &inputs.write_page(KV_ROW),
-            &inputs.write_offset(KV_ROW),
-        );
-        let a = ops::attn::attend(
-            &q, &inputs, KV_ROW, HEADS, HEADS, HEAD_DIM, 0.125, None, None, None, false, None,
-            None, false, false,
-        );
-        let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
-        let logits = ops::linear::lm_head(&h, &table);
-        poem::output("logits", &logits, None);
-    }
-}
-
-fn shell(trace: poem::Trace, path: &Path) -> Shell {
-    let contract = contract_for(&trace, path).expect("the random planes fit the trace");
-    let mut shell = Shell::load(Boot {
-        knobs: backend_cuda::Knobs {
-            pin: Some((Graphs::Off, None)),
-            ..backend_cuda::Knobs::default()
-        },
-        ..crate::common::boot(
-            trace,
-            &contract,
-            path,
-            Budget::new(LANES, LANES * ROWS),
-            64,
-            LANES,
-        )
-    })
-    .expect("the shell loads");
-    for slot in 0..LANES {
-        shell.open(slot).expect("the slot opens");
-    }
-    shell
-}
 
 /// An epilogue putting the lane's argmax.
 fn epilogue() -> TraceContainer {
@@ -118,17 +50,8 @@ fn epilogue() -> TraceContainer {
 
 fn register(shell: &mut Shell) -> engine::ProgramId {
     let bound = crate::bound::logits(epilogue(), VOCAB).expect("the epilogue binds");
-    let stages = compile_bound(&bound);
-    let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     shell
-        .register_program(&ProgramRegistration {
-            program_hash: 0x9e57,
-            emitted_kernels: emit_program(backend, &stages, &bound),
-            emitter_version: backend.emitter_version(),
-            launch,
-            ..Default::default()
-        })
+        .register_program(&crate::guest::registration(&bound, 0x9e57))
         .expect("the program registers")
 }
 
@@ -179,19 +102,21 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
     if !crate::common::require_device() {
         return;
     }
-    let trace = poem::trace_hybrid("guest-state-owner", &Micro, Platform::Cuda);
+    let trace = micro::trace("guest-state-owner");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&trace, 4251).write(dir.path());
     let word = trace.facts.word(&Request::new(ROWS, false));
     let tokens: Vec<Vec<u32>> = vec![vec![7]];
 
-    let mut shell = shell(trace, &path);
-    let facts = shell.chunk_facts().expect("the chunk facts");
-    let segments = facts.segments.committed.max(1);
-    shell
-        .commit_segments(segments)
-        .expect("the first segment commits");
-    let mut guest = crate::guest::Guest::of(&facts, segments * facts.segment_chunks);
+    let mut shell = micro::load(
+        &trace,
+        &path,
+        (LANES, LANES * ROWS),
+        64,
+        LANES,
+        micro::pinned(Graphs::Off),
+    );
+    let mut guest = crate::guest::Guest::in_shell(&mut shell);
     let program = register(&mut shell);
     let extents = Extents {
         row_count: 1,
@@ -332,13 +257,20 @@ fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
     if !crate::common::require_device() {
         return;
     }
-    let trace = poem::trace_hybrid("guest-kept-evac", &Micro, Platform::Cuda);
+    let trace = micro::trace("guest-kept-evac");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&trace, 4261).write(dir.path());
     let word = trace.facts.word(&Request::new(ROWS, false));
     let tokens: Vec<Vec<u32>> = vec![vec![11]];
 
-    let mut shell = shell(trace, &path);
+    let mut shell = micro::load(
+        &trace,
+        &path,
+        (LANES, LANES * ROWS),
+        64,
+        LANES,
+        micro::pinned(Graphs::Off),
+    );
     let facts = shell.chunk_facts().expect("the chunk facts");
     let segments = facts.segments.committed.max(1);
     shell
@@ -505,13 +437,20 @@ fn an_evacuation_refused_late_moves_nothing() {
     if !crate::common::require_device() {
         return;
     }
-    let trace = poem::trace_hybrid("guest-evacuation-atomic", &Micro, Platform::Cuda);
+    let trace = micro::trace("guest-evacuation-atomic");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&trace, 4257).write(dir.path());
     let word = trace.facts.word(&Request::new(ROWS, false));
     let tokens: Vec<Vec<u32>> = vec![vec![7]];
 
-    let mut shell = shell(trace, &path);
+    let mut shell = micro::load(
+        &trace,
+        &path,
+        (LANES, LANES * ROWS),
+        64,
+        LANES,
+        micro::pinned(Graphs::Off),
+    );
     let facts = shell.chunk_facts().expect("the chunk facts");
     let segments = facts.segments.committed.max(1);
     shell

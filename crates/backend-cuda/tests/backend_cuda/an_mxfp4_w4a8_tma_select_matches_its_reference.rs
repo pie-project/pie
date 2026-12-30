@@ -7,6 +7,7 @@
 //! (up projection) and routed-input (down projection) selects with
 //! `routes >= 256` and a non-128-multiple route tail (`80 * 4 = 320` routes).
 
+use crate::common::cosine;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -241,18 +242,6 @@ fn run_mode(
         "serving fire must walk 0 unrecorded fires"
     );
     out.remove(0)
-}
-
-fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-    for (&x, &y) in a.iter().zip(b) {
-        let (x, y) = (f64::from(x), f64::from(y));
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    dot / (na.sqrt() * nb.sqrt()).max(1e-30)
 }
 
 fn spread(a: &[f32]) -> f32 {

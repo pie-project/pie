@@ -10,6 +10,7 @@
 //! Beside it, the answer such a release is served with instead: its f32
 //! bytes read over to bf16 at load, which answers what the host does.
 
+use crate::common::cosine;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -27,14 +28,6 @@ const PROMPT: &[u32] = &[0, 5, 7, 9, 2];
 /// ESM-2 35M two layers deep: an encoder whose rows the shell reads
 /// back, so a fire's values can be looked at at all.
 const ENTRY: &str = "esm2.poem";
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn models() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
@@ -179,37 +172,20 @@ fn on_host(trace: &Trace, weights: &HashMap<String, Vec<f32>>, width: usize) -> 
     all[all.len() - width..].to_vec()
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-    for (&x, &y) in a.iter().zip(b) {
-        dot += f64::from(x) * f64::from(y);
-        na += f64::from(x) * f64::from(x);
-        nb += f64::from(y) * f64::from(y);
-    }
-    dot / (na.sqrt() * nb.sqrt()).max(1e-30)
-}
-
-fn scratch(what: &str) -> (Scratch, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("pie-wide-weight-{what}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("a scratch directory");
-    let ckpt = dir.join("fixture.zt");
-    (Scratch(dir), ckpt)
-}
-
 #[test]
 fn a_weight_wider_than_the_compute_dtype_is_refused_by_name() {
     if !crate::common::require_device() {
         return;
     }
-    let (scratch, ckpt) = scratch("wide");
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let ckpt = scratch.path().join("fixture.zt");
     let trace = trace_at(Dtype::F32, true);
     assert!(
         trace.params.iter().any(|p| p.dtype == Dtype::F32),
         "the plan under test holds no f32 weight"
     );
     let planes = weights_file(&ckpt, &trace, false);
-    let why = match on_device(&trace, &ckpt, scratch.0.as_path()) {
+    let why = match on_device(&trace, &ckpt, scratch.path()) {
         Err(why) => why,
         Ok(rows) => panic!(
             "a plan holding f32 weights under bf16 activations answered {} values ({} of them \
@@ -233,14 +209,15 @@ fn a_release_s_f32_bytes_are_read_over_at_load() {
     if !crate::common::require_device() {
         return;
     }
-    let (scratch, ckpt) = scratch("read-over");
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let ckpt = scratch.path().join("fixture.zt");
     let trace = trace_at(Dtype::Bf16, false);
     assert!(
         trace.params.iter().all(|p| p.dtype == Dtype::Bf16),
         "the plan under test holds a weight the compute dtype is not"
     );
     let planes = weights_file(&ckpt, &trace, true);
-    let rows = on_device(&trace, &ckpt, scratch.0.as_path())
+    let rows = on_device(&trace, &ckpt, scratch.path())
         .unwrap_or_else(|why| panic!("the load or the fire refuses f32 bytes: {why}"));
     assert!(
         rows.iter().all(|v| v.is_finite()),

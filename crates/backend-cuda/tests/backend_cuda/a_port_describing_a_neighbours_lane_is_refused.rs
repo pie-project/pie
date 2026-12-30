@@ -5,7 +5,8 @@
 //! table. The attachment's lanes are refused by name before any position
 //! or slot is written, and the neighbour reads as it did.
 
-use crate::a_row_placed_below_its_floor_is_refused::{Fixture, PAGE, bind, fixture, read};
+use crate::a_row_placed_below_its_floor_is_refused::{Fixture, bind, fixture, read};
+use crate::common::micro::PAGE;
 use backend_cuda::serve::Attached;
 use backend_cuda::{Fault, Lane, Seated, Shell};
 
