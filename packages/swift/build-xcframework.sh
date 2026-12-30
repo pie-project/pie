@@ -26,6 +26,9 @@ esac
 export IPHONEOS_DEPLOYMENT_TARGET=26.0 IPHONESIMULATOR_DEPLOYMENT_TARGET=26.0 MACOSX_DEPLOYMENT_TARGET=26.0
 
 target="${CARGO_TARGET_DIR:-$root/target-apple}"
+# A crate's C keeps its debug info in a static library, which nothing strips:
+# its paths are written as rustc's are.
+export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$root=/pie -ffile-prefix-map=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 slices=("$@")
 [ $# -gt 0 ] || slices=(aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin)
 for triple in "${slices[@]}"; do
