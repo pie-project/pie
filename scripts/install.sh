@@ -184,6 +184,11 @@ fi
 
 tar -C "${tmp}" -xzf "${tmp}/${asset}"
 [ -f "${tmp}/pie" ] || err "archive did not contain a 'pie' binary"
+lacking=""
+for kind in policies drivers models importers; do
+  [ -d "${tmp}/share/pie/${kind}" ] || lacking="${lacking:+${lacking}, }${kind}"
+done
+[ -z "$lacking" ] || err "the archive of ${PIE_VERSION} carries no ${lacking}: ${url}. Nothing was installed. This script installs 0.7.0 and later: set PIE_VERSION to one of those, or leave it unset for the latest."
 
 step "Installing binaries"
 if ! mkdir -p "${PIE_INSTALL_DIR}"; then
@@ -212,18 +217,10 @@ PIE_SHARE_DIR="${PIE_PREFIX_DIR}/share/pie"
 # the importers `ztensor import` reads a release by (`<family>.poem`).
 for kind in policies drivers models importers; do
   step "Installing ${kind}"
-  if [ -d "${tmp}/share/pie/${kind}" ]; then
-    mkdir -p "${PIE_SHARE_DIR}/${kind}" || err "could not create ${PIE_SHARE_DIR}/${kind}"
-    cp -R "${tmp}/share/pie/${kind}/." "${PIE_SHARE_DIR}/${kind}/" \
-      || err "could not install the ${kind} to ${PIE_SHARE_DIR}/${kind}"
-    ok "${kind} were installed to ${PIE_SHARE_DIR}/${kind}"
-  elif [ "$kind" = importers ]; then
-    detail "The archive carries no importers"
-  elif [ "$kind" = policies ]; then
-    warn "the archive carries no policies; pie-server needs ${PIE_SHARE_DIR}/policies/default.wasm (or [runtime] worker_policy naming a .wasm path)"
-  else
-    detail "The archive carries no ${kind}: this release has them in its binaries"
-  fi
+  mkdir -p "${PIE_SHARE_DIR}/${kind}" || err "could not create ${PIE_SHARE_DIR}/${kind}"
+  cp -R "${tmp}/share/pie/${kind}/." "${PIE_SHARE_DIR}/${kind}/" \
+    || err "could not install the ${kind} to ${PIE_SHARE_DIR}/${kind}"
+  ok "${kind} were installed to ${PIE_SHARE_DIR}/${kind}"
 done
 
 # Python and JavaScript inferlets run under a language component per

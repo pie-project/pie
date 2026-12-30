@@ -182,6 +182,10 @@ try {
     if (-not $sourceExe) {
         Stop-WithError "archive did not contain a pie.exe binary"
     }
+    $lacking = @("policies", "drivers", "models", "importers") | Where-Object { -not (Test-Path (Join-Path $extractDir "share\pie\$_")) }
+    if ($lacking) {
+        Stop-WithError "the archive of $version carries no $($lacking -join ', '): $url. Nothing was installed. This script installs 0.7.0 and later: set PIE_VERSION to one of those, or leave it unset for the latest."
+    }
 
     Write-Step "Installing binaries"
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
@@ -210,17 +214,9 @@ try {
         Write-Step "Installing $kind"
         $kindSrc = Join-Path $extractDir "share\pie\$kind"
         $kindDir = Join-Path $shareDir $kind
-        if (Test-Path $kindSrc) {
-            New-Item -ItemType Directory -Force -Path $kindDir | Out-Null
-            Copy-Item -Force -Recurse -Path (Join-Path $kindSrc "*") -Destination $kindDir
-            Write-Ok "$kind were installed to $kindDir"
-        } elseif ($kind -eq "importers") {
-            Write-Detail "The archive carries no importers"
-        } elseif ($kind -eq "policies") {
-            Write-Warn "the archive carries no policies; pie-server needs $(Join-Path $kindDir "default.wasm") (or [runtime] worker_policy naming a .wasm path)"
-        } else {
-            Write-Detail "The archive carries no ${kind}: this release has them in its binaries"
-        }
+        New-Item -ItemType Directory -Force -Path $kindDir | Out-Null
+        Copy-Item -Force -Recurse -Path (Join-Path $kindSrc "*") -Destination $kindDir
+        Write-Ok "$kind were installed to $kindDir"
     }
 
     # Python and JavaScript inferlets run under a language component per
