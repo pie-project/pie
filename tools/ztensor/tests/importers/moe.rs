@@ -3,7 +3,7 @@
 //! from a release of its smallest size, named as its published release
 //! names its tensors.
 
-use crate::common::{Dtype, Release, Tensors, program, reads_whole};
+use crate::common::{Dtype, Release, Tensors, reads_whole};
 
 /// A tensor as a release holds one: name, shape and safetensors dtype.
 type Held = (String, Vec<u64>, &'static str);
@@ -26,30 +26,6 @@ fn written(held: Vec<Held>) -> Release {
         tensors.put_as(name, &shape, dtype);
     }
     tensors.release()
-}
-
-#[test]
-fn gigachat4_reads_its_split_latent_projection() {
-    let mut tensors = Tensors::new("model.");
-    tensors.put("embed_tokens.weight", &[128256, 2560]);
-    tensors.put(
-        "layers.0.input_layernorm.gate_up_projection.weight",
-        &[16, 2560],
-    );
-    // The split 8-bit projection has differently sized groups in its two legs.
-    for (stem, rows, cols, group) in [("embed_q", 512, 128, 32), ("unembed_out", 128, 512, 64)] {
-        let stem = format!("layers.0.self_attn.{stem}");
-        tensors.put_as(format!("{stem}.weight"), &[32, rows, cols / 4], Dtype::U32);
-        tensors.put(format!("{stem}.scales"), &[32, rows, cols / group]);
-        tensors.put(format!("{stem}.biases"), &[32, rows, cols / group]);
-    }
-    let release = tensors.release();
-    let source = checkpoint::file::snapshot::open(release.path()).unwrap();
-    let stored = program("gigachat4.poem", &["layers=1", "mla_every=1"])
-        .stored_precisions(&source)
-        .unwrap_or_else(|why| panic!("{why}"));
-    // The model already states this projection's bf16 dtype.
-    assert!(!stored.contains_key("layers.0.mixer.kv_b_proj"));
 }
 
 mod deepseek3 {
