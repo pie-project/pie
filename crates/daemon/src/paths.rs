@@ -16,12 +16,6 @@ pub fn default_cache_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("pie"))
 }
 
-/// Default directory for cached device tuning profiles (`<cache_dir>/profiles`).
-#[must_use]
-pub fn default_profiles_dir() -> PathBuf {
-    default_cache_dir().join("profiles")
-}
-
 /// The cluster policy a controller runs when its configuration names none.
 pub const DEFAULT_CLUSTER_POLICY: &str = "default-cluster.wasm";
 
@@ -97,19 +91,6 @@ fn checkouts() -> impl Iterator<Item = PathBuf> {
     #[cfg(not(debug_assertions))]
     let own = None;
     above.into_iter().chain(own)
-}
-
-/// The drivers' README, whose table lists the route (`driver` and `args`)
-/// each model entry takes: `share/pie/drivers/README.md` (beside the
-/// drivers, as `scripts/build-drivers.sh` places it), else a checkout's
-/// `drivers/README.md`. `None` where there is none.
-#[must_use]
-pub fn drivers_readme() -> Option<PathBuf> {
-    share_dirs("drivers")
-        .into_iter()
-        .map(|dir| dir.join("README.md"))
-        .chain(checkouts().map(|root| root.join("drivers/README.md")))
-        .find(|path| path.is_file())
 }
 
 /// The checkout of pie `exe` lies under, told by this crate in it.
@@ -243,8 +224,6 @@ mod tests {
                 .iter()
                 .any(|dir| dir.join("lib/nn.poem").is_file())
         );
-        #[cfg(debug_assertions)]
-        assert!(drivers_readme().is_some_and(|readme| readme.ends_with("README.md")));
         let why = driver_component("no-such-driver").unwrap_err().to_string();
         assert!(why.contains("`no-such-driver.wasm`"), "{why}");
         let why = driver_component("no-such-driver.wasm")
