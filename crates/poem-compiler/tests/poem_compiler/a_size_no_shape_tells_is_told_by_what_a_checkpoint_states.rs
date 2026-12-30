@@ -22,6 +22,11 @@ fn sized(program: &Program, size: &str) -> Program {
 #[test]
 fn every_two_sizes_of_one_shape_state_what_tells_them_apart() {
     let source = Source::dir(models_dir());
+    let bolt = sized(&Program::open(&source, "gemma4.poem").unwrap(), "bolt_e2b");
+    let line = "if role == 'model' and message.get('tool_calls')";
+    assert!(bolt.states().unwrap().iter().flatten().any(|s| matches!(
+        &s.want, poem::import::format::Want::Wording { has, .. } if has == &[line]
+    )));
     let untold = |entry: &String| -> Vec<String> {
         let family = Program::open(&source, &format!("{entry}.poem")).expect("it opens");
         // (a part may be missing from a checkpoint: it tells no size)
