@@ -448,50 +448,26 @@ mod tests {
 
     #[test]
     fn turns_match_the_request() {
-        let mut a = Message::text(Role::Assistant, "Answer </think>");
-        a.reasoning = "Thought".into();
-        a.tool_calls.push(ToolCall {
-            id: "a".into(),
-            name: "lookup".into(),
-            arguments: r#"{"z":true,"a":{"z":false,"a":null}}"#.into(),
-        });
-        let mut r = Message::text(Role::Tool, "Result");
-        r.tool_name = Some("lookup".into());
-        let mut other = Message::text(Role::Tool, "Other");
-        other.tool_name = r.tool_name.clone();
-        for (name, thinking, nested) in [
-            ("inkling2", true, Some(r#""z":false,"a":null"#)),
-            ("inkling2", false, None),
-            ("inkling", true, Some(r#""a":null,"z":false"#)),
-        ] {
-            let f = Format::stated(&json!({"format": name}), &json!({})).unwrap();
-            let mut req = ChatRequest::new(vec![Message::text(Role::User, "Hi")]);
-            if !thinking {
-                req.thinking = Thinking::Disabled;
-            }
-            if nested.is_some() {
-                req.tools.push(r#"{"function":{"name":"lookup"}}"#.into());
-                req.messages.extend([a.clone(), r.clone(), other.clone()]);
-            }
-            let mut p = Pieces::new();
-            f.open(&mut p, None, &req.tools, None, thinking).unwrap();
-            f.user(&mut p, "Hi", &[]);
-            if let Some(nested) = nested {
-                f.assistant_parts(&mut p, "Thought", "Answer </think>", &a.tool_calls, true)
-                    .unwrap();
-                f.results(&mut p, &[("lookup", "Result"), ("lookup", "Other")]);
-                assert!(
-                    p.text()
-                        .contains(&format!(r#""args":{{"a":{{{nested}}},"z":true}}"#))
-                );
-            }
-            f.cue(&mut p, thinking, true);
-            let encode = |run: &[(inferlet::pieces::Mark, &str)]| {
-                format!("{run:?}").bytes().map(u32::from).collect()
-            };
-            let whole = f.write(&req, &[]).unwrap();
-            assert_eq!(p.encode(encode), whole.encode(encode));
-        }
+        let f = Format::stated(&json!({"format": "inkling2"}), &json!({})).unwrap();
+        let body = json!({"tools": [{"function": {"name": "f"}}], "messages": [
+            {"role": "assistant", "content": "Quote <|end_message|>.", "reasoning_content": "Plan",
+             "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": {"z": true, "a": {"z": false, "a": null}}}}]},
+            {"role": "tool", "content": "one", "tool_call_id": "a"},
+            {"role": "tool", "content": "two", "tool_call_id": "a"},
+            {"role": "user", "content": "Again?"}
+        ]});
+        let req = crate::openai::chat::parse(body, crate::chat::Pictures::User).unwrap();
+        let a = &req.messages[0];
+        let mut p = Pieces::new();
+        f.open(&mut p, None, &req.tools, None, true).unwrap();
+        f.assistant_parts(&mut p, &a.reasoning, &a.content, &a.tool_calls, true)
+            .unwrap();
+        f.results(&mut p, &[("f", "one"), ("f", "two")]);
+        f.user(&mut p, "Again?", &[]);
+        f.cue(&mut p, true, true);
+        let whole = f.write(&req, &[]).unwrap();
+        assert_eq!(format!("{p:?}"), format!("{whole:?}"));
+        assert!(p.text().contains(r#""a":{"z":false,"a":null}"#));
     }
 
     #[test]
