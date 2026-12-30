@@ -693,7 +693,7 @@ pub(crate) fn create_engine_backend(
     } else {
         overrides
     };
-    let mut core = shard::ShardCore::new(raw_backend).with_blob_cache_dir(cache_dir.join("blobs"));
+    let mut core = shard::ShardCore::new(raw_backend).with_blob_cache_dir(cache_dir.join("shards"));
     if let Some(snap) = shard_snapshot_dir {
         core = core.with_snapshot_dir(snap.to_path_buf())?;
     }
@@ -1352,7 +1352,7 @@ fn open_gpu_endpoints(
                 );
             }
             let mut core =
-                shard::ShardCore::new(eng).with_blob_cache_dir(ctx.cache_dir.join("blobs"));
+                shard::ShardCore::new(eng).with_blob_cache_dir(ctx.cache_dir.join("shards"));
             if let Some(snap) = ctx.shard_snapshot_dir {
                 core = core.with_snapshot_dir(snap.to_path_buf())?;
             }

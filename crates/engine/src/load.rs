@@ -151,7 +151,7 @@ pub enum Checkpoint {
     Path(PathBuf),
     /// Remote shard weight resolution: uses `local_path` zero-copy when present
     /// locally, otherwise streams only this rank's projected weight slices
-    /// from Head's `SliceStreamServer` at `stream_addr` into `<cache_dir>/blobs/`.
+    /// from Head's `SliceStreamServer` at `stream_addr` into `<cache_dir>/shards/`.
     Remote {
         local_path: PathBuf,
         stream_addr: String,

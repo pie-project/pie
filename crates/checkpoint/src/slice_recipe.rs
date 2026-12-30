@@ -337,7 +337,7 @@ impl SliceRecipe {
     }
 }
 
-/// Single content-addressed LRU-bounded fallback blob cache (`<cache_dir>/blobs/<xxh3>`).
+/// Single content-addressed LRU-bounded fallback blob cache (`<cache_dir>/shards/<xxh3>`).
 ///
 /// Used ONLY when a shard lacks local weights (remote cold start) or crosses
 /// heterogeneous platforms requiring repack; local homogeneous `.zt` TP loads
