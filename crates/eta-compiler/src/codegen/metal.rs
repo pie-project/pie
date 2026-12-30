@@ -1,4 +1,3 @@
-pub mod effects;
 pub mod fused;
 pub mod intrinsics;
 pub mod nucleus;
@@ -11,9 +10,6 @@ pub mod topk;
 pub mod validate;
 
 pub use crate::codegen::op_view::OpView;
-pub use effects::{
-    channel_effects, emit_commit, emit_grouped_commit, emit_grouped_readiness, emit_readiness,
-};
 pub use fused::{emit_fused_region, emit_grouped_fused_region};
 pub use intrinsics::{
     M2_INTRINSIC_TABLE_BUFFER, M2_INTRINSIC_TOP_BUFFER, M2_LOGITS_BUFFER,
@@ -42,15 +38,4 @@ pub const LIBRARY_FORMS: crate::plan::LibraryForms = crate::plan::LibraryForms {
 
 pub const METAL_M1_EMITTER_VERSION: u16 = 88;
 
-pub const METAL_M1_MAX_CHANNELS: usize = 29;
-
 pub const METAL_M2_MAX_FUSED_CHANNELS: usize = 12;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct M1ChannelEffect {
-    pub requires_full: bool,
-    pub requires_empty: bool,
-    pub take: bool,
-    pub put: bool,
-    pub capacity: u32,
-}

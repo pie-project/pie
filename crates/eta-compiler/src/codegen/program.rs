@@ -85,7 +85,7 @@ impl Backend {
 pub fn emit_program(
     backend: Backend,
     stages: &[CompiledStage],
-    bound: &BoundTrace,
+    _bound: &BoundTrace,
 ) -> Vec<EmittedKernel> {
     let mut kernels = Vec::new();
     match backend {
@@ -113,7 +113,6 @@ pub fn emit_program(
             for (stage_index, stage) in stages.iter().enumerate() {
                 emit_metal_stage(stage, stage_index, &mut kernels);
             }
-            emit_metal_program_effects(bound, &mut kernels);
         }
     }
     kernels
@@ -282,44 +281,6 @@ fn emit_metal_stage(stage: &CompiledStage, stage_index: usize, out: &mut Vec<Emi
             kernel.steps = steps;
         }
     }
-
-    let version = crate::codegen::metal::METAL_M1_EMITTER_VERSION;
-    let ready = format!("ptir_m3_generic_ready_v{version}");
-    let source = crate::codegen::metal::emit_grouped_readiness(&ready);
-    out.push(make_emitted_kernel(
-        KernelKind::Readiness,
-        stage_index,
-        0,
-        ready,
-        Ok(source),
-    ));
-    let commit = format!("ptir_m3_generic_commit_v{version}");
-    let source = crate::codegen::metal::emit_grouped_commit(&commit);
-    out.push(make_emitted_kernel(
-        KernelKind::Commit,
-        stage_index,
-        0,
-        commit,
-        Ok(source),
-    ));
-}
-
-fn emit_metal_program_effects(bound: &BoundTrace, out: &mut Vec<EmittedKernel>) {
-    let effects = crate::codegen::metal::channel_effects(bound);
-    for (kind, prefix, source) in [
-        (
-            KernelKind::Readiness,
-            "m1_ready",
-            crate::codegen::metal::emit_readiness(METAL_UNNAMED, &effects),
-        ),
-        (
-            KernelKind::Commit,
-            "m1_commit",
-            crate::codegen::metal::emit_commit(METAL_UNNAMED, &effects),
-        ),
-    ] {
-        push_metal(out, kind, 0, 1, prefix, source);
-    }
 }
 
 fn grouped_library(stage: &CompiledStage, region: &Region) -> Option<LibraryOp> {
@@ -348,10 +309,10 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    /// Metal emits what its engine asks: no singleton kernel, and a grouped
-    /// one only at a fused region's slot, past the singleton partition's.
+    /// Metal emits a grouped kernel at each fused region's slot, where its
+    /// engine asks for it: past the singleton partition's.
     #[test]
-    fn metal_emits_no_singleton_kernel() {
+    fn metal_emits_a_grouped_kernel_where_its_engine_asks() {
         use crate::plan::compile_bound;
         use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
         use eta_ir::op::Op;
@@ -382,11 +343,6 @@ mod tests {
         let stages = compile_bound(&bound);
         let singles = stages[0].singleton.regions.len() as u32;
         let kernels = emit_program(Backend::Metal, &stages, &bound);
-        assert!(
-            kernels
-                .iter()
-                .all(|kernel| kernel.kind != KernelKind::Singleton)
-        );
         let grouped: Vec<u32> = kernels
             .iter()
             .filter(|kernel| kernel.kind == KernelKind::Grouped)

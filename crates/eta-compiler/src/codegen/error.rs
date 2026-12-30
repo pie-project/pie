@@ -6,8 +6,6 @@ pub enum EmitterKind {
     CudaOrder,
     CudaScan,
     CudaMatMul,
-    MetalReadiness,
-    MetalCommit,
     MetalFused,
 }
 
@@ -18,8 +16,6 @@ impl EmitterKind {
             EmitterKind::CudaOrder => "CUDA order",
             EmitterKind::CudaScan => "CUDA scan",
             EmitterKind::CudaMatMul => "CUDA matmul",
-            EmitterKind::MetalReadiness => "readiness kernel",
-            EmitterKind::MetalCommit => "commit kernel",
             EmitterKind::MetalFused => "fused region",
         }
     }

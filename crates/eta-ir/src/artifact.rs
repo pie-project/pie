@@ -104,11 +104,8 @@ pub struct FaultClass {
 #[repr(u32)]
 pub enum KernelKind {
     #[default]
-    Singleton = 0,
     Fused = 1,
     Grouped = 2,
-    Readiness = 3,
-    Commit = 4,
     Streamed = 5,
 }
 
