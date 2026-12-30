@@ -47,6 +47,8 @@ pub struct Chunks {
     /// The lowest chunk no shape has opened; chunk 0 is the null chunk.
     next: u32,
     null_zeroed: bool,
+    /// The stand-in page holds NaN ([`Chunks::stand_in`]).
+    junked: bool,
     /// Lanes name slot refs: nothing is seated here any more.
     refs: bool,
     /// The chunks the runtime named weight slots in: no page is seated in
@@ -56,6 +58,9 @@ pub struct Chunks {
     /// reserved for past what the card came to back ([`Chunks::state_fitted`]):
     /// from `skip.0`, `skip.1` of them.
     skip: (u32, u32),
+    /// The chunks a run of adjacent chunks may lie across, whole segments:
+    /// one, but where a guest's largest item needs more ([`Chunks::keep_runs`]).
+    block: u32,
 }
 
 /// What a run laid in the activation's span past its arenas starts at a
@@ -85,6 +90,7 @@ impl Chunks {
         let bytes = (u64::from(total) + u64::from(act)) * layout.chunk_bytes;
         let segment = u64::from(layout.segment_chunks) * layout.chunk_bytes;
         Ok(Chunks {
+            block: layout.segment_chunks.max(1),
             range: Range::reserve(pool, bytes, segment, "bytes of the state pool")?,
             layout,
             total,
@@ -94,10 +100,26 @@ impl Chunks {
             seated: Default::default(),
             next: 1,
             null_zeroed: false,
+            junked: false,
             refs: false,
             weights: std::collections::BTreeSet::new(),
             skip: (total, 0),
         })
+    }
+
+    /// Has the pool lay runs of `chunks` adjacent chunks: they lie across as
+    /// many whole segments as hold one, the range being one stretch of
+    /// addresses but where the pool parts, which it does no lower
+    /// ([`Chunks::parting`]). Asked before the pool is fitted.
+    pub fn keep_runs(&mut self, chunks: u32) {
+        let segment = self.layout.segment_chunks.max(1);
+        self.block = chunks.max(1).div_ceil(segment).saturating_mul(segment);
+    }
+
+    /// The chunks a run may lie across ([`Chunks::keep_runs`]).
+    #[must_use]
+    pub fn run_chunks(&self) -> u32 {
+        self.block
     }
 
     /// The chunks the pool's ceiling backs beside an activation of `act`
@@ -314,7 +336,7 @@ impl Chunks {
     }
 
     /// The chunk a pool of `fitted` chunks parts at ([`Chunks::state_fitted`]):
-    /// the first whole segment past the null chunk and every chunk the
+    /// the first whole block of segments a run lies across past the null chunk and every chunk the
     /// load seated weights in, which stay where they lie; `fitted` itself
     /// where that leaves no chunk above it, or the pool is to lie in one
     /// run from its base (`contiguous`: another worker reads it in place).
@@ -328,12 +350,11 @@ impl Chunks {
     }
 
     /// The chunks that stay where they lie whatever the pool comes to hold,
-    /// in whole segments: the null chunk's and those the load seated
-    /// weights in.
+    /// in whole blocks of the segments a run lies across: the null chunk's
+    /// and those the load seated weights in.
     fn kept(&self) -> u32 {
-        let segment = self.layout.segment_chunks.max(1);
         let kept = self.weights.last().map_or(1, |last| last + 1);
-        kept.div_ceil(segment).saturating_mul(segment)
+        kept.div_ceil(self.block).saturating_mul(self.block)
     }
 
     /// Gives back the segments past where the pool parts whatever it comes
@@ -490,6 +511,7 @@ impl Chunks {
         }
         self.range.release_all(pool);
         let mut fresh = Chunks::reserve(pool, self.layout.clone(), total, act_bytes)?;
+        fresh.block = self.block;
         fresh.range.undefer();
         if held > 0 {
             match fresh.hold_activation(pool, held, true)? {
@@ -531,6 +553,7 @@ impl Chunks {
         }
         self.range.release_all(pool);
         let mut fresh = Chunks::reserve(pool, self.layout.clone(), self.total, act_bytes)?;
+        fresh.block = self.block;
         if allocated {
             fresh.range.undefer();
         }
@@ -651,10 +674,41 @@ impl Chunks {
         Ok(outcome)
     }
 
+    /// The page a beam's rows name until the device says theirs
+    /// ([`poem_exec::store::kv::stand_in`]): a slot ref, no lane's, and in a debug build
+    /// NaN, so that one left standing shows.
+    /// `None` where lanes are seated by slot.
+    pub fn stand_in(&mut self) -> Result<Option<u32>> {
+        let Some(list) = self.layout.list.as_ref().filter(|_| self.refs) else {
+            return Ok(None);
+        };
+        let shapes = [&self.layout.instance, &self.layout.channel]
+            .into_iter()
+            .chain(&self.layout.windows)
+            .chain(self.layout.fixed.as_ref().map(|fixed| &fixed.slot))
+            .chain(self.layout.ring.as_ref().map(|ring| &ring.slot))
+            .chain(self.layout.rs.as_ref().map(|rs| &rs.slot));
+        let others = shapes.map(|shape| shape.slot_bytes);
+        let (bytes, slot) = (
+            list.slot_bytes,
+            poem_exec::store::kv::stand_in(list.per_chunk, list.slot_bytes, others),
+        );
+        if let Some(slot) = slot
+            && cfg!(debug_assertions)
+            && !self.junked
+        {
+            let at = self.span(Kind::List, slot, 0, bytes)?;
+            crate::device::fill_span(at, usize::try_from(bytes).unwrap_or(0), 0xFF)?;
+            self.junked = true;
+        }
+        Ok(slot)
+    }
+
     /// Gives back the segments past the first `segments`.
     pub fn release_segments(&mut self, pool: &mut PhysicalPool, segments: u32) -> Result<()> {
         if segments == 0 {
             self.null_zeroed = false;
+            self.junked = false;
         }
         self.range.release_segments(pool, segments)
     }
@@ -888,7 +942,8 @@ impl Chunks {
 
     /// The address of a guest item of `bytes` in `run` adjacent chunks from
     /// logical chunk `first` (`engine::ScratchPlace::Chunks`): the pool
-    /// keeps a run's chunks at adjacent physical chunks inside one segment.
+    /// keeps a run's chunks at adjacent physical chunks inside one block of
+    /// segments ([`Chunks::keep_runs`]).
     pub fn guest_chunks(&self, first: u32, run: u32, bytes: u64) -> Result<u64> {
         let chunk = self.layout.chunk_bytes;
         let room = u64::from(run).saturating_mul(chunk);
@@ -1105,7 +1160,12 @@ impl Chunks {
             chunk_bytes: layout.chunk_bytes,
             total_chunks: total,
             segment_chunks: layout.segment_chunks,
-            run_chunks: 0,
+            run_chunks: self.block,
+            pass_room: Some(engine::chunk::PassRoom {
+                chunk_bytes: layout.chunk_bytes,
+                run_chunks: self.block,
+                chunks: self.stated().saturating_sub(1),
+            }),
             segments: SegmentFacts {
                 committed: if flat { max } else { self.committed_segments() },
                 max,
@@ -1159,6 +1219,7 @@ impl Chunks {
                     seated: None,
                     lendable: 0,
                     reclaimable: false,
+                    staged: 0,
                 })
                 .chain(
                     layout
@@ -1182,6 +1243,7 @@ impl Chunks {
                             seated: None,
                             lendable: 0,
                             reclaimable: false,
+                            staged: experts.staged(),
                         }),
                 )
                 .collect(),

@@ -2,7 +2,7 @@
 //! content-addressed cubin disk cache).
 //!
 //! Compiles CUDA C++ source strings (both `floor/` reference kernels and
-//! `kernels/cuda/<domain>/*.cu` assets + `$PIE_HOME/kernels/cuda/` user
+//! `kernels/cuda/<domain>/*.cu` assets + `<kernels_dir>/cuda/` user
 //! overlays) directly inside `backend-cuda`, keyed on:
 //! `blake3(impl_hash, target_arch, compiler_version, flags)`.
 

@@ -1,7 +1,7 @@
 //! A release storing its weights at several MLX widths is read by its entry
 //! with each weight held as it is stored, but for six-bit codes, which no
-//! dtype holds: those are held decoded, at bf16. The names, shapes and widths
-//! here are `LiquidAI/LFM2.5-24B-A2B-MLX-4bit`'s at 667408d4, and
+//! dtype holds: those are held as they are in eight bits. The names, shapes
+//! and widths here are `LiquidAI/LFM2.5-24B-A2B-MLX-4bit`'s at 667408d4, and
 //! `mlx-community/Nemotron-3-Ultra-550B-A55B-4bit`'s at bccbfd2b, whose table
 //! and head stay bf16 beside four-bit codes in groups of 32.
 
@@ -219,7 +219,7 @@ fn served(entry: &str, dir: &Path) -> ModelContract {
             program.unwrap_or_else(|e| panic!("`{stem}`: {e:#}")),
         )
     });
-    let found = identify_entry(programs, &src, &metadata, |_| false);
+    let found = identify_entry(programs, &src, &metadata, |_| false, |_| false);
     let served = found.unwrap_or_else(|why| panic!("{why}")).served;
     assert_eq!(served.name, entry);
     served.contract(&src, Platform::Cuda).unwrap()
@@ -255,12 +255,13 @@ fn a_release_of_a_family_s_other_size_is_identified_at_that_size() {
 }
 
 #[test]
-fn a_six_bit_table_is_held_at_bf16_beside_four_bit_layers() {
+fn a_six_bit_table_is_held_in_eight_bits_beside_four_bit_layers() {
     let contract = served(
         "lfm2_moe(size=24b_a2b)",
         &release("mixed-widths", CONFIG, lfm2(6, 4)),
     );
-    assert_eq!(held(&contract, "embed"), "Raw(Bf16)");
+    let table = held(&contract, "embed");
+    assert!(table.contains("bits_per_element: 8"), "{table}");
     for name in WEIGHTS {
         let held = held(&contract, name);
         assert!(held.contains("bits_per_element: 4"), "{name}: {held}");
@@ -268,16 +269,14 @@ fn a_six_bit_table_is_held_at_bf16_beside_four_bit_layers() {
 }
 
 #[test]
-fn a_release_of_six_bits_throughout_is_held_at_bf16() {
+fn a_release_of_six_bits_throughout_is_held_in_eight() {
     let contract = served(
         "lfm2_moe(size=24b_a2b)",
         &release("six-throughout", CONFIG, lfm2(6, 6)),
     );
     for name in ["embed", "layers.2.mlp.gate_up"] {
-        assert_eq!(held(&contract, name), "Raw(Bf16)", "{name}");
-    }
-    for t in contract.tensors.iter().filter(|t| t.visibility.is_public()) {
-        assert!(format!("{:?}", t.encoding).starts_with("Raw("), "{t:?}");
+        let held = held(&contract, name);
+        assert!(held.contains("bits_per_element: 8"), "{name}: {held}");
     }
 }
 

@@ -7,6 +7,7 @@
 // loses to every column.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::layout {
 
@@ -126,11 +127,10 @@ __device__ __forceinline__ void argmax_scan(const T* __restrict__ src, int chunk
 
 // y[row][column] = the row's best column (0 for a row of NaNs).
 template <class T>
-__global__ __launch_bounds__(1024) void argmax_rows(const T* __restrict__ x, i32* __restrict__ y, int width,
-                                                    int depth, int column, const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+__device__ __forceinline__ void argmax_row(const Live live, const T* __restrict__ x, i32* __restrict__ y,
+                                           int width, int depth, int column) {
+    const long long row = blockIdx.x;
+    if (live.past(row)) return;
     const T* src = x + row * width;
 
     float best = neg_inf();
@@ -159,6 +159,12 @@ __global__ __launch_bounds__(1024) void argmax_rows(const T* __restrict__ x, i32
         }
         y[row * depth + column] = static_cast<i32>(at == kNone ? 0u : at);
     }
+}
+
+template <class T>
+__global__ __launch_bounds__(1024) void argmax_rows(const T* __restrict__ x, i32* __restrict__ y, int width,
+                                                    int depth, int column, FireWindow win) {
+    windowed<&argmax_row<T>>(win, by_rows(x, width), by_rows(y, depth), width, depth, column);
 }
 
 // A column as one 64-bit key whose unsigned order is topk_beats: the
@@ -209,13 +215,11 @@ __device__ __forceinline__ u64 wave_sort_desc(u64 key) {
 // is under. Pass 2: every column at the floor or above goes to an LDS pool
 // (the launcher sizes it), its rank in the pool its place.
 template <class T, int K>
-__global__ __launch_bounds__(1024) void topk_rows(const T* __restrict__ x, float* __restrict__ values,
-                                                  i32* __restrict__ indices, int width,
-                                                  const u32* __restrict__ win) {
+__device__ __forceinline__ void topk_row(const Live live, const T* __restrict__ x,
+                                         float* __restrict__ values, i32* __restrict__ indices, int width) {
     static_assert(K <= kWave && (K & (K - 1)) == 0, "a wavefront's sorted keys hold the K best of its threads");
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+    const long long row = blockIdx.x;
+    if (live.past(row)) return;
     const T* src = x + row * width;
     const int n = blockDim.x, t = threadIdx.x, l = lane(), w = t / kWave;
     constexpr int PER = 16 / sizeof(T);
@@ -313,6 +317,12 @@ __global__ __launch_bounds__(1024) void topk_rows(const T* __restrict__ x, float
         values[row * K + t] = 0.f;
         indices[row * K + t] = 0;
     }
+}
+
+template <class T, int K>
+__global__ __launch_bounds__(1024) void topk_rows(const T* __restrict__ x, float* __restrict__ values,
+                                                  i32* __restrict__ indices, int width, FireWindow win) {
+    windowed<&topk_row<T, K>>(win, by_rows(x, width), by_rows(values, K), by_rows(indices, K), width);
 }
 
 }  // namespace pie::layout

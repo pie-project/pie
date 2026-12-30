@@ -69,11 +69,11 @@ def instance_norm(ch, eps = 1e-5):
 
     return module(s, forward)
 
-def harmonic_merge(harmonics, held = None):
+def harmonic_merge(harmonics):
     """A neural source-filter's excitation of its sines (`SourceModuleHnNSF`'s
     `l_linear` and `tanh`): a sample's `harmonics` sines (the host's
     `SineSource`) to one."""
-    s = struct(l_linear = linear(harmonics, 1, held, bias = True))
+    s = struct(l_linear = linear(harmonics, 1, bias = True))
 
     def forward(s, sines):
         return s.l_linear(sines).cast(dtype.f32).tanh()

@@ -208,7 +208,7 @@ fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, String> 
 pub fn turn_calls() -> TurnCalls {
     TurnCalls {
         opens: Opens::Marker(CALL.into()),
-        parse,
+        parse: std::rc::Rc::new(parse),
     }
 }
 

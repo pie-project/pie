@@ -53,30 +53,9 @@ fn trace_at(weights: Dtype, wide: bool) -> Trace {
         kv: Some(Dtype::Bf16),
         ..Default::default()
     };
+    knobs.precisions = program.laid(weights, &knobs).expect("a plain target");
     if wide {
-        let base = program
-            .trace(
-                "probe",
-                Platform::Cuda,
-                &StarKnobs {
-                    kv: Some(Dtype::Bf16),
-                    weights: Some(weights),
-                    ..Default::default()
-                },
-            )
-            .expect("traces");
-        for p in base
-            .params
-            .iter()
-            .filter(|p| p.dtype == weights)
-            .filter(|p| !p.name.contains("embed"))
-        {
-            knobs
-                .precisions
-                .insert(p.name.clone(), poem::Precision::of(weights));
-        }
-    } else {
-        knobs.weights = Some(weights);
+        (knobs.precisions).retain(|name, _| !name.contains("embed"));
     }
     program
         .trace("probe", Platform::Cuda, &knobs)

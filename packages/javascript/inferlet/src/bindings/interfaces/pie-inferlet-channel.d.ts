@@ -1,4 +1,4 @@
-/** @module Interface pie:inferlet/channel@0.3.0 **/
+/** @module Interface pie:inferlet/channel@0.7.0 **/
 export type Error = import('./pie-inferlet-types.js').Error;
 export type Shape = import('./pie-inferlet-types.js').Shape;
 export type Dtype = import('./pie-inferlet-types.js').Dtype;

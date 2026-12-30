@@ -53,25 +53,41 @@ struct Params {
     int step;
 #endif
     uint rows;
-    // The half of its binding a bf16 plane's first value is.
-    uint logits_skip;
+    // The element of each plane, bound whole, the launch's rows start at.
+    uint logits_from;
+    uint tokens_from;
+    uint positions_from;
+    uint ends_from;
+    uint picks_from;
 #if !defined(PIE_PICK)
-    uint biased_skip;
+    uint biased_from;
 #endif
 };
 PIE_PARAMS_FIRED(PARAMS_AT, Params, params);
 
 float logit(uint i) {
 #ifdef PIE_F32
-    return logits[i];
+    return logits[PIE_FIRE(logits_from) + i];
 #else
-    return bf16_at(logits, PIE_FIRE(logits_skip) + i);
+    return bf16_at(logits, PIE_FIRE(logits_from) + i);
 #endif
+}
+
+int end_of(uint r) {
+    return ends[PIE_FIRE(ends_from) + r];
+}
+
+int token_of(uint r) {
+    return tokens[PIE_FIRE(tokens_from) + r];
+}
+
+int pick_of(uint r) {
+    return picks[PIE_FIRE(picks_from) + r];
 }
 
 // Row `r`'s place past its block's first (`ends - steps + 1`), -1 outside it.
 int place_of(uint r) {
-    int d = positions[r] - (ends[r] - params.steps + 1);
+    int d = positions[PIE_FIRE(positions_from) + r] - (end_of(r) - params.steps + 1);
     return d >= 0 && d < params.steps ? d : -1;
 }
 
@@ -79,7 +95,7 @@ int place_of(uint r) {
 // block's previous one (it reads its own token, as a block's first does).
 int depth_of(uint r) {
     int d = place_of(r);
-    if (d > 0 && (r == 0u || place_of(r - 1u) != d - 1 || ends[r - 1u] != ends[r])) {
+    if (d > 0 && (r == 0u || place_of(r - 1u) != d - 1 || end_of(r - 1u) != end_of(r))) {
         return 0;
     }
     return d;
@@ -123,14 +139,14 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int depth = workgroupUniformLoad(walk_depth);
     if (depth < 0) {
         if (params.step == 0 && lid == 0u) {
-            picks[row] = -1;
+            picks[PIE_FIRE(picks_from) + row] = -1;
         }
         return;
     }
     if (depth != params.step) {
         return;
     }
-    int token = depth == 0 ? tokens[row] : picks[row - 1u];
+    int token = depth == 0 ? token_of(row) : pick_of(row - 1u);
     float bv = 0.0;
     uint bi = NONE;
     for (uint v = lid; v < params.vocab; v += uint(PIE_GROUP_X)) {
@@ -152,7 +168,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
     if (lid == 0u) {
-        picks[row] = best_i[0] == NONE ? -1 : int(best_i[0]);
+        picks[PIE_FIRE(picks_from) + row] = best_i[0] == NONE ? -1 : int(best_i[0]);
     }
 }
 
@@ -166,7 +182,7 @@ float landed(uint at) {
     if (depth < 0 || ieee_is_nan(y)) {
         return y;
     }
-    return y + bias(depth == 0 ? tokens[row] : picks[row - 1u], v);
+    return y + bias(depth == 0 ? token_of(row) : pick_of(row - 1u), v);
 }
 
 [shader("compute")]
@@ -176,18 +192,19 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint total = PIE_FIRE(rows) * params.vocab;
 #ifdef PIE_F32
     if (lane < total) {
-        biased[lane] = landed(lane);
+        biased[PIE_FIRE(biased_from) + lane] = landed(lane);
     }
 #else
-    uint skip = PIE_FIRE(biased_skip);
+    uint skip = PIE_FIRE(biased_from) & 1u;
+    uint word = (PIE_FIRE(biased_from) >> 1) + lane;
     uint lo = 2u * lane;
     if (lo >= skip + total) {
         return;
     }
-    uint held = biased[lane];
+    uint held = biased[word];
     uint low = lo >= skip ? f32_to_bf16(landed(lo - skip)) : held & 0xffffu;
     uint high = lo + 1u < skip + total ? f32_to_bf16(landed(lo + 1u - skip)) : held >> 16u;
-    biased[lane] = low | (high << 16u);
+    biased[word] = low | (high << 16u);
 #endif
 }
 

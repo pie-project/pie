@@ -946,6 +946,12 @@ pub struct SharedPool {
     /// Record id -> its slots, each fixed shape's pieces in order.
     records: Vec<Option<Vec<Vec<Slot>>>>,
     free_records: BTreeSet<u32>,
+    /// The records' slots are counts of room alone: a shard places the
+    /// records, and packs those scattered ([`Self::pack_records`]).
+    shard_packs: bool,
+    /// The instances bound that lay their own geometry out on the device,
+    /// by its slots: the shard moves nothing while one is.
+    laid_on_device: BTreeSet<engine::InstanceId>,
     /// The records the state chunks hold under the smallest rung: the most
     /// record ids there may be.
     records_most: u32,
@@ -1282,6 +1288,8 @@ impl SharedPool {
             weights_first,
             records: Vec::new(),
             free_records: BTreeSet::new(),
+            shard_packs: false,
+            laid_on_device: BTreeSet::new(),
             records_most: 0,
             least_chunks: 0,
             max_context,
@@ -1944,6 +1952,80 @@ impl SharedPool {
             }
             self.free_records.insert(id);
         }
+        self.pack_records();
+    }
+
+    /// The shard that places the records packs them
+    /// ([`engine::wire::ShardFacts::vm_packs_records`]).
+    pub fn shard_packs_records(&mut self) {
+        self.shard_packs = true;
+    }
+
+    /// The engine bound `instance`, which lays its geometry out on the
+    /// device; [`Self::instance_closed`] takes it off.
+    pub fn geometry_on_device(&mut self, instance: engine::InstanceId) {
+        self.laid_on_device.insert(instance);
+    }
+
+    /// `instance` is closed: nothing of it lies on the device by slot.
+    fn geometry_gone(&mut self, instance: engine::InstanceId) {
+        if self.laid_on_device.remove(&instance) {
+            self.pack_records();
+        }
+    }
+
+    /// Records that left lie open between those that stay, and no other shape
+    /// takes a slot of their chunks: the emptiest chunks' slots move into the
+    /// others' as soon as they free a whole chunk so. Where a shard places
+    /// the records these are counts, no copy, and it packs its own.
+    fn pack_records(&mut self) {
+        for at in 0..self.fixed.len() {
+            let Some((emptied, fresh)) = self.pack_plan(self.fixed[at].pool) else {
+                continue;
+            };
+            let mut fresh = fresh.into_iter();
+            let mut left = Vec::new();
+            for slot in (self.records.iter_mut().flatten()).flat_map(|record| &mut record[at]) {
+                if emptied.contains(&slot.chunk)
+                    && let Some(to) = fresh.next()
+                {
+                    left.push(std::mem::replace(slot, to));
+                }
+            }
+            left.extend(fresh);
+            self.pool.release(STORE, &left, 0);
+        }
+    }
+
+    /// The chunks of `shape` its other chunks' free slots take the slots of,
+    /// emptiest first, and a slot there for each: whoever holds one in those
+    /// chunks takes one of these for it and lets it go. `None` where no chunk
+    /// comes free so, or no shard packs (or it may not now).
+    pub fn pack_plan(&mut self, shape: ShapeId) -> Option<(BTreeSet<u32>, Vec<Slot>)> {
+        if !self.shard_packs || !self.laid_on_device.is_empty() {
+            return None;
+        }
+        let (spc, mut chunks) = self.single_chunks(shape);
+        if self.pool.partial_free(shape) < u64::from(spc) {
+            return None;
+        }
+        chunks.retain(|chunk| chunk.settled);
+        chunks.sort_unstable_by_key(|chunk| chunk.used);
+        let mut room: u64 = chunks.iter().map(|chunk| u64::from(spc - chunk.used)).sum();
+        let (mut moved, mut emptied) = (0, BTreeSet::new());
+        for chunk in chunks {
+            room -= u64::from(spc - chunk.used);
+            if moved + u64::from(chunk.used) > room {
+                break;
+            }
+            moved += u64::from(chunk.used);
+            emptied.insert(chunk.logical);
+        }
+        if emptied.is_empty() {
+            return None;
+        }
+        let fresh = (self.pool).acquire_outside(STORE, shape, moved, &emptied)?;
+        Some((emptied, fresh))
     }
 
     /// Each fixed shape's slot refs record `id` holds, pieces in order.

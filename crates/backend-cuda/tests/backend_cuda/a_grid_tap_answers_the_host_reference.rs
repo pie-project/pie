@@ -2,9 +2,10 @@
 
 //! `gather.grid_taps`'s kernel (`kernels/cuda/gather/pixels.cu`, launched by
 //! `kernels/cuda/gather/gather.poem`) against the host reference, each kind
-//! over stills smaller and larger than the table: bilinear (the grid
-//! stretched corner to corner), axes (a unit tap a coordinate) and centered
-//! (sampled at each patch's centre, a tap off the table weighing nothing).
+//! over stills smaller and larger than the table: corners (the grid
+//! stretched corner to corner), axes (a unit tap a coordinate) and centres
+//! (sampled at each patch's centre, a tap off the table weighing nothing or
+//! reading its edge). The same source's `gather.pixels` in f32 beside it.
 
 use std::ffi::{CString, c_void};
 
@@ -29,8 +30,8 @@ fn bytes(v: &[i32]) -> Vec<u8> {
 
 /// An axis's two taps and weights, as Transformers' interpolation helper
 /// computes them.
-fn axis(index: i32, size: i32, centered: bool) -> ([i32; 2], [f32; 2]) {
-    let src = if centered {
+fn axis(index: i32, size: i32, kind: TapKind) -> ([i32; 2], [f32; 2]) {
+    let src = if kind != TapKind::Corners {
         (index as f32 + 0.5) * SIDE as f32 / size as f32 - 0.5
     } else {
         index as f32 * (SIDE - 1) as f32 / (size - 1).max(1) as f32
@@ -41,7 +42,7 @@ fn axis(index: i32, size: i32, centered: bool) -> ([i32; 2], [f32; 2]) {
         let raw = floor as i32 + t as i32;
         taps[t] = raw.clamp(0, SIDE - 1);
         weights[t] = (1.0 - (src - floor - t as f32).abs()).max(0.0);
-        if centered && !(0..SIDE).contains(&raw) {
+        if kind == TapKind::CentresZeros && !(0..SIDE).contains(&raw) {
             weights[t] = 0.0;
         }
     }
@@ -55,9 +56,8 @@ fn reference(kind: TapKind, row: i32, col: i32, rows: i32, cols: i32) -> (Vec<i3
             vec![1.0, 1.0],
         );
     }
-    let centered = kind == TapKind::Centered;
-    let (h, hw) = axis(row, rows, centered);
-    let (w, ww) = axis(col, cols, centered);
+    let (h, hw) = axis(row, rows, kind);
+    let (w, ww) = axis(col, cols, kind);
     let (mut ids, mut weights) = (Vec::new(), Vec::new());
     for a in 0..2 {
         for b in 0..2 {
@@ -68,25 +68,12 @@ fn reference(kind: TapKind, row: i32, col: i32, rows: i32, cols: i32) -> (Vec<i3
     (ids, weights)
 }
 
-#[test]
-fn a_grid_tap_answers_the_host_reference() {
-    let specs = poem_compiler::kernels::builtin_specs("cuda");
-    let spec = specs
-        .iter()
-        .find(|s| s.symbol == "gather.grid_taps")
-        .expect("the CUDA catalog carries `gather.grid_taps`");
-    assert!(matches!(spec.impl_, KernelImpl::PoemConfigure(_)));
-    if !crate::common::require_device() {
-        return;
-    }
-
-    let device = Context::bind(0, None).expect("bind GPU 0");
+/// `entry` of `pixels.cu`, built for `device`.
+fn built(device: &Context, entry: &str) -> dr::CUfunction {
     let (major, minor) = device.capability();
-    let stream = device.stream();
     let src = poem_compiler::kernels::builtin_kernel_source("cuda/gather/pixels.cu")
         .expect("cuda/gather/pixels.cu embedded");
     let arch = backend_cuda::jit::gpu_arch_flag(major as u32, minor as u32, false);
-    let entry = "::pie::gather::grid_taps";
     let compiled =
         backend_cuda::jit::compile_nvrtc("cuda/gather/pixels.cu", src, &arch, &[], &[], &[entry])
             .expect("NVRTC compiles pixels.cu");
@@ -113,6 +100,53 @@ fn a_grid_tap_answers_the_host_reference() {
             dr::CUresult::CUDA_SUCCESS
         );
     }
+    function
+}
+
+/// `function` over `blocks` blocks of 256, to its end.
+fn launch(device: &Context, function: dr::CUfunction, blocks: usize, args: &mut [*mut c_void]) {
+    let cfg = dr::CUlaunchConfig {
+        gridDimX: blocks as u32,
+        gridDimY: 1,
+        gridDimZ: 1,
+        blockDimX: 256,
+        blockDimY: 1,
+        blockDimZ: 1,
+        sharedMemBytes: 0,
+        hStream: device.stream().cast(),
+        attrs: core::ptr::null_mut(),
+        numAttrs: 0,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: the function is a live module's and `args` match its parameters.
+    unsafe {
+        assert_eq!(
+            dr::cuLaunchKernelEx(
+                &raw const cfg,
+                function,
+                args.as_mut_ptr(),
+                core::ptr::null_mut()
+            ),
+            dr::CUresult::CUDA_SUCCESS
+        );
+    }
+    device.synchronize().expect("the launch completes");
+}
+
+#[test]
+fn a_grid_tap_answers_the_host_reference() {
+    let specs = poem_compiler::kernels::builtin_specs("cuda");
+    let spec = specs
+        .iter()
+        .find(|s| s.symbol == "gather.grid_taps")
+        .expect("the CUDA catalog carries `gather.grid_taps`");
+    assert!(matches!(spec.impl_, KernelImpl::PoemConfigure(_)));
+    if !crate::common::require_device() {
+        return;
+    }
+
+    let device = Context::bind(0, None).expect("bind GPU 0");
+    let function = built(&device, "::pie::gather::grid_taps");
 
     // Each still's patches row by row, `(t, row, col)`, after the last's, the
     // first's behind 700 of the fire's that the kernel is not bound.
@@ -134,7 +168,12 @@ fn a_grid_tap_answers_the_host_reference() {
         upload(&bytes(&segments)),
     );
 
-    for kind in [TapKind::Bilinear, TapKind::Axes, TapKind::Centered] {
+    for kind in [
+        TapKind::Corners,
+        TapKind::Axes,
+        TapKind::CentresZeros,
+        TapKind::CentresEdge,
+    ] {
         let taps = kind.taps() as usize;
         let d_ids = upload(&vec![0xffu8; patches * taps * 4]);
         let d_w = upload(&vec![0xffu8; patches * taps * 4]);
@@ -158,32 +197,7 @@ fn a_grid_tap_answers_the_host_reference() {
             (&raw mut images).cast(),
             (&raw mut n).cast(),
         ];
-        let cfg = dr::CUlaunchConfig {
-            gridDimX: patches.div_ceil(256) as u32,
-            gridDimY: 1,
-            gridDimZ: 1,
-            blockDimX: 256,
-            blockDimY: 1,
-            blockDimZ: 1,
-            sharedMemBytes: 0,
-            hStream: stream.cast(),
-            attrs: core::ptr::null_mut(),
-            numAttrs: 0,
-        };
-        #[allow(unsafe_code)]
-        // SAFETY: the function is the module's and `args` match its parameters.
-        unsafe {
-            assert_eq!(
-                dr::cuLaunchKernelEx(
-                    &raw const cfg,
-                    function,
-                    args.as_mut_ptr(),
-                    core::ptr::null_mut()
-                ),
-                dr::CUresult::CUDA_SUCCESS
-            );
-        }
-        device.synchronize().expect("the launch completes");
+        launch(&device, function, patches.div_ceil(256), &mut args);
         let mut raw = vec![0u8; patches * taps * 4];
         d_ids.read(0, &mut raw).expect("the ids' readback");
         let ids: Vec<i32> = raw
@@ -216,6 +230,60 @@ fn a_grid_tap_answers_the_host_reference() {
                     "{kind:?} patch ({row}, {col}) of {rows}x{cols}: weight {g} against {w}"
                 );
             }
+        }
+    }
+}
+
+/// `gather.pixels`, the same source's, in f32: each patch's bytes normalized
+/// as the host does, in both orders and with the frame repeated.
+#[test]
+fn a_patch_s_pixels_land_in_f32_as_the_host_normalizes_them() {
+    const SIDE: usize = 14;
+    const RGB: usize = 3 * SIDE * SIDE;
+    const ROWS: usize = 7;
+    let mean = [0.48145466f32, 0.4578275, 0.40821073];
+    let std = [0.26862954f32, 0.2613026, 0.2757771];
+    if !crate::common::require_device() {
+        return;
+    }
+    let device = Context::bind(0, None).expect("bind GPU 0");
+    let function = built(&device, "::pie::gather::pixels<float>");
+    let bytes: Vec<u8> = (0..ROWS * RGB).map(|i| (i * 37 % 251) as u8).collect();
+    let x = upload(&bytes);
+    for (chw, frames) in [(true, 1), (true, 2), (false, 1), (false, 2)] {
+        let wide = frames * RGB;
+        let y = upload(&vec![0xffu8; ROWS * wide * 4]);
+        let (mut px, mut py) = (x.ptr(), y.ptr());
+        let (mut patch, mut width, mut order) = (SIDE as i32, wide as i32, i32::from(!chw));
+        let (mut mean_of, mut std_of) = (mean, std);
+        let mut args: Vec<*mut c_void> = vec![
+            (&raw mut px).cast(),
+            (&raw mut py).cast(),
+            (&raw mut patch).cast(),
+            (&raw mut width).cast(),
+            (&raw mut order).cast(),
+        ];
+        args.extend(mean_of.iter_mut().map(|m| std::ptr::from_mut(m).cast()));
+        args.extend(std_of.iter_mut().map(|s| std::ptr::from_mut(s).cast()));
+        launch(&device, function, ROWS, &mut args);
+        let mut raw = vec![0u8; ROWS * wide * 4];
+        y.read(0, &mut raw).expect("the rows' readback");
+        for (at, got) in raw.as_chunks::<4>().0.iter().enumerate() {
+            let (row, col) = (at / wide, at % wide);
+            let (channel, pixel) = if chw {
+                (col / (frames * SIDE * SIDE), col % (SIDE * SIDE))
+            } else {
+                (col % 3, col % RGB / 3)
+            };
+            let byte = bytes[row * RGB + 3 * pixel + channel];
+            let (got, want) = (
+                f32::from_le_bytes(*got),
+                (f32::from(byte) / 255.0 - mean[channel]) / std[channel],
+            );
+            assert!(
+                (got - want).abs() <= 1e-6,
+                "chw {chw}, {frames} frames, row {row}, column {col}: {got}, not {want}"
+            );
         }
     }
 }

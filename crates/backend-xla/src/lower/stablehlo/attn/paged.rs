@@ -865,6 +865,29 @@ fn pv(f: &mut Func, lay: Layout, p: Val, v: Val, parts: Option<&[Val]>) -> Built
     }
 }
 
+/// [`pv`] of a row block, whose rows read keys of several lanes: each row
+/// sums the values of the keys it admits (`valid`, `[rb, c]`) alone. A key
+/// whose value is not finite is summed as zeros, and a row that admits one
+/// answers no finite number: `valid` meets those keys in a product of its
+/// own, `[rb, c] · [c, kvh]`, no head's width in it.
+fn pv_own(f: &mut Func, p: Val, v: Val, valid: Val) -> Built<Val> {
+    let finite = f.is_finite(v);
+    let zero = f.like_f(v, 0.0);
+    let held = f.select(finite, v, zero)?;
+    let o = pv(f, Layout::Blocked, p, held, None)?;
+    let not = f.not(finite);
+    let not = f.convert(not, Elem::F32);
+    let not = f.reduce(not, &[2], Fold::Max)?;
+    let reads = f.convert(valid, Elem::F32);
+    let met = f.dot_general_at(reads, not, &[], &[], &[1], &[0], Elem::F32, false)?;
+    let none = f.like_f(met, 0.0);
+    let met = f.compare(Cmp::Gt, met, none)?;
+    let od = f.dims(o).to_vec();
+    let met = f.broadcast(met, &od, &[1, 0])?;
+    let inf = f.like_f(o, f64::INFINITY);
+    f.select(met, inf, o)
+}
+
 /// Whether the per-row walk reads kv heads as 128-aligned column slices of
 /// `[r, c, kvh · d]` (no relayout of the gathered keys) rather than as a
 /// `[r, c, kvh, d]` batch axis.
@@ -1026,7 +1049,10 @@ fn step_parts(
     let l = f.mul(l0, corr)?;
     let ps = f.reduce(p, &[3], Fold::Sum)?;
     let l = f.add(l, ps)?;
-    let o = pv(f, lay, p, v, vparts)?;
+    let o = match lay {
+        Layout::PerRow => pv(f, lay, p, v, vparts)?,
+        Layout::Blocked => pv_own(f, p, v, lg.valid)?,
+    };
     let ad = f.dims(acc0).to_vec();
     let cb = f.broadcast(corr, &ad, &[0, 1, 2])?;
     let acc = f.mul(acc0, cb)?;

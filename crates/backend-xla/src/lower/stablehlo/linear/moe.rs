@@ -587,31 +587,6 @@ pub fn topk_sqrt_softplus(
     )
 }
 
-pub fn predict_route(
-    f: &mut Func,
-    logits: Operand,
-    bias: Operand,
-    experts: u32,
-    top_k: u32,
-    routes: Landing,
-    weights: Landing,
-) -> Result<(Val, Val), Error> {
-    scored_router(
-        f,
-        "linear.moe_route",
-        Score::SqrtSoftplus,
-        logits,
-        Some(bias),
-        experts,
-        top_k,
-        false,
-        1.0,
-        None,
-        routes,
-        weights,
-    )
-}
-
 /// Sigmoid top-k over the first `experts` scores, then `sink` always-on
 /// experts (`experts..experts + sink`) appended; every weight is scaled by
 /// `scaling * global_scale / (sum + 1e-20)`.

@@ -86,7 +86,29 @@ async function withProcesses(ids) {
     return { client, processes };
 }
 
-const frame = (message) => ({ data: new Blob([msgpack.encode(message)]) });
+const frame = (message) => ({ data: new Uint8Array(msgpack.encode(message)).buffer });
+
+test('an answer is whole however soon its parts follow each other', async () => {
+    const { client } = await withProcesses([]);
+    // As a browser hands them over: as Blobs where the client asks for them,
+    // and a longer one read later than a shorter.
+    const arrive = (message) => {
+        const bytes = new Uint8Array(msgpack.encode(message));
+        const read = () => new Promise((done) => setTimeout(done, bytes.length, bytes.buffer));
+        const blob = Object.assign(new Blob([bytes]), { arrayBuffer: read });
+        client.ws.onmessage({ data: client.ws.binaryType === 'blob' ? blob : bytes.buffer });
+    };
+    const answer = new Promise((resolve, reject) => {
+        client.pendingServes.set('c', { chunks: [], resolve, reject });
+    });
+    arrive({ type: 'serve_head', corr_id: 'c', status: 200, headers: [] });
+    arrive({ type: 'serve_chunk', corr_id: 'c', data: new Uint8Array(200).fill(7) });
+    arrive({ type: 'serve_end', corr_id: 'c' });
+
+    const { status, body } = await answer;
+    assert.equal(status, 200);
+    assert.equal(body.length, 200);
+});
 
 test('a message that fails to process fails its process alone', async () => {
     const { client, processes: [bad, good] } = await withProcesses(['bad', 'good']);

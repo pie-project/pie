@@ -53,6 +53,9 @@ pub enum ShareScope {
 pub struct Asker {
     pub tenant: TenantId,
     pub session: SessionId,
+    /// What the set's adapter is, where it is computed with one: rows two
+    /// adapters compute of the same tokens are not each other's.
+    pub adapter: Option<Hash256>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -87,6 +90,8 @@ pub fn granted(group: &str, tenant: &TenantId) -> Option<GrantId> {
 /// - group, granted: model ‖ "group" ‖ group ‖ grant
 /// - group, not granted: model ‖ tenant ‖ "group" ‖ group
 ///
+/// each, of an adapted set, then ‖ "adapter" ‖ its adapter.
+///
 /// Each is led by its own tag and every part is length-prefixed, so no two
 /// scopes, and no two parts' splits, give the same bytes.
 pub fn scope_domain(
@@ -98,7 +103,7 @@ pub fn scope_domain(
     let tenant = asker.tenant.0.as_bytes();
     let session;
     let grant_bytes;
-    let parts: Vec<&[u8]> = match (scope, grant) {
+    let mut parts: Vec<&[u8]> = match (scope, grant) {
         (ShareScope::Session, _) => {
             session = match &asker.session {
                 SessionId::Named(name) => [b"named:".as_slice(), name.as_bytes()].concat(),
@@ -120,6 +125,9 @@ pub fn scope_domain(
             vec![b"scope:group-local", tenant, b"group", group.as_bytes()]
         }
     };
+    if let Some(adapter) = &asker.adapter {
+        parts.extend([b"adapter".as_slice(), adapter]);
+    }
     domain_of_parts(model, &parts)
 }
 
@@ -168,6 +176,7 @@ pub fn tenant_of(tenant: &str) -> ShareAs {
         Asker {
             tenant: TenantId(tenant.into()),
             session: SessionId::Named("test".into()),
+            adapter: None,
         },
     )
 }
@@ -180,6 +189,7 @@ mod tests {
         Asker {
             tenant: TenantId(tenant.into()),
             session: SessionId::Named(session.into()),
+            adapter: None,
         }
     }
 
@@ -192,6 +202,10 @@ mod tests {
         let d =
             |scope: &ShareScope, asker: &Asker, grant| scope_domain(&model, scope, asker, grant);
         let group = ShareScope::Group("g".into());
+        let adapted = |adapter| Asker {
+            adapter: Some([adapter; 32]),
+            ..a.clone()
+        };
         let all = [
             d(&ShareScope::Tenant, &a, None),
             d(&ShareScope::Tenant, &asker("b", "s"), None),
@@ -206,6 +220,9 @@ mod tests {
             // A tenant named like a tag spells no other scope.
             d(&ShareScope::Tenant, &asker("group", "s"), None),
             d(&ShareScope::Session, &asker("group", "session"), None),
+            d(&ShareScope::Tenant, &adapted(1), None),
+            d(&ShareScope::Tenant, &adapted(2), None),
+            d(&group, &adapted(1), Some(GrantId(1))),
             private_domain(&model, &[1; 32], 0),
             private_domain(&model, &[1; 32], 1),
             scope_domain(&[8; 32], &ShareScope::Tenant, &a, None),

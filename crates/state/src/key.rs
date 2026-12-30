@@ -235,6 +235,16 @@ impl Rows {
         end.saturating_sub(held)
     }
 
+    /// The rows a media run ends before, first to last: what follows starts
+    /// inside none.
+    pub fn run_ends(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        self.segments.windows(2).filter_map(|pair| {
+            let (name, first) = pair[0].media?;
+            let goes_on = Some((name, first + (pair[1].at - pair[0].at)));
+            (pair[1].media != goes_on).then_some(u64::from(pair[1].at))
+        })
+    }
+
     /// The slots' hashes of rows `[from, to)`, row 0 at slot 0 of `start`,
     /// `prev` the hash of the slot before `from`.
     #[must_use]
@@ -339,6 +349,21 @@ mod tests {
         assert_ne!(moved, still);
     }
 
+    /// Two clips of the same frames at other times: one run by its name,
+    /// apart from the first token of a stamp between its frames that differs.
+    #[test]
+    fn a_run_s_own_text_keys_its_rows() {
+        let domain = cache_domain(b"model");
+        let stamped = |stamp: u32| {
+            let mut tokens = vec![99; 12];
+            tokens[5] = stamp;
+            Rows::holding(&tokens, 0, &[(1, 10, [7; 32], 0)]).chain(&domain, None, 0, 0, 12)
+        };
+        let (a, b) = (stamped(1), stamped(2));
+        assert_eq!(a[..5], b[..5]);
+        assert!((5..12).all(|row| a[row] != b[row]));
+    }
+
     #[test]
     fn rows_logged_in_parts_are_keyed_as_whole() {
         let domain = cache_domain(b"model");
@@ -350,6 +375,7 @@ mod tests {
                 log.extend(&whole.cut(from, to));
             }
             assert_eq!(log.chain(&domain, None, 0, 0, 40), keys);
+            assert_eq!(log.run_ends().collect::<Vec<_>>(), [15]);
             log.truncate(cuts[1]);
             // Rows that state nothing go on as the log stands.
             if cuts[1] >= 15 {

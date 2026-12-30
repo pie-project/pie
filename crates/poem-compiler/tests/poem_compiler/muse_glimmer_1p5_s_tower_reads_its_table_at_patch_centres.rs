@@ -15,7 +15,7 @@ fn muse_glimmer_1p5_s_tower_reads_its_table_at_patch_centres() {
         matches!(
             node.op,
             Operation::Gather(Gather::GridTaps {
-                kind: TapKind::Centered,
+                kind: TapKind::CentresZeros,
                 ..
             })
         )

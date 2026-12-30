@@ -56,6 +56,10 @@ fn a_lanes_rows_pool_to_its_first_last_or_mean() {
                         bounds,
                         pooling,
                         Tensor::new(y, lanes as u32, width as u32, Dtype::F32),
+                        backend_gpu::kernels_slang::ssm::RowSpan {
+                            row0: 0,
+                            rows: lanes as u32,
+                        },
                     )
                 });
                 close(

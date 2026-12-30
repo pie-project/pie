@@ -15,12 +15,15 @@
 //! The encoder's convolutions read the log-mel in chunks of `chunk` frames
 //! and its attention in windows of `window` rows. A voxel port takes one
 //! clip a pass, so whole chunks go a few to a clip, a chunk a frame, and a
-//! short last chunk as a clip of its own; the windows likewise.
+//! short last chunk as a clip of its own; the windows likewise. A clip a
+//! model hears padded (`pad_to`) is heard a chunk at a time, each a clip of
+//! its own ([`Spliced::hear_padded`]).
 
-use crate::format::unsent;
+use crate::format::{Segment, unsent};
 use crate::request::Task;
+use compat::hear::{Marks, Said, placed, stem, windows};
 use inferlet::eta::prelude::*;
-use inferlet::lane::{Lane, one};
+use inferlet::lane::{Lane, one, prefill_cuts};
 use inferlet::media::Audio;
 use inferlet::model;
 use serde::Deserialize;
@@ -58,8 +61,8 @@ impl Transcriber {
     /// The longest clip, in whole seconds, one pass of this deployment
     /// hears: the audio rows its program reads a lane (`rows = most(n)`),
     /// as this deployment seats them, or, through a stem of its own, the
-    /// voxels its stem's input seats of `clip` ([`crate::ear::seated_seconds`]);
-    /// none where it states no most. A spliced model's stem hears a chunk
+    /// voxels its stem's input seats of `clip` and the rows a fire holds of
+    /// them ([`crate::ear::seated_seconds`]); none where it states no most. A spliced model's stem hears a chunk
     /// at a time, its seat bounding a pass's chunks alone ([`pass_chunks`]).
     pub fn seated_seconds(&self, clip: &Audio) -> Option<usize> {
         match self {
@@ -96,7 +99,17 @@ impl Transcriber {
     /// Whether the model is told a language: a CTC head or a transducer
     /// hears what it hears.
     pub fn takes_language(&self) -> bool {
-        matches!(self, Transcriber::Spliced(_) | Transcriber::Attended(_))
+        match self {
+            Transcriber::Spliced(s) => !s.meta.transcribe.languages.is_empty(),
+            Transcriber::Attended(_) => true,
+            Transcriber::Ctc(_) | Transcriber::Transducer(_) => false,
+        }
+    }
+
+    /// Whether the model says who speaks, numbered as one pass has them: a
+    /// clip heard in pieces would number them anew in each.
+    pub fn names_speakers(&self) -> bool {
+        matches!(self, Transcriber::Spliced(s) if s.meta.transcribe.segments.is_some())
     }
 
     /// The English name of the language `code` (or name) names, if the
@@ -195,17 +208,50 @@ pub struct Hearing {
     /// convolution input; one where unstated.
     #[serde(default)]
     pub chunks_a_pass: Option<usize>,
+    /// The samples each chunk is padded with silence to: its log-mel is of
+    /// it alone.
+    #[serde(default)]
+    pub pad_to: Option<usize>,
+    /// How a short last chunk is convolved.
+    #[serde(default)]
+    pub tail: Tail,
+    /// The seconds said between the clip's rows.
+    #[serde(default)]
+    pub marks: Option<Marks>,
+}
+
+/// A clip's short last chunk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tail {
+    /// Convolved at its own length.
+    #[default]
+    Alone,
+    /// Padded with zeros to the others.
+    Padded,
+}
+
+/// How a transcript says its segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Segments {
+    /// `[start][S01]text[end]`, in seconds ([`crate::speakers`]).
+    Speakers,
 }
 
 /// The turn a clip sits in, and how the model answers it.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Spelling {
     /// Before the clip; `{context}` the request's prompt.
-    pub head: String,
+    pub head: Said,
     /// The token each audio row stands in.
     pub pad: String,
-    /// After the clip, up to the answer.
-    pub tail: String,
+    /// After the clip, up to the answer; `{context}` as in the head.
+    pub tail: Said,
+    /// What the request's prompt is said within, where it has one:
+    /// `{context}` it. Alone where unstated.
+    #[serde(default)]
+    pub context: Option<String>,
     /// What the answer opens with: `{language}` and the marker past it.
     pub answer: String,
     /// The language the model writes for one it did not hear.
@@ -217,6 +263,9 @@ pub struct Spelling {
     pub cap: crate::cap::Cap,
     /// The languages it names, by ISO-639-1 code.
     pub languages: BTreeMap<String, String>,
+    /// How the transcript says its segments, where it does.
+    #[serde(default)]
+    pub segments: Option<Segments>,
 }
 
 impl Meta {
@@ -304,23 +353,10 @@ impl Hearing {
     }
 }
 
-/// The sinusoid the encoder adds to a chunk's `at`-th row.
-fn position(at: usize, width: usize) -> Vec<f32> {
-    let half = width / 2;
-    let step = 10_000f64.ln() / (half - 1) as f64;
-    let mut row = vec![0f32; width];
-    for i in 0..half {
-        let angle = at as f64 * (-step * i as f64).exp();
-        row[i] = angle.sin() as f32;
-        row[half + i] = angle.cos() as f32;
-    }
-    row
-}
-
 /// One pass of a voxel reading over the clip `x`, `rows` rows read out.
 async fn voxels(
     lane: &Lane,
-    output: &'static str,
+    output: &str,
     x: Channel,
     rows: u32,
     pipe: &Pipeline,
@@ -434,9 +470,19 @@ impl Spliced {
     /// The encoder's rows for `clip`'s log-mel, `[rows][out]`.
     async fn hear(&self, clip: &Audio, pipe: &Pipeline) -> Result<(Vec<f32>, usize)> {
         let hearing = &self.meta.audio;
+        if let Some(pad_to) = hearing.pad_to {
+            return self.hear_padded(clip, pad_to, pipe).await;
+        }
         let (chunk, mels) = (hearing.chunk, clip.mels() as usize);
         let frames = clip.frames() as usize;
         let width = self.conv.width("features")? as usize;
+        if hearing.tail == Tail::Padded {
+            let (total, chunks) = (hearing.audio_tokens(frames), (chunk, self.chunks_a_pass));
+            let rows = stem(&self.conv, clip, &hearing.convs, chunks, total, pipe).await?;
+            let rows: Vec<f32> = placed(&rows, width, hearing.after_convs(chunk)).collect();
+            let heard = windows(&self.encode, &rows, width, hearing.window, pipe).await?;
+            return Ok((heard, total));
+        }
         let full = frames / chunk;
         let tail = frames % chunk;
         let input = self.conv.input_on(model::InputAxis::Voxel)?;
@@ -465,36 +511,52 @@ impl Spliced {
             x.set_audio(clip, start as u32, len as u32, count as u32, false)?;
             let steps = hearing.after_convs(len);
             let out = voxels(&self.conv, "features", x, (count * steps) as u32, pipe).await?;
-            for (i, step) in out.chunks_exact(width).enumerate() {
-                rows.extend(
-                    step.iter()
-                        .zip(position(i % steps, width))
-                        .map(|(x, p)| x + p),
-                );
-            }
+            rows.extend(placed(&out, width, steps));
             start += count * len;
         }
         let total = rows.len() / width;
+        let heard = windows(&self.encode, &rows, width, hearing.window, pipe).await?;
+        Ok((heard, total))
+    }
 
-        let window = hearing.window;
-        let whole = total / window;
-        let rest = total % window;
-        let out_width = self.encode.width("hidden")? as usize;
-        let mut heard = Vec::with_capacity(total * out_width);
-        if whole > 0 {
-            let n = whole * window;
-            let x = Channel::from_shaped(
-                [whole as u32, window as u32, 1, width as u32],
-                &rows[..n * width],
-            );
-            heard.extend(voxels(&self.encode, "hidden", x, n as u32, pipe).await?);
-        }
-        if rest > 0 {
-            let x = Channel::from_shaped(
-                [rest as u32, 1, width as u32],
-                &rows[whole * window * width..],
-            );
-            heard.extend(voxels(&self.encode, "hidden", x, rest as u32, pipe).await?);
+    /// The encoder's rows the text reads for one of its own.
+    fn merged(&self) -> Result<usize> {
+        let spoken = self.spoken.input_on(model::InputAxis::Row)?.width;
+        Ok((spoken / self.encode.output()?.width.max(1)).max(1) as usize)
+    }
+
+    /// The encoder's rows for `clip`, every `pad_to` samples of it heard as
+    /// a clip of their own, padded with silence, and of whose rows those its
+    /// samples reach are kept; as many of them to one of the text's as its
+    /// input is wider.
+    async fn hear_padded(
+        &self,
+        clip: &Audio,
+        pad_to: usize,
+        pipe: &Pipeline,
+    ) -> Result<(Vec<f32>, usize)> {
+        let ear = crate::ear::Ear::bound()?;
+        let merged = self.merged()?;
+        let input = self.encode.input_on(model::InputAxis::Row)?;
+        let written = self.encode.output()?;
+        let strides: usize = ear.convs.iter().map(|c| c.stride).product();
+        let a_row = self.meta.audio.hop * strides * merged;
+        let samples = clip.length() as usize;
+        let (mut heard, mut total) = (Vec::new(), 0);
+        for start in (0..samples).step_by(pad_to) {
+            let len = pad_to.min(samples - start);
+            let window = clip.piece(start as u32, len as u32)?;
+            ear.fits(&self.encode, window.frames())?;
+            let (rows, steps) = ear
+                .stem(&self.conv, &window, 0, window.frames(), pipe)
+                .await?;
+            let x = Channel::from_shaped([steps, input.width], &rows[..]);
+            let out = &[(&*written.name, steps)];
+            let mut out = self.encode.fire(&[(&input.name, &x)], out, pipe).await?;
+            let kept = len.div_ceil(a_row);
+            out[0].truncate(kept * merged * written.width as usize);
+            heard.append(&mut out[0]);
+            total += kept;
         }
         Ok((heard, total))
     }
@@ -517,23 +579,45 @@ impl Spliced {
         }
         let (head, tail) = self.frame(context, language);
         let audio = &self.meta.audio;
-        let per_second = audio.audio_tokens(audio.frames_a_second());
-        let rows = audio.audio_tokens(clip.frames() as usize);
+        let merged = self.merged()?;
+        let tokens = |frames| audio.audio_tokens(frames).div_ceil(merged);
+        let per_second = tokens(audio.frames_a_second());
+        let rows = tokens(clip.frames() as usize);
+        let (per_second, rows) = match audio.marks {
+            None => (per_second, rows),
+            // A mark's digits, of as many seconds as the clip's, a row each.
+            Some(marks) => {
+                let digits = (clip.seconds() as usize).to_string().len();
+                let said = |seconds: usize| (seconds * digits).div_ceil(marks.every.max(1));
+                (
+                    per_second + said(1),
+                    rows + said(clip.seconds().ceil() as usize),
+                )
+            }
+        };
         let cap = max_tokens.map_or(self.meta.transcribe.cap, crate::cap::Cap::Most);
         cap.seconds_beside(room, head.len() + tail.len(), per_second, rows)
     }
 
     /// The prompt's tokens before and after the clip's: the request's
-    /// `context` in the head, and the answer's opening where `language`
-    /// is said.
+    /// `context` where they say it, and the answer's opening where
+    /// `language` is said.
     fn frame(&self, context: &str, language: Option<&str>) -> (Vec<u32>, Vec<u32>) {
         let spelling = &self.meta.transcribe;
-        let head = model::encode(&spelling.head.replace("{context}", context));
-        let mut tail = spelling.tail.clone();
-        if let Some(name) = language {
-            tail.push_str(&spelling.answer.replace("{language}", name));
-        }
-        (head, model::encode(&tail))
+        let within = spelling.context.as_ref().filter(|_| !context.is_empty());
+        let context = within.map_or(context.to_string(), |c| c.replace("{context}", context));
+        let head = spelling.head.tokens(&context);
+        let answer = language.map(|name| spelling.answer.replace("{language}", name));
+        let tail = match (&spelling.tail, answer) {
+            // One text, whose tokens may straddle the two.
+            (Said::Text(tail), Some(answer)) => Said::Text(tail.clone() + &answer).tokens(&context),
+            (tail, answer) => {
+                let mut tokens = tail.tokens(&context);
+                tokens.extend(answer.iter().flat_map(|answer| model::encode(answer)));
+                tokens
+            }
+        };
+        (head, tail)
     }
 
     /// The transcript of `clip`. `language` is the name the model gives
@@ -552,7 +636,16 @@ impl Spliced {
         let (heard, audio_tokens) = self.hear(clip, &pipe).await?;
 
         let (head, tail) = self.frame(context, language);
-        let n = (head.len() + audio_tokens + tail.len()) as u32;
+        // The clip's rows, and the seconds said between them.
+        let runs: Vec<(usize, Vec<u32>)> = Marks::runs(self.meta.audio.marks, audio_tokens)
+            .into_iter()
+            .map(|(rows, second)| {
+                let said = second.map(|second| model::encode(&second.to_string()));
+                (rows, said.unwrap_or_default())
+            })
+            .collect();
+        let said: usize = runs.iter().map(|(_, said)| said.len()).sum();
+        let n = (head.len() + audio_tokens + said + tail.len()) as u32;
         let most = sampling
             .max_tokens
             .unwrap_or_else(|| spelling.cap.tokens(clip.seconds(), n as usize));
@@ -572,8 +665,21 @@ impl Spliced {
         let mut at = 0u32;
         kv.fire(&head, at, None, &pipe, 0)?;
         at += head.len() as u32;
-        kv.fire(&vec![self.pad; audio_tokens], at, Some(&heard), &pipe, 0)?;
-        at += audio_tokens as u32;
+        let width = heard.len() / audio_tokens.max(1);
+        let mut from = 0;
+        for (rows, said) in &runs {
+            // (as many a pass as a fire of this deployment holds)
+            for cut in prefill_cuts(*rows as u32, model::max_pass_rows()) {
+                let n = cut.len();
+                let spoken = &heard[from * width..(from + n) * width];
+                kv.fire(&vec![self.pad; n], at, Some(spoken), &pipe, 0)?;
+                (from, at) = (from + n, at + n as u32);
+            }
+            if !said.is_empty() {
+                kv.fire(said, at, None, &pipe, 0)?;
+                at += said.len() as u32;
+            }
+        }
         let mut next = kv.fire(&tail, at, None, &pipe, 1)?.ok_or("no readout")?;
         at += tail.len() as u32;
 
@@ -605,6 +711,10 @@ impl Spliced {
 
         let raw = model::decode(&out).map_err(|e| format!("decode: {e:?}"))?;
         let (language, text) = spelling.split(&raw, language);
+        let segments: Vec<Segment> = match spelling.segments {
+            Some(Segments::Speakers) => crate::speakers::segments(&text),
+            None => Vec::new(),
+        };
         // The transcript's tokens: those past the marker the model wrote.
         let tokens = match self.mark.and_then(|m| out.iter().position(|&t| t == m)) {
             Some(i) => out[i + 1..].to_vec(),
@@ -614,6 +724,7 @@ impl Spliced {
             language,
             text,
             tokens,
+            segments,
             capped,
             ..Heard::default()
         })
@@ -693,6 +804,8 @@ impl Kv<'_> {
             },
         )?;
         if draw == 0 {
+            // Its rows go with it: a clip's are hundreds of passes.
+            pass.release_on_drop();
             // A fire with nothing to draw still runs a stage.
             let done = Channel::new([1], dtype::u32);
             pass.epilogue(move || done.put(iota(1)));

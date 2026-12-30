@@ -15,11 +15,8 @@
 # - `decode`: BART's decoder over its own rows, the encoder's rows the
 #   `"memory"` stream's input, one attention group.
 #
-# Its weights state no dtype: the deployment's precisions hold them;
-# imported to a target, the table and the tower stay at the compute dtype.
-# Its kv rows are kept at the `kv_dtype` it is given, else at the
-# deployment's kv dtype. A release is read onto it by
-# `importers/florence2.poem`.
+# Its kv rows are kept at the `kv_dtype` it is given, else at the deployment's
+# kv dtype. A release is read onto it by `importers/florence2.poem`.
 
 load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
@@ -77,7 +74,7 @@ def window_share(side, window):
 def depthwise_residual(dim):
     """`x` plus its channels each convolved alone by a 3 x 3 kernel."""
     shape = conv([3, 3], [1, 1], [1, 1], depthwise = True)
-    s = struct(dw = conv3d(1, dim, 9, dtype.bf16, bias = dtype.f32))
+    s = struct(dw = conv3d(1, dim, 9, bias = dtype.f32))
 
     def forward(s, x, grid):
         return residual_add(s.dw(x, grid, shape)[0], x)
@@ -87,8 +84,8 @@ def depthwise_residual(dim):
 def attention_parts(dim, eps):
     return dict(
         norm = layernorm(dim, eps = eps),
-        qkv = linear(dim, 3 * dim, bias = True, group = "tower"),
-        proj = linear(dim, dim, bias = True, group = "tower"),
+        qkv = linear(dim, 3 * dim, bias = True),
+        proj = linear(dim, dim, bias = True),
     )
 
 def window_attention(dim, heads, eps, side, window):
@@ -102,7 +99,7 @@ def window_attention(dim, heads, eps, side, window):
     def forward(s, x, grid):
         rows, bounds = ops.conv.windows(s.norm(x), grid, [window, window], share)
         q, k, v = ops.gather.split_qkv(s.qkv(rows), dim, dim)
-        o = ops.attn.dense(q, k, v, bounds, hd, f32(1.0 / f32(sqrt(hd))))
+        o = ops.attn.dense(q, k, v, hd, f32(1.0 / f32(sqrt(hd))), segments = bounds)
         return residual_add(s.proj(ops.conv.unwindows(o, grid, [window, window], share)), x)
 
     return module(s, forward)
@@ -126,8 +123,8 @@ def davit_block(dim, attention, eps):
         attn = attention,
         conv2 = depthwise_residual(dim),
         ffn_norm = layernorm(dim, eps = eps),
-        fc1 = linear(dim, 4 * dim, bias = True, group = "tower"),
-        fc2 = linear(4 * dim, dim, bias = True, group = "tower"),
+        fc1 = linear(dim, 4 * dim, bias = True),
+        fc2 = linear(4 * dim, dim, bias = True),
     )
 
     def forward(s, x, grid):
@@ -148,7 +145,7 @@ def davit_stage(v, i, side):
         blocks.append(davit_block(dim, window_attention(dim, v.heads[i], v.eps, side, v.window), v.eps))
         blocks.append(davit_block(dim, channel_attention(dim, v.heads[i], v.eps), v.eps))
     s = struct(
-        proj = conv3d(into, dim, kernel * kernel, dtype.bf16, bias = dtype.f32),
+        proj = conv3d(into, dim, kernel * kernel, bias = dtype.f32),
         norm = layernorm(into if i > 0 else dim, eps = v.eps),
         blocks = blocks,
     )
@@ -176,15 +173,15 @@ def vision_tower(v, out_dim):
         # its rows place anywhere
         pos_embed = weight([1, last * side * side]),
         time_embed = weight([last]),
-        image_proj = linear(last, out_dim, group = "tower"),
+        image_proj = linear(last, out_dim),
         image_proj_norm = layernorm(out_dim, eps = v.eps),
     )
 
     def forward(s, arm):
         grid = arm.grid()
         # the square its stages' sides are formed for
-        pixels = arm.input("pixels", dtype.f32, "voxel", 3, rows = most(v.image_size * v.image_size))
-        x = pixels_normalized(pixels, MEAN, STD).cast(dtype.bf16)
+        pixels = arm.input("pixels", "voxel", 3, dtype.f32, grid = [v.image_size, v.image_size])
+        x = pixels_normalized(pixels, MEAN, STD).cast()
         for stage in s.stages:
             x, grid = stage(x, grid)
 
@@ -218,18 +215,9 @@ def bart_encoder_layer(c):
         final_ln = layernorm(dim, eps = c.eps),
     )
 
-    def forward(s, y, g):
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(s.q(y), g.perm),
-            ops.gather.pack_rows(s.k(y), g.perm),
-            ops.gather.pack_rows(s.v(y), g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        y = s.self_attn_ln(residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y))
+    def forward(s, y):
+        o = ops.attention(s.q(y), s.k(y), s.v(y), hd, sm_scale)
+        y = s.self_attn_ln(residual_add(s.o(o), y))
         return s.final_ln(residual_add(s.fc2(ops.elemwise.gelu(s.fc1(y), False)), y))
 
     return module(s, forward)
@@ -242,17 +230,17 @@ def bart_encoder(c, n_layers):
     )
 
     def forward(s, arm, shared):
-        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         # A still's rows lead the text's in one sequence: the rows `"still"`
         # marks (1) read the tower's, `"image"`; the rest their tokens'.
         dt = s.emb_norm.w.dtype
-        still = arm.input("still", dtype.f32, "row", 1)
-        image = arm.input("image", dt, "row", c.d_model)
-        y = ops.elemwise.select(still, image, shared(arm.tokens(lanes = 1)))
+        still = arm.input("still", "row", 1, dtype.f32)
+        # (as long as the lane, which the positions bound, not the still)
+        image = arm.input("image", "row", c.d_model, dt, rows = most(c.max_pos))
+        y = ops.elemwise.select(still, image, shared(arm.tokens()))
         pos = ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos)
         y = s.emb_norm(residual_add(y, pos))
         for layer in s.layers:
-            y = layer(y, g)
+            y = layer(y)
         output("hidden", y)
 
     return module(s, forward)
@@ -278,17 +266,15 @@ def bart_decoder_layer(c):
         final_ln = layernorm(dim, eps = c.eps),
     )
 
-    def forward(s, y, dec_arm, mem_arm, mem, first, last):
+    def forward(s, y, mem, first, last):
         # The memory's cross keys and values, once, at the lane's first slots.
-        ops.attn.kv_append(s.cross_k(mem), s.cross_v(mem), mem_arm.kv(s.kv), mem_arm.write_page(s.kv), mem_arm.write_offset(s.kv))
+        s.kv.append(s.cross_k(mem), s.cross_v(mem))
 
-        pages = dec_arm.kv(s.kv)
-        ops.attn.kv_append(s.self_k(y), s.self_v(y), pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
-        plan = ops.attn.plan(dec_arm, c.heads, c.heads, hd, None)
-        so = attend_tokens(s.self_q(y), plan, pages, c.heads, hd, sm_scale, first, dec_arm.whole_mask())
+        k, v = s.kv.append(s.self_k(y), s.self_v(y))
+        so = attend_tokens(s.self_q(y), k, v, hd, sm_scale, first)
         y = s.self_attn_ln(residual_add(s.self_o(so), y))
 
-        co = attend_memory(s.cross_q(y), plan, pages, c.heads, hd, sm_scale, first, last)
+        co = attend_memory(s.cross_q(y), k, v, hd, sm_scale, first, last)
         y = s.cross_attn_ln(residual_add(s.cross_o(co), y))
         return s.final_ln(residual_add(s.fc2(ops.elemwise.gelu(s.fc1(y), False)), y))
 
@@ -306,15 +292,15 @@ def bart_decoder(c, n_layers):
         is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
         # The encoder's rows, handed on at the dtype the model computes in.
-        mem = mem_arm.input("memory", s.final_logits_bias.dtype, "row", c.d_model)
+        mem = mem_arm.input("memory", "row", c.d_model, s.final_logits_bias.dtype)
         first, last = memory_rows(dec_arm)
 
         y = shared(dec_arm.tokens())
         pos = ops.gather.embed(token_positions(dec_arm, first), s.pos_embed, c.max_pos)
         y = s.emb_norm(residual_add(y, pos))
         for layer in s.layers:
-            y = layer(y, dec_arm, mem_arm, mem, first, last)
-        x = ops.gather.rows(y, dec_arm.readout_rows())
+            y = layer(y, mem, first, last)
+        x = y.read()
         output("logits", add_bias(s.final_logits_bias, ops.linear.lm_head(x, shared)))
 
     return module(s, forward)
@@ -324,7 +310,7 @@ def florence2(c, layers = None):
     `layers` deep each (theirs if none), its vision tower the part
     `vision`."""
     s = struct(
-        shared = embed(c.vocab, c.d_model, group = "table"),
+        shared = embed(c.vocab, c.d_model),
         tower = vision_tower(c.vision, c.d_model),
         encoder = bart_encoder(c, layers or c.enc_layers),
         decoder = bart_decoder(c, layers or c.dec_layers),
@@ -340,23 +326,27 @@ def florence2(c, layers = None):
         s.encoder(reading("encode"), s.shared)
         s.decoder(reading("decode"), s.shared)
 
-    # Imported to `target`: the encoder's and decoder's projections at the
-    # target; the table and the tower at the compute dtype.
-    def precisions(target):
-        return {"table": compute(target), "tower": compute(target)}
-
     return program(
         s,
         forward,
         parts = {"vision": "tower"},
-        precisions = precisions,
         # The first id of the tokens the processor adds past the tokenizer's
         # vocabulary (`<od>`, then the locations and the rest of its tasks'),
         # and the context it serves: a lane holds the encoder's rows (a
         # picture's and its prompt's, the memory) and then the decoder's
         # tokens, each at most the `max_pos` its position tables index
-        # (`positions`). The memory's pass holds its rows in one fire.
-        meta = {"added_from": 50265, "context": 2 * c.max_pos, "fire_rows": c.max_pos, "positions": c.max_pos},
+        # (`positions`). The memory's pass holds its rows in one fire. A
+        # picture is stretched to the tower's square; its rows are no text's.
+        meta = {
+            "added_from": 50265,
+            "context": 2 * c.max_pos,
+            "positions": c.max_pos,
+            "picture": {
+                "frame": {"fixed": {"height": c.vision.image_size, "width": c.vision.image_size}},
+                "filter": "bicubic",
+                "span": ["", "", ""],
+            },
+        },
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -403,7 +393,7 @@ SIZES = {
 
 def config(size = "base", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("Florence-2", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
 

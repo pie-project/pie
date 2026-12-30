@@ -418,7 +418,7 @@ fn move_rows(
     wide: Tensor,
     tight: Tensor,
     index: Tensor,
-    args: [Tensor; 3],
+    live: Option<u32>,
 ) -> Result<(), Error> {
     if index.dtype != Dtype::I32 {
         return Err(refuse(
@@ -449,35 +449,39 @@ fn move_rows(
     let bytes = row_bytes(op, tight)?;
     let (unit, width) = unit(bytes, wide.ptr, tight.ptr);
     let per_row = u32::try_from(bytes / width).unwrap_or(u32::MAX);
+    // (a gather's, over the live rows alone, or a scatter's)
+    let (from, to) = match live {
+        Some(_) => (wide, tight),
+        None => (tight, wide),
+    };
+    let mut args = vec![
+        from.arg(),
+        to.arg(),
+        index.arg(),
+        stated(op, per_row)?.arg(),
+    ];
+    if let Some(fan) = live {
+        args.extend([stated(op, fan)?.arg(), ctx.stage()]);
+    }
     ctx.fire(
         op,
         Fire::at(kernel(FILE, &format!("::pie::gather::{entry}<{unit}>")))
             .apply(route_rows(rows, per_row)),
-        &[
-            args[0].arg(),
-            args[1].arg(),
-            args[2].arg(),
-            stated(op, per_row)?.arg(),
-        ],
+        &args,
     )
 }
 
+/// `tight[n] = wide[index[n]]` over the live rows of the window `ctx` stages,
+/// `fan` rows of `tight` a row of it: past them nothing wrote `index`.
 pub fn gather_rows(
     ctx: &Ctx,
     wide: Tensor,
     index: Tensor,
+    fan: u32,
     tight: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.rows";
-    move_rows(
-        ctx,
-        OP,
-        "gather_rows",
-        wide,
-        *tight,
-        index,
-        [wide, *tight, index],
-    )
+    move_rows(ctx, OP, "gather_rows", wide, *tight, index, Some(fan))
 }
 
 pub fn scatter_rows(
@@ -487,15 +491,7 @@ pub fn scatter_rows(
     wide: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.scatter_rows";
-    move_rows(
-        ctx,
-        OP,
-        "scatter_rows",
-        *wide,
-        tight,
-        index,
-        [tight, *wide, index],
-    )
+    move_rows(ctx, OP, "scatter_rows", *wide, tight, index, None)
 }
 
 fn permute_rows(
@@ -600,6 +596,9 @@ pub fn concat_cols(ctx: &Ctx, xs: &[Tensor], y: &mut Tensor) -> Result<(), Error
                     int(stride)?.arg(),
                     int(at)?.arg(),
                     i32::from(wide).arg(),
+                    // (its planes are cut to its rows)
+                    1i32.arg(),
+                    ArgValue::ABSENT,
                 ],
             )?;
         }

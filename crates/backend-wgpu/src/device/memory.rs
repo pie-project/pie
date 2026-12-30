@@ -49,11 +49,42 @@ pub struct Reading {
     pub source: Source,
 }
 
+/// What of the memory a device has free a load's books leave out, which hold
+/// its own reservations alone: a block of wgpu's allocator, which lays small
+/// buffers in blocks of 256 MiB at most (`wgpu::MemoryHints::Performance`) and
+/// leaves the last part empty, and what the driver keeps for a device and its
+/// kernels. A process holds 144 to 355 MiB past its books on an RTX PRO 4500,
+/// whatever its pool's size.
+const BESIDE: u64 = (256 + 128) << 20;
+
+impl Reading {
+    /// What a load's books may hold of it: past a budget the operator stated,
+    /// which is theirs to state, and the host's room, which keeps a floor of
+    /// its own, all but [`BESIDE`].
+    #[must_use]
+    pub fn booked(&self) -> u64 {
+        match self.source {
+            Source::Config | Source::HostAvailable => self.bytes,
+            Source::VulkanBudget(_) | Source::VulkanHeap(_) | Source::DxgiLocal => {
+                self.bytes.saturating_sub(BESIDE)
+            }
+        }
+    }
+}
+
 impl fmt::Display for Reading {
     #[allow(clippy::cast_precision_loss)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let gib = self.bytes as f64 / f64::from(1u32 << 30);
-        write!(f, "device memory: {gib:.1} GiB from {}", self.source)
+        write!(f, "device memory: {gib:.1} GiB from {}", self.source)?;
+        match self.bytes - self.booked() {
+            0 => Ok(()),
+            beside => write!(
+                f,
+                ", {} MiB of it left to wgpu's allocator and the driver",
+                beside >> 20
+            ),
+        }
     }
 }
 
@@ -376,6 +407,18 @@ mod tests {
             );
             assert_eq!(discrete.host_tier(None), Ok(engine::HostTier::Seated(None)));
         }
+    }
+
+    /// A card another program holds most of was taken to its last byte by a
+    /// load no budget is stated for, and what wgpu and the driver keep beside
+    /// the load's books then did not fit. A stated budget is the load's whole.
+    #[test]
+    fn a_load_leaves_room_beside_its_books_of_what_a_device_has_free() {
+        let read = |bytes, source| Reading { bytes, source }.booked();
+        let free = 6246 << 20;
+        assert_eq!(read(free, Source::VulkanBudget(0)), free - BESIDE);
+        assert_eq!(read(free, Source::Config), free);
+        assert_eq!(read(BESIDE / 2, Source::VulkanBudget(0)), 0);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 {
   "name": "@pie-project/server",
-  "version": "0.6.0",
-  "description": "What `pie serve` boots, inside your process: on the native GPU engines under Node.js, on WebGPU under a bundler for the browser.",
+  "version": "0.7.0",
+  "description": "What `pie-server` boots, inside your process: on the native GPU engines under Node.js, on WebGPU under a bundler for the browser.",
   "type": "module",
   "main": "index.mjs",
   "types": "index.d.ts",
@@ -39,8 +39,8 @@
     "win32"
   ],
   "dependencies": {
-    "@pie-project/client": "^0.6.0",
-    "@pie-project/server-web": "0.6.4"
+    "@pie-project/client": "^0.7.0",
+    "@pie-project/server-web": "0.7.0"
   },
   "license": "Apache-2.0",
   "repository": {

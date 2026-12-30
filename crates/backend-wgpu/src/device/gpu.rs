@@ -11,6 +11,8 @@ impl backend_gpu::GpuApi for Api {
 
     const MAPS_HOST: bool = false;
 
+    const BOOKS_HOST: bool = true;
+
     const COPY_GRAIN: u64 = 4;
 
     /// The pool is laid whole at load and never resized, as XLA's: no
@@ -69,12 +71,25 @@ impl backend_gpu::backend::Context<Api> for Context {
         Context::spanned(self)
     }
 
+    #[cfg(feature = "fault-injection")]
+    fn lose(&self) {
+        Context::lose(self);
+    }
+
+    fn ended(&self) -> backend_gpu::ended::Ended {
+        Context::ended(self)
+    }
+
     fn idle(&self) -> bool {
         Context::idle(self)
     }
 
     fn max_buffer(&self) -> u64 {
         Context::max_buffer(self)
+    }
+
+    fn max_groups(&self) -> [u32; 3] {
+        Context::max_groups(self)
     }
 
     fn pool_segments(&self) -> u32 {

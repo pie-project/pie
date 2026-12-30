@@ -29,6 +29,8 @@ pub struct Conv3d {
     pub pad_back: [u32; 3],
     pub causal_t: bool,
     pub pad_mode: [poem_ir::PadMode; 3],
+    pub dilation: [u32; 3],
+    pub depthwise: bool,
 }
 
 impl Conv3d {
@@ -41,6 +43,8 @@ impl Conv3d {
             pad_back: [0, pad[0], pad[1]],
             causal_t: false,
             pad_mode: [poem_ir::PadMode::Zero; 3],
+            dilation: [1, 1, 1],
+            depthwise: false,
         }
     }
 
@@ -57,10 +61,12 @@ impl Conv3d {
                 .map(|span| span / s.max(1) + 1)
         };
         let back_t = if self.causal_t { 0 } else { self.pad_back[0] };
+        // The taps spread `dilation` apart span `(k - 1) · dilation + 1`.
+        let spread = |a: usize| (self.k[a] - 1) * self.dilation[a] + 1;
         Some([
-            axis(t, self.k[0], self.stride[0], self.pad[0], back_t)?,
-            axis(h, self.k[1], self.stride[1], self.pad[1], self.pad_back[1])?,
-            axis(w, self.k[2], self.stride[2], self.pad[2], self.pad_back[2])?,
+            axis(t, spread(0), self.stride[0], self.pad[0], back_t)?,
+            axis(h, spread(1), self.stride[1], self.pad[1], self.pad_back[1])?,
+            axis(w, spread(2), self.stride[2], self.pad[2], self.pad_back[2])?,
         ])
     }
 }
@@ -96,6 +102,9 @@ struct Geom {
     rows_out: i32,
     x_base: i32,
     o_base: i32,
+    dt: i32,
+    dh: i32,
+    dw: i32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -140,9 +149,17 @@ pub fn conv3d_on(
     o_grid: Tensor,
     bases: [u32; 2],
 ) -> Result<(), Error> {
-    dtype_dispatch!(OP, x.dtype, { Bf16 => () });
-    debug_assert_eq!(w.dtype, Dtype::Bf16, "`{OP}` reads a bf16 weight");
-    debug_assert_eq!(o.dtype, Dtype::Bf16, "`{OP}` lands bf16");
+    // weight and result at the input's width; the matrix core reads bf16 alone
+    let elem = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
+    if w.dtype != x.dtype || o.dtype != x.dtype {
+        return Err(refuse(
+            OP,
+            format!(
+                "the input is {:?}, the weight {:?} and the result {:?}: one width",
+                x.dtype, w.dtype, o.dtype
+            ),
+        ));
+    }
     let lanes = lane_pair(OP, grid, o_grid)?;
     let c_in = count(OP, "the input channels", x.width)?;
     let c_out = count(OP, "the output channels", o.width)?;
@@ -154,7 +171,17 @@ pub fn conv3d_on(
         count(OP, axis, v)?;
     }
     let taps = conv.taps();
-    if w.rows != o.width || w.width != taps.saturating_mul(x.width) {
+    if conv.depthwise && x.width != o.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "a depthwise convolution keeps its channels, and this one maps {} into {}",
+                x.width, o.width
+            ),
+        ));
+    }
+    let per = if conv.depthwise { 1 } else { x.width };
+    if w.rows != o.width || w.width != taps.saturating_mul(per) {
         return Err(refuse(
             OP,
             format!(
@@ -162,7 +189,7 @@ pub fn conv3d_on(
                 w.rows,
                 w.width,
                 o.width,
-                taps.saturating_mul(x.width)
+                taps.saturating_mul(per)
             ),
         ));
     }
@@ -184,7 +211,7 @@ pub fn conv3d_on(
                 "a frame cache is read only under `causal_t` with a front pad",
             ));
         }
-        if c.dtype != Dtype::Bf16 || c.width != x.width {
+        if c.dtype != x.dtype || c.width != x.width {
             return Err(refuse(
                 OP,
                 format!(
@@ -214,14 +241,49 @@ pub fn conv3d_on(
         rows_out,
         x_base: stated(OP, bases[0])?,
         o_base: stated(OP, bases[1])?,
+        dt: stated(OP, conv.dilation[0])?,
+        dh: stated(OP, conv.dilation[1])?,
+        dw: stated(OP, conv.dilation[2])?,
     };
 
-    let vectorised = x.width.is_multiple_of(8)
+    let args = |o: &Tensor| {
+        [
+            x.arg(),
+            grid.arg(),
+            w.arg(),
+            bias.map_or(ArgValue::ABSENT, |b| b.arg()),
+            cache.map_or(ArgValue::ABSENT, |c| c.arg()),
+            o.arg(),
+            o_grid.arg(),
+            ArgValue::of(&geom),
+        ]
+    };
+    if conv.depthwise {
+        let elements = o.elements();
+        let lanes = u32::try_from(elements).map_err(|_| {
+            refuse(
+                OP,
+                format!("{elements} outputs do not fit a 32-bit launch extent"),
+            )
+        })?;
+        return ctx.fire(
+            OP,
+            Fire::at(kernel(
+                FILE,
+                &format!("::pie::conv::conv3d_depthwise<{elem}>"),
+            ))
+            .apply(Launch::flat(lanes, DIRECT_BLOCK)),
+            &args(o),
+        );
+    }
+
+    let vectorised = x.dtype != Dtype::F32
+        && x.width.is_multiple_of(8)
         && aligned16(x.ptr)
         && aligned16(w.ptr)
         && cache.is_none_or(|c| aligned16(c.ptr));
     // Every GPU this crate serves (CDNA) has the matrix core.
-    let matrix_core = vectorised;
+    let matrix_core = vectorised && x.dtype == Dtype::Bf16;
     let mfma = match path {
         ConvPath::Auto => matrix_core,
         ConvPath::Direct => false,
@@ -240,14 +302,14 @@ pub fn conv3d_on(
     };
 
     let (entry, tile, block) = if mfma {
-        ("::pie::conv::conv3d_mfma", MFMA_TILE, MFMA_BLOCK)
+        (
+            "::pie::conv::conv3d_mfma".to_string(),
+            MFMA_TILE,
+            MFMA_BLOCK,
+        )
     } else {
         (
-            if vectorised {
-                "::pie::conv::conv3d_direct<true>"
-            } else {
-                "::pie::conv::conv3d_direct<false>"
-            },
+            format!("::pie::conv::conv3d_direct<{elem}, {vectorised}>"),
             DIRECT_TILE,
             DIRECT_BLOCK,
         )
@@ -256,20 +318,7 @@ pub fn conv3d_on(
         [o.rows.div_ceil(tile[0]), o.width.div_ceil(tile[1]), 1],
         [block, 1, 1],
     );
-    ctx.fire(
-        OP,
-        Fire::at(kernel(FILE, entry)).apply(launch),
-        &[
-            x.arg(),
-            grid.arg(),
-            w.arg(),
-            bias.map_or(ArgValue::ABSENT, |b| b.arg()),
-            cache.map_or(ArgValue::ABSENT, |c| c.arg()),
-            o.arg(),
-            o_grid.arg(),
-            ArgValue::of(&geom),
-        ],
-    )
+    ctx.fire(OP, Fire::at(kernel(FILE, &entry)).apply(launch), &args(o))
 }
 
 pub fn conv_weight_taps_major(
@@ -281,8 +330,8 @@ pub fn conv_weight_taps_major(
 ) -> Result<(), Error> {
     const OP: &str = "conv.conv_weight_taps_major";
     const BLOCK: u32 = 256;
-    dtype_dispatch!(OP, src.dtype, { Bf16 => () });
-    debug_assert_eq!(dst.dtype, Dtype::Bf16, "`{OP}` lands bf16");
+    let elem = dtype_dispatch!(OP, src.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
+    debug_assert_eq!(dst.dtype, src.dtype, "`{OP}` lands what it reads");
     let c_in = count(OP, "the input channels", c_in)?;
     let taps = count(OP, "the tap count", taps)?;
     let c_out = count(OP, "the output channels", src.rows)?;
@@ -302,8 +351,11 @@ pub fn conv_weight_taps_major(
     let (blocks, _) = crate::kernels_cuda::voxels::flat_elements(OP, src, BLOCK)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::conv::conv_weight_taps_major"))
-            .apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(
+            FILE,
+            &format!("::pie::conv::conv_weight_taps_major<{elem}>"),
+        ))
+        .apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
         &[src.arg(), dst.arg(), c_out.arg(), c_in.arg(), taps.arg()],
     )
 }

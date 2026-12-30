@@ -1,0 +1,291 @@
+# The towers of the Gemma 4 family, which Gemma 4 and DiffusionGemma share:
+# the picture tower (`vision_tower`, its stills cut as `image` says) and the
+# small sizes' sound tower (`audio_tower`, its clips heard as `hearing` says).
+
+load("//lib/elemwise.poem", "clamp_learned", "relu", "residual_add", "sinusoid")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head")
+load("//lib/norm.poem", "rmsnorm_no_scale", _standardize = "standardize")
+
+MEAN = [0.5, 0.5, 0.5]
+STD = [0.5, 0.5, 0.5]
+
+# How a picture is read (its processor's budgeted resize): scaled to fill 280
+# tokens of 3x3 pooled 16-pixel patches.
+PICTURE = {
+    "frame": {"budget": {"factor": 48, "max_pixels": 280 * 48 * 48}},
+    "filter": "bicubic",
+    "span": ["<|image>", "<|image|>", "<image|>"],
+}
+
+def image(t):
+    """How a still is cut for the tower `t`: into `t.patch` patches pooled
+    `t.pool` square, placed in sequence, at most `t.soft_tokens` of them; for
+    an embedder, its pixels read as they are, 0 to 1."""
+    embedder = getattr(t, "embedder", False)
+    return media.image(
+        patch = t.patch,
+        block = t.pool,
+        mrope = False,
+        mean = [0.0, 0.0, 0.0] if embedder else MEAN,
+        std = [1.0, 1.0, 1.0] if embedder else STD,
+        most = t.soft_tokens,
+    )
+
+def clipped_linear(in_dim, out_dim, clipped):
+    """Linear projection with optional learned input/output clamping."""
+    s = struct(
+        bank = linear(in_dim, out_dim),
+        clip = struct(
+            in_lo = weight([1]),
+            in_hi = weight([1]),
+            out_lo = weight([1]),
+            out_hi = weight([1]),
+        ) if clipped else None,
+    )
+
+    def forward(s, x):
+        if s.clip == None:
+            return s.bank(x)
+        k = s.clip
+        held = clamp_learned(x, k.in_lo, k.in_hi)
+        return clamp_learned(s.bank(held), k.out_lo, k.out_hi)
+
+    return module(s, forward)
+
+def vision_block(t):
+    """One Gemma 4 vision encoder block: 2D split-mRoPE dense attention + GeGLU."""
+    th, ti = t.hidden, t.inter
+    head_dim = th // t.heads
+    s = struct(
+        attn_norm = rmsnorm(th, eps = t.norm_eps),
+        post_attn_norm = rmsnorm(th, eps = t.norm_eps),
+        pre_ffw_norm = rmsnorm(th, eps = t.norm_eps),
+        post_ffw_norm = rmsnorm(th, eps = t.norm_eps),
+        q = clipped_linear(th, th, t.clipped),
+        k = clipped_linear(th, th, t.clipped),
+        v = clipped_linear(th, th, t.clipped),
+        o = clipped_linear(th, th, t.clipped),
+        q_norm = rmsnorm_head(head_dim, eps = t.norm_eps),
+        k_norm = rmsnorm_head(head_dim, eps = t.norm_eps),
+        gate = clipped_linear(th, ti, t.clipped),
+        up = clipped_linear(th, ti, t.clipped),
+        down = clipped_linear(ti, th, t.clipped),
+    )
+
+    def forward(s, y, grid):
+        n = s.attn_norm(y)
+        q = s.q_norm(s.q(n))
+        k = s.k_norm(s.k(n))
+        v = rmsnorm_no_scale(s.v(n), head_dim, t.norm_eps)
+        q, k = ops.elemwise.rope(q, grid, head_dim, t.theta, rotary.mrope([0, head_dim // 4, head_dim // 4], "split", head_dim), k = k)
+        o = ops.attention(q, k, v, head_dim, t.sm_scale)
+        y = residual_add(s.post_attn_norm(s.o(o)), y)
+        n = s.pre_ffw_norm(y)
+        act = glu(s.gate(n), gating.geglu_tanh(), up = s.up(n))
+        return residual_add(s.post_ffw_norm(s.down(act)), y)
+
+    return module(s, forward)
+
+def vision_tower(t, out):
+    """The patch encoder of dimensions `t`, pooled, standardized where `t` is,
+    and projected to a trunk's `out` columns."""
+    th = t.hidden
+    patch_width = 3 * t.patch * t.patch
+    positions = 2 * t.positions
+    pool_scale = f32(sqrt(th))
+    s = struct(
+        patch_embed = linear(patch_width, th),
+        pos_embed = weight([positions, th]),
+        blocks = [vision_block(t) for _ in range(t.depth)],
+        projection = linear(th, out),
+        std = struct(bias = weight([th]), scale = weight([th])) if t.standardize else None,
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(patch_width), MEAN, STD, "hwc", 1)
+        grid = inputs.patch_positions()
+
+        y = s.patch_embed(x)
+        ids, weights = ops.gather.grid_taps(grid, "axes", t.positions)
+        pos = ops.gather.embed_weighted(ids, weights, s.pos_embed, positions)
+        y = residual_add(pos, y)
+
+        # A grid row is a patch's (frame, row, column); the release turns a
+        # head's first half by the column and its second by the row.
+        frame, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+        turned = ops.gather.concat_cols([frame, col, row]).cast(dtype.i32)
+        for b in s.blocks:
+            y = b(y, turned)
+
+        pooled = ops.gather.pool_rows(y, t.pool) * pool_scale
+        if s.std != None:
+            pooled = _standardize(pooled, s.std.bias, s.std.scale)
+        # The release's embedder norms each row, with no gain, before it
+        # projects it: a pooled row is some thousand times a token's size.
+        return s.projection(rmsnorm_no_scale(pooled, None, t.norm_eps))
+
+    return module(s, forward)
+
+# The rows an encoder row reads: itself and those before it.
+REACH = 12
+
+def heard_attention(a):
+    """Each row over itself and the `REACH - 1` before it in its clip, a
+    key's distance adding its own direction to it, and each score held under
+    `a.cap` by a tanh. No attention kernel caps a score, so the reach is
+    written out: the keys and values a row further back are a convolution's of
+    one tap over the last."""
+    w, heads = a.hidden, a.heads
+    hd = w // heads
+    ln2 = 0.6931471805599453
+    s = struct(
+        q = clipped_linear(w, w, True),
+        k = clipped_linear(w, w, True),
+        v = clipped_linear(w, w, True),
+        o = clipped_linear(w, w, True),
+        scale = weight([hd], dtype.f32),
+        far = linear(w, w),
+        distances = weight([REACH, 1], dtype.f32, values = [float(d) for d in range(REACH)]),
+        # The first of two taps, a channel: the keys, the values, and a
+        # column of ones, zero where a row lies before its clip.
+        back = weight([2 * w + 1, 2], values = [1.0, 0.0] * (2 * w + 1)),
+    )
+
+    def forward(s, x, grid):
+        k, v = s.k(x), s.v(x)
+        gain = ((s.scale.cast(dtype.f32).exp() + 1.0).log() * f32(1.0 / (sqrt(hd) * ln2))).tiled(heads)
+        q = s.q(x).cast(dtype.f32) * gain
+        k_scale = f32(1.3132616875182228 / ln2)
+        directions = s.far(sinusoid(s.distances.cast(dtype.f32), w, 10000.0, False, span = w // 2 - 1).cast())
+        behind = ops.gather.concat_cols([k, v, fill_like(k, 1.0).cast(k.dtype)])
+        step = conv([1, 2], [1, 1], [0, 1], pad_back = [0, 0, 0], depthwise = True)
+        scores, values = [], []
+        for d in range(REACH):
+            if d > 0:
+                behind = ops.conv.conv3d(behind, grid, s.back, None, step, None)[0]
+            k_d, v_d, there = ops.gather.split_cols(behind, [w, w, 1])
+            at = fill_like(there, float(d)).cast(dtype.i32)
+            key = k_d.cast(dtype.f32) * k_scale + ops.gather.rows(directions, at).cast(dtype.f32)
+            score = ((q * key).sum_head(hd) * f32(1.0 / a.cap)).tanh() * a.cap
+            scores.append(there.cast(dtype.f32).eq(0.0).select(fill_like(score, -1e9), score))
+            values.append(v_d.cast(dtype.f32))
+        top = scores[0]
+        for score in scores[1:]:
+            top = top.max(score)
+        shares = [(score - top).exp() for score in scores]
+        total = shares[0]
+        for share in shares[1:]:
+            total = total + share
+        out = None
+        for share, value in zip(shares, values):
+            part = value * (share / total).spread(hd)
+            out = part if out == None else out + part
+        return s.o(out.cast(x.dtype))
+
+    return module(s, forward)
+
+def heard_ffn(a):
+    w = a.hidden
+    s = struct(
+        norm = rmsnorm(w, eps = a.norm_eps),
+        up = clipped_linear(w, 4 * w, True),
+        down = clipped_linear(4 * w, w, True),
+        post = rmsnorm(w, eps = a.norm_eps),
+    )
+
+    def forward(s, x):
+        y = s.post(s.down(ops.elemwise.silu(s.up(s.norm(x)))))
+        return residual_add(ops.elemwise.scale(0.5, y), x)
+
+    return module(s, forward)
+
+def heard_conv(a):
+    """A GLU, a causal depthwise convolution over time, its norm and SiLU."""
+    w = a.hidden
+    s = struct(
+        norm = rmsnorm(w, eps = a.norm_eps),
+        start = clipped_linear(w, 2 * w, True),
+        dw = conv3d(1, w, a.kernel),
+        conv_norm = rmsnorm(w, eps = a.norm_eps),
+        end = clipped_linear(w, w, True),
+    )
+
+    def forward(s, x, grid):
+        value, gate = ops.gather.split_cols(s.start(s.norm(x)), w)
+        h = (value.cast(dtype.f32) * gate.cast(dtype.f32).sigmoid()).cast(x.dtype)
+        h = s.dw(h, grid, conv([1, a.kernel], [1, 1], [0, a.kernel - 1], pad_back = [0, 0, 0], depthwise = True))[0]
+        return residual_add(s.end(ops.elemwise.silu(s.conv_norm(h))), x)
+
+    return module(s, forward)
+
+def heard_layer(a):
+    w = a.hidden
+    s = struct(
+        ff1 = heard_ffn(a),
+        attn_norm = rmsnorm(w, eps = a.norm_eps),
+        attn = heard_attention(a),
+        attn_post = rmsnorm(w, eps = a.norm_eps),
+        conv = heard_conv(a),
+        ff2 = heard_ffn(a),
+        norm_out = rmsnorm(w, eps = a.norm_eps),
+    )
+
+    def forward(s, y, grid):
+        y = s.ff1(y)
+        y = residual_add(s.attn_post(s.attn(s.attn_norm(y), grid)), y)
+        return s.norm_out(s.ff2(s.conv(y, grid)))
+
+    return module(s, forward)
+
+def audio_tower(a, out):
+    """The sound tower of dimensions `a`: a clip's log-mel, its bands down
+    and its frames across, through two strided convolutions, then conformer
+    layers, each row reading only back; projected to a trunk's `out` columns."""
+    c0, c1 = a.channels
+    bands = a.mels // 4
+    s = struct(
+        conv0 = conv3d(1, c0, 9),
+        norm0 = layernorm(c0, eps = a.norm_eps, bias = False),
+        conv1 = conv3d(c0, c1, 9),
+        norm1 = layernorm(c1, eps = a.norm_eps, bias = False),
+        proj_in = linear(c1 * bands, a.hidden),
+        layers = [heard_layer(a) for _ in range(a.depth)],
+        proj_out = linear(a.hidden, a.proj, bias = True),
+        projection = linear(a.proj, out),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("mel", "voxel", 1, rows = most([1, a.mels, a.seconds * 100]))
+        strided = conv([3, 3], [2, 2], [1, 1])
+        x, grid = s.conv0(x, grid, strided)
+        x, grid = s.conv1(relu(s.norm0(x)), grid, strided)
+        x, grid = ops.conv.pixel_unshuffle(relu(s.norm1(x)), grid, [1, bands, 1])
+        y = s.proj_in(x)
+        for layer in s.layers:
+            y = layer(y, grid)
+        y = s.projection(rmsnorm_no_scale(s.proj_out(y), None, a.norm_eps))
+        output("hidden", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def hearing(a):
+    """What the tower `a` hears (`meta.audio`): `Gemma4AudioFeatureExtractor`'s
+    log-mel of a clip of at most `a.seconds`, a row every 40 ms."""
+    return {
+        "rate": 16000,
+        "mels": a.mels,
+        "n_fft": 512,
+        "hop": 160,
+        "window_length": 320,
+        "edge": "before",
+        "spectrum": "magnitude",
+        "bank": "htk",
+        "scale": "ln",
+        "offset": 1e-3,
+        "convs": [[3, 2, 1], [3, 2, 1]],
+        "span": ["<|audio>", "<|audio|>", "<audio|>"],
+        "largest": a.seconds,
+    }

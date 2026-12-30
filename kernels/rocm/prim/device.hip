@@ -57,6 +57,14 @@ constexpr int kWave = 64;
 constexpr int kWave = 32;
 #endif
 
+// The modifier of a read no later read finds in cache: MI300's, which MI200
+// (gfx90a) does not have.
+#if defined(__gfx90a__)
+#define PIE_NT ""
+#else
+#define PIE_NT " nt"
+#endif
+
 __device__ __forceinline__ int lane() { return static_cast<int>(__lane_id()); }
 
 // A workgroup barrier that orders LDS only. `__syncthreads()` also drains

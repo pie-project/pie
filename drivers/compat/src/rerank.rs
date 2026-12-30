@@ -3,7 +3,8 @@
 //! common.
 //!
 //! A request names `query` (a string), `documents` (strings, or objects with
-//! a `text`), and may name `top_n` (the most results answered, at least 1; a
+//! a `text`), of a model of texts and pictures either a picture too
+//! (`{"image_url": {"url": ...}}`), and may name `top_n` (the most results answered, at least 1; a
 //! count past the documents' answers them all) and `return_documents`
 //! (each result carries its document's text; off by default). Beyond them a
 //! request may name its own `instruction`, for a release whose pair writes
@@ -31,19 +32,26 @@
 //! it: `"tail"` drops the end of the template's `text` (its document's tail),
 //! `"longest_first"` the longer of query and document, as Hugging Face's
 //! tokenizers cut it (a query too: no refusal).
+//!
+//! A model of two towers states its meta's `similarity` instead
+//! ([`Similarity`]): `"sigmoid"` or `"softmax"`, what its vectors' cosine,
+//! scaled and shifted as it learned them, is read through. A picture against
+//! its labels is then zero-shot classification, each score a probability.
 
 use inferlet::pieces::Mark;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
+use crate::embeddings::Input;
 use crate::error::ApiError;
+use crate::image::{Picture, to_base64};
 
 /// The most documents one request ranks, as Cohere allows.
 pub const MAX_DOCUMENTS: usize = 1000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RerankRequest {
-    pub query: String,
-    pub documents: Vec<String>,
+    pub query: Input,
+    pub documents: Vec<Input>,
     /// The most results answered: all where the request names none.
     pub top_n: usize,
     pub return_documents: bool,
@@ -64,8 +72,23 @@ fn text(value: Option<&Value>, key: &str) -> Result<Option<String>, ApiError> {
     }
 }
 
-/// A document: a string, or an object whose `text` is one; not empty.
-fn document(index: usize, value: &Value) -> Result<String, ApiError> {
+/// The picture an object names under `image_url`, as a chat's part does.
+fn picture(object: &Map<String, Value>, param: &str) -> Option<Result<Input, ApiError>> {
+    let url = object.get("image_url")?;
+    let url = url.get("url").unwrap_or(url).as_str().unwrap_or_default();
+    Some(
+        crate::image::url(url)
+            .map(Input::Image)
+            .map_err(|why| invalid(why, param)),
+    )
+}
+
+/// A document: a string, or an object whose `text` is one, not empty, or
+/// that names a picture.
+fn document(index: usize, value: &Value) -> Result<Input, ApiError> {
+    if let Some(picture) = value.as_object().and_then(|o| picture(o, "documents")) {
+        return picture;
+    }
     let text = match value {
         Value::String(s) => Some(s.as_str()),
         Value::Object(o) => o.get("text").and_then(Value::as_str),
@@ -73,9 +96,12 @@ fn document(index: usize, value: &Value) -> Result<String, ApiError> {
     };
     match text {
         Some("") => Err(invalid(format!("document {index} is empty"), "documents")),
-        Some(s) => Ok(s.to_string()),
+        Some(s) => Ok(Input::Text(s.to_string())),
         None => Err(invalid(
-            format!("document {index} is a string or an object with a `text`, not {value}"),
+            format!(
+                "document {index} is a string or an object with a `text` or an `image_url`, \
+                 not {value}"
+            ),
             "documents",
         )),
     }
@@ -90,8 +116,14 @@ pub fn parse(body: &Value) -> Result<RerankRequest, ApiError> {
     let Some(body) = body.as_object() else {
         return Err(ApiError::openai("the body must be a JSON object", None));
     };
-    let query =
-        text(body.get("query"), "query")?.ok_or_else(|| invalid("`query` is required", "query"))?;
+    let query = match body.get("query") {
+        Some(Value::Object(o)) if o.contains_key("image_url") => {
+            picture(o, "query").expect("it names one")?
+        }
+        query => Input::Text(
+            text(query, "query")?.ok_or_else(|| invalid("`query` is required", "query"))?,
+        ),
+    };
     let documents = match body.get("documents") {
         None | Some(Value::Null) => return Err(invalid("`documents` is required", "documents")),
         Some(Value::Array(a)) if a.is_empty() => {
@@ -146,6 +178,73 @@ pub fn parse(body: &Value) -> Result<RerankRequest, ApiError> {
         return_documents,
         instruction,
     })
+}
+
+impl RerankRequest {
+    /// The query and the documents, each a text, for a model that reads them
+    /// in pairs.
+    ///
+    /// # Errors
+    ///
+    /// One is a picture.
+    pub fn texts(&self) -> Result<(&str, Vec<&str>), ApiError> {
+        fn text<'a>(input: &'a Input, param: &str) -> Result<&'a str, ApiError> {
+            match input {
+                Input::Text(text) => Ok(text),
+                _ => Err(invalid(
+                    "this model ranks texts by a text: it sees no picture",
+                    param,
+                )),
+            }
+        }
+        let documents = (self.documents.iter())
+            .map(|document| text(document, "documents"))
+            .collect::<Result<_, _>>()?;
+        Ok((text(&self.query, "query")?, documents))
+    }
+}
+
+/// How a model of two towers reads their vectors' cosine, scaled and shifted
+/// as it learned them (its output `match`: the scale and the shift).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Similarity {
+    /// Each document by itself: how likely it is of the query.
+    Sigmoid,
+    /// The documents against each other: their shares sum to one.
+    Softmax,
+}
+
+impl Similarity {
+    /// The `similarity` the model's meta `meta` states, if any.
+    ///
+    /// # Errors
+    ///
+    /// It states one this driver does not read.
+    pub fn of_meta(meta: &Value) -> Result<Option<Self>, String> {
+        match meta.get("similarity") {
+            None => Ok(None),
+            Some(Value::String(s)) if s == "sigmoid" => Ok(Some(Self::Sigmoid)),
+            Some(Value::String(s)) if s == "softmax" => Ok(Some(Self::Softmax)),
+            Some(other) => Err(format!(
+                "the model's `similarity` is \"sigmoid\" or \"softmax\", not {other}"
+            )),
+        }
+    }
+
+    /// Each document's probability, of its vector's cosine with the query's.
+    #[must_use]
+    pub fn scores(self, cosines: &[f32], scale: f32, shift: f32) -> Vec<f32> {
+        let logits: Vec<f32> = cosines.iter().map(|cos| cos * scale + shift).collect();
+        match self {
+            Self::Sigmoid => logits.into_iter().map(sigmoid).collect(),
+            Self::Softmax => {
+                let most = logits.iter().copied().fold(f32::MIN, f32::max);
+                let shares: Vec<f32> = logits.iter().map(|x| (x - most).exp()).collect();
+                let sum: f32 = shares.iter().sum();
+                shares.into_iter().map(|share| share / sum).collect()
+            }
+        }
+    }
 }
 
 /// How a release writes a pair ([`Rule::pair`]).
@@ -495,7 +594,14 @@ pub fn body(req: &RerankRequest, scores: &[f32]) -> String {
         .map(|index| {
             let mut result = json!({"index": index, "relevance_score": scores[index]});
             if req.return_documents {
-                result["document"] = json!({"text": req.documents[index]});
+                result["document"] = match &req.documents[index] {
+                    Input::Text(text) => json!({ "text": text }),
+                    Input::Tokens(ids) => json!({ "tokens": ids }),
+                    Input::Image(Picture::Remote(url)) => json!({"image_url": {"url": url}}),
+                    Input::Image(Picture::Bytes(bytes)) => {
+                        json!({"image_url": {"url": format!("data:;base64,{}", to_base64(bytes))}})
+                    }
+                };
             }
             result
         })
@@ -548,7 +654,11 @@ mod tests {
     fn a_request_reads_its_documents_and_refuses_what_it_cannot_rank() {
         let req =
             parse(&json!({"query": "q", "documents": ["a", {"text": "b"}], "top_n": 9})).unwrap();
-        assert_eq!(req.documents, ["a", "b"]);
+        assert_eq!(req.texts().unwrap(), ("q", vec!["a", "b"]));
+        let seen = parse(&json!({
+            "query": {"image_url": {"url": "data:image/png;base64,aGk="}}, "documents": ["a"]
+        }));
+        assert!(seen.unwrap().texts().is_err());
         assert_eq!((req.top_n, req.return_documents), (2, false));
         for (body, param) in [
             (json!([]), None),
@@ -698,5 +808,19 @@ mod tests {
             let e = Rule::of_meta(&json!({ "rerank": meta })).unwrap_err();
             assert!(e.contains(why), "{meta}: {e}");
         }
+    }
+
+    /// SigLIP's documents each by itself, CLIP's against each other.
+    #[test]
+    fn a_cosine_is_read_as_the_model_learned_it() {
+        let read = |s: Similarity, shift| s.scores(&[0.3, 0.1], 10.0, shift);
+        let [a, b] = read(Similarity::Sigmoid, -2.0)[..] else {
+            panic!("a score a document");
+        };
+        assert!((a - 0.731_058_6).abs() < 1e-6 && (b - 0.268_941_4).abs() < 1e-6);
+        let [a, b] = read(Similarity::Softmax, 0.0)[..] else {
+            panic!("a score a document");
+        };
+        assert!((a - 0.880_797).abs() < 1e-6 && (a + b - 1.0).abs() < 1e-6);
     }
 }

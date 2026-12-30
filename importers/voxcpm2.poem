@@ -1,18 +1,17 @@
 # How a release of VoxCPM2 is read onto the program `models/voxcpm2.poem`
 # makes: the release's base and residual LMs, feature encoder and decoder,
-# and its audio VAE's decoder (`audiovae.pth`, read under its state dict's
-# names: `state_dict.decoder.`), its convolutions weight-normed. Each
+# and its audio VAE's decoder and encoder (`audiovae.pth`, read under its state
+# dict's names: `state_dict.decoder.`), their convolutions weight-normed. Each
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("../models/voxcpm2.poem", "config")
-load("./lib/codec.poem", "notes_leaf", "read_expr", "read_tensor", "read_wb", "told")
+load("./lib/codec.poem", "read_expr", "read_from", "read_tensor", "read_wb")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.leaves_out("what a voice is cloned from a clip with", ["state_dict.encoder."])
     b.read_files(["model.safetensors", "audiovae.pth"])
     F32 = raw(dtype.f32)
 
@@ -36,41 +35,45 @@ def checkpoints(b, s, m):
     def f32_of(name):
         return src(name) if stored(name) == F32 else src(name).cast(F32)
 
-    def read_wn(reads, w, stem, shape, laid, by, then = None):
+    def read_wn(reads, w, stem, shape, laid, by, part = None):
         """`w` from the weight-normed conv `stem` of shape `shape` (torch's
         `weight_norm(dim = 0)`): the kernel `g * v / ‖v‖`, the norm over
         each row of the first axis. `v` is laid out as `laid` lays it, then
         scaled by each row's factors `1 / ‖v‖` and `g`, shaped `by` to block
-        the laid kernel as that row's entries lie in it; `then` the result,
-        cast to `w`'s dtype."""
+        the laid kernel as that row's entries lie in it, cast to `w`'s
+        dtype."""
         v, g = stem + ".weight_v", stem + ".weight_g"
-        if not reads.reads_weights:
-            notes_leaf(reads, w, [v, g])
-            return
-        k = "voxcpm2.wn." + w.name
-        rows = [shape[0], 1, 1]
-        reads.push(tensor(k + ".sq", f32_of(v).unary("square"), F32, shape = shape, internal = True))
-        reads.push(tensor(k + ".ss", out(k + ".sq").sum([1, 2]), F32, shape = rows, internal = True))
-        reads.push(tensor(k + ".rn", out(k + ".ss").unary("rsqrt"), F32, shape = rows, internal = True))
-        reads.push(tensor(k + ".by", out(k + ".rn").transmute(by, F32), F32, shape = by, internal = True))
-        reads.push(tensor(k + ".g", f32_of(g).transmute(by, F32), F32, shape = by, internal = True))
-        lshape = w.shape if then == None else [w.shape[0] // 2] + w.shape[1:]
-        reads.push(tensor(k + ".l", laid(f32_of(v)), F32, shape = lshape, internal = True))
-        reads.push(tensor(k + ".u", out(k + ".l").scale_by(out(k + ".by")), F32, shape = lshape, internal = True))
-        reads.push(tensor(k + ".w", out(k + ".u").scale_by(out(k + ".g")), F32, shape = lshape, internal = True))
-        kernel = out(k + ".w") if then == None else then(out(k + ".w"))
-        want = encoding(w.dtype)
-        reads.push(tensor(w.name, kernel.cast(want), want, shape = w.shape))
+        def normed():
+            k = "voxcpm2.wn." + w.name
+            rows = [shape[0], 1, 1]
+            reads.push(tensor(k + ".sq", f32_of(v).unary("square"), F32, shape = shape, internal = True))
+            reads.push(tensor(k + ".ss", out(k + ".sq").sum([1, 2]), F32, shape = rows, internal = True))
+            reads.push(tensor(k + ".rn", out(k + ".ss").unary("rsqrt"), F32, shape = rows, internal = True))
+            reads.push(tensor(k + ".by", out(k + ".rn").transmute(by, F32), F32, shape = by, internal = True))
+            reads.push(tensor(k + ".g", f32_of(g).transmute(by, F32), F32, shape = by, internal = True))
+            reads.push(tensor(k + ".l", laid(f32_of(v)), F32, shape = w.shape, internal = True))
+            reads.push(tensor(k + ".u", out(k + ".l").scale_by(out(k + ".by")), F32, shape = w.shape, internal = True))
+            reads.push(tensor(k + ".w", out(k + ".u").scale_by(out(k + ".g")), F32, shape = w.shape, internal = True))
+            want, kernel = encoding(w.dtype), out(k + ".w")
+            reads.push(tensor(w.name, kernel if want == F32 else kernel.cast(want), want, shape = w.shape))
 
-    def read_conv(reads, cv, stem, c_out, c_in, taps):
+        read_from(reads, [(w, [v, g])], normed, part = part)
+
+    def read_conv(reads, cv, stem, c_out, c_in, taps, part = None):
         """A causal conv of `taps` taps, `c_in` its input channels (1 for a
         depthwise one)."""
-        read_wn(reads, cv.w, stem, [c_out, c_in, taps], lambda e: e.transmute([c_out, c_in * taps], F32), [c_out, 1])
-        read_tensor(reads, cv.bias, stem + ".bias")
+        read_wn(reads, cv.w, stem, [c_out, c_in, taps], lambda e: e.transmute([c_out, c_in * taps], F32), [c_out, 1], part = part)
+        read_tensor(reads, cv.bias, stem + ".bias", part = part)
 
-    def read_snake(reads, sn, stem, ch):
+    def read_snake(reads, sn, stem, ch, part = None):
         name = stem + ".alpha"
-        read_expr(reads, sn.alpha, name, lambda: as_shape(name, [ch]))
+        read_expr(reads, sn.alpha, name, lambda: as_shape(name, [ch]), part = part)
+
+    def read_unit(reads, u, at, ch, part = None):
+        read_snake(reads, u.snake1, at + "0", ch, part = part)
+        read_conv(reads, u.conv1, at + "1", ch, 1, 7, part = part)
+        read_snake(reads, u.snake2, at + "2", ch, part = part)
+        read_conv(reads, u.conv2, at + "3", ch, ch, 1, part = part)
 
     def read_vae(reads, d):
         n = lambda leaf: "state_dict.decoder.model." + leaf
@@ -92,18 +95,24 @@ def checkpoints(b, s, m):
             up_b = at("1.bias")
             read_expr(reads, blk.up.bias, up_b, lambda: src(up_b).gather(0, [o // r for o in range(r * c_out)]))
             for j, u in enumerate(blk.units):
-                un = lambda leaf: at("{}.block.{}".format(2 + j, leaf))
-                read_snake(reads, u.snake1, un("0"), c_out)
-                read_conv(reads, u.conv1, un("1"), c_out, 1, 7)
-                read_snake(reads, u.snake2, un("2"), c_out)
-                read_conv(reads, u.conv2, un("3"), c_out, c_out, 1)
+                read_unit(reads, u, at("{}.block.".format(2 + j)), c_out)
             c_in = c_out
         last = len(c.vae_rates) + 2
         read_snake(reads, d.snake, n(str(last)), c_in)
-        stem = n(str(last + 1))
-        # The audio and a zero channel beside it.
-        read_wn(reads, d.last.w, stem, [1, c_in, 7], lambda e: e.transmute([1, c_in * 7], F32), [1, 1], then = lambda e: concat(0, [e, fill(0.0, [1, c_in * 7], F32)]))
-        read_expr(reads, d.last.bias, stem + ".bias", lambda: concat(0, [src(stem + ".bias"), fill(0.0, [1], stored(stem + ".bias"))]))
+        read_conv(reads, d.last, n(str(last + 1)), 1, c_in, 7)
+
+    def read_hear(reads, e):
+        n = "state_dict.encoder."
+        read_conv(reads, e.first, n + "block.0", c.hear_width, 1, 7, part = "clip")
+        ch = c.hear_width
+        for i, blk in enumerate(e.blocks):
+            at = "{}block.{}.block.".format(n, i + 1)
+            for j, u in enumerate(blk.units):
+                read_unit(reads, u, "{}{}.block.".format(at, j), ch, part = "clip")
+            read_snake(reads, blk.snake, at + "3", ch, part = "clip")
+            read_conv(reads, blk.down, at + "4", 2 * ch, ch, 2 * c.hear_rates[i], part = "clip")
+            ch = 2 * ch
+        read_conv(reads, e.mean, n + "fc_mu", c.feat_dim, ch, 3, part = "clip")
 
     def read(reads, m):
         read_tensor(reads, m.base.embed, "base_lm.embed_tokens.weight")
@@ -134,12 +143,20 @@ def checkpoints(b, s, m):
         read_wb(reads, m.dec.out_proj, "feat_decoder.estimator.out_proj")
 
         read_vae(reads, m.vae)
+        if m.hear != None:
+            read_hear(reads, m.hear)
 
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda chk: has("base_lm.embed_tokens.weight") and has("feat_decoder.estimator.out_proj.weight") and has("residual_lm.norm.weight"),
             extra = lambda b, s: read(b, s),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"base.embed": dtype.bf16}
+
+# The file that answers for it.
+serves = "tts.wasm"

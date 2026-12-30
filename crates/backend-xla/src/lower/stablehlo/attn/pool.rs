@@ -743,7 +743,7 @@ pub fn kv_append(
     page_indptr: Operand,
     keys: Operand,
     pool: &KvPool<impl Stored>,
-    ratio: Option<u32>,
+    ratio: u32,
 ) -> Result<Val, Error> {
     const OP: &str = "attn.pool_kv_append";
     expect(OP, entries, &[Dtype::Bf16])?;
@@ -792,7 +792,7 @@ pub fn kv_append(
         .unwrap_or(1)
         .saturating_sub(1)
         .max(1);
-    let most = ratio.map_or(n, |r| (n / i64::from(r.max(1)) + lanes).min(n));
+    let most = (n / i64::from(ratio.max(1)) + lanes).min(n);
     // A plane narrower than a lane tile files every row: under the branch
     // XLA lays it column-major and relays the whole plane in and out (a
     // 32-wide index pool on a v6e: 1.4 ms a layer).

@@ -288,7 +288,7 @@ impl Model {
         };
         let ticket = self
             .engine
-            .submit(&FrameSubmission::of(step))
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
             .expect("the frame fires");
         if !self.asynchronous {
             // What a frame settled inside `submit` tells, it has told by

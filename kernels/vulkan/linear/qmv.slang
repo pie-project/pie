@@ -1,5 +1,6 @@
 #include "prim/affine.slang"
 #include "prim/bf16.slang"
+#include "prim/flat.slang"
 #include "prim/params.slang"
 #include "prim/slot16.slang"
 
@@ -9,7 +10,10 @@
 // contraction in chunks of `PIE_CHUNK_WORDS` code words and folding through
 // workgroup memory. More rows a workgroup re-read the bank fewer times and
 // hold more registers. SPIR-V lands a value a 16-bit slot; WGSL lands the
-// strip's two columns as one word, so its host refuses an odd width.
+// strip's two columns as one word, and takes `PIE_HALVES` at an odd width,
+// whose rows start or end mid-word: the landing read flat, a word of it (two
+// values, of one row or of two) an invocation, so no two write one word; a
+// value outside the window's rows is kept as it was.
 
 #define PIE_LANES 32u
 #define PIE_SLICES 4u
@@ -44,8 +48,51 @@ struct Params {
     int in_vec_size;
     int out_vec_size;
     int vecs;
+#if defined(PIE_HALVES)
+    // The window's first row in the bound rows of `x2` and `y`, both whole.
+    uint row0;
+#endif
 };
 PIE_PARAMS_FIRED(5, Params, params);
+
+#if defined(PIE_HALVES)
+
+// Value `at` of the landing, read flat from its bound row 0.
+uint dot_half(uint at) {
+    uint k = uint(params.in_vec_size);
+    uint row = at / uint(params.out_vec_size);
+    uint col = at - row * uint(params.out_vec_size);
+    float acc = 0.0;
+    for (uint first = 0u; first < k; first += uint(PIE_GROUP)) {
+        uint group = affine_scale_of(col, k, first);
+        float dot = 0.0;
+        float sum = 0.0;
+        for (uint i = first; i < first + uint(PIE_GROUP); i++) {
+            float v = bf16_at(x2, row * k + i);
+            dot += v * affine_code(w[affine_word_of(col, k, i)], affine_code_of(i));
+            sum += v;
+        }
+        acc += bf16_at(scales, group) * dot + bf16_at(biases, group) * sum;
+    }
+    return f32_to_bf16(acc);
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint first = PIE_FIRE(row0) * uint(params.out_vec_size);
+    uint end = first + uint(PIE_FIRE(vecs)) * uint(params.out_vec_size);
+    uint word = first / 2u + PIE_FLAT_LANE(gid);
+    uint lo = 2u * word;
+    if (lo >= end) {
+        return;
+    }
+    uint held = y[word];
+    uint low = lo >= first ? dot_half(lo) : held & 0xffffu;
+    uint high = lo + 1u < end ? dot_half(lo + 1u) : held >> 16u;
+    y[word] = low | (high << 16u);
+}
+
+#else
 
 groupshared float partials[PIE_SLICES * PIE_ROWS_PER_SLICE * PIE_VROWS * PIE_LANES];
 
@@ -148,6 +195,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     }
 }
 
+#endif
+
 // pie:instantiate linear_qmv_bf16_gs_32_b_2 PIE_GROUP=32 PIE_BITS=2
 // pie:instantiate linear_qmv_bf16_gs_32_b_4 PIE_GROUP=32 PIE_BITS=4
 // pie:instantiate linear_qmv_bf16_gs_32_b_8 PIE_GROUP=32 PIE_BITS=8
@@ -185,3 +234,13 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate linear_qmv_bf16_gs_128_b_8_v1 PIE_GROUP=128 PIE_BITS=8 PIE_VROWS=1u
 // pie:instantiate linear_qmv_bf16_gs_128_b_8_v2 PIE_GROUP=128 PIE_BITS=8 PIE_VROWS=2u
 // pie:instantiate linear_qmv_bf16_gs_128_b_8_v8 PIE_GROUP=128 PIE_BITS=8 PIE_VROWS=8u
+// An odd width on WGSL, a word of the landing an invocation.
+// pie:instantiate linear_qmv_halves_bf16_gs_32_b_2 PIE_GROUP=32 PIE_BITS=2 PIE_HALVES=1 PIE_TARGET=wgsl
+// pie:instantiate linear_qmv_halves_bf16_gs_32_b_4 PIE_GROUP=32 PIE_BITS=4 PIE_HALVES=1 PIE_TARGET=wgsl
+// pie:instantiate linear_qmv_halves_bf16_gs_32_b_8 PIE_GROUP=32 PIE_BITS=8 PIE_HALVES=1 PIE_TARGET=wgsl
+// pie:instantiate linear_qmv_halves_bf16_gs_64_b_2 PIE_GROUP=64 PIE_BITS=2 PIE_HALVES=1 PIE_TARGET=wgsl
+// pie:instantiate linear_qmv_halves_bf16_gs_64_b_4 PIE_GROUP=64 PIE_BITS=4 PIE_HALVES=1 PIE_TARGET=wgsl
+// pie:instantiate linear_qmv_halves_bf16_gs_64_b_8 PIE_GROUP=64 PIE_BITS=8 PIE_HALVES=1 PIE_TARGET=wgsl
+// pie:instantiate linear_qmv_halves_bf16_gs_128_b_2 PIE_GROUP=128 PIE_BITS=2 PIE_HALVES=1 PIE_TARGET=wgsl
+// pie:instantiate linear_qmv_halves_bf16_gs_128_b_4 PIE_GROUP=128 PIE_BITS=4 PIE_HALVES=1 PIE_TARGET=wgsl
+// pie:instantiate linear_qmv_halves_bf16_gs_128_b_8 PIE_GROUP=128 PIE_BITS=8 PIE_HALVES=1 PIE_TARGET=wgsl

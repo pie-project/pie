@@ -1,0 +1,46 @@
+# A GPT-2 stack whose positions are rotary (`load("//lib/gpt2_rope.poem",
+# ...)`): pre-LayerNorm attention and an ungated MLP, every projection
+# biased, and a final LayerNorm.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "layernorm")
+
+def _layer(hidden, heads, inter, theta, eps, act):
+    hd = hidden // heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = layernorm(hidden, eps = eps),
+        q = linear(hidden, hidden, bias = True),
+        k = linear(hidden, hidden, bias = True),
+        v = linear(hidden, hidden, bias = True),
+        o = linear(hidden, hidden, bias = True),
+        mlp_norm = layernorm(hidden, eps = eps),
+        fc1 = linear(hidden, inter, bias = True),
+        fc2 = linear(inter, hidden, bias = True),
+        kv = state([tokens, 2, heads, hd]),
+    )
+
+    def forward(s, y, positions):
+        x = s.attn_norm(y)
+        q, k = ops.elemwise.rope(s.q(x), positions, hd, theta, rotary.full(), k = s.k(x))
+        k, v = s.kv.append(k, s.v(x))
+        y = residual_add(s.o(attend(q, k, v, hd, sm_scale)), y)
+        return residual_add(s.fc2(act(s.fc1(s.mlp_norm(y)))), y)
+
+    return module(s, forward)
+
+def gpt2_rope_stack(layers, hidden, heads, inter, theta, eps, act):
+    """`layers` layers and the final norm; `act` the MLP's activation."""
+    s = struct(
+        layers = [_layer(hidden, heads, inter, theta, eps, act) for _ in range(layers)],
+        norm = layernorm(hidden, eps = eps),
+    )
+
+    def forward(s, arm, y):
+        positions = arm.positions()
+        for layer in s.layers:
+            y = layer(y, positions)
+        return s.norm(y)
+
+    return module(s, forward)

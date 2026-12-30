@@ -1,5 +1,5 @@
 //! Zero-duplication `.zt` tensor slicing recipes (`SliceRecipe`) and unified
-//! LRU-bounded fallback blob cache (`$PIE_HOME/cache/blobs/<xxh3>`, Rev 7 §2.3).
+//! LRU-bounded fallback blob cache (`<cache_dir>/blobs/<xxh3>`, Rev 7 §2.3).
 //!
 //! - Local homogeneous TP/EP/PP loads read directly from the single canonical
 //!   `.zt` artifact with **0 extra disk cache bytes**:
@@ -10,7 +10,7 @@
 //!     tile-stride divisibility (`block_group`).
 //!   - Fused multi-segment weights (`qkv`, `gate_up`) → [`SlicePlan::Segmented`].
 //! - Only remote cold starts or cross-platform repacks materialize into
-//!   [`BlobCache`] (`$PIE_HOME/cache/blobs/<xxh3>`).
+//!   [`BlobCache`] (`<cache_dir>/blobs/<xxh3>`).
 
 use std::collections::VecDeque;
 use std::fs;
@@ -405,7 +405,7 @@ impl SliceRecipe {
     }
 }
 
-/// Single content-addressed LRU-bounded fallback blob cache (`$PIE_HOME/cache/blobs/<xxh3>`).
+/// Single content-addressed LRU-bounded fallback blob cache (`<cache_dir>/blobs/<xxh3>`).
 ///
 /// Used ONLY when a shard lacks local weights (remote cold start) or crosses
 /// heterogeneous platforms requiring repack; local homogeneous `.zt` TP loads

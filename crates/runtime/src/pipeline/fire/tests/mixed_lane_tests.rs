@@ -19,6 +19,8 @@ fn lane(
     };
     fired.tokens = (0..tokens).collect();
     let facts = LaneFacts {
+        recordless: false,
+        pageless: false,
         clips: clips.to_vec(),
         patch,
         ..LaneFacts::default()

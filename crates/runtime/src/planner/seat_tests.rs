@@ -63,37 +63,217 @@ fn one_slot() -> Demand {
     }
 }
 
+/// A model whose shared pool holds one record of several chunks beside its
+/// narrowest rung, and half of another: a clip's frames, no kv.
+fn one_clip_pool() -> usize {
+    use engine::chunk::{SlotKind, SlotRole};
+    pool_of(
+        4 << 20,
+        &[(SlotKind::Fixed { pieces: 4 }, 1, SlotRole::State)],
+    )
+}
+
+/// A model whose shared pool has six chunks for state: two kv pages a chunk,
+/// `records` a chunk, and two pages of buffered rows a chunk.
+fn buffered_pool(records: u32) -> usize {
+    use engine::chunk::{SlotKind, SlotRole};
+    let list = SlotKind::List {
+        tokens: 4,
+        rate: 1,
+        window: None,
+    };
+    pool_of(
+        (1 << 20) / u64::from(records),
+        &[
+            (list, 2, SlotRole::State),
+            (SlotKind::Fixed { pieces: 1 }, records, SlotRole::State),
+            (list, 2, SlotRole::RsBuffer),
+        ],
+    )
+}
+
+/// A model of one shared pool of eight chunks, one of them reserved and one
+/// its rung's, whose `shapes` are each a kind, its slots a chunk, and a role.
+fn pool_of(
+    record_bytes: u64,
+    shapes: &[(engine::chunk::SlotKind, u32, engine::chunk::SlotRole)],
+) -> usize {
+    use engine::chunk::{
+        ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotShape,
+    };
+    let shape = |(id, &(kind, slots_per_chunk, role)): (usize, &(_, u32, _))| SlotShape {
+        id: ShapeId(id as _),
+        kind,
+        slot_bytes: (1 << 20) / u64::from(slots_per_chunk),
+        slots_per_chunk,
+        sets_per_working_set: 1,
+        rows: Vec::new(),
+        pinned: None,
+        role,
+    };
+    let facts = ChunkFacts {
+        chunk_bytes: 1 << 20,
+        total_chunks: 8,
+        segment_chunks: 2,
+        segments: SegmentFacts {
+            committed: 4,
+            max: 4,
+            growth: Growth::Fixed,
+        },
+        reserved: vec![ReservedRun {
+            what: Reserved::Null,
+            first: 0,
+            chunks: 1,
+        }],
+        shapes: shapes.iter().enumerate().map(shape).collect(),
+        act_chunks: vec![(16, 1)],
+        act_replay: vec![crate::store::shared::rows_only(16)],
+        record_bytes,
+        ..ChunkFacts::default()
+    };
+    facts.validate().unwrap();
+    let pool = crate::store::shared::SharedPool::new(&facts, 256).unwrap();
+    crate::store::registry::register_model_with_chunks(
+        16,
+        &[crate::store::registry::EngineStores {
+            pools: crate::store::chunks::StorePools::of(&facts).unwrap(),
+            max_context: 256,
+            shared: Some(Arc::new(std::sync::Mutex::new(pool))),
+            tiers: crate::store::shared::Tiers::of(&facts).unwrap(),
+        }],
+    )
+}
+
 /// A fork whose copy the pool can never hold beside what its process holds
-/// is refused by name, not left waiting.
+/// is refused by name at the fire that writes it, not left waiting: in a
+/// pool of state sets, and in a shared one of a single clip's frames.
 #[tokio::test(flavor = "current_thread")]
 async fn a_fork_the_pool_can_never_copy_is_refused_by_name() {
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let model = crate::store::registry::register_model(16, &[4], &[1]);
+    for model in [
+        crate::store::registry::register_model(16, &[4], &[1]),
+        one_clip_pool(),
+    ] {
+        let stores = crate::store::registry::get(model, 0);
+        let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
+            model, 0, false,
+        ))));
+        let a = written(&stores);
+        let child = stores.rs.lock().unwrap().fork(a).unwrap();
+        let (pa, _ra) = process(&planner, model, &[a, child]);
+        assert!(planner.admit(pa).now_or_never().is_some());
+        planner.note_admitted(pa);
+        let error = crate::rt::time::timeout(
+            std::time::Duration::from_secs(60),
+            planner.acquire(pa, pa, one_slot()),
+        )
+        .await
+        .expect("refused, not left waiting")
+        .err()
+        .expect("a one-set pool its parent holds cannot copy the fork");
+        assert!(
+            matches!(
+                error,
+                PlannerError::RsHog { need, held, total }
+                    if need.slots == 1 && held.slots == 1 && total.slots == 1
+            ),
+            "{error}"
+        );
+    }
+}
+
+/// A state slot and buffered rows that each fit beside what their process
+/// holds, and not the two together: they open chunks of one pool. Refused by
+/// name, not left waiting for a step no one can take.
+#[tokio::test(flavor = "current_thread")]
+async fn state_that_fits_only_kind_by_kind_is_refused_by_name() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let model = buffered_pool(1);
     let stores = crate::store::registry::get(model, 0);
     let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
         model, 0, false,
     ))));
-    let a = written(&stores);
-    let child = stores.rs.lock().unwrap().fork(a).unwrap();
-    let (pa, _ra) = process(&planner, model, &[a, child]);
-    assert!(planner.admit(pa).now_or_never().is_some());
-    planner.note_admitted(pa);
+    let held = written(&stores);
+    let (pid, _residency) = process(&planner, model, &[held]);
+    assert!(planner.admit(pid).now_or_never().is_some());
+    planner.note_admitted(pid);
+    let rs = RsUnits {
+        slots: 1,
+        pages: 9,
+        ..RsUnits::default()
+    };
+    assert!(
+        stores.rs.lock().unwrap().free().covers(rs),
+        "each kind fits"
+    );
     let error = crate::rt::time::timeout(
-        std::time::Duration::from_secs(60),
-        planner.acquire(pa, pa, one_slot()),
+        std::time::Duration::from_secs(5),
+        planner.acquire(pid, pid, Demand { kv_pages: 0, rs }),
     )
     .await
-    .expect("refused, not left waiting")
+    .expect("refused at once, not left waiting")
     .err()
-    .expect("a one-set pool its parent holds cannot copy the fork");
+    .expect("six chunks beside the one it holds, of six");
     assert!(
         matches!(
             error,
-            PlannerError::RsHog { need, held, total }
-                if need.slots == 1 && held.slots == 1 && total.slots == 1
+            PlannerError::PastDevice {
+                need: 14,
+                total: 12,
+                ..
+            }
         ),
         "{error}"
     );
+}
+
+/// The states of finished requests leave from between those that stay. What
+/// stays lies in as few chunks as hold it, where a shard places the records,
+/// and a draft's buffered rows have the chunks they leave: granted, neither
+/// left waiting nor refused. Not while a program lays its geometry out on the
+/// device, where the shard moves nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn states_that_leave_give_whole_chunks_to_buffered_rows() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let model = buffered_pool(2);
+    let stores = crate::store::registry::get(model, 0);
+    (stores.rs.lock().unwrap()).attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
+    let shared = stores.shared.clone().unwrap();
+    let laid_out = engine::InstanceId(1);
+    shared.lock().unwrap().shard_packs_records();
+    shared.lock().unwrap().geometry_on_device(laid_out);
+    let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
+        model, 0, true,
+    ))));
+    // Three chunks of two states each, one of each two gone.
+    let states: Vec<RsWorkingSetId> = (0..6).map(|_| written(&stores)).collect();
+    let (stays, gone): (Vec<_>, Vec<_>) =
+        (states.iter().enumerate()).partition(|(at, _)| at % 2 == 0);
+    for (_, &ws) in gone {
+        stores.rs.lock().unwrap().release_working_set(ws);
+    }
+    let stays: Vec<RsWorkingSetId> = stays.into_iter().map(|(_, &ws)| ws).collect();
+    let (pid, _residency) = process(&planner, model, &stays);
+    assert!(planner.admit(pid).now_or_never().is_some());
+    planner.note_admitted(pid);
+    let rs = RsUnits {
+        pages: 8,
+        ..RsUnits::default()
+    };
+    let covers = || stores.rs.lock().unwrap().free().covers(rs);
+    assert!(!covers(), "no slot is counted moved that the shard keeps");
+    shared.lock().unwrap().instance_closed(laid_out);
+    let granted = crate::rt::time::timeout(
+        std::time::Duration::from_secs(5),
+        planner.acquire(pid, pid, Demand { kv_pages: 0, rs }),
+    )
+    .await
+    .expect("not left waiting");
+    match granted {
+        Ok(super::Acquired::Granted(_)) => {}
+        Ok(_) => panic!("granted, not asked again"),
+        Err(error) => panic!("four chunks beside the two it holds, of six: {error}"),
+    }
 }
 
 /// A state pool whose backed slots rise as the governor's walk maps more,
@@ -222,6 +402,26 @@ fn a_tiers_sweep_asked_off_the_runtime_runs_at_the_next_plan() {
     runtime.block_on(async { planner.plan() });
     assert_eq!(pool.sweeps.load(Ordering::SeqCst), 1, "the plan ran it");
     crate::policy::retention::install(None);
+}
+
+/// A runtime that serves no engine has a planner and no stores: a program
+/// starts there all the same.
+#[tokio::test(flavor = "current_thread")]
+async fn a_program_starts_where_no_engine_is_served() {
+    let _schedule = Alone(schedule::TEST_LOCK.write().await);
+    let model = crate::store::registry::register_model(16, &[8], &[1]);
+    // (the model has one engine, so none is this one)
+    let pool = Arc::new(RegistryPool::new(model, 1, false));
+    let none = RsUnits::default();
+    assert_eq!(pool.device_stats(), (0, 0));
+    assert_eq!((pool.host_stats(), pool.disk_stats()), ((0, 0), (0, 0)));
+    assert_eq!((pool.device_out(), pool.rs_held()), (0, none));
+    assert_eq!(pool.rs_host_stats(), (none, none));
+    let planner = Arc::new(ResidencyPlanner::new(pool));
+    let (pid, _) = process(&planner, model, &[]);
+    assert_eq!(planner.state_seats(), None);
+    let seat = take_seat(pid, Some(&planner), None, [None, None]);
+    assert!(seat.now_or_never().flatten().is_some());
 }
 
 /// A device-only pool (no host tier, no disk tier) serves: a process is

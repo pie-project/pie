@@ -68,8 +68,8 @@ template <int GH, typename KV = int8_t, int DD = 256>
   matmul2d<qkd, execution_simdgroups<SG>> qkop;
   matmul2d<pvd, execution_simdgroups<SG>> pvop;
   auto acc = pvop.template get_destination_cooperative_tensor<decltype(p), decltype(v0), float>();
-  for (ushort i = 0; i < acc.get_capacity(); ++i)
-    if (acc.is_valid_element(i)) acc[i] = 0;
+  device float *results = workspace + query_words + (tile.y * packed_rows + tile.x * M) * D;
+  auto rv = tensor(results, extents<int, D, M>{}, array<int, 2>{1, D});
   for (uint query = 0; query < (simple ? 1 : 8) && row0 + query < qrows; ++query) {
     const int req = req_of_token[row0 + query];
     bool seen = false;
@@ -87,6 +87,10 @@ template <int GH, typename KV = int8_t, int DD = 256>
       last = max(last, wide ? pie_window_last(window, pos, int(kv_page_indptr[req + 1] - kv_page_indptr[req]) * N - 1) : pos);
       first = min(first, extent > 0 ? max(0, pos - extent + 1) : 0);
     }
+    // Each request sums from zero and lands its own rows, so a row's
+    // answer is its own run's alone.
+    for (ushort i = 0; i < acc.get_capacity(); ++i)
+      if (acc.is_valid_element(i)) acc[i] = 0;
     const int firstpage = first / N, npages = last / N - firstpage + 1;
     for (int step = 0; step < (npages + int(splits) - 1) / int(splits); ++step) {
       const int page = firstpage + step * int(splits) + int(tile.y);
@@ -176,10 +180,18 @@ template <int GH, typename KV = int8_t, int DD = 256>
 
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (simple) {
+      acc.store(rv);
+      continue;
+    }
+    for (ushort i = 0; i < acc.get_capacity(); ++i)
+      if (acc.is_valid_element(i)) {
+        auto ix = acc.get_multidimensional_index(i);
+        const int row = row0 + ix[1] / GH;
+        if (row < int(qrows) && req_of_token[row] == req)
+          results[ix[1] * D + ix[0]] = acc[i];
+      }
   }
-  device float *results = workspace + query_words + (tile.y * packed_rows + tile.x * M) * D;
-  auto rv = tensor(results, extents<int, D, M>{}, array<int, 2>{1, D});
-  acc.store(rv);
   device float *stats = workspace + query_words + splits * packed_rows * D + (tile.y * packed_rows + tile.x * M) * 2;
   for (uint r = tid; r < M; r += nt) {
     stats[r * 2] = maxima[r];

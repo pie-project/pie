@@ -6,6 +6,7 @@
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::conv::resample;
+use backend_gpu::kernels_slang::tensor::Placed;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, noise};
@@ -23,6 +24,16 @@ fn table(boxes: &[Box3]) -> (Vec<i32>, usize) {
         row += t * h * w;
     }
     (out, row)
+}
+
+/// One launch's operands.
+#[derive(Clone, Copy)]
+struct Window {
+    x: Placed,
+    grid: Placed,
+    to: Placed,
+    y: Placed,
+    bases: [u32; 2],
 }
 
 struct Planes {
@@ -48,14 +59,6 @@ impl Planes {
         (self.x, self.held) = self.gpu.up(&values);
     }
 
-    fn x(&self) -> Tensor {
-        Self::t(self.x, self.rows, self.wide, Dtype::Bf16)
-    }
-
-    fn grid(&self) -> Tensor {
-        Self::t(self.grid, self.boxes.len(), 4, Dtype::I32)
-    }
-
     /// Column `col` of voxel `(t, h, w)` of clip `clip`.
     fn at(&self, clip: usize, [t, h, w]: Box3, col: usize) -> f32 {
         let before: usize = (self.boxes[..clip].iter())
@@ -65,20 +68,39 @@ impl Planes {
         self.held[(1 + before + (t * high + h) * wide + w) * self.wide + col]
     }
 
-    /// `rows` of `wide` bf16 a kernel lands over what was there.
+    /// What a kernel lands of `wide` bf16 a row, `boxes` its clips' own, over
+    /// what was there: launched a clip at a time, the planes and the tables
+    /// bound whole, so the second starts behind the first's rows.
     fn landed(
         &mut self,
-        [rows, wide]: [usize; 2],
-        run: impl FnOnce(
+        (boxes, wide): (&[Box3], usize),
+        run: impl Fn(
             &backend_gpu::kernels_slang::encode::Ctx<'_>,
-            &Planes,
-            Tensor,
+            Window,
         ) -> Result<(), backend_gpu::kernels_slang::Error>,
     ) -> Vec<f32> {
+        let (to, rows) = table(boxes);
+        let to = self.gpu.up_i32(&to);
         let words = (rows * wide).div_ceil(2);
         let y = self.gpu.up_u32(&vec![REST; words]);
-        let to = Self::t(y, rows, wide, Dtype::Bf16);
-        self.gpu.run(|c| run(c, self, to));
+        let (mut x_row, mut y_row) = (0, 0);
+        for (clip, (from, land)) in self.boxes.iter().zip(boxes).enumerate() {
+            // (row 0, which no clip holds, is the first launch's)
+            let ahead = usize::from(clip == 0);
+            let own = [from, land].map(|b| ahead + b.iter().product::<usize>());
+            let placed = |b: u32, at: usize, rows: usize, w: usize, d: Dtype| -> Placed {
+                (Self::t(b, rows, w, d), (at * w) as u32).into()
+            };
+            let window = Window {
+                x: placed(self.x, x_row, own[0], self.wide, Dtype::Bf16),
+                grid: placed(self.grid, clip, 1, 4, Dtype::I32),
+                to: placed(to, clip, 1, 4, Dtype::I32),
+                y: placed(y, y_row, own[1], wide, Dtype::Bf16),
+                bases: [x_row as u32, y_row as u32],
+            };
+            self.gpu.run(|c| run(c, window));
+            (x_row, y_row) = (x_row + own[0], y_row + own[1]);
+        }
         (self.gpu.down_u32(y, words).iter())
             .flat_map(|word| [word << 16, word & 0xffff_0000].map(f32::from_bits))
             .collect()
@@ -140,11 +162,8 @@ fn a_frame_s_plane_is_pooled_and_resampled_as_the_host_does() {
         // Blocks of `2 x 2` channels spread over the plane.
         planes.is_of(4 * wide);
         let spread: Vec<Box3> = boxes.iter().map(|&[t, h, w]| [t, 2 * h, 2 * w]).collect();
-        let (to, many) = table(&spread);
-        let to = planes.gpu.up_i32(&to);
-        let to = Planes::t(to, 2, 4, Dtype::I32);
-        let got = planes.landed([many, wide], |c, p, y| {
-            resample::pixel_shuffle(c, p.x(), p.grid(), [1, 2, 2], 0, to, y, [0, 0])
+        let got = planes.landed((&spread, wide), |c, w| {
+            resample::pixel_shuffle(c, w.x, w.grid, [1, 2, 2], 0, w.to, w.y, w.bases)
         });
         planes.answers(
             "spread",
@@ -166,11 +185,8 @@ fn pooled_and_resampled(planes: &mut Planes) {
         .iter()
         .map(|&[t, h, w]| [t.div_ceil(2), h / 2, w / 2])
         .collect();
-    let (to, small) = table(&halved);
-    let to = planes.gpu.up_i32(&to);
-    let to = Planes::t(to, 2, 4, Dtype::I32);
-    let got = planes.landed([small, wide], |c, p, y| {
-        resample::max_down(c, p.x(), p.grid(), [2, 2, 2], to, y, [0, 0])
+    let got = planes.landed((&halved, wide), |c, w| {
+        resample::max_down(c, w.x, w.grid, [2, 2, 2], w.to, w.y, w.bases)
     });
     planes.answers(
         "the largest",
@@ -193,11 +209,8 @@ fn pooled_and_resampled(planes: &mut Planes) {
     // Three rows of a plane folded into channels, and averaged into one; each
     // voxel repeated over a `2 x 2` block.
     let thirds: Vec<Box3> = boxes.iter().map(|&[t, h, w]| [t, h / 3, w]).collect();
-    let (to, few) = table(&thirds);
-    let to = planes.gpu.up_i32(&to);
-    let to = Planes::t(to, 2, 4, Dtype::I32);
-    let got = planes.landed([few, 3 * wide], |c, p, y| {
-        resample::pixel_unshuffle(c, p.x(), p.grid(), [1, 3, 1], to, y, [0, 0])
+    let got = planes.landed((&thirds, 3 * wide), |c, w| {
+        resample::pixel_unshuffle(c, w.x, w.grid, [1, 3, 1], w.to, w.y, w.bases)
     });
     planes.answers(
         "folded",
@@ -206,8 +219,8 @@ fn pooled_and_resampled(planes: &mut Planes) {
         0.0,
         |clip, [t, h, w], col| planes.at(clip, [t, 3 * h + col % 3, w], col / 3),
     );
-    let got = planes.landed([few, wide], |c, p, y| {
-        resample::avg_down(c, p.x(), p.grid(), [1, 3, 1], 3, to, y, [0, 0])
+    let got = planes.landed((&thirds, wide), |c, w| {
+        resample::avg_down(c, w.x, w.grid, [1, 3, 1], 3, w.to, w.y, w.bases)
     });
     planes.answers(
         "averaged",
@@ -222,11 +235,8 @@ fn pooled_and_resampled(planes: &mut Planes) {
         },
     );
     let doubled: Vec<Box3> = boxes.iter().map(|&[t, h, w]| [t, 2 * h, 2 * w]).collect();
-    let (to, many) = table(&doubled);
-    let to = planes.gpu.up_i32(&to);
-    let to = Planes::t(to, 2, 4, Dtype::I32);
-    let got = planes.landed([many, wide], |c, p, y| {
-        resample::upsample_nearest(c, p.x(), p.grid(), [1, 2, 2], false, to, y, [0, 0])
+    let got = planes.landed((&doubled, wide), |c, w| {
+        resample::upsample_nearest(c, w.x, w.grid, [1, 2, 2], false, w.to, w.y, w.bases)
     });
     planes.answers(
         "repeated",
@@ -240,11 +250,8 @@ fn pooled_and_resampled(planes: &mut Planes) {
         (false, [[2, 9, 5], [1, 7, 10]]),
         (true, [[2, 11, 3], [1, 1, 19]]),
     ] {
-        let (to, many) = table(&sized);
-        let to = planes.gpu.up_i32(&to);
-        let to = Planes::t(to, 2, 4, Dtype::I32);
-        let got = planes.landed([many, wide], |c, p, y| {
-            resample::resize_bilinear(c, p.x(), p.grid(), align, to, y, [0, 0])
+        let got = planes.landed((&sized, wide), |c, w| {
+            resample::resize_bilinear(c, w.x, w.grid, align, w.to, w.y, w.bases)
         });
         planes.answers(
             "resampled",

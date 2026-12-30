@@ -31,7 +31,7 @@ fn trace() -> Trace {
 def forward(s, inputs):
     x = s.embed(inputs.tokens())
     x, _ = ops.gather.split_cols(x, 64)
-    x = ops.gather.rows(x, inputs.readout_rows())
+    x = x.read()
     output("logits", ops.linear.lm_head(x, s.head))
 
 def model():

@@ -34,7 +34,7 @@ impl Shell {
         // many patch rows: timed by a body that never runs it, its choice is
         // the step's noise), keeps its stated kernel, unmeasured.
         let targets = self
-            .lattice_targets()
+            .arming_targets()
             .map_or_else(Vec::new, |lattice| lattice.targets);
         let timable = |m: u32| {
             timing_target(
@@ -112,7 +112,7 @@ impl Shell {
     /// the body (none walks eagerly).
     pub(super) fn time_decode_body(&mut self, m: u32) -> Result<(f64, f64)> {
         let targets = self
-            .lattice_targets()
+            .arming_targets()
             .map_or_else(Vec::new, |lattice| lattice.targets);
         let (target, treatment) = timing_target(
             targets

@@ -20,6 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::error::Fault;
+
 /// Where the watch reports a sticky fault: once, with what the device said.
 pub type FaultSink = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -64,7 +66,10 @@ impl Drop for Watch {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
-            let _ = thread.join();
+            // (a device given up may hold it in the driver)
+            if !super::silence::standing() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -152,6 +157,7 @@ static FAULT_CODES: [std::sync::atomic::AtomicI32; 64] =
 
 /// Marks device `ordinal` faulted with `code` (what its context answered).
 pub fn mark_faulted(ordinal: i32, code: i32) {
+    engine::note_device_ended();
     if let Ok(at) = u32::try_from(ordinal)
         && at < 64
     {
@@ -171,10 +177,18 @@ pub fn faulted(ordinal: i32) -> Option<i32> {
     (mask & (1u64 << at) != 0).then(|| FAULT_CODES[at as usize].load(Ordering::Relaxed))
 }
 
-/// [`faulted`] for the device this thread is bound to.
+/// The fault of a device no wait on will end: found faulted, answered as
+/// `call`'s, or given up as silent ([`super::silence`]).
 #[must_use]
-pub fn bound_faulted() -> Option<i32> {
-    if FAULTED.load(Ordering::Acquire) == 0 {
+pub fn lost(ordinal: i32, call: &'static str) -> Option<Fault> {
+    (faulted(ordinal).map(|code| Fault::Device { call, code }))
+        .or_else(|| super::silence::given_up(ordinal).map(Fault::GivenUp))
+}
+
+/// [`lost`] for the device this thread is bound to.
+#[must_use]
+pub fn bound_lost(call: &'static str) -> Option<Fault> {
+    if FAULTED.load(Ordering::Acquire) == 0 && !super::silence::standing() {
         return None;
     }
     #[cfg(feature = "device")]
@@ -185,10 +199,11 @@ pub fn bound_faulted() -> Option<i32> {
         if asked != crate::device::rt::cudaError::cudaSuccess {
             return None;
         }
-        faulted(device)
+        lost(device, call)
     }
     #[cfg(not(feature = "device"))]
     {
+        let _ = call;
         None
     }
 }

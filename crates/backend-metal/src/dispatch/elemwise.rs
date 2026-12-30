@@ -11,27 +11,6 @@ impl DispatchElemwise for Run<'_> {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn yarn_ramp_bounds(
-    dim: u32,
-    theta: f32,
-    beta_fast: f32,
-    beta_slow: f32,
-    original_max_position: u32,
-) -> (f32, f32) {
-    let ln_theta = theta.ln();
-    let corr_dim = |rot: f32| -> f32 {
-        dim as f32 * (original_max_position as f32 / (rot * core::f32::consts::TAU)).ln()
-            / (2.0 * ln_theta)
-    };
-    let low_dim = corr_dim(beta_fast).floor().max(0.0);
-    let high_dim = corr_dim(beta_slow)
-        .ceil()
-        .min((dim / 2) as f32 - 1.0)
-        .max(low_dim);
-    (low_dim, high_dim)
-}
-
 fn unary_op_meta(op: poem_ir::UnaryOp) -> (&'static str, u32) {
     match op {
         poem_ir::UnaryOp::Exp => ("exp", 0),
@@ -528,9 +507,6 @@ impl Run<'_> {
                     self.tensor(*y)?,
                 )
             }
-            Elemwise::BitUnpack { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
-            }
             Elemwise::RopeAxes {
                 x,
                 positions,
@@ -843,13 +819,7 @@ impl Run<'_> {
                 if ramp_ok {
                     let (factor, low_dim, high_dim) = match yarn {
                         Some(y) => {
-                            let (lo, hi) = yarn_ramp_bounds(
-                                *rotary_dim,
-                                *theta,
-                                y.beta_fast,
-                                y.beta_slow,
-                                y.original_max_position,
-                            );
+                            let (lo, hi) = y.ramp(*rotary_dim, *theta);
                             (y.factor, lo, hi)
                         }
                         None => (1.0, 0.0, 0.0),
@@ -883,12 +853,7 @@ impl Run<'_> {
                     *theta,
                     *interleaved,
                     *inverse,
-                    yarn.map(|y| elemwise::rope::Yarn {
-                        factor: y.factor,
-                        beta_fast: y.beta_fast,
-                        beta_slow: y.beta_slow,
-                        original_max_position: y.original_max_position,
-                    }),
+                    *yarn,
                 )
             }
             Elemwise::Rope {
@@ -901,28 +866,15 @@ impl Run<'_> {
                 k_out: _,
                 turn:
                     poem_ir::Turn::Yarn {
-                        yarn:
-                            poem_ir::Yarn {
-                                factor,
-                                beta_fast,
-                                beta_slow,
-                                original_max_position,
-                                ..
-                            },
+                        yarn,
                         attention_factor,
                         interleaved,
                         ..
                     },
                 ..
             } => {
-                if *original_max_position > 0 && *head_dim > 0 {
-                    let (low_dim, high_dim) = yarn_ramp_bounds(
-                        *head_dim,
-                        *theta,
-                        *beta_fast,
-                        *beta_slow,
-                        *original_max_position,
-                    );
+                if yarn.original_max_position > 0 && *head_dim > 0 {
+                    let (low_dim, high_dim) = yarn.ramp(*head_dim, *theta);
                     if self.try_elemwise_rope(
                         *q,
                         Some(*k),
@@ -935,7 +887,7 @@ impl Run<'_> {
                         *interleaved,
                         false,
                         [0, 0, 0],
-                        *factor,
+                        yarn.factor,
                         low_dim,
                         high_dim,
                         *attention_factor,
@@ -950,11 +902,8 @@ impl Run<'_> {
                     self.tensor(*positions)?,
                     *head_dim,
                     *theta,
-                    *factor,
-                    *beta_fast,
-                    *beta_slow,
+                    *yarn,
                     *attention_factor,
-                    *original_max_position,
                     *interleaved,
                 )
             }

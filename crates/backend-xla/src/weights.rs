@@ -891,7 +891,7 @@ struct Landing<'a> {
     /// holds them (`crate::store::streamed`).
     streamed: Option<&'a mut crate::store::streamed::Streamed>,
     kept: std::collections::BTreeSet<usize>,
-    /// On-disk `$PIE_HOME/cache/blobs/<xxh3>` LRU blob cache for ColMajor /
+    /// On-disk `<cache_dir>/blobs/<xxh3>` LRU blob cache for ColMajor /
     /// untile transforms (`checkpoint::recipe::TensorRecipe`).
     blobs: Option<checkpoint::blobs::BlobStore>,
     blob_stats: checkpoint::executor::BlobStats,
@@ -1319,11 +1319,32 @@ fn poem_biases(of: &str) -> String {
 }
 #[cfg(test)]
 mod stored_tests {
+    use checkpoint::types::ScaleForm;
     use poem::import::paired;
     use poem::{Dtype, Platform};
 
+    /// Whether a product here multiplies codes stored at `read` by bf16 rows,
+    /// a dense one or a routed one alike: affine codes, MXFP4 and block FP8
+    /// under an f32 factor a 128x128 block (`linear::quant::planes`,
+    /// `linear::moe`), and GGUF's blocks (`linear::kquant`, dense alone).
+    fn multiplied(read: Dtype) -> bool {
+        let group = match read.repr() {
+            dtype::Fmt::Q {
+                g: dtype::Group::N(group),
+                ..
+            } => Some(*group),
+            _ => None,
+        };
+        match paired(read) {
+            Some(ScaleForm::Bf16AffineFactors) => matches!(read.bits(), 2 | 4 | 8),
+            Some(ScaleForm::RawE8M0) => (group, read.bits()) == (Some(32), 4),
+            Some(ScaleForm::F32Factors) => read == Dtype::E4m3tile128,
+            _ => matches!(read, Dtype::U2g16k | Dtype::I3g16k),
+        }
+    }
+
     /// A stored format `Platform::reads_stored` says this engine reads is one
-    /// its load takes, dense or routed.
+    /// its load takes and a product of its multiplies, dense or routed.
     #[test]
     fn a_format_said_to_be_read_is_one_a_load_takes() {
         let every = Dtype::ALL.into_iter().filter(|d| !d.placed());
@@ -1331,12 +1352,15 @@ mod stored_tests {
             let Some(read) = Platform::Xla.reads_stored(stored, axes) else {
                 continue;
             };
-            let packed = paired(stored).is_some() || stored.gguf_block().is_some();
+            let packed = paired(stored).is_some()
+                || stored.gguf_block().is_some()
+                || stored.fp8_blocks().is_some();
             if !packed {
                 continue;
             }
             let refused = paired(read).and_then(super::unread);
             assert_eq!(refused, None, "{stored:?} of {axes} axes");
+            assert!(multiplied(read), "no product of {stored:?} of {axes} axes");
             // Block FP8's codes and factors are planes of their own.
             let codes = match read {
                 Dtype::E4m3tile128 => Dtype::E4m3,

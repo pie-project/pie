@@ -177,6 +177,7 @@ impl Share {
     /// the writer's alone): checked under the store's lock, so a drop sent
     /// after the caller went finds the share or it never lands.
     fn land(&self, held: &Arc<AtomicU64>) -> Result<ShareKept> {
+        let _writing = engine::writes::writing("a snapshot");
         let text = rmp_serde::to_vec(&self.index).map_err(|e| Error::Invalid(e.to_string()))?;
         let digest = *blake3::hash(&text).as_bytes();
         let _store = locked();

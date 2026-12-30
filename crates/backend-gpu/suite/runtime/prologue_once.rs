@@ -175,7 +175,10 @@ impl Rig {
     }
 
     fn fire(&mut self, step: Step) -> Result<(), engine::Error> {
-        let mut ticket = self.loaded.engine.submit(&FrameSubmission::of(step))?;
+        let mut ticket = self
+            .loaded
+            .engine
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))?;
         self.loaded.engine.settle_frame(&mut ticket)?;
         Ok(())
     }

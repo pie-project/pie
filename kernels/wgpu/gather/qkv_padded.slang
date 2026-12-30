@@ -17,6 +17,11 @@ struct Params {
     uint vw;
     uint head_dim;
     uint rows;
+    // The first element of the window's in each plane, bound whole.
+    uint packed0;
+    uint q0;
+    uint k0;
+    uint v0;
 };
 PIE_PARAMS_FIRED(4, Params, params);
 
@@ -39,13 +44,13 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint span = params.head_dim / 2u;
     uint qs = params.q_heads * params.qk / 2u;
     uint ks = params.kv_heads * params.qk / 2u;
-    uint from = row * (qs + ks + params.kv_heads * params.vw / 2u);
+    uint from = PIE_FIRE(packed0) / 2u + row * (qs + ks + params.kv_heads * params.vw / 2u);
     if (c < params.q_heads * span) {
-        q[row * params.q_heads * span + c] = cell(from, c, params.qk);
+        q[PIE_FIRE(q0) / 2u + row * params.q_heads * span + c] = cell(from, c, params.qk);
     }
     if (c < params.kv_heads * span) {
-        k[row * params.kv_heads * span + c] = cell(from + qs, c, params.qk);
-        v[row * params.kv_heads * span + c] = cell(from + qs + ks, c, params.vw);
+        k[PIE_FIRE(k0) / 2u + row * params.kv_heads * span + c] = cell(from + qs, c, params.qk);
+        v[PIE_FIRE(v0) / 2u + row * params.kv_heads * span + c] = cell(from + qs + ks, c, params.vw);
     }
 }
 

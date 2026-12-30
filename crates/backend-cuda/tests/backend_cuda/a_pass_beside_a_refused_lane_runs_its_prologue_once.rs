@@ -243,6 +243,7 @@ fn step(
         shell,
         StepView {
             lanes: &seated,
+            cleared: engine::fire::TOP_RUNG,
             attachments: &attached,
             media: &[],
             voxels: &[],
@@ -350,6 +351,7 @@ fn a_pass_beside_a_refused_lane_runs_its_prologue_once() {
     };
     let view = StepView {
         lanes: &[],
+        cleared: engine::fire::TOP_RUNG,
         attachments: &[past],
         media: &[],
         voxels: &[],
@@ -447,9 +449,10 @@ fn a_pass_beside_a_lane_the_engine_refuses_runs_its_prologue_once() {
     (rig.engine
         .resolve_step_control(&refused, Default::default()))
     .expect("the prologue runs ahead");
-    let fault = rig
-        .engine
-        .submit(&engine::fire::FrameSubmission::of(refused));
+    let fault = rig.engine.submit(&engine::fire::FrameSubmission::of(
+        engine::fire::TOP_RUNG,
+        refused,
+    ));
     assert!(
         matches!(&fault, Err(engine::Error::Lanes(lanes)) if lanes.iter().all(|l| l.lane == 1)),
         "the lane past the vocabulary alone is refused: {:?}",
@@ -459,7 +462,10 @@ fn a_pass_beside_a_lane_the_engine_refuses_runs_its_prologue_once() {
     (rig.engine.resolve_step_control(&rest, Default::default())).expect("the rest resolves");
     let mut ticket = rig
         .engine
-        .submit(&engine::fire::FrameSubmission::of(rest))
+        .submit(&engine::fire::FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            rest,
+        ))
         .expect("the rest fires");
     rig.engine
         .settle_frame(&mut ticket)

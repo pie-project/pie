@@ -125,7 +125,7 @@ impl Drop for Owned {
 fn owned(what: &str, status: i32, out: Ref) -> Result<Owned, String> {
     check(what, status)?;
     if out.is_null() {
-        return Err(format!("mp4-h264: {what} returned nothing"));
+        return Err(format!("mp4 (H.264): {what} returned nothing"));
     }
     Ok(Owned(out))
 }
@@ -134,7 +134,7 @@ fn check(what: &str, status: i32) -> Result<(), String> {
     if status == 0 {
         Ok(())
     } else {
-        Err(format!("mp4-h264: {what} failed: {status}"))
+        Err(format!("mp4 (H.264): {what} failed: {status}"))
     }
 }
 
@@ -159,7 +159,7 @@ unsafe extern "C" fn coded(
 ) {
     let picture = check("encoding a frame", status).and_then(|()| {
         if sample.is_null() {
-            return Err("mp4-h264: the encoder dropped a frame".to_string());
+            return Err("mp4 (H.264): the encoder dropped a frame".to_string());
         }
         // SAFETY: a coded sample, live for this call.
         unsafe { annexb(sample) }
@@ -207,7 +207,7 @@ unsafe fn annexb(sample: Ref) -> Result<Vec<u8>, String> {
                 );
                 check("reading a parameter set", status)?;
                 if length != 4 {
-                    return Err(format!("mp4-h264: NAL lengths of {length} bytes"));
+                    return Err(format!("mp4 (H.264): NAL lengths of {length} bytes"));
                 }
                 out.extend_from_slice(&START);
                 out.extend_from_slice(std::slice::from_raw_parts(set, bytes));
@@ -216,7 +216,7 @@ unsafe fn annexb(sample: Ref) -> Result<Vec<u8>, String> {
         }
         let block = CMSampleBufferGetDataBuffer(sample);
         if block.is_null() {
-            return Err("mp4-h264: a coded picture holds no data".to_string());
+            return Err("mp4 (H.264): a coded picture holds no data".to_string());
         }
         let mut coded = vec![0u8; CMBlockBufferGetDataLength(block)];
         let status = CMBlockBufferCopyDataBytes(block, 0, coded.len(), coded.as_mut_ptr());
@@ -228,7 +228,7 @@ unsafe fn annexb(sample: Ref) -> Result<Vec<u8>, String> {
         let bytes = u32::from_be_bytes(*length) as usize;
         let nal = after
             .get(..bytes)
-            .ok_or("mp4-h264: a NAL unit runs past its picture")?;
+            .ok_or("mp4 (H.264): a NAL unit runs past its picture")?;
         out.extend_from_slice(&START);
         out.extend_from_slice(nal);
         rest = &after[bytes..];
@@ -273,16 +273,16 @@ pub fn encode_h264(
     let (w, h, n) = (width as usize, height as usize, count as usize);
     let frame_bytes = w * h * 3;
     if frame_bytes * n == 0 {
-        return Err("mp4-h264: nothing to encode".to_string());
+        return Err("mp4 (H.264): nothing to encode".to_string());
     }
     if rgb.len() != frame_bytes * n {
         return Err(format!(
-            "mp4-h264: {} bytes for {n} frames of {width}x{height} (expected {})",
+            "mp4 (H.264): {} bytes for {n} frames of {width}x{height} (expected {})",
             rgb.len(),
             frame_bytes * n
         ));
     }
-    let side = |side: u32| i32::try_from(side).map_err(|_| "mp4-h264: too large a picture");
+    let side = |side: u32| i32::try_from(side).map_err(|_| "mp4 (H.264): too large a picture");
     let (rate, ticks) = frame_rate(fps);
     let per_second = u64::from(rate) / u64::from(ticks.max(1));
     let bits =
@@ -359,7 +359,7 @@ pub fn encode_h264(
     let time = |frame: usize| -> Result<Time, String> {
         Ok(Time {
             value: frame as i64 * i64::from(ticks),
-            timescale: i32::try_from(rate).map_err(|_| "mp4-h264: too high a frame rate")?,
+            timescale: i32::try_from(rate).map_err(|_| "mp4 (H.264): too high a frame rate")?,
             flags: VALID,
             epoch: 0,
         })
@@ -429,12 +429,12 @@ pub fn encode_h264(
     drop(session);
     let pictures = pictures
         .into_inner()
-        .map_err(|_| "mp4-h264: the encoder's callback panicked")?;
+        .map_err(|_| "mp4 (H.264): the encoder's callback panicked")?;
     pictures
         .into_iter()
         .enumerate()
         .map(|(at, picture)| {
-            picture.unwrap_or_else(|| Err(format!("mp4-h264: frame {at} never came back")))
+            picture.unwrap_or_else(|| Err(format!("mp4 (H.264): frame {at} never came back")))
         })
         .collect()
 }

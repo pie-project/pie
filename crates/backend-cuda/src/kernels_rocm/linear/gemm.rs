@@ -314,9 +314,18 @@ pub fn act_x_wt(
     bias: Option<Tensor>,
     y: &mut Tensor,
 ) -> Result<(), Error> {
+    // The libraries' products and the kernels before them are bf16's: a product
+    // over f16 takes the one written over its elements.
+    if act.dtype == Dtype::F16 {
+        super::lane_gemm::act_x_wt(ctx, op, act, w, y)?;
+        return match bias {
+            Some(bias) => crate::kernels_cuda::elemwise::pointwise::add_bias(ctx, bias, y),
+            None => Ok(()),
+        };
+    }
     dtype_dispatch!(op, act.dtype, { Bf16 => () });
-    // The product reads both operands bf16, as the CUDA twin does: a weight
-    // held at another width is refused by name, never read at this one.
+    // A weight held at another width than bf16 is refused by name, never read
+    // at this one.
     dtype_dispatch!(op, w.dtype, { Bf16 => () });
     debug_assert_eq!(
         act.rows, y.rows,
@@ -411,40 +420,4 @@ pub(crate) fn mx_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 2] {
         ("linear.act_quant_codes", (m * k).max(16)),
         ("linear.act_quant_scales", (m * (k / 32)).max(16)),
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::act_x_wt;
-    use crate::kernels_cuda::error::Error;
-    use crate::kernels_cuda::jit::Ctx;
-    use crate::kernels_cuda::tensor::Tensor;
-    use dtype::Dtype;
-
-    /// ROCm has no verified f16 product: an f16 projection is refused by the
-    /// op's name before anything is enqueued (the plan a load compiles
-    /// fails there), never run through the bf16 one.
-    #[test]
-    #[allow(unsafe_code)]
-    fn an_f16_product_is_refused_by_name() {
-        // SAFETY: the refusal comes before any fire, so the null stream is
-        // never handed to the runtime.
-        let ctx = unsafe { Ctx::on(core::ptr::null_mut()) };
-        let act = Tensor::new(0, 4, 32, Dtype::F16);
-        let w = Tensor::new(0, 16, 32, Dtype::F16);
-        let mut y = Tensor::new(0, 4, 16, Dtype::F16);
-        let refused = act_x_wt(&ctx, "linear.matmul", act, w, None, &mut y)
-            .expect_err("an f16 product is refused");
-        assert!(
-            matches!(
-                refused,
-                Error::DtypeUnsupported {
-                    op: "linear.matmul",
-                    dtype: Dtype::F16
-                }
-            ),
-            "{refused}"
-        );
-        assert_eq!(refused.to_string(), "`linear.matmul` has no F16 kernel");
-    }
 }

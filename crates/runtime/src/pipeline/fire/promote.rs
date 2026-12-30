@@ -17,6 +17,8 @@ pub(super) struct SealOnLanding {
     pub(super) start: u64,
     pub(super) slots: Vec<crate::store::kv::hash::Hash256>,
     pub(super) page_size: u32,
+    /// The rows its media runs end before.
+    pub(super) ends: Vec<u64>,
     pub(super) failure: PipelineFailure,
 }
 
@@ -56,7 +58,7 @@ impl SealOnLanding {
         if landed && pipeline_failed(&self.failure).is_none() {
             let sealed =
                 crate::store::registry::with_kv_lock(&self.stores.kv, "host-other", |kv| {
-                    kv.seal_landed(self.ws, self.start, &self.slots, self.page_size)
+                    kv.seal_landed(self.ws, self.start, &self.slots, self.page_size, &self.ends)
                 });
             match sealed {
                 Ok(pages) => {
@@ -146,16 +148,109 @@ pub(super) struct Supplied {
     pub(super) keys: Vec<crate::store::kv::hash::Hash256>,
 }
 
+/// Cached pages a pass may map in, from token 0: whole, or as far as a media
+/// run that ends inside the last of them, before row `end`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Found {
+    pub(super) run: Vec<crate::store::kv::page_table::TriePageLocation>,
+    pub(super) end: Option<u64>,
+}
+
+/// What a keyed pass looks its cached pages up by.
+#[derive(Clone, Copy)]
+pub(super) struct Lookup<'a> {
+    /// The rows the pass's set holds.
+    pub(super) held: u64,
+    pub(super) named: &'a Rows,
+    pub(super) slots: &'a [crate::store::kv::hash::Hash256],
+    /// Its pages' keys, from token 0.
+    pub(super) keys: &'a [crate::store::kv::hash::Hash256],
+    pub(super) page: u64,
+    /// The rows a recurrent state resumed is folded through at most.
+    pub(super) folds: u64,
+}
+
+impl Lookup<'_> {
+    /// The whole pages cached, short of the last row's, and the ends of media
+    /// runs, furthest first: on the device alone (`resident`), or in any tier.
+    /// Those past the pages alone, but where a state is resumed (`states`):
+    /// none may be kept as far as the pages go.
+    fn cached(
+        &self,
+        kv: &crate::store::kv::KvStore,
+        resident: bool,
+        states: bool,
+    ) -> (Found, Vec<Found>) {
+        let last = self.held + self.slots.len() as u64 - 1;
+        let mut run = if resident {
+            kv.cached_run(self.keys)
+        } else {
+            kv.cached_run_any_tier(self.keys)
+        };
+        run.truncate((last / self.page) as usize);
+        let mut ends = Vec::new();
+        // A set that holds rows goes on from them.
+        if self.held == 0 {
+            let past = self.named.whole(0, run.len() as u64 * self.page, self.page);
+            for end in self.named.run_ends().rev() {
+                if end <= past && !states {
+                    break;
+                }
+                if end > last || end.is_multiple_of(self.page) {
+                    continue;
+                }
+                let before = &self.keys[..(end / self.page) as usize];
+                let run = kv.cached_run_end(before, &self.slots[end as usize - 1], resident);
+                if !run.is_empty() {
+                    ends.push(Found {
+                        run,
+                        end: Some(end),
+                    });
+                }
+            }
+        }
+        (Found { run, end: None }, ends)
+    }
+
+    /// The furthest of what is cached that the pass resumes from: a hybrid
+    /// from a checkpoint alone (`kept` by its key), mapping no page past it.
+    fn furthest(
+        &self,
+        (mut whole, ends): (Found, Vec<Found>),
+        kept: Option<&dyn Fn(&crate::store::kv::hash::Hash256) -> bool>,
+    ) -> Found {
+        let Some(kept) = kept else {
+            return ends.into_iter().next().unwrap_or(whole);
+        };
+        let reach = whole.run.len().min((self.folds / self.page) as usize);
+        let pages = (1..=reach).rev().find(|&pages| kept(&self.keys[pages - 1]));
+        whole.run.truncate(pages.unwrap_or(0));
+        let past = whole.run.len() as u64 * self.page;
+        let at = |end: u64| past < end && end <= self.folds && kept(&self.slots[end as usize - 1]);
+        (ends.into_iter())
+            .find(|found| found.end.is_some_and(at))
+            .unwrap_or(whole)
+    }
+
+    /// The key a state kept where `found` ends goes by.
+    fn key_of(&self, found: &Found) -> Option<crate::store::kv::hash::Hash256> {
+        match found.end {
+            Some(end) => self.slots.get(end as usize - 1).copied(),
+            None => self.keys.get(found.run.len().checked_sub(1)?).copied(),
+        }
+    }
+}
+
 /// The cached pages a pass maps in, held until it has.
 pub(super) struct HeldRun {
     stores: crate::store::registry::Stores,
-    run: Vec<crate::store::kv::page_table::TriePageLocation>,
+    found: Found,
     pin: Option<crate::store::kv::ReaderPin>,
 }
 
 impl HeldRun {
-    pub(super) fn run(&self) -> &[crate::store::kv::page_table::TriePageLocation] {
-        &self.run
+    pub(super) fn found(&self) -> &Found {
+        &self.found
     }
 }
 
@@ -179,6 +274,7 @@ pub(super) async fn hold_cached<F, Fut>(
     stores: &crate::store::registry::Stores,
     ws: crate::store::kv::page_table::WorkingSetId,
     full: &crate::engine::FireRequest,
+    named: &Rows,
     slots: &[crate::store::kv::hash::Hash256],
     attach: Attach,
     folds: u64,
@@ -191,15 +287,13 @@ where
 {
     let mut held = HeldRun {
         stores: stores.clone(),
-        run: Vec::new(),
+        found: Found::default(),
         pin: None,
     };
     let rows = u64::from(full.lanes[0].kv.held);
     if slots.is_empty() || (rows != 0 && matches!(attach, Attach::Checkpoint(_))) {
         return held;
     }
-    let page = u64::from(page_size.max(1));
-    let limit = (rows + slots.len() as u64 - 1) / page;
     let keys = if rows == 0 {
         crate::store::kv::KvStore::fresh_page_keys(slots, page_size)
     } else {
@@ -211,37 +305,42 @@ where
         };
         keys
     };
-    let mut refused = Vec::new();
+    let lookup = Lookup {
+        held: rows,
+        named,
+        slots,
+        keys: &keys,
+        page: u64::from(page_size.max(1)),
+        folds,
+    };
+    let mut refused = Found::default();
     loop {
-        let mut run = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-            kv.cached_run(&keys)
+        let cached = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+            lookup.cached(kv, true, matches!(attach, Attach::Checkpoint(_)))
         });
-        run.truncate(limit as usize);
-        // A hybrid resumes from a checkpoint alone, and maps no page past it.
-        if matches!(attach, Attach::Checkpoint(_)) {
+        let found = if matches!(attach, Attach::Checkpoint(_)) {
             let store = stores.rs.lock().unwrap();
-            let reach = run.len().min((folds / page) as usize);
-            let at = (1..=reach)
-                .rev()
-                .find(|&pages| store.has_checkpoint(&keys[pages - 1]));
-            run.truncate(at.unwrap_or(0));
-        }
+            lookup.furthest(cached, Some(&|key| store.has_checkpoint(key)))
+        } else {
+            lookup.furthest(cached, None)
+        };
         // Refused again, it would be refused for good.
-        if run == refused {
+        if found == refused {
             return held;
         }
-        let taken =
-            crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| kv.hold_run(&run));
+        let taken = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+            kv.hold_run(&found.run)
+        });
         let Some((pin, pins)) = taken else {
             return held;
         };
         held.pin = Some(pin);
         if pins.is_empty() {
-            held.run = run;
+            held.found = found;
             return held;
         }
         let Err(error) = pin_fn(pins).await else {
-            held.run = run;
+            held.found = found;
             return held;
         };
         tracing::debug!(%error, "kv supply: cached pages the shard could not pin");
@@ -252,13 +351,13 @@ where
                 kv.on_vm_evicted_pages(&[gone]);
             }
         });
-        refused = run;
+        refused = found;
     }
 }
 
 /// Maps in the sealed pages holding a keyed pass's first rows, short of its
-/// last row's page, which is read out so always computed. Mapping freezes
-/// nothing: what the set has folded is what its passes state. A recurrent
+/// last row's page, which is read out so always computed; or, where a media
+/// run ends past them, the rows up to that end. Mapping freezes nothing: what the set has folded is what its passes state. A recurrent
 /// state is folded through the checkpoint it resumes from, so it resumes no
 /// further than the `folds` rows the pass folds.
 /// Async variant of [`supply`] used on the live fire path: when adopting an RS
@@ -276,7 +375,7 @@ pub(super) async fn supply_async(
     attach: Attach,
     folds: u64,
     page_size: u32,
-    held: Option<&[crate::store::kv::page_table::TriePageLocation]>,
+    held: Option<&Found>,
 ) -> Supplied {
     supply_async_with_pin(
         stores,
@@ -303,7 +402,7 @@ async fn supply_async_with_pin<F, Fut>(
     attach: Attach,
     folds: u64,
     page_size: u32,
-    cached: Option<&[crate::store::kv::page_table::TriePageLocation]>,
+    cached: Option<&Found>,
     pin_fn: F,
 ) -> Supplied
 where
@@ -329,7 +428,6 @@ where
     let whole =
         |pages: u64| (held + named.whole(held, (pages * page).saturating_sub(held), page)) / page;
     let limit = whole((held + rows - 1) / page);
-    let rows_of = |pages: u64| named.cut(0, ((pages * page) - held) as usize);
     let fresh = (held == 0).then(|| crate::store::kv::KvStore::fresh_page_keys(slots, page_size));
     let looked = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
         let keys = match fresh {
@@ -341,11 +439,29 @@ where
                 keys
             }
         };
-        let run = cached.map_or_else(|| kv.cached_run(&keys), <[_]>::to_vec);
+        let found = match cached {
+            Some(Found { run, end: None }) => (
+                Found {
+                    run: run.clone(),
+                    end: None,
+                },
+                Vec::new(),
+            ),
+            Some(end) => (Found::default(), vec![end.clone()]),
+            None => Lookup {
+                held,
+                named,
+                slots,
+                keys: &keys,
+                page,
+                folds,
+            }
+            .cached(kv, true, true),
+        };
         let clean = held.is_multiple_of(page) && kv.mapped_len(ws)? == held / page;
-        Ok::<_, crate::store::kv::KvStoreError>(Some((run, keys, clean)))
+        Ok::<_, crate::store::kv::KvStoreError>(Some((found, keys, clean)))
     });
-    let (run, keys, clean) = match looked {
+    let ((mut whole_run, ends), keys, clean) = match looked {
         Ok(Some(found)) => found,
         Ok(None) => return Supplied::default(),
         Err(error) => {
@@ -353,14 +469,24 @@ where
             return Supplied::default();
         }
     };
-    let mut mapped = 0u64;
+    let mut mapped_rows = 0u64;
+    let ended = ends.first().and_then(|found| found.end).unwrap_or(0);
+    let found_rows = ended.max((whole_run.run.len() as u64).min(limit) * page);
     if clean && held == 0 {
-        let reach = run.len().min((limit.min(folds / page)) as usize);
-        mapped =
-            resume_async_with_pin(stores, ws, rs, &keys, &run[..reach], page_size, pin_fn).await;
-        if mapped > 0 {
+        whole_run.run.truncate(limit as usize);
+        let lookup = Lookup {
+            held,
+            named,
+            slots,
+            keys: &keys,
+            page,
+            folds,
+        };
+        mapped_rows =
+            resume_async_with_pin(stores, ws, rs, &lookup, (whole_run, ends), pin_fn).await;
+        if mapped_rows > 0 {
             let logged = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-                kv.log_rows(ws, 0, &rows_of(mapped))
+                kv.log_rows(ws, 0, &named.cut(0, mapped_rows as usize))
             });
             if let Err(error) = logged {
                 tracing::debug!(%error, "kv supply: logging what was mapped in");
@@ -368,8 +494,7 @@ where
         }
     }
     let total = held + rows;
-    let found = (run.len() as u64).min(limit) * page;
-    let mapped_rows = mapped * page;
+    let found = found_rows;
     let passes = SUPPLIED.passes.fetch_add(1, Relaxed) + 1;
     let tokens = SUPPLIED.tokens.fetch_add(total, Relaxed) + total;
     let held = SUPPLIED.held.fetch_add(held, Relaxed) + held;
@@ -406,9 +531,8 @@ async fn resume_async_with_pin<F, Fut>(
     stores: &crate::store::registry::Stores,
     ws: crate::store::kv::page_table::WorkingSetId,
     rs: crate::store::rs::RsWorkingSetId,
-    keys: &[crate::store::kv::hash::Hash256],
-    run: &[crate::store::kv::page_table::TriePageLocation],
-    page_size: u32,
+    lookup: &Lookup<'_>,
+    cached: (Found, Vec<Found>),
     pin_fn: F,
 ) -> u64
 where
@@ -417,19 +541,15 @@ where
 {
     let adopted = {
         let mut store = stores.rs.lock().unwrap();
-        let mut found = None;
-        for pages in (1..=run.len()).rev() {
-            let key = &keys[pages - 1];
-            if store.has_checkpoint(key)
-                && let Ok((true, pin_ops)) = store.adopt_checkpoint_checked(rs, key)
-            {
-                found = Some((pages, pin_ops));
-                break;
-            }
-        }
-        found
+        let found = lookup.furthest(cached, Some(&|key| store.has_checkpoint(key)));
+        lookup
+            .key_of(&found)
+            .and_then(|key| match store.adopt_checkpoint_checked(rs, &key) {
+                Ok((true, pin_ops)) => Some((found, pin_ops)),
+                _ => None,
+            })
     };
-    let Some((pages, pin_ops)) = adopted else {
+    let Some((found, pin_ops)) = adopted else {
         return 0;
     };
     if !pin_ops.is_empty()
@@ -456,16 +576,20 @@ where
         }
         return 0;
     }
-    let pages = pages as u64;
+    let pages = found.run.len() as u64;
+    let rows = found.end.unwrap_or(pages * lookup.page);
     let mapped = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-        let mapped = kv.attach_run(ws, run, pages, |pages| pages)?;
-        if mapped == pages {
-            kv.freeze(ws, pages * u64::from(page_size.max(1)))?;
+        let mapped = match found.end {
+            Some(end) => kv.attach_run_end(ws, &found.run, end)?,
+            None => kv.attach_run(ws, &found.run, pages, |pages| pages)? == pages,
+        };
+        if mapped {
+            kv.freeze(ws, rows)?;
         }
         Ok::<_, crate::store::kv::KvStoreError>(mapped)
     });
     match mapped {
-        Ok(mapped) if mapped == pages => pages,
+        Ok(true) => rows,
         outcome => {
             if let Err(error) = outcome {
                 tracing::debug!(%error, "kv supply: mapping a checkpoint's pages in");
@@ -488,7 +612,7 @@ pub(super) fn supply(
     attach: Attach,
     folds: u64,
     page_size: u32,
-    cached: Option<&[crate::store::kv::page_table::TriePageLocation]>,
+    cached: Option<&Found>,
 ) -> Supplied {
     use std::sync::atomic::Ordering::Relaxed;
     let held = u64::from(full.lanes[0].kv.held);
@@ -511,14 +635,36 @@ pub(super) fn supply(
             }
         };
         // A pass that may map nothing in looks nothing up.
-        let run = match attach {
-            Attach::No => Vec::new(),
-            _ => cached.map_or_else(|| kv.cached_run(&keys), <[_]>::to_vec),
+        let found = match (attach, cached) {
+            (Attach::No, _) => Found::default(),
+            (_, Some(cached)) => cached.clone(),
+            _ => {
+                let lookup = Lookup {
+                    held,
+                    named,
+                    slots,
+                    keys: &keys,
+                    page,
+                    folds,
+                };
+                lookup.furthest(lookup.cached(kv, true, false), None)
+            }
         };
         let clean = held.is_multiple_of(page) && kv.mapped_len(ws)? == held / page;
+        if let Some(end) = found.end
+            && matches!(attach, Attach::Kv)
+            && clean
+            && kv.keeps()
+            && kv.attach_run_end(ws, &found.run, end)?
+        {
+            kv.log_rows(ws, held, &named.cut(0, end as usize))?;
+            return Ok(Some((found, keys, end, clean)));
+        }
+        // Not mapped up to that end, whole pages are.
+        let run = &found.run[..found.run.len() - usize::from(found.end.is_some())];
         let mapped = match attach {
             Attach::Kv if clean && kv.keeps() => {
-                let mapped = kv.attach_run(ws, &run, limit, whole)?;
+                let mapped = kv.attach_run(ws, run, limit, whole)?;
                 kv.log_rows(ws, held, &rows_of(held / page + mapped))?;
                 mapped
             }
@@ -538,9 +684,9 @@ pub(super) fn supply(
             }
             _ => 0,
         };
-        Ok::<_, crate::store::kv::KvStoreError>(Some((run, keys, mapped, clean)))
+        Ok::<_, crate::store::kv::KvStoreError>(Some((found, keys, mapped * page, clean)))
     });
-    let (run, keys, mut mapped, clean) = match looked {
+    let (found, keys, mut mapped_rows, clean) = match looked {
         Ok(Some(found)) => found,
         Ok(None) => return Supplied::default(),
         Err(error) => {
@@ -552,14 +698,15 @@ pub(super) fn supply(
         && clean
         && held == 0
     {
-        mapped = resume(
+        let mapped = resume(
             stores,
             ws,
             rs,
             &keys,
-            run.len().min((limit.min(folds / page)) as usize),
+            found.run.len().min((limit.min(folds / page)) as usize),
             page_size,
         );
+        mapped_rows = mapped * page;
         if mapped > 0 {
             let logged = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
                 kv.log_rows(ws, 0, &rows_of(mapped))
@@ -570,9 +717,9 @@ pub(super) fn supply(
         }
     }
     let total = held + rows;
-    // As far as it could map: whole pages short of the last row's.
-    let found = (run.len() as u64).min(limit) * page;
-    let mapped_rows = mapped * page;
+    // As far as it could map: whole pages short of the last row's, or the
+    // end of a media run.
+    let found = (found.end).unwrap_or((found.run.len() as u64).min(limit) * page);
     let passes = SUPPLIED.passes.fetch_add(1, Relaxed) + 1;
     let tokens = SUPPLIED.tokens.fetch_add(total, Relaxed) + total;
     let held = SUPPLIED.held.fetch_add(held, Relaxed) + held;
@@ -606,6 +753,7 @@ pub(super) async fn take_up<C: FireContext>(
     stores: &crate::store::registry::Stores,
     ws: &KvWorkingSet,
     full: &crate::engine::FireRequest,
+    named: &Rows,
     slots: &[crate::store::kv::hash::Hash256],
     attach: Attach,
     folds: u64,
@@ -615,8 +763,6 @@ pub(super) async fn take_up<C: FireContext>(
     if slots.is_empty() || (held != 0 && matches!(attach, Attach::Checkpoint(_))) {
         return Ok(None);
     }
-    let page = u64::from(stores.kv_page_size.max(1));
-    let limit = (held + slots.len() as u64 - 1) / page;
     let keys = if held == 0 {
         crate::store::kv::KvStore::fresh_page_keys(slots, stores.kv_page_size)
     } else {
@@ -631,25 +777,28 @@ pub(super) async fn take_up<C: FireContext>(
     let locked = |f: &mut dyn FnMut(&mut crate::store::kv::KvStore)| {
         crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| f(kv));
     };
-    let (mut run, mut below) = (Vec::new(), 0);
-    locked(&mut |kv| {
-        run = kv.cached_run_any_tier(&keys);
-        run.truncate(limit as usize);
-        below = kv.below_device(&run);
-    });
-    // A hybrid resumes from a checkpoint alone, and maps no page past it.
+    let lookup = Lookup {
+        held,
+        named,
+        slots,
+        keys: &keys,
+        page: u64::from(stores.kv_page_size.max(1)),
+        folds,
+    };
+    let (mut cached, mut below) = (Default::default(), 0);
+    locked(&mut |kv| cached = lookup.cached(kv, false, matches!(attach, Attach::Checkpoint(_))));
     let mut rs = Default::default();
-    if matches!(attach, Attach::Checkpoint(_)) {
+    let mut state = None;
+    let run = if matches!(attach, Attach::Checkpoint(_)) {
         let store = stores.rs.lock().unwrap();
-        let reach = run.len().min((folds / page) as usize);
-        let at = (1..=reach)
-            .rev()
-            .find(|&pages| store.keeps_checkpoint(&keys[pages - 1]));
-        run.truncate(at.unwrap_or(0));
-        rs = at.map_or_else(Default::default, |at| store.aside_units(&keys[at - 1]));
-        drop(store);
-        locked(&mut |kv| below = kv.below_device(&run));
-    }
+        let found = lookup.furthest(cached, Some(&|key| store.keeps_checkpoint(key)));
+        state = lookup.key_of(&found);
+        rs = state.map_or_else(Default::default, |key| store.aside_units(&key));
+        found.run
+    } else {
+        lookup.furthest(cached, None).run
+    };
+    locked(&mut |kv| below = kv.below_device(&run));
     let demand = crate::planner::Demand {
         kv_pages: u32::try_from(below).unwrap_or(u32::MAX),
         rs,
@@ -675,9 +824,9 @@ pub(super) async fn take_up<C: FireContext>(
         pin: Some(pin),
         _lease: lease,
     };
-    if matches!(attach, Attach::Checkpoint(_)) {
+    if let Some(key) = state {
         let mut store = stores.rs.lock().unwrap();
-        if !store.take_up(&keys[run.len() - 1], grant.lend_rs()) {
+        if !store.take_up(&key, grant.lend_rs()) {
             return Ok(None);
         }
     }
@@ -691,13 +840,12 @@ pub(super) async fn promote<C: FireContext>(
     stores: &crate::store::registry::Stores,
     ws: &KvWorkingSet,
     full: &crate::engine::FireRequest,
+    named: &Rows,
     slots: &[crate::store::kv::hash::Hash256],
     pipeline_id: uuid::Uuid,
 ) -> Result<Option<Promoted>, String> {
     let (engine, page_size) = (ws.engine, stores.kv_page_size);
     let held = u64::from(full.lanes[0].kv.held);
-    let page = u64::from(page_size.max(1));
-    let limit = ((held + slots.len() as u64 - 1) / page) as usize;
     let fresh = (held == 0).then(|| crate::store::kv::KvStore::fresh_page_keys(slots, page_size));
     let found = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
         let keys = match fresh {
@@ -709,8 +857,15 @@ pub(super) async fn promote<C: FireContext>(
                 keys
             }
         };
-        let mut run = kv.cached_run_any_tier(&keys);
-        run.truncate(limit);
+        let lookup = Lookup {
+            held,
+            named,
+            slots,
+            keys: &keys,
+            page: u64::from(page_size.max(1)),
+            folds: u64::MAX,
+        };
+        let run = lookup.furthest(lookup.cached(kv, false, false), None).run;
         let below = kv.below_device(&run);
         Ok((below > 0).then_some((run, below)))
     })

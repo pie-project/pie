@@ -122,8 +122,8 @@ impl World {
     #[must_use]
     pub const fn export(self) -> &'static str {
         match self {
-            World::Inferlet => "pie:inferlet/run@0.3.0",
-            World::Driver => "pie:inferlet/handler@0.3.0",
+            World::Inferlet => "pie:inferlet/run@0.7.0",
+            World::Driver => "pie:inferlet/handler@0.7.0",
         }
     }
 

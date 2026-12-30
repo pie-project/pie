@@ -15,7 +15,6 @@ static COVER_FINGERPRINT: crate::slot::Slot<String> = crate::slot::Slot::new();
 #[derive(Clone, Debug)]
 pub struct ModelMetadata {
     pub tokenizer: Option<Vec<(String, Vec<u8>)>>,
-    pub config: Vec<u8>,
     /// What names the artifact's weights by content; `None` where its
     /// objects carry no digest.
     pub weights: Option<[u8; 32]>,
@@ -98,7 +97,15 @@ pub fn register(
         identity,
     } = read;
     let identity = identity_of(&deployment, metadata, &identity);
-    let meta = deployment.meta();
+    let meta = match rs.folds_as_run {
+        true => without_a_drafter(&deployment.meta())
+            .with_context(|| format!("`{model_id}` states a meta that does not read"))?,
+        false => deployment.meta(),
+    };
+    if let Ok(stated) = serde_json::from_str(&meta) {
+        crate::inferlet::host::media::hears(&stated)
+            .map_err(|why| anyhow!("`{model_id}` does not start: {why}"))?;
+    }
 
     let model = Arc::new(Model {
         name,
@@ -124,6 +131,20 @@ pub fn register(
         anyhow!("a model is already registered; the runtime serves exactly one model")
     })?;
     Ok(())
+}
+
+/// `meta` stating no drafter: what a load whose state takes no row back
+/// publishes, so every program writes a token a pass.
+fn without_a_drafter(meta: &str) -> Result<String> {
+    let mut meta: serde_json::Value = serde_json::from_str(meta)?;
+    if let Some(stated) = meta.as_object_mut()
+        && stated.remove("draft").is_some()
+    {
+        tracing::info!(
+            "this engine's recurrent state takes no draft back: the model's drafter is not used"
+        );
+    }
+    Ok(meta.to_string())
 }
 
 fn one_input_a_name_a_reading(model: &Model) -> std::result::Result<(), String> {
@@ -237,7 +258,11 @@ fn identity_of(
         }
     }
     state::ModelIdentity {
-        model: deployment.model.id.clone(),
+        // Its ropes turned otherwise, its state is another's.
+        model: match deployment.served.knobs.context {
+            Some(context) => format!("{} within {context}", deployment.model.id),
+            None => deployment.model.id.clone(),
+        },
         weights: match metadata.weights {
             Some(digest) => blake3::Hash::from(digest).to_hex().to_string(),
             None => deployment.model.id.clone(),
@@ -290,6 +315,7 @@ pub(crate) fn register_classes(classes: poem_ir::LaneClasses) {
             state_size: 0,
             buffer_page_size: 0,
             window_state: false,
+            folds_as_run: false,
             ring_cut: None,
         },
         eta_caps: EtaCaps {
@@ -302,8 +328,10 @@ pub(crate) fn register_classes(classes: poem_ir::LaneClasses) {
             step_snapshots: 0,
             budget: eta_ir::validate::Budget {
                 room_bytes: 0,
+                stages_whole: true,
                 submit: None,
             },
+            pass_room: None,
         },
         tokenizers: BTreeMap::new(),
         missing_tokenizers: BTreeMap::new(),
@@ -358,6 +386,12 @@ pub struct Lane {
     pub reads_kv: bool,
     /// Some class it lands in reads a recurrent state: it binds `state` too.
     pub reads_state: bool,
+    /// No class it lands in keeps anything in a record
+    /// ([`poem_ir::LaneClass::recordless`]).
+    pub recordless: bool,
+    /// No class it lands in reads a row of the kv list
+    /// ([`poem_ir::LaneClass::pageless`]).
+    pub pageless: bool,
     /// Some class it lands in reads `tokens`: it binds `embed`.
     pub embeds: bool,
     /// The outputs some class it lands in writes.
@@ -367,6 +401,9 @@ pub struct Lane {
     /// The least voxel rows a fire of some class it lands in carries; `None`
     /// where none reads voxels.
     pub voxel_rows: Option<u64>,
+    /// How far each of its voxel outputs reads, as every class it lands in
+    /// writing that output says it.
+    pub reaches: Vec<poem_ir::ClassReach>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -380,6 +417,10 @@ pub struct RsCaps {
     /// buffered row: its buffered K/V are read, not recomputed, so a fire
     /// carries no recurrent rows for them.
     pub window_state: bool,
+    /// The state folds every row as it runs, none held back in a buffer
+    /// ([`crate::store::rs::RsStore::folds_as_run`]): no row is taken back,
+    /// so the model is published without the drafter it states.
+    pub folds_as_run: bool,
     /// How the rings are cut into the record's pieces, where that is a
     /// choice ([`::engine::chunk::ChunkFacts::ring_cut`]).
     pub ring_cut: Option<u32>,
@@ -414,6 +455,9 @@ pub struct EtaCaps {
     /// ([`eta_ir::validate::bind_within`]): the least of the engines'
     /// ([`guest_budget`]).
     pub budget: eta_ir::validate::Budget,
+    /// The room one guest pass has on every engine that bounds it
+    /// ([`::engine::chunk::ChunkFacts::pass_room`]), the least of theirs.
+    pub pass_room: Option<::engine::chunk::PassRoom>,
 }
 
 /// The budget a guest program binds within on an engine whose pools
@@ -446,6 +490,7 @@ pub fn guest_budget(
     };
     Ok(eta_ir::validate::Budget {
         room_bytes: chunks.guest_room_bytes(),
+        stages_whole: !cost.sizes_stages,
         submit,
     })
 }
@@ -600,16 +645,83 @@ impl Model {
                 outputs.push(decl.clone());
             }
         }
+        let mut reaches: Vec<poem_ir::ClassReach> = Vec::new();
+        for said in landed.iter().flat_map(|class| &class.reaches) {
+            if !reaches.contains(said) {
+                reaches.push(said.clone());
+            }
+        }
         Ok(Lane {
             switches: switches.to_vec(),
             inputs,
             reads_kv: landed.iter().any(|class| class.reads_kv),
             reads_state: landed.iter().any(|class| class.reads_state),
+            recordless: !landed.is_empty() && landed.iter().all(|class| class.recordless),
+            pageless: !landed.is_empty() && landed.iter().all(|class| class.pageless),
             embeds: landed.iter().any(|class| class.embeds),
             outputs,
             patch: landed.iter().find_map(|class| class.patch),
             voxel_rows: landed.iter().filter_map(|class| class.voxel_rows).min(),
+            reaches,
         })
+    }
+
+    /// The output `output` a clip of `extent` cells bound to `input` makes on
+    /// a lane of `switches`: its extent, how many of its frames stay as they
+    /// are where the clip goes on, and the passes that make those from `made`
+    /// on, as one of the whole clip does ([`poem_ir::reach::Reach::pieces`]), each within
+    /// what a fire of the lane carries and what the input is bound at most.
+    pub fn cut_clip(
+        &self,
+        switches: &[(String, String)],
+        input: &str,
+        output: &str,
+        extent: [u32; 3],
+        made: u32,
+    ) -> Result<([u32; 3], u32, Vec<poem_ir::reach::Piece>), String> {
+        use poem_ir::RowCount;
+        let lane = self.lane(switches)?;
+        let decl = |id: u32| &self.inputs[id as usize];
+        let id = (lane.inputs.iter().copied())
+            .find(|&id| decl(id).name == input)
+            .ok_or_else(|| format!("a lane of {switches:?} takes no input `{input}`"))?;
+        let mut said = (lane.reaches.iter())
+            .filter(|said| said.output == output && said.reach.input == id)
+            .map(|said| &said.reach);
+        let (Some(reach), None) = (said.next(), said.next()) else {
+            return Err(format!(
+                "a lane of {switches:?} makes no one `{output}` of the clip on `{input}`"
+            ));
+        };
+        let rows = decl(id).rows;
+        // (an input of a stated grid, or padded to a multiple, is bound whole)
+        let whole = decl(id).grid.is_some()
+            || matches!(
+                rows,
+                Some(
+                    RowCount::Exact(_)
+                        | RowCount::Multiple(_)
+                        | RowCount::MultipleUpTo { .. }
+                        | RowCount::PatchesPlus { .. }
+                )
+            );
+        let most = (lane.voxel_rows.into_iter())
+            .chain(rows.and_then(RowCount::refused_past).map(u64::from))
+            .min()
+            .filter(|_| !whole)
+            .unwrap_or(u64::MAX);
+        let pieces = reach.pieces(extent, made, most).map_err(|why| {
+            crate::planner::lead_code(
+                crate::planner::NEVER_FITS,
+                format!(
+                    "a clip of {extent:?} on `{input}` is past the {most} cells a fire here \
+                     carries, and can't be read in pieces: {why}"
+                ),
+            )
+        })?;
+        let out = reach.out(extent).zip(reach.settled(extent));
+        let (out, settled) = out.ok_or("its output has no extent")?;
+        Ok((out, settled, pieces))
     }
 
     /// What reading output `name` asks of a fire: the runtime switches every

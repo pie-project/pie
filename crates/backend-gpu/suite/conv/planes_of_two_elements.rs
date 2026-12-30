@@ -63,13 +63,15 @@ fn fire(shell: &mut Shell, trace: &poem::Trace, reading: &str, values: [&[f32]; 
         .iter()
         .map(|lane| lane.iter().flat_map(|v| v.to_le_bytes()).collect())
         .collect();
+    // (no lane takes both readings: each reads a clip of its own)
+    let input = u32::from(reading == "pixels");
     let boxes: Vec<[[u32; 3]; 1]> = BOXES.iter().map(|b| [*b]).collect();
     let clips: Vec<Clips<'_>> = (0..2)
         .map(|lane| Clips {
             lane: lane as u32,
             boxes: &boxes[lane],
             payload: &payloads[lane],
-            input: 0,
+            input,
         })
         .collect();
     shell
@@ -113,6 +115,7 @@ fn an_f32_plane_and_a_bf16_one_read_back_as_written() {
         profile: None,
         page_size: 16,
         context: 64,
+        declared: None,
         slots: 4,
         runahead: engine::runahead::Runahead::F1,
         device: &device,

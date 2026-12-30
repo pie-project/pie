@@ -6,12 +6,12 @@ using namespace metal;
 
 // O += P V for one 32-key step: P's two 16-key fragments, V's 32 rows from
 // `at[f]` (fragment f's first key's cell), `stride` elements a key. With
-// `TAIL`, the rows past `last` read as zero.
+// `TAIL`, the rows before `first` and past `last` read as zero.
 template <int TD, bool TAIL>
 __attribute__((always_inline)) inline void
 nax_pv(thread nax_frag<float> (&of)[TD], const thread nax_frag<bfloat> &p0,
        const thread nax_frag<bfloat> &p1, const device bfloat *const thread (&at)[2],
-       ulong stride, short2 sc, int base, int last) {
+       ulong stride, short2 sc, int base, int first, int last) {
 #pragma unroll
   for (short d = 0; d < TD; d += 2) {
     // A threadgroup of one simdgroup, so this barrier waits on nothing: it
@@ -27,7 +27,8 @@ nax_pv(thread nax_frag<float> (&of)[TD], const thread nax_frag<bfloat> &p0,
         const ulong cell = ulong(sc.y + 8 * i) * stride + d * 16 + sc.x;
         vec<bfloat, 4> a = *reinterpret_cast<const device vec<bfloat, 4> *>(at[f] + cell);
         vec<bfloat, 4> b = *reinterpret_cast<const device vec<bfloat, 4> *>(at[f] + cell + 16);
-        if (TAIL && base + 16 * f + sc.y + 8 * i > last) {
+        const int key = base + 16 * f + sc.y + 8 * i;
+        if (TAIL && (key < first || key > last)) {
           a = 0;
           b = 0;
         }
@@ -98,13 +99,12 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
   const float log2_scale = scale * M_LOG2E_F;
 
   // This lane's two rows.
-  int row[2], pos[2], own[2];
+  int row[2], own[2];
   uint word[2];
 #pragma unroll
   for (short i = 0; i < 2; ++i) {
     row[i] = row0 + sc.y + 8 * i;
     const bool live = row[i] < rows;
-    pos[i] = live ? positions[row[i]] : 0;
     own[i] = live ? owners[row[i]] : -1;
     word[i] = live ? enabled[row[i]] : 0;
   }
@@ -114,38 +114,51 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
 #pragma unroll
   for (short i = 0; i < 2; ++i)
     qrow[i] = q + (ulong(min(row[i], rows - 1)) * heads + head) * D + share + sc.x;
-  nax_frag<float> of[TD];
-#pragma unroll
-  for (short d = 0; d < TD; ++d)
-    of[d] = 0;
-  float maxima[2] = {-1e30f, -1e30f}, totals[2] = {0, 0};
 
+  const int extent = pie_window_extent(window);
   int sub = 0;
   while (sub < 16 && row0 + sub < rows) {
     const int req = owners[row0 + sub];
     int end = sub + 1;
     while (end < 16 && row0 + end < rows && owners[row0 + end] == req)
       ++end;
+    const int held = int(ptr[req + 1] - ptr[req]) * P - 1;
+    // Each lane's two rows: the keys they read, from and to.
+    int start[2] = {0, 0}, stop[2] = {0, 0};
     int last = 0, first = 0x7fffffff, least = 0x7fffffff, latest = 0;
     bool plain = true;
     for (int r = sub; r < end; ++r) {
       const int p = positions[row0 + r];
       const uint w = enabled[row0 + r];
-      last = max(last, (w & 3u) == 2 ? int(ptr[req + 1] - ptr[req]) * P - 1 : p);
-      const int from = window > 0 ? max(0, p - window + 1) : 0;
+      const int to = window < 0 ? pie_window_last(window, p, held) : (w & 3u) == 2 ? held : p;
+      const int from = extent > 0 ? max(0, p - extent + 1) : 0;
+      last = max(last, to);
       first = min(first, from);
       latest = max(latest, from);
-      least = min(least, p);
+      least = min(least, to);
       plain = plain && (w & 3u) == 0;
+      if ((r & 7) == sc.y) {
+        start[r >> 3] = from;
+        stop[r >> 3] = to;
+      }
     }
+    if (window < 0)
+      last = pie_last_admitted(mask, mask_stride, enabled, row0 + sub, row0 + end, last);
     // Every row of the simdgroup in this run, none masked: a step wholly at or
-    // below the least position and at or past the latest window start keeps
+    // below the least row's last key and at or past the latest window start keeps
     // every score (a sliding layer's steps inside every row's window).
     plain = plain && sub == 0 && end == 16;
     bool mine[2];
 #pragma unroll
     for (short i = 0; i < 2; ++i)
       mine[i] = sc.y + 8 * i >= sub && sc.y + 8 * i < end && row[i] < rows && own[i] == req;
+    // Each run sums from zero and lands its own rows, so a row's
+    // answer is its own run's alone.
+    nax_frag<float> of[TD];
+#pragma unroll
+    for (short d = 0; d < TD; ++d)
+      of[d] = 0;
+    float maxima[2] = {-1e30f, -1e30f}, totals[2] = {0, 0};
     const uint page0 = ptr[req];
     // One 32-key step from `base`. A plain step (`GENERIC` false) keeps every
     // score and reads only written cells; a generic one drops what its rows do
@@ -219,7 +232,7 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
         s0[i] *= log2_scale;
         s1[i] *= log2_scale;
       }
-      // A step wholly at or below the least position of a plain run keeps every
+      // A step wholly inside every row's keys of a plain run keeps every
       // score; any other drops what its rows do not admit.
       if (GENERIC) {
 #pragma unroll
@@ -229,8 +242,7 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
 #pragma unroll
             for (short j = 0; j < 4; ++j) {
               const int kpos = base + 16 * f + sc.x + j;
-              bool keep = mine[i] && ((word[i] & 3u) == 2 || kpos <= pos[i]) &&
-                          (window <= 0 || kpos >= pos[i] - window + 1);
+              bool keep = mine[i] && kpos <= stop[i] && kpos >= start[i];
               if (keep && (word[i] & 3u))
                 keep = pie_mask_admits(mask, mask_stride, word[i] >> 2, uint(row[i]), uint(kpos));
               if (!keep) {
@@ -275,9 +287,11 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
 #pragma unroll
           for (short j = 0; j < 4; ++j)
             of[d][i * 4 + j] *= factor[i];
-      // V cells past `last` were never written: a NaN there times a zero
-      // probability is not zero, so a generic step reads those rows as zero.
-      nax_pv<TD, GENERIC>(of, p0, p1, v_at, kstride, sc, base, last);
+      // V cells past `last` were never written, and none before `first` is read:
+      // a NaN there times a zero probability is not zero, so a generic step
+      // reads those rows as zero. (One stored between the first row's window
+      // start and a later row's still reaches the later row.)
+      nax_pv<TD, GENERIC>(of, p0, p1, v_at, kstride, sc, base, first, last);
     };
     // The unmasked steps, [from, to) where the run is plain, walked in a loop of their own.
     int from = ((latest + 31) / 32) * 32, to = ((least + 1) / 32) * 32;
@@ -293,27 +307,27 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
         base += 32;
       }
     }
-    sub = end;
-  }
 #pragma unroll
-  for (short i = 0; i < 2; ++i) {
-    if (row[i] >= rows)
-      continue;
-    const float inverse = totals[i] > 0 ? 1.0f / totals[i] : 0;
-    device bfloat *to = out + (ulong(row[i]) * heads + head) * D + share + sc.x;
+    for (short i = 0; i < 2; ++i) {
+      if (!mine[i])
+        continue;
+      const float inverse = totals[i] > 0 ? 1.0f / totals[i] : 0;
+      device bfloat *to = out + (ulong(row[i]) * heads + head) * D + share + sc.x;
 #pragma unroll
-    for (short d = 0; d < TD; ++d) {
-      vec<bfloat, 4> v;
+      for (short d = 0; d < TD; ++d) {
+        vec<bfloat, 4> v;
 #pragma unroll
-      for (short j = 0; j < 4; ++j)
-        v[j] = bfloat(of[d][i * 4 + j] * inverse);
-      *reinterpret_cast<device vec<bfloat, 4> *>(to + d * 16) = v;
+        for (short j = 0; j < 4; ++j)
+          v[j] = bfloat(of[d][i * 4 + j] * inverse);
+        *reinterpret_cast<device vec<bfloat, 4> *>(to + d * 16) = v;
+      }
+      // The log-sum-exp in base 2 of the row's scaled scores, as `q8_mpp` publishes it.
+      if constexpr (LSE)
+        if (sc.x == 0 && share == 0)
+          lse[ulong(row[i]) * heads + head] =
+              totals[i] > 0 ? maxima[i] + log2(totals[i]) : -INFINITY;
     }
-    // The log-sum-exp in base 2 of the row's scaled scores, as `q8_mpp` publishes it.
-    if constexpr (LSE)
-      if (sc.x == 0 && share == 0)
-        lse[ulong(row[i]) * heads + head] =
-            totals[i] > 0 ? maxima[i] + log2(totals[i]) : -INFINITY;
+    sub = end;
   }
 }
 

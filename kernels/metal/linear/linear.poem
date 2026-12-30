@@ -632,26 +632,6 @@ def _metal_moe_route(call, dev):
             ],
         )
 
-    if score_kind == "predict":
-        if dt != dtype.bf16 or not call.has("bias") or call.dtype("bias") != dtype.f32:
-            return None
-        return launch(
-            source = "moe/route.metal",
-            entry = "router_predict_sqrt_softplus",
-            grid = [1, rows, 1],
-            block = [lanes, 1, 1],
-            args = [
-                IN("logits"),
-                IN("bias", offset = False),
-                OUT("routes"),
-                OUT("weights"),
-                experts,
-                top_k,
-                0,
-                1.0,
-            ],
-        )
-
     return None
 
 kernel(

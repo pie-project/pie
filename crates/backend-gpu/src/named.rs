@@ -6,8 +6,8 @@
 //! built before the device holds a byte of the model.
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::backend::{Buffer, Context, Frame, GpuApi, Memory, OnDone, Pending};
 use crate::books::{Books, Owner};
@@ -58,6 +58,7 @@ impl<B> std::hash::Hash for Named<B> {
 pub struct Facts {
     name: String,
     max_buffer: u64,
+    max_groups: [u32; 3],
     cores: u32,
     capacity: u64,
     outside: u64,
@@ -69,15 +70,123 @@ pub struct Facts {
     /// the kernels a walk names follow both.
     pool_segments: u32,
     binds_overlap: bool,
+    /// What the device's own shelf takes beside what the load reserves here.
+    shelf: crate::serve::ShelfRoom,
+    /// The most bytes a buffer of an owner's is given, less than the device
+    /// states ([`Facts::withholding`]).
+    withheld: Option<(Owner, u64)>,
+    /// What it holds more of, outside a load, once the load's weights are laid
+    /// ([`Facts::losing`]), and as much again under each later load's, where
+    /// it does ([`Facts::and_again`]): those laid so far.
+    lost: u64,
+    again: bool,
+    laid: Mutex<(bool, u64)>,
 }
 
 impl Facts {
+    /// The facts of no device: one of room for anything, at the highest tier
+    /// every backend's kernels are instantiated at. What a load is named on
+    /// where none is open.
+    pub fn roomy() -> Facts {
+        Facts {
+            name: "no device".to_string(),
+            max_buffer: 1 << 42,
+            max_groups: [1 << 30; 3],
+            cores: 16,
+            capacity: 1 << 46,
+            outside: 0,
+            memory: engine::DeviceMemory::Own,
+            table_align: 256,
+            tier: crate::kernels_slang::Tier::Subgroup,
+            books: Arc::new(Books::apart()),
+            pool_segments: crate::kernels_slang::SEGMENTS as u32,
+            binds_overlap: true,
+            // (with no device to ask, what its shelf takes goes uncounted)
+            shelf: crate::serve::ShelfRoom::default(),
+            withheld: None,
+            lost: 0,
+            again: false,
+            laid: Mutex::default(),
+        }
+    }
+
+    /// These of a device that gives no buffer of `owner` past `bytes`, though
+    /// it states room for more: a load on it asks for what its search did not
+    /// count.
+    #[must_use]
+    pub fn withholding(self, owner: Owner, bytes: u64) -> Facts {
+        Facts {
+            withheld: Some((owner, bytes)),
+            ..self
+        }
+    }
+
+    /// These of a device that has `bytes` less left once a load's weights are
+    /// laid: what no naming of it sees.
+    #[must_use]
+    pub fn losing(self, bytes: u64) -> Facts {
+        Facts {
+            lost: bytes,
+            ..self
+        }
+    }
+
+    /// These of a device that loses what [`Facts::losing`] states under every
+    /// load's weights anew, and gives none of it back.
+    #[must_use]
+    pub fn and_again(self) -> Facts {
+        Facts {
+            again: true,
+            ..self
+        }
+    }
+
+    /// These of a device of `capacity` bytes.
+    #[must_use]
+    pub fn of_capacity(self, capacity: u64) -> Facts {
+        Facts { capacity, ..self }
+    }
+
+    /// These of a device whose memory is the host's: an integrated one's, or a
+    /// software renderer's.
+    #[must_use]
+    pub fn of_the_host(self) -> Facts {
+        Facts {
+            memory: engine::DeviceMemory::Hosts,
+            ..self
+        }
+    }
+
+    /// These of a device whose kernels bind a pool of `segments`.
+    #[must_use]
+    pub fn of_segments(self, segments: u32) -> Facts {
+        Facts {
+            pool_segments: segments,
+            ..self
+        }
+    }
+
+    /// These of a device that binds `bytes` at most.
+    #[must_use]
+    pub fn of_binding(self, bytes: u64) -> Facts {
+        Facts {
+            max_buffer: bytes,
+            ..self
+        }
+    }
+
+    /// The device holds `bytes` more than it did, none of them a load's.
+    pub fn hold(&mut self, bytes: u64) {
+        self.outside = self.outside.saturating_add(bytes);
+    }
+
     /// `device`'s facts, its books' device bytes carried as bytes outside
     /// these: what the device already holds is not this load's to place.
     pub fn of<B: Serve>(device: &B::Context) -> Facts {
         Facts {
             name: device.name().to_string(),
             max_buffer: device.max_buffer(),
+            max_groups: device.max_groups(),
             cores: device.cores(),
             capacity: device.capacity(),
             outside: device.outside().saturating_add(device.books().device()),
@@ -87,6 +196,11 @@ impl Facts {
             books: Arc::new(Books::apart()),
             pool_segments: device.pool_segments(),
             binds_overlap: device.binds_overlap(),
+            shelf: B::shelf_room(device),
+            withheld: device.withheld(),
+            lost: 0,
+            again: false,
+            laid: Mutex::default(),
         }
     }
 }
@@ -105,8 +219,16 @@ impl<B: Serve> Context<Named<B>> for Facts {
         true
     }
 
+    fn withheld(&self) -> Option<(Owner, u64)> {
+        self.withheld
+    }
+
     fn max_buffer(&self) -> u64 {
         self.max_buffer
+    }
+
+    fn max_groups(&self) -> [u32; 3] {
+        self.max_groups
     }
 
     fn pool_segments(&self) -> u32 {
@@ -130,7 +252,16 @@ impl<B: Serve> Context<Named<B>> for Facts {
     }
 
     fn outside(&self) -> u64 {
-        self.outside
+        let weights = crate::books::owners::WEIGHTS;
+        let stand = self.books.ledger().of(weights.class, weights.name) > 0;
+        let mut laid = self.laid.lock().expect("the loads laid");
+        laid.1 += u64::from(stand && !laid.0);
+        laid.0 = stand;
+        let times = match self.again {
+            true => laid.1,
+            false => u64::from(stand),
+        };
+        self.outside + self.lost * times
     }
 
     fn memory(&self) -> engine::DeviceMemory {
@@ -178,7 +309,23 @@ impl<B: Serve> Buffer<Named<B>> for NoBuffer {
                 have: device.max_buffer,
             });
         }
-        let charged = if kind == Memory::Device {
+        if let Some((of, most)) = device.withheld
+            && of == owner
+            && bytes > most
+        {
+            return Err(Fault::Ceiling {
+                what: "device memory",
+                need: bytes,
+                have: most,
+            });
+        }
+        // (what this API calls host memory is the device's on WebGPU, on a card
+        // of its own too: made with no map usage, it is laid there; and where
+        // the host's memory is the device's, every buffer is of its one heap)
+        let charged = if kind == Memory::Device
+            || (B::BOOKS_HOST && kind != Memory::Readback)
+            || (!B::BOOKS_HOST && device.memory.unified())
+        {
             let left = Context::<Named<B>>::left(device);
             if bytes > left {
                 return Err(Fault::Ceiling {
@@ -319,6 +466,8 @@ impl<B: Serve> GpuApi for Named<B> {
     /// are process memory, as on a backend that maps none.
     const MAPS_HOST: bool = false;
 
+    const BOOKS_HOST: bool = B::BOOKS_HOST;
+
     const COPY_GRAIN: u64 = B::COPY_GRAIN;
 
     const STORAGE: checkpoint::types::BackendKind = B::STORAGE;
@@ -430,7 +579,7 @@ impl<B: Serve> Serve for Named<B> {
 
     type Guests = std::convert::Infallible;
 
-    type Shelf = ();
+    type Shelf = Vec<NoBuffer>;
 
     type Flight = ();
 
@@ -453,6 +602,14 @@ impl<B: Serve> Serve for Named<B> {
     const READS_SPAN: bool = B::READS_SPAN;
 
     const NAMES: bool = true;
+
+    fn named_alone(bytes: u64) -> Option<NoBuffer> {
+        Some(NoBuffer(Arc::new(Slab {
+            id: SLABS.fetch_add(1, Ordering::Relaxed),
+            bytes,
+            charged: None,
+        })))
+    }
 
     const TARGET: crate::kernels_slang::Target = B::TARGET;
 
@@ -571,9 +728,7 @@ impl<B: Serve> Serve for Named<B> {
     const BINDS_AT_LOAD: bool = false;
 
     fn bind_frame(_device: &Facts) -> Result<NoFrame> {
-        Err(Fault::Unbound {
-            what: "a bind walk on the naming load, which keeps nothing a dispatch binds".into(),
-        })
+        Ok(NoFrame)
     }
 
     fn bound(_pipelines: &Asked<B>) -> u64 {
@@ -610,17 +765,36 @@ impl<B: Serve> Serve for Named<B> {
     }
 
     fn shelf(
-        _device: &Facts,
+        device: &Facts,
         _pipelines: &Self::Pipelines,
-        _readout: &[NoBuffer],
+        readout: &[NoBuffer],
         _weights_stream: bool,
         _fires: crate::serve::FireBound,
-        _guest: crate::serve::GuestRoom,
-    ) -> Result<()> {
-        Ok(())
+        guest: crate::serve::GuestRoom,
+    ) -> Result<Vec<NoBuffer>> {
+        // (a backend's shelf is buffers of its own, each within what one
+        // reservation binds: their sum is no buffer)
+        let mut left = device.shelf.bytes(readout.len(), &guest);
+        let owner = crate::books::owners::FRAME_SCRATCH;
+        let mut shelf = Vec::new();
+        while left > 0 {
+            let bytes = left.min(device.max_buffer);
+            shelf.push(Buffer::<Named<B>>::with(
+                device,
+                bytes,
+                Memory::Device,
+                owner,
+            )?);
+            left -= bytes;
+        }
+        Ok(shelf)
     }
 
-    fn forget(_shelf: &mut ()) {}
+    fn shelf_room(device: &Facts) -> crate::serve::ShelfRoom {
+        device.shelf
+    }
+
+    fn forget(_shelf: &mut Vec<NoBuffer>) {}
 
     fn grown(_shell: &mut Shell<Named<B>>, _arm: usize, _bytes: u64) -> Result<()> {
         Ok(())

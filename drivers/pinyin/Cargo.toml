@@ -1,0 +1,11 @@
+[package]
+name = "pinyin"
+version = "0.7.0"
+edition = "2024"
+description = "Chinese text in words, and its characters in pinyin."
+
+[lib]
+doctest = false
+
+[dependencies]
+flate2 = "1"

@@ -1,0 +1,23 @@
+# What an importer's `precisions(target, c)` holds a weight at, beside its target.
+
+# A text encoder's layers lie in codes where they weigh more than this in bf16.
+ENCODER_GIB = 2
+
+def at_least_8_bits(target):
+    """`target` where its elements are coded in 8 bits or more, else u8g64:
+    a weight that takes no narrower code than 8 bits (a modulation that
+    scales whole layers, a table a release holds above 4)."""
+    if target == None:
+        return None
+    return target if bits(target) >= 8 else dtype.u8g64
+
+def text_encoder(target):
+    """Of a text encoder (`"te.**": text_encoder(target)`): its layers'
+    products at 8 bits where they weigh over `ENCODER_GIB` in bf16, its
+    embedding, its norms and what stands once at the dtype they are computed
+    in; all of it at that where they weigh less, or `target` is a float. An
+    encoder that 8 bits change the pictures of is `compute(target)`, and so is a
+    list of projections past its layers, which would be taken for some."""
+    if target == None:
+        return None
+    return (at_least_8_bits(target), ENCODER_GIB)

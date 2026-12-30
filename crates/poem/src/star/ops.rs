@@ -3,26 +3,40 @@
 //!
 //! Every op and `Input` method a package can spell the arguments and
 //! result of. Not bound:
+//! `attn::plan`
+//! `attn::mla_plan`
+//! `attn::capture_scores`
+//! `attn::score_capture`
+//! `attn::score_pages`
 //! `collective::send`
 //! `collective::recv`
 //! `conv::grid`
 //! `elemwise::mul_scalar`
 //! `elemwise::adapter_scale`
+//! `elemwise::weight_val`
 //! `elemwise::unary`
+//! `elemwise::unary_silu`
+//! `elemwise::unary_gelu`
+//! `elemwise::unary_sqrt`
 //! `elemwise::fill_any`
 //! `elemwise::reduce`
 //! `elemwise::reduce_sum`
 //! `elemwise::reduce_max`
 //! `elemwise::reduce_min`
+//! `elemwise::reduce_min_row`
+//! `elemwise::reduce_sum_stride`
 //! `elemwise::add_bias`
 //! `elemwise::hadamard`
 //! `elemwise::hadamard_plain`
 //! `elemwise::hadamard_signed`
+//! `elemwise::hadamard_signed_after`
 //! `gather::split_cols`
 //! `gather::split_rows`
 //! `gather::gather_rows`
 //! `linear::adapter_matmul`
+//! `linear::by_expert`
 //! `linear::try_einsum`
+//! `ssm::causal_conv1d_epilogue`
 
 use crate::ops;
 use crate::star::bind::spelled::*;
@@ -46,28 +60,31 @@ pub(crate) const NOT_GENERATED: &[&str] = &[
     "on",
     "partition",
     "input_passed",
-    "tokens_passed",
+    "tokens_stated",
+    "whole_mask",
+    "readout_rows",
+    "image_grids",
+    "patch_segments",
+    "patch_routes",
+    "run_segments",
+    "kv_indptr",
+    "kv_indices",
+    "last_page_len",
+    "kv_len",
+    "row_valid",
+    "request_of_token",
+    "group_of_lane",
+    "group_indptr",
+    "group_indptr_at",
+    "lane_indptr",
+    "row_permutation",
+    "write_page",
+    "write_offset",
+    "kv",
+    "state",
 ];
 
 pub(crate) static OPS: &[Op] = &[
-    Op {
-        module: "attn",
-        name: "plan",
-        params: &["inputs", "q_heads", "kv_heads", "head_dim", "window"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            let q_heads: u32 = a.next()?;
-            let kv_heads: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let window: Option<u32> = a.next()?;
-            result(
-                heap,
-                dsl("attn.plan", || {
-                    ops::attn::plan(&inputs, q_heads, kv_heads, head_dim, window)
-                })?,
-            )
-        },
-    },
     Op {
         module: "attn",
         name: "replay_floor",
@@ -97,76 +114,6 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl_try("attn.sink_rows", || {
                     ops::attn::sink_rows(&o, &lse, &sink, head_dim)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "kv_ends",
-        params: &["request_of_token", "pages"],
-        call: |a, heap| {
-            let request_of_token: Value = a.next()?;
-            let pages: ValueId = a.next()?;
-            result(
-                heap,
-                dsl("attn.kv_ends", || {
-                    ops::attn::kv_ends(&request_of_token, pages)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "window_sink",
-        params: &[
-            "q",
-            "positions",
-            "request_of_token",
-            "pages",
-            "sink",
-            "window",
-            "head_dim",
-            "sm_scale",
-        ],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let positions: Value = a.next()?;
-            let request_of_token: Value = a.next()?;
-            let pages: ValueId = a.next()?;
-            let sink: Weight = a.next()?;
-            let window: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.window_sink", || {
-                    ops::attn::window_sink(
-                        &q,
-                        &positions,
-                        &request_of_token,
-                        pages,
-                        &sink,
-                        window,
-                        head_dim,
-                        sm_scale,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "mla_plan",
-        params: &["inputs", "heads", "kv_lora_rank"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            let heads: u32 = a.next()?;
-            let kv_lora_rank: u32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.mla_plan", || {
-                    ops::attn::mla_plan(&inputs, heads, kv_lora_rank)
                 })?,
             )
         },
@@ -250,24 +197,6 @@ pub(crate) static OPS: &[Op] = &[
                         nope_dim,
                         v_head_dim,
                     )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "mla_kv_append",
-        params: &["kv_c", "k_pe", "pages", "write_page", "write_offset"],
-        call: |a, heap| {
-            let kv_c: Value = a.next()?;
-            let k_pe: Value = a.next()?;
-            let pages: ValueId = a.next()?;
-            let write_page: Value = a.next()?;
-            let write_offset: Value = a.next()?;
-            result(
-                heap,
-                dsl("attn.mla_kv_append", || {
-                    ops::attn::mla_kv_append(&kv_c, &k_pe, pages, &write_page, &write_offset)
                 })?,
             )
         },
@@ -384,39 +313,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
-        name: "index_kv_append",
-        params: &["k", "keys", "write_page", "write_offset"],
-        call: |a, heap| {
-            let k: Value = a.next()?;
-            let keys: ValueId = a.next()?;
-            let write_page: Value = a.next()?;
-            let write_offset: Value = a.next()?;
-            result(
-                heap,
-                dsl("attn.index_kv_append", || {
-                    ops::attn::index_kv_append(&k, keys, &write_page, &write_offset)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "pool_boundary",
-        params: &["positions", "row_valid", "ratio"],
-        call: |a, heap| {
-            let positions: Value = a.next()?;
-            let row_valid: Value = a.next()?;
-            let ratio: u32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.pool_boundary", || {
-                    ops::attn::pool_boundary(&positions, &row_valid, ratio)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
         name: "pool_gather",
         params: &[
             "boundary_pos",
@@ -446,120 +342,6 @@ pub(crate) static OPS: &[Op] = &[
                         head_dim,
                         ratio,
                         dtype,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "pool_state_write",
-        params: &[
-            "kv",
-            "score",
-            "pages",
-            "write_page",
-            "write_offset",
-            "head_dim",
-            "ratio",
-        ],
-        call: |a, heap| {
-            let kv: Value = a.next()?;
-            let score: Value = a.next()?;
-            let pages: ValueId = a.next()?;
-            let write_page: Value = a.next()?;
-            let write_offset: Value = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let ratio: u32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.pool_state_write", || {
-                    ops::attn::pool_state_write(
-                        &kv,
-                        &score,
-                        pages,
-                        &write_page,
-                        &write_offset,
-                        head_dim,
-                        ratio,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "pool_kv_append",
-        params: &[
-            "entries",
-            "boundary_pos",
-            "boundary_req",
-            "pool",
-            "write_page",
-            "write_offset",
-        ],
-        call: |a, heap| {
-            let entries: Value = a.next()?;
-            let boundary_pos: Value = a.next()?;
-            let boundary_req: Value = a.next()?;
-            let pool: ValueId = a.next()?;
-            let write_page: Value = a.next()?;
-            let write_offset: Value = a.next()?;
-            result(
-                heap,
-                dsl("attn.pool_kv_append", || {
-                    ops::attn::pool_kv_append(
-                        &entries,
-                        &boundary_pos,
-                        &boundary_req,
-                        pool,
-                        &write_page,
-                        &write_offset,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "pool_lse",
-        params: &[
-            "q",
-            "positions",
-            "request_of_token",
-            "entries",
-            "ratio",
-            "heads",
-            "head_dim",
-            "sm_scale",
-            "selection",
-            "top_k",
-        ],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let positions: Value = a.next()?;
-            let request_of_token: Value = a.next()?;
-            let entries: ValueId = a.next()?;
-            let ratio: u32 = a.next()?;
-            let heads: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            let selection: Option<Value> = a.next()?;
-            let top_k: Option<u32> = a.next()?;
-            result(
-                heap,
-                dsl_try("attn.pool_lse", || {
-                    ops::attn::pool_lse(
-                        &q,
-                        &positions,
-                        &request_of_token,
-                        entries,
-                        ratio,
-                        heads,
-                        head_dim,
-                        sm_scale,
-                        selection.as_ref(),
-                        top_k,
                     )
                 })?,
             )
@@ -607,25 +389,6 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl_try("attn.relative_bias", || {
                     ops::attn::relative_bias(&table, max_len, gate.as_ref())
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "dense",
-        params: &["q", "k", "v", "segments", "head_dim", "sm_scale"],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let k: Value = a.next()?;
-            let v: Value = a.next()?;
-            let segments: Value = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.dense", || {
-                    ops::attn::dense(&q, &k, &v, &segments, head_dim, sm_scale)
                 })?,
             )
         },
@@ -687,6 +450,26 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
+        name: "voxel_window",
+        params: &["q", "k", "v", "grid", "window", "head_dim", "sm_scale"],
+        call: |a, heap| {
+            let q: Value = a.next()?;
+            let k: Value = a.next()?;
+            let v: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let window: [u32; 3] = a.next()?;
+            let head_dim: u32 = a.next()?;
+            let sm_scale: f32 = a.next()?;
+            result(
+                heap,
+                dsl_try("attn.voxel_window", || {
+                    ops::attn::voxel_window(&q, &k, &v, &grid, window, head_dim, sm_scale)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "attn",
         name: "rel_pos",
         params: &[
             "q",
@@ -730,77 +513,6 @@ pub(crate) static OPS: &[Op] = &[
                         base,
                     )
                 })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "capture_scores",
-        params: &[
-            "q", "inputs", "kv", "q_heads", "kv_heads", "head_dim", "sm_scale", "observe",
-        ],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let inputs: Input = a.next()?;
-            let kv: StateName = a.next()?;
-            let q_heads: u32 = a.next()?;
-            let kv_heads: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            let observe: u32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.capture_scores", || {
-                    ops::attn::capture_scores(
-                        &q, &inputs, &kv.0, q_heads, kv_heads, head_dim, sm_scale, observe,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "score_capture",
-        params: &[
-            "q", "inputs", "kv", "q_heads", "kv_heads", "head_dim", "sm_scale", "observe", "into",
-        ],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let inputs: Input = a.next()?;
-            let kv: StateName = a.next()?;
-            let q_heads: u32 = a.next()?;
-            let kv_heads: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            let observe: u32 = a.next()?;
-            let into: Option<Value> = a.next()?;
-            result(
-                heap,
-                dsl("attn.score_capture", || {
-                    ops::attn::score_capture(
-                        &q,
-                        &inputs,
-                        &kv.0,
-                        q_heads,
-                        kv_heads,
-                        head_dim,
-                        sm_scale,
-                        observe,
-                        into.as_ref(),
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "score_pages",
-        params: &["keys"],
-        call: |a, heap| {
-            let keys: Value = a.next()?;
-            result(
-                heap,
-                dsl("attn.score_pages", || ops::attn::score_pages(&keys))?,
             )
         },
     },
@@ -1326,21 +1038,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "elemwise",
-        name: "weight_val",
-        params: &["like", "w"],
-        call: |a, heap| {
-            let like: Value = a.next()?;
-            let w: Weight = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.weight_val", || {
-                    ops::elemwise::weight_val(&like, &w)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
         name: "exp",
         params: &["x"],
         call: |a, heap| {
@@ -1461,45 +1158,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "elemwise",
-        name: "unary_silu",
-        params: &["x"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.unary_silu", || ops::elemwise::unary_silu(&x))?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "unary_gelu",
-        params: &["x", "tanh"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let tanh: bool = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.unary_gelu", || {
-                    ops::elemwise::unary_gelu(&x, tanh)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "unary_sqrt",
-        params: &["x"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.unary_sqrt", || ops::elemwise::unary_sqrt(&x))?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
         name: "select",
         params: &["cond", "when_true", "when_false"],
         call: |a, heap| {
@@ -1586,20 +1244,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "elemwise",
-        name: "reduce_min_row",
-        params: &["x"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.reduce_min_row", || {
-                    ops::elemwise::reduce_min_row(&x)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
         name: "reduce_sum_head",
         params: &["x", "head_dim"],
         call: |a, heap| {
@@ -1630,21 +1274,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "elemwise",
-        name: "reduce_sum_stride",
-        params: &["x", "stride"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let stride: u32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.reduce_sum_stride", || {
-                    ops::elemwise::reduce_sum_stride(&x, stride)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
         name: "iota",
         params: &["like", "width"],
         call: |a, heap| {
@@ -1664,22 +1293,6 @@ pub(crate) static OPS: &[Op] = &[
             let x: Value = a.next()?;
             let at: Value = a.next()?;
             result(heap, dsl("elemwise.peer", || ops::elemwise::peer(&x, &at))?)
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "bit_unpack",
-        params: &["x", "bits", "signed"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let bits: u32 = a.next()?;
-            let signed: bool = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.bit_unpack", || {
-                    ops::elemwise::bit_unpack(&x, bits, signed)
-                })?,
-            )
         },
     },
     Op {
@@ -1708,22 +1321,6 @@ pub(crate) static OPS: &[Op] = &[
                     ops::elemwise::rope_axes(
                         &x, &positions, dims, thetas, form, rotary_dim, head_dim,
                     )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "hadamard_signed_after",
-        params: &["x", "block", "signs"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let block: u32 = a.next()?;
-            let signs: Weight = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.hadamard_signed_after", || {
-                    ops::elemwise::hadamard_signed_after(&x, block, &signs)
                 })?,
             )
         },
@@ -1974,24 +1571,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "gather",
-        name: "grid_taps",
-        params: &["positions", "grids", "segments", "kind", "side"],
-        call: |a, heap| {
-            let positions: Value = a.next()?;
-            let grids: Value = a.next()?;
-            let segments: Value = a.next()?;
-            let kind: TapKind = a.next()?;
-            let side: u32 = a.next()?;
-            result(
-                heap,
-                dsl("gather.grid_taps", || {
-                    ops::gather::grid_taps(&positions, &grids, &segments, kind, side)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "gather",
         name: "ngram_ids",
         params: &[
             "ids",
@@ -2030,21 +1609,6 @@ pub(crate) static OPS: &[Op] = &[
         },
     },
     Op {
-        module: "gather",
-        name: "codebook_lut",
-        params: &["indices", "table"],
-        call: |a, heap| {
-            let indices: Value = a.next()?;
-            let table: Weight = a.next()?;
-            result(
-                heap,
-                dsl("gather.codebook_lut", || {
-                    ops::gather::codebook_lut(&indices, &table)
-                })?,
-            )
-        },
-    },
-    Op {
         module: "linear",
         name: "matmul_f32",
         params: &["act", "w"],
@@ -2059,23 +1623,9 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "linear",
-        name: "lm_head",
-        params: &["act", "w"],
-        call: |a, heap| {
-            let act: Value = a.next()?;
-            let w: Weight = a.next()?;
-            result(
-                heap,
-                dsl("linear.lm_head", || ops::linear::lm_head(&act, &w))?,
-            )
-        },
-    },
-    Op {
-        module: "linear",
         name: "moe_route",
         params: &[
-            "logits", "experts", "top_k", "routing", "bias", "scale", "hint", "ids", "table",
-            "groups",
+            "logits", "experts", "top_k", "routing", "bias", "scale", "ids", "table", "groups",
         ],
         call: |a, heap| {
             let logits: Value = a.next()?;
@@ -2084,7 +1634,6 @@ pub(crate) static OPS: &[Op] = &[
             let routing: RouteScore = a.next()?;
             let bias: Option<Weight> = a.next()?;
             let scale: Option<Weight> = a.next()?;
-            let hint: Option<Value> = a.next()?;
             let ids: Option<Value> = a.next()?;
             let table: Option<Weight> = a.next()?;
             let groups: Option<(u32, u32)> = a.next()?;
@@ -2098,7 +1647,6 @@ pub(crate) static OPS: &[Op] = &[
                         routing,
                         bias.as_ref(),
                         scale.as_ref(),
-                        hint.as_ref(),
                         ids.as_ref(),
                         table.as_ref(),
                         groups,
@@ -2153,24 +1701,6 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("linear.matmul_grouped", || {
                     ops::linear::matmul_grouped(&x, &w, &routes, groups)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "linear",
-        name: "indexed_matmul",
-        params: &["x", "bank", "routes", "top_k", "bias"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let bank: Weight = a.next()?;
-            let routes: Value = a.next()?;
-            let top_k: u32 = a.next()?;
-            let bias: Option<Weight> = a.next()?;
-            result(
-                heap,
-                dsl("linear.indexed_matmul", || {
-                    ops::linear::indexed_matmul(&x, &bank, &routes, top_k, bias.as_ref())
                 })?,
             )
         },
@@ -2326,11 +1856,10 @@ pub(crate) static OPS: &[Op] = &[
         module: "ssm",
         name: "gated_delta",
         params: &[
-            "qkv", "z", "gates", "state", "k_heads", "v_heads", "k_dim", "v_dim",
+            "qkv", "gates", "state", "k_heads", "v_heads", "k_dim", "v_dim",
         ],
         call: |a, heap| {
             let qkv: Value = a.next()?;
-            let z: Value = a.next()?;
             let gates: Value = a.next()?;
             let state: ValueId = a.next()?;
             let k_heads: u32 = a.next()?;
@@ -2340,7 +1869,7 @@ pub(crate) static OPS: &[Op] = &[
             result(
                 heap,
                 dsl("ssm.gated_delta", || {
-                    ops::ssm::gated_delta(&qkv, &z, &gates, state, k_heads, v_heads, k_dim, v_dim)
+                    ops::ssm::gated_delta(&qkv, &gates, state, k_heads, v_heads, k_dim, v_dim)
                 })?,
             )
         },
@@ -2350,7 +1879,6 @@ pub(crate) static OPS: &[Op] = &[
         name: "gated_delta_product",
         params: &[
             "qkv",
-            "z",
             "gates",
             "state",
             "k_heads",
@@ -2361,7 +1889,6 @@ pub(crate) static OPS: &[Op] = &[
         ],
         call: |a, heap| {
             let qkv: Value = a.next()?;
-            let z: Value = a.next()?;
             let gates: Value = a.next()?;
             let state: ValueId = a.next()?;
             let k_heads: u32 = a.next()?;
@@ -2374,7 +1901,6 @@ pub(crate) static OPS: &[Op] = &[
                 dsl("ssm.gated_delta_product", || {
                     ops::ssm::gated_delta_product(
                         &qkv,
-                        &z,
                         &gates,
                         state,
                         k_heads,
@@ -2470,15 +1996,6 @@ pub(crate) static OPS: &[Op] = &[
 pub(crate) static INPUTS: &[Op] = &[
     Op {
         module: "inputs",
-        name: "whole_mask",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.whole_mask", || inputs.whole_mask())?)
-        },
-    },
-    Op {
-        module: "inputs",
         name: "positions",
         params: &["inputs"],
         call: |a, heap| {
@@ -2509,15 +2026,6 @@ pub(crate) static INPUTS: &[Op] = &[
     },
     Op {
         module: "inputs",
-        name: "readout_rows",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.readout_rows", || inputs.readout_rows())?)
-        },
-    },
-    Op {
-        module: "inputs",
         name: "pixels",
         params: &["inputs", "width", "rows"],
         call: |a, heap| {
@@ -2525,36 +2033,6 @@ pub(crate) static INPUTS: &[Op] = &[
             let width: u64 = a.next()?;
             let rows: Option<poem_ir::RowCount> = a.next()?;
             result(heap, dsl("inputs.pixels", || inputs.pixels(width, rows))?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "image_grids",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.image_grids", || inputs.image_grids())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "patch_segments",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(
-                heap,
-                dsl("inputs.patch_segments", || inputs.patch_segments())?,
-            )
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "patch_routes",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.patch_routes", || inputs.patch_routes())?)
         },
     },
     Op {
@@ -2598,130 +2076,6 @@ pub(crate) static INPUTS: &[Op] = &[
     },
     Op {
         module: "inputs",
-        name: "run_segments",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.run_segments", || inputs.run_segments())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "kv_indptr",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.kv_indptr", || inputs.kv_indptr())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "kv_indices",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.kv_indices", || inputs.kv_indices())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "last_page_len",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(
-                heap,
-                dsl("inputs.last_page_len", || inputs.last_page_len())?,
-            )
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "kv_len",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.kv_len", || inputs.kv_len())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "row_valid",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.row_valid", || inputs.row_valid())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "request_of_token",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(
-                heap,
-                dsl("inputs.request_of_token", || inputs.request_of_token())?,
-            )
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "group_of_lane",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(
-                heap,
-                dsl("inputs.group_of_lane", || inputs.group_of_lane())?,
-            )
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "group_indptr",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.group_indptr", || inputs.group_indptr())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "group_indptr_at",
-        params: &["inputs", "grid"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            let grid: Value = a.next()?;
-            result(
-                heap,
-                dsl("inputs.group_indptr_at", || inputs.group_indptr_at(&grid))?,
-            )
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "lane_indptr",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.lane_indptr", || inputs.lane_indptr())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "row_permutation",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(
-                heap,
-                dsl("inputs.row_permutation", || inputs.row_permutation())?,
-            )
-        },
-    },
-    Op {
-        module: "inputs",
         name: "grid",
         params: &["inputs"],
         call: |a, heap| {
@@ -2737,52 +2091,6 @@ pub(crate) static INPUTS: &[Op] = &[
             let inputs: Input = a.next()?;
             let p: [u32; 3] = a.next()?;
             result(heap, dsl("inputs.token_grid", || inputs.token_grid(p))?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "write_page",
-        params: &["inputs", "row"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            let row: StateName = a.next()?;
-            result(
-                heap,
-                dsl("inputs.write_page", || inputs.write_page(&row.0))?,
-            )
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "write_offset",
-        params: &["inputs", "row"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            let row: StateName = a.next()?;
-            result(
-                heap,
-                dsl("inputs.write_offset", || inputs.write_offset(&row.0))?,
-            )
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "kv",
-        params: &["inputs", "name"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            let name: StateName = a.next()?;
-            result(heap, dsl("inputs.kv", || inputs.kv(&name.0))?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "state",
-        params: &["inputs", "name"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            let name: StateName = a.next()?;
-            result(heap, dsl("inputs.state", || inputs.state(&name.0))?)
         },
     },
 ];

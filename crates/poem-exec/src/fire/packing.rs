@@ -424,9 +424,115 @@ pub fn group_mask(
     Ok(Some(GroupMask { bits, indptr }))
 }
 
+/// The lane a fire's group `masks` take the most room for: of the groups with
+/// a lane that states a mask (`states`), the one whose masks are the most
+/// bytes, and of its lanes that state one, the one of the most rows. None
+/// states one: `None`.
+pub fn widest_masked<'m>(
+    lanes: &[LaneRow],
+    group_of_lane: &[i32],
+    masks: impl IntoIterator<Item = &'m GroupMask>,
+    states: impl Fn(&LaneRow) -> bool,
+) -> Option<u32> {
+    let bytes = group_bytes(group_of_lane, masks);
+    (lanes.iter().zip(group_of_lane))
+        .filter(|(row, _)| states(row))
+        .max_by_key(|&(row, &group)| {
+            let held = usize::try_from(group).ok().and_then(|at| bytes.get(at));
+            (held.copied().unwrap_or(0), row.rows)
+        })
+        .map(|(row, _)| row.source)
+}
+
+/// The bytes the group of `lane` takes of a fire's group `masks`: what it
+/// asks alone.
+pub fn masked_bytes<'m>(
+    lanes: &[LaneRow],
+    group_of_lane: &[i32],
+    masks: impl IntoIterator<Item = &'m GroupMask>,
+    lane: u32,
+) -> u64 {
+    let bytes = group_bytes(group_of_lane, masks);
+    (lanes.iter().zip(group_of_lane))
+        .find(|(row, _)| row.source == lane)
+        .and_then(|(_, &group)| bytes.get(usize::try_from(group).ok()?))
+        .map_or(0, |&held| held.unsigned_abs())
+}
+
+/// The bytes each group takes of `masks`.
+fn group_bytes<'m>(
+    group_of_lane: &[i32],
+    masks: impl IntoIterator<Item = &'m GroupMask>,
+) -> Vec<i64> {
+    let mut bytes = vec![0i64; groups_of(group_of_lane) as usize];
+    // (an attention no lane masks has no bytes, and offsets of -1)
+    for mask in masks.into_iter().filter(|mask| !mask.bits.is_empty()) {
+        for (held, at) in bytes.iter_mut().zip(mask.indptr.windows(2)) {
+            *held += i64::from(at[1]) - i64::from(at[0]);
+        }
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lane named is of the group whose mask takes the most bytes, which
+    /// a neighbour that states none may make: 60 rows beside its 160 take
+    /// more than 100 alone.
+    #[test]
+    fn the_widest_masked_lane_is_of_the_group_with_the_most_bytes() {
+        let widest = |lanes: &[(u32, u32, bool)]| {
+            let mut at = 0;
+            let rows: Vec<LaneRow> = (0u32..)
+                .zip(lanes)
+                .map(|(source, &(rows, ..))| {
+                    at += rows;
+                    LaneRow {
+                        source,
+                        rows,
+                        row_offset: at - rows,
+                        ..LaneRow::default()
+                    }
+                })
+                .collect();
+            let facts: Vec<LaneFacts> = (lanes.iter())
+                .map(|&(_, group, _)| LaneFacts { group: Some(group) })
+                .collect();
+            let groups = group_of_lane(&rows, &facts);
+            let key = PackingKey::of(Selection::ALL);
+            let packed = pack(key, &rows, &groups, at, &|_| Vec::new()).unwrap();
+            let stated: Vec<LaneMask> = (lanes.iter())
+                .map(|&(rows, ..)| LaneMask {
+                    rows: vec![vec![0..u64::MAX]; rows as usize],
+                })
+                .collect();
+            let masks: Vec<Option<&LaneMask>> = (stated.iter().zip(lanes))
+                .map(|(mask, &(.., states))| states.then_some(mask))
+                .collect();
+            let guests: Vec<GuestRows> = (lanes.iter())
+                .map(|&(rows, ..)| GuestRows {
+                    count: u64::from(rows),
+                    of_token: None,
+                })
+                .collect();
+            let mask = group_mask(&rows, &groups, &packed, &packed, &masks, &guests).unwrap();
+            let none = GroupMask {
+                bits: Vec::new(),
+                indptr: vec![-1, -1, 0],
+            };
+            let states = |row: &LaneRow| lanes[row.source as usize].2;
+            widest_masked(&rows, &groups, mask.iter().chain([&none]), states)
+        };
+        assert_eq!(
+            widest(&[(100, 0, true), (60, 1, true), (160, 1, false)]),
+            Some(1)
+        );
+        assert_eq!(widest(&[(16, 0, true), (100, 1, true)]), Some(1));
+        assert_eq!(widest(&[(200, 0, false), (16, 1, true)]), Some(1));
+        assert_eq!(widest(&[(200, 0, false), (16, 1, false)]), None);
+    }
 
     /// A fire's group masks past an `int` byte offset are refused by name,
     /// not clamped to the last offset.

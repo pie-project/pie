@@ -250,12 +250,20 @@ pub struct KvWorkingSet {
     pub engine: EngineId,
     pub id: WorkingSetId,
     pub page_size: u32,
+    /// The adapter its passes compute with ([`artifact::adapters::served`]).
+    pub adapter: Option<u32>,
     lifecycle: Arc<KvLifecycle>,
 }
 
 impl KvWorkingSet {
     pub fn new(model: usize, engine: EngineId, id: WorkingSetId, page_size: u32) -> Self {
         Self::new_with_scope(model, engine, id, page_size, None)
+    }
+
+    /// This set, its passes computed with `adapter`.
+    #[must_use]
+    pub fn adapted(self, adapter: Option<u32>) -> Self {
+        KvWorkingSet { adapter, ..self }
     }
 
     fn new_with_scope(
@@ -270,6 +278,7 @@ impl KvWorkingSet {
             engine,
             id,
             page_size,
+            adapter: None,
             lifecycle: Arc::new(KvLifecycle {
                 released: AtomicBool::new(false),
                 release_requested: AtomicBool::new(false),
@@ -287,7 +296,10 @@ impl KvWorkingSet {
 
     pub fn forked(&self, id: WorkingSetId) -> Self {
         let scope = self.lifecycle.pipeline_scope.lock().unwrap().clone();
-        Self::new_with_scope(self.model, self.engine, id, self.page_size, scope)
+        KvWorkingSet {
+            adapter: self.adapter,
+            ..Self::new_with_scope(self.model, self.engine, id, self.page_size, scope)
+        }
     }
 
     pub fn claim_pipeline_scope(

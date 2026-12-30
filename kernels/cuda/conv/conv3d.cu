@@ -133,11 +133,12 @@ constexpr int kDirectTN = 64;
 constexpr int kDirectBK = 32;
 constexpr int kDirectThreads = 256;
 
-// `T`'s 2-byte element at `p` (bf16 or f16), widened.
+// `T`'s element at `p`, widened.
 template <class T>
 __device__ __forceinline__ float ld_f32(const T* p) {
     return Elem<T>::to_f32(T{__ldg(reinterpret_cast<const unsigned short*>(p))});
 }
+__device__ __forceinline__ float ld_f32(const float* p) { return __ldg(p); }
 
 template <class T, bool VEC>
 __device__ __forceinline__ void gather8(const T* __restrict__ row, int c, int c_in, float (&out)[8]) {
@@ -542,9 +543,10 @@ __global__ void conv3d_depthwise(
     conv3d_depthwise_impl<T>(x, grid, w, bias, cache, o, o_grid, g);
 }
 
+template <class T>
 __global__ void conv_weight_taps_major(
-    const bf16* __restrict__ src,
-    bf16* __restrict__ dst,
+    const T* __restrict__ src,
+    T* __restrict__ dst,
     int c_out,
     int c_in,
     int taps)
@@ -560,32 +562,34 @@ __global__ void conv_weight_taps_major(
     dst[e] = src[n * pitch + static_cast<long long>(c) * taps + tap];
 }
 
-}
-
 // The pack's entries (`conv.poem`): a convolution's geometry as flat
-// arguments, its planes bf16 or (the `_f16` entries) f16.
-extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_conv3d_direct(
-    const ::pie::bf16* __restrict__ x, const int* __restrict__ grid, const ::pie::bf16* __restrict__ w,
-    const float* __restrict__ bias, const ::pie::bf16* __restrict__ cache, ::pie::bf16* __restrict__ o,
+// arguments, its planes `T`.
+template <class T>
+__global__ __launch_bounds__(kDirectThreads) void direct(
+    const T* __restrict__ x, const int* __restrict__ grid, const T* __restrict__ w,
+    const float* __restrict__ bias, const T* __restrict__ cache, T* __restrict__ o,
     const int* __restrict__ o_grid, int c_in, int c_out, int kt, int kh, int kw, int st, int sh,
     int sw, int pt, int ph, int pw, int causal, int replicate, int reflect, int lanes, int rows_out,
     int x_base, int o_base, int dt, int dh, int dw)
 {
-    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
-                                  lanes, rows_out, x_base, o_base, dt, dh, dw};
-    ::pie::conv::conv3d_direct_impl<::pie::bf16, false>(x, grid, w, bias, cache, o, o_grid, g);
+    const ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
+                     lanes, rows_out, x_base, o_base, dt, dh, dw};
+    conv3d_direct_impl<T, false>(x, grid, w, bias, cache, o, o_grid, g);
 }
 
-extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_conv3d_direct_f16(
-    const ::pie::f16* __restrict__ x, const int* __restrict__ grid, const ::pie::f16* __restrict__ w,
-    const float* __restrict__ bias, const ::pie::f16* __restrict__ cache, ::pie::f16* __restrict__ o,
+template <class T>
+__global__ __launch_bounds__(kDirectThreads) void depthwise(
+    const T* __restrict__ x, const int* __restrict__ grid, const T* __restrict__ w,
+    const float* __restrict__ bias, const T* __restrict__ cache, T* __restrict__ o,
     const int* __restrict__ o_grid, int c_in, int c_out, int kt, int kh, int kw, int st, int sh,
     int sw, int pt, int ph, int pw, int causal, int replicate, int reflect, int lanes, int rows_out,
     int x_base, int o_base, int dt, int dh, int dw)
 {
-    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
-                                  lanes, rows_out, x_base, o_base, dt, dh, dw};
-    ::pie::conv::conv3d_direct_impl<::pie::f16, false>(x, grid, w, bias, cache, o, o_grid, g);
+    const ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
+                     lanes, rows_out, x_base, o_base, dt, dh, dw};
+    conv3d_depthwise_impl<T>(x, grid, w, bias, cache, o, o_grid, g);
+}
+
 }
 
 extern "C" __global__ __launch_bounds__(::pie::conv::kMmaThreads) void pie_conv3d_mma(
@@ -599,28 +603,4 @@ extern "C" __global__ __launch_bounds__(::pie::conv::kMmaThreads) void pie_conv3
     const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
                                   lanes, rows_out, x_base, o_base, dt, dh, dw};
     ::pie::conv::conv3d_mma_impl<3>(x, grid, w, bias, cache, o, o_grid, g, conv_smem);
-}
-
-extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_conv3d_depthwise(
-    const ::pie::bf16* __restrict__ x, const int* __restrict__ grid, const ::pie::bf16* __restrict__ w,
-    const float* __restrict__ bias, const ::pie::bf16* __restrict__ cache, ::pie::bf16* __restrict__ o,
-    const int* __restrict__ o_grid, int c_in, int c_out, int kt, int kh, int kw, int st, int sh,
-    int sw, int pt, int ph, int pw, int causal, int replicate, int reflect, int lanes, int rows_out,
-    int x_base, int o_base, int dt, int dh, int dw)
-{
-    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
-                                  lanes, rows_out, x_base, o_base, dt, dh, dw};
-    ::pie::conv::conv3d_depthwise_impl<::pie::bf16>(x, grid, w, bias, cache, o, o_grid, g);
-}
-
-extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_conv3d_depthwise_f16(
-    const ::pie::f16* __restrict__ x, const int* __restrict__ grid, const ::pie::f16* __restrict__ w,
-    const float* __restrict__ bias, const ::pie::f16* __restrict__ cache, ::pie::f16* __restrict__ o,
-    const int* __restrict__ o_grid, int c_in, int c_out, int kt, int kh, int kw, int st, int sh,
-    int sw, int pt, int ph, int pw, int causal, int replicate, int reflect, int lanes, int rows_out,
-    int x_base, int o_base, int dt, int dh, int dw)
-{
-    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
-                                  lanes, rows_out, x_base, o_base, dt, dh, dw};
-    ::pie::conv::conv3d_depthwise_impl<::pie::f16>(x, grid, w, bias, cache, o, o_grid, g);
 }

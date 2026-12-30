@@ -55,8 +55,8 @@ fn a_blend_of_scattered_candidates_answers_the_reference() {
         }
         let run = gpu.up_f32(&vec![0.0; ROWS * (HIDDEN + 2)]);
         let y = gpu.zeros(ROWS * HIDDEN);
-        let cands: Vec<Tensor> = (held.iter())
-            .map(|&(b, _)| t(b, ROWS, HIDDEN, Dtype::Bf16))
+        let cands: Vec<_> = (held.iter())
+            .map(|&(b, _)| t(b, ROWS, HIDDEN, Dtype::Bf16).into())
             .collect();
         gpu.run(|c| {
             blend::scattered(
@@ -66,7 +66,7 @@ fn a_blend_of_scattered_candidates_answers_the_reference() {
                 eps,
                 t(proj, 1, HIDDEN, Dtype::Bf16),
                 t(run, ROWS, HIDDEN + 2, Dtype::F32),
-                t(y, ROWS, HIDDEN, Dtype::Bf16),
+                t(y, ROWS, HIDDEN, Dtype::Bf16).into(),
             )
         });
         close(

@@ -28,7 +28,7 @@ const CASES: [(&str, &str, usize, From); 7] = [
 fn program(dt: &str, dims: &str, perm: &str, width: usize) -> String {
     format!(
         r#"def forward(s, inputs):
-    x = inputs.input("x", dtype.{dt}, "row", {width})
+    x = inputs.input("x", "row", {width}, dtype.{dt})
     t = ops.gather.transpose(ops.gather.reshape(x, {dims}), {perm})
     output("y", ops.gather.reshape(t, [{width}]))
 

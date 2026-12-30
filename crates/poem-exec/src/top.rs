@@ -1,5 +1,5 @@
-//! Shared pure-CPU fire-rung selection helpers (`widest`, `narrowest`,
-//! `stated`, `bounded`) reused across engine backends.
+//! Shared pure-CPU fire-rung selection helpers (`widest`, `stated`,
+//! `bounded`) reused across engine backends.
 
 use engine::load::RungFacts;
 
@@ -26,25 +26,6 @@ pub fn widest(rungs: &[RungFacts]) -> Option<u32> {
         .filter(|r| r.infeasible.is_none())
         .map(|r| r.tokens)
         .max()
-}
-
-/// The narrowest feasible rung of `rungs` a decode fire of `lanes` takes
-/// (a row a lane), else the widest feasible. Returns the infeasibility
-/// reason of the last rung when none is feasible.
-pub fn narrowest(rungs: &[RungFacts], lanes: u32) -> Result<u32, String> {
-    let feasible = || rungs.iter().filter(|r| r.infeasible.is_none());
-    feasible()
-        .map(|r| r.tokens)
-        .filter(|&tokens| tokens >= lanes)
-        .min()
-        .or_else(|| widest(rungs))
-        .ok_or_else(|| {
-            let why = rungs.last().and_then(|r| r.infeasible);
-            format!(
-                "no rung of this load is feasible: {}",
-                why.unwrap_or("it offers none")
-            )
-        })
 }
 
 /// The widest feasible rung at or under `stated` (`engine.fire_rows`).

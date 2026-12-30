@@ -100,6 +100,21 @@ pub fn guest_state(
     }
 }
 
+/// `state`, whose places lie each in one run of a buffer's `most` chunks of
+/// `chunk` bytes: a run past a buffer can never be opened, compaction or not,
+/// so it is refused here rather than asked of the pool (where a restore would
+/// wait on it for good: a beam of 32 on an M5, a run of 57 where one held 35).
+pub fn within(state: GuestState, most: u32, chunk: u64) -> Result<GuestState> {
+    if state.run > most {
+        return Err(Fault::Ceiling {
+            what: "bytes in one piece for a step of a guest's program",
+            need: u64::from(state.run) * chunk,
+            have: u64::from(most) * chunk,
+        });
+    }
+    Ok(state)
+}
+
 /// An instance's sets as its place lays them: its resident state first
 /// (where it holds one), then its scratch sets.
 #[must_use]
@@ -165,5 +180,12 @@ mod tests {
         let piece = u64::from(state.run) * room.chunk_bytes;
         let taken = vec![piece; state.per_pair.div_ceil(piece) as usize];
         assert_eq!(places(&pair, &taken).unwrap().last(), Some(&(3, 0)));
+        // (a buffer of 14 chunks holds each; a shorter one can never, and says
+        // what the step takes and what it gives)
+        assert!(within(state, 14, 1 << 20).is_ok());
+        let why = within(state, 13, 1 << 20).unwrap_err();
+        assert!(
+            matches!(why, Fault::Ceiling { need, have, .. } if (need, have) == (14 << 20, 13 << 20))
+        );
     }
 }

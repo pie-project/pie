@@ -38,17 +38,21 @@ pub(crate) enum Laid {
 
 /// The named scratch slabs `op`'s dispatch asks of the kernels it runs
 /// itself (not a pack's), each slab's bytes, at the rows (`rows`) and
-/// widths (`width`) of its values (each held bf16 where `narrowed` says)
+/// widths (`width`) of its values, each held at its `dtype`,
 /// and a fire of at most `lanes` lanes, each landing at most `snapshots`
 /// snapshot rows, on a device whose gated-delta walks `gdn` decides: what
 /// a size-only walk lays of them (each [`Laid`] as its take keys it), so
-/// what a voxel fit counts before any walk.
+/// what a voxel fit counts before any walk. A product against an adapter's
+/// bank (`adapter`) lays none: its routes are its rows' adapters, ordered by
+/// nothing, and the correction it makes is a pack's.
 #[cfg_attr(not(feature = "device"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stated_scratch(
     op: &poem_ir::Operation,
     rows: &dyn Fn(poem_ir::ValueId) -> u32,
     width: &dyn Fn(poem_ir::ValueId) -> u32,
-    narrowed: &dyn Fn(poem_ir::ValueId) -> bool,
+    dtype: &dyn Fn(poem_ir::ValueId) -> poem_ir::Dtype,
+    adapter: &dyn Fn(poem_ir::ValueId) -> bool,
     lanes: u32,
     snapshots: u32,
     gdn: crate::kernels_cuda::ssm_walk::GdnDevice,
@@ -92,13 +96,18 @@ pub(crate) fn stated_scratch(
                 },
                 // (the walk the device takes, and its output's landing: f32,
                 // or bf16 where the load narrowed it, `narrow::gdn_out_bf16`)
-                gdn,
-                narrowed(*y),
+                crate::kernels_cuda::ssm_walk::GdnDevice {
+                    wide: dtype(*qkv) == poem_ir::Dtype::F32,
+                    ..gdn
+                },
+                dtype(*y) == poem_ir::Dtype::Bf16,
             ),
             // (its planes are taken by the lane: `scratch_shared`)
             Laid::Shared,
         ),
-        poem_ir::Operation::Conv(op) => laid(conv::stated_scratch(op, rows, width), Laid::Stream),
+        poem_ir::Operation::Conv(op) => {
+            laid(conv::stated_scratch(op, rows, width, dtype), Laid::Stream)
+        }
         // A product against an MXFP8 or a block-FP8 plane quantizing its
         // rows e4m3: cuBLASLt's block-scaled GEMM where it takes it, the
         // MX one for 32-wide blocks, the FP8 one for 128-wide, whose rows
@@ -148,6 +157,11 @@ pub(crate) fn stated_scratch(
                 ),
                 Laid::Region,
             )
+        }
+        poem_ir::Operation::Linear(poem_ir::Linear::IndexedMatmul { bank, .. })
+            if adapter(*bank) =>
+        {
+            Vec::new()
         }
         // A routed product orders its routes by expert before any select
         // leg runs: one order a region, its work items at the narrowest
@@ -210,7 +224,8 @@ pub(crate) fn linear_bank_gather(
 mod stated_tests {
     use poem_ir::{ActQuant, Linear, Operation, ValueId};
 
-    /// What `op` states of a fire whose values all land f32, on a device
+    /// What `op` states of a fire whose values all land f32 (a gated-delta
+    /// scan's from bf16 rows), on a device
     /// taking the gated-delta scan two launches at half a head (an H100's).
     fn stating(
         op: &Operation,
@@ -219,7 +234,13 @@ mod stated_tests {
         lanes: u32,
         snapshots: u32,
     ) -> Vec<(&'static str, u64, super::Laid)> {
-        super::stated_scratch(op, rows, width, &|_| false, lanes, snapshots, H100)
+        let dtype = |value| match op {
+            Operation::Ssm(poem_ir::Ssm::GatedDelta { qkv, .. }) if *qkv == value => {
+                poem_ir::Dtype::Bf16
+            }
+            _ => poem_ir::Dtype::F32,
+        };
+        super::stated_scratch(op, rows, width, &dtype, &|_| false, lanes, snapshots, H100)
     }
 
     /// An H100's gated-delta walks: the two-launch scan at half a head, 32
@@ -230,6 +251,7 @@ mod stated_tests {
             fused: true,
             smem_optin: Some(227 * 1024),
             scan_until: 32,
+            wide: false,
         };
 
     /// A product against an MXFP8 plane states cuBLASLt's slabs at its
@@ -395,11 +417,9 @@ mod stated_tests {
     #[test]
     fn a_gated_delta_scan_states_a_chunk_slot_for_each_snapshot_it_lands() {
         use crate::kernels_cuda::ssm_slots::chunk_slots;
-        let (qkv, z, gates, state, y) =
-            (ValueId(0), ValueId(1), ValueId(2), ValueId(3), ValueId(4));
+        let (qkv, gates, state, y) = (ValueId(0), ValueId(1), ValueId(2), ValueId(3));
         let op = Operation::Ssm(poem_ir::Ssm::GatedDelta {
             qkv,
-            z,
             gates,
             state,
             k_heads: 16,
@@ -458,6 +478,11 @@ mod stated_tests {
             stating(&indexed, &rows, &width, 1, 0),
             [(ORDER, bytes, super::Laid::Region)]
         );
+        // An adapter's bank is routed by rows, which nothing orders.
+        let adapter = |value: ValueId| value == bank;
+        let f32s = |_| poem_ir::Dtype::F32;
+        let laid = super::stated_scratch(&indexed, &rows, &width, &f32s, &adapter, 1, 0, H100);
+        assert_eq!(laid, []);
         for slice in [16, 32, 64, 128, 256] {
             assert!(route_order_bytes(2400, 64, slice) < bytes);
         }
@@ -509,5 +534,501 @@ mod stated_tests {
         assert_eq!(stated, [(SCHEDULE, 13328, super::Laid::Region)]);
         assert_eq!(schedule_bytes(top, 2 * lanes, 1, 64), 13328);
         assert_eq!(schedule_bytes(top, lanes, 1, 64), 12240);
+    }
+}
+
+#[cfg(all(test, feature = "device"))]
+#[allow(unsafe_code)]
+mod served_tests {
+    use std::collections::BTreeMap;
+
+    use poem_exec::{Dispatch as _, KernelError};
+    use poem_ir::{CacheRow, Def, Dim, Dtype, GeomKind, Operands as _, RuntimeInput, Trace, Ty};
+
+    use crate::kernels_cuda::attn::plan::{Device, Shape, Toggles, Workspace};
+    use crate::kernels_cuda::{KvPool, RecurrentPool, Segments, Snapshots, Tensor, sizing};
+    use crate::run::{
+        CacheGeometry, CachePlanning, CachePool, CacheTable, FireBindings, FireTables,
+        InputBinding, PoolSlabs, Run, ScheduleSeat, SlotTable, WeightRow, WeightTable,
+    };
+
+    /// Every program the repository ships asks what this engine has: a load is
+    /// not the first to say that an op has no kernel here.
+    #[test]
+    fn every_program_is_served() {
+        served(false);
+    }
+
+    /// [`every_program_is_served`] at each size a program has, before a
+    /// release: `cargo test --release -p backend-cuda --features cuda --lib --
+    /// --ignored every_size_is_served` (or `rocm`).
+    #[test]
+    #[ignore = "it traces every size of every program: before a release"]
+    fn every_size_is_served() {
+        served(true);
+    }
+
+    fn served(every_size: bool) {
+        let platform = poem_ir::Platform::Cuda;
+        let refused = poem_compiler::testing::refused(platform, every_size, |trace| {
+            sizing::begin();
+            let lacking = without_a_kernel(trace, &packs());
+            let _ = sizing::end();
+            poem_exec::unserved(trace, &lacking)
+        });
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
+    }
+
+    const AT: u64 = sizing::STAND_IN as u64;
+    const PAGE: u32 = 16;
+    /// The card the walk fires for: an L40S, or an MI300X.
+    #[cfg(not(feature = "rocm"))]
+    const CARD: Device = Device::L40S;
+    #[cfg(feature = "rocm")]
+    const CARD: Device = Device {
+        num_sm: 304,
+        cc_major: 9,
+        max_smem_per_sm: 64 << 10,
+        max_smem_per_block_optin: 64 << 10,
+    };
+    const MINOR: u32 = if cfg!(feature = "rocm") { 4 } else { 9 };
+    /// Whole folds of every side a tower folds its patches by (2, 3 and 4).
+    const PATCHES: u32 = 144;
+    /// Rows enough of a clip that the bounds of its coarsest grid's windows
+    /// name one, and few enough that its finest one fits a launch.
+    const VOXELS: u32 = 1 << 10;
+
+    /// The nodes of `trace` whose own dispatch says no kernel here runs them:
+    /// each walked by size alone over a fire of one token and lane, an
+    /// image and a clip.
+    fn without_a_kernel(
+        trace: &Trace,
+        packs: &crate::plugins::LoadedPacks,
+    ) -> Vec<(usize, KernelError)> {
+        // SAFETY: a size-only walk launches nothing on the stream it names.
+        let ctx = unsafe { crate::kernels_cuda::Ctx::on(std::ptr::null_mut()) };
+        let facts = crate::store::kv::probe(trace).expect("its attentions read their caches");
+        let (weights, arena, caches) = (weights(trace), arena(trace), caches(trace));
+        let windows = crate::window::Windows::one_row(PATCHES, VOXELS, AT);
+        let folds = trace.patch_folds();
+        let place = crate::window::At::new();
+        let readouts = poem_ir::readout_rowed(trace);
+        let packed = poem_ir::packing_rowed(trace);
+        let mut run = Run::new(
+            &ctx,
+            &trace.values,
+            &trace.nodes,
+            &weights,
+            &arena,
+            &caches,
+            bindings(trace, &facts),
+            &windows,
+            &place,
+        )
+        .readout_rowed((&readouts, None))
+        .packing_rowed(&packed)
+        .patch_folds(&folds)
+        .packs(packs);
+        (trace.nodes.iter().enumerate())
+            .filter_map(|(at, node)| {
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.exec(node)));
+                match ran {
+                    Ok(Ok(())) => None,
+                    // (it has the op's entry, and stops at loading its module
+                    // on the card this walk has none of)
+                    Ok(Err(KernelError::Backend {
+                        op: "floor",
+                        detail,
+                    })) if [
+                        "cuModuleLoadData",
+                        "cudaGetDevice",
+                        "cudaDeviceGetAttribute",
+                    ]
+                    .iter()
+                    .any(|call| detail.starts_with(call)) =>
+                    {
+                        None
+                    }
+                    Ok(Err(why)) => Some((at, why)),
+                    Err(why) => Some((
+                        at,
+                        KernelError::Backend {
+                            op: node.op.name(),
+                            detail: format!(
+                                "PANIC {}",
+                                (why.downcast_ref::<String>().cloned())
+                                    .or(why.downcast_ref::<&str>().map(ToString::to_string))
+                                    .unwrap_or_default()
+                            ),
+                        },
+                    )),
+                }
+            })
+            .collect()
+    }
+
+    /// The packs a load indexes, on a card the engine serves: what their
+    /// plans ask compiled is named, not compiled.
+    fn packs() -> crate::plugins::LoadedPacks {
+        let specs: Vec<poem_ir::KernelSpec> = (crate::specs().iter())
+            .filter(|spec| {
+                !spec.symbol.starts_with("fused.")
+                    && matches!(spec.impl_, poem_ir::KernelImpl::PoemConfigure(_))
+            })
+            .cloned()
+            .collect();
+        let card = crate::plugins::DeviceMeta {
+            sm_count: CARD.num_sm,
+            sm_arch: CARD.cc_major * 10 + MINOR,
+            sm_major: CARD.cc_major,
+            sm_minor: MINOR,
+            max_smem: CARD.max_smem_per_sm,
+            max_smem_optin: CARD.max_smem_per_block_optin,
+            max_cluster: 1,
+            ..Default::default()
+        };
+        let packs = crate::plugins::LoadedPacks::stating(&specs, card);
+        packs.begin_deferring();
+        packs
+    }
+
+    fn narrow(n: u64) -> u32 {
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
+
+    fn ints(rows: u32, width: u32) -> Tensor {
+        Tensor::new(AT, rows, width, Dtype::I32)
+    }
+
+    fn arena(trace: &Trace) -> SlotTable {
+        let folds = trace.patch_folds();
+        let slots =
+            (trace.values.iter().enumerate()).map(|(at, decl)| match (&decl.def, &decl.ty) {
+                (Def::Op(_) | Def::Merge(_), Ty::Tensor { shape, dtype }) => {
+                    let sizes: Vec<u64> = (shape.iter())
+                        .map(|dim| match *dim {
+                            Dim::Const(n) => n,
+                            Dim::TokensTimes(n) => u64::from(n),
+                            Dim::LanesPlus(n) | Dim::ImagesPlus(n) | Dim::ClipsPlus(n) => {
+                                1 + u64::from(n)
+                            }
+                            Dim::Patches => {
+                                u64::from(PATCHES / folds.get(at).map_or(1, |n| (*n).max(1)))
+                            }
+                            Dim::Voxels => u64::from(VOXELS),
+                            Dim::VoxelsScaled(num, den) => {
+                                (u64::from(VOXELS) * u64::from(num)).div_ceil(u64::from(den))
+                            }
+                            Dim::Ragged { num, den, .. } => u64::from(num.div_ceil(den)),
+                            _ => 1,
+                        })
+                        .collect();
+                    let rows = narrow(sizes.first().copied().unwrap_or(1));
+                    let width = narrow(sizes.iter().skip(1).product());
+                    Some(Tensor::new(AT, rows, width, *dtype))
+                }
+                _ => None,
+            });
+        SlotTable::from_slots(slots.collect())
+    }
+
+    /// The weights as a load binds them, each at its rows, width and element.
+    fn weights(trace: &Trace) -> WeightTable {
+        let index: BTreeMap<&str, usize> = (trace.params.iter().enumerate())
+            .map(|(at, param)| (param.name.as_str(), at))
+            .collect();
+        let bytes = crate::weights::plane_bytes(trace).expect("each weight has its bytes");
+        let plane = |at: usize| {
+            let param = &trace.params[at];
+            let (rows, rest) = param.shape.split_first().unwrap_or((&1, &[]));
+            let width = narrow(rest.iter().product());
+            Tensor::new(AT, narrow(*rows), width, param.dtype)
+        };
+        // (a quantized weight's planes bind as bytes, but for the codes whose
+        // dtype tells a reader what their scales are)
+        let packed = |at: usize| {
+            let whole = plane(at);
+            let dtype = match whole.dtype {
+                Dtype::Nvfp4 | Dtype::E4m3tensor | Dtype::I4g32 | Dtype::I8g32 => whole.dtype,
+                _ => Dtype::U8,
+            };
+            let width = narrow(bytes[at] / u64::from(whole.rows.max(1)));
+            Tensor::new(AT, whole.rows, width, dtype)
+        };
+        let beside = |name: &str, suffix: &str| {
+            let at = index.get(format!("{name}{suffix}").as_str());
+            at.map(|&at| packed(at))
+        };
+        let rows = (trace.params.iter().enumerate()).map(|(at, param)| {
+            let codes = plane(at);
+            let Some(scales) = beside(&param.name, poem_ir::SCALES) else {
+                return Some(WeightRow::Dense(codes));
+            };
+            if crate::weights::decodes_at_load(param) {
+                return Some(WeightRow::Dense(Tensor {
+                    dtype: Dtype::Bf16,
+                    ..codes
+                }));
+            }
+            Some(WeightRow::Planes {
+                codes: packed(at),
+                scales,
+                biases: beside(&param.name, poem_ir::BIASES)
+                    .or(beside(&param.name, poem_ir::GLOBAL_SCALES)),
+                repacked: param.dtype == Dtype::U4g64tiled,
+                atoms: false,
+                lanes: false,
+            })
+        });
+        let mut table = WeightTable {
+            0: rows.collect(),
+            ..WeightTable::default()
+        };
+        table.5 = (trace.values.iter())
+            .filter_map(|decl| match (&decl.def, &decl.ty) {
+                (Def::Bank(bank), Ty::Tensor { shape, dtype }) => {
+                    let of = |dim: &Dim| match dim {
+                        Dim::Const(n) => narrow(*n),
+                        _ => 1,
+                    };
+                    // (as `Weights` lays it: an expert's rows under the last one's)
+                    let (cols, lead) = shape.split_last()?;
+                    let tensor = Tensor::new(AT, lead.iter().map(of).product(), of(cols), *dtype);
+                    Some((*bank, tensor))
+                }
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .collect();
+        table
+    }
+
+    fn caches(trace: &Trace) -> CacheTable {
+        let rows = trace.caches.iter().map(|row| match row {
+            CacheRow::Kv {
+                planes,
+                dtype,
+                head_dim,
+                live,
+                ..
+            } => {
+                let width =
+                    |at: usize| narrow(planes.get(at).or(planes.first()).copied().unwrap_or(0));
+                let plane = |at: usize| Tensor::new(AT, PAGE, width(at), *dtype);
+                CachePool::Kv {
+                    table: 0,
+                    pool: KvPool {
+                        keys: plane(0),
+                        values: plane(1),
+                        bf16_keys: Tensor::ABSENT,
+                        bf16_values: Tensor::ABSENT,
+                        key_scales: Tensor::ABSENT,
+                        value_scales: Tensor::ABSENT,
+                        page_indices: ints(1, 1),
+                        page_indptr: ints(2, 1),
+                        last_page_lens: ints(1, 1),
+                        row_valid: ints(1, 1),
+                        env_min: Tensor::ABSENT,
+                        env_max: Tensor::ABSENT,
+                        has_envelopes: false,
+                        page_size: PAGE as i32,
+                        seq_stride: i64::from(width(0)),
+                        head_stride: i64::from(*head_dim),
+                        layout: 0,
+                        scheme_byte: 0,
+                        block_size: 0,
+                        max_pages_per_request: 1,
+                        pages_in_batch: 1,
+                        live: live.unwrap_or([0, 0]),
+                        page_stride: [0, 0],
+                    }
+                    .with_packed_stride(),
+                }
+            }
+            CacheRow::State { slab, dtype, .. } => {
+                let stride: u64 = slab.iter().product();
+                let slab = Tensor::new(AT, 1, narrow(stride), *dtype);
+                CachePool::Recurrent(RecurrentPool {
+                    slab,
+                    slot_ids: ints(1, 1),
+                    slot_stride_elems: stride as i64,
+                    conv_slab: slab,
+                    conv_stride: stride as i64,
+                    write_state: true,
+                    write_state_mask: Tensor::ABSENT,
+                    commit_len: Tensor::ABSENT,
+                    begin_at: Tensor::ABSENT,
+                    snapshots: Snapshots::NONE,
+                    segments: Segments::ONE,
+                })
+            }
+        });
+        CacheTable(rows.collect())
+    }
+
+    /// A fire of one token and lane, an image and a clip, every input it feeds seated
+    /// at its width and element.
+    fn bindings(trace: &Trace, facts: &crate::store::kv::Facts) -> FireBindings {
+        let packed = crate::inputs::PackingHandles {
+            group_indptr: ints(2, 1),
+            lane_indptr: ints(2, 1),
+            lane_bounds: ints(1, 2),
+            permutation: ints(1, 1),
+        };
+        let key = |select, down| poem_exec::fire::PackingKey { select, down };
+        let (mut inputs, mut voxels, mut packings) = (Vec::new(), Vec::new(), Vec::new());
+        let mut patches = None;
+        for decl in &trace.values {
+            let Def::Input(input) = &decl.def else {
+                continue;
+            };
+            match input {
+                RuntimeInput::Guest {
+                    id,
+                    axis,
+                    width,
+                    dtype,
+                } => {
+                    let tensor = Tensor::new(AT, 1, *width, *dtype);
+                    match axis {
+                        poem_ir::InputAxis::Voxel => voxels.push((
+                            *id,
+                            Tensor {
+                                rows: VOXELS,
+                                ..tensor
+                            },
+                        )),
+                        _ => inputs.push(InputBinding { id: *id, tensor }),
+                    }
+                }
+                RuntimeInput::RowPermutation { select }
+                | RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptr { select } | GeomKind::LaneIndptr { select },
+                } => packings.push((poem_exec::fire::PackingKey::of(*select), packed)),
+                RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptrAt { select, down },
+                } => packings.push((key(*select, Some(*down)), packed)),
+                RuntimeInput::Patches => {
+                    if let (Some((_, width)), Ty::Tensor { dtype, .. }) =
+                        (decl.ty.row_shape(), &decl.ty)
+                    {
+                        patches = Some(Tensor::new(AT, PATCHES, narrow(width), *dtype));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let schedules = (facts.plans.iter().enumerate())
+            .filter_map(|(at, plan)| {
+                let reading = (*plan)?.reading;
+                let seat = ScheduleSeat {
+                    shape: Shape {
+                        num_requests: 1,
+                        lane_offset: 0,
+                        num_q_heads: reading.q_heads,
+                        num_kv_heads: reading.kv_heads,
+                        head_dim: reading.head_dim,
+                        page_size: PAGE,
+                        hnd_layout: false,
+                    },
+                    window: reading.window,
+                    workspace: Workspace {
+                        int_ptr: AT,
+                        int_bytes: 1 << 30,
+                        float_ptr: AT,
+                        float_bytes: 1 << 30,
+                    },
+                };
+                Some((at, seat))
+            })
+            .collect();
+        let state = PoolSlabs {
+            state_kv: Tensor::new(AT, PAGE, 1, Dtype::F32),
+            state_score: Tensor::new(AT, PAGE, 1, Dtype::F32),
+            ape: Tensor::ABSENT,
+            stride: i64::from(PAGE),
+        };
+        let pooled = poem_compiler::chunk::census::pooled(trace);
+        FireBindings {
+            tokens: ints(1, 1),
+            positions: ints(1, 1),
+            adapter_routes: Some(ints(1, 1)),
+            readout_rows: ints(1, 1),
+            readout_live: AT,
+            readout_indptr: vec![0, 1],
+            clip_starts: Default::default(),
+            patches,
+            patch_segments: Some(ints(2, 1)),
+            patch_routes: Some(ints(PATCHES, 1)),
+            patch_positions: Some(ints(PATCHES, 3)),
+            patch_grids: Some(ints(1, 3)),
+            patch_places: Some(ints(PATCHES, 1)),
+            run_segments: Some(ints(2, 1)),
+            mrope_positions: Some(ints(1, 3)),
+            image_marks: Some(ints(1, 1)),
+            picture_ends: Some(ints(1, 1)),
+            grid: Some(ints(1, 4)),
+            token_grid: Some(ints(1, 4)),
+            voxels,
+            clip_lanes: Some(ints(2, 1)),
+            lane_of_row: ints(1, 1),
+            group_of_lane: Some(ints(1, 1)),
+            packings,
+            group_masks: Vec::new(),
+            inputs,
+            geometry: vec![CacheGeometry {
+                indptr: Some(ints(2, 1)),
+                indices: Some(ints(1, 1)),
+                seq_lens: Some(ints(1, 1)),
+                last_page_len: Some(ints(1, 1)),
+                kv_len: Some(ints(1, 1)),
+                row_valid: Some(ints(1, 1)),
+                request_of_token: Some(ints(1, 1)),
+                write_page: Some(ints(1, 1)),
+                write_offset: Some(ints(1, 1)),
+                mask: Some(ints(1, 1)),
+                planning: Some(CachePlanning {
+                    kv_indptr: vec![0, 1],
+                    kv_len: vec![1],
+                }),
+            }],
+            window_tables: Vec::new(),
+            schedules,
+            plan_values: trace.values.len(),
+            tables: FireTables {
+                mask_indptr: Some(ints(2, 1)),
+                mask_origin: Some(ints(1, 1)),
+                pool_state: (pooled.iter())
+                    .map(|&(row, width, dtype)| {
+                        let wide = |t: Tensor| Tensor {
+                            width: narrow(width),
+                            dtype,
+                            ..t
+                        };
+                        let slabs = PoolSlabs {
+                            state_kv: wide(state.state_kv),
+                            state_score: wide(state.state_score),
+                            ..state
+                        };
+                        (row, slabs)
+                    })
+                    .collect(),
+                row_tables: Vec::new(),
+                expert_tables: Vec::new(),
+                expert_staging: None,
+            },
+            device: CARD,
+            toggles: Toggles::default(),
+            capture: false,
+            score_rows: Some(crate::kernels_cuda::attn::score::CaptureRows {
+                keys: AT,
+                pages: AT,
+                lanes: 1,
+                context: PAGE,
+                page_size: PAGE,
+            }),
+            score_staged: None,
+        }
     }
 }

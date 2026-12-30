@@ -30,6 +30,7 @@
 
 #include "prim/kv_rows.cuh"
 #include "prim/device.cuh"
+#include "window.cuh"
 #include "prim/mma.cuh"
 
 namespace pie::attn::compressed {
@@ -145,33 +146,14 @@ __device__ __forceinline__ void stage_raw(std::uint8_t* plane, long long slot, i
 
 template <int D, class SinkT, int R, int WF, int PF>
 __device__ __forceinline__ void decode_impl(
-    const bf16* __restrict__ q,
-    const void* __restrict__ win_keys,
-    const u32* __restrict__ win_indices,
-    const u32* __restrict__ win_indptr,
-    long long win_stride,
-    int win_page_size,
-    long long win_page_stride,
-    int window,
-    const void* __restrict__ pool_keys,
-    const u32* __restrict__ pool_indices,
-    const u32* __restrict__ pool_indptr,
-    long long pool_stride,
-    int pool_page_size,
-    long long pool_page_stride,
-    int ratio,
-    const i32* __restrict__ selection,
-    int top_k,
-    const i32* __restrict__ positions,
-    const i32* __restrict__ req_of_token,
-    const i32* __restrict__ floors,
-    const SinkT* __restrict__ sinks,
-    bf16* __restrict__ o,
-    float scale,
-    Turn turn,
-    int pool_compact,
-    const u32* __restrict__ win)
-{
+    Live live, const bf16* __restrict__ q, const void* __restrict__ win_keys,
+    const u32* __restrict__ win_indices, const u32* __restrict__ win_indptr, long long win_stride,
+    int win_page_size, long long win_page_stride, int window, const void* __restrict__ pool_keys,
+    const u32* __restrict__ pool_indices, const u32* __restrict__ pool_indptr,
+    long long pool_stride, int pool_page_size, long long pool_page_stride, int ratio,
+    const i32* __restrict__ selection, int top_k, const i32* __restrict__ positions,
+    const i32* __restrict__ req_of_token, const i32* __restrict__ floors,
+    const SinkT* __restrict__ sinks, bf16* __restrict__ o, float scale, Turn turn, int pool_compact) {
     using S = Shape<D, WF, PF>;
     constexpr bool kFp8 = S::kFp8;
     static_assert((WF == 0) == (PF == 0), "both planes quantized, or neither");
@@ -179,15 +161,14 @@ __device__ __forceinline__ void decode_impl(
     constexpr int kSLd = S::kSLd;
     constexpr int kHalf = D / 2;
     constexpr int kCols = D / kWarps;          // PV columns a warp
-    constexpr int kChunks = D / 8;             // 16-byte bf16 pieces a key row
-    constexpr int kPerKey = kThreads / kKeys;  // threads a key row
-    static_assert(!kFp8 || D == kDsDim, "an fp8 row is DeepSeek's 512");
-    static_assert(kChunks % kPerKey == 0, "a key row splits evenly");
+    constexpr int kChunks = D / 8;             // 16-byte bf16 pieces a key qi
+    constexpr int kPerKey = kThreads / kKeys;  // threads a key qi
+    static_assert(!kFp8 || D == kDsDim, "an fp8 qi is DeepSeek's 512");
+    static_assert(kChunks % kPerKey == 0, "a key qi splits evenly");
     static_assert(kHalf % 32 == 0 && kCols % 16 == 0, "whole k32 steps and n16 pairs");
 
     const int qi = static_cast<int>(blockIdx.z);
-    if (win != nullptr && qi >= static_cast<int>(win[0])) return;
-    const int row = win != nullptr ? qi + static_cast<int>(win[1]) : qi;
+    if (live.past(qi)) return;
     const int group = static_cast<int>(blockIdx.y);
     const unsigned rank = R > 1 ? rank_in_cluster() : 0;
 
@@ -210,17 +191,17 @@ __device__ __forceinline__ void decode_impl(
     __shared__ float s_ml[2][kGroup];
     __shared__ float s_fold[2][kGroup];
 
-    const int req = req_of_token[row];
-    const int qpos = positions[row];
-    // A replay floor: the window reads no key below the row's.
-    const int floor = floors != nullptr ? floors[row] : 0;
+    const int req = req_of_token[qi];
+    const int qpos = positions[qi];
+    // A replay floor: the window reads no key below the qi's.
+    const int floor = floors != nullptr ? floors[qi] : 0;
     const int n_win = max(0, min(qpos + 1 - floor, window));
     const int num_visible = ratio > 0 ? max((qpos + 1) / ratio, 0) : 0;
     const i32* srow =
-        selection != nullptr ? selection + static_cast<long long>(row) * top_k : nullptr;
+        selection != nullptr ? selection + static_cast<long long>(qi) * top_k : nullptr;
 
     if (tid == 0) s_end = srow != nullptr ? top_k : num_visible;
-    const bf16* qrow = q + (static_cast<long long>(row) * kHeads + group * kGroup) * D;
+    const bf16* qrow = q + (static_cast<long long>(qi) * kHeads + group * kGroup) * D;
     for (int c = tid; c < kGroup * kChunks; c += kThreads) {
         const int h = c / kChunks;
         const int d = (c % kChunks) * 8;
@@ -252,14 +233,14 @@ __device__ __forceinline__ void decode_impl(
         const int j = n - n_win;
         const int c = srow != nullptr ? srow[j] : j;
         if (c < 0 || c >= num_visible) return -1;
-        // A compact pool's page holds its entries a row each (`pool_page_size`
+        // A compact pool's page holds its entries a qi each (`pool_page_size`
         // of them); else entry c sits at its group's last position.
         const int pos = pool_compact ? c : (c + 1) * ratio - 1;
         return (static_cast<long long>(pool_indices[pool_indptr[req] + pos / pool_page_size]) << 16) |
                (pos % pool_page_size);
     };
 
-    // Tile t's keys into ring slot `buf`: a key row per kPerKey threads.
+    // Tile t's keys into ring slot `buf`: a key qi per kPerKey threads.
     auto stage = [&](int t, int c0, int buf) {
         const int key = tid / kPerKey;
         const int part = tid % kPerKey;
@@ -451,7 +432,7 @@ __device__ __forceinline__ void decode_impl(
     }
 
     const int h_lo = g, h_hi = g + 8;
-    bf16* orow = o + (static_cast<long long>(row) * kHeads + group * kGroup) * D;
+    bf16* orow = o + (static_cast<long long>(qi) * kHeads + group * kGroup) * D;
     // The turn's frequencies, once a block (every thread reaches here).
     __shared__ float s_turn[64];
     if (turn.dim > 0) {
@@ -468,7 +449,7 @@ __device__ __forceinline__ void decode_impl(
         const float den_hi = l_hi * f_hi + exp2f(sink_hi - top_hi);
         const float s_lo = den_lo > 0.f ? f_lo / den_lo : 0.f;
         const float s_hi = den_hi > 0.f ? f_hi / den_hi : 0.f;
-        const int turn_pos = turn.dim > 0 ? positions[row] : 0;
+        const int turn_pos = turn.dim > 0 ? positions[qi] : 0;
 #pragma unroll
         for (int n = 0; n < kNT; ++n) {
             const int d = warp * kCols + n * 8 + p;
@@ -539,7 +520,7 @@ __device__ __forceinline__ void decode_impl(
                 acc.w += v[r].w;
             }
             if (turn.dim > 0) {
-                const int turn_pos = positions[row];
+                const int turn_pos = positions[qi];
                 turn_back(acc.x, acc.y, d, D, turn_pos, turn, s_turn);
                 turn_back(acc.z, acc.w, d + 2, D, turn_pos, turn, s_turn);
             }
@@ -554,41 +535,77 @@ __device__ __forceinline__ void decode_impl(
 }
 
 template <int D, class SinkT, int R, int WF, int PF>
-__global__ __launch_bounds__(kThreads, 1) void decode(
-    const bf16* __restrict__ q, const void* __restrict__ win_keys,
-    const u32* __restrict__ win_indices, const u32* __restrict__ win_indptr,
-    long long win_stride, int win_page_size, long long win_page_stride, int window,
-    const void* __restrict__ pool_keys, const u32* __restrict__ pool_indices,
-    const u32* __restrict__ pool_indptr, long long pool_stride, int pool_page_size,
-    long long pool_page_stride, int ratio, const i32* __restrict__ selection, int top_k,
-    const i32* __restrict__ positions, const i32* __restrict__ req_of_token,
-    const i32* __restrict__ floors, const SinkT* __restrict__ sinks, bf16* __restrict__ o,
-    float scale, Turn turn, int pool_compact, const u32* __restrict__ win)
-{
+__device__ __forceinline__ void decode_rows(
+    Live live, const bf16* __restrict__ q, const void* __restrict__ win_keys,
+    const u32* __restrict__ win_indices, const u32* __restrict__ win_indptr, long long win_stride,
+    int win_page_size, long long win_page_stride, int window, const void* __restrict__ pool_keys,
+    const u32* __restrict__ pool_indices, const u32* __restrict__ pool_indptr,
+    long long pool_stride, int pool_page_size, long long pool_page_stride, int ratio,
+    const i32* __restrict__ selection, int top_k, const i32* __restrict__ positions,
+    const i32* __restrict__ req_of_token, const i32* __restrict__ floors,
+    const SinkT* __restrict__ sinks, bf16* __restrict__ o, float scale, Turn turn, int pool_compact) {
     decode_impl<D, SinkT, R, WF, PF>(
-        q, win_keys, win_indices, win_indptr, win_stride, win_page_size, win_page_stride, window,
+        live, q, win_keys, win_indices, win_indptr, win_stride, win_page_size, win_page_stride, window,
         pool_keys, pool_indices, pool_indptr, pool_stride, pool_page_size, pool_page_stride, ratio,
-        selection, top_k, positions, req_of_token, floors, sinks, o, scale, turn, pool_compact, win);
+        selection, top_k, positions, req_of_token, floors, sinks, o, scale, turn, pool_compact);
+}
+
+template <int D, class SinkT, int R, int WF, int PF>
+__global__ __launch_bounds__(kThreads, 1) void decode(
+        const bf16* __restrict__ q, const void* __restrict__ win_keys,
+        const u32* __restrict__ win_indices, const u32* __restrict__ win_indptr,
+        long long win_stride, int win_page_size, long long win_page_stride, int window,
+        const void* __restrict__ pool_keys, const u32* __restrict__ pool_indices,
+        const u32* __restrict__ pool_indptr, long long pool_stride, int pool_page_size,
+        long long pool_page_stride, int ratio, const i32* __restrict__ selection, int top_k,
+        const i32* __restrict__ positions, const i32* __restrict__ req_of_token,
+        const i32* __restrict__ floors, const SinkT* __restrict__ sinks, bf16* __restrict__ o,
+        float scale, Turn turn, int pool_compact, FireWindow win) {
+    windowed<&decode_rows<D, SinkT, R, WF, PF>>(
+        win, by_rows(q, 1ull * kHeads * D), win_keys, win_indices, win_indptr, win_stride,
+        win_page_size, win_page_stride, window, pool_keys, pool_indices, pool_indptr, pool_stride,
+        pool_page_size, pool_page_stride, ratio, by_rows(selection, top_k), top_k,
+        by_rows(positions, 1), by_rows(req_of_token, 1), by_rows(floors, 1), sinks,
+        by_rows(o, 1ull * kHeads * D), scale, whole(turn), pool_compact);
+}
+
+template <int D, class SinkT, int R, int WF, int PF>
+__device__ __forceinline__ void decode_flat_rows(
+    Live live, const bf16* __restrict__ q, const void* __restrict__ win_keys,
+    const u32* __restrict__ win_indices, const u32* __restrict__ win_indptr, long long win_stride,
+    int win_page_size, long long win_page_stride, int window, const void* __restrict__ pool_keys,
+    const u32* __restrict__ pool_indices, const u32* __restrict__ pool_indptr,
+    long long pool_stride, int pool_page_size, long long pool_page_stride, int ratio,
+    const i32* __restrict__ selection, int top_k, const i32* __restrict__ positions,
+    const i32* __restrict__ req_of_token, const i32* __restrict__ floors,
+    const SinkT* __restrict__ sinks, bf16* __restrict__ o, float scale, int turn_dim,
+    float turn_theta, float turn_factor, float turn_low, float turn_high, int pool_compact) {
+    const Turn turn{turn_dim, turn_theta, turn_factor, turn_low, turn_high};
+    decode_impl<D, SinkT, R, WF, PF>(
+        live, q, win_keys, win_indices, win_indptr, win_stride, win_page_size, win_page_stride, window,
+        pool_keys, pool_indices, pool_indptr, pool_stride, pool_page_size, pool_page_stride, ratio,
+        selection, top_k, positions, req_of_token, floors, sinks, o, scale, turn, pool_compact);
 }
 
 template <int D, class SinkT, int R, int WF, int PF>
 __global__ __launch_bounds__(kThreads, 1) void decode_flat(
-    const bf16* __restrict__ q, const void* __restrict__ win_keys,
-    const u32* __restrict__ win_indices, const u32* __restrict__ win_indptr,
-    long long win_stride, int win_page_size, long long win_page_stride, int window,
-    const void* __restrict__ pool_keys, const u32* __restrict__ pool_indices,
-    const u32* __restrict__ pool_indptr, long long pool_stride, int pool_page_size,
-    long long pool_page_stride, int ratio, const i32* __restrict__ selection, int top_k,
-    const i32* __restrict__ positions, const i32* __restrict__ req_of_token,
-    const i32* __restrict__ floors, const SinkT* __restrict__ sinks, bf16* __restrict__ o,
-    float scale, int turn_dim, float turn_theta, float turn_factor, float turn_low, float turn_high,
-    int pool_compact, const u32* __restrict__ win)
-{
-    const Turn turn{turn_dim, turn_theta, turn_factor, turn_low, turn_high};
-    decode_impl<D, SinkT, R, WF, PF>(
-        q, win_keys, win_indices, win_indptr, win_stride, win_page_size, win_page_stride, window,
-        pool_keys, pool_indices, pool_indptr, pool_stride, pool_page_size, pool_page_stride, ratio,
-        selection, top_k, positions, req_of_token, floors, sinks, o, scale, turn, pool_compact, win);
+        const bf16* __restrict__ q, const void* __restrict__ win_keys,
+        const u32* __restrict__ win_indices, const u32* __restrict__ win_indptr,
+        long long win_stride, int win_page_size, long long win_page_stride, int window,
+        const void* __restrict__ pool_keys, const u32* __restrict__ pool_indices,
+        const u32* __restrict__ pool_indptr, long long pool_stride, int pool_page_size,
+        long long pool_page_stride, int ratio, const i32* __restrict__ selection, int top_k,
+        const i32* __restrict__ positions, const i32* __restrict__ req_of_token,
+        const i32* __restrict__ floors, const SinkT* __restrict__ sinks, bf16* __restrict__ o,
+        float scale, int turn_dim, float turn_theta, float turn_factor, float turn_low,
+        float turn_high, int pool_compact, FireWindow win) {
+    windowed<&decode_flat_rows<D, SinkT, R, WF, PF>>(
+        win, by_rows(q, 1ull * kHeads * D), win_keys, win_indices, win_indptr, win_stride,
+        win_page_size, win_page_stride, window, pool_keys, pool_indices, pool_indptr, pool_stride,
+        pool_page_size, pool_page_stride, ratio, by_rows(selection, top_k), top_k,
+        by_rows(positions, 1), by_rows(req_of_token, 1), by_rows(floors, 1), sinks,
+        by_rows(o, 1ull * kHeads * D), scale, turn_dim, turn_theta, turn_factor, turn_low,
+        turn_high, pool_compact);
 }
 
 }  // namespace pie::attn::compressed

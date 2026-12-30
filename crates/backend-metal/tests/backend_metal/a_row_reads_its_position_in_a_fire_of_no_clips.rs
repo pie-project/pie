@@ -51,7 +51,6 @@ fn a_row_reads_its_position_in_a_fire_of_no_clips() {
                 max_lanes: 4,
                 max_tokens: 16,
                 buckets: vec![16],
-                max_adapters: 0,
                 page_size: 16,
                 max_context: 64,
                 context_from: Default::default(),

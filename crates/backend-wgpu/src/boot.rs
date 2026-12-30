@@ -57,6 +57,10 @@ fn device_boot(doc: &toml::Table) -> Result<DeviceBoot, String> {
         #[cfg(feature = "test-limits")]
         max_buffer: None,
         #[cfg(feature = "test-limits")]
+        max_groups: None,
+        #[cfg(feature = "test-limits")]
+        max_workgroup_bytes: None,
+        #[cfg(feature = "test-limits")]
         submit_bound: None,
         #[cfg(feature = "test-limits")]
         fires_stated: false,

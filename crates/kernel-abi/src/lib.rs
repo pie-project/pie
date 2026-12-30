@@ -3,7 +3,7 @@
 //!
 //! Both consolidated shipped packs (`pie-kernels-{cuda,rocm,metal}` compiled as
 //! `cdylib` or static `rlib` on `wasm32`/iOS/single-binary builds) and external
-//! C++/CUDA/Mirage/FlashInfer `.so` drop-ins under `$PIE_HOME/kernels/` expose
+//! C++/CUDA/Mirage/FlashInfer `.so` drop-ins under `<kernels_dir>/` expose
 //! the exact same `#[repr(C)]` [`PieKernelVtable`].
 //!
 //! Safety & Isolation guarantees:

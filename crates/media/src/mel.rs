@@ -6,7 +6,9 @@
 //! the edges, `ln(x + 2^-24)` and, where the model normalizes it, each
 //! band to zero mean and unit deviation, as its release does
 //! ([`Normalization`])). Either sums a Slaney-normalized
-//! bank of `mels` over 0 to half the rate. The figures are the model's, as
+//! bank of `mels` over 0 to half the rate; others state another bank
+//! ([`Bank`]), magnitudes summed in place of powers ([`Spectrum`]) and a
+//! logarithm of their own floor. The figures are the model's, as
 //! its program states them.
 //!
 //! A model that hears the samples themselves may take them normalized over
@@ -31,6 +33,10 @@ pub struct Spec {
     pub preemphasis: Option<f32>,
     /// What a frame reads past the clip's edges.
     pub edge: Edge,
+    /// What of a frame's transform the bands sum.
+    pub spectrum: Spectrum,
+    /// The bands' filters.
+    pub bank: Bank,
     /// How the bands' power becomes the log-mel.
     pub scale: Scale,
     /// The clip's last frames left out, before `scale` finds its peak.
@@ -47,6 +53,29 @@ pub enum Edge {
     /// Nothing: every frame lies within the clip (`torch.stft(center=False)`),
     /// the first from its first sample.
     Within,
+    /// Silence before the clip and nothing past it: the first frame is
+    /// centred on its first sample, and the last is the last whose window
+    /// ends before the clip's last sample.
+    Before,
+}
+
+/// What of a frame's transform the bands sum.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spectrum {
+    Power,
+    /// The root of each bin's power, a power under `least` read as `least`.
+    Magnitude {
+        least: f64,
+    },
+}
+
+/// The bands' triangular filters over 0 to half the rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bank {
+    /// Slaney's mel scale, each filter of unit area.
+    Slaney,
+    /// HTK's mel scale, each filter of unit height.
+    Htk,
 }
 
 /// How a band's power becomes its log-mel.
@@ -57,11 +86,17 @@ pub enum Scale {
     /// `log10`, floored at this value whatever the clip, mapped by
     /// `(x + 4) / 4`: a stream's frames do not wait for its peak.
     Floored(f32),
-    /// `ln(x + 2^-24)`.
-    Ln,
+    /// `ln(x + offset)`.
+    Ln { offset: f64 },
+    /// `log10(max(x, least))`.
+    Log10 { least: f64 },
     /// `ln(x + 2^-24)`, then each band normalized over the clip's frames.
     Normalized(Normalization),
 }
+
+/// What [`Scale::Ln`] adds where a model states no other, and
+/// [`Scale::Normalized`] always.
+pub const LN_OFFSET: f64 = 1.0 / (1u32 << 24) as f64;
 
 /// How a band is brought to zero mean and unit deviation over its frames:
 /// `(x - mean) / sqrt(var + eps)` or `(x - mean) / (sqrt(var) + eps)`, the
@@ -127,16 +162,25 @@ fn mel_to_hz(m: f64) -> f64 {
     }
 }
 
-/// The Slaney-normalized triangular bank, `[mels][bins]`.
-fn mel_bank(rate: u32, mels: usize, bins: usize) -> Vec<Vec<f64>> {
-    let (lo, hi) = (hz_to_mel(0.0), hz_to_mel(f64::from(rate) / 2.0));
-    let edges: Vec<f64> = (0..mels + 2)
-        .map(|i| mel_to_hz(lo + (hi - lo) * i as f64 / (mels + 1) as f64))
-        .collect();
+/// The triangular bank, `[mels][bins]`.
+fn mel_bank(bank: Bank, rate: u32, mels: usize, bins: usize) -> Vec<Vec<f64>> {
+    let half = f64::from(rate) / 2.0;
+    // (the `i`-th of the filters' edges, evenly spaced in mels)
+    let edge = |i: usize| {
+        let share = i as f64 / (mels + 1) as f64;
+        match bank {
+            Bank::Slaney => mel_to_hz(hz_to_mel(half) * share),
+            Bank::Htk => 700.0 * ((1.0 + half / 700.0).powf(share) - 1.0),
+        }
+    };
+    let edges: Vec<f64> = (0..mels + 2).map(edge).collect();
     let freq = |k: usize| f64::from(rate) / 2.0 * k as f64 / (bins - 1) as f64;
     (0..mels)
         .map(|m| {
-            let norm = 2.0 / (edges[m + 2] - edges[m]);
+            let norm = match bank {
+                Bank::Slaney => 2.0 / (edges[m + 2] - edges[m]),
+                Bank::Htk => 1.0,
+            };
             (0..bins)
                 .map(|k| {
                     let f = freq(k);
@@ -244,7 +288,8 @@ fn transform(
 
 /// The log-mel of `samples`, at `spec.rate`, `[mels][frames]` row-major,
 /// and the frame count: one a `hop`, or as many as lie within the clip
-/// ([`Edge::Within`]), less `spec.trim`.
+/// ([`Edge::Within`]) or end before its last sample ([`Edge::Before`]), less
+/// `spec.trim`.
 #[must_use]
 pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
     let Spec {
@@ -256,10 +301,13 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
     } = spec;
     let n = samples.len();
     let within = spec.edge == Edge::Within;
-    let whole = if within {
-        n.checked_sub(n_fft).map_or(0, |rest| rest / hop + 1)
-    } else {
-        n / hop
+    let length = spec.window.clamp(1, n_fft);
+    let whole = match spec.edge {
+        Edge::Within => n.checked_sub(n_fft).map_or(0, |rest| rest / hop + 1),
+        Edge::Before => (n + length / 2)
+            .checked_sub(length + 1)
+            .map_or(0, |rest| rest / hop + 1),
+        Edge::Reflect | Edge::Zeros => n / hop,
     };
     let frames = whole.saturating_sub(spec.trim);
     if frames == 0 {
@@ -283,7 +331,6 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
     };
     let bins = n_fft / 2 + 1;
     // The window, centred in the transform's `n_fft` (as `torch.stft` pads it).
-    let length = spec.window.clamp(1, n_fft);
     let offset = (n_fft - length) / 2;
     let period = if spec.symmetric { length - 1 } else { length }.max(1);
     let window: Vec<f64> = (0..n_fft)
@@ -292,7 +339,7 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
             None => 0.0,
         })
         .collect();
-    let bank = mel_bank(rate, mels, bins);
+    let bank = mel_bank(spec.bank, rate, mels, bins);
     // Each filter's nonzero span, so a frame only sums where it weighs.
     let spans: Vec<(usize, usize)> = bank
         .iter()
@@ -309,7 +356,7 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
     let at = |i: isize| -> f64 {
         let j = match spec.edge {
             _ if (0..=last).contains(&i) => i,
-            Edge::Zeros | Edge::Within => return 0.0,
+            Edge::Zeros | Edge::Within | Edge::Before => return 0.0,
             Edge::Reflect if i < 0 => -i,
             Edge::Reflect => 2 * last - i,
         };
@@ -331,22 +378,29 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
             }
             let [first, second] = &mut pair;
             powers.of_packed(first, second);
+            if let Spectrum::Magnitude { least } = spec.spectrum {
+                for bin in first.iter_mut().chain(second) {
+                    *bin = bin.max(least).sqrt();
+                }
+            }
         }
-        let power = &pair[t % 2];
+        let bins = &pair[t % 2];
         for (m, (filter, &(lo, hi))) in bank.iter().zip(&spans).enumerate() {
             let e: f64 = filter[lo..hi]
                 .iter()
-                .zip(&power[lo..hi])
+                .zip(&bins[lo..hi])
                 .map(|(f, p)| f * p)
                 .sum();
             out[m * frames + t] = match spec.scale {
                 Scale::Peak | Scale::Floored(_) => e.max(1e-10).log10() as f32,
-                Scale::Ln | Scale::Normalized(_) => (e + 2f64.powi(-24)).ln() as f32,
+                Scale::Log10 { least } => e.max(least).log10() as f32,
+                Scale::Ln { offset } => (e + offset).ln() as f32,
+                Scale::Normalized(_) => (e + LN_OFFSET).ln() as f32,
             };
         }
     }
     match spec.scale {
-        Scale::Ln => {}
+        Scale::Ln { .. } | Scale::Log10 { .. } => {}
         Scale::Peak => {
             let peak = out.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             for v in &mut out {
@@ -377,6 +431,8 @@ mod tests {
         symmetric: false,
         preemphasis: None,
         edge: Edge::Reflect,
+        spectrum: Spectrum::Power,
+        bank: Bank::Slaney,
         scale: Scale::Peak,
         trim: 0,
     };
@@ -445,7 +501,10 @@ mod tests {
             .map(|i| (i as f32 * 0.3).sin() * 0.5 + 0.1 * (i as f32 * 0.013).sin())
             .collect();
         for (scale, want) in [
-            (Scale::Ln, [-5.2207, -15.5517, -14.482, -7.2314]),
+            (
+                Scale::Ln { offset: LN_OFFSET },
+                [-5.2207, -15.5517, -14.482, -7.2314],
+            ),
             (Scale::Normalized(NEMO), [2.7563, -0.5744, 0.2768, 2.3914]),
         ] {
             let spec = Spec {
@@ -465,6 +524,57 @@ mod tests {
                 assert!((g - w).abs() < 2e-3, "{scale:?}: {got:?} is not {want:?}");
             }
         }
+    }
+
+    /// Two tones, and the figures of transformers' extractors over them (8
+    /// bands): `Gemma4AudioFeatureExtractor`'s, whose last frame a clip of
+    /// whole hops lacks, and `InklingFeatureExtractor`'s, past a silence.
+    #[test]
+    fn a_log_mel_of_magnitudes_is_its_extractors() {
+        let tones = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (i as f32 * 0.3).sin() * 0.5 + 0.1 * (i as f32 * 0.013).sin())
+                .collect()
+        };
+        let near = |got: &[f32], want: &[f32]| {
+            let near = got.iter().zip(want).all(|(g, w)| (g - w).abs() < 2e-3);
+            assert!(near, "{got:?} is not {want:?}");
+        };
+        let gemma = Spec {
+            mels: 8,
+            n_fft: 512,
+            window: 320,
+            edge: Edge::Before,
+            spectrum: Spectrum::Magnitude { least: 0.0 },
+            bank: Bank::Htk,
+            scale: Scale::Ln { offset: 1e-3 },
+            ..WHISPER
+        };
+        for (n, count, last) in [(1650, 10, -6.102), (1600, 9, -5.9001), (1601, 10, -6.102)] {
+            let (mel, frames) = log_mel(&tones(n), gemma);
+            assert_eq!(frames, count, "{n} samples");
+            let got = [mel[0], mel[3 * frames + 5], mel[8 * frames - 1]];
+            near(&got, &[2.736, -1.9775, last]);
+        }
+        assert_eq!([160, 161].map(|n| log_mel(&tones(n), gemma).1), [0, 1]);
+
+        let inkling = Spec {
+            mels: 8,
+            n_fft: 1600,
+            window: 1600,
+            hop: 800,
+            edge: Edge::Zeros,
+            spectrum: Spectrum::Magnitude { least: 1e-10 },
+            scale: Scale::Log10 { least: 1e-10 },
+            ..WHISPER
+        };
+        let mut clip = tones(2500);
+        clip[..900].fill(0.0);
+        clip.resize(3200, 0.0);
+        let (mel, frames) = log_mel(&clip, inkling);
+        assert_eq!(frames, 4);
+        near(&mel[..4], &[-6.0001, -0.6446, -1.4691, -0.7496]);
+        near(&mel[28..], &[-6.0, -1.8861, -3.2915, -1.5605]);
     }
 
     /// NeMo's per-band normalization (`normalize_batch`).

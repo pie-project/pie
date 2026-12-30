@@ -619,6 +619,13 @@ impl Run<'_> {
         let ([cut, _], [left, right]) = (widths.as_slice(), outs.as_slice()) else {
             return Ok(false);
         };
+        let Some(&poem_ir::Def::Op(product)) = self.values().get(y.0 as usize).map(|d| &d.def)
+        else {
+            return Ok(false);
+        };
+        if !self.lands_ahead(product, &[*left, *right]) {
+            return Ok(false);
+        }
         // Both halves are read: a half the compiler cut has no slot to land in.
         if *x != y || !nodes.contains(at) || !self.slotted(*left) || !self.slotted(*right) {
             return Ok(false);
@@ -711,7 +718,8 @@ impl Run<'_> {
             }
             at += 1;
         }
-        if members.len() < 2 || !nodes.contains(&first) {
+        let later: Vec<poem_ir::ValueId> = members.iter().skip(1).map(|m| m.1).collect();
+        if members.len() < 2 || !nodes.contains(&first) || !self.lands_ahead(first, &later) {
             return Ok(false);
         }
         let x = self.tensor(act)?;
@@ -766,6 +774,7 @@ impl Run<'_> {
                             && self.readers_of(y).len() == 1
                             && nodes.contains(&at)
                             && !self.covered(at)
+                            && self.lands_ahead(first, outs)
                             && at > last
                             && widths[0] % 64 == 0
                             && widths[0] < out.width =>
@@ -1213,7 +1222,6 @@ impl Run<'_> {
                     poem_ir::RouteScore::Softmax
                     | poem_ir::RouteScore::SigmoidSink { .. }
                     | poem_ir::RouteScore::SqrtSoftplus { .. }
-                    | poem_ir::RouteScore::Predict
                     | poem_ir::RouteScore::Hash { .. },
                 groups: Some(_),
                 ..
@@ -1224,7 +1232,6 @@ impl Run<'_> {
                 logits,
                 bias,
                 scale,
-                hint: None,
                 experts,
                 top_k,
                 score: poem_ir::RouteScore::SigmoidSink { sink, scaling },
@@ -1395,7 +1402,6 @@ impl Run<'_> {
                 top_k,
                 routes,
                 weights,
-                hint: _,
                 score:
                     poem_ir::RouteScore::Sigmoid {
                         renormalize,
@@ -1453,43 +1459,6 @@ impl Run<'_> {
                 bias: Some(bias),
                 experts,
                 top_k,
-                routes,
-                weights,
-                score: poem_ir::RouteScore::Predict,
-                ..
-            } => {
-                if self.try_linear_primitive(
-                    "linear.moe_route",
-                    vec![Some(*logits), Some(*bias), None, None, None],
-                    vec![Some(*routes), Some(*weights)],
-                    vec![
-                        poem_ir::BoundAttr::Str("predict".to_owned()),
-                        poem_ir::BoundAttr::U32(*experts),
-                        poem_ir::BoundAttr::U32(*top_k),
-                        poem_ir::BoundAttr::Bool(false),
-                        poem_ir::BoundAttr::F32(1.0),
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                    ],
-                )? {
-                    return Ok(());
-                }
-                linear::moe::predict_route(
-                    self.ctx(),
-                    self.tensor(*logits)?,
-                    self.tensor(*bias)?,
-                    *experts,
-                    *top_k,
-                    self.tensor(*routes)?,
-                    self.tensor(*weights)?,
-                )
-            }
-            Linear::MoeRoute {
-                logits,
-                bias: Some(bias),
-                experts,
-                top_k,
-                hint: _,
                 routes,
                 weights,
                 score:

@@ -33,6 +33,7 @@ mod tests {
             stops: vec![3],
             bos: None,
             think: Some(THINK),
+            calls_open: None,
         };
         let mut req = ChatRequest::new(Vec::new());
         req.tools = vec![

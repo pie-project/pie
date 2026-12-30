@@ -27,8 +27,6 @@ sdpa.merge_warp = true
 sdpa.selected_mma = true
 sdpa.pool_mma = true
 sdpa.index_mma = true
-sdpa.index_radix = true
-ssm.kda_chunked = true
 ssm.kda_step_fused = true
 ssm.conv_vec4 = true
 ssm.gdn_out_bf16 = true
@@ -112,7 +110,6 @@ measured = [
   "kernel.sdpa.prefill.ctas_per_sm",
   "kernel.sdpa.prefill.wide_sliding",
   "engine.copies",
-  "engine.host_planes",
   "engine.lattice_steps",
   "engine.prefill_lattice_from",
   "engine.prefill_lattice_steps",

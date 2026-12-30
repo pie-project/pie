@@ -13,7 +13,7 @@ use super::*;
 use crate::pipeline::fire::rs::{
     GroupFold, GroupPlan, PreparedRs, RsPlan, demand, prepare, prepare_many, settle,
 };
-use crate::store::rs::{RsGeometry, RsStore, RsUnits, RsWorkingSetId};
+use crate::store::rs::{RsError, RsGeometry, RsGrant, RsStore, RsUnits, RsWorkingSetId};
 
 /// The window buffer: 4 rows a slot.
 const WB: EngineShape = EngineShape(6);
@@ -93,7 +93,7 @@ fn lanes_of(
         ..crate::engine::FireRequest::default()
     };
     out.apply_to(&mut req);
-    crate::pipeline::fire::rs::apply_shared(&mut req, Some(shared), Some(out));
+    crate::pipeline::fire::rs::apply_shared(&mut req, Some(shared), Some(out), &Default::default());
     req.lanes.into_iter().map(|lane| lane.lane).collect()
 }
 
@@ -151,6 +151,55 @@ fn a_save_inside_a_fire_asks_nothing_and_yields_when_no_record_is_free() {
             rs.keep(out.snapshots[0].snapshot, [4; 32], None);
         }
     }
+}
+
+/// A lane that names no record states no window; and a set whose first rows
+/// such lanes wrote takes its first record where they end.
+#[test]
+fn a_set_takes_a_record_only_once_a_fire_reads_one() {
+    let facts = windowed_facts();
+    let (shared, stores) = stores_of(&facts);
+    let mut req = crate::engine::FireRequest {
+        lanes: vec![crate::engine::fire::lane_of(0, vec![1; 7], 0, Vec::new())],
+        ..crate::engine::FireRequest::default()
+    };
+    crate::pipeline::fire::rs::apply_shared(&mut req, Some(&shared), None, &Default::default());
+    let lane = &req.lanes[0].lane;
+    assert_eq!(
+        (&lane.record, lane.window),
+        (&::engine::LaneRecord::Null, None)
+    );
+    let mut rs = stores.rs.lock().unwrap();
+    let free = rs.free().slots;
+    let ws = rs.create_working_set(geom());
+    rs.stand_at(ws, 7).unwrap();
+    assert_eq!((rs.frozen(ws).unwrap(), rs.free().slots), (7, free));
+    let out = prepare_many(&mut rs, &[ws], &one(vec![0], 7..9, GroupFold::None), None).unwrap();
+    assert_eq!(table(&lanes_of(&out, &shared, &[(7, 2)], 7)[0]).len(), 2);
+    settle(&mut rs, out.txn);
+}
+
+/// A window kept at a row inside a buffer slot is resumed there: the fire
+/// that goes on from it finds its first rows in the slot that row lies in.
+#[test]
+fn a_window_kept_inside_a_slot_goes_on_from_its_row() {
+    let facts = windowed_facts();
+    let (shared, stores) = stores_of(&facts);
+    let mut rs = stores.rs.lock().unwrap();
+    let ws = warm(&mut rs, 4);
+    let RsPlan::Groups(mut groups) = one(vec![0], 4..12, GroupFold::Host(8));
+    // (counted in the fire: row 7)
+    groups[0].snapshots = vec![3];
+    let out = prepare_many(&mut rs, &[ws], &RsPlan::Groups(groups), None).unwrap();
+    rs.keep(out.snapshots[0].snapshot, [7; 32], None);
+    settle(&mut rs, out.txn);
+    let next = rs.create_working_set(geom());
+    assert!(rs.adopt_checkpoint(next, &[7; 32]).unwrap());
+    assert_eq!((rs.frozen(ws).unwrap(), rs.frozen(next).unwrap()), (12, 7));
+    let out = prepare_many(&mut rs, &[next], &one(vec![0], 7..9, GroupFold::None), None).unwrap();
+    let lanes = lanes_of(&out, &shared, &[(7, 2)], 7);
+    assert_eq!(table(&lanes[0]).len(), 2, "rows 4..8 and 8..12");
+    settle(&mut rs, out.txn);
 }
 
 /// A ring at chunk starts (CONTRACT-BC 21, `SlotRole::Ring`): one slot a
@@ -362,8 +411,8 @@ fn a_parked_fire_s_record_is_suspended_and_comes_back_under_its_id() {
             "given back, its record goes at once"
         );
         let mut grant = rs.reserve(freed).unwrap();
-        rs.vm_prepare_restore(&sets, &mut grant).unwrap();
-        rs.vm_commit_restore(&sets);
+        let (given, _) = rs.vm_prepare_restore(&sets, &mut grant).unwrap();
+        rs.vm_commit_restore(given);
         rs.release_reservation(grant);
         assert_eq!(rs.vm_suspended_units(), before, "back");
         rs.unpark_fire(&seqs, &[]);
@@ -373,6 +422,63 @@ fn a_parked_fire_s_record_is_suspended_and_comes_back_under_its_id() {
         assert_eq!(rs.vm_suspended_units(), before, "touched again, it stays");
         settle(&mut rs, held.txn);
         assert_eq!(rs.vm_suspended_units(), before.add(freed));
+    }
+}
+
+/// Two sets hold one state and are put out together; one of them goes,
+/// whichever it is. The state comes back with the other under its id, where
+/// it went at once and where it goes only once a fire has read it, and a
+/// restore whose pins fail leaves it as it was.
+#[test]
+fn a_state_two_sets_hold_comes_back_with_the_one_left() {
+    for (facts, read, first_goes) in [windowed_facts as fn() -> ChunkFacts, hybrid_facts]
+        .into_iter()
+        .flat_map(|facts| [(facts, false), (facts, true)])
+        .flat_map(|(facts, read)| [(facts(), read, true), (facts(), read, false)])
+    {
+        let (_shared, stores) = stores_of(&facts);
+        let mut rs = stores.rs.lock().unwrap();
+        rs.attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
+        let first = warm(&mut rs, 8);
+        let reading = read.then(|| {
+            let key = [1; 32];
+            assert!(rs.checkpoint(first, key, None).unwrap());
+            let other = rs.create_working_set(geom());
+            assert!(rs.adopt_checkpoint_checked(other, &key).unwrap().0);
+            let on_its_way = prepare(&mut rs, other, 8).unwrap();
+            rs.drop_cache();
+            rs.release_working_set(other);
+            on_its_way
+        });
+        let second = rs.fork(first).unwrap();
+        let (goes, stays) = match first_goes {
+            true => (first, second),
+            false => (second, first),
+        };
+        let (record, both) = (
+            rs.folded_slot(stays).unwrap(),
+            HashSet::from([first, second]),
+        );
+        let freed = rs.vm_suspend(&both);
+        assert!(!freed.is_zero());
+        rs.release_working_set(goes);
+        assert_eq!(rs.swapped_units(&HashSet::from([stays])), freed, "owed");
+        if let Some(on_its_way) = reading {
+            settle(&mut rs, on_its_way.txn);
+        }
+        for pins_fail in [true, false] {
+            assert_eq!(rs.vm_suspended_units(), freed);
+            let mut grant = rs.reserve(freed).unwrap();
+            let (given, pins) = rs.vm_prepare_restore(&both, &mut grant).unwrap();
+            assert!(!pins.is_empty());
+            match pins_fail {
+                true => rs.vm_abort_restore(given),
+                false => rs.vm_commit_restore(given),
+            }
+            rs.release_reservation(grant);
+        }
+        assert!(rs.vm_suspended_units().is_zero(), "back");
+        assert_eq!(rs.folded_slot(stays).unwrap(), record, "under its id");
     }
 }
 
@@ -437,4 +543,106 @@ fn a_checkpoint_a_fire_reads_is_not_set_aside() {
         assert!(!rs.keeps_checkpoint(&key) || rs.has_checkpoint(&key));
         settle(&mut rs, on_its_way.txn);
     }
+}
+
+/// A load whose one state is windowed layers, an encoder's beside classes
+/// that read none, holds a pass's rows back from its rings in the window
+/// buffer; one with a recurrent state no buffer carries folds them as it
+/// runs, windowed layers beside it or not.
+#[test]
+fn rings_alone_hold_rows_back_and_an_unbuffered_state_does_not() {
+    let unbuffered = |mut facts: ChunkFacts| {
+        facts
+            .shapes
+            .retain(|shape| shape.role != SlotRole::RsBuffer);
+        facts
+    };
+    let mut rings = unbuffered(hybrid_facts());
+    rings.shapes.retain(|shape| shape.id != CONV);
+    rings.record_bytes = rings.ring_bytes();
+    for (facts, folds) in [(rings, false), (unbuffered(hybrid_facts()), true)] {
+        facts.validate().unwrap();
+        let (_, stores) = stores_of(&facts);
+        let rs = stores.rs.lock().unwrap();
+        assert_eq!((rs.folds_as_run(), rs.holds_unfolded()), (folds, !folds));
+    }
+}
+
+/// A state is put out, and a saved handle of it forked there. The fork comes
+/// back alone, whole, and takes a fire; what a failed restore gave goes back,
+/// and the first comes back with nothing left to ask for.
+#[test]
+fn a_state_forked_while_it_is_out_comes_back_with_the_fork_alone() {
+    for facts in [windowed_facts(), hybrid_facts()] {
+        let (_shared, stores) = stores_of(&facts);
+        let mut rs = stores.rs.lock().unwrap();
+        rs.attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
+        let first = warm(&mut rs, 8);
+        let one = HashSet::from([first]);
+        let there = rs.private_slot_refs(&one);
+        let freed = rs.vm_suspend(&one);
+        assert!(!freed.is_zero());
+        let fork = rs.fork(first).unwrap();
+        let (alone, both) = (HashSet::from([fork]), HashSet::from([first, fork]));
+        for pins_fail in [true, false] {
+            assert_eq!(rs.swapped_units(&alone), freed, "owed to the fork too");
+            let mut grant = rs.reserve(freed).unwrap();
+            let (given, pins) = rs.vm_prepare_restore(&alone, &mut grant).unwrap();
+            assert!(!pins.is_empty());
+            let also = rs.vm_prepare_restore(&one, &mut RsGrant::default());
+            assert!(matches!(also, Err(RsError::MoveInFlight)));
+            match pins_fail {
+                true => rs.vm_abort_restore(given),
+                false => rs.vm_commit_restore(given),
+            }
+        }
+        let refs = |rs: &RsStore, sets| -> usize {
+            let refs = rs.private_slot_refs(sets);
+            refs.iter().map(|(_, refs)| refs.len()).sum()
+        };
+        let whole: usize = there.iter().map(|(_, refs)| refs.len()).sum();
+        assert_eq!(refs(&rs, &both), whole, "each slot has its room");
+        let fire = prepare(&mut rs, fork, 8).expect("it takes a fire");
+        settle(&mut rs, fire.txn);
+
+        assert!(rs.swapped_units(&one).is_zero(), "there already");
+        let (given, pins) = rs
+            .vm_prepare_restore(&one, &mut RsGrant::default())
+            .unwrap();
+        assert!(given.is_empty() && pins.is_empty());
+        rs.vm_commit_restore(given);
+        rs.release_working_set(first);
+        rs.release_working_set(fork);
+        assert!(rs.vm_suspended_units().is_zero());
+    }
+}
+
+/// A page a fire copies before it writes there is stated once, on the first
+/// lane that writes the copy, whatever lane stands ahead of it.
+#[test]
+fn a_page_copy_is_stated_on_the_lane_that_writes_it() {
+    let (shared, _) = stores_of(&windowed_facts());
+    let lane = |at, pages: &[u32]| crate::engine::fire::lane_of(at, vec![1], 5, pages.to_vec());
+    let mut req = crate::engine::FireRequest {
+        lanes: vec![
+            lane(0, &[1, 2]),
+            lane(1, &[1, 9]),
+            lane(2, &[1, 9]),
+            lane(3, &[5, 10]),
+        ],
+        ..crate::engine::FireRequest::default()
+    };
+    // (page 11 lies past the rows of any lane)
+    let copies = (vec![2, 3, 6], vec![9, 11, 10]);
+    crate::pipeline::fire::rs::apply_shared(&mut req, Some(&shared), None, &copies);
+    let stated: Vec<_> = req.lanes.iter().map(|at| at.slot_copies.clone()).collect();
+    assert_eq!(
+        stated,
+        [
+            Vec::new(),
+            vec![(LIST, vec![[2, 9], [3, 11]])],
+            Vec::new(),
+            vec![(LIST, vec![[6, 10]])],
+        ]
+    );
 }

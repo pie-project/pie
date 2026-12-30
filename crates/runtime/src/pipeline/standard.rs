@@ -411,6 +411,7 @@ mod tests {
                     EngineCaps::default(),
                     eta_ir::validate::Budget {
                         room_bytes: u64::MAX,
+                        stages_whole: true,
                         submit: None,
                     },
                     None,

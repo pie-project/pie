@@ -1,0 +1,17 @@
+# DoRA: LoRA's sum, each output times `scale`: its trained magnitude over the
+# norm of its row of `W + B A`, which whoever writes the adapter's file works
+# out. It scales no bias, so it corrects a linear without one.
+
+load("//lib/elemwise.poem", "residual_add")
+
+UNBIASED = True
+
+def banks(in_dim, out_dim, rank):
+    return struct(
+        lora_a = adapter_weight([rank, in_dim]),
+        lora_b = adapter_weight([out_dim, rank]),
+        scale = adapter_weight([out_dim]),
+    )
+
+def forward(s, x, y):
+    return residual_add(ops.linear.matmul(ops.linear.matmul(x, s.lora_a), s.lora_b), y) * s.scale

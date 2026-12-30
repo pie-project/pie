@@ -1,13 +1,13 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Position-table taps for each patch: bilinear (kind 0) over its image's
+// Position-table taps for each patch: corners (kind 0), bilinear over its image's
 // grid stretched onto a side x side table, axes (kind 1), one unit tap on
 // the column into the first `side` rows and one on the row into the next
-// `side`, or centered (kind 2), bilinear at each patch's centre with a tap
-// off the table weighing nothing.
-static inline void axis_taps(int index, int size, int side, bool centered, thread int* taps, thread float* w) {
-  const float src = centered
+// `side`, or centres, bilinear at each patch's centre with a tap off the
+// table weighing nothing (kind 2) or reading its edge (kind 3).
+static inline void axis_taps(int index, int size, int side, int kind, thread int* taps, thread float* w) {
+  const float src = kind >= 2
       ? (float(index) + 0.5f) * float(side) / float(size) - 0.5f
       : float(index) * float(side - 1) / float(max(size - 1, 1));
   const float fl = floor(src);
@@ -15,7 +15,7 @@ static inline void axis_taps(int index, int size, int side, bool centered, threa
     const int raw = int(fl) + t;
     taps[t] = clamp(raw, 0, side - 1);
     w[t] = max(1.0f - fabs(src - fl - float(t)), 0.0f);
-    if (centered && (raw < 0 || raw > side - 1)) w[t] = 0.0f;
+    if (kind == 2 && (raw < 0 || raw > side - 1)) w[t] = 0.0f;
   }
 }
 
@@ -49,8 +49,8 @@ static inline void axis_taps(int index, int size, int side, bool centered, threa
   const int gw = grids[lo * 3 + 2];
   int h_taps[2], w_taps[2];
   float h_w[2], w_w[2];
-  axis_taps(row, gh, side, kind == 2, h_taps, h_w);
-  axis_taps(col, gw, side, kind == 2, w_taps, w_w);
+  axis_taps(row, gh, side, kind, h_taps, h_w);
+  axis_taps(col, gw, side, kind, w_taps, w_w);
   for (int a = 0; a < 2; ++a) {
     for (int b = 0; b < 2; ++b) {
       ids[n * 4 + a * 2 + b] = h_taps[a] * side + w_taps[b];

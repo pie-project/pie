@@ -199,7 +199,7 @@ fn run_sync(args: Cli) -> Result<ExitCode> {
             .worker_threads
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from));
         let rt = cli::build_tokio_runtime(worker_threads)?;
-        return rt.block_on(async move {
+        let serve = async move {
             let ctx = daemon::init(
                 daemon::BootSpec::new("worker")
                     .version(env!("CARGO_PKG_VERSION"))
@@ -207,12 +207,14 @@ fn run_sync(args: Cli) -> Result<ExitCode> {
                 args.global.clone(),
             )?;
             serve_join(ctx, &args, follower_doc, &leader_addr).await
-        });
+        };
+        return daemon::stop::run(&rt, serve, server::device_ended, cli::exit_code);
     }
 
     let cfg = build_worker_config(&raw_config, config_path.as_deref(), &args)?;
     let rt = cli::build_tokio_runtime(cfg.server.worker_threads)?;
-    rt.block_on(run_leader_or_single(args, cfg))
+    let serve = run_leader_or_single(args, cfg);
+    daemon::stop::run(&rt, serve, server::device_ended, cli::exit_code)
 }
 
 async fn run_leader_or_single(args: Cli, cfg: server::Config) -> Result<ExitCode> {
@@ -560,6 +562,7 @@ async fn run_worker_until_exit(
             let _ = tx.send(reason);
         }
     }));
+    let drain = Duration::from(cfg.server.drain);
     let handle = server::run_mesh(cfg, mesh).await?;
     tracing::info!(url = %handle.url(), "pie cluster runtime serving");
     println!("✓ Cluster runtime ready at {}", handle.url());
@@ -593,10 +596,22 @@ async fn run_worker_until_exit(
             fault_rx,
             server::DRAIN_GRACE,
             async move {
-                if let Some(h) = h_sig.lock().await.take() {
-                    h.drain(Duration::from_secs(15)).await;
-                    h.shutdown().await;
-                }
+                let Some(h) = h_sig.lock().await.take() else {
+                    return true;
+                };
+                h.drain(drain).await;
+                let written = h.finish_writes().await;
+                daemon::stop::tear_down(
+                    "worker",
+                    daemon::stop::TEARDOWN,
+                    move || server::WorkerHandle::leaving(written),
+                    |stage| async move {
+                        stage.at("the engine and its device");
+                        h.shutdown().await;
+                    },
+                )
+                .await;
+                written
             },
             async move {
                 if let Some(mut h) = h_flt.lock().await.take() {

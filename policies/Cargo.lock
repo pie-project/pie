@@ -16,14 +16,14 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "cluster-defaults"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
 ]
 
 [[package]]
 name = "deadline"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
  "worker-defaults",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "default"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
  "worker-defaults",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "default-cluster"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "cluster-defaults",
  "policy",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "drain-migrate"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "cluster-defaults",
  "policy",
@@ -61,7 +61,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "fair"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
  "worker-defaults",
@@ -114,7 +114,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "keep-session"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
  "worker-defaults",
@@ -140,14 +140,14 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "noop"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
 ]
 
 [[package]]
 name = "pin"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "cluster-defaults",
  "policy",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "policy"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "wit-bindgen",
 ]
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "priority"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
  "worker-defaults",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "rebalance"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "cluster-defaults",
  "policy",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "replicate"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "cluster-defaults",
  "policy",
@@ -284,42 +284,42 @@ dependencies = [
 
 [[package]]
 name = "test-pause"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
 ]
 
 [[package]]
 name = "test-route"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
 ]
 
 [[package]]
 name = "test-share"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
 ]
 
 [[package]]
 name = "test-spin"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
 ]
 
 [[package]]
 name = "test-trap"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
 ]
 
 [[package]]
 name = "test-watch"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
 ]
@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "worker-defaults"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "policy",
 ]

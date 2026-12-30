@@ -4,6 +4,7 @@
 
 #include "include/pie_layout.h"
 #include "prim/device.hip"
+#include "include/window.h"
 
 __device__ __forceinline__ float mla_block_sum(float val) {
     val = pie::wave_sum(val);
@@ -24,23 +25,13 @@ __device__ __forceinline__ float mla_block_sum(float val) {
     return tot_s;
 }
 
-extern "C" __global__ void pie_mla_latents_bf16(
-    const pie::bf16* __restrict__ kv_a,
-    const void* __restrict__ weight,
-    pie::bf16* __restrict__ kv_c,
-    pie::bf16* __restrict__ k_pe,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t total_width,
-    uint32_t kv_lora_rank,
-    float eps,
-    uint32_t weight_is_f32
-) {
-    const uint32_t live_rows = (win != nullptr) ? win->live_rows : live_rows_fallback;
-    const uint32_t row_offset = (win != nullptr) ? win->row_offset : 0u;
+__device__ __forceinline__ void pie_mla_latents_bf16_rows(
+    pie::Live live, const pie::bf16* __restrict__ kv_a, const void* __restrict__ weight,
+    pie::bf16* __restrict__ kv_c, pie::bf16* __restrict__ k_pe, uint32_t live_rows_fallback,
+    uint32_t total_width, uint32_t kv_lora_rank, float eps, uint32_t weight_is_f32) {
     const uint32_t row = blockIdx.x;
-    if (row >= live_rows) return;
-    const size_t r = static_cast<size_t>(row + row_offset);
+    if (row >= live.rows_or(live_rows_fallback)) return;
+    const size_t r = static_cast<size_t>(row);
     const uint32_t pe_dim = total_width - kv_lora_rank;
     const pie::bf16* src = kv_a + r * total_width;
     pie::bf16* dst_c = kv_c + r * kv_lora_rank;
@@ -60,6 +51,17 @@ extern "C" __global__ void pie_mla_latents_bf16(
     for (uint32_t c = threadIdx.x; c < pe_dim; c += blockDim.x) {
         dst_pe[c] = src[kv_lora_rank + c];
     }
+}
+
+extern "C" __global__ void pie_mla_latents_bf16(
+        const pie::bf16* __restrict__ kv_a, const void* __restrict__ weight,
+        pie::bf16* __restrict__ kv_c, pie::bf16* __restrict__ k_pe, pie::FireWindow win,
+        uint32_t live_rows_fallback, uint32_t total_width, uint32_t kv_lora_rank, float eps,
+        uint32_t weight_is_f32) {
+    pie::windowed<&pie_mla_latents_bf16_rows>(
+        win, pie::by_rows(kv_a, total_width), weight, pie::by_rows(kv_c, kv_lora_rank),
+        pie::by_rows(k_pe, 1ull * (total_width - kv_lora_rank)), live_rows_fallback, total_width,
+        kv_lora_rank, eps, weight_is_f32);
 }
 
 extern "C" __global__ void pie_mla_decode_bf16(

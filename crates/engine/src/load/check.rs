@@ -1,4 +1,4 @@
-//! The check of the estimate (`pie tune --check-estimate`), one for every
+//! The check of the estimate (`pie-tune --check-estimate`), one for every
 //! engine: a fire of each rung width a load lays is timed as serving runs it
 //! (its recorded body replayed), beside the estimate the load weighs its top
 //! by ([`super::FireEstimate`]); the estimate's pick (the load's fire top,

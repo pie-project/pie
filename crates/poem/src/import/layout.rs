@@ -28,6 +28,8 @@ pub enum Scheme {
     /// AWQ's or GPTQ's packed int4 words beside fp16 scales and packed
     /// zeros, a group each, and GPTQ's group of each input channel.
     Int4,
+    /// Signed bytes beside float scales, one a row.
+    Int8,
 }
 
 impl Scheme {
@@ -40,6 +42,7 @@ impl Scheme {
             "mxfp4" => Scheme::Mxfp4,
             "nvfp4" => Scheme::Nvfp4,
             "int4" => Scheme::Int4,
+            "int8" => Scheme::Int8,
             _ => return None,
         })
     }
@@ -62,6 +65,10 @@ pub enum Plane {
     Global,
     /// NVFP4's input scale.
     Input,
+    /// What NVFP4's tensor scale is the reciprocal of.
+    GlobalDivisor,
+    /// What NVFP4's input scale is the reciprocal of.
+    InputDivisor,
     /// The codes themselves, where they are stored under another name than
     /// the leg's (AWQ's and GPTQ's `qweight`).
     Codes,
@@ -81,6 +88,8 @@ impl Plane {
             "exponents" => Plane::Exponents,
             "global_scale" => Plane::Global,
             "input_scale" => Plane::Input,
+            "global_divisor" => Plane::GlobalDivisor,
+            "input_divisor" => Plane::InputDivisor,
             "codes" => Plane::Codes,
             "zeros" => Plane::Zeros,
             "order" => Plane::Order,
@@ -97,6 +106,8 @@ impl Plane {
             Plane::Exponents => "exponents",
             Plane::Global => "global_scale",
             Plane::Input => "input_scale",
+            Plane::GlobalDivisor => "global_divisor",
+            Plane::InputDivisor => "input_divisor",
             Plane::Codes => "codes",
             Plane::Zeros => "zeros",
             Plane::Order => "order",
@@ -259,6 +270,7 @@ pub(crate) fn as_released<R>(
                 }
                 Scheme::Mxfp8 => (Dtype::Mxfp8, vec![(Plane::Exponents, at("weight_scale"))]),
                 Scheme::Mxfp4 => (Dtype::Mxfp4, vec![(Plane::Exponents, at("scales"))]),
+                Scheme::Int8 => (Dtype::Bf16, vec![(Plane::Scales, at("weight_scale"))]),
             };
             (
                 (*leg).to_string(),

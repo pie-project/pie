@@ -3,13 +3,13 @@
 # decoders within it), and beside it, as each is released, the DINOv2 it
 # reads pictures with (`model.safetensors` of
 # `facebook/dinov2-with-registers-large`) and TRELLIS's structure decoder
-# (`ss_dec_conv3d_16l8_fp16.safetensors` of `microsoft/TRELLIS-image-large`).
+# (`ckpts/ss_dec_conv3d_16l8_fp16.safetensors` of
+# `microsoft/TRELLIS-image-large`).
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("../models/flito.poem", "config")
 load("./dino2.poem", "read_hf")
-load("./lib/codec.poem", "flattened", "read_wb", "told")
+load("./lib/codec.poem", "flattened", "read_wb")
 
 STATE = "state_dict."
 TOKENIZER = STATE + "pretrained_tokenizer."
@@ -165,20 +165,29 @@ def recognizes(c):
         has("input_layer.weight")
     )
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
-    b.read_files([
-        FILES[m.args.get("size", "1step")],
-        "model.safetensors",
-        "ss_dec_conv3d_16l8_fp16.safetensors",
-    ])
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    beside = {
+        "model.safetensors": "facebook/dinov2-with-registers-large@e4c89a4e05589de9b3e188688a303d0f3c04d0f3",
+        "ckpts/ss_dec_conv3d_16l8_fp16.safetensors": "microsoft/TRELLIS-image-large@25e0d31ffbebe4b5a97464dd851910efc3002d96",
+    }
+    b.read_files(
+        [FILES[c.args.get("size", "1step")]] + list(beside.keys()),
+        elsewhere = beside,
+    )
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: recognizes(c),
             extra = lambda b, s: read_release(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "gaussians.**": compute(target),
+        "generator.**": target,
+        "structure.**": compute(target),
+    }

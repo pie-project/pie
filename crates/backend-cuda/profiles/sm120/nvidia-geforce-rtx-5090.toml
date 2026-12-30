@@ -14,8 +14,6 @@ pdl = true  # 1.6% faster end to end
 qmm.long_rows = 896  # 2.2% faster end to end
 qmm.split_warps_per_sm = 29  # 1.1% faster end to end
 sdpa.decode.gqa_cluster = 4  # 2.5% faster end to end
-# sdpa.index_radix = true reset to its default: the tune timed it 1.0% faster on gpt-oss-20b,
-# which never reads it here (indexed (DSA) attention; it has none): the win was noise.
 # sdpa.prefill.tc5 = true reset to its default: the tune timed it 1.4% faster on gpt-oss-20b,
 # which never reads it here (a tcgen05 path, which sm_120 cannot run): the win was noise.
 # ssm.kda_step_fused = true reset to its default: the tune timed it 1.7% faster on gpt-oss-20b,
@@ -42,7 +40,6 @@ sdpa.merge_warp = true
 sdpa.selected_mma = true
 sdpa.pool_mma = true
 sdpa.index_mma = true
-ssm.kda_chunked = true
 ssm.conv_vec4 = true
 ssm.gdn_out_bf16 = true
 gemm.fp8_shadow = true
@@ -117,7 +114,6 @@ measured = [
   "kernel.sdpa.prefill.ctas_per_sm",
   "kernel.sdpa.prefill.wide_sliding",
   "engine.copies",
-  "engine.host_planes",
   "engine.lattice_steps",
   "engine.prefill_lattice_from",
   "engine.prefill_lattice_steps",

@@ -47,24 +47,22 @@ pub fn unserved(message: &str) -> bool {
     message.contains(&format!("[{UNSERVED_CODE}] "))
 }
 
-/// The codes the runtime's planner leads a refusal with (`[code] `) where
-/// the device and the tiers below had no room for a request just now, and
-/// another may: `admission_refused` (a newcomer's first ask fits nowhere),
-/// `tiers_full` (every tier full, the lowest process failed so the others
-/// go on) and `starved` (a wait no move could fund). The planner states
-/// them as its errors' kinds (`planner::error::{ADMISSION_REFUSED,
-/// TIERS_FULL, STARVED}`); a driver reads the host's failures as text, so
-/// it reads the code at their head, never their words.
-pub const SHORTAGE_CODES: [&str; 3] = ["admission_refused", "tiers_full", "starved"];
+/// The codes the host marks a failure with (`[code] `, its client's sentence
+/// after it) that the same request may outlive: the planner's shortages,
+/// `admission_refused` (a newcomer's first ask fits nowhere), `tiers_full`
+/// (every tier full, the lowest process failed so the others go on) and
+/// `starved` (a wait no move could fund), and `device_lost`
+/// (`engine::DEVICE_LOST`), the device's own failure under it. A driver
+/// reads the host's failures as text, so it reads the code, never the words.
+pub const AGAIN_CODES: [&str; 4] = ["admission_refused", "tiers_full", "starved", "device_lost"];
 
-/// Whether a host failure is a shortage the request may wait out by trying
-/// again: a pool's capacity refusal ([`exhausted`]) or the planner's
-/// refusal by one of [`SHORTAGE_CODES`]. A 503 (an overloaded 529), its own
+/// Whether the request may be tried again as it is after a host failure: a
+/// pool's capacity refusal ([`exhausted`]) or one of [`AGAIN_CODES`]. A 503 (an overloaded 529), its own
 /// text kept.
 #[must_use]
-pub fn shortage(message: &str) -> bool {
+pub fn again(message: &str) -> bool {
     exhausted(message)
-        || SHORTAGE_CODES
+        || AGAIN_CODES
             .iter()
             .any(|code| message.contains(&format!("[{code}] ")))
 }
@@ -72,8 +70,8 @@ pub fn shortage(message: &str) -> bool {
 /// What a client is told of a host failure (`message`), whose whole text,
 /// the engine's and the guest's wrapping of it (lanes, instances, the
 /// channel it came through), goes to the log alone: a refusal of the
-/// request's own ([`requests_own`]), the planner's shortage by its code
-/// ([`SHORTAGE_CODES`]) or what this deployment serves none of
+/// request's own ([`requests_own`]), one it may outlive
+/// ([`AGAIN_CODES`]) or what this deployment serves none of
 /// ([`unserved`]) its own sentence, what follows the code; a pool's
 /// capacity refusal ([`exhausted`]) from the pool on; any other failure
 /// that it failed, in plain words. This is the one place a host's failure
@@ -83,7 +81,7 @@ pub fn told(message: &str) -> String {
     eprintln!("{message}");
     let coded = requests_own(message)
         .into_iter()
-        .chain(SHORTAGE_CODES)
+        .chain(AGAIN_CODES)
         .chain([UNSERVED_CODE])
         .find_map(|code| {
             let marker = format!("[{code}] ");
@@ -146,10 +144,18 @@ impl ApiError {
         )
     }
 
+    /// A 404 in OpenAI's error shape: the request's `model` is none served.
+    pub fn openai_no_model(message: impl Into<String>) -> Self {
+        Self::new(
+            404,
+            json!({"error": {"message": message.into(), "type": "invalid_request_error", "param": "model", "code": "model_not_found"}}),
+        )
+    }
+
     /// A host failure in OpenAI's error shape: a 400 where its cause is the
     /// request's own ([`requests_own`]), a 501 where this deployment serves
     /// none of it ([`unserved`]), a 503 where the host had no room for it
-    /// just now ([`shortage`]), else a 500.
+    /// just now ([`again`]), else a 500.
     pub fn openai_server(message: impl Into<String>) -> Self {
         let message = message.into();
         let said = told(&message);
@@ -162,7 +168,7 @@ impl ApiError {
         }
         let (status, kind) = if unserved(&message) {
             (501, "server_error")
-        } else if shortage(&message) {
+        } else if again(&message) {
             (503, "overloaded_error")
         } else {
             (500, "server_error")
@@ -208,7 +214,7 @@ impl ApiError {
     /// A host failure in Anthropic's error shape: a 400 where its cause is
     /// the request's own ([`requests_own`]), a 501 `api_error` where this
     /// deployment serves none of it ([`unserved`]), a 529 `overloaded_error`
-    /// where the host had no room ([`shortage`]), else a 500 `api_error`.
+    /// where the host had no room ([`again`]), else a 500 `api_error`.
     pub fn anthropic_server(message: impl Into<String>) -> Self {
         let message = message.into();
         let said = told(&message);
@@ -221,7 +227,7 @@ impl ApiError {
         }
         let (status, kind) = if unserved(&message) {
             (501, "api_error")
-        } else if shortage(&message) {
+        } else if again(&message) {
             (529, "overloaded_error")
         } else {
             (500, "api_error")
@@ -243,7 +249,7 @@ impl ApiError {
     /// A host failure in Gemini's shape: a 400 `INVALID_ARGUMENT` where its
     /// cause is the request's own ([`requests_own`]), a 501 `UNIMPLEMENTED`
     /// where this deployment serves none of it ([`unserved`]), a 503
-    /// `UNAVAILABLE` where the host had no room ([`shortage`]), else a 500
+    /// `UNAVAILABLE` where the host had no room ([`again`]), else a 500
     /// `INTERNAL`.
     pub fn gemini_server(message: impl Into<String>) -> Self {
         let message = message.into();
@@ -252,7 +258,7 @@ impl ApiError {
             Self::gemini(400, "INVALID_ARGUMENT", said)
         } else if unserved(&message) {
             Self::gemini(501, "UNIMPLEMENTED", said)
-        } else if shortage(&message) {
+        } else if again(&message) {
             Self::gemini(503, "UNAVAILABLE", said)
         } else {
             Self::gemini(500, "INTERNAL", said)
@@ -283,11 +289,15 @@ pub fn served() -> inferlet::Response {
 /// A whole JSON reply, 200.
 #[must_use]
 pub fn reply(body: &str) -> inferlet::Response {
-    inferlet::Response::bytes(
-        200,
-        &[("content-type".to_string(), "application/json".to_string())],
-        body.as_bytes(),
-    )
+    reply_with(body, &[])
+}
+
+/// [`reply`], `more` among its headers.
+#[must_use]
+pub fn reply_with(body: &str, more: &[(String, String)]) -> inferlet::Response {
+    let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+    headers.extend_from_slice(more);
+    inferlet::Response::bytes(200, &headers, body.as_bytes())
 }
 
 #[cfg(test)]
@@ -485,12 +495,13 @@ mod tests {
     /// with their own text. The same words without the code are no
     /// refusal of the planner's, and stay a 500.
     #[test]
-    fn a_planner_shortage_is_a_503_in_every_shape() {
+    fn what_a_request_may_outlive_is_a_503_in_every_shape() {
         for message in [
             "pipeline: [admission_refused] refused at admission: the first ask of 900 kv pages \
              fits nowhere (device 12 of 1000 pages free, host 0 of 0, disk 0 of 0)",
             "[tiers_full] every tier full: device 0 of 1000 pages free, host 0 of 64, disk 0 of 0",
             "fire: [starved] There wasn't enough memory to answer.",
+            "engine: lane 0 faulted: DeviceLost [device_lost] the device failed under this request",
         ] {
             let chat = ApiError::openai_server(message);
             assert_eq!(chat.status, 503, "{message}");

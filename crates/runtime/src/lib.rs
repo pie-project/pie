@@ -4,7 +4,7 @@
 extern crate wasmtime_web as wasmtime_wasi;
 
 pub mod bootstrap;
-pub use artifact::{arch, catalog};
+pub use artifact::{adapters, arch, catalog};
 pub mod engine;
 pub mod governor;
 pub(crate) mod handle;

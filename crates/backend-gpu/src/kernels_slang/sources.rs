@@ -1,7 +1,8 @@
 //! The compiled instantiations, by key: an entry's name at the baseline,
 //! `name.tier` above it.
 
-use crate::kernels_slang::encode::Tier;
+use crate::kernels_slang::encode::{Element, Target, Tier, refuse};
+use crate::kernels_slang::error::Error;
 
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/census.rs"));
@@ -31,6 +32,49 @@ pub fn key(name: &str, tier: Tier) -> Option<&'static str> {
         .iter()
         .find(|(at, _)| *at == tier)
         .map(|&(_, key)| key)
+}
+
+/// The storage bindings of the kernel built under `key` for `target`, by
+/// number: each its name in the kernel's source and the element the module
+/// reads there. A build without `target`'s modules launches none of them and
+/// states no binding; a key one with them does not carry is refused.
+pub fn elements(
+    target: Target,
+    key: &'static str,
+) -> Result<&'static [(&'static str, Element)], Error> {
+    type Index = rustc_hash::FxHashMap<&'static str, &'static [(&'static str, Element)]>;
+    static INDEX: [std::sync::OnceLock<Index>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    let (index, table) = match target {
+        Target::Spirv => (&INDEX[0], generated::SPIRV_ELEMENTS),
+        Target::Wgsl => (&INDEX[1], generated::WGSL_ELEMENTS),
+    };
+    let index = index.get_or_init(|| table.iter().copied().collect());
+    match index.get(key) {
+        Some(elements) => Ok(elements),
+        None if table.is_empty() => Ok(&[]),
+        None => Err(refuse(
+            key,
+            format!("this build's {target:?} modules state no bindings for it"),
+        )),
+    }
+}
+
+/// Refuses the kernel built under `key` for `target` on a device whose
+/// narrowest subgroup holds `held` lanes, where its folds count on more
+/// (`[Lanes]` in its own source): it would fold a part of a row, and say
+/// nothing.
+pub fn holds_lanes(target: Target, key: &'static str, held: u32) -> Result<(), Error> {
+    let table = match target {
+        Target::Spirv => generated::SPIRV_LANES,
+        Target::Wgsl => generated::WGSL_LANES,
+    };
+    match table.iter().find(|(at, _)| *at == key) {
+        Some(&(_, least)) if held < least => Err(refuse(
+            key,
+            format!("it folds over {least} lanes of a subgroup, and this device's hold {held}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The SPIR-V module built under `key`, if this build carries it.

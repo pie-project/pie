@@ -67,12 +67,8 @@ fn deploy(tp: u32) -> Deploy {
 /// The trace each of `tp` ranks runs, every activation held f32.
 fn lowered(program: &Program, tp: u32) -> Trace {
     let deploy = deploy(tp);
-    let knobs = Knobs {
-        weights: Some(Dtype::Bf16),
-        ..Knobs::default()
-    };
     let trace = program
-        .trace(MODEL, Platform::Cuda, &knobs)
+        .trace(MODEL, Platform::Cuda, &Knobs::default())
         .unwrap_or_else(|why| panic!("the micro traces: {why:#}"));
     let mut trace = poem_compiler::catalog::lowered(trace, &deploy)
         .unwrap_or_else(|why| panic!("the micro splits {tp} ways: {why}"));

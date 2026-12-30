@@ -462,30 +462,6 @@ __device__ __forceinline__ void ptir_m1_execute(
     }
     return;
   }
-  if (p.tag == 0x50) {
-    for (m1_u32 position = 0; position < d0.len; ++position) {
-      m1_u32 best_index = 0;
-      float best_value = m1_nan();
-      bool found = false;
-      for (m1_u32 candidate = 0; candidate < d0.len; ++candidate) {
-        bool used = false;
-        for (m1_u32 prior = 0; prior < position; ++prior)
-          if (reinterpret_cast<m1_u32*>(o1)[prior] == candidate)
-            used = true;
-        if (used) continue;
-        const float value = m1_load_f(a0, candidate, d0.dtype);
-        if (!found ||
-            m1_sort_better(value, candidate, best_value, best_index)) {
-          found = true;
-          best_value = value;
-          best_index = candidate;
-        }
-      }
-      m1_store_fd(o0, position, best_value, out0.dtype);
-      m1_store_u(o1, position, best_index);
-    }
-    return;
-  }
   if (p.tag == 0x51) {
     const m1_u32 count = p.imm < d0.last ? p.imm : d0.last;
     for (m1_u32 row = 0; row < d0.rows; ++row) {

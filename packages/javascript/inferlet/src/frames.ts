@@ -5,9 +5,9 @@
 // `media.Image.fromFrames`, or takes them as a client moved them in. A still
 // is frames of one.
 
-import * as _blob from 'pie:inferlet/blob@0.3.0';
-import * as _frames from 'pie:inferlet/frames@0.3.0';
-import * as _session from 'pie:inferlet/session@0.3.0';
+import * as _blob from 'pie:inferlet/blob@0.7.0';
+import * as _frames from 'pie:inferlet/frames@0.7.0';
+import * as _session from 'pie:inferlet/session@0.7.0';
 
 export class FramesError extends Error {
   constructor(message: string) {

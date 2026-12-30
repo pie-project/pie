@@ -180,3 +180,16 @@ fn a_checkpoint_whose_configuration_disagrees_with_the_format_is_refused() {
         assert!(why.contains("format states"), "{why}");
     }
 }
+
+/// A part a checkpoint's format reads and the checkpoint holds nothing of is
+/// named, with the first tensor missed: an import refuses to pass it over.
+#[test]
+fn a_part_a_checkpoint_holds_nothing_of_is_unfilled() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = program(ENTRY).unwrap();
+    let whole = checkpoint(dir.path(), &HF);
+    assert_eq!(p.unfilled(&whole).unwrap(), []);
+    let bare = checkpoint(dir.path(), &MLX[..2]);
+    let missed = ("vision".to_string(), "vision_tower.proj.weight".to_string());
+    assert_eq!(p.unfilled(&bare).unwrap(), [missed]);
+}

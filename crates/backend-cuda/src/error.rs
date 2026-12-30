@@ -16,6 +16,9 @@ pub enum Fault {
         code: i32,
     },
 
+    /// The device is waited for no longer ([`engine::silence`]).
+    GivenUp(engine::silence::GivenUp),
+
     /// A device this engine does not serve, or one whose facts it could not
     /// read; never guessed at.
     Unsupported(String),
@@ -54,6 +57,15 @@ pub enum Fault {
         lane: u32,
         need: u64,
         have: u64,
+    },
+    /// More of `what` than the load keeps for one fire: the lane that asks
+    /// for the most of it, and whether it asks for more than that `alone`.
+    LaneRoom {
+        lane: u32,
+        what: &'static str,
+        need: u64,
+        have: u64,
+        alone: bool,
     },
     VoxelPayload {
         lane: u32,
@@ -94,6 +106,12 @@ pub enum Fault {
         lane: u32,
         stated: u64,
         rows: u32,
+    },
+
+    Positions {
+        lane: u32,
+        stated: u64,
+        rows: u64,
     },
 
     Maskless {
@@ -145,6 +163,14 @@ pub enum Fault {
     OutOfMemory {
         need: u64,
         have: u64,
+    },
+
+    /// Page-locked host memory the driver refused for want of memory, and
+    /// what the host held then.
+    Unpinned {
+        call: &'static str,
+        need: u64,
+        host: engine::reclaim::Host,
     },
 
     Adapter {
@@ -219,8 +245,10 @@ impl Fault {
     pub fn lane(&self) -> Option<u32> {
         match self {
             Self::PatchPayload { lane, .. }
+            | Self::LaneRoom { lane, .. }
             | Self::Mask { lane, .. }
             | Self::MaskRows { lane, .. }
+            | Self::Positions { lane, .. }
             | Self::Maskless { lane, .. }
             | Self::MaskUnread { lane, .. }
             | Self::Adapterless { lane, .. }
@@ -232,13 +260,15 @@ impl Fault {
     }
 
     /// Whether the fault is a number its lane's request states: a mask of
-    /// rows its pass does not hold, or a fire fault the request's own
+    /// rows its pass does not hold, more than a fire of it alone has room
+    /// for, or a fire fault the request's own
     /// ([`poem_exec::Error::requests_own`]). Every other lane fault is this
     /// load's.
     #[must_use]
     pub fn requests_own(&self) -> bool {
         match self {
             Self::MaskRows { .. } => true,
+            Self::LaneRoom { alone, .. } => *alone,
             Self::Fire(error) => error.requests_own(),
             _ => false,
         }
@@ -268,6 +298,7 @@ impl fmt::Display for Fault {
             Self::Device { call, code } => {
                 write!(f, "{call} answered {code}")
             }
+            Self::GivenUp(why) => write!(f, "{why}"),
             Self::Unsupported(why) => write!(f, "this device is not served: {why}"),
             Self::Bake(refusal) => write!(f, "this plan does not bake: {refusal:?}"),
             Self::Residency(why) => write!(f, "weight residency: {why}"),
@@ -301,6 +332,31 @@ impl fmt::Display for Fault {
                 f,
                 "lane {lane} describes {need} bytes of patch rows and submitted {have} — \
                  its geometry and its payload disagree"
+            ),
+            // (worded as every pool short of room just now: sent again, the
+            // request may land)
+            Self::LaneRoom {
+                lane,
+                what,
+                need,
+                have,
+                alone: false,
+            } => write!(
+                f,
+                "room for {what} exhausted: a step's lanes ask for {need} together, lane {lane} \
+                 for the most of them, and the load keeps {have} for one; each may be served \
+                 apart"
+            ),
+            Self::LaneRoom {
+                lane,
+                what,
+                need,
+                have,
+                ..
+            } => write!(
+                f,
+                "lane {lane} asks the most of a step's {need} {what}, and the load keeps \
+                 {have} for one: ask for fewer, or load a longer context"
             ),
             Self::VoxelPayload { lane, what } => {
                 write!(
@@ -346,13 +402,18 @@ impl fmt::Display for Fault {
                  {rows} token rows; `Masking::Rows` is one restriction PER query row \
                  and a row with none of its own has no mask this shell may invent"
             ),
+            Self::Positions { lane, stated, rows } => write!(
+                f,
+                "lane {lane} states {stated} token positions and feeds {rows} tokens; a \
+                 stated run is parallel to the lane's tokens or it is not stated at all"
+            ),
             Self::Maskless { lane } => write!(
                 f,
                 "lane {lane} carries an explicit attention mask and this load's \
                  artifact bakes no masked class: `masked` is a fact the MODEL declares \
                  and this plan has no `attention.masked` arm for the bits \
                  to reach, nor a ragged attention whose text states a lane's mask \
-                 (`stated_group_mask()`)"
+                 (`mask = True`)"
             ),
             Self::MaskUnread { lane, word } => write!(
                 f,
@@ -415,6 +476,11 @@ impl fmt::Display for Fault {
                 f,
                 "this load wants {need} bytes of device memory and the device has \
                  {have} free"
+            ),
+            Self::Unpinned { call, need, host } => write!(
+                f,
+                "{call} was refused {} MiB of page-locked memory: {host}",
+                need.div_ceil(1 << 20)
             ),
             Self::Adapter { bank, why } => {
                 write!(f, "the adapter bank `{bank}` {why}")
@@ -578,6 +644,17 @@ impl From<eta_exec::Error> for Fault {
 impl From<engine::ports::PortError> for Fault {
     fn from(error: engine::ports::PortError) -> Fault {
         Fault::program("program::ports", error.0)
+    }
+}
+
+impl From<poem_exec::fire::rows::Refused> for Fault {
+    fn from(refused: poem_exec::fire::rows::Refused) -> Fault {
+        use poem_exec::fire::rows::Refused;
+        match refused {
+            Refused::Positions { lane, stated, rows } => Fault::Positions { lane, stated, rows },
+            Refused::Misstated(why) => Fault::program("serve::prepare", why),
+            Refused::Held(fault) => fault.into(),
+        }
     }
 }
 

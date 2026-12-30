@@ -59,7 +59,7 @@ __global__ __launch_bounds__(256) void cache_gather(
     if (l < 0) return;
     const long long local = static_cast<long long>(row - base) * c + col;
     if (local >= row_elems) {
-        cache[e] = T{static_cast<unsigned short>(0)};
+        cache[e] = Elem<T>::from_f32(0.f);
         return;
     }
     cache[e] = *cache_cell<const T>(rows, clip_lanes[l] - lane_base, static_cast<int>(row - base), c, col);
@@ -126,12 +126,12 @@ __global__ __launch_bounds__(256) void cache_store(
         x, cache, rows, grid, clip_lanes, lane_base, lanes, frames, c, row_elems, x_base, total);
 }
 
-}
-
-extern "C" __global__ __launch_bounds__(256) void pie_cache_store(
-    const ::pie::bf16* __restrict__ x,
-    const ::pie::bf16* __restrict__ cache,
-    ::pie::StateRows rows,
+// The pack's entry (`conv.poem`): the lane table's address in two halves.
+template <class T>
+__global__ __launch_bounds__(256) void store(
+    const T* __restrict__ x,
+    const T* __restrict__ cache,
+    StateRows rows,
     const int* __restrict__ grid,
     unsigned int clip_lanes_lo,
     unsigned int clip_lanes_hi,
@@ -147,6 +147,8 @@ extern "C" __global__ __launch_bounds__(256) void pie_cache_store(
         (static_cast<unsigned long long>(clip_lanes_hi) << 32)
         | static_cast<unsigned long long>(clip_lanes_lo);
     const int* clip_lanes = reinterpret_cast<const int*>(addr);
-    ::pie::conv::cache_store_impl<::pie::bf16>(
+    cache_store_impl<T>(
         x, cache, rows, grid, clip_lanes, lane_base, lanes, frames, c, row_elems, x_base, total);
+}
+
 }

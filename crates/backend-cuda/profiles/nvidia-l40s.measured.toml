@@ -2,7 +2,7 @@ api = 1
 
 # The stored measurements of NVIDIA L40S, each under its key: what a load of this device
 # takes where the user's own file stores none under a matching key. Written by
-# `pie tune export`; not edited by hand.
+# `pie-tune export`; not edited by hand.
 [rates]
 product_ns = [
   [0, 64, 4096, 32, 177494714, 28008916.5, 259070.5],
@@ -179,4 +179,4 @@ measured_by = [
 ]
 
 [provenance]
-rates = "pie tune export: NVIDIA L40S's stored measurements, each under its key"
+rates = "pie-tune export: NVIDIA L40S's stored measurements, each under its key"

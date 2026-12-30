@@ -2,9 +2,9 @@
 //! in one output: each lane reads out its own last token's row, wherever the
 //! classes merge. The second class's rows are a window of the fire's planes
 //! that starts where the first class's end, so it moves with the prompt's
-//! length: a body recorded with it elsewhere must not answer it. Fires of a
-//! composition the load armed replay; one whose windows lie where no body's
-//! do walks live, counted apart. Each class runs a short convolution over a
+//! length: a body recorded with it elsewhere answers it from where it starts in
+//! the fire. Fires of a composition the load armed replay; one whose windows
+//! lie where no body's do walks live, counted apart. Each class runs a short convolution over a
 //! state of its own, its taps zero, so its lanes are seated as the runtime
 //! seats a stateful lane's (a class reading neither kv nor state is stated
 //! eager and replays nothing) while its rows stay the embedded ones. Beside
@@ -194,7 +194,7 @@ fn reads_its_own(form: Form, tag: &str, fires: &[Fired]) {
     let shell = engine.shell_mut().expect("loaded");
     let counts = |shell: &mut crate::backend::Shell| {
         [
-            shell.walked_for_window_serving(),
+            shell.walked_for_window_serving() + shell.walked_for_mix_serving(),
             shell.unkept_serving(),
             shell.filled_serving(),
             shell.eager_serving(),
@@ -297,8 +297,8 @@ fn reads_its_own(form: Form, tag: &str, fires: &[Fired]) {
         } else {
             assert_eq!(
                 windowed("[20, 1]"),
-                Some(1),
-                "{form:?}: the decode's window behind 20 rows lies where no body's does, and walks"
+                Some(0),
+                "{form:?}: where the decode's window starts is the fire's data, and its body replays"
             );
         }
     }

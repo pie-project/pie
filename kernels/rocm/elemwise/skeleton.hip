@@ -9,13 +9,14 @@
 
 #include "prim/device.hip"
 #include "prim/store.hip"
+#include "include/window.h"
 
 namespace pie::elemwise {
 
 // A plane a row skeleton reads or writes: its first element, how far apart
 // its rows sit, in elements (0 for one row every row shares, as a norm's
 // weight), the ids its rows are picked by (each row `r` reads the plane's
-// row `ids[r]`, an embedding's; null for row `r`'s own), the vectors of 8
+// row `ids[r]`, an embedding's; null for row `r`'s own), the elements
 // it repeats every (a head's weight read by every head; 0 for a plane as
 // wide as the row), and the rows an id picks among: one past them (or
 // below 0) picks row 0, as the gather kernels pick it.
@@ -49,6 +50,52 @@ struct Planes {
 constexpr int kBf16 = 0;
 constexpr int kF32 = 1;
 constexpr int kI32 = 2;
+
+// A skeleton's planes with what cuts them at the window's first row. Each is
+// cut where a row's start in it is worked out (`plane_row`, `paged`), not all
+// of them up front: that took a fifteenth of a launch.
+template <int IN, int OUT>
+struct CutPlanes {
+    Planes<IN, OUT> of;
+    Cut at;
+};
+template <int IN, int OUT>
+struct SkeletonPlanes {
+    Planes<IN, OUT> of;
+    __device__ __forceinline__ CutPlanes<IN, OUT> cut(const Cut& at) const { return {of, at}; }
+};
+
+// Where a row starts in a plane: `first` elements into `base`.
+struct RowStart {
+    const void* base;
+    long long first;
+};
+
+// Where the skeleton's row, part `part` of the planes' row `of`, starts in
+// `plane`, `bytes` an element: a row its own (`whole`), or one element. The
+// ids move with the window where a plane's rows are picked by them, else the
+// plane; one row every row shares stays.
+__device__ __forceinline__ RowStart plane_row(const Cut& at, const Plane& plane, int of, int part,
+                                              int width, bool whole, int bytes) {
+    if (plane.row_stride == 0) return {plane.base, 0};
+    if (plane.ids != nullptr) {
+        const int id = at(by_rows(plane.ids, 1))[of];
+        const long long src = id >= 0 && id < plane.bound ? id : 0;
+        return {plane.base, src * plane.row_stride + (whole ? static_cast<long long>(part) * width : 0)};
+    }
+    return {at(by_rows(static_cast<const unsigned char*>(plane.base), plane.row_stride * bytes)),
+            of * plane.row_stride + (whole ? static_cast<long long>(part) * width : 0)};
+}
+
+// A paged result's store: each row's page and slot, the window's first on.
+__device__ __forceinline__ Store paged(const Cut& at, Store store) {
+    store.page = at(by_rows(store.page, 1));
+    store.slot = at(by_rows(store.slot, 1));
+    store.valid = at(by_rows(store.valid, 1));
+    return store;
+}
+
+__host__ __device__ constexpr int element_bytes(int dtype) { return dtype == kF32 || dtype == kI32 ? 4 : 2; }
 
 // The sums a skeleton combines over the row in one pass of its barriers
 // (`reduce_sums`).
@@ -159,31 +206,19 @@ struct RowSkeleton {
     uint4 out_hi[kAnyOutF32 ? OUT : 1][kAnyOutF32 ? VECS : 1];
     float ones[IN];
 
-    // Where the skeleton's row, part `part` of the planes' row `of`, starts in
-    // `plane`: a row its own (`whole`), or one element.
-    __device__ __forceinline__ static long long start_of(const Plane& plane, int of, int part, int width,
-                                                         bool whole) {
-        if (plane.row_stride == 0) return 0;
-        long long src = of;
-        if (plane.ids != nullptr) {
-            const int id = plane.ids[of];
-            src = id >= 0 && id < plane.bound ? id : 0;
-        }
-        return src * plane.row_stride + (whole ? static_cast<long long>(part) * width : 0);
-    }
-
     // Every parameter's vectors are issued up front, before any body math,
     // but those `LATE` or `STREAM` sets.
-    __device__ __forceinline__ RowSkeleton(const Planes<IN, OUT>& planes, int of, int part,
+    __device__ __forceinline__ RowSkeleton(const CutPlanes<IN, OUT>& cut, int of, int part,
                                            bool live, float* buf, float* shared)
-        : width(planes.width),
+        : width(cut.of.width),
           lane(static_cast<int>(threadIdx.x) % LANES),
           group(static_cast<int>(threadIdx.x) / LANES),
-          vectors(planes.width / 8),
+          vectors(cut.of.width / 8),
           live(live),
           buf(buf),
-          row(shared + planes.table + (static_cast<int>(threadIdx.x) / LANES) * SHARED),
+          row(shared + cut.of.table + (static_cast<int>(threadIdx.x) / LANES) * SHARED),
           tab(shared) {
+        const Planes<IN, OUT>& planes = cut.of;
 #pragma unroll
         for (int p = 0; p < VECS; ++p) at[p] = ORDER::vector(static_cast<unsigned>(lane + p * LANES));
 #pragma unroll
@@ -191,35 +226,43 @@ struct RowSkeleton {
             store[k] = planes.store[k];
             if (store[k].to == 0) store[k].to = planes.width;
             lands[k] = true;
-            dst[k] = const_cast<void*>(planes.out[k].base);
             // the window's first column lands at the plane row's start, or
             // the paged cache row this row's page and slot name
-            dst_row[k] = start_of(planes.out[k], of, part, width, true);
+            RowStart start;
             if (store[k].page != nullptr) {
-                const long long cell = live ? store_row(store[k], of, planes.out[k].row_stride) : -1;
+                const Store to = paged(cut.at, store[k]);
+                const long long cell = live ? store_row(to, of, planes.out[k].row_stride) : -1;
                 lands[k] = cell >= 0;
-                dst_row[k] = (lands[k] ? cell : 0) + static_cast<long long>(part) * width;
+                start = {planes.out[k].base, (lands[k] ? cell : 0) + static_cast<long long>(part) * width};
+            } else {
+                start = plane_row(cut.at, planes.out[k], of, part, width, true,
+                                  element_bytes(out_dtype(k)));
             }
+            dst[k] = const_cast<void*>(start.base);
+            dst_row[k] = start.first;
         }
         if (!live) return;
 #pragma unroll
         for (int k = 0; k < IN; ++k) {
             const Plane& plane = planes.in[k];
-            const long long first = start_of(plane, of, part, width, !((ONES >> k) & 1u));
+            const RowStart start = plane_row(cut.at, plane, of, part, width,
+                                             !((ONES >> k) & 1u), element_bytes(dtype(k)));
+            const long long first = start.first;
             if ((ONES >> k) & 1u) {
                 if (dtype(k) == kI32) {
-                    ones[k] = static_cast<float>(static_cast<const int*>(plane.base)[first]);
+                    ones[k] = static_cast<float>(static_cast<const int*>(start.base)[first]);
                 } else if (dtype(k) == kF32) {
-                    ones[k] = static_cast<const float*>(plane.base)[first];
+                    ones[k] = static_cast<const float*>(start.base)[first];
                 } else {
-                    ones[k] = to_f32(static_cast<const bf16*>(plane.base)[first]);
+                    ones[k] = to_f32(static_cast<const bf16*>(start.base)[first]);
                 }
                 continue;
             }
             src[k] = dtype(k) == kF32
-                         ? reinterpret_cast<const uint4*>(static_cast<const float*>(plane.base) + first)
-                         : reinterpret_cast<const uint4*>(static_cast<const bf16*>(plane.base) + first);
-            period[k] = plane.period;
+                         ? reinterpret_cast<const uint4*>(static_cast<const float*>(start.base) + first)
+                         : reinterpret_cast<const uint4*>(static_cast<const bf16*>(start.base) + first);
+            // the vectors it repeats every (whole ones); else 0
+            period[k] = plane.period / 8;
             if (!(((LATE | STREAM) >> k) & 1u)) issue(k);
         }
     }
@@ -470,19 +513,16 @@ struct RowSkeleton {
 // staged window's live count are left as they are. A body that tables its
 // columns' values is fired with `planes.table` floats of dynamic shared
 // memory, and one that shares its row BLOCK * VECS * 8 floats more.
-template <class Body, int BLOCK, int LANES, int VECS, int IN, int OUT, unsigned ONES = 0u,
-          unsigned long long DT = 0ull, bool READ_ONLY = false, unsigned LATE = 0u,
-          unsigned STREAM = 0u, unsigned long long OUT_DT = 0ull>
-__global__ void __launch_bounds__(BLOCK) row_skeleton(
-    const Planes<IN, OUT> planes,
-    const Body body,
-    const u32* __restrict__ win)
+template <class Body, int BLOCK, int LANES, int VECS, int IN, int OUT, unsigned ONES,
+          unsigned long long DT, bool READ_ONLY, unsigned LATE,
+          unsigned STREAM, unsigned long long OUT_DT>
+__device__ __forceinline__ void row_skeleton_rows(Live live, const CutPlanes<IN, OUT> cut,
+    const Body body)
 {
+    const Planes<IN, OUT>& planes = cut.of;
     constexpr int ROWS = BLOCK / LANES;
-    // A staged window's rows are the planes' rows; the skeleton's are their
-    // parts.
-    const int live_rows =
-        win != nullptr ? min(planes.rows, static_cast<int>(win[0]) * planes.parts) : planes.rows;
+    // The window's rows are the planes' rows; the skeleton's are their parts.
+    const int live_rows = static_cast<int>(live.rows(planes.rows, planes.parts));
     const int first = static_cast<int>(blockIdx.x) * ROWS;
     if (first >= live_rows) return;
     const int row = first + static_cast<int>(threadIdx.x) / LANES;
@@ -493,14 +533,26 @@ __global__ void __launch_bounds__(BLOCK) row_skeleton(
         of = row / planes.parts;
         part = row - of * planes.parts;
     }
-    if (win != nullptr) of += static_cast<int>(win[1]);
 
     __shared__ float buf[(VECS > kBatch ? VECS : kBatch) * (BLOCK / kWave) + 1];
     extern __shared__ float shared[];
     RowSkeleton<BLOCK, LANES, VECS, IN, OUT, ONES, DT, READ_ONLY, LATE,
                 typename OrderOf<Body>::type, STREAM, OUT_DT>
-        f(planes, of, part, row < live_rows, buf, shared);
+        f(cut, of, part, row < live_rows, buf, shared);
     body(f);
+}
+
+template <class Body, int BLOCK, int LANES, int VECS, int IN, int OUT, unsigned ONES = 0u,
+          unsigned long long DT = 0ull, bool READ_ONLY = false, unsigned LATE = 0u,
+          unsigned STREAM = 0u, unsigned long long OUT_DT = 0ull>
+__global__ void __launch_bounds__(BLOCK) row_skeleton(
+    const Planes<IN, OUT> planes,
+    const Body body,
+    FireWindow win)
+{
+    windowed<&row_skeleton_rows<Body, BLOCK, LANES, VECS, IN, OUT, ONES, DT, READ_ONLY, LATE,
+                                STREAM, OUT_DT>>(
+        win, SkeletonPlanes<IN, OUT>{planes}, whole(body));
 }
 
 // Universal Loop Floor skeleton for pointwise regions of arbitrary width
@@ -526,46 +578,45 @@ struct LoopSkeleton {
     __host__ __device__ static constexpr int dtype(int k) { return static_cast<int>((DT >> (2 * k)) & 3ull); }
     __host__ __device__ static constexpr int out_dtype(int k) { return static_cast<int>((OUT_DT >> (2 * k)) & 3ull); }
 
-    __device__ __forceinline__ static long long start_of(const Plane& plane, int of, int part, int width,
-                                                         bool whole) {
-        if (plane.row_stride == 0) return 0;
-        long long src = of;
-        if (plane.ids != nullptr) {
-            const int id = plane.ids[of];
-            src = id >= 0 && id < plane.bound ? id : 0;
-        }
-        return src * plane.row_stride + (whole ? static_cast<long long>(part) * width : 0);
-    }
-
-    __device__ __forceinline__ LoopSkeleton(const Planes<IN, OUT>& planes, int of, int part, int col)
-        : width(planes.width), col_idx(col) {
+    __device__ __forceinline__ LoopSkeleton(const CutPlanes<IN, OUT>& cut, int of, int part, int col)
+        : width(cut.of.width), col_idx(col) {
+        const Planes<IN, OUT>& planes = cut.of;
 #pragma unroll
         for (int k = 0; k < OUT; ++k) {
             store[k] = planes.store[k];
             if (store[k].to == 0) store[k].to = planes.width;
             lands[k] = true;
-            dst[k] = const_cast<void*>(planes.out[k].base);
-            dst_row[k] = start_of(planes.out[k], of, part, width, true);
+            // the window's first column lands at the plane row's start, or
+            // the paged cache row this row's page and slot name
+            RowStart start;
             if (store[k].page != nullptr) {
-                const long long cell = store_row(store[k], of, planes.out[k].row_stride);
+                const Store to = paged(cut.at, store[k]);
+                const long long cell = store_row(to, of, planes.out[k].row_stride);
                 lands[k] = cell >= 0;
-                dst_row[k] = (lands[k] ? cell : 0) + static_cast<long long>(part) * width;
+                start = {planes.out[k].base, (lands[k] ? cell : 0) + static_cast<long long>(part) * width};
+            } else {
+                start = plane_row(cut.at, planes.out[k], of, part, width, true,
+                                  element_bytes(out_dtype(k)));
             }
+            dst[k] = const_cast<void*>(start.base);
+            dst_row[k] = start.first;
         }
 #pragma unroll
         for (int k = 0; k < IN; ++k) {
             const Plane& plane = planes.in[k];
             const bool is_one = ((ONES >> k) & 1u) != 0u;
-            const long long base_idx = start_of(plane, of, part, width, !is_one);
+            const RowStart start = plane_row(cut.at, plane, of, part, width, !is_one,
+                                             element_bytes(dtype(k)));
+            const long long base_idx = start.first;
             const long long elem_idx = is_one
                 ? base_idx
-                : base_idx + (plane.period > 0 ? (col % (plane.period * 8)) : col);
+                : base_idx + (plane.period > 0 ? (col % plane.period) : col);
             if (dtype(k) == kI32) {
-                in_val[k] = static_cast<float>(static_cast<const int*>(plane.base)[elem_idx]);
+                in_val[k] = static_cast<float>(static_cast<const int*>(start.base)[elem_idx]);
             } else if (dtype(k) == kF32) {
-                in_val[k] = static_cast<const float*>(plane.base)[elem_idx];
+                in_val[k] = static_cast<const float*>(start.base)[elem_idx];
             } else {
-                in_val[k] = to_f32(static_cast<const bf16*>(plane.base)[elem_idx]);
+                in_val[k] = to_f32(static_cast<const bf16*>(start.base)[elem_idx]);
             }
         }
     }
@@ -609,16 +660,14 @@ struct LoopSkeleton {
     }
 };
 
-template <class Body, int BLOCK, int IN, int OUT, unsigned ONES = 0u,
-          unsigned long long DT = 0ull, bool READ_ONLY = false,
-          unsigned long long OUT_DT = 0ull>
-__global__ void __launch_bounds__(BLOCK) universal_row_skeleton(
-    const Planes<IN, OUT> planes,
-    const Body body,
-    const u32* __restrict__ win)
+template <class Body, int BLOCK, int IN, int OUT, unsigned ONES,
+          unsigned long long DT, bool READ_ONLY,
+          unsigned long long OUT_DT>
+__device__ __forceinline__ void universal_row_skeleton_rows(Live live, const CutPlanes<IN, OUT> cut,
+    const Body body)
 {
-    const long long live_rows =
-        win != nullptr ? min(planes.rows, static_cast<int>(win[0]) * planes.parts) : planes.rows;
+    const Planes<IN, OUT>& planes = cut.of;
+    const long long live_rows = live.rows(planes.rows, planes.parts);
     const long long width = planes.width;
     const long long total = live_rows * width;
     const long long stride = static_cast<long long>(gridDim.x) * BLOCK;
@@ -632,10 +681,21 @@ __global__ void __launch_bounds__(BLOCK) universal_row_skeleton(
             of = row / planes.parts;
             part = row - of * planes.parts;
         }
-        if (win != nullptr) of += static_cast<int>(win[1]);
-        LoopSkeleton<BLOCK, IN, OUT, ONES, DT, READ_ONLY, OUT_DT> f(planes, of, part, col);
+            LoopSkeleton<BLOCK, IN, OUT, ONES, DT, READ_ONLY, OUT_DT> f(cut, of, part, col);
         body(f);
     }
+}
+
+template <class Body, int BLOCK, int IN, int OUT, unsigned ONES = 0u,
+          unsigned long long DT = 0ull, bool READ_ONLY = false,
+          unsigned long long OUT_DT = 0ull>
+__global__ void __launch_bounds__(BLOCK) universal_row_skeleton(
+    const Planes<IN, OUT> planes,
+    const Body body,
+    FireWindow win)
+{
+    windowed<&universal_row_skeleton_rows<Body, BLOCK, IN, OUT, ONES, DT, READ_ONLY, OUT_DT>>(
+        win, SkeletonPlanes<IN, OUT>{planes}, whole(body));
 }
 
 }  // namespace pie::elemwise

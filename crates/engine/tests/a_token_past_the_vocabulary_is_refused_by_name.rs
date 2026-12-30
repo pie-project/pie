@@ -1,7 +1,7 @@
 //! A lane stating a token id past the widest table its trace gathers is
 //! refused by name, its pass's lanes with it: a device would read another
-//! row (an embed kernel's first), a wrong answer with no error. A position
-//! table narrower than the token table bounds no token.
+//! row (an embed kernel's first), a wrong answer with no error. A table the
+//! trace gathers by ids of its own working out bounds no token.
 
 use engine::fire::{Attachment, Lane, Step};
 use engine::program::{InstanceId, ScratchPlace};
@@ -11,13 +11,14 @@ use poem_ir::Platform;
 fn trace() -> poem_ir::Trace {
     let entry = r#"
 def forward(s, inputs):
-    rows = ops.gather.embed(inputs.positions(), s.positions, 8)
+    pair = (inputs.positions().cast(dtype.f32) * 2.0).cast(dtype.i32)
+    rows = ops.gather.embed(pair, s.pairs, 64)
     output("y", s.proj(rows + s.table(inputs.tokens())))
 
 def model():
     s = struct(
         table = embed(32, 16),
-        positions = weight([8, 16]),
+        pairs = weight([64, 16]),
         proj = linear(16, 4),
     )
     return program(s, forward)
@@ -38,10 +39,7 @@ fn lane(tokens: &[u32]) -> Lane {
 #[test]
 fn a_token_past_the_vocabulary_is_refused_by_name() {
     let vocab = engine::ports::token_rows(&trace()).expect("it gathers");
-    assert_eq!(
-        vocab, 32,
-        "the token table, not the narrower position table"
-    );
+    assert_eq!(vocab, 32, "the token table, not the wider one of pairs");
 
     let fits = Step {
         lanes: vec![lane(&[0, 31]), lane(&[9])],

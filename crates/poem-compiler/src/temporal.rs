@@ -7,6 +7,7 @@
 use poem_ir::{ClassTable, RowAxis, Trace};
 
 use crate::analysis::Analysis;
+use crate::pq::PqTree;
 use crate::{
     AxisPlan, Budgets, CompiledModel, Concurrency, DeviceProfile, Error, Region, arena, layout,
     lowering, region, stream, unit,
@@ -123,13 +124,30 @@ pub fn plan_with_order(
         profile,
     );
 
+    let every = poem_ir::ClassSet::of(0..classes.classes.len());
+    let parted = (regions.iter().enumerate())
+        .map(|(at, region)| {
+            let order = match units[units_of[at] as usize] {
+                RowAxis::Tokens => Some(&order),
+                RowAxis::Patches => patches.as_ref().map(|plan| &plan.order),
+                RowAxis::Voxels => voxels.as_ref().map(|plan| &plan.order),
+            };
+            let mask: Vec<u8> = region.mask.iter().map(|class| class as u8).collect();
+            order.is_some_and(|order| PqTree::runs(&order.class_order(&every), &mask) > 1)
+        })
+        .collect();
+    let concurrency = concurrency.over(
+        parted,
+        trace.platform != poem_ir::Platform::Wgpu || profile.overlap,
+    );
+
     // Side streams only up to `forked_until` rows: the arena in order for
     // every fire, and one under the streams' concurrency at those rows' budgets
     // for the fires that fork. A fire holding voxel or patch rows never
     // forks (`backend_cuda::record::forks`), so that arena lays neither ladder.
     let (arena, arena_forked) = if lanes.is_some() && streams.forked_until > 0 {
         let until = streams.forked_until;
-        let serial = Concurrency::sequential(&regions, trace.nodes.len());
+        let serial = concurrency.in_order();
         let main = arena::carve(trace, budgets, &classes, &serial)?;
         let mut narrow = budgets.clone();
         narrow.tokens.max_tokens = narrow.tokens.max_tokens.min(until);

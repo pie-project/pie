@@ -87,6 +87,7 @@ impl ForwardHybrid for Micro {
             text.kv(POOL_ROW),
             &text.write_page(POOL_ROW),
             &text.write_offset(POOL_ROW),
+            ratio,
         );
         let q = ops::linear::matmul(&x, &w("q", u64::from(HEAD_DIM), WIDTH));
         let (pooled, _) = ops::attn::pool_lse(

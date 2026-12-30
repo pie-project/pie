@@ -2,8 +2,7 @@
 # makes: each weight under its canonical name, the path of its field in
 # the model's state.
 
-load("../models/haru.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "told")
+load("./lib/codec.poem", "read_expr", "read_tensor")
 load("./lib/vocoder.poem", "read_conv_transpose")
 
 # How a Haru checkpoint is laid out (Hugging Face `lm.*`, `head.*`,
@@ -106,17 +105,25 @@ def read_audio(b, s, c):
         read_conv(b, dn, "codec.encoder.down.{}".format(di), part)
     read_conv(b, cd.enc_head, "codec.encoder.head", part)
 
-def checkpoints(b, s, m):
-    c = config(**m.args)
+def checkpoints(b, s, c):
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     states = {"lm.rope_parameters.rope_theta": c.theta, "lm.rms_norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("lm.embed_tokens.weight") and has("head.latent_proj.weight"),
-            extra = lambda b, s: (read_lm(b, s), read_audio(b, s, config(**m.args))),
+            extra = lambda b, s: (read_lm(b, s), read_audio(b, s, c)),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "layers.*.mixer.in_a": compute(target),
+        "layers.*.mixer.in_b": compute(target),
+    }
+
+# The file that answers for it.
+serves = "realtime.wasm"

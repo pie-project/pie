@@ -1,0 +1,25 @@
+# How Transformers' `Qwen3Model` is read onto the stack
+# `models/lib/qwen3.poem` builds.
+
+load("./codec.poem", "at_path", "read_weight")
+
+LAYER = {
+    "input_layernorm": "attn_norm.w",
+    "self_attn.q_proj": "q",
+    "self_attn.k_proj": "k",
+    "self_attn.v_proj": "v",
+    "self_attn.o_proj": "o",
+    "self_attn.q_norm": "q_norm.w",
+    "self_attn.k_norm": "k_norm.w",
+    "post_attention_layernorm": "mlp_norm.w",
+    "mlp.gate_proj": "mlp.gate",
+    "mlp.up_proj": "mlp.up",
+    "mlp.down_proj": "mlp.down",
+}
+
+def read_qwen3_stack(b, stack, prefix):
+    """The layers and final norm of `stack` from the tensors under `prefix`."""
+    read_weight(b, stack.norm.w, prefix + "norm.weight")
+    for l, layer in enumerate(stack.layers):
+        for name, path in LAYER.items():
+            read_weight(b, at_path(layer, path), "{}layers.{}.{}.weight".format(prefix, l, name))

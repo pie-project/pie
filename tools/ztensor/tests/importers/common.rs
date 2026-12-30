@@ -19,6 +19,7 @@ pub enum Dtype {
     F8E4M3,
     I64,
     I32,
+    U32,
     U8,
 }
 
@@ -31,13 +32,14 @@ impl Dtype {
             Dtype::F8E4M3 => "F8_E4M3",
             Dtype::I64 => "I64",
             Dtype::I32 => "I32",
+            Dtype::U32 => "U32",
             Dtype::U8 => "U8",
         }
     }
 
     fn bytes(self) -> u64 {
         match self {
-            Dtype::F32 | Dtype::I32 => 4,
+            Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
             Dtype::F16 | Dtype::BF16 => 2,
             Dtype::F8E4M3 | Dtype::U8 => 1,
             Dtype::I64 => 8,
@@ -269,11 +271,13 @@ pub fn reads_whole(arch: &str, args: &[&str], release: &Release) {
 /// declares without them is read.
 pub fn reads_whole_without(arch: &str, args: &[&str], release: &Release, without: &[&str]) {
     let read = reads(arch, args, release, without);
+    // (a packed leg opens under the leg's own name)
+    let opened = |name: &str| name.strip_suffix("_packed").unwrap_or(name).to_string();
     let unread: Vec<&str> = release
         .names
         .iter()
         .map(String::as_str)
-        .filter(|name| !read.contains(*name))
+        .filter(|name| !read.contains(&opened(name)))
         .collect();
     assert!(
         unread.is_empty(),

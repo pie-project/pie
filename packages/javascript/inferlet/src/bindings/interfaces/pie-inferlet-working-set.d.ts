@@ -1,4 +1,4 @@
-/** @module Interface pie:inferlet/working-set@0.3.0 **/
+/** @module Interface pie:inferlet/working-set@0.7.0 **/
 export type Error = import('./pie-inferlet-types.js').Error;
 export type Pipeline = import('./pie-inferlet-pipeline.js').Pipeline;
 export type Audio = import('./pie-inferlet-media.js').Audio;

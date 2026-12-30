@@ -1,0 +1,82 @@
+# How a release of MOSS-SoundEffect v2 is read onto the program
+# `models/moss_sound2.poem` makes: its DiT (`transformer/`, as diffusers names
+# Wan's), its Qwen3 text encoder (`text_encoder/`) and its DAC VAE
+# (`vae/vae_128d_48k.pth`, under `state_dict.`), its convolutions
+# weight-normed.
+# Read against:
+#   1p3b  OpenMOSS-Team/MOSS-SoundEffect-v2.0@517659da
+
+load("../models/omnivoice.poem", "dac_up")
+load("./lib/qwen3.poem", "read_qwen3_stack")
+load("./lib/staged.poem", "reads", "via")
+load("./lib/vocoder.poem", "read_conv_transpose", "read_weight_normed")
+load("./wan2.poem", "reads_of")
+
+def read_dac(b, c, dec, at):
+    """The decoder `dec` of a DAC VAE from the tensors `at` names."""
+    staged = reads(b)
+
+    def read_conv(cv, stem, taps):
+        out_ch = cv.w.shape[0]
+        read_weight_normed(b, cv.w, at(stem), [out_ch, cv.w.shape[1] // taps, taps])
+        staged.read(cv.bias, at(stem) + ".bias")
+
+    def read_snake(sn, stem):
+        name = at(stem) + ".alpha"
+        staged.read_over(sn.alpha, name, lambda e: e.transmute(sn.alpha.shape, stored(name)))
+
+    def read_unit(unit, stem):
+        read_snake(unit.snake1, stem + ".block.0")
+        read_conv(unit.conv1, stem + ".block.1", 7)
+        read_snake(unit.snake2, stem + ".block.2")
+        read_conv(unit.conv2, stem + ".block.3", 1)
+
+    # (a convolution of one tap)
+    name = at("post_quant_conv") + ".weight"
+    staged.read_over(dec.post_quant.w, name, lambda e: e.transmute(dec.post_quant.w.shape, stored(name)))
+    staged.read(dec.post_quant.bias, at("post_quant_conv") + ".bias")
+    read_conv(dec.first, "decoder.model.0", 7)
+    for i, (block, rate) in enumerate(zip(dec.blocks, reversed(c.vae_rates))):
+        stem = "decoder.model.{}.block.".format(i + 1)
+        read_snake(block.snake, stem + "0")
+        kernel, stride, pad, _ = dac_up(rate)
+        read_conv_transpose(b, block.up, at(stem + "1"), c.vae_top >> i, c.vae_top >> (i + 1), kernel, stride, pad)
+        for j, unit in enumerate(block.units):
+            read_unit(unit, stem + str(j + 2))
+    n = len(dec.blocks)
+    read_snake(dec.snake, "decoder.model.{}".format(n + 1))
+    read_conv(dec.last, "decoder.model.{}".format(n + 2), 7)
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+    b.read_files([
+        "transformer/diffusion_pytorch_model.safetensors",
+        "text_encoder/model.safetensors.index.json",
+        "vae/vae_128d_48k.pth",
+    ])
+    # (its embedding again)
+    b.passes_over("lm_head.")
+    # (this model makes sound and hears none)
+    b.leaves_out("what a sound is read with", ["state_dict.encoder.", "state_dict.quant_conv."])
+
+    def read(reads, m):
+        reads_of(c).dit(reads, m.dit, "", clip = False)
+        reads.read(m.te.embed, "model.embed_tokens.weight")
+        read_qwen3_stack(b, m.te.body, "model.")
+        read_dac(b, c, m.vae_dec, lambda stem: "state_dict." + stem)
+
+    return [checkpoint(
+        "hf",
+        recognizes = lambda ckpt: has("condition_embedder.time_proj.weight") and has("state_dict.decoder.model.0.weight_g"),
+        extra = via(read),
+    )]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    # (its denoiser takes no codes: a Wan of this width draws poorly at 4 bits)
+    return {"te.embed": target, "dit.**": compute(target)}
+
+# The file that answers for it.
+serves = "latent.wasm"

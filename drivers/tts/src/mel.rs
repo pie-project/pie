@@ -2,7 +2,8 @@
 //! decoder the natural log of each frame's mel magnitudes (torchaudio's
 //! `MelSpectrogram` at `power = 1`, `center = True`, its HTK bank
 //! unnormalized, floored), over the STFT [`inferlet::vocoder::Stft`]
-//! computes; a speaker encoder Kaldi's filterbank ([`Fbank`]).
+//! computes; a speaker encoder Kaldi's filterbank ([`Fbank`]) or librosa's
+//! ([`Slaney`]).
 
 use inferlet::vocoder::{Dft, Stft};
 use serde::Deserialize;
@@ -84,7 +85,7 @@ pub fn log_mel(samples: &[f32], rate: u32, spec: MelSpec) -> Result<(Vec<f32>, u
 
 /// Kaldi's log filterbank: frames of `window` samples every `hop`, none
 /// reaching past the clip, each with its own mean taken off, then
-/// emphasized, under a symmetric Hamming window; the bank's triangles even
+/// emphasized, under its `taper`; the bank's triangles even
 /// in mel from `low` Hz to half the `rate`, over an FFT of `n_fft`.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 pub struct Fbank {
@@ -97,9 +98,30 @@ pub struct Fbank {
     pub low: f64,
     /// What a sample of one counts for.
     pub scale: f64,
+    #[serde(default)]
+    pub taper: Taper,
+}
+
+/// A frame's window: Hamming's, or Povey's (Hann's to the 0.85), each
+/// symmetric.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Taper {
+    #[default]
+    Hamming,
+    Povey,
 }
 
 impl Fbank {
+    /// The frames a clip of `samples` makes.
+    #[must_use]
+    pub const fn frames(&self, samples: usize) -> usize {
+        match samples.checked_sub(self.window) {
+            Some(rest) => rest / self.hop + 1,
+            None => 0,
+        }
+    }
+
     /// The rows of `samples` at its rate, a frame a row (`[frames][bins]`),
     /// each band's mean over the clip taken off, and the frame count: none
     /// for a clip shorter than a window.
@@ -115,7 +137,13 @@ impl Fbank {
             .collect();
         let taps = (self.window - 1) as f64;
         let window: Vec<f64> = (0..self.window)
-            .map(|i| 0.54 - 0.46 * (2.0 * std::f64::consts::PI * i as f64 / taps).cos())
+            .map(|i| {
+                let turn = (2.0 * std::f64::consts::PI * i as f64 / taps).cos();
+                match self.taper {
+                    Taper::Hamming => 0.54 - 0.46 * turn,
+                    Taper::Povey => (0.5 - 0.5 * turn).powf(0.85),
+                }
+            })
             .collect();
         let dft = Dft::new(self.n_fft);
         let mut out = Vec::new();
@@ -148,6 +176,101 @@ impl Fbank {
                 out[i] -= mean as f32;
             }
         }
+        (out, frames)
+    }
+}
+
+/// librosa's mel of each frame: `n_fft` samples every `hop` under a periodic
+/// Hann window, the clip reflected `pad` samples past each end, its
+/// magnitudes (`power` 1) or powers (2) summed by Slaney's bank from 0 to
+/// `high` Hz, and the natural log of that, at least `floor`, where it is
+/// stated.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Slaney {
+    pub rate: u32,
+    pub bins: usize,
+    pub n_fft: usize,
+    pub hop: usize,
+    pub pad: usize,
+    pub high: f64,
+    pub power: u32,
+    #[serde(default)]
+    pub floor: Option<f64>,
+}
+
+/// Slaney's scale: even to 1 kHz, then even in the log.
+fn slaney_hz(mel: f64) -> f64 {
+    match mel {
+        m if m < 15.0 => 200.0 * m / 3.0,
+        m => 1000.0 * ((m - 15.0) * 6.4f64.ln() / 27.0).exp(),
+    }
+}
+
+impl Slaney {
+    /// The bank, `[bins][freqs]`, each band of one area.
+    fn bank(&self) -> Vec<Vec<f64>> {
+        let top = match self.high {
+            f if f < 1000.0 => f * 3.0 / 200.0,
+            f => 15.0 + (f / 1000.0).ln() * 27.0 / 6.4f64.ln(),
+        };
+        let edges: Vec<f64> = (0..self.bins + 2)
+            .map(|i| slaney_hz(top * i as f64 / (self.bins + 1) as f64))
+            .collect();
+        let band = |at: &[f64]| {
+            let weigh = |k: usize| {
+                let f = f64::from(self.rate) * k as f64 / self.n_fft as f64;
+                let (down, up) = ((f - at[0]) / (at[1] - at[0]), (at[2] - f) / (at[2] - at[1]));
+                down.min(up).max(0.0) * 2.0 / (at[2] - at[0])
+            };
+            (0..=self.n_fft / 2).map(weigh).collect()
+        };
+        edges.windows(3).map(band).collect()
+    }
+
+    /// The frames a clip of `samples` makes.
+    #[must_use]
+    pub const fn frames(&self, samples: usize) -> usize {
+        match (samples + 2 * self.pad).checked_sub(self.n_fft) {
+            Some(rest) if samples > self.pad => rest / self.hop + 1,
+            _ => 0,
+        }
+    }
+
+    /// The rows of `samples` at its rate, a frame a row (`[frames][bins]`),
+    /// and the frame count: none for a clip it cannot reflect.
+    #[must_use]
+    pub fn rows(&self, samples: &[f32]) -> (Vec<f32>, usize) {
+        if samples.len() <= self.pad {
+            return (Vec::new(), 0);
+        }
+        let n = samples.len();
+        let ahead = (1..=self.pad).rev().map(|i| samples[i]);
+        let after = (1..=self.pad).map(|i| samples[n - 1 - i]);
+        let padded: Vec<f64> = (ahead.chain(samples.iter().copied()).chain(after))
+            .map(f64::from)
+            .collect();
+        let turn = 2.0 * std::f64::consts::PI / self.n_fft as f64;
+        let window: Vec<f64> = (0..self.n_fft)
+            .map(|i| 0.5 - 0.5 * (turn * i as f64).cos())
+            .collect();
+        let (dft, bank) = (Dft::new(self.n_fft), self.bank());
+        let mut out = Vec::new();
+        for frame in padded.windows(self.n_fft).step_by(self.hop) {
+            let mut re: Vec<f64> = frame.iter().zip(&window).map(|(x, w)| x * w).collect();
+            let mut im = vec![0.0; self.n_fft];
+            dft.run(&mut re, &mut im, false);
+            let held: Vec<f64> = (re.iter().zip(&im).take(self.n_fft / 2 + 1))
+                .map(|(re, im)| match re * re + im * im {
+                    power if self.power == 1 => (power + 1e-9).sqrt(),
+                    power => power,
+                })
+                .collect();
+            for band in &bank {
+                let sum: f64 = band.iter().zip(&held).map(|(w, x)| w * x).sum();
+                out.push(self.floor.map_or(sum, |floor| sum.max(floor).ln()) as f32);
+            }
+        }
+        let frames = out.len() / self.bins;
         (out, frames)
     }
 }

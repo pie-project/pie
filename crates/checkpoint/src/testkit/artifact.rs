@@ -9,13 +9,13 @@
 //! target) and writes its planes as the artifact's objects, a packed
 //! weight's codes, scales and zero points grouped as one object.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::contract::ModelContract;
 use crate::error::Error;
 use crate::executor::Execution;
 use crate::executor::sink::MemorySink;
+use crate::file::read::parse_metadata;
 use crate::file::write::Writer;
 use crate::file::zt;
 use crate::layout::Records;
@@ -26,16 +26,23 @@ use crate::plan::{CONVERT_TILE_MAP_MASK, StorageTarget, compile_streaming};
 ///
 /// `source` is a container whose tensors the contract's expressions name (a
 /// test's seeded planes: a packed weight stored as the floats it is
-/// quantized from, at its unpacked shape). `contract` is the deployment's,
-/// for its backend, so the planes land in that backend's served form.
-/// The whole model passes through memory.
+/// quantized from, at its unpacked shape), or a release's directory.
+/// `contract` is the deployment's, for its backend, so the planes land in that
+/// backend's served form. The whole model passes through memory.
 pub fn import(
     source: &Path,
     contract: &ModelContract,
     records: &Records,
     out: &Path,
 ) -> Result<(), Error> {
-    let metadata = zt::parse(source)?;
+    let (metadata, base) = if source.is_dir() {
+        (parse_metadata(source)?, source)
+    } else {
+        (
+            zt::parse(source)?,
+            source.parent().unwrap_or(Path::new(".")),
+        )
+    };
     let target = StorageTarget {
         tile_map_mask: CONVERT_TILE_MAP_MASK,
         max_tile_bytes: 64 << 20,
@@ -43,7 +50,7 @@ pub fn import(
     };
     let plan = compile_streaming(&metadata, contract, target)?;
     let mut sink = MemorySink::default();
-    Execution::new(&plan, source.parent().unwrap_or(Path::new(".")))
+    Execution::new(&plan, base)
         .streaming()
         .sink(&mut sink)
         .run()?;
@@ -59,7 +66,7 @@ pub fn import(
                 ))
             })
     };
-    let mut writer = Writer::create_serving(out, &BTreeMap::new(), records.clone())?;
+    let mut writer = Writer::create_serving(out, &Default::default(), records.clone())?;
     for attachment in &plan.attachments {
         let object = name_of(attachment.tensor)?;
         let mut planes = vec![object.clone(), name_of(attachment.scale_tensor)?];

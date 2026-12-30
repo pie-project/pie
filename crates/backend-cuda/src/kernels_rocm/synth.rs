@@ -123,6 +123,9 @@ pub enum In {
     /// One row every row reads (a norm's weight; a head's, repeated across
     /// the row's heads, where it is one head wide).
     Shared(Dtype),
+    /// [`In::Shared`] of no whole vectors of 8 (a weight of 4 or 12 read
+    /// over and over): only the Universal Loop Floor repeats it.
+    Tiled(Dtype),
     /// Each row a row of a table, picked by id ([`Plane::gathered`]): an
     /// embedding's rows, a lane's modulation.
     Gathered(Dtype),
@@ -135,7 +138,21 @@ pub enum In {
 impl In {
     const fn dtype(self) -> Dtype {
         match self {
-            In::Rows(d) | In::Shared(d) | In::Gathered(d) | In::One(d) | In::Each(d) => d,
+            In::Rows(d)
+            | In::Shared(d)
+            | In::Tiled(d)
+            | In::Gathered(d)
+            | In::One(d)
+            | In::Each(d) => d,
+        }
+    }
+
+    /// One row of `n` elements every row reads.
+    pub(crate) fn shared(dtype: Dtype, n: u32) -> In {
+        if n.is_multiple_of(skeleton::VEC_WIDTH) {
+            In::Shared(dtype)
+        } else {
+            In::Tiled(dtype)
         }
     }
 
@@ -181,6 +198,18 @@ impl Out {
 /// Universal Loop Floor at arbitrary widths.
 fn is_pointwise(body: &Body) -> bool {
     body.passes == 1 && !body.shares && body.table == 0 && !body.source.contains("reduce_")
+}
+
+/// [`skeleton::per`] of rows whose parameters are stored as `ins`, or why the
+/// vectors of 8 hold not all of them.
+fn per(width: u32, ins: &[In]) -> Result<u32, Error> {
+    if let Some(k) = ins.iter().position(|form| matches!(form, In::Tiled(_))) {
+        return Err(refuse(
+            OP,
+            format!("parameter {k} repeats within a vector of 8"),
+        ));
+    }
+    skeleton::per(OP, width)
 }
 
 /// Why the skeleton does not take a region: the condition it breaks.
@@ -256,7 +285,7 @@ pub fn supports(region: &Region, ins: &[In], outs: &[Out]) -> Result<(), Refusal
         return Err(refusal(format!("the region is not one row: {why}")));
     }
     let body = Body::of(region)?;
-    if let Err(why) = skeleton::per(OP, region.width) {
+    if let Err(why) = per(region.width, ins) {
         if is_pointwise(&body) && region.width > 0 {
             return Ok(());
         }
@@ -412,7 +441,7 @@ pub fn synth_body_typed(
         spec_bits[i] = s.to_bits();
     }
     let root = unit(body)?;
-    let per = match skeleton::per(OP, width) {
+    let per = match per(width, ins) {
         Ok(per) => per,
         Err(why) => {
             if is_pointwise(body) && width > 0 {

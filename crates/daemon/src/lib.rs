@@ -124,6 +124,7 @@ mod process {
         pub async fn run_until_signal(self, shutdown: impl Future<Output = ()>) -> ExitCode {
             wait_for_signal().await;
             tracing::info!("{}: shutdown signal received, draining", self.name);
+            leave_at_the_next_signal(self.name);
             shutdown.await;
             tracing::info!("{}: stopped cleanly", self.name);
             ExitCode::SUCCESS
@@ -132,20 +133,30 @@ mod process {
         /// Runs until either an OS shutdown signal arrives (clean exit 0) or a fatal
         /// shard fault fires (flushes client error frames within `grace` and exits
         /// non-zero so a supervisor warm-restarts the replica, Rev 7 §3.4.3).
+        /// `on_signal` answers whether the stop did all it had to.
         pub async fn run_until_signal_or_fault(
             self,
             mut fault_rx: tokio::sync::oneshot::Receiver<String>,
             grace: Duration,
-            on_signal: impl Future<Output = ()>,
+            on_signal: impl Future<Output = bool>,
             on_fault: impl Future<Output = ()>,
         ) -> ExitCode {
             tokio::select! {
-                () = wait_for_signal() => {
+                _ = wait_for_signal() => {
                     tracing::info!("{}: shutdown signal received, draining", self.name);
+                    leave_at_the_next_signal(self.name);
                     tokio::select! {
-                        () = on_signal => {
-                            tracing::info!("{}: stopped cleanly", self.name);
-                            ExitCode::SUCCESS
+                        whole = on_signal => {
+                            if whole {
+                                tracing::info!("{}: stopped cleanly", self.name);
+                                ExitCode::SUCCESS
+                            } else {
+                                // What still writes may never return, and an
+                                // ordinary exit would wait for it.
+                                tracing::error!("{}: stopped, not all of it written", self.name);
+                                crate::watch::told();
+                                stop::exit_now(1)
+                            }
                         }
                         Ok(reason) = &mut fault_rx => {
                             stop::exit_after_fatal_fault(self.name, &reason, grace, async {}).await
@@ -347,7 +358,19 @@ mod process {
         }
     }
 
-    async fn wait_for_signal() {
+    /// A second signal asks the process to leave as it is: at once, with
+    /// 128 and the signal's number, as a shell tells a death by it.
+    fn leave_at_the_next_signal(name: &'static str) {
+        tokio::spawn(async move {
+            let signal = wait_for_signal().await;
+            tracing::warn!("{name}: a second signal: leaving at once");
+            crate::watch::told();
+            stop::exit_now(128 + signal);
+        });
+    }
+
+    /// The next signal that asks the process to stop, by its number.
+    async fn wait_for_signal() -> i32 {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
@@ -370,8 +393,14 @@ mod process {
                 }
             };
             tokio::select! {
-                () = recv_int => tracing::info!("received SIGINT"),
-                () = recv_term => tracing::info!("received SIGTERM"),
+                () = recv_int => {
+                    tracing::info!("received SIGINT");
+                    2
+                }
+                () = recv_term => {
+                    tracing::info!("received SIGTERM");
+                    15
+                }
             }
         }
         #[cfg(not(unix))]
@@ -391,6 +420,7 @@ mod process {
                 _ = tokio::signal::ctrl_c() => tracing::info!("received Ctrl-C"),
                 () = ctrl_break => tracing::info!("received Ctrl-Break"),
             }
+            2
         }
     }
 

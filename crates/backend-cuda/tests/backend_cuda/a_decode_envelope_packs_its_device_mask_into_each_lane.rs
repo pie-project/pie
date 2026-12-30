@@ -307,6 +307,8 @@ impl Pool {
             .map(|beam| Seated {
                 pages: &self.pages,
                 held: Some(PROMPT + beam as u32),
+                set: 1,
+                readable: PROMPT,
                 positions: &self.depth,
                 mask: host_masks.then(|| &self.masks[beam]),
                 ..Seated::of(Lane {
