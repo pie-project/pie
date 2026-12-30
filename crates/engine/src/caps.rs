@@ -2,7 +2,7 @@ use eta_ir::registry::{GeometryClass, PortMask};
 use serde::{Deserialize, Serialize};
 
 use crate::chunk::ChunkFacts;
-use crate::transfer::{KvHandle, MemoryDomain};
+use crate::transfer::MemoryDomain;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceFacts {
@@ -107,7 +107,6 @@ pub struct Capabilities {
     pub limits: FireLimits,
     pub ports: PortMask,
     pub geometry: GeometryClass,
-    pub kv_handle: Option<KvHandle>,
     pub media_encode: bool,
 
     #[serde(default)]

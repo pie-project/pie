@@ -6802,6 +6802,8 @@ mod tests {
     use engine::load::LoadRequest;
     use engine::transfer::{DeviceReach, KvCopy};
 
+    mod fleet;
+
     fn dev_domain() -> MemoryDomain {
         MemoryDomain::Device {
             ordinal: 0,
@@ -6825,6 +6827,8 @@ mod tests {
         residencies: Vec<WeightResidency>,
         /// The slots each copy between tiers moved.
         slot_copies: Vec<SlotCopy>,
+        /// What the slots written to hold, which a copy carries.
+        contents: HashMap<(MemoryDomain, ShapeId, u32), u64>,
         /// The most segments the device backs.
         backs: u32,
         /// The bytes it holds back, answered to a residency.
@@ -6846,6 +6850,7 @@ mod tests {
                 refuse_evacuations: false,
                 residencies: Vec::new(),
                 slot_copies: Vec::new(),
+                contents: HashMap::new(),
                 backs: u32::MAX,
                 held_bytes: 0,
                 lands_later: false,
@@ -6875,9 +6880,6 @@ mod tests {
         fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
             Err(Error::unsupported("mock", "submit"))
         }
-        fn chunk_table(&mut self) -> Result<ChunkTable> {
-            Ok(self.table.clone())
-        }
         fn commit_segments(&mut self, segments: u32) -> Result<()> {
             if segments > self.backs {
                 return Err(Error::Device("no memory".into()));
@@ -6897,6 +6899,11 @@ mod tests {
             self.table.apply(ev)
         }
         fn copy_slots(&mut self, copy: &SlotCopy) -> Result<()> {
+            for &(from, to) in &copy.slots {
+                if let Some(&held) = self.contents.get(&(copy.src, copy.shape, from)) {
+                    self.contents.insert((copy.dst, copy.shape, to), held);
+                }
+            }
             self.slot_copies.push(copy.clone());
             Ok(())
         }
@@ -8764,6 +8771,46 @@ mod tests {
             pool.page_get(PageKind::Kv, page),
             Some(PageState::Pinned { .. } | PageState::UnpinnedResident { .. })
         )
+    }
+
+    /// A recurrent state set aside leaves the device for the host, or for the
+    /// disk where the host has no room, and its slots go to another state,
+    /// which overwrites them. Back on the device it holds what it held. (Of the
+    /// pool's two chunks one is the null chunk.)
+    #[test]
+    fn a_state_put_out_comes_back_as_it_was_after_its_slots_were_reused() {
+        for (host, disk, tier) in [
+            (1, 0, MemoryDomain::HostPinned),
+            (0, 1, MemoryDomain::LocalDisk),
+        ] {
+            let (mut pool, mut eng) = init_pool(2, host, disk, true);
+            let mut ev = Vec::new();
+            let at = |slot: u32| (dev_domain(), ShapeId(2), slot);
+            pool.alloc_record(&mut eng, 100, &mut ev).unwrap();
+            let first = record_slots(&pool, 100);
+            for (&slot, held) in first.iter().zip([7, 8]) {
+                eng.contents.insert(at(slot), held);
+            }
+            pool.unpin_records(&mut eng, &[100], UnpinMode::Preserve, &mut ev)
+                .unwrap();
+            pool.alloc_record(&mut eng, 101, &mut ev).unwrap();
+            assert!(
+                matches!(pool.records.get(&100), Some(RecordState::Swapped { domain, .. }) if *domain == tier),
+                "{tier:?}"
+            );
+            let mut reused = record_slots(&pool, 101);
+            for &slot in &reused {
+                eng.contents.insert(at(slot), 99);
+            }
+            reused.sort_unstable();
+            assert_eq!(reused, first, "the other state took its slots");
+            pool.free_records(&[101]).unwrap();
+            pool.pin_records(&mut eng, &[100], &mut ev).unwrap();
+            let back: Vec<u64> = (record_slots(&pool, 100).iter())
+                .map(|&slot| eng.contents[&at(slot)])
+                .collect();
+            assert_eq!(back, [7, 8], "{tier:?}");
+        }
     }
 
     /// A wider fire's rung wants the chunk above its limit moved, and none

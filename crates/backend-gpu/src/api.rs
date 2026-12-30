@@ -1458,7 +1458,6 @@ where
             ports: B::ports(),
             geometry: GeometryClass::DeviceGeometry,
 
-            kv_handle: None,
             media_encode: false,
             rs_verbs: shell.serves_rs_verbs(),
             // Windowed layers are ring + buffer (CONTRACT-BC 19, 21).
@@ -1629,76 +1628,6 @@ where
         self.submit_with_frame_id(None, frame)
     }
 
-    fn measures_behind(&self) -> bool {
-        self.shell.as_ref().is_some_and(Shell::measures_behind)
-    }
-
-    fn behind_need(&self) -> Option<engine::BehindNeed> {
-        self.shell.as_ref().and_then(Shell::behind_need)
-    }
-
-    fn measure_behind(&mut self, behind: &engine::BehindServing<'_>) -> EngineResult<bool> {
-        // A frame whose numbers are not yet taken holds its readout seats,
-        // which a settle fire would write: on an idle turn they are taken
-        // now (they are due anyway; the frame's settle reads them back from
-        // here), so the seats are free for what runs behind serving.
-        if self.pending.is_some() {
-            self.take_pending_rows()?;
-        }
-        let Some(shell) = self.shell.as_mut() else {
-            return Ok(false);
-        };
-        shell.set_served_step(behind.step);
-        // The settle's ranges, decode's rows before the large ones, where
-        // the runtime took the slots its next fire asks for. Behind serving
-        // is the settle alone: a stale rate or curve needs device buffers
-        // of its own, which nothing lays after ready, and is served by its
-        // stale figure until the export round or `pie-tune`.
-        let need = shell.behind_need();
-        let seats_short = match (need, behind.seats) {
-            (Some(need), Some(seats)) => seats.len() < need.lanes as usize,
-            _ => false,
-        };
-        // A point longer than one decode step never runs behind serving
-        // (an arrival landing on it would wait for it): the settle ends
-        // there, what it decided stored, the rest of its ranges serving
-        // the fallback picks until the export round or `pie-tune` weighs
-        // them.
-        if need.is_some_and(|need| need.long) {
-            shell.end_behind_settle();
-            return Ok(false);
-        }
-        if !shell.measures_behind() {
-            return Ok(false);
-        }
-        if seats_short {
-            self.behind_state(
-                "waiting: the pool holds no room for one settle point's slots beyond live work \
-                 (the settle runs on a later idle turn; the fallback picks serve)",
-            );
-            return Ok(false);
-        }
-        self.behind_state("running: the dense settle");
-        let Some(shell) = self.shell.as_mut() else {
-            return Ok(false);
-        };
-        let fired = shell
-            .measure_behind(behind.others, behind.arrived, behind.seats)
-            .map_err(fault)?;
-        // What the settle decided so far, kept in the user's profile for
-        // the next load of the same curves, model, rungs and build.
-        if let Some(settled) = shell.take_settled() {
-            let rates = profile::rates::Rates {
-                dense_settled: vec![settled],
-                ..profile::rates::Rates::default()
-            };
-            if let Err(why) = B::save_rates(shell.device(), &self.boot, &rates) {
-                tracing::warn!(%why, "the dense settle was not kept in the profile");
-            }
-        }
-        Ok(fired)
-    }
-
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> EngineResult<()> {
         let Some((id, _)) = self.pending.as_ref() else {
             return Err(Error::Invalid(format!(
@@ -1855,13 +1784,6 @@ where
         };
         let facts = crate::guest::state::Facts::of(shell.pools()).map_err(fault)?;
         layout.state(&facts).map_err(|why| step_fault(program, why))
-    }
-
-    fn rebind(&mut self, rebind: engine::program::Rebind) -> EngineResult<()> {
-        let shell = self.shell.as_ref().ok_or_else(unloaded::<B>)?;
-        self.programs
-            .rebind_slots(shell.pools(), &rebind)
-            .map_err(refusal)
     }
 
     fn register(&mut self, registration: &ProgramRegistration) -> EngineResult<ProgramId> {
@@ -2152,10 +2074,6 @@ where
             .map(|()| 0)
             .map_err(fault)
     }
-
-    fn uses(&mut self) -> EngineResult<engine::chunk::WeightUses> {
-        self.loaded_mut()?.weight_uses().map_err(fault)
-    }
 }
 
 impl<B: Host> engine::Tiers for Gpu<B>
@@ -2195,25 +2113,6 @@ where
         let copied = self.loaded_mut()?.copy_slots(copy).map_err(fault);
         self.count_drained();
         copied
-    }
-
-    fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
-        let read = self.loaded_mut()?.read_tier_slots(slots).map_err(fault);
-        self.count_drained();
-        read
-    }
-
-    fn write(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> EngineResult<()> {
-        let written = self
-            .loaded_mut()?
-            .write_tier_slots(slots, bytes)
-            .map_err(fault);
-        self.count_drained();
-        written
     }
 
     fn copy_kv(&mut self, copy: &KvCopy) -> EngineResult<()> {

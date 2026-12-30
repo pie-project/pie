@@ -26,8 +26,8 @@ use crate::transfer::MemoryDomain;
 mod weight;
 
 pub use weight::{
-    ResidentWeight, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape, WeightUses,
-    holds_whole, routed_experts,
+    ResidentWeight, WeightAtom, WeightKind, WeightResidency, WeightShape, holds_whole,
+    routed_experts,
 };
 
 /// A slot shape, by its place in [`ChunkFacts::shapes`]' ids.
@@ -36,15 +36,6 @@ pub use weight::{
 )]
 #[serde(transparent)]
 pub struct ShapeId(pub u32);
-
-/// Test builds (`test-slot-fill`): byte ranges `(offset, len)` of the pool
-/// the runtime gave back, a slot no holder keeps any more once the last fire
-/// that touched it retired. An engine that takes the queue
-/// ([`crate::Engine::poison_queue`]) fills each with a pattern every float
-/// width reads as NaN before its next verb runs: ordered after the slot's
-/// last owner and before anything its next owner writes or reads there, so
-/// a fire that reads a cell no one wrote since gets NaN, not a stale value.
-pub type PoisonQueue = std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>;
 
 impl std::fmt::Display for ShapeId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -192,15 +183,12 @@ pub struct ChunkFacts {
     /// not from the load: the engine backs its own activation carve before
     /// a fire, and the runtime backs a span segment
     /// ([`crate::Engine::commit_span`]) before it opens any chunk there for
-    /// state (lent by a lowered rung), giving it back
-    /// ([`crate::Engine::release_span`]) once no state chunk is open there
-    /// and no rung lends it. Where a mapped heap is resident whether touched
+    /// state (lent by a lowered rung). Where a mapped heap is resident whether touched
     /// or not (Metal). `false`: the whole span is backed from the load.
     #[serde(default)]
     pub span_backed_on_demand: bool,
     /// The chunks from the range's end a rung's activation may take as the
-    /// engine stands, the guest term of its fires included
-    /// ([`crate::GuestTerm`]). `None`: nothing of the engine's own bounds
+    /// engine stands. `None`: nothing of the engine's own bounds
     /// it, and the activation may take every chunk state can move out of.
     /// The runtime sets aside no rung whose activation with the term is
     /// over it (fires are cut to the widest rung under it), and reads it

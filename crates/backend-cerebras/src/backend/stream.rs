@@ -843,7 +843,6 @@ impl CerebrasEngine {
             has_attn_page_mask: false,
             ports: PortMask::DEVICE_GEOMETRY,
             geometry: GeometryClass::DeviceGeometry,
-            kv_handle: None,
             media_encode: false,
             rs_verbs: false,
             windowed_state: false,

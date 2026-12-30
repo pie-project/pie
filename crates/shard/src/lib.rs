@@ -26,8 +26,7 @@ use engine::error::{Error, Result};
 use engine::fire::{FrameId, FrameSubmission, FrameTicket};
 use engine::load::{FireCeiling, LoadRequest, Loaded};
 use engine::program::{
-    BoundInstance, FireFacts, InstanceBinding, InstanceId, ProgramId, ProgramRegistration,
-    ReadoutFacts,
+    BoundInstance, InstanceBinding, InstanceId, ProgramId, ProgramRegistration, ReadoutFacts,
 };
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, ControlPlan, EventSink, FrameAck, FramePacket, PageKind,
@@ -37,9 +36,6 @@ use engine::wire::{
 use engine::{
     CapacitySink, CapacityUpdate, CompletionSink, EvictionSink, Prepared, ProgramCompile,
 };
-
-#[cfg(not(target_arch = "wasm32"))]
-pub use snapshot_store::{drop_local_snapshot, lock_store};
 
 /// The local shards' store beside their runtime's named snapshots.
 pub fn local_snapshot_dir(root: &std::path::Path) -> std::path::PathBuf {
@@ -121,7 +117,6 @@ pub struct Shard {
     facts: Option<ShardFacts>,
     next_frame_id: u64,
     bridge: Arc<Mutex<EventBridge>>,
-    fire_facts: Mutex<HashMap<ProgramId, FireFacts>>,
     latest_live_tallies: Mutex<Vec<(String, u64)>>,
     is_local: bool,
     is_remote: bool,
@@ -199,7 +194,6 @@ impl Shard {
             facts: None,
             next_frame_id: 1,
             bridge,
-            fire_facts: Mutex::new(HashMap::new()),
             latest_live_tallies: Mutex::new(Vec::new()),
             is_local,
             is_remote,
@@ -773,13 +767,11 @@ impl Shard {
         if !self.supports_programs() {
             return Err(Error::unsupported(self.kind_static, "register_program"));
         }
-        let (id, ff) = apply_expect!(
+        apply_expect!(
             self,
             ShardMutation::RegisterProgram { reg: reg.clone(), prewarm_only: false },
-            ApplyResult::ProgramRegistered { id, fire_facts } => (id, fire_facts)
-        )?;
-        self.fire_facts.lock().unwrap().insert(id, ff);
-        Ok(id)
+            ApplyResult::ProgramRegistered { id } => id
+        )
     }
 
     pub fn prewarm_programs(&mut self, regs: &[ProgramRegistration]) -> Result<()> {
@@ -823,21 +815,7 @@ impl Shard {
         if !self.supports_programs() {
             return Err(Error::unsupported(self.kind_static, "close_program"));
         }
-        self.fire_facts.lock().unwrap().remove(&program);
         apply_unit!(self, ShardMutation::CloseProgram(program))
-    }
-
-    pub fn fire_facts(&self, program: ProgramId) -> Result<FireFacts> {
-        if !self.supports_programs() {
-            return Err(Error::unsupported(self.kind_static, "fire_facts"));
-        }
-        Ok(self
-            .fire_facts
-            .lock()
-            .unwrap()
-            .get(&program)
-            .copied()
-            .unwrap_or_default())
     }
 
     pub fn bind_instance(&mut self, binding: &InstanceBinding) -> Result<BoundInstance> {
@@ -847,7 +825,7 @@ impl Shard {
         apply_expect!(self, ShardMutation::BindInstance(binding.clone()), ApplyResult::BoundInstance(b) => b)
     }
 
-    pub fn close_instance(&mut self, id: InstanceId) -> Result<u64> {
+    pub fn close_instance(&mut self, id: InstanceId) -> Result<()> {
         if !self.supports_programs() {
             return Err(Error::unsupported(self.kind_static, "close_instance"));
         }
@@ -860,7 +838,7 @@ impl Shard {
             .unwrap()
             .outbound_cells
             .retain(|(inst, _), _| *inst != id);
-        apply_expect!(self, ShardMutation::CloseInstance(id), ApplyResult::U64(f) => f)
+        apply_expect!(self, ShardMutation::CloseInstance(id), ApplyResult::Unit => ())
     }
 
     pub fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> {
@@ -1206,7 +1184,6 @@ mod tests {
             },
             ports: PortMask::NONE,
             geometry: GeometryClass::Host,
-            kv_handle: None,
             media_encode: false,
             rs_verbs: false,
             windowed_state: false,

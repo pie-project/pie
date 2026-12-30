@@ -21,18 +21,6 @@
 //! the item gets fresh slots). A member's rebind naming the same taking at
 //! other bytes while other members are bound would move or clear the
 //! group's state alone, and is refused by name ([`Pinned`]).
-//!
-//! A park is said to the engine before its slots are handed to anyone
-//! else ([`crate::Rebind::Parked`]): the parked instance keeps only the
-//! runs that stayed where they lie (its tables and rings where no tier
-//! below took them), leaves its pair's group, and claims again where its
-//! unpark's rebind names it ([`Claims::park`]). Held through a park, its
-//! scratch's runs refused the next owner the runtime gave them to.
-//!
-//! The runs live in one ordered map keyed by `(segment, start)`, disjoint by
-//! construction (another holder's overlap is refused; a holder's own
-//! overlapping runs are merged), so a claim or a release is `O(log n)` a
-//! run.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -568,37 +556,6 @@ impl Claims {
             pair_runs_now = %pair.map_or_else(String::new, |pair| show(&held.held(Holder::Pair(pair)))),
             "release"
         );
-    }
-
-    /// `instance`'s process parked (`crate::Rebind::Parked`): it keeps
-    /// `kept` of what it held (its tables and rings where they stayed in
-    /// place; none where they went down a tier), gives back the rest, and
-    /// leaves its pair, whose runs go with its last member. Its rebind
-    /// claims where it lies again.
-    pub fn park(&self, instance: u64, kept: &[Run]) {
-        let asked = kept;
-        let mut held = self.lock();
-        let own = Holder::Instance(instance);
-        let was = held.remove(own);
-        let kept: Vec<Run> = merge(kept)
-            .into_iter()
-            .filter(|run| {
-                was.iter().any(|had| {
-                    had.segment == run.segment && had.start <= run.start && run.end <= had.end
-                })
-            })
-            .collect();
-        tracing::debug!(
-            target: TARGET,
-            instance,
-            held = %show(&was),
-            kept = %show(&kept),
-            asked = %show(asked),
-            pair = ?held.member_of.get(&instance),
-            "park"
-        );
-        held.insert(own, kept);
-        held.leave(instance);
     }
 
     /// What `holder` holds now, merged, in order.

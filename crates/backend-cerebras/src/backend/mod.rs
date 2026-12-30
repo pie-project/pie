@@ -272,11 +272,6 @@ impl Engine for CerebrasEngine {
                 dir.display()
             )));
         }
-        if residency.kv_export {
-            return Err(Error::Load(
-                "the spatial engine exports no kv planes (kv_export is stated)".into(),
-            ));
-        }
         if residency.host_kv_budget.is_some_and(|bytes| bytes > 0) {
             tracing::warn!("the spatial engine states no host kv tier: host_kv_budget is not used");
         }
@@ -557,7 +552,6 @@ impl Engine for CerebrasEngine {
             // One sequence a cache runs causal attention only: no mask port.
             ports: PortMask::DEVICE_GEOMETRY,
             geometry: GeometryClass::DeviceGeometry,
-            kv_handle: None,
             media_encode: false,
             rs_verbs: false,
             windowed_state: !self.windows.is_empty(),
@@ -656,16 +650,6 @@ impl Engine for CerebrasEngine {
 }
 
 impl Tiers for CerebrasEngine {
-    /// Recurrent states replay from their tokens (the program holds one
-    /// sequence's): a copy is not a device move here.
-    fn copy_state(&mut self, copy: &engine::transfer::StateCopy) -> EngineResult<()> {
-        let _ = copy;
-        Err(Error::Unsupported {
-            verb: "`copy_state` on the wafer program (its state replays from tokens)",
-            engine: "cerebras-spatial",
-        })
-    }
-
     /// The wafer program copies no slot between tiers: nothing to wait for.
     fn settle(&mut self) -> EngineResult<()> {
         Ok(())
@@ -683,26 +667,6 @@ impl Tiers for CerebrasEngine {
         Err(Error::Unsupported {
             verb: "`copy_slots` on the wafer program (its pool has no host or disk tier: \
                    kv moves through `copy_kv`)",
-            engine: "cerebras-spatial",
-        })
-    }
-
-    fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
-        let _ = slots;
-        Err(Error::Unsupported {
-            verb: "`read_tier_slots` on the wafer program (it states no host tier)",
-            engine: "cerebras-spatial",
-        })
-    }
-
-    fn write(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> EngineResult<()> {
-        let _ = (slots, bytes);
-        Err(Error::Unsupported {
-            verb: "`write_tier_slots` on the wafer program (it states no host tier)",
             engine: "cerebras-spatial",
         })
     }
@@ -802,14 +766,13 @@ impl Programs for CerebrasEngine {
         Ok(bound)
     }
 
-    fn close(&mut self, id: InstanceId) -> EngineResult<u64> {
+    fn close(&mut self, id: InstanceId) -> EngineResult<()> {
         self.drain();
         if let Some(ring) = &mut self.ring {
             ring.close(id);
         }
         self.coming.remove(&id);
-        self.programs.close_instance(id).map_err(refusal)?;
-        Ok(0)
+        self.programs.close_instance(id).map_err(refusal)
     }
 
     fn adapter(&mut self, registration: &engine::adapter::AdapterRegistration) -> EngineResult<()> {

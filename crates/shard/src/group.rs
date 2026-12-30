@@ -10,8 +10,7 @@ use engine::error::{Error, Result};
 use engine::fire::{FrameId, FrameSubmission, FrameTicket};
 use engine::load::{FireCeiling, LoadRequest, Loaded};
 use engine::program::{
-    BoundInstance, FireFacts, InstanceBinding, InstanceId, ProgramId, ProgramRegistration,
-    ReadoutFacts,
+    BoundInstance, InstanceBinding, InstanceId, ProgramId, ProgramRegistration, ReadoutFacts,
 };
 use engine::wire::{
     ApplyResult, CohortId, ControlPlan, FrameAck, FramePacket, MeshDims, PageKind, PipelineRole,
@@ -694,7 +693,6 @@ impl ShardGroup {
                                 | comm::CommTransportKind::Nccl
                                 | comm::CommTransportKind::HipIpc
                                 | comm::CommTransportKind::Rccl
-                                | comm::CommTransportKind::VkIpc
                         )
                 })
             });
@@ -1778,13 +1776,10 @@ impl ShardGroup {
     pub fn close_program(&mut self, program: ProgramId) -> Result<()> {
         self.eta_shard_mut().close_program(program)
     }
-    pub fn fire_facts(&self, program: ProgramId) -> Result<FireFacts> {
-        self.eta_shard().fire_facts(program)
-    }
     pub fn bind_instance(&mut self, binding: &InstanceBinding) -> Result<BoundInstance> {
         self.eta_shard_mut().bind_instance(binding)
     }
-    pub fn close_instance(&mut self, id: InstanceId) -> Result<u64> {
+    pub fn close_instance(&mut self, id: InstanceId) -> Result<()> {
         self.events.lock().unwrap().next_tokens.remove(&id);
         self.eta_shard_mut().close_instance(id)
     }

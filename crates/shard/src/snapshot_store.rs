@@ -30,23 +30,6 @@ fn locked() -> std::sync::MutexGuard<'static, ()> {
     STORE.lock().expect("the snapshot store lock poisoned")
 }
 
-/// Core instances hold a shared guard; offline maintenance takes it exclusively.
-pub fn lock_store(root: &Path, shared: bool) -> std::io::Result<std::fs::File> {
-    std::fs::create_dir_all(root)?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(root.join(".store.lock"))?;
-    if shared {
-        file.lock_shared()?;
-    } else {
-        file.try_lock()?;
-    }
-    Ok(file)
-}
-
 /// What a share keeps of each unit: its content's hash and each slot's
 /// bytes, in the order the unit's slots were read.
 #[derive(Serialize, Deserialize)]
@@ -419,54 +402,6 @@ fn checked_index(dir: &Path, digest: &[u8; 32]) -> Result<Vec<Unit>> {
         )));
     }
     rmp_serde::from_slice(&text).map_err(|e| Error::Invalid(e.to_string()))
-}
-
-/// Gives back a snapshot only when every share named by its manifest is present here.
-pub fn drop_local_snapshot<T>(
-    root: &Path,
-    space: &str,
-    snapshot: &str,
-    digests: &[String],
-    unpublish: impl FnOnce() -> std::io::Result<T>,
-) -> Result<T> {
-    component(space)?;
-    component(snapshot)?;
-    let _guard = lock_store(root, false).map_err(|e| io("locking the store", e))?;
-    let space = root.join(space);
-    let missing = || {
-        Error::Invalid("delete a snapshot not kept entirely here through its running server".into())
-    };
-    let mut shards = std::fs::read_dir(space.join(SHARES).join(snapshot))
-        .map_err(|_| missing())?
-        .map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            let shard = name.to_str()?.parse::<u32>().ok()?;
-            (entry.file_type().ok()?.is_dir() && name == shard.to_string().as_str())
-                .then_some(shard)
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(missing)?;
-    shards.sort_unstable();
-    if digests.is_empty() || shards.len() != digests.len() {
-        return Err(missing());
-    }
-    let shares = shards
-        .into_iter()
-        .zip(digests)
-        .map(|(shard, digest)| {
-            let digest =
-                blake3::Hash::from_hex(digest).map_err(|e| Error::Invalid(e.to_string()))?;
-            let dir = share_dir(&space, snapshot, shard);
-            Ok((checked_index(&dir, digest.as_bytes())?, dir))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let owed = unpublish().map_err(|e| io("removing the snapshot name", e))?;
-    let _store = locked();
-    for (index, dir) in shares {
-        remove_share(&space, &dir, index)?;
-    }
-    Ok(owed)
 }
 
 /// Gives back `snapshot`'s share of shard `shard`: its links, then each

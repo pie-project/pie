@@ -143,27 +143,6 @@ pub struct WeightResidency {
     pub held: bool,
 }
 
-/// How often fires read each atom since the engine last said, misses
-/// included: `(atom, reads)`, each atom at most once.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeightUses {
-    pub uses: Vec<(WeightAtom, u32)>,
-    /// Where each weight shape's atoms lie as this is answered, for an
-    /// engine that counts them: a statistic, which residency does not read.
-    #[serde(default)]
-    pub held: Vec<WeightHeld>,
-}
-
-/// A weight shape's atoms by where a fire reads them now.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeightHeld {
-    pub shape: ShapeId,
-    /// Atoms in a slot of the pool.
-    pub resident: u32,
-    /// Atoms read from the host copy, or streamed through staging.
-    pub host: u32,
-}
-
 /// The experts a fire's `routes` name, each once and ascending: what a
 /// backend that seats a routed bank's experts by the fire's routes copies in
 /// before its select reads them (CUDA's staged experts, Metal's layer fill).

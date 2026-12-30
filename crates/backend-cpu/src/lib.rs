@@ -23,7 +23,7 @@ use engine::chunk::{
 use engine::error::{Error, Result};
 use engine::fire::{FireId, FireTicket, LaneReadout, Readout};
 use engine::load::{Checkpoint, FireCeiling, LoadFacts, Loaded};
-use engine::program::{FireFacts, ReadoutFacts};
+use engine::program::ReadoutFacts;
 use engine::transfer::MemoryDomain;
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, ControlPlan, EventSink, FrameAck, FramePacket, PageKind,
@@ -1754,7 +1754,6 @@ impl Backend for CpuBackend {
             },
             ports: PortMask::DECODE_ENVELOPE,
             geometry: GeometryClass::DecodeEnvelope,
-            kv_handle: None,
             media_encode: false,
             rs_verbs: false,
             windowed_state: false,
@@ -2010,7 +2009,6 @@ impl CpuBackend {
                     } else {
                         ApplyResult::ProgramRegistered {
                             id: self.guest.register(&reg)?,
-                            fire_facts: FireFacts::default(),
                         }
                     }
                 }
@@ -2022,7 +2020,8 @@ impl CpuBackend {
                     ApplyResult::BoundInstance(self.guest.bind(&b)?)
                 }
                 ShardMutation::CloseInstance(id) if self.owns_eta => {
-                    ApplyResult::U64(self.guest.close_instance(id)?)
+                    self.guest.close_instance(id)?;
+                    ApplyResult::Unit
                 }
                 ShardMutation::OpenChannel(reg) if self.owns_eta => {
                     ApplyResult::RegisteredChannel(self.guest.open_channel(&reg)?)

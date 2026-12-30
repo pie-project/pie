@@ -79,8 +79,6 @@ pub struct ShardCore<D: DeviceDriver> {
     /// Where this machine keeps its shards' shares of snapshots
     /// ([`crate::snapshot_store`]); `None` keeps none.
     snapshot_dir: Option<std::path::PathBuf>,
-    #[cfg(not(target_arch = "wasm32"))]
-    _snapshot_lock: Option<std::fs::File>,
     /// The snapshots being kept and written back, by job
     /// ([`engine::wire::SnapshotSlots::job`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -228,8 +226,6 @@ impl<D: DeviceDriver> ShardCore<D> {
             blob_cache_dir: None,
             snapshot_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
-            _snapshot_lock: None,
-            #[cfg(not(target_arch = "wasm32"))]
             saving: std::collections::HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             loading: std::collections::HashMap::new(),
@@ -277,12 +273,9 @@ impl<D: DeviceDriver> ShardCore<D> {
     pub fn with_snapshot_dir(mut self, dir: std::path::PathBuf) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let lock = crate::lock_store(&dir, true)
-                .map_err(|e| Error::Device(format!("locking the snapshot store: {e}")))?;
             if let Err(error) = crate::snapshot_store::sweep(&dir) {
                 tracing::warn!(%error, "snapshots: leftovers of a crash stay on disk");
             }
-            self._snapshot_lock = Some(lock);
         }
         self.snapshot_dir = Some(dir);
         Ok(self)
@@ -840,13 +833,8 @@ impl<D: DeviceDriver> ShardCore<D> {
                     self.driver.prewarm_programs(&[reg])?;
                     Ok(ApplyResult::Unit)
                 } else {
-                    let (id, fire_facts) = self.driver.register_program(&reg)?;
-                    let fire_facts = if self.vm_pool.is_initialized() {
-                        engine::FireFacts::default()
-                    } else {
-                        fire_facts
-                    };
-                    Ok(ApplyResult::ProgramRegistered { id, fire_facts })
+                    let id = self.driver.register_program(&reg)?;
+                    Ok(ApplyResult::ProgramRegistered { id })
                 }
             }
             ShardMutation::CloseProgram(id) => {
@@ -874,9 +862,9 @@ impl<D: DeviceDriver> ShardCore<D> {
                 Ok(ApplyResult::BoundInstance(bound))
             }
             ShardMutation::CloseInstance(id) => {
-                let freed = self.driver.close_instance(id)?;
+                self.driver.close_instance(id)?;
                 self.vm_pool.release_instance(id);
-                Ok(ApplyResult::U64(freed))
+                Ok(ApplyResult::Unit)
             }
             ShardMutation::BeamList { instance, beam } => {
                 let phys = self.driver.beam_list(instance, beam)?;
@@ -1811,9 +1799,6 @@ mod tests {
             fn commit_span(&mut self, segments: u32) -> Result<()> {
                 self.spans.push(segments);
                 Ok(())
-            }
-            fn chunk_table(&mut self) -> Result<ChunkTable> {
-                Ok(self.table.clone())
             }
             fn evacuate(&mut self, ev: &engine::chunk::Evacuation) -> Result<()> {
                 self.table.apply(ev)

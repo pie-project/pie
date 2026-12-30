@@ -781,7 +781,6 @@ impl Engine for Xla {
                 .with(eta_ir::registry::Port::Parents)
                 .with(eta_ir::registry::Port::Fold),
             geometry: GeometryClass::DeviceGeometry,
-            kv_handle: None,
             media_encode: false,
             rs_verbs: shell.serves_rs_verbs(),
             windowed_state: shell.serves_windowed_state(),
@@ -1105,46 +1104,6 @@ impl engine::Programs for Xla {
         })
     }
 
-    /// The adapter a binding lands, keyed by its content
-    /// ([`crate::adapter::adapter_digest`]): its sink's site word and, in
-    /// the sink's plane order, each plane's bank role and seed.
-    fn adapter_key(&self, binding: &InstanceBinding) -> EngineResult<Option<u128>> {
-        let Some(package) = self.programs.package(binding.program) else {
-            return Ok(None);
-        };
-        let Some(sink) = crate::adapter::sink_of(package).map_err(fault)? else {
-            return Ok(None);
-        };
-        Ok(Some(crate::adapter::adapter_digest(
-            sink.sites,
-            sink.planes.iter().map(|(role, channel)| {
-                let wire = binding
-                    .seeds
-                    .iter()
-                    .find(|seed| seed.channel == *channel)
-                    .map_or(&[][..], |seed| seed.bytes.as_slice());
-                (role.bank(), wire)
-            }),
-        )))
-    }
-
-    /// What a fire holding lanes of `program` takes beside the model's own:
-    /// its stages' temp past the load's largest (they share the runtime's
-    /// one reservation) and their outputs, as registration compiled them.
-    /// The same at any extents: every stage was compiled for every rung.
-    fn fire_facts(
-        &self,
-        program: ProgramId,
-        extents: &engine::program::BindExtents,
-    ) -> EngineResult<engine::program::FireFacts> {
-        let _ = extents;
-        let load_temp = self
-            .shell
-            .as_ref()
-            .map_or(0, |shell| shell.device().load_temp());
-        Ok(self.programs.fire_facts(program, load_temp))
-    }
-
     /// A beam group's state (BEAM-PAGE-LISTS §4) is the instance's resident
     /// state: one run of `Instance` slots the runtime takes at the bind,
     /// live to the close, moved whole by a park (`Rebind::Instance::resident`),
@@ -1175,59 +1134,6 @@ impl engine::Programs for Xla {
             resident,
             ..engine::program::GuestState::default()
         })
-    }
-
-    /// An instance's carried rings, or a registered channel's ring, moved to
-    /// fresh `Channel` slots (a park and its return): the cells are read and
-    /// written there from now on, by every instance bound to them.
-    fn rebind(&mut self, rebind: engine::program::Rebind) -> EngineResult<()> {
-        match rebind {
-            engine::program::Rebind::Instance {
-                id,
-                rings,
-                adapter,
-                scratch: resident,
-                ..
-            } => {
-                // a beam group's state: the runtime copied the resident run
-                // to the slots `resident` names
-                if let (Some(_), engine::ScratchPlace::Run { first, .. }, Some(shell)) =
-                    (self.programs.beam_seat(id), resident, self.shell.as_ref())
-                {
-                    let row = shell.pools().instance_row(first).ok_or_else(|| {
-                        Error::Program(format!(
-                            "instance {id:?}'s beam state moved to Instance slot {first}, past \
-                             the pool"
-                        ))
-                    })?;
-                    self.programs.rebind_beam(id, row);
-                }
-                if let (Some(held), Some(shell)) = (self.adapters.get_mut(&id), self.shell.as_mut())
-                    && !adapter.is_empty()
-                {
-                    *held = shell.rebind_adapter(*held, &adapter).ok_or_else(|| {
-                        Error::Program(format!(
-                            "instance {id:?}'s adapter moved to slots {adapter:?}, which \
-                             hold no adapter it landed"
-                        ))
-                    })?;
-                }
-                let shell = self.shell.as_ref();
-                let cell_row = |slot: u32| shell.and_then(|shell| shell.channel_row(slot));
-                self.programs.rebind(id, &rings, &cell_row).map_err(refusal)
-            }
-            // This engine claims nothing at an instance's slots and an
-            // evacuation repoints none of a guest's: its next rebind names
-            // where it lies, before any fire of it.
-            engine::program::Rebind::Parked { .. } => Ok(()),
-            engine::program::Rebind::Channel { id, slots } => {
-                let shell = self.shell.as_ref();
-                let cell_row = |slot: u32| shell.and_then(|shell| shell.channel_row(slot));
-                (self.programs)
-                    .rebind_channel(id, &slots, &cell_row)
-                    .map_err(refusal)
-            }
-        }
     }
 
     fn bind(&mut self, binding: &InstanceBinding) -> EngineResult<BoundInstance> {
@@ -1481,10 +1387,6 @@ impl engine::WeightCache for Xla {
             .map(|()| 0)
             .map_err(fault)
     }
-
-    fn uses(&mut self) -> EngineResult<engine::chunk::WeightUses> {
-        Ok(self.loaded_mut()?.weight_uses())
-    }
 }
 
 impl engine::Tiers for Xla {
@@ -1516,20 +1418,6 @@ impl engine::Tiers for Xla {
             shell.copy_slots(&pairs).map_err(fault)?;
         }
         Ok(())
-    }
-
-    fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
-        self.loaded_mut()?.read_tier_slots(slots).map_err(fault)
-    }
-
-    fn write(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> EngineResult<()> {
-        self.loaded_mut()?
-            .write_tier_slots(slots, bytes)
-            .map_err(fault)
     }
 
     /// Its copies land inside the call (see [`Engine::copy_slots_landing`]):

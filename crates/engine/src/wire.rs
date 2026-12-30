@@ -16,8 +16,7 @@ use crate::error::{Error, Result};
 use crate::fire::{FireTicket, FrameId, Step};
 use crate::load::{FireCeiling, LoadRequest, Loaded};
 use crate::program::{
-    BoundInstance, FireFacts, InstanceBinding, InstanceId, ProgramId, ProgramRegistration,
-    ReadoutFacts,
+    BoundInstance, InstanceBinding, InstanceId, ProgramId, ProgramRegistration, ReadoutFacts,
 };
 
 pub const WIRE_PROTOCOL_VERSION: u32 = 1;
@@ -792,7 +791,6 @@ pub enum ApplyResult {
     U32Vec(Vec<u32>),
     ProgramRegistered {
         id: ProgramId,
-        fire_facts: FireFacts,
     },
     BoundInstance(BoundInstance),
     RegisteredChannel(RegisteredChannel),
@@ -1029,10 +1027,7 @@ const KNOWN_VERBS: &[&str] = &[
     "prewarm_programs",
     "close_program",
     "program_facts",
-    "adapter_key",
-    "fire_facts",
     "guest_state",
-    "standing_after",
     "rebind_slots",
     "bind_instance",
     "close_instance",
@@ -1052,7 +1047,6 @@ const KNOWN_VERBS: &[&str] = &[
     "evacuate",
     "copy_slots",
     "copy_kv",
-    "copy_state",
     "weight_residency",
     "weight_uses",
 ];

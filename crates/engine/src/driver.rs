@@ -16,8 +16,8 @@ use crate::fire::{FrameId, FrameSubmission, FrameTicket, Step};
 use crate::live::Live;
 use crate::load::{FireCeiling, LoadRequest, Loaded};
 use crate::program::{
-    BindExtents, BoundInstance, FireFacts, GuestState, InstanceBinding, InstanceId, ProgramFacts,
-    ProgramId, ProgramRegistration, ReadoutFacts, RingFacts,
+    BindExtents, BoundInstance, GuestState, InstanceBinding, InstanceId, ProgramFacts, ProgramId,
+    ProgramRegistration, ReadoutFacts, RingFacts,
 };
 use crate::transfer::MemoryDomain;
 use crate::wire::{ChannelHoldPolicy, ShardCoord, StepControl};
@@ -136,10 +136,6 @@ pub trait DeviceDriver: Send {
 
     // --- 3. Shard-local Physical Pool, Tiers, Weights & Peers ---
 
-    fn chunk_table(&mut self) -> Result<ChunkTable> {
-        Err(Error::unsupported(self.kind(), "chunk_table"))
-    }
-
     fn commit_segments(&mut self, _segments: u32) -> Result<()> {
         Err(Error::unsupported(self.kind(), "commit_segments"))
     }
@@ -225,7 +221,7 @@ pub trait DeviceDriver: Send {
         Err(Error::unsupported(self.kind(), "prewarm_programs"))
     }
 
-    fn register_program(&mut self, _reg: &ProgramRegistration) -> Result<(ProgramId, FireFacts)> {
+    fn register_program(&mut self, _reg: &ProgramRegistration) -> Result<ProgramId> {
         Err(Error::unsupported(self.kind(), "register_program"))
     }
 
@@ -250,7 +246,7 @@ pub trait DeviceDriver: Send {
         Err(Error::unsupported(self.kind(), "bind_instance"))
     }
 
-    fn close_instance(&mut self, _id: InstanceId) -> Result<u64> {
+    fn close_instance(&mut self, _id: InstanceId) -> Result<()> {
         Err(Error::unsupported(self.kind(), "close_instance"))
     }
 
@@ -354,9 +350,6 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     fn resolve_step_control(&mut self, step: &Step, control: StepControl) -> Result<StepControl> {
         (**self).resolve_step_control(step, control)
     }
-    fn chunk_table(&mut self) -> Result<ChunkTable> {
-        (**self).chunk_table()
-    }
     fn commit_segments(&mut self, segments: u32) -> Result<()> {
         (**self).commit_segments(segments)
     }
@@ -413,7 +406,7 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     fn prewarm_programs(&mut self, regs: &[ProgramRegistration]) -> Result<()> {
         (**self).prewarm_programs(regs)
     }
-    fn register_program(&mut self, reg: &ProgramRegistration) -> Result<(ProgramId, FireFacts)> {
+    fn register_program(&mut self, reg: &ProgramRegistration) -> Result<ProgramId> {
         (**self).register_program(reg)
     }
     fn close_program(&mut self, id: ProgramId) -> Result<()> {
@@ -433,7 +426,7 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     fn bind_instance(&mut self, binding: &InstanceBinding) -> Result<BoundInstance> {
         (**self).bind_instance(binding)
     }
-    fn close_instance(&mut self, id: InstanceId) -> Result<u64> {
+    fn close_instance(&mut self, id: InstanceId) -> Result<()> {
         (**self).close_instance(id)
     }
     fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> {
@@ -620,12 +613,6 @@ macro_rules! impl_device_driver_for_engine {
             ) -> $crate::Result<$crate::wire::StepControl> {
                 $crate::Engine::resolve_step_control(self, step, control)
             }
-            fn chunk_table(&mut self) -> $crate::Result<$crate::chunk::ChunkTable> {
-                let k = $crate::Engine::kind(self);
-                $crate::Engine::pool(self)
-                    .ok_or_else(|| $crate::Error::unsupported(k, "chunk_table"))?
-                    .chunk_table()
-            }
             fn commit_segments(&mut self, segments: u32) -> $crate::Result<()> {
                 let k = $crate::Engine::kind(self);
                 $crate::Engine::pool(self)
@@ -745,15 +732,11 @@ macro_rules! impl_device_driver_for_engine {
             fn register_program(
                 &mut self,
                 reg: &$crate::ProgramRegistration,
-            ) -> $crate::Result<($crate::ProgramId, $crate::FireFacts)> {
+            ) -> $crate::Result<$crate::ProgramId> {
                 let k = $crate::Engine::kind(self);
-                let id = $crate::Engine::programs(self)
+                $crate::Engine::programs(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "register_program"))?
-                    .register(reg)?;
-                let fire_facts = $crate::Engine::programs_ref(self)
-                    .and_then(|p| p.fire_facts(id, &$crate::BindExtents::default()).ok())
-                    .unwrap_or_default();
-                Ok((id, fire_facts))
+                    .register(reg)
             }
             fn close_program(&mut self, id: $crate::ProgramId) -> $crate::Result<()> {
                 let k = $crate::Engine::kind(self);
@@ -784,7 +767,7 @@ macro_rules! impl_device_driver_for_engine {
                     .ok_or_else(|| $crate::Error::unsupported(k, "bind_instance"))?
                     .bind(binding)
             }
-            fn close_instance(&mut self, id: $crate::InstanceId) -> $crate::Result<u64> {
+            fn close_instance(&mut self, id: $crate::InstanceId) -> $crate::Result<()> {
                 let k = $crate::Engine::kind(self);
                 $crate::Engine::programs(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "close_instance"))?

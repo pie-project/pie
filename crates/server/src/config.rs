@@ -1135,7 +1135,6 @@ impl MemoryConfig {
             // Absent: the engine's derived tier; a stated 0: none.
             disk_kv_budget: self.budget_disk.map(|b| b.as_bytes()),
             disk_kv_dir: self.disk_path.clone(),
-            kv_export: false,
             host_programs: None,
             weights_held: true,
             weights_stay: self.stream_weights == Some(false),
