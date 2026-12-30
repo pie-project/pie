@@ -295,62 +295,6 @@ fn weights_by_contract(
     Ok((served_weights(decoded), weight_bytes))
 }
 
-/// The params of `trace` from a rank-slice cache at `path`
-/// (`checkpoint::stream::fetch_rank_slices_to_cache`), which stores each
-/// under the param's own name.
-#[cfg(not(target_arch = "wasm32"))]
-fn weights_of_slices(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
-    let src = ztensor::Source::open(path)
-        .map_err(|e| Error::Load(format!("cannot open ztensor {}: {e}", path.display())))?;
-
-    let mut decoded: BTreeMap<String, Arc<Vec<f32>>> = BTreeMap::new();
-    let mut weight_bytes = 0u64;
-
-    for param in &trace.params {
-        if decoded.contains_key(&param.name) {
-            continue;
-        }
-        let tensor = src.tensor(&param.name).map_err(|e| {
-            Error::Load(format!(
-                "checkpoint {} missing parameter `{}`: {e}",
-                path.display(),
-                param.name
-            ))
-        })?;
-        let slice = tensor.bytes().map_err(|e| {
-            Error::Load(format!(
-                "checkpoint {} cannot decode `{}`: {e}",
-                path.display(),
-                param.name
-            ))
-        })?;
-        let stored = &tensor.entry().shape;
-        let shape = forward::by_weights(param.clone()).shape;
-        if *stored != shape {
-            return Err(Error::Load(format!(
-                "checkpoint {} stores `{}` as {stored:?}, but the trace declares {shape:?}",
-                path.display(),
-                param.name
-            )));
-        }
-        let expected: usize = stored.iter().copied().product::<u64>() as usize;
-        let leaf = match tensor.term() {
-            Some(ztensor::Term::Leaf(l)) => *l,
-            other => {
-                return Err(Error::Load(format!(
-                    "cpu backend expects dense leaf tensor for `{}`, got {other:?}",
-                    param.name
-                )));
-            }
-        };
-        let vals = decode_zt_leaf_f32(leaf, &slice, expected)?;
-        weight_bytes = weight_bytes.saturating_add(slice.len() as u64);
-        decoded.insert(param.name.clone(), Arc::new(vals));
-    }
-
-    Ok((served_weights(decoded), weight_bytes))
-}
-
 /// The weights `decoded` holds, by name: every param of the loaded trace.
 fn served_weights(decoded: BTreeMap<String, Arc<Vec<f32>>>) -> WeightFn {
     let decoded = Arc::new(decoded);
@@ -1700,66 +1644,10 @@ impl Backend for CpuBackend {
                     self.weights = Some(wfn);
                     weight_bytes = bytes;
                 }
-                Checkpoint::Remote {
-                    local_path,
-                    stream_addr,
-                    model_tag,
-                } => {
-                    let (wfn, bytes) = if local_path.is_file() {
-                        self.artifact_weights(local_path, &plan)?
-                    } else {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            let cache_dir = std::env::temp_dir().join("pie-blob-cache");
-                            let params = plan
-                                .request
-                                .trace
-                                .params
-                                .iter()
-                                .map(|p| checkpoint::stream::ParamSliceRequest {
-                                    name: p.name.clone(),
-                                    block_group: 1,
-                                    cut: match &p.shard {
-                                        poem_ir::Split::Cut {
-                                            axis,
-                                            segments,
-                                            heads,
-                                        } => Some(checkpoint::stream::ParamCut {
-                                            axis: *axis,
-                                            segments: segments.clone(),
-                                            heads: heads.clone(),
-                                        }),
-                                        _ => None,
-                                    },
-                                })
-                                .collect();
-                            let req = checkpoint::stream::RankSliceRequest {
-                                model_tag: model_tag.clone(),
-                                tp_rank: plan.coord.tp_rank,
-                                tp_world: plan.coord.tp_size.max(1),
-                                params,
-                                have_key: None,
-                                auth_token: self.auth_token.clone(),
-                            };
-                            let mat = checkpoint::stream::fetch_rank_slices_to_cache(
-                                stream_addr,
-                                &req,
-                                &cache_dir,
-                                checkpoint::stream::DEFAULT_BLOB_CACHE_BYTES,
-                            )
-                            .map_err(|e| Error::Load(format!("remote weight slice stream: {e}")))?;
-                            weights_of_slices(&mat.path, &plan.request.trace)?
-                        }
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            let _ = (stream_addr, model_tag);
-                            return Err(Error::Load(
-                                "remote weight streaming is unavailable on wasm32".into(),
-                            ));
-                        }
-                    };
-                    self.weights = Some(wfn);
-                    weight_bytes = bytes;
+                Checkpoint::Remote { .. } => {
+                    return Err(Error::Load(
+                        "a remote checkpoint is fetched by the shard that opens this engine".into(),
+                    ));
                 }
                 Checkpoint::None => {
                     self.weights = Some(deterministic_weights(1));
