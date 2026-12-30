@@ -553,6 +553,12 @@ mod tests {
         v.cue(&mut p, false);
         let whole = v.write(&req, 0, &[])?;
         assert_eq!(format!("{p:?}"), format!("{whole:?}"));
+        let args = json!({"tools_in_user_message": false});
+        let v = Variant::stated(&json!({"format": "llama32"}), &args)?;
+        let text = v.write(&req, 0, &[])?.text();
+        let (prefix, rest) = text.split_once(&indented(&req.tools[0])).unwrap();
+        assert!(prefix.ends_with(JSON_SYSTEM_TOOLS) && !prefix.contains(v.markers.end));
+        assert!(!rest.contains("\"function\": {"));
         Ok(())
     }
 
