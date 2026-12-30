@@ -120,25 +120,23 @@ fn encode(meta: &[u8], slots: &[Key], bytes: &[u8]) -> Vec<u8> {
     blob
 }
 
-/// The page's layout, tokens' hashes and bytes.
+/// The page's layout, tokens' hashes and bytes, of a blob [`encode`] made.
 fn decode(all: &[u8]) -> Option<(Vec<u8>, Vec<Key>, Vec<u8>)> {
     let u32_at = |at: usize| -> Option<usize> {
         Some(u32::from_le_bytes(all.get(at..at + 4)?.try_into().ok()?) as usize)
     };
-    let marked = all.get(..4) == Some(MARK.as_slice());
-    let mut at = if marked { 4 } else { 0 };
-    let len = u32_at(at)?;
-    let meta = all.get(at + 4..at + 4 + len)?.to_vec();
-    at += 4 + len;
-    let mut slots = Vec::new();
-    if marked {
-        let count = u32_at(at)?;
-        at += 4;
-        for _ in 0..count {
-            slots.push(all.get(at..at + 32)?.try_into().ok()?);
-            at += 32;
-        }
+    if all.get(..4)? != MARK {
+        return None;
     }
+    let len = u32_at(4)?;
+    let mut at = 8 + len;
+    let meta = all.get(8..at)?.to_vec();
+    let count = u32_at(at)?;
+    at += 4;
+    let slots = (all.get(at..at.checked_add(32 * count)?)?.chunks(32))
+        .map(|slot| slot.try_into().unwrap())
+        .collect();
+    at += 32 * count;
     Some((meta, slots, all.get(at..)?.to_vec()))
 }
 
@@ -466,6 +464,10 @@ mod tests {
         assert_eq!(held, [run[0], run[1], [9u8; 32]], "the runs are no page");
         let (kept, sent) = (reopened.get(&run, 0).unwrap(), pages(3, 2));
         assert_eq!((kept.data, kept.meta), (sent.data, sent.meta));
+        assert_eq!(
+            decode(&encode(b"layout", &[], b"bytes")[MARK.len()..]),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
