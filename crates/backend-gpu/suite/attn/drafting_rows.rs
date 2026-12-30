@@ -47,9 +47,9 @@ fn drafting(family: &str, args: &str) -> Fixture {
         for (at, (from, to)) in [
             (
                 "        output(\"mtp.logits\", proposal)\n        output(\"mtp.drafts\", \
-                 ops.sampling.argmax([proposal] * picks))\n\n    return module(s, forward)\n\n\
-                 def tapped_mtp",
-                "        return proposal\n\n    return module(s, forward)\n\ndef tapped_mtp",
+                 ops.sampling.argmax([proposal]))\n\n    return module(s, forward)\n\n\
+                 def mtps",
+                "        return proposal\n\n    return module(s, forward)\n\ndef mtps",
             ),
             (
                 "            s.mtp(inputs,",

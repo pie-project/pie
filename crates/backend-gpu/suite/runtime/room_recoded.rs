@@ -152,7 +152,7 @@ fn a_release_whose_weights_leave_no_room_is_told_the_import_that_fits() {
         ),
     ] {
         let why = loads(path, between).expect_err("its weights are past the room");
-        assert!(why.contains("no rung of fires is feasible"), "{why}");
+        assert!(why.contains("they lack"), "{why}");
         assert!(why.contains(told) && !why.contains(not), "{why}");
         let why = loads(path, under).expect_err("its weights are past the room");
         assert!(!why.contains("ztensor import"), "{why}");
