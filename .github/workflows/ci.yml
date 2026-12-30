@@ -204,7 +204,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/toolchain
         with:
-          cache-key: ${{ runner.os }}-no-engine
+          # (its own name: a cache with debug info serves nothing here, and fills the disk)
+          cache-key: ${{ runner.os }}-no-engine-bare
       - shell: bash
         run: |
           cargo build -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
