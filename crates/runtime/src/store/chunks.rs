@@ -447,12 +447,14 @@ impl<I: PoolId> ShapePool<I> {
             .filter(|(_, credit)| emptied.contains(&shared.slot(*shape, **credit).chunk))
             .collect();
         held.sort_unstable_by_key(|&(lid, _)| lid);
-        let mut fresh = fresh.into_iter().map(|slot| shared.pool().slot_ref(slot));
-        let mut left: Vec<u32> = (held.into_iter().zip(&mut fresh))
-            .map(|((_, credit), to)| std::mem::replace(credit, to))
+        let mut fresh = fresh.into_iter();
+        let moves: Vec<(Slot, Slot)> = (held.into_iter().zip(&mut fresh))
+            .map(|((_, credit), to)| {
+                let from = std::mem::replace(credit, shared.pool().slot_ref(to));
+                (shared.slot(*shape, from), to)
+            })
             .collect();
-        left.extend(fresh);
-        shared.give_refs(*shape, &left);
+        shared.packed(&moves, &fresh.collect::<Vec<_>>());
         shared.pool().free_chunks().saturating_sub(before)
     }
 
@@ -1234,6 +1236,56 @@ impl Meter for SlotMeter {
 
 #[cfg(test)]
 mod seats_tests {
+    /// A chat's record and pages, kept by its cache entry beside the store,
+    /// are packed as another chat lets go of what lies between: once the
+    /// cache lets them go no slot is held, however many chats there were.
+    #[test]
+    fn packing_moves_a_cache_entrys_hold_with_the_slot() {
+        use std::sync::{Arc, Mutex};
+
+        use super::{Holder, STORE, ShapePool};
+        use crate::store::kv::page_table::PhysicalKvPageId;
+        use crate::store::rs::RsSlotId;
+        use crate::store::shared::{SharedPool, tests::facts};
+        use crate::store::vm::VmTracker;
+        use ::engine::wire::PageKind;
+
+        let shared = Arc::new(Mutex::new(SharedPool::new(&facts()).unwrap()));
+        shared.lock().unwrap().shard_packs_records();
+        let room = shared.lock().unwrap().pool().free_chunks();
+        let list = shared.lock().unwrap().list().unwrap();
+        let tracker = Arc::new(VmTracker::new(64));
+        let mut kv = ShapePool::<PhysicalKvPageId>::shared(&shared, list);
+        kv.attach_vm(Arc::clone(&tracker), PageKind::Kv);
+        let mut records = ShapePool::<RsSlotId>::records(&shared, 0);
+        records.attach_vm(tracker, PageKind::Record);
+        let mut kept = Vec::new();
+        for chat in 0..6u8 {
+            let running = (records.try_alloc_n(1).unwrap(), kv.try_alloc_n(5).unwrap());
+            let cached = (records.try_alloc_n(1).unwrap(), kv.try_alloc_n(7).unwrap());
+            let entry = Holder::CacheEntry([chat; 32]);
+            records.share(entry, &cached.0);
+            kv.share(entry, &cached.1);
+            records.recycle_after_epoch(running.0, 0);
+            kv.recycle_after_epoch(running.1, 0);
+            records.retire_through(0);
+            kv.retire_through(0);
+            kv.pack();
+            kept.push((entry, cached));
+        }
+        for (entry, (record, pages)) in kept {
+            assert_eq!(kv.cache_refs(pages[0]), 1);
+            records.unshare(entry, &record);
+            kv.unshare(entry, &pages);
+            records.recycle_after_epoch(record, 0);
+            kv.recycle_after_epoch(pages, 0);
+            records.retire_through(0);
+            kv.retire_through(0);
+        }
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.pool().held_by(&STORE), 0);
+        assert_eq!(shared.pool().free_chunks(), room);
+    }
 
     #[test]
     fn vm_suspend_alloc_beyond_capacity_maps_credits_safely() {

@@ -813,22 +813,28 @@ impl SharedPool {
                 continue;
             };
             let mut fresh = fresh.into_iter();
-            let mut left = Vec::new();
+            let mut moves = Vec::new();
             for slot in (self.records.iter_mut().flatten()).flat_map(|record| &mut record[at]) {
                 if emptied.contains(&slot.chunk)
                     && let Some(to) = fresh.next()
                 {
-                    left.push(std::mem::replace(slot, to));
+                    moves.push((std::mem::replace(slot, to), to));
                 }
             }
-            left.extend(fresh);
-            self.pool.release(STORE, &left);
+            self.packed(&moves, &fresh.collect::<Vec<_>>());
         }
     }
 
+    /// Carries out a [`Self::pack_plan`]: each slot moved with every hold on
+    /// it, and what the plan took and no one needed given back.
+    pub fn packed(&mut self, moves: &[(Slot, Slot)], unused: &[Slot]) {
+        self.pool.move_holds(STORE, moves);
+        self.pool.release(STORE, unused);
+    }
+
     /// The chunks of `shape` its other chunks' free slots take the slots of,
-    /// emptiest first, and a slot there for each: whoever holds one in those
-    /// chunks takes one of these for it and lets it go. `None` where no chunk
+    /// emptiest first, and a slot there for each: what is held in those
+    /// chunks moves to these ([`Self::packed`]). `None` where no chunk
     /// comes free so, or no shard packs (or it may not now).
     pub fn pack_plan(&mut self, shape: ShapeId) -> Option<(BTreeSet<u32>, Vec<Slot>)> {
         if !self.shard_packs || !self.laid_on_device.is_empty() {

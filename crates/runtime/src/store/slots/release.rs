@@ -48,6 +48,26 @@ impl SlotPool {
         }
     }
 
+    /// What is held in the first slot of each pair is held in the second
+    /// from here on, by all who hold it (a cache entry beside the store),
+    /// and the first is free. `taker` took the second for the move alone.
+    pub fn move_holds(&mut self, taker: Holder, moves: &[(Slot, Slot)]) {
+        for &(from, to) in moves {
+            let (state, at) = self.locate(from);
+            let held = std::mem::take(&mut state.refs[at]);
+            state.reclassify(held, SlotRefs::default());
+            let (state, at) = self.locate(to);
+            let taken = std::mem::replace(&mut state.refs[at], held);
+            state.reclassify(taken, held);
+            self.give_back(from);
+        }
+        if !moves.is_empty() {
+            let count = (self.holders.get_mut(&taker)).expect("it took the slots moved to");
+            *count -= moves.len() as u64;
+            self.slots_freed();
+        }
+    }
+
     /// Calls `signal` with this pool's counts each time slots come free
     /// ([`RoomGiven::signal`]), once a release however many
     /// came: set once, by the planner of the engine this pool backs, its
