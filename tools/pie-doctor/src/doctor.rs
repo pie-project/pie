@@ -648,11 +648,7 @@ fn check_tuning_doc(doc: Option<&toml::Value>) -> Checks {
         .filter(|k| runtime.and_then(|table| table.get(k)).is_some())
         .collect();
     vec![if pinned.is_empty() {
-        (
-            "batching".to_string(),
-            "defaults (`pie-tune sweep` measures live frame throughput)".to_string(),
-            Status::Pass,
-        )
+        ("batching".to_string(), "defaults".to_string(), Status::Pass)
     } else {
         (
             "batching".to_string(),

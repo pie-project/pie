@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "Hardware profile measurement, kernel manifest tuning, and fleet runahead sweep tool (`pie-tune`)."
+description = "Hardware profile measurement and kernel manifest tuning tool (`pie-tune`)."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
@@ -26,9 +26,7 @@ cerebras = ["tune/cerebras"]
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
-client = { package = "pie-client", path = "../../crates/client" }
 daemon = { path = "../../crates/daemon" }
-engine = { path = "../../crates/engine" }
 mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
 pie-kernel-abi = { path = "../../crates/kernel-abi" }
 poem = { package = "pie-poem", path = "../../crates/poem" }

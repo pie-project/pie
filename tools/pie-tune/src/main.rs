@@ -1,18 +1,17 @@
-//! Hardware profile measurement, kernel manifest verification/tuning, and
-//! fleet runahead sweep CLI (`pie-tune`).
+//! Hardware profile measurement and kernel manifest verification/tuning CLI
+//! (`pie-tune`).
 
 use daemon::ui;
 
 mod kernel_cmd;
 mod profile_cmd;
-mod sweep;
 mod tune_cmd;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Result, anyhow};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -21,7 +20,7 @@ static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(
     name = "pie-tune",
     version,
-    about = "Hardware device profile measurement, kernel manifest tuning, and fleet sweep tool",
+    about = "Hardware device profile measurement, and kernel manifest tuning tool",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -71,114 +70,6 @@ enum Command {
         #[command(subcommand)]
         cmd: kernel_cmd::KernelCmd,
     },
-
-    /// Warm up and sweep frame-size / dispatch-depth knobs against a running Pie server.
-    Sweep(SweepArgs),
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum MetricArg {
-    Throughput,
-    Latency,
-}
-
-impl From<MetricArg> for sweep::Metric {
-    fn from(arg: MetricArg) -> Self {
-        match arg {
-            MetricArg::Throughput => Self::Throughput,
-            MetricArg::Latency => Self::LaneP95,
-        }
-    }
-}
-
-#[derive(Args, Debug)]
-struct SweepArgs {
-    /// Running Pie server address (`host:port`).
-    #[arg(long, default_value = "127.0.0.1:8080")]
-    addr: String,
-
-    /// Installed inferlet program name to drive across lanes.
-    #[arg(long, default_value = "text-completion")]
-    program: String,
-
-    /// JSON input payload per concurrent lane (repeatable).
-    #[arg(long = "input", default_value = "{}")]
-    inputs: Vec<String>,
-
-    /// Host cover of the loaded engine.
-    #[arg(long, default_value_t = 1)]
-    cover: usize,
-
-    /// Measurement passes per candidate.
-    #[arg(long, default_value_t = 3)]
-    repeats: usize,
-
-    /// Optional single frame size (`k`); omit to sweep all admissible candidates.
-    #[arg(long)]
-    frame_size: Option<usize>,
-
-    /// Expected dispatch depth on the target server.
-    #[arg(long, default_value_t = 2)]
-    dispatch_depth: usize,
-
-    /// Primary ranking metric.
-    #[arg(long, value_enum, default_value_t = MetricArg::Throughput)]
-    metric: MetricArg,
-}
-
-async fn run_sweep(args: SweepArgs) -> Result<ui::Answer> {
-    let knobs = sweep::Knobs {
-        frame_size: args.frame_size.unwrap_or(1),
-        dispatch_depth: args.dispatch_depth,
-    };
-    anyhow::ensure!(
-        knobs.admissible(),
-        "{knobs} exceeds admissible runahead bounds (1..={}, 1..={})",
-        sweep::Knobs::MAX_FRAME_SIZE,
-        sweep::Knobs::MAX_DISPATCH_DEPTH
-    );
-    sweep::warmup(&args.addr, &args.program, &args.inputs).await?;
-    let rounds = vec![
-        sweep::measure(
-            &args.addr,
-            &args.program,
-            &args.inputs,
-            knobs,
-            args.cover,
-            args.repeats,
-        )
-        .await?,
-    ];
-
-    let metric: sweep::Metric = args.metric.into();
-    let mut best: Option<&sweep::Round> = None;
-    let mut out = String::new();
-    for r in &rounds {
-        if r.is_measurement() && best.is_none_or(|b| r.beats(b, metric)) {
-            best = Some(r);
-        }
-        out.push_str(&format!(
-            "{} (staging={}, submit={}): {:.1} tok/s (±{:.1}%), p95={} us (±{:.1}%), failed={}/{}\n",
-            r.knobs,
-            r.knobs.staging_depth(),
-            r.submit_depth(),
-            r.throughput_tok_s,
-            r.throughput_rel_sigma * 100.0,
-            r.lane_p95_us,
-            r.lane_p95_rel_sigma * 100.0,
-            r.failed_lanes,
-            r.repeats * args.inputs.len(),
-        ));
-    }
-    if let Some(winner) = best {
-        out.push_str(&format!(
-            "best by {}: {} ({:.1})\n",
-            metric.label(),
-            winner.knobs,
-            metric.value(winner)
-        ));
-    }
-    Ok(profile_cmd::text(out))
 }
 
 fn main() -> ExitCode {
@@ -249,7 +140,6 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
         Some(Command::Kernel { cmd }) => {
             tokio::task::spawn_blocking(move || kernel_cmd::run(cmd, &globals)).await??
         }
-        Some(Command::Sweep(args)) => run_sweep(args).await?,
     };
 
     let code = answer.code();
