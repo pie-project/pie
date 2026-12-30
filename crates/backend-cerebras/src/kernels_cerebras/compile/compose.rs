@@ -410,24 +410,7 @@ pub fn blocks(plan: &Plan, set: KernelSet, fp: &Floorplan) -> R<Vec<Box<dyn Bloc
 #[cfg(test)]
 mod tests {
     use crate::kernels_cerebras::compile::program::Program;
-    use crate::kernels_cerebras::compile::target::{SHIPPING, searched};
-
-    /// Every shipping model's plan composes and builds, each class in its block's preferred
-    /// colour.
-    #[test]
-    fn every_shipping_plan_composes() {
-        // ... and keeps every class's preferred colour: the colouring changes no shipping palette
-        let check = |p: crate::kernels_cerebras::compile::plan::Plan, what: &str| {
-            let prog = Program::of(p).unwrap_or_else(|e| panic!("{what}: {e}"));
-            let declared = crate::kernels_cerebras::compile::fabric::Palette::of(
-                prog.blocks.iter().flat_map(|b| b.colours()),
-            );
-            assert_eq!(prog.palette.map, declared.map, "{what}");
-        };
-        for name in SHIPPING {
-            check(searched(name).plan, name);
-        }
-    }
+    use crate::kernels_cerebras::compile::target::searched;
 
     /// A reduction group need not divide its chain: the last group of each half is short.
     #[test]

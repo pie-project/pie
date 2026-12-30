@@ -624,11 +624,6 @@ impl Plane {
     /// Nothing is ever in flight on this backend.
     pub fn settle(&self) {}
 
-    #[must_use]
-    pub fn airborne(&self) -> bool {
-        false
-    }
-
     /// What the plane counts while it serves (the engine's
     /// [`engine::Engine::live`]).
     #[must_use]

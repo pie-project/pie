@@ -1,7 +1,6 @@
 name: Cerebras
 
-# backend-cerebras's heavy tests: its integration tests (flux2-mini's denoise
-# loop, ~9 GiB and ~19 min) and the lib tests `scripts/ci/cerebras-heavy-tests`
+# backend-cerebras's heavy tests: its integration test and the lib tests `scripts/ci/cerebras-heavy-tests`
 # names, which `ci.yml` skips. Nightly, and on a change to the crate.
 # GitHub's hosted Linux runners offer no larger label here, so this runs on
 # ubuntu-latest, one test at a time.

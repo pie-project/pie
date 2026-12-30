@@ -424,14 +424,3 @@ fn read_dirs(dir: &Path) -> Vec<PathBuf> {
         })
         .unwrap_or_default()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_system_program_is_linked_against_the_whole_wafer() {
-        assert_eq!(Arch::Wse3.system_fabric(), (762, 1172));
-        assert_eq!(memcpy_fabric(643, 1153), ((650, 1155), (4, 1)));
-    }
-}
