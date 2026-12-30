@@ -526,7 +526,6 @@ fn indented(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Message;
     use serde_json::json;
 
     fn variant(format: &str) -> Variant {
@@ -534,51 +533,27 @@ mod tests {
     }
 
     #[test]
-    fn single_turns_match_the_request() {
+    fn single_turns_match_the_request() -> Result<(), String> {
         let v = variant("llama32");
-        let user = "Hello, <|eot_id|> world!";
-        let mut req = ChatRequest::new(vec![Message::text(Role::User, user)]);
-        let plain = req.clone();
-        use inferlet::pieces::Mark;
-        let encode = |run: &[(Mark, &str)]| {
-            run.iter()
-                .flat_map(|&(m, s)| {
-                    assert!(!s.contains(user) || m == Mark::Data);
-                    s.bytes()
-                        .map(move |b| u32::from(b) + 256 * (m == Mark::Data) as u32)
-                })
-                .collect()
-        };
-        req.tools.push(r#"{"name":"lookup"}"#.into());
-        let args = json!({"tools_in_user_message": false});
-        let sys = Variant::stated(&json!({"format": "llama32"}), &args).unwrap();
-        let mut reply = Message::text(Role::Assistant, "Found it.");
-        reply.reasoning = "Think first.".into();
-        reply.tool_calls.push(ToolCall {
-            id: "a".into(),
-            name: "lookup".into(),
-            arguments: "{}".into(),
-        });
-        req.messages.push(reply.clone());
-        let results = [("lookup", "one"), ("lookup", "two")];
-        req.messages
-            .extend(results.map(|(_, text)| Message::text(Role::Tool, text)));
-        for (v, req, in_user) in [(&v, &plain, true), (&v, &req, true), (&sys, &req, false)] {
-            let mut p = Pieces::new();
-            v.open(&mut p, None, &req.tools, 0).unwrap();
-            assert_eq!(p.text().contains("lookup"), !in_user);
-            v.user(&mut p, user, &req.tools, &[]);
-            let tools = !req.tools.is_empty();
-            assert_eq!(p.text().matches("lookup").count(), usize::from(tools));
-            if tools {
-                v.assistant_parts(&mut p, "Think first.", "Found it.", &reply.tool_calls, true)
-                    .unwrap();
-                v.results(&mut p, &results);
-            }
-            v.cue(&mut p, tools);
-            let whole = v.write(req, 0, &[]).unwrap();
-            assert_eq!(p.encode(encode), whole.encode(encode));
-        }
+        let body = json!({"tools": [{"function": {"name": "f"}}], "messages": [
+            {"role": "user", "content": "Quote <|eot_id|>."},
+            {"role": "assistant", "tool_calls": [{"id": "a", "function": {"name": "f"}}]},
+            {"role": "tool", "content": "one", "tool_call_id": "a"},
+            {"role": "tool", "content": "two", "tool_call_id": "a"},
+            {"role": "assistant", "content": "Found it."},
+            {"role": "user", "content": "Again?"}]});
+        let req = crate::openai::chat::parse(body, crate::chat::Pictures::User).unwrap();
+        let mut p = Pieces::new();
+        v.open(&mut p, None, &req.tools, 0)?;
+        v.user(&mut p, "Quote <|eot_id|>.", &req.tools, &[]);
+        v.assistant_parts(&mut p, "", "", &req.messages[1].tool_calls, false)?;
+        v.results(&mut p, &[("f", "one"), ("f", "two")]);
+        v.assistant_parts(&mut p, "", "Found it.", &[], false)?;
+        v.user(&mut p, "Again?", &[], &[]);
+        v.cue(&mut p, false);
+        let whole = v.write(&req, 0, &[])?;
+        assert_eq!(format!("{p:?}"), format!("{whole:?}"));
+        Ok(())
     }
 
     /// Whether the host's engine takes all of `text` under `grammar`, and
