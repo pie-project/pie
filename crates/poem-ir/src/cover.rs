@@ -714,7 +714,7 @@ pub fn is_class_total(cover: &Cover, classes: &ClassTable) -> bool {
         return true;
     }
 
-    // Exhaustive non-declining BucketRange table (`by_bucket_rows` with `otherwise`).
+    // Exhaustive non-declining BucketRange table.
     let mut ranges: Vec<(u32, Option<u32>)> = cover
         .candidates
         .iter()

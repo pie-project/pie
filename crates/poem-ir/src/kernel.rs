@@ -114,8 +114,8 @@ pub struct PatternSpec {
     pub alts: Vec<PatternAlt>,
 }
 
-/// Static 4-lifetime scratch & step-plan buffer requirements declared by a
-/// [`KernelSpec`] or returned by a Layer-2 `PieKernelVtable::plan()`.
+/// Static 4-lifetime scratch & step-plan buffer requirements of a
+/// cover's realization.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ScratchSpec {
     /// Ephemeral Arena scratch (fixed bytes, live strictly across `cover.span`).
@@ -594,145 +594,20 @@ impl PoemConfigureSpec {
     }
 }
 
-/// Layer-1 declarative compiled-binary launch specification (`.cubin`/`.ptx`/
-/// `.fatbin`/`.hsaco`/`.metallib`/`.spv`/`.wgsl`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GenericLaunchSpec {
-    /// Path to compiled binary or source (relative to `.poem` manifest or absolute path).
-    pub binary: String,
-    /// Embedded binary bytes populated by `<kernels_dir>/` overlay or `build.rs`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub binary_bytes: Vec<u8>,
-    /// Optional per-step deduplicated device planner pass.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step_prepare: Option<StepPrepareSpec>,
-    /// One or more sequential kernel launch passes executed on the borrowed stream.
-    pub passes: Vec<LaunchPass>,
-    /// Scratch requirements for this launch sequence.
-    pub scratch: ScratchSpec,
-}
-
-/// Layer-1 declarative TPU Mosaic `.mosaic.mlir` `@tpu_custom_call` spec.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MosaicSpec {
-    pub mlir_path: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub mlir_body: String,
-    pub call_target: String,
-    pub has_side_effect: bool,
-}
-
-/// One bucket-ceiling dispatch arm inside [`KernelImpl::ByBucketRows`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BucketArm {
-    /// `Some(n)` matches `bucket_rows <= n`; `None` is `otherwise` (matches all larger buckets).
-    pub max_rows: Option<u32>,
-    pub impl_: Box<KernelImpl>,
-}
-
 /// Backend realization payload attached to a [`KernelSpec`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum KernelImpl {
-    /// Engine built-in kernel the backend dispatches by its symbol (XLA's lowering, a
-    /// Tier-2 `.so` pack's registry).
+    /// A kernel of the engine's own, dispatched by its symbol (XLA's lowering).
     #[default]
     Builtin,
-    /// Tier-1 `.poem` `load()`-time functional launch specification (`configure(call, dev)`).
+    /// The launches the manifest's `configure(call, dev)` states at load.
     PoemConfigure(PoemConfigureSpec),
-    /// Concrete materialized Tier-1 launch plan (AOT `wasm32` or direct launch).
-    Launch(ConcreteLaunchPlan),
-    /// Layer-1 CUDA `.cubin`/`.ptx`/`.fatbin`/`.cu` launch.
-    CudaLaunch(GenericLaunchSpec),
-    /// Layer-1 ROCm `.hsaco`/`.hip` launch.
-    RocmLaunch(GenericLaunchSpec),
-    /// Layer-1 Metal `.metallib`/`.metal` launch.
-    MetalLaunch(GenericLaunchSpec),
-    /// Layer-1 Vulkan/WebGPU `.spv`/`.wgsl` launch.
-    GpuLaunch(GenericLaunchSpec),
-    /// Layer-1 TPU Mosaic `.mosaic.mlir` `@tpu_custom_call`.
-    MosaicCall(MosaicSpec),
-    /// Tier-2 stateful C-ABI `PieKernelVtable` `.so`/`.dylib` escape hatch.
-    SoPlugin {
-        library: String,
-        entry: String,
-        scratch: ScratchSpec,
-    },
-    /// Declarative bucket-range dispatch table (`by_bucket_rows([...])`).
-    ByBucketRows(Vec<BucketArm>),
-}
-
-impl KernelImpl {
-    /// Returns `true` when this impl is an exhaustive `ByBucketRows` table
-    /// (contains an `otherwise` arm with `max_rows == None`).
-    #[must_use]
-    pub fn is_exhaustive_bucket_table(&self) -> bool {
-        match self {
-            Self::ByBucketRows(arms) => arms.iter().any(|a| a.max_rows.is_none()),
-            _ => false,
-        }
-    }
-
-    /// Returns the scratch spec for this realization (non-bucket-dispatched).
-    #[must_use]
-    pub fn scratch(&self) -> ScratchSpec {
-        match self {
-            Self::CudaLaunch(g)
-            | Self::RocmLaunch(g)
-            | Self::MetalLaunch(g)
-            | Self::GpuLaunch(g) => g.scratch.clone(),
-            Self::Launch(plan) => ScratchSpec {
-                ephemeral_bytes: plan.scratch_bytes,
-                zeroed_bytes: plan.zeroed_bytes,
-                step_plan_device_bytes: plan.step_prepare.as_ref().map_or(0, |s| s.plan_bytes),
-                shared_plan_key: plan.step_prepare.as_ref().map(|s| s.key.clone()),
-                ..ScratchSpec::default()
-            },
-            Self::SoPlugin { scratch, .. } => scratch.clone(),
-            Self::Builtin
-            | Self::PoemConfigure(_)
-            | Self::MosaicCall(_)
-            | Self::ByBucketRows(_) => ScratchSpec::default(),
-        }
-    }
-
-    /// Returns all unique `shared_plan_key`s declared across this impl (and any bucket arms).
-    pub fn collect_shared_plan_keys<'a>(&'a self, out: &mut Vec<&'a str>) {
-        match self {
-            Self::CudaLaunch(g)
-            | Self::RocmLaunch(g)
-            | Self::MetalLaunch(g)
-            | Self::GpuLaunch(g) => {
-                if let Some(k) = g.scratch.shared_plan_key.as_deref() {
-                    out.push(k);
-                }
-                if let Some(sp) = g.step_prepare.as_ref() {
-                    out.push(sp.key.as_str());
-                }
-            }
-            Self::Launch(plan) => {
-                if let Some(sp) = plan.step_prepare.as_ref() {
-                    out.push(sp.key.as_str());
-                }
-            }
-            Self::SoPlugin { scratch, .. } => {
-                if let Some(k) = scratch.shared_plan_key.as_deref() {
-                    out.push(k);
-                }
-            }
-            Self::ByBucketRows(arms) => {
-                for arm in arms {
-                    arm.impl_.collect_shared_plan_keys(out);
-                }
-            }
-            Self::Builtin | Self::PoemConfigure(_) | Self::MosaicCall(_) => {}
-        }
-    }
 }
 
 /// Per-backend kernel realization specification (`kernels/<backend>/optim.star`).
 ///
-/// Pairs a shared [`PatternSpec`] `(symbol, form)` with backend ABI, aliasing,
-/// layout requirements, physical [`TensorReq`]s, scratch budgets, and latency estimate.
+/// Pairs a shared [`PatternSpec`] `(symbol, form)` with where it reads its
+/// rows, its aliasing, layouts, physical [`TensorReq`]s and latency estimate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KernelSpec {
     pub symbol: String,
@@ -770,9 +645,7 @@ pub struct KernelSpec {
     pub layout_reqs: Vec<(String, LayoutReq)>,
     /// Slot-named physical tensor constraints `(slot_name, TensorReq)`.
     pub require: Vec<(String, TensorReq)>,
-    /// Static scratch / step-plan buffer budget declared on this spec.
-    pub scratch: ScratchSpec,
-    /// Realization implementation (`Builtin`, Layer-1 launch, Layer-2 `.so`, or `ByBucketRows`).
+    /// How it is realized.
     pub impl_: KernelImpl,
     /// BLAKE3 hash of the implementation recipe / binary (for TP/EP consensus).
     pub impl_hash: [u8; 32],
@@ -809,7 +682,6 @@ impl KernelSpec {
             inplace: Vec::new(),
             layout_reqs: Vec::new(),
             require: Vec::new(),
-            scratch: ScratchSpec::default(),
             impl_: KernelImpl::Builtin,
             impl_hash,
         }
@@ -868,16 +740,6 @@ pub fn plan_consensus_digest(trace: &Trace, specs: &[KernelSpec]) -> PlanDigest 
                         h.update(&call.digest().to_le_bytes());
                         if let Some(spec) = specs.iter().find(|s| s.symbol == call.symbol) {
                             h.update(&spec.impl_hash);
-                            if let Some(k) = spec.scratch.shared_plan_key.as_deref() {
-                                h.update(&(k.len() as u32).to_le_bytes());
-                                h.update(k.as_bytes());
-                            }
-                            let mut keys = Vec::new();
-                            spec.impl_.collect_shared_plan_keys(&mut keys);
-                            for k in keys {
-                                h.update(&(k.len() as u32).to_le_bytes());
-                                h.update(k.as_bytes());
-                            }
                         }
                     }
                     if let Some(k) = cand.scratch.shared_plan_key.as_deref() {

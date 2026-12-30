@@ -469,7 +469,6 @@ dependencies = [
  "pie-dtype",
  "pie-eta-dsl",
  "pie-eta-ir",
- "pie-kernel-abi",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-exec",
@@ -4564,14 +4563,6 @@ dependencies = [
  "gateway",
  "mimalloc",
  "tokio",
-]
-
-[[package]]
-name = "pie-kernel-abi"
-version = "0.7.0"
-dependencies = [
- "libc",
- "thiserror 2.0.21",
 ]
 
 [[package]]

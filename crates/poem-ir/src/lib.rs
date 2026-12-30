@@ -44,10 +44,10 @@ pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute};
 pub use fact::{Builtin, Decode, DefaultFire, Fact, Facts, ScalarAxis, ScalarField, SwitchDecl};
 pub use guard::Guard;
 pub use kernel::{
-    BlasGemmPass, BucketArm, ConcreteLaunchPlan, ConfigureModule, ConfigureVariant, ConstantValue,
-    GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg, LaunchPass, MemsetZeroPass,
-    MosaicSpec, PassOp, PatternAlt, PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec,
-    StepPrepareSpec, TensorReq, WhenValue, plan_consensus_digest,
+    BlasGemmPass, ConcreteLaunchPlan, ConfigureModule, ConfigureVariant, ConstantValue, KernelImpl,
+    KernelSpec, KernelStage, LaunchArg, LaunchPass, MemsetZeroPass, PassOp, PatternAlt,
+    PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec, StepPrepareSpec, TensorReq, WhenValue,
+    plan_consensus_digest,
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
