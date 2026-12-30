@@ -558,14 +558,13 @@ pub struct SandboxConfig {
     /// `allow_fs` is set.
     #[serde(default = "default_scratch_dir")]
     pub scratch_dir: PathBuf,
-    /// Allow outbound network from inferlets at all. `false` is the tight
-    /// setting -- it is the only one that also stops `wasi:http`.
+    /// Allow outbound network from inferlets at all.
     #[serde(default = "default_true")]
     pub allow_network: bool,
-    /// Hosts an inferlet may reach, `["*"]` for any.
-    ///
-    /// Filters `wasi:sockets` only; `wasi:http` bypasses it, so use
-    /// `allow_network = false` instead when that matters.
+    /// The addresses an inferlet's requests may reach (`10.0.0.0/8`,
+    /// `127.0.0.1:8080`, `[::1]:80-90`), `["*"]` for any. No names: a
+    /// request's host is resolved, and refused unless every address it has is
+    /// among these.
     #[serde(default = "default_network_allowed_hosts")]
     pub network_allowed_hosts: Vec<String>,
     /// Instances the wasmtime pooling allocator may hold. A ceiling on
