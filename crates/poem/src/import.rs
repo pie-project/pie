@@ -1357,7 +1357,6 @@ pub fn join_read(
                 s
             }),
             zero_points: lead.zero_points.as_deref().map(rename),
-            composite_axis: None,
             visibility: lead.visibility,
         });
     }
@@ -5506,7 +5505,6 @@ mod tests {
             encoding: checkpoint::types::Encoding::Raw(checkpoint::types::DType::Bf16),
             scales: None,
             zero_points: None,
-            composite_axis: None,
             visibility: checkpoint::types::Visibility::Public,
         };
         let mut contract = ModelContract {
