@@ -19,11 +19,6 @@ pub struct Axis(pub u8);
 
 pub use dtype::Dtype as DType;
 
-#[must_use]
-pub fn is_block_scaled(dtype: DType) -> bool {
-    matches!(dtype, DType::E4m3 | DType::E5m2)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CheckpointFormat {
     Safetensors,

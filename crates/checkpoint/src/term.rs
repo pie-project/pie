@@ -186,12 +186,6 @@ impl QuantSpec {
     }
 
     #[must_use]
-    pub fn is_mxfp4(&self) -> bool {
-        !self.scheme.is_self_contained()
-            && matches!(self.term(), Some(t) if t == *Dtype::Mxfp4.repr())
-    }
-
-    #[must_use]
     pub fn affine_point(&self) -> Option<(u32, u32)> {
         if self.scheme.is_self_contained() {
             return None;

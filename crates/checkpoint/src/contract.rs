@@ -7,7 +7,6 @@ use crate::types::{Axis, DType, Encoding, QuantGranularity, RepackLayout, ScaleF
 
 pub mod compile;
 pub mod infer;
-pub mod materialize;
 pub mod rewrite;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

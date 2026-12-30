@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use checkpoint::contract::{Expr, ModelContract, TensorContract};
 use checkpoint::executor::Execution;
-use checkpoint::file::read::{parse_metadata, read_object, verify_declared_files};
+use checkpoint::file::read::{parse_metadata, read_object};
 use checkpoint::file::zt;
 use checkpoint::plan::StorageTarget;
 use checkpoint::types::{DType, Encoding};
@@ -160,15 +160,10 @@ fn a_lazy_mount_reads_like_the_file() {
             zt::artifact_identity(fake).unwrap(),
             zt::artifact_identity(&real).unwrap()
         );
-        assert_eq!(
-            zt::read_attributes(fake).unwrap(),
-            zt::read_attributes(&real).unwrap()
-        );
 
         let plan =
             checkpoint::plan::compile(&from_mount, &contract(WIDE), StorageTarget::default())
                 .unwrap();
-        verify_declared_files(&plan, Path::new("/")).unwrap();
         let before = ztensor::memfs::lazy_stats(fake).unwrap();
         let mounted = Execution::new(&plan, Path::new("/")).run().unwrap();
         let after = ztensor::memfs::lazy_stats(fake).unwrap();

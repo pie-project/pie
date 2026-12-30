@@ -3,7 +3,6 @@ pub mod blobs;
 pub mod codec;
 pub mod consume;
 pub mod contract;
-pub mod dump;
 pub mod error;
 pub mod executor;
 pub mod extent;
