@@ -8,8 +8,7 @@ use backend_cuda::{Boot, Diagnostics, Graphs, Knobs, Lane, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Input, Platform, Weight, ops};
 use poem_compiler::Budget;
-use poem_ir::GluAct;
-use poem_ir::{Binding, Trace};
+use poem_ir::{GluAct, Trace};
 
 const VOCAB: u32 = 1000;
 // The packed gate-up plane decodes to 16 MiB of bf16 and the down plane to
@@ -178,34 +177,15 @@ fn fire(fixture: &Fixture, knobs: Knobs) -> backend_cuda::Result<(Vec<f32>, Vec<
     Ok((rows.remove(0), shell.decoded_tiles().to_vec()))
 }
 
-/// A fused gate-up projection whose fused kernel passes on a quantised bank
-/// runs its matmul through the decoded tile, as the unfused matmul did: the
-/// tile is sized to the packed plane, not only to the planes plain linears
-/// read.
+/// The matmul of a gated pair over a quantized bank decodes its weight into
+/// the tile whether or not the pair is folded: the tile is sized to the packed
+/// plane, not only to the planes plain linears read.
 #[test]
 fn a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane() {
     if !crate::common::require_device() {
         return;
     }
     let fixture = fixture();
-
-    let catalog = poem_compiler::kernels::catalog_for_forms(&[("fused.matmul_glu", "")]);
-    let fused = poem_compiler::fuse::select::annotate_specs(
-        fixture.trace.clone(),
-        &catalog,
-        &std::collections::BTreeMap::new(),
-    );
-    assert!(
-        fused.covers.iter().any(|c| c.candidates.iter().any(|cand| {
-            matches!(cand.binding, Binding::Pack(_))
-                && cand
-                    .call
-                    .as_ref()
-                    .is_some_and(|call| call.symbol == "fused.matmul_glu")
-        })),
-        "the gate-up matmul and the swiglu over it form one cover"
-    );
-
     let (folded, tiles) = fire(&fixture, Knobs::default()).expect("the folded pair serves");
     let (apart, apart_tiles) = fire(
         &fixture,

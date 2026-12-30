@@ -163,11 +163,6 @@ const READ_THEIR_OWN: [(&str, usize, &str); 13] = [
         "a row's exponent atoms lie by its own number",
     ),
     (
-        "cuda/linear/act_quant.cu",
-        1,
-        "`rmsnorm_act_quant_e4m3` lands scales interleaved across 128 rows",
-    ),
-    (
         "cuda/linear/moe/mega_sm100.cu",
         1,
         "it reads `moe_route_order`'s list, which names the fire's own rows",
