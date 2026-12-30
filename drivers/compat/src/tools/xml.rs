@@ -302,6 +302,7 @@ mod tests {
             (any_string, "1979", json!("1979")),
             (nullable_boolean, "None", Value::Null),
             (listed, "True", json!("True")),
+            (json!({"const": "1"}), "1", json!("1")),
             (Value::Null, r#"{"x":1}"#, json!({"x": 1})),
         ];
         for (schema, text, want) in cases {
