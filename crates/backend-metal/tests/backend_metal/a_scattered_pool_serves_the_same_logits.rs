@@ -12,8 +12,9 @@ use backend_metal::serve::Seated;
 use backend_metal::store::layout::{FIXED, LIST};
 use backend_metal::{Boot, Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine::chunk::{Evacuation, Growth};
+use engine::chunk::{Evacuation, Growth, SlotCopy};
 use engine::fire::{FoldLen, Lineage, WindowFold};
+use engine::{DeviceReach, MemoryDomain};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::Trace;
@@ -932,6 +933,97 @@ fn a_refused_evacuation_moves_nothing() {
             &seats,
         );
     }
+}
+
+/// A hybrid's record and a kv page moved out to the slot file mid-decode,
+/// their slots written over, and moved back read as they lay, byte for byte,
+/// and the decode runs on to the bit as one that moved nothing. The page
+/// lies last in its disk chunk and the record's pieces side by side in the
+/// next, so a slot's aligned span covers bytes of its neighbours'.
+#[test]
+fn a_record_and_a_page_come_back_from_disk_as_they_lay() {
+    let Some(_device) = crate::device_alone() else {
+        return;
+    };
+    const STEPS: usize = 8;
+    let fixture = fixture("qwen35(layers=4,size=d0p8b)");
+    let mut shell = load_with(&fixture, CONTEXT);
+    let facts = shell.pool_chunk_facts();
+    let layout = shell.pool_layout();
+    let per = |id| facts.shape(id).expect("a hybrid's shape").slots_per_chunk;
+    let (per_list, per_fixed) = (per(LIST), per(FIXED));
+    let place = Placement::Refs {
+        first: layout.free_chunk(),
+        paged: paged(Some(per_list)),
+        per_list: Some(per_list),
+        per_fixed,
+        pieces: layout.pieces,
+        ring: None,
+    };
+    shell
+        .commit_segments((layout.free_chunk() + place.held()).div_ceil(facts.segment_chunks))
+        .expect("the segments commit");
+
+    let dir = Profiles::new("record-to-disk");
+    let chunks = 1 + (1 + layout.pieces).div_ceil(per_fixed);
+    let budget = u64::from(chunks) * shell.disk_chunk_bytes();
+    let seated = shell
+        .seat_disk_kv(Some(budget), Some(&dir.path()), SEATS, CONTEXT)
+        .expect("the slot file opens");
+    assert_eq!(seated, chunks);
+
+    let trace = &fixture.trace;
+    let want = serve(&mut shell, trace, &place, STEPS, usize::MAX, &mut |_| {});
+    let got = serve(&mut shell, trace, &place, STEPS, STEPS / 2, &mut |shell| {
+        let device = MemoryDomain::Device {
+            ordinal: 0,
+            reach: DeviceReach::HostShared,
+        };
+        // Each shape's slots `(on the device, on disk)`.
+        let page = vec![(place.page(0, 0), per_list - 1)];
+        let record = (place.record(0).into_iter())
+            .zip(per_fixed + 1..)
+            .collect::<Vec<_>>();
+        let moved = [(LIST, page), (FIXED, record)];
+        let slots: Vec<_> = (moved.iter())
+            .flat_map(|(shape, slots)| slots.iter().map(|&(slot, _)| (*shape, slot)))
+            .collect();
+        let copy = |shell: &mut Shell, out: bool| {
+            for (shape, slots) in &moved {
+                let (src, dst) = if out {
+                    (device, MemoryDomain::LocalDisk)
+                } else {
+                    (MemoryDomain::LocalDisk, device)
+                };
+                let turn = |&(slot, disk)| if out { (slot, disk) } else { (disk, slot) };
+                shell
+                    .copy_slots(&SlotCopy {
+                        shape: *shape,
+                        src,
+                        dst,
+                        slots: slots.iter().map(turn).collect(),
+                        runs: Vec::new(),
+                    })
+                    .expect("the slots move");
+            }
+            shell.settle_copies().expect("the copies land");
+        };
+        let lay = shell.read_slots(&slots).expect("the slots read");
+        assert!(
+            lay[0].iter().any(|&byte| byte != 0) && lay[1..].concat().iter().any(|&byte| byte != 0),
+            "the page and the record hold something"
+        );
+        copy(shell, true);
+        let over: Vec<Vec<u8>> = lay.iter().map(|bytes| vec![0xa5; bytes.len()]).collect();
+        shell.write_slots(&slots, &over).expect("written over");
+        assert!(shell.read_slots(&slots).expect("the slots read") == over);
+        copy(shell, false);
+        let back = shell.read_slots(&slots).expect("the slots read");
+        for ((slot, lay), back) in slots.iter().zip(&lay).zip(&back) {
+            assert!(lay == back, "slot {slot:?} came back other than it lay");
+        }
+    });
+    same("decoding on past a move to disk and back", &got, &want);
 }
 
 #[test]
