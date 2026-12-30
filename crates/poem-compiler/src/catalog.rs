@@ -1621,19 +1621,22 @@ fn opened(entry: &str) -> Result<Arc<Program>, Refused> {
         let source = poem::star::Source::dir(models_dir());
         std::sync::Mutex::new(poem::star::Shelf::over(source))
     });
-    if let Some(program) = PROGRAMS
-        .lock()
-        .expect("the programs' lock is poisoned")
-        .get(entry)
-    {
-        return Ok(program.clone());
+    let held = || {
+        let programs = PROGRAMS.lock().expect("the programs' lock is poisoned");
+        programs.get(entry).cloned()
+    };
+    if let Some(program) = held() {
+        return Ok(program);
     }
     let (stem, args) =
         spelled_program(entry).ok_or_else(|| Refused(format!("`{entry}` spells no program")))?;
     let file = format!("{stem}.poem");
-    let program = SHELF
-        .lock()
-        .expect("the shelf's lock is poisoned")
+    let mut shelf = SHELF.lock().expect("the shelf's lock is poisoned");
+    // (another thread may have opened it while this one waited for the shelf)
+    if let Some(program) = held() {
+        return Ok(program);
+    }
+    let program = shelf
         .open_with_args(&file, &args)
         .map_err(|e| Refused(format!("`{entry}` does not open: {e:#}")))?;
     Ok(PROGRAMS

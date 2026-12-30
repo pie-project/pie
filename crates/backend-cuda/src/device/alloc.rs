@@ -70,6 +70,12 @@ fn alloc(bytes: usize) -> Result<*mut core::ffi::c_void> {
             ),
         ));
     }
+    if !crate::device::ctx::present() {
+        return Err(Fault::program(
+            "device::alloc",
+            format!("a device buffer of {bytes} bytes was asked on a machine with no card"),
+        ));
+    }
     let mut base: *mut core::ffi::c_void = core::ptr::null_mut();
     // SAFETY: `base` is a live local the call fills.
     let code = unsafe { rt::cudaMalloc(&raw mut base, bytes) };
@@ -1914,6 +1920,9 @@ pub fn is_capturing(stream: *mut core::ffi::c_void) -> bool {
     #[cfg(feature = "device")]
     {
         use crate::device::rt;
+        if !crate::device::ctx::present() {
+            return false;
+        }
         let mut status = rt::cudaStreamCaptureStatus::cudaStreamCaptureStatusNone;
         // SAFETY: a live stream handle and a local the query writes.
         let asked = unsafe { rt::cudaStreamIsCapturing(stream.cast(), &raw mut status) };

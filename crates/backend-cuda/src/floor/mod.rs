@@ -988,6 +988,12 @@ fn current_floor_func(
 ) -> Result<crate::device::dr::CUfunction, crate::kernels_cuda::Error> {
     use cudarc::runtime::sys::{self as rt, cudaDeviceAttr};
 
+    if !crate::device::ctx::present() {
+        return Err(crate::kernels_cuda::Error::Backend {
+            op: "floor",
+            detail: "cudaGetDevice: this machine has no card".to_owned(),
+        });
+    }
     let mut ord = 0i32;
     // SAFETY: `ord` is a valid stack `i32` out-pointer for `cudaGetDevice`.
     let rc = unsafe { rt::cudaGetDevice(&raw mut ord) };
