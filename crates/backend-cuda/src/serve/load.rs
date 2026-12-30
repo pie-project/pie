@@ -140,9 +140,9 @@ pub(crate) fn shape(
         );
     }
     // An arm's own copy of the unguarded chain it shares with its twin,
-    // over the desugared arms (`split_arm::ARM_CLONES`).
+    // over the desugared arms, for ROCm's fused gated-delta step.
     #[cfg(feature = "rocm")]
-    if crate::split_arm::ARM_CLONES {
+    {
         *trace = crate::split_arm::clone_shared_into_arms(trace.clone());
     }
     let locked_benefits = std::collections::BTreeMap::new();

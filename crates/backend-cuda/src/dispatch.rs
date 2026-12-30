@@ -3,13 +3,7 @@ mod collective;
 mod conv;
 pub(crate) mod copy;
 mod cover;
-#[cfg(not(feature = "rocm"))]
 mod custom;
-#[cfg(feature = "rocm")]
-#[path = "dispatch/hip/custom.rs"]
-mod custom;
-#[cfg(test)]
-pub(crate) use custom::refuses_symbol;
 mod elemwise;
 mod gather;
 #[cfg(not(feature = "rocm"))]
