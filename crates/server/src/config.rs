@@ -1084,7 +1084,11 @@ pub struct MemoryConfig {
     /// be read is refused by name. The floor is what the load promised: one
     /// lane at the full `max_context`, the reserved chunks, the activation
     /// span and the dense weights, so a long `max_context` raises the floor
-    /// and with it lowers how far yield can press. Nothing else that moves
+    /// and with it lowers how far yield can press: at the default context
+    /// (the model's own, where the device holds one sequence of it) the floor
+    /// may be most of the budget, and yield then does little. State a
+    /// `max_context` no longer than the requests need for it to give back
+    /// more. Nothing else that moves
     /// the budget (the room the host has, a policy's budget) goes below it
     /// either, for there no request is served; where the device refuses the
     /// pool even that, a request that finds no room is refused by name until

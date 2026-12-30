@@ -3534,18 +3534,34 @@ impl VmPool {
         for &lid in pages {
             if let Some(state) = self.page_get(kind, lid) {
                 match state {
-                    PageState::Pinned { device_slot }
-                    | PageState::UnpinnedResident { device_slot, .. } => {
-                        self.set_page_state(
-                            kind,
-                            lid,
-                            PageState::UnpinnedResident {
-                                device_slot,
-                                mode,
-                                tick,
+                    PageState::Pinned { device_slot } => self.set_page_state(
+                        kind,
+                        lid,
+                        PageState::UnpinnedResident {
+                            device_slot,
+                            mode,
+                            tick,
+                        },
+                    ),
+                    // Idle state said to be movable was not used again: it
+                    // keeps its age.
+                    PageState::UnpinnedResident {
+                        device_slot,
+                        tick: since,
+                        ..
+                    } => self.set_page_state(
+                        kind,
+                        lid,
+                        PageState::UnpinnedResident {
+                            device_slot,
+                            mode,
+                            tick: if mode == UnpinMode::Movable {
+                                since
+                            } else {
+                                tick
                             },
-                        );
-                    }
+                        },
+                    ),
                     PageState::Swapped {
                         domain, tier_slot, ..
                     } if mode == UnpinMode::Droppable => {
@@ -4215,8 +4231,21 @@ impl VmPool {
         for &id in records {
             if let Some(entry) = self.records.remove(&id) {
                 match entry {
-                    RecordState::Pinned { pieces }
-                    | RecordState::UnpinnedResident { pieces, .. } => {
+                    RecordState::Pinned { pieces } => {
+                        self.records
+                            .insert(id, RecordState::UnpinnedResident { pieces, mode, tick });
+                    }
+                    // (as a page's, in [`Self::unpin_pages`])
+                    RecordState::UnpinnedResident {
+                        pieces,
+                        tick: since,
+                        ..
+                    } => {
+                        let tick = if mode == UnpinMode::Movable {
+                            since
+                        } else {
+                            tick
+                        };
                         self.records
                             .insert(id, RecordState::UnpinnedResident { pieces, mode, tick });
                     }
@@ -4728,44 +4757,12 @@ impl VmPool {
         engine: &mut dyn DeviceDriver,
         events: &mut Vec<ShardEvent>,
     ) -> Result<()> {
-        let (target_limit, target_state) = (self.state_phys_limit(), self.state_chunks_capacity());
+        let target_limit = self.state_phys_limit();
         self.take_landed(events);
-        if self.open_chunks.len() as u32 > target_state
-            || self.has_open_chunk_at_or_above(target_limit)
-        {
+        if self.has_open_chunk_at_or_above(target_limit) {
             self.land_all(engine, events)?;
         }
-        while self.open_chunks.len() as u32 > target_state
-            || self.has_open_chunk_at_or_above(target_limit)
-        {
-            let cand = self
-                .next_eviction_page(UnpinMode::Droppable, None, Some(target_limit))
-                .or_else(|| self.next_eviction_page(UnpinMode::Droppable, None, None));
-            let Some((_, kind, id, slot, shape)) = cand else {
-                break;
-            };
-            self.remove_page_state(kind, id);
-            self.free_device_slot(shape, slot);
-            Self::push_evicted(events, kind, id);
-        }
-        while self.open_chunks.len() as u32 > target_state
-            || self.has_open_chunk_at_or_above(target_limit)
-        {
-            if self.move_oldest_idle(engine, None, Some(target_limit), events)?
-                || self.move_oldest_idle(engine, None, None, events)?
-            {
-                continue;
-            }
-            let cand = self
-                .next_eviction_page(UnpinMode::Preserve, None, Some(target_limit))
-                .or_else(|| self.next_eviction_page(UnpinMode::Preserve, None, None));
-            let Some((_, kind, id, ..)) = cand else {
-                break;
-            };
-            if !self.swap_out_page(engine, kind, id, events)? {
-                break;
-            }
-        }
+        self.give_up_oldest(engine, target_limit, events)?;
         if self.has_open_chunk_at_or_above(target_limit)
             || self
                 .lent
@@ -4810,6 +4807,102 @@ impl VmPool {
         Ok(())
     }
 
+    /// The chunks past `limit` that find no room below it, one lent to the
+    /// engine's weight caches counted as room: what has to be emptied. Where
+    /// the engine moves no chunk, every one past `limit`.
+    fn chunks_past(&self, limit: u32) -> usize {
+        let backed = self.committed_segments.saturating_mul(self.segment_chunks);
+        let within = |l: &u32, end: u32| self.table.physical(*l).is_some_and(|p| p < end);
+        let past = (self.open_chunks.keys())
+            .filter(|l| !within(l, limit))
+            .count();
+        if past == 0 || !self.supports_pool {
+            return past;
+        }
+        let room = (self.free_logical.iter())
+            .chain(self.lent.keys())
+            .filter(|l| within(l, limit.min(backed)))
+            .count();
+        past.saturating_sub(room)
+    }
+
+    /// Takes idle state off the device until what stays fits below `limit`,
+    /// what was used longest ago first, pages and records alike: a chat's
+    /// pages and the record they lead to were left one after the other, and
+    /// each serves nobody without the other. Each goes as a fire's need
+    /// sends it ([`Self::reclaim_all`]). Partly filled chunks are packed
+    /// before anything goes, and nothing goes that the room is not short of.
+    /// State set aside goes last, while a tier has room for it.
+    fn give_up_oldest(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        limit: u32,
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<()> {
+        if self.chunks_past(limit) == 0 {
+            return Ok(());
+        }
+        let past = |this: &Self, slot: u32, spc: u32| {
+            (this.table.physical(slot / spc)).is_some_and(|p| p >= limit)
+        };
+        let mut held: Vec<ChunkReclaim> = Vec::new();
+        for mode in [
+            UnpinMode::Droppable,
+            UnpinMode::Movable,
+            UnpinMode::Preserve,
+        ] {
+            held.extend(
+                self.eviction_pages(mode)
+                    // (a chunk that cannot move is emptied where it lies)
+                    .filter(|&(.., slot, of)| {
+                        self.supports_pool || past(self, slot, of.slots_per_chunk)
+                    })
+                    .map(|(tick, kind, id, ..)| (mode, tick, kind, id)),
+            );
+        }
+        held.extend(self.records.iter().filter_map(|(&id, state)| match state {
+            RecordState::UnpinnedResident { pieces, mode, tick }
+                if self.supports_pool
+                    || pieces.iter().any(|(shape, slots)| {
+                        let spc = self.shapes_by_id[shape].slots_per_chunk;
+                        slots.iter().any(|&slot| past(self, slot, spc))
+                    }) =>
+            {
+                Some((*mode, *tick, PageKind::Record, id))
+            }
+            _ => None,
+        }));
+        held.sort_unstable_by_key(|&(mode, tick, kind, id)| (!mode.is_idle(), tick, kind, id));
+        let mut held = held.into_iter().peekable();
+        loop {
+            let lacking = self.chunks_past(limit);
+            if lacking == 0 {
+                return Ok(());
+            }
+            if self.free_chunk_by_packing_kv(engine, u32::MAX)?
+                || self.free_chunk_by_packing_records(engine, u32::MAX)?
+            {
+                continue;
+            }
+            let Some(first) = held.next() else {
+                return Ok(());
+            };
+            let mut going = BTreeSet::from([first]);
+            if first.2 != PageKind::Record {
+                let spc = self.shape_for_kind(first.2)?.slots_per_chunk as usize;
+                while going.len() < lacking.saturating_mul(spc)
+                    && let Some(next) =
+                        held.next_if(|of| (of.0, of.1, of.2) == (first.0, first.1, first.2))
+                {
+                    going.insert(next);
+                }
+            }
+            if !self.reclaim_all(engine, going, events)? {
+                return Ok(());
+            }
+        }
+    }
+
     fn has_open_chunk_at_or_above(&self, phys_limit: u32) -> bool {
         self.open_chunks
             .keys()
@@ -4834,7 +4927,13 @@ impl VmPool {
         {
             self.give_back_lent(engine, 0, Some(new_limit))?;
         }
-        while self.has_open_chunk_at_or_above(new_limit) {
+        // What finds room below is moved there, idle or not.
+        let short = |this: &Self| {
+            let lent = |l: &u32| this.table.physical(*l).is_some_and(|p| p < new_limit);
+            this.has_open_chunk_at_or_above(new_limit)
+                && (this.chunks_past(new_limit) > 0 || this.lent.keys().any(lent))
+        };
+        while short(self) {
             if let Some((_, kind, id, slot, shape)) =
                 self.next_eviction_page(UnpinMode::Droppable, None, Some(new_limit))
             {
@@ -7797,6 +7896,80 @@ mod tests {
             place(&mut pool, &mut eng, &pages);
         }
         std::fs::remove_file(&read).unwrap();
+    }
+
+    /// Six chats, each a chunk of kv (pages `2k + 1` and `2k + 2`) and a
+    /// record of four chunks (`100 + k`), in segments of a chunk; idle in
+    /// that order, and then all said to be movable at once, records first.
+    fn idle_chats(host: u32) -> (VmPool, MockPoolEngine) {
+        let (mut pool, mut eng) = record_pool(4, 1, 48);
+        pool.supports_pool = true;
+        pool.supports_tiers = host > 0;
+        pool.host_tier = TierPool::new(MemoryDomain::HostPinned, host);
+        pool.facts.segments.growth = Growth::Bottom;
+        (pool.segment_chunks, pool.max_segments) = (1, 48);
+        pool.committed_segments = 48;
+        let (kv, ev) = (PageKind::Kv, &mut Vec::new());
+        for k in 0..6 {
+            pool.alloc_pages(&mut eng, kv, &[2 * k + 1, 2 * k + 2], ev)
+                .unwrap();
+            pool.alloc_record(&mut eng, 100 + k, ev).unwrap();
+        }
+        for k in 0..6 {
+            let pages = [2 * k + 1, 2 * k + 2];
+            pool.unpin_pages(&mut eng, kv, &pages, UnpinMode::Droppable, ev)
+                .unwrap();
+            pool.unpin_records(&mut eng, &[100 + k], UnpinMode::Droppable, ev)
+                .unwrap();
+        }
+        let (pages, records): (Vec<u32>, Vec<u32>) = ((1..=12).collect(), (100..106).collect());
+        pool.unpin_records(&mut eng, &records, UnpinMode::Movable, ev)
+            .unwrap();
+        pool.unpin_pages(&mut eng, kv, &pages, UnpinMode::Movable, ev)
+            .unwrap();
+        (pool, eng)
+    }
+
+    /// A budget cut to its least takes idle records off the device as it
+    /// takes idle pages, and the segments under both go back: to the host
+    /// where a tier has room for them, else dropped and told.
+    #[test]
+    fn idle_records_leave_with_their_pages_and_segments() {
+        for host in [0, 40] {
+            let (mut pool, mut eng) = idle_chats(host);
+            let mut events = Vec::new();
+            pool.update_budget(&mut eng, Some(1), 0.0, &mut events)
+                .unwrap();
+            assert!(pool.open_chunks.is_empty(), "{:?}", pool.open_chunks);
+            assert!(pool.committed_segments <= 2, "{}", pool.committed_segments);
+            let kept = |id| record_swapped(&pool, id);
+            assert_eq!((100..106).all(kept), host > 0);
+            assert_eq!(evicted(&events).is_empty(), host > 0);
+        }
+    }
+
+    /// A budget three chunks short of what is idle costs the oldest chat
+    /// alone, its pages and its record: the others keep both, and what of
+    /// theirs lies past the limit is moved below it.
+    #[test]
+    fn a_budget_a_little_short_costs_the_oldest_chat_alone() {
+        let (mut pool, mut eng) = idle_chats(0);
+        let limit = pool.open_chunks.len() as u32 + pool.reserved_chunks.len() as u32 - 3;
+        let top = pool.max_reserved_top_chunks();
+        let bytes = u64::from(limit + top) * pool.facts.chunk_bytes;
+        let mut events = Vec::new();
+        pool.update_budget(&mut eng, Some(bytes), 0.0, &mut events)
+            .unwrap();
+        assert!(!pool.has_open_chunk_at_or_above(limit));
+        assert_eq!(pool.committed_segments, limit);
+        let mut gone: Vec<u32> = evicted(&events);
+        gone.sort_unstable();
+        assert_eq!(gone, [1, 2, 100]);
+        assert!((3..=12).all(|page| page_resident(&pool, page)));
+        assert!((101..106).all(|id| matches!(
+            pool.records.get(&id),
+            Some(RecordState::UnpinnedResident { .. })
+        )));
     }
 
     /// A budget lowered under held state moves it below. Where the engine
