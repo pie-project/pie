@@ -5075,18 +5075,24 @@ fn plan_writes_rs(plan: &ConcreteLaunchPlan) -> bool {
 /// Whether an `RS_WRITE` launch takes this fire's recurrent rows: a step
 /// window (a row a lane), no extended rows, and no value of the call
 /// buffered (a lane carrying rows past its commit, which the carried
-/// kernels take). Anything else falls through to the cover's children.
+/// kernels take), its states' pieces a whole eight elements from their
+/// slots' bases, which the kernels read at once. Anything else falls through
+/// to the cover's children.
 #[cfg(feature = "device")]
 fn rs_write_takes(run: &Run<'_>, call: &BoundCall) -> bool {
-    rs_takes(
-        run.is_step_window(),
-        run.rs_extended(),
-        call.ins
-            .iter()
-            .chain(call.outs.iter())
-            .flatten()
-            .any(|&v| run.rs_buffered(v)),
-    )
+    let packs = (call.ins.iter().flatten())
+        .filter_map(|&v| run.recurrent_for_aux(v, true))
+        .all(|pool| pool.slot_stride_elems % 8 == 0 && pool.segments.piece_off % 8 == 0);
+    packs
+        && rs_takes(
+            run.is_step_window(),
+            run.rs_extended(),
+            call.ins
+                .iter()
+                .chain(call.outs.iter())
+                .flatten()
+                .any(|&v| run.rs_buffered(v)),
+        )
 }
 
 #[cfg(feature = "device")]

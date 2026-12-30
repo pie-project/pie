@@ -41,6 +41,7 @@ def _pat_gdn_step(p):
         p.u32("v_dim"),
     )
     p.export("y", y)
+    p.require("conv_state", req(cache_dtype = dtype.bf16))
     p.require("state", req(cache_dtype = dtype.f32))
 
 pattern_def(
