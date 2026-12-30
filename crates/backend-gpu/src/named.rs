@@ -72,6 +72,15 @@ pub struct Facts {
     binds_overlap: bool,
     /// What the device's own shelf takes beside what the load reserves here.
     shelf: crate::serve::ShelfRoom,
+    /// What a test's device does that its facts don't tell.
+    #[cfg(feature = "test-limits")]
+    played: Played,
+}
+
+/// How a test's device holds back room its facts state (`test-limits`).
+#[cfg(feature = "test-limits")]
+#[derive(Debug, Default)]
+struct Played {
     /// The most bytes a buffer of an owner's is given, less than the device
     /// states ([`Facts::withholding`]).
     withheld: Option<(Owner, u64)>,
@@ -103,10 +112,8 @@ impl Facts {
             binds_overlap: true,
             // (with no device to ask, what its shelf takes goes uncounted)
             shelf: crate::serve::ShelfRoom::default(),
-            withheld: None,
-            lost: 0,
-            again: false,
-            laid: Mutex::default(),
+            #[cfg(feature = "test-limits")]
+            played: Played::default(),
         }
     }
 
@@ -114,31 +121,28 @@ impl Facts {
     /// it states room for more: a load on it asks for what its search did not
     /// count.
     #[must_use]
-    pub fn withholding(self, owner: Owner, bytes: u64) -> Facts {
-        Facts {
-            withheld: Some((owner, bytes)),
-            ..self
-        }
+    #[cfg(feature = "test-limits")]
+    pub fn withholding(mut self, owner: Owner, bytes: u64) -> Facts {
+        self.played.withheld = Some((owner, bytes));
+        self
     }
 
     /// These of a device that has `bytes` less left once a load's weights are
     /// laid: what no naming of it sees.
     #[must_use]
-    pub fn losing(self, bytes: u64) -> Facts {
-        Facts {
-            lost: bytes,
-            ..self
-        }
+    #[cfg(feature = "test-limits")]
+    pub fn losing(mut self, bytes: u64) -> Facts {
+        self.played.lost = bytes;
+        self
     }
 
     /// These of a device that loses what [`Facts::losing`] states under every
     /// load's weights anew, and gives none of it back.
     #[must_use]
-    pub fn and_again(self) -> Facts {
-        Facts {
-            again: true,
-            ..self
-        }
+    #[cfg(feature = "test-limits")]
+    pub fn and_again(mut self) -> Facts {
+        self.played.again = true;
+        self
     }
 
     /// These of a device of `capacity` bytes.
@@ -175,6 +179,21 @@ impl Facts {
         }
     }
 
+    /// What it lost under the loads laid so far ([`Facts::losing`]).
+    #[cfg(feature = "test-limits")]
+    fn lost(&self) -> u64 {
+        let weights = crate::books::owners::WEIGHTS;
+        let stand = self.books.ledger().of(weights.class, weights.name) > 0;
+        let mut laid = self.played.laid.lock().expect("the loads laid");
+        laid.1 += u64::from(stand && !laid.0);
+        laid.0 = stand;
+        let times = match self.played.again {
+            true => laid.1,
+            false => u64::from(stand),
+        };
+        self.played.lost * times
+    }
+
     /// The device holds `bytes` more than it did, none of them a load's.
     pub fn hold(&mut self, bytes: u64) {
         self.outside = self.outside.saturating_add(bytes);
@@ -197,10 +216,11 @@ impl Facts {
             pool_segments: device.pool_segments(),
             binds_overlap: device.binds_overlap(),
             shelf: B::shelf_room(device),
-            withheld: device.withheld(),
-            lost: 0,
-            again: false,
-            laid: Mutex::default(),
+            #[cfg(feature = "test-limits")]
+            played: Played {
+                withheld: device.withheld(),
+                ..Played::default()
+            },
         }
     }
 }
@@ -219,8 +239,9 @@ impl<B: Serve> Context<Named<B>> for Facts {
         true
     }
 
+    #[cfg(feature = "test-limits")]
     fn withheld(&self) -> Option<(Owner, u64)> {
-        self.withheld
+        self.played.withheld
     }
 
     fn max_buffer(&self) -> u64 {
@@ -252,16 +273,10 @@ impl<B: Serve> Context<Named<B>> for Facts {
     }
 
     fn outside(&self) -> u64 {
-        let weights = crate::books::owners::WEIGHTS;
-        let stand = self.books.ledger().of(weights.class, weights.name) > 0;
-        let mut laid = self.laid.lock().expect("the loads laid");
-        laid.1 += u64::from(stand && !laid.0);
-        laid.0 = stand;
-        let times = match self.again {
-            true => laid.1,
-            false => u64::from(stand),
-        };
-        self.outside + self.lost * times
+        let outside = self.outside;
+        #[cfg(feature = "test-limits")]
+        let outside = outside + self.lost();
+        outside
     }
 
     fn memory(&self) -> engine::DeviceMemory {
@@ -309,7 +324,8 @@ impl<B: Serve> Buffer<Named<B>> for NoBuffer {
                 have: device.max_buffer,
             });
         }
-        if let Some((of, most)) = device.withheld
+        #[cfg(feature = "test-limits")]
+        if let Some((of, most)) = device.played.withheld
             && of == owner
             && bytes > most
         {

@@ -790,11 +790,15 @@ mod tests {
             (8192, 6_348_014_080),
             (10240, 6_532_563_456),
         ];
+        let bound_top = |binding: u64| {
+            let held = spans.iter().filter(|&&(_, bytes)| bytes <= binding);
+            held.map(|&(tokens, _)| tokens).max()
+        };
         let act = |top: u32| {
             let bytes = spans.iter().find(|&&(tokens, _)| tokens == top).unwrap().1;
             u32::try_from(bytes.div_ceil(chunk)).unwrap()
         };
-        let top = crate::arena::bound_top(&spans, binding).expect("a rung lies in one binding");
+        let top = bound_top(binding).expect("a rung lies in one binding");
         assert_eq!(top, 256);
         let pool = super::sized(left, None, chunk, act(top), least, binding, 4)
             .expect("the bounded load boots");
@@ -813,7 +817,7 @@ mod tests {
             .to_string()
         );
         // No rung at all lies in a binding narrower than the least span.
-        assert_eq!(crate::arena::bound_top(&spans, 8 * MIB), None);
+        assert_eq!(bound_top(8 * MIB), None);
     }
 
     /// Mixtral 8x22B at bf16, a chunk an expert: a binding of 2047 MiB holds

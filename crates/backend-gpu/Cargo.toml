@@ -19,6 +19,9 @@ wgsl = []
 probe = ["dep:ash"]
 # A served process loses its device at a stated frame: test builds only.
 fault-injection = []
+# A stated device that holds room back, and what a test reads of a load: test
+# builds only.
+test-limits = []
 
 [[example]]
 name = "dump_wgsl"

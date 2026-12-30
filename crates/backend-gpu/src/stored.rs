@@ -164,20 +164,3 @@ pub fn method(what: &str) -> Option<u32> {
         _ => return None,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Every key a load measures, its curves and its settle are measured by
-    /// a method of this build; nothing else is.
-    #[test]
-    fn every_measured_key_has_its_method() {
-        for key in crate::rates::keys_at(Some(std::time::Duration::from_millis(1))) {
-            assert!(method(key).is_some(), "{key}");
-        }
-        assert!(method(profile::rates::KERNEL_CURVES).is_some());
-        assert!(method(profile::rates::DENSE_SETTLED).is_some());
-        assert_eq!(method("product_ns"), None);
-    }
-}

@@ -702,20 +702,6 @@ fn narrowest(rungs: &[Rung], rows: FireRows) -> Result<usize> {
     })
 }
 
-/// The top rung among `rungs` (`(tokens, bytes)`, the most any one of the
-/// rung's reservations takes: its span, an arm's readout seat): the widest
-/// whose every reservation lies in one `binding`, as the span lies in the
-/// pool's last segment, no segment is past a binding, and no buffer is past
-/// the device's largest. `None`: not even the least does.
-#[must_use]
-pub fn bound_top(rungs: &[(u32, u64)], binding: u64) -> Option<u32> {
-    rungs
-        .iter()
-        .filter(|&&(_, bytes)| bytes <= binding)
-        .map(|&(tokens, _)| tokens)
-        .max()
-}
-
 /// `budget` with its fires cut to `top` tokens: the buckets past it go,
 /// and where any were stated, `top` is the last; a lane carries a token,
 /// so no more lanes than `top`.

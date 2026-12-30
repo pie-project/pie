@@ -1124,6 +1124,7 @@ impl<'a, B: Serve> Seated<'a, B> {
     }
 
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn adapted(lane: Lane<'a>, id: u32) -> Seated<'a, B> {
         Seated {
             adapter: Some(id),
@@ -1581,12 +1582,6 @@ pub struct Shell<B: Serve> {
     rs_layout: Option<std::sync::Arc<crate::rs::Layout>>,
     /// The snapshot table a fire whose lanes snapshot binds (CONTRACT-BC 16).
     snaps: Option<B::Buffer>,
-    /// The last staged fire's capturing lanes' rows ([`Shell::score_rows`]):
-    /// the segment buffer of the score room they lie in, and each one's
-    /// source lane and the bytes its key row, and its page row where it has
-    /// one, start at there.
-    #[allow(clippy::type_complexity)]
-    last_capture: Option<(B::Buffer, Vec<(u32, u64, Option<u64>)>)>,
 
     rs_buffers: Option<crate::rs::Buffers>,
 
@@ -5627,7 +5622,6 @@ impl<B: Serve> Shell<B> {
             bound: 0,
             rs_layout,
             snaps,
-            last_capture: None,
             rs_buffers,
             rs_held,
             out,
@@ -6013,6 +6007,7 @@ impl<B: Serve> Shell<B> {
     /// The dense kernel each plane takes at `rows`, as the load serves it
     /// (after the settle, stored, committed or weighed now).
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn dense_tactics_at(&self, rows: u32) -> Vec<crate::kernels_slang::linear::gemm::Tactic> {
         self.dense.tactics_at(rows)
     }
@@ -6038,6 +6033,7 @@ impl<B: Serve> Shell<B> {
     /// Every kernel a fire of this load can ask for, by key, sorted: what
     /// the settle's code is keyed by.
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn asked_kernels(&self) -> Vec<&'static str> {
         let mut keys: Vec<&'static str> = self.asks.kernels.iter().map(|k| k.key).collect();
         keys.sort_unstable();
@@ -6753,6 +6749,7 @@ impl<B: Serve> Shell<B> {
     }
 
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn compiled_model(&self) -> &CompiledModel {
         &self.compiled
     }
@@ -7065,6 +7062,7 @@ impl<B: Serve> Shell<B> {
     /// launches one walked fire made of its regions, since the last count.
     /// The load named a fire's dispatches at most ([`Asks::dispatches`]),
     /// which the first holds within.
+    #[cfg(feature = "test-limits")]
     pub fn walked_serving(&mut self) -> (u64, u32) {
         std::mem::take(&mut self.walked)
     }
@@ -7432,6 +7430,7 @@ impl<B: Serve> Shell<B> {
     /// Lays every arm's readout seat anew at `bytes`: a suite's, whose next
     /// fire then reads out past it.
     #[doc(hidden)]
+    #[cfg(feature = "test-limits")]
     pub fn lay_readouts(&mut self, bytes: u64) -> Result<()> {
         for arm in 0..self.readout.len() {
             self.readout[arm] =
@@ -7449,6 +7448,7 @@ impl<B: Serve> Shell<B> {
 
     /// The bytes of each arm's readout seat.
     #[doc(hidden)]
+    #[cfg(feature = "test-limits")]
     pub fn laid_readouts(&self) -> Vec<u64> {
         self.readout.iter().map(B::Buffer::bytes).collect()
     }
@@ -7677,6 +7677,7 @@ impl<B: Serve> Shell<B> {
     /// Fires `lanes` and reads back every output their programs read, the
     /// host's rows and those a reader on the device takes alike: each read's
     /// lane, output name and values (widened to f32), in the step's order.
+    #[cfg(feature = "test-limits")]
     pub fn fire_outputs(
         &mut self,
         lanes: &[Seated<'_, B>],
@@ -7743,6 +7744,7 @@ impl<B: Serve> Shell<B> {
     /// plane the fire wrote, as f32 (widened where it lands bf16): the fire's
     /// output voxel rows, each [`Shell::pixels_width`] wide, in clip order.
     /// Empty where it wrote none.
+    #[cfg(feature = "test-limits")]
     pub fn fire_voxels(
         &mut self,
         lanes: &[Seated<'_, B>],
@@ -7822,82 +7824,6 @@ impl<B: Serve> Shell<B> {
                     values,
                     lanes,
                 })
-            })
-            .collect()
-    }
-
-    /// Where `slots` lays each capturing lane's rows: the segment buffer
-    /// of the score room they lie in, and each one's source lane and the
-    /// bytes of that buffer its key row and page row start at.
-    #[allow(clippy::type_complexity)]
-    fn capture_rows(
-        &self,
-        composition: &Composition,
-        slots: &SlotTable,
-    ) -> Option<(B::Buffer, Vec<(u32, u64, Option<u64>)>)> {
-        let rows = self.span.capture().filter(|_| slots.1.rows() > 0)?;
-        let start = |grain: crate::arena::Grain| {
-            slots.0.iter().enumerate().find_map(|(at, slot)| {
-                let slot = (*slot)?;
-                (crate::arena::grain(&self.compiled.arena, ValueId(at as u32)) == Some(grain))
-                    .then(|| {
-                        self.handles
-                            .get(slot.buf)
-                            .map(|row| (row.buffer().clone(), row.offset()))
-                    })
-                    .flatten()
-            })
-        };
-        let (room, keys) = start(crate::arena::Grain::Keys)?;
-        let pages = start(crate::arena::Grain::Pages).map(|(_, at)| at);
-        let scored = &slots.1;
-        let laid = composition
-            .lanes()
-            .iter()
-            .enumerate()
-            .filter_map(|(lane, row)| {
-                let lane = u32::try_from(lane).unwrap_or(u32::MAX);
-                let key = scored.row(lane)?;
-                let page = scored
-                    .page_row(lane)
-                    .zip(pages)
-                    .map(|(page, at)| at + u64::from(page) * rows.page_bytes());
-                Some((row.source, keys + u64::from(key) * rows.key_bytes(), page))
-            })
-            .collect();
-        Some((room, laid))
-    }
-
-    /// The last fire's capturing lanes' rows, read back where it laid them
-    /// once every fire has landed: each one's source lane, key row and page
-    /// row (empty where its program reads no pages). None where no lane of
-    /// it captured; a later fire lays its own over them.
-    #[allow(clippy::type_complexity)]
-    pub fn score_rows(&mut self) -> Result<Vec<(u32, Vec<f32>, Vec<f32>)>> {
-        self.drain()?;
-        let (Some(rows), Some((buffer, laid))) = (self.span.capture(), &self.last_capture) else {
-            return Ok(Vec::new());
-        };
-        let read = |at: u64, bytes: u64| -> Result<Vec<f32>> {
-            let mut raw = vec![0u8; usize::try_from(bytes).unwrap_or(usize::MAX)];
-            buffer.read(at, &mut raw)?;
-            Ok(raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|w| f32::from_le_bytes(*w))
-                .collect())
-        };
-        laid.iter()
-            .map(|&(source, keys, pages)| {
-                Ok((
-                    source,
-                    read(keys, rows.key_bytes())?,
-                    match pages {
-                        Some(at) => read(at, rows.page_bytes())?,
-                        None => Vec::new(),
-                    },
-                ))
             })
             .collect()
     }
@@ -8103,6 +8029,7 @@ impl<B: Serve> Shell<B> {
     /// The frames [`Self::feed`] has submitted: a serving fire's feed each,
     /// a bind walk's none.
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn feeds_submitted(&self) -> u64 {
         self.fed.get()
     }
@@ -8622,6 +8549,7 @@ impl<B: Serve> Shell<B> {
     }
 
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn pixels_width(&self) -> Option<u32> {
         self.pixels.iter().map(|pixels| pixels.width).min()
     }
@@ -10639,7 +10567,6 @@ impl<B: Serve> Shell<B> {
             .check()
             .map_err(|why| program("fire::cells", why))?;
         }
-        self.last_capture = self.capture_rows(&composition, &slots);
         let below = self.carve_below(rung)?;
         let caches = self.pools.table(
             &self.handles,

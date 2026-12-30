@@ -210,33 +210,6 @@ pub fn pack_layers(whole: f64, per_layer: f64, layers: u32, bound_ns: f64) -> (u
     (each, f64::from(each) * own + readout)
 }
 
-/// The submissions a frame of `steps` (each `(whole, per_layer, prompt)`,
-/// ns at the worst ratio) is cut into: each step its own submission, or its
-/// layers' where [`admit_ns`] splits it; each entry the step's index and its
-/// estimate. `Err` names the first step no submission of which fits.
-pub fn frame_submissions(
-    steps: &[(f64, f64, bool)],
-    layers: u32,
-    bound_ns: f64,
-) -> Result<Vec<(usize, f64)>, (usize, Admitted)> {
-    let mut out = Vec::new();
-    for (at, &(whole, per_layer, prompt)) in steps.iter().enumerate() {
-        match admit_ns(whole, per_layer, layers, bound_ns, prompt) {
-            Admitted::Whole { ns } => out.push((at, ns)),
-            Admitted::Layers {
-                per_submission,
-                submissions,
-                ..
-            } => out.extend(std::iter::repeat_n(
-                (at, per_submission),
-                submissions as usize,
-            )),
-            refused @ Admitted::Refused { .. } => return Err((at, refused)),
-        }
-    }
-    Ok(out)
-}
-
 /// The probe a device is re-timed by ([`Probe`]): the smallest shape on the
 /// matmul curve, `rows x width x width` (the curve's narrowest rows at its
 /// narrowest width, `engine::rates::GEMM_ROWS` and `GEMM_WIDTHS`).
@@ -1348,6 +1321,33 @@ mod tests {
             keys,
             prompt: true,
         }
+    }
+
+    /// The submissions a frame of `steps` (each `(whole, per_layer, prompt)`,
+    /// ns at the worst ratio) is cut into: each step its own submission, or its
+    /// layers' where [`admit_ns`] splits it; each entry the step's index and its
+    /// estimate. `Err` names the first step no submission of which fits.
+    fn frame_submissions(
+        steps: &[(f64, f64, bool)],
+        layers: u32,
+        bound_ns: f64,
+    ) -> Result<Vec<(usize, f64)>, (usize, Admitted)> {
+        let mut out = Vec::new();
+        for (at, &(whole, per_layer, prompt)) in steps.iter().enumerate() {
+            match admit_ns(whole, per_layer, layers, bound_ns, prompt) {
+                Admitted::Whole { ns } => out.push((at, ns)),
+                Admitted::Layers {
+                    per_submission,
+                    submissions,
+                    ..
+                } => out.extend(std::iter::repeat_n(
+                    (at, per_submission),
+                    submissions as usize,
+                )),
+                refused @ Admitted::Refused { .. } => return Err((at, refused)),
+            }
+        }
+        Ok(out)
     }
 
     /// `b`'s estimate of `step` as [`frame_submissions`] takes it.
