@@ -30,11 +30,10 @@ type Bank = (Vec<usize>, Vec<f32>);
 pub fn method(file: &str) -> Result<Option<Method>, Refused> {
     let dirs = poem_compiler::catalog::models_dirs();
     let ships = |dir: &&std::path::PathBuf| dir.join("lib/adapters").join(file).is_file();
-    let checkout = poem_compiler::catalog::models_dir;
-    let models = match dirs.iter().find(ships) {
-        Some(models) => models.as_path(),
-        None => checkout(),
-    };
+    // One that doesn't ship is a path, which reads the library beside it, or
+    // is told as missing.
+    let held = || dirs.iter().find(|dir| dir.is_dir());
+    let models = (dirs.iter().find(ships).or_else(held)).map_or(Path::new(""), |dir| dir);
     let method = Method::open(models, file)
         .map_err(|why| Refused(format!("the method `{file}`: {why:#}")))?;
     Ok((method != *Method::lora()).then_some(method))

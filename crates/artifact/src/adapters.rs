@@ -784,6 +784,8 @@ mod tests {
         let program = crate::catalog::open_spec("qwen3(size=0p6b,layers=1)").unwrap();
         let ia3 = method("ia3.poem").unwrap().expect("it is not LoRA");
         assert_eq!(method("lora.poem").unwrap(), None);
+        let missing = method("no_such.poem").expect_err("none ships by that name");
+        assert!(missing.0.contains("no_such.poem"), "{}", missing.0);
         let q = "model.layers.0.self_attn.q_proj";
         let read = |tensors: &[(&str, &[usize])]| {
             own::read(ones(tensors).path(), &program, &ia3, None).map_err(|why| why.0)
