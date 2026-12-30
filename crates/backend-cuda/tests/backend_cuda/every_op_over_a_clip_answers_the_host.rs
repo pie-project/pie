@@ -40,7 +40,7 @@ fn drawn(mut seed: u64, n: usize) -> Vec<f32> {
 
 /// The next `n` draws of `rng` in `[-scale / 2, scale / 2)`, as bf16.
 fn halves_of(rng: &mut Lcg, n: usize, scale: f32) -> Vec<f32> {
-    (0..n).map(|_| bf16(rng.wide() * scale)).collect()
+    (0..n).map(|_| bf16(rng.unit() * scale)).collect()
 }
 
 fn voxels(inputs: &Input, width: u32) -> Value {
@@ -192,11 +192,11 @@ fn decoder(classes: bool) -> Case {
         let across = (inner * 27) as f32;
         let n = (out * inner * 27) as usize;
         planes.insert(name, halves_of(rng, n, 2.0 / across.sqrt()));
-        planes.insert(bias, (0..out).map(|_| rng.wide() * 0.2).collect());
+        planes.insert(bias, (0..out).map(|_| rng.unit() * 0.2).collect());
     };
     conv_planes(&mut rng, ["first", "first.bias"], MID, IN);
-    let scale = (0..MID).map(|_| 1.0 + rng.wide() * 0.5).collect();
-    let shift = (0..MID).map(|_| rng.wide() * 0.5).collect();
+    let scale = (0..MID).map(|_| 1.0 + rng.unit() * 0.5).collect();
+    let shift = (0..MID).map(|_| rng.unit() * 0.5).collect();
     conv_planes(&mut rng, ["last", "last.bias"], OUT, MID);
     planes.extend([("scale", scale), ("shift", shift)]);
     Case {
@@ -416,7 +416,7 @@ fn relative(
     let (mut rng, c) = (Lcg(seed), c as usize);
     let lanes = clips.map(|n| Clip::of([1, 1, n], halves_of(&mut rng, n as usize * 3 * c, 2.0)));
     let rel_k = halves_of(&mut rng, c * c, 2.0 / (c as f32).sqrt());
-    let mut bias = || (0..c).map(|_| rng.wide() * 0.5).collect();
+    let mut bias = || (0..c).map(|_| rng.unit() * 0.5).collect();
     let planes = BTreeMap::from([("rel_k", rel_k), ("bias_u", bias()), ("bias_v", bias())]);
     Case {
         trace,
