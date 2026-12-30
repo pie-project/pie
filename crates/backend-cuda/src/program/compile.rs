@@ -1675,8 +1675,9 @@ mod tests {
         a_disabled_cache_is_a_miss_and_not_a_failure();
         a_compiler_out_of_memory_is_retried_not_remembered();
         a_spill_the_device_has_no_room_for_is_refused_by_name();
+        // (hiprtc comes with the driver, which a machine of no card has none of)
         #[cfg(feature = "rocm")]
-        {
+        if rtc_version().is_ok() {
             regions_the_same_but_for_their_names_are_built_once();
             a_region_that_asks_for_scratch_is_refused_by_name();
         }
