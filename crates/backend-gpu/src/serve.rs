@@ -12081,6 +12081,7 @@ impl<B: Serve> Shell<B> {
                     fold_lanes,
                     self.budgets.tokens.max_lanes,
                     carried_rung,
+                    B::RECORDS,
                 )?);
                 Some(seat)
             } else {

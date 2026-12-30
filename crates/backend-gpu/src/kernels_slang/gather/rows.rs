@@ -136,6 +136,45 @@ pub fn copy_runs_plan(most: usize) -> (usize, [&'static str; 2], usize) {
     (runs, entries, most.div_ceil(runs).max(1))
 }
 
+/// The runs a copy's dispatches are laid for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Laid {
+    /// The most a fire of its rung may move, whatever this one does: a fire
+    /// replays the commands another recorded.
+    Most(usize),
+    /// The fire's own, of the most its rung may move: no fire replays it.
+    Own(usize),
+}
+
+impl Laid {
+    /// The tables a fire may take: its own runs past the second's take it as
+    /// many times as they fill it, not the largest, for a table lies whole in
+    /// a fire's uniforms, however few of its rows are runs.
+    fn tables(self) -> &'static [(usize, [&'static str; 2])] {
+        match self {
+            Laid::Most(_) => &COPY_RUNS,
+            Laid::Own(_) => &COPY_RUNS[..2],
+        }
+    }
+
+    /// The table and the dispatches a copy of `runs` runs takes.
+    fn plan(self, runs: usize) -> (usize, [&'static str; 2], usize) {
+        match self {
+            Laid::Most(most) => copy_runs_plan(most),
+            Laid::Own(_) => {
+                let widest = self.tables()[self.tables().len() - 1].0;
+                let (table, entries, _) = copy_runs_plan(runs.min(widest));
+                (table, entries, runs.div_ceil(table))
+            }
+        }
+    }
+
+    fn most(self) -> usize {
+        let (Laid::Most(most) | Laid::Own(most)) = self;
+        most
+    }
+}
+
 /// Where a run of [`copy_runs`] reads or writes: a segment of the state
 /// pool, or one of the two arena buffers the dispatch binds whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,53 +262,38 @@ fn cut(runs: &[CopyRun]) -> Vec<CopyRun> {
 }
 
 /// `runs` moved between the state pool's segments (`pool`) and two arena
-/// buffers bound whole (`arena_a`, `arena_b`), in the dispatches a copy of
-/// at most `most` runs takes ([`copy_runs_plan`]; a dispatch past the runs
-/// moves none): the runs and their count are the dispatches' fired scalars,
-/// so the commands are the same however many runs a fire moves and wherever
-/// they lie. `halves` where the rows moved are of an odd count of 16-bit
-/// values, whose runs start and end inside words. More runs than `most` is
-/// refused by name.
+/// buffers bound whole (`arena_a`, `arena_b`), in the dispatches `laid` takes
+/// ([`Laid`]). Laid for the most a rung moves, a dispatch past the runs moves
+/// none: the runs and their count are the dispatches' fired scalars, so the
+/// commands are the same however many runs a fire moves and wherever they
+/// lie. `halves` where the rows moved are of an odd count of 16-bit values,
+/// whose runs start and end inside words. More runs than the most of `laid`
+/// is refused by name.
 pub fn copy_runs(
     ctx: &Ctx<'_>,
     arena_a: Tensor,
     arena_b: Tensor,
     pool: crate::kernels_slang::Segments,
     runs: &[CopyRun],
-    most: usize,
+    laid: Laid,
     halves: bool,
 ) -> Result<(), Error> {
     const OP: &str = "gather.rs_copy_runs";
-    let (table, entries, dispatches) = copy_runs_plan(most);
     let form = |entries: [&'static str; 2]| entries[usize::from(halves)];
     // A naming walk names every table width a fire's plan may take, so the
     // load builds them all: a fire of another rung or lane count picks
     // another, after ready.
+    let (rung_table, _, rung_dispatches) = copy_runs_plan(laid.most());
     if let Some(names) = ctx.naming() {
-        let widths: Vec<Fire> = COPY_RUNS
-            .iter()
+        let widths: Vec<Fire> = (laid.tables().iter())
             .map(|&(_, entries)| Fire::at(ROWS, form(entries)))
             .collect();
-        for _ in 0..dispatches {
+        for _ in 0..rung_dispatches {
             names.either(&widths, &[arena_a.arg_mut(), arena_b.arg_mut()])?;
         }
         return Ok(());
     }
-    let entry = form(entries);
-    let runs = &cut(runs)[..];
-    if runs.len() > dispatches.saturating_mul(table) {
-        return Err(refuse(
-            OP,
-            format!(
-                "{} runs, past the {most} the fire's rung states for its recurrent copy",
-                runs.len()
-            ),
-        ));
-    }
-    for at in 0..dispatches {
-        let chunk = runs
-            .get(at * table..)
-            .map_or(&[][..], |rest| &rest[..rest.len().min(table)]);
+    let fire = |table: usize, entry: &'static str, chunk: &[CopyRun]| -> Result<(), Error> {
         let longest = chunk.iter().map(CopyRun::words).max().unwrap_or(0).max(1);
         let count = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
         let mut args = vec![arena_a.arg_mut(), arena_b.arg_mut()];
@@ -290,7 +314,32 @@ pub fn copy_runs(
         .map_err(|why| match why {
             Error::Backend { detail, .. } => Error::Backend { op: OP, detail },
             other => other,
-        })?;
+        })
+    };
+    // A bind walk binds each of them too: the next fire's runs take another.
+    if ctx.binds_only() {
+        for &(table, entries) in laid.tables() {
+            fire(table, form(entries), &[])?;
+        }
+        return Ok(());
+    }
+    let runs = &cut(runs)[..];
+    if runs.len() > rung_dispatches.saturating_mul(rung_table) {
+        return Err(refuse(
+            OP,
+            format!(
+                "{} runs, past the {} the fire's rung states for its recurrent copy",
+                runs.len(),
+                laid.most()
+            ),
+        ));
+    }
+    let (table, entries, dispatches) = laid.plan(runs.len());
+    for at in 0..dispatches {
+        let chunk = runs
+            .get(at * table..)
+            .map_or(&[][..], |rest| &rest[..rest.len().min(table)]);
+        fire(table, form(entries), chunk)?;
     }
     Ok(())
 }

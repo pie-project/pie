@@ -7,6 +7,7 @@ mod bounded_measuring;
 mod churn;
 mod clip_streams;
 mod coded_release;
+mod copied_runs;
 mod cut_table;
 pub(crate) mod declared_context;
 mod dense_selection;

@@ -9,6 +9,7 @@ use poem_ir::{Def, Dim, Dtype, Gather, Operation, Ssm, Trace, Ty, ValueId};
 use crate::backend::{Buffer as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
+use crate::kernels_slang::gather::rows::Laid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -607,8 +608,9 @@ pub struct Seat {
     /// The most runs a recurrent copy of the fire moves
     /// ([`crate::kernels_slang::gather::rows::copy_runs`]): every lane's rows over
     /// the most pages its rung's rows span, twice, and a run of its own
-    /// each. The rung's, so every fire of a body copies alike.
-    pub run_most: usize,
+    /// each. The rung's, so every fire of a body copies alike; a fire no
+    /// other replays lays its own runs' tables alone.
+    pub laid: Laid,
 
     pub ext: RefCell<HashMap<u32, Tensor>>,
 
@@ -747,6 +749,7 @@ impl Seat {
         fold_lanes: Vec<u32>,
         max_lanes: u32,
         rung_rows: u32,
+        records: bool,
     ) -> Result<Seat> {
         // The planes lie where the load's reservation lays them for the top
         // rung's rows, bound at their room: one view whatever the fire.
@@ -794,7 +797,12 @@ impl Seat {
             u32::try_from(layout.work_elems).unwrap_or(u32::MAX),
             Dtype::F32,
         );
-        let run_most = run_most(rung_rows, buffers.page_tokens, max_lanes);
+        let most = run_most(rung_rows, buffers.page_tokens, max_lanes);
+        let laid = if records {
+            Laid::Most(most)
+        } else {
+            Laid::Own(most)
+        };
         Ok(Seat {
             lanes,
             carried,
@@ -813,7 +821,7 @@ impl Seat {
             ext_out,
             work,
             rows_ext,
-            run_most,
+            laid,
             ext: RefCell::new(HashMap::new()),
             folds,
             fold_lanes,

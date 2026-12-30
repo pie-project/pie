@@ -197,7 +197,7 @@ impl<B: GpuApi> Run<'_, B> {
                 b,
                 seat.pool_whole,
                 &runs,
-                seat.run_most,
+                seat.laid,
                 halves,
             );
         }
@@ -223,7 +223,7 @@ impl<B: GpuApi> Run<'_, B> {
                 a,
                 seat.pool_whole,
                 &runs,
-                seat.run_most,
+                seat.laid,
                 halves,
             );
         }
@@ -233,7 +233,7 @@ impl<B: GpuApi> Run<'_, B> {
             b,
             seat.pool_whole,
             runs,
-            seat.run_most,
+            seat.laid,
             halves,
         )
     }
