@@ -43,6 +43,15 @@ Copyright (c) 2023 Apple Inc.
   notice. kernels/metal/NOTICE lists the files and the changes.
 
 --------------------------------------------------------------------------------
+NIXL
+https://github.com/ai-dynamo/nixl
+Apache License 2.0
+SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES.
+All rights reserved.
+
+  `crates/transport/src/backends/nixl/wrapper.h` is NIXL's C API header.
+
+--------------------------------------------------------------------------------
 component-init
 https://github.com/dicej/component-init
 Apache License 2.0 with LLVM exception

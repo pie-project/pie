@@ -23,6 +23,7 @@ wgpu = ["server/wgpu"]
 xla = ["server/xla"]
 cerebras = ["server/cerebras"]
 fault-injection = ["server/fault-injection"]
+nixl = ["server/nixl"]
 
 [dependencies]
 anyhow = "1.0"

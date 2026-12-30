@@ -42,6 +42,7 @@ vulkan = ["dep:backend-vulkan", "backend-vulkan/vulkan"]
 wgpu = ["dep:backend-wgpu", "backend-wgpu/wgpu"]
 xla = ["dep:backend-xla"]
 cerebras = ["dep:backend-cerebras"]
+nixl = ["dep:transport", "transport/nixl"]
 
 fault-injection = [
     "backend-cuda?/fault-injection",
