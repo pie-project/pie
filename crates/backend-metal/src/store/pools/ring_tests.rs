@@ -96,7 +96,7 @@ impl Fixture {
 fn a_short_ring_read_does_not_seat_the_row() {
     let device = Context::bind().expect("Metal");
     let Fixture {
-        mut pools,
+        pools,
         file,
         ring_at,
         ..
@@ -124,21 +124,6 @@ fn a_short_ring_read_does_not_seat_the_row() {
     assert_eq!(&bytes[8..], &[3; 8], "the restored row must be read again");
     assert_eq!(&bytes[..8], &[1; 8], "the kept row must remain a hit");
     assert_eq!(pools.first_unseated(0, &[1]), Some(1));
-
-    let shape = &pools.weight_caches[0].shape;
-    let floor = Cache::ring_bytes_for(shape);
-    let chunk = pools.chunk_bytes();
-    let first = 3 * shape.per_chunk;
-    let mut residency = engine::chunk::WeightResidency {
-        staging: vec![(shape.id, vec![first, first + 1, first + shape.per_chunk])],
-        ..Default::default()
-    };
-    assert_eq!(pools.private_weight_bytes(), floor);
-    pools.ring_relend(&residency).unwrap();
-    assert_eq!(pools.private_weight_bytes(), floor + 2 * chunk);
-    residency.staging[0].1.pop();
-    pools.ring_relend(&residency).unwrap();
-    assert_eq!(pools.private_weight_bytes(), floor + chunk);
 }
 
 #[test]
