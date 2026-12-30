@@ -819,6 +819,7 @@ impl Port {
                 if let Some(live) = self.shared.live.lock().unwrap().get_mut(&gateway) {
                     live.remove(&req);
                 }
+                self.shared.tables.write().unwrap().notes.remove(&id);
                 self.shared.terminated.lock().unwrap().remove(&id).is_some()
             }
             ProcessEvent::SessionProps { id, changes } => {
@@ -1062,11 +1063,19 @@ impl Port {
             tables.budgets_version += 1;
             tables.budgets_default = default.map(to_wire_directive);
         }
+        let live = self.shared.live.lock().unwrap();
         for (writer, subject, name, value) in delta.notes {
             tracing::debug!(%writer, subject = %format!("{}/{}", subject.kind(), subject.id()), %name, ?value, "cluster policy note");
             let Subject::Process(id) = subject else {
                 continue;
             };
+            // A round that hears an exit may still note the process: what
+            // was dropped with it does not come back.
+            if !at_gateway(&id).is_some_and(|(gateway, req)| {
+                (live.get(&gateway)).is_some_and(|reqs| reqs.contains(&req))
+            }) {
+                continue;
+            }
             let name = format!("{}note/{writer}/{name}", client::props::CLUSTER_PREFIX);
             let notes = tables.notes.entry(id).or_default();
             match value {
@@ -1078,6 +1087,7 @@ impl Port {
                 }
             }
         }
+        drop(live);
         drop(tables);
         let mut terminated = self.shared.terminated.lock().unwrap();
         for (id, reason) in delta.terminate {
@@ -1231,6 +1241,36 @@ mod tests {
         port.shared.tables.write().unwrap().replicas_default = Some(vec![WorkerId(2)]);
         let copies = |courier| decisions_of(&port.shared, two, courier).replicate.len();
         assert_eq!((copies(true), copies(false)), (1, 0));
+    }
+
+    /// A policy's notes on a process reach its gateway while it runs, and go
+    /// with it: neither its exit nor a note of the round that hears it
+    /// leaves one behind.
+    #[test]
+    fn a_processs_notes_go_with_it() {
+        let gateway = GatewayId(1);
+        let mut port = port("test-route");
+        let noted = |port: &mut Port| {
+            let mut delta = port.host.poll_delta();
+            let note = (
+                "p".to_string(),
+                Subject::Process(pid(gateway, 7)),
+                "why".to_string(),
+                Some(Value::Int(1)),
+            );
+            delta.notes.push(note);
+            port.enact(delta);
+            port.shared.tables.read().unwrap().notes.len()
+        };
+        port.apply(gateway, arrived(7, &[], None));
+        assert_eq!(noted(&mut port), 1);
+        let placed = decisions_of(&port.shared, gateway, false).placements;
+        assert_eq!(placed[0].1.props.len(), 1);
+
+        let outcome = fabric::control::Outcome::Completed;
+        port.apply(gateway, ProcessEvent::Exited { req: 7, outcome });
+        assert!(port.shared.tables.read().unwrap().notes.is_empty());
+        assert_eq!(noted(&mut port), 0);
     }
 
     /// A process that arrives as the policies start is placed: they know the
