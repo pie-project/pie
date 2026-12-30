@@ -119,9 +119,9 @@ jobs:
         run: |
           python3 -m pip install maturin
           bash scripts/build-share.sh packages/python/server/python/pie/share/pie
-          remap="$(python3 scripts/build-path-audit.py --cargo-config)"
+          export RUSTFLAGS="$(python3 scripts/build-path-audit.py --rustflags)"
           cd packages/python/server
-          python3 -m maturin build --profile dist --config "$remap" --target ${{ matrix.target.triple }} \
+          python3 -m maturin build --profile dist --target ${{ matrix.target.triple }} \
             --no-default-features --features ${{ matrix.target.features }} --out dist \
             ${{ matrix.target.manylinux && format('--compatibility {0}', matrix.target.manylinux) || '' }}
           cd ../../..
