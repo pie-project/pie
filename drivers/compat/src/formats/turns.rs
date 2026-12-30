@@ -608,15 +608,7 @@ mod tests {
         chat.user(&mut parts, &m[3].content);
         chat.cue(&mut parts, true);
         assert_eq!(parts.text(), whole.text());
-        let encode = |run: &[(Mark, &str)]| {
-            run.iter()
-                .flat_map(|&(mark, text)| {
-                    let control = 256 * (mark == Mark::Control) as u32;
-                    text.bytes().map(move |byte| u32::from(byte) + control)
-                })
-                .collect()
-        };
-        assert_eq!(parts.encode(encode), whole.encode(encode));
+        assert_eq!(format!("{parts:?}"), format!("{whole:?}"));
     }
 
     /// Phi-4-mini-reasoning's template writes every system message, wherever
