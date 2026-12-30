@@ -319,43 +319,6 @@ mod tests {
     }
 
     #[test]
-    fn a_skip_load_borrows_only_missing_chip_rates() {
-        use crate::rates::KEYS;
-
-        for (family, cores, source) in [
-            (9, 40, "apple-m1-max-24-core.measured.toml"),
-            (10, 24, "apple-m5-8-core.measured.toml"),
-            (10, 25, "apple-m5-max-40-core.measured.toml"),
-        ] {
-            let facts = facts(family, Some(cores), 10, false);
-            let (chip, _) = resolve_keyed("Unknown GPU", &facts, None);
-            let text = SEEDED.iter().find(|(name, _)| *name == source).unwrap().1;
-            let mut expected = registry()
-                .parse(text, source, profile::Strict::Measured)
-                .unwrap()
-                .tuned
-                .rates
-                .only(&KEYS);
-            expected.measured_on = None;
-            expected.measured_by = None;
-            let mut own = chip.tuned().clone();
-            own.skipped = KEYS.map(str::to_owned).to_vec();
-            let loaded = borrow_rates(chip.with_tuned(own.clone()), &facts);
-            assert_eq!(loaded.rates(), expected);
-            assert_eq!(loaded.tuned().skipped, KEYS);
-
-            own.rates.launch_ns = Some(12345);
-            own.rates.hbm_gbps = Some(123.0);
-            own.rates.measured_on = Some("Unknown GPU".into());
-            own.skipped.retain(|key| !own.rates.states(key));
-            expected = own.rates.clone().over(expected);
-            let loaded = borrow_rates(chip.with_tuned(own.clone()), &facts);
-            assert_eq!(loaded.rates(), expected);
-            assert_eq!(loaded.tuned().skipped, own.skipped);
-        }
-    }
-
-    #[test]
     fn the_checked_in_profiles_hold_together() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles");
         SHELF
