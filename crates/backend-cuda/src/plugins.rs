@@ -765,58 +765,12 @@ impl LoadedPacks {
         };
         let mut packs = Self {
             specs: specs.to_vec(),
-            primitive_specs: HashMap::new(),
-            slots: HashMap::new(),
-            registry: PluginRegistry::new(),
-            #[cfg(feature = "device")]
-            modules: HashMap::new(),
-            #[cfg(feature = "device")]
-            dynamic_modules: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            deferring: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(feature = "device")]
-            deferred: std::sync::Mutex::new(Vec::new()),
-            #[cfg(feature = "device")]
-            failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
-            #[cfg(feature = "device")]
-            declined_serving: std::sync::Mutex::new(std::collections::HashSet::new()),
-            #[cfg(feature = "device")]
-            unit_entries: HashMap::new(),
-            #[cfg(feature = "device")]
-            configured_plans: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            prepared_step_keys: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            step_plan_stride: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(feature = "device")]
-            step_plan_pool_state: std::sync::Mutex::new(StepPlanPoolState::default()),
-            #[cfg(feature = "device")]
-            dynamic_scratch: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            dynamic_zeroed: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            retired_slabs: std::sync::Mutex::new(Vec::new()),
-            #[cfg(feature = "device")]
-            seq_kv_meta_fire: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            seq_kv_meta_eager: std::sync::Mutex::new(Vec::new()),
-            #[cfg(feature = "device")]
-            seq_kv_meta_streams: std::sync::Mutex::new(Vec::new()),
-            #[cfg(feature = "device")]
-            primitive_plans: std::sync::RwLock::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            stated_scratches: std::sync::Mutex::new(HashMap::new()),
-            attn_paged_dispatches: std::sync::atomic::AtomicU64::new(0),
-            zeroed_slabs: HashMap::new(),
-            step_plans: HashMap::new(),
-            plan_states: HashMap::new(),
             #[cfg(feature = "device")]
             allow_overlays,
             #[cfg(feature = "device")]
             tuning: device.ctx().tuning(),
             device: meta,
+            ..Self::default()
         };
         packs.index_specs(patterns);
 

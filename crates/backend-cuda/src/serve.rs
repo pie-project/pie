@@ -1084,7 +1084,7 @@ impl Shell {
                 format!("no program {program_id} to read an adapter sink off"),
             )
         })?;
-        crate::adapter::sink_of(&program.plan.package)
+        Ok(crate::adapter::sink_of(&program.plan.package)?)
     }
 
     /// The banks the adapter a program's `lora` sink lands fills, in

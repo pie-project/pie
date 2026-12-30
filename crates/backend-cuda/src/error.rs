@@ -572,6 +572,15 @@ impl From<checkpoint::error::Error> for Fault {
     }
 }
 
+impl From<poem_exec::adapter::AdapterError> for Fault {
+    fn from(error: poem_exec::adapter::AdapterError) -> Fault {
+        Fault::Adapter {
+            bank: error.bank,
+            why: error.why,
+        }
+    }
+}
+
 impl From<poem_exec::Error> for Fault {
     fn from(error: poem_exec::Error) -> Fault {
         Fault::Fire(error)

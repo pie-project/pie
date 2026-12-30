@@ -213,25 +213,6 @@ impl Cuda {
         self.channels.get(&id).cloned()
     }
 
-    pub fn adopt_channel(
-        &mut self,
-        id: ChannelId,
-        endpoint: Arc<crate::program::Endpoint>,
-    ) -> EngineResult<RegisteredChannel> {
-        if self.channels.contains_key(&id) {
-            return Err(Error::Program(format!(
-                "channel {id} is already registered on this engine"
-            )));
-        }
-        self.channels.insert(id, endpoint);
-        Ok(RegisteredChannel {
-            id,
-            reader_wait_id: 0,
-            writer_wait_id: 0,
-            mirror: None,
-        })
-    }
-
     fn instance(&mut self, id: InstanceId) -> EngineResult<&mut ProgramSession> {
         self.loaded_mut()?
             .program_instance(id)
@@ -613,7 +594,7 @@ fn adapter_of(
         return Ok(Some(HeldAdapter::Slotted(id)));
     }
     let seats = shell.bank_seats();
-    let site = sink.site().map_err(fault)?;
+    let site = sink.site().map_err(|why| fault(why.into()))?;
     let mut built: Vec<(String, Vec<u8>)> = Vec::new();
     for (role, channel) in &sink.planes {
         let wire = seeds
@@ -631,7 +612,7 @@ fn adapter_of(
                 ))
             })?;
         let planes = crate::adapter::planes_of(*role, sink.rank, site, wire, &seats);
-        built.extend(planes.map_err(fault)?);
+        built.extend(planes.map_err(|why| fault(why.into()))?);
     }
     poem_exec::adapter::complete(seats.iter().map(|seat| seat.name.as_str()), |bank| {
         built.iter().any(|(filled, _)| filled == bank)

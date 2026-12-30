@@ -9,10 +9,8 @@ pub mod kernels_cuda;
 #[path = "kernels_rocm/lib.rs"]
 pub mod kernels_cuda;
 
-pub mod adapter;
 pub mod api;
 pub mod arena;
-pub mod blas;
 pub mod blob;
 pub mod boot;
 pub mod check;
@@ -40,7 +38,6 @@ pub mod rates;
 pub mod record;
 pub mod replay;
 pub mod run;
-pub mod runtime;
 pub mod scores;
 pub mod serve;
 pub mod settle;
@@ -182,6 +179,7 @@ pub use api::{ContractFor, Cuda, DeviceBoot, World};
 pub use boot::{open, ordinal_of};
 pub use error::{Fault, Result};
 pub use mask::{LaneMask, Staged as StagedMask};
+pub use poem_exec::adapter;
 pub use program::{Fired, Plane as ProgramPlane, Session as ProgramSession};
 pub use record::{
     AxisKey, Bodies as GraphCache, BodyCensus, BodyKey, BodyStats, BodyTally, LastCapture,
