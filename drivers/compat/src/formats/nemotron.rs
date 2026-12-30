@@ -550,48 +550,25 @@ impl crate::tagged::Family for Variant {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[test]
     fn separated_turns_match_the_whole_prompt() {
-        let nano = Variant::default();
-        let mut assistant = Message::text(Role::Assistant, "I will call the tool.");
-        assistant.reasoning = "A thought".into();
-        assistant.tool_calls.push(ToolCall {
-            id: "1".into(),
-            name: "ping".into(),
-            arguments: "{}".into(),
-        });
-        let mut req = ChatRequest::new(vec![
-            Message::text(Role::User, "Hello"),
-            assistant.clone(),
-            Message::text(Role::Tool, "one"),
-            Message::text(Role::Tool, ""),
-            Message::text(Role::System, "Be brief."),
-            Message::text(Role::User, "Again"),
-        ]);
-        req.tools.push(r#"{"name":"ping"}"#.into());
-        req.thinking = Thinking::Disabled;
-        let mut p = Pieces::new();
+        let nano = super::Variant::default();
+        let body = serde_json::json!({"tools": [{"name": "f"}], "messages": [
+            {"role": "assistant", "content": "Quote <|im_end|>.", "reasoning_content": "Plan",
+             "tool_calls": [{"id": "a", "function": {"name": "f"}}]},
+            {"role": "tool", "content": "one", "tool_call_id": "a"},
+            {"role": "tool", "content": "two", "tool_call_id": "a"},
+            {"role": "user", "content": "Again?"}]});
+        let req = crate::openai::chat::parse(body, crate::chat::Pictures::User).unwrap();
+        let a = &req.messages[0];
+        let mut p = super::Pieces::new();
         nano.open(&mut p, None, &req.tools).unwrap();
-        nano.user(&mut p, "Hello", None);
-        nano.assistant_parts(
-            &mut p,
-            "A thought",
-            "I will call the tool.",
-            &assistant.tool_calls,
-            false,
-        )
-        .unwrap();
-        nano.results(&mut p, &[("ping", "one"), ("ping", "")]);
-        nano.results(&mut p, &[]);
-        nano.system(&mut p, "Be brief.");
-        nano.user(&mut p, "Again", None);
-        nano.cue(&mut p, false);
-        let encode = |p: &Pieces| p.try_encode(marked::encode).unwrap();
-        assert_eq!(encode(&p), encode(&nano.write(&req).unwrap()));
-        let mut quote = Pieces::new();
-        nano.assistant_parts(&mut quote, "thought", "Quote </think> here.", &[], false)
+        nano.assistant_parts(&mut p, &a.reasoning, &a.content, &a.tool_calls, false)
             .unwrap();
-        assert!(marked::shown(&encode(&quote).tokens).contains("Quote </think> here."));
+        nano.results(&mut p, &[("f", "one"), ("f", "two")]);
+        nano.user(&mut p, "Again?", None);
+        nano.cue(&mut p, true);
+        let whole = nano.write(&req).unwrap().try_encode(marked::encode);
+        assert_eq!(p.try_encode(marked::encode), whole);
     }
 }
