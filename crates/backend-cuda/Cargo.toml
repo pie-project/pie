@@ -59,8 +59,6 @@ cuda = ["device", "dep:cudarc", "comm/cuda", "cudarc/cuda-13000", "cudarc/cupti"
 # the HIP runtime in place of NVRTC and the CUDA runtime.
 rocm = ["device", "dep:libloading", "dep:miniz_oxide", "dep:zstd", "comm/rocm"]
 
-test-support = []
-
 # A device runtime, either one; enable `cuda` or `rocm`.
 device = []
 
