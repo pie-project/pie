@@ -34,6 +34,8 @@ fn a_conversation_is_written_as_the_first_release_writes_it() {
     .map(String::from)
     .to_vec();
     assert_eq!(write(&req, 0, &[]).unwrap().text(), WANT);
+    let later = super::super::write(&req, 0, &[]).unwrap().text();
+    assert!(later.contains("Be brief about < |eot|>."));
 
     req.messages[2].tool_calls.push(ToolCall {
         id: "c2".into(),
