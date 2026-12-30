@@ -15,7 +15,6 @@ pub mod ops;
 pub mod packing;
 pub mod reach;
 pub mod reads;
-pub mod regime;
 pub mod request;
 pub mod residency;
 pub mod trace;
@@ -64,9 +63,6 @@ pub use ops::{
 pub use packing::{packing_rowed, pairs_readouts, readout_rowed};
 pub use poem_ir_macros::Op;
 pub use reads::{Bound, Reading, Whole};
-pub use regime::{
-    PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,
-};
 pub use request::Request;
 pub use trace::{
     BankDecl, BankKind, BlockDrafter, CacheRow, ClassReach, ExpertSlots, GuestInput, InputDecl,
