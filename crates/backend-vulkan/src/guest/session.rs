@@ -14,7 +14,7 @@ use backend_gpu::store::layout::INSTANCE;
 
 use crate::serve::GuestRing;
 use backend_gpu::backend::Buffer as _;
-use backend_gpu::guest::held::{self, TableLayout, consecutive};
+use backend_gpu::guest::held::{self, TableLayout};
 use backend_gpu::guest::ring::{Berth, PassLayout};
 use backend_gpu::guest::session::{
     Bases, HEAP_BINDING, STATUS_BINDING, STATUS_SPAN, STEP_BINDING, StageTables, TABLES_BINDING,
@@ -416,9 +416,8 @@ pub struct Rebound {
     stages: Vec<([Held; 4], Held)>,
     instance: Pair,
     pair: Pair,
-    /// Each stage's set as it binds the session there; none for a parked
-    /// session, whose sets its unpark points.
-    sets: Option<Vec<SetBuffers>>,
+    /// Each stage's set as it binds the session there.
+    sets: Vec<SetBuffers>,
     /// The runs its own state takes there, by its claims' name.
     pub own: (Holder, Vec<Run>),
     /// Its pair group's there, where it is bound on one.
@@ -444,8 +443,6 @@ pub struct Session {
     layout: vk::PipelineLayout,
     /// What the stages' pipelines and layouts belong to.
     library: Arc<Library>,
-    /// The `Instance` slots the stages' tables lie in: one run.
-    slots: Vec<u32>,
     /// An `Instance` slot's bytes.
     slot_bytes: u64,
     /// The name its slots and heap are claimed by ([`Claims`]).
@@ -657,7 +654,6 @@ impl Session {
             set_layout: library.set_layout,
             layout: library.layout,
             library: Arc::clone(library),
-            slots: tables.slots.to_vec(),
             slot_bytes,
             claim: library.claims.instance(),
             pair_group: None,
@@ -861,13 +857,11 @@ impl Session {
     /// guest's state lie under `pools`' chunk table, an evacuation's not yet
     /// committed, each set's spans checked as [`Self::write_sets`] checks
     /// them, with the runs the session and its pair would hold there;
-    /// nothing changed. A park that kept its tables in place (`parked`)
-    /// holds them alone: its state and its share of its pair went back at
-    /// its park, and its sets are pointed at its unpark. The caller has
+    /// nothing changed. The caller has
     /// settled the session's passes ([`Self::settle`]), claims every
     /// holder's runs in one step ([`Library::claim_moved`]), then installs
     /// each ([`Self::install`]).
-    pub fn resolve(&mut self, pools: &Pools<crate::device::Api>, parked: bool) -> Result<Rebound> {
+    pub fn resolve(&mut self, pools: &Pools<crate::device::Api>) -> Result<Rebound> {
         let mut rebound = Rebound {
             status: self.status.clone(),
             stages: self
@@ -877,7 +871,7 @@ impl Session {
                 .collect(),
             instance: self.instance.clone(),
             pair: self.pair.clone(),
-            sets: None,
+            sets: Vec::new(),
             own: (Holder::Instance(self.claim), Vec::new()),
             pair_runs: None,
         };
@@ -887,28 +881,20 @@ impl Session {
             }
         }
         rebound.status.rebind(pools)?;
-        if !parked {
-            rebound.instance.rebind(pools)?;
-            rebound.pair.rebind(pools)?;
-        }
+        rebound.instance.rebind(pools)?;
+        rebound.pair.rebind(pools)?;
         // Checked as the session would lie there, then put back.
         self.swap(&mut rebound);
-        let sets = (!parked).then(|| self.sets()).transpose();
-        let own = if parked {
-            self.table_runs()
-        } else {
-            self.own_runs()
-        };
+        let sets = self.sets();
+        let own = self.own_runs();
         let pair = self.pair_runs();
         self.swap(&mut rebound);
         rebound.sets = sets?;
         rebound.own.1 = own?;
         // The pair's state moved for every instance on it: the group's.
-        if !parked {
-            rebound.pair_runs = self
-                .pair_group
-                .map(|(group, _)| (Holder::Pair(group), pair));
-        }
+        rebound.pair_runs = self
+            .pair_group
+            .map(|(group, _)| (Holder::Pair(group), pair));
         Ok(rebound)
     }
 
@@ -918,9 +904,7 @@ impl Session {
     /// resolve, and none was queued since.
     pub fn install(&mut self, mut rebound: Rebound) {
         self.swap(&mut rebound);
-        if let Some(sets) = &rebound.sets {
-            self.point_sets(sets);
-        }
+        self.point_sets(&rebound.sets);
     }
 
     /// The session's places and `rebound`'s, each the other's.
@@ -965,10 +949,6 @@ impl Session {
         })
     }
 
-    /// Moves the tables to `slots` (`Instance` slot refs, as many as they
-    /// lie in, in order), whose bytes the runtime copied there, and the
-    /// instance's state and its pair's to `scratch` and `pair`, fresh room
-    /// whose contents are dead.
     /// Zeroes the instance's state and, where `pair` (a new taking of the
     /// pair's slots), the pair's: room another owner left as it stood.
     pub fn clear(&self, pair: bool) -> Result<()> {
@@ -979,64 +959,10 @@ impl Session {
         Ok(())
     }
 
-    /// [`Self::clear`] at an unpark: the instance's place past its resident
-    /// state, which the runtime copied in with it, and the pair's where
-    /// `pair`.
-    pub fn clear_moved(&self, pair: bool) -> Result<()> {
-        self.instance.clear_dead()?;
-        if pair {
-            self.pair.clear()?;
-        }
-        Ok(())
-    }
-
     /// Where its pair's state lies.
     #[must_use]
     pub fn pair_place(&self) -> &engine::program::ScratchPlace {
         self.pair.place()
-    }
-
-    pub fn retarget(
-        &mut self,
-        pools: &Pools<crate::device::Api>,
-        slots: &[u32],
-        scratch: &engine::program::ScratchPlace,
-        pair: &engine::program::ScratchPlace,
-        pair_group: Option<(u64, u64)>,
-    ) -> Result<()> {
-        if slots.len() != self.slots.len() || !consecutive(slots) {
-            return Err(Fault::Program {
-                at: "guest::session",
-                why: format!(
-                    "tables in a run of {} instance slot(s) rebound to {slots:?}",
-                    self.slots.len()
-                ),
-            });
-        }
-        self.settle()?;
-        let held = self
-            .stages
-            .iter_mut()
-            .flat_map(|stage| {
-                stage
-                    .tables
-                    .iter_mut()
-                    .chain(std::iter::once(&mut stage.args))
-            })
-            .chain(std::iter::once(&mut self.status));
-        for table in held {
-            let at = self
-                .slots
-                .iter()
-                .position(|&slot| slot == table.slot())
-                .expect("a table lies in one of the session's slots");
-            table.retarget(pools, slots[at])?;
-        }
-        self.slots = slots.to_vec();
-        self.instance.retarget(pools, scratch)?;
-        self.pair.retarget(pools, pair)?;
-        self.pair_group = pair_group;
-        self.write_sets()
     }
 
     #[must_use]
@@ -1416,18 +1342,6 @@ impl Session {
                 &[],
             );
         }
-        Ok(())
-    }
-
-    /// Its process parked (`engine::Rebind::Parked`): the passes on the
-    /// queue land, and it claims only its tables, where they stayed in
-    /// place (`kept`); its state and its share of its pair are another
-    /// owner's to take until [`Self::retarget`] claims where it lies again.
-    pub fn park(&mut self, kept: bool) -> Result<()> {
-        self.settle()?;
-        let runs = if kept { self.table_runs()? } else { Vec::new() };
-        self.library.claims.park(self.claim, &runs);
-        self.pair_group = None;
         Ok(())
     }
 

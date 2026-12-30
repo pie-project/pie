@@ -415,6 +415,15 @@ impl Bound {
     /// (`ids` and `stack` the host reads, `t` it writes) from id `first`,
     /// and publishes `t`.
     pub(super) fn bind(&mut self, first: u64) -> (InstanceId, Vec<ChannelId>, InstanceBinding) {
+        self.bind_at(first, None)
+    }
+
+    /// [`Self::bind`], its state at `scratch` where one is given.
+    pub(super) fn bind_at(
+        &mut self,
+        first: u64,
+        scratch: Option<::engine::ScratchPlace>,
+    ) -> (InstanceId, Vec<ChannelId>, InstanceBinding) {
         let engine = &mut self.loaded.engine;
         let channels: Vec<ChannelId> = [
             (vec![1, 1], EtaDtype::I32, HostRole::Reader),
@@ -437,7 +446,10 @@ impl Bound {
             extents: EXTENTS,
             ..InstanceBinding::default()
         };
-        let binding = self.slots.binding(engine, binding, &channels);
+        let mut binding = self.slots.binding(engine, binding, &channels);
+        if let Some(scratch) = scratch {
+            binding.scratch = scratch;
+        }
         let instance = engine::Programs::bind(engine, &binding)
             .expect("the instance binds")
             .id;
