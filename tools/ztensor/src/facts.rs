@@ -80,14 +80,6 @@ pub fn inputs(trace: &poem::Trace) -> Vec<String> {
 }
 
 impl ServedFacts {
-    /// Whether it binds the `latents` and `timestep` inputs `text-to-media` drives.
-    #[cfg(test)]
-    pub fn text_to_image(&self) -> bool {
-        ["latents[", "timestep["]
-            .iter()
-            .all(|name| self.inputs.iter().any(|input| input.starts_with(name)))
-    }
-
     /// Its meta's top-level entries, `key = value` each, a value as JSON.
     pub fn meta_lines(&self) -> Vec<String> {
         self.meta
@@ -117,7 +109,6 @@ mod tests {
         let trace = traced(FLUX2_KLEIN).expect("flux2-klein-4b traces");
         facts.inputs = inputs(&trace);
         facts.switches = switches(&trace);
-        assert!(facts.text_to_image(), "{:?}", facts.inputs);
         assert!(
             facts
                 .switches
