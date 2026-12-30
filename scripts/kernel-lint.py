@@ -479,8 +479,6 @@ def slang_checks():
         units = slang_tree(tree_rel)
         for unit, names in units.items():
             all_units.setdefault(unit, []).extend(n for n in names if n not in all_units.get(unit, []))
-            if unit == "pie_layout":
-                continue
             group = unit.split("/")[0]
             if "/" not in unit or group not in GROUPS:
                 findings.append(f"{tree_rel}/{unit}.slang: `{group}` is not one of the convention's groups")

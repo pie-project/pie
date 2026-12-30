@@ -464,7 +464,7 @@ fn collect(kernels: &Path) -> BTreeMap<String, Variant> {
             .expect("walk yields paths under kernels/")
             .to_path_buf();
         let unit = rel.with_extension("").to_string_lossy().replace('\\', "/");
-        let header = unit.starts_with("prim/") || unit == "pie_layout";
+        let header = unit.starts_with("prim/");
         let pool = text.contains("PIE_POOL_SEGMENTS(")
             || text.contains("> pie_seg0;")
             || pool_headers

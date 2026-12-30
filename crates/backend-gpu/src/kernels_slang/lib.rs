@@ -18,7 +18,6 @@ pub mod runtime;
 pub mod sampling;
 pub mod sources;
 pub mod ssm;
-pub mod synth;
 pub mod tensor;
 
 pub use encode::{

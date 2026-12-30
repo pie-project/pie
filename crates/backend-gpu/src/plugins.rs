@@ -2239,7 +2239,7 @@ mod tests {
         use std::path::Path;
         use std::process::Command;
 
-        let slangc = crate::kernels_slang::synth::slangc_path();
+        let slangc = std::env::var_os("PIE_SLANGC").map(std::path::PathBuf::from);
         let kernels_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels");
 
         fn pass_gpu_abi(pass: &LaunchPass) -> (usize, usize) {
