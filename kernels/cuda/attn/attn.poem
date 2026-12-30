@@ -1,7 +1,7 @@
 # CUDA Attention Kernel Manifest (`kernels/cuda/attn/attn.poem`).
 # Full Tensor Core FA2 (with 1-CTA GPU `step_prepare`), `decode_gqa_sm80`
 # (with cluster + PDL), `prefill_sm100` (SM100a tcgen05 + TMA), and `merge.cu`
-# split-KV folding for `attn.paged` and `fused.lse_sink`, plus MLA (`mla_k3.cu`).
+# split-KV folding for `attn.paged` and `fused.lse_sink`, plus the MLA latents (`mla_k3.cu`).
 
 load("//lib/attn.poem", "index_layernorm_rope", "index_rope", "merge_lse", "sink")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_per_head")
@@ -1398,7 +1398,7 @@ kernel(
 )
 
 # ---------------------------------------------------------------------------
-# Phase K3: MLA Latents & MLA Decode (`mla_k3.cu`)
+# MLA latents (`mla_k3.cu`)
 # ---------------------------------------------------------------------------
 
 def _mla_latents_bf16(call, dev):
@@ -1436,40 +1436,6 @@ kernel(
     stage = "pre",
     variants = [
         variant(when = {"kv_a.dtype": dtype.bf16}, configure = _mla_latents_bf16),
-    ],
-)
-
-def _mla_decode_bf16(call, dev):
-    qh = call.attr("q_heads", 16)
-    rank = call.attr("kv_lora_rank", 512)
-    pe_dim = call.attr("pe_dim", 64)
-    sm_scale = call.attr("sm_scale", 0.125)
-    if rank <= 0 or rank > 1024:
-        return None
-    return launch(
-        source = "mla_k3.cu",
-        entry = "pie_mla_decode_bf16",
-        grid = [call.bucket_rows, qh, 1],
-        block = [128, 1, 1],
-        args = [
-            IN("q_nope"),
-            IN("q_pe"),
-            KV_K("kv"),
-            SEQ_KV_META,
-            OUT("out"),
-            qh,
-            rank,
-            pe_dim,
-            sm_scale,
-        ],
-    )
-
-kernel(
-    "attn.mla",
-    target = "cuda",
-    stage = "pre",
-    variants = [
-        variant(when = {"q_nope.dtype": dtype.bf16}, configure = _mla_decode_bf16),
     ],
 )
 
