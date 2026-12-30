@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Build the drivers (`drivers/`) as components, for a pie installation's
 # `<prefix>/share/pie/drivers/<name>.wasm`, where pie loads a driver named by
-# name (`crates/daemon/src/paths.rs`), with `drivers/README.md` beside them and
-# the files a driver ships (`drivers/<name>/share/`) as `<name>.share/`, where
-# it asks the runtime for them (`system.shared`).
+# name (`crates/daemon/src/paths.rs`), with the files a driver ships
+# (`drivers/<name>/share/`) as `<name>.share/`, where it asks the runtime for
+# them (`system.shared`).
 #
 #   scripts/build-drivers.sh [OUT_DIR]
 #     OUT_DIR   where the `<name>.wasm` go (default:
@@ -49,7 +49,4 @@ for name in $(wasm_components "$root/drivers"); do
   done
   count=$((count + 1))
 done
-# The table of the driver each model takes, which a server with none
-# configured reads to say which.
-cp "$root/drivers/README.md" "$out/README.md"
 echo "== $count components in $out"
