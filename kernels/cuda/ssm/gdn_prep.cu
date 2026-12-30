@@ -12,14 +12,6 @@ __global__ void widen(
 }
 
 template <class T>
-__global__ void narrow(
-    const float* __restrict__ x, T* __restrict__ y, usize n)
-{
-    const usize i = blockIdx.x * (usize)blockDim.x + threadIdx.x;
-    if (i < n) y[i] = Elem<T>::from_f32(x[i]);
-}
-
-template <class T>
 __device__ __forceinline__ void repeat_heads_f32_rows(
     Live live, const T* __restrict__ in, T* __restrict__ out, int K_h, int V_h, int D, int repeat) {
     const int n   = blockIdx.x;

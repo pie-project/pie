@@ -8,10 +8,6 @@ use crate::kernels_cuda::jit::{
 use crate::kernels_cuda::tensor::Tensor;
 const NORM: &str = "elemwise/norm.cu";
 
-const ABSOLUTE_BANK: &str = "rmsnorm";
-
-const OFFSET_BANK: &str = "rmsnorm_plus_one";
-
 fn rows_per_head(op: &'static str, rows: u32, width: u32, head_dim: u32) -> Result<Launch, Error> {
     nonzero(op, "rows", rows)?;
     if head_dim == 0 {
@@ -35,59 +31,33 @@ fn rows_per_head(op: &'static str, rows: u32, width: u32, head_dim: u32) -> Resu
     Ok(Launch::per_row(blocks, BLOCK))
 }
 
-const fn per_head_split(width: u32, head_dim: u32) -> u32 {
-    #[allow(clippy::manual_checked_ops)]
-    if head_dim == 0 { 1 } else { width / head_dim }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rms_row(
+/// `rmsnorm(x) * weight` over whole rows (the rates' measured elementwise pass).
+pub fn rmsnorm(
     ctx: &Ctx,
-    op: &'static str,
-    template: &'static str,
     x: Tensor,
     weight: Tensor,
-    y: &mut Tensor,
-    per_head_dim: u32,
     eps: f32,
+    y: &mut Tensor,
 ) -> Result<(), Error> {
-    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    let hidden = stated(
-        op,
-        nonzero(
-            op,
-            "the normed width",
-            if per_head_dim == 0 {
-                y.width
-            } else {
-                per_head_dim
-            },
-        )?,
-    )?;
-    let launch = rows_per_head(op, y.rows, y.width, per_head_dim)?;
-    let heads = stated(op, per_head_split(y.width, per_head_dim))?;
-    let width = if per_head_dim == 0 {
-        y.width
-    } else {
-        per_head_dim
-    };
+    const OP: &str = "elemwise.rmsnorm";
+    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let hidden = stated(OP, nonzero(OP, "the normed width", y.width)?)?;
+    let launch = Launch::per_row(nonzero(OP, "rows", y.rows)?, BLOCK);
     // A whole row's norm (no heads) in 16-byte runs a thread, read once.
     let runs = y.width.div_ceil(8 * BLOCK);
     if ctx.tuning().rows_vec()
-        && per_head_dim == 0
         && y.width > 256
         && y.width.is_multiple_of(8)
         && runs <= 4
         && x.width.is_multiple_of(8)
         && [x.ptr, weight.ptr, y.ptr].iter().all(|&at| aligned16(at))
     {
-        let plus_one = template == OFFSET_BANK;
         let runs = runs.next_power_of_two();
         return ctx.fire(
-            op,
+            OP,
             Fire::at(kernel(
                 NORM,
-                &format!("::pie::elemwise::rmsnorm_runs<{t}, {runs}, {plus_one}>"),
+                &format!("::pie::elemwise::rmsnorm_runs<{t}, {runs}, false>"),
             ))
             .apply(Launch::grid([y.rows, 1, 1], [BLOCK, 1, 1]).programmatic(ctx.tuning().pdl())),
             &[
@@ -103,54 +73,39 @@ fn rms_row(
         );
     }
     if ctx.tuning().rows_vec()
-        && (width == 128 || width == 256)
+        && matches!(y.width, 128 | 256)
         && [x.ptr, weight.ptr, y.ptr].iter().all(|&at| aligned16(at))
     {
-        let units = y
-            .rows
-            .checked_mul(per_head_split(y.width, per_head_dim))
-            .ok_or_else(|| {
-                refuse(
-                    op,
-                    format!(
-                        "{} rows of {} heads overflow a grid",
-                        y.rows,
-                        y.width / width
-                    ),
-                )
-            })?;
-        let plus_one = template == OFFSET_BANK;
         return ctx.fire(
-            op,
+            OP,
             Fire::at(kernel(
                 NORM,
                 &format!(
-                    "::pie::elemwise::rmsnorm_in_warp<{t}, {}, {plus_one}>",
-                    width / 32
+                    "::pie::elemwise::rmsnorm_in_warp<{t}, {}, false>",
+                    y.width / 32
                 ),
             ))
-            .apply(Launch::grid([units.div_ceil(8), 1, 1], [BLOCK, 1, 1])),
+            .apply(Launch::grid([y.rows.div_ceil(8), 1, 1], [BLOCK, 1, 1])),
             &[
                 x.arg(),
                 weight.arg(),
                 y.arg(),
-                stated(op, units)?.arg(),
+                stated(OP, y.rows)?.arg(),
                 eps.arg(),
-                heads.arg(),
+                1i32.arg(),
                 ctx.stage(),
             ],
         );
     }
     // A whole row of 2048 to 8192 held in registers, read once.
-    if per_head_dim == 0 && matches!(width, 2048 | 4096 | 8192) {
-        let plus_one = template == OFFSET_BANK;
+    if matches!(y.width, 2048 | 4096 | 8192) {
         return ctx.fire(
-            op,
+            OP,
             Fire::at(kernel(
                 NORM,
                 &format!(
-                    "::pie::elemwise::rmsnorm_held<{t}, {}, {plus_one}>",
-                    width / 256
+                    "::pie::elemwise::rmsnorm_held<{t}, {}, false>",
+                    y.width / 256
                 ),
             ))
             .apply(launch),
@@ -158,12 +113,8 @@ fn rms_row(
         );
     }
     ctx.fire(
-        op,
-        Fire::at(kernel(
-            NORM,
-            &format!("::pie::elemwise::{template}<{t}, 256>"),
-        ))
-        .apply(launch),
+        OP,
+        Fire::at(kernel(NORM, &format!("::pie::elemwise::rmsnorm<{t}, 256>"))).apply(launch),
         &[
             x.arg(),
             weight.arg(),
@@ -172,20 +123,10 @@ fn rms_row(
             hidden.arg(),
             hidden.arg(),
             eps.arg(),
-            heads.arg(),
+            1i32.arg(),
             ctx.stage(),
         ],
     )
-}
-
-pub fn rmsnorm(
-    ctx: &Ctx,
-    x: Tensor,
-    weight: Tensor,
-    eps: f32,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    rms_row(ctx, "elemwise.rmsnorm", ABSOLUTE_BANK, x, weight, y, 0, eps)
 }
 
 /// Each `group`-wide run of `x`'s rows RMS-normed into `y` and scaled by

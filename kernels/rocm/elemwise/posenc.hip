@@ -9,40 +9,6 @@
 
 namespace pie::elemwise {
 
-// One block a row: o[row, i] = sin(scale · t[row] · f_i) and o[row, i + dim/2]
-// = cos(...) (swapped under `flip_sin_cos`), f_i = max_period^(-i / (dim/2)),
-// f32; an odd width's last element is zero.
-__device__ __forceinline__ void sinusoid_rows(Live live, const float* __restrict__ t,
-                                              float* __restrict__ o, int dim, float max_period,
-                                              int flip_sin_cos, float scale)
-{
-    const int n = blockIdx.x;
-    if (live.past<long long>(n)) return;
-    const long long row = n;
-
-    const int half = dim / 2;
-    const float tv = t[row];
-    const float log_period = logf(max_period);
-    float* orow = o + row * dim;
-
-    for (int i = threadIdx.x; i < half; i += blockDim.x) {
-        const float freq = expf(-log_period * static_cast<float>(i) / static_cast<float>(half));
-        float sin_v, cos_v;
-        sincosf(scale * (tv * freq), &sin_v, &cos_v);
-        orow[i] = flip_sin_cos ? cos_v : sin_v;
-        orow[i + half] = flip_sin_cos ? sin_v : cos_v;
-    }
-
-    if ((dim & 1) != 0 && threadIdx.x == 0) orow[dim - 1] = 0.f;
-}
-
-__global__ void sinusoid(const float* __restrict__ t, float* __restrict__ o, int dim,
-                         float max_period, int flip_sin_cos, float scale, FireWindow win)
-{
-    windowed<&sinusoid_rows>(win, by_rows(t, 1), by_rows(o, dim), dim, max_period, flip_sin_cos,
-                             scale);
-}
-
 // T5's bucket of a relative position `d`: exact below half the (directional)
 // buckets, logarithmic to `max_distance` past them, the last bucket beyond.
 __device__ __forceinline__ int relative_position_bucket(int d, bool bidirectional, int num_buckets,
@@ -167,7 +133,6 @@ __device__ __forceinline__ void grid_rule_impl(const int* __restrict__ grid, int
 __global__ void grid_rule(const int* __restrict__ grid, int* __restrict__ out, RuleGeom g) {
     grid_rule_impl(grid, out, g);
 }
-
 
 __global__ __launch_bounds__(256) void cells(
     const int* __restrict__ tgrid,

@@ -7,10 +7,6 @@ use crate::kernels_cuda::tensor::Tensor;
 use crate::kernels_cuda::voxels::{flat_elements, lanes_of};
 use dtype::Dtype;
 
-const ABSOLUTE_BANK: &str = "rmsnorm";
-
-const OFFSET_BANK: &str = "rmsnorm_plus_one";
-
 fn rows_per_head(op: &'static str, rows: u32, width: u32, head_dim: u32) -> Result<Launch, Error> {
     nonzero(op, "rows", rows)?;
     if head_dim == 0 {
@@ -34,91 +30,23 @@ fn rows_per_head(op: &'static str, rows: u32, width: u32, head_dim: u32) -> Resu
     Ok(Launch::per_row(blocks, BLOCK))
 }
 
-const fn per_head_split(width: u32, head_dim: u32) -> u32 {
-    #[allow(clippy::manual_checked_ops)]
-    if head_dim == 0 { 1 } else { width / head_dim }
-}
-
-/// A per-head norm on its own lanes: a head of 8 to 512 elements (a power
-/// of two) in planes that allow 16-byte reads, eight elements a lane. The
-/// lanes a head, the launch and the head rows in all.
-fn head_lanes(
-    op: &'static str,
-    y: &Tensor,
-    head_dim: u32,
-    planes: &[u64],
-) -> Result<Option<(u32, Launch, i64)>, Error> {
-    let lph = head_dim / VEC_WIDTH;
-    if head_dim == 0
-        || !head_dim.is_multiple_of(VEC_WIDTH)
-        || !lph.is_power_of_two()
-        || lph > WARP
-        || !planes.iter().all(|p| p.is_multiple_of(16))
-    {
-        return Ok(None);
-    }
-    let total = u64::from(y.rows) * u64::from(y.width / head_dim);
-    let blocks = u32::try_from(total.div_ceil(u64::from(BLOCK / lph)))
-        .map_err(|_| refuse(op, format!("the grid will not launch: {total} head rows")))?;
-    Ok(Some((
-        lph,
-        Launch::per_row(blocks, BLOCK),
-        i64::try_from(total).unwrap_or(i64::MAX),
-    )))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rms_row(
+/// `rmsnorm(x) * weight` over whole rows (the rates' measured elementwise pass).
+pub fn rmsnorm(
     ctx: &Ctx,
-    op: &'static str,
-    template: &'static str,
     x: Tensor,
     weight: Tensor,
-    y: &mut Tensor,
-    per_head_dim: u32,
     eps: f32,
+    y: &mut Tensor,
 ) -> Result<(), Error> {
-    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    let hidden = stated(
-        op,
-        nonzero(
-            op,
-            "the normed width",
-            if per_head_dim == 0 {
-                y.width
-            } else {
-                per_head_dim
-            },
-        )?,
-    )?;
-    let launch = rows_per_head(op, y.rows, y.width, per_head_dim)?;
-    let heads = stated(op, per_head_split(y.width, per_head_dim))?;
-    if let Some((lph, lanes, total)) = head_lanes(op, y, per_head_dim, &[x.ptr, weight.ptr, y.ptr])?
-    {
-        let plus = template == OFFSET_BANK;
-        return ctx.fire(
-            op,
-            Fire::at(kernel(
-                NORM_UNIT,
-                &format!("::pie::elemwise::rmsnorm_lanes<{t}, {lph}, {plus}>"),
-            ))
-            .apply(lanes),
-            &[
-                x.arg(),
-                weight.arg(),
-                y.arg(),
-                total.arg(),
-                eps.arg(),
-                heads.arg(),
-                ctx.stage(),
-            ],
-        );
-    }
+    const OP: &str = "elemwise.rmsnorm";
+    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let hidden = stated(OP, nonzero(OP, "the normed width", y.width)?)?;
+    let launch = Launch::per_row(nonzero(OP, "rows", y.rows)?, BLOCK);
     ctx.fire(
-        op,
+        OP,
         Fire::at(kernel(
             NORM_UNIT,
-            &format!("::pie::elemwise::{template}<{t}, 256>"),
+            &format!("::pie::elemwise::rmsnorm<{t}, 256>"),
         ))
         .apply(launch),
         &[
@@ -129,20 +57,10 @@ fn rms_row(
             hidden.arg(),
             hidden.arg(),
             eps.arg(),
-            heads.arg(),
+            1i32.arg(),
             ctx.stage(),
         ],
     )
-}
-
-pub fn rmsnorm(
-    ctx: &Ctx,
-    x: Tensor,
-    weight: Tensor,
-    eps: f32,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    rms_row(ctx, "elemwise.rmsnorm", ABSOLUTE_BANK, x, weight, y, 0, eps)
 }
 
 /// Each `group`-wide run of `x`'s rows RMS-normed into `y` and scaled by

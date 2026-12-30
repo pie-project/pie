@@ -19,8 +19,6 @@ const BLOCK: u32 = 256;
 /// Lanes per wavefront on CDNA: a block is a whole number of them.
 const WARP: u32 = 64;
 
-const VEC_WIDTH: u32 = 8;
-
 /// A plane's element count as the flat kernels take it: any count a plane
 /// holds, refused at zero.
 pub(crate) fn element_count(

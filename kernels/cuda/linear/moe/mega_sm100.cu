@@ -751,14 +751,6 @@ __device__ __forceinline__ void mega_moe_body(
 }
 
 template <int kKind, int kBN, int kGlu, int kFirst, int kStages>
-__global__ void __launch_bounds__(mega::kThreads, 1) mega_moe(
-    const __grid_constant__ tc5::TmaMap map_up, const __grid_constant__ tc5::TmaMap map_down,
-    const __grid_constant__ tc5::TmaMap map_x, const __grid_constant__ tc5::TmaMap map_h,
-    const __grid_constant__ mega::Params p) {
-    mega_moe_body<kKind, kBN, kGlu, kFirst, kStages>(map_up, map_down, map_x, map_h, p);
-}
-
-template <int kKind, int kBN, int kGlu, int kFirst, int kStages>
 __global__ void __launch_bounds__(mega::kThreads, 1) pie_mega_moe(
     const __grid_constant__ tc5::TmaMap map_up, const __grid_constant__ tc5::TmaMap map_down,
     const __grid_constant__ tc5::TmaMap map_x, const __grid_constant__ tc5::TmaMap map_h,
