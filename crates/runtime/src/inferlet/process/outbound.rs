@@ -47,6 +47,11 @@ where
     L: FnOnce(String, u16) -> F,
     F: Future<Output = std::io::Result<Vec<SocketAddr>>>,
 {
+    // With no network at all the name is not looked up either: a lookup is
+    // itself a message out.
+    if !network.allow {
+        return Err(Error::DestinationIpProhibited);
+    }
     let uri = req.uri();
     let authority = uri.authority().ok_or(Error::HttpRequestUriInvalid)?.clone();
     let tls = uri.scheme() == Some(&Scheme::HTTPS);
@@ -272,6 +277,21 @@ mod tests {
             ])
         };
         let req = Request::get("http://mixed.invalid/")
+            .body(
+                http_body_util::Empty::<Bytes>::new()
+                    .map_err(|never: std::convert::Infallible| match never {}),
+            )
+            .unwrap();
+        use http_body_util::BodyExt;
+        let err = send(network, lookup, req, None).await.err().unwrap();
+        assert!(matches!(err, Error::DestinationIpProhibited), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn with_no_network_no_name_is_looked_up() {
+        let network = NetworkPolicy::parse(false, &[]).unwrap();
+        let lookup = |host: String, _: u16| async move { panic!("{host} is looked up") };
+        let req = Request::get("http://named.invalid/")
             .body(
                 http_body_util::Empty::<Bytes>::new()
                     .map_err(|never: std::convert::Infallible| match never {}),
