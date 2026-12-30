@@ -2515,7 +2515,6 @@ impl<'c> Run<'c> {
     /// Whether `id` lives inside an EP expert region whose rows span every
     /// rank's received tokens (`world * bucket`) rather than this rank's
     /// local token window (`win->live_rows`).
-    #[cfg(feature = "device")]
     pub(crate) fn expert_shaped(&self, id: ValueId) -> bool {
         self.expert.get(id.0 as usize).copied().unwrap_or(false)
     }

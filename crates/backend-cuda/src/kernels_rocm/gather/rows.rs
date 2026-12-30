@@ -535,7 +535,6 @@ fn move_rows(
     wide: Tensor,
     tight: Tensor,
     index: Tensor,
-    args: [Tensor; 3],
     live: Option<u32>,
 ) -> Result<(), Error> {
     if index.dtype != Dtype::I32 {
@@ -567,8 +566,17 @@ fn move_rows(
     let bytes = row_bytes(op, tight)?;
     let (unit, width) = unit(bytes, wide.ptr, tight.ptr);
     let per_row = u32::try_from(bytes / width).unwrap_or(u32::MAX);
-    let mut args = args.map(|plane| plane.arg()).to_vec();
-    args.push(stated(op, per_row)?.arg());
+    // (a gather's, over the live rows alone, or a scatter's)
+    let (from, to) = match live {
+        Some(_) => (wide, tight),
+        None => (tight, wide),
+    };
+    let mut args = vec![
+        from.arg(),
+        to.arg(),
+        index.arg(),
+        stated(op, per_row)?.arg(),
+    ];
     if let Some(fan) = live {
         args.extend([stated(op, fan)?.arg(), ctx.stage()]);
     }
@@ -590,16 +598,7 @@ pub fn gather_rows(
     tight: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.rows";
-    move_rows(
-        ctx,
-        OP,
-        "gather_rows",
-        wide,
-        *tight,
-        index,
-        [wide, *tight, index],
-        Some(fan),
-    )
+    move_rows(ctx, OP, "gather_rows", wide, *tight, index, Some(fan))
 }
 
 pub fn scatter_rows(
@@ -609,16 +608,7 @@ pub fn scatter_rows(
     wide: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.scatter_rows";
-    move_rows(
-        ctx,
-        OP,
-        "scatter_rows",
-        *wide,
-        tight,
-        index,
-        [tight, *wide, index],
-        None,
-    )
+    move_rows(ctx, OP, "scatter_rows", *wide, tight, index, None)
 }
 
 fn permute_rows(
