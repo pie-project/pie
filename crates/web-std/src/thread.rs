@@ -205,14 +205,14 @@ pub fn block_on_poll<T>(mut f: impl FnMut(&mut Context<'_>) -> Poll<T>) -> T {
 }
 
 /// Gives up one turn: the page's other tasks and callbacks run, then this
-/// thread goes on.
+/// thread goes on at the next tick.
 pub fn yield_now() {
     let mut yielded = false;
     block_on_poll(|cx| {
         if std::mem::replace(&mut yielded, true) {
             return Poll::Ready(());
         }
-        cx.waker().wake_by_ref();
+        crate::executor::wake_next_tick(cx.waker().clone());
         Poll::Pending
     });
 }

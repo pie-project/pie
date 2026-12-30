@@ -103,6 +103,9 @@ function scheduleTick(delayMs = 0) {
     if (tickScheduled) {
       tickScheduled = false;
       scheduleTick(0);
+    } else if (next === -2) {
+      // (a page brings nothing between microtasks)
+      scheduleTickAfterMessages();
     } else if (next >= 0) {
       scheduleTick(next);
     }

@@ -43,10 +43,16 @@ pub fn pie_init(log_filter: Option<String>) {
     tracing::info!("pie web host initialised");
 }
 
+/// Runs what is ready. The milliseconds until the next tick is due; -1, none
+/// is; -2, one is as soon as the page had its turn: a task gave up its own,
+/// waiting for what the page brings (a buffer mapped).
 #[unsafe(no_mangle)]
 pub extern "C" fn pie_tick() -> f64 {
     wasmtime_web::fire_due_timers();
     let next = web_std::tick(100_000);
+    if web_std::executor::gave_up_a_turn() {
+        return -2.0;
+    }
     // Read after the tick: a guest the tick ran may have set a timer (a WASI
     // clock wait), which the page must wake for; read before it, that timer
     // went unseen and the page slept with no tick to come.
