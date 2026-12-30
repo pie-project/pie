@@ -4474,11 +4474,7 @@ impl Frame {
         on_done: Option<backend_gpu::backend::OnDone>,
     ) -> Result<Pending> {
         self.stamp_end();
-        let at = crate::encode::profiling().then(std::time::Instant::now);
         self.submit()?;
-        if let Some(at) = at {
-            crate::encode::credit_submit(at.elapsed().as_nanos() as u64);
-        }
         Ok(Pending::watched(Pending::of_frame(&self.inner), on_done))
     }
 }
@@ -4787,7 +4783,6 @@ impl Kept {
         // had landed before the arm was taken again.
         core.stands()?;
         let fence = core.lend_fence()?;
-        let at = crate::encode::profiling().then(std::time::Instant::now);
         {
             let head = self.head.filter(|_| self.copy.swap(true, Ordering::AcqRel));
             let bufs: Vec<vk::CommandBuffer> = head.into_iter().chain([self.inner.cmd()]).collect();
@@ -4804,9 +4799,6 @@ impl Kept {
                 }
                 return Err(core.fault("vkQueueSubmit", e));
             }
-        }
-        if let Some(at) = at {
-            crate::encode::credit_submit(at.elapsed().as_nanos() as u64);
         }
         let submission = Arc::new(Submission {
             inner: Arc::clone(&self.inner),
@@ -5011,7 +5003,6 @@ impl Pending {
     pub fn wait(&self) -> Result<()> {
         let inner = &self.submission.inner;
         let core = &inner.core;
-        let at = crate::encode::profiling().then(std::time::Instant::now);
         match &self.landing {
             Some(landing) => landing.wait(),
             None => {
@@ -5021,9 +5012,6 @@ impl Pending {
             }
         }
         .map_err(|e| core.fault("vkWaitForFences", e))?;
-        if let Some(at) = at {
-            crate::encode::credit_fence(at.elapsed().as_nanos() as u64);
-        }
         inner.landed_pools();
         inner.harvest_timing();
         Ok(())

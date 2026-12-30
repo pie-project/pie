@@ -10,19 +10,9 @@ static KERNEL_PROFILE: backend_gpu::kernel_profile::KernelProfile =
     backend_gpu::kernel_profile::KernelProfile::new();
 
 static PROFILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static HOST_ENCODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static BETWEEN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FRAME_SPAN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[must_use]
-pub fn frame_span_ns() -> u64 {
-    FRAME_SPAN_NS.load(std::sync::atomic::Ordering::Relaxed)
-}
 
 #[cfg(feature = "vulkan")]
 pub(crate) fn credit_frame_span(ns: u64) {
-    FRAME_SPAN_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
     LONGEST_SPAN_NS.with(|longest| longest.set(longest.get().max(ns)));
 }
 
@@ -38,49 +28,6 @@ thread_local! {
 /// What one submission took on the device, apart from any queued ahead of it.
 pub fn take_longest_frame_span_ns() -> u64 {
     LONGEST_SPAN_NS.with(|longest| longest.replace(0))
-}
-
-static SUBMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FENCE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[must_use]
-pub fn submit_ns() -> u64 {
-    SUBMIT_NS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[must_use]
-pub fn fence_ns() -> u64 {
-    FENCE_NS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(feature = "vulkan")]
-pub(crate) fn credit_submit(ns: u64) {
-    SUBMIT_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(feature = "vulkan")]
-pub(crate) fn credit_fence(ns: u64) {
-    FENCE_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-}
-thread_local! {
-    static LAST_FIRE: std::cell::Cell<Option<std::time::Instant>> = const {
-        std::cell::Cell::new(None)
-    };
-}
-
-#[must_use]
-pub fn barriers() -> u64 {
-    BARRIERS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[must_use]
-pub fn between_fires_ns() -> u64 {
-    BETWEEN_NS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[must_use]
-pub fn host_encode_ns() -> u64 {
-    HOST_ENCODE_NS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn profile_kernels(on: bool) {
@@ -105,40 +52,11 @@ pub(crate) fn credit(name: &str, ns: u64) {
 
 pub fn reset_kernel_profile() {
     KERNEL_PROFILE.clear();
-    HOST_ENCODE_NS.store(0, std::sync::atomic::Ordering::Relaxed);
-    BARRIERS.store(0, std::sync::atomic::Ordering::Relaxed);
-    BETWEEN_NS.store(0, std::sync::atomic::Ordering::Relaxed);
-    FRAME_SPAN_NS.store(0, std::sync::atomic::Ordering::Relaxed);
-    SUBMIT_NS.store(0, std::sync::atomic::Ordering::Relaxed);
-    FENCE_NS.store(0, std::sync::atomic::Ordering::Relaxed);
-    LAST_FIRE.with(|cell| cell.set(None));
 }
 
 #[cfg(feature = "vulkan")]
 fn record_kernel(name: &str) {
     KERNEL_PROFILE.fire(name);
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DispatchShape {
-    pub entrypoint: &'static str,
-
-    pub bindings: Vec<(u64, u64, u64)>,
-    pub push: Vec<u8>,
-    pub groups: [u32; 3],
-    pub barrier: bool,
-}
-
-static SHAPES: std::sync::Mutex<Vec<DispatchShape>> = std::sync::Mutex::new(Vec::new());
-static CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn capture_shapes(on: bool) {
-    CAPTURING.store(on, std::sync::atomic::Ordering::Release);
-}
-
-#[must_use]
-pub fn take_shapes() -> Vec<DispatchShape> {
-    std::mem::take(&mut *SHAPES.lock().expect("shapes lock poisoned"))
 }
 
 #[cfg(feature = "vulkan")]
@@ -198,7 +116,6 @@ impl<'a> Sink<'a> {
     ) -> Sink<'a> {
         let outer = backend_gpu::probe::set_frame(frame);
 
-        LAST_FIRE.with(|cell| cell.set(None));
         let segments = device
             .core
             .segments
@@ -241,26 +158,7 @@ impl Drop for Sink<'_> {
 #[cfg(feature = "vulkan")]
 impl Encode for Sink<'_> {
     fn fire(&self, fire: Fire, args: &[ArgValue]) -> Result<(), Error> {
-        let started = profiling().then(std::time::Instant::now);
-        if let Some(at) = started {
-            LAST_FIRE.with(|cell| {
-                if let Some(prior) = cell.get() {
-                    BETWEEN_NS.fetch_add(
-                        at.saturating_duration_since(prior).as_nanos() as u64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                }
-            });
-        }
-        let answer = self.fire_inner(fire, args);
-        if let Some(at) = started {
-            HOST_ENCODE_NS.fetch_add(
-                at.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            LAST_FIRE.with(|cell| cell.set(Some(std::time::Instant::now())));
-        }
-        answer
+        self.fire_inner(fire, args)
     }
 
     fn absent(&self) -> Result<ArgValue, Error> {
@@ -605,9 +503,6 @@ impl Sink<'_> {
             }
         }
         let owed = self.frame.barrier_owed(reads, writes);
-        if owed {
-            BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         {
             // What the commands carry, but what a fire changes: the kernel,
             // every binding but the block's (which lies at its place in every
@@ -862,23 +757,6 @@ impl Sink<'_> {
             }
         }
         self.frame.dispatches.set(self.frame.dispatches.get() + 1);
-        if CAPTURING.load(std::sync::atomic::Ordering::Acquire) {
-            use ash::vk::Handle;
-            SHAPES
-                .lock()
-                .expect("shapes lock poisoned")
-                .push(DispatchShape {
-                    entrypoint: key,
-                    bindings: infos
-                        .iter()
-                        .take(declared)
-                        .map(|info| (info.buffer.as_raw(), info.offset, info.range))
-                        .collect(),
-                    push: push.clone(),
-                    groups: fire.groups,
-                    barrier: owed,
-                });
-        }
         Ok(())
     }
 }

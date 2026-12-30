@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use backend_gpu::pread::pread_jobs;
 
-use crate::encode::Mark;
 use backend_gpu::Owner;
 use backend_gpu::error::{Fault, Result};
 
@@ -316,10 +315,7 @@ impl Buffer {
 
     pub fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         self.span(offset, bytes.len() as u64)?;
-        let started = Mark::now();
-        let out = self.slab.write(offset, bytes);
-        crate::encode::record_io(true, started.ns());
-        out
+        self.slab.write(offset, bytes)
     }
 
     /// [`Buffer::write`] through a shared reference: the queue orders it
@@ -336,10 +332,7 @@ impl Buffer {
 
     pub fn read(&self, offset: u64, into: &mut [u8]) -> Result<()> {
         self.span(offset, into.len() as u64)?;
-        let started = Mark::now();
-        let out = self.slab.read(offset, into);
-        crate::encode::record_io(false, started.ns());
-        out
+        self.slab.read(offset, into)
     }
 
     pub fn read_async(

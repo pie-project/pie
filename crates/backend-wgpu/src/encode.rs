@@ -10,168 +10,13 @@ static KERNEL_PROFILE: backend_gpu::kernel_profile::KernelProfile =
 
 static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-static SHAPES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-static HOST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[must_use]
-pub fn host_encode_ns() -> u64 {
-    HOST_NS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static SUBMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[must_use]
-pub fn host_submit_ns() -> (u64, u64) {
-    (
-        SUBMIT_NS.load(std::sync::atomic::Ordering::Relaxed),
-        WAIT_NS.load(std::sync::atomic::Ordering::Relaxed),
-    )
-}
-
-static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[must_use]
-pub fn host_copies() -> u64 {
-    COPIES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static IO: [std::sync::atomic::AtomicU64; 4] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
-
-#[must_use]
-pub fn host_io() -> (u64, u64, u64, u64) {
-    let at = |i: usize| IO[i].load(std::sync::atomic::Ordering::Relaxed);
-    (at(0), at(1), at(2), at(3))
-}
-
-#[cfg(feature = "wgpu")]
-pub(crate) fn record_io(write: bool, ns: u64) {
-    let base = if write { 0 } else { 2 };
-    IO[base].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-    IO[base + 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-static WAIT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[must_use]
-pub fn host_wait_calls() -> u64 {
-    WAIT_CALLS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(feature = "wgpu")]
-pub(crate) fn record_wait_call() {
-    WAIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-static READ_PHASES: [std::sync::atomic::AtomicU64; 3] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
-
-#[must_use]
-pub fn host_read_phases() -> (u64, u64, u64) {
-    let at = |i: usize| READ_PHASES[i].load(std::sync::atomic::Ordering::Relaxed);
-    (at(0), at(1), at(2))
-}
-
-#[cfg(feature = "wgpu")]
-pub(crate) fn record_read_phase(phase: usize, ns: u64) {
-    READ_PHASES[phase].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(feature = "wgpu")]
-pub(crate) fn record_copy() {
-    COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(feature = "wgpu")]
-pub(crate) fn record_submit(submit_ns: u64, wait_ns: u64) {
-    SUBMIT_NS.fetch_add(submit_ns, std::sync::atomic::Ordering::Relaxed);
-    WAIT_NS.fetch_add(wait_ns, std::sync::atomic::Ordering::Relaxed);
-}
-
 pub fn profile_timing(on: bool) {
     TIMING.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether frames are timed on the device ([`profile_timing`]).
-#[must_use]
-pub fn timing_on() -> bool {
-    TIMING.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn profile_shapes(on: bool) {
-    SHAPES.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(feature = "wgpu")]
-#[derive(Clone, Copy)]
-pub(crate) struct Mark {
-    at: crate::device::host::Instant,
-}
-
-#[cfg(feature = "wgpu")]
-impl Mark {
-    pub(crate) fn now() -> Mark {
-        Mark {
-            at: crate::device::host::Instant::now(),
-        }
-    }
-
-    pub(crate) fn ns(self) -> u64 {
-        self.at.elapsed().as_nanos() as u64
-    }
-
-    pub(crate) fn secs(self) -> f64 {
-        self.ns() as f64 * 1e-9
-    }
 }
 
 #[cfg(feature = "wgpu")]
 fn timing() -> bool {
     TIMING.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(feature = "wgpu")]
-fn shapes() -> bool {
-    SHAPES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(feature = "wgpu")]
-fn label(name: &'static str, fire: Fire, args: &[ArgValue]) -> std::borrow::Cow<'static, str> {
-    use std::fmt::Write;
-    if !shapes() {
-        return std::borrow::Cow::Borrowed(name);
-    }
-    let mut key = String::with_capacity(name.len() + 48);
-    key.push_str(name);
-    let _ = write!(
-        key,
-        " g={}x{}x{}",
-        fire.groups[0].max(1),
-        fire.groups[1].max(1),
-        fire.groups[2].max(1)
-    );
-    let mut first = true;
-    for arg in args {
-        let scalar = match *arg {
-            ArgValue::I32(v) => v.to_string(),
-            ArgValue::U32(v) => v.to_string(),
-            ArgValue::F32(v) => format!("{v}"),
-            ArgValue::Zeros(words) => format!("0x{words}"),
-            ArgValue::Buffer(..) | ArgValue::BufferMut(..) => continue,
-        };
-        let _ = write!(key, "{}{scalar}", if first { " s=" } else { "," });
-        first = false;
-    }
-    std::borrow::Cow::Owned(key)
 }
 
 #[must_use]
@@ -186,19 +31,6 @@ pub(crate) fn record_timing(name: &str, ns: u64) {
 
 pub fn reset_kernel_profile() {
     KERNEL_PROFILE.clear();
-    HOST_NS.store(0, std::sync::atomic::Ordering::Relaxed);
-    SUBMIT_NS.store(0, std::sync::atomic::Ordering::Relaxed);
-    WAIT_NS.store(0, std::sync::atomic::Ordering::Relaxed);
-    COPIES.store(0, std::sync::atomic::Ordering::Relaxed);
-    for slot in &IO {
-        slot.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-    for slot in &READ_PHASES {
-        slot.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-    WAIT_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(feature = "wgpu")]
-    crate::device::pipelines::reset_bind_traffic();
 }
 
 #[cfg(feature = "wgpu")]
@@ -259,12 +91,7 @@ impl<'a> Sink<'a> {
 #[cfg(feature = "wgpu")]
 impl Encode for Sink<'_> {
     fn fire(&self, fire: Fire, args: &[ArgValue]) -> Result<(), Error> {
-        let started = timing().then(Mark::now);
-        let out = self.fire_inner(fire, args);
-        if let Some(started) = started {
-            HOST_NS.fetch_add(started.ns(), std::sync::atomic::Ordering::Relaxed);
-        }
-        out
+        self.fire_inner(fire, args)
     }
 
     fn absent(&self) -> Result<ArgValue, Error> {
@@ -621,8 +448,7 @@ impl Sink<'_> {
         let compute = rebased
             .as_ref()
             .map_or(&pipeline.pipeline, |rebased| &rebased.pipeline);
-        let key = label(name, fire, args);
-        if let Some((set, at)) = timing().then(|| self.frame.timestamp_slot(&key)).flatten() {
+        if let Some((set, at)) = timing().then(|| self.frame.timestamp_slot(name)).flatten() {
             self.frame
                 .encode(|encoder| {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -644,7 +470,7 @@ impl Sink<'_> {
                 .map_err(|fault| Sink::refuse(fire, fault))?;
         }
         self.frame.dispatches.set(self.frame.dispatches.get() + 1);
-        record_kernel(&key);
+        record_kernel(name);
         Ok(())
     }
 }

@@ -498,8 +498,3 @@ impl Pipelines {
         Err(Fault::Deviceless)
     }
 }
-
-#[must_use]
-pub fn bind_traffic() -> (u64, u64) {
-    (0, 0)
-}
