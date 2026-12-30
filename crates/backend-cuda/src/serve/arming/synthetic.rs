@@ -306,7 +306,7 @@ impl Shell {
         let rules = crate::voxels::ClipRules::of(&self.trace, makers, &runs);
         [clips, 1]
             .into_iter()
-            .take(if clips == 1 { 1 } else { 2 })
+            .take(clips.min(2) as usize)
             .find_map(|clips| lay(clips).filter(|laid| keep(&rules, laid)))
     }
 
