@@ -1,12 +1,10 @@
-//! The lane gate: a program serves each lane the program with its parts
-//! written in does. For each pick of parts and drafter and each pick of a
-//! value for every switch, that program's trace and the program's, with its
-//! parts cut alike, pinned to the pick, hash alike.
+//! A program serving some of its parts is the program with those parts
+//! written in: for each pick of parts and drafter the two trace the same.
 
 use std::collections::BTreeSet;
 
 use poem::Platform;
-use poem::star::{Knobs, Program, Source, same_lanes};
+use poem::star::{Knobs, Program, Source};
 
 /// The program with the parts it serves written in: `{vision}` and `{mtp}`
 /// each `True` where it serves that part.
@@ -108,7 +106,7 @@ fn new(p: &Program, parts: &[&str]) -> poem::Trace {
 }
 
 #[test]
-fn each_deployment_s_lanes_are_the_program_s() {
+fn each_deployment_traces_the_program_with_its_parts_written_in() {
     let p = program(ENTRY);
     assert_eq!(p.parts().collect::<Vec<_>>(), ["mtp", "vision"]);
     for (parts, drafter, served) in [
@@ -117,45 +115,11 @@ fn each_deployment_s_lanes_are_the_program_s() {
         (&[][..], Some("mtp"), &["mtp"][..]),
         (&["vision"][..], Some("mtp"), &["mtp", "vision"][..]),
     ] {
-        let lanes = same_lanes(&old(parts, drafter), &new(&p, served))
-            .unwrap_or_else(|e| panic!("{parts:?} {drafter:?}: {e}"));
-        assert_eq!(lanes, 2, "one lane a value of `stream`");
-        // The fallback: the whole graphs, unpinned, are the same too.
         assert_eq!(
             poem_ir::canon::difference(&old(parts, drafter), &new(&p, served)),
             None
         );
     }
-}
-
-#[test]
-fn a_lane_that_differs_is_named_with_how() {
-    let p = program(ENTRY);
-    // The program serving mtp against the deployment that does not.
-    let why = same_lanes(&old(&[], None), &new(&p, &["mtp"])).unwrap_err();
-    assert!(why.contains("the lane"), "{why}");
-
-    // A program whose echo stream computes otherwise differs on that lane
-    // alone: its text lane is still the deployment's.
-    let other = program(&ENTRY.replace(
-        "output(\"echo\", s.echo(s.embed(echo.tokens())))",
-        "output(\"echo\", s.echo(s.echo(s.embed(echo.tokens()))))",
-    ));
-    let why = same_lanes(&old(&[], None), &new(&other, &[])).unwrap_err();
-    assert!(why.contains("(\"stream\", \"echo\")"), "{why}");
-    let text = poem_ir::lane::pinned(&old(&[], None), &[("stream", "text")]).unwrap();
-    let text_new = poem_ir::lane::pinned(&new(&other, &[]), &[("stream", "text")]).unwrap();
-    assert_eq!(
-        poem_ir::lane::lane_hash(&text),
-        poem_ir::lane::lane_hash(&text_new)
-    );
-}
-
-#[test]
-fn programs_declaring_other_switches_are_refused() {
-    let p = program(&ENTRY.replace("[\"text\", \"echo\"]", "[\"text\", \"echo\", \"audio\"]"));
-    let why = same_lanes(&old(&[], None), &new(&p, &[])).unwrap_err();
-    assert!(why.contains("declares the switches"), "{why}");
 }
 
 #[test]

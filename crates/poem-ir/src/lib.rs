@@ -10,7 +10,6 @@ pub mod distributed;
 pub mod fact;
 pub mod guard;
 pub mod kernel;
-pub mod lane;
 pub mod operands;
 pub mod ops;
 pub mod packing;

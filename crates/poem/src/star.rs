@@ -33,7 +33,7 @@ pub use media::{Image, Media};
 pub use method::Method;
 pub use package::{is_entry, shared_files};
 pub use paths::{AliasOf, aliases, renamed};
-pub use program::{Fit, Holding, Knobs, Program, Shelf, same_lanes};
+pub use program::{Fit, Holding, Knobs, Program, Shelf};
 pub use run::{Deploy, ImageSpec};
 pub use source::{Source, normalize};
 pub use tokenizers::Elsewhere;

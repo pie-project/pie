@@ -1,9 +1,9 @@
 //! What a program's deployment states of its model (its parts, drafters,
 //! tokenizer contract, depth and vocabulary) and its deployment's name.
 
+use crate::Dtype;
 use crate::star::run::Deploy;
 use crate::star::values::{precision_word, word};
-use crate::Dtype;
 
 /// What a program's deployment states of its model: its parts, drafters,
 /// tokenizer contract, depth and vocabulary.
