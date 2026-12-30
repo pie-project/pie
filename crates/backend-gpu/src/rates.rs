@@ -870,17 +870,6 @@ impl crate::kernels_slang::Encode for Recording<'_, '_> {
         self.inner.binds_overlap()
     }
 
-    fn comm(
-        &self,
-        op: &'static str,
-    ) -> std::result::Result<crate::kernels_slang::Comm, crate::kernels_slang::Error> {
-        self.inner.comm(op)
-    }
-
-    fn rendezvous(&self, op: &'static str) -> std::result::Result<(), crate::kernels_slang::Error> {
-        self.inner.rendezvous(op)
-    }
-
     fn naming(&self) -> Option<&dyn crate::kernels_slang::Naming> {
         self.inner.naming()
     }

@@ -115,8 +115,6 @@ macro_rules! spirv_only {
 mod attn;
 #[path = "../../../backend-gpu/suite/coded.rs"]
 mod coded;
-#[path = "../../../backend-gpu/suite/collective/mod.rs"]
-mod collective;
 #[path = "../../../backend-gpu/suite/conv/mod.rs"]
 mod conv;
 mod deferred_passes;

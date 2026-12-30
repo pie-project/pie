@@ -307,8 +307,6 @@ pub struct Enabled {
     pub coopmat: bool,
     /// Those of bf16, read as they are stored.
     pub coopmat_bf16: bool,
-    pub external_memory_fd: bool,
-    pub external_semaphore_fd: bool,
 }
 
 impl Core {
@@ -1611,10 +1609,6 @@ impl Context {
                 .contains(vk::ShaderStageFlags::COMPUTE))
         .then_some(32u32);
         let subgroup_min = pinned.unwrap_or(subgroup_min);
-        let external_memory_fd = has_extension(&device_exts, ash::khr::external_memory::NAME)
-            && has_extension(&device_exts, ash::khr::external_memory_fd::NAME);
-        let external_semaphore_fd = has_extension(&device_exts, ash::khr::external_semaphore::NAME)
-            && has_extension(&device_exts, ash::khr::external_semaphore_fd::NAME);
         // PowerVR's shader compiler faults on the coopmat kernels
         // (SIGSEGV in `emitCooperativeMatrixOp`, a C-Series), and its
         // profile tunes the register-tiled ones.
@@ -1639,8 +1633,6 @@ impl Context {
                 && multiplies(COMPONENT_BFLOAT16)
                 && fbf.shader_bfloat16_type == vk::TRUE
                 && fbf.shader_bfloat16_cooperative_matrix == vk::TRUE,
-            external_memory_fd,
-            external_semaphore_fd,
         };
         // A recording's pool segment bindings are written as the segments
         // are backed and given back, while it stands: update-after-bind
@@ -1706,14 +1698,6 @@ impl Context {
         }
         if enabled.coopmat_bf16 {
             exts.push(SHADER_BFLOAT16.as_ptr());
-        }
-        if enabled.external_memory_fd {
-            exts.push(ash::khr::external_memory::NAME.as_ptr());
-            exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
-        }
-        if enabled.external_semaphore_fd {
-            exts.push(ash::khr::external_semaphore::NAME.as_ptr());
-            exts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
         }
         // A device that states it must have it named.
         if has_extension(&device_exts, ash::khr::portability_subset::NAME) {

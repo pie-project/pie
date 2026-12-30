@@ -6,7 +6,6 @@
 use dtype::Dtype;
 
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Comm;
 
 pub const ABSENT: u32 = u32::MAX;
 
@@ -193,17 +192,6 @@ pub trait Encode {
     /// nothing.
     fn binds_only(&self) -> bool {
         false
-    }
-
-    /// The communicator this device's collectives run over; a device in
-    /// no group has none.
-    fn comm(&self, op: &'static str) -> Result<Comm, Error> {
-        Err(Error::Unsupported { op })
-    }
-
-    /// Every rank's writes so far made visible to every rank.
-    fn rendezvous(&self, _op: &'static str) -> Result<(), Error> {
-        Ok(())
     }
 
     /// Whether the fire's row counts are constants of its commands: a host

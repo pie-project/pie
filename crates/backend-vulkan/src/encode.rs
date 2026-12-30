@@ -180,8 +180,6 @@ pub struct Sink<'a> {
 
     scratch: std::cell::RefCell<Scratch>,
 
-    comm: Option<&'a crate::comm::Comm>,
-
     outer: backend_gpu::probe::Recording,
 
     /// The pool's segments below the span's, by raw buffer, as the walk
@@ -213,16 +211,9 @@ impl<'a> Sink<'a> {
             pipelines,
             handles,
             scratch: std::cell::RefCell::new(Scratch::default()),
-            comm: None,
             outer,
             segments,
         }
-    }
-
-    #[must_use]
-    pub fn with_comm(mut self, comm: &'a crate::comm::Comm) -> Sink<'a> {
-        self.comm = Some(comm);
-        self
     }
 
     fn refuse(fire: Fire, fault: Fault) -> Error {
@@ -282,39 +273,6 @@ impl Encode for Sink<'_> {
 
     fn fixed_rows(&self) -> bool {
         self.frame.fixed_rows()
-    }
-
-    fn comm(&self, op: &'static str) -> Result<backend_gpu::kernels_slang::Comm, Error> {
-        let comm = self.comm.ok_or(Error::Unsupported { op })?;
-
-        let band = self
-            .handles
-            .bind(comm.band(), 0, comm.band().bytes())
-            .map_err(|fault| Error::Backend {
-                op,
-                detail: fault.to_string(),
-            })?;
-        let slot_bytes = comm.slot_bytes_u32().map_err(|fault| Error::Backend {
-            op,
-            detail: fault.to_string(),
-        })?;
-        Ok(backend_gpu::kernels_slang::Comm {
-            rank: comm.rank(),
-            world: comm.world(),
-            band,
-            slot_bytes,
-        })
-    }
-
-    fn rendezvous(&self, op: &'static str) -> Result<(), Error> {
-        let comm = self.comm.ok_or(Error::Unsupported { op })?;
-
-        self.frame.flush().map_err(|fault| Error::Backend {
-            op,
-            detail: fault.to_string(),
-        })?;
-        comm.wait();
-        Ok(())
     }
 }
 

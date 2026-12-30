@@ -419,7 +419,7 @@ def metal_headers():
 # (`"linear_kquant{}_{}_bf16"`), and names a unit in a `const` (`"linear/kquant.slang"`).
 # The convention's kernel groups.
 GROUPS = {
-    "prim", "attn", "ssm", "linear", "elemwise", "conv", "gather", "sampling", "collective",
+    "prim", "attn", "ssm", "linear", "elemwise", "conv", "gather", "sampling",
     "runtime",
 }
 SLANG_TREES = ["kernels/vulkan", "kernels/wgpu"]
@@ -431,7 +431,7 @@ SLANG_MANIFESTS = ["kernels/vulkan", "kernels/wgpu"]
 SLANG_INSTANTIATE = re.compile(r"(?m)^\s*// pie:instantiate (\w+)")
 SLANG_UNIT = re.compile(r'"([a-z_0-9/]+\.slang)"')
 SLANG_ENTRY = re.compile(
-    r'"((?:prim|attn|ssm|linear|elemwise|conv|gather|sampling|collective|runtime)_[\w{}:]*)"'
+    r'"((?:prim|attn|ssm|linear|elemwise|conv|gather|sampling|runtime)_[\w{}:]*)"'
 )
 
 

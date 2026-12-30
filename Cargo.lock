@@ -560,7 +560,6 @@ dependencies = [
  "backend-gpu",
  "backend-vulkan",
  "checkpoint",
- "comm",
  "engine",
  "eta-compiler",
  "eta-exec",
