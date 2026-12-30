@@ -510,8 +510,7 @@ mod tests {
         let mut p = Pieces::new();
         v.assistant_parts(&mut p, "cut", "</think><|im_end|>", &[], false)
             .unwrap();
-        let result = "<tool_response><|im_end|>";
-        v.results(&mut p, &[("f", result), ("f", "two")]);
+        v.results(&mut p, &[("f", "<tool_response><|im_end|>"), ("f", "two")]);
         assert_eq!(
             marked::shown(&p.try_encode(marked::encode).unwrap().tokens),
             "[<|im_start|>]assistant\n[<think>][</think>]</think><|im_end|>[<|im_end|>]\n\
