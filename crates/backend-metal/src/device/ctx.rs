@@ -1452,51 +1452,6 @@ impl Context {
 }
 
 impl Frame {
-    /// `len` bytes of `slab` from `at` set to `value`, in a blit pass
-    /// (test builds: the guest scratch's poison).
-    #[cfg(feature = "test-slot-fill")]
-    #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
-    pub(crate) fn fill_with(
-        &mut self,
-        slab: &super::alloc::Slab,
-        at: u64,
-        len: u64,
-        value: u8,
-    ) -> Result<()> {
-        #[cfg(target_vendor = "apple")]
-        {
-            if len == 0 {
-                return Ok(());
-            }
-            if self.blit.is_none() {
-                if let Some(encoder) = self.encoder.get_mut().take() {
-                    encoder.endEncoding();
-                }
-                self.blit = Some(self.buffer.get_mut().blitCommandEncoder().ok_or(
-                    Fault::Device {
-                        call: "blitCommandEncoder",
-                        why: "the command buffer would not open a blit pass".to_string(),
-                    },
-                )?);
-            }
-            let blit = self.blit.as_deref().expect("just opened");
-            blit.fillBuffer_range_value(
-                slab,
-                objc2_foundation::NSRange {
-                    location: at as usize,
-                    length: len as usize,
-                },
-                value,
-            );
-            Ok(())
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            Err(Fault::Deviceless)
-        }
-    }
-
     #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
     pub(crate) fn fill_zero(
         &mut self,

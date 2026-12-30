@@ -11,7 +11,7 @@ use crate::store::Pools;
 use crate::store::layout::INSTANCE;
 
 use super::compile::Compiled;
-use super::held::{self, TableLayout, Tables};
+use super::held::{self, Tables};
 use super::launch::{ChannelShape, Cursor, Prepared, Rings};
 use super::ports;
 use super::shared::SharedRing;
@@ -97,10 +97,6 @@ fn capture_pad(held: &held::Held) -> u64 {
 
 #[derive(Debug)]
 pub struct Session {
-    /// The `Instance` slot refs the tables lie in, in order.
-    instance_slots: Vec<u32>,
-    /// Whether they are one run (a table larger than a slot).
-    tables_run: bool,
     rings: Rings,
     shapes: Vec<ChannelShape>,
     cursors: Vec<Cursor>,
@@ -122,9 +118,6 @@ pub struct Session {
     /// The score rows its capturing lanes write (a key row and its page
     /// row), where its program reads them out.
     capture: Option<held::Held>,
-    /// A beam group's resident state, where its
-    /// program states parents.
-    beam: Option<super::held::Held>,
     /// The outputs bound, by name and lane.
     bound: Vec<(String, u32)>,
     /// Seats past lane 0 that no stage reads (no output there, and past the
@@ -196,13 +189,12 @@ impl Session {
 
     /// The tables an instance lays, in order: every launching stage's, a
     /// set after a set (`sets` of them, at least [`MIN_SETS`]), then its
-    /// score rows, then a beam group's resident state (`beam` bytes).
+    /// score rows.
     pub fn table_sizes(
         compiled: &Compiled,
         channels: usize,
         rows: u32,
         capture: u64,
-        beam: u64,
         sets: usize,
     ) -> Vec<u64> {
         let channels = u32::try_from(channels).unwrap_or(u32::MAX);
@@ -216,7 +208,6 @@ impl Session {
         (0..sets.max(MIN_SETS))
             .flat_map(|_| set.iter().copied())
             .chain((capture > 0).then_some(capture + CAPTURE_ALIGN))
-            .chain((beam > 0).then_some(beam + CAPTURE_ALIGN))
             .collect()
     }
 
@@ -393,7 +384,6 @@ impl Session {
         pooled: Pooled<'_>,
         rows: u32,
         capture: u64,
-        beam: u64,
         set_count: usize,
     ) -> Result<Session> {
         stages_and_plans_agree(compiled)?;
@@ -408,8 +398,7 @@ impl Session {
         let shapes: Vec<ChannelShape> =
             plan.package.channels.iter().map(ChannelShape::of).collect();
         let rings = Rings::allocate(&shapes, adopted, pooled.pools, pooled.rings)?;
-        let sizes = Session::table_sizes(compiled, shapes.len(), rows, capture, beam, set_count);
-        let tables_run = TableLayout::of(&sizes, pooled.pools.slot_bytes(INSTANCE)?).run;
+        let sizes = Session::table_sizes(compiled, shapes.len(), rows, capture, set_count);
         let mut tables = Tables::pooled(
             pooled.pools,
             INSTANCE,
@@ -439,21 +428,13 @@ impl Session {
             sets.push(prepared);
         }
         // The score rows its fires' capturing lanes write, after the
-        // tables: state of the instance, parked and unparked with it.
+        // tables: state of the instance.
         let capture = (capture > 0)
             .then(|| tables.take(capture + CAPTURE_ALIGN))
-            .transpose()?;
-        // A beam group's lists, zeroed with the tables: its first fire
-        // primes them. State of the instance, parked
-        // and unparked with it.
-        let beam = (beam > 0)
-            .then(|| tables.take(beam + CAPTURE_ALIGN))
             .transpose()?;
         tables.finish()?;
 
         let mut session = Session {
-            instance_slots: pooled.instance.to_vec(),
-            tables_run,
             rings,
             shapes,
             cursors,
@@ -462,7 +443,6 @@ impl Session {
             passes: 0,
             run_ahead: false,
             capture,
-            beam,
             bound: Vec::new(),
             unread: Vec::new(),
             poisoned: false,
@@ -522,63 +502,6 @@ impl Session {
             .flatten()
             .flatten()
             .try_for_each(|prepared| prepared.move_seats(from, held))
-    }
-
-    /// Moves the pooled tables to `instance` (the refs, in order, that
-    /// replace this instance's) and its own rings to `rings`; the runtime
-    /// already copied their bytes there.
-    pub fn retarget(
-        &mut self,
-        pools: &Pools,
-        instance: &[u32],
-        rings: &[engine::program::RingSlots],
-    ) -> Result<()> {
-        if instance.len() != self.instance_slots.len()
-            || (self.tables_run && !held::consecutive(instance))
-        {
-            return Err(Fault::program(
-                "program::session",
-                format!(
-                    "an instance in {} instance slot(s) rebound to {}",
-                    self.instance_slots.len(),
-                    instance.len()
-                ),
-            ));
-        }
-        let old = self.instance_slots.clone();
-        let to = |slot: u32| -> Result<u32> {
-            old.iter()
-                .position(|&held| held == slot)
-                .map(|at| instance[at])
-                .ok_or_else(|| {
-                    Fault::program(
-                        "program::session",
-                        format!("a table in slot {slot}, which this instance does not hold"),
-                    )
-                })
-        };
-        for prepared in self.sets.iter_mut().flatten().flatten() {
-            prepared.retarget(pools, &to)?;
-        }
-        let scores = self.scores_at();
-        if let Some(capture) = self.capture.as_mut()
-            && let Some(slot) = capture.slot()
-        {
-            capture.retarget(pools, to(slot)?)?;
-        }
-        self.move_scores(scores)?;
-        // A beam group's lists lie in the tables too:
-        // the runtime copied them with the tables, so the group's state
-        // follows its slot, as the score rows do; left behind, the next
-        // step read the slot's next owner's bytes as its map.
-        if let Some(beam) = self.beam.as_mut()
-            && let Some(slot) = beam.slot()
-        {
-            beam.retarget(pools, to(slot)?)?;
-        }
-        self.rings.retarget(pools, rings)?;
-        self.instance_slots = instance.to_vec();
-        Ok(())
     }
 
     #[must_use]
@@ -886,8 +809,8 @@ impl Session {
                     "an instance fires a stage and holds no scratch",
                 )
             })?)?;
-            for (at, region) in stage.regions.iter().enumerate() {
-                prepared.encode_region(frame, region, at == 0)?;
+            for region in stage.regions.iter() {
+                prepared.encode_region(frame, region)?;
             }
             launched.push(index);
         }

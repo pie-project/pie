@@ -3211,15 +3211,6 @@ impl Shell {
         Ok(())
     }
 
-    /// See `WeightCache::uses`: each atom's reads since the last call.
-    pub fn weight_uses(&mut self) -> Result<engine::chunk::WeightUses> {
-        // No drain: the counters only grow, and a read takes what landed so
-        // far (a fire still in flight counts toward the next read). The
-        // runtime asks every governor tick; draining here stalled the frame
-        // pipeline four times a second.
-        self.pools.weight_uses()
-    }
-
     /// See `Engine::commit_span`: the top `segments` span segments are
     /// backed before the runtime opens state in them.
     pub fn commit_span(&mut self, segments: u32) -> Result<()> {
@@ -4821,15 +4812,14 @@ fn span_host(pools: &Pools, at: u64, bytes: u64) -> Result<Vec<(u64, u64, std::p
     pools.mapped_runs(pools.span().0 + (at - span_at), bytes)
 }
 
-/// An adapter landed in `Adapter` slots: its id, its slot refs, its clean host
-/// planes copy (for reloadable re-upload on unpark), and the instances holding it.
+/// An adapter landed in `Adapter` slots: its id, its slot refs, the
+/// bank each lies in, and the instances holding it.
 #[derive(Debug, Clone)]
 struct Landing {
     id: u32,
     refs: Vec<u32>,
-    planes: Vec<(String, Vec<u8>)>,
+    banks: Vec<String>,
     holders: std::collections::BTreeSet<engine::InstanceId>,
-    active_holders: std::collections::BTreeSet<engine::InstanceId>,
 }
 
 fn host_rung(

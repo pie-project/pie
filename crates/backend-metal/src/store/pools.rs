@@ -1893,24 +1893,6 @@ impl Pools {
         self.pool.host_runs(offset, len)
     }
 
-    /// Test builds (`test-slot-fill`): each `(offset, len)` the runtime
-    /// gave back, poisoned on the host ([`Pool::poison`]); a range in a
-    /// segment released since is no memory any more and is passed over.
-    /// The ranges poisoned. Test builds alone, and only for ranges the
-    /// runtime gave back: slots no holder keeps, every fire and copy that
-    /// touched them retired or landed (`SlotPool`'s give-back), which is
-    /// [`Pool::poison`]'s contract.
-    #[cfg(feature = "test-slot-fill")]
-    pub fn poison_ranges(&self, ranges: &[(u64, u64)]) -> usize {
-        let committed = u64::from(self.pool.committed_chunks()) * self.layout.chunk_bytes;
-        ranges
-            .iter()
-            .filter(|&&(offset, len)| offset + len <= committed)
-            // SAFETY: the ranges are given back, as above.
-            .filter(|&&(offset, len)| unsafe { self.pool.poison(offset, len) }.is_ok())
-            .count()
-    }
-
     /// `into.len()` bytes at `offset` of the pool's buffer, read on the host.
     pub fn read_span(&self, offset: u64, into: &mut [u8]) -> Result<()> {
         self.pool.read(offset, into)
@@ -1998,16 +1980,6 @@ impl Pools {
     /// Backs the span's top `segments` for state ([`Pool::commit_span`]).
     pub fn commit_span(&mut self, segments: u32) -> Result<()> {
         self.pool.commit_span(segments)
-    }
-
-    /// Gives back the span's segments past the top `segments`.
-    ///
-    /// # Safety
-    ///
-    /// As [`Pool::release_span`].
-    pub unsafe fn release_span(&mut self, segments: u32) -> Result<()> {
-        // SAFETY: the caller's contract.
-        unsafe { self.pool.release_span(segments) }
     }
 
     /// Zeroes `len` bytes at `offset` of the pool's buffer on the host,
@@ -3456,27 +3428,6 @@ impl Pools {
             .iter_mut()
             .flat_map(super::streamed::Cache::release)
             .collect()
-    }
-
-    /// See `WeightCache::uses`. No frame is in flight.
-    pub fn weight_uses(&mut self) -> Result<engine::chunk::WeightUses> {
-        let mut uses = Vec::new();
-        for cache in self
-            .weight_caches
-            .iter_mut()
-            .filter(|cache| !cache.ringed())
-        {
-            cache.uses(&mut uses)?;
-        }
-        Ok(engine::chunk::WeightUses {
-            uses,
-            held: self
-                .weight_caches
-                .iter()
-                .filter(|cache| !cache.ringed())
-                .map(super::streamed::Cache::held)
-                .collect(),
-        })
     }
 
     /// Whether a weight slot is named in a chunk the seat runs take, where a

@@ -13,9 +13,6 @@ name = "backend_metal"
 path = "src/lib.rs"
 
 [features]
-# Test builds: the scratch a hollow value points at is poisoned after each
-# zero fill, so a kernel that reads one breaks a golden.
-test-slot-fill = []
 # Tests only: `device::fail_next_frame`, which answers the next frame a
 # thread commits as failed. Off by default, so a served binary has no
 # injection path; backend-metal's own tests turn it on (the dev-dependency

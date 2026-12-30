@@ -69,14 +69,6 @@ impl SharedRing {
             .write(index, bytes)
     }
 
-    /// Moves a pooled ring to where `ring` places it.
-    pub fn retarget(&self, pools: &Pools, ring: &engine::RingSlots) -> Result<()> {
-        self.cells
-            .write()
-            .map_err(|_| Fault::program("program::shared", "a ring's lock was poisoned"))?
-            .retarget(pools, ring)
-    }
-
     /// Points a pooled ring at the chunks its slots sit in now.
     pub fn rebind(&self, pools: &Pools) -> Result<()> {
         self.cells

@@ -84,10 +84,6 @@ pub struct Metal {
     /// Where a tier copy still landing is told landed
     /// (`Engine::copy_slots_landing`).
     landed: Option<engine::LandingSink>,
-    /// Test builds: the slots the runtime gave back, poisoned before the
-    /// next verb (`Engine::poison_queue`).
-    #[cfg(feature = "test-slot-fill")]
-    poison: Option<engine::chunk::PoisonQueue>,
     /// A reload that failed part way: the weights are torn until one lands.
     torn: bool,
     /// Optional host-bridged `comm` channel configured via `Engine::configure_shard`
@@ -158,8 +154,6 @@ impl Metal {
             adapters: BTreeMap::new(),
             live: engine::live::Live::armed(),
             landed: None,
-            #[cfg(feature = "test-slot-fill")]
-            poison: None,
             torn: false,
             host_comm: None,
             overlay_root: 0,
@@ -197,21 +191,9 @@ impl Metal {
     }
 
     fn loaded_mut(&mut self) -> EngineResult<&mut Shell> {
-        let shell = self
-            .shell
+        self.shell
             .as_mut()
-            .ok_or_else(|| Error::Load("the metal engine has no model loaded".into()))?;
-        // Test builds: what the runtime gave back since the last verb is
-        // poisoned before this one touches the pool.
-        #[cfg(feature = "test-slot-fill")]
-        if let Some(queue) = &self.poison {
-            let due = std::mem::take(&mut *queue.lock().expect("the poison queue's lock"));
-            if !due.is_empty() {
-                let poisoned = shell.poison_given_back(&due);
-                tracing::trace!(target: "backend_metal::poison", due = due.len(), poisoned, "given-back slots poisoned");
-            }
-        }
-        Ok(shell)
+            .ok_or_else(|| Error::Load("the metal engine has no model loaded".into()))
     }
 }
 
@@ -515,54 +497,6 @@ fn patch_bytes(
     }
 }
 
-/// The adapter an instance bound with `seeds` lands, by its content: two
-/// independent 64-bit digests (FNV-1a high, SipHash low) of the sink's site
-/// word and, in the sink's plane order, each plane's bank role, its seed's
-/// length and its seed, word for word as CUDA's `adapter_key_of`, so one
-/// adapter keys the same on both. None: the program lands none.
-pub fn adapter_key_of(
-    shell: &Shell,
-    program: engine::program::ProgramId,
-    seeds: &[engine::channel::ChannelSeed],
-) -> EngineResult<Option<u128>> {
-    let Some(sink) = shell.program_adapter_sink(program).map_err(fault)? else {
-        return Ok(None);
-    };
-    Ok(Some(adapter_digest(
-        sink.sites,
-        sink.planes.iter().map(|(role, channel)| {
-            let wire = seeds
-                .iter()
-                .find(|seed| seed.channel == *channel)
-                .map_or(&[][..], |seed| seed.bytes.as_slice());
-            (role.bank(), wire)
-        }),
-    )))
-}
-
-/// The digest [`adapter_key_of`] states, over a sink's site word and its
-/// planes `(bank role, seed)` in order.
-#[must_use]
-pub fn adapter_digest<'a>(sites: u32, planes: impl Iterator<Item = (&'a str, &'a [u8])>) -> u128 {
-    let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut sip = std::collections::hash_map::DefaultHasher::new();
-    let mut eat = |bytes: &[u8]| {
-        use std::hash::Hasher;
-        for byte in bytes {
-            fnv = (fnv ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        sip.write(bytes);
-    };
-    eat(&sites.to_le_bytes());
-    for (bank, wire) in planes {
-        eat(bank.as_bytes());
-        eat(&(wire.len() as u64).to_le_bytes());
-        eat(wire);
-    }
-    let sip = std::hash::Hasher::finish(&sip);
-    (u128::from(fnv) << 64) | u128::from(sip)
-}
-
 /// Lands the adapter an instance of `program` carries, its planes the
 /// bind's seeds, in the `Adapter` slots the runtime took (`slots`): where
 /// another instance landed the same adapter there it joins it. Its adapter
@@ -647,11 +581,6 @@ impl Metal {
             for step in &frame.steps {
                 step.validate_captures(|word| facts.holds(word, poem_ir::Builtin::Scores))?;
             }
-        }
-        // Test builds: what was given back is poisoned before any step.
-        #[cfg(feature = "test-slot-fill")]
-        if self.shell.is_some() {
-            self.loaded_mut()?;
         }
         let id = frame_id.unwrap_or_else(|| {
             let id = FrameId(self.next_frame);
@@ -752,8 +681,6 @@ impl Drop for Metal {
         }
     }
 }
-
-impl Metal {}
 
 impl Engine for Metal {
     /// The device shares the host's memory: the governor holds the pool
@@ -1485,7 +1412,6 @@ impl Engine for Metal {
                 .with(Port::Fold)
                 .with(Port::Parents),
             geometry: GeometryClass::DeviceGeometry,
-            kv_handle: None,
             media_encode: false,
             rs_verbs: shell.serves_rs_verbs(),
             // Windowed layers as ring + buffer: a load
@@ -1851,18 +1777,13 @@ impl engine::Programs for Metal {
         self.loaded_mut()?.close_program(program).map_err(fault)
     }
 
-    fn adapter_key(&self, binding: &engine::InstanceBinding) -> EngineResult<Option<u128>> {
-        adapter_key_of(self.loaded()?, binding.program, &binding.seeds)
-    }
-
     fn facts(&self, program: ProgramId) -> EngineResult<engine::ProgramFacts> {
         self.loaded()?.program_facts(program).map_err(fault)
     }
 
     /// A guest program's state: its instances' value scratch and its
     /// pair's batch sets, in `Instance` slots. Nothing of it lies in the
-    /// span, so Metal states no fire term (`Engine::fire_facts`' default)
-    /// and no standing bytes (`Engine::standing_after`'s).
+    /// span.
     fn guest_state(
         &self,
         program: ProgramId,
@@ -1876,10 +1797,6 @@ impl engine::Programs for Metal {
                 Fault::Ceiling { need, have, .. } => Error::step_past(need, have),
                 why => fault(why),
             })
-    }
-
-    fn rebind(&mut self, rebind: engine::Rebind) -> EngineResult<()> {
-        self.loaded_mut()?.rebind_slots(&rebind).map_err(fault)
     }
 
     fn bind(&mut self, binding: &InstanceBinding) -> EngineResult<BoundInstance> {
@@ -1931,16 +1848,14 @@ impl engine::Programs for Metal {
             id,
             program: binding.program,
             geometry: binding.geometry,
-            standing_guest_bytes: 0,
         })
     }
 
-    fn close(&mut self, id: InstanceId) -> EngineResult<u64> {
+    fn close(&mut self, id: InstanceId) -> EngineResult<()> {
         self.adapters.remove(&id);
         let shell = self.loaded_mut()?;
         shell.detach_adapter(id);
-        shell.close_program_instance(id).map_err(fault)?;
-        Ok(0)
+        shell.close_program_instance(id).map_err(fault)
     }
 
     fn beam_list(&mut self, instance: InstanceId, beam: u32) -> EngineResult<Vec<u32>> {
@@ -2033,21 +1948,12 @@ impl engine::Pool for Metal {
         self.loaded_mut()?.commit_span(segments).map_err(fault)
     }
 
-    fn release_span(&mut self, segments: u32) -> EngineResult<()> {
-        self.loaded_mut()?.release_span(segments).map_err(fault)
-    }
-
     fn evacuate(&mut self, evacuation: &engine::chunk::Evacuation) -> EngineResult<()> {
         self.loaded_mut()?.evacuate(evacuation).map_err(fault)
     }
 
     fn chunk_table(&self) -> EngineResult<engine::chunk::ChunkTable> {
         Ok(self.loaded()?.chunk_table().clone())
-    }
-
-    #[cfg(feature = "test-slot-fill")]
-    fn poison_queue(&mut self, queue: engine::chunk::PoisonQueue) {
-        self.poison = Some(queue);
     }
 }
 
@@ -2059,10 +1965,6 @@ impl engine::WeightCache for Metal {
             .weight_residency(residency)
             .map(|()| 0)
             .map_err(fault)
-    }
-
-    fn uses(&mut self) -> EngineResult<engine::chunk::WeightUses> {
-        self.loaded_mut()?.weight_uses().map_err(fault)
     }
 
     fn reload(&mut self, reload: &engine::load::Reload) -> EngineResult<engine::load::Reloaded> {
@@ -2131,20 +2033,6 @@ impl engine::Tiers for Metal {
     ) -> EngineResult<()> {
         let shell = self.loaded_mut()?;
         shell.move_record(domain, from, to).map_err(fault)
-    }
-
-    fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
-        let _ = slots;
-        Err(no_host_slots())
-    }
-
-    fn write(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> EngineResult<()> {
-        let _ = (slots, bytes);
-        Err(no_host_slots())
     }
 
     fn copy_kv(&mut self, copy: &KvCopy) -> EngineResult<()> {
@@ -2846,16 +2734,6 @@ fn no_host_tier(host_kv_budget: Option<u64>) -> EngineResult<()> {
         ))),
         None => Ok(()),
     }
-}
-
-/// A read or write of host tier slots: Metal seats no host tier
-/// ([`no_host_tier`]), so there are none to name.
-fn no_host_slots() -> Error {
-    Error::Invalid(
-        "host tier slots on Metal: the device's memory is the host's, so a load seats no host \
-         tier; suspended state goes to the disk tier"
-            .into(),
-    )
 }
 
 #[cfg(test)]

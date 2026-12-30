@@ -17,7 +17,6 @@ use engine::chunk::ShapeId;
 use crate::device::Buffer;
 use crate::error::{Fault, Result};
 use crate::store::Pools;
-use crate::store::layout::CHANNEL;
 
 /// A table's alignment inside an `Instance` slot: the widest field the
 /// kernels read from one (`device` address space).
@@ -234,33 +233,6 @@ impl Held {
             Place::Pool { .. } => return Ok(()),
         };
         Ok(())
-    }
-
-    /// The slot ref a pooled region lies in.
-    #[must_use]
-    pub fn slot(&self) -> Option<u32> {
-        match self.place {
-            Place::Slot { slot, .. } => Some(slot),
-            Place::Chunks { .. } | Place::Pool { .. } => None,
-        }
-    }
-
-    /// Moves a pooled region to slot ref `to` of its shape, whose bytes
-    /// the runtime already copied there (`Engine::rebind_slots`).
-    pub fn retarget(&mut self, pools: &Pools, to: u32) -> Result<()> {
-        let Place::Slot { slot, .. } = &mut self.place else {
-            return Err(Fault::program(
-                "program::held",
-                "a region of an instance's place or of whole chunks lies in no slot to retarget",
-            ));
-        };
-        *slot = to;
-        self.rebind(pools)
-    }
-
-    #[must_use]
-    pub fn is_pooled(&self) -> bool {
-        true
     }
 
     #[must_use]
@@ -593,9 +565,6 @@ pub struct Cells {
     per_span: u64,
     stride: u64,
     cells: u64,
-    /// The slots of a ring held as one run (a cell past a slot), whose one
-    /// span starts at the run's first slot.
-    run: Option<u32>,
 }
 
 /// The `Channel` slots a ring takes as one run where its cell is larger
@@ -633,7 +602,6 @@ impl Cells {
             per_span: cells.max(1),
             stride,
             cells,
-            run: None,
         })
     }
 
@@ -673,7 +641,6 @@ impl Cells {
             per_span,
             stride,
             cells,
-            run: None,
         })
     }
 
@@ -699,7 +666,6 @@ impl Cells {
             per_span: cells.max(1),
             stride,
             cells,
-            run: Some(need),
         })
     }
 
@@ -730,66 +696,6 @@ impl Cells {
         self.spans
             .iter_mut()
             .try_for_each(|span| span.rebind(pools))
-    }
-
-    /// Moves a pooled ring to where `ring` places it: its run of chunks, or
-    /// its slots, one a span, in order. A ring in a run of chunks that `ring`
-    /// gives no place stands where it lies: a rebind that names slots alone
-    /// says nothing of it.
-    pub fn retarget(&mut self, pools: &Pools, ring: &engine::RingSlots) -> Result<()> {
-        if ring.chunks.is_none() && ring.slots.is_empty() && self.lies_in_chunks() {
-            return self.rebind(pools);
-        }
-        if let Some((first, run)) = ring.chunks {
-            let span = &mut self.spans[0];
-            span.place = Place::Chunks {
-                first,
-                run,
-                at: 0,
-                runs: Vec::new(),
-            };
-            return span.rebind(pools);
-        }
-        let slots = ring.slots.as_slice();
-        if let Some(need) = self.run {
-            if slots.len() != need as usize || !consecutive(slots) {
-                return Err(Fault::program(
-                    "program::held",
-                    format!(
-                        "a ring in a run of {need} slot(s) rebound to {slots:?}, which is \
-                         not a run of as many"
-                    ),
-                ));
-            }
-            let per_chunk = pools.slots_per_chunk(CHANNEL)?;
-            let (first, last) = (slots[0], slots[slots.len() - 1]);
-            if first / per_chunk != last / per_chunk {
-                return Err(Fault::program(
-                    "program::held",
-                    format!("a ring's run {first}..={last} crosses a chunk"),
-                ));
-            }
-            return self.spans[0].retarget(pools, first);
-        }
-        if self.spans.iter().any(|span| !span.is_pooled()) || slots.len() != self.spans.len() {
-            return Err(Fault::program(
-                "program::held",
-                format!(
-                    "a ring in {} span(s) rebound to {} channel slot(s)",
-                    self.spans.len(),
-                    slots.len()
-                ),
-            ));
-        }
-        self.spans
-            .iter_mut()
-            .zip(slots)
-            .try_for_each(|(span, &slot)| span.retarget(pools, slot))
-    }
-
-    /// Whether the ring lies in a run of whole chunks.
-    fn lies_in_chunks(&self) -> bool {
-        matches!(self.spans[0].place, Place::Chunks { .. })
     }
 
     #[must_use]
