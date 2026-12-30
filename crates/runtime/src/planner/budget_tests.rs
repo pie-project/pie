@@ -28,6 +28,8 @@ use super::{Acquired, ProcessId, ResidencyPlanner};
 
 #[path = "given_back_tests.rs"]
 mod given_back_tests;
+#[path = "idle_cache_tests.rs"]
+mod idle_cache_tests;
 #[path = "stall_limit_tests.rs"]
 mod stall_limit_tests;
 

@@ -1187,7 +1187,6 @@ impl KvStore {
         }
         let order = self.kept_order(keys);
         let reads = self.table.live_reads();
-        let base = self.pool.base();
         let mut ids: Vec<u64> = Vec::new();
         let mut opens: Vec<(Instant, IdleChunk)> = Vec::new();
         let mut groups = order.groups().peekable();
@@ -1209,7 +1208,11 @@ impl KvStore {
             let mut held: HashMap<u32, IdleChunk> = HashMap::new();
             let above = self.above(key, keys);
             for (at, page) in self.table.cache_only_pages(&self.roots(&ids), &above) {
-                let chunk = held.entry(page.0.saturating_sub(base) / spc).or_default();
+                // The slot it is charged to: its id is the shard's name for it.
+                let Some(slot) = self.pool.credit_ref(page) else {
+                    continue;
+                };
+                let chunk = held.entry(slot / spc).or_default();
                 chunk.pages.push((at, page));
                 chunk.by.extend(holders.get(&at).into_iter().flatten());
             }
@@ -2985,10 +2988,11 @@ impl KvStore {
         if spc == 0 {
             return 0;
         }
-        let base = self.pool.base();
         let mut mine: HashMap<u32, u32> = HashMap::new();
         for page in pages {
-            *mine.entry(page.0.saturating_sub(base) / spc).or_default() += 1;
+            if let Some(slot) = self.pool.credit_ref(*page) {
+                *mine.entry(slot / spc).or_default() += 1;
+            }
         }
         let (mut emptied, mut room) = (0u32, 0u64);
         for chunk in &chunks {
