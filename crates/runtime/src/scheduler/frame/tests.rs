@@ -386,6 +386,8 @@ fn lanes_without_kv_half_a_step_apart_share_the_third_step() {
 /// as its whole guest's, and the frame goes; run again, its siblings are
 /// held for again.
 fn a_guest_every_task_of_which_waits_lets_its_idle_lanes_wait() {
+    // (before any lane opens: however slowly this runs, none was quiet yet)
+    let t0 = Instant::now();
     let mut policy = FramePolicy::new(4, 64, 4096, None);
     let owner = pid();
     let lanes: Vec<ProcessId> = (0..3).map(|_| pid()).collect();
@@ -395,7 +397,6 @@ fn a_guest_every_task_of_which_waits_lets_its_idle_lanes_wait() {
     policy.on_fire_enqueued(stamp(lanes[0], 0, 0, 1), Some(owner), 1, 1, 1);
     let read = crate::engine::WorkItemCompletion::new(1, 0);
     policy.on_lane_waits(lanes[0], read.clone(), false);
-    let t0 = Instant::now();
     let queued: QueuedFireIds = [1].into_iter().collect();
     assert!(
         matches!(plan(&mut policy, &queued, t0), FramePlan::Hold(_)),
@@ -422,6 +423,8 @@ fn a_guest_every_task_of_which_waits_lets_its_idle_lanes_wait() {
 /// joined, each read as it lands) marks only that lane: its siblings
 /// submit right after, and one frame takes them all.
 fn a_read_among_joined_passes_holds_the_step_for_its_siblings() {
+    // (before any lane opens: however slowly this runs, none was quiet yet)
+    let t0 = Instant::now();
     let mut policy = FramePolicy::new(4, 64, 4096, None);
     let owner = pid();
     let lanes: Vec<ProcessId> = (0..3).map(|_| pid()).collect();
@@ -434,7 +437,6 @@ fn a_read_among_joined_passes_holds_the_step_for_its_siblings() {
         crate::engine::WorkItemCompletion::new(1, 0),
         false,
     );
-    let t0 = Instant::now();
     let queued: QueuedFireIds = [1].into_iter().collect();
     assert!(
         matches!(plan(&mut policy, &queued, t0), FramePlan::Hold(_)),
@@ -483,6 +485,8 @@ fn a_process_waiting_on_two_passes_holds_its_lanes_until_both_land() {
 /// its other lanes submits before it lands. They held the frame of that
 /// pass, which held the guest: the frame now goes without them.
 fn a_process_waiting_on_its_last_pass_holds_none_of_its_own_lanes() {
+    // (before any lane opens: however slowly this runs, none was quiet yet)
+    let t0 = Instant::now();
     let mut policy = FramePolicy::new(4, 64, 4096, None);
     let owner = pid();
     let lanes: Vec<ProcessId> = (0..4).map(|_| pid()).collect();
@@ -492,7 +496,6 @@ fn a_process_waiting_on_its_last_pass_holds_none_of_its_own_lanes() {
     let last = lanes[3];
     policy.on_fire_enqueued(stamp(last, 0, 0, 1), Some(owner), 4, 1, 1);
     let queued: QueuedFireIds = [4].into_iter().collect();
-    let t0 = Instant::now();
     assert!(
         matches!(plan(&mut policy, &queued, t0), FramePlan::Hold(_)),
         "three lanes of the process are expected"
@@ -509,6 +512,8 @@ fn a_process_waiting_on_its_last_pass_holds_none_of_its_own_lanes() {
 /// still submit, so the frame waits for it, the waiting process's own
 /// lanes aside.
 fn another_process_s_missing_lane_still_holds_a_waiting_one() {
+    // (before any lane opens: however slowly this runs, none was quiet yet)
+    let t0 = Instant::now();
     let mut policy = FramePolicy::new(4, 64, 4096, None);
     let (owner, other) = (pid(), pid());
     let (mine, idle, theirs) = (pid(), pid(), pid());
@@ -518,7 +523,6 @@ fn another_process_s_missing_lane_still_holds_a_waiting_one() {
     policy.on_fire_enqueued(stamp(mine, 0, 0, 1), Some(owner), 7, 1, 1);
     policy.on_lane_waits(mine, crate::engine::WorkItemCompletion::new(7, 0), true);
     let queued: QueuedFireIds = [7].into_iter().collect();
-    let t0 = Instant::now();
     for at in [t0, t0 + Duration::from_millis(1)] {
         assert!(
             matches!(
