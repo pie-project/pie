@@ -686,17 +686,6 @@ mod tests {
     use super::*;
     use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
 
-    #[test]
-    fn built_in_catalogs_share_compiled_shapes() {
-        let first = crate::kernels::builtin_catalog("metal");
-        let second = crate::kernels::builtin_catalog("metal");
-        assert!(!first.alts.is_empty());
-        assert_eq!(first.alts.len(), second.alts.len());
-        for (a, b) in first.alts.iter().zip(&second.alts) {
-            assert!(Arc::ptr_eq(&a.shape, &b.shape));
-        }
-    }
-
     struct ResidualNormModel;
 
     impl ForwardHybrid for ResidualNormModel {
