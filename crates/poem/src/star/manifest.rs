@@ -3,7 +3,7 @@
 
 use crate::star::run::Deploy;
 use crate::star::values::{precision_word, word};
-use crate::{Dtype, Precision};
+use crate::Dtype;
 
 /// What a program's deployment states of its model: its parts, drafters,
 /// tokenizer contract, depth and vocabulary.
@@ -164,15 +164,4 @@ impl std::fmt::Display for Deploy {
 #[must_use]
 pub fn dtype_of(spelled: &str) -> Option<Dtype> {
     Dtype::ALL.iter().copied().find(|d| word(*d) == spelled)
-}
-
-/// The precision `spelled` names: a dtype, or a dtype whose products quantize
-/// their activations (`nvfp4a4`).
-#[must_use]
-pub fn precision_of(spelled: &str) -> Option<Precision> {
-    dtype_of(spelled).map(Precision::of).or_else(|| {
-        Precision::ACTED
-            .into_iter()
-            .find(|p| precision_word(*p) == spelled)
-    })
 }

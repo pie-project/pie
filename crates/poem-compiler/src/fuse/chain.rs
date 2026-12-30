@@ -1143,13 +1143,7 @@ pub fn lower_run(trace: &Trace, run: &[u32]) -> Option<Chain> {
 
 /// [`lower_run`]'s regions for `run`: where q and k turn together at different widths (GQA),
 /// a region a side at the same positions; otherwise the run's one region. `None` where it
-/// does not lower.
-#[must_use]
-pub fn lower_run_parts(trace: &Trace, run: &[u32]) -> Option<Vec<Chain>> {
-    lower_run_parts_in(trace, run, &Escapes::of(trace), &mut None)
-}
-
-/// [`lower_run_parts`] with `trace`'s [`Escapes`] and a scratch copy of it (made at its first
+/// does not lower. With `trace`'s [`Escapes`] and a scratch copy of it (made at its first
 /// GQA pair, kept for the next: each side lowers over it with its one rotation in place) held by
 /// a caller that lowers many runs of one trace.
 #[must_use]

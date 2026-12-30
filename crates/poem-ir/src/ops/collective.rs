@@ -172,12 +172,6 @@ impl Collective {
     pub const fn is_p2p(&self) -> bool {
         matches!(self, Collective::Send { .. } | Collective::Recv { .. })
     }
-
-    /// True if DCE must retain this node as a side-effectful liveness root.
-    #[must_use]
-    pub const fn is_liveness_root(&self) -> bool {
-        matches!(self, Collective::Send { .. })
-    }
 }
 
 impl Collective {

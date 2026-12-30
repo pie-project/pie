@@ -42,7 +42,7 @@ pub use decode::{
     decode_rmsnorm_ops_prefix, decode_rmsnorm_prefix, decode_sink, decode_sink_prefix,
     decode_sinusoid, decode_sinusoid_prefix, gdn_gates_of, gdn_gates_of_slices,
 };
-pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute, ProjectedTrace};
+pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute};
 pub use fact::{
     Builtin, Decode, DefaultFire, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField,
     SwitchDecl,

@@ -9,74 +9,6 @@ use eta_ir::op::tags;
 
 pub const LORA: &str = "lora";
 
-/// Compacted active segments for a single `Def::Bank` adapter site produced by
-/// the step prologue (Poem v3.5 §3.2).
-///
-/// Dispatch MUST check [`ActiveSiteSegments::should_launch`] and skip the site
-/// completely (`0` empty kernel launches) whenever `active_tokens == 0` or
-/// `active_rank == 0`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ActiveSiteSegments {
-    pub site_name: String,
-    /// Distinct active bundle/slot ids present at this site in the current fire.
-    pub slot_ids: Vec<i32>,
-    /// Maximum active adapter rank across active slots at this site (`0` = inactive).
-    pub active_rank: u32,
-    /// Compacted token row indices belonging to active slots.
-    pub token_indices: Vec<u32>,
-    /// CSR indptr (`len == slot_ids.len() + 1`) partitioning `token_indices` per slot.
-    pub seg_indptr: Vec<u32>,
-}
-
-impl ActiveSiteSegments {
-    /// Returns `true` iff at least one active token targets a nonzero-rank slot
-    /// at this site; `false` triggers an unconditional 0-launch skip.
-    #[must_use]
-    pub fn should_launch(&self) -> bool {
-        !self.token_indices.is_empty() && self.active_rank > 0
-    }
-
-    /// Compacts per-token `token_slot_ids` (`< 0` = unadapted trunk lane) and
-    /// per-slot `slot_rank` lookup into CSR active segments for one site.
-    #[must_use]
-    pub fn compact(
-        site_name: impl Into<String>,
-        token_slot_ids: &[i32],
-        slot_rank: impl Fn(i32) -> u32,
-    ) -> Self {
-        let mut by_slot: std::collections::BTreeMap<i32, Vec<u32>> =
-            std::collections::BTreeMap::new();
-        let mut active_rank = 0u32;
-        for (tok, &slot) in token_slot_ids.iter().enumerate() {
-            if slot < 0 {
-                continue;
-            }
-            let r = slot_rank(slot);
-            if r == 0 {
-                continue;
-            }
-            active_rank = active_rank.max(r);
-            by_slot.entry(slot).or_default().push(tok as u32);
-        }
-        let mut slot_ids = Vec::with_capacity(by_slot.len());
-        let mut token_indices = Vec::new();
-        let mut seg_indptr = Vec::with_capacity(by_slot.len() + 1);
-        seg_indptr.push(0);
-        for (slot, toks) in by_slot {
-            slot_ids.push(slot);
-            token_indices.extend(toks);
-            seg_indptr.push(token_indices.len() as u32);
-        }
-        Self {
-            site_name: site_name.into(),
-            slot_ids,
-            active_rank,
-            token_indices,
-            seg_indptr,
-        }
-    }
-}
-
 /// A bank seat declared by a model's adapter banks (`Trace::banks` with
 /// `BankKind::Adapter`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,34 +19,6 @@ pub struct BankSeat {
     pub rows: u64,
     pub cols: u64,
     pub elem: u64,
-}
-
-/// Extract all adapter [`BankSeat`]s from `trace.banks` (`BankKind::Adapter`,
-/// dynamic capacity `u32::MAX`).
-#[must_use]
-pub fn bank_seats_of(trace: &poem_ir::Trace) -> Vec<BankSeat> {
-    trace
-        .banks
-        .iter()
-        .filter(|bank| bank.kind == poem_ir::BankKind::Adapter)
-        .map(|bank| {
-            let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
-            let (rows, cols) = match bank.shape.as_slice() {
-                [dim] => (1, *dim),
-                [r, c] => (*r, *c),
-                [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
-                [] => (0, 0),
-            };
-            BankSeat {
-                name: bank.name.clone(),
-                adapters: u32::MAX,
-                slot: rows.saturating_mul(cols).saturating_mul(elem),
-                rows,
-                cols,
-                elem,
-            }
-        })
-        .collect()
 }
 
 /// An error resolving an adapter sink or encoding its wire planes.

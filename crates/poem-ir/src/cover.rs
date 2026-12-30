@@ -151,14 +151,6 @@ impl BindingAbi {
         }
     }
 
-    /// Eager-only ABI baking host-side [`HostLiveRows`] into kernel arguments.
-    #[must_use]
-    pub fn eager_host_live() -> Self {
-        Self {
-            params: vec![RowSource::HostLiveRows],
-        }
-    }
-
     /// Constructs a typed ABI from explicit launch-parameter row sources.
     #[must_use]
     pub fn from_params(params: impl Into<Vec<RowSource>>) -> Self {
@@ -378,17 +370,6 @@ impl BoundCall {
         self.attrs
             .get(slot)
             .unwrap_or_else(|| panic!("`{}` missing attr slot {slot}", self.symbol))
-    }
-
-    /// Nulls out any output slot whose SSA value was proven dead (`Placement::Elided`).
-    pub fn elide_outputs(&mut self, elided: &[bool]) {
-        for slot in &mut self.outs {
-            if let Some(v) = *slot
-                && elided.get(v.0 as usize).copied().unwrap_or(false)
-            {
-                *slot = None;
-            }
-        }
     }
 
     /// Deterministic 64-bit FNV-1a digest of `(symbol, alt, ins, outs, attrs)`.
@@ -1033,47 +1014,6 @@ pub fn requires_device_resident(trace: &Trace, param: u32) -> bool {
         }
     }
     false
-}
-
-/// Resolves elided SSA values (`elided_values(trace, classes)`) into `None` on
-/// every `Realization::call` output slot so backends check `call.opt_out(slot)`
-/// once without separate written/unwritten dispatch paths.
-pub fn resolve_elided_outputs(trace: &mut Trace, classes: &ClassTable) {
-    let elided = elided_values(trace, classes);
-    for cover in &mut trace.covers {
-        for cand in &mut cover.candidates {
-            if let Some(call) = &mut cand.call {
-                call.elide_outputs(&elided);
-            }
-        }
-    }
-}
-
-/// Deterministic digest of all `(cover.span, cand.call)` bindings on `trace`.
-#[must_use]
-pub fn covers_digest(trace: &Trace) -> u64 {
-    fn mix(h: &mut u64, bytes: &[u8]) {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    mix(&mut h, &(trace.covers.len() as u32).to_le_bytes());
-    for cover in &trace.covers {
-        mix(&mut h, &cover.span.start.to_le_bytes());
-        mix(&mut h, &cover.span.end.to_le_bytes());
-        mix(&mut h, &(cover.candidates.len() as u32).to_le_bytes());
-        for cand in &cover.candidates {
-            if let Some(call) = &cand.call {
-                mix(&mut h, &[1]);
-                mix(&mut h, &call.digest().to_le_bytes());
-            } else {
-                mix(&mut h, &[0]);
-            }
-        }
-    }
-    h
 }
 
 #[cfg(test)]

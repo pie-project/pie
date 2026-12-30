@@ -837,9 +837,8 @@ mod tests {
                 row.name
             );
             assert_eq!(
-                poem_ir::cover::covers_digest(&fused_a),
-                poem_ir::cover::covers_digest(&fused_b),
-                "{}: BoundCall digest must be deterministic",
+                fused_a.covers, fused_b.covers,
+                "{}: the covers must be deterministic",
                 row.name
             );
             for cover in &fused_a.covers {
@@ -1010,9 +1009,7 @@ mod tests {
                 call.dtypes.insert("beta".into(), Dtype::F32);
                 call.dtypes.insert("a_log".into(), Dtype::F32);
                 call.dtypes.insert("gates".into(), Dtype::F32);
-                if spec.symbol == "fused.rmsnorm_gated"
-                    && target == "metal"
-                {
+                if spec.symbol == "fused.rmsnorm_gated" && target == "metal" {
                     call.dtypes.insert("x".into(), Dtype::F32);
                     call.dtypes.insert("weight".into(), Dtype::F32);
                 }
@@ -2595,9 +2592,7 @@ mod tests {
                     spec.symbol
                 );
                 let resolve_rel = |base: &str, rel: &str| -> String {
-                    if rel.starts_with("cuda/")
-                        || rel.starts_with("rocm/")
-                    {
+                    if rel.starts_with("cuda/") || rel.starts_with("rocm/") {
                         return rel.to_owned();
                     }
                     let target_rel = format!("{target}/{rel}");

@@ -28,7 +28,7 @@ mod values;
 mod words;
 
 pub use formats::Shared;
-pub use manifest::{Model, dtype_of, precision_of};
+pub use manifest::{Model, dtype_of};
 pub use media::{Image, Media};
 pub use method::Method;
 pub use package::{is_entry, shared_files};

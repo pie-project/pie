@@ -1090,22 +1090,6 @@ impl Program {
         u32::try_from(n).ok()
     }
 
-    /// The names of the fields of the model's state, when its state is a
-    /// `struct`.
-    #[must_use]
-    pub fn state_fields(&self) -> Vec<String> {
-        let model = self.frozen_model();
-        starlark::values::structs::StructRef::from_value(model.state.to_value())
-            .map(|s| s.iter().map(|(k, _)| k.as_str().to_string()).collect())
-            .unwrap_or_default()
-    }
-
-    /// Whether the model states how its checkpoints are read.
-    #[must_use]
-    pub fn reads_checkpoints(&self) -> bool {
-        !self.frozen_model().checkpoints.is_none()
-    }
-
     /// Whether the program's files define `name`, a module's top-level name.
     #[must_use]
     pub fn defines(&self, file: &str, name: &str) -> bool {
@@ -1665,27 +1649,6 @@ impl Program {
                 .ok_or_else(refused)?;
             Ok(Some((file.to_string(), args)))
         })
-    }
-
-    /// [`Program::import_lowered`], the release read by the importer at
-    /// `importer` (its `checkpoints(b, s, c)`, `c` this program's dimensions),
-    /// or, with none, by the model's own `checkpoints(b, s)`.
-    pub fn import_lowered_by(
-        &self,
-        src: &ztensor::Source,
-        platform: Platform,
-        knobs: &Knobs,
-        lowering: &crate::Lowering,
-        importer: Option<&std::path::Path>,
-    ) -> Result<ModelContract, crate::import::Error> {
-        let importer = importer
-            .map(|file| imported_by(file, &self.source))
-            .transpose()
-            .map_err(|e| crate::import::Error::Illegible {
-                name: self.entry.clone(),
-                detail: format!("{e:#}"),
-            })?;
-        self.import_reading(src, Some(platform), knobs, lowering, importer, None)
     }
 
     fn import_reading(

@@ -512,12 +512,6 @@ impl Pass {
         self.whole.contains_key(&v)
     }
 
-    #[allow(dead_code)]
-    fn is_folded_whole(&self, v: ValueId) -> bool {
-        self.whole.contains_key(&v)
-            && matches!(self.dists.get(v.0 as usize), Some(Some(Dist::Partial)))
-    }
-
     /// `v` made whole on every rank: itself, or the output of the
     /// collective that follows the op that made it.
     fn whole(&mut self, v: ValueId) -> Result<ValueId, String> {
